@@ -26,6 +26,17 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         partial: Option<&crate::calls::CallableContext>,
     ) -> Result<Option<n::Expr>, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.special_value_expression_inner(expr, expected, partial)
+        })
+    }
+
+    fn special_value_expression_inner(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+        partial: Option<&crate::calls::CallableContext>,
+    ) -> Result<Option<n::Expr>, Error> {
         if let H::ConstantObjectEntry(value, index) = expr.kind {
             return self
                 .constant_object_entry(value, index, expected, expr.span)

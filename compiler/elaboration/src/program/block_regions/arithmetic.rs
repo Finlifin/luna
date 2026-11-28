@@ -33,35 +33,37 @@ pub(in crate::program) fn describe<'h>(
         usize,
     ) -> Result<n::Expr, Error>,
 ) -> Result<n::Expr, Error> {
-    let destination = Destination::ordinary(
-        checker,
-        OrdinaryTail {
-            expected,
-            partial: None,
-            input: None,
-        },
-        expr.span,
-    )?;
-    let mut frame = Box::new(Frame::new(checker, expr, destination, true)?);
-    let mut returned = None;
-    loop {
-        match frame.step(checker, returned.take())? {
-            Step::Continue => {}
-            Step::Child(Request::Expression(input, destination)) => {
-                let slot = match frame.pending.expect("requested operand") {
-                    Child::Left => 0,
-                    Child::Right | Child::NativeRight => 1,
-                    Child::Peer(slot) => slot,
-                };
-                match operand(checker, &input, destination.expected(), slot) {
-                    Ok(value) => returned = Some(CheckedBlock::Ordinary(value)),
-                    Err(failure) => frame.recover(checker, failure)?,
+    stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        let destination = Destination::ordinary(
+            checker,
+            OrdinaryTail {
+                expected,
+                partial: None,
+                input: None,
+            },
+            expr.span,
+        )?;
+        let mut frame = Box::new(Frame::new(checker, expr, destination, true)?);
+        let mut returned = None;
+        loop {
+            match frame.step(checker, returned.take())? {
+                Step::Continue => {}
+                Step::Child(Request::Expression(input, destination)) => {
+                    let slot = match frame.pending.expect("requested operand") {
+                        Child::Left => 0,
+                        Child::Right | Child::NativeRight => 1,
+                        Child::Peer(slot) => slot,
+                    };
+                    match operand(checker, &input, destination.expected(), slot) {
+                        Ok(value) => returned = Some(CheckedBlock::Ordinary(value)),
+                        Err(failure) => frame.recover(checker, failure)?,
+                    }
                 }
+                Step::Completed(result) => return result.ordinary(expr.span),
+                _ => unreachable!("arithmetic only requests expressions"),
             }
-            Step::Completed(result) => return result.ordinary(expr.span),
-            _ => unreachable!("arithmetic only requests expressions"),
         }
-    }
+    })
 }
 
 #[derive(Clone, Copy, Debug)]

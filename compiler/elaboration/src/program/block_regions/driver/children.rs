@@ -8,6 +8,16 @@ pub(super) fn enter<'h, 'a: 'h, 'arena: 'h>(
     checker: &mut Checker<'a, 'arena>,
     request: Request<'h>,
 ) -> Result<Option<Child<'h>>, Error> {
+    stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        enter_inner(frames, checker, request)
+    })
+}
+
+fn enter_inner<'h, 'a: 'h, 'arena: 'h>(
+    frames: &mut Vec<RegionFrame<'h>>,
+    checker: &mut Checker<'a, 'arena>,
+    request: Request<'h>,
+) -> Result<Option<Child<'h>>, Error> {
     let (block, destination, boundary) = match request {
         Request::Collection(collection, expected) => {
             let expected =

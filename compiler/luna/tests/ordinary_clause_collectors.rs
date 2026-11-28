@@ -452,7 +452,6 @@ fn pending_clause_checks_contextualize_control_flow_without_a_second_expression_
 }
 
 #[test]
-#[ignore = "ordinary clause domains still need invocation-time Type observations"]
 fn pending_clause_domains_can_wait_for_a_type_producer() {
     assert_eq!(
         run("
