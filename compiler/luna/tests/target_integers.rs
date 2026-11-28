@@ -784,11 +784,17 @@ fn generic_platform_arithmetic_checks_unused_definitions_for_each_target() {
     assert!(compile(source, Some(64)).is_ok());
     assert!(compile(source, Some(32)).is_err());
     assert!(compile(source, None).is_err());
+    let signed_div = "pure fn third(value:T)->T where T,
+        requires T == .isize'builtin or T == .i64'builtin { value / 3 }
+        fn run()->bool { true }";
+    assert!(compile(signed_div, Some(64)).is_ok());
+    assert!(compile(signed_div, Some(32)).is_ok());
+    assert!(compile(signed_div, None).is_ok());
     for width in [32, 64] {
         for body in [
             "pure fn bad(value:T)->T where T, requires T == .usize'builtin or T == .u64'builtin {value + 1}",
-            "pure fn bad(value:T)->T where T, requires T == .isize'builtin or T == .i64'builtin {- value}",
-            "pure fn bad(value:T)->T where T, requires T == .isize'builtin or T == .i64'builtin {value / 3}",
+            "pure fn bad(value:T)->T where T, requires T == .isize'builtin or T == .i64'builtin { -value }",
+            "pure fn bad(value:T)->T where T, requires T == .isize'builtin or T == .i64'builtin {value / -1}",
             "pure fn bad(value:T)->T where T, requires T == .usize'builtin or T == .u64'builtin {value / 0}",
         ] {
             assert!(
