@@ -242,5 +242,5 @@ fn descriptor_contracts_do_not_infer_factory_injectivity() {
         fn run()->char {selected(char,'x')}";
     let error = support::compile_with_protocols(source, &Default::default()).unwrap_err();
     assert!(error.contains("requirement is not established"), "{error}");
-    assert!(error.contains("unknown"), "{error}");
+    assert!(error.contains("(not-entailed"), "{error}");
 }

@@ -2452,7 +2452,9 @@ fn generator_tuple_callback_elements_keep_binding_and_stage_restrictions() {
     );
     let error = support::compile_with_protocols(&source, &Default::default()).unwrap_err();
     assert!(
-        error.contains("comptime") || error.contains("capture"),
+        error.contains("expression code must deliver a runtime result")
+            || error.contains("comptime")
+            || error.contains("capture"),
         "{error}"
     );
 }

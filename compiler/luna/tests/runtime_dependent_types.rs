@@ -1798,7 +1798,7 @@ fn staged_ordinary_inputs_preserve_runtime_environment_acquisition() {
     assert_success(&result);
     assert_eq!(result.stdout, b"(bool true)\n");
 
-    let invalid = source.replace(">(first, mark", ">(trace.value.* == 0, mark");
+    let invalid = source.replace(">(first, mark", ">(mark(trace, 1) == 0, mark");
     let error = support::compile(&invalid).unwrap_err();
     assert!(
         error.contains("runtime") && error.contains("comptime"),
