@@ -335,9 +335,12 @@ impl Checker<'_, '_> {
                 };
                 let pattern = n::Pattern::Tuple(patterns);
                 let pattern = if let Some(guard) = arm.guard {
+                    let saved = self.effect_resume_result.replace(result.as_ref().clone());
+                    let condition = self.expr(guard, Some(&p(P::Bool)));
+                    self.effect_resume_result = saved;
                     n::Pattern::Guard {
                         pattern: Box::new(pattern),
-                        condition: Box::new(self.expr(guard, Some(&p(P::Bool)))?),
+                        condition: Box::new(condition?),
                     }
                 } else {
                     pattern

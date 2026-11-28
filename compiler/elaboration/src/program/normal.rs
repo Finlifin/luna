@@ -373,8 +373,16 @@ impl Checker<'_, '_> {
             }
             let declaration = self.visible_clause_input(id, value.span)?;
             if let K::Local(binding) = &checked.kind
-                && self.default_template_inputs.get(&declaration) == Some(binding)
+                && (self.default_template_inputs.get(&declaration) == Some(binding)
+                    || self
+                        .normal_parameters
+                        .values()
+                        .flatten()
+                        .any(|(d, b, _)| *d == declaration && b == binding))
             {
+                for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
+                    frame.values.truncate(len);
+                }
                 return Ok(Term::Rigid {
                     declaration,
                     sort: Sort::of_comptime_domain(&checked.ty),
@@ -456,21 +464,7 @@ impl Checker<'_, '_> {
         if sort == Sort::Runtime {
             return Ok(None);
         }
-        let mut staged_bindings: std::collections::BTreeSet<_> = self
-            .signature_owner
-            .and_then(|owner| self.package.item(owner))
-            .map(|item| match &item.kind {
-                ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig) => sig
-                    .params
-                    .iter()
-                    .filter(|parameter| parameter.ty.is_comptime())
-                    .map(|parameter| local(parameter.hir_id))
-                    .collect(),
-                _ => std::collections::BTreeSet::new(),
-            })
-            .unwrap_or_default();
-        staged_bindings.extend(self.open_staged_locals.iter().copied());
-        staged_bindings.extend(self.ordinary_behavior_inputs.keys().copied());
+        let staged_bindings = self.visible_staged_locals(true, true, span)?;
         let declaration_inputs = self.visible_comptime_parameters(span)?;
         if self.staged_input_can_defer(
             checked,
@@ -499,6 +493,7 @@ impl Checker<'_, '_> {
             self.definition_refinements
                 .staged_values
                 .push((binder.declaration, checked.ty.clone()));
+            self.open_definition_needs_instance = true;
             return Ok(Some(symbol));
         }
         Ok(None)
@@ -1209,21 +1204,65 @@ impl Checker<'_, '_> {
         // Input producers belong to comptime here. Runtime Splice must not
         // intercept packet formation while checking a type annotation.
         let head = application.head;
+        let saved_capture_lens: Vec<_> = self
+            .captures
+            .iter()
+            .map(|frame| frame.values.len())
+            .collect();
         let checked = self.with_staged_input(true, |this| {
             this.normal_type_expression(expr, application, inputs, Some(&p(P::Type)))
         })?;
         if let Some(ty) = self.observe_annotation_head(&checked, expr.span)?
             && let Term::NormalForm { arguments, .. } = &ty
         {
+            for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
+                frame.values.truncate(len);
+            }
             self.check_type_application(head, arguments, expr.span)?;
             return Ok(CompletedType::Identity(ty));
+        }
+        let runtime_normal_head = self.normal_parameters.get(&head).is_some_and(|params| {
+            params
+                .iter()
+                .any(|(_, _, domain)| Sort::of_comptime_domain(domain) == Sort::Runtime)
+        });
+        if !runtime_normal_head
+            && let Some(owner) = self.signature_owner
+            && let Some(ItemKind::Fn(signature, _) | ItemKind::FnDeclaration(signature)) =
+                self.package.item(owner).map(|item| &item.kind)
+        {
+            let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+            let before = fuel;
+            let free = nir::free_bindings::collect(&checked, &mut fuel);
+            self.required_steps -= (before - fuel) as u64;
+            let free = free.map_err(|message| error(expr.span, message))?;
+            for parameter in signature.params {
+                let binding = local(parameter.hir_id);
+                if free.contains(&binding)
+                    && !parameter.ty.is_comptime()
+                    && self.input_facts.value_identity(&binding).is_none()
+                {
+                    return Err(error(
+                        expr.span,
+                        if signature.modifiers.is_comptime {
+                            "normal-form annotation depending on an ordinary comptime-function input requires invocation-time type elaboration, which is not yet implemented"
+                        } else {
+                            "normal-form annotation cannot read an ordinary runtime input; its value must be available at comptime"
+                        },
+                    ));
+                }
+            }
         }
         if self.collecting_named_types() {
             return self.complete_annotation_head(expr, checked);
         }
         // The input plan owns its lexical prefix. Its fields may be gradual
         // descriptions even when a sibling contains a bound function input.
-        self.complete_checked_type(expr, checked)
+        let completed = self.complete_checked_type(expr, checked)?;
+        for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
+            frame.values.truncate(len);
+        }
+        Ok(completed)
     }
 
     pub(super) fn normal_type_expression(
@@ -1972,8 +2011,35 @@ impl Checker<'_, '_> {
                 };
                 Ok(Term::BitVec(value.slice(*start, *end, budget)?))
             }
+            K::BitWindow { value, start, end } => {
+                let Term::BitVec(value) =
+                    self.observe_normal_input_in(value, depth + 1, budget, bindings)?
+                else {
+                    return Err(Failure::Unavailable);
+                };
+                let Term::Integer(start) =
+                    self.observe_normal_input_in(start, depth + 1, budget, bindings)?
+                else {
+                    return Err(Failure::Unavailable);
+                };
+                let Term::Integer(end) =
+                    self.observe_normal_input_in(end, depth + 1, budget, bindings)?
+                else {
+                    return Err(Failure::Unavailable);
+                };
+                let (Some(start), Some(end)) = (
+                    start.to_u128().ok().and_then(|v| usize::try_from(v).ok()),
+                    end.to_u128().ok().and_then(|v| usize::try_from(v).ok()),
+                ) else {
+                    return Err(Failure::Unavailable);
+                };
+                Ok(Term::BitVec(value.slice(start, end, budget)?))
+            }
             K::TakeBits(value) => {
-                let Term::Primitive(primitive) = value.ty else {
+                let ty = self
+                    .structural_type(&value.ty, Span::default())
+                    .map_err(|_| Failure::Unavailable)?;
+                let Term::Primitive(primitive) = ty else {
                     return Err(Failure::Unavailable);
                 };
                 let known = self.observe_normal_input_in(value, depth + 1, budget, bindings)?;
@@ -2001,15 +2067,42 @@ impl Checker<'_, '_> {
                 ))
             }
             K::BitConvert(value) => {
-                let Term::Primitive(P::BitVec(width)) = expr.ty else {
-                    return Err(Failure::Unavailable);
-                };
-                let Term::BitVec(value) =
+                let target_ty = self
+                    .structural_type(&expr.ty, Span::default())
+                    .map_err(|_| Failure::Unavailable)?;
+                let Term::BitVec(bits) =
                     self.observe_normal_input_in(value, depth + 1, budget, bindings)?
                 else {
                     return Err(Failure::Unavailable);
                 };
-                Ok(Term::BitVec(value.widen(width, budget)?))
+                match target_ty {
+                    Term::Primitive(P::BitVec(width)) => {
+                        Ok(Term::BitVec(bits.widen(width, budget)?))
+                    }
+                    Term::Primitive(primitive) => {
+                        let (signed, width) = primitive
+                            .fixed_integer_layout()
+                            .ok_or(Failure::Unavailable)?;
+                        if width as usize != bits.width() || width > 128 {
+                            return Err(Failure::Unavailable);
+                        }
+                        let mut raw = 0u128;
+                        for (index, &word) in bits.words().iter().take(4).enumerate() {
+                            raw |= u128::from(word) << (index * 32);
+                        }
+                        if width < 128 {
+                            raw &= (1u128 << width) - 1;
+                        }
+                        let value = if signed && width > 0 {
+                            let shift = 128 - width;
+                            comptime_runtime::Integer::from_i128(((raw << shift) as i128) >> shift)
+                        } else {
+                            comptime_runtime::Integer::from_u128(raw)
+                        };
+                        Ok(Term::Integer(value))
+                    }
+                    _ => Err(Failure::Unavailable),
+                }
             }
             K::TypeEqual(left, right) => {
                 let left = self.observe_normal_input_in(left, depth + 1, budget, bindings)?;
@@ -2275,6 +2368,15 @@ impl Checker<'_, '_> {
                 }
                 Ok(Term::Integer(comptime_runtime::Integer::from_u128(value)))
             }
+            K::ReadPointer(pointer) => {
+                let K::AddressOf(place) = &pointer.kind else {
+                    return Err(Failure::Unavailable);
+                };
+                if !super::operators::is_local_place_expr(place) {
+                    return Err(Failure::Unavailable);
+                }
+                self.observe_normal_input_in(place, depth + 1, budget, bindings)
+            }
             K::ScalarEqual(left, right)
             | K::ScalarLess(left, right)
             | K::ScalarLessEqual(left, right)
@@ -2354,16 +2456,24 @@ impl Checker<'_, '_> {
                     // already have a stable symbolic value. Keep that value
                     // instead of invoking an unavailable
                     // definition-time local. Unknown defaults stay unknown.
-                    if self.generator_data.contains_key(binding)
-                        && let Some(value) = self.normal_default_bindings.iter().find_map(
-                            |(declaration, (local, _))| {
-                                (local == binding)
-                                    .then(|| self.alias_substitution.get(declaration))
-                                    .flatten()
-                            },
-                        )
+                    if let Some((declaration, domain)) = self
+                        .normal_default_bindings
+                        .iter()
+                        .find_map(|(declaration, (local, domain))| {
+                            (local == binding).then_some((declaration, domain))
+                        })
                     {
-                        return copy_observed_term(value, budget);
+                        if let Some(value) = self.alias_substitution.get(declaration)
+                            && self.generator_data.contains_key(binding)
+                        {
+                            return copy_observed_term(value, budget);
+                        }
+                        if self.input_facts.observing_annotation_head {
+                            return Ok(Term::Rigid {
+                                declaration: *declaration,
+                                sort: Sort::of_comptime_domain(domain),
+                            });
+                        }
                     }
                     if let Some((symbol, _)) = self.input_facts.value_identity(binding) {
                         return copy_observed_term(symbol, budget);

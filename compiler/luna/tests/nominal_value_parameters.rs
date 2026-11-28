@@ -652,10 +652,20 @@ fn nir_interpreter_replays_generic_value_indexed_trait_dispatch() {
 
 #[test]
 fn code_generators_read_comptime_value_indexed_record_inputs() {
-    let source = "struct Flag where tag:bool {value:bool}
+    let source = "typealias Type=.Type'builtin;
+        trait Splice {assoc RuntimeTarget:Type;fn splice(comptime data:Self)->RuntimeTarget;}
+        impl Splice for bool {assoc RuntimeTarget:Type=bool;fn splice(comptime data:bool)->bool {data}}
+        struct Flag where tag:bool {value:bool}
         comptime fn build(value:Flag<true>)-><|-bool> {'(value.value)}
         fn run()->bool {~<build(Flag<true>{value:true})>}";
-    assert_eq!(support::run_iir(source, "run", vec![]), Value::Bool(true));
+    let package =
+        support::compile_with_bindings(source, &Default::default(), Some("Splice")).unwrap();
+    let graph = luna::instantiation::instantiate(&package, "run", 100_000).unwrap();
+    let mut vm = comptime_interpretor::Interpreter::from_iir(&graph, Default::default()).unwrap();
+    assert_eq!(
+        vm.invoke_instance(&graph.roots[0], vec![]).unwrap(),
+        Value::Bool(true)
+    );
 }
 
 #[test]
@@ -7158,7 +7168,13 @@ fn dependent_cmtt_data_hints_reach_enclosing_generators() {
 #[test]
 fn contextual_data_consumers_register_dependent_value_clauses() {
     let source = "typealias Type=.Type'builtin;
+        trait Splice {assoc RuntimeTarget:Type;fn splice(comptime data:Self)->RuntimeTarget;}
+        impl Splice for bool {assoc RuntimeTarget:Type=bool;fn splice(comptime data:bool)->bool {data}}
         struct Tagged where T,index:T {value:bool}
+        impl Splice for Tagged<T,index> where T,index:T {
+            assoc RuntimeTarget:Type=Tagged<T,index>;
+            fn splice(comptime data:Tagged<T,index>)->Tagged<T,index> {data}
+        }
         comptime fn inspect(code:<|-Tagged<T,index>>)->Tagged<T,index> where T,index:T {
             Tagged<T,index>{value:true}
         }
@@ -7166,7 +7182,14 @@ fn contextual_data_consumers_register_dependent_value_clauses() {
             const value=inspect('(Tagged<Type,bool>{value:false}));
             value.value
         }";
-    assert_eq!(support::run_iir(source, "run", vec![]), Value::Bool(true));
+    let package =
+        support::compile_with_bindings(source, &Default::default(), Some("Splice")).unwrap();
+    let graph = luna::instantiation::instantiate(&package, "run", 100_000).unwrap();
+    let mut vm = comptime_interpretor::Interpreter::from_iir(&graph, Default::default()).unwrap();
+    assert_eq!(
+        vm.invoke_instance(&graph.roots[0], vec![]).unwrap(),
+        Value::Bool(true)
+    );
 }
 
 #[test]

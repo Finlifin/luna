@@ -1680,6 +1680,40 @@ impl Checker<'_, '_> {
                         continue;
                     };
                     let span = self.package.item(owner).unwrap().span;
+                    if !parameters.is_empty() {
+                        let template = self.associated_default_template(owner, &p(P::Type))?;
+                        let mut steps = self.required_steps;
+                        let inputs = nominal_fields::metered(&mut steps, |fuel| {
+                            self.bounded_input_substitution(&parameters, &arguments, &[], fuel)
+                        });
+                        self.required_steps = steps;
+                        let inputs = inputs.map_err(|failure| error(span, failure.to_string()))?;
+                        let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+                        let mut fuel = before;
+                        let specialized = template.instantiate(&inputs, &mut fuel);
+                        self.required_steps -= (before - fuel) as u64;
+                        let specialized = specialized.map_err(|failure| error(span, failure))?;
+                        if !implementation.type_parameters.is_empty()
+                            && associated::associated_program_is_open(
+                                specialized.expression(),
+                                &implementation.type_parameters,
+                                &mut self.required_steps,
+                                span,
+                            )?
+                        {
+                            implementation
+                                .associated_initializers
+                                .push((member.declaration, specialized));
+                            continue;
+                        }
+                        if matches!(specialized.expression().kind, K::TypeValue(_)) {
+                            let value = specialized
+                                .into_expression(&mut self.required_steps)
+                                .map_err(|failure| error(span, failure))?;
+                            implementation.associated.push((member.declaration, value));
+                            continue;
+                        }
+                    }
                     let value = self
                         .associated_contract(owner, true)?
                         .default

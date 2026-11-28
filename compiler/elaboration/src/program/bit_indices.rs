@@ -154,6 +154,10 @@ impl Checker<'_, '_> {
             }
             let read = if place.is_some() {
                 operand.clone()
+            } else if let K::AddressOf(inner) = &operand.kind
+                && super::operators::is_local_place_expr(inner)
+            {
+                (**inner).clone()
             } else {
                 let Term::Pointer(storage_type) = &operand.ty else {
                     unreachable!()
@@ -309,7 +313,7 @@ impl Checker<'_, '_> {
     fn finish_bit_window(
         &mut self,
         expr: &Expr<'_>,
-        value: n::Expr,
+        mut value: n::Expr,
         spans: (Span, Span),
         (mut lower, lo): (n::Expr, Option<usize>),
         (mut upper, hi): (n::Expr, Option<usize>),
@@ -319,6 +323,9 @@ impl Checker<'_, '_> {
         else {
             return Err(error(expr.span, "BitVec slice requires a BitVec value"));
         };
+        if !is_never(&value.ty) && !matches!(value.kind, K::ReadPointer(_)) {
+            value.ty = p(P::BitVec(input_width));
+        }
         if let (Some(start), Some(end)) = (lo, hi) {
             if start > end || end > input_width {
                 return Err(error(expr.span, "BitVec index or slice is out of bounds"));

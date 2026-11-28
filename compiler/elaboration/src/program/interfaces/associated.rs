@@ -16,7 +16,7 @@ pub(in crate::program) fn associated_source<'a>(
     result.map_err(|failure| error(span, failure))
 }
 
-fn associated_program_is_open(
+pub(super) fn associated_program_is_open(
     value: &n::Expr,
     parameters: &[DeclarationId],
     steps: &mut u64,
@@ -460,6 +460,12 @@ impl Checker<'_, '_> {
                 "associated value selection lacks implementation evidence",
             ));
         };
+        if self
+            .associated_initializers
+            .contains_key(&(selected, member))
+        {
+            self.ensure_associated_value(selected, member, span)?;
+        }
         let (slot, contract) = self.associated_supply_contract(selected, member, span)?;
         if let Some(value) = self.associated_data_read(interface, subject, contract, span)? {
             return Ok(Some(value));
@@ -534,6 +540,12 @@ impl Checker<'_, '_> {
         member: DeclarationId,
         span: Span,
     ) -> Result<n::Expr, Error> {
+        if self
+            .associated_initializers
+            .contains_key(&(implementation, member))
+        {
+            self.ensure_associated_value(implementation, member, span)?;
+        }
         let (slot, contract) = self.associated_supply_contract(implementation, member, span)?;
         let row = &self.checked_implementations[slot];
         let interface = row
@@ -1808,7 +1820,7 @@ impl Checker<'_, '_> {
         Some((parameters, arguments))
     }
 
-    fn associated_default_template(
+    pub(super) fn associated_default_template(
         &mut self,
         owner: OwnerId,
         expected: &Term,

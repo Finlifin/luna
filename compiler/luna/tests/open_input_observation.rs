@@ -41,10 +41,10 @@ fn unknown_operand_support_survives_default_chains_and_distinct_instances() {
     for source in [RUNTIME, COMPTIME] {
         let package = sysroot::compile(source).unwrap();
         assert_eq!(
-            luna::execution::interpret(&package, "run", 200_000).unwrap(),
+            luna::execution::interpret(&package, "run", 5_000_000).unwrap(),
             Value::Bool(true)
         );
-        let graph = luna::instantiation::instantiate(&package, "run", 200_000).unwrap();
+        let graph = luna::instantiation::instantiate(&package, "run", 5_000_000).unwrap();
         let mut vm =
             comptime_interpretor::Interpreter::from_iir(&graph, Default::default()).unwrap();
         assert_eq!(

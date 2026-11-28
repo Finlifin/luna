@@ -175,6 +175,7 @@ impl Checker<'_, '_> {
         definition: &Definition,
         routes: &[arguments::RoutedArgument<'src>],
         target: usize,
+        needed: &BTreeSet<usize>,
         parameters: &[Parameter],
         values: &mut [Option<n::Expr>],
         symbols: &mut [Option<Term>],
@@ -364,14 +365,31 @@ impl Checker<'_, '_> {
                     self.required_normal_input(input, value, vec![])?.0
                 };
                 if matches!(&completed, comptime_interpretor::Value::Closure(_)) {
-                    values[slot] = Some(if let Some(value) = packet_expression {
-                        value
-                    } else {
-                        self.materialize_local_constant(completed.clone(), ty, input.span)?
-                    });
-                    symbols[slot] = None;
-                    live[slot] = Some(completed);
-                    continue;
+                    match self.freeze_completed_dependency(
+                        completed.clone(),
+                        ty.clone(),
+                        input.span,
+                    ) {
+                        Ok((frozen, symbol)) => {
+                            values[slot] = Some(packet_expression.unwrap_or(frozen));
+                            symbols[slot] = Some(symbol);
+                            live[slot] = Some(completed);
+                            continue;
+                        }
+                        Err(err) => {
+                            if needed.contains(&slot) {
+                                return Err(err);
+                            }
+                            values[slot] = Some(if let Some(value) = packet_expression {
+                                value
+                            } else {
+                                self.materialize_local_constant(completed.clone(), ty, input.span)?
+                            });
+                            symbols[slot] = None;
+                            live[slot] = Some(completed);
+                            continue;
+                        }
+                    }
                 }
                 let (value, symbol) =
                     self.freeze_completed_dependency(completed, ty, input.span)?;
