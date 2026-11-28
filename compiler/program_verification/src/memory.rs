@@ -676,6 +676,15 @@ fn owned_fields(
     ty: &Term,
     fuel: &mut usize,
 ) -> Result<Vec<Term>, String> {
+    owned_fields_in_scope(package, ty, &[], fuel)
+}
+
+fn owned_fields_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<Vec<Term>, String> {
     bound_type(ty, fuel)?;
     *fuel = fuel
         .checked_sub(1)
@@ -701,7 +710,7 @@ fn owned_fields(
                 .find(|definition| definition.declaration == *declaration)
         }) {
             return definition
-                .representation_budgeted(arguments, &[], fuel)
+                .representation_budgeted(arguments, scope, fuel)
                 .map(|representation| vec![representation])
                 .map_err(|error| error.to_string());
         }
@@ -720,7 +729,7 @@ fn owned_fields(
         } => package
             .and_then(|p| p.structs.iter().find(|s| s.declaration == *declaration))
             .ok_or("memory callable fields require a known struct layout")?
-            .instantiate_stored_fields(arguments, &[], fuel)
+            .instantiate_stored_fields(arguments, scope, fuel)
             .map_err(|e| e.to_string()),
         _ => Err("memory callable fields require an owned record or tuple layout".into()),
     }
@@ -917,6 +926,16 @@ pub fn owned_variant_pattern<'p>(
     ty: &Term,
     fuel: &mut usize,
 ) -> Result<(usize, &'p [Pattern], Vec<Term>), String> {
+    owned_variant_pattern_in_scope(package, pattern, ty, &[], fuel)
+}
+
+pub(crate) fn owned_variant_pattern_in_scope<'p>(
+    package: Option<&Package>,
+    pattern: &'p Pattern,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<(usize, &'p [Pattern], Vec<Term>), String> {
     bound_type(ty, fuel)?;
     let (tag, patterns) = match pattern {
         Pattern::Variant {
@@ -956,7 +975,7 @@ pub fn owned_variant_pattern<'p>(
         }
         _ => return Err("expected variant or error pattern".into()),
     };
-    let mut variants = owned_variant_fields(package, ty, fuel)?;
+    let mut variants = owned_variant_fields_in_scope(package, ty, scope, fuel)?;
     let fields = std::mem::take(
         variants
             .get_mut(tag)
@@ -973,6 +992,15 @@ pub fn owned_variant_pattern<'p>(
 pub(crate) fn owned_variant_fields(
     package: Option<&Package>,
     ty: &Term,
+    fuel: &mut usize,
+) -> Result<Vec<Vec<Term>>, String> {
+    owned_variant_fields_in_scope(package, ty, &[], fuel)
+}
+
+pub(crate) fn owned_variant_fields_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
     fuel: &mut usize,
 ) -> Result<Vec<Vec<Term>>, String> {
     bound_type(ty, fuel)?;
@@ -1005,7 +1033,7 @@ pub(crate) fn owned_variant_fields(
             .ok_or("memory variant lookup budget exhausted")?;
         if definition.declaration == *declaration {
             return definition
-                .instantiate_variant_fields(arguments, &[], fuel)
+                .instantiate_variant_fields(arguments, scope, fuel)
                 .map_err(|e| e.to_string());
         }
     }
@@ -1018,6 +1046,16 @@ pub fn owned_path_type(
     path: &[usize],
     fuel: &mut usize,
 ) -> Result<Term, String> {
+    owned_path_type_in_scope(package, ty, path, &[], fuel)
+}
+
+pub(crate) fn owned_path_type_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    path: &[usize],
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<Term, String> {
     bound_type(ty, fuel)?;
     let mut ty = ty.clone();
     let mut position = 0;
@@ -1026,7 +1064,7 @@ pub fn owned_path_type(
             let tail = path
                 .get(position + 1..position + 3)
                 .ok_or("incomplete memory variant field path")?;
-            ty = owned_variant_fields(package, &ty, fuel)?
+            ty = owned_variant_fields_in_scope(package, &ty, scope, fuel)?
                 .get(tail[0])
                 .and_then(|variant| variant.get(tail[1]))
                 .cloned()
@@ -1042,7 +1080,7 @@ pub fn owned_path_type(
                     .ok_or("memory closure path budget exhausted")?;
                 environment.clone()
             } else {
-                owned_fields(package, &ty, fuel)?
+                owned_fields_in_scope(package, &ty, scope, fuel)?
             };
             ty = fields
                 .get(path[position])
@@ -1164,13 +1202,23 @@ pub fn project_owned_storage(
     path: &[usize],
     fuel: &mut usize,
 ) -> Result<StorageProjection, String> {
+    project_owned_storage_in_scope(package, root, path, &[], fuel)
+}
+
+pub(crate) fn project_owned_storage_in_scope(
+    package: Option<&Package>,
+    root: &Term,
+    path: &[usize],
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<StorageProjection, String> {
     bound_type(root, fuel)?;
     let mut result = StorageProjection {
         fields: vec![],
         guards: vec![],
         ty: root.clone(),
     };
-    extend_storage_projection(package, &mut result, path, fuel)?;
+    extend_storage_projection(package, &mut result, path, scope, fuel)?;
     Ok(result)
 }
 
@@ -1184,6 +1232,16 @@ impl StorageProjection {
         path: &[usize],
         fuel: &mut usize,
     ) -> Result<Self, String> {
+        self.then_in_scope(package, path, &[], fuel)
+    }
+
+    pub(crate) fn then_in_scope(
+        &self,
+        package: Option<&Package>,
+        path: &[usize],
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Self, String> {
         bound_type(&self.ty, fuel)?;
         let cost = self
             .guards
@@ -1195,7 +1253,7 @@ impl StorageProjection {
             .checked_sub(cost)
             .ok_or("storage projection copy budget exhausted")?;
         let mut result = self.clone();
-        extend_storage_projection(package, &mut result, path, fuel)?;
+        extend_storage_projection(package, &mut result, path, scope, fuel)?;
         Ok(result)
     }
 }
@@ -1215,9 +1273,19 @@ impl StorageTraversal {
         path: &[usize],
         fuel: &mut usize,
     ) -> Result<Self, String> {
+        Self::new_in_scope(package, root, path, &[], fuel)
+    }
+
+    pub(crate) fn new_in_scope(
+        package: Option<&Package>,
+        root: &Term,
+        path: &[usize],
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Self, String> {
         Ok(Self {
             loads: vec![],
-            target: project_owned_storage(package, root, path, fuel)?,
+            target: project_owned_storage_in_scope(package, root, path, scope, fuel)?,
         })
     }
 
@@ -1257,11 +1325,21 @@ impl StorageTraversal {
         path: &[usize],
         fuel: &mut usize,
     ) -> Result<(), String> {
+        self.load_in_scope(package, path, &[], fuel)
+    }
+
+    pub(crate) fn load_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        path: &[usize],
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<(), String> {
         self.check_extension(path.len().saturating_add(1), fuel)?;
         let Term::Pointer(subject) = &self.target.ty else {
             return Err("storage traversal load is not a pointer".into());
         };
-        let next = project_owned_storage(package, subject, path, fuel)?;
+        let next = project_owned_storage_in_scope(package, subject, path, scope, fuel)?;
         let slot = std::mem::replace(&mut self.target, next);
         self.loads.push(slot);
         Ok(())
@@ -1275,6 +1353,17 @@ impl StorageTraversal {
         package: Option<&Package>,
         fields: &[(nir::program::FieldOwner, usize)],
         guards: &[(Vec<usize>, usize)],
+        fuel: &mut usize,
+    ) -> Result<(), String> {
+        self.then_guarded_in_scope(package, fields, guards, &[], fuel)
+    }
+
+    pub(crate) fn then_guarded_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        fields: &[(nir::program::FieldOwner, usize)],
+        guards: &[(Vec<usize>, usize)],
+        scope: &[Vec<nir::Sort>],
         fuel: &mut usize,
     ) -> Result<(), String> {
         let length = fields.len().saturating_add(guards.len().saturating_mul(2));
@@ -1312,7 +1401,7 @@ impl StorageTraversal {
             }
             path.push(*index);
         }
-        let next = self.target.then(package, &path, fuel)?;
+        let next = self.target.then_in_scope(package, &path, scope, fuel)?;
         if next.fields[self.target.fields.len()..] != *fields {
             return Err("storage projection field owner mismatch".into());
         }
@@ -1335,6 +1424,7 @@ fn extend_storage_projection(
     package: Option<&Package>,
     result: &mut StorageProjection,
     path: &[usize],
+    scope: &[Vec<nir::Sort>],
     fuel: &mut usize,
 ) -> Result<(), String> {
     if result
@@ -1362,7 +1452,7 @@ fn extend_storage_projection(
                 Term::ErrorResult { .. } | Term::Optional(_) => nir::program::FieldOwner::Anonymous,
                 _ => return Err("storage variant owner has no variant layout".into()),
             };
-            let selected = owned_variant_fields(package, &result.ty, fuel)?
+            let selected = owned_variant_fields_in_scope(package, &result.ty, scope, fuel)?
                 .get(tail[0])
                 .and_then(|variant| variant.get(tail[1]))
                 .cloned()
@@ -1385,7 +1475,8 @@ fn extend_storage_projection(
             } else {
                 return Err("storage field owner is not established".into());
             };
-            result.ty = owned_path_type(package, &result.ty, &[path[cursor]], fuel)?;
+            result.ty =
+                owned_path_type_in_scope(package, &result.ty, &[path[cursor]], scope, fuel)?;
             result.fields.push((owner, path[cursor]));
             cursor += 1;
         }
@@ -1398,6 +1489,16 @@ fn extend_storage_projection(
 fn owned_callable_bottom(
     package: Option<&Package>,
     ty: &Term,
+    fuel: &mut usize,
+    include_closures: bool,
+) -> Result<BTreeMap<Vec<usize>, CallableResult>, String> {
+    owned_callable_bottom_in_scope(package, ty, &[], fuel, include_closures)
+}
+
+fn owned_callable_bottom_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
     fuel: &mut usize,
     include_closures: bool,
 ) -> Result<BTreeMap<Vec<usize>, CallableResult>, String> {
@@ -1422,7 +1523,7 @@ fn owned_callable_bottom(
         if matches!(&ty, Term::ErrorResult { .. } | Term::Optional(_))
             || matches!(&ty,Term::Nominal {declaration,..} if package.is_some_and(|p|p.enums.iter().any(|e|e.declaration==*declaration)))
         {
-            for (variant, definition) in owned_variant_fields(package, &ty, fuel)?
+            for (variant, definition) in owned_variant_fields_in_scope(package, &ty, scope, fuel)?
                 .into_iter()
                 .enumerate()
             {
@@ -1453,7 +1554,10 @@ fn owned_callable_bottom(
             if package.is_some_and(|p|p.structs.iter().any(|s|s.declaration==*declaration)
                 || p.newtypes.iter().any(|n|n.declaration==*declaration)));
         if structured {
-            for (index, field) in owned_fields(package, &ty, fuel)?.into_iter().enumerate() {
+            for (index, field) in owned_fields_in_scope(package, &ty, scope, fuel)?
+                .into_iter()
+                .enumerate()
+            {
                 let mut child = path.clone();
                 child.push(index);
                 pending.push((child, field));
@@ -1890,7 +1994,7 @@ fn charge_pointer_captures(values: &BorrowedCaptures, fuel: &mut usize) -> Resul
     Ok(())
 }
 
-struct Infer<'a, 'cleanup, 'ctx, 'pkg> {
+struct Infer<'scope, 'a, 'cleanup, 'ctx, 'pkg> {
     // Complete current runtime scope for stable handler code-capture checks.
     scope: &'a Expr,
     borrowed_callable_slots: BTreeMap<PointerPlace, CallableResult>,
@@ -1910,7 +2014,8 @@ struct Infer<'a, 'cleanup, 'ctx, 'pkg> {
     fuel: &'a mut usize,
     package: Option<&'a Package>,
     parameters: &'a [DeclarationId],
-    substitution: nir::DeclarationSubstitution<'a>,
+    frames: &'scope [Vec<nir::Sort>],
+    substitution: nir::DeclarationSubstitution<'scope>,
     arguments: &'a [Term],
     round: &'a mut Round<'cleanup, 'ctx, 'pkg>,
     effect_row: Vec<nir::effects::Operation>,
@@ -1952,6 +2057,15 @@ pub fn pointer_representation(
     ty: &Term,
     fuel: &mut usize,
 ) -> Result<Option<(usize, Term)>, String> {
+    pointer_representation_in_scope(package, ty, &[], fuel)
+}
+
+pub(crate) fn pointer_representation_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<Option<(usize, Term)>, String> {
     bound_type(ty, fuel)?;
     let mut ty = ty.clone();
     for depth in 0..128 {
@@ -1973,7 +2087,7 @@ pub fn pointer_representation(
                     return Ok(None);
                 };
                 ty = definition
-                    .representation_budgeted(&arguments, &[], fuel)
+                    .representation_budgeted(&arguments, scope, fuel)
                     .map_err(|error| error.to_string())?;
             }
             _ => return Ok(None),
@@ -1999,9 +2113,20 @@ pub(crate) fn readable_representation_for(
     provenance: TextProvenance,
     fuel: &mut usize,
 ) -> Result<bool, String> {
-    storage_representation(
+    readable_representation_in_scope(package, ty, provenance, &[], fuel)
+}
+
+pub(crate) fn readable_representation_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    provenance: TextProvenance,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<bool, String> {
+    storage_representation_in_scope(
         package,
         ty,
+        scope,
         fuel,
         true,
         true,
@@ -2056,9 +2181,20 @@ pub(crate) fn copy_readable_representation_for(
     provenance: TextProvenance,
     fuel: &mut usize,
 ) -> Result<bool, String> {
-    storage_representation(
+    copy_readable_representation_in_scope(package, ty, provenance, &[], fuel)
+}
+
+pub(crate) fn copy_readable_representation_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    provenance: TextProvenance,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<bool, String> {
+    storage_representation_in_scope(
         package,
         ty,
+        scope,
         fuel,
         true,
         true,
@@ -2068,6 +2204,7 @@ pub(crate) fn copy_readable_representation_for(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn storage_representation(
     package: Option<&Package>,
     ty: &Term,
@@ -2078,9 +2215,36 @@ fn storage_representation(
     allow_text: bool,
     reject_runtime_deps: bool,
 ) -> Result<bool, String> {
+    storage_representation_in_scope(
+        package,
+        ty,
+        &[],
+        fuel,
+        pointer,
+        code,
+        nested_pointers,
+        allow_text,
+        reject_runtime_deps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn storage_representation_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+    pointer: bool,
+    code: bool,
+    nested_pointers: bool,
+    allow_text: bool,
+    reject_runtime_deps: bool,
+) -> Result<bool, String> {
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         package: Option<&Package>,
         ty: &Term,
+        scope: &[Vec<nir::Sort>],
         fuel: &mut usize,
         depth: usize,
         pointer: bool,
@@ -2109,6 +2273,7 @@ fn storage_representation(
             return walk(
                 package,
                 elem,
+                scope,
                 fuel,
                 depth + 1,
                 pointer && nested_pointers,
@@ -2126,6 +2291,7 @@ fn storage_representation(
                 if !walk(
                     package,
                     field,
+                    scope,
                     fuel,
                     depth + 1,
                     pointer && nested_pointers,
@@ -2168,11 +2334,12 @@ fn storage_representation(
                     .find(|d| d.declaration == *declaration)
                 {
                     let value = definition
-                        .representation_budgeted(arguments, &[], fuel)
+                        .representation_budgeted(arguments, scope, fuel)
                         .map_err(|e| e.to_string())?;
                     return walk(
                         Some(package),
                         &value,
+                        scope,
                         fuel,
                         depth + 1,
                         pointer,
@@ -2188,13 +2355,13 @@ fn storage_representation(
                     .find(|d| d.declaration == *declaration)
                 {
                     definition
-                        .instantiate_stored_fields(arguments, &[], fuel)
+                        .instantiate_stored_fields(arguments, scope, fuel)
                         .map_err(|e| e.to_string())?
                 } else if let Some(definition) =
                     package.enums.iter().find(|d| d.declaration == *declaration)
                 {
                     definition
-                        .instantiate_stored_fields(arguments, &[], fuel)
+                        .instantiate_stored_fields(arguments, scope, fuel)
                         .map_err(|e| e.to_string())?
                 } else {
                     return Ok(false);
@@ -2206,6 +2373,7 @@ fn storage_representation(
             if !walk(
                 package,
                 &field,
+                scope,
                 fuel,
                 depth + 1,
                 pointer && nested_pointers,
@@ -2222,6 +2390,7 @@ fn storage_representation(
     walk(
         package,
         ty,
+        scope,
         fuel,
         0,
         pointer,
@@ -2245,6 +2414,17 @@ pub(crate) fn require_pointer_free_owned_for(
     package: Option<&Package>,
     ty: &Term,
     provenance: TextProvenance,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<(), String> {
+    require_pointer_free_owned_in_scope(package, ty, provenance, &[], fuel, depth)
+}
+
+pub(crate) fn require_pointer_free_owned_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    provenance: TextProvenance,
+    scope: &[Vec<nir::Sort>],
     fuel: &mut usize,
     depth: usize,
 ) -> Result<(), String> {
@@ -2297,13 +2477,13 @@ pub(crate) fn require_pointer_free_owned_for(
                     .find(|d| d.declaration == *declaration)
                 {
                     definition
-                        .instantiate_stored_fields(arguments, &[], fuel)
+                        .instantiate_stored_fields(arguments, scope, fuel)
                         .map_err(|e| e.to_string())?
                 } else if let Some(definition) =
                     package.enums.iter().find(|d| d.declaration == *declaration)
                 {
                     definition
-                        .instantiate_stored_fields(arguments, &[], fuel)
+                        .instantiate_stored_fields(arguments, scope, fuel)
                         .map_err(|e| e.to_string())?
                 } else if let Some(definition) = package
                     .newtypes
@@ -2312,7 +2492,7 @@ pub(crate) fn require_pointer_free_owned_for(
                 {
                     vec![
                         definition
-                            .representation_budgeted(arguments, &[], fuel)
+                            .representation_budgeted(arguments, scope, fuel)
                             .map_err(|error| error.to_string())?,
                     ]
                 } else {
@@ -2327,12 +2507,12 @@ pub(crate) fn require_pointer_free_owned_for(
         }
     };
     for field in fields {
-        require_pointer_free_owned_for(package, &field, provenance, fuel, depth + 1)?;
+        require_pointer_free_owned_in_scope(package, &field, provenance, scope, fuel, depth + 1)?;
     }
     Ok(())
 }
 
-impl<'a> Infer<'a, '_, '_, '_> {
+impl<'a> Infer<'_, 'a, '_, '_, '_> {
     fn install_input_pointer_fields(
         &mut self,
         binding: LocalId,
@@ -2706,12 +2886,16 @@ impl<'a> Infer<'a, '_, '_, '_> {
         &mut self,
         ty: &Term,
     ) -> Result<Vec<PointerInputLeaf>, String> {
-        self.round.layout_cache.as_mut().pointer_input_layout_for(
-            self.package,
-            ty,
-            self.round.text_provenance,
-            self.fuel,
-        )
+        self.round
+            .layout_cache
+            .as_mut()
+            .pointer_input_layout_in_scope(
+                self.package,
+                ty,
+                self.round.text_provenance,
+                self.frames,
+                self.fuel,
+            )
     }
 
     pub(super) fn pointer_representation(
@@ -2721,24 +2905,31 @@ impl<'a> Infer<'a, '_, '_, '_> {
         self.round
             .layout_cache
             .as_mut()
-            .pointer_representation(self.package, ty, self.fuel)
+            .pointer_representation_in_scope(self.package, ty, self.frames, self.fuel)
     }
 
     pub(super) fn readable_representation(&mut self, ty: &Term) -> Result<bool, String> {
         self.round
             .layout_cache
             .as_mut()
-            .readable_representation_for(self.package, ty, self.round.text_provenance, self.fuel)
+            .readable_representation_in_scope(
+                self.package,
+                ty,
+                self.round.text_provenance,
+                self.frames,
+                self.fuel,
+            )
     }
 
     pub(super) fn copy_readable_representation(&mut self, ty: &Term) -> Result<bool, String> {
         self.round
             .layout_cache
             .as_mut()
-            .copy_readable_representation_for(
+            .copy_readable_representation_in_scope(
                 self.package,
                 ty,
                 self.round.text_provenance,
+                self.frames,
                 self.fuel,
             )
     }
@@ -2747,7 +2938,7 @@ impl<'a> Infer<'a, '_, '_, '_> {
         self.round
             .layout_cache
             .as_mut()
-            .owned_variant_fields(self.package, ty, self.fuel)
+            .owned_variant_fields_in_scope(self.package, ty, self.frames, self.fuel)
     }
 
     fn symbolic_pointer_fields(&mut self, ty: &Term) -> Result<BTreeMap<Vec<usize>, Term>, String> {
@@ -2763,12 +2954,16 @@ impl<'a> Infer<'a, '_, '_, '_> {
         ty: &Term,
         include_closures: bool,
     ) -> Result<Vec<Vec<usize>>, String> {
-        self.round.layout_cache.as_mut().owned_callable_paths(
-            self.package,
-            ty,
-            include_closures,
-            self.fuel,
-        )
+        self.round
+            .layout_cache
+            .as_mut()
+            .owned_callable_paths_in_scope(
+                self.package,
+                ty,
+                include_closures,
+                self.frames,
+                self.fuel,
+            )
     }
 
     pub(super) fn result_callable_bottom(
@@ -2778,14 +2973,14 @@ impl<'a> Infer<'a, '_, '_, '_> {
         self.round
             .layout_cache
             .as_mut()
-            .result_callable_bottom(self.package, ty, self.fuel)
+            .result_callable_bottom_in_scope(self.package, ty, self.frames, self.fuel)
     }
 
     pub(super) fn code_result_bottom(&mut self, ty: &Term) -> Result<CodeFields, String> {
         self.round
             .layout_cache
             .as_mut()
-            .code_result_bottom(self.package, ty, self.fuel)
+            .code_result_bottom_in_scope(self.package, ty, self.frames, self.fuel)
     }
 
     // Pointer provenance follows a single representation leaf while source
@@ -2797,10 +2992,11 @@ impl<'a> Infer<'a, '_, '_, '_> {
 
     fn pointer_free_owned(&mut self, ty: &Term, depth: usize) -> Result<(), String> {
         let ty = self.type_view(ty)?;
-        require_pointer_free_owned_for(
+        require_pointer_free_owned_in_scope(
             self.package,
             &ty,
             self.round.text_provenance,
+            self.frames,
             self.fuel,
             depth,
         )
@@ -4439,7 +4635,7 @@ impl<'a> Infer<'a, '_, '_, '_> {
             | Pattern::AnonymousRecord {
                 fields: patterns, ..
             } => {
-                let fields = owned_fields(self.package, ty, self.fuel)?;
+                let fields = owned_fields_in_scope(self.package, ty, self.frames, self.fuel)?;
                 if fields.len() != patterns.len() {
                     return Err("memory pattern field count mismatch".into());
                 }
@@ -4486,8 +4682,13 @@ impl<'a> Infer<'a, '_, '_, '_> {
             | Pattern::OptionalPresent(_)
             | Pattern::Variant { .. }
             | Pattern::ErrorResult { .. } => {
-                let (tag, patterns, fields) =
-                    owned_variant_pattern(self.package, pattern, ty, self.fuel)?;
+                let (tag, patterns, fields) = owned_variant_pattern_in_scope(
+                    self.package,
+                    pattern,
+                    ty,
+                    self.frames,
+                    self.fuel,
+                )?;
                 let index = &tag;
                 for (field, (pattern, ty)) in patterns.iter().zip(&fields).enumerate() {
                     let prefix = [VARIANT_FIELD, *index, field];
@@ -4973,7 +5174,7 @@ impl<'a> Infer<'a, '_, '_, '_> {
             .iter()
             .map(|(_, index)| *index)
             .collect::<Vec<_>>();
-        let expected = owned_path_type(self.package, root, &path, self.fuel)?;
+        let expected = owned_path_type_in_scope(self.package, root, &path, self.frames, self.fuel)?;
         if expected != self.ty(&value.ty)? {
             return Err("local address field type mismatch".into());
         }
@@ -5077,7 +5278,7 @@ impl<'a> Infer<'a, '_, '_, '_> {
                             .fields
                             .push((nir::program::FieldOwner::Nominal(declaration), 0));
                         ty = definition
-                            .representation_budgeted(&arguments, &[], self.fuel)
+                            .representation_budgeted(&arguments, self.frames, self.fuel)
                             .map_err(|e| e.to_string())?;
                     }
                     if target.path_cost() >= 128 {
@@ -5261,8 +5462,9 @@ impl<'a> Infer<'a, '_, '_, '_> {
                 return Err("local pointer load storage identity mismatch".into());
             }
             let guards = target.conditions.get(&0).map(Vec::as_slice).unwrap_or(&[]);
-            let mut traversal = StorageTraversal::new(self.package, root, &[], self.fuel)?;
-            traversal.then_guarded(self.package, first, guards, self.fuel)?;
+            let mut traversal =
+                StorageTraversal::new_in_scope(self.package, root, &[], self.frames, self.fuel)?;
+            traversal.then_guarded_in_scope(self.package, first, guards, self.frames, self.fuel)?;
             let ty = traversal.target.ty;
             let mut path = Vec::new();
             for (depth, (_, index)) in first.iter().enumerate() {
@@ -5357,11 +5559,18 @@ impl<'a> Infer<'a, '_, '_, '_> {
                 if *owner != binding {
                     return Err("local memory storage identity mismatch".into());
                 }
-                let mut traversal = StorageTraversal::new(self.package, root, &[], self.fuel)?;
-                traversal.then_guarded(
+                let mut traversal = StorageTraversal::new_in_scope(
+                    self.package,
+                    root,
+                    &[],
+                    self.frames,
+                    self.fuel,
+                )?;
+                traversal.then_guarded_in_scope(
                     self.package,
                     &target.fields,
                     target.conditions.get(&0).map(Vec::as_slice).unwrap_or(&[]),
+                    self.frames,
                     self.fuel,
                 )?;
                 if traversal.target.ty != ty {
@@ -5791,9 +6000,10 @@ impl<'a> Infer<'a, '_, '_, '_> {
     }
 
     pub(super) fn pure_data_observation_type(&mut self, ty: &Term) -> Result<bool, String> {
-        storage_representation(
+        storage_representation_in_scope(
             self.package,
             ty,
+            self.frames,
             self.fuel,
             false,
             false,
@@ -6162,10 +6372,11 @@ impl<'a> Infer<'a, '_, '_, '_> {
     ) -> Result<(), String> {
         self.step(depth)?;
         let subject_ty = self.ty(&value.ty)?;
-        let data_subject = effect_data_layout_for(
+        let data_subject = effects::effect_data_layout_in_scope(
             self.package,
             &subject_ty,
             self.round.text_provenance,
+            self.frames,
             self.fuel,
             0,
         )?;
@@ -6437,8 +6648,13 @@ impl<'a> Infer<'a, '_, '_, '_> {
                                 .flatten()
                         }
                         _ => {
-                            let projection =
-                                project_owned_storage(self.package, &ty, path, self.fuel)?;
+                            let projection = project_owned_storage_in_scope(
+                                self.package,
+                                &ty,
+                                path,
+                                self.frames,
+                                self.fuel,
+                            )?;
                             let mut slot = target.clone();
                             let prefix: Vec<_> =
                                 slot.fields.iter().map(|(_, index)| *index).collect();
@@ -6519,8 +6735,13 @@ impl<'a> Infer<'a, '_, '_, '_> {
                 }
                 if matches!(target.root, PointerRoot::Parameter(_)) {
                     for path in self.owned_callable_paths(&ty, true)? {
-                        let projection =
-                            project_owned_storage(self.package, &ty, &path, self.fuel)?;
+                        let projection = project_owned_storage_in_scope(
+                            self.package,
+                            &ty,
+                            &path,
+                            self.frames,
+                            self.fuel,
+                        )?;
                         let slot = borrowed_code::project_slot(target, &projection);
                         if let Some(value) = self.borrowed_callable_slots.get(&slot) {
                             value.charge(self.fuel)?;
@@ -7027,10 +7248,15 @@ impl<'a> Infer<'a, '_, '_, '_> {
                     .ok_or("newtype memory conversion requires metadata")?;
                 let source = self.ty(&inner.ty)?;
                 let target = self.ty(&expr.ty)?;
-                let conversion =
-                    nir::newtypes::conversion(&package.newtypes, &source, &target, &[], self.fuel)
-                        .map_err(|error| error.to_string())?
-                        .ok_or("invalid newtype memory conversion edge")?;
+                let conversion = nir::newtypes::conversion(
+                    &package.newtypes,
+                    &source,
+                    &target,
+                    self.frames,
+                    self.fuel,
+                )
+                .map_err(|error| error.to_string())?
+                .ok_or("invalid newtype memory conversion edge")?;
                 let pointer = self.local_pointer_value(&target)?;
                 if !pointer {
                     let view = self.type_view(&target)?;
@@ -7209,7 +7435,13 @@ impl<'a> Infer<'a, '_, '_, '_> {
                         return Err("memory field projection declaration mismatch".into());
                     }
                 }
-                let mut field = owned_path_type(self.package, &parent, &[*index], self.fuel)?;
+                let mut field = owned_path_type_in_scope(
+                    self.package,
+                    &parent,
+                    &[*index],
+                    self.frames,
+                    self.fuel,
+                )?;
                 let actual = self.ty(&expr.ty)?;
                 if field != actual {
                     field = self.completed_type_view(&field)?;
@@ -8024,10 +8256,11 @@ impl<'a> Infer<'a, '_, '_, '_> {
                     let values = self.value_callees(value)?;
                     let local_fields = self.local_fields_for(value)?;
                     self.bind_owned_callees(pattern, &ty, &values, &local_fields, depth + 1)?;
-                } else if effect_data_layout_for(
+                } else if effects::effect_data_layout_in_scope(
                     self.package,
                     &ty,
                     self.round.text_provenance,
+                    self.frames,
                     self.fuel,
                     0,
                 )? {
@@ -8129,8 +8362,20 @@ impl<'a> Infer<'a, '_, '_, '_> {
                     .locals
                     .get(&place.root)
                     .ok_or("memory bit writeback root is missing")?;
-                let mut traversal = StorageTraversal::new(self.package, root, &[], self.fuel)?;
-                traversal.then_guarded(self.package, &place.fields, &[], self.fuel)?;
+                let mut traversal = StorageTraversal::new_in_scope(
+                    self.package,
+                    root,
+                    &[],
+                    self.frames,
+                    self.fuel,
+                )?;
+                traversal.then_guarded_in_scope(
+                    self.package,
+                    &place.fields,
+                    &[],
+                    self.frames,
+                    self.fuel,
+                )?;
                 if traversal.target.ty != storage {
                     return Err("memory bit writeback local storage type mismatch".into());
                 }
@@ -8168,7 +8413,13 @@ impl<'a> Infer<'a, '_, '_, '_> {
                     if !valid {
                         return Err("memory assignment field owner mismatch".into());
                     }
-                    expected = owned_path_type(self.package, &expected, &[*index], self.fuel)?;
+                    expected = owned_path_type_in_scope(
+                        self.package,
+                        &expected,
+                        &[*index],
+                        self.frames,
+                        self.fuel,
+                    )?;
                 }
                 if expected != self.ty(&value.ty)? {
                     return Err("memory assignment type mismatch".into());
@@ -10453,10 +10704,17 @@ fn validate_cleanup_access(
     } else {
         return Err("cleanup footprint parameter is missing".into());
     };
-    let input = owned_path_type(Some(package), parameter_ty, &access.input_fields, fuel)?;
-    let (_, ty) = pointer_representation(Some(package), &input, fuel)?
+    let frames = vec![parameters.iter().map(|parameter| parameter.sort).collect()];
+    let input = owned_path_type_in_scope(
+        Some(package),
+        parameter_ty,
+        &access.input_fields,
+        &frames,
+        fuel,
+    )?;
+    let (_, ty) = pointer_representation_in_scope(Some(package), &input, &frames, fuel)?
         .ok_or("cleanup footprint input is not a pointer")?;
-    let mut traversal = StorageTraversal::new(Some(package), &ty, &[], fuel)?;
+    let mut traversal = StorageTraversal::new_in_scope(Some(package), &ty, &[], &frames, fuel)?;
     if access
         .conditions
         .keys()
@@ -10465,7 +10723,7 @@ fn validate_cleanup_access(
         return Err("cleanup guard stage out of bounds".into());
     }
     for (stage, path) in access.through.iter().enumerate() {
-        traversal.then_guarded(
+        traversal.then_guarded_in_scope(
             Some(package),
             path,
             access
@@ -10473,14 +10731,15 @@ fn validate_cleanup_access(
                 .get(&stage)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
+            &frames,
             fuel,
         )?;
         if !matches!(traversal.target.ty, Term::Pointer(_)) {
             return Err("cleanup footprint load is not a pointer".into());
         }
-        traversal.load(Some(package), &[], fuel)?;
+        traversal.load_in_scope(Some(package), &[], &frames, fuel)?;
     }
-    traversal.then_guarded(
+    traversal.then_guarded_in_scope(
         Some(package),
         &access.fields,
         access
@@ -10488,6 +10747,7 @@ fn validate_cleanup_access(
             .get(&access.through.len())
             .map(Vec::as_slice)
             .unwrap_or(&[]),
+        &frames,
         fuel,
     )?;
     if traversal.target.ty != access.ty {
@@ -11173,19 +11433,23 @@ fn derive_with_borrowed(
         .instantiate_bounded(&function.signature, fuel)
         .map_err(|error| error.to_string())?;
     bound_type(&signature, fuel)?;
-    let Term::Function { result, .. } = signature.callable_signature() else {
+    let Term::Function {
+        parameters, result, ..
+    } = signature.callable_signature()
+    else {
         return Err("memory summary requires a function signature".into());
     };
-    let callable_fields =
-        round
-            .layout_cache
-            .as_mut()
-            .result_callable_bottom(Some(package), result, fuel)?;
-    let code_fields =
-        round
-            .layout_cache
-            .as_mut()
-            .code_result_bottom(Some(package), result, fuel)?;
+    let frames = vec![parameters.iter().map(|parameter| parameter.sort).collect()];
+    let callable_fields = round
+        .layout_cache
+        .as_mut()
+        .result_callable_bottom_in_scope(Some(package), result, &frames, fuel)?;
+    let code_fields = round.layout_cache.as_mut().code_result_bottom_in_scope(
+        Some(package),
+        result,
+        &frames,
+        fuel,
+    )?;
     let result_value = if let Term::Computation { result, .. } = result.as_ref() {
         result
     } else {
@@ -11203,13 +11467,19 @@ fn derive_with_borrowed(
     ) && round
         .layout_cache
         .as_mut()
-        .pointer_representation(Some(package), result_value, fuel)?
+        .pointer_representation_in_scope(Some(package), result_value, &frames, fuel)?
         .is_none()
     {
         round
             .layout_cache
             .as_mut()
-            .pointer_input_layout_for(Some(package), result_value, round.text_provenance, fuel)?
+            .pointer_input_layout_in_scope(
+                Some(package),
+                result_value,
+                round.text_provenance,
+                &frames,
+                fuel,
+            )?
             .into_iter()
             .map(|leaf| (leaf.input_fields, Some(BTreeSet::new())))
             .collect()
@@ -11369,11 +11639,13 @@ fn infer_body(
     if parameters.len() != function.parameters.len() {
         return Err("memory summary parameter signature mismatch".into());
     }
+    let frames = vec![parameters.iter().map(|p| p.sort).collect()];
     for (input, value) in inputs {
         let parameter = parameters
             .get(input.parameter)
             .ok_or("memory callable premise parameter is missing")?;
-        let expected = owned_path_type(package, &parameter.ty, &input.fields, fuel)?;
+        let expected =
+            owned_path_type_in_scope(package, &parameter.ty, &input.fields, &frames, fuel)?;
         validate_code_premise(
             package.ok_or("memory callable premise requires a package")?,
             round,
@@ -11382,7 +11654,6 @@ fn infer_body(
             fuel,
         )?;
     }
-    let frames = vec![parameters.iter().map(|p| p.sort).collect()];
     let mut type_context = crate::ptc::Context::with_scope(frames.clone());
     let scoped =
         round.substitution(package, &function.type_parameters, arguments, &frames, fuel)?;
@@ -11413,7 +11684,8 @@ fn infer_body(
         fuel,
         package,
         parameters: &function.type_parameters,
-        substitution,
+        frames: &frames,
+        substitution: scoped,
         arguments,
         round,
         effect_row: vec![],
@@ -11541,7 +11813,7 @@ fn infer_body(
         }
     }
     infer.install_code_inputs(&function.parameters, parameters, inputs, &code_inputs)?;
-    let type_has_callable_input = |infer: &mut Infer<'_, '_, '_, '_>, ty: &Term| -> bool {
+    let type_has_callable_input = |infer: &mut Infer<'_, '_, '_, '_, '_>, ty: &Term| -> bool {
         if infer
             .owned_callable_paths(ty, true)
             .is_ok_and(|paths| !paths.is_empty())
@@ -11885,6 +12157,7 @@ pub(crate) fn infer_argument_full_context<'a>(
         fuel,
         package: Some(package),
         parameters: &[],
+        frames: &[],
         substitution: nir::DeclarationSubstitution::new(&[], &[], &[], &[])
             .map_err(|e| e.to_string())?,
         arguments: &[],
@@ -12965,6 +13238,14 @@ fn infer_closure_pass(
             );
         }
     }
+    let frames = vec![parameters.iter().map(|parameter| parameter.sort).collect()];
+    let scoped = round.substitution(
+        Some(package),
+        specialization.0,
+        specialization.1,
+        &frames,
+        fuel,
+    )?;
     let mut infer = Infer {
         scope: body,
         borrowed_callable_slots: BTreeMap::new(),
@@ -12976,12 +13257,13 @@ fn infer_closure_pass(
         closure_nodes: BTreeMap::new(),
         local_code_results: BTreeMap::new(),
         local_code_fields: BTreeMap::new(),
-        type_context: crate::ptc::Context::default(),
+        type_context: crate::ptc::Context::with_scope(frames.clone()),
         type_views: BTreeMap::new(),
         fuel,
         package: Some(package),
         parameters: specialization.0,
-        substitution,
+        frames: &frames,
+        substitution: scoped,
         arguments: specialization.1,
         round,
         effect_row: vec![],
@@ -13032,10 +13314,11 @@ fn infer_closure_pass(
             infer.stable_capture_roots.insert(capture.binding);
         }
         let capture_ty = infer.ty(&capture.ty)?;
-        require_pointer_free_owned_for(
+        require_pointer_free_owned_in_scope(
             Some(package),
             &capture_ty,
             infer.round.text_provenance,
+            infer.frames,
             infer.fuel,
             0,
         )
@@ -13055,7 +13338,13 @@ fn infer_closure_pass(
             .find(|capture| capture.binding == place.binding)
             .ok_or("closure memory callable premise names an unknown capture")?;
         let capture_ty = infer.ty(&capture.ty)?;
-        let expected = owned_path_type(Some(package), &capture_ty, &place.fields, infer.fuel)?;
+        let expected = owned_path_type_in_scope(
+            Some(package),
+            &capture_ty,
+            &place.fields,
+            infer.frames,
+            infer.fuel,
+        )?;
         if !matches!(
             expected,
             Term::Function { .. } | Term::UnsafeFunction(_) | Term::PureFunction(_)

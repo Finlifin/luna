@@ -167,6 +167,17 @@ pub(crate) fn effect_data_layout_for(
     effect_storage_layout(package, ty, text_provenance, fuel, depth, false)
 }
 
+pub(crate) fn effect_data_layout_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    text_provenance: TextProvenance,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, String> {
+    effect_storage_layout_in_scope(package, ty, text_provenance, scope, fuel, depth, false)
+}
+
 /// Layout only: borrowing code-bearing captures also requires complete code
 /// candidates, stable storage and all-exit ownership preservation.
 pub(crate) fn effect_borrowed_code_layout(
@@ -192,6 +203,18 @@ fn effect_storage_layout(
     package: Option<&Package>,
     ty: &Term,
     text_provenance: TextProvenance,
+    fuel: &mut usize,
+    depth: usize,
+    allow_code: bool,
+) -> Result<bool, String> {
+    effect_storage_layout_in_scope(package, ty, text_provenance, &[], fuel, depth, allow_code)
+}
+
+fn effect_storage_layout_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    text_provenance: TextProvenance,
+    scope: &[Vec<nir::Sort>],
     fuel: &mut usize,
     depth: usize,
     allow_code: bool,
@@ -248,7 +271,7 @@ fn effect_storage_layout(
                     if definition.declaration == *declaration {
                         fields = Some(
                             definition
-                                .instantiate_stored_fields(arguments, &[], fuel)
+                                .instantiate_stored_fields(arguments, scope, fuel)
                                 .map_err(|e| e.to_string())?,
                         );
                         break;
@@ -262,7 +285,7 @@ fn effect_storage_layout(
                         if definition.declaration == *declaration {
                             fields = Some(
                                 definition
-                                    .instantiate_stored_fields(arguments, &[], fuel)
+                                    .instantiate_stored_fields(arguments, scope, fuel)
                                     .map_err(|e| e.to_string())?,
                             );
                             break;
@@ -279,7 +302,7 @@ fn effect_storage_layout(
                             // only. The nominal result still needs its own Copy proof.
                             fields = Some(vec![
                                 definition
-                                    .representation_budgeted(arguments, &[], fuel)
+                                    .representation_budgeted(arguments, scope, fuel)
                                     .map_err(|error| error.to_string())?,
                             ]);
                             break;
@@ -295,10 +318,11 @@ fn effect_storage_layout(
         }
     };
     for field in fields {
-        if !effect_storage_layout(
+        if !effect_storage_layout_in_scope(
             package,
             &field,
             text_provenance,
+            scope,
             fuel,
             depth + 1,
             allow_code,
@@ -517,7 +541,7 @@ pub fn infer_with_effect_inputs(
     )
 }
 
-impl<'a> Infer<'a, '_, '_, '_> {
+impl<'a> Infer<'_, 'a, '_, '_, '_> {
     fn join_effect_value(&mut self, destination: &Expr, value: &Expr) -> Result<(), String> {
         let key = destination as *const Expr as usize;
         let pointers = self.pointer_fields_for(value)?;
@@ -567,8 +591,13 @@ impl<'a> Infer<'a, '_, '_, '_> {
                 // Data-only classification includes both success and error
                 // payloads. Retain the selected row label and payload type
                 // instead of falling back to scalar/pointer binding.
-                let (_, patterns, fields) =
-                    owned_variant_pattern(self.package, pattern, ty, self.fuel)?;
+                let (_, patterns, fields) = owned_variant_pattern_in_scope(
+                    self.package,
+                    pattern,
+                    ty,
+                    self.frames,
+                    self.fuel,
+                )?;
                 for (pattern, field) in patterns.iter().zip(&fields) {
                     self.bind_data_pattern(pattern, field, depth + 1)?;
                 }
@@ -635,7 +664,7 @@ impl<'a> Infer<'a, '_, '_, '_> {
                     }
                     _ => (),
                 }
-                let fields = owned_fields(self.package, ty, self.fuel)?;
+                let fields = owned_fields_in_scope(self.package, ty, self.frames, self.fuel)?;
                 if fields.len() != patterns.len() {
                     return Err("handler memory pattern arity mismatch".into());
                 }
@@ -664,7 +693,7 @@ impl<'a> Infer<'a, '_, '_, '_> {
                     .and_then(|p| p.enums.iter().find(|item| item.declaration == *declaration))
                     .ok_or("handler memory variant metadata missing")?;
                 let variants = definition
-                    .instantiate_variant_fields(arguments, &[], self.fuel)
+                    .instantiate_variant_fields(arguments, self.frames, self.fuel)
                     .map_err(|e| e.to_string())?;
                 let fields = variants
                     .get(*index)

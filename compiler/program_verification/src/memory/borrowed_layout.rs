@@ -85,6 +85,30 @@ pub enum TextProvenance {
     VerifiedByRegionAnalysis,
 }
 
+fn filter_borrowed_leaves(
+    leaves: Vec<BorrowedInputLeaf>,
+    provenance: TextProvenance,
+) -> Result<Vec<PointerInputLeaf>, String> {
+    match provenance {
+        TextProvenance::Unchecked => leaves
+            .into_iter()
+            .map(|leaf| match leaf {
+                BorrowedInputLeaf::Pointer(leaf) => Ok(leaf),
+                BorrowedInputLeaf::Text(leaf) => Err(format!(
+                    "string-view memory provenance is not implemented; str requires its backing character storage to remain valid; {leaf}"
+                )),
+            })
+            .collect(),
+        TextProvenance::VerifiedByRegionAnalysis => Ok(leaves
+            .into_iter()
+            .filter_map(|leaf| match leaf {
+                BorrowedInputLeaf::Pointer(leaf) => Some(leaf),
+                BorrowedInputLeaf::Text(_) => None,
+            })
+            .collect()),
+    }
+}
+
 /// Existing pointer-only consumers must reject text leaves explicitly until
 /// they can transport and validate backing-region evidence at call boundaries.
 pub fn pointer_input_layout(
@@ -92,12 +116,10 @@ pub fn pointer_input_layout(
     ty: &Term,
     fuel: &mut usize,
 ) -> Result<Vec<PointerInputLeaf>, String> {
-    borrowed_input_layout(package, ty, fuel)?.into_iter().map(|leaf| match leaf {
-        BorrowedInputLeaf::Pointer(leaf) => Ok(leaf),
-        BorrowedInputLeaf::Text(leaf) => Err(format!(
-            "string-view memory provenance is not implemented; str requires its backing character storage to remain valid; {leaf}"
-        )),
-    }).collect()
+    filter_borrowed_leaves(
+        borrowed_input_layout(package, ty, fuel)?,
+        TextProvenance::Unchecked,
+    )
 }
 
 /// Separate text views from pointer inputs only after backing-region
@@ -108,16 +130,20 @@ pub fn pointer_input_layout_for(
     provenance: TextProvenance,
     fuel: &mut usize,
 ) -> Result<Vec<PointerInputLeaf>, String> {
-    match provenance {
-        TextProvenance::Unchecked => pointer_input_layout(package, ty, fuel),
-        TextProvenance::VerifiedByRegionAnalysis => Ok(borrowed_input_layout(package, ty, fuel)?
-            .into_iter()
-            .filter_map(|leaf| match leaf {
-                BorrowedInputLeaf::Pointer(leaf) => Some(leaf),
-                BorrowedInputLeaf::Text(_) => None,
-            })
-            .collect()),
-    }
+    pointer_input_layout_in_scope(package, ty, provenance, &[], fuel)
+}
+
+pub(crate) fn pointer_input_layout_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    provenance: TextProvenance,
+    scope: &[Vec<nir::Sort>],
+    fuel: &mut usize,
+) -> Result<Vec<PointerInputLeaf>, String> {
+    filter_borrowed_leaves(
+        borrowed_input_layout_in_scope(package, ty, scope, fuel)?,
+        provenance,
+    )
 }
 
 // Borrow original closure environments and move already instantiated fields.
@@ -158,6 +184,15 @@ enum Frame<'a> {
 pub fn borrowed_input_layout(
     package: Option<&Package>,
     ty: &Term,
+    fuel: &mut usize,
+) -> Result<Vec<BorrowedInputLeaf>, String> {
+    borrowed_input_layout_in_scope(package, ty, &[], fuel)
+}
+
+pub(crate) fn borrowed_input_layout_in_scope(
+    package: Option<&Package>,
+    ty: &Term,
+    scope: &[Vec<nir::Sort>],
     fuel: &mut usize,
 ) -> Result<Vec<BorrowedInputLeaf>, String> {
     let mut input = Vec::new();
@@ -243,7 +278,9 @@ pub fn borrowed_input_layout(
             }));
             continue;
         }
-        if let Some((wrappers, pointee)) = pointer_representation(package, &ty, fuel)? {
+        if let Some((wrappers, pointee)) =
+            super::pointer_representation_in_scope(package, &ty, scope, fuel)?
+        {
             let guard_cost = guards
                 .iter()
                 .try_fold(0usize, |cost, (path, _)| cost.checked_add(path.len() + 1))
@@ -343,14 +380,16 @@ pub fn borrowed_input_layout(
                     if package.is_some_and(|p| p.enums.iter().any(|e| e.declaration == *declaration))) =>
             {
                 Frame::Variants(
-                    owned_variant_fields(package, &ty, fuel)?
+                    super::owned_variant_fields_in_scope(package, &ty, scope, fuel)?
                         .into_iter()
                         .enumerate(),
                 )
             }
             ty => Frame::Fields {
                 children: Children::Owned(
-                    owned_fields(package, &ty, fuel)?.into_iter().enumerate(),
+                    super::owned_fields_in_scope(package, &ty, scope, fuel)?
+                        .into_iter()
+                        .enumerate(),
                 ),
                 variant: None,
             },
@@ -386,6 +425,19 @@ impl TypeLayoutCache {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<Vec<BorrowedInputLeaf>, String> {
+        self.borrowed_input_layout_in_scope(package, ty, &[], fuel)
+    }
+
+    pub(crate) fn borrowed_input_layout_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Vec<BorrowedInputLeaf>, String> {
+        if !scope.is_empty() {
+            return borrowed_input_layout_in_scope(package, ty, scope, fuel);
+        }
         if let Some(cached) = self.borrowed_layouts.get(ty) {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
@@ -404,6 +456,20 @@ impl TypeLayoutCache {
         provenance: TextProvenance,
         fuel: &mut usize,
     ) -> Result<Vec<PointerInputLeaf>, String> {
+        self.pointer_input_layout_in_scope(package, ty, provenance, &[], fuel)
+    }
+
+    pub(crate) fn pointer_input_layout_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        provenance: TextProvenance,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Vec<PointerInputLeaf>, String> {
+        if !scope.is_empty() {
+            return pointer_input_layout_in_scope(package, ty, provenance, scope, fuel);
+        }
         let cache = match provenance {
             TextProvenance::Unchecked => &self.pointer_layouts_unchecked,
             TextProvenance::VerifiedByRegionAnalysis => &self.pointer_layouts_verified,
@@ -415,24 +481,7 @@ impl TypeLayoutCache {
             return Ok(cached.clone());
         }
         let leaves = self.borrowed_input_layout(package, ty, fuel)?;
-        let result = match provenance {
-            TextProvenance::Unchecked => leaves
-                .into_iter()
-                .map(|leaf| match leaf {
-                    BorrowedInputLeaf::Pointer(leaf) => Ok(leaf),
-                    BorrowedInputLeaf::Text(leaf) => Err(format!(
-                        "string-view memory provenance is not implemented; str requires its backing character storage to remain valid; {leaf}"
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            TextProvenance::VerifiedByRegionAnalysis => leaves
-                .into_iter()
-                .filter_map(|leaf| match leaf {
-                    BorrowedInputLeaf::Pointer(leaf) => Some(leaf),
-                    BorrowedInputLeaf::Text(_) => None,
-                })
-                .collect(),
-        };
+        let result = filter_borrowed_leaves(leaves, provenance)?;
         let cache = match provenance {
             TextProvenance::Unchecked => &mut self.pointer_layouts_unchecked,
             TextProvenance::VerifiedByRegionAnalysis => &mut self.pointer_layouts_verified,
@@ -447,6 +496,19 @@ impl TypeLayoutCache {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<Option<(usize, Term)>, String> {
+        self.pointer_representation_in_scope(package, ty, &[], fuel)
+    }
+
+    pub(crate) fn pointer_representation_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Option<(usize, Term)>, String> {
+        if !scope.is_empty() {
+            return super::pointer_representation_in_scope(package, ty, scope, fuel);
+        }
         if let Some(cached) = self.pointer_representations.get(ty) {
             *fuel = fuel
                 .checked_sub(1)
@@ -465,9 +527,19 @@ impl TypeLayoutCache {
         package: Option<&Package>,
         ty: &Term,
         provenance: TextProvenance,
+        scope: &[Vec<nir::Sort>],
         fuel: &mut usize,
-        compute: fn(Option<&Package>, &Term, TextProvenance, &mut usize) -> Result<bool, String>,
+        compute: fn(
+            Option<&Package>,
+            &Term,
+            TextProvenance,
+            &[Vec<nir::Sort>],
+            &mut usize,
+        ) -> Result<bool, String>,
     ) -> Result<bool, String> {
+        if !scope.is_empty() {
+            return compute(package, ty, provenance, scope, fuel);
+        }
         let cache = match provenance {
             TextProvenance::Unchecked => &mut *unchecked,
             TextProvenance::VerifiedByRegionAnalysis => &mut *verified,
@@ -478,7 +550,7 @@ impl TypeLayoutCache {
                 .ok_or("read representation budget exhausted")?;
             return Ok(cached);
         }
-        let result = compute(package, ty, provenance, fuel)?;
+        let result = compute(package, ty, provenance, scope, fuel)?;
         let cache = match provenance {
             TextProvenance::Unchecked => unchecked,
             TextProvenance::VerifiedByRegionAnalysis => verified,
@@ -494,14 +566,26 @@ impl TypeLayoutCache {
         provenance: TextProvenance,
         fuel: &mut usize,
     ) -> Result<bool, String> {
+        self.readable_representation_in_scope(package, ty, provenance, &[], fuel)
+    }
+
+    pub(crate) fn readable_representation_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        provenance: TextProvenance,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<bool, String> {
         Self::cached_bool_query(
             &mut self.readable_unchecked,
             &mut self.readable_verified,
             package,
             ty,
             provenance,
+            scope,
             fuel,
-            readable_representation_for,
+            super::readable_representation_in_scope,
         )
     }
 
@@ -512,14 +596,26 @@ impl TypeLayoutCache {
         provenance: TextProvenance,
         fuel: &mut usize,
     ) -> Result<bool, String> {
+        self.copy_readable_representation_in_scope(package, ty, provenance, &[], fuel)
+    }
+
+    pub(crate) fn copy_readable_representation_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        provenance: TextProvenance,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<bool, String> {
         Self::cached_bool_query(
             &mut self.copy_readable_unchecked,
             &mut self.copy_readable_verified,
             package,
             ty,
             provenance,
+            scope,
             fuel,
-            copy_readable_representation_for,
+            super::copy_readable_representation_in_scope,
         )
     }
 
@@ -529,6 +625,19 @@ impl TypeLayoutCache {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<Vec<Vec<Term>>, String> {
+        self.owned_variant_fields_in_scope(package, ty, &[], fuel)
+    }
+
+    pub(crate) fn owned_variant_fields_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Vec<Vec<Term>>, String> {
+        if !scope.is_empty() {
+            return super::owned_variant_fields_in_scope(package, ty, scope, fuel);
+        }
         if let Some(cached) = self.owned_variants.get(ty) {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
@@ -547,6 +656,28 @@ impl TypeLayoutCache {
         include_closures: bool,
         fuel: &mut usize,
     ) -> Result<Vec<Vec<usize>>, String> {
+        self.owned_callable_paths_in_scope(package, ty, include_closures, &[], fuel)
+    }
+
+    pub(crate) fn owned_callable_paths_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        include_closures: bool,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        if !scope.is_empty() {
+            return Ok(super::owned_callable_bottom_in_scope(
+                package,
+                ty,
+                scope,
+                fuel,
+                include_closures,
+            )?
+            .into_keys()
+            .collect());
+        }
         let cache = if include_closures {
             &self.callable_paths_all
         } else {
@@ -578,8 +709,19 @@ impl TypeLayoutCache {
         include_closures: bool,
         fuel: &mut usize,
     ) -> Result<BTreeMap<Vec<usize>, super::CallableResult>, String> {
+        self.owned_callable_bottom_in_scope(package, ty, include_closures, &[], fuel)
+    }
+
+    pub(crate) fn owned_callable_bottom_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        include_closures: bool,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<BTreeMap<Vec<usize>, super::CallableResult>, String> {
         Ok(self
-            .owned_callable_paths(package, ty, include_closures, fuel)?
+            .owned_callable_paths_in_scope(package, ty, include_closures, scope, fuel)?
             .into_iter()
             .map(|path| (path, super::CallableResult::NoReturn))
             .collect())
@@ -591,11 +733,21 @@ impl TypeLayoutCache {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<BTreeMap<Vec<usize>, super::CallableResult>, String> {
+        self.result_callable_bottom_in_scope(package, ty, &[], fuel)
+    }
+
+    pub(crate) fn result_callable_bottom_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<BTreeMap<Vec<usize>, super::CallableResult>, String> {
         let ty = match ty {
             Term::Computation { result, .. } => result,
             ty => ty,
         };
-        self.owned_callable_bottom(package, ty, false, fuel)
+        self.owned_callable_bottom_in_scope(package, ty, false, scope, fuel)
     }
 
     pub(crate) fn code_result_bottom(
@@ -604,12 +756,22 @@ impl TypeLayoutCache {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<super::CodeFields, String> {
+        self.code_result_bottom_in_scope(package, ty, &[], fuel)
+    }
+
+    pub(crate) fn code_result_bottom_in_scope(
+        &mut self,
+        package: Option<&Package>,
+        ty: &Term,
+        scope: &[Vec<nir::Sort>],
+        fuel: &mut usize,
+    ) -> Result<super::CodeFields, String> {
         let ty = match ty {
             Term::Computation { result, .. } => result,
             ty => ty,
         };
         Ok(self
-            .owned_callable_paths(package, ty, true, fuel)?
+            .owned_callable_paths_in_scope(package, ty, true, scope, fuel)?
             .into_iter()
             .map(|path| (path, super::CodeResult::NoReturn))
             .collect())
@@ -1302,6 +1464,94 @@ mod tests {
         assert!(
             cache
                 .type_may_hold_text_or_callable(&package, &deep_nominal, &mut 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn scoped_layout_queries_accept_open_bound_parameters_without_polluting_cache() {
+        let box_id = DeclarationId {
+            package: 99,
+            local: 1,
+        };
+        let type_param = DeclarationId {
+            package: 99,
+            local: 2,
+        };
+        let mut package = Package::default();
+        package.structs.push(nir::program::Struct {
+            declaration: box_id,
+            name: "Box".into(),
+            type_parameters: vec![type_param],
+            parameter_types: vec![Term::Primitive(Primitive::Type)],
+            requirements: vec![],
+            capabilities: vec![],
+            fields: vec![
+                ("flag".into(), Term::Primitive(Primitive::Bool)),
+                (
+                    "value".into(),
+                    Term::Pointer(Box::new(Term::Rigid {
+                        declaration: type_param,
+                        sort: nir::Sort::Type,
+                    })),
+                ),
+            ],
+            packed: nir::program::PackedMode::None,
+        });
+
+        let open_box = Term::Nominal {
+            declaration: box_id,
+            arguments: vec![Term::Bound {
+                depth: 0,
+                index: 0,
+                sort: nir::Sort::Type,
+            }],
+        };
+        let frames = vec![vec![nir::Sort::Type, nir::Sort::Runtime]];
+        let mut cache = TypeLayoutCache::default();
+
+        // Open bound type arguments must fail without an enclosing parameter frame.
+        assert!(
+            cache
+                .pointer_input_layout_for(
+                    Some(&package),
+                    &open_box,
+                    TextProvenance::Unchecked,
+                    &mut 10_000,
+                )
+                .is_err()
+        );
+
+        // With the enclosing parameter frame, layout inspection succeeds and preserves paths.
+        let leaves = cache
+            .pointer_input_layout_in_scope(
+                Some(&package),
+                &open_box,
+                TextProvenance::Unchecked,
+                &frames,
+                &mut 10_000,
+            )
+            .unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].input_fields, vec![1]);
+        assert_eq!(
+            leaves[0].pointee,
+            Term::Bound {
+                depth: 0,
+                index: 0,
+                sort: nir::Sort::Type,
+            }
+        );
+
+        // Frame-less lookups must still fail rather than reusing scoped results.
+        assert!(
+            cache
+                .pointer_input_layout_for(
+                    Some(&package),
+                    &open_box,
+                    TextProvenance::Unchecked,
+                    &mut 10_000,
+                )
                 .is_err()
         );
     }
