@@ -261,9 +261,7 @@ impl Invocation {
                     .map_err(nir::NominalAdmissionError::from)?;
                 check_requirement(TypePredicate::Trait(bound), &mut work)?;
             }
-            let cacheable = closed
-                && capacity > 0
-                && (**result == Term::Primitive(nir::Primitive::Type) || has_key_protocols(items));
+            let cacheable = closed && capacity > 0;
             let scope = scope_for(source.package(), items);
             let code_session = comptime_interpretor::CodeSession::new(source.package().clone());
             let protocols = if cacheable {
@@ -423,10 +421,7 @@ impl Results {
         budget: ptc::Budget,
         context: &mut Context,
     ) -> Result<Outcome<Value>, Error<String>> {
-        if self.capacity == 0
-            || (*entry.result_type() != Term::Primitive(nir::Primitive::Type)
-                && !has_key_protocols(&self.items))
-        {
+        if self.capacity == 0 {
             let (value, _) = context
                 .with_allowance(usize::MAX, |remaining| entry.resume_for_export(remaining))
                 .map_err(evaluation_error)?;
@@ -539,10 +534,6 @@ impl std::fmt::Display for Invocation {
         }
         f.write_str("))")
     }
-}
-
-fn has_key_protocols(items: &LangItems) -> bool {
-    items.get(intrinsic::LangItem::Eq).is_some() && items.get(intrinsic::LangItem::Hash).is_some()
 }
 
 fn admission_error(error: comptime_interpretor::Error) -> Error<String> {
