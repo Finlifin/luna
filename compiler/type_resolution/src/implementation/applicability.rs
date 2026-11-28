@@ -1243,6 +1243,7 @@ impl ImplementationHead {
                 });
             }
         }
+        let mut pending_assessment: Option<TypeAssessment> = None;
         for (position, (template, actual)) in self
             .interface_arguments
             .iter()
@@ -1265,9 +1266,12 @@ impl ImplementationHead {
                             .iter()
                             .position(|p| p.declaration == *declaration && p.sort == Sort::Runtime)
                         else {
-                            return Err(TypeAssessment::Pending(
-                                "runtime dependency index identity is unresolved".into(),
-                            ));
+                            pending_assessment.get_or_insert_with(|| {
+                                TypeAssessment::Pending(
+                                    "runtime dependency index identity is unresolved".into(),
+                                )
+                            });
+                            continue;
                         };
                         let bound = match root.freeze(&types[input]) {
                             Ok(bound) => bound,
@@ -1275,13 +1279,16 @@ impl ImplementationHead {
                                 let I::Meta(variable) = types[input] else {
                                     unreachable!()
                                 };
-                                root.assign(variable, I::Stable(actual.clone())).map_err(
-                                    |reason| {
+                                if let Err(reason) =
+                                    root.assign(variable, I::Stable(actual.clone()))
+                                {
+                                    pending_assessment.get_or_insert_with(|| {
                                         TypeAssessment::Pending(format!(
                                             "runtime dependency inference: {reason:?}"
                                         ))
-                                    },
-                                )?;
+                                    });
+                                    continue;
+                                }
                                 actual.clone()
                             }
                         };
@@ -1297,14 +1304,20 @@ impl ImplementationHead {
                                 actual: actual.clone(),
                             });
                         }
-                        return Err(TypeAssessment::Pending(
-                            "rigid runtime dependency identity is unresolved".into(),
-                        ));
+                        pending_assessment.get_or_insert_with(|| {
+                            TypeAssessment::Pending(
+                                "rigid runtime dependency identity is unresolved".into(),
+                            )
+                        });
+                        continue;
                     }
                     _ => {
-                        return Err(TypeAssessment::Pending(
-                            "runtime dependency identity is unresolved".into(),
-                        ));
+                        pending_assessment.get_or_insert_with(|| {
+                            TypeAssessment::Pending(
+                                "runtime dependency identity is unresolved".into(),
+                            )
+                        });
+                        continue;
                     }
                 }
             }
@@ -1346,13 +1359,16 @@ impl ImplementationHead {
                                     let I::Meta(variable) = types[input] else {
                                         unreachable!()
                                     };
-                                    root.assign(variable, I::Stable(actual.clone())).map_err(
-                                        |reason| {
+                                    if let Err(reason) =
+                                        root.assign(variable, I::Stable(actual.clone()))
+                                    {
+                                        pending_assessment.get_or_insert_with(|| {
                                             TypeAssessment::Pending(format!(
                                                 "value index inference: {reason:?}"
                                             ))
-                                        },
-                                    )?;
+                                        });
+                                        continue;
+                                    }
                                     actual.clone()
                                 }
                             };
@@ -1382,9 +1398,12 @@ impl ImplementationHead {
                                     ..
                                 }
                             ) {
-                                return Err(TypeAssessment::Pending(
-                                    "rigid value index identity is unresolved".into(),
-                                ));
+                                pending_assessment.get_or_insert_with(|| {
+                                    TypeAssessment::Pending(
+                                        "rigid value index identity is unresolved".into(),
+                                    )
+                                });
+                                continue;
                             }
                             let Some(type_relations) = bound
                                 .index_type_relations_budgeted(actual, fuel)
@@ -1396,9 +1415,12 @@ impl ImplementationHead {
                                         .index_values_definitely_differ_budgeted(actual, fuel)
                                         .map_err(|_| TypeAssessment::BudgetExhausted)?
                                 {
-                                    return Err(TypeAssessment::Pending(
-                                        "symbolic record index identity is unresolved".into(),
-                                    ));
+                                    pending_assessment.get_or_insert_with(|| {
+                                        TypeAssessment::Pending(
+                                            "symbolic record index identity is unresolved".into(),
+                                        )
+                                    });
+                                    continue;
                                 }
                                 return Err(TypeAssessment::ValueIndexMismatch {
                                     position,
@@ -1409,6 +1431,8 @@ impl ImplementationHead {
                             relations.extend(type_relations.into_iter().map(|(left, right)| {
                                 (I::Stable(left.clone()), I::Stable(right.clone()))
                             }));
+                            continue;
+                        } else if template == actual && domains.contains_key(declaration) {
                             continue;
                         }
                     }
@@ -1438,9 +1462,12 @@ impl ImplementationHead {
                         if template == actual {
                             continue;
                         }
-                        return Err(TypeAssessment::Pending(
-                            "error value branch awaits a completed inner result".into(),
-                        ));
+                        pending_assessment.get_or_insert_with(|| {
+                            TypeAssessment::Pending(
+                                "error value branch awaits a completed inner result".into(),
+                            )
+                        });
+                        continue;
                     }
                     if let (
                         Term::OptionalValue { ty: a, value: av },
@@ -1514,9 +1541,10 @@ impl ImplementationHead {
                                 | Term::NominalValue { .. }
                         )
                     {
-                        return Err(TypeAssessment::Pending(
-                            "value index identity is unresolved".into(),
-                        ));
+                        pending_assessment.get_or_insert_with(|| {
+                            TypeAssessment::Pending("value index identity is unresolved".into())
+                        });
+                        continue;
                     }
                     if matches!(
                         actual,
@@ -1525,9 +1553,12 @@ impl ImplementationHead {
                             ..
                         }
                     ) {
-                        return Err(TypeAssessment::Pending(
-                            "rigid value index identity is unresolved".into(),
-                        ));
+                        pending_assessment.get_or_insert_with(|| {
+                            TypeAssessment::Pending(
+                                "rigid value index identity is unresolved".into(),
+                            )
+                        });
+                        continue;
                     }
                     return Err(TypeAssessment::ValueIndexMismatch {
                         position,
@@ -1569,9 +1600,9 @@ impl ImplementationHead {
                 return Err(TypeAssessment::BudgetExhausted);
             }
             Err(reason) => {
-                return Err(TypeAssessment::Pending(format!(
-                    "head inference: {reason:?}"
-                )));
+                return Err(pending_assessment.unwrap_or_else(|| {
+                    TypeAssessment::Pending(format!("head inference: {reason:?}"))
+                }));
             }
         };
         candidate.advance_metered(ids.len(), head_budget);
@@ -1617,6 +1648,13 @@ impl ImplementationHead {
                 ) => return Err(TypeAssessment::Invalid(reason.clone())),
                 _ => pending = true,
             }
+        }
+        if let Some(pending_reason) = pending_assessment {
+            return Err(if exhausted {
+                TypeAssessment::BudgetExhausted
+            } else {
+                pending_reason
+            });
         }
         if pending {
             if let Some(matched) = self.resume_completed_domains(
@@ -3130,6 +3168,131 @@ mod shared_requirement_budget {
                 &[],
                 &context,
                 Budget::default()
+            ),
+            Err(TypeAssessment::Excluded(_))
+        ));
+    }
+
+    #[test]
+    fn pending_value_fields_do_not_hide_later_value_index_mismatch() {
+        let id = |local| DeclarationId { package: 96, local };
+        let value = |local| Term::Rigid {
+            declaration: id(local),
+            sort: Sort::ComptimeValue,
+        };
+        let record = |enabled, tag| {
+            Term::RecordValue(vec![("enabled".into(), enabled), ("tag".into(), tag)])
+        };
+        let domains = BTreeMap::from([(id(2), Term::Primitive(nir::Primitive::Bool))]);
+        let context = Context::default();
+
+        let head = ImplementationHead {
+            parameter_types: Vec::new(),
+            type_parameters: Vec::new(),
+            requirements: Vec::new(),
+            declaration: id(10),
+            interface: Some(id(100)),
+            interface_arguments: vec![record(Term::Bool(true), Term::Bool(false))],
+            subject: Term::Primitive(nir::Primitive::Bool),
+        };
+        assert!(matches!(
+            head.match_types_with_domains(
+                &Term::Primitive(nir::Primitive::Bool),
+                &[record(value(2), Term::Bool(true))],
+                &context,
+                Budget::default(),
+                &domains,
+            ),
+            Err(TypeAssessment::ValueIndexMismatch { .. })
+        ));
+
+        let generic = ImplementationHead {
+            parameter_types: vec![Term::Primitive(nir::Primitive::Bool)],
+            type_parameters: vec![id(1)],
+            requirements: Vec::new(),
+            declaration: id(11),
+            interface: Some(id(100)),
+            interface_arguments: vec![record(value(1), Term::Bool(true))],
+            subject: Term::Primitive(nir::Primitive::Bool),
+        };
+        let matched = generic
+            .match_types_with_domains(
+                &Term::Primitive(nir::Primitive::Bool),
+                &[record(value(2), Term::Bool(true))],
+                &context,
+                Budget::default(),
+                &domains,
+            )
+            .expect("symbolic record field binder should match caller rigid");
+        assert_eq!(matched.type_arguments(), &[value(2)]);
+
+        let repeated = ImplementationHead {
+            parameter_types: vec![Term::Primitive(nir::Primitive::Bool)],
+            type_parameters: vec![id(1)],
+            requirements: Vec::new(),
+            declaration: id(12),
+            interface: Some(id(100)),
+            interface_arguments: vec![
+                value(1),
+                Term::TupleValue(vec![value(1), Term::Bool(false)]),
+            ],
+            subject: Term::Primitive(nir::Primitive::Bool),
+        };
+        assert!(matches!(
+            repeated.match_types_with_domains(
+                &Term::Primitive(nir::Primitive::Bool),
+                &[
+                    value(2),
+                    Term::TupleValue(vec![Term::Bool(true), Term::Bool(true)]),
+                ],
+                &context,
+                Budget::default(),
+                &domains,
+            ),
+            Err(TypeAssessment::ValueIndexMismatch { .. })
+        ));
+
+        let outer_rigid = ImplementationHead {
+            parameter_types: Vec::new(),
+            type_parameters: Vec::new(),
+            requirements: Vec::new(),
+            declaration: id(13),
+            interface: Some(id(100)),
+            interface_arguments: vec![record(value(2), Term::Bool(true))],
+            subject: Term::Primitive(nir::Primitive::Bool),
+        };
+        outer_rigid
+            .match_types_with_domains(
+                &Term::Primitive(nir::Primitive::Bool),
+                &[record(value(2), Term::Bool(true))],
+                &context,
+                Budget::default(),
+                &domains,
+            )
+            .expect("matching identical outer rigid value field should succeed");
+
+        let mixed_type_mismatch = ImplementationHead {
+            parameter_types: Vec::new(),
+            type_parameters: Vec::new(),
+            requirements: Vec::new(),
+            declaration: id(14),
+            interface: Some(id(100)),
+            interface_arguments: vec![
+                record(Term::Bool(true), Term::Bool(true)),
+                Term::Primitive(nir::Primitive::Char),
+            ],
+            subject: Term::Primitive(nir::Primitive::Bool),
+        };
+        assert!(matches!(
+            mixed_type_mismatch.match_types_with_domains(
+                &Term::Primitive(nir::Primitive::Bool),
+                &[
+                    record(value(2), Term::Bool(true)),
+                    Term::Primitive(nir::Primitive::Bool),
+                ],
+                &context,
+                Budget::default(),
+                &domains,
             ),
             Err(TypeAssessment::Excluded(_))
         ));
