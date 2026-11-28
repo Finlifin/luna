@@ -306,6 +306,16 @@ impl CleanupSession<'_, '_> {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<Option<CleanupReadFootprint>, String> {
+        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            self.read_footprint_inner(ty, fuel)
+        })
+    }
+
+    fn read_footprint_inner(
+        &mut self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<CleanupReadFootprint>, String> {
         memory::bound_type(ty, fuel)?;
         if let Some(cached) = self.read_footprints.get(ty) {
             if let Some(footprint) = cached {

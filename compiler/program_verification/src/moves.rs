@@ -16515,6 +16515,9 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
     }
     let initial_fuel = fuel;
     let mut fuel = fuel;
+    if fuel == 0 {
+        return Err(error(source, "ownership resource Budget exhausted"));
+    }
     for ty in trivial_cleanup_types {
         super::memory::bound_type(ty, &mut fuel).map_err(|e| error(source, e))?;
     }
@@ -17349,13 +17352,25 @@ fn collect_const_globals(
         }
         Ok(())
     };
-    nir::visit::expressions(function, fuel, &mut record).map_err(|e| error(source, e))?;
+    nir::visit::expressions(function, fuel, &mut record).map_err(|e| {
+        if e == "resource budget exhausted" {
+            error(source, format!("Budget: {e}"))
+        } else {
+            error(source, e)
+        }
+    })?;
     for expr in function
         .runtime_deliveries
         .values()
         .chain(global_deliveries.into_iter().flat_map(|m| m.values()))
     {
-        nir::visit::expression(expr, fuel, &mut record).map_err(|e| error(source, e))?;
+        nir::visit::expression(expr, fuel, &mut record).map_err(|e| {
+            if e == "resource budget exhausted" {
+                error(source, format!("Budget: {e}"))
+            } else {
+                error(source, e)
+            }
+        })?;
     }
     Ok(consts)
 }

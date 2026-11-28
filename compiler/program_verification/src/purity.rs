@@ -382,7 +382,11 @@ mod behavior_code_snapshot_tests {
                     captured.captures[&code_root(alias)],
                     vec![CodeKey::Named(good, vec![])]
                 );
-                assert!(analysis.call_candidate(&captured, &BTreeMap::new(), &truth, 0));
+                assert!(
+                    analysis
+                        .call_candidate(&captured, &BTreeMap::new(), &truth, 0)
+                        .is_some()
+                );
                 if finite {
                     // An unused closure still evaluates its initializers;
                     // divergent initialization cannot inherit a finite body.
@@ -1299,6 +1303,30 @@ fn local_place_root(mut expr: &n::Expr) -> Option<n::LocalId> {
     None
 }
 
+fn callee_place(mut expr: &n::Expr) -> Option<CallablePlace> {
+    let mut fields = Vec::new();
+    let mut remaining = 64usize;
+    while remaining > 0 {
+        remaining -= 1;
+        match &expr.kind {
+            K::UnsafeScope(inner) | K::NewtypeConvert(inner) => expr = inner,
+            K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
+                fields.push(*index);
+                expr = value;
+            }
+            K::Local(binding) => {
+                fields.reverse();
+                return Some(CallablePlace {
+                    binding: *binding,
+                    fields,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn is_local_place_expr(expr: &n::Expr, local_declared: &BTreeSet<n::LocalId>) -> bool {
     local_place_root(expr).is_some_and(|binding| local_declared.contains(&binding))
 }
@@ -1367,7 +1395,7 @@ fn verify_pure_closures_in_expr(
                 }
             }
         }
-        if !analysis.closure(&snapshot, &BTreeMap::new(), 0) {
+        if analysis.closure(&snapshot, &BTreeMap::new(), 0).is_none() {
             return Err(Error {
                 source: closure_source,
                 message: format!(
@@ -1974,6 +2002,18 @@ impl<'a> Analysis<'a> {
     }
 
     fn expression(
+        &mut self,
+        value: &n::Expr,
+        private: &mut BTreeSet<n::LocalId>,
+        returns: bool,
+        depth: usize,
+    ) -> bool {
+        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            self.expression_inner(value, private, returns, depth)
+        })
+    }
+
+    fn expression_inner(
         &mut self,
         value: &n::Expr,
         private: &mut BTreeSet<n::LocalId>,
@@ -2943,9 +2983,27 @@ impl<'a> Analysis<'a> {
                 }
                 // In a checked resource scope the transfer report establishes
                 // Copy representation and target availability for nominal loads.
-                (self.copy_type(&value.ty) || self.resource_scope)
-                    && matches!(&pointer.ty,Term::Pointer(inner) if **inner==value.ty)
-                    && self.expression(pointer, private, returns, depth + 1)
+                if !(self.copy_type(&value.ty) || self.resource_scope)
+                    || !matches!(&pointer.ty, Term::Pointer(inner) if **inner == value.ty)
+                {
+                    return false;
+                }
+                let mut cursor = pointer.as_ref();
+                let mut place_depth = 0usize;
+                while let K::PointerField { pointer: inner, .. }
+                | K::PointerAnonymousField { pointer: inner, .. } = &cursor.kind
+                {
+                    if !matches!(&inner.ty, Term::Pointer(_)) || place_depth >= 128 {
+                        return false;
+                    }
+                    cursor = inner;
+                    place_depth += 1;
+                }
+                if let K::AddressOf(place) = &cursor.kind {
+                    self.expression(place, private, returns, depth + 1)
+                } else {
+                    self.expression(pointer, private, returns, depth + 1)
+                }
             }
             K::PointerField { pointer, .. } | K::PointerAnonymousField { pointer, .. } => {
                 if !matches!(value.ty, Term::Pointer(_))
@@ -3216,6 +3274,11 @@ impl<'a> Analysis<'a> {
             } => {
                 // Finite factories may deliver fresh owned values. Their
                 // consumers still need explicit transfer/cleanup permission.
+                let callee_place = if matches!(callee.kind, K::TraitMethod { .. }) {
+                    None
+                } else {
+                    callee_place(callee)
+                };
                 let candidates = if matches!(callee.kind, K::TraitMethod { .. }) {
                     vec![BehaviorCode::plain(callee.as_ref().clone())]
                 } else {
@@ -3324,15 +3387,23 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 let mut returned = None;
-                for candidate in candidates {
-                    if !self.call_candidate(&candidate, &inputs, value, depth + 1) {
+                let mut updated_candidates = Vec::with_capacity(candidates.len());
+                for candidate in &candidates {
+                    let Some(updated) = self.call_candidate(candidate, &inputs, value, depth + 1)
+                    else {
                         return false;
-                    }
+                    };
+                    updated_candidates.push(updated);
                     let result = self.take_code_fields();
                     returned = Some(match returned {
                         None => result,
                         Some(previous) => self.join_code_fields(previous, result),
                     });
+                }
+                if let Some(place) = callee_place
+                    && updated_candidates != candidates
+                {
+                    self.callables.insert(place, updated_candidates);
                 }
                 self.set_code_fields(returned.unwrap_or_default());
                 true
@@ -4876,7 +4947,7 @@ impl<'a> Analysis<'a> {
         inputs: &Inputs,
         result: &n::Expr,
         depth: usize,
-    ) -> bool {
+    ) -> Option<BehaviorCode> {
         self.result_code = None;
         let (id, types) = match &callee.kind {
             K::Function(id) => (*id, vec![]),
@@ -4885,16 +4956,17 @@ impl<'a> Analysis<'a> {
                 arguments,
             } => (*declaration, arguments.clone()),
             K::Closure { captures, .. } if self.supported_captures(captures) => {
-                let valid = self.closure(callee, inputs, depth + 1);
+                let updated = self.closure(callee, inputs, depth + 1);
                 self.result_code = None;
                 self.result_fields.clear();
-                if valid {
+                if let Some(updated) = updated {
                     let fields = self
                         .returned_code_fields(ReturnedCodeSource::Closure(callee), inputs, result)
                         .unwrap_or_default();
                     self.set_code_fields(fields);
+                    return Some(updated);
                 }
-                return valid;
+                return None;
             }
             K::TraitMethod {
                 interface, member, ..
@@ -4907,7 +4979,7 @@ impl<'a> Analysis<'a> {
                     .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
                     .is_some_and(|m| m.pure && !m.signature.is_comptime_callable());
                 if promised && !self.finite {
-                    return true;
+                    return Some(callee.clone());
                 }
                 let Ok(method) = self.method_callees.select_behavior_in_source(
                     self.package,
@@ -4917,18 +4989,18 @@ impl<'a> Analysis<'a> {
                     callee,
                     &mut self.fuel,
                 ) else {
-                    return false;
+                    return None;
                 };
                 let K::FunctionInstance {
                     declaration,
                     arguments,
                 } = method.kind
                 else {
-                    return false;
+                    return None;
                 };
                 (declaration, arguments)
             }
-            _ => return false,
+            _ => return None,
         };
         let valid = self.function_with_inputs(id, &types, inputs, depth + 1);
         self.result_code = None;
@@ -4937,8 +5009,10 @@ impl<'a> Analysis<'a> {
                 .returned_code_fields(ReturnedCodeSource::Named(id, &types), inputs, result)
                 .unwrap_or_default();
             self.set_code_fields(fields);
+            Some(callee.clone())
+        } else {
+            None
         }
-        valid
     }
 
     /// Recover identities, never a behavior certificate. Every invoking caller
@@ -5419,9 +5493,14 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    fn closure(&mut self, definition: &BehaviorCode, inputs: &Inputs, depth: usize) -> bool {
+    fn closure(
+        &mut self,
+        definition: &BehaviorCode,
+        inputs: &Inputs,
+        depth: usize,
+    ) -> Option<BehaviorCode> {
         if depth >= 128 || self.fuel == 0 {
-            return false;
+            return None;
         }
         self.fuel -= 1;
         let K::Closure {
@@ -5430,13 +5509,13 @@ impl<'a> Analysis<'a> {
             body,
         } = &definition.kind
         else {
-            return false;
+            return None;
         };
         if definition.ty.is_comptime_callable() {
-            return false;
+            return None;
         }
         let Term::Function { parameters, .. } = definition.ty.callable_signature() else {
-            return false;
+            return None;
         };
         if !self.supported_captures(captures)
             || parameters.iter().any(|p| {
@@ -5444,7 +5523,7 @@ impl<'a> Analysis<'a> {
                     || (self.finite && !self.resource_scope && !self.copy_type(&p.ty))
             })
         {
-            return false;
+            return None;
         }
         let saved = std::mem::take(&mut self.callables);
         for (place, keys) in &definition.captures {
@@ -5453,11 +5532,11 @@ impl<'a> Analysis<'a> {
                 .find(|capture| capture.binding == place.binding)
             else {
                 self.callables = saved;
-                return false;
+                return None;
             };
             if !self.install_code_keys(place, &capture.ty, keys, definition.source) {
                 self.callables = saved;
-                return false;
+                return None;
             }
         }
         for (slot, keys) in inputs {
@@ -5465,7 +5544,7 @@ impl<'a> Analysis<'a> {
                 (bindings.get(slot.parameter), parameters.get(slot.parameter))
             else {
                 self.callables = saved;
-                return false;
+                return None;
             };
             let place = CallablePlace {
                 binding: *binding,
@@ -5473,7 +5552,7 @@ impl<'a> Analysis<'a> {
             };
             if !self.install_code_keys(&place, &parameter.ty, keys, definition.source) {
                 self.callables = saved;
-                return false;
+                return None;
             }
         }
         // These are value environments: constructors create owned captures,
@@ -5488,8 +5567,27 @@ impl<'a> Analysis<'a> {
         let saved_addresses = std::mem::take(&mut self.private_addresses);
         let valid = self.expression(body, &mut private, true, depth + 1);
         self.private_addresses = saved_addresses;
-        self.callables = saved;
-        valid
+        let post_body = std::mem::replace(&mut self.callables, saved);
+        if !valid {
+            return None;
+        }
+        let mut updated_captures = BTreeMap::new();
+        for (place, codes) in post_body {
+            if captures
+                .iter()
+                .any(|capture| capture.binding == place.binding)
+                && let Some(keys) = codes
+                    .iter()
+                    .map(|code| self.code_key(code))
+                    .collect::<Option<Vec<_>>>()
+            {
+                updated_captures.insert(place, keys);
+            }
+        }
+        Some(BehaviorCode {
+            definition: definition.definition.clone(),
+            captures: updated_captures,
+        })
     }
 
     fn function(&mut self, id: DeclarationId, types: &[Term], depth: usize) -> bool {

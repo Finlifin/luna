@@ -4003,37 +4003,60 @@ impl Walker<'_> {
                 return Err(Reason::InvalidSignature);
             }
             if !target.preconditions.is_empty() || !target.postconditions.is_empty() {
-                let domains = self
-                    .declarations
-                    .parameter_domains(target.type_parameters, &mut self.limits.arithmetic.steps)
+                if target.type_parameters.is_empty() && target_arguments.is_empty() {
+                    let mut copy_conditions = |conditions: &[Expr]| {
+                        conditions
+                            .iter()
+                            .map(|condition| {
+                                let mut steps = self.limits.arithmetic.steps as u64;
+                                let charged =
+                                    nir::copy_budget::charge_expression(condition, &mut steps);
+                                self.limits.arithmetic.steps = steps as usize;
+                                charged.map_err(|error| {
+                                    declaration_failure(nir::type_computations::Error::from(error))
+                                })?;
+                                Ok(condition.clone())
+                            })
+                            .collect::<Result<Vec<_>, Reason>>()
+                    };
+                    preconditions = copy_conditions(target.preconditions)?;
+                    postconditions = copy_conditions(target.postconditions)?;
+                } else {
+                    let domains = self
+                        .declarations
+                        .parameter_domains(
+                            target.type_parameters,
+                            &mut self.limits.arithmetic.steps,
+                        )
+                        .map_err(declaration_failure)?;
+                    // The completed declaration domain, not the argument's shape,
+                    // permits a value binder to become Type. All inputs belong to
+                    // this caller's explicit scope; failed scope checking is never
+                    // a request to retry under a more permissive environment.
+                    let substitution = nir::DeclarationSubstitution::bounded(
+                        target.type_parameters,
+                        &domains,
+                        target_arguments,
+                        &self.input_frames,
+                        &mut self.limits.arithmetic.steps,
+                    )
                     .map_err(declaration_failure)?;
-                // The completed declaration domain, not the argument's shape,
-                // permits a value binder to become Type. All inputs belong to
-                // this caller's explicit scope; failed scope checking is never
-                // a request to retry under a more permissive environment.
-                let substitution = nir::DeclarationSubstitution::bounded(
-                    target.type_parameters,
-                    &domains,
-                    target_arguments,
-                    &self.input_frames,
-                    &mut self.limits.arithmetic.steps,
-                )
-                .map_err(declaration_failure)?;
-                let mut prepare = |conditions: &[Expr]| {
-                    conditions
-                        .iter()
-                        .map(|condition| {
-                            substitution
-                                .instantiate_expression_bounded(
-                                    condition,
-                                    &mut self.limits.arithmetic.steps,
-                                )
-                                .map_err(|error| declaration_failure(error.into()))
-                        })
-                        .collect::<Result<Vec<_>, Reason>>()
-                };
-                preconditions = prepare(target.preconditions)?;
-                postconditions = prepare(target.postconditions)?;
+                    let mut prepare = |conditions: &[Expr]| {
+                        conditions
+                            .iter()
+                            .map(|condition| {
+                                substitution
+                                    .instantiate_expression_bounded(
+                                        condition,
+                                        &mut self.limits.arithmetic.steps,
+                                    )
+                                    .map_err(|error| declaration_failure(error.into()))
+                            })
+                            .collect::<Result<Vec<_>, Reason>>()
+                    };
+                    preconditions = prepare(target.preconditions)?;
+                    postconditions = prepare(target.postconditions)?;
+                }
             }
         }
         // Reserve immutable contract observations in the caller before making
