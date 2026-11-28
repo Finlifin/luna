@@ -165,7 +165,7 @@ fn list_ordering_uses_element_protocols_short_circuits_and_keeps_snapshots() {
             let left:List<Key> = [Key {rank:99,ignored:false}];
             left.cmp(left)
         }
-        comptime fn empty()->bool {
+        comptime fn check_empty()->bool {
             let left:List<Key> = [];
             let right:List<Key> = [Key {rank:99,ignored:false}];
             left.lt(right)
@@ -178,7 +178,7 @@ fn list_ordering_uses_element_protocols_short_circuits_and_keeps_snapshots() {
         Interpreter::for_comptime_tree(&package, Budget::default()).unwrap(),
     ] {
         assert!(vm.invoke(support::id(&package, "fail"), vec![]).is_err());
-        for name in ["check", "empty"] {
+        for name in ["check", "check_empty"] {
             assert_eq!(
                 vm.invoke(support::id(&package, name), vec![]).unwrap(),
                 Value::Bool(true)

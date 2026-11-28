@@ -44,7 +44,7 @@ fn list_equality_uses_element_methods_and_stops_before_unneeded_comparisons() {
             let b:List<Key> = [Key {value:99},Key {value:99}];
             a.ne(b)
         }
-        comptime fn empty()->bool {
+        comptime fn check_empty()->bool {
             let a:List<Key> = []; a.eq(a)
         }
         comptime fn fail()->bool {
@@ -75,7 +75,7 @@ fn list_equality_uses_element_methods_and_stops_before_unneeded_comparisons() {
         "equal",
         "short_circuit",
         "lengths",
-        "empty",
+        "check_empty",
         "nested",
         "snapshots",
     ] {

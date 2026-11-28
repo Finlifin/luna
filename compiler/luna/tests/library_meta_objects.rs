@@ -343,15 +343,19 @@ fn repository_package_exports_object_for_user_attribute_constructors() {
     );
     let dump = String::from_utf8_lossy(&output.stdout);
     let user_attributes = dump.matches("(property \"enabled\")").count();
-    let phase_attributes = dump
-        .matches("(property \"__flurry_comptime_phase\")")
-        .count();
+    let library_internal_attributes = [
+        "__flurry_comptime_phase",
+        "__flurry_intrinsic_enum",
+        "__flurry_derivation_default",
+    ]
+    .into_iter()
+    .map(|name| dump.matches(&format!("(property \"{name}\")")).count())
+    .sum::<usize>();
     assert_eq!(user_attributes, 1, "{dump}");
-    // Comptime-only traits no longer need per-member phase attributes.
-    // Any explicit library attributes must still be accounted for below.
+    // Any explicit internal library attributes must still be accounted for below.
     assert_eq!(
         dump.matches("(evaluated-attribute ").count(),
-        user_attributes + phase_attributes,
+        user_attributes + library_internal_attributes,
         "{dump}"
     );
     assert!(dump.contains("(property \"enabled\")"), "{dump}");

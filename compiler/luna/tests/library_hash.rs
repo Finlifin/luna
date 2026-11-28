@@ -36,6 +36,16 @@ fn hash_host_intrinsics() -> Vec<(nir::intrinsics::Operation, String)> {
             "input.mem_impl.raw.target.Memory.borrow_str",
         ),
         (Op::MemPtrAddr, "input.mem_impl.raw.target.Memory.ptr_addr"),
+        (Op::MemUninit, "input.mem_impl.raw.target.Memory.uninit"),
+        (Op::MemZeroed, "input.mem_impl.raw.target.Memory.zeroed"),
+        (
+            Op::MemManuallyDropWrap,
+            "input.mem_impl.raw.target.Memory.manually_drop_wrap",
+        ),
+        (
+            Op::MemManuallyDropUnwrap,
+            "input.mem_impl.raw.target.Memory.manually_drop_unwrap",
+        ),
     ]
     .into_iter()
     .map(|(op, sel)| (op, sel.to_owned()))
@@ -100,6 +110,8 @@ fn hash_selectors<'a>(
     luna::protocols::type_constructors::Selectors {
         tuple: Some("input.types.tuple.Tuple"),
         meta_list: Some("input.meta.List"),
+        maybe_uninit_storage: Some("input.mem_impl.maybe_uninit.MaybeUninitStorage"),
+        manually_drop_storage: Some("input.mem_impl.manually_drop.ManuallyDropStorage"),
         copy: Some("input.protocols.resources.Copy"),
         drop: Some("input.protocols.resources.Drop"),
         splice: Some("input.protocols.staging.Splice"),
@@ -170,6 +182,8 @@ mod text_impl {{
     pub mod bytes {{ {text_bytes} }}
 }}
 mod mem_impl {{
+    pub mod manually_drop {{ {mem_manually_drop} }}
+    pub mod maybe_uninit {{ {mem_maybe_uninit} }}
     pub mod raw {{ {mem_raw} }}
     pub mod slice {{ {mem_slice} }}
 }}
@@ -310,6 +324,12 @@ impl TestFnvBuild {{
         tuple = include_str!("../../../library/builtin/types/tuple.fl"),
         types_hashing =
             support::with_attrs(include_str!("../../../library/builtin/types/hashing.fl")),
+        mem_manually_drop = support::with_attrs(include_str!(
+            "../../../library/builtin/mem_impl/manually_drop.fl"
+        )),
+        mem_maybe_uninit = support::with_attrs(include_str!(
+            "../../../library/builtin/mem_impl/maybe_uninit.fl"
+        )),
         mem_raw = support::with_attrs(include_str!("../../../library/builtin/mem_impl/raw.fl")),
         mem_slice = support::with_attrs(include_str!("../../../library/builtin/mem_impl/slice.fl")),
         writer = include_str!("../../../library/builtin/protocols/formatting/writer.fl"),

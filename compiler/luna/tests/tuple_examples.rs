@@ -1,6 +1,12 @@
 //! Keep standalone tuple examples on the same explicit constructor contract as source tests.
+#[path = "support/primitive_bindings.rs"]
+mod primitive_bindings;
+
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn migrated_tuple_examples_compile_with_their_source_protocols() {
@@ -67,9 +73,16 @@ fn migrated_tuple_examples_compile_with_their_source_protocols() {
         "unsigned-division.fl",
         "unsigned-remainder.fl",
     ] {
+        let source = std::fs::read_to_string(root.join(name)).unwrap();
+        let temp_path = std::env::temp_dir().join(format!(
+            "tuple-example-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        primitive_bindings::write_fixture(&temp_path, source).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_luna"));
         command
-            .arg(root.join(name))
+            .arg(&temp_path)
             .args([
                 "--meta-list-type",
                 "input.TupleElements",
@@ -96,6 +109,7 @@ fn migrated_tuple_examples_compile_with_their_source_protocols() {
             }
         }
         let output = command.output().unwrap();
+        let _ = std::fs::remove_file(&temp_path);
         assert!(
             output.status.success(),
             "{name}: {}",

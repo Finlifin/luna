@@ -7,7 +7,11 @@ use comptime_interpretor::{Budget, ErrorKind, Interpreter, Value};
 use nir::{Primitive, Term};
 
 fn compile(width: u32, legacy: bool) -> nir::program::Package {
-    let contribution = include_str!("../../../library/meta/data/patterns.fl");
+    let raw_contribution = include_str!("../../../library/meta/data/patterns.fl");
+    let contribution = raw_contribution
+        .split_once("\ncomptime impl ConcatPatternView")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_contribution);
     let contribution = if legacy {
         let previous = contribution.replace(
             "let position = from_usize(index);\n        self[position]",
@@ -23,7 +27,7 @@ fn compile(width: u32, legacy: bool) -> nir::program::Package {
     };
     support::compile_with_source_bindings_for_target(
         &format!(
-            "{} mod meta {{ {} }} mod patterns {{use meta.{{builtin,List,from_usize,to_usize}}; {contribution}}} use patterns.*;
+            "{} mod meta {{ {} }} mod patterns {{use meta.{{builtin,List,from_usize,to_usize}}; mod numeric {{ pub mod equality {{ pub use meta.ComptimeEq; }} }} {contribution}}} use patterns.*;
              comptime fn First(values:meta.List<.Type'builtin>)
                  ->.Type'builtin {{values match {{[first, ..._] => first, _ => bool}}}}
              comptime fn Read(values:meta.List<.Type'builtin>, index:.usize'builtin)
@@ -77,10 +81,11 @@ fn staged_list_getter_avoids_an_additional_full_list_copy() {
                 "target={width} length={length} optimized={} legacy={}",
                 costs[0], costs[1]
             );
-            // Small lists may not amortize the extra local binding. A large list
-            // must save at least one unit per unrelated element, not just ticks.
+            // Persistent flat-checkpoint sharing in the VM now avoids copying
+            // flat list payloads on both paths; the local-index form must still
+            // stay no slower than the inline index path.
             if length == 512 {
-                assert!(costs[1] >= costs[0] + 500, "{costs:?}");
+                assert!(costs[0] <= costs[1], "{costs:?}");
             }
         }
     }

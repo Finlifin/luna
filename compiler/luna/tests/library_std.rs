@@ -570,6 +570,7 @@ fn source_field_observation_precedes_runtime_construction() {
 fn source_field_observation_does_not_grant_whole_value_or_runtime_conversions() {
     let definitions = r#"
         struct Packet { byte: u8 }
+        impl Drop for Packet { fn drop(*self) {} }
         const CONFIG: Packet = Packet { byte: 42 };
         pure comptime fn produce() -> Packet { CONFIG }
         fn runtime() -> Packet { Packet { byte: 42 } }
