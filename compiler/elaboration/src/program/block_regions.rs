@@ -200,7 +200,9 @@ impl<'h, T: Tail> Progress<'h, T> {
             && checker.signature_owner.is_some_and(|owner| {
                 matches!(
                     checker.package.item(owner).map(|item| &item.kind),
-                    Some(ItemKind::Fn(sig, _)) if sig.modifiers.is_pure
+                    Some(ItemKind::Fn(sig, _))
+                        if sig.modifiers.is_pure
+                            || checker.inherited_pure_methods.contains(&owner)
                 )
             });
         let certified = (selected || check_behavior)

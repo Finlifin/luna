@@ -49,7 +49,8 @@ fn nominal_negation_requires_copy_and_trivial_cleanup_recursively() {
     for source in [
         SOURCE.replace("impl Duplicate for Choice {}", ""),
         SOURCE.replace("impl Duplicate for Item {}", ""),
-        format!("{SOURCE} impl Retire for Item {{fn drop(*self) {{}}}}"),
+        format!("{SOURCE} impl Retire for Item {{fn drop(*self) {{}}}}")
+            .replace("impl Duplicate for Item {}", ""),
     ] {
         // The type-level shape is legal; rejection must come from resource
         // analysis, before the reference interpreter executes the program.
@@ -1042,7 +1043,8 @@ fn error_complements_keep_complete_generic_error_identities() {
     for source in [
         source.replace("impl Duplicate for Failure<Byte> {}", ""),
         source.replace("impl Duplicate for Outcome {}", ""),
-        format!("{source} impl Retire for Failure<Byte> {{fn drop(*self) {{}}}}"),
+        format!("{source} impl Retire for Failure<Byte> {{fn drop(*self) {{}}}}")
+            .replace("impl Duplicate for Failure<Byte> {}", ""),
     ] {
         let package = compile(&source).unwrap();
         let error = luna::execution::interpret_with_protocols(

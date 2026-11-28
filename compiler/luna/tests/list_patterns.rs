@@ -1482,9 +1482,10 @@ fn list_view_nominal_copy_checks_nested_resources() {
         error.contains("Copy component has no Copy capability"),
         "{error}"
     );
-    let error = run(&format!(
-        "{source} impl Retire for Inner {{fn drop(*self) {{}}}}"
-    ))
+    let error = run(
+        &format!("{source} impl Retire for Inner {{fn drop(*self) {{}}}}")
+            .replace("impl Duplicate for Inner {}", ""),
+    )
     .unwrap_err();
     assert!(
         error.contains("Copy") && error.contains("cleanup"),

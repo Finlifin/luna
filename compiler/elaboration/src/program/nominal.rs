@@ -118,6 +118,25 @@ impl Checker<'_, '_> {
             .collect()
     }
 
+    fn nominal_capture_in_scope(&self, parameter: DeclarationId) -> bool {
+        let mut cursor = self.signature_owner;
+        let mut seen = BTreeSet::new();
+        while let Some(owner) = cursor {
+            if !seen.insert(owner) {
+                break;
+            }
+            if self
+                .type_parameters
+                .get(&owner)
+                .is_some_and(|params| params.contains(&parameter))
+            {
+                return true;
+            }
+            cursor = self.self_containers.get(&owner).copied();
+        }
+        false
+    }
+
     pub(super) fn captured_input_expression(
         &mut self,
         parameter: DeclarationId,
@@ -144,17 +163,19 @@ impl Checker<'_, '_> {
                     kind: K::Local(binding),
                 });
             }
-            let value = self
-                .alias_substitution
-                .shared(&parameter)
-                .cloned()
-                .ok_or_else(|| {
-                    error(
-                        span,
-                        "captured value input is not yet available in this definition",
-                    )
-                })?;
-            let value = self.copy_alias_type(&value, span)?;
+            let value = if let Some(value) = self.alias_substitution.shared(&parameter).cloned() {
+                self.copy_alias_type(&value, span)?
+            } else if self.nominal_capture_in_scope(parameter) {
+                Term::Rigid {
+                    declaration: parameter,
+                    sort: Sort::ComptimeValue,
+                }
+            } else {
+                return Err(error(
+                    span,
+                    "captured value input is not yet available in this definition",
+                ));
+            };
             // Captures are already checked inputs, not computations to invoke
             // while the enclosing generic definition is still symbolic.
             return Ok(n::Expr {

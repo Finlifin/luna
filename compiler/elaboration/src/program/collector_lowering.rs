@@ -607,28 +607,52 @@ impl Checker<'_, '_> {
             }
         }
         let target_ty = if callee.ty.is_comptime_callable() {
-            self.with_call_type_fuel(|_, fuel| {
-                param
-                    .ty
-                    .substitute_partial_comptime_bounded(&inputs, fuel)
-                    .map_err(|failure| {
-                        error(
-                            span,
-                            format!("dependent collector parameter is not available: {failure}"),
-                        )
-                    })
+            self.with_call_type_fuel(|checker, fuel| {
+                match param.ty.substitute_partial_comptime_bounded(&inputs, fuel) {
+                    Ok(ty) => Ok(ty),
+                    Err(nir::type_computations::Error::Scope(nir::TypeError::MissingArgument(
+                        _,
+                    ))) if matches!(
+                        checker.structural_type(&param.ty, span),
+                        Ok(Term::Tuple(_) | Term::Record(_))
+                    ) =>
+                    {
+                        Ok(param.ty.clone())
+                    }
+                    Err(failure) => Err(error(
+                        span,
+                        format!("dependent collector parameter is not available: {failure}"),
+                    )),
+                }
             })?
         } else {
             self.with_call_type_fuel(|checker, fuel| {
-                let binding = checker.prepare_call_binding(callable, &inputs, span, fuel)?;
-                binding
-                    .substitute_bounded(&param.ty, fuel)
-                    .map_err(|failure| {
-                        error(
-                            span,
-                            format!("dependent collector parameter is not available: {failure}"),
-                        )
-                    })
+                let substituted = match checker.prepare_call_binding(callable, &inputs, span, fuel)
+                {
+                    Ok(binding) => binding
+                        .substitute_bounded(&param.ty, fuel)
+                        .map_err(|failure| {
+                            error(
+                                span,
+                                format!(
+                                    "dependent collector parameter is not available: {failure}"
+                                ),
+                            )
+                        }),
+                    Err(failure) => Err(failure),
+                };
+                match substituted {
+                    Ok(ty) => Ok(ty),
+                    Err(_)
+                        if matches!(
+                            checker.structural_type(&param.ty, span),
+                            Ok(Term::Tuple(_) | Term::Record(_))
+                        ) =>
+                    {
+                        Ok(param.ty.clone())
+                    }
+                    Err(failure) => Err(failure),
+                }
             })?
         };
         let target_ty = self.copy_alias_type(&target_ty, span)?;

@@ -5,16 +5,19 @@ use nir::{Primitive, Term};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+pub(crate) type SpliceBodyLookup<'a> = &'a dyn Fn(&Expr) -> Option<(&'a [LocalId], &'a Expr)>;
+
 fn spend(fuel: &mut usize, work: usize) -> Result<(), ()> {
     *fuel = fuel.checked_sub(work).ok_or(())?;
     Ok(())
 }
 
-fn labels<'a>(
+fn labels<'a, 's: 'a>(
     pattern: &'a Pattern,
     out: &mut BTreeSet<&'a str>,
     fuel: &mut usize,
     depth: usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
 ) -> Result<(), ()> {
     spend(fuel, 1)?;
     if depth >= 128 {
@@ -27,15 +30,17 @@ fn labels<'a>(
         }
         Pattern::Binding { inner, .. }
         | Pattern::Observe { inner, .. }
-        | Pattern::Remap { pattern: inner, .. } => labels(inner, out, fuel, depth + 1)?,
+        | Pattern::Remap { pattern: inner, .. } => {
+            labels(inner, out, fuel, depth + 1, splice_body)?
+        }
         Pattern::Guard { pattern, condition } => {
-            labels(pattern, out, fuel, depth + 1)?;
-            expression_labels(condition, out, fuel, depth + 1)?;
+            labels(pattern, out, fuel, depth + 1, splice_body)?;
+            expression_labels(condition, out, fuel, depth + 1, splice_body)?;
         }
         Pattern::Then { first, value, next } => {
-            labels(first, out, fuel, depth + 1)?;
-            expression_labels(value, out, fuel, depth + 1)?;
-            labels(next, out, fuel, depth + 1)?;
+            labels(first, out, fuel, depth + 1, splice_body)?;
+            expression_labels(value, out, fuel, depth + 1, splice_body)?;
+            labels(next, out, fuel, depth + 1, splice_body)?;
         }
         Pattern::Or(fields)
         | Pattern::Tuple(fields)
@@ -43,7 +48,7 @@ fn labels<'a>(
         | Pattern::Record { fields, .. }
         | Pattern::Variant { fields, .. } => {
             for field in fields {
-                labels(field, out, fuel, depth + 1)?;
+                labels(field, out, fuel, depth + 1, splice_body)?;
             }
         }
         _ => {}
@@ -51,11 +56,12 @@ fn labels<'a>(
     Ok(())
 }
 
-fn expression_labels<'a>(
+fn expression_labels<'a, 's: 'a>(
     expr: &'a Expr,
     out: &mut BTreeSet<&'a str>,
     fuel: &mut usize,
     depth: usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
 ) -> Result<(), ()> {
     if depth >= 128 {
         return Err(());
@@ -73,9 +79,15 @@ fn expression_labels<'a>(
         }
         if let K::Match { arms, .. } = &expr.kind {
             for arm in arms {
-                labels(&arm.pattern, out, fuel, depth + 1)
+                labels(&arm.pattern, out, fuel, depth + 1, splice_body)
                     .map_err(|_| "symbol label budget".to_string())?;
             }
+        }
+        if let K::Call { callee, .. } = &expr.kind
+            && let Some((_, body)) = splice_body.and_then(|lookup| lookup(callee))
+        {
+            expression_labels(body, out, fuel, depth + 1, splice_body)
+                .map_err(|_| "symbol label budget".to_string())?;
         }
         Ok(())
     })
@@ -89,7 +101,7 @@ pub(crate) fn cells<'a>(
 ) -> Result<Vec<Option<&'a str>>, ()> {
     let mut names = BTreeSet::new();
     for pattern in patterns {
-        labels(pattern, &mut names, fuel, 0)?;
+        labels(pattern, &mut names, fuel, 0, None)?;
     }
     spend(fuel, names.len().saturating_add(1))?;
     Ok(std::iter::once(None)
@@ -108,11 +120,19 @@ pub(crate) fn cases<'a>(
     patterns: impl IntoIterator<Item = &'a Pattern>,
     fuel: &mut usize,
 ) -> Result<Vec<Case<'a>>, ()> {
+    cases_with(patterns, fuel, None)
+}
+
+pub(crate) fn cases_with<'a, 's: 'a>(
+    patterns: impl IntoIterator<Item = &'a Pattern>,
+    fuel: &mut usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
+) -> Result<Vec<Case<'a>>, ()> {
     let mut names = BTreeSet::new();
     let mut inputs = BTreeSet::new();
     let mut booleans = BTreeSet::new();
     for pattern in patterns {
-        labels(pattern, &mut names, fuel, 0)?;
+        labels(pattern, &mut names, fuel, 0, splice_body)?;
         let free = nir::free_bindings::collect_pattern(pattern, fuel).map_err(|_| ())?;
         for observation in nir::visit::pattern_observations(pattern, fuel).map_err(|_| ())? {
             nir::visit::expression(observation, fuel, |expr, _| {
@@ -197,19 +217,54 @@ pub(crate) fn covers_case<'a>(
     case: &Case<'a>,
     fuel: &mut usize,
 ) -> Result<bool, ()> {
+    covers_case_with(pattern, case, fuel, None)
+}
+
+pub(crate) fn covers_case_with<'a, 's: 'a>(
+    pattern: &'a Pattern,
+    case: &Case<'a>,
+    fuel: &mut usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
+) -> Result<bool, ()> {
     let mut env = snapshot(&case.env, fuel)?;
     Ok(matches!(
-        matches(pattern, Value::Symbol(case.subject), &mut env, fuel, 0)?,
+        matches_with(
+            pattern,
+            Value::Symbol(case.subject),
+            &mut env,
+            fuel,
+            0,
+            splice_body,
+        )?,
         Some(true)
     ))
 }
 
 /// A complement requires a known result in every equality partition,
 /// including the fresh atoms representing names absent from source literals.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn exact(pattern: &Pattern, fuel: &mut usize) -> Result<bool, ()> {
-    for case in cases([pattern], fuel)? {
+    exact_with(pattern, fuel, None)
+}
+
+pub(crate) fn exact_with<'p, 's>(
+    pattern: &'p Pattern,
+    fuel: &mut usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
+) -> Result<bool, ()> {
+    let pattern: &Pattern = pattern;
+    for case in cases_with([pattern], fuel, splice_body)? {
         let mut env = snapshot(&case.env, fuel)?;
-        if matches(pattern, Value::Symbol(case.subject), &mut env, fuel, 0)?.is_none() {
+        if matches_with(
+            pattern,
+            Value::Symbol(case.subject),
+            &mut env,
+            fuel,
+            0,
+            splice_body,
+        )?
+        .is_none()
+        {
             return Ok(false);
         }
     }
@@ -328,12 +383,24 @@ pub(crate) fn covers(pattern: &Pattern, cell: Option<&str>, fuel: &mut usize) ->
     ))
 }
 
+#[cfg(test)]
 fn matches<'a>(
     pattern: &'a Pattern,
     value: Value<'a>,
     env: &mut Environment<'a>,
     fuel: &mut usize,
     depth: usize,
+) -> Result<Option<bool>, ()> {
+    matches_with(pattern, value, env, fuel, depth, None)
+}
+
+fn matches_with<'a, 's: 'a>(
+    pattern: &'a Pattern,
+    value: Value<'a>,
+    env: &mut Environment<'a>,
+    fuel: &mut usize,
+    depth: usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
 ) -> Result<Option<bool>, ()> {
     spend(fuel, 1)?;
     if depth >= 128 {
@@ -367,7 +434,14 @@ fn matches<'a>(
             }
             spend(fuel, fields.len())?;
             for (field, value) in fields.iter().zip(values.iter()) {
-                if !known!(matches(field, value.clone(), env, fuel, depth + 1)) {
+                if !known!(matches_with(
+                    field,
+                    value.clone(),
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                )) {
                     return Ok(Some(false));
                 }
             }
@@ -388,7 +462,14 @@ fn matches<'a>(
                 }
             }
             for (field, value) in fields.iter().zip(values.iter()) {
-                if !known!(matches(field, value.clone(), env, fuel, depth + 1)) {
+                if !known!(matches_with(
+                    field,
+                    value.clone(),
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                )) {
                     return Ok(Some(false));
                 }
             }
@@ -403,7 +484,14 @@ fn matches<'a>(
             }
             spend(fuel, fields.len())?;
             for (field, value) in fields.iter().zip(values.iter()) {
-                if !known!(matches(field, value.clone(), env, fuel, depth + 1)) {
+                if !known!(matches_with(
+                    field,
+                    value.clone(),
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                )) {
                     return Ok(Some(false));
                 }
             }
@@ -416,7 +504,14 @@ fn matches<'a>(
             None => Ok(None),
         },
         Pattern::Binding { binding, inner } => {
-            if !known!(matches(inner, value.clone(), env, fuel, depth + 1)) {
+            if !known!(matches_with(
+                inner,
+                value.clone(),
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            )) {
                 return Ok(Some(false));
             }
             env.insert(*binding, value);
@@ -424,7 +519,7 @@ fn matches<'a>(
         }
         Pattern::Observe { binding, inner } => {
             let old = env.insert(*binding, value.clone());
-            let result = matches(inner, value.clone(), env, fuel, depth + 1);
+            let result = matches_with(inner, value.clone(), env, fuel, depth + 1, splice_body);
             if let Some(old) = old {
                 env.insert(*binding, old);
             } else {
@@ -433,7 +528,14 @@ fn matches<'a>(
             result
         }
         Pattern::Remap { pattern, bindings } => {
-            if !known!(matches(pattern, value, env, fuel, depth + 1)) {
+            if !known!(matches_with(
+                pattern,
+                value,
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            )) {
                 return Ok(Some(false));
             }
             let original = snapshot(env, fuel)?;
@@ -449,12 +551,13 @@ fn matches<'a>(
         Pattern::Or(patterns) => {
             for pattern in patterns {
                 let mut candidate = snapshot(env, fuel)?;
-                if known!(matches(
+                if known!(matches_with(
                     pattern,
                     value.clone(),
                     &mut candidate,
                     fuel,
-                    depth + 1
+                    depth + 1,
+                    splice_body,
                 )) {
                     *env = candidate;
                     return Ok(Some(true));
@@ -463,31 +566,62 @@ fn matches<'a>(
             Ok(Some(false))
         }
         Pattern::Guard { pattern, condition } => {
-            if !known!(matches(pattern, value, env, fuel, depth + 1)) {
+            if !known!(matches_with(
+                pattern,
+                value,
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            )) {
                 return Ok(Some(false));
             }
-            Ok(boolean(known!(expression(condition, env, fuel, depth + 1))))
+            Ok(boolean(known!(expression_with(
+                condition,
+                env,
+                fuel,
+                depth + 1,
+                splice_body,
+            ))))
         }
         Pattern::Then {
             first,
             value: computed,
             next,
         } => {
-            if !known!(matches(first, value, env, fuel, depth + 1)) {
+            if !known!(matches_with(
+                first,
+                value,
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            )) {
                 return Ok(Some(false));
             }
-            let computed = known!(expression(computed, env, fuel, depth + 1));
-            matches(next, computed, env, fuel, depth + 1)
+            let computed = known!(expression_with(computed, env, fuel, depth + 1, splice_body));
+            matches_with(next, computed, env, fuel, depth + 1, splice_body)
         }
         _ => Ok(None),
     }
 }
 
+#[cfg(test)]
 fn expression<'a>(
     expr: &'a Expr,
     env: &Environment<'a>,
     fuel: &mut usize,
     depth: usize,
+) -> Result<Option<Value<'a>>, ()> {
+    expression_with(expr, env, fuel, depth, None)
+}
+
+fn expression_with<'a, 's: 'a>(
+    expr: &'a Expr,
+    env: &Environment<'a>,
+    fuel: &mut usize,
+    depth: usize,
+    splice_body: Option<SpliceBodyLookup<'s>>,
 ) -> Result<Option<Value<'a>>, ()> {
     spend(fuel, 1)?;
     if depth >= 128 {
@@ -515,7 +649,13 @@ fn expression<'a>(
             spend(fuel, fields.len())?;
             let mut values = Vec::with_capacity(fields.len());
             for field in fields {
-                values.push(known!(expression(field, env, fuel, depth + 1)));
+                values.push(known!(expression_with(
+                    field,
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                )));
             }
             let variant = match &expr.kind {
                 K::Variant { index, .. } => Some(*index),
@@ -529,7 +669,7 @@ fn expression<'a>(
             index,
         } => {
             let Value::Nominal(actual, None, fields) =
-                known!(expression(value, env, fuel, depth + 1))
+                known!(expression_with(value, env, fuel, depth + 1, splice_body))
             else {
                 return Ok(None);
             };
@@ -548,12 +688,19 @@ fn expression<'a>(
             spend(fuel, fields.len())?;
             let mut values = Vec::with_capacity(fields.len());
             for field in fields {
-                values.push(known!(expression(field, env, fuel, depth + 1)));
+                values.push(known!(expression_with(
+                    field,
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                )));
             }
             Ok(Some(Value::Record(layout, values.into())))
         }
         K::AnonymousField { value, name, index } => {
-            let Value::Record(layout, values) = known!(expression(value, env, fuel, depth + 1))
+            let Value::Record(layout, values) =
+                known!(expression_with(value, env, fuel, depth + 1, splice_body))
             else {
                 return Ok(None);
             };
@@ -570,7 +717,13 @@ fn expression<'a>(
             spend(fuel, fields.len())?;
             let mut values = Vec::with_capacity(fields.len());
             for field in fields {
-                values.push(known!(expression(field, env, fuel, depth + 1)));
+                values.push(known!(expression_with(
+                    field,
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                )));
             }
             if matches!(expr.kind, K::Array(_)) {
                 Ok(Some(Value::Array(values.into())))
@@ -578,20 +731,39 @@ fn expression<'a>(
                 Ok(Some(Value::Tuple(values.into())))
             }
         }
-        K::Not(inner) => Ok(boolean(known!(expression(inner, env, fuel, depth + 1)))
-            .map(|value| Value::Bool(!value))),
+        K::Not(inner) => Ok(boolean(known!(expression_with(
+            inner,
+            env,
+            fuel,
+            depth + 1,
+            splice_body
+        )))
+        .map(|value| Value::Bool(!value))),
         K::And(left, right) | K::Or(left, right) => {
-            let Some(left) = boolean(known!(expression(left, env, fuel, depth + 1))) else {
+            let Some(left) = boolean(known!(expression_with(
+                left,
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            ))) else {
                 return Ok(None);
             };
             if matches!(expr.kind, K::And(..)) && !left || matches!(expr.kind, K::Or(..)) && left {
                 return Ok(Some(Value::Bool(left)));
             }
-            Ok(boolean(known!(expression(right, env, fuel, depth + 1))).map(Value::Bool))
+            Ok(boolean(known!(expression_with(
+                right,
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            )))
+            .map(Value::Bool))
         }
         K::ScalarEqual(left, right) => {
-            let left = known!(expression(left, env, fuel, depth + 1));
-            let right = known!(expression(right, env, fuel, depth + 1));
+            let left = known!(expression_with(left, env, fuel, depth + 1, splice_body));
+            let right = known!(expression_with(right, env, fuel, depth + 1, splice_body));
             Ok(Some(Value::Bool(equal(left, right, fuel)?)))
         }
         K::If {
@@ -599,46 +771,56 @@ fn expression<'a>(
             then_branch,
             else_branch,
         } => {
-            let Some(condition) = boolean(known!(expression(condition, env, fuel, depth + 1)))
-            else {
+            let Some(condition) = boolean(known!(expression_with(
+                condition,
+                env,
+                fuel,
+                depth + 1,
+                splice_body
+            ))) else {
                 return Ok(None);
             };
             if condition {
-                expression(then_branch, env, fuel, depth + 1)
+                expression_with(then_branch, env, fuel, depth + 1, splice_body)
             } else if let Some(other) = else_branch {
-                expression(other, env, fuel, depth + 1)
+                expression_with(other, env, fuel, depth + 1, splice_body)
             } else {
                 Ok(Some(Value::Unit))
             }
         }
         K::Match { value, arms } => {
-            let value = known!(expression(value, env, fuel, depth + 1));
+            let value = known!(expression_with(value, env, fuel, depth + 1, splice_body));
             for arm in arms {
                 let mut candidate = snapshot(env, fuel)?;
-                if !known!(matches(
+                if !known!(matches_with(
                     &arm.pattern,
                     value.clone(),
                     &mut candidate,
                     fuel,
-                    depth + 1
+                    depth + 1,
+                    splice_body,
                 )) {
                     continue;
                 }
                 if let Some(guard) = &arm.guard {
-                    let Some(guard) =
-                        boolean(known!(expression(guard, &candidate, fuel, depth + 1)))
-                    else {
+                    let Some(guard) = boolean(known!(expression_with(
+                        guard,
+                        &candidate,
+                        fuel,
+                        depth + 1,
+                        splice_body,
+                    ))) else {
                         return Ok(None);
                     };
                     if !guard {
                         continue;
                     }
                 }
-                return expression(&arm.body, &candidate, fuel, depth + 1);
+                return expression_with(&arm.body, &candidate, fuel, depth + 1, splice_body);
             }
             Ok(None)
         }
-        K::Block { statements, result } => {
+        K::Block { statements, result } | K::CallPreparation { statements, result } => {
             let mut local = snapshot(env, fuel)?;
             let mut owned = BTreeSet::new();
             for statement in statements {
@@ -649,12 +831,14 @@ fn expression<'a>(
                 };
                 match &statement.kind {
                     K::Let { binding, value } => {
-                        let value = known!(expression(value, &local, fuel, depth + 1));
+                        let value =
+                            known!(expression_with(value, &local, fuel, depth + 1, splice_body));
                         local.insert(*binding, value);
                         owned.insert(*binding);
                     }
                     K::Assign { place, value } if owned.contains(&place.root) => {
-                        let value = known!(expression(value, &local, fuel, depth + 1));
+                        let value =
+                            known!(expression_with(value, &local, fuel, depth + 1, splice_body));
                         let Some(old) = local.get(&place.root).cloned() else {
                             return Ok(None);
                         };
@@ -667,20 +851,27 @@ fn expression<'a>(
                         guard,
                         otherwise: _,
                     } => {
-                        let value = known!(expression(value, &local, fuel, depth + 1));
+                        let value =
+                            known!(expression_with(value, &local, fuel, depth + 1, splice_body));
                         let mut candidate = snapshot(&local, fuel)?;
-                        if !known!(matches(
+                        if !known!(matches_with(
                             pattern,
                             value.clone(),
                             &mut candidate,
                             fuel,
-                            depth + 1
+                            depth + 1,
+                            splice_body,
                         )) {
                             return Ok(None);
                         }
                         if let Some(guard) = guard {
-                            if boolean(known!(expression(guard, &candidate, fuel, depth + 1)))
-                                != Some(true)
+                            if boolean(known!(expression_with(
+                                guard,
+                                &candidate,
+                                fuel,
+                                depth + 1,
+                                splice_body,
+                            ))) != Some(true)
                             {
                                 return Ok(None);
                             }
@@ -697,18 +888,47 @@ fn expression<'a>(
                         local = candidate;
                     }
                     K::Discard(value) => {
-                        known!(expression(value, &local, fuel, depth + 1));
+                        known!(expression_with(value, &local, fuel, depth + 1, splice_body));
                     }
                     _ => {
-                        known!(expression(statement, &local, fuel, depth + 1));
+                        known!(expression_with(
+                            statement,
+                            &local,
+                            fuel,
+                            depth + 1,
+                            splice_body
+                        ));
                     }
                 }
             }
             if let Some(result) = result {
-                expression(result, &local, fuel, depth + 1)
+                expression_with(result, &local, fuel, depth + 1, splice_body)
             } else {
                 Ok(Some(Value::Unit))
             }
+        }
+        K::Call {
+            callee, arguments, ..
+        } => {
+            let Some((params, body)) = splice_body.and_then(|lookup| lookup(callee)) else {
+                return Ok(None);
+            };
+            if params.len() != arguments.len() {
+                return Ok(None);
+            }
+            spend(fuel, arguments.len())?;
+            let mut callee_env = BTreeMap::new();
+            for (param, arg) in params.iter().zip(arguments) {
+                let value = known!(expression_with(
+                    &arg.value,
+                    env,
+                    fuel,
+                    depth + 1,
+                    splice_body
+                ));
+                callee_env.insert(*param, value);
+            }
+            expression_with(body, &callee_env, fuel, depth + 1, splice_body)
         }
         // Calls, external writes, and unfamiliar computations remain unknown, including
         // under negation. Nothing here performs required comptime invocation.
@@ -890,6 +1110,106 @@ mod completed_tests {
             expression(&yes, &BTreeMap::new(), &mut 1000, 0).unwrap(),
             Some(Value::Bool(true))
         ));
+    }
+
+    #[test]
+    fn call_preparation_and_pure_splice_calls_preserve_symbol_coverage() {
+        let binding = LocalId { owner: 0, index: 0 };
+        let splice_param = LocalId { owner: 1, index: 0 };
+        let temp = LocalId { owner: 2, index: 0 };
+        let interface = nir::DeclarationId {
+            package: 1,
+            local: 1,
+        };
+        let member = nir::DeclarationId {
+            package: 1,
+            local: 2,
+        };
+        let callee_expr = Expr {
+            ty: Term::Primitive(Primitive::Symbol),
+            source: SourceRange { start: 0, end: 0 },
+            kind: K::TraitMethod {
+                interface,
+                interface_arguments: vec![],
+                member,
+                subject: Term::Primitive(Primitive::Symbol),
+                method_arguments: vec![],
+            },
+        };
+        let splice_body_expr = node(Primitive::Symbol, K::Local(splice_param));
+        let splice_params = [splice_param];
+        let lookup = |callee: &Expr| -> Option<(&[LocalId], &Expr)> {
+            if matches!(&callee.kind, K::TraitMethod { member: m, .. } if *m == member) {
+                Some((&splice_params, &splice_body_expr))
+            } else {
+                None
+            }
+        };
+        let prepared_splice = node(
+            Primitive::Symbol,
+            K::CallPreparation {
+                statements: vec![Expr {
+                    ty: Term::Primitive(Primitive::Void),
+                    source: SourceRange { start: 0, end: 0 },
+                    kind: K::Let {
+                        binding: temp,
+                        value: Box::new(node(
+                            Primitive::Symbol,
+                            K::ComptimeValue(Term::Symbol("ready".into())),
+                        )),
+                    },
+                }],
+                result: Some(Box::new(node(
+                    Primitive::Symbol,
+                    K::Call {
+                        callee: Box::new(callee_expr),
+                        arguments: vec![nir::program::CallArgument {
+                            passing: Default::default(),
+                            parameter: 0,
+                            value: node(Primitive::Symbol, K::Local(temp)),
+                            is_default: false,
+                        }],
+                        env_arguments: vec![],
+                        parameter_bindings: vec![splice_param],
+                    },
+                ))),
+            },
+        );
+        let equality = node(
+            Primitive::Bool,
+            K::ScalarEqual(
+                Box::new(node(Primitive::Symbol, K::Local(binding))),
+                Box::new(prepared_splice),
+            ),
+        );
+        let positive = Pattern::Guard {
+            pattern: Box::new(Pattern::Binding {
+                binding,
+                inner: Box::new(Pattern::Wild),
+            }),
+            condition: Box::new(equality.clone()),
+        };
+        let negative = Pattern::Guard {
+            pattern: Box::new(Pattern::Binding {
+                binding,
+                inner: Box::new(Pattern::Wild),
+            }),
+            condition: Box::new(node(Primitive::Bool, K::Not(Box::new(equality)))),
+        };
+        assert_eq!(
+            cases_with([&negative], &mut 1000, Some(&lookup))
+                .unwrap()
+                .len(),
+            2
+        );
+        let mut exact_fuel = 10_000;
+        assert!(exact_with(&negative, &mut exact_fuel, Some(&lookup)).unwrap());
+        let mut cover_fuel = 10_000;
+        let case = cases_with([&positive, &negative], &mut cover_fuel, Some(&lookup)).unwrap();
+        assert!(case.iter().all(|c| {
+            covers_case_with(&positive, c, &mut cover_fuel, Some(&lookup)).unwrap()
+                || covers_case_with(&negative, c, &mut cover_fuel, Some(&lookup)).unwrap()
+        }));
     }
 }
 

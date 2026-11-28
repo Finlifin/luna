@@ -144,20 +144,24 @@ impl Checker<'_, '_> {
                 "cyclic or excessively deep constant dependency",
             ));
         }
-        let result = if let Some(parent) = parent {
-            self.projected_initializer(owner, parent, span)
-        } else {
-            self.in_formal_declaration(owner, |this| {
-                this.in_required_comptime = true;
-                this.context = this
-                    .initializer_implementation()
-                    .and_then(|implementation| this.associated_owner(implementation.declaration))
-                    .or_else(|| this.enclosing_impl_owner(owner))
-                    .map(|implementation| this.definition_context(implementation))
-                    .unwrap_or_else(|| this.nominal_context());
-                this.materialize_initializer(owner, span)
-            })
-        };
+        let result = stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+            if let Some(parent) = parent {
+                self.projected_initializer(owner, parent, span)
+            } else {
+                self.in_formal_declaration(owner, |this| {
+                    this.in_required_comptime = true;
+                    this.context = this
+                        .initializer_implementation()
+                        .and_then(|implementation| {
+                            this.associated_owner(implementation.declaration)
+                        })
+                        .or_else(|| this.enclosing_impl_owner(owner))
+                        .map(|implementation| this.definition_context(implementation))
+                        .unwrap_or_else(|| this.nominal_context());
+                    this.materialize_initializer(owner, span)
+                })
+            }
+        });
         if !associated {
             self.active_constants.remove(&owner);
         }

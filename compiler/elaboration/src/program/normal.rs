@@ -357,10 +357,18 @@ impl Checker<'_, '_> {
             // Symbolic inputs use the same contextual conversions as ordinary
             // expressions. Observing a checked identifier preserves its scope;
             // it does not require a concrete invocation-time value.
+            let saved_capture_lens: Vec<_> = self
+                .captures
+                .iter()
+                .map(|frame| frame.values.len())
+                .collect();
             let checked = self.expr(value, Some(ty))?;
             if let Some(identity) =
                 self.preserved_input_identity(&checked, |_, _| Ok(None), value.span)?
             {
+                for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
+                    frame.values.truncate(len);
+                }
                 return Ok(identity);
             }
             let declaration = self.visible_clause_input(id, value.span)?;
@@ -380,6 +388,11 @@ impl Checker<'_, '_> {
                 || self.checking_open_behavior
                 || self.in_unselected_inline)
         {
+            let saved_capture_lens: Vec<_> = self
+                .captures
+                .iter()
+                .map(|frame| frame.values.len())
+                .collect();
             let checked = self.with_staged_input(true, |this| this.expr(value, Some(ty)))?;
             if self
                 .signature_owner
@@ -392,11 +405,17 @@ impl Checker<'_, '_> {
             if let Some(identity) =
                 self.preserved_input_identity(&checked, |_, _| Ok(None), value.span)?
             {
+                for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
+                    frame.values.truncate(len);
+                }
                 return Ok(identity);
             }
             if let Some(symbol) =
                 self.deferred_definition_input(value.hir_id.owner, &checked, value.span)?
             {
+                for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
+                    frame.values.truncate(len);
+                }
                 if let H::ResolvedLocal(_, id) = value.kind {
                     let binding = local(id);
                     if self.locals.contains_key(&binding) {

@@ -535,6 +535,13 @@ impl Checker<'_, '_> {
             // Admission uses the same prerequisite discipline as signatures.
             // Only positive type atoms may become declaration assumptions.
             let mut pending_capabilities = Vec::new();
+            let mut assumed_constraints = BTreeSet::new();
+            self.assume_ready_signature_constraints(
+                owner,
+                clauses,
+                &BTreeSet::new(),
+                &mut assumed_constraints,
+            )?;
             for clause in clauses {
                 if let hir::clause::ClauseConstraintKind::Requires(value) = &clause.kind {
                     if !self.program_requirement(value)? {
@@ -716,7 +723,9 @@ impl Checker<'_, '_> {
                 kind: H::TraitBound(subject, bound),
                 ..subject.clone()
             };
-            signature_capability_atoms(&atom, &mut pending, 0)?;
+            let mut atoms = Vec::new();
+            signature_capability_atoms(&atom, &mut atoms, 0)?;
+            pending.extend(atoms.into_iter().map(|atom| (atom, false)));
         }
         let constraints = match &self.package.item(owner).unwrap().kind {
             ItemKind::TypeAlias(_, _, constraints) | ItemKind::Newtype(_, _, constraints) => {
@@ -733,13 +742,15 @@ impl Checker<'_, '_> {
         };
         for constraint in constraints {
             if let hir::clause::ClauseConstraintKind::Requires(value) = &constraint.kind {
-                signature_capability_atoms(value, &mut pending, 0)?;
+                let mut atoms = Vec::new();
+                signature_capability_atoms(value, &mut atoms, 0)?;
+                pending.extend(atoms.into_iter().map(|atom| (atom, true)));
             }
         }
         if pending.is_empty() {
             return Ok(());
         }
-        self.ready_signature_capabilities_with_clauses(owner, &mut pending, complete, true)
+        self.ready_signature_capabilities_entries(owner, &mut pending, complete, true)
     }
 
     // Positive capability conjuncts share the existing trait evidence path.
@@ -765,10 +776,27 @@ impl Checker<'_, '_> {
         complete: bool,
         check_clauses: bool,
     ) -> Result<(), Error> {
+        let mut entries: Vec<(Expr<'h>, bool)> = std::mem::take(pending)
+            .into_iter()
+            .map(|e| (e, true))
+            .collect();
+        let result =
+            self.ready_signature_capabilities_entries(owner, &mut entries, complete, check_clauses);
+        *pending = entries.into_iter().map(|(e, _)| e).collect();
+        result
+    }
+
+    pub(super) fn ready_signature_capabilities_entries<'h>(
+        &mut self,
+        owner: OwnerId,
+        pending: &mut Vec<(Expr<'h>, bool)>,
+        complete: bool,
+        check_clauses: bool,
+    ) -> Result<(), Error> {
         loop {
             let mut progress = false;
             let mut waiting = None;
-            for value in std::mem::take(pending) {
+            for (value, from_constraint) in std::mem::take(pending) {
                 self.required_steps = self.required_steps.checked_sub(1).ok_or_else(|| {
                     error(
                         value.span,
@@ -804,7 +832,7 @@ impl Checker<'_, '_> {
                         })
                 };
                 if !ready {
-                    pending.push(value);
+                    pending.push((value, from_constraint));
                     continue;
                 }
                 // A failed atom must not publish partial assumptions or uses.
@@ -812,12 +840,15 @@ impl Checker<'_, '_> {
                 let capabilities = self.capabilities.get(&owner).cloned();
                 let context = self.context.clone();
                 let pending_len = self.pending_type_uses.as_ref().map(Vec::len);
-                // This atom is still being formed. Its operands may use prior
-                // binder evidence, but cannot demand the enclosing contract as
-                // a premise and recursively assume the atom they are computing.
-                let saved_checking = std::mem::replace(&mut self.checking_contract, true);
+                // This atom is still being formed. Constraint atoms cannot
+                // demand the enclosing `requires` contract as a premise, while
+                // clause parameter bounds may rely on prior telescope facts.
+                let saved_checking =
+                    from_constraint.then(|| std::mem::replace(&mut self.checking_contract, true));
                 let checked = self.positive_type_requirements(owner, &value, &mut Vec::new(), 0);
-                self.checking_contract = saved_checking;
+                if let Some(saved) = saved_checking {
+                    self.checking_contract = saved;
+                }
                 match checked {
                     Ok(()) => {
                         /*
@@ -847,7 +878,7 @@ impl Checker<'_, '_> {
                             return Err(failure);
                         }
                         waiting.get_or_insert(failure);
-                        pending.push(value);
+                        pending.push((value, from_constraint));
                     }
                 }
             }

@@ -645,12 +645,12 @@ impl Checker<'_, '_> {
                 for (binding, field_ty_expr) in bindings.iter().zip(&environment) {
                     if let Some(value) = binding.value {
                         let expected_ty = match &field_ty_expr.kind {
-                            K::TypeValue(ty) => Some(ty),
-                            _ => None,
+                            K::TypeValue(ty) => ty.clone(),
+                            _ => self.type_expr(binding.ty)?,
                         };
                         self.check_closure_environment_binding_value(
                             value,
-                            expected_ty,
+                            Some(&expected_ty),
                             comptime_body,
                         )?;
                     }

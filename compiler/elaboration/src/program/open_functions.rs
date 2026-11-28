@@ -2074,7 +2074,7 @@ impl Checker<'_, '_> {
         fn sig_item_kind(item: Option<&hir::item::Item<'_>>) -> Option<bool> {
             item.map(|item| matches!(item.kind, ItemKind::Fn(..)))
         }
-        if sig.modifiers.is_pure
+        if (sig.modifiers.is_pure || self.inherited_pure_methods.contains(&owner))
             && (parameters
                 .iter()
                 .any(|(_, ty)| !matches!(ty, Annotation::Known(_)))
@@ -2513,7 +2513,10 @@ impl Checker<'_, '_> {
                     Some(&result),
                     0,
                 )?;
-                if sig.modifiers.is_pure || this.default_behavior_functions.contains(&owner) {
+                if sig.modifiers.is_pure
+                    || this.inherited_pure_methods.contains(&owner)
+                    || this.default_behavior_functions.contains(&owner)
+                {
                     let D::Known(result_type) = declared_result else {
                         return Err(error(
                             span,
@@ -2587,7 +2590,8 @@ impl Checker<'_, '_> {
                             } else {
                                 n::FunctionPhase::Runtime
                             },
-                            pure: sig.modifiers.is_pure,
+                            pure: sig.modifiers.is_pure
+                                || this.inherited_pure_methods.contains(&owner),
                             is_unsafe: sig.modifiers.is_unsafe,
                             inline: false,
                             signature: Term::Function {
@@ -3160,24 +3164,28 @@ impl Checker<'_, '_> {
                 let context = self.context.clone();
                 let saved_facts = self.input_facts.clone();
                 self.control.loops.push(local(value.hir_id));
-                let unrolled = self.try_describe_closed_open_inline_for(
-                    pat,
-                    guard,
-                    inclusive,
-                    start,
-                    end,
-                    body,
-                    locals,
-                    returns,
-                    depth,
-                    &saved,
-                    &saved_data,
-                    &staged,
-                    &staged_members,
-                    &immutable,
-                    &context,
-                    &saved_facts,
-                );
+                let unrolled = if self.in_unselected_inline || self.in_unresolved_inline_branch {
+                    Ok(None)
+                } else {
+                    self.try_describe_closed_open_inline_for(
+                        pat,
+                        guard,
+                        inclusive,
+                        start,
+                        end,
+                        body,
+                        locals,
+                        returns,
+                        depth,
+                        &saved,
+                        &saved_data,
+                        &staged,
+                        &staged_members,
+                        &immutable,
+                        &context,
+                        &saved_facts,
+                    )
+                };
                 let checked = match unrolled {
                     Ok(Some(())) => Ok(D::Known(p(P::Void))),
                     Err(err) => Err(err),
@@ -3934,13 +3942,18 @@ impl Checker<'_, '_> {
                         error(expr.span, "loop completion description budget exhausted")
                     })?;
                 let condition_transfers = self.open_loop_transfers.clone();
+                let saved_unresolved = self.in_unresolved_inline_branch;
+                self.in_unresolved_inline_branch =
+                    saved_unresolved || (inline_if && choice != Some(true));
                 let yes = self.describe_open_block(
                     yes,
                     locals,
                     returns,
                     if no.is_some() { expected } else { None },
                     depth + 1,
-                )?;
+                );
+                self.in_unresolved_inline_branch = saved_unresolved;
+                let yes = yes?;
                 let yes = if no.is_none() && !matches!(&yes, D::Known(ty) if is_never(ty)) {
                     D::Known(p(P::Void))
                 } else {
@@ -3949,13 +3962,17 @@ impl Checker<'_, '_> {
                 let yes_transfers =
                     std::mem::replace(&mut self.open_loop_transfers, condition_transfers.clone());
                 let no = if let Some(no) = no {
-                    self.describe_open_expression(
+                    self.in_unresolved_inline_branch =
+                        saved_unresolved || (inline_if && choice != Some(false));
+                    let checked = self.describe_open_expression(
                         no,
                         &mut locals.clone(),
                         returns,
                         expected,
                         depth + 1,
-                    )?
+                    );
+                    self.in_unresolved_inline_branch = saved_unresolved;
+                    checked?
                 } else {
                     D::Known(p(P::Void))
                 };
@@ -4929,13 +4946,17 @@ impl Checker<'_, '_> {
                             arm.body.span,
                         )?;
                     }
-                    self.describe_open_expression(
+                    let saved_unresolved = self.in_unresolved_inline_branch;
+                    self.in_unresolved_inline_branch = saved_unresolved || inline_when;
+                    let checked = self.describe_open_expression(
                         arm.body,
                         &mut branch_locals,
                         returns,
                         branch_type.as_ref(),
                         depth + 1,
-                    )
+                    );
+                    self.in_unresolved_inline_branch = saved_unresolved;
+                    checked
                 })();
                 self.context = saved_arm_context;
                 self.definition_refinements
@@ -5160,6 +5181,8 @@ impl Checker<'_, '_> {
                     D::Known(ty) if is_never(ty) => None,
                     _ => Some(&result),
                 });
+                let saved_unresolved = self.in_unresolved_inline_branch;
+                self.in_unresolved_inline_branch = saved_unresolved || staged;
                 let branch =
                     self.under_matched_pattern_type_facts(&pattern, &value, arm.span, |this| {
                         this.describe_open_expression(
@@ -5169,7 +5192,9 @@ impl Checker<'_, '_> {
                             context,
                             depth + 1,
                         )
-                    })?;
+                    });
+                self.in_unresolved_inline_branch = saved_unresolved;
+                let branch = branch?;
                 branch_never.push(matches!(&branch, D::Known(ty) if is_never(ty)));
                 branch_transfers.push(std::mem::replace(
                     &mut self.open_loop_transfers,
@@ -8905,10 +8930,11 @@ impl Checker<'_, '_> {
         if !self.checking_open_behavior && !self.describing_open_call {
             return Ok(None);
         }
-        let is_pure_item = matches!(
-            &self.open_item(owner, expr.span)?.kind,
-            ItemKind::Fn(sig, _) if sig.modifiers.is_pure
-        );
+        let is_pure_item = self.inherited_pure_methods.contains(&owner)
+            || matches!(
+                &self.open_item(owner, expr.span)?.kind,
+                ItemKind::Fn(sig, _) if sig.modifiers.is_pure
+            );
         let is_comptime_item = matches!(
             &self.open_item(owner, expr.span)?.kind,
             ItemKind::Fn(sig, _) if sig.modifiers.is_comptime
@@ -10221,7 +10247,7 @@ impl Checker<'_, '_> {
                     n::FunctionPhase::Runtime
                 },
                 inline: sig.modifiers.is_inline,
-                pure: sig.modifiers.is_pure,
+                pure: sig.modifiers.is_pure || this.inherited_pure_methods.contains(&owner),
                 is_unsafe: sig.modifiers.is_unsafe,
                 signature: signature.clone(),
                 parameters: sig

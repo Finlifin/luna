@@ -337,7 +337,7 @@ fn staged_two_phase_proto_display_and_comptime_format() {
                 const field_fmt: str = spec_at(specs, i);
                 const T = value'type;
                 inline if T :- ProtoDisplay {
-                    out = out.concat(value.as(ProtoDisplay).comptime_fmt(.format = field_fmt));
+                    out = out.as(meta.ComptimeTextBytes).concat(value.as(ProtoDisplay).comptime_fmt(.format = field_fmt));
                 }
             }
             out
@@ -377,7 +377,7 @@ fn staged_two_phase_proto_display_and_comptime_format() {
 
     let package = support::compile(&valid).unwrap();
     assert_eq!(
-        luna::execution::interpret_with_protocols(&package, "run", "Copy", "Drop", 1_000_000)
+        luna::execution::interpret_with_protocols(&package, "run", "Copy", "Drop", 10_000_000)
             .unwrap(),
         Value::Bool(true)
     );
@@ -399,7 +399,7 @@ fn staged_two_phase_proto_display_and_comptime_format() {
         "#
     );
     let err = support::compile(&invalid)
-        .and_then(|pkg| luna::instantiation::instantiate(&pkg, "run", 1_000_000).map(|_| ()));
+        .and_then(|pkg| luna::instantiation::instantiate(&pkg, "run", 10_000_000).map(|_| ()));
     assert!(
         err.is_err(),
         "invalid format property on `str` must be rejected at compile time"

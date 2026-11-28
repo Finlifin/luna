@@ -313,7 +313,7 @@ impl Checker<'_, '_> {
             name: item.ident.name.as_str().into(),
             phase: decl_phase,
             inline: sig.modifiers.is_inline,
-            pure: sig.modifiers.is_pure,
+            pure: sig.modifiers.is_pure || self.inherited_pure_methods.contains(&owner),
             is_unsafe: sig.modifiers.is_unsafe,
             preconditions,
             postconditions,

@@ -371,9 +371,11 @@ impl Checker<'_, '_> {
                         // Keep the abstract iteration for definition-side P4
                         // checking, including bodies with no concrete iteration.
                         iterations.push(checked);
-                    } else {
-                        // Retain closed unselected loop bodies under an unreachable
-                        // false guard so NIR phase and safety passes still inspect them.
+                    } else if !self.runtime_value_context() {
+                        // Retain closed unselected comptime loop bodies under an
+                        // unreachable false guard so NIR phase and safety passes
+                        // still inspect them. Runtime bodies cannot retain
+                        // staged `Integer` locals or unevaluated comptime ops.
                         let mut dead_statements: Vec<n::Expr> = self
                             .locals
                             .iter()

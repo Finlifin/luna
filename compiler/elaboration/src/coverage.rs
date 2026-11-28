@@ -106,8 +106,35 @@ pub(crate) fn check_metered_with_collections_in(
     collection: &dyn Fn(&Term, &mut usize) -> Result<Option<Term>, nir::NominalAdmissionError>,
     target: Option<nir::target::TargetData>,
 ) -> (Coverage, usize) {
-    check_rows_in(
-        structs, enums, ty, patterns, None, steps, context, tuple_head, collection, target,
+    check_rows_with_splice_in(
+        structs, enums, ty, patterns, None, steps, context, tuple_head, collection, target, None,
+    )
+}
+
+pub(crate) fn check_metered_with_collections_and_splice_in<'a>(
+    structs: &'a BTreeMap<DeclarationId, Struct>,
+    enums: &'a BTreeMap<DeclarationId, Enum>,
+    ty: &'a Term,
+    patterns: &[&'a Pattern],
+    steps: usize,
+    context: &'a Context,
+    tuple_head: Option<&'a nir::normal_forms::Head>,
+    collection: &'a dyn Fn(&Term, &mut usize) -> Result<Option<Term>, nir::NominalAdmissionError>,
+    target: Option<nir::target::TargetData>,
+    splice_body: Option<crate::symbol_coverage::SpliceBodyLookup<'a>>,
+) -> (Coverage, usize) {
+    check_rows_with_splice_in(
+        structs,
+        enums,
+        ty,
+        patterns,
+        None,
+        steps,
+        context,
+        tuple_head,
+        collection,
+        target,
+        splice_body,
     )
 }
 
@@ -125,8 +152,28 @@ pub(crate) fn check_rows_in(
     collection: &dyn Fn(&Term, &mut usize) -> Result<Option<Term>, nir::NominalAdmissionError>,
     target: Option<nir::target::TargetData>,
 ) -> (Coverage, usize) {
+    check_rows_with_splice_in(
+        structs, enums, ty, patterns, candidate, steps, context, tuple_head, collection, target,
+        None,
+    )
+}
+
+pub(crate) fn check_rows_with_splice_in<'a>(
+    structs: &'a BTreeMap<DeclarationId, Struct>,
+    enums: &'a BTreeMap<DeclarationId, Enum>,
+    ty: &'a Term,
+    patterns: &[&'a Pattern],
+    candidate: Option<&'a Pattern>,
+    steps: usize,
+    context: &'a Context,
+    tuple_head: Option<&'a nir::normal_forms::Head>,
+    collection: &'a dyn Fn(&Term, &mut usize) -> Result<Option<Term>, nir::NominalAdmissionError>,
+    target: Option<nir::target::TargetData>,
+    splice_body: Option<crate::symbol_coverage::SpliceBodyLookup<'a>>,
+) -> (Coverage, usize) {
     let mut engine = Engine {
         collection,
+        splice_body,
         target,
         tuple_head,
         structs,
@@ -166,6 +213,7 @@ enum Head<'a> {
 
 struct Engine<'a> {
     collection: &'a dyn Fn(&Term, &mut usize) -> Result<Option<Term>, nir::NominalAdmissionError>,
+    splice_body: Option<crate::symbol_coverage::SpliceBodyLookup<'a>>,
     target: Option<nir::target::TargetData>,
     tuple_head: Option<&'a nir::normal_forms::Head>,
     structs: &'a BTreeMap<DeclarationId, Struct>,
@@ -458,12 +506,20 @@ impl Engine<'_> {
             rows
         };
         if *types[0] == Term::Primitive(Primitive::Symbol) {
-            let cells =
-                crate::symbol_coverage::cases(rows.iter().map(|row| row[0]), &mut self.steps)?;
+            let cells = crate::symbol_coverage::cases_with(
+                rows.iter().map(|row| row[0]),
+                &mut self.steps,
+                self.splice_body,
+            )?;
             for cell in cells {
                 let mut next = Vec::new();
                 for row in &rows {
-                    if crate::symbol_coverage::covers_case(row[0], &cell, &mut self.steps)? {
+                    if crate::symbol_coverage::covers_case_with(
+                        row[0],
+                        &cell,
+                        &mut self.steps,
+                        self.splice_body,
+                    )? {
                         self.spend(row.len())?;
                         next.push(row[1..].to_vec());
                     }

@@ -121,7 +121,28 @@ impl Checker<'_, '_> {
                 }
                 return self.generator_branch_type_hint(arms.iter().map(|arm| arm.body), depth + 1);
             }
-            H::Ref(_) | H::Deref(_) => return Ok(None),
+            H::Ref(inner) => {
+                let Some(pointee) = self.generator_expression_type_hint(inner, depth + 1)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(if is_never(&pointee) {
+                    pointee
+                } else {
+                    Term::Pointer(Box::new(pointee))
+                }));
+            }
+            H::Deref(inner) => {
+                let Some(pointer) = self.generator_expression_type_hint(inner, depth + 1)? else {
+                    return Ok(None);
+                };
+                let Ok(shape) = self.structural_type(&pointer, value.span) else {
+                    return Ok(None);
+                };
+                return Ok(match shape {
+                    Term::Pointer(pointee) => Some(*pointee),
+                    _ => None,
+                });
+            }
             H::Projection(base, field) => {
                 return self.generator_field_type_hint(
                     base,

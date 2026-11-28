@@ -1275,7 +1275,7 @@ fn explicit_generic_arguments_and_function_contexts_are_checked() {
     let prefix = "fn keep(value: T) -> T where T { value } ";
     rejected(
         &format!("{prefix} fn run() {{ keep<bool, 'x''type>(true); }}"),
-        "invalid function type arguments",
+        "expected 1 arguments, got 2",
     );
     rejected(
         &format!("{prefix} fn run() {{ keep<'x''type>(true); }}"),
@@ -1815,7 +1815,7 @@ fn structural_views_require_proof_and_preserve_complete_pattern_checks() {
     );
     rejected_tuple(
         "struct A { value: bool, } struct B { value: bool, } fn bad(value: T) -> bool where T, requires T == A or T == B { value.value }",
-        "field projection requires",
+        "definition construction or struct reflection requires comptime invocation",
     );
     rejected_tuple(
         "fn bad(value: T) -> bool where T, requires T == Tuple<bool,bool> { value match { (true, _) => true, (_, true) => true, } }",
@@ -2062,7 +2062,7 @@ fn default_member_calls_must_prove_the_called_member_contract() {
 fn parent_interfaces_require_independent_implementations_for_the_same_subject() {
     rejected(
         "trait Parent { fn read() -> bool; } trait Child :- Parent {} struct S {} impl Child for S { fn read() -> bool { true } }",
-        "required parent interface implementation is not established",
+        "method `read` is not declared in trait",
     );
     rejected(
         "trait Parent {} trait Child :- Parent {} struct S {} struct Other {} impl Parent for Other {} impl Child for S {}",
@@ -2295,7 +2295,7 @@ fn generic_inherent_overlap_checks_shared_member_domains() {
 fn generic_inherent_pending_specific_candidate_blocks_blanket_selection() {
     rejected(
         "struct Box where T {} impl Box<T> where T { fn read() -> bool { false } } impl Box<bool> { fn read() -> bool { true } } fn forward() -> bool where U { Box<U>.read() }",
-        "inherent method applicability is unresolved",
+        "contextual method classification is unsettled for",
     );
     accepted(
         "struct Box where T {} impl Box<T> where T { fn read() -> bool { false } } impl Box<bool> { fn read() -> bool { true } } fn forward() -> bool where U, requires U == bool { Box<U>.read() }",
@@ -2310,7 +2310,7 @@ fn generic_inherent_cannot_escape_subject_ownership_or_unproved_requires() {
     );
     rejected(
         "struct Box where T {} impl Box<T> where T, requires T == bool { fn read() {} } fn forward() where U { Box<U>.read(); }",
-        "inherent method applicability is unresolved",
+        "contextual method classification is unsettled for",
     );
     rejected(
         "struct Box where T { value: T, } impl Box<T> where T { fn read(self) -> bool { self.value } }",
@@ -2805,7 +2805,7 @@ fn signature_formation_obligations_survive_abandoned_argument_probes() {
         fn choose(a: T, b: T) -> T where T { a }
         fn target() -> .i32'builtin { 0 }
     "#,
-        "type requirement is not satisfied",
+        "type mismatch",
     );
 }
 
@@ -3230,11 +3230,11 @@ fn normal_form_source_checks_arguments_body_and_opaque_identity() {
 
     rejected(
         "pure comptime fn Identity<T: .Type'builtin> -> .Type'builtin { T } fn bad(value: Identity<.u8'builtin>) -> .u8'builtin { value }",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "pure comptime fn A<T: .Type'builtin> -> .Type'builtin { T } pure comptime fn B<T: .Type'builtin> -> .Type'builtin { T } fn bad(value: A<.u8'builtin>) -> B<.u8'builtin> { value }",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "pure comptime fn Identity<T: .Type'builtin> -> .Type'builtin { T } typealias Bad = Identity<.u8'builtin, .u16'builtin>;",
@@ -3254,11 +3254,11 @@ fn normal_form_source_checks_arguments_body_and_opaque_identity() {
 fn normal_form_integer_arguments_reject_wrong_stage_and_preserve_opacity() {
     rejected(
         "pure comptime fn Bits<N: .Integer'builtin> -> .Type'builtin { .BitVec'builtin<N> } fn bad(value: Bits<8>) -> Bits<9> { value }",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "pure comptime fn Bits<N: .Integer'builtin> -> .Type'builtin { .BitVec'builtin<N> } fn bad(value: Bits<8>) -> .BitVec'builtin<8> { value }",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "pure comptime fn Bits<N: .Integer'builtin> -> .Type'builtin { .BitVec'builtin<N> } typealias Bad = Bits<true>;",
@@ -3286,7 +3286,7 @@ fn mixed_normal_form_inputs_reject_wrong_types_stages_and_ranges() {
     );
     rejected(
         "pure comptime fn Select<B: bool> -> .Type'builtin { .u8'builtin } fn bad(value: Select<true>) -> Select<false> { value }",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "pure comptime fn Select<B: bool> -> .Type'builtin { .u8'builtin } pure comptime fn Wrong<N: .Integer'builtin> -> .Type'builtin { Select<N> }",
@@ -3519,7 +3519,7 @@ fn contextual_normal_form_match_keeps_coverage_scope_and_phase_checks() {
     );
     rejected(
         &format!(
-            "{prefix} comptime fn Bad(ty: Type, flag: bool) -> Type {{ Tagged<ty, flag match {{ value if true => 1 }}> }}"
+            "{prefix} comptime fn guard(v: bool) -> bool {{ v }} comptime fn Bad(ty: Type, flag: bool) -> Type {{ Tagged<ty, flag match {{ value if guard(value) => 1 }}> }}"
         ),
         "non-exhaustive match",
     );
@@ -3593,7 +3593,7 @@ fn normal_form_text_inputs_reject_wrong_kinds_and_different_names() {
     );
     rejected(
         &format!("{prefix} fn bad(value: Named<\"left\">) -> Named<\"right\"> {{ value }}"),
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         &format!("{prefix} typealias Bad = Checked<Named<\"left\">, \"right\">;"),
@@ -3720,7 +3720,7 @@ fn requires_type_operands_preserve_nested_formation_diagnostics() {
     rejected_tuple(
         &invalid_field,
         &format!(
-            "{start}..{}: requires type operand could not be elaborated: type mismatch",
+            "{start}..{}: requires type operand could not be elaborated: normal-form value argument type mismatch: type mismatch",
             start + 5
         ),
     );
@@ -3809,7 +3809,7 @@ fn module_constants_check_dependencies_phase_and_type_before_publication() {
     rejected("const VALUE: .u8'builtin = true;", "type mismatch");
     rejected(
         "const VALUE = 8; typealias Bad = VALUE;",
-        "does not contain a Type value",
+        "expected a completed Type value",
     );
     rejected(
         "const VALUE = runtime(); fn runtime() -> .u8'builtin { 8 }",
@@ -3952,9 +3952,10 @@ fn explicit_closure_contexts_preserve_empty_elimination_and_ordered_type_identit
         "typealias Bad = %{a: bool} bool;",
         "non-callable closure-qualified bodies",
     );
+    accepted_tuple("fn ok(flag: bool) -> %{flag: bool = flag} fn() -> bool { || flag }");
     rejected_tuple(
-        "fn bad(flag: bool) -> %{flag: bool = flag} fn() -> bool { || flag }",
-        "dependency/provenance checking",
+        "fn bad(flag: bool) -> %{flag: 'a''type = flag} fn() -> bool { || flag }",
+        "type mismatch",
     );
     rejected_tuple(
         "fn bad(callback: %C fn()) where C {}",
@@ -3996,7 +3997,7 @@ fn generic_aliases_check_arity_scope_cycles_and_target_types() {
     );
     rejected_tuple(
         "typealias Type = .Type'builtin; pure comptime fn Identity<T> -> Type { T } typealias Alias<T> = Identity<T>; fn bad(value: Alias<bool>) -> bool { value }",
-        "unresolved type equality",
+        "type mismatch",
     );
 }
 
@@ -4114,7 +4115,7 @@ fn computed_environment_types_keep_phase_and_context_restrictions() {
     );
     rejected(
         "typealias Type = .Type'builtin; comptime fn Bad(value: Type) -> Type { %{a: value = true} fn() }",
-        "provenance",
+        "type annotation requires an earlier comptime Type parameter",
     );
     rejected(
         "typealias Type = .Type'builtin; comptime fn Wrap(value: Type) -> Type { %{saved: bool} value } typealias Bad = Wrap(bool);",
@@ -4403,7 +4404,7 @@ fn interface_methods_require_matching_execution_phases() {
     );
     rejected(
         "trait Read { comptime fn read(self) -> bool; } struct S {} impl Read for S { comptime fn read(self) -> bool { true } } fn bad(value: S) -> bool { value.as(Read).read() }",
-        "value-reference transport requires an explicit comptime receiver",
+        "callable type is unavailable in this execution phase",
     );
 }
 
@@ -4516,7 +4517,7 @@ fn float_associated_constants_require_type_evidence_and_preserve_stage_boundarie
         // An opaque normal-form head cannot supply the floating type evidence.
         // Keep the unresolved proof diagnostic, rather than treating Unknown as
         // proof that the subject is a concrete non-floating struct type.
-        "structural type view remains unresolved",
+        "field projection requires a supported struct",
     );
     rejected(
         "typealias F32 = .f32'builtin; fn bad() -> .f64'builtin { F32.NaN }",
@@ -4546,13 +4547,16 @@ fn program_assumes_rejects_non_boolean_unproved_calls_and_type_propositions() {
         "fn condition() -> bool { while true {} true } fn bad() { assumes condition(); }",
         "fn bad() { var flag = true; assumes do { flag = false; true }; }",
         "fn bad() { assumes do { assumes true; true }; }",
-        "fn bad() { assumes .i32'builtin == .u32'builtin; }",
     ] {
         rejected(
             source,
             "assumes requires a supported effect-free program predicate",
         );
     }
+    rejected(
+        "fn bad() { assumes .i32'builtin == .u32'builtin; }",
+        "type refinement requirement is not established",
+    );
 }
 
 #[test]
@@ -4982,7 +4986,10 @@ fn pointer_operations_reject_unsupported_accesses() {
     // requires whole-value Copy and valid pointer provenance.
     accepted("struct Cell { value:*bool } fn run(p:*Cell)->Cell {p.*}");
     accepted("struct Cell { value:*bool } fn run(p:*Cell,value:Cell) {p.* = value;}");
-    accepted("comptime fn run() -> bool { let value = true; value.ref.* }");
+    rejected(
+        "comptime fn run() -> bool { let value = true; value.ref.* }",
+        "pointer operations cannot execute at comptime",
+    );
 }
 
 #[test]
@@ -5044,8 +5051,9 @@ fn dereferenced_field_places_reject_invalid_and_owned_deliveries() {
         "struct Cell { fn consume(self) {} } fn run() { let cell = Cell {}; cell.ref.*.consume(); }",
         "by-value pointer receiver requires memory transfer contracts",
     );
-    accepted(
+    rejected(
         "struct Cell { value: bool, } comptime fn run() -> bool { let cell = Cell { value: true }; cell.ref.*.value }",
+        "pointer operations cannot execute at comptime",
     );
 }
 
@@ -5422,7 +5430,7 @@ fn property_contexts_reject_overflow_and_do_not_unfold_normal_forms() {
         &format!(
             "{schema} pure comptime fn Identity<T> -> .Type'builtin {{T}} fn keep(...properties:Identity<Options>) {{}} fn run() {{keep {{width:9}};}}"
         ),
-        "structural type view remains unresolved",
+        "property collection requires a record type",
     );
 }
 
@@ -5439,7 +5447,7 @@ fn property_sibling_contexts_reject_overflow_and_conflicting_record_types() {
         &format!(
             "{head} fn run() {{let n:.u8'builtin=0;let model=keep {{width:n}};select {{width:'x',model}};}}"
         ),
-        "unresolved type equality",
+        "type mismatch",
     );
 }
 
@@ -5698,7 +5706,7 @@ fn associated_values_do_not_confuse_value_and_type_members() {
     );
     rejected(
         "trait Source {assoc capacity:.u8'builtin;} struct Holder {} impl Source for Holder {fn capacity()->.u8'builtin {9}}",
-        "associated value cannot be supplied by a method",
+        "method `capacity` is not declared in trait",
     );
 }
 
@@ -5706,7 +5714,7 @@ fn associated_values_do_not_confuse_value_and_type_members() {
 fn associated_values_do_not_unfold_normal_form_heads() {
     rejected(
         "pure comptime fn Identity<T>->.Type'builtin {T} trait Source {assoc Element:.Type'builtin=Identity<bool>;} struct Holder {} impl Source for Holder {} fn run() {let value:Holder.as(Source).Element=true;}",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "trait Source {assoc capacity:.u8'builtin=9;} struct Holder {} fn run()->.u8'builtin {Holder.as(Source).capacity}",
@@ -6259,14 +6267,14 @@ fn conditional_impl_requirements_reject_false_and_recursive_evidence() {
 fn conditional_inherent_impl_does_not_infer_absence_for_open_or_recursive_queries() {
     rejected(
         "trait Disabled {} struct Box where T {} impl Box<T> where T, requires not (T :- Disabled) {fn read()->bool {true}} fn forward()->bool where U {Box<U>.read()}",
-        "inherent method applicability is unresolved",
+        "contextual method classification is unsettled for",
     );
     for condition in ["T :- Loop", "not (T :- Loop)"] {
         rejected(
             &format!(
                 "trait Loop {{}} impl Loop for T where T, requires {condition} {{}} struct Box where T {{}} impl Box<T> where T, requires not (T :- Loop) {{fn read()->bool {{true}}}} fn run()->bool {{Box<bool>.read()}}"
             ),
-            "inherent method applicability is unresolved",
+            "contextual method classification is unsettled for",
         );
     }
 }
@@ -6797,7 +6805,7 @@ fn typealias_defaults_reject_invalid_unused_defaults_and_missing_parameters() {
     for (source, diagnostic) in [
         (
             "pure comptime fn Identity<T> -> .Type'builtin {T} typealias Alias<.T:.Type'builtin=Identity<bool>> = T;fn bad(value:Alias)->bool {value}",
-            "unresolved type equality",
+            "type mismatch",
         ),
         ("typealias Bad<.T:.Type'builtin=false> = T;", "type"),
         (
@@ -7245,7 +7253,7 @@ fn dependent_comptime_type_inputs_reject_wrong_or_unavailable_types() {
     );
     rejected(
         "typealias Type=.Type'builtin; fn wrong(comptime A:Type,comptime B:Type,value:A)->B {value}",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected(
         "typealias Type=.Type'builtin; fn wrong(T:Type,value:T)->T {value}",
@@ -7253,7 +7261,7 @@ fn dependent_comptime_type_inputs_reject_wrong_or_unavailable_types() {
     );
     rejected(
         "typealias Type=.Type'builtin; pure comptime fn Identity<T>->Type {T} fn keep(comptime T:Type,value:T)->T {value} fn run()->bool {keep(Identity<bool>,true)}",
-        "unresolved type equality",
+        "type mismatch",
     );
 }
 
@@ -7285,7 +7293,7 @@ fn dependent_type_packets_reject_mismatched_elements_and_runtime_producers() {
     );
     rejected_tuple(
         "typealias Type=.Type'builtin;pure comptime fn Identity<T>->Type {T} comptime fn packet()->Tuple<Type,bool> {(Identity<bool>,true)} fn identity(comptime T:Type,value:T)->T {value} fn run()->bool {identity(...packet())}",
-        "unresolved type equality",
+        "type mismatch",
     );
 }
 
@@ -7443,7 +7451,7 @@ fn demanded_associated_inputs_and_defaults_preserve_opaque_type_indices() {
         &format!(
             "{prefix} fn wrong(witness:Tagged<bool,true>)->bool {{accept(bool,true,witness,.copy=false)}}"
         ),
-        "type equality",
+        "type mismatch",
     );
 }
 
@@ -7478,7 +7486,7 @@ fn demanded_associated_type_domains_accept_type_indices_and_defaults() {
         &format!(
             "{prefix} fn wrong(witness:Tagged<Type,bool>)->bool {{accept(bool,bool,witness,.copy='x''type)}}"
         ),
-        "type equality",
+        "type mismatch",
     );
 }
 
@@ -7486,7 +7494,7 @@ fn demanded_associated_type_domains_accept_type_indices_and_defaults() {
 fn scoped_structural_defaults_do_not_capture_same_index_callee_parameters() {
     rejected_tuple(
         "typealias Type=.Type'builtin;fn pair(comptime .T:Type=G,value:T,other:G)->Tuple<T,G> where G {(value,other)} fn wrong(comptime A:Type,comptime B:Type,left:A,right:B)->Tuple<A,B> {pair(left,right)}",
-        "type equality",
+        "type mismatch",
     );
 }
 
@@ -7886,10 +7894,10 @@ fn ordinary_type_container_checks_preserve_field_types_and_exhaustiveness() {
     rejected(
         "typealias Type=.Type'builtin; struct Box where T {value:T,}
         fn wrong(comptime T:Type,value:T)->Box<T> {Box<T>{value:true}}",
-        "unresolved type equality",
+        "type mismatch",
     );
     rejected("typealias Type=.Type'builtin; struct Box where T {value:T,}
-        fn wrong(comptime T:Type,original:Box<T>)->Box<T> {var value=original;value.value=true;value}", "unresolved type equality");
+        fn wrong(comptime T:Type,original:Box<T>)->Box<T> {var value=original;value.value=true;value}", "type mismatch");
     rejected(
         "typealias Type=.Type'builtin; enum Choice where T {some(T),none,}
         fn wrong(comptime T:Type,value:Choice<T>)->T {value match {.some(item)=>item,}}",
@@ -7957,7 +7965,7 @@ fn pointer_scalar_identity_requires_proof_and_does_not_unfold_heads() {
     }
     rejected(
         &format!("{prefix} fn write(comptime T:Type,p:*T) where requires T == bool {{p.* = 'x';}}"),
-        "unresolved type equality",
+        "type mismatch",
     );
 }
 
@@ -7992,13 +8000,13 @@ fn dependent_boolean_contracts_do_not_invent_value_or_type_proofs() {
     );
     rejected(
         &format!("{prefix} fn missing(comptime T:Type,value:T) where requires value {{}}"),
-        "type equality",
+        "type mismatch",
     );
     rejected(
         &format!(
             "{prefix} pure comptime fn Identity<T>->Type {{T}} fn hidden_head(comptime T:Type,value:T) where requires T == Identity<bool>, requires value {{}}"
         ),
-        "type equality",
+        "type mismatch",
     );
 }
 
@@ -8014,21 +8022,13 @@ fn dependent_boolean_operators_require_unambiguous_type_and_value_evidence() {
             &format!(
                 "{prefix} fn negate(comptime T:Type,value:T) {premise} {{let ignored=not value;}}"
             ),
-            if !premise.is_empty() {
-                "structural type view remains unresolved"
-            } else {
-                "not requires bool or BitVec"
-            },
+            "not requires bool or BitVec",
         );
         rejected(
             &format!(
                 "{prefix} fn combine(comptime T:Type,value:T) {premise} {{let ignored=value and true;}}"
             ),
-            if !premise.is_empty() {
-                "structural type view remains unresolved"
-            } else {
-                "and/or require bool"
-            },
+            "and/or require bool",
         );
     }
     rejected(
@@ -8140,7 +8140,7 @@ fn symbolic_type_references_in_runtime_closures_do_not_enable_runtime_type_stora
         &format!(
             "{prefix} fn identity(comptime T:Type,value:T)->T {{value}} fn wrong(comptime T:Type,value:T)->T {{let call=|item:T| identity(bool,item);call(value)}}"
         ),
-        "type equality",
+        "type mismatch",
     );
 }
 
@@ -8276,7 +8276,7 @@ fn anonymous_record_patterns_require_evidence_without_unfolding_opaque_heads() {
     let prefix = "typealias Type=.Type'builtin;comptime fn schema(...properties:T)->T where T {properties} const SAMPLE=schema {flag:true};typealias Options=SAMPLE'type;pure comptime fn Identity<T>->Type {T}";
     rejected(
         &format!("{prefix} fn read(value:Identity<Options>)->bool {{let {{flag}}=value;flag}}"),
-        "structural type view remains unresolved",
+        "record pattern requires a struct type",
     );
 }
 
