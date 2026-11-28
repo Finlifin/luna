@@ -1,5 +1,6 @@
 //! Select an interface member before choosing its execution/delivery mechanism.
 use super::*;
+use crate::invocation_contracts::{formation_capability_is_closed, formation_predicate_is_closed};
 use comptime_compiler::methods::{Method, View};
 
 type Key = (InterfaceInstance, Term, DeclarationId);
@@ -76,10 +77,14 @@ impl Interpreter<'_> {
                 return Err(self.failure(ErrorKind::Unsupported, Some(source)));
             }
             for requirement in &contract.requirements {
-                self.check_type_contract(requirement, source)?;
+                if formation_predicate_is_closed(requirement) {
+                    self.check_type_contract(requirement, source)?;
+                }
             }
             for capability in &contract.capabilities {
-                self.check_capability_contract(capability, source)?;
+                if formation_capability_is_closed(capability) {
+                    self.check_capability_contract(capability, source)?;
+                }
             }
             return Ok(());
         }
@@ -154,13 +159,17 @@ impl Interpreter<'_> {
             let bound = self.query_admission(Some(source), |_, fuel| {
                 Ok(inputs.instantiate_requirement(capability, fuel)?)
             })?;
-            self.check_capability_contract(&bound, source)?;
+            if formation_capability_is_closed(&bound) {
+                self.check_capability_contract(&bound, source)?;
+            }
         }
         for requirement in &contract.requirements {
             let predicate = self.query_admission(Some(source), |_, fuel| {
                 Ok(inputs.instantiate_predicate(requirement, fuel)?)
             })?;
-            self.check_type_contract(&predicate, source)?;
+            if formation_predicate_is_closed(&predicate) {
+                self.check_type_contract(&predicate, source)?;
+            }
         }
         let selected_subject = self.selected_type_view(subject, Some(source))?;
         let selected_arguments = interface_arguments

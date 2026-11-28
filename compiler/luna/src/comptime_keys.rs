@@ -5,7 +5,7 @@ use comptime_executor::{Context, Error, KeyProtocol};
 use comptime_interpretor::{Budget, Interpreter, Value};
 use elaboration::{
     key_protocols::{Operation, Selected},
-    materialization::{ClosedDeclarations, DeclarationSnapshot},
+    materialization::{ClosedDeclarations, DeclarationSnapshot, DeclarationSource},
     ptc,
 };
 use intrinsic::LangItems;
@@ -81,30 +81,39 @@ impl Protocol {
         budget: ptc::Budget,
     ) -> Result<Self, String> {
         let mut remaining = budget.steps;
-        remaining = remaining.checked_sub(1).ok_or_else(|| {
-            format!(
-                "key source retention budget exhausted: {:?}",
-                nir::copy_budget::CopyBudgetExhausted::Steps
-            )
-        })?;
-        let mut seed_decls = Vec::new();
-        for item in [intrinsic::LangItem::Eq, intrinsic::LangItem::Hash] {
-            if let Some(intrinsic::LangItemDef::UserDef(id)) = items.get(item) {
-                seed_decls.push(id);
+        let source = if subject_involves_type(package, subject) {
+            DeclarationSource::Borrowed(package)
+                .retain_declarations(&mut remaining)
+                .map_err(|error| format!("key source retention budget exhausted: {error:?}"))?
+        } else {
+            remaining = remaining.checked_sub(1).ok_or_else(|| {
+                format!(
+                    "key source retention budget exhausted: {:?}",
+                    nir::copy_budget::CopyBudgetExhausted::Steps
+                )
+            })?;
+            let mut seed_decls = Vec::new();
+            for item in [intrinsic::LangItem::Eq, intrinsic::LangItem::Hash] {
+                if let Some(intrinsic::LangItemDef::UserDef(id)) = items.get(item) {
+                    seed_decls.push(id);
+                }
             }
-        }
-        let seeds = nir::reachable::Seeds {
-            declarations: &seed_decls,
-            runtime_ids: &[],
-            terms: &[subject],
-            expressions: &[],
-            include_package_zero: false,
-            programs: None,
+            let seeds = nir::reachable::Seeds {
+                declarations: &seed_decls,
+                runtime_ids: &[],
+                terms: &[subject],
+                expressions: &[],
+                include_package_zero: false,
+                programs: None,
+            };
+            let pruned = nir::copy_budget::clone_reachable_declaration_source(
+                package,
+                &seeds,
+                &mut remaining,
+            )
+            .map_err(|error| format!("key source retention budget exhausted: {error:?}"))?;
+            DeclarationSnapshot::new(Arc::new(pruned))
         };
-        let pruned =
-            nir::copy_budget::clone_reachable_declaration_source(package, &seeds, &mut remaining)
-                .map_err(|error| format!("key source retention budget exhausted: {error:?}"))?;
-        let source = DeclarationSnapshot::new(Arc::new(pruned));
         Self::prepare_in_source_metered(source, items, subject, budget, &mut remaining)
     }
 
@@ -429,6 +438,50 @@ impl Protocol {
             ))
         }
     }
+}
+
+fn subject_involves_type(package: &Package, subject: &Term) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pending = vec![subject];
+    while let Some(root) = pending.pop() {
+        for term in root.structural_terms() {
+            match term {
+                Term::Primitive(nir::Primitive::Type) => return true,
+                Term::Nominal { declaration, .. } if visited.insert(*declaration) => {
+                    if let Some(s) = package
+                        .structs
+                        .iter()
+                        .find(|s| s.declaration == *declaration)
+                    {
+                        for (_, ty) in &s.fields {
+                            pending.push(ty);
+                        }
+                    } else if let Some(e) =
+                        package.enums.iter().find(|e| e.declaration == *declaration)
+                    {
+                        for variant in &e.variants {
+                            for ty in &variant.fields {
+                                pending.push(ty);
+                            }
+                        }
+                    } else if let Some(n) = package
+                        .newtypes
+                        .iter()
+                        .find(|n| n.declaration == *declaration)
+                    {
+                        pending.push(&n.representation);
+                    }
+                }
+                Term::NormalForm { head, .. } if visited.insert(*head) => {
+                    if let Some(result) = package.normal_form_results.get(head) {
+                        pending.push(result);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 impl std::fmt::Display for Protocol {
