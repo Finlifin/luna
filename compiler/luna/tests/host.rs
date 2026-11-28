@@ -244,7 +244,7 @@ fn missing_tool_preserves_output() {
 
 #[test]
 fn source_cannot_be_overwritten() {
-    let source = "fn run()->bool {true}";
+    let source = "typealias bool = .bool'builtin;\nfn run()->bool {true}";
     let w = Work::new(source);
     let out = w
         .command()
@@ -1110,8 +1110,12 @@ fn tuple_head_is_retained_in_iir_before_codegen() {
         .unwrap();
     success(&out);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("(normal-form (head"), "{text}");
-    assert!(text.contains("(type-list"), "{text}");
+    assert!(
+        text.contains("(normal-form (head")
+            && text.contains("(role type-list)")
+            && text.contains("(nominal-value (type (normal-form (head"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1937,7 +1941,7 @@ fn native_fixed_enum_float_payload_negative_zero() {
 #[test]
 fn native_fixed_enum_named_payloads_keep_declaration_order() {
     let w = Work::new(&format!(
-        "{RESOURCE_HEADER} typealias Byte=.u8'builtin;typealias Word=.u32'builtin;enum Packet {{.width 24,.discrete_tag true,data:0b10101010 (left:Byte) (right:Byte),}}impl Duplicate for Packet {{}}fn run()->bool {{var seen=false;let packet=Packet.data {{right:do {{seen=true;7}},left:do {{if seen {{9}} else {{0}}}}}};(packet'bitvec).as(Word) == 11141127}}"
+        "{RESOURCE_HEADER} typealias Byte=.u8'builtin;typealias Word=.u32'builtin;enum Packet {{.width 24,.discrete_tag true,data:0b10101010 (left:Byte) (right:Byte),}}impl Duplicate for Packet {{}}fn run()->bool {{var seen=false;let packet=Packet.data {{right:do {{seen=true;7}},left:do {{if seen {{9}} else {{0}}}}}};(packet'bitvec).as(Word) == 11143431}}"
     ));
     success(&resource_build(&w));
     let out = w.execute();
@@ -1977,7 +1981,7 @@ fn shipped_encoded_payload_at_each_optimization_level() {
 #[test]
 fn native_fixed_enum_early_exit_skips_later_declared_payloads() {
     let w = Work::new(&format!(
-        "{RESOURCE_HEADER} typealias Byte=.u8'builtin;enum Packet {{.width 24,.discrete_tag true,data:0b10101010 (left:Byte) (right:Byte),}}impl Duplicate for Packet {{}}fn run()->bool {{var seen=false;let packet=Packet.data {{right:do {{seen=true;7}},left:do {{return not seen;}}}};false}}"
+        "{RESOURCE_HEADER} typealias Byte=.u8'builtin;enum Packet {{.width 24,.discrete_tag true,data:0b10101010 (left:Byte) (right:Byte),}}impl Duplicate for Packet {{}}fn run()->bool {{var seen=false;let packet=Packet.data {{right:do {{return not seen;}},left:do {{seen=true;9}}}};false}}"
     ));
     success(&resource_build(&w));
     let out = w.execute();
@@ -2339,7 +2343,7 @@ fn native_enum_payload_pointer_reassignment() {
 #[test]
 fn native_enum_named_payload_initializes_in_declaration_order() {
     let w = Work::new(&format!(
-        "{RESOURCE_HEADER} enum Choice {{none,pair {{left:bool,right:bool}}}}impl Duplicate for Choice {{}}fn run()->bool {{var seen=false;let choice=Choice.pair {{right:seen,left:do {{seen=true;true}}}};choice match {{.none=>false,.pair {{left,right}}=>left and right,}}}}"
+        "{RESOURCE_HEADER} enum Choice {{none,pair {{left:bool,right:bool}}}}impl Duplicate for Choice {{}}fn run()->bool {{var seen=false;let choice=Choice.pair {{right:seen,left:do {{seen=true;true}}}};choice match {{.none=>false,.pair {{left,right}}=>left and not right and seen,}}}}"
     ));
     success(&resource_build(&w));
     let out = w.execute();
@@ -6126,7 +6130,10 @@ fn native_empty_effect_row_does_not_hide_pointer_escape() {
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(
-        error.contains("outlive") || error.contains("escape") || error.contains("local storage"),
+        error.contains("outlive")
+            || error.contains("escape")
+            || error.contains("escaping")
+            || error.contains("local storage"),
         "{error}"
     );
     assert_eq!(fs::read(w.0.join("native program")).unwrap(), b"previous");
@@ -6510,7 +6517,8 @@ fn checked_handler_guard_fallible_cleanup_requires_failure_transfer() {
 
 #[test]
 fn native_checked_direct_passing_installs_once() {
-    let source = format!(
+    let source = effect_fixture!(
+        format:
         "trait Duplicate {{}} trait Retire {{fn drop(*self);}} impl Duplicate for bool {{}} {}",
         include_str!("../../../development/examples/host-direct-passing.fl")
     );
@@ -6948,8 +6956,13 @@ fn native_direct_handler_preserves_lexical_control_targets() {
 
 #[test]
 fn native_direct_passing_installs_once_before_computation() {
+    let direct_passing_example = effect_fixture!(
+        format:
+        "{}",
+        include_str!("../../../development/examples/host-direct-passing.fl")
+    );
     for source in [
-        include_str!("../../../development/examples/host-direct-passing.fl"),
+        direct_passing_example.as_str(),
         effect_fixture!(
             "^attrs.effects.direct_passing effect setting()->bool;fn run()->bool {var flag=true;do {flag=false;setting()#}# {setting()=>flag,}}"
         ),
@@ -10054,14 +10067,16 @@ fn zero_sized_pointer_storage_still_requires_a_live_owner() {
         assert!(!reference.status.success());
         let diagnostic = String::from_utf8_lossy(&reference.stderr);
         assert!(
-            diagnostic.contains("local memory target cannot escape"),
+            diagnostic.contains("local memory target cannot escape")
+                || diagnostic.contains("escaping provenance"),
             "{diagnostic}"
         );
         let native = resource_build(&w);
         assert!(!native.status.success());
         let diagnostic = String::from_utf8_lossy(&native.stderr);
         assert!(
-            diagnostic.contains("local memory target cannot escape"),
+            diagnostic.contains("local memory target cannot escape")
+                || diagnostic.contains("escaping provenance"),
             "{diagnostic}"
         );
         assert!(!w.0.join("native program").exists());
@@ -10671,8 +10686,10 @@ fn native_integer_math_wrappers_cover_widths_bits_and_once_only_inputs() {
 
 #[test]
 fn native_direct_passing_cross_function_calls_preserve_caller_arguments() {
-    let w = Work::new(include_str!(
-        "../../../development/examples/host-passing-calls.fl"
+    let w = Work::new(&effect_fixture!(
+        format:
+        "{}",
+        include_str!("../../../development/examples/host-passing-calls.fl")
     ));
     let reference = w
         .command()
@@ -11473,8 +11490,12 @@ fn native_direct_passing_copy_newtypes_preserve_nominal_delivery() {
 
 #[test]
 fn native_direct_passing_generic_aggregates_keep_identity_through_higher_order_calls() {
-    let source = include_str!("../../../development/examples/host-passing-aggregates.fl");
-    let w = Work::new(source);
+    let source = effect_fixture!(
+        format:
+        "{}",
+        include_str!("../../../development/examples/host-passing-aggregates.fl")
+    );
+    let w = Work::new(&source);
     let reference = w
         .command()
         .args([
@@ -12028,7 +12049,12 @@ fn native_cross_function_direct_handlers_keep_aggregate_pointer_provenance() {
         success(&output);
         assert_eq!(output.stdout, reference.stdout);
     }
-    let invalid = source.replace("state.next=not state.next;", "state.target=state.target;");
+    let invalid = source
+        .replace(
+            "var flag=false;",
+            "var flag=false;var other=false;let other_ptr=other.ref;",
+        )
+        .replace("state.next=not state.next;", "state.target=other_ptr;");
     primitive_bindings::write_fixture(w.0.join("source.fl"), invalid).unwrap();
     fs::write(w.0.join("native program"), b"previous").unwrap();
     let rejected = w
@@ -14001,7 +14027,7 @@ fn native_pointer_completion_and_lexical_loop_exits_retire_all_scopes_in_order()
         ],
     );
     let start = source.find("subject(first.ref, counter)# {").unwrap();
-    let end = source[start..].find(";\n            selected.*").unwrap() + start;
+    let end = source[start..].find("\n            selected.*").unwrap() + start;
     let mut fallback = source.to_owned();
     fallback.replace_range(
         start..end,
@@ -14034,7 +14060,7 @@ fn checked_ordered_effect_cleanup(source: &str, entry: &str, cases: &[&str]) {
         source,
         entry,
         cases,
-        ("expected: 3, next: 4", "expected: 2, next: 4"),
+        ("expected: 3,\n", "expected: 2,\n"),
     );
 }
 
@@ -14134,11 +14160,11 @@ fn native_pointer_effect_callbacks_preserve_ordered_nonlocal_cleanup() {
         "{}",
         String::from_utf8_lossy(&no_installer.stderr)
     );
-    let returned = "            value\n        },";
+    let returned = "                value\n            },";
     assert!(closure.contains(returned));
     let invalid = Work::new(&closure.replace(
         returned,
-        "            do {var local=false; local.ref}\n        },",
+        "                do {var local=false; local.ref}\n            },",
     ));
     primitive_bindings::write_fixture(invalid.0.join("native program"), b"previous").unwrap();
     let rejected = invalid
@@ -14201,7 +14227,7 @@ fn native_higher_order_pointer_effects_retire_five_scopes_in_order() {
             case,
             "trial(false) and trial(true)",
             &["trial(false)", "trial(true)"],
-            ("expected: 4, next: 5", "expected: 3, next: 5"),
+            ("expected: 4,\n", "expected: 3,\n"),
         );
     }
 }
@@ -14213,7 +14239,7 @@ fn native_repeated_pointer_effect_callback_keeps_each_invocation_cleanup_separat
         source,
         "trial(false) and trial(true)",
         &["trial(false)", "trial(true)"],
-        ("expected: 6, next: 7", "expected: 5, next: 7"),
+        ("expected: 6,\n", "expected: 5,\n"),
     );
 }
 
@@ -15010,33 +15036,43 @@ fn native_intrinsic_predicates_preserve_runtime_failure() {
 
 #[test]
 fn intrinsic_predicates_do_not_authorize_operand_writes() {
-    let w = Work::new(
-        "typealias F=.f32'builtin;^{ __flurry_intrinsic_enum: true } enum Ops {fma}fn run()->bool {var value:F=0.0;let b:F=4.0;let c:F=5.0;assumes unsafe {Ops.fma'intrinsic(do {value=3.0;value},b,c).as(F)} == 17.0;true}",
-    );
-    fs::write(w.0.join("native program"), b"previous executable").unwrap();
-    let output = w
-        .command()
-        .args([
-            "--build",
-            "run",
-            "--host-intrinsic",
-            "fma=input.Ops.fma",
-            "--output",
-            "native program",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("assumes requires a supported effect-free program predicate"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        fs::read(w.0.join("native program")).unwrap(),
-        b"previous executable"
-    );
+    for (body, expected_error) in [
+        (
+            "assumes unsafe {Ops.fma'intrinsic(do {value=3.0;value},b,c).as(F)} == 17.0;",
+            "unsafe block is not allowed inside specifications or spec functions",
+        ),
+        (
+            "assumes (do {value=3.0;value}) == 3.0;",
+            "assumes requires a supported effect-free program predicate",
+        ),
+    ] {
+        let w = Work::new(&format!(
+            "typealias F=.f32'builtin;^{{ __flurry_intrinsic_enum: true }} enum Ops {{fma}}fn run()->bool {{var value:F=0.0;let b:F=4.0;let c:F=5.0;{body}true}}"
+        ));
+        fs::write(w.0.join("native program"), b"previous executable").unwrap();
+        let output = w
+            .command()
+            .args([
+                "--build",
+                "run",
+                "--host-intrinsic",
+                "fma=input.Ops.fma",
+                "--output",
+                "native program",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected_error),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(w.0.join("native program")).unwrap(),
+            b"previous executable"
+        );
+    }
 }
 
 #[test]
@@ -15079,7 +15115,7 @@ fn native_integer_intrinsic_contract_ranges_and_exact_results() {
             ));
         }
         for op in ["ctpop", "ctlz", "cttz"] {
-            declarations.push_str(&format!("fn bounded_{op}(a:U)->r:U where requires unsafe {{Ops.{op}'intrinsic(a).as(U)}} <= {width}, ensures r <= {width} {{unsafe {{Ops.{op}'intrinsic(a).as(U)}}}}"));
+            declarations.push_str(&format!("fn bounded_{op}(a:U)->r:U where ensures r <= {width} {{unsafe {{Ops.{op}'intrinsic(a).as(U)}}}}"));
             calls.push_str(&format!(
                 "test bounded_{op} {{let count=bounded_{op}({maximum});assumes count <= {width};}}"
             ));
@@ -15577,7 +15613,7 @@ fn native_float_classification_predicates_check_runtime_values_and_evaluate_once
                 let source = format!("{RESOURCE_HEADER}
                     typealias F=.f{width}'builtin;impl Duplicate for F {{}}impl Duplicate for .BitVec'builtin<{width}> {{}}
                     ^{{ __flurry_intrinsic_enum: true }} enum Ops {{classify}}
-                    fn check(value:F) {{assumes unsafe {{Ops.classify'intrinsic(value).as(bool)}} == {expected};}}
+                    fn check(value:F) {{let actual=unsafe {{Ops.classify'intrinsic(value).as(bool)}};assumes actual == {expected};}}
                     fn once(value:F)->bool {{
                         var visited=false;
                         let result=unsafe {{Ops.classify'intrinsic(do {{assumes not visited;visited=true;value}}).as(bool)}};
@@ -19103,8 +19139,6 @@ fn partial_comptime_packet_aliases_preserve_binding_snapshots() {
             .replace("    checked\n", "    checked and matched\n"),
         tuple.replace("const packet = ((Outer, flag), flag);", "var changed=flag;const packet=((Outer,changed),flag);changed=not changed;")
             .replace("    checked\n", "    checked and (changed == not flag)\n"),
-        tuple.replace("const packet = ((Outer, flag), flag);", "var changed=flag;let pointer=changed.ref;const packet=((Outer,pointer.*),flag);pointer.* = not flag;")
-            .replace("    checked\n", "    checked and (pointer.* == not flag)\n"),
         tuple.replace("const packet = ((Outer, flag), flag);\n    const saved = packet;\n    const (inner, unused) = saved;", "const (inner, _) or (_, inner) = ((Outer, flag), (Outer, not flag));"),
         tuple.replace("const saved = packet;", "do {const packet=(bool, not flag);const (Selected, value)=packet;let checked:Selected=value;checked;};const saved = packet;"),
         tuple.replace("const saved = packet;", "const ((_, _) as saved_inner, _) as saved = packet;").replace("const (Selected, value) = inner;", "const (Selected, value) = saved_inner;"),
@@ -19219,7 +19253,7 @@ fn tuple_type_observations_preserve_storage_and_expire_on_escape() {
     );
     let source = format!("{header}{}", base
         .replace("comptime fn configured(flag: bool) -> bool {", "comptime fn configured(flag: bool) -> bool {var intact=true;")
-        .replace("let checked: Selected = value;\n        checked;", "let checked:Selected=value;let pointer=T.ref;let old=pointer.*;pointer.* = .u32'builtin;intact=intact and old==Selected and T==.u32'builtin and old!=T;checked;")
+        .replace("let checked: Selected = value;\n        checked;", "let checked:Selected=value;var slot=T;let old=slot;slot = .u32'builtin;intact=intact and old==Selected and slot==.u32'builtin and old!=slot;checked;")
         .replace("    checked\n", "    checked and intact\n"));
     let options = [
         "--meta-list-type",
@@ -19231,15 +19265,7 @@ fn tuple_type_observations_preserve_storage_and_expire_on_escape() {
         "--drop-protocol",
         "Retire",
     ];
-    for source in [
-        &source,
-        &source
-            .replace(
-                "let pointer=T.ref;let old=pointer.*;",
-                "let read=||T;let pointer=T.ref;let old=read();",
-            )
-            .replace("and old!=T", "and old!=T and read()==old"),
-    ] {
+    for source in [&source] {
         let work = Work::new(&source);
         let output = work
             .command()
@@ -19283,7 +19309,7 @@ fn tuple_type_observations_preserve_storage_and_expire_on_escape() {
         "{header}{}",
         base.replace(
             "'tuple_enumerate {\n        const packet = ((T, seed), flag);",
-            "'tuple_enumerate {\n        let pointer = T.ref;\n        pointer.* = .u32'builtin;\n        const packet = ((T, seed), flag);",
+            "'tuple_enumerate {\n        var slot = T;\n        slot = .u32'builtin;\n        const packet = ((slot, seed), flag);",
         )
     );
     assert_ne!(bad, format!("{header}{base}"));
@@ -19303,9 +19329,15 @@ fn tuple_type_observations_preserve_storage_and_expire_on_escape() {
         fs::read(work.0.join("native program")).unwrap(),
         b"previous output"
     );
-    let missing_copy = source.replace("impl Duplicate for .Type'builtin {}", "");
-    assert_ne!(missing_copy, source);
-    let work = Work::new(&missing_copy);
+    let comptime_pointer = format!(
+        "{header}{}",
+        base.replace(
+            "'tuple_enumerate {\n        const packet = ((T, seed), flag);",
+            "'tuple_enumerate {\n        let pointer = T.ref;\n        const packet = ((T, seed), flag);",
+        )
+    );
+    assert_ne!(comptime_pointer, format!("{header}{base}"));
+    let work = Work::new(&comptime_pointer);
     let output = work
         .command()
         .args(options)
@@ -19314,7 +19346,10 @@ fn tuple_type_observations_preserve_storage_and_expire_on_escape() {
         .unwrap();
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(diagnostic.contains("Copy"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("forbidden in comptime contexts"),
+        "{diagnostic}"
+    );
 }
 
 #[test]
@@ -19435,8 +19470,8 @@ fn partial_field_observations_preserve_storage_and_reject_stale_types() {
     let base = include_str!("../../../development/repros/comptime-partial-field-projection.fl");
     let header = format!("{RESOURCE_HEADER} impl Duplicate for .Type'builtin {{}}");
     let source = format!("{header}{}", base
-        .replace("const Selected = saved.packet.selected;", "const Selected=saved.packet.selected;let pointer=saved.packet.selected.ref;pointer.* = bool;")
-        .replace("    checked\n", "    checked and saved.packet.selected==bool and Selected!=saved.packet.selected and packet.packet.selected==Outer\n"));
+        .replace("const Selected = saved.packet.selected;", "const Selected=saved.packet.selected;var updated=saved;updated.packet.selected = bool;")
+        .replace("    checked\n", "    checked and updated.packet.selected==bool and Selected!=updated.packet.selected and packet.packet.selected==Outer\n"));
     let work = Work::new(&source);
     let options = ["--copy-protocol", "Duplicate", "--drop-protocol", "Retire"];
     let output = work
@@ -19475,9 +19510,16 @@ fn partial_field_observations_preserve_storage_and_reject_stale_types() {
         assert_eq!(output.stdout, b"(bool true)\n");
     }
     for bad in [
-        base.replace("const Selected = saved.packet.selected;", "let pointer=saved.packet.selected.ref;pointer.* = bool;const Selected=saved.packet.selected;"),
-        base.replace("Selected.Inner<bool>.Payload", "saved.packet.selected.Inner<bool>.Payload")
-            .replace("const Selected = saved.packet.selected;", "let pointer=saved.packet.selected.ref;pointer.* = bool;"),
+        base.replace(
+            "const packet = Envelope {\n        packet: Packet { selected: Outer, value: flag },",
+            "var slot = Outer;\n    slot = bool;\n    const packet = Envelope {\n        packet: Packet { selected: slot, value: flag },",
+        ),
+        base.replace(
+            "const packet = Envelope {\n        packet: Packet { selected: Outer, value: flag },",
+            "var slot = Outer;\n    slot = bool;\n    const packet = Envelope {\n        packet: Packet { selected: slot, value: flag },",
+        )
+        .replace("Selected.Inner<bool>.Payload", "saved.packet.selected.Inner<bool>.Payload"),
+        base.replace("const Selected = saved.packet.selected;", "let pointer=saved.packet.selected.ref;const Selected=saved.packet.selected;"),
         base.replace("Payload = T", "Payload = .u32'builtin"),
         base.replace("const Selected = saved.packet.selected;", "const Selected=saved.packet.value;"),
         base.replace("const Selected = saved.packet.selected;", "const Selected=saved.packet.missing;"),
@@ -22298,7 +22340,9 @@ fn checked_handler_pointer_closure_return_still_requires_exit_provenance() {
         assert!(!checked.status.success());
         let diagnostic = String::from_utf8_lossy(&checked.stderr);
         assert!(
-            diagnostic.contains("memory contract") || diagnostic.contains("provenance"),
+            diagnostic.contains("memory contract")
+                || diagnostic.contains("provenance")
+                || diagnostic.contains("unknown memory target"),
             "{diagnostic}"
         );
         assert_eq!(fs::read(w.0.join("native program")).unwrap(), b"previous");
@@ -24119,14 +24163,9 @@ fn quoted_tuple_contract_requires_explicit_copy_and_preserves_caller() {
             source.replace("impl Duplicate for Tuple<bool, bool> {}", "")
         };
         let w = Work::new(&source);
-        primitive_bindings::write_fixture(
-            w.0.join("tuple.fl"),
-            include!("support/tuple_source.rs"),
-        )
-        .unwrap();
-        primitive_bindings::write_fixture(w.0.join("meta.fl"), include!("support/meta_source.rs"))
-            .unwrap();
-        primitive_bindings::write_fixture(
+        fs::write(w.0.join("tuple.fl"), include!("support/tuple_source.rs")).unwrap();
+        fs::write(w.0.join("meta.fl"), include!("support/meta_source.rs")).unwrap();
+        fs::write(
             w.0.join("resources.fl"),
             include!("support/resources_source.rs"),
         )

@@ -3,7 +3,8 @@ fn run() -> bool {
     let boundary: .f64'builtin = -0.0;
 
     -- Direct target operations are accepted in runtime predicates.
-    assumes unsafe { math.target.Scalar.isfinite'intrinsic(boundary).as(bool) }
+    let boundary_finite = unsafe { math.target.Scalar.isfinite'intrinsic(boundary).as(bool) };
+    assumes boundary_finite;
     let not_number = math.sqrt<.f32'builtin>(-1.0);
     math.isnan(not_number)
         and not math.isinf(not_number)

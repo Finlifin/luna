@@ -44,7 +44,7 @@ fn trial(flag: bool) -> bool {
             if take {
                 consume(pair.first);
             }
-        }
+        };
         callback(flag);
 
         -- The remaining environment is cleaned here. The consumed field is
