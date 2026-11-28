@@ -230,18 +230,22 @@ fn cached_call_preparation_charges_all_input_protocols_and_retries() {
         .find(|f| f.name == "Choose")
         .unwrap()
         .declaration;
-    let mut remaining = 100_000;
+    let mut remaining = 1_000_000;
+    let preparation_budget = Budget {
+        steps: 1_000_000,
+        ..Budget::default()
+    };
     let mut call = Invocation::prepare_in_source_metered(
         source.clone(),
         &items,
         id,
         vec![],
         8,
-        Budget::default(),
+        preparation_budget,
         &mut remaining,
     )
     .unwrap();
-    let cost = 100_000 - remaining;
+    let cost = 1_000_000 - remaining;
     assert!(cost > 1);
     let mut insufficient = 1;
     assert!(
@@ -251,7 +255,7 @@ fn cached_call_preparation_charges_all_input_protocols_and_retries() {
             id,
             vec![],
             8,
-            Budget::default(),
+            preparation_budget,
             &mut insufficient
         )
         .is_err()

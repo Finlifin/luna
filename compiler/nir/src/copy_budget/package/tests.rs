@@ -677,3 +677,92 @@ fn capturing_attribute_worlds_retains_the_exact_publication_state() {
         Err(Error::Steps)
     );
 }
+
+#[test]
+fn clone_reachable_declaration_source_excludes_unrelated_sysroot_declarations() {
+    let target_id = id(1);
+    let helper_id = id(2);
+    let mut target = function();
+    target.declaration = target_id;
+    target.name = "target".into();
+    target.body = n::Expr {
+        source: n::SourceRange { start: 0, end: 1 },
+        ty: boolean(),
+        kind: n::ExprKind::Call {
+            callee: Box::new(n::Expr {
+                source: n::SourceRange { start: 0, end: 1 },
+                ty: Term::Function {
+                    parameters: vec![],
+                    result: Box::new(boolean()),
+                },
+                kind: n::ExprKind::Function(helper_id),
+            }),
+            arguments: vec![],
+            env_arguments: vec![],
+            parameter_bindings: vec![],
+        },
+    };
+    let mut helper = function();
+    helper.declaration = helper_id;
+    helper.name = "helper".into();
+
+    let mut functions = vec![target, helper];
+    let mut paths = std::collections::BTreeMap::new();
+    paths.insert(
+        target_id,
+        n::CanonicalDeclarationPath {
+            package: target_id.package,
+            modules: vec![],
+            name: "target".into(),
+        },
+    );
+    paths.insert(
+        helper_id,
+        n::CanonicalDeclarationPath {
+            package: helper_id.package,
+            modules: vec![],
+            name: "helper".into(),
+        },
+    );
+    for local in 100..600u32 {
+        let dead_id = DeclarationId { package: 1, local };
+        let mut dead = function();
+        dead.declaration = dead_id;
+        dead.name = format!("dead_{local}");
+        functions.push(dead);
+        paths.insert(
+            dead_id,
+            n::CanonicalDeclarationPath {
+                package: dead_id.package,
+                modules: vec![],
+                name: format!("dead_{local}"),
+            },
+        );
+    }
+    let package = n::Package {
+        declaration_paths: paths,
+        functions,
+        ..Default::default()
+    };
+
+    // Full-package cloning fails on small budgets due to the 500 unrelated declarations.
+    assert_eq!(
+        clone_declaration_source(&package, &mut 100),
+        Err(Error::Steps)
+    );
+
+    // Reachable cloning succeeds on the same small budget and retains target + helper.
+    let seeds = crate::reachable::Seeds {
+        declarations: &[target_id],
+        ..Default::default()
+    };
+    let mut fuel = 100;
+    let pruned = clone_reachable_declaration_source(&package, &seeds, &mut fuel).unwrap();
+    assert!(fuel > 0);
+    let retained_ids: std::collections::BTreeSet<_> =
+        pruned.functions.iter().map(|f| f.declaration).collect();
+    assert_eq!(
+        retained_ids,
+        std::collections::BTreeSet::from([target_id, helper_id])
+    );
+}

@@ -53,6 +53,18 @@ impl FormedNullaryNominals {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub fn retain_declarations(&self, keep: &BTreeSet<DeclarationId>) -> Self {
+        let mut filtered = BTreeMap::new();
+        for (&kind, ids) in self.0.iter() {
+            let retained: BTreeSet<_> =
+                ids.iter().copied().filter(|id| keep.contains(id)).collect();
+            if !retained.is_empty() {
+                filtered.insert(kind, retained);
+            }
+        }
+        Self(Arc::new(filtered))
+    }
 }
 
 impl fmt::Display for FormedNullaryNominals {

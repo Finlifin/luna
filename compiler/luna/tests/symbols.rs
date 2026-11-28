@@ -176,10 +176,12 @@ fn symbol_host_values_keep_type_and_budget_boundaries() {
             .unwrap(),
         Value::Symbol("ready".into())
     );
+    let probe = Interpreter::for_comptime(&package, Budget::default()).unwrap();
+    let construct_cost = Budget::default().steps - probe.remaining_steps();
     let mut limited = Interpreter::for_comptime(
         &package,
         Budget {
-            steps: 10,
+            steps: construct_cost + 10,
             ..Budget::default()
         },
     )
@@ -404,18 +406,22 @@ fn symbol_coverage_short_circuit_does_not_turn_unknown_calls_into_facts() {
 #[test]
 fn completed_symbol_constants_keep_coverage_through_code_generation() {
     let source = "typealias Symbol=.Symbol'builtin;
+        trait Splice {assoc RuntimeTarget:.Type'builtin;fn splice(comptime data:Self)->RuntimeTarget;}
+        impl Splice for Symbol {assoc RuntimeTarget:.Type'builtin=Symbol;fn splice(comptime data:Symbol)->Symbol {data}}
         const selected:Symbol=.ready;
         comptime fn build()-><input:Symbol|-bool> {
             '(input match {tag if tag==selected=>true,tag if tag!=selected=>false})
         }
         fn inspect(input:Symbol)->bool {~[input=input]<build()>}
         fn run()->bool {inspect(.ready) and not inspect(.other)}";
+    let package =
+        support::compile_with_bindings(source, &Default::default(), Some("Splice")).unwrap();
     assert_eq!(
-        luna::execution::interpret(&compile(source), "run", 100_000).unwrap(),
+        luna::execution::interpret(&package, "run", 100_000).unwrap(),
         Value::Bool(true)
     );
     let invalid = source.replace("tag if tag==selected=>true,", "");
-    assert!(compile_with_protocols(&invalid, &Default::default()).is_err());
+    assert!(support::compile_with_bindings(&invalid, &Default::default(), Some("Splice")).is_err());
 }
 
 #[test]

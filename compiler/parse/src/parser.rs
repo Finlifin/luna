@@ -208,7 +208,7 @@ impl<'a> Parser<'a> {
         f: F,
     ) -> Result<T, ParseError> {
         self.enter();
-        let result = f(self);
+        let result = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || f(self));
         self.exit();
         result
     }
@@ -226,7 +226,7 @@ impl<'a> Parser<'a> {
         }
 
         self.enter();
-        let result = f(self);
+        let result = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || f(self));
         self.exit();
         result
     }

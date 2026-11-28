@@ -1442,7 +1442,8 @@ fn substitute_forwarded_expression<'layout>(
             )?;
             return Ok(false);
         }
-        if let K::Match { value, arms } = &expr.kind
+        if staged
+            && let K::Match { value, arms } = &expr.kind
             && !values.is_empty()
             && let Ok(free) = nir::free_bindings::collect(value, fuel)
             && !free.is_empty()

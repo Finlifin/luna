@@ -336,7 +336,7 @@ impl Interpreter<'_> {
             Kind::Tuple(count) => {
                 let fields = self
                     .tuple_input_elements(expected)
-                    .ok_or_else(|| self.failure(ErrorKind::Type, Some(source)))?;
+                    .ok_or_else(|| self.failure(ErrorKind::TypeContractRejected, Some(source)))?;
                 if fields.len() != count {
                     return Err(self.failure(ErrorKind::Arity, Some(source)));
                 }

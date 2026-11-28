@@ -582,11 +582,11 @@ pub fn list_element_budgeted(
     let Term::NormalForm { head: identity, .. } = domain else {
         return Ok(None);
     };
+    *fuel = fuel
+        .checked_sub(1)
+        .ok_or(crate::NominalAdmissionError::Budget)?;
     let mut found = None;
     for head in &package.normal_forms {
-        *fuel = fuel
-            .checked_sub(1)
-            .ok_or(crate::NominalAdmissionError::Budget)?;
         if head.declaration == *identity {
             if found.is_some() {
                 return Err("ambiguous collection layout evidence".into());
@@ -1055,26 +1055,20 @@ pub fn query_value_fields(
         variant,
         fuel,
         &|id, fuel| {
+            *fuel = fuel
+                .checked_sub(1)
+                .ok_or(crate::NominalAdmissionError::Budget)?;
             for definition in &package.enums {
-                *fuel = fuel
-                    .checked_sub(1)
-                    .ok_or(crate::NominalAdmissionError::Budget)?;
                 if definition.declaration == id {
                     return Ok(Some(NominalValueDeclaration::Enum(definition)));
                 }
             }
             for definition in &package.newtypes {
-                *fuel = fuel
-                    .checked_sub(1)
-                    .ok_or(crate::NominalAdmissionError::Budget)?;
                 if definition.declaration == id {
                     return Ok(Some(NominalValueDeclaration::Newtype(definition)));
                 }
             }
             for definition in &package.structs {
-                *fuel = fuel
-                    .checked_sub(1)
-                    .ok_or(crate::NominalAdmissionError::Budget)?;
                 if definition.declaration == id {
                     return Ok(Some(NominalValueDeclaration::Struct(definition)));
                 }
@@ -1084,10 +1078,8 @@ pub fn query_value_fields(
         &|domain, fuel| list_element_budgeted(package, domain, fuel),
         &|domain, fuel| {
             crate::type_computations::charge_term(domain, fuel)?;
-            // The representation and its parameter collection must both be
-            // registered in this world. Bound both catalog scans before lookup.
             *fuel = fuel
-                .checked_sub(package.normal_forms.len().saturating_mul(2))
+                .checked_sub(1)
                 .ok_or(crate::NominalAdmissionError::Budget)?;
             Ok(registered_tuple_fields(domain, |id| {
                 package

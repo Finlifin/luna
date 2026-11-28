@@ -170,6 +170,67 @@ impl<'a> Inspection<'a> {
         })
     }
 
+    /// Inspect only the declaration closure reachable from `seeds`, skipping
+    /// declarations, implementations, and runtime domains already certified
+    /// in the caller's checked sets. Newly certified identities are recorded
+    /// only after the reachable traversal succeeds.
+    pub fn check_reachable(
+        &self,
+        seeds: &crate::reachable::Seeds<'_>,
+        checked_declarations: &mut std::collections::BTreeSet<crate::DeclarationId>,
+        checked_implementations: &mut std::collections::BTreeSet<crate::DeclarationId>,
+        checked_runtime_ids: &mut std::collections::BTreeSet<crate::RuntimeId>,
+        checked_global_deliveries: &mut bool,
+        fuel: &mut usize,
+    ) -> Result<(), Error> {
+        let package = self.package();
+        let mut seeds = seeds.clone();
+        if seeds.programs.is_none() {
+            seeds.programs = self.programs.as_deref();
+        }
+        let closure = crate::reachable::Closure::collect(package, &seeds);
+        let has_new_decls = closure
+            .declarations
+            .iter()
+            .any(|id| !checked_declarations.contains(id));
+        let has_new_impls = closure
+            .implementations
+            .iter()
+            .any(|id| !checked_implementations.contains(id));
+        let has_new_rts = closure
+            .runtime_ids
+            .iter()
+            .any(|id| !checked_runtime_ids.contains(id));
+        let has_new_globals =
+            !*checked_global_deliveries && !package.global_runtime_deliveries.is_empty();
+        if !has_new_decls && !has_new_impls && !has_new_rts && !has_new_globals {
+            return Ok(());
+        }
+        *fuel = fuel.checked_sub(1).ok_or_else(|| {
+            Error::budget(
+                super::package_source(package),
+                "phase declaration access budget exhausted",
+            )
+        })?;
+        let pruned = crate::reachable::prune_package(package, &closure);
+        let declarations = Declarations::new(&pruned, fuel)?;
+        PhaseContext::new(&pruned, &declarations).check_package_skipping(
+            checked_declarations,
+            checked_implementations,
+            checked_runtime_ids,
+            *checked_global_deliveries,
+            fuel,
+            self.programs.clone(),
+        )?;
+        checked_declarations.extend(closure.declarations);
+        checked_implementations.extend(closure.implementations);
+        checked_runtime_ids.extend(closure.runtime_ids);
+        if has_new_globals || package.global_runtime_deliveries.is_empty() {
+            *checked_global_deliveries = true;
+        }
+        Ok(())
+    }
+
     fn declarations(
         &self,
         source: super::SourceRange,

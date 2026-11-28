@@ -2226,7 +2226,7 @@ fn instance_copy_budget_counts_expanded_parameter_occurrences_and_recovers() {
     };
     let error = attempt(3000).unwrap_err();
     assert!(
-        error.contains("dispatch template copy budget exhausted"),
+        error.contains("value admission resource budget exhausted"),
         "{error}"
     );
     let phantom = iir::InstanceKey {
@@ -2270,7 +2270,7 @@ fn instance_copy_budget_counts_expanded_parameter_occurrences_and_recovers() {
     assert_eq!(phantom_graph.roots, vec![phantom]);
     let error = attempt(shared_budget).unwrap_err();
     assert!(
-        error.contains("dispatch template copy budget exhausted"),
+        error.contains("value admission resource budget exhausted"),
         "{error}"
     );
     let graph = attempt(100_000).unwrap();

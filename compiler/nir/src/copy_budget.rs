@@ -7,7 +7,7 @@ mod package;
 pub use callable_inputs::retained_program_inputs;
 pub use package::{
     charge_implementation_metadata, charge_normal_form_payload, charge_representation_metadata,
-    charge_trait_metadata, clone_declaration_source,
+    charge_trait_metadata, clone_declaration_source, clone_reachable_declaration_source,
 };
 
 // Quote expansion retains preparation, parameter and lexical cleanup scopes.

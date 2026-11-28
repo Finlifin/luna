@@ -105,8 +105,8 @@ fn inline_pattern_budget_failure_is_diagnostic_and_a_fresh_attempt_recovers() {
 #[test]
 fn lexical_scope_copy_is_bounded_before_retaining_local_domains() {
     check_source_observation(
-        "fn keep(value: bool) -> bool { do { value } } fn run() -> bool { keep(true) }",
-        "lexical scope type snapshot budget exhausted",
+        "comptime fn keep() -> bool { const flag = true; do { flag } } fn run() -> bool { true }",
+        "lexical scope snapshot budget exhausted",
         512,
     );
 }

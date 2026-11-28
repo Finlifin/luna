@@ -7,7 +7,10 @@ use comptime_interpretor::Value;
 use nir::{DeclarationId, Primitive, Term, program::Package};
 
 fn id(package: &Package, name: &str) -> DeclarationId {
-    let mut matches = package.functions.iter().filter(|f| f.name == name);
+    let mut matches = package
+        .functions
+        .iter()
+        .filter(|f| f.declaration.package == 0 && f.name == name);
     let declaration = matches.next().expect("named test entry").declaration;
     assert!(matches.next().is_none(), "ambiguous test entry: {name}");
     declaration
@@ -47,8 +50,8 @@ fn memoized_preparation_bounds_source_capture_and_can_share_an_owned_source() {
         error.contains("memoization source retention budget exhausted"),
         "{error}"
     );
-    let source = DeclarationSource::Borrowed(&package)
-        .retain_declarations(&mut 100_000)
+    let source = elaboration::materialization::DeclarationSource::Borrowed(&package)
+        .retain_declarations(&mut 1_000_000)
         .unwrap();
     let weak = std::sync::Arc::downgrade(source.package());
     let mut call = Invocation::prepare_in_source(
@@ -221,13 +224,20 @@ fn type_results_use_real_meta_key_protocols_with_comptime_value_inputs() {
     )
     .unwrap();
     let items = key_protocols(&package);
-    let mut call = luna::memoization::Invocation::prepare(
-        &package,
+    let source = elaboration::materialization::DeclarationSource::Borrowed(&package)
+        .retain_declarations(&mut 1_000_000)
+        .unwrap();
+    let mut call = luna::memoization::Invocation::prepare_in_source_metered(
+        source,
         &items,
         id(&package, "Select"),
         vec![],
         8,
-        Default::default(),
+        elaboration::ptc::Budget {
+            steps: 1_000_000,
+            ..Default::default()
+        },
+        &mut 1_000_000,
     )
     .unwrap();
     let mut phase_fuel = 1_000_000;
@@ -318,7 +328,10 @@ fn type_input_dispatch_uses_source_methods_and_real_meta_cache_protocols() {
             id(&package, "Resolve"),
             vec![],
             capacity,
-            Default::default(),
+            elaboration::ptc::Budget {
+                steps: 1_000_000,
+                ..Default::default()
+            },
         )
         .unwrap()
     };
@@ -419,7 +432,10 @@ fn a_value_dependent_ordinary_requirement_is_checked_before_cache_lookup() {
         id(&package, "Select"),
         vec![],
         8,
-        Default::default(),
+        elaboration::ptc::Budget {
+            steps: 1_000_000,
+            ..Default::default()
+        },
     )
     .unwrap();
     for (enabled, reused) in [(false, false), (true, false), (false, false), (true, true)] {

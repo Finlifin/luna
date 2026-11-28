@@ -80,7 +80,10 @@ fn keys_and_invocations_are_independent_of_partial_runtime_bindings() {
             &package,
             &items,
             &Term::Primitive(Primitive::Bool),
-            Default::default(),
+            elaboration::ptc::Budget {
+                steps: 1_000_000,
+                ..Default::default()
+            },
         )
         .unwrap();
         let mut context = Context::new(1_000_000);
@@ -97,7 +100,10 @@ fn keys_and_invocations_are_independent_of_partial_runtime_bindings() {
             entry("Select"),
             vec![],
             4,
-            Default::default(),
+            elaboration::ptc::Budget {
+                steps: 1_000_000,
+                ..Default::default()
+            },
         )
         .unwrap();
         for (value, expected, reused) in [

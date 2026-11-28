@@ -527,12 +527,13 @@ fn equality_preserves_each_proof_limit_and_recovers_in_the_same_invocation_world
 
     let source = "comptime fn compare(left: Type, right: Type) -> bool { left == right }";
     let package = sysroot::compile(source).unwrap();
-    let compare = package
+    let compare_fn = package
         .functions
         .iter()
-        .find(|f| f.name == "compare")
-        .unwrap()
-        .declaration;
+        .find(|f| f.declaration.package == 0 && f.name == "compare")
+        .unwrap();
+    let compare = compare_fn.declaration;
+    let base = compare_fn.source.start as usize - source.find("fn compare").unwrap();
     let context = ptc::Context::from_package(&package).unwrap();
     let queries = SourceInvocationQueries::new(&package, &context, &[]);
     for reference in [false, true] {
@@ -579,7 +580,7 @@ fn equality_preserves_each_proof_limit_and_recovers_in_the_same_invocation_world
                 assert_eq!(error.kind, ErrorKind::StepsExhausted);
                 let span = error.source.unwrap();
                 assert_eq!(
-                    &source[span.start as usize..span.end as usize],
+                    &source[span.start as usize - base..span.end as usize - base],
                     "left == right"
                 );
                 assert_eq!(calls.get(), index);

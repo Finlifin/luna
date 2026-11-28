@@ -760,7 +760,7 @@ fn check_struct_events(source: &str, prefix: &str, expected: &[&str]) {
     let mut events: Vec<_> = package
         .structs
         .iter()
-        .filter(|item| item.name.starts_with(prefix))
+        .filter(|item| item.declaration.package == 0 && item.name.starts_with(prefix))
         .map(|item| (item.declaration, item.name.as_str()))
         .collect();
     events.sort_unstable();
