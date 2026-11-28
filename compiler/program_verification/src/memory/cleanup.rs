@@ -156,7 +156,7 @@ fn collect_pattern_storage(
     Ok(())
 }
 
-impl Infer<'_, '_, '_, '_> {
+impl Infer<'_, '_, '_, '_, '_> {
     pub(super) fn prepare_private_storage_roots(&mut self, body: &Expr) -> Result<(), String> {
         if self.round.cleanup.is_some() {
             self.private_storage_roots = private_storage_roots(body, self.fuel)?;
@@ -242,8 +242,20 @@ impl Infer<'_, '_, '_, '_> {
             }
             bound_type(root_ty, self.fuel)?;
             let root_ty = root_ty.clone();
-            let mut traversal = StorageTraversal::new(self.package, &root_ty, &[], self.fuel)?;
-            traversal.then_guarded(self.package, &target.fields, &[], self.fuel)?;
+            let mut traversal = StorageTraversal::new_in_scope(
+                self.package,
+                &root_ty,
+                &[],
+                self.frames,
+                self.fuel,
+            )?;
+            traversal.then_guarded_in_scope(
+                self.package,
+                &target.fields,
+                &[],
+                self.frames,
+                self.fuel,
+            )?;
             if traversal.target.ty != ty {
                 return Err("local code store type mismatch".into());
             }
@@ -334,8 +346,20 @@ impl Infer<'_, '_, '_, '_> {
             }
             bound_type(root_ty, self.fuel)?;
             let root_ty = root_ty.clone();
-            let mut traversal = StorageTraversal::new(self.package, &root_ty, &[], self.fuel)?;
-            traversal.then_guarded(self.package, &target.fields, &[], self.fuel)?;
+            let mut traversal = StorageTraversal::new_in_scope(
+                self.package,
+                &root_ty,
+                &[],
+                self.frames,
+                self.fuel,
+            )?;
+            traversal.then_guarded_in_scope(
+                self.package,
+                &target.fields,
+                &[],
+                self.frames,
+                self.fuel,
+            )?;
             if traversal.target.ty != ty || !self.local_pointer_value(&ty)? {
                 return Err("local pointer store type mismatch".into());
             }

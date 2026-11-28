@@ -290,6 +290,7 @@ pub(super) fn validate(
     fuel: &mut usize,
 ) -> Result<BTreeMap<PointerPlace, CallableResult>, String> {
     charge(inputs, fuel)?;
+    let frames = vec![parameters.iter().map(|parameter| parameter.sort).collect()];
     let mut slots = BTreeMap::new();
     for (input, fields) in inputs {
         let package = package.ok_or("borrowed callable premise requires a package")?;
@@ -299,16 +300,22 @@ pub(super) fn validate(
         if parameter.sort != nir::Sort::Runtime {
             return Err("borrowed callable parameter must be runtime storage".into());
         }
-        let input_projection =
-            project_owned_storage(Some(package), &parameter.ty, &input.fields, fuel)?;
+        let input_projection = project_owned_storage_in_scope(
+            Some(package),
+            &parameter.ty,
+            &input.fields,
+            &frames,
+            fuel,
+        )?;
         let pointer = input_projection.ty;
-        let (_, pointee) = pointer_representation(Some(package), &pointer, fuel)?
+        let (_, pointee) = pointer_representation_in_scope(Some(package), &pointer, &frames, fuel)?
             .ok_or("borrowed callable input must select a pointer")?;
         if fields.is_empty() {
             return Err("borrowed callable premise has no code leaves".into());
         }
         for (path, value) in fields {
-            let projection = project_owned_storage(Some(package), &pointee, path, fuel)?;
+            let projection =
+                project_owned_storage_in_scope(Some(package), &pointee, path, &frames, fuel)?;
             let value = match value {
                 BorrowedCallableValue::Named(value) => {
                     // Private fixed-point propagation may carry bottom from a
@@ -349,7 +356,7 @@ pub(super) fn validate(
     Ok(slots)
 }
 
-impl Infer<'_, '_, '_, '_> {
+impl Infer<'_, '_, '_, '_, '_> {
     /// Rebase only established borrowed identities into the next argument
     /// frame. Different pointer arguments may alias; a candidate is complete
     /// only when every possible actual target supplies matching evidence.
@@ -385,8 +392,13 @@ impl Infer<'_, '_, '_, '_> {
                 self.target_work(actual)?;
                 let mut fields = BTreeMap::new();
                 for path in self.owned_callable_paths(&pointee, true)? {
-                    let projection =
-                        project_owned_storage(self.package, &pointee, &path, self.fuel)?;
+                    let projection = project_owned_storage_in_scope(
+                        self.package,
+                        &pointee,
+                        &path,
+                        self.frames,
+                        self.fuel,
+                    )?;
                     let mut value = CallableResult::NoReturn;
                     let mut complete = true;
                     for target in actual {
