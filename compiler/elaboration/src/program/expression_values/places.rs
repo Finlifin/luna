@@ -102,6 +102,17 @@ impl Checker<'_, '_> {
         &mut self,
         expr: &Expr<'_>,
         expected: Option<&Term>,
+        partial: Option<&crate::calls::CallableContext>,
+    ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.places_value_expression_inner(expr, expected, partial)
+        })
+    }
+
+    fn places_value_expression_inner(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
         _partial: Option<&crate::calls::CallableContext>,
     ) -> Result<n::Expr, Error> {
         let (ty, kind) = match &expr.kind {

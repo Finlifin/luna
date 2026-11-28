@@ -261,6 +261,17 @@ impl Checker<'_, '_> {
         &mut self,
         expr: &Expr<'_>,
         expected: Option<&Term>,
+        checked: Option<n::Expr>,
+    ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.native_unary_expression_inner(expr, expected, checked)
+        })
+    }
+
+    fn native_unary_expression_inner(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
         mut checked: Option<n::Expr>,
     ) -> Result<n::Expr, Error> {
         // The operand was elaborated in its original context, including all
@@ -824,6 +835,18 @@ impl Checker<'_, '_> {
         left: n::Expr,
         right: n::Expr,
     ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.finish_comparison_expression_inner(expr, expected, left, right)
+        })
+    }
+
+    fn finish_comparison_expression_inner(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+        left: n::Expr,
+        right: n::Expr,
+    ) -> Result<n::Expr, Error> {
         let (ty, kind) = match &expr.kind {
             H::Binary(op @ (BinOp::Eq | BinOp::Ne), _, _) => {
                 let (a, b) = (left, right);
@@ -941,6 +964,16 @@ impl Checker<'_, '_> {
 
     #[inline(never)]
     pub(super) fn concat_expression(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+    ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.concat_expression_inner(expr, expected)
+        })
+    }
+
+    fn concat_expression_inner(
         &mut self,
         expr: &Expr<'_>,
         expected: Option<&Term>,

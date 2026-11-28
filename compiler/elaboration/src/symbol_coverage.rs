@@ -56,6 +56,20 @@ fn labels<'a, 's: 'a>(
     Ok(())
 }
 
+fn unwrap_trivial_callee(mut callee: &Expr) -> &Expr {
+    while let K::Block {
+        statements,
+        result: Some(inner),
+    } = &callee.kind
+    {
+        if !statements.is_empty() {
+            break;
+        }
+        callee = inner;
+    }
+    callee
+}
+
 fn expression_labels<'a, 's: 'a>(
     expr: &'a Expr,
     out: &mut BTreeSet<&'a str>,
@@ -84,7 +98,8 @@ fn expression_labels<'a, 's: 'a>(
             }
         }
         if let K::Call { callee, .. } = &expr.kind
-            && let Some((_, body)) = splice_body.and_then(|lookup| lookup(callee))
+            && let Some((_, body)) =
+                splice_body.and_then(|lookup| lookup(unwrap_trivial_callee(callee)))
         {
             expression_labels(body, out, fuel, depth + 1, splice_body)
                 .map_err(|_| "symbol label budget".to_string())?;
@@ -910,7 +925,9 @@ fn expression_with<'a, 's: 'a>(
         K::Call {
             callee, arguments, ..
         } => {
-            let Some((params, body)) = splice_body.and_then(|lookup| lookup(callee)) else {
+            let Some((params, body)) =
+                splice_body.and_then(|lookup| lookup(unwrap_trivial_callee(callee)))
+            else {
                 return Ok(None);
             };
             if params.len() != arguments.len() {
@@ -918,7 +935,10 @@ fn expression_with<'a, 's: 'a>(
             }
             spend(fuel, arguments.len())?;
             let mut callee_env = BTreeMap::new();
-            for (param, arg) in params.iter().zip(arguments) {
+            for arg in arguments {
+                let Some(param) = params.get(arg.parameter) else {
+                    return Ok(None);
+                };
                 let value = known!(expression_with(
                     &arg.value,
                     env,
@@ -926,7 +946,12 @@ fn expression_with<'a, 's: 'a>(
                     depth + 1,
                     splice_body
                 ));
-                callee_env.insert(*param, value);
+                if callee_env.insert(*param, value).is_some() {
+                    return Ok(None);
+                }
+            }
+            if callee_env.len() != params.len() {
+                return Ok(None);
             }
             expression_with(body, &callee_env, fuel, depth + 1, splice_body)
         }
@@ -1210,6 +1235,87 @@ mod completed_tests {
             covers_case_with(&positive, c, &mut cover_fuel, Some(&lookup)).unwrap()
                 || covers_case_with(&negative, c, &mut cover_fuel, Some(&lookup)).unwrap()
         }));
+    }
+
+    #[test]
+    fn block_wrapped_generated_splice_callee_preserves_symbol_coverage() {
+        let binding = LocalId { owner: 0, index: 0 };
+        let splice_param = LocalId { owner: 1, index: 0 };
+        let generated_id = nir::DeclarationId {
+            package: u64::MAX - 1,
+            local: 0,
+        };
+        let wrapped_callee = node(
+            Primitive::Symbol,
+            K::Block {
+                statements: vec![],
+                result: Some(Box::new(node(Primitive::Symbol, K::Function(generated_id)))),
+            },
+        );
+        let splice_body_expr = node(
+            Primitive::Symbol,
+            K::Block {
+                statements: vec![],
+                result: Some(Box::new(node(Primitive::Symbol, K::Local(splice_param)))),
+            },
+        );
+        let splice_params = [splice_param];
+        let lookup = |callee: &Expr| -> Option<(&[LocalId], &Expr)> {
+            if matches!(&callee.kind, K::Function(id) if *id == generated_id) {
+                Some((&splice_params, &splice_body_expr))
+            } else {
+                None
+            }
+        };
+        let equality = node(
+            Primitive::Bool,
+            K::ScalarEqual(
+                Box::new(node(Primitive::Symbol, K::Local(binding))),
+                Box::new(node(
+                    Primitive::Symbol,
+                    K::Call {
+                        callee: Box::new(wrapped_callee),
+                        arguments: vec![nir::program::CallArgument {
+                            passing: Default::default(),
+                            parameter: 0,
+                            value: node(
+                                Primitive::Symbol,
+                                K::ComptimeValue(Term::Symbol("ready".into())),
+                            ),
+                            is_default: false,
+                        }],
+                        env_arguments: vec![],
+                        parameter_bindings: vec![splice_param],
+                    },
+                )),
+            ),
+        );
+        let positive = Pattern::Guard {
+            pattern: Box::new(Pattern::Binding {
+                binding,
+                inner: Box::new(Pattern::Wild),
+            }),
+            condition: Box::new(equality.clone()),
+        };
+        let negative = Pattern::Guard {
+            pattern: Box::new(Pattern::Binding {
+                binding,
+                inner: Box::new(Pattern::Wild),
+            }),
+            condition: Box::new(node(Primitive::Bool, K::Not(Box::new(equality)))),
+        };
+        let mut fuel = 10_000;
+        let case = cases_with([&positive, &negative], &mut fuel, Some(&lookup)).unwrap();
+        assert_eq!(case.len(), 2);
+        assert!(case.iter().all(|c| {
+            covers_case_with(&positive, c, &mut fuel, Some(&lookup)).unwrap()
+                || covers_case_with(&negative, c, &mut fuel, Some(&lookup)).unwrap()
+        }));
+        assert!(
+            !case
+                .iter()
+                .all(|c| covers_case_with(&negative, c, &mut fuel, Some(&lookup)).unwrap())
+        );
     }
 }
 

@@ -58,6 +58,17 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         partial: Option<&crate::calls::CallableContext>,
     ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.control_value_expression_inner(expr, expected, partial)
+        })
+    }
+
+    fn control_value_expression_inner(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+        partial: Option<&crate::calls::CallableContext>,
+    ) -> Result<n::Expr, Error> {
         let (ty, kind) = match &expr.kind {
             H::Semi(inner) => {
                 let value = self.expr(inner, None)?;

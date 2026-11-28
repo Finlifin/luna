@@ -20,6 +20,18 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         partial: Option<&crate::calls::CallableContext>,
     ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.expr_context_dispatch(expr, expected, partial)
+        })
+    }
+
+    #[inline(never)]
+    fn expr_context_dispatch(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+        partial: Option<&crate::calls::CallableContext>,
+    ) -> Result<n::Expr, Error> {
         if let Some(value) = self.special_value_expression(expr, expected, partial)? {
             return Ok(value);
         }
