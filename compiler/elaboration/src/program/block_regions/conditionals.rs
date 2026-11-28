@@ -52,6 +52,7 @@ enum State {
     Inferring(n::Expr, branch_probes::Search),
     Then(n::Expr),
     Else(n::Expr, CheckedBlock, Destination),
+    RetryElse(n::Expr, CheckedBlock),
     Complete,
 }
 
@@ -68,6 +69,7 @@ pub(super) struct Frame<'h> {
     partial_input: bool,
     own_input_delivery: bool,
     probe: Option<branch_probes::Probe>,
+    attempt: Option<checking_attempts::Attempt>,
 }
 
 impl<'h> Frame<'h> {
@@ -159,11 +161,11 @@ impl<'h> Frame<'h> {
                         .inline_selection
                         .filter(|(id, _)| *id == source.hir_id)
                         .map(|(_, choice)| choice)
-                        .or_else(|| checker.in_unselected_inline.then_some(usize::MAX))
                 })
                 .flatten(),
             preserve_effect: own_effect_delivery
                 .then(|| std::mem::take(&mut checker.preserve_effect_value)),
+            attempt: None,
         })
     }
 
@@ -360,14 +362,54 @@ impl<'h> Frame<'h> {
                         CheckedBlock::Contextual(_) => self.destination.clone(),
                     }
                 };
+                if self.selection.is_some()
+                    && !self.partial_input
+                    && self.destination.expected().is_none()
+                    && !(self.selection == Some(usize::from(false))
+                        && checker.dependent_result_instantiation)
+                    && matches!(
+                        &value,
+                        CheckedBlock::Ordinary(yes) | CheckedBlock::SelectedExit(yes)
+                            if !is_never(&yes.ty)
+                    )
+                {
+                    self.attempt = Some(checking_attempts::Attempt::begin(
+                        checker,
+                        no.span,
+                        checker.numeric_defaults,
+                        CheckingDisposition::Commit,
+                    )?);
+                }
                 self.enter_branch(checker, &condition, false, Some(no.hir_id))?;
                 let destination =
                     self.simplify_branch_destination(checker, destination, no.span)?;
                 self.state = State::Else(condition, value, destination.clone());
                 Ok(Step::Child(Request::expression(no, destination)))
             }
+            (State::RetryElse(condition, yes), None) => {
+                let Some(no) = no else {
+                    unreachable!("retry else without branch")
+                };
+                let yes_ty = match &yes {
+                    CheckedBlock::Ordinary(expr) | CheckedBlock::SelectedExit(expr) => {
+                        expr.ty.clone()
+                    }
+                    CheckedBlock::Contextual(_) => unreachable!("ordinary retry else"),
+                };
+                let destination =
+                    self.destination
+                        .following_branch(checker, &yes_ty, self.source.span)?;
+                self.enter_branch(checker, &condition, false, Some(no.hir_id))?;
+                let destination =
+                    self.simplify_branch_destination(checker, destination, no.span)?;
+                self.state = State::Else(condition, yes, destination.clone());
+                Ok(Step::Child(Request::expression(no, destination)))
+            }
             (State::Else(condition, yes, destination), Some(no)) => {
                 self.leave_branch(checker);
+                if let Some(attempt) = self.attempt.take() {
+                    attempt.finish(checker, Ok(()))?;
+                }
                 self.join_selected_exits(&condition, yes.selected_exit(), no.selected_exit());
                 if self.partial_input {
                     self.finish_partial(
@@ -472,6 +514,17 @@ impl<'h> Frame<'h> {
         checker: &mut Checker<'_, '_>,
         failure: Error,
     ) -> Result<(), Error> {
+        if let Some(attempt) = self.attempt.take() {
+            self.leave_branch(checker);
+            attempt.finish::<()>(checker, Err(failure))?;
+            let State::Else(condition, yes, _) =
+                std::mem::replace(&mut self.state, State::Complete)
+            else {
+                unreachable!("else retry attempt")
+            };
+            self.state = State::RetryElse(condition, yes);
+            return Ok(());
+        }
         let Some(probe) = self.probe.take() else {
             return Err(failure);
         };
@@ -703,6 +756,10 @@ impl std::fmt::Display for Frame<'_> {
                 f,
                 "(phase else-child) (condition {condition}) (then {then_input}) (else-destination {destination})"
             ),
+            State::RetryElse(condition, yes_input) => write!(
+                f,
+                "(phase retry-else-child) (condition {condition}) (then {yes_input})"
+            ),
             State::Complete => f.write_str("(phase complete)"),
         }?;
         write!(
@@ -781,6 +838,7 @@ mod tests {
             partial_input: false,
             own_input_delivery: false,
             probe: None,
+            attempt: None,
         };
         let dump = frame.to_string();
         assert!(dump.starts_with("(if-check "), "{dump}");

@@ -587,7 +587,9 @@ impl Checker<'_, '_> {
         }
         // Purity is a declaration promise. The enclosing behavior check sees
         // the whole lambda and follows its calls before any branch is erased.
-        if self.definition_refinements.closed_source_body && sig.modifiers.is_pure {
+        if self.definition_refinements.closed_source_body
+            && (sig.modifiers.is_pure || self.inherited_pure_methods.contains(&owner))
+        {
             self.check_closed_const_regions(owner)?;
         }
         let probe = checking_attempts::Attempt::begin(

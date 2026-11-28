@@ -327,7 +327,10 @@ fn pure_nominal_copy_requires_bound_protocol_and_representation_evidence() {
     let error =
         execution_support::compile_with_tuple_selectors(&with_drop, &Default::default(), selectors)
             .unwrap_err();
-    assert!(error.contains("P4 evidence"), "{error}");
+    assert!(
+        error.contains("cannot implement `Copy` for a type that implements `Drop`"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -672,14 +675,18 @@ fn owned_defaults_copy_external_nominal_inputs_with_protocol_evidence() {
             "flag.value",
         ),
     ] {
-        for (implementation, selected, accepted) in [
-            ("impl Copy for Flag {}", true, true),
-            ("", true, false),
-            ("impl Copy for Flag {}", false, false),
+        for (implementation, selected, expected_error) in [
+            ("impl Copy for Flag {}", true, None),
+            ("", true, Some("P3 stability/termination evidence")),
+            (
+                "impl Copy for Flag {}",
+                false,
+                Some("P3 stability/termination evidence"),
+            ),
             (
                 "impl Copy for Flag {}impl Drop for Flag {fn drop(*self) {}}",
                 true,
-                false,
+                Some("cannot implement `Copy` for a type that implements `Drop`"),
             ),
         ] {
             let source = format!(
@@ -694,7 +701,10 @@ fn owned_defaults_copy_external_nominal_inputs_with_protocol_evidence() {
                     ..Default::default()
                 },
             );
-            if accepted {
+            if let Some(expected) = expected_error {
+                let error = result.unwrap_err();
+                assert!(error.contains(expected), "{source}: {error}");
+            } else {
                 let package = result.unwrap_or_else(|error| panic!("{source}: {error}"));
                 assert_eq!(
                     luna::execution::interpret_with_protocols_in_package(
@@ -702,12 +712,6 @@ fn owned_defaults_copy_external_nominal_inputs_with_protocol_evidence() {
                     )
                     .unwrap(),
                     Value::Bool(true)
-                );
-            } else {
-                let error = result.unwrap_err();
-                assert!(
-                    error.contains("P3 stability/termination evidence"),
-                    "{source}: {error}"
                 );
             }
         }
@@ -818,12 +822,12 @@ fn default_pointer_reads_require_complete_copy_evidence() {
             "let copied=p.*;copied.as(bool)",
         ),
     ] {
-        for (implementation, accepted) in [
-            ("impl Copy for Flag {}", true),
-            ("", false),
+        for (implementation, expected_error) in [
+            ("impl Copy for Flag {}", None),
+            ("", Some("P3 stability/termination evidence")),
             (
                 "impl Copy for Flag {}impl Drop for Flag {fn drop(*self) {}}",
-                false,
+                Some("cannot implement `Copy` for a type that implements `Drop`"),
             ),
         ] {
             let source = format!(
@@ -838,7 +842,10 @@ fn default_pointer_reads_require_complete_copy_evidence() {
                     ..Default::default()
                 },
             );
-            if accepted {
+            if let Some(expected) = expected_error {
+                let error = result.unwrap_err();
+                assert!(error.contains(expected), "{source}: {error}");
+            } else {
                 let package = result.unwrap_or_else(|error| panic!("{source}: {error}"));
                 assert_eq!(
                     luna::execution::interpret_with_protocols_in_package(
@@ -846,12 +853,6 @@ fn default_pointer_reads_require_complete_copy_evidence() {
                     )
                     .unwrap(),
                     Value::Bool(true)
-                );
-            } else {
-                let error = result.unwrap_err();
-                assert!(
-                    error.contains("P3 stability/termination evidence"),
-                    "{source}: {error}"
                 );
             }
         }
@@ -1014,12 +1015,12 @@ fn pure_private_data_writes_check_copy_and_cleanup() {
             "value.flag",
         ),
     ] {
-        for (implementation, accepted) in [
-            ("impl Copy for Flag {}", true),
-            ("", false),
+        for (implementation, expected_error) in [
+            ("impl Copy for Flag {}", None),
+            ("", Some("lacks P4 evidence")),
             (
                 "impl Copy for Flag {}impl Drop for Flag {fn drop(*self) {}}",
-                false,
+                Some("cannot implement `Copy` for a type that implements `Drop`"),
             ),
         ] {
             let source = format!(
@@ -1034,7 +1035,10 @@ fn pure_private_data_writes_check_copy_and_cleanup() {
                     ..Default::default()
                 },
             );
-            if accepted {
+            if let Some(expected) = expected_error {
+                let error = compiled.unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            } else {
                 let package = compiled.unwrap_or_else(|error| panic!("{source}: {error}"));
                 assert_eq!(
                     luna::execution::interpret_with_protocols_in_package(
@@ -1043,9 +1047,6 @@ fn pure_private_data_writes_check_copy_and_cleanup() {
                     .unwrap(),
                     Value::Bool(true)
                 );
-            } else {
-                let error = compiled.unwrap_err();
-                assert!(error.contains("lacks P4 evidence"), "{error}");
             }
         }
     }
@@ -1778,16 +1779,16 @@ fn trait_implementations_allow_covariant_pure_fn_but_reject_impure_for_pure_trai
 
     let pure_trait_impure_impl = execution_support::compile_with_source_bindings(
         "trait Copy {} trait Drop { fn drop(*self); }
-        trait PureRead { pure fn read(self) -> bool; }
+        trait PureRead { pure fn read(self, slot: *bool) -> bool; }
         struct Flag { value: bool }
         impl Copy for Flag {}
-        impl PureRead for Flag { fn read(self) -> bool { self.value } }",
+        impl PureRead for Flag { fn read(self, slot: *bool) -> bool { slot.* = true; self.value } }",
         &Default::default(),
         selectors,
     )
     .unwrap_err();
     assert!(
-        pure_trait_impure_impl.contains("does not match its trait signature"),
+        pure_trait_impure_impl.contains("P4 evidence"),
         "{pure_trait_impure_impl}"
     );
 }

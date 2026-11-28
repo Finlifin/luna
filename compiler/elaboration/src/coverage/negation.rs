@@ -179,9 +179,10 @@ impl Engine<'_> {
             return Ok(Some(Pattern::Or(alternatives)));
         }
         let scalar_exact = match &domain {
-            Term::Primitive(Primitive::Symbol) => {
-                Some(crate::symbol_coverage::exact(pattern, &mut self.steps).unwrap_or(false))
-            }
+            Term::Primitive(Primitive::Symbol) => Some(
+                crate::symbol_coverage::exact_with(pattern, &mut self.steps, self.splice_body)
+                    .unwrap_or(false),
+            ),
             // The BitVec engine checks completeness while evaluating the
             // ordered Match below, before it can take the inverse arm. Avoid
             // running that same partition analysis once more as a preflight.
@@ -706,6 +707,7 @@ mod tests {
         let collection = |_: &Term, _: &mut usize| Ok(None);
         let mut engine = Engine {
             collection: &collection,
+            splice_body: None,
             target: None,
             tuple_head: None,
             structs: &structs,

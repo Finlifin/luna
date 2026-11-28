@@ -208,7 +208,7 @@ fn assert_input_count(package: &nir::program::Package, name: &str, count: usize)
     let functions: Vec<_> = package
         .functions
         .iter()
-        .filter(|f| f.name == name)
+        .filter(|f| f.declaration.package == 0 && f.name == name)
         .collect();
     assert!(!functions.is_empty(), "missing function {name}");
     for function in functions {

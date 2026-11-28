@@ -1011,8 +1011,8 @@ impl Checker<'_, '_> {
                                 MethodSignature::Callable(expected_signature),
                                 MethodSignature::Callable(actual_signature),
                             ) => {
-                                let actual_signature =
-                                    widen_covariant_purity(expected_signature, actual_signature);
+                                let (expected_signature, actual_signature) =
+                                    align_covariant_purity(expected_signature, actual_signature);
                                 match (expected_signature, actual_signature) {
                                     (
                                         Term::Function {
@@ -1151,6 +1151,13 @@ impl Checker<'_, '_> {
                                 &substitution_arguments,
                                 item.span,
                             )?;
+                        }
+                        if contract.pure && !actual.pure && !actual.is_unsafe {
+                            if let Some(actual_owner) =
+                                self.source_declarations.owner(actual.declaration)
+                            {
+                                self.inherited_pure_methods.insert(actual_owner);
+                            }
                         }
                         // Retain only definition equations for this method's
                         // body, never the compatibility proof's assumptions.
@@ -1724,14 +1731,14 @@ impl Checker<'_, '_> {
                             )
                         })?
                         .value;
-                    let actual_for_check = if clause_domains {
-                        &actual
+                    let (expected_for_check, actual_for_check) = if clause_domains {
+                        (&expected, &actual)
                     } else {
-                        widen_covariant_purity(&expected, &actual)
+                        align_covariant_purity(&expected, &actual)
                     };
                     if !signatures::equivalent(
                         &context,
-                        [(&expected, actual_for_check)],
+                        [(expected_for_check, actual_for_check)],
                         Budget::default(),
                     ) {
                         return Err(error(
@@ -1838,14 +1845,18 @@ fn term_has_open_runtime_quote(term: &Term, fuel: &mut u64) -> Result<bool, Stri
     Ok(false)
 }
 
-/// Covariant method-level purity widening: a `pure fn` implementation method
-/// satisfies a non-pure `fn` trait contract, while a `pure fn` or `unsafe fn`
-/// trait contract still demands matching qualifiers on the implementation.
-fn widen_covariant_purity<'a>(expected: &'a Term, actual: &'a Term) -> &'a Term {
+/// Covariant method-level purity alignment:
+/// - a `pure fn` implementation method satisfies a non-pure `fn` trait contract;
+/// - an unmarked `fn` (or `comptime fn`) implementation method inherits `pure`
+///   from a `pure fn` (or `pure comptime fn`) trait contract;
+/// - an `unsafe fn` implementation cannot satisfy a `pure fn` trait contract,
+///   and a non-`unsafe` implementation cannot satisfy an `unsafe fn` contract.
+fn align_covariant_purity<'a>(expected: &'a Term, actual: &'a Term) -> (&'a Term, &'a Term) {
     match (expected, actual) {
-        (Term::PureFunction(_) | Term::UnsafeFunction(_), _) => actual,
-        (_, Term::PureFunction(inner)) => inner.as_ref(),
-        _ => actual,
+        (Term::PureFunction(e), Term::PureFunction(a)) => (e.as_ref(), a.as_ref()),
+        (Term::PureFunction(e), a) if !matches!(a, Term::UnsafeFunction(_)) => (e.as_ref(), a),
+        (e, Term::PureFunction(a)) if !matches!(e, Term::UnsafeFunction(_)) => (e, a.as_ref()),
+        _ => (expected, actual),
     }
 }
 
@@ -2845,8 +2856,18 @@ impl Checker<'_, '_> {
         // receiver method (for example checked structural reflection).
         let cast_type_subject =
             matches!(view.kind, H::Cast(base, _) if self.is_type_receiver(base)?);
+        let trait_subject = matches!(view.kind, H::ResolvedDef { def_id, .. }
+        if self.package.definition_owner(def_id).is_some_and(|owner| {
+            matches!(
+                self.package.item(owner).map(|item| &item.kind),
+                Some(ItemKind::Trait(_))
+            )
+        }));
         if domain_method.is_none()
-            && (projected_subject || self.is_static_method_subject(view) || cast_type_subject)
+            && (projected_subject
+                || self.is_static_method_subject(view)
+                || cast_type_subject
+                || trait_subject)
         {
             if let Some(method) =
                 self.static_method(view, name.name.as_str(), callee.span, callee.hir_id)?
@@ -3261,11 +3282,27 @@ impl Checker<'_, '_> {
                 }
             } else if matches!(&receiver.ty, Term::Pointer(inner) if **inner == *target) {
                 if !method.ty.is_comptime_callable() {
-                    receiver = self.emit_place_read_with_copy_check(
-                        receiver,
-                        base.span,
-                        "by-value pointer receiver requires `Copy`",
-                    )?;
+                    receiver = if self.protocols.copy.is_some() {
+                        self.emit_place_read_with_copy_check(
+                            receiver,
+                            base.span,
+                            "by-value pointer receiver requires memory transfer contracts",
+                        )?
+                    } else if self.intrinsic_pointer_input(target) {
+                        let Term::Pointer(inner) = &receiver.ty else {
+                            unreachable!()
+                        };
+                        n::Expr {
+                            ty: (**inner).clone(),
+                            source: source(base.span),
+                            kind: K::ReadPointer(Box::new(receiver)),
+                        }
+                    } else {
+                        return Err(error(
+                            base.span,
+                            "by-value pointer receiver requires memory transfer contracts",
+                        ));
+                    };
                 } else {
                     let Term::Pointer(inner) = &receiver.ty else {
                         unreachable!()
@@ -3276,6 +3313,36 @@ impl Checker<'_, '_> {
                         kind: K::ReadPointer(Box::new(receiver)),
                     };
                 }
+            }
+        }
+        if !method.ty.is_comptime_callable() && matches!(receiver.kind, K::ReadPointer(_)) {
+            if self.protocols.copy.is_some() {
+                match self.type_copy_status(&receiver.ty, base.span)? {
+                    receiver_adaptation::CopyStatus::Copy => {}
+                    receiver_adaptation::CopyStatus::NotCopy => {
+                        return Err(error(
+                            base.span,
+                            format!(
+                                "by-value pointer receiver requires memory transfer contracts: `{}` is not `Copy`",
+                                receiver.ty
+                            ),
+                        ));
+                    }
+                    receiver_adaptation::CopyStatus::Unknown => {
+                        return Err(context_error(
+                            base.span,
+                            format!(
+                                "by-value pointer receiver requires memory transfer contracts: `{}` lacks established `Copy` evidence",
+                                receiver.ty
+                            ),
+                        ));
+                    }
+                }
+            } else if !self.intrinsic_pointer_input(&receiver.ty) {
+                return Err(error(
+                    base.span,
+                    "by-value pointer receiver requires memory transfer contracts",
+                ));
             }
         }
         self.require(&receiver.ty, target, base.span)?;

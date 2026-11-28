@@ -68,7 +68,7 @@ impl Parameters {
         self.declared.is_empty() && self.declared_runtime.is_empty()
     }
 
-    fn entry_identity(&self, binding: &n::LocalId) -> Option<&(Term, Term)> {
+    pub(super) fn entry_identity(&self, binding: &n::LocalId) -> Option<&(Term, Term)> {
         if self.invalidated.contains(binding) {
             return None;
         }

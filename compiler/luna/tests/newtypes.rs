@@ -346,7 +346,7 @@ fn newtype_nir_retains_nominal_identity_and_generic_representation() {
             arguments: vec![user_type]
         }
     );
-    assert_eq!(package.to_string().matches("(newtype ").count(), 4);
+    assert_eq!(package.to_string().matches("(newtype (id ").count(), 4);
 }
 
 #[test]

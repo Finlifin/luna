@@ -59,6 +59,7 @@ impl Checker<'_, '_> {
         let saved_owner = self.signature_owner.replace(owner);
         let saved_context = self.context.clone();
         let saved_locals = std::mem::take(&mut self.locals);
+        let saved_annotation = self.input_facts.annotation.take();
         let saved_code = std::mem::replace(&mut self.in_code_body, false);
         let saved_mode = std::mem::replace(&mut self.in_required_comptime, true);
         let saved_substitution = std::mem::take(&mut self.alias_substitution);
@@ -99,6 +100,7 @@ impl Checker<'_, '_> {
         self.signature_owner = saved_owner;
         self.context = saved_context;
         self.locals = saved_locals;
+        self.input_facts.annotation = saved_annotation;
         self.in_code_body = saved_code;
         self.in_required_comptime = saved_mode;
         self.alias_substitution = saved_substitution;
@@ -726,6 +728,7 @@ impl Checker<'_, '_> {
         };
         let saved_context = self.context.clone();
         let saved_locals = std::mem::take(&mut self.locals);
+        let saved_annotation = self.input_facts.annotation.take();
         let saved_bindings = self.alias_value_bindings.clone();
         let saved_normal_bindings = self.normal_default_bindings.clone();
         let saved_substitution = self.alias_substitution.clone();
@@ -742,6 +745,7 @@ impl Checker<'_, '_> {
         self.signature_owner = saved_owner;
         self.context = saved_context;
         self.locals = saved_locals;
+        self.input_facts.annotation = saved_annotation;
         self.alias_value_bindings = saved_bindings;
         self.normal_default_bindings = saved_normal_bindings;
         self.alias_substitution = saved_substitution;

@@ -136,6 +136,22 @@ impl Checker<'_, '_> {
                     }
                 }
             }
+            if statements.iter().any(|statement| is_never(&statement.ty)) {
+                if rhs.is_none() {
+                    let _ = self.expr(rhs_source, None)?;
+                }
+                if let Some(expected) = expected {
+                    self.require_expression(&p(P::Never), expected, expr.span)?;
+                }
+                return Ok(n::Expr {
+                    ty: p(P::Never),
+                    source: source(expr.span),
+                    kind: K::Block {
+                        statements,
+                        result: None,
+                    },
+                });
+            }
             let read = if place.is_some() {
                 operand.clone()
             } else {
@@ -177,9 +193,6 @@ impl Checker<'_, '_> {
                     kind,
                 };
             }
-            if statements.iter().any(|statement| is_never(&statement.ty)) {
-                read.ty = p(P::Never);
-            }
             let old = self.prepare_bit_operand(read, &mut statements, expr.span)?;
             let prepared_rhs = rhs
                 .map(|rhs| self.prepare_bit_operand(rhs, &mut statements, expr.span))
@@ -211,8 +224,13 @@ impl Checker<'_, '_> {
             if let Some(expected) = expected {
                 self.require_expression(&ty, expected, expr.span)?;
             }
+            let block_ty = if statements.iter().any(|statement| is_never(&statement.ty)) {
+                p(P::Never)
+            } else {
+                ty.clone()
+            };
             Ok(n::Expr {
-                ty: ty.clone(),
+                ty: block_ty,
                 source: source(expr.span),
                 kind: K::Block {
                     statements,

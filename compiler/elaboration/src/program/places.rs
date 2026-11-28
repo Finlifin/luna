@@ -125,9 +125,13 @@ impl Checker<'_, '_> {
                     );
                 }
                 if let Some(definition) = self.structs.get(declaration) {
-                    definition
+                    let fields = definition
                         .instantiate_stored_fields(arguments, &[], fuel)
-                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                    if fields.is_empty() {
+                        return Ok(false);
+                    }
+                    fields
                 } else if let Some(definition) = self.enums.get(declaration) {
                     definition
                         .instantiate_stored_fields(arguments, &[], fuel)
@@ -1730,6 +1734,38 @@ impl Checker<'_, '_> {
                     bin_op.method()
                 ),
             ));
+        }
+        if let K::AddressOf(inner) = &pointer.kind
+            && let K::Local(binding) = inner.kind
+        {
+            let old = (**inner).clone();
+            let computed = self.finish_binary_protocol_call(
+                expression,
+                bin_proto,
+                bin_op.method(),
+                old,
+                rhs,
+                Some(&pointee_ty),
+            )?;
+            let result_ty = if is_never(&computed.ty) {
+                p(P::Never)
+            } else {
+                p(P::Void)
+            };
+            if let Some(expected) = expected {
+                self.require_expression(&result_ty, expected, expression.span)?;
+            }
+            return Ok(n::Expr {
+                ty: result_ty,
+                source: source(expression.span),
+                kind: K::Assign {
+                    place: n::Place {
+                        root: binding,
+                        fields: Vec::new(),
+                    },
+                    value: Box::new(computed),
+                },
+            });
         }
         let binding = self.spread_binding(target.span)?;
         let ptr_local = n::Expr {

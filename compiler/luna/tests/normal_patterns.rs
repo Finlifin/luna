@@ -506,11 +506,10 @@ fn normal_optional_record_defaults_preserve_dependent_instances() {
         ".value=Config<true>{flag:false}",
         ".value=Config<false>{flag:false}",
     );
-    let package = compile(&wrong);
-    assert!(luna::invocation::invoke(&package, "Override", 100_000).is_err());
-    assert_eq!(
-        luna::invocation::invoke(&package, "Run", 100_000).unwrap(),
-        Value::Bool(true)
+    let error = compile_with_protocols(&wrong, &Default::default()).unwrap_err();
+    assert!(
+        error.contains("normal-form value argument type mismatch"),
+        "{error}"
     );
 }
 

@@ -223,6 +223,15 @@ impl<'a> Analysis<'a> {
         self.domains.insert(ty.clone(), domain);
         Ok(domain)
     }
+    fn unwrap_place_read(mut expr: &Expr) -> &Expr {
+        while let ExprKind::ReadPointer(pointer) = &expr.kind
+            && let ExprKind::AddressOf(inner) = &pointer.kind
+        {
+            expr = inner;
+        }
+        expr
+    }
+
     fn projection(
         &mut self,
         expr: &Expr,
@@ -234,6 +243,7 @@ impl<'a> Analysis<'a> {
         if depth > 128 {
             return Err(());
         }
+        let expr = Self::unwrap_place_read(expr);
         let Some(ty) = self.primitive(&expr.ty, steps)? else {
             return Ok(None);
         };
@@ -303,6 +313,7 @@ impl<'a> Analysis<'a> {
         if depth > 128 {
             return Err(());
         }
+        let expr = Self::unwrap_place_read(expr);
         let primitive = self.primitive(&expr.ty, steps)?;
         if primitive == Some(Primitive::Bool) {
             self.predicate_binding(expr, state, steps, depth)
@@ -654,6 +665,7 @@ impl<'a> Analysis<'a> {
         if depth > 128 {
             return Err(());
         }
+        let expr = Self::unwrap_place_read(expr);
         match &expr.kind {
             ExprKind::BitEqual(left, right) => {
                 let Some(left) = self.observed_binding(left, state, steps, depth + 1)? else {

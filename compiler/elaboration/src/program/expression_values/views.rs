@@ -93,7 +93,12 @@ impl Checker<'_, '_> {
                             return Err(error(expr.span, "BitVec index is out of bounds"));
                         }
                         let kind = K::BitIndex(Box::new(value), Box::new(index_expr));
-                        let ty = p(P::BitVec(1));
+                        let ty = if matches!(&kind, K::BitIndex(_, index) if index.ty == p(P::Never))
+                        {
+                            p(P::Never)
+                        } else {
+                            p(P::BitVec(1))
+                        };
                         if let Some(expected) = expected {
                             self.require_expression(&ty, expected, expr.span)?;
                         }
@@ -483,7 +488,27 @@ impl Checker<'_, '_> {
                 }
             }
             H::TakeBitVec(value) => {
-                let value = self.expr(value, None)?;
+                let value = if self.observing_type
+                    && self.in_required_comptime
+                    && !self
+                        .signature_owner
+                        .and_then(|owner| self.package.item(owner))
+                        .is_some_and(|item| {
+                            matches!(
+                                &item.kind,
+                                ItemKind::Fn(sig, _)
+                                    | ItemKind::Case(sig, _)
+                                    | ItemKind::FnDeclaration(sig)
+                                    if sig.modifiers.is_comptime
+                            )
+                        }) {
+                    let saved = std::mem::replace(&mut self.in_required_comptime, false);
+                    let checked = self.expr(value, None);
+                    self.in_required_comptime = saved;
+                    checked?
+                } else {
+                    self.expr(value, None)?
+                };
                 let source_ty = self.structural_type(&value.ty, expr.span)?;
                 self.ensure_nominal_type(&source_ty, expr.span)?;
                 let width = match source_ty {

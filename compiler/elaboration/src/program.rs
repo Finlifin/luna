@@ -913,6 +913,7 @@ fn elaborate_in_mode(
         pattern_stable_cases: BTreeSet::new(),
         intrinsic_enums: BTreeSet::new(),
         direct_passing_effects: BTreeMap::new(),
+        inherited_pure_methods: BTreeSet::new(),
         quote_fn_template_flags: BTreeMap::new(),
         checked_quote_fn_arms: BTreeMap::new(),
         quote_fn_arms_by_template: BTreeMap::new(),
@@ -1017,6 +1018,7 @@ fn elaborate_in_mode(
         inline_selection: None,
         inline_match_input: None,
         in_unselected_inline: false,
+        in_unresolved_inline_branch: false,
         dependent_result_instantiation: false,
         dependent_signature_instantiation: false,
         quote_holes: BTreeSet::new(),
@@ -4005,6 +4007,7 @@ struct Checker<'a, 'h> {
     pattern_stable_cases: BTreeSet<OwnerId>,
     intrinsic_enums: BTreeSet<OwnerId>,
     direct_passing_effects: BTreeMap<OwnerId, bool>,
+    inherited_pure_methods: BTreeSet<OwnerId>,
     quote_fn_template_flags: BTreeMap<OwnerId, attributes::QuoteFnTemplateFlags>,
     checked_quote_fn_arms: BTreeMap<OwnerId, CheckedQuoteFnArm>,
     quote_fn_arms_by_template: BTreeMap<OwnerId, Vec<OwnerId>>,
@@ -4113,6 +4116,7 @@ struct Checker<'a, 'h> {
     inline_selection: Option<(hir::HirId, usize)>,
     inline_match_input: Option<(hir::HirId, n::Expr, Term)>,
     in_unselected_inline: bool,
+    in_unresolved_inline_branch: bool,
     dependent_result_instantiation: bool,
     dependent_signature_instantiation: bool,
     quote_holes: BTreeSet<n::LocalId>,
@@ -4761,7 +4765,9 @@ impl Checker<'_, '_> {
                     kind: H::TraitBound(subject, bound),
                     ..subject.clone()
                 };
-                required::signature_capability_atoms(&atom, &mut pending_capabilities, 0)?;
+                let mut atoms = Vec::new();
+                required::signature_capability_atoms(&atom, &mut atoms, 0)?;
+                pending_capabilities.extend(atoms.into_iter().map(|atom| (atom, false)));
             }
             let inherited = type_parameters.len();
             if (sig.modifiers.is_comptime
@@ -4782,9 +4788,40 @@ impl Checker<'_, '_> {
             let mut local_sorts = BTreeMap::new();
             self.normal_input_prefixes.entry(owner).or_default();
             let mut deferred_variadic_checks = Vec::new();
+            let mut pending_clause_declarations: BTreeSet<DeclarationId> = sig
+                .clause_params
+                .iter()
+                .filter_map(|parameter| {
+                    parameter.definition.map(|definition| DeclarationId {
+                        package: semantic_package(&self.package_identities, definition.pkg),
+                        local: definition.index,
+                    })
+                })
+                .collect();
+            let mut assumed_constraints = BTreeSet::new();
             for (slot, parameter) in sig.clause_params.iter().enumerate() {
                 use hir::clause::ClauseParamKind as Clause;
-                self.ready_signature_capabilities(owner, &mut pending_capabilities, false)?;
+                if let Some(prev_def) = slot
+                    .checked_sub(1)
+                    .and_then(|prev| sig.clause_params[prev].definition)
+                {
+                    pending_clause_declarations.remove(&DeclarationId {
+                        package: semantic_package(&self.package_identities, prev_def.pkg),
+                        local: prev_def.index,
+                    });
+                }
+                self.assume_ready_signature_constraints(
+                    owner,
+                    sig.clause_constraints,
+                    &pending_clause_declarations,
+                    &mut assumed_constraints,
+                )?;
+                self.ready_signature_capabilities_entries(
+                    owner,
+                    &mut pending_capabilities,
+                    false,
+                    true,
+                )?;
                 let is_quote = parameter.kind.is_quote();
                 let unquoted = parameter.kind.unquoted();
                 let domain = if is_quote {
@@ -4972,12 +5009,26 @@ impl Checker<'_, '_> {
                 self.normal_parameters
                     .insert(owner, normal_parameters.clone());
             }
+            pending_clause_declarations.clear();
+            self.assume_ready_signature_constraints(
+                owner,
+                sig.clause_constraints,
+                &pending_clause_declarations,
+                &mut assumed_constraints,
+            )?;
             for clause in sig.clause_constraints {
                 if let hir::clause::ClauseConstraintKind::Requires(value) = clause.kind {
-                    required::signature_capability_atoms(value, &mut pending_capabilities, 0)?;
+                    let mut atoms = Vec::new();
+                    required::signature_capability_atoms(value, &mut atoms, 0)?;
+                    pending_capabilities.extend(atoms.into_iter().map(|atom| (atom, true)));
                 }
             }
-            self.ready_signature_capabilities(owner, &mut pending_capabilities, false)?;
+            self.ready_signature_capabilities_entries(
+                owner,
+                &mut pending_capabilities,
+                false,
+                true,
+            )?;
             for (domain, comptime, var_span) in deferred_variadic_checks {
                 self.check_variadic_collection_domain(&domain, false, comptime, var_span)?;
             }
@@ -5000,7 +5051,12 @@ impl Checker<'_, '_> {
             );
             let mut annotations = Vec::new();
             for (parameter_index, parameter) in sig.params.iter().enumerate() {
-                self.ready_signature_capabilities(owner, &mut pending_capabilities, false)?;
+                self.ready_signature_capabilities_entries(
+                    owner,
+                    &mut pending_capabilities,
+                    false,
+                    true,
+                )?;
                 if parameter.ty.is_catch() {
                     let ItemKind::Effect(_, modifiers) = &item.kind else {
                         return Err(error(
@@ -5231,7 +5287,12 @@ impl Checker<'_, '_> {
                     parameters.push(parameter_type);
                 }
             }
-            self.ready_signature_capabilities(owner, &mut pending_capabilities, true)?;
+            self.ready_signature_capabilities_entries(
+                owner,
+                &mut pending_capabilities,
+                true,
+                true,
+            )?;
             let result_annotation = if let Some(ty) = sig.return_ty {
                 self.signature_annotation(ty)?
             } else {
@@ -6049,7 +6110,50 @@ impl Checker<'_, '_> {
         patterns: &[&n::Pattern],
         ty: &Term,
     ) -> crate::coverage::Coverage {
-        crate::coverage::check_metered_with_collections_in(
+        let splice_body = |callee: &n::Expr| -> Option<(&[n::LocalId], &n::Expr)> {
+            let splice_id = self.protocols.splice?;
+            let K::TraitMethod {
+                interface,
+                member,
+                subject,
+                ..
+            } = &callee.kind
+            else {
+                return None;
+            };
+            if *interface != splice_id {
+                return None;
+            }
+            let resolution = self
+                .resolve_trait_capability(
+                    &n::InterfaceInstance {
+                        declaration: splice_id,
+                        arguments: vec![],
+                    },
+                    subject,
+                    crate::ptc::Budget::default(),
+                )
+                .ok()?;
+            let crate::implementation::Selection::Selected(impl_id) = resolution.selection else {
+                return None;
+            };
+            let pos = *self.implementation_positions.get(&impl_id)?;
+            let implementation = self.checked_implementations.get(pos)?;
+            let method_name = self
+                .checked_traits
+                .iter()
+                .find(|t| t.declaration == *interface)
+                .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
+                .map(|m| m.name.as_str())?;
+            let (_, body_id) = implementation
+                .methods
+                .iter()
+                .find(|(method, _)| method == method_name)?;
+            let owner = self.source_declarations.owner(*body_id)?;
+            let function = self.checked_runtime_functions.get(&owner)?;
+            Some((&function.parameters, &function.body))
+        };
+        crate::coverage::check_metered_with_collections_and_splice_in(
             &self.structs,
             &self.enums,
             ty,
@@ -6059,6 +6163,7 @@ impl Checker<'_, '_> {
             self.bound_tuple_metadata().as_ref(),
             &|domain, fuel| self.collection_domain_budgeted(domain, fuel),
             self.target,
+            Some(&splice_body),
         )
         .0
     }
@@ -6910,6 +7015,91 @@ impl Checker<'_, '_> {
         }
     }
 
+    pub(super) fn assume_ready_signature_constraints(
+        &mut self,
+        owner: OwnerId,
+        clauses: &[hir::clause::ClauseConstraint<'_>],
+        blocked_declarations: &BTreeSet<DeclarationId>,
+        assumed: &mut BTreeSet<usize>,
+    ) -> Result<(), Error> {
+        loop {
+            let mut progressed = false;
+            let mut deferred_error = None;
+            for (index, clause) in clauses.iter().enumerate() {
+                if assumed.contains(&index) {
+                    continue;
+                }
+                let hir::clause::ClauseConstraintKind::Requires(value) = clause.kind else {
+                    continue;
+                };
+                if self.program_requirement(value)? {
+                    continue;
+                }
+                let mut atoms = Vec::new();
+                required::signature_capability_atoms(value, &mut atoms, 0)?;
+                if !atoms.is_empty() {
+                    continue;
+                }
+                let inputs = self.source_expression_inputs(owner, value)?;
+                if !self.checking_contract && inputs.declarations.is_empty() {
+                    continue;
+                }
+                // `self.context` here is the declaration/binder context, which has no
+                // De Bruijn scope for ordinary function parameters (`Term::Bound`).
+                // Only assume constraints whose locals resolve to bound-free terms.
+                let has_bound = |term: &Term| {
+                    term.structural_terms()
+                        .any(|inner| matches!(inner, Term::Bound { .. }))
+                };
+                let ready = inputs
+                    .declarations
+                    .iter()
+                    .all(|id| !blocked_declarations.contains(id))
+                    && inputs.locals.iter().all(|id| {
+                        self.input_facts.parameters.entry_identity(id).is_none()
+                            && (self
+                                .input_facts
+                                .types
+                                .get(id)
+                                .is_some_and(|term| !has_bound(term))
+                                || self
+                                    .input_facts
+                                    .values
+                                    .get(id)
+                                    .is_some_and(|(term, _)| !has_bound(term))
+                                || (self.locals.contains_key(id)
+                                    && !self.input_facts.types.contains_key(id)
+                                    && !self.input_facts.values.contains_key(id)))
+                    });
+                if !ready {
+                    continue;
+                }
+                match self.type_predicate(value) {
+                    Ok(predicate) => {
+                        self.context
+                            .assume(crate::ptc::Formula::from_predicate(&predicate));
+                        assumed.insert(index);
+                        progressed = true;
+                    }
+                    Err(err) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(err);
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                if blocked_declarations.is_empty()
+                    && let Some(err) = deferred_error
+                {
+                    return Err(err);
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn nominal_context(&self) -> crate::ptc::Context {
         let mut context = self.declared_theory.clone();
         for declaration in &self.code_packet_nominals {
@@ -7557,7 +7747,9 @@ impl Checker<'_, '_> {
         });
         let is_pure = self.package.item(owner).is_some_and(|item| {
             matches!(&item.kind, ItemKind::Fn(sig, _) | ItemKind::Case(sig, _) | ItemKind::FnDeclaration(sig)
-                if sig.modifiers.is_pure && !sig.modifiers.is_unsafe && !sig.modifiers.is_normal_form_head)
+                if (sig.modifiers.is_pure || self.inherited_pure_methods.contains(&owner))
+                    && !sig.modifiers.is_unsafe
+                    && !sig.modifiers.is_normal_form_head)
         });
         signature
             .with_comptime_phase(comptime)
@@ -8939,50 +9131,90 @@ impl Checker<'_, '_> {
     /// Elaborate once, then choose execution phase from dependencies, never by
     /// catching an interpreter failure. A closed runtime call remains runtime.
     fn bit_read_index(&mut self, index: &Expr<'_>) -> Result<(n::Expr, Option<usize>), Error> {
-        let saved_numeric = std::mem::replace(&mut self.numeric_defaults, true);
-        let checked = self.with_staged_input(true, |this| this.expr(index, None));
-        self.numeric_defaults = saved_numeric;
-        let checked = checked?;
-        let shape = self.structural_type(&checked.ty, index.span)?;
-        if !matches!(shape, Term::Primitive(P::Integer | P::Never))
-            && !matches!(shape, Term::Primitive(p) if self.integer_layout(p).is_some())
-        {
-            return Err(error(index.span, "BitVec index must produce an integer"));
-        }
-        let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
-        let before = fuel;
-        let availability = (|| {
-            let mut runtime = !nir::free_bindings::collect(&checked, &mut fuel)?.is_empty();
-            nir::visit::expression(&checked, &mut fuel, |value, _| {
-                if let K::Call { callee, .. } = &value.kind {
-                    runtime |= !callee.ty.is_comptime_callable();
+        let check_integer_domain = |this: &Self, checked: &n::Expr| -> Result<(), Error> {
+            let shape = this.structural_type(&checked.ty, index.span)?;
+            if !matches!(shape, Term::Primitive(P::Integer | P::Never))
+                && !matches!(shape, Term::Primitive(p) if this.integer_layout(p).is_some())
+            {
+                return Err(error(index.span, "BitVec index must produce an integer"));
+            }
+            Ok(())
+        };
+        let is_runtime_dependent = |this: &mut Self, checked: &n::Expr| -> Result<bool, Error> {
+            let mut fuel = usize::try_from(this.required_steps).unwrap_or(usize::MAX);
+            let before = fuel;
+            let availability = (|| {
+                let mut runtime = !nir::free_bindings::collect(checked, &mut fuel)?.is_empty();
+                nir::visit::expression(checked, &mut fuel, |value, _| {
+                    if let K::Call { callee, .. } = &value.kind {
+                        runtime |= !callee.ty.is_comptime_callable();
+                    }
+                    runtime |= matches!(
+                        value.kind,
+                        K::Return(_)
+                            | K::Break(_)
+                            | K::Continue(_)
+                            | K::AddressOf(_)
+                            | K::ConstAddress { .. }
+                            | K::ReadPointer(_)
+                            | K::WritePointer { .. }
+                            | K::BitWritePointer { .. }
+                            | K::PointerField { .. }
+                            | K::PointerAnonymousField { .. }
+                            | K::EffectResume(_)
+                            | K::EffectHandle { .. }
+                            | K::EffectRun { .. }
+                            | K::EffectComputation { .. }
+                            | K::EffectRequest { .. }
+                    );
+                    Ok(())
+                })?;
+                Ok::<_, String>(runtime)
+            })();
+            this.required_steps -= (before - fuel) as u64;
+            availability.map_err(|e| error(index.span, e))
+        };
+        let checked = if self.runtime_value_context() {
+            // Probe comptime constant eligibility speculatively so a runtime
+            // index containing `.ref`/`.*`, locals, or splices rolls back cleanly
+            // and elaborates in its real runtime context without relaxing the
+            // strict comptime pointer ban in actual comptime contexts.
+            let attempt = checking_attempts::Attempt::begin(
+                self,
+                index.span,
+                true,
+                checking_attempts::Disposition::Commit,
+            )?;
+            let probe = (|| {
+                let checked = self.with_staged_input(true, |this| this.expr(index, None))?;
+                check_integer_domain(self, &checked)?;
+                if is_runtime_dependent(self, &checked)? {
+                    return Err(error(index.span, "bit index requires runtime evaluation"));
                 }
-                runtime |= matches!(
-                    value.kind,
-                    K::Return(_)
-                        | K::Break(_)
-                        | K::Continue(_)
-                        | K::AddressOf(_)
-                        | K::ConstAddress { .. }
-                        | K::ReadPointer(_)
-                        | K::WritePointer { .. }
-                        | K::BitWritePointer { .. }
-                        | K::PointerField { .. }
-                        | K::PointerAnonymousField { .. }
-                        | K::EffectResume(_)
-                        | K::EffectHandle { .. }
-                        | K::EffectRun { .. }
-                        | K::EffectComputation { .. }
-                        | K::EffectRequest { .. }
-                );
-                Ok(())
-            })?;
-            Ok::<_, String>(runtime)
-        })();
-        self.required_steps -= (before - fuel) as u64;
-        if availability.map_err(|e| error(index.span, e))? {
-            return Ok((checked, None));
-        }
+                Ok(checked)
+            })();
+            match attempt.finish_checked(self, probe) {
+                Ok(checked) => checked,
+                Err(_) => {
+                    let saved_numeric = std::mem::replace(&mut self.numeric_defaults, true);
+                    let checked = self.expr(index, None);
+                    self.numeric_defaults = saved_numeric;
+                    let checked = checked?;
+                    check_integer_domain(self, &checked)?;
+                    return Ok((checked, None));
+                }
+            }
+        } else {
+            let saved_numeric = std::mem::replace(&mut self.numeric_defaults, true);
+            let checked = self.with_staged_input(true, |this| this.expr(index, None));
+            self.numeric_defaults = saved_numeric;
+            let checked = checked?;
+            check_integer_domain(self, &checked)?;
+            if is_runtime_dependent(self, &checked)? {
+                return Ok((checked, None));
+            }
+            checked
+        };
         // A checked scalar literal is already a value, with no callable,
         // capture, cleanup or user literal protocol left to execute. Decode it
         // under the shared budget instead of constructing a complete VM world
@@ -9614,7 +9846,22 @@ impl Checker<'_, '_> {
         if let Some(expected) = expected
             && let Some(widened) = self.widened_pure_callable(&value.ty, expected, expr.span)
         {
-            value.ty = widened;
+            if matches!(
+                value.kind,
+                K::TraitMethod { .. } | K::AssociatedValue { .. }
+            ) {
+                let source = value.source;
+                value = n::Expr {
+                    ty: widened,
+                    source,
+                    kind: K::Block {
+                        statements: vec![],
+                        result: Some(Box::new(value)),
+                    },
+                };
+            } else {
+                value.ty = widened;
+            }
         }
         Ok(value)
     }

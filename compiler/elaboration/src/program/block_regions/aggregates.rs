@@ -89,6 +89,15 @@ impl<'h> Frame<'h> {
         let expected = expected
             .map(|ty| checker.copy_alias_type(ty, expr.span))
             .transpose()?;
+        if checker.in_staged_input
+            && let Some(Term::Tuple(types)) = &shape
+            && items.len() != types.len()
+        {
+            return Err(error(
+                expr.span,
+                "normal-form tuple argument arity mismatch",
+            ));
+        }
         Ok(Self {
             expr: expr.clone(),
             items,

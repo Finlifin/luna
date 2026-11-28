@@ -247,6 +247,18 @@ impl Checker<'_, '_> {
         span: Span,
         site: hir::HirId,
     ) -> Result<Option<n::Expr>, Error> {
+        stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+            self.associated_projection_inner(view, name, span, site)
+        })
+    }
+
+    fn associated_projection_inner(
+        &mut self,
+        view: &Expr<'_>,
+        name: &str,
+        span: Span,
+        site: hir::HirId,
+    ) -> Result<Option<n::Expr>, Error> {
         let (base, explicit) = match view.kind {
             H::Cast(base, interface) => (base, Some(interface)),
             _ => (view, None),
@@ -637,90 +649,92 @@ impl Checker<'_, '_> {
             ));
         }
         let saved_selection = self.selected_associated_initializer.replace(key);
-        let result = (|| {
-            let mut steps = self.required_steps;
-            let inputs = nominal_fields::metered(&mut steps, |fuel| {
-                self.bounded_input_substitution(&parameters, &arguments, &[], fuel)
-            });
-            self.required_steps = steps;
-            let inputs = inputs.map_err(|failure| error(span, failure.to_string()))?;
-            if generic {
-                let contract = self.associated_contract(owner, false)?;
-                let template = self.associated_default_template(owner, &contract.ty)?;
-                let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
-                let mut fuel = before;
-                let specialized = template.instantiate(&inputs, &mut fuel);
-                self.required_steps -= (before - fuel) as u64;
-                let template = specialized.map_err(|failure| error(span, failure))?;
-                let before = fuel;
-                let completed = nir::completed_values::validate_with_collection_evidence_in(
-                    template.expression(),
-                    self.newtypes.values(),
-                    &|ty| self.bound_tuple_elements(ty),
-                    &|ty, fuel| {
-                        let element = self.list_element_type(ty);
-                        if let Some(element) = element {
-                            nir::type_computations::charge_term(element, fuel)?;
-                        }
-                        Ok(element.cloned())
-                    },
-                    &|id, fuel| {
-                        *fuel = fuel
-                            .checked_sub(1)
-                            .ok_or(nir::NominalAdmissionError::Budget)?;
-                        Ok(match (self.structs.get(&id), self.enums.get(&id)) {
-                            (Some(definition), None) => Some(
-                                nir::normal_forms::NominalValueDeclaration::Struct(definition),
-                            ),
-                            (None, Some(definition)) => {
-                                Some(nir::normal_forms::NominalValueDeclaration::Enum(definition))
+        let result = stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+            (|| {
+                let mut steps = self.required_steps;
+                let inputs = nominal_fields::metered(&mut steps, |fuel| {
+                    self.bounded_input_substitution(&parameters, &arguments, &[], fuel)
+                });
+                self.required_steps = steps;
+                let inputs = inputs.map_err(|failure| error(span, failure.to_string()))?;
+                if generic {
+                    let contract = self.associated_contract(owner, false)?;
+                    let template = self.associated_default_template(owner, &contract.ty)?;
+                    let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+                    let mut fuel = before;
+                    let specialized = template.instantiate(&inputs, &mut fuel);
+                    self.required_steps -= (before - fuel) as u64;
+                    let template = specialized.map_err(|failure| error(span, failure))?;
+                    let before = fuel;
+                    let completed = nir::completed_values::validate_with_collection_evidence_in(
+                        template.expression(),
+                        self.newtypes.values(),
+                        &|ty| self.bound_tuple_elements(ty),
+                        &|ty, fuel| {
+                            let element = self.list_element_type(ty);
+                            if let Some(element) = element {
+                                nir::type_computations::charge_term(element, fuel)?;
                             }
-                            (None, None) => None,
-                            _ => return Err("duplicate completed nominal declaration".into()),
-                        })
-                    },
-                    self.target,
-                    &mut fuel,
-                );
-                self.required_steps -= (before - fuel) as u64;
-                match completed {
-                    Ok(()) => {
-                        return template
-                            .into_expression(&mut self.required_steps)
-                            .map(Supply::Value)
-                            .map_err(|failure| error(span, failure));
-                    }
-                    Err(
-                        failure @ (nir::NominalAdmissionError::Budget
-                        | nir::NominalAdmissionError::Unresolved(_)),
-                    ) => return Err(error(span, failure)),
-                    Err(nir::NominalAdmissionError::Invalid(_)) => {
-                        // Keep closed Type identities available to passive signature queries.
-                        if contract.ty != p(P::Type)
-                            || associated_program_is_open(
-                                template.expression(),
-                                &self.checked_implementations[slot].type_parameters,
-                                &mut self.required_steps,
-                                span,
-                            )?
-                        {
-                            return Ok(Supply::Initializer(template));
+                            Ok(element.cloned())
+                        },
+                        &|id, fuel| {
+                            *fuel = fuel
+                                .checked_sub(1)
+                                .ok_or(nir::NominalAdmissionError::Budget)?;
+                            Ok(match (self.structs.get(&id), self.enums.get(&id)) {
+                                (Some(definition), None) => Some(
+                                    nir::normal_forms::NominalValueDeclaration::Struct(definition),
+                                ),
+                                (None, Some(definition)) => Some(
+                                    nir::normal_forms::NominalValueDeclaration::Enum(definition),
+                                ),
+                                (None, None) => None,
+                                _ => return Err("duplicate completed nominal declaration".into()),
+                            })
+                        },
+                        self.target,
+                        &mut fuel,
+                    );
+                    self.required_steps -= (before - fuel) as u64;
+                    match completed {
+                        Ok(()) => {
+                            return template
+                                .into_expression(&mut self.required_steps)
+                                .map(Supply::Value)
+                                .map_err(|failure| error(span, failure));
+                        }
+                        Err(
+                            failure @ (nir::NominalAdmissionError::Budget
+                            | nir::NominalAdmissionError::Unresolved(_)),
+                        ) => return Err(error(span, failure)),
+                        Err(nir::NominalAdmissionError::Invalid(_)) => {
+                            // Keep closed Type identities available to passive signature queries.
+                            if contract.ty != p(P::Type)
+                                || associated_program_is_open(
+                                    template.expression(),
+                                    &self.checked_implementations[slot].type_parameters,
+                                    &mut self.required_steps,
+                                    span,
+                                )?
+                            {
+                                return Ok(Supply::Initializer(template));
+                            }
                         }
                     }
                 }
-            }
-            let value = self
-                .associated_contract(owner, true)?
-                .default
-                .ok_or_else(|| error(span, "associated value initializer is missing"))?;
-            nominal_fields::metered(&mut self.required_steps, |fuel| {
-                inputs
-                    .instantiate_expression_bounded(&value, fuel)
-                    .map_err(Into::into)
-            })
-            .map(Supply::Value)
-            .map_err(|e| error(span, e.to_string()))
-        })();
+                let value = self
+                    .associated_contract(owner, true)?
+                    .default
+                    .ok_or_else(|| error(span, "associated value initializer is missing"))?;
+                nominal_fields::metered(&mut self.required_steps, |fuel| {
+                    inputs
+                        .instantiate_expression_bounded(&value, fuel)
+                        .map_err(Into::into)
+                })
+                .map(Supply::Value)
+                .map_err(|e| error(span, e.to_string()))
+            })()
+        });
         self.selected_associated_initializer = saved_selection;
         self.active_associated_values.remove(&key);
         let selected = &mut self.checked_implementations[slot];

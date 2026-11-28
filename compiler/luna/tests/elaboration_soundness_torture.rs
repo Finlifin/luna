@@ -222,12 +222,12 @@ fn p0_3_ptc_ensures_type_guarantees_reject_mutated_locals_and_preserve_immutable
             fn run() {}
         "#,
         r#"
-            comptime fn overwrite(p: *Type) { p.* = i32; }
             comptime fn forge_ref() -> R: Type
             where ensures Type.predicates.is_tuple(R)
             {
                 var T: Type = Tuple<bool>;
-                overwrite(T.ref);
+                let overwrite = || { T = i32; };
+                overwrite();
                 T
             }
             fn run() {}
