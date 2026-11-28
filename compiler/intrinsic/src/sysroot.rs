@@ -172,6 +172,16 @@ impl Sysroot {
         None
     }
 
+    /// Check whether `library_dir` is a minimal sysroot directory containing
+    /// the required `builtin/` package directory.
+    ///
+    /// Other sysroot packages (`std/`, `meta/`, `build/`, `attrs/`,
+    /// `verification/`) are optional unless their directory is present, in
+    /// which case the driver requires a valid `lib.fl` entry.
+    pub fn is_valid_minimal_dir(library_dir: &Path) -> bool {
+        library_dir.is_dir() && library_dir.join("builtin").is_dir()
+    }
+
     /// Build a [`Sysroot`] from a `library/` directory that contains all six
     /// builtin packages: `builtin/`, `meta/`, `build/`, `attrs/`,
     /// `verification/`, and `std/`.

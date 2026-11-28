@@ -345,9 +345,9 @@ fn compile_bound_for_target_with_invocation(
     config.sysroot_override = options.sysroot.clone();
     let sess = Session::new(config);
     if let Some(path) = &options.sysroot {
-        if sess.sysroot.is_none() {
+        if !intrinsic::sysroot::Sysroot::is_valid_minimal_dir(path) {
             return Err(format!(
-                "invalid sysroot '{}': expected a directory containing builtin/ and std/",
+                "invalid sysroot '{}': expected a directory containing builtin/",
                 path.display()
             ));
         }
@@ -781,7 +781,7 @@ fn compile_sysroot_internal(
         extra_packages.iter().map(|&(_, id, _)| id).collect();
     for name in ["builtin", "std", "meta", "build", "attrs", "verification"] {
         let directory = root.join(name);
-        if !directory.exists() && name != "builtin" && name != "std" {
+        if !directory.exists() && directory.symlink_metadata().is_err() && name != "builtin" {
             continue;
         }
         let entry = directory.join("lib.fl");
