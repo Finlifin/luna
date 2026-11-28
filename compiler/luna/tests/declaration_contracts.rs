@@ -170,7 +170,10 @@ fn staged(comptime keep: bool, value: bool) -> bool {
         .unwrap();
     let interface = package.traits.iter().find(|t| t.name == "Origin").unwrap();
     let member = &interface.methods[0];
-    let at = |range: nir::program::SourceRange| &source[range.start as usize..range.end as usize];
+    let base = member.source.start as usize - source.find("fn declared(x: bool) -> bool;").unwrap();
+    let at = |range: nir::program::SourceRange| {
+        &source[range.start as usize - base..range.end as usize - base]
+    };
     assert!(at(function.source).contains("fn authored("));
     assert_eq!(at(function.body.source), "{ x }");
     assert!(

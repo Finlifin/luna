@@ -615,6 +615,10 @@ struct IncrementalIir<'a> {
 pub struct InstantiationSession<'a> {
     source: DeclarationSource<'a>,
     phase_checked: bool,
+    checked_declarations: BTreeSet<nir::DeclarationId>,
+    checked_implementations: BTreeSet<nir::DeclarationId>,
+    checked_runtime_ids: BTreeSet<nir::RuntimeId>,
+    checked_global_deliveries: bool,
     incremental: Option<IncrementalIir<'a>>,
 }
 
@@ -623,8 +627,65 @@ impl<'a> InstantiationSession<'a> {
         Self {
             source,
             phase_checked: false,
+            checked_declarations: BTreeSet::new(),
+            checked_implementations: BTreeSet::new(),
+            checked_runtime_ids: BTreeSet::new(),
+            checked_global_deliveries: false,
             incremental: None,
         }
+    }
+
+    fn check_reachable_phase(
+        &mut self,
+        package: &nir::program::Package,
+        roots: &[iir::InstanceKey],
+        types: &[nir::Term],
+        runtime_bindings: &BTreeSet<nir::RuntimeId>,
+        fuel: &mut usize,
+    ) -> Result<(), String> {
+        let mut seed_decls: Vec<_> = roots.iter().map(|root| root.declaration).collect();
+        let mut seed_rts: Vec<_> = runtime_bindings.iter().copied().collect();
+        let mut seed_terms: Vec<&nir::Term> = roots
+            .iter()
+            .flat_map(|root| root.arguments.iter())
+            .chain(types.iter())
+            .collect();
+        let mut seed_exprs: Vec<&nir::program::Expr> = Vec::new();
+        if !self.checked_global_deliveries {
+            seed_decls.extend(package.statics.iter().map(|s| s.declaration).filter(|id| {
+                !package
+                    .builtin_implementation_packages
+                    .contains(&id.package)
+            }));
+            for (rt, domain) in &package.runtime_domains {
+                seed_rts.push(*rt);
+                seed_terms.push(domain);
+            }
+            for expr in package.global_runtime_deliveries.values() {
+                seed_exprs.push(expr);
+            }
+        }
+        let seeds = nir::reachable::Seeds {
+            declarations: &seed_decls,
+            runtime_ids: &seed_rts,
+            terms: &seed_terms,
+            expressions: &seed_exprs,
+            include_package_zero: false,
+            programs: None,
+        };
+        self.source
+            .phase_inspection()
+            .check_reachable(
+                &seeds,
+                &mut self.checked_declarations,
+                &mut self.checked_implementations,
+                &mut self.checked_runtime_ids,
+                &mut self.checked_global_deliveries,
+                fuel,
+            )
+            .map_err(|e| format!("IIR input phase: {}", e.message))?;
+        self.phase_checked = true;
+        Ok(())
     }
 
     pub fn instantiate(
@@ -644,17 +705,15 @@ impl<'a> InstantiationSession<'a> {
             .steps
             .checked_sub(1)
             .ok_or("IIR phase evidence access budget exhausted")?;
-        if !self.phase_checked {
-            source
-                .phase_inspection()
-                .check_package(&mut construction_budget.steps)
-                .map_err(|e| format!("IIR input phase: {}", e.message))?;
-            // This certifies only source phase structure, even if later graph
-            // construction fails. No instance graph or caller evidence is retained.
-            self.phase_checked = true;
-        }
         let mut runtime_bindings = runtime_bindings;
         runtime_bindings.extend(package.runtime_domains.keys().copied());
+        self.check_reachable_phase(
+            package,
+            roots,
+            types,
+            &runtime_bindings,
+            &mut construction_budget.steps,
+        )?;
         construction_budget.steps = construction_budget
             .steps
             .checked_sub(runtime_bindings.len())
@@ -773,15 +832,15 @@ impl<'a> InstantiationSession<'a> {
             .steps
             .checked_sub(1)
             .ok_or("IIR phase evidence access budget exhausted")?;
-        if !self.phase_checked {
-            source
-                .phase_inspection()
-                .check_package(&mut construction_budget.steps)
-                .map_err(|e| format!("IIR input phase: {}", e.message))?;
-            self.phase_checked = true;
-        }
         let mut runtime_bindings = runtime_bindings;
         runtime_bindings.extend(package.runtime_domains.keys().copied());
+        self.check_reachable_phase(
+            package,
+            roots,
+            types,
+            &runtime_bindings,
+            &mut construction_budget.steps,
+        )?;
         construction_budget.steps = construction_budget
             .steps
             .checked_sub(runtime_bindings.len())

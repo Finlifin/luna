@@ -1176,6 +1176,13 @@ impl Checked {
         self.comptime
     }
 
+    pub fn payload_term(&self) -> Option<&Term> {
+        match &self.signature {
+            Signature::Concrete(_) => None,
+            Signature::Pending(ty) | Signature::Payload(ty) => Some(ty),
+        }
+    }
+
     /// Revalidate after every rewrite/instantiation; stored evidence is never
     /// permission to change operand types, tag identity, or the output width.
     pub fn validate(

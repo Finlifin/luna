@@ -9,7 +9,7 @@ fn id(package: &Package, name: &str) -> nir::DeclarationId {
     package
         .functions
         .iter()
-        .find(|f| f.name == name)
+        .find(|f| f.declaration.package == 0 && f.name == name)
         .unwrap()
         .declaration
 }
@@ -652,7 +652,13 @@ fn ready_domains_reject_invalid_values_in_every_branch() {
 }
 
 fn trace_both(package: &Package, name: &str, expected: &Value, calls: &[&str]) {
-    trace_both_in_budget(package, name, expected, calls, sysroot::COMPTIME_BUDGET);
+    trace_both_in_budget(
+        package,
+        name,
+        expected,
+        calls,
+        sysroot::COMPTIME_BUDGET.steps,
+    );
 }
 
 fn trace_both_in_budget(
@@ -660,11 +666,17 @@ fn trace_both_in_budget(
     name: &str,
     expected: &Value,
     calls: &[&str],
-    budget: Budget,
+    invocation_step_limit: u64,
 ) {
     for tree in [false, true] {
-        sysroot::with_comptime(package, budget, tree, |vm| {
+        sysroot::with_comptime(package, sysroot::COMPTIME_BUDGET, tree, |vm| {
+            let before = vm.remaining_steps();
             assert_eq!(vm.invoke(id(package, name), vec![]).unwrap(), *expected);
+            let used = before - vm.remaining_steps();
+            assert!(
+                used <= invocation_step_limit,
+                "{name}, tree={tree}: invocation consumed {used} > {invocation_step_limit}"
+            );
             let actual: Vec<_> = vm
                 .events()
                 .iter()
@@ -924,16 +936,7 @@ fn ordinary_collection_assembly_preserves_many_inline_spread_producers() {
      * relax this ceiling or skip any of the 192 calls to hide regressions.
      * Scaling is also checked separately in contextual_input_costs.
      */
-    trace_both_in_budget(
-        &package,
-        "Build",
-        &direct,
-        &calls,
-        Budget {
-            steps: 200_000,
-            ..Default::default()
-        },
-    );
+    trace_both_in_budget(&package, "Build", &direct, &calls, 200_000);
 }
 
 #[test]

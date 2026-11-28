@@ -170,7 +170,7 @@ fn source_vm_reads_quote_method_declarations_without_executable_authority() {
             vm.invoke_instantiated(quote, vec![], vec![])
                 .unwrap_err()
                 .kind,
-            ErrorKind::UnknownFunction
+            ErrorKind::PhaseMismatch
         );
         assert!(vm.events().is_empty());
         assert_eq!(
@@ -186,7 +186,7 @@ fn source_vm_reads_quote_method_declarations_without_executable_authority() {
             .invoke_instantiated(quote, vec![], vec![])
             .unwrap_err()
             .kind,
-        ErrorKind::UnknownFunction
+        ErrorKind::PhaseMismatch
     );
     assert!(runtime.events().is_empty());
     assert_eq!(package.to_string(), before);

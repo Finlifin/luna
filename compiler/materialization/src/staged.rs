@@ -8,6 +8,8 @@ pub(super) struct Snapshot {
     source: DeclarationSnapshot,
     code: CodeSession,
     from_published_scope: bool,
+    seed_declarations: std::collections::BTreeSet<nir::DeclarationId>,
+    seed_runtime_ids: std::collections::BTreeSet<nir::RuntimeId>,
 }
 
 impl Snapshot {
@@ -21,6 +23,8 @@ impl Snapshot {
             source,
             code,
             from_published_scope: false,
+            seed_declarations: std::collections::BTreeSet::new(),
+            seed_runtime_ids: std::collections::BTreeSet::new(),
         })
     }
 
@@ -39,6 +43,67 @@ impl Snapshot {
             captured.from_published_scope = current.is_some();
             *slot = Some(captured);
         }
+        Ok(slot.as_mut().expect("source snapshot was captured"))
+    }
+
+    fn for_scope_expression<'s>(
+        slot: &'s mut Option<Self>,
+        scope: &type_resolution::dispatch::DeclarationScope<'_>,
+        expression: &n::Expr,
+        fuel: &mut usize,
+    ) -> Result<&'s mut Self, nir::copy_budget::CopyBudgetExhausted> {
+        if scope.published_snapshot().is_some()
+            || matches!(scope.declaration_source(), DeclarationSource::Snapshot(_))
+        {
+            return Self::for_scope(slot, scope, fuel);
+        }
+        let mut expr_decls = std::collections::BTreeSet::new();
+        let mut expr_rts = std::collections::BTreeSet::new();
+        nir::reachable::seed_ids_from_expr(expression, &mut expr_decls, &mut expr_rts);
+        let covered = slot.as_ref().is_some_and(|existing| {
+            !existing.from_published_scope
+                && expr_decls.is_subset(&existing.seed_declarations)
+                && expr_rts.is_subset(&existing.seed_runtime_ids)
+        });
+        if covered {
+            return Ok(slot.as_mut().expect("source snapshot was captured"));
+        }
+        let mut merged_decls = slot
+            .as_ref()
+            .filter(|existing| !existing.from_published_scope)
+            .map(|existing| existing.seed_declarations.clone())
+            .unwrap_or_default();
+        merged_decls.extend(expr_decls);
+        let mut merged_rts = slot
+            .as_ref()
+            .filter(|existing| !existing.from_published_scope)
+            .map(|existing| existing.seed_runtime_ids.clone())
+            .unwrap_or_default();
+        merged_rts.extend(expr_rts);
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or(nir::copy_budget::CopyBudgetExhausted::Steps)?;
+        let decl_vec: Vec<_> = merged_decls.iter().copied().collect();
+        let rt_vec: Vec<_> = merged_rts.iter().copied().collect();
+        let package = scope.declaration_source().package();
+        let seeds = nir::reachable::Seeds {
+            declarations: &decl_vec,
+            runtime_ids: &rt_vec,
+            terms: &[],
+            expressions: &[expression],
+            include_package_zero: !package.builtin_implementation_packages.is_empty(),
+            programs: None,
+        };
+        let pruned = nir::copy_budget::clone_reachable_declaration_source(package, &seeds, fuel)?;
+        let source = DeclarationSnapshot::new(std::sync::Arc::new(pruned));
+        let code = CodeSession::new(source.package().clone());
+        *slot = Some(Self {
+            source,
+            code,
+            from_published_scope: false,
+            seed_declarations: merged_decls,
+            seed_runtime_ids: merged_rts,
+        });
         Ok(slot.as_mut().expect("source snapshot was captured"))
     }
 }
@@ -278,9 +343,10 @@ impl Builder<'_, '_> {
 
     pub(super) fn invoke_staged_input(&mut self, expression: &n::Expr) -> Result<n::Expr, String> {
         self.tick(0)?;
-        Snapshot::for_scope(
+        Snapshot::for_scope_expression(
             &mut self.invocation_snapshot,
             self.world.scope(),
+            expression,
             &mut self.fuel,
         )
         .map_err(|error| format!("staged source retention budget exhausted: {error:?}"))?;

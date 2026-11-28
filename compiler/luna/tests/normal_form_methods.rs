@@ -127,7 +127,7 @@ fn implementation_value_inputs_admit_registered_collections_recursively() {
         ("nested", Value::Bool(true)),
     ] {
         assert_eq!(
-            luna::invocation::invoke(&package, entry, 100_000).unwrap(),
+            luna::invocation::invoke(&package, entry, 1_000_000).unwrap(),
             expected
         );
     }

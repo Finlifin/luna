@@ -494,3 +494,114 @@ fn package_phase_errors_report_declaration_sources_and_sexpr_display() {
     assert_eq!(decl_budget_err.kind, ErrorKind::Budget);
     assert_eq!(decl_budget_err.source, expected_fn_source);
 }
+
+#[test]
+fn reachable_phase_check_skips_unrelated_and_already_checked_declarations() {
+    let mut live = function(1, Phase::Comptime);
+    live.name = "live".into();
+    let live_id = live.declaration;
+
+    let mut second = function(2, Phase::Comptime);
+    second.name = "second".into();
+    let second_id = second.declaration;
+
+    let mut invalid_dead = function(3, Phase::Runtime);
+    invalid_dead.name = "dead_invalid".into();
+    invalid_dead.body = Expr {
+        source: SourceRange { start: 90, end: 95 },
+        ty: Term::Primitive(Primitive::Bool),
+        kind: K::ComptimeValue(Term::Symbol("bad runtime payload".into())),
+    };
+
+    let mut functions = vec![live, second, invalid_dead];
+    for local in 100..600u32 {
+        functions.push(function(local, Phase::Comptime));
+    }
+    let package = Package {
+        functions,
+        ..Default::default()
+    };
+
+    let inspection = Inspection::new(&package);
+    let mut checked_decls = BTreeSet::new();
+    let mut checked_impls = BTreeSet::new();
+    let mut checked_rts = BTreeSet::new();
+    let mut checked_globals = false;
+
+    // Cold reachable check succeeds within a tiny budget and ignores unreachable invalid_dead.
+    let mut cold = 50;
+    inspection
+        .check_reachable(
+            &crate::reachable::Seeds {
+                declarations: &[live_id],
+                ..Default::default()
+            },
+            &mut checked_decls,
+            &mut checked_impls,
+            &mut checked_rts,
+            &mut checked_globals,
+            &mut cold,
+        )
+        .unwrap();
+    assert!(cold > 0);
+    assert!(checked_decls.contains(&live_id));
+
+    // Warm reachable check on the same root consumes 0 fuel.
+    let mut warm = 0;
+    inspection
+        .check_reachable(
+            &crate::reachable::Seeds {
+                declarations: &[live_id],
+                ..Default::default()
+            },
+            &mut checked_decls,
+            &mut checked_impls,
+            &mut checked_rts,
+            &mut checked_globals,
+            &mut warm,
+        )
+        .unwrap();
+    assert_eq!(warm, 0);
+
+    // Extending with an invalid reachable root fails and leaves checked sets unchanged.
+    let mut fail = 50;
+    assert!(
+        inspection
+            .check_reachable(
+                &crate::reachable::Seeds {
+                    declarations: &[crate::DeclarationId {
+                        package: 1,
+                        local: 3
+                    }],
+                    ..Default::default()
+                },
+                &mut checked_decls,
+                &mut checked_impls,
+                &mut checked_rts,
+                &mut checked_globals,
+                &mut fail,
+            )
+            .is_err()
+    );
+    assert!(!checked_decls.contains(&crate::DeclarationId {
+        package: 1,
+        local: 3
+    }));
+
+    // Extending with a valid second root succeeds.
+    let mut extend = 50;
+    inspection
+        .check_reachable(
+            &crate::reachable::Seeds {
+                declarations: &[live_id, second_id],
+                ..Default::default()
+            },
+            &mut checked_decls,
+            &mut checked_impls,
+            &mut checked_rts,
+            &mut checked_globals,
+            &mut extend,
+        )
+        .unwrap();
+    assert!(checked_decls.contains(&second_id));
+}

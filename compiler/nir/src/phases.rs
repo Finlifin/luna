@@ -413,6 +413,25 @@ impl<'a> PhaseContext<'a> {
         fuel: &mut usize,
         programs: Option<std::sync::Arc<crate::associated_initializers::MemberPrograms>>,
     ) -> Result<ArithmeticObligations, Error> {
+        self.check_package_skipping(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            fuel,
+            programs,
+        )
+    }
+
+    fn check_package_skipping(
+        &mut self,
+        skip_declarations: &BTreeSet<crate::DeclarationId>,
+        skip_implementations: &BTreeSet<crate::DeclarationId>,
+        skip_runtime_ids: &BTreeSet<crate::RuntimeId>,
+        skip_global_deliveries: bool,
+        fuel: &mut usize,
+        programs: Option<std::sync::Arc<crate::associated_initializers::MemberPrograms>>,
+    ) -> Result<ArithmeticObligations, Error> {
         let mut machine_owners = ArithmeticObligations {
             programs: programs.clone(),
             domains: self.declarations.parameter_domains.clone(),
@@ -427,6 +446,9 @@ impl<'a> PhaseContext<'a> {
             .iter()
             .chain(&self.package.quote_templates)
         {
+            if skip_declarations.contains(&function.declaration) {
+                continue;
+            }
             if self.inspect(CallableProgram::function(function), fuel)?
                 || self
                     .package
@@ -503,6 +525,9 @@ impl<'a> PhaseContext<'a> {
             .iter()
             .flat_map(|interface| &interface.methods)
         {
+            if skip_declarations.contains(&method.declaration) {
+                continue;
+            }
             use crate::code_interfaces::MethodSignature::*;
             match &method.signature {
                 Callable(ty) => {
@@ -528,21 +553,25 @@ impl<'a> PhaseContext<'a> {
                 machine_owners.functions.insert(method.declaration);
             }
         }
-        let implementation_budget_source = self
+        let unchecked_implementations: Vec<_> = self
             .package
             .implementations
+            .iter()
+            .filter(|row| !skip_implementations.contains(&row.declaration))
+            .collect();
+        let implementation_budget_source = unchecked_implementations
             .iter()
             .find_map(|row| implementation_entry_source(self.package, row))
             .unwrap_or_else(|| package_source(self.package));
         *fuel = fuel
-            .checked_sub(self.package.implementations.len())
+            .checked_sub(unchecked_implementations.len())
             .ok_or_else(|| {
                 Error::budget(
                     implementation_budget_source,
                     "associated initializer inspection budget exhausted",
                 )
             })?;
-        for row in &self.package.implementations {
+        for row in unchecked_implementations {
             for (member, initializer) in
                 crate::associated_initializers::programs_for(row, programs.as_deref())
             {
@@ -554,15 +583,19 @@ impl<'a> PhaseContext<'a> {
                 }
             }
         }
-        if !self.package.runtime_domains.is_empty() {
-            let first_domain_source = self
-                .package
-                .runtime_domains
-                .keys()
-                .find_map(|id| runtime_domain_source(self.package, *id))
+        let unchecked_runtime_domains: Vec<_> = self
+            .package
+            .runtime_domains
+            .iter()
+            .filter(|(id, _)| !skip_runtime_ids.contains(id))
+            .collect();
+        if !unchecked_runtime_domains.is_empty() {
+            let first_domain_source = unchecked_runtime_domains
+                .iter()
+                .find_map(|(id, _)| runtime_domain_source(self.package, **id))
                 .unwrap_or_else(|| package_source(self.package));
             *fuel = fuel
-                .checked_sub(self.package.runtime_domains.len())
+                .checked_sub(unchecked_runtime_domains.len())
                 .ok_or_else(|| {
                     Error::budget(
                         first_domain_source,
@@ -573,7 +606,7 @@ impl<'a> PhaseContext<'a> {
                 .storage_queries
                 .scope(&[], fuel)
                 .map_err(|failure| Error::storage(first_domain_source, failure))?;
-            for (id, domain) in &self.package.runtime_domains {
+            for (id, domain) in unchecked_runtime_domains {
                 let domain_source =
                     runtime_domain_source(self.package, *id).unwrap_or(first_domain_source);
                 let Term::Lift(inner) = domain else {
@@ -587,7 +620,7 @@ impl<'a> PhaseContext<'a> {
                     .map_err(|failure| Error::storage(domain_source, failure))?;
             }
         }
-        if !self.package.global_runtime_deliveries.is_empty() {
+        if !skip_global_deliveries && !self.package.global_runtime_deliveries.is_empty() {
             let delivery_source = self
                 .package
                 .global_runtime_deliveries

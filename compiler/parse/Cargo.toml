@@ -8,3 +8,4 @@ diagnostic = { path = "../diagnostic" }
 lex = { path = "../lex" }
 ast = { path = "../ast" }
 rustc_span = { workspace = true }
+stacker = "0.1.25"

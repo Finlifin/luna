@@ -136,7 +136,7 @@ pub(super) fn forward(
     let mut unavailable = BTreeSet::new();
     let mut has_capture = false;
     // Escaped addresses need alias analysis before a finite domain is sound.
-    iir::visit::expression_pruned(expression, fuel, |expr, fuel| {
+    iir::visit::expression_pruned(expression, fuel, |expr, _fuel| {
         if let K::Closure { captures, .. } = &expr.kind {
             has_capture |= captures.iter().any(|capture| staged(&capture.ty));
         }

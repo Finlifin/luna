@@ -8,7 +8,7 @@ use crate::comptime_keys::{Protocol, Snapshot};
 use comptime_executor::{Cache, Context, Error, KeyProtocol, Outcome, QueryId, Scope};
 use comptime_interpretor::{AdmittedCall, Budget, Interpreter, Value};
 use elaboration::{
-    materialization::{ClosedDeclarations, DeclarationSnapshot, DeclarationSource},
+    materialization::{ClosedDeclarations, DeclarationSnapshot},
     ptc,
 };
 use intrinsic::LangItems;
@@ -112,9 +112,36 @@ impl Invocation {
         budget: ptc::Budget,
     ) -> Result<Self, String> {
         let mut remaining = budget.steps;
-        let source = DeclarationSource::Borrowed(package)
-            .retain_declarations(&mut remaining)
-            .map_err(|error| format!("memoization source retention budget exhausted: {error:?}"))?;
+        remaining = remaining.checked_sub(1).ok_or_else(|| {
+            format!(
+                "memoization source retention budget exhausted: {:?}",
+                nir::copy_budget::CopyBudgetExhausted::Steps
+            )
+        })?;
+        let mut seed_decls = vec![declaration];
+        if capacity > 0 {
+            for item in [intrinsic::LangItem::Eq, intrinsic::LangItem::Hash] {
+                if let Some(intrinsic::LangItemDef::UserDef(id)) = items.get(item) {
+                    seed_decls.push(id);
+                }
+            }
+        }
+        let seed_terms: Vec<&Term> = arguments.iter().collect();
+        let seeds = nir::reachable::Seeds {
+            declarations: &seed_decls,
+            runtime_ids: &[],
+            terms: &seed_terms,
+            expressions: &[],
+            include_package_zero: false,
+            programs: None,
+        };
+        let pruned = nir::copy_budget::clone_reachable_declaration_source(
+            package,
+            &seeds,
+            &mut remaining,
+        )
+        .map_err(|error| format!("memoization source retention budget exhausted: {error:?}"))?;
+        let source = DeclarationSnapshot::new(std::sync::Arc::new(pruned));
         Self::prepare_in_source_metered(
             source,
             items,
@@ -234,7 +261,9 @@ impl Invocation {
                     .map_err(nir::NominalAdmissionError::from)?;
                 check_requirement(TypePredicate::Trait(bound), &mut work)?;
             }
-            let cacheable = closed;
+            let cacheable = closed
+                && capacity > 0
+                && (**result == Term::Primitive(nir::Primitive::Type) || has_key_protocols(items));
             let scope = scope_for(source.package(), items);
             let code_session = comptime_interpretor::CodeSession::new(source.package().clone());
             let protocols = if cacheable {
@@ -394,6 +423,18 @@ impl Results {
         budget: ptc::Budget,
         context: &mut Context,
     ) -> Result<Outcome<Value>, Error<String>> {
+        if self.capacity == 0
+            || (*entry.result_type() != Term::Primitive(nir::Primitive::Type)
+                && !has_key_protocols(&self.items))
+        {
+            let (value, _) = context
+                .with_allowance(usize::MAX, |remaining| entry.resume_for_export(remaining))
+                .map_err(evaluation_error)?;
+            return Ok(Outcome {
+                value: std::sync::Arc::new(value),
+                reused: false,
+            });
+        }
         let types = entry.domains();
         let mut transient = None;
         let (operation, inputs) = if let Some(index) = self
@@ -498,6 +539,10 @@ impl std::fmt::Display for Invocation {
         }
         f.write_str("))")
     }
+}
+
+fn has_key_protocols(items: &LangItems) -> bool {
+    items.get(intrinsic::LangItem::Eq).is_some() && items.get(intrinsic::LangItem::Hash).is_some()
 }
 
 fn admission_error(error: comptime_interpretor::Error) -> Error<String> {

@@ -5,7 +5,7 @@ use comptime_executor::{Context, Error, KeyProtocol};
 use comptime_interpretor::{Budget, Interpreter, Value};
 use elaboration::{
     key_protocols::{Operation, Selected},
-    materialization::{ClosedDeclarations, DeclarationSnapshot, DeclarationSource},
+    materialization::{ClosedDeclarations, DeclarationSnapshot},
     ptc,
 };
 use intrinsic::LangItems;
@@ -81,9 +81,30 @@ impl Protocol {
         budget: ptc::Budget,
     ) -> Result<Self, String> {
         let mut remaining = budget.steps;
-        let source = DeclarationSource::Borrowed(package)
-            .retain_declarations(&mut remaining)
-            .map_err(|error| format!("key source retention budget exhausted: {error:?}"))?;
+        remaining = remaining.checked_sub(1).ok_or_else(|| {
+            format!(
+                "key source retention budget exhausted: {:?}",
+                nir::copy_budget::CopyBudgetExhausted::Steps
+            )
+        })?;
+        let mut seed_decls = Vec::new();
+        for item in [intrinsic::LangItem::Eq, intrinsic::LangItem::Hash] {
+            if let Some(intrinsic::LangItemDef::UserDef(id)) = items.get(item) {
+                seed_decls.push(id);
+            }
+        }
+        let seeds = nir::reachable::Seeds {
+            declarations: &seed_decls,
+            runtime_ids: &[],
+            terms: &[subject],
+            expressions: &[],
+            include_package_zero: false,
+            programs: None,
+        };
+        let pruned =
+            nir::copy_budget::clone_reachable_declaration_source(package, &seeds, &mut remaining)
+                .map_err(|error| format!("key source retention budget exhausted: {error:?}"))?;
+        let source = DeclarationSnapshot::new(Arc::new(pruned));
         Self::prepare_in_source_metered(source, items, subject, budget, &mut remaining)
     }
 
@@ -306,7 +327,7 @@ impl Binding {
             let steps = u64::try_from(*remaining).unwrap_or(u64::MAX);
             let mut allowance = Budget { steps, depth: 128 };
             execution.stats = Default::default();
-            let prepared = Interpreter::for_comptime_resolving_in_session(
+            let mut interpreter = Interpreter::for_comptime_resolving_in_session(
                 self.declarations.source().package(),
                 &mut execution.code,
                 comptime_interpretor::SourceResolvers {
@@ -315,16 +336,13 @@ impl Binding {
                     associated: &associated_resolver,
                 },
                 &mut allowance,
-            );
-            let mut interpreter = match prepared {
-                Ok(interpreter) => interpreter,
-                Err(error) => {
-                    // Failed world construction retains its reservation, just as
-                    // ordinary invocation does; retries cannot obtain free work.
-                    *remaining -= (steps - allowance.steps) as usize;
-                    return Err(protocol_error(error));
-                }
-            };
+            )
+            .map_err(|error| {
+                // Failed world construction retains its reservation, just as
+                // ordinary invocation does; retries cannot obtain free work.
+                *remaining -= (steps - allowance.steps) as usize;
+                protocol_error(error)
+            })?;
             let result = interpreter.with_code_session(&mut execution.code, action);
             execution.stats = crate::invocation::InvocationStats {
                 bytecode_compilations: interpreter.bytecode_compilations(),

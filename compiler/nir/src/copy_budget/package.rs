@@ -68,6 +68,19 @@ pub fn charge_normal_form_payload<'a>(
     meter.normal_form_payload(domains, predicates, capabilities)
 }
 
+/// Copy the declaration closure reachable from `seeds` after preflight.
+/// Keeps the full package validation/copy meter semantics while excluding
+/// unrelated sysroot declarations outside the reachable closure.
+pub fn clone_reachable_declaration_source(
+    package: &n::Package,
+    seeds: &crate::reachable::Seeds<'_>,
+    fuel: &mut usize,
+) -> Result<n::Package> {
+    let closure = crate::reachable::Closure::collect(package, seeds);
+    let pruned = crate::reachable::prune_package(package, &closure);
+    clone_declaration_source(&pruned, fuel)
+}
+
 /// Copy a source's owned declaration payloads after a complete preflight. The
 /// selected dispatch table is neither traversed nor copied: it belongs to a
 /// different execution view. This grants no phase, type or resource authority.
