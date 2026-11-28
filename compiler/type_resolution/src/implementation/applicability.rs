@@ -131,28 +131,25 @@ impl ImplementationHead {
         subject: &Term,
         context: &Context,
         budget: &mut Budget,
-    ) -> Option<Proof> {
+    ) -> Result<Option<Proof>, Error> {
         if !self.type_parameters.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut probe = Budget {
-            steps: budget.steps / 4,
-            ..*budget
-        };
-        let before = probe.steps;
-        let result = (|| {
-            nir::type_computations::charge_term(&self.subject, &mut probe.steps).ok()?;
-            nir::type_computations::charge_term(subject, &mut probe.steps).ok()?;
-            match context.prove_metered(
-                Formula::equal(self.subject.clone(), subject.clone()).negate(),
-                &mut probe,
-            ) {
-                Outcome::Entailed(proof) => Some(proof),
-                _ => None,
-            }
-        })();
-        budget.steps -= before - probe.steps;
-        result
+        nir::type_computations::charge_term(&self.subject, &mut budget.steps)
+            .map_err(|_| Error::BudgetExhausted)?;
+        nir::type_computations::charge_term(subject, &mut budget.steps)
+            .map_err(|_| Error::BudgetExhausted)?;
+        match context.prove_metered(
+            Formula::equal(self.subject.clone(), subject.clone()).negate(),
+            budget,
+        ) {
+            Outcome::Entailed(proof) => Ok(Some(proof)),
+            Outcome::Unknown {
+                reason: crate::ptc::UnknownReason::BudgetExhausted,
+                ..
+            } => Err(Error::BudgetExhausted),
+            _ => Ok(None),
+        }
     }
 
     fn refute_subject_against_shape(
@@ -187,9 +184,10 @@ impl ImplementationHead {
     pub fn is_subject_excluded(&self, subject: &Term, context: &Context, budget: Budget) -> bool {
         let mut budget = budget;
         if self.type_parameters.is_empty() {
-            return self
-                .refute_closed_subject_metered(subject, context, &mut budget)
-                .is_some();
+            return matches!(
+                self.refute_closed_subject_metered(subject, context, &mut budget),
+                Ok(Some(_))
+            );
         }
         if subject.check_scope(context.scope()).is_err() || self.subject.check_scope(&[]).is_err() {
             return false;
@@ -736,10 +734,10 @@ pub(super) fn validate(
     Ok(fuel)
 }
 
-fn unresolved(formula: Formula, context: &Context, budget: Budget) -> TypeAssessment {
+fn unresolved_metered(formula: Formula, context: &Context, budget: &mut Budget) -> TypeAssessment {
     // NotEntailed supplies one countermodel; only proof of the negation rules
     // the candidate out for every assignment allowed by this caller scope.
-    match context.prove(formula.negate(), budget) {
+    match context.prove_metered(formula.negate(), budget) {
         Outcome::Entailed(proof) => TypeAssessment::Excluded(proof),
         Outcome::IllFormed(reason) => TypeAssessment::Invalid(reason),
         Outcome::Unknown {
@@ -805,8 +803,11 @@ impl ImplementationHead {
         let interface = self.interface.ok_or_else(|| {
             TypeAssessment::Pending("interface discovery requires a fixed trait head".into())
         })?;
-        if let Some(proof) = self.refute_closed_subject_metered(subject, context, budget) {
-            return Err(TypeAssessment::Excluded(proof));
+        match self.refute_closed_subject_metered(subject, context, budget) {
+            Ok(Some(proof)) => return Err(TypeAssessment::Excluded(proof)),
+            Ok(None) => {}
+            Err(Error::BudgetExhausted) => return Err(TypeAssessment::BudgetExhausted),
+            Err(error) => return Err(TypeAssessment::Invalid(format!("{error:?}"))),
         }
         budget.steps = budget
             .steps
@@ -930,10 +931,31 @@ impl ImplementationHead {
         runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
         layouts: Option<&nir::program::Package>,
     ) -> Result<HeadMatch, TypeAssessment> {
+        self.match_types_with_runtime_domains_metered(
+            subject,
+            interface_arguments,
+            context,
+            &mut { budget },
+            domains,
+            runtime_domains,
+            layouts,
+        )
+    }
+
+    pub fn match_types_with_runtime_domains_metered(
+        &self,
+        subject: &Term,
+        interface_arguments: &[Term],
+        context: &Context,
+        budget: &mut Budget,
+        domains: &BTreeMap<DeclarationId, Term>,
+        runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
+        layouts: Option<&nir::program::Package>,
+    ) -> Result<HeadMatch, TypeAssessment> {
         if self.interface.is_none() {
             return Err(TypeAssessment::Pending("open trait head".into()));
         }
-        self.match_subject_types_with_domains(
+        self.match_subject_types_with_domains_metered(
             subject,
             interface_arguments,
             context,
@@ -987,16 +1009,43 @@ impl ImplementationHead {
         runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
         layouts: Option<&nir::program::Package>,
     ) -> Result<HeadMatch, TypeAssessment> {
-        let remaining = match validate(self, subject, interface_arguments, budget) {
+        self.match_subject_types_with_domains_metered(
+            subject,
+            interface_arguments,
+            context,
+            &mut { budget },
+            domains,
+            runtime_domains,
+            layouts,
+        )
+    }
+
+    pub(super) fn match_subject_types_with_domains_metered(
+        &self,
+        subject: &Term,
+        interface_arguments: &[Term],
+        context: &Context,
+        budget: &mut Budget,
+        domains: &BTreeMap<DeclarationId, Term>,
+        runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
+        layouts: Option<&nir::program::Package>,
+    ) -> Result<HeadMatch, TypeAssessment> {
+        let initial_steps = budget.steps;
+        let remaining = match validate(self, subject, interface_arguments, *budget) {
             Ok(remaining) => remaining,
-            Err(_) => return Err(TypeAssessment::BudgetExhausted),
+            Err(_) => {
+                budget.steps = 0;
+                return Err(TypeAssessment::BudgetExhausted);
+            }
         };
+        let validate_spent = initial_steps - remaining;
+        budget.steps = remaining;
         if self.interface_arguments.len() != interface_arguments.len() {
             return Err(TypeAssessment::Invalid(
                 "interface argument count mismatch".into(),
             ));
         }
-        if self.type_parameters.len() > budget.steps {
+        if self.type_parameters.len() > initial_steps {
             return Err(TypeAssessment::BudgetExhausted);
         }
         if self.type_parameters.iter().collect::<BTreeSet<_>>().len() != self.type_parameters.len()
@@ -1053,19 +1102,59 @@ impl ImplementationHead {
         if allowance == 0 {
             return Err(TypeAssessment::BudgetExhausted);
         }
-        let budget = Budget {
+        let slot_budget = Budget {
             steps: allowance,
             max_depth: budget.max_depth,
         };
         // Eligibility, refutation and inference share the existing head slots.
         // Spending an eligibility slot must not erase the slots reserved for
         // matching by multiplying its leftover (possibly zero) allowance.
+        let head_reserved =
+            allowance.saturating_mul(self.interface_arguments.len().saturating_add(6));
         let mut head_budget = Budget {
-            steps: allowance.saturating_mul(self.interface_arguments.len().saturating_add(6)),
-            ..budget
+            steps: head_reserved,
+            ..slot_budget
         };
+        let mut extra_spent = 0usize;
+        let mut domain_fuel = slot_budget.steps;
+        let result = self.match_subject_types_in_slots(
+            subject,
+            interface_arguments,
+            context,
+            slot_budget,
+            &mut head_budget,
+            &mut extra_spent,
+            &mut domain_fuel,
+            domains,
+            runtime_domains,
+            layouts,
+        );
+        let head_spent = head_reserved.saturating_sub(head_budget.steps);
+        let domain_spent = slot_budget.steps.saturating_sub(domain_fuel);
+        budget.steps = initial_steps.saturating_sub(
+            validate_spent
+                .saturating_add(head_spent)
+                .saturating_add(extra_spent)
+                .saturating_add(domain_spent),
+        );
+        result
+    }
+
+    fn match_subject_types_in_slots(
+        &self,
+        subject: &Term,
+        interface_arguments: &[Term],
+        context: &Context,
+        budget: Budget,
+        head_budget: &mut Budget,
+        extra_spent: &mut usize,
+        domain_fuel: &mut usize,
+        domains: &BTreeMap<DeclarationId, Term>,
+        runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
+        layouts: Option<&nir::program::Package>,
+    ) -> Result<HeadMatch, TypeAssessment> {
         let (shape, eligibility_proof) =
-            eligibility::subject_view(context, subject, budget, &mut head_budget)?;
+            eligibility::subject_view(context, subject, budget, head_budget)?;
         if matches!(shape, Term::Closure { .. } | Term::ContextualClosure { .. }) {
             return Err(TypeAssessment::ForbiddenSubject(shape));
         }
@@ -1091,7 +1180,7 @@ impl ImplementationHead {
             &shape,
             eligibility_proof.as_ref(),
             context,
-            &mut head_budget,
+            head_budget,
         ) {
             return Err(TypeAssessment::Excluded(proof));
         }
@@ -1471,9 +1560,7 @@ impl ImplementationHead {
         }
         // Earlier head queries spent only this partition. Carry its actual
         // remainder into inference; requirement and domain slots stay reserved.
-        let mut inference_budget = head_budget;
-        let (mut candidate, ids) = match root.match_many_metered(&relations, &mut inference_budget)
-        {
+        let (mut candidate, ids) = match root.match_many_metered(&relations, head_budget) {
             Ok(candidate) => candidate,
             Err(
                 crate::matching::MatchError::BudgetExhausted
@@ -1487,7 +1574,7 @@ impl ImplementationHead {
                 )));
             }
         };
-        candidate.advance_metered(ids.len(), &mut inference_budget);
+        candidate.advance_metered(ids.len(), head_budget);
         let mut proofs = Vec::new();
         let mut pending = pending_interface_domain;
         let mut exhausted = false;
@@ -1495,7 +1582,10 @@ impl ImplementationHead {
             match candidate.state(id) {
                 Some(State::Solved(Outcome::Entailed(proof))) => proofs.push(proof.clone()),
                 Some(State::Solved(Outcome::NotEntailed(witness))) => {
-                    let assessment = unresolved(witness.goal.clone(), context, budget);
+                    let mut probe = budget;
+                    let assessment = unresolved_metered(witness.goal.clone(), context, &mut probe);
+                    *extra_spent =
+                        extra_spent.saturating_add(budget.steps.saturating_sub(probe.steps));
                     if matches!(
                         assessment,
                         TypeAssessment::Excluded(_) | TypeAssessment::Invalid(_)
@@ -1509,7 +1599,10 @@ impl ImplementationHead {
                     residual, reason, ..
                 })) => {
                     exhausted |= matches!(reason, crate::ptc::UnknownReason::BudgetExhausted);
-                    let assessment = unresolved(residual.clone(), context, budget);
+                    let mut probe = budget;
+                    let assessment = unresolved_metered(residual.clone(), context, &mut probe);
+                    *extra_spent =
+                        extra_spent.saturating_add(budget.steps.saturating_sub(probe.steps));
                     if matches!(
                         assessment,
                         TypeAssessment::Excluded(_) | TypeAssessment::Invalid(_)
@@ -1532,7 +1625,7 @@ impl ImplementationHead {
                 subject,
                 interface_arguments,
                 context,
-                inference_budget,
+                *head_budget,
                 domains,
                 runtime_domains,
                 layouts,
@@ -1557,7 +1650,6 @@ impl ImplementationHead {
                 ));
             }
         };
-        let mut domain_fuel = budget.steps;
         validate_head_arguments_with_runtime_domains(
             &parameters,
             &self.parameter_types,
@@ -1566,7 +1658,7 @@ impl ImplementationHead {
             runtime_domains,
             Some((context, budget.max_depth)),
             layouts,
-            &mut domain_fuel,
+            domain_fuel,
         )
         .map_err(|error| match error {
             nir::NominalAdmissionError::Budget => TypeAssessment::BudgetExhausted,
@@ -1578,7 +1670,7 @@ impl ImplementationHead {
             &self.parameter_types,
             &arguments,
             context.scope(),
-            &mut domain_fuel,
+            domain_fuel,
         )
         .map_err(|error| match error {
             nir::type_computations::Error::Budget => TypeAssessment::BudgetExhausted,
@@ -1587,9 +1679,7 @@ impl ImplementationHead {
         let requirements = match self
             .requirements
             .iter()
-            .map(|requirement| {
-                substitution.instantiate_predicate_bounded(requirement, &mut domain_fuel)
-            })
+            .map(|requirement| substitution.instantiate_predicate_bounded(requirement, domain_fuel))
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(requirements) => requirements,
@@ -1607,7 +1697,7 @@ impl ImplementationHead {
         if requirement_queries > 0 {
             requirement_budget.steps = requirement_budget
                 .steps
-                .saturating_add(inference_budget.steps / requirement_queries);
+                .saturating_add(head_budget.steps / requirement_queries);
         }
         Ok(HeadMatch {
             evidence: TypeEvidence {
@@ -1794,7 +1884,7 @@ impl Index {
             context,
             budget,
             |head, allowance| {
-                let assessment = match head.match_types_with_runtime_domains(
+                let assessment = match head.match_types_with_runtime_domains_metered(
                     subject,
                     arguments,
                     context,
@@ -1809,7 +1899,7 @@ impl Index {
                     Err(assessment) => assessment,
                 };
                 let state = match &assessment {
-                    TypeAssessment::Applicable(evidence) => qualify(evidence, allowance),
+                    TypeAssessment::Applicable(evidence) => qualify(evidence, *allowance),
                     _ => assessment.applicability(),
                 };
                 (assessment, state)
@@ -1824,7 +1914,7 @@ impl Index {
         subject: &Term,
         context: &Context,
         budget: Budget,
-        assess: impl FnMut(&ImplementationHead, Budget) -> (TypeAssessment, Applicability),
+        assess: impl FnMut(&ImplementationHead, &mut Budget) -> (TypeAssessment, Applicability),
     ) -> Result<TypeResolution, Error> {
         self.resolve_assessed_with_search_budget(
             interface,
@@ -1843,7 +1933,7 @@ impl Index {
         subject: &Term,
         context: &Context,
         budget: &mut Budget,
-        assess: impl FnMut(&ImplementationHead, Budget) -> (TypeAssessment, Applicability),
+        assess: impl FnMut(&ImplementationHead, &mut Budget) -> (TypeAssessment, Applicability),
     ) -> Result<TypeResolution, Error> {
         self.resolve_in_domain_with_search_budget(
             Some(interface),
@@ -1876,7 +1966,7 @@ impl Index {
         context: &Context,
         budget: &mut Budget,
         restrict: impl FnOnce(&mut Candidates),
-        mut assess: impl FnMut(&ImplementationHead, Budget) -> (TypeAssessment, Applicability),
+        mut assess: impl FnMut(&ImplementationHead, &mut Budget) -> (TypeAssessment, Applicability),
     ) -> Result<TypeResolution, Error> {
         let mut search_budget = Budget {
             steps: budget.steps / 2,
@@ -1900,30 +1990,43 @@ impl Index {
             if refute_budget.steps == 0 {
                 break;
             }
-            if let Some(proof) = self.entries[id].head.refute_closed_subject_metered(
+            match self.entries[id].head.refute_closed_subject_metered(
                 subject,
                 context,
                 &mut refute_budget,
             ) {
-                excluded.insert(*id, proof);
+                Ok(Some(proof)) => {
+                    excluded.insert(*id, proof);
+                }
+                Ok(None) => {}
+                Err(Error::BudgetExhausted) => break,
+                Err(other) => {
+                    budget.steps = budget
+                        .steps
+                        .saturating_sub(refute_reserved - refute_budget.steps);
+                    return Err(other);
+                }
             }
         }
         budget.steps = budget
             .steps
             .saturating_sub(refute_reserved - refute_budget.steps);
-        let candidate_budget = Budget {
-            // Search has already charged its actual work above. Unused search
-            // allowance belongs to the remaining candidate budget.
-            steps: budget.steps / (candidates.declarations.len() - excluded.len()).max(1),
-            max_depth: budget.max_depth,
-        };
+        let candidate_steps =
+            budget.steps / (candidates.declarations.len() - excluded.len()).max(1);
         let mut assessments = BTreeMap::new();
         let selection = self.select(&candidates, |head| {
             if let Some(proof) = excluded.remove(&head.declaration) {
                 assessments.insert(head.declaration, TypeAssessment::Excluded(proof));
                 return Applicability::Excluded;
             }
-            let (assessment, state) = assess(head, candidate_budget);
+            let mut allowance = Budget {
+                steps: candidate_steps,
+                max_depth: budget.max_depth,
+            };
+            let (assessment, state) = assess(head, &mut allowance);
+            budget.steps = budget
+                .steps
+                .saturating_sub(candidate_steps.saturating_sub(allowance.steps));
             assessments.insert(head.declaration, assessment);
             state
         });

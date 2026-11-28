@@ -628,7 +628,7 @@ impl Solver<'_, '_> {
                 context,
                 &mut search_budget,
                 |head, allowance| {
-                    let assessment = match head.match_types_with_runtime_domains(
+                    let assessment = match head.match_types_with_runtime_domains_metered(
                         subject,
                         &interface.arguments,
                         context,
