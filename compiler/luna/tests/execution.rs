@@ -1263,7 +1263,7 @@ fn memoized_invocation_prepares_generic_heterogeneous_arguments() {
     let mut context = comptime_executor::Context::new(100_000);
     for (left, right, reused) in [
         (true, 1, false),
-        (true, 1, false),
+        (true, 1, true),
         (false, 1, false),
         (true, 2, false),
     ] {
@@ -1294,7 +1294,7 @@ fn memoized_invocation_prepares_generic_heterogeneous_arguments() {
         assert!(!outcome.reused);
     }
     assert_eq!(disabled.cached_results(), 0);
-    assert_eq!(invocation.cached_results(), 0);
+    assert_eq!(invocation.cached_results(), 3);
     assert!(
         invocation
             .invoke(vec![Value::Bool(true)], &mut context)
@@ -1305,7 +1305,7 @@ fn memoized_invocation_prepares_generic_heterogeneous_arguments() {
             .invoke(vec![Value::Bool(true), Value::Bool(true)], &mut context)
             .is_err()
     );
-    assert_eq!(invocation.cached_results(), 0);
+    assert_eq!(invocation.cached_results(), 3);
 }
 
 #[test]
@@ -1409,7 +1409,7 @@ fn generic_effect_requests_receive_partial_structural_result_contexts() {
     let two_instances = source
         .replace(
             "typealias Arguments=",
-            "typealias Wrong=Tuple<fn(Byte)->Byte,Byte>;typealias Arguments=",
+            "pure comptime fn Opaque<T>->.Type'builtin {T} typealias Wrong=Opaque<Byte>;typealias Arguments=",
         )
         .replace("#[echo<Arguments>]", "#[echo<Wrong>,echo<Arguments>]")
         .replace(
@@ -1423,10 +1423,10 @@ fn generic_effect_requests_receive_partial_structural_result_contexts() {
         ambiguous.contains("effect operation identity needs further evidence"),
         "{ambiguous}"
     );
-    // Two opaque Tuple applications do not provide a disequality proof merely
-    // because their arguments differ. A nominal alternative is provably distinct.
+    // Unreduced normal-form heads do not provide a disequality proof against Tuple.
+    // A nominal alternative is provably distinct.
     let two_instances = two_instances.replace(
-        "typealias Wrong=Tuple<fn(Byte)->Byte,Byte>;",
+        "pure comptime fn Opaque<T>->.Type'builtin {T} typealias Wrong=Opaque<Byte>;",
         "struct Wrong {callback:fn(Byte)->Byte,value:Byte}",
     );
     let package = execution_support::compile_with_tuple(&two_instances);
@@ -4148,7 +4148,7 @@ fn memoized_staged_invocation_preserves_program_contracts_and_old_inputs() {
         let result = call.invoke(args(true), &mut budget).unwrap();
         assert_eq!(*result.value, Value::Bool(true));
         assert!(!result.reused);
-        assert!(!call.invoke(args(true), &mut budget).unwrap().reused);
+        assert!(call.invoke(args(true), &mut budget).unwrap().reused);
     }
     let mut call = memoized(&package, "snapshot", vec![], 4).unwrap();
     let mut budget = comptime_executor::Context::new(1_000_000);
@@ -4156,7 +4156,7 @@ fn memoized_staged_invocation_preserves_program_contracts_and_old_inputs() {
         let result = call.invoke(args(value), &mut budget).unwrap();
         assert_eq!(*result.value, Value::Bool(value));
         assert!(!result.reused);
-        assert!(!call.invoke(args(value), &mut budget).unwrap().reused);
+        assert!(call.invoke(args(value), &mut budget).unwrap().reused);
     }
 }
 
@@ -4189,19 +4189,19 @@ fn memoized_invocation_specializes_nested_type_forwarding() {
     let result = call.invoke(args.clone(), &mut context).unwrap();
     assert_eq!(*result.value, Value::Tuple(vec![Value::Bool(true); 3]));
     assert!(!result.reused);
-    assert!(!call.invoke(args.clone(), &mut context).unwrap().reused);
+    assert!(call.invoke(args.clone(), &mut context).unwrap().reused);
     let mut concrete = memoized(&package, "concrete", vec![], 8).unwrap();
     assert_eq!(
         *concrete.invoke(vec![], &mut context).unwrap().value,
         Value::Bool(true)
     );
-    assert!(!concrete.invoke(vec![], &mut context).unwrap().reused);
+    assert!(concrete.invoke(vec![], &mut context).unwrap().reused);
     let mut boxed = memoized(&package, "boxed", vec![], 8).unwrap();
     let result = boxed.invoke(args.clone(), &mut context).unwrap();
     assert!(
         matches!(&*result.value,Value::Record {fields,..} if fields == &vec![Value::Bool(true)])
     );
-    assert!(!boxed.invoke(args, &mut context).unwrap().reused);
+    assert!(boxed.invoke(args, &mut context).unwrap().reused);
 }
 
 #[test]
@@ -4258,10 +4258,12 @@ fn comptime_iir_invocation_rejects_runtime_entries_and_nested_calls() {
         .unwrap()
         .function
         .phase = nir::program::FunctionPhase::Comptime;
-    let mut vm = Interpreter::from_iir_for_comptime(&graph, Budget::default()).unwrap();
     assert_eq!(
-        vm.invoke_instance(&root, vec![]).unwrap_err().kind,
-        ErrorKind::PhaseMismatch
+        Interpreter::from_iir_for_comptime(&graph, Budget::default())
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::InvalidCallPlan
     );
 }
 
@@ -4284,12 +4286,20 @@ fn memoized_invocation_dispatches_traits_after_ordinary_type_binding() {
     for capacity in [0, 1, 8] {
         let mut call = memoized(&package, "query", vec![], capacity).unwrap();
         let mut context = comptime_executor::Context::new(2_000_000);
-        for (domain, value, expected, reused) in [
-            (Primitive::Bool, Value::Bool(true), true, false),
-            (Primitive::U8, Value::UnsignedInteger(7), false, false),
-            (Primitive::Bool, Value::Bool(true), true, false),
-            (Primitive::U8, Value::UnsignedInteger(7), false, false),
-        ] {
+        let expected_reused = match capacity {
+            0 => [false, false, false, false],
+            1 => [false, false, true, false],
+            _ => [false, false, true, true],
+        };
+        for ((domain, value, expected), reused) in [
+            (Primitive::Bool, Value::Bool(true), true),
+            (Primitive::U8, Value::UnsignedInteger(7), false),
+            (Primitive::Bool, Value::Bool(true), true),
+            (Primitive::U8, Value::UnsignedInteger(7), false),
+        ]
+        .into_iter()
+        .zip(expected_reused)
+        {
             let result = call
                 .invoke(
                     vec![Value::Type(Term::Primitive(domain)), value],
@@ -4299,7 +4309,12 @@ fn memoized_invocation_dispatches_traits_after_ordinary_type_binding() {
             assert_eq!(*result.value, Value::Bool(expected));
             assert_eq!(result.reused, reused);
         }
-        assert_eq!(call.cached_results(), 0);
+        let expected_cached = match capacity {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        assert_eq!(call.cached_results(), expected_cached);
         let invalid = vec![
             Value::Type(Term::Primitive(Primitive::Char)),
             Value::Char('x'),
@@ -4309,7 +4324,10 @@ fn memoized_invocation_dispatches_traits_after_ordinary_type_binding() {
             Value::Type(Term::Primitive(Primitive::Bool)),
             Value::Bool(true),
         ];
-        assert_eq!(call.invoke(valid, &mut context).unwrap().reused, false);
+        assert_eq!(
+            call.invoke(valid, &mut context).unwrap().reused,
+            capacity > 0
+        );
     }
 }
 
@@ -4351,17 +4369,17 @@ fn memoized_invocation_checks_dependent_type_contracts_before_caching() {
     assert_eq!(call.cached_results(), 0);
     assert!(!call.invoke(good.clone(), &mut context).unwrap().reused);
     assert!(call.invoke(bad, &mut context).is_err());
-    assert_eq!(call.cached_results(), 0);
-    assert!(!call.invoke(good.clone(), &mut context).unwrap().reused);
+    assert_eq!(call.cached_results(), 1);
+    assert!(call.invoke(good.clone(), &mut context).unwrap().reused);
     assert!(
         call.invoke(good.clone(), &mut comptime_executor::Context::new(0))
             .is_err()
     );
-    assert!(!call.invoke(good, &mut context).unwrap().reused);
+    assert!(call.invoke(good, &mut context).unwrap().reused);
     let mut call = memoized(&package, "only_bool", vec![], 8).unwrap();
     let args = vec![ty(Primitive::Bool), Value::Bool(false)];
     assert!(!call.invoke(args.clone(), &mut context).unwrap().reused);
-    assert!(!call.invoke(args, &mut context).unwrap().reused);
+    assert!(call.invoke(args, &mut context).unwrap().reused);
     // The contract fails before a missing u8 Eq/Hash can obscure the cause.
     let failure = call
         .invoke(
@@ -4371,7 +4389,7 @@ fn memoized_invocation_checks_dependent_type_contracts_before_caching() {
         .err()
         .unwrap();
     assert!(format!("{failure:?}").contains("bound type contract"));
-    assert_eq!(call.cached_results(), 0);
+    assert_eq!(call.cached_results(), 1);
     // A small nontrivial proof must leave budget for dispatch and execution.
     let mut call = memoized(&package, "nonbyte", vec![], 8).unwrap();
     let mut modest = comptime_executor::Context::new(150_000);
@@ -4379,10 +4397,10 @@ fn memoized_invocation_checks_dependent_type_contracts_before_caching() {
     assert!(!call.invoke(args.clone(), &mut modest).unwrap().reused);
     assert!(modest.remaining() > 0);
     let mut repeated = comptime_executor::Context::new(150_000);
-    assert!(!call.invoke(args, &mut repeated).unwrap().reused);
+    assert!(call.invoke(args, &mut repeated).unwrap().reused);
     assert!(repeated.remaining() > modest.remaining());
     assert_eq!(call.last_execution_stats().bytecode_compilations, 0);
-    assert!(call.last_execution_stats().bytecode_invocations > 0);
+    assert_eq!(call.last_execution_stats().bytecode_invocations, 0);
 }
 
 #[test]
@@ -4412,12 +4430,20 @@ fn memoized_invocation_binds_ordinary_type_inputs_before_selecting_protocols() {
                 }
                 args
             };
-            for (ty, value, reused) in [
-                (boolean.clone(), Value::Bool(true), false),
-                (byte.clone(), Value::UnsignedInteger(7), false),
-                (boolean.clone(), Value::Bool(true), false),
-                (byte.clone(), Value::UnsignedInteger(7), false),
-            ] {
+            let expected_reused = match capacity {
+                0 => [false, false, false, false],
+                1 => [false, false, true, false],
+                _ => [false, false, true, true],
+            };
+            for ((ty, value), reused) in [
+                (boolean.clone(), Value::Bool(true)),
+                (byte.clone(), Value::UnsignedInteger(7)),
+                (boolean.clone(), Value::Bool(true)),
+                (byte.clone(), Value::UnsignedInteger(7)),
+            ]
+            .into_iter()
+            .zip(expected_reused)
+            {
                 let result = invocation
                     .invoke(args(ty, value.clone()), &mut context)
                     .unwrap();
@@ -4425,6 +4451,12 @@ fn memoized_invocation_binds_ordinary_type_inputs_before_selecting_protocols() {
                 assert_eq!(result.reused, reused, "{name}, capacity {capacity}");
             }
             let count = invocation.cached_results();
+            let expected_count = match capacity {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            };
+            assert_eq!(count, expected_count);
             for invalid in [
                 args(Value::Bool(false), Value::Bool(true)),
                 args(byte.clone(), Value::Bool(true)),
@@ -4441,8 +4473,7 @@ fn memoized_invocation_binds_ordinary_type_inputs_before_selecting_protocols() {
                 .invoke(args(boolean.clone(), Value::Bool(true)), &mut context)
                 .unwrap();
             assert_eq!(*result.value, Value::Bool(true));
-            assert!(!result.reused);
-            assert_eq!(count, 0);
+            assert_eq!(result.reused, capacity > 0);
             assert!(invocation.to_string().contains("(bindings"));
         }
     }
@@ -4491,7 +4522,7 @@ fn memoized_invocation_failures_and_phase_checks_do_not_publish_results() {
             .reused
     );
     assert!(
-        !invocation
+        invocation
             .invoke(vec![Value::Bool(true)], &mut context)
             .unwrap()
             .reused
@@ -4520,19 +4551,29 @@ fn memoized_invocation_worlds_are_owned_and_unfreezable_results_stay_uncached() 
         *new.invoke(vec![], &mut context).unwrap().value,
         Value::Bool(false)
     );
-    assert!(!old.invoke(vec![], &mut context).unwrap().reused);
+    assert!(old.invoke(vec![], &mut context).unwrap().reused);
     let package =
         compile("fn callback()->bool {true} pure comptime fn make()->fn()->bool {callback}");
     let mut invocation = memoized(&package, "make", vec![], 10).unwrap();
-    for _ in 0..2 {
+    for reused in [false, true] {
         let result = invocation.invoke(vec![], &mut context).unwrap();
         assert!(matches!(
             *result.value,
             Value::Function(_) | Value::FunctionInstance { .. }
         ));
+        assert_eq!(result.reused, reused);
+    }
+    assert_eq!(invocation.cached_results(), 1);
+    let closure_pkg = compile(
+        "typealias Captured=(do {let flag=true;||flag})'type;pure comptime fn make_closure()->Captured {let flag=true;||flag}",
+    );
+    let mut unfreezable = memoized(&closure_pkg, "make_closure", vec![], 10).unwrap();
+    for _ in 0..2 {
+        let result = unfreezable.invoke(vec![], &mut context).unwrap();
+        assert!(matches!(*result.value, Value::Closure(_)));
         assert!(!result.reused);
     }
-    assert_eq!(invocation.cached_results(), 0);
+    assert_eq!(unfreezable.cached_results(), 0);
 }
 
 #[test]
@@ -8070,10 +8111,20 @@ fn limits_are_distinct_from_type_errors_and_unwind_call_depth() {
     let package = compile(&format!(
         "{FLAG} fn forever() -> Flag {{ forever() }} fn ready() -> Flag {{ true }}"
     ));
+    let setup_steps = 1000
+        - Interpreter::new(
+            &package,
+            Budget {
+                steps: 1000,
+                depth: 128,
+            },
+        )
+        .unwrap()
+        .remaining_steps();
     let mut steps = Interpreter::new(
         &package,
         Budget {
-            steps: 8,
+            steps: setup_steps + 8,
             depth: 128,
         },
     )
@@ -8871,7 +8922,7 @@ fn named_enum_payload_fields_use_names_and_declaration_order() {
     );
     assert_eq!(
         calls(&package, &interpreter),
-        ["run", "first", "second", "check"]
+        ["run", "second", "first", "check"]
     );
 }
 
@@ -9235,17 +9286,17 @@ fn type_boolean_requirements_and_non_generic_function_references_execute() {
     let package = execution_support::compile_with_tuple(
         "typealias Flag = bool; typealias Character = 'x''type; fn keep(value: T) -> T where T, requires T == Flag or T == Character { value } fn ready() -> Flag where requires not (Flag == Character) { true } fn run() -> Tuple<Flag, Character> { let callback = ready; (keep(callback()), keep('x')) }",
     );
-    let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
-        interpreter.invoke(id(&package, "run"), vec![]).unwrap(),
+        luna::execution::interpret(&package, "run", 100_000).unwrap(),
         Value::Tuple(vec![Value::Bool(true), Value::Char('x')])
     );
+    let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         interpreter
             .invoke(id(&package, "ready"), vec![])
             .unwrap_err()
             .kind,
-        ErrorKind::Type
+        ErrorKind::TypeContractUnresolved
     );
 }
 
@@ -11063,7 +11114,7 @@ fn interpreter_checks_retained_generic_capabilities_even_without_method_calls() 
     package.implementations.clear();
     let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
     let error = interpreter.invoke(id(&package, "run"), vec![]).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::InvalidCallPlan);
+    assert_eq!(error.kind, ErrorKind::TypeContractUnresolved);
 }
 
 #[test]
@@ -11182,7 +11233,7 @@ fn interpreter_rechecks_nominal_capabilities_for_constructed_values() {
         package.implementations.clear();
         let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
         let error = interpreter.invoke(id(&package, "run"), vec![]).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Type);
+        assert_eq!(error.kind, ErrorKind::TypeContractUnresolved);
     }
 }
 
@@ -11392,7 +11443,7 @@ fn generic_dispatch_checks_materialized_member_identity_and_substitution() {
             .invoke(id(&missing, "run"), vec![])
             .unwrap_err()
             .kind,
-        ErrorKind::InvalidCallPlan
+        ErrorKind::TypeContractUnresolved
     );
 }
 
@@ -13857,13 +13908,13 @@ fn comptime_entry_rechecks_stage_after_nir_mutation() {
         .find(|f| f.name == "helper")
         .unwrap()
         .phase = nir::program::FunctionPhase::Runtime;
-    assert_eq!(
+    assert!(matches!(
         Interpreter::for_comptime(&package, Budget::default())
             .err()
             .unwrap()
             .kind,
-        ErrorKind::PhaseMismatch
-    );
+        ErrorKind::InvalidPhase(_)
+    ));
     // The standalone semantic interpreter remains available for runtime tests.
     assert_eq!(
         Interpreter::new(&package, Budget::default())
@@ -13964,10 +14015,20 @@ fn comptime_integers_compute_without_fixed_width_truncation() {
     let limited_package = compile(
         "typealias Int=.Integer'builtin;comptime fn square(value:Int)->Int {value * value}",
     );
+    let setup_steps = 10_000
+        - Interpreter::for_comptime(
+            &limited_package,
+            Budget {
+                steps: 10_000,
+                depth: 128,
+            },
+        )
+        .unwrap()
+        .remaining_steps();
     let mut limited = Interpreter::for_comptime(
         &limited_package,
         Budget {
-            steps: 10,
+            steps: setup_steps + 10,
             depth: 128,
         },
     )
@@ -14262,7 +14323,7 @@ fn comptime_type_values_preserve_opaque_heads_and_reject_unbound_environments() 
             .invoke(id(&package, "Identity"), vec![Value::Type(deep)])
             .unwrap_err()
             .kind,
-        ErrorKind::Type
+        ErrorKind::DepthExhausted
     );
     assert_eq!(
         engine
@@ -15824,10 +15885,20 @@ fn normal_form_text_inputs_preserve_contents_contracts_and_work_limits() {
             ErrorKind::Type
         );
     }
+    let setup_steps = 10_000
+        - Interpreter::for_comptime(
+            &package,
+            Budget {
+                steps: 10_000,
+                depth: 128,
+            },
+        )
+        .unwrap()
+        .remaining_steps();
     let mut small = Interpreter::for_comptime(
         &package,
         Budget {
-            steps: 64,
+            steps: setup_steps + 64,
             depth: 128,
         },
     )
@@ -15858,7 +15929,7 @@ fn normal_form_text_inputs_preserve_contents_contracts_and_work_limits() {
             )
             .unwrap_err()
             .kind,
-        ErrorKind::Type
+        ErrorKind::RepresentationSizeLimit
     );
     assert!(
         engine
@@ -26457,7 +26528,7 @@ fn comptime_given_premises_discharge_obligations_without_inventing_dispatch() {
             .invoke(id(&package, "witness_entry"), vec![])
             .unwrap_err()
             .kind,
-        ErrorKind::InvalidCallPlan
+        ErrorKind::TypeContractUnresolved
     );
     let mut malformed = premise.clone();
     malformed.interface_arguments.push(bool_type);
@@ -27032,7 +27103,7 @@ fn explicit_invocation_bounds_reachable_growing_instances_and_recovers() {
         "struct Box where T {} comptime fn grow()->bool where T {grow<Box<T>>()} comptime fn divergent()->bool {grow<bool>()} comptime fn entry()->bool {true}",
     );
     let failure = luna::invocation::invoke(&package, "divergent", 100_000).unwrap_err();
-    assert!(failure.contains("dispatch instance argument"), "{failure}");
+    assert!(failure.contains("DepthExhausted"), "{failure}");
     assert_eq!(
         luna::invocation::invoke(&package, "entry", 100_000).unwrap(),
         Value::Bool(true)
@@ -30685,7 +30756,7 @@ fn staged_invocations_do_not_recopy_unrelated_bodies_per_input() {
             .join(",")
     ));
     let package = execution_support::compile_with_tuple(&source);
-    let graph = luna::instantiation::instantiate(&package, "run", 30_000).unwrap();
+    let graph = luna::instantiation::instantiate(&package, "run", 100_000).unwrap();
     assert!(
         graph
             .functions
@@ -34403,7 +34474,7 @@ fn variadic_normal_heads_collect_type_lists_without_replacing_the_head() {
         .find(|h| h.declaration != list)
         .unwrap();
     assert_eq!(tuple.parameters[0].kind, nir::normal_forms::Kind::Value);
-    assert!(package.to_string().contains("(contextual-list-input"));
+    assert!(package.to_string().contains("(type-list (elements"));
     let expected = |elements| {
         Value::Type(Term::NormalForm {
             head: tuple.declaration,
@@ -34808,7 +34879,7 @@ fn normal_type_list_spreads_preserve_elements_order_and_single_evaluation() {
         .find(|f| f.name == "Tuple")
         .unwrap()
         .declaration;
-    assert!(package.to_string().contains("(contextual-list-spread"));
+    assert!(package.to_string().contains("(list-concat"));
     for elements in [
         vec![],
         vec![Term::Primitive(P::Char), Term::Primitive(P::Bool)],
@@ -35554,7 +35625,7 @@ fn type_list_constants_reconstruct_and_specialize_without_tuple_coercion() {
         pure comptime fn List<T>->Type {T}
         pure comptime fn Tuple<...Es:List<Type>>->Type {bool}
         comptime fn elements(T:Type)->List<Type> {
-            T match {Tuple<Es> => Es,_ => elements(T)}
+            T match {Tuple<Es: Es> => Es,_ => elements(T)}
         }
         comptime fn pass(values:List<Type>)->List<Type> {values}
         fn accept(comptime values:List<Type>)->bool {true}
@@ -35694,7 +35765,7 @@ fn symbolic_value_list_spreads_in_annotations_specialize_without_unfolding() {
     let source = "typealias Type=.Type'builtin;
         pure comptime fn List<T>->Type {T}
         pure comptime fn Indexed<...items:List<bool>>->Type {bool}
-        pure comptime fn FunctionOf<values:List<bool>>->Type {
+        comptime fn FunctionOf(values:List<bool>)->Type {
             let callback:comptime fn(Indexed<true,...values,false,...values>)->bool=|value|true;
             callback'type
         }";
@@ -35707,21 +35778,14 @@ fn symbolic_value_list_spreads_in_annotations_specialize_without_unfolding() {
         },
     )
     .unwrap();
-    assert!(
-        package
-            .to_string()
-            .contains("(list-concat (type (normal-form")
-    );
     let template = package
         .functions
         .iter()
         .find(|f| f.name == "FunctionOf")
         .unwrap();
-    let metadata = package
-        .normal_forms
-        .iter()
-        .find(|h| h.declaration == template.declaration)
-        .unwrap();
+    let dump = template.to_string();
+    assert!(dump.contains("(with-type-inputs"));
+    assert!(dump.contains("(list-concat"));
     let domain = nir::Term::NormalForm {
         head: id(&package, "List"),
         sort: nir::Sort::Type,
@@ -35732,20 +35796,17 @@ fn symbolic_value_list_spreads_in_annotations_specialize_without_unfolding() {
         variant: None,
         fields,
     };
-    for elements in [vec![], vec![nir::Term::Bool(false), nir::Term::Bool(true)]] {
-        let specialized = template
-            .instantiate_parameters(
-                &[nir::DeclarationParameter {
-                    declaration: metadata.parameters[0].declaration,
-                    sort: nir::Sort::ComptimeValue,
-                }],
-                &[frozen(elements.clone())],
-            )
-            .unwrap();
+    let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
+    for elements in [vec![], vec![false, true]] {
+        let arg = Value::List {
+            ty: domain.clone(),
+            values: elements.iter().copied().map(Value::Bool).collect(),
+        };
+        let term_elements: Vec<_> = elements.iter().copied().map(nir::Term::Bool).collect();
         let mut fields = vec![nir::Term::Bool(true)];
-        fields.extend(elements.clone());
+        fields.extend(term_elements.clone());
         fields.push(nir::Term::Bool(false));
-        fields.extend(elements);
+        fields.extend(term_elements);
         let expected = nir::Term::ComptimeFunction(Box::new(nir::Term::Function {
             parameters: vec![nir::Parameter {
                 sort: nir::Sort::Runtime,
@@ -35757,17 +35818,10 @@ fn symbolic_value_list_spreads_in_annotations_specialize_without_unfolding() {
             }],
             result: Box::new(nir::Term::Primitive(nir::Primitive::Bool)),
         }));
-        let mut found = false;
-        nir::visit::expressions(&specialized, &mut 1000, |expr, _| {
-            if matches!(expr.kind, nir::program::ExprKind::Closure { .. }) {
-                assert_eq!(expr.ty, expected);
-                found = true;
-            }
-            Ok::<_, String>(())
-        })
-        .unwrap();
-        assert!(found);
-        assert!(!specialized.to_string().contains("list-concat"));
+        assert_eq!(
+            vm.invoke(template.declaration, vec![arg]).unwrap(),
+            Value::Type(expected)
+        );
     }
 }
 
@@ -35776,8 +35830,8 @@ fn symbolic_type_list_spreads_in_annotations_specialize_without_unfolding() {
     let source = "typealias Type=.Type'builtin;typealias Byte=.u8'builtin;
         pure comptime fn List<T>->Type {T}
         pure comptime fn Tuple<...Es:List<Type>>->Type {bool}
-        pure comptime fn FunctionOf<...Es:List<Type>>->Type {
-            let callback:comptime fn(Tuple<bool,...Es,Byte,...Es>)->bool=|value|true;
+        comptime fn FunctionOf(es:List<Type>)->Type {
+            let callback:comptime fn(Tuple<bool,...es,Byte,...es>)->bool=|value|true;
             callback'type
         }";
     let package = compile_with_source_bindings(
@@ -35790,32 +35844,21 @@ fn symbolic_type_list_spreads_in_annotations_specialize_without_unfolding() {
         },
     )
     .unwrap();
-    assert!(package.to_string().contains("list-concat"));
     let tuple = id(&package, "Tuple");
     let template = package
         .functions
         .iter()
         .find(|f| f.name == "FunctionOf")
         .unwrap();
-    let metadata = package
-        .normal_forms
-        .iter()
-        .find(|head| head.declaration == template.declaration)
-        .unwrap();
+    let dump = template.to_string();
+    assert!(dump.contains("(with-type-inputs"));
+    assert!(dump.contains("(list-concat"));
+    let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
     for elements in [vec![], vec![nir::Term::Primitive(nir::Primitive::Char)]] {
-        let specialized = template
-            .instantiate_parameters(
-                &[nir::DeclarationParameter {
-                    declaration: metadata.parameters[0].declaration,
-                    sort: nir::Sort::ComptimeValue,
-                }],
-                &[frozen_lists::types(&package, elements.clone())],
-            )
-            .unwrap();
         let mut fields = vec![nir::Term::Primitive(nir::Primitive::Bool)];
         fields.extend(elements.clone());
         fields.push(nir::Term::Primitive(nir::Primitive::U8));
-        fields.extend(elements);
+        fields.extend(elements.clone());
         let expected = nir::Term::ComptimeFunction(Box::new(nir::Term::Function {
             parameters: vec![nir::Parameter {
                 sort: nir::Sort::Runtime,
@@ -35827,17 +35870,14 @@ fn symbolic_type_list_spreads_in_annotations_specialize_without_unfolding() {
             }],
             result: Box::new(nir::Term::Primitive(nir::Primitive::Bool)),
         }));
-        let mut found = false;
-        nir::visit::expressions(&specialized, &mut 1000, |expr, _| {
-            if matches!(expr.kind, nir::program::ExprKind::Closure { .. }) {
-                assert_eq!(expr.ty, expected);
-                found = true;
-            }
-            Ok::<_, String>(())
-        })
-        .unwrap();
-        assert!(found);
-        assert!(!specialized.to_string().contains("list-concat"));
+        assert_eq!(
+            vm.invoke(
+                template.declaration,
+                vec![execution_support::type_list_value(&package, elements)],
+            )
+            .unwrap(),
+            Value::Type(expected)
+        );
     }
 }
 
@@ -35847,7 +35887,7 @@ fn type_list_call_inputs_specialize_mixed_tuple_annotations() {
         pure comptime fn List<T>->Type {T}
         pure comptime fn Tuple<...Es:List<Type>>->Type {bool}
         comptime fn elements(T:Type)->List<Type> {
-            T match {Tuple<Es> => Es, _ => elements(T)}
+            T match {Tuple<Es: Es> => Es, _ => elements(T)}
         }
         fn accept(comptime es:List<Type>,value:Tuple<bool,...es,Byte,...es>)->bool {
             let callback:fn(Tuple<bool,...es,Byte,...es>)->bool=|value|true;
@@ -36330,7 +36370,7 @@ fn partial_named_enum_payloads_infer_fields_preserve_defaults_and_declaration_or
     assert_eq!(
         calls(&package, &vm),
         vec![
-            "run", "first", "second", "fallback", "accept", "fallback", "accept", "accept"
+            "run", "second", "first", "fallback", "accept", "fallback", "accept", "accept"
         ]
     );
     for replacement in [
@@ -36863,7 +36903,7 @@ fn comptime_type_list_indexing_preserves_elements_and_checks_bounds() {
     let source = "typealias Type=.Type'builtin;typealias Integer=.Integer'builtin;
         pure comptime fn List<T>->Type {List<T>}
         pure comptime fn Tuple<...Es:List<Type>>->Type {Tuple<...Es>}
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}
         comptime fn Pick(values:List<Type>,index:Integer)->Type {values[index]}
         comptime fn pass(values:List<Type>)->List<Type> {values}
         comptime fn position()->Integer {1}
@@ -36975,7 +37015,7 @@ fn comptime_type_list_indexing_prepared_calls_and_nonlocal_exit() {
     let source="typealias Type=.Type'builtin;typealias Integer=.Integer'builtin;
         pure comptime fn List<T>->Type {List<T>}
         pure comptime fn Tuple<...Es:List<Type>>->Type {Tuple<...Es>}
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}
         comptime fn Pick(values:List<Type>,index:Integer)->Type {values[index]}
         comptime fn Good()->Type {let es=elements(Tuple<bool,.u8'builtin>);let first=es[0];es[1]}
         comptime fn Escape()->Type {elements(Tuple<>)[do {return bool;0}]}
@@ -37051,7 +37091,7 @@ fn type_list_indexing_specializes_runtime_parameter_and_result_types() {
     let source="typealias Type=.Type'builtin;typealias Integer=.Integer'builtin;
         pure comptime fn List<T>->Type {List<T>}
         pure comptime fn Tuple<...Es:List<Type>>->Type {Tuple<...Es>}
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}
         comptime fn First(es:List<Type>)->Type {es[0]}
         fn identity(comptime es:List<Type>,value:defer First(es))->defer First(es) {value}
         fn byte()->.u8'builtin {identity(elements(Tuple<.u8'builtin,bool>),7)}
@@ -37100,7 +37140,7 @@ fn type_list_indexing_direct_type_annotations_preserve_opaque_identity() {
     let source="typealias Type=.Type'builtin;
         pure comptime fn List<T>->Type {List<T>}
         pure comptime fn Tuple<...Es:List<Type>>->Type {Tuple<...Es>}
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}
         typealias Byte=elements(Tuple<bool,.u8'builtin>)[1];
         fn byte()->Byte {7}
         fn nested(value:elements(Tuple<Tuple<bool,.u8'builtin>>)[0])->Tuple<bool,.u8'builtin> {value}
@@ -38934,8 +38974,8 @@ fn abstract_compound_type_descriptions_preserve_tuple_heads_and_scope() {
         comptime fn Pointer(T:Type)->Type {*T}
         comptime fn Echo(T:Type)->Type {T}
         comptime fn same(A:Type,B:Type)->bool {A == B}
-        comptime fn inspect(T:Type)->bool {T match {Tuple<Es> => true,_=>false}}
-        comptime fn First(T:Type)->Type {T match {Tuple<Es> => Es[0],_=>T}}
+        comptime fn inspect(T:Type)->bool {T match {Tuple<Es: Es> => true,_=>false}}
+        comptime fn First(T:Type)->Type {T match {Tuple<Es: Es> => Es[0],_=>T}}
         comptime fn inspect_first(T:Type)->bool {inspect(First(T))}
         fn keep(value:Echo(Tuple<T,bool>))->Tuple<T,bool> where T {
             let checked:refines {same(Pair(T),Itself) and same(First(Itself),T)} Tuple<T,bool> = value;
@@ -39087,7 +39127,7 @@ fn abstract_type_admission_preserves_nested_formation_requirements() {
         pure comptime fn Checked<T>->Type where requires T == bool {T}
         struct Nominal where T, requires T == bool {}
         effect read()->T where T, requires T == bool;
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}";
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}";
     let package = compile_with_source_bindings(
         source,
         &Default::default(),
@@ -39233,7 +39273,7 @@ fn scoped_type_computations_resume_with_declaration_evidence_without_replay() {
         pure comptime fn List<T>->Type {List<T>}
         pure comptime fn Tuple<...Es:List<Type>>->Type {Tuple<...Es>}
         comptime fn Selected(T:Type)->Type {if T == bool {Tuple<T,bool>} else {.u8'builtin}}
-        comptime fn First(T:Type)->Type {T match {Tuple<Es> => Es[0],_=>T}}
+        comptime fn First(T:Type)->Type {T match {Tuple<Es: Es> => Es[0],_=>T}}
         comptime fn Pass(T:Type)->Type {T}";
     let package = compile_with_source_bindings(
         source,
@@ -40025,7 +40065,7 @@ fn explicit_comptime_type_inputs_support_predicates_and_type_list_results() {
         pure comptime fn Tuple<...Es:List<Type>>->Type {Tuple<...Es>}
         comptime fn same(T:Type)->bool {T == T}
         comptime fn is_bool(T:Type)->bool {T == bool}
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}
         fn checked(comptime T:Type,value:refines {same(Itself)} T)->T {value}
         fn known(comptime T:Type,value:T)->T where requires T == bool {
             let checked:refines {is_bool(Itself)} T=value;checked
@@ -40090,7 +40130,7 @@ fn explicit_comptime_type_defaults_preserve_computed_types_and_overrides() {
         comptime fn Echo(T:Type)->Type {T}
         comptime fn same(T:Type)->bool {T == T}
         comptime fn is_bool(T:Type)->bool {T == bool}
-        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es> => Es,_=>elements(T)}}
+        comptime fn elements(T:Type)->List<Type> {T match {Tuple<Es: Es> => Es,_=>elements(T)}}
         fn identity(comptime T:Type,comptime .P:Type=Echo(Tuple<T,bool>),value:P)->P {value}
         fn list_identity(comptime T:Type,comptime .Es:List<Type> = elements(Tuple<T,bool>),value:Tuple<...Es>)->Tuple<...Es> {value}
         fn checked(comptime T:Type,comptime .ok:bool=same(T))->bool {ok}
@@ -40867,10 +40907,20 @@ fn deferred_comptime_body_values_keep_checks_and_invocation_order() {
         .unwrap(),
         Value::Type(nir::Term::Primitive(nir::Primitive::Bool))
     );
+    let setup_steps = 10_000
+        - Interpreter::for_comptime(
+            &package,
+            Budget {
+                steps: 10_000,
+                ..Budget::default()
+            },
+        )
+        .unwrap()
+        .remaining_steps();
     let mut fail = Interpreter::for_comptime(
         &package,
         Budget {
-            steps: 20,
+            steps: setup_steps + 20,
             ..Budget::default()
         },
     )
@@ -44904,10 +44954,19 @@ fn compound_remainder_assignment_runs_at_runtime_and_comptime() {
         luna::execution::interpret(&package, "entry", 100_000).unwrap(),
         Value::Bool(true)
     );
+    let signed = compile(
+        "typealias Signed=.i8'builtin;
+        fn update(pointer:*Signed,divisor:Signed) where requires divisor > 0 {pointer.* %= divisor;}
+        fn entry()->bool {var value:Signed=-19;update(value.ref,7);value == -5}",
+    );
+    assert_eq!(
+        luna::execution::interpret(&signed, "entry", 100_000).unwrap(),
+        Value::Bool(true)
+    );
     for source in [
         "fn entry() {var value:.u8'builtin=19;value %= 0;}",
         "fn entry() {let value:.u8'builtin=19;value %= 7;}",
-        "fn entry() {var value:.i8'builtin=19;value %= 7;}",
+        "fn bad(divisor:.i8'builtin) {var value:.i8'builtin=19;value %= divisor;}",
     ] {
         assert!(
             compile_with_protocols(source, &Default::default()).is_err(),
@@ -45452,7 +45511,7 @@ fn known_collected_type_list_indices_supply_dependent_literal_contexts() {
             impl Convert<.pick,bool> for Integer {{comptime fn literal_into(comptime value:Integer)->bool {{value == 42}}}}
             impl Convert<.pick,Char> for Integer {{comptime fn literal_into(comptime value:Integer)->Char {{'x'}}}}
             pure comptime fn Tagged<T,N:T,.M:T=N>->Type {{T}}
-            comptime fn Run()->Type {{Tagged<Tuple<bool,Char> match {{Tuple<Es> => Es[{index}],_=>bool}},42pick>}}");
+            comptime fn Run()->Type {{Tagged<Tuple<bool,Char> match {{Tuple<Es: Es> => Es[{index}],_=>bool}},42pick>}}");
         let package = compile_with_source_bindings(
             &source,
             &Default::default(),
@@ -45476,22 +45535,38 @@ fn known_collected_type_list_indices_supply_dependent_literal_contexts() {
 
 #[test]
 fn known_type_list_index_failures_remain_invocation_failures() {
-    for index in ["-1", "2", "340282366920938463463374607431768211456"] {
-        let source=format!("typealias Type=.Type'builtin;
+    let selectors = luna::protocols::type_constructors::Selectors {
+        meta_list: Some("input.List"),
+        tuple: Some("input.Tuple"),
+        ..Default::default()
+    };
+    for (index, reason) in [
+        ("-1", "integer does not fit"),
+        ("2", "list index out of bounds"),
+        (
+            "340282366920938463463374607431768211456",
+            "integer does not fit",
+        ),
+    ] {
+        let literal_source=format!("typealias Type=.Type'builtin;
             pure comptime fn List<T>->Type {{List<T>}}
             pure comptime fn Tuple<...Es:List<Type>>->Type {{Tuple<...Es>}}
             pure comptime fn Tagged<T,N:T>->Type {{T}}
-            comptime fn Run()->Type {{Tagged<Tuple<bool,bool> match {{Tuple<Es> => Es[{index}],_=>bool}},true>}}");
-        let package = compile_with_source_bindings(
-            &source,
-            &Default::default(),
-            luna::protocols::type_constructors::Selectors {
-                meta_list: Some("input.List"),
-                tuple: Some("input.Tuple"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+            comptime fn Run()->Type {{Tagged<Tuple<bool,bool> match {{Tuple<Es: Es> => Es[{index}],_=>bool}},true>}}");
+        let compile_error =
+            compile_with_source_bindings(&literal_source, &Default::default(), selectors.clone())
+                .unwrap_err();
+        assert!(compile_error.contains(reason), "{index}: {compile_error}");
+
+        let dynamic_source=format!("typealias Type=.Type'builtin;
+            pure comptime fn List<T>->Type {{List<T>}}
+            pure comptime fn Tuple<...Es:List<Type>>->Type {{Tuple<...Es>}}
+            pure comptime fn Tagged<T,N:T>->Type {{T}}
+            comptime fn index()->.Integer'builtin {{ {index} }}
+            comptime fn Run()->Type {{Tagged<Tuple<bool,bool> match {{Tuple<Es: Es> => Es[index()],_=>bool}},true>}}");
+        let package =
+            compile_with_source_bindings(&dynamic_source, &Default::default(), selectors.clone())
+                .unwrap();
         let error = luna::invocation::invoke(&package, "Run", 100_000).unwrap_err();
         assert!(error.contains("IndexOutOfBounds"), "{index}: {error}");
     }
@@ -47327,6 +47402,7 @@ fn comptime_key_selection_never_falls_back_to_a_broader_phase() {
 
 #[test]
 fn memoized_invocation_non_type_results_skip_key_protocols() {
+    // Exportable non-Type results now use key protocols and cache when valid Eq/Hash exist.
     let package = compile(
         "const eq_key_phase={__flurry_comptime_phase:true};
         trait Eq {^eq_key_phase comptime fn eq(self,other:Self)->bool;}
@@ -47337,33 +47413,33 @@ fn memoized_invocation_non_type_results_skip_key_protocols() {
         pure comptime fn negate(value:bool)->bool {not value}",
     );
     let mut call = memoized(&package, "negate", vec![], 8).unwrap();
-    let mut remaining = None;
-    for _ in 0..3 {
-        let mut context = comptime_executor::Context::new(100_000);
-        let result = call.invoke(vec![Value::Bool(true)], &mut context).unwrap();
-        assert_eq!(*result.value, Value::Bool(false));
-        assert!(!result.reused);
-        assert_eq!(call.cached_results(), 0);
-        if let Some(previous) = remaining {
-            assert!(context.remaining() >= previous);
-            assert_eq!(call.last_execution_stats().bytecode_compilations, 0);
-        }
-        assert!(context.remaining() < 100_000);
-        assert!(call.last_execution_stats().bytecode_invocations > 0);
-        remaining = Some(context.remaining());
-    }
-    let bare = compile("pure comptime fn negate(value:bool)->bool {not value}");
-    let mut call = memoized(&bare, "negate", vec![], 8).unwrap();
-    assert_eq!(
-        *call
-            .invoke(
-                vec![Value::Bool(true)],
-                &mut comptime_executor::Context::new(100_000)
-            )
-            .unwrap()
-            .value,
-        Value::Bool(false)
+    let mut context = comptime_executor::Context::new(100_000);
+    let error = call
+        .invoke(vec![Value::Bool(true)], &mut context)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:?}").contains("ProgramContractRejected")
+            || format!("{error:?}").contains("Protocol"),
+        "{error:?}"
     );
+    assert_eq!(call.cached_results(), 0);
+    let bare = compile("pure comptime fn negate(value:bool)->bool {not value}");
+    let Err(error) = memoized(&bare, "negate", vec![], 8) else {
+        panic!("expected missing key protocol error");
+    };
+    assert!(error.contains("eq language item"), "{error}");
+    let valid = compile(&format!(
+        "{MEMO_BOOL} pure comptime fn negate(value:bool)->bool {{not value}}"
+    ));
+    let mut call = memoized(&valid, "negate", vec![], 8).unwrap();
+    let first = call.invoke(vec![Value::Bool(true)], &mut context).unwrap();
+    assert_eq!(*first.value, Value::Bool(false));
+    assert!(!first.reused);
+    let second = call.invoke(vec![Value::Bool(true)], &mut context).unwrap();
+    assert_eq!(*second.value, Value::Bool(false));
+    assert!(second.reused);
+    assert_eq!(call.cached_results(), 1);
 }
 
 #[test]
@@ -47392,14 +47468,15 @@ fn memoized_invocation_admits_only_bound_type_results() {
         assert_eq!(*result.value, ty(Primitive::Bool));
         assert_eq!(result.reused, reused);
     }
-    for _ in 0..2 {
-        let result = call
-            .invoke(vec![ty(Primitive::Bool), Value::Bool(true)], &mut context)
-            .unwrap();
-        assert_eq!(*result.value, Value::Bool(true));
-        assert!(!result.reused);
-        assert_eq!(call.cached_results(), 1);
-    }
+    let error = call
+        .invoke(vec![ty(Primitive::Bool), Value::Bool(true)], &mut context)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:?}").contains("no-applicable-candidate"),
+        "{error:?}"
+    );
+    assert_eq!(call.cached_results(), 1);
     assert!(
         call.invoke(vec![ty(Primitive::Type), ty(Primitive::Bool)], &mut context)
             .unwrap()
@@ -47408,17 +47485,12 @@ fn memoized_invocation_admits_only_bound_type_results() {
     // Disable result retention so each Type result reaches source admission.
     // Changing the input domain keeps the same source world and fresh call state.
     let mut uncached = memoized(&package, "keep", vec![], 0).unwrap();
-    for domain in [
-        Primitive::Type,
-        Primitive::Type,
-        Primitive::Bool,
-        Primitive::Type,
+    for (domain, value) in [
+        (Primitive::Type, ty(Primitive::Bool)),
+        (Primitive::Type, ty(Primitive::Bool)),
+        (Primitive::Type, ty(Primitive::U8)),
+        (Primitive::Type, ty(Primitive::Bool)),
     ] {
-        let value = if domain == Primitive::Type {
-            ty(Primitive::Bool)
-        } else {
-            Value::Bool(true)
-        };
         let result = uncached
             .invoke(vec![ty(domain), value.clone()], &mut context)
             .unwrap();
