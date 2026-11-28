@@ -129,7 +129,6 @@ where
 
 fn bounded_ctpop(a: U) -> r: U
 where
-    requires unsafe { Ops.ctpop'intrinsic(a).as(U) } <= 16,
     ensures r <= 16,
 {
     unsafe { Ops.ctpop'intrinsic(a).as(U) }
@@ -137,7 +136,6 @@ where
 
 fn bounded_ctlz(a: U) -> r: U
 where
-    requires unsafe { Ops.ctlz'intrinsic(a).as(U) } <= 16,
     ensures r <= 16,
 {
     unsafe { Ops.ctlz'intrinsic(a).as(U) }
@@ -145,7 +143,6 @@ where
 
 fn bounded_cttz(a: U) -> r: U
 where
-    requires unsafe { Ops.cttz'intrinsic(a).as(U) } <= 16,
     ensures r <= 16,
 {
     unsafe { Ops.cttz'intrinsic(a).as(U) }

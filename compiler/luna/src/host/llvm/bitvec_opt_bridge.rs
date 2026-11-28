@@ -245,7 +245,16 @@ impl BitVecExtractor {
             if let Some(&existing_node) = self.pure_leaf_map.get(&(key, self.memory_version)) {
                 return Ok(Some(existing_node));
             }
-            let val = emitter.expr(expr, depth.saturating_add(dag_depth))?;
+            let local_id = match key {
+                LeafKey::Local(id) | LeafKey::TakeBitsLocal(id) => id,
+            };
+            let mut slot = emitter
+                .locals
+                .get(&local_id)
+                .cloned()
+                .ok_or("host local binding is unavailable")?;
+            slot.volatile |= emitter.is_volatile_type(&expr.ty);
+            let val = emitter.load(&slot);
             if emitter.terminated {
                 return Ok(None);
             }
@@ -585,7 +594,7 @@ fn const_int_value(width: u32, bits: &BitValue) -> Value {
 }
 
 impl Emitter<'_> {
-    fn has_cleanup_hook(&self, source: nir::program::SourceRange) -> bool {
+    pub(super) fn has_cleanup_hook(&self, source: nir::program::SourceRange) -> bool {
         let Some(cleanup) = self.cleanup else {
             return false;
         };

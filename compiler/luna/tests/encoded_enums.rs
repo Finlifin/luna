@@ -111,7 +111,7 @@ fn instruction_constructors_use_the_declared_whole_encoding() {
     let graph = luna::instantiation::instantiate(&package, "add", 100_000).unwrap();
     let mut vm = Interpreter::from_iir(&graph, Budget::default()).unwrap();
     vm.invoke_instance(&graph.roots[0], vec![]).unwrap();
-    assert_eq!(calls(&package, &vm), vec!["add", "rs2", "rs1", "rd"]);
+    assert_eq!(calls(&package, &vm), vec!["add", "rd", "rs1", "rs2"]);
     let staged =
         compile_with_protocols(&source.replace("fn ", "comptime fn "), &Default::default())
             .unwrap();
@@ -228,7 +228,7 @@ fn modified_encoding_metadata_is_rejected_at_nir_and_iir_boundaries() {
 #[test]
 fn early_exit_in_first_declared_payload_skips_remaining_producers() {
     let source = format!("{INSTRUCTIONS} fn later()->Bits5 {{3}}
-        fn run()->bool {{let code=Instruction.add {{rd:later(),rs1:later(),rs2:do {{return true;}}}};false}}");
+        fn run()->bool {{let code=Instruction.add {{rd:do {{return true;}},rs1:later(),rs2:later()}};false}}");
     let package = compile_with_protocols(&source, &Default::default()).unwrap();
     let graph = luna::instantiation::instantiate(&package, "run", 100_000).unwrap();
     let mut vm = Interpreter::from_iir(&graph, Budget::default()).unwrap();

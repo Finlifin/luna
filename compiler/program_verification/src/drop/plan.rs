@@ -477,52 +477,60 @@ pub fn acquire_cleanup(
         depth: usize,
     ) -> Result<AcquiredCleanup, String> {
         step(fuel, depth)?;
-        crate::memory::bound_type(ty, fuel)?;
-        let resolution = select(package, world, protocol, ty, budget)?;
-        match &resolution {
-            Resolution::Pending(reason) => {
-                return Err(format!("cleanup binding is pending: {reason}"));
-            }
-            Resolution::Assumed { .. } => {
-                return Err("cleanup binding requires concrete implementation evidence".into());
-            }
-            Resolution::Selected(s) => {
-                for cap in s.capabilities() {
-                    if world
-                        .given(cap, budget)
-                        .map_err(|e| e.to_string())?
-                        .is_some()
-                    {
-                        return Err("cleanup binding requires concrete capability evidence".into());
-                    }
-                    let instance = nir::program::InterfaceInstance {
-                        declaration: cap.interface,
-                        arguments: cap.interface_arguments.clone(),
-                    };
-                    let resolved = world
-                        .resolve_instance(&instance, &cap.subject, budget)
-                        .map_err(|e| e.to_string())?;
-                    let Selection::Selected(implementation) = resolved.types.selection else {
-                        return Err("cleanup binding requires concrete capability evidence".into());
-                    };
-                    if !matches!(
-                        resolved.qualifications.get(&implementation),
-                        Some(Qualification::Proved(_))
-                    ) {
-                        return Err("cleanup binding requires concrete capability evidence".into());
+        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            crate::memory::bound_type(ty, fuel)?;
+            let resolution = select(package, world, protocol, ty, budget)?;
+            match &resolution {
+                Resolution::Pending(reason) => {
+                    return Err(format!("cleanup binding is pending: {reason}"));
+                }
+                Resolution::Assumed { .. } => {
+                    return Err("cleanup binding requires concrete implementation evidence".into());
+                }
+                Resolution::Selected(s) => {
+                    for cap in s.capabilities() {
+                        if world
+                            .given(cap, budget)
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                        {
+                            return Err(
+                                "cleanup binding requires concrete capability evidence".into()
+                            );
+                        }
+                        let instance = nir::program::InterfaceInstance {
+                            declaration: cap.interface,
+                            arguments: cap.interface_arguments.clone(),
+                        };
+                        let resolved = world
+                            .resolve_instance(&instance, &cap.subject, budget)
+                            .map_err(|e| e.to_string())?;
+                        let Selection::Selected(implementation) = resolved.types.selection else {
+                            return Err(
+                                "cleanup binding requires concrete capability evidence".into()
+                            );
+                        };
+                        if !matches!(
+                            resolved.qualifications.get(&implementation),
+                            Some(Qualification::Proved(_))
+                        ) {
+                            return Err(
+                                "cleanup binding requires concrete capability evidence".into()
+                            );
+                        }
                     }
                 }
+                _ => (),
             }
-            _ => (),
-        }
-        let layout = map_layout(layout(package, ty, fuel)?, |field| {
-            acquire(package, world, protocol, &field, budget, fuel, depth + 1)
-        })?;
-        Ok(AcquiredCleanup {
-            ty: ty.clone(),
-            resolution,
-            layout,
-            assumptions: world.assumptions.to_vec(),
+            let layout = map_layout(layout(package, ty, fuel)?, |field| {
+                acquire(package, world, protocol, &field, budget, fuel, depth + 1)
+            })?;
+            Ok(AcquiredCleanup {
+                ty: ty.clone(),
+                resolution,
+                layout,
+                assumptions: world.assumptions.to_vec(),
+            })
         })
     }
     acquire(package, world, protocol, ty, budget, fuel, 0)
@@ -778,6 +786,19 @@ impl Planner<'_, '_> {
         steps: &mut Vec<CleanupStep>,
     ) -> Result<(), String> {
         step(self.fuel, depth)?;
+        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            self.visit_inner(binding, state, tree, depth, steps)
+        })
+    }
+
+    fn visit_inner(
+        &mut self,
+        binding: &AcquiredCleanup,
+        state: &State,
+        tree: &CleanupTree,
+        depth: usize,
+        steps: &mut Vec<CleanupStep>,
+    ) -> Result<(), String> {
         if binding.assumptions != self.world.assumptions {
             return Err("cleanup binding assumptions changed".into());
         }

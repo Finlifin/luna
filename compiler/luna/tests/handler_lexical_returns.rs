@@ -40,7 +40,7 @@ fn request_pointer_lexical_returns_require_substitution_before_admission() {
     for (arm, unsupported) in [
         (
             "return value;",
-            "pointer target provenance is not established",
+            "handler pointer return lacks request-side provenance evidence",
         ),
         (
             "let observed=value.*;return value;",

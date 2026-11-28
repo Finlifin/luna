@@ -3005,6 +3005,68 @@ impl Emitter<'_> {
         }
     }
 
+    fn eval_bitvec_operand(&mut self, expr: &Expr, depth: usize) -> Result<Value, String> {
+        if !self.checked
+            && matches!(expr.ty, Term::Primitive(P::BitVec(_)))
+            && let K::ReadPointer(pointer) = &expr.kind
+            && let K::AddressOf(place) = &pointer.kind
+            && !self.has_cleanup_hook(expr.source)
+            && !self.has_cleanup_hook(pointer.source)
+            && let Some(value) = self.eval_bitvec_place(place, depth + 1)?
+        {
+            return Ok(value);
+        }
+        self.expr(expr, depth)
+    }
+
+    fn eval_bitvec_place(&mut self, place: &Expr, depth: usize) -> Result<Option<Value>, String> {
+        if depth >= 128 || *self.fuel == 0 {
+            return Err("host bitvec path budget exhausted".into());
+        }
+        *self.fuel -= 1;
+        if self.has_cleanup_hook(place.source)
+            || self.is_volatile_type(&place.ty)
+            || self.is_bit_packed_type(&place.ty)
+        {
+            return Ok(None);
+        }
+        if let K::Field {
+            declaration, index, ..
+        } = &place.kind
+            && self
+                .graph
+                .volatile_storage
+                .is_field_volatile(*declaration, *index)
+        {
+            return Ok(None);
+        }
+        match &place.kind {
+            K::Local(binding) => {
+                let Some(slot) = self.locals.get(binding).cloned() else {
+                    return Ok(None);
+                };
+                if slot.volatile {
+                    return Ok(None);
+                }
+                Ok(Some(self.load(&slot)))
+            }
+            K::AnonymousField { value, index, .. } | K::Field { value, index, .. } => {
+                if self.is_volatile_type(&value.ty) || self.is_bit_packed_type(&value.ty) {
+                    return Ok(None);
+                }
+                let Some(base) = self.eval_bitvec_place(value, depth + 1)? else {
+                    return Ok(None);
+                };
+                if self.terminated {
+                    Ok(Some(Value::unit()))
+                } else {
+                    self.record_field(&base, *index).map(Some)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     #[inline(never)]
     fn inner_logic(&mut self, expr: &Expr, depth: usize) -> Result<Value, String> {
         if matches!(expr.ty, Term::Primitive(P::BitVec(_)))
@@ -3014,12 +3076,12 @@ impl Emitter<'_> {
         }
         match &expr.kind {
             K::And(left, right) | K::Or(left, right) => {
-                let left = self.expr(left, depth)?;
+                let left = self.eval_bitvec_operand(left, depth)?;
                 if self.terminated {
                     return Ok(Value::unit());
                 }
                 if matches!(left.ty, Ty::Int(_, _)) {
-                    let right = self.expr(right, depth)?;
+                    let right = self.eval_bitvec_operand(right, depth)?;
                     if self.terminated {
                         return Ok(Value::unit());
                     }
@@ -3042,7 +3104,7 @@ impl Emitter<'_> {
                 }
             }
             K::Not(value) => {
-                let value = self.expr(value, depth)?;
+                let value = self.eval_bitvec_operand(value, depth)?;
                 if self.terminated {
                     return Ok(Value::unit());
                 }
@@ -3475,7 +3537,7 @@ impl Emitter<'_> {
                 if let Some(value) = self.try_lower_bitvec_expr(expr, depth)? {
                     return Ok(value);
                 }
-                let value = self.expr(e, depth)?;
+                let value = self.eval_bitvec_operand(e, depth)?;
                 if self.terminated {
                     Ok(Value::unit())
                 } else {
@@ -3486,8 +3548,8 @@ impl Emitter<'_> {
                 if let Some(value) = self.try_lower_bitvec_expr(expr, depth)? {
                     return Ok(value);
                 }
-                let a = self.expr(a, depth)?;
-                let b = self.expr(b, depth)?;
+                let a = self.eval_bitvec_operand(a, depth)?;
+                let b = self.eval_bitvec_operand(b, depth)?;
                 if self.terminated {
                     Ok(Value::unit())
                 } else if matches!(expr.kind, K::BitEqual(..)) {
@@ -3500,7 +3562,7 @@ impl Emitter<'_> {
                 if let Some(result) = self.try_lower_bitvec_expr(expr, depth)? {
                     return Ok(result);
                 }
-                let value = self.expr(value, depth)?;
+                let value = self.eval_bitvec_operand(value, depth)?;
                 if self.terminated {
                     Ok(Value::unit())
                 } else {
@@ -3508,7 +3570,7 @@ impl Emitter<'_> {
                 }
             }
             K::BitIndex(value, index) => {
-                let value = self.expr(value, depth)?;
+                let value = self.eval_bitvec_operand(value, depth)?;
                 let index = self.expr(index, depth)?;
                 if self.terminated {
                     Ok(Value::unit())
@@ -3517,7 +3579,7 @@ impl Emitter<'_> {
                 }
             }
             K::BitWindow { value, start, end } => {
-                let value = self.expr(value, depth)?;
+                let value = self.eval_bitvec_operand(value, depth)?;
                 let start = self.expr(start, depth)?;
                 let end = self.expr(end, depth)?;
                 if self.terminated {
@@ -3532,7 +3594,7 @@ impl Emitter<'_> {
                 if let Some(value) = self.try_lower_bitvec_expr(expr, depth)? {
                     return Ok(value);
                 }
-                let value = self.expr(e, depth)?;
+                let value = self.eval_bitvec_operand(e, depth)?;
                 if self.terminated {
                     Ok(Value::unit())
                 } else {

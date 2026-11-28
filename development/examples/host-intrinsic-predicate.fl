@@ -19,11 +19,13 @@ enum Ops {
 }
 
 fn check32(a: .f32'builtin, b: .f32'builtin, c: .f32'builtin, expected: .f32'builtin) {
-    assumes unsafe { Ops.fma'intrinsic(a, b, c).as(.f32'builtin) } == expected;
+    let actual = unsafe { Ops.fma'intrinsic(a, b, c).as(.f32'builtin) };
+    assumes actual == expected;
 }
 
 fn check64(a: .f64'builtin, b: .f64'builtin, c: .f64'builtin, expected: .f64'builtin) {
-    assumes unsafe { Ops.fma'intrinsic(a, b, c).as(.f64'builtin) } == expected;
+    let actual = unsafe { Ops.fma'intrinsic(a, b, c).as(.f64'builtin) };
+    assumes actual == expected;
 }
 
 fn run() -> bool {

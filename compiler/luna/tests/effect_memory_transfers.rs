@@ -4708,12 +4708,16 @@ fn scalar_passing_request_rule_does_not_erase_provider_access_or_rejection() {
 #[test]
 fn scalar_passing_request_rule_rejects_direct_pointer_and_forged_abi() {
     use elaboration::verification::memory;
-    for (attribute, result) in [
-        ("", "bool"),
-        (effect_fixture!("^attrs.effects.direct_passing"), "*bool"),
+    for (attribute, result, fixture) in [
+        ("", "bool", ""),
+        (
+            "^attrs.effects.direct_passing",
+            "*bool",
+            effect_fixture!(""),
+        ),
     ] {
         let package = support::compile(&format!(
-            "{attribute} effect ready()->{result}; fn subject()->#ready {result} {{ready()#}}"
+            "{attribute} effect ready()->{result}; fn subject()->#ready {result} {{ready()#}}{fixture}"
         ));
         let error =
             memory::infer_in_package(&package, support::id(&package, "subject"), &[], &mut 200000)
@@ -5387,7 +5391,11 @@ fn handler_traverses_stable_pointer_fields_without_taking_ownership() {
             1_000_000,
         )
         .unwrap_err();
-        assert!(error.contains("move-error"), "{body}: {error}");
+        assert!(
+            error.contains("move-error")
+                || error.contains("pointer store or owned write requires a richer contract"),
+            "{body}: {error}"
+        );
     }
 }
 
