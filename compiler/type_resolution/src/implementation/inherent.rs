@@ -195,7 +195,7 @@ impl InherentIndex {
                 candidates.fixed_interface = true;
             },
             |head, allowance| {
-                let matched = head.match_subject_types_with_domains(
+                let matched = head.match_subject_types_with_domains_metered(
                     subject,
                     &[],
                     context,
@@ -204,7 +204,7 @@ impl InherentIndex {
                     &self.index.runtime_domains,
                     Some(&self.index.nominal_layouts),
                 );
-                assess(head.declaration, matched, allowance)
+                assess(head.declaration, matched, *allowance)
             },
         )
     }

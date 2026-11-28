@@ -4655,3 +4655,112 @@ fn opaque_normal_form_subject_does_not_exclude_generic_nominal_candidate() {
         "opaque normal form must not be assumed disjoint from Map<K, V>: {assessment}"
     );
 }
+
+#[test]
+fn dependent_interface_sort_mismatches_distinguish_disjoint_and_overlapping_heads() {
+    use type_resolution::implementation::PairAssessment;
+    use type_resolution::ptc::Context;
+
+    let mut context = Context::default();
+    context.admit_nominal_constructor(id(10));
+
+    let mut type_value_first = head(206, node(10, vec![]));
+    type_value_first.type_parameters.clear();
+    type_value_first.interface_arguments = vec![ty(P::Type), ty(P::Bool)];
+
+    let mut bool_false_bool = head(207, ty(P::Bool));
+    bool_false_bool.type_parameters.clear();
+    bool_false_bool.interface_arguments = vec![ty(P::Bool), Term::Bool(false)];
+
+    let mut bool_false_first = bool_false_bool.clone();
+    bool_false_first.declaration = id(208);
+    bool_false_first.subject = node(10, vec![]);
+
+    let value_param = Term::Rigid {
+        declaration: id(2),
+        sort: Sort::ComptimeValue,
+    };
+    let mut generic_dependent = head(209, node(10, vec![]));
+    generic_dependent.parameter_types = vec![ty(P::Type), var(1)];
+    generic_dependent.interface_arguments = vec![var(1), value_param];
+
+    let mut index = Index::default();
+    index
+        .insert(type_value_first.clone(), Budget::default())
+        .unwrap();
+    index
+        .insert(bool_false_bool.clone(), Budget::default())
+        .unwrap();
+    let report = index.check_type_coherence(&context, Budget::default());
+    assert!(report.is_proved(), "{report}");
+    assert!(index.verify_type_coherence(&report, &context, Budget::default()));
+
+    let same_subject =
+        type_value_first.assess_type_overlap(&bool_false_first, &context, Budget::default());
+    let PairAssessment::Disjoint(proof) = same_subject else {
+        panic!("concrete value and Type index arguments must be disjoint: {same_subject:?}");
+    };
+    assert!(type_value_first.verify_disjointness(
+        &bool_false_first,
+        &proof,
+        &context,
+        Budget::default()
+    ));
+
+    let overlap =
+        type_value_first.assess_type_overlap(&generic_dependent, &context, Budget::default());
+    assert!(
+        matches!(overlap, PairAssessment::NotDisjoint(_)),
+        "generic dependent X: T may instantiate T = Type: {overlap:?}"
+    );
+}
+
+#[test]
+fn closed_subject_refutation_budget_exhaustion_is_not_swallowed() {
+    use type_resolution::implementation::TypeAssessment;
+    use type_resolution::ptc::{Context, Formula};
+
+    let mut context = Context::default();
+    context.admit_nominal_constructor(id(10));
+    let subject = var(90);
+    context.assume(Formula::equal(subject.clone(), ty(P::Bool)));
+
+    let mut index = Index::default();
+    let mut closed_a = head(210, node(10, vec![]));
+    closed_a.type_parameters.clear();
+    let mut closed_b = head(211, ty(P::Bool));
+    closed_b.type_parameters.clear();
+    index.insert(closed_a, Budget::default()).unwrap();
+    index.insert(closed_b, Budget::default()).unwrap();
+
+    let mut saw_exhausted = false;
+    let mut saw_selected = false;
+    for steps in (1..256).chain((256..=2048).step_by(32)) {
+        match index.resolve_types(
+            id(100),
+            &[],
+            &subject,
+            &context,
+            Budget {
+                steps,
+                ..Budget::default()
+            },
+        ) {
+            Err(Error::BudgetExhausted) => saw_exhausted = true,
+            Ok(resolution)
+                if matches!(resolution.selection, Selection::Deferred { .. })
+                    && resolution
+                        .assessments
+                        .values()
+                        .any(|a| matches!(a, TypeAssessment::BudgetExhausted)) =>
+            {
+                saw_exhausted = true;
+            }
+            Ok(resolution) if resolution.selection == Selection::Selected(id(211)) => {
+                saw_selected = true;
+            }
+            other => panic!("unexpected result at {steps}: {other:?}"),
+        }
+    }
+    assert!(saw_exhausted && saw_selected);
+}

@@ -36,20 +36,6 @@ fn distinct_type_heads(left: &ImplementationHead, right: &ImplementationHead) ->
     if left.interface_arguments.len() != right.interface_arguments.len() {
         return false;
     }
-    for (left_arg, right_arg) in left
-        .interface_arguments
-        .iter()
-        .zip(&right.interface_arguments)
-    {
-        if !matches!(
-            (left_arg.sort(), right_arg.sort()),
-            (Sort::Type, Sort::Type)
-                | (Sort::ComptimeValue, Sort::ComptimeValue)
-                | (Sort::Runtime, Sort::Runtime)
-        ) {
-            return false;
-        }
-    }
     crate::ptc::distinct_outer_type_heads(&left.subject, &right.subject)
         || left
             .interface_arguments
@@ -57,6 +43,7 @@ fn distinct_type_heads(left: &ImplementationHead, right: &ImplementationHead) ->
             .zip(&right.interface_arguments)
             .any(|(left_arg, right_arg)| {
                 left_arg.sort() == Sort::Type
+                    && right_arg.sort() == Sort::Type
                     && crate::ptc::distinct_outer_type_heads(left_arg, right_arg)
             })
 }
@@ -501,6 +488,27 @@ fn separation_goal(
     if aa.len() != ba.len() {
         return Err("inconsistent interface arity".into());
     }
+    let fixed_value = |term: &Term| {
+        term.scalar_index_domain().is_some()
+            || matches!(
+                term,
+                Term::OptionalValue { .. }
+                    | Term::ErrorValue { .. }
+                    | Term::RecordValue(_)
+                    | Term::TupleValue(_)
+                    | Term::NominalValue { .. }
+                    | Term::ListConcat { .. }
+                    | Term::ClosureSnapshot { .. }
+                    | Term::ClosureValue { .. }
+                    | Term::ClosureContextValue(_)
+                    | Term::MethodValue(_)
+                    | Term::FunctionValue { .. }
+            )
+    };
+    let fixed_sort = |term: &Term| match term.sort() {
+        Sort::Type | Sort::Runtime => true,
+        Sort::ComptimeValue => fixed_value(term),
+    };
     let mut overlap = vec![Formula::equal(a, b)];
     for (a, b) in aa.into_iter().zip(ba) {
         if a.sort() == Sort::Type && b.sort() == Sort::Type {
@@ -513,7 +521,9 @@ fn separation_goal(
                     overlap.push(Formula::False);
                 }
             }
-        } else {
+        } else if fixed_sort(&a) && fixed_sort(&b) {
+            overlap.push(Formula::False);
+        } else if a.sort() != Sort::ComptimeValue && b.sort() != Sort::ComptimeValue {
             return Err("interface index overlap requires a declared supported domain".into());
         }
     }
