@@ -1434,6 +1434,18 @@ fn owned_callable_bottom(
             }
             continue;
         }
+        if let Term::Closure { environment, .. } = &ty {
+            bound_type(&ty, fuel)?;
+            *fuel = fuel
+                .checked_sub(environment.len() + 1)
+                .ok_or("memory callable closure path budget exhausted")?;
+            for (index, field) in environment.iter().enumerate() {
+                let mut child = path.clone();
+                child.push(index);
+                pending.push((child, field.clone()));
+            }
+            continue;
+        }
         let structured = tuple_fields(package, &ty).is_some()
             || nir::normal_forms::array_element_and_len(package, &ty).is_some()
             || matches!(ty, Term::Record(_))
@@ -1878,7 +1890,7 @@ fn charge_pointer_captures(values: &BorrowedCaptures, fuel: &mut usize) -> Resul
     Ok(())
 }
 
-struct Infer<'a, 'cleanup> {
+struct Infer<'a, 'cleanup, 'ctx, 'pkg> {
     // Complete current runtime scope for stable handler code-capture checks.
     scope: &'a Expr,
     borrowed_callable_slots: BTreeMap<PointerPlace, CallableResult>,
@@ -1900,7 +1912,7 @@ struct Infer<'a, 'cleanup> {
     parameters: &'a [DeclarationId],
     substitution: nir::DeclarationSubstitution<'a>,
     arguments: &'a [Term],
-    round: &'a mut Round<'cleanup>,
+    round: &'a mut Round<'cleanup, 'ctx, 'pkg>,
     effect_row: Vec<nir::effects::Operation>,
     has_caller_memory_or_code_inputs: bool,
     has_caller_code_inputs: bool,
@@ -2320,7 +2332,7 @@ pub(crate) fn require_pointer_free_owned_for(
     Ok(())
 }
 
-impl<'a> Infer<'a, '_> {
+impl<'a> Infer<'a, '_, '_, '_> {
     fn install_input_pointer_fields(
         &mut self,
         binding: LocalId,
@@ -6604,9 +6616,11 @@ impl<'a> Infer<'a, '_> {
     }
 
     fn walk(&mut self, expr: &'a Expr, depth: usize) -> Result<(), String> {
-        self.note_cleanup_pointer_mutation(expr)?;
-        self.walk_inner(expr, depth)?;
-        self.record_value_cleanup_reads(expr)
+        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            self.note_cleanup_pointer_mutation(expr)?;
+            self.walk_inner(expr, depth)?;
+            self.record_value_cleanup_reads(expr)
+        })
     }
 
     fn walk_inner(&mut self, expr: &'a Expr, depth: usize) -> Result<(), String> {
@@ -9802,13 +9816,13 @@ impl MethodCalleesStorage<'_> {
 }
 
 #[derive(Default)]
-struct Round<'cleanup> {
+struct Round<'cleanup, 'ctx, 'pkg> {
     // Independent complete-layout evidence in this query's immutable Drop world.
     cleanup: Option<&'cleanup mut dyn super::moves::CleanupPolicy>,
-    source: Option<::materialization::DeclarationSource<'cleanup>>,
-    declarations: Option<&'cleanup crate::declarations::Metadata<'cleanup>>,
+    source: Option<::materialization::DeclarationSource<'pkg>>,
+    declarations: Option<&'ctx crate::declarations::Metadata<'pkg>>,
     text_provenance: TextProvenance,
-    summary_cache: Option<&'cleanup mut SummaryCache>,
+    summary_cache: Option<&'ctx mut SummaryCache>,
     touched_instances: BTreeSet<OrderedInstanceKey>,
     memory_inert_cleanup_types: BTreeSet<OrderedTerm>,
     cleanup_reads: BTreeMap<OrderedTerm, Vec<Access>>,
@@ -9819,8 +9833,8 @@ struct Round<'cleanup> {
     // This is declaration metadata, independent of code inputs or call state.
     cleanup_protocol_present: Option<bool>,
     parameter_domains: Option<std::sync::Arc<BTreeMap<DeclarationId, Term>>>,
-    methods: MethodCalleesStorage<'cleanup>,
-    layout_cache: TypeLayoutCacheStorage<'cleanup>,
+    methods: MethodCalleesStorage<'ctx>,
+    layout_cache: TypeLayoutCacheStorage<'ctx>,
     completed_types: BTreeMap<OrderedTerm, Term>,
     effects: Vec<EffectInput>,
     complete_calls: bool,
@@ -9834,7 +9848,7 @@ struct Round<'cleanup> {
     active: Option<usize>,
 }
 
-impl Round<'_> {
+impl Round<'_, '_, '_> {
     fn domains(
         &mut self,
         package: Option<&Package>,
@@ -10664,7 +10678,7 @@ pub(crate) fn infer_borrowed_context_with_cleanup_cached<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn infer_borrowed_context_with_full_context<'a>(
+pub(crate) fn infer_borrowed_context_with_full_context<'cleanup, 'ctx, 'pkg>(
     package: &Package,
     declaration: DeclarationId,
     arguments: &[Term],
@@ -10672,13 +10686,52 @@ pub(crate) fn infer_borrowed_context_with_full_context<'a>(
     prepared: &PreparedCodeInputs,
     effects: &[EffectInput],
     borrowed: &BorrowedCallableInputs,
-    cleanup: Option<&'a mut dyn super::moves::CleanupPolicy>,
-    source: Option<::materialization::DeclarationSource<'a>>,
-    methods: Option<&'a mut MethodCallees>,
-    declarations: Option<&'a crate::declarations::Metadata<'a>>,
+    cleanup: Option<&'cleanup mut dyn super::moves::CleanupPolicy>,
+    source: Option<::materialization::DeclarationSource<'pkg>>,
+    methods: Option<&'ctx mut MethodCallees>,
+    declarations: Option<&'ctx crate::declarations::Metadata<'pkg>>,
     text_provenance: TextProvenance,
-    summary_cache: Option<&'a mut SummaryCache>,
-    layout_cache: Option<&'a mut TypeLayoutCache>,
+    summary_cache: Option<&'ctx mut SummaryCache>,
+    layout_cache: Option<&'ctx mut TypeLayoutCache>,
+    fuel: &mut usize,
+) -> Result<Summary, String> {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        infer_borrowed_context_with_full_context_inner(
+            package,
+            declaration,
+            arguments,
+            inputs,
+            prepared,
+            effects,
+            borrowed,
+            cleanup,
+            source,
+            methods,
+            declarations,
+            text_provenance,
+            summary_cache,
+            layout_cache,
+            fuel,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_borrowed_context_with_full_context_inner<'cleanup, 'ctx, 'pkg>(
+    package: &Package,
+    declaration: DeclarationId,
+    arguments: &[Term],
+    inputs: &BTreeMap<CallableInput, CallableResult>,
+    prepared: &PreparedCodeInputs,
+    effects: &[EffectInput],
+    borrowed: &BorrowedCallableInputs,
+    cleanup: Option<&'cleanup mut dyn super::moves::CleanupPolicy>,
+    source: Option<::materialization::DeclarationSource<'pkg>>,
+    methods: Option<&'ctx mut MethodCallees>,
+    declarations: Option<&'ctx crate::declarations::Metadata<'pkg>>,
+    text_provenance: TextProvenance,
+    summary_cache: Option<&'ctx mut SummaryCache>,
+    layout_cache: Option<&'ctx mut TypeLayoutCache>,
     fuel: &mut usize,
 ) -> Result<Summary, String> {
     let root_context_free = inputs.is_empty()
@@ -10951,7 +11004,7 @@ fn derive_with_borrowed(
     prepared: &PreparedCodeInputs,
     borrowed: &BorrowedCallableInputs,
     fuel: &mut usize,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
 ) -> Result<Summary, String> {
     let drop_effects = (round.complete_calls || round.active.is_some())
         && !round.effects.is_empty()
@@ -11190,7 +11243,7 @@ fn derive_with_borrowed(
 
 fn validate_code_premise(
     package: &Package,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
     expected: &Term,
     value: &CallableResult,
     fuel: &mut usize,
@@ -11292,7 +11345,7 @@ fn infer_body(
     borrowed: &BorrowedCallableInputs,
     package: Option<&Package>,
     fuel: &mut usize,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
 ) -> Result<Summary, String> {
     if *fuel == 0 {
         return Err("memory summary budget exhausted".into());
@@ -11488,7 +11541,7 @@ fn infer_body(
         }
     }
     infer.install_code_inputs(&function.parameters, parameters, inputs, &code_inputs)?;
-    let type_has_callable_input = |infer: &mut Infer<'_, '_>, ty: &Term| -> bool {
+    let type_has_callable_input = |infer: &mut Infer<'_, '_, '_, '_>, ty: &Term| -> bool {
         if infer
             .owned_callable_paths(ty, true)
             .is_ok_and(|paths| !paths.is_empty())
@@ -12225,7 +12278,7 @@ fn infer_closure_with_borrowed_in_round(
     prepared_captures: &PreparedCaptures,
     inputs: &BTreeMap<CallableInput, CallableResult>,
     code_inputs: &CodeInputs<'_>,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
     fuel: &mut usize,
     stable_captures: bool,
     transition_code_captures: bool,
@@ -12639,7 +12692,7 @@ fn infer_closure_in_round(
     inputs: &BTreeMap<CallableInput, CallableResult>,
     code_inputs: &CodeInputs<'_>,
     fuel: &mut usize,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
     specialization: (&[DeclarationId], &[Term]),
     stable_captures: bool,
 ) -> Result<ArgumentSummary, String> {
@@ -12732,7 +12785,7 @@ fn infer_stable_closure_in_round(
     inputs: &BTreeMap<CallableInput, CallableResult>,
     code_inputs: &CodeInputs<'_>,
     fuel: &mut usize,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
     specialization: (&[DeclarationId], &[Term]),
     lifted_captures: &BTreeMap<LocalId, usize>,
 ) -> Result<(ArgumentSummary, PreparedCaptures), String> {
@@ -12829,7 +12882,7 @@ fn infer_closure_pass(
     inputs: &BTreeMap<CallableInput, CallableResult>,
     code_inputs: &CodeInputs<'_>,
     fuel: &mut usize,
-    round: &mut Round,
+    round: &mut Round<'_, '_, '_>,
     specialization: (&[DeclarationId], &[Term]),
     stable_captures: bool,
     lifted_captures: &BTreeMap<LocalId, usize>,

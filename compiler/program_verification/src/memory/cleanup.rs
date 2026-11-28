@@ -156,7 +156,7 @@ fn collect_pattern_storage(
     Ok(())
 }
 
-impl Infer<'_, '_> {
+impl Infer<'_, '_, '_, '_> {
     pub(super) fn prepare_private_storage_roots(&mut self, body: &Expr) -> Result<(), String> {
         if self.round.cleanup.is_some() {
             self.private_storage_roots = private_storage_roots(body, self.fuel)?;

@@ -517,7 +517,7 @@ pub fn infer_with_effect_inputs(
     )
 }
 
-impl<'a> Infer<'a, '_> {
+impl<'a> Infer<'a, '_, '_, '_> {
     fn join_effect_value(&mut self, destination: &Expr, value: &Expr) -> Result<(), String> {
         let key = destination as *const Expr as usize;
         let pointers = self.pointer_fields_for(value)?;
@@ -896,10 +896,48 @@ impl<'a> Infer<'a, '_> {
                         self.fuel,
                     )?;
                 }
+                let specialized = if self.substitution.arguments().is_empty() {
+                    None
+                } else {
+                    let wrapper = Expr {
+                        source: arm.body.source,
+                        ty: argument_ty.clone(),
+                        kind: K::Match {
+                            value: Box::new(Expr {
+                                source: arm.body.source,
+                                ty: argument_ty.clone(),
+                                kind: K::Unit,
+                            }),
+                            arms: vec![arm.clone()],
+                        },
+                    };
+                    let instantiated = self
+                        .substitution
+                        .instantiate_expression_bounded(&wrapper, self.fuel)
+                        .map_err(|error| error.to_string())?;
+                    let K::Match { mut arms, .. } = instantiated.kind else {
+                        unreachable!()
+                    };
+                    let instantiated_arm = arms.pop().expect("match wrapper retains one arm");
+                    let instantiated_handler = nir::program::EffectHandler {
+                        operation: operation.clone(),
+                        signature: signature.clone(),
+                        abi: handler.abi,
+                        fallback: handler.fallback,
+                        arms: vec![],
+                    };
+                    Some((instantiated_handler, instantiated_arm))
+                };
+                let (summary_handler, summary_arm) = match &specialized {
+                    Some((instantiated_handler, instantiated_arm)) => {
+                        (instantiated_handler, instantiated_arm)
+                    }
+                    None => (handler, arm),
+                };
                 if let Some(summary) = direct_handler_accesses_with_code_for(
                     self.package,
-                    handler,
-                    arm,
+                    summary_handler,
+                    summary_arm,
                     &captures,
                     &captured_code,
                     &prepared_code,

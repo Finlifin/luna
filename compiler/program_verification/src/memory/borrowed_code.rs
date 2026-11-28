@@ -127,6 +127,9 @@ pub fn infer_with_borrowed_callable_inputs_and_cleanup(
     cleanup: Option<&mut dyn super::super::moves::CleanupPolicy>,
     fuel: &mut usize,
 ) -> Result<Summary, String> {
+    let declarations = crate::declarations::Metadata::new(Some(package));
+    let mut methods = MethodCallees::default();
+    let mut layout_cache = TypeLayoutCache::default();
     let mut provenance = TextProvenance::Unchecked;
     if effects.is_empty()
         && code_inputs.is_empty()
@@ -140,10 +143,21 @@ pub fn infer_with_borrowed_callable_inputs_and_cleanup(
             fuel,
         )?
     {
-        infer_text_regions_with_callbacks(package, declaration, arguments, &callbacks, fuel)?;
+        text_regions::infer_text_regions_with_callbacks_and_context(
+            package,
+            None,
+            &declarations,
+            &mut methods,
+            Some(&mut layout_cache),
+            None,
+            declaration,
+            arguments,
+            &callbacks,
+            fuel,
+        )?;
         provenance = TextProvenance::VerifiedByRegionAnalysis;
     }
-    infer_with_borrowed_callable_inputs_and_cleanup_cached(
+    infer_with_borrowed_callable_inputs_and_cleanup_full_context(
         package,
         declaration,
         arguments,
@@ -153,8 +167,11 @@ pub fn infer_with_borrowed_callable_inputs_and_cleanup(
         borrowed,
         cleanup,
         None,
+        Some(&mut methods),
+        Some(&declarations),
         provenance,
         None,
+        Some(&mut layout_cache),
         fuel,
     )
 }
@@ -194,7 +211,7 @@ pub(crate) fn infer_with_borrowed_callable_inputs_and_cleanup_cached<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn infer_with_borrowed_callable_inputs_and_cleanup_full_context<'a>(
+pub(crate) fn infer_with_borrowed_callable_inputs_and_cleanup_full_context<'cleanup, 'ctx, 'pkg>(
     package: &Package,
     declaration: DeclarationId,
     arguments: &[Term],
@@ -202,13 +219,13 @@ pub(crate) fn infer_with_borrowed_callable_inputs_and_cleanup_full_context<'a>(
     code_inputs: &CodeInputs<'_>,
     effects: &[EffectInput],
     borrowed: &BorrowedCallableInputs,
-    cleanup: Option<&'a mut dyn super::super::moves::CleanupPolicy>,
-    source: Option<::materialization::DeclarationSource<'a>>,
-    methods: Option<&'a mut MethodCallees>,
-    declarations: Option<&'a crate::declarations::Metadata<'a>>,
+    cleanup: Option<&'cleanup mut dyn super::super::moves::CleanupPolicy>,
+    source: Option<::materialization::DeclarationSource<'pkg>>,
+    methods: Option<&'ctx mut MethodCallees>,
+    declarations: Option<&'ctx crate::declarations::Metadata<'pkg>>,
     text_provenance: TextProvenance,
-    summary_cache: Option<&'a mut SummaryCache>,
-    layout_cache: Option<&'a mut TypeLayoutCache>,
+    summary_cache: Option<&'ctx mut SummaryCache>,
+    layout_cache: Option<&'ctx mut TypeLayoutCache>,
     fuel: &mut usize,
 ) -> Result<Summary, String> {
     for value in inputs.values() {
@@ -332,7 +349,7 @@ pub(super) fn validate(
     Ok(slots)
 }
 
-impl Infer<'_, '_> {
+impl Infer<'_, '_, '_, '_> {
     /// Rebase only established borrowed identities into the next argument
     /// frame. Different pointer arguments may alias; a candidate is complete
     /// only when every possible actual target supplies matching evidence.
