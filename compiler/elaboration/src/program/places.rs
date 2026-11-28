@@ -354,7 +354,7 @@ impl Checker<'_, '_> {
                     .is_some_and(|def| def.fields.iter().any(|(name, _)| name == first_field)),
                 _ => false,
             };
-            if mutable && matches!(shape, Term::Pointer(_)) {
+            if mutable && matches!(base.kind, H::SelfValue) && matches!(shape, Term::Pointer(_)) {
                 val
             } else if !has_direct_field
                 && !matches!(shape, Term::Pointer(_))
@@ -605,7 +605,9 @@ impl Checker<'_, '_> {
                 if has_field {
                     break candidate_shape;
                 }
-                if matches!(&candidate_shape, Term::Pointer(_)) {
+                if (!mutable || matches!(base.kind, H::SelfValue))
+                    && matches!(&candidate_shape, Term::Pointer(_))
+                {
                     let pointee = (**subject).clone();
                     self.check_deref_cycle(&mut visited, &pointee, depth, field.span)?;
                     depth += 1;

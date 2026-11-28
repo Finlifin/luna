@@ -324,13 +324,16 @@ impl Checker<'_, '_> {
                 (value.ty, value.kind)
             }
             H::Unary(UnOp::Neg, _) => {
-                let value = checked.take().expect("checked unary operand");
+                let mut value = checked.take().expect("checked unary operand");
                 let shape = self.structural_type(&value.ty, expr.span)?;
                 let kind = if matches!(
                     shape,
                     Term::Primitive(P::Float | P::F16 | P::Bf16 | P::F32 | P::F64)
                 ) || self.proved_float_family(&shape)
                 {
+                    if matches!(shape, Term::Primitive(_)) && !is_never(&value.ty) {
+                        value.ty = shape.clone();
+                    }
                     K::FloatNegate(Box::new(value))
                 } else {
                     if !matches!(shape, Term::Primitive(p) if self.integer_layout(p).is_some())
@@ -903,6 +906,16 @@ impl Checker<'_, '_> {
                     }
                     // IEEE unordered operands prohibit deriving > from not <=.
                     // Keep source operand order for every comparison direction.
+                    let mut left = left;
+                    let mut right = right;
+                    if matches!(shape, Term::Primitive(_)) {
+                        if !is_never(&left.ty) {
+                            left.ty = shape.clone();
+                        }
+                        if !is_never(&right.ty) {
+                            right.ty = shape.clone();
+                        }
+                    }
                     let left = Box::new(left);
                     let right = Box::new(right);
                     let kind = match op {
@@ -963,10 +976,17 @@ impl Checker<'_, '_> {
             return Ok(left);
         }
         if let Term::Primitive(P::BitVec(m)) = self.structural_type(&left.ty, expr.span)? {
-            let right = self.expr(b, None)?;
+            let mut left = left;
+            let mut right = self.expr(b, None)?;
             let Term::Primitive(P::BitVec(n)) = self.structural_type(&right.ty, expr.span)? else {
                 return Err(error(expr.span, "concatenation requires BitVec operands"));
             };
+            if !is_never(&left.ty) {
+                left.ty = p(P::BitVec(m));
+            }
+            if !is_never(&right.ty) {
+                right.ty = p(P::BitVec(n));
+            }
             let width = m
                 .checked_add(n)
                 .ok_or_else(|| error(expr.span, "BitVec width overflow"))?;

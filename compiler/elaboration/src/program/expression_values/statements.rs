@@ -179,6 +179,8 @@ impl Checker<'_, '_> {
                         } else {
                             self.record_observed_initializer(&pattern, &value, decl.span)?;
                         }
+                    } else if !self.in_required_comptime && self.open_instance.is_some() {
+                        self.record_known_staged_pattern(&pattern, &value, decl.span)?;
                     }
                     self.record_staged_pattern(&pattern, &value, decl.span)?;
                 }

@@ -17756,15 +17756,18 @@ fn staged_constant_type_aliases_preserve_nominal_member_identity() {
         "enum Holder where T {empty,pub typealias Payload=T;} fn configured(comptime flag:bool)->bool {const Container if true=Holder<bool> else {return false;};let value:Container.Payload=flag;value}",
         "struct Holder where T {pub typealias Payload=T;} fn configured(comptime flag:bool)->bool {const Container=Holder<bool>;const T=Container.Payload;let value:T=flag;value}",
         "newtype Wrapped<T> = T; fn configured(comptime flag:bool)->bool {const Container=Wrapped<bool>;const same=Container==Wrapped<bool>;same and flag}",
-        "comptime fn schema(...properties:T)->T where T {properties} fn configured(comptime flag:bool)->bool {const record=schema {Payload:flag};record.Payload}",
+        "trait Splice {assoc RuntimeTarget:.Type'builtin;fn splice(comptime data:Self)->RuntimeTarget;} impl Splice for bool {assoc RuntimeTarget:.Type'builtin=bool;fn splice(comptime data:bool)->bool {data}} comptime fn schema(...properties:T)->T where T {properties} fn configured(comptime flag:bool)->bool {const record=schema {Payload:flag};record.Payload}",
         "struct Holder where flag:bool {pub const FLAG=flag;} fn configured(comptime flag:bool)->bool {const Container=Holder<flag>;const enabled=Container.FLAG;enabled}",
     ] {
         let work = Work::new(&format!(
             "{body} fn run()->bool {{configured(true) and not configured(false)}}"
         ));
         for level in ["0", "3"] {
-            let output = work
-                .command()
+            let mut command = work.command();
+            if body.contains("trait Splice") {
+                command.args(["--splice-protocol", "Splice"]);
+            }
+            let output = command
                 .args([
                     "--build",
                     "run",
@@ -17903,14 +17906,17 @@ fn nested_local_type_members_keep_parameters_and_value_fields() {
     for body in [
         "struct Outer where T {pub struct Inner where U {pub typealias Payload=U;}} fn configured(comptime flag:bool)->bool {const Container=Outer<.u32'builtin>;let value:Container.Inner<bool>.Payload=flag;value}",
         "struct Outer where T {pub struct Inner {pub typealias Payload=T;}} fn configured(comptime flag:bool)->bool {const Container=Outer<bool>;const Alias=Container.Inner.Payload;let value:Alias=flag;value}",
-        "comptime fn record(...properties:T)->T where T {properties} fn configured(comptime flag:bool)->bool {const value=record {Inner:record {Payload:flag}};value.Inner.Payload}",
+        "trait Splice {assoc RuntimeTarget:.Type'builtin;fn splice(comptime data:Self)->RuntimeTarget;} impl Splice for bool {assoc RuntimeTarget:.Type'builtin=bool;fn splice(comptime data:bool)->bool {data}} comptime fn record(...properties:T)->T where T {properties} fn configured(comptime flag:bool)->bool {const value=record {Inner:record {Payload:flag}};value.Inner.Payload}",
     ] {
         let work = Work::new(&format!(
             "{body} fn run()->bool {{configured(true) and not configured(false)}}"
         ));
         for level in ["0", "3"] {
-            let output = work
-                .command()
+            let mut command = work.command();
+            if body.contains("trait Splice") {
+                command.args(["--splice-protocol", "Splice"]);
+            }
+            let output = command
                 .args([
                     "--build",
                     "run",

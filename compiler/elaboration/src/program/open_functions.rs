@@ -702,6 +702,25 @@ impl Checker<'_, '_> {
                 }
             }))
         {
+            let is_block_local = self
+                .package
+                .lexical_parents
+                .get(&owner)
+                .and_then(|parent| self.package.item(*parent))
+                .is_some_and(|item| matches!(item.kind, ItemKind::Fn(..) | ItemKind::Case(..)));
+            let clause_value_params: BTreeSet<_> = if sig.modifiers.is_comptime || is_block_local {
+                BTreeSet::new()
+            } else {
+                self.type_parameters[&owner]
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.trait_input_domain(*id).is_some_and(|domain| {
+                            domain != p(P::Type) && !matches!(domain, Term::Lift(_))
+                        })
+                    })
+                    .collect()
+            };
             let mut pending_inputs: BTreeSet<_> = sig
                 .params
                 .iter()
@@ -742,6 +761,95 @@ impl Checker<'_, '_> {
                 }
             }
             if self.scan_callable_requirements(root, |this, expression| {
+                if !is_default && !clause_value_params.is_empty() {
+                    fn arg_value<'h>(arg: &Arg<'h>) -> &'h Expr<'h> {
+                        match arg {
+                            Arg::Positional(value)
+                            | Arg::Named(_, value)
+                            | Arg::Expand(value)
+                            | Arg::Implicit(value)
+                            | Arg::PostLambda(value) => *value,
+                        }
+                    }
+                    let has_value_clause_param = |this: &Self, callee_owner: OwnerId| {
+                        this.type_parameters
+                            .get(&callee_owner)
+                            .is_some_and(|params| {
+                                params.iter().any(|id| {
+                                    this.trait_input_domain(*id).is_some_and(|domain| {
+                                        domain != p(P::Type) && !matches!(domain, Term::Lift(_))
+                                    })
+                                })
+                            })
+                    };
+                    let resolve_callee_def = |this: &Self, node: &Expr<'_>| match node.kind {
+                        H::ResolvedDef { def_id, .. } => Some(def_id),
+                        H::Projection(..) => {
+                            this.package.member_projections.get(&node.hir_id).copied()
+                        }
+                        _ => None,
+                    };
+                    let check_clause_call = match &expression.kind {
+                        H::NFApplication(callee, args) => {
+                            if let Some(def_id) = resolve_callee_def(this, callee)
+                                && let Some(callee_owner) = this.package.definition_owner(def_id)
+                                && let Some(item) = this.package.item(callee_owner)
+                                && let ItemKind::Fn(fn_sig, _) | ItemKind::FnDeclaration(fn_sig) =
+                                    &item.kind
+                                && (fn_sig.modifiers.is_comptime
+                                    || has_value_clause_param(this, callee_owner))
+                            {
+                                args.iter().any(|arg| {
+                                    this.expression_declaration_dependencies(owner, arg_value(arg))
+                                        .is_ok_and(|deps| !deps.is_disjoint(&clause_value_params))
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        H::Application(callee, args) | H::ExtendedApplication(callee, args) => {
+                            let mut root = *callee;
+                            while let H::NFApplication(inner, _) = root.kind {
+                                root = inner;
+                            }
+                            if let Some(def_id) = resolve_callee_def(this, root)
+                                && let Some(callee_owner) = this.package.definition_owner(def_id)
+                                && let Some(item) = this.package.item(callee_owner)
+                                && let ItemKind::Fn(fn_sig, _) | ItemKind::FnDeclaration(fn_sig) =
+                                    &item.kind
+                            {
+                                if fn_sig.modifiers.is_comptime {
+                                    args.iter().any(|arg| {
+                                        this.expression_declaration_dependencies(
+                                            owner,
+                                            arg_value(arg),
+                                        )
+                                        .is_ok_and(|deps| !deps.is_disjoint(&clause_value_params))
+                                    })
+                                } else {
+                                    fn_sig.params.iter().enumerate().any(|(slot, param)| {
+                                        param.ty.is_comptime()
+                                            && args.get(slot).is_some_and(|arg| {
+                                                this.expression_declaration_dependencies(
+                                                    owner,
+                                                    arg_value(arg),
+                                                )
+                                                .is_ok_and(|deps| {
+                                                    !deps.is_disjoint(&clause_value_params)
+                                                })
+                                            })
+                                    })
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if check_clause_call {
+                        return Ok(true);
+                    }
+                }
                 // A trait query supplied directly to a staged argument can
                 // depend on the caller even when both signatures are closed.
                 // Route that free function through the existing source instance.
@@ -831,6 +939,15 @@ impl Checker<'_, '_> {
         &mut self,
         expression: &Expr<'_>,
         locals: &BTreeMap<n::LocalId, D>,
+    ) -> Result<bool, Error> {
+        self.pending_member_origin_in_context(expression, locals, false)
+    }
+
+    fn pending_member_origin_in_context(
+        &mut self,
+        expression: &Expr<'_>,
+        locals: &BTreeMap<n::LocalId, D>,
+        allow_concrete: bool,
     ) -> Result<bool, Error> {
         // This is a meet over value-producing branches, not a scan for any
         // staged occurrence. A staged condition alone cannot authorize member
@@ -958,7 +1075,8 @@ impl Checker<'_, '_> {
                     }
                     let member = self.open_member_locals.contains(&id)
                         || (selected
-                            && !self.generator_data.get(&id).is_some_and(Option::is_some)
+                            && (allow_concrete
+                                || !self.generator_data.get(&id).is_some_and(Option::is_some))
                             && (matches!(locals.get(&id), Some(D::Known(domain)) if *domain == p(P::Type))
                                 || self.locals.get(&id) == Some(&p(P::Type))));
                     if !member {
@@ -1007,16 +1125,7 @@ impl Checker<'_, '_> {
         let annotation = binding
             .ty
             .map(|ty| {
-                let pending = self.scan_body_requirement(ty, |this, component| {
-                    let member = this.pending_member_origin(component, locals)?;
-                    let alias = matches!(component.kind,
-                        H::ResolvedLocal(_, id)
-                        if this.open_staged_locals.contains(&local(id))
-                            && !this.generator_data.get(&local(id)).is_some_and(Option::is_some)
-                            && matches!(locals.get(&local(id)), Some(D::Unknown) | Some(D::Known(Term::Primitive(P::Type)))));
-                    Ok(member || alias)
-                })?;
-                if pending {
+                if self.annotation_is_open_pending(ty, locals)? {
                     self.with_staged_input(true, |this| {
                         this.describe_open_expression(
                             ty,
@@ -1054,9 +1163,25 @@ impl Checker<'_, '_> {
                     || self.open_staged_locals.contains(&local(id)));
         let owner = init.hir_id.owner;
         let outer = self.pending_initializer.replace((owner, false));
-        let actual = self.with_staged_input(self.in_staged_input || binding.comptime, |this| {
-            this.describe_open_expression(init, locals, returns, annotation.as_ref(), depth + 1)
-        });
+        let mut pending_callable = None;
+        let actual = if pending_annotation.get()
+            && let Some(ty_expr) = binding.ty
+            && let H::Closure(closure_params, closure_ret, body) = init.kind
+            && let Some(callable) = self.describe_pending_callable_initializer(
+                ty_expr,
+                closure_params,
+                closure_ret,
+                body,
+                locals,
+                depth,
+            )? {
+            pending_callable = Some(callable);
+            Ok(D::Unknown)
+        } else {
+            self.with_staged_input(self.in_staged_input || binding.comptime, |this| {
+                this.describe_open_expression(init, locals, returns, annotation.as_ref(), depth + 1)
+            })
+        };
         let (_, pending_formation) = std::mem::replace(&mut self.pending_initializer, outer)
             .ok_or_else(|| error(init.span, "missing active initializer scope"))?;
         if pending_formation
@@ -1127,8 +1252,9 @@ impl Checker<'_, '_> {
         }
         let diverges = matches!(&actual, D::Known(ty) if is_never(ty));
         let pending_input = matches!(actual, D::Unknown);
-        let member_origin =
-            pending_input && !binding.mutable && self.pending_member_origin(init, locals)?;
+        let member_origin = pending_input
+            && !binding.mutable
+            && self.pending_member_origin_in_context(init, locals, true)?;
         // A pending source annotation is rechecked at invocation.
         // Preserve the initializer's established domain meanwhile, so
         // pointer/tuple operations do not lose their existing shape.
@@ -1137,7 +1263,61 @@ impl Checker<'_, '_> {
         } else {
             annotation.unwrap_or(actual)
         };
+        let mut derived_staged_alias = false;
         let mut closed_const_value: Option<n::Expr> = None;
+        if !binding.mutable
+            && !binding.comptime
+            && !staged_alias
+            && !pending_input
+            && !self.in_staged_input
+            && plain
+            && !self.contains_inline_control(init)?
+            && let D::Known(domain) = &ty
+            && let free_locals = self.expression_free_local_dependencies(owner, init)?
+            && !free_locals.is_empty()
+            && free_locals.iter().any(|id| {
+                self.open_staged_locals.contains(id)
+                    || self.input_facts.is_staged(id)
+                    || self.input_facts.derived.contains(id)
+            })
+            && free_locals.iter().all(|id| {
+                self.open_staged_locals.contains(id)
+                    || self.input_facts.is_staged(id)
+                    || self.input_facts.derived.contains(id)
+                    || (self.immutable.contains(id)
+                        && self.generator_data.get(id).is_some_and(Option::is_some))
+            })
+            && let Ok(input) = self.with_staged_input(true, |this| this.expr(init, Some(domain)))
+            && self
+                .with_staged_input(true, |this| {
+                    this.check_open_fragment(&input, init.span, false)
+                })
+                .is_ok()
+        {
+            let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+            let before = fuel;
+            let result = match iir::staging::structural_boolean_dependencies_in(
+                &input,
+                self.target,
+                &mut fuel,
+            ) {
+                Ok(Some(dependencies)) => Ok(Some(dependencies)),
+                Ok(None) => constants::structural_staged_dependencies_in(&input, &mut fuel),
+                Err(failure) => Err(failure),
+            };
+            self.required_steps -= (before - fuel) as u64;
+            if let Some(dependencies) = result.map_err(|e| error(init.span, e))?
+                && dependencies.iter().all(|id| {
+                    self.open_staged_locals.contains(id)
+                        || self.input_facts.is_staged(id)
+                        || self.input_facts.derived.contains(id)
+                        || (self.immutable.contains(id)
+                            && self.generator_data.get(id).is_some_and(Option::is_some))
+                })
+            {
+                derived_staged_alias = true;
+            }
+        }
         if binding.comptime
             && !pending_input
             && !pending_formation
@@ -1195,6 +1375,7 @@ impl Checker<'_, '_> {
                 }
             } else if !binding.mutable
                 && !staged_alias
+                && !self.in_unreachable_open_code
                 && !self.contains_inline_control(init)?
                 && matches!(
                     binding.pattern.kind,
@@ -1219,13 +1400,23 @@ impl Checker<'_, '_> {
                     self.locals.insert(id, ty.clone());
                 }
                 if closed_const_value.is_none()
-                    && (self.in_staged_input || staged_alias || binding.comptime)
+                    && (self.in_staged_input
+                        || staged_alias
+                        || derived_staged_alias
+                        || binding.comptime)
                 {
                     self.open_definition_needs_instance = true;
                     self.open_staged_locals.insert(id);
                 }
                 if let Some(const_expr) = closed_const_value {
                     self.generator_data.insert(id, Some(const_expr));
+                }
+                if let Some(callable) = pending_callable {
+                    self.open_definition_needs_instance = true;
+                    self.open_staged_locals.insert(id);
+                    self.open_pending_callables.insert(id, callable);
+                } else {
+                    self.open_pending_callables.remove(&id);
                 }
                 if member_origin {
                     self.open_definition_needs_instance = true;
@@ -2133,6 +2324,15 @@ impl Checker<'_, '_> {
         if let Some(frame) = self.captures.last() {
             return Ok(frame.const_regions.contains(block));
         }
+        if self.checking_open_behavior
+            && self
+                .definition_refinements
+                .regions
+                .const_continuation_blocks
+                .contains(&local(block))
+        {
+            return Ok(true);
+        }
         // A default is specialized in its declaration's input frame before
         // the callee's body instance exists. Both paths consume the proof
         // attached to this exact source block by definition checking.
@@ -2775,8 +2975,14 @@ impl Checker<'_, '_> {
         span: Span,
         check: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if reachable || self.open_loop_transfers.is_empty() {
+        if reachable {
             return check(self);
+        }
+        let saved_unreachable = std::mem::replace(&mut self.in_unreachable_open_code, true);
+        if self.open_loop_transfers.is_empty() {
+            let result = check(self);
+            self.in_unreachable_open_code = saved_unreachable;
+            return result;
         }
         self.required_steps = self
             .required_steps
@@ -2785,6 +2991,7 @@ impl Checker<'_, '_> {
         let saved = self.open_loop_transfers.clone();
         let result = check(self);
         self.open_loop_transfers = saved;
+        self.in_unreachable_open_code = saved_unreachable;
         result
     }
 
@@ -4278,6 +4485,11 @@ impl Checker<'_, '_> {
             H::Projection(receiver, field)
                 if !matches!(receiver.kind, H::ResolvedDef { .. } | H::Path(_)) =>
             {
+                if let H::Cast(base, _) = &receiver.kind
+                    && self.is_type_receiver(base)?
+                {
+                    return self.describe_known_region(expr, expected);
+                }
                 let mut root = *receiver;
                 while let H::Projection(inner, _) | H::NFApplication(inner, _) = root.kind {
                     self.required_steps = self.required_steps.checked_sub(1).ok_or_else(|| {
@@ -4297,7 +4509,10 @@ impl Checker<'_, '_> {
                         H::ResolvedFnParam(_, id) | H::ResolvedLocal(_, id)
                         if matches!(locals.get(&local(id)), Some(D::Known(ty)) if *ty == p(P::Type))
                             || self.locals.get(&local(id)) == Some(&p(P::Type)));
-                    if staged && (type_root || self.pending_member_origin(receiver, locals)?) {
+                    if staged
+                        && (type_root
+                            || self.pending_member_origin_in_context(receiver, locals, true)?)
+                    {
                         // A previous staged member can itself select a Type
                         // or a value. Preserve the chain for instance checking.
                         return Ok(D::Unknown);
@@ -4532,11 +4747,21 @@ impl Checker<'_, '_> {
         // Preserve candidate-local aliases introduced by equality and view
         // patterns; flattening observations loses their staged binding scope.
         self.check_inline_pattern_availability(&pattern, decl.span)?;
+        let mut impossible_guard = false;
         if let Some(guard) = decl.guard {
             self.with_staged_input(true, |this| {
                 let guard_value = this.expr(guard, Some(&p(P::Bool)))?;
                 if this.checking_open_behavior {
-                    this.check_open_fragment(&guard_value, guard.span, false)
+                    this.check_open_fragment(&guard_value, guard.span, false)?;
+                    if matches!(guard_value.kind, K::Literal(n::Literal::Bool(false)))
+                        || matches!(
+                            this.try_evaluate_open_closed_expr(guard, &guard_value)?,
+                            Some((_, comptime_interpretor::Value::Bool(false)))
+                        )
+                    {
+                        impossible_guard = true;
+                    }
+                    Ok(())
                 } else {
                     this.check_inline_input_availability(&guard_value, &BTreeSet::new(), guard.span)
                 }
@@ -4557,6 +4782,27 @@ impl Checker<'_, '_> {
         };
         if !self.checking_open_behavior {
             return Ok(unit);
+        }
+        if impossible_guard {
+            return Ok(otherwise);
+        }
+        if let Some((_, val)) = self.try_evaluate_open_closed_expr(init, &value)? {
+            let mut budget = comptime_runtime::Budget {
+                steps: usize::try_from(self.required_steps).unwrap_or(usize::MAX),
+                max_limbs: 4096,
+            };
+            let before = budget.steps;
+            let symbol = val.into_scoped_invocation_term(&mut budget, &BTreeSet::new());
+            self.required_steps -= (before - budget.steps) as u64;
+            if let Ok(symbol) = symbol {
+                let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+                let before = fuel;
+                let evidence = constants::completed_subject_evidence(&pattern, &symbol, &mut fuel);
+                self.required_steps -= (before - fuel) as u64;
+                if let Ok((false, _)) = evidence {
+                    return Ok(otherwise);
+                }
+            }
         }
         let selector = n::LocalId {
             owner: u32::MAX,
@@ -5074,9 +5320,27 @@ impl Checker<'_, '_> {
         {
             self.open_definition_needs_instance = true;
         }
-        if self.scan_body_requirement(value, |_, node| {
+        let has_staged_subject_expr = !matches!(
+            value.kind,
+            H::ResolvedLocal(..) | H::ResolvedFnParam(..) | H::ResolvedClauseParam(..)
+        );
+        if self.scan_body_requirement(value, |this, node| {
+            let unresolved_clause = match node.kind {
+                H::ResolvedClauseParam(_, id) => this
+                    .visible_clause_input(id, node.span)
+                    .is_ok_and(|decl| !this.alias_substitution.contains_key(&decl)),
+                _ => false,
+            };
             Ok(matches!(node.kind, H::InlineControl(_))
-                || matches!(node.kind, H::Let(binding) if binding.comptime))
+                || matches!(node.kind, H::Let(binding) if binding.comptime)
+                || (has_staged_subject_expr
+                    && (unresolved_clause
+                        || matches!(
+                            node.kind,
+                            H::ResolvedLocal(_, id) | H::ResolvedFnParam(_, id)
+                            if this.open_staged_locals.contains(&local(id))
+                                || this.input_facts.is_staged(&local(id))
+                        ))))
         })? {
             let staged = self.in_staged_input
                 || self
@@ -5355,6 +5619,7 @@ impl Checker<'_, '_> {
                 Ok(Some((expr, value)))
             }
             Err(_) if has_rigid_type => Ok(None),
+            Err(err) if err.message.contains("AbstractValueUnresolved") => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -5772,7 +6037,11 @@ impl Checker<'_, '_> {
             self.with_staged_input(true, |this| {
                 this.check_open_fragment(&input, init.span, false)
             })?;
-            evaluated_const = self.try_evaluate_open_closed_expr(init, &input)?;
+            evaluated_const = if self.in_unreachable_open_code {
+                None
+            } else {
+                self.try_evaluate_open_closed_expr(init, &input)?
+            };
             let input_type = input.ty.clone();
             constant_input = Some(
                 evaluated_const
@@ -5842,6 +6111,30 @@ impl Checker<'_, '_> {
                 }
             }
         }
+        let mut impossible_const = false;
+        if binding.otherwise.is_some()
+            && !self.in_unreachable_open_code
+            && let Some((_, val)) = &evaluated_const
+        {
+            let mut budget = comptime_runtime::Budget {
+                steps: usize::try_from(self.required_steps).unwrap_or(usize::MAX),
+                max_limbs: 4096,
+            };
+            let before = budget.steps;
+            let symbol = val
+                .clone()
+                .into_scoped_invocation_term(&mut budget, &BTreeSet::new());
+            self.required_steps -= (before - budget.steps) as u64;
+            if let Ok(symbol) = symbol {
+                let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+                let before = fuel;
+                let evidence = constants::completed_subject_evidence(pattern, &symbol, &mut fuel);
+                self.required_steps -= (before - fuel) as u64;
+                if let Ok((false, _)) = evidence {
+                    impossible_const = true;
+                }
+            }
+        }
         if closed_const_binding && let Some((const_expr, _)) = evaluated_const {
             let id = binding_ids[0];
             self.immutable.insert(id);
@@ -5857,6 +6150,20 @@ impl Checker<'_, '_> {
                     depth + 1,
                 )
             })?;
+            if binding.otherwise.is_some()
+                && !self.in_unreachable_open_code
+                && let Ok(checked_guard) = self
+                    .with_staged_input(self.in_staged_input || binding.comptime, |this| {
+                        this.expr(guard, Some(&p(P::Bool)))
+                    })
+                && (matches!(checked_guard.kind, K::Literal(n::Literal::Bool(false)))
+                    || matches!(
+                        self.try_evaluate_open_closed_expr(guard, &checked_guard)?,
+                        Some((_, comptime_interpretor::Value::Bool(false)))
+                    ))
+            {
+                impossible_const = true;
+            }
         }
         let K::LetPattern {
             pattern,
@@ -5883,6 +6190,9 @@ impl Checker<'_, '_> {
             self.with_staged_input(true, |this| {
                 this.check_open_fragment(input, expr.span, false)
             })?;
+        }
+        if impossible_const {
+            return Ok(D::Known(p(P::Never)));
         }
         Ok(D::Known(value.ty))
     }
@@ -6076,6 +6386,143 @@ impl Checker<'_, '_> {
         }
     }
 
+    fn annotation_is_open_pending(
+        &mut self,
+        ty: &Expr<'_>,
+        locals: &BTreeMap<n::LocalId, D>,
+    ) -> Result<bool, Error> {
+        self.scan_body_requirement(ty, |this, component| {
+            let member = this.pending_member_origin(component, locals)?;
+            let alias = matches!(component.kind,
+                H::ResolvedLocal(_, id)
+                if this.open_staged_locals.contains(&local(id))
+                    && !this.generator_data.get(&local(id)).is_some_and(Option::is_some)
+                    && matches!(locals.get(&local(id)), Some(D::Unknown) | Some(D::Known(Term::Primitive(P::Type)))));
+            let staged_spread = matches!(&component.kind, H::NFApplication(_, args)
+                if args.iter().any(|arg| matches!(arg, Arg::Expand(inner)
+                    if this.expression_free_local_dependencies(inner.hir_id.owner, inner)
+                        .is_ok_and(|deps| deps.iter().any(|id| {
+                            (this.input_facts.is_staged(id)
+                                || this.open_staged_locals.contains(id))
+                                && !matches!(locals.get(id), Some(D::Known(Term::Primitive(P::Type))))
+                        })))));
+            Ok(member || alias || staged_spread)
+        })
+    }
+
+    fn describe_pending_callable_initializer(
+        &mut self,
+        ty_expr: &Expr<'_>,
+        closure_params: &[hir::expr::ClosureParam<'_>],
+        closure_ret: Option<&Expr<'_>>,
+        body: hir::BodyId,
+        locals: &mut BTreeMap<n::LocalId, D>,
+        depth: usize,
+    ) -> Result<Option<(usize, Option<Term>)>, Error> {
+        let (expected_params, callable_output, is_comptime) = match ty_expr.kind {
+            H::TyFnArrow(input, output) => match input.kind {
+                H::TyFn(params) => (params, Some(output), false),
+                H::TyComptimeFn(params) => (params, Some(output), true),
+                H::TyModifiedFn(mods, params) => (params, Some(output), mods.is_comptime),
+                _ => return Ok(None),
+            },
+            H::TyFn(params) => (params, None, false),
+            H::TyComptimeFn(params) => (params, None, true),
+            H::TyModifiedFn(mods, params) => (params, None, mods.is_comptime),
+            _ => return Ok(None),
+        };
+        if closure_params.len() != expected_params.len() {
+            return Ok(None);
+        }
+        let mut param_domains = Vec::with_capacity(closure_params.len());
+        for (closure_param, expected_param) in closure_params.iter().zip(expected_params) {
+            if !matches!(
+                closure_param.pat.kind,
+                hir::pattern::PatternKind::Binding(hir::common::BindingMode::ByValue, _, None)
+            ) {
+                return Ok(None);
+            }
+            let domain = if let Some(explicit_ty) = closure_param.ty {
+                if self.annotation_is_open_pending(explicit_ty, locals)? {
+                    D::Unknown
+                } else {
+                    self.signature_annotation(explicit_ty)?.description()
+                }
+            } else {
+                match expected_param.kind {
+                    TyParamKind::Positional(param_ty)
+                    | TyParamKind::PositionalDependencyCatched(_, param_ty) => {
+                        if self.annotation_is_open_pending(param_ty, locals)? {
+                            D::Unknown
+                        } else {
+                            self.signature_annotation(param_ty)?.description()
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            };
+            param_domains.push((local(closure_param.pat.hir_id), domain));
+        }
+        let return_domain = if let Some(out_expr) = closure_ret.or(callable_output) {
+            if self.annotation_is_open_pending(out_expr, locals)? {
+                None
+            } else {
+                match self.signature_annotation(out_expr)?.description() {
+                    D::Known(ty) => Some(ty),
+                    D::Unknown => None,
+                }
+            }
+        } else {
+            Some(p(P::Void))
+        };
+        let body_expr = self
+            .package
+            .body(body)
+            .ok_or_else(|| error(ty_expr.span, "missing closure body"))?
+            .value;
+        let saved = param_domains
+            .into_iter()
+            .map(|(binding, domain)| (binding, locals.insert(binding, domain)))
+            .collect::<Vec<_>>();
+        let expected_ret = match &return_domain {
+            Some(ty) => D::Known(ty.clone()),
+            None => D::Unknown,
+        };
+        let checked = self.with_staged_input(is_comptime, |this| {
+            this.describe_open_expression(
+                body_expr,
+                locals,
+                Some(&expected_ret),
+                Some(&expected_ret),
+                depth + 1,
+            )
+        });
+        for (binding, previous) in saved {
+            if let Some(previous) = previous {
+                locals.insert(binding, previous);
+            } else {
+                locals.remove(&binding);
+            }
+        }
+        checked?;
+        Ok(Some((closure_params.len(), return_domain)))
+    }
+
+    fn expr_uses_staged_open_input(&mut self, input: &Expr<'_>) -> Result<bool, Error> {
+        self.scan_body_requirement(input, |this, node| {
+            Ok(match node.kind {
+                H::ResolvedClauseParam(_, id) => this
+                    .visible_clause_input(id, node.span)
+                    .is_ok_and(|decl| !this.alias_substitution.contains_key(&decl)),
+                H::ResolvedLocal(_, id) | H::ResolvedFnParam(_, id) => {
+                    this.open_staged_locals.contains(&local(id))
+                        || this.input_facts.is_staged(&local(id))
+                }
+                _ => false,
+            })
+        })
+    }
+
     fn describe_open_call(
         &mut self,
         expr: &Expr<'_>,
@@ -6104,6 +6551,30 @@ impl Checker<'_, '_> {
             H::NFApplication(head, types) => (head, Some(types)),
             _ => (callee, None),
         };
+        if explicit.is_none()
+            && let H::ResolvedLocal(_, id) = head.kind
+            && let Some((arity, return_domain)) =
+                self.open_pending_callables.get(&local(id)).cloned()
+            && args.len() == arity
+        {
+            for arg in args {
+                let value = match arg {
+                    Arg::Positional(value)
+                    | Arg::Named(_, value)
+                    | Arg::Expand(value)
+                    | Arg::Implicit(value)
+                    | Arg::PostLambda(value) => value,
+                };
+                self.describe_open_expression(value, locals, returns, None, depth + 1)?;
+            }
+            self.open_definition_needs_instance = true;
+            let result = match return_domain {
+                Some(ty) => D::Known(ty),
+                None => D::Unknown,
+            };
+            self.require_description(&result, expected, expr.span)?;
+            return Ok(result);
+        }
         let H::ResolvedDef { def_id, .. } = head.kind else {
             let saved = std::mem::replace(&mut self.describing_open_spread, true);
             let saved_call = std::mem::replace(&mut self.describing_open_call, true);
@@ -6714,6 +7185,7 @@ impl Checker<'_, '_> {
                 .signatures
                 .get(&owner)
                 .or_else(|| self.interface_signatures.get(&owner))
+                .cloned()
                 .ok_or_else(|| error(expr.span, "missing callable signature"))?;
             let Term::Function { parameters, result } = signature.callable_signature() else {
                 return Err(error(expr.span, "expected callable function signature"));
@@ -6721,9 +7193,18 @@ impl Checker<'_, '_> {
             (
                 parameters
                     .iter()
-                    .map(|parameter| (parameter.sort, D::Known(parameter.ty.clone())))
-                    .collect(),
-                D::Known((**result).clone()),
+                    .map(|parameter| {
+                        Ok((
+                            parameter.sort,
+                            D::Known(self.specialize_open_clause_type(
+                                owner,
+                                &parameter.ty,
+                                expr.span,
+                            )?),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?,
+                D::Known(self.specialize_open_clause_type(owner, result, expr.span)?),
             )
         };
         let (routes, _) =
@@ -6813,6 +7294,13 @@ impl Checker<'_, '_> {
         }
         inputs.sort_by_key(|(position, ..)| *position);
         for (position, input, sort, expected) in inputs {
+            if sort != Sort::Runtime {
+                let staged_open_operand = !symbols.iter().all(Option::is_none)
+                    || self.expr_uses_staged_open_input(&input)?;
+                if staged_open_operand {
+                    self.open_definition_needs_instance = true;
+                }
+            }
             while let Some((_, statement)) = prepared.next_if(|(at, _)| *at <= position) {
                 let value = match &statement.kind {
                     K::LetPattern { value, .. } | K::Let { value, .. } => value,
@@ -8260,6 +8748,7 @@ impl Checker<'_, '_> {
                         &preparation,
                         &routes,
                         slot,
+                        &needed,
                         &prefix,
                         &mut checked.values,
                         &mut checked.symbols,
@@ -9381,6 +9870,7 @@ impl Checker<'_, '_> {
                         &definition,
                         &routes,
                         slot,
+                        &ordinary_dependencies,
                         &parameters,
                         &mut values,
                         &mut symbols,

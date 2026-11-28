@@ -2311,10 +2311,13 @@ fn closure_environment_hir_preserves_binding_sources_and_quoted_names() {
         "{dump}"
     );
     assert!(dump.contains("(source (some (expr"), "{dump}");
-    // Preserving this syntax does not authorize ignoring its provenance contract.
     let output = sandbox.run(&["input.fl", "--emit", "nir"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("dependency/provenance checking"));
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

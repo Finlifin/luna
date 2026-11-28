@@ -296,7 +296,7 @@ fn completed_subject_bindings(
     completed_subject_evidence(pattern, symbol, fuel).map(|(_, bindings)| bindings)
 }
 
-fn completed_subject_evidence(
+pub(super) fn completed_subject_evidence(
     pattern: &n::Pattern,
     symbol: &Term,
     fuel: &mut usize,
@@ -756,6 +756,9 @@ impl Checker<'_, '_> {
             }
             _ => {}
         }
+        if let Some(observed) = self.observe_partial_scalar_value(value, depth, fuel, scope)? {
+            return Ok(observed);
+        }
         let Some((shape, fields)) = self.staged_aggregate_parts(value, fuel)? else {
             return Ok(PartialStagedValue::unknown());
         };
@@ -764,6 +767,75 @@ impl Checker<'_, '_> {
             children.push(self.partial_staged_value_in(field, depth + 1, fuel, scope)?);
         }
         Ok(PartialStagedValue::from_fields(shape, children))
+    }
+
+    fn observe_partial_scalar_value(
+        &self,
+        value: &n::Expr,
+        depth: usize,
+        fuel: &mut usize,
+        scope: &ObservationScope,
+    ) -> Result<Option<std::sync::Arc<PartialStagedValue>>, String> {
+        if scope.unknown_outer_locals
+            || !matches!(
+                value.kind,
+                K::TakeBits(_)
+                    | K::BitConvert(_)
+                    | K::BitSlice { .. }
+                    | K::BitWindow { .. }
+                    | K::BitConcat(..)
+                    | K::BitEqual(..)
+                    | K::ScalarEqual(..)
+                    | K::ScalarLess(..)
+                    | K::ScalarLessEqual(..)
+                    | K::ScalarGreater(..)
+                    | K::ScalarGreaterEqual(..)
+                    | K::FloatNegate(_)
+                    | K::FloatBinary { .. }
+                    | K::IntegerNegate(_)
+                    | K::IntegerBinary { .. }
+                    | K::ComptimeIntegerConvert(_)
+                    | K::And(..)
+                    | K::Or(..)
+                    | K::Not(_)
+            )
+        {
+            return Ok(None);
+        }
+        let mut bindings = BTreeMap::new();
+        for (binding, (symbol, _)) in &self.input_facts.values {
+            bindings.insert(*binding, std::sync::Arc::new(symbol.clone()));
+        }
+        for (binding, symbol) in &self.input_facts.types {
+            bindings.insert(*binding, std::sync::Arc::new(symbol.clone()));
+        }
+        for (binding, _, symbol) in &self.input_facts.specialized {
+            bindings.insert(*binding, std::sync::Arc::new(symbol.clone()));
+        }
+        for (binding, partial) in &self.input_facts.partial {
+            if let Some(term) = partial.known_term() {
+                bindings.insert(*binding, std::sync::Arc::new(term.clone()));
+            }
+        }
+        for (binding, partial) in &scope.values {
+            if let Some(term) = partial.known_term() {
+                bindings.insert(*binding, std::sync::Arc::new(term.clone()));
+            } else {
+                bindings.remove(binding);
+            }
+        }
+        let before = *fuel;
+        let mut budget = comptime_runtime::Budget {
+            steps: before,
+            max_limbs: 4096,
+        };
+        let result = self.observe_normal_input_in(value, depth + 1, &mut budget, &bindings);
+        *fuel = before.saturating_sub(before.saturating_sub(budget.steps));
+        match result {
+            Ok(term) => Ok(Some(PartialStagedValue::known(term))),
+            Err(normal::observation::Failure::Unavailable) => Ok(None),
+            Err(failure) => Err(failure.to_string()),
+        }
     }
 
     fn staged_aggregate_parts<'a>(
@@ -1239,8 +1311,15 @@ impl Checker<'_, '_> {
         } else {
             let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
             let before = fuel;
-            let result =
-                iir::staging::structural_boolean_dependencies_in(value, self.target, &mut fuel);
+            let result = match iir::staging::structural_boolean_dependencies_in(
+                value,
+                self.target,
+                &mut fuel,
+            ) {
+                Ok(Some(dependencies)) => Ok(Some(dependencies)),
+                Ok(None) => structural_staged_dependencies_in(value, &mut fuel),
+                Err(failure) => Err(failure),
+            };
             self.required_steps -= (before - fuel) as u64;
             let Some(dependencies) = result.map_err(|e| error(span, e))? else {
                 return Ok(());
@@ -2030,26 +2109,11 @@ impl Checker<'_, '_> {
         }
         // Only an ordinary staged operand becomes a required root. Environment
         // operands stay on the runtime call with their acquisition bindings.
-        let mut staged_bindings: BTreeSet<_> = self
-            .signature_owner
-            .and_then(|owner| self.package.item(owner))
-            .map(|item| match &item.kind {
-                ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig) => sig
-                    .params
-                    .iter()
-                    .filter(|parameter| parameter.ty.is_comptime())
-                    .map(|parameter| local(parameter.hir_id))
-                    .collect(),
-                _ => BTreeSet::new(),
-            })
-            .unwrap_or_default();
-        if self.describing_open_call || self.checking_open_behavior {
-            self.required_steps = self
-                .required_steps
-                .checked_sub(self.open_staged_locals.len() as u64)
-                .ok_or_else(|| error(source.span, "staged local dependency budget exhausted"))?;
-            staged_bindings.extend(self.open_staged_locals.iter().copied());
-        }
+        let staged_bindings = self.visible_staged_locals(
+            self.describing_open_call || self.checking_open_behavior,
+            false,
+            source.span,
+        )?;
         let declaration_inputs = self.visible_comptime_parameters(source.span)?;
         // Later defaults observe the mutable preparation frame. The argument
         // retained on the call still delivers the value selected for that slot.
@@ -2582,6 +2646,52 @@ impl Checker<'_, '_> {
         Ok(deferred && structural)
     }
 
+    pub(super) fn visible_staged_locals(
+        &mut self,
+        include_open_locals: bool,
+        include_behavior_inputs: bool,
+        span: Span,
+    ) -> Result<BTreeSet<n::LocalId>, Error> {
+        let mut staged_bindings: BTreeSet<_> = self
+            .signature_owner
+            .and_then(|owner| self.package.item(owner))
+            .map(|item| match &item.kind {
+                ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig) => sig
+                    .params
+                    .iter()
+                    .filter(|parameter| parameter.ty.is_comptime())
+                    .map(|parameter| local(parameter.hir_id))
+                    .collect(),
+                _ => BTreeSet::new(),
+            })
+            .unwrap_or_default();
+        if let Some(owner) = self.signature_owner
+            && let Some(parameters) = self.normal_parameters.get(&owner)
+        {
+            self.required_steps = self
+                .required_steps
+                .checked_sub(parameters.len() as u64)
+                .ok_or_else(|| error(span, "staged local dependency budget exhausted"))?;
+            staged_bindings.extend(
+                parameters
+                    .iter()
+                    .filter(|(_, _, ty)| !matches!(ty, Term::Lift(_)))
+                    .map(|(_, binding, _)| *binding),
+            );
+        }
+        if include_open_locals {
+            self.required_steps = self
+                .required_steps
+                .checked_sub(self.open_staged_locals.len() as u64)
+                .ok_or_else(|| error(span, "staged local dependency budget exhausted"))?;
+            staged_bindings.extend(self.open_staged_locals.iter().copied());
+        }
+        if include_behavior_inputs {
+            staged_bindings.extend(self.ordinary_behavior_inputs.keys().copied());
+        }
+        Ok(staged_bindings)
+    }
+
     pub(super) fn freeze_staged_preparation(
         &mut self,
         mut expression: n::Expr,
@@ -2608,19 +2718,8 @@ impl Checker<'_, '_> {
         let Some(plan) = plan.map_err(|e| error(source.span, e))? else {
             return Ok(expression);
         };
-        let staged_bindings: BTreeSet<_> = self
-            .signature_owner
-            .and_then(|owner| self.package.item(owner))
-            .map(|item| match &item.kind {
-                ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig) => sig
-                    .params
-                    .iter()
-                    .filter(|parameter| parameter.ty.is_comptime())
-                    .map(|parameter| local(parameter.hir_id))
-                    .collect(),
-                _ => BTreeSet::new(),
-            })
-            .unwrap_or_default();
+        let staged_bindings =
+            self.visible_staged_locals(self.signature_owner.is_some(), true, source.span)?;
         let declaration_inputs = self.visible_comptime_parameters(source.span)?;
         if self.staged_input_can_defer(
             &plan.expression,
@@ -2655,6 +2754,76 @@ impl Checker<'_, '_> {
         result.map_err(|e| error(source.span, e))?;
         Ok(expression)
     }
+}
+
+pub(super) fn structural_staged_dependencies_in(
+    expr: &n::Expr,
+    fuel: &mut usize,
+) -> Result<Option<BTreeSet<n::LocalId>>, String> {
+    let mut pure = true;
+    nir::visit::expression_pruned(expr, fuel, |node, _| {
+        pure &= matches!(
+            node.kind,
+            K::Local(_)
+                | K::Literal(_)
+                | K::Unit
+                | K::TypeValue(_)
+                | K::ComptimeValue(_)
+                | K::StagedValue(_)
+                | K::Tuple(_)
+                | K::Array(_)
+                | K::Record { .. }
+                | K::AnonymousRecord { .. }
+                | K::Variant { .. }
+                | K::Field { .. }
+                | K::AnonymousField { .. }
+                | K::OptionalAbsent
+                | K::OptionalPresent(_)
+                | K::ErrorConvert { .. }
+                | K::TypeList(_)
+                | K::TypeListIndex(..)
+                | K::ListConcat(..)
+                | K::ListLength(_)
+                | K::TakeBits(_)
+                | K::BitConvert(_)
+                | K::BitSlice { .. }
+                | K::BitWindow { .. }
+                | K::BitConcat(..)
+                | K::BitEqual(..)
+                | K::ScalarEqual(..)
+                | K::ScalarLess(..)
+                | K::ScalarLessEqual(..)
+                | K::ScalarGreater(..)
+                | K::ScalarGreaterEqual(..)
+                | K::FloatNegate(_)
+                | K::FloatBinary { .. }
+                | K::IntegerNegate(_)
+                | K::IntegerBinary { .. }
+                | K::ComptimeIntegerConvert(_)
+                | K::And(..)
+                | K::Or(..)
+                | K::Not(_)
+                | K::If { .. }
+                | K::Block { .. }
+                | K::Let { .. }
+                | K::LetPattern { .. }
+        ) || matches!(
+            &node.kind,
+            K::ReadPointer(pointer)
+                if matches!(
+                    &pointer.kind,
+                    K::AddressOf(place) if super::operators::is_local_place_expr(place)
+                )
+        ) || matches!(
+            &node.kind,
+            K::AddressOf(place) if super::operators::is_local_place_expr(place)
+        );
+        Ok(pure)
+    })?;
+    if !pure && !(matches!(&expr.kind, K::Closure { .. }) && expr.ty.is_comptime_callable()) {
+        return Ok(None);
+    }
+    Ok(nir::free_bindings::collect(expr, fuel).map(Some)?)
 }
 
 pub(super) fn charge_copy(value: &n::Expr, steps: &mut u64, span: Span) -> Result<(), Error> {

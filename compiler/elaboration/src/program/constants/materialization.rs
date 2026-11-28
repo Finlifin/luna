@@ -149,6 +149,70 @@ impl Checker<'_, '_> {
         self.freeze_completed_dependency(value, ty, source.span)
     }
 
+    pub(in crate::program) fn freeze_closure_snapshot(
+        &mut self,
+        value: &Value,
+        ty: Term,
+        span: Span,
+    ) -> Result<(n::Expr, Term), Error> {
+        let type_scope = self.local_constant_type_scope(span)?;
+        self.validate_closure_snapshot(
+            value,
+            span,
+            0,
+            &mut ClosureRegistry::default(),
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &type_scope,
+        )?;
+        let expression =
+            self.materialize_local_constant_in_scope(value, ty.clone(), span, type_scope.clone())?;
+        let factory = self.generated_functions.fresh_identity(span)?;
+        let (requirements, capabilities) = self.snapshot_contract_in_scope(&type_scope, span)?;
+        self.generated_functions.publish(n::Function {
+            interface: nir::program::FunctionDeclaration {
+                source: super::source(span),
+                declaration: factory,
+                name: "<closure-snapshot>".into(),
+                phase: n::FunctionPhase::Comptime,
+                inline: false,
+                pure: false,
+                is_unsafe: false,
+                signature: Term::Function {
+                    parameters: vec![],
+                    result: Box::new(ty),
+                },
+                parameters: vec![],
+                env_parameters: vec![],
+                preconditions: vec![],
+                postconditions: vec![],
+                entry_snapshots: vec![],
+                result_binding: None,
+                result_type_binder: None,
+                result_guarantees: vec![],
+                type_parameters: type_scope.iter().copied().collect(),
+                requirements,
+                capabilities,
+                defaults: vec![],
+            },
+            body: expression.clone(),
+            runtime_deliveries: Default::default(),
+        });
+        Ok((
+            expression,
+            Term::ClosureSnapshot {
+                factory,
+                arguments: type_scope
+                    .into_iter()
+                    .map(|declaration| Term::Rigid {
+                        declaration,
+                        sort: Sort::Type,
+                    })
+                    .collect(),
+            },
+        ))
+    }
+
     /// Reuse a value already evaluated by a packet or ordinary input producer.
     /// In particular, never re-evaluate a selected field outside its packet.
     pub(in crate::program) fn freeze_completed_dependency(
@@ -177,67 +241,7 @@ impl Checker<'_, '_> {
             ));
         }
         if let Value::Closure(_) = &value {
-            let type_scope = self.local_constant_type_scope(span)?;
-            self.validate_closure_snapshot(
-                &value,
-                span,
-                0,
-                &mut ClosureRegistry::default(),
-                &mut BTreeSet::new(),
-                &mut BTreeSet::new(),
-                &type_scope,
-            )?;
-            let expression = self.materialize_local_constant_in_scope(
-                &value,
-                ty.clone(),
-                span,
-                type_scope.clone(),
-            )?;
-            let factory = self.generated_functions.fresh_identity(span)?;
-            let (requirements, capabilities) =
-                self.snapshot_contract_in_scope(&type_scope, span)?;
-            self.generated_functions.publish(n::Function {
-                interface: nir::program::FunctionDeclaration {
-                    source: source(span),
-                    declaration: factory,
-                    name: "<closure-snapshot>".into(),
-                    phase: n::FunctionPhase::Comptime,
-                    inline: false,
-                    pure: false,
-                    is_unsafe: false,
-                    signature: Term::Function {
-                        parameters: vec![],
-                        result: Box::new(ty),
-                    },
-                    parameters: vec![],
-                    env_parameters: vec![],
-                    preconditions: vec![],
-                    postconditions: vec![],
-                    entry_snapshots: vec![],
-                    result_binding: None,
-                    result_type_binder: None,
-                    result_guarantees: vec![],
-                    type_parameters: type_scope.iter().copied().collect(),
-                    requirements,
-                    capabilities,
-                    defaults: vec![],
-                },
-                body: expression.clone(),
-                runtime_deliveries: Default::default(),
-            });
-            return Ok((
-                expression,
-                Term::ClosureSnapshot {
-                    factory,
-                    arguments: type_scope
-                        .into_iter()
-                        .map(|declaration| Term::Rigid {
-                            declaration,
-                            sort: Sort::Type,
-                        })
-                        .collect(),
-                },
-            ));
+            return self.freeze_closure_snapshot(&value, ty, span);
         }
         let symbol = self.required_normal_term(value.clone(), span)?;
         let mut snapshot = Materialization::default();
@@ -438,13 +442,14 @@ impl Checker<'_, '_> {
         let candidate_capabilities = if include_local_context_traits {
             self.capability_assumptions()
         } else {
-            let mut caps = if let Some(capabilities) = &self.open_instance_capabilities {
-                capabilities.clone()
-            } else {
-                self.signature_owner
-                    .map(|owner| self.binder_assumptions(owner))
-                    .unwrap_or_default()
-            };
+            let mut caps = self.open_instance_capabilities.clone().unwrap_or_default();
+            if let Some(owner) = self.signature_owner {
+                for cap in self.binder_assumptions(owner) {
+                    if !caps.contains(&cap) {
+                        caps.push(cap);
+                    }
+                }
+            }
             if let Some(implementation) = self.initializer_implementation() {
                 for cap in &implementation.capabilities {
                     if !caps.contains(cap) {

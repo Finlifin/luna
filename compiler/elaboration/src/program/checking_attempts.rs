@@ -144,6 +144,7 @@ struct LexicalCheckpoint {
     inputs: input_facts::State,
     open_staged_locals: BTreeSet<n::LocalId>,
     open_member_locals: BTreeSet<n::LocalId>,
+    open_pending_callables: BTreeMap<n::LocalId, (usize, Option<Term>)>,
     local_write_versions: BTreeMap<n::LocalId, u64>,
     pending_len: Option<usize>,
 }
@@ -163,6 +164,7 @@ impl LexicalCheckpoint {
             inputs: checker.input_facts.clone(),
             open_staged_locals: checker.open_staged_locals.clone(),
             open_member_locals: checker.open_member_locals.clone(),
+            open_pending_callables: checker.open_pending_callables.clone(),
             local_write_versions: checker.local_write_versions.clone(),
             pending_len: checker.pending_type_uses.as_ref().map(Vec::len),
         }
@@ -184,6 +186,7 @@ impl LexicalCheckpoint {
         checker.input_facts = self.inputs;
         checker.open_staged_locals = self.open_staged_locals;
         checker.open_member_locals = self.open_member_locals;
+        checker.open_pending_callables = self.open_pending_callables;
         checker.local_write_versions = self.local_write_versions;
     }
 }
@@ -488,6 +491,7 @@ mod tests {
             inputs: input_facts::State::default(),
             open_staged_locals: BTreeSet::new(),
             open_member_locals: BTreeSet::new(),
+            open_pending_callables: BTreeMap::new(),
             local_write_versions: BTreeMap::new(),
             pending_len: Some(7),
         };

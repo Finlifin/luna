@@ -9,7 +9,7 @@ impl Checker<'_, '_> {
         value: comptime_interpretor::Value,
         span: Span,
     ) -> Result<Term, Error> {
-        self.optional_normal_term(value, span)?
+        self.optional_normal_term_at(value, span, 0, true)?
             .ok_or_else(|| error(span, "normal-form input freezing failed: Unsupported"))
     }
 
@@ -20,7 +20,7 @@ impl Checker<'_, '_> {
         value: comptime_interpretor::Value,
         span: Span,
     ) -> Result<Option<Term>, Error> {
-        self.optional_normal_term_at(value, span, 0)
+        self.optional_normal_term_at(value, span, 0, false)
     }
 
     fn optional_normal_term_at(
@@ -28,6 +28,7 @@ impl Checker<'_, '_> {
         value: comptime_interpretor::Value,
         span: Span,
         depth: usize,
+        closure_snapshot: bool,
     ) -> Result<Option<Term>, Error> {
         if depth >= 128 {
             return Err(error(span, "normal-form input nesting limit exceeded"));
@@ -55,6 +56,11 @@ impl Checker<'_, '_> {
                     arguments,
                 }
             }
+            Value::Closure(closure) if closure_snapshot => {
+                let ty = closure.ty().clone();
+                let (_, term) = self.freeze_closure_snapshot(&Value::Closure(closure), ty, span)?;
+                return Ok(Some(term));
+            }
             Value::Record {
                 declaration,
                 arguments,
@@ -62,7 +68,9 @@ impl Checker<'_, '_> {
             } => {
                 let Some(fields) = fields
                     .into_iter()
-                    .map(|value| self.optional_normal_term_at(value, span, depth + 1))
+                    .map(|value| {
+                        self.optional_normal_term_at(value, span, depth + 1, closure_snapshot)
+                    })
                     .collect::<Result<Option<Vec<_>>, _>>()?
                 else {
                     return Ok(None);
@@ -84,7 +92,9 @@ impl Checker<'_, '_> {
             } => {
                 let Some(fields) = fields
                     .into_iter()
-                    .map(|value| self.optional_normal_term_at(value, span, depth + 1))
+                    .map(|value| {
+                        self.optional_normal_term_at(value, span, depth + 1, closure_snapshot)
+                    })
                     .collect::<Result<Option<Vec<_>>, _>>()?
                 else {
                     return Ok(None);
@@ -103,7 +113,9 @@ impl Checker<'_, '_> {
             Value::Tuple(values) => {
                 let Some(fields) = values
                     .into_iter()
-                    .map(|value| self.optional_normal_term_at(value, span, depth + 1))
+                    .map(|value| {
+                        self.optional_normal_term_at(value, span, depth + 1, closure_snapshot)
+                    })
                     .collect::<Result<Option<Vec<_>>, _>>()?
                 else {
                     return Ok(None);
@@ -113,7 +125,9 @@ impl Checker<'_, '_> {
             Value::Array { ty, values } => {
                 let Some(fields) = values
                     .into_iter()
-                    .map(|value| self.optional_normal_term_at(value, span, depth + 1))
+                    .map(|value| {
+                        self.optional_normal_term_at(value, span, depth + 1, closure_snapshot)
+                    })
                     .collect::<Result<Option<Vec<_>>, _>>()?
                 else {
                     return Ok(None);
@@ -128,7 +142,7 @@ impl Checker<'_, '_> {
                 let Some(fields) = values
                     .into_iter()
                     .map(|(name, value)| {
-                        self.optional_normal_term_at(value, span, depth + 1)
+                        self.optional_normal_term_at(value, span, depth + 1, closure_snapshot)
                             .map(|value| value.map(|value| (name, value)))
                     })
                     .collect::<Result<Option<Vec<_>>, _>>()?
@@ -142,7 +156,9 @@ impl Checker<'_, '_> {
                     return Err(error(span, "optional input has an invalid domain"));
                 }
                 let value = if let Some(value) = value {
-                    let Some(value) = self.optional_normal_term_at(*value, span, depth + 1)? else {
+                    let Some(value) =
+                        self.optional_normal_term_at(*value, span, depth + 1, closure_snapshot)?
+                    else {
                         return Ok(None);
                     };
                     Some(Box::new(value))
@@ -171,7 +187,9 @@ impl Checker<'_, '_> {
                             .ok_or_else(|| error(span, "error input has an invalid branch"))
                     })
                     .transpose()?;
-                let Some(value) = self.optional_normal_term_at(*value, span, depth + 1)? else {
+                let Some(value) =
+                    self.optional_normal_term_at(*value, span, depth + 1, closure_snapshot)?
+                else {
                     return Ok(None);
                 };
                 Term::ErrorValue {
@@ -184,7 +202,9 @@ impl Checker<'_, '_> {
                 if !matches!(ty, Term::Nominal { .. }) {
                     return Err(error(span, "newtype input has an invalid domain"));
                 }
-                let Some(value) = self.optional_normal_term_at(*value, span, depth + 1)? else {
+                let Some(value) =
+                    self.optional_normal_term_at(*value, span, depth + 1, closure_snapshot)?
+                else {
                     return Ok(None);
                 };
                 Term::NominalValue {
@@ -199,7 +219,9 @@ impl Checker<'_, '_> {
                 // same scope rather than requiring closed Type descriptions.
                 let mut fields = Vec::with_capacity(values.len());
                 for value in values {
-                    let Some(field) = self.optional_normal_term_at(value, span, depth + 1)? else {
+                    let Some(field) =
+                        self.optional_normal_term_at(value, span, depth + 1, closure_snapshot)?
+                    else {
                         return Ok(None);
                     };
                     fields.push(field);

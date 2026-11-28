@@ -875,6 +875,7 @@ fn elaborate_in_mode(
         generated_functions: Default::default(),
         ordinary_behavior_functions: Vec::new(),
         checking_open_behavior: false,
+        in_unreachable_open_code: false,
         checking_default_behavior: false,
         default_behavior_functions: BTreeSet::new(),
         describing_open_spread: false,
@@ -965,6 +966,7 @@ fn elaborate_in_mode(
         callable_type_inputs: BTreeMap::new(),
         open_staged_locals: BTreeSet::new(),
         open_member_locals: BTreeSet::new(),
+        open_pending_callables: BTreeMap::new(),
         pending_initializer: None,
         signature_domains: BTreeMap::new(),
         default_input_scope: None,
@@ -3969,6 +3971,7 @@ struct Checker<'a, 'h> {
     generated_functions: generated_functions::GeneratedFunctions,
     ordinary_behavior_functions: Vec<n::Function>,
     checking_open_behavior: bool,
+    in_unreachable_open_code: bool,
     checking_default_behavior: bool,
     default_behavior_functions: BTreeSet<OwnerId>,
     describing_open_spread: bool,
@@ -4054,6 +4057,8 @@ struct Checker<'a, 'h> {
     open_staged_locals: BTreeSet<n::LocalId>,
     // Pending member results, not Type identities or permission evidence.
     open_member_locals: BTreeSet<n::LocalId>,
+    // Arity and return domain of open local callables with deferred parameter types.
+    open_pending_callables: BTreeMap<n::LocalId, (usize, Option<Term>)>,
     // Active initializer observation. A checked domain can precede value formation.
     pending_initializer: Option<(OwnerId, bool)>,
     signature_domains: BTreeMap<OwnerId, Vec<(Sort, Option<Term>)>>,
@@ -6663,7 +6668,11 @@ impl Checker<'_, '_> {
                 // Preserve lexical loop visibility for the unevaluated operand.
                 self.control.loops = saved_control.loops.clone();
                 let observing = std::mem::replace(&mut self.observing_type, true);
+                let in_required = std::mem::take(&mut self.in_required_comptime);
+                let staged = std::mem::take(&mut self.in_staged_input);
                 let checked = self.expr(value, None).map(|value| value.ty);
+                self.in_staged_input = staged;
+                self.in_required_comptime = in_required;
                 self.observing_type = observing;
                 self.captures = captures;
                 self.locals = locals;
@@ -9081,7 +9090,17 @@ impl Checker<'_, '_> {
                 left,
                 right,
             },
-            Term::Primitive(P::BitVec(_)) => K::BitEqual(left, right),
+            Term::Primitive(P::BitVec(_)) => {
+                let mut left = left;
+                let mut right = right;
+                if !is_never(&left.ty) {
+                    left.ty = shape.clone();
+                }
+                if !is_never(&right.ty) {
+                    right.ty = shape.clone();
+                }
+                K::BitEqual(left, right)
+            }
             Term::Primitive(primitive)
                 if matches!(
                     primitive,
@@ -9098,6 +9117,14 @@ impl Checker<'_, '_> {
                         | P::Isize
                 ) || self.integer_layout(*primitive).is_some() =>
             {
+                let mut left = left;
+                let mut right = right;
+                if !is_never(&left.ty) {
+                    left.ty = shape.clone();
+                }
+                if !is_never(&right.ty) {
+                    right.ty = shape.clone();
+                }
                 K::ScalarEqual(left, right)
             }
             _ if self.native_equality_shape(shape) => K::ScalarEqual(left, right),
@@ -9577,6 +9604,16 @@ impl Checker<'_, '_> {
             ));
         }
         let kind = if is_float {
+            let mut left = left;
+            let mut right = right;
+            if matches!(shape, Term::Primitive(_)) {
+                if !is_never(&left.ty) {
+                    left.ty = shape.clone();
+                }
+                if !is_never(&right.ty) {
+                    right.ty = shape.clone();
+                }
+            }
             K::FloatBinary {
                 op: match op {
                     BinOp::Add => n::FloatOp::Add,

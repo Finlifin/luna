@@ -43,12 +43,23 @@ impl Checker<'_, '_> {
                         unreachable!()
                     };
                     let shape = self.structural_type(inner, expr.span)?;
-                    if self.list_element_type(&shape).is_some() {
-                        let value = n::Expr {
+                    let read_place = |place_ptr: n::Expr| {
+                        if let K::AddressOf(inner) = &place_ptr.kind
+                            && super::operators::is_local_place_expr(inner)
+                        {
+                            return (**inner).clone();
+                        }
+                        let Term::Pointer(inner) = &place_ptr.ty else {
+                            unreachable!()
+                        };
+                        n::Expr {
                             source: source(value.span),
                             ty: (**inner).clone(),
                             kind: K::ReadPointer(Box::new(place_ptr)),
-                        };
+                        }
+                    };
+                    if self.list_element_type(&shape).is_some() {
+                        let value = read_place(place_ptr);
                         let element = self.list_element_type(&value.ty).cloned().unwrap();
                         let index = self.expr(index, Some(&p(P::Integer)))?;
                         let ty = if index.ty == p(P::Never) {
@@ -67,11 +78,7 @@ impl Checker<'_, '_> {
                         return Ok(result);
                     }
                     if let Term::Primitive(P::BitVec(width)) = shape {
-                        let value = n::Expr {
-                            source: source(value.span),
-                            ty: p(P::BitVec(width)),
-                            kind: K::ReadPointer(Box::new(place_ptr)),
-                        };
+                        let value = read_place(place_ptr);
                         if let H::Range {
                             start: Some(start),
                             end: Some(end),
@@ -87,12 +94,21 @@ impl Checker<'_, '_> {
                             ));
                         }
                         let (index_expr, static_index) = self.bit_read_index(index)?;
-                        if let Some(bit_index) = static_index
-                            && bit_index >= width as usize
-                        {
-                            return Err(error(expr.span, "BitVec index is out of bounds"));
-                        }
-                        let kind = K::BitIndex(Box::new(value), Box::new(index_expr));
+                        let kind = if let Some(bit_index) = static_index {
+                            if bit_index >= width as usize {
+                                return Err(error(expr.span, "BitVec index is out of bounds"));
+                            }
+                            let end = bit_index
+                                .checked_add(1)
+                                .ok_or_else(|| error(expr.span, "BitVec index is out of bounds"))?;
+                            K::BitSlice {
+                                value: Box::new(value),
+                                start: bit_index,
+                                end,
+                            }
+                        } else {
+                            K::BitIndex(Box::new(value), Box::new(index_expr))
+                        };
                         let ty = if matches!(&kind, K::BitIndex(_, index) if index.ty == p(P::Never))
                         {
                             p(P::Never)

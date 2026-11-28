@@ -171,12 +171,19 @@ impl Checker<'_, '_> {
         &mut self,
         expr: &Expr<'_>,
     ) -> Result<Annotation, Error> {
-        let H::Defer(value) = &expr.kind else {
-            if matches!(expr.kind, H::Cast(..)) {
+        let staged_value_inputs = self.signature_value_inputs(true);
+        let deferred_staged_type = matches!(expr.kind, H::NFApplication(..))
+            && self.nf_annotation_uses_pending_inputs(expr, &staged_value_inputs)?;
+        let value = match &expr.kind {
+            H::Defer(value) => *value,
+            _ if deferred_staged_type => {
+                return self.finish_deferred_signature_annotation(expr, expr);
+            }
+            H::Cast(..) => {
                 let (ty, _) = self.resolve_type_annotation_with_views(expr)?;
                 return Ok(Annotation::Known(ty));
             }
-            return self.completed_type(expr).map(Annotation::from);
+            _ => return self.completed_type(expr).map(Annotation::from),
         };
         if let H::ResolvedFnParam(_, binding) = value.kind {
             if let Some(owner) = self.signature_owner {
@@ -246,7 +253,11 @@ impl Checker<'_, '_> {
         }
         // A direct Type input already has a stable symbolic identity. Explicit
         // structural constructors can contain computations (including BitVec
-        // widths), so retain their prepared invocation until inputs are ready.
+        // widths and normal-form applications using staged value parameters),
+        // so retain their prepared invocation until inputs are ready.
+        let value_inputs = self.signature_value_inputs(false);
+        let nf_uses_value_inputs = matches!(value.kind, H::NFApplication(..))
+            && self.annotation_may_use_pending_inputs(value, &value_inputs)?;
         if !matches!(
             value.kind,
             H::Application(..)
@@ -263,8 +274,9 @@ impl Checker<'_, '_> {
                 | H::TyFn(_)
                 | H::TyComptimeFn(_)
                 | H::TyFnArrow(..)
-        ) && !matches!(&value.kind, H::NFApplication(head, _)
-            if matches!(&head.kind, H::Builtin(name) if name.as_str() == "BitVec"))
+        ) && !nf_uses_value_inputs
+            && !matches!(&value.kind, H::NFApplication(head, _)
+                if matches!(&head.kind, H::Builtin(name) if name.as_str() == "BitVec"))
         {
             if matches!(value.kind, H::Cast(..)) {
                 let (ty, _) = self.resolve_type_annotation_with_views(value)?;
@@ -272,6 +284,86 @@ impl Checker<'_, '_> {
             }
             return self.completed_type(value).map(Annotation::from);
         }
+        self.finish_deferred_signature_annotation(expr, value)
+    }
+
+    fn nf_annotation_uses_pending_inputs(
+        &mut self,
+        expr: &Expr<'_>,
+        inputs: &BTreeSet<n::LocalId>,
+    ) -> Result<bool, Error> {
+        if inputs.is_empty() {
+            return Ok(false);
+        }
+        if let H::ResolvedClauseParam(_, id) = &expr.kind
+            && let Some(owner) = self.signature_owner
+        {
+            let clause = DeclarationId {
+                package: semantic_package(&self.package_identities, id.pkg),
+                local: id.index,
+            };
+            if self
+                .type_parameters
+                .get(&owner)
+                .is_some_and(|params| params.contains(&clause))
+            {
+                return Ok(false);
+            }
+        }
+        if let H::NFApplication(head, args) = &expr.kind
+            && let H::ResolvedDef { def_id, .. } = head.kind
+            && let Some(owner) = self.package.definition_owner(def_id)
+            && matches!(
+                self.package.item(owner).map(|item| &item.kind),
+                Some(ItemKind::Struct(..) | ItemKind::Enum(..) | ItemKind::Newtype(..))
+            )
+        {
+            for arg in *args {
+                let value = match arg {
+                    Arg::Positional(value)
+                    | Arg::Named(_, value)
+                    | Arg::Expand(value)
+                    | Arg::Implicit(value)
+                    | Arg::PostLambda(value) => value,
+                };
+                if self.nf_annotation_uses_pending_inputs(value, inputs)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        self.annotation_may_use_pending_inputs(expr, inputs)
+    }
+
+    fn signature_value_inputs(&self, comptime_sort_only: bool) -> BTreeSet<n::LocalId> {
+        self.signature_owner
+            .and_then(|owner| {
+                let item = self.package.item(owner)?;
+                let (ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig)) = &item.kind else {
+                    return None;
+                };
+                let domains = self.signature_domains.get(&owner)?;
+                Some(
+                    sig.params
+                        .iter()
+                        .zip(domains)
+                        .filter_map(|(parameter, (sort, domain))| {
+                            let staged_value = *sort != Sort::Runtime
+                                || (!comptime_sort_only && sig.modifiers.is_comptime);
+                            let non_type = domain.as_ref().is_some_and(|ty| *ty != p(P::Type));
+                            (staged_value && non_type).then_some(local(parameter.hir_id))
+                        })
+                        .collect::<BTreeSet<_>>(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn finish_deferred_signature_annotation(
+        &mut self,
+        expr: &Expr<'_>,
+        value: &Expr<'_>,
+    ) -> Result<Annotation, Error> {
         let prepared =
             self.prepare_required_expression(value, Some(&p(P::Type)), None, vec![], true)?;
         let abstract_values = self
@@ -411,8 +503,10 @@ impl Checker<'_, '_> {
         }
         let source =
             annotation_source(sig, slot).ok_or_else(|| error(span, "missing live annotation"))?;
-        let H::Defer(value) = source.kind else {
-            return Err(error(span, "live annotation must use defer"));
+        let value = match &source.kind {
+            H::Defer(value) => *value,
+            _ if matches!(annotation, Annotation::Pending(_)) => source,
+            _ => return Err(error(span, "live annotation must use defer")),
         };
         let assumptions = self.context.assumptions().to_vec();
         let ty = self.in_open_function_scope(owner, None, |this| {
