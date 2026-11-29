@@ -196,7 +196,7 @@ impl<'v> Packet<'v> {
             }
         }
         Ok(Progress::Complete(
-            self.values.pop().expect("restored packet root"),
+            self.values.pop().ok_or(ErrorKind::InvalidControlFlow)?,
         ))
     }
 }
@@ -257,12 +257,12 @@ impl Group<'_> {
             },
             Self::Newtype(ty) => Value::Newtype {
                 ty,
-                value: Box::new(fields.pop().expect("newtype payload")),
+                value: Box::new(fields.pop().ok_or(ErrorKind::Type)?),
             },
             Self::Error(ty, error) => Value::ErrorResult {
                 ty,
                 error,
-                value: Box::new(fields.pop().expect("result payload")),
+                value: Box::new(fields.pop().ok_or(ErrorKind::Type)?),
             },
             Self::Closure(closure, body) => {
                 let environment = closure

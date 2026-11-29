@@ -432,10 +432,13 @@ impl Interpreter<'_> {
                                     vm.retain_pattern_residual(pt.source, &pt.value, &pt.bindings)?;
                                 }
                                 vm.retain_pattern_residual(arm.body.source, &value, &bindings)?;
+                                let arm_selected = selected.take().ok_or_else(|| {
+                                    vm.failure(ErrorKind::InvalidControlFlow, Some(arm.body.source))
+                                })?;
                                 let result = vm.eval_mapped_computation(
                                     &arm.body,
                                     environment,
-                                    selected.take().expect("selected match arm"),
+                                    arm_selected,
                                 )?;
                                 if matches!(result, Flow::Value(_))
                                     && !matches!(

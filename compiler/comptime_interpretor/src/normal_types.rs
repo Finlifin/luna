@@ -204,8 +204,10 @@ impl Interpreter<'_> {
             Term::Primitive(Primitive::BitVec(width)) => Value::BitVec(
                 self.bit_operation(source, |budget| integer.to_bitvec(*width, budget))?,
             ),
-            Term::Primitive(primitive) if self.integer_layout(*primitive).is_some() => {
-                let (signed, bits) = self.integer_layout(*primitive).unwrap();
+            Term::Primitive(primitive) => {
+                let Some((signed, bits)) = self.integer_layout(*primitive) else {
+                    return Err(self.failure(ErrorKind::Type, Some(source)));
+                };
                 if signed {
                     Value::SignedInteger(
                         integer

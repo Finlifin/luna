@@ -73,10 +73,9 @@ impl ValueChecks<'_> {
         {
             return false;
         }
-        self.obligations
-            .as_mut()
-            .unwrap()
-            .push(ValueObligation::Nominal(ty.clone()));
+        if let Some(obligations) = self.obligations.as_mut() {
+            obligations.push(ValueObligation::Nominal(ty.clone()));
+        }
         true
     }
 
@@ -96,10 +95,9 @@ impl ValueChecks<'_> {
         {
             return false;
         }
-        self.obligations
-            .as_mut()
-            .unwrap()
-            .push(ValueObligation::RuntimeMethod(method.clone()));
+        if let Some(obligations) = self.obligations.as_mut() {
+            obligations.push(ValueObligation::RuntimeMethod(method.clone()));
+        }
         true
     }
 
@@ -143,13 +141,12 @@ impl ValueChecks<'_> {
         {
             return false;
         }
-        self.obligations
-            .as_mut()
-            .unwrap()
-            .push(ValueObligation::CallableType {
+        if let Some(obligations) = self.obligations.as_mut() {
+            obligations.push(ValueObligation::CallableType {
                 signature: signature.clone(),
                 expected: expected.clone(),
             });
+        }
         true
     }
 

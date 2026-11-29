@@ -91,12 +91,18 @@ impl CodeValue {
         let mut fuel = before;
         let ready = (|| match self {
             Self::Expression(code) => {
-                nir::visit::expression(code.body.as_ref().unwrap(), &mut fuel, |_, _| Ok(()))
+                let body = code
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| "unsupported code value".to_owned())?;
+                nir::visit::expression(body, &mut fuel, |_, _| Ok(()))
             }
             Self::Pattern(code) => {
-                for root in
-                    nir::visit::pattern_observations(code.body.as_ref().unwrap(), &mut fuel)?
-                {
+                let body = code
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| "unsupported code value".to_owned())?;
+                for root in nir::visit::pattern_observations(body, &mut fuel)? {
                     nir::visit::expression(root, &mut fuel, |_, _| Ok(()))?;
                 }
                 Ok(())

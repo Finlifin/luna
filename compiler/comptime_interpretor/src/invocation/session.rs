@@ -248,7 +248,7 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                         .last_mut()
                         .and_then(StackEntry::code)
                         .or_else(|| root.code())
-                        .expect("preparation owner");
+                        .ok_or_else(|| vm.failure(ErrorKind::InvalidControlFlow, None))?;
                     let checked = if preparation.is_definition() {
                         vm.begin_bytecode_definition(parent, preparation).map(
                             |(destination, request)| {
@@ -285,7 +285,7 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                         .last_mut()
                         .and_then(StackEntry::code)
                         .or_else(|| root.code())
-                        .expect("method owner");
+                        .ok_or_else(|| vm.failure(ErrorKind::InvalidControlFlow, None))?;
                     if let Err(error) = vm.finish_bytecode_method(parent, wait, selected) {
                         *result = Some(Completion::Ordinary {
                             flow: Err(error),
@@ -302,7 +302,7 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                         .last_mut()
                         .and_then(StackEntry::code)
                         .or_else(|| root.code())
-                        .expect("definition owner");
+                        .ok_or_else(|| vm.failure(ErrorKind::InvalidControlFlow, None))?;
                     let checked = prepared.and_then(|prepared| {
                         vm.finish_bytecode_definition(parent, destination, &request, prepared)
                     });
@@ -334,11 +334,21 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                 }
             }
         }
-        if let Some(Execution::Invocation(active)) = execution.as_mut()
-            && matches!(active.frame.progress, contracts::Progress::NeedBody)
-            && let Err(error) = vm.install_invocation_body(&mut active.frame)
+        if matches!(
+            execution.as_ref(),
+            Some(Execution::Invocation(active))
+                if matches!(active.frame.progress, contracts::Progress::NeedBody)
+        ) && let Some(mut active_exec) = execution.take()
         {
-            *result = Some(vm.complete_execution(execution.take().unwrap(), Err(error)));
+            let install = match &mut active_exec {
+                Execution::Invocation(active) => vm.install_invocation_body(&mut active.frame),
+                _ => Ok(()),
+            };
+            if let Err(error) = install {
+                *result = Some(vm.complete_execution(active_exec, Err(error)));
+            } else {
+                *execution = Some(active_exec);
+            }
         }
         if let Some(mut active) = execution.take() {
             let owned = match &active {
@@ -360,10 +370,12 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                     Body::Owned(expression) => vm.owned_invocation_code(expression),
                 }
             } else {
-                let (expression, identity, _) = active.parts();
-                match owned {
-                    Some(body) => vm.owned_invocation_code(&body),
-                    None => vm.invocation_code(expression, identity),
+                match active.parts() {
+                    Ok((expression, identity, _)) => match owned {
+                        Some(body) => vm.owned_invocation_code(&body),
+                        None => vm.invocation_code(expression, identity),
+                    },
+                    Err(kind) => Err(vm.failure(kind, None)),
                 }
             };
             *result = match code {
@@ -376,7 +388,11 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                         activation.saved.counts_native_depth = false;
                         vm.depth -= 1;
                     }
-                    match vm.start_frame(&code, active.parts().2) {
+                    let frame = match active.parts() {
+                        Ok((_, _, environment)) => vm.start_frame(&code, environment),
+                        Err(kind) => Err(vm.failure(kind, None)),
+                    };
+                    match frame {
                         Ok(code_frame) => {
                             match &active {
                                 Execution::Invocation(activation) => {
@@ -397,8 +413,10 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                     }
                 }
                 Ok(None) => {
-                    let (expression, _, environment) = active.parts();
-                    let flow = vm.eval(expression, environment);
+                    let flow = match active.parts() {
+                        Ok((expression, _, environment)) => vm.eval(expression, environment),
+                        Err(kind) => Err(vm.failure(kind, None)),
+                    };
                     Some(vm.complete_execution(active, flow))
                 }
                 Err(error) => Some(vm.complete_execution(active, Err(error))),
@@ -415,14 +433,25 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
                         let outcome = active
                             .frame
                             .accept_input(vm, &mut active.environment, input);
-                        if !matches!(&outcome, Ok(None)) {
-                            let Some(StackEntry::Plan(active)) = stack.pop() else {
-                                unreachable!()
-                            };
-                            *result = Some(active.complete(outcome.map(|flow| flow.unwrap())));
+                        match outcome {
+                            Ok(None) => {}
+                            Ok(Some(flow)) => {
+                                let Some(StackEntry::Plan(active)) = stack.pop() else {
+                                    return Err(vm.failure(ErrorKind::InvalidControlFlow, None));
+                                };
+                                *result = Some(active.complete(Ok(flow)));
+                            }
+                            Err(error) => {
+                                let Some(StackEntry::Plan(active)) = stack.pop() else {
+                                    return Err(vm.failure(ErrorKind::InvalidControlFlow, None));
+                                };
+                                *result = Some(active.complete(Err(error)));
+                            }
                         }
                     } else {
-                        let (frame, environment) = root.plan().expect("input plan root");
+                        let (frame, environment) = root
+                            .plan()
+                            .ok_or_else(|| vm.failure(ErrorKind::InvalidControlFlow, None))?;
                         if let Some(flow) = frame.accept_input(vm, environment, input)? {
                             return Ok(Poll::Ready(SessionExit::Flow(Some(flow))));
                         }
@@ -502,7 +531,7 @@ impl<'vm, 'a, 'r> Session<'vm, 'a, 'r> {
             .last_mut()
             .and_then(StackEntry::code)
             .or_else(|| root.code())
-            .expect("active execution");
+            .ok_or_else(|| vm.failure(ErrorKind::InvalidControlFlow, None))?;
         match vm.resume_frame_until_operand(code, 1024, operand) {
             Ok(bytecode::Progress::Prepare(preparation)) => {
                 *pending = Some(Pending::Bytecode(preparation));

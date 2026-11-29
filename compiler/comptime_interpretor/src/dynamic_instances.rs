@@ -30,7 +30,7 @@ impl ClauseArguments {
         let value = self
             .produced
             .pop_front()
-            .expect("evaluated instance operand");
+            .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(source)))?;
         self.frozen
             .push(vm.freeze_instance_argument(value, domain, source)?);
         Ok(())

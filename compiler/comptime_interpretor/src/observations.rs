@@ -811,14 +811,12 @@ impl Interpreter<'_> {
         output_ty: &Term,
         source: SourceRange,
     ) -> Result<Value, Error> {
-        let Value::Tuple(mut items) = value else {
+        let Value::Tuple(items) = value else {
             return Err(self.failure(ErrorKind::Type, Some(source)));
         };
-        if items.len() != 2 {
-            return Err(self.failure(ErrorKind::Type, Some(source)));
-        }
-        let index_val = items.pop().unwrap();
-        let type_val = items.pop().unwrap();
+        let [type_val, index_val]: [Value; 2] = items
+            .try_into()
+            .map_err(|_| self.failure(ErrorKind::Type, Some(source)))?;
         let Value::UnsignedInteger(raw_index) = index_val else {
             return Err(self.failure(ErrorKind::Type, Some(source)));
         };

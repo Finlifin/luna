@@ -233,9 +233,15 @@ impl<'a> Frame<'a> {
             (None, Some(metadata)) => Domains::Declaration(&metadata.parameters),
             (None, None) => return Err(vm.failure(ErrorKind::Type, Some(source))),
         };
-        let bindings = input_bindings::Bindings::structural(
-            (0..count).map(|i| domains.parameter(i).unwrap().0.declaration),
-        );
+        let declarations = (0..count)
+            .map(|i| {
+                domains
+                    .parameter(i)
+                    .map(|(parameter, _)| parameter.declaration)
+                    .ok_or_else(|| vm.failure(ErrorKind::Type, Some(source)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bindings = input_bindings::Bindings::structural(declarations);
         Ok(Self::from_source(Source {
             target,
             result: view.ty.clone(),
@@ -273,13 +279,19 @@ impl input_collection::Source for Source<'_> {
         vm: &mut Interpreter<'_>,
         slot: usize,
     ) -> Result<BTreeSet<usize>, Error> {
-        let (_, domain) = self.domains.parameter(slot).expect("admitted parameter");
+        let (_, domain) = self
+            .domains
+            .parameter(slot)
+            .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(self.plan.view().source)))?;
         self.bindings
             .pending_inputs(vm, domain, self.plan.view().source)
     }
 
     fn expected(&self, vm: &mut Interpreter<'_>, slot: usize) -> Result<Term, Error> {
-        let (_, domain) = self.domains.parameter(slot).expect("admitted parameter");
+        let (_, domain) = self
+            .domains
+            .parameter(slot)
+            .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(self.plan.view().source)))?;
         self.bindings
             .instantiate(vm, domain, self.plan.view().source)
     }

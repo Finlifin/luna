@@ -67,7 +67,14 @@ impl<'world> AdmittedCall<'_, 'world> {
     /// the bound result domain. Non-exportable values are still delivered.
     pub fn resume_for_export(self, remaining: &mut usize) -> Result<(Value, bool), Error> {
         self.with_allowance(remaining, |call| {
-            let frame = &call.activation.as_ref().expect("live admitted call").frame;
+            let frame = &call
+                .activation
+                .as_ref()
+                .ok_or(Error {
+                    kind: ErrorKind::InvalidControlFlow,
+                    source: None,
+                })?
+                .frame;
             let domain = call.vm.query_admission(Some(frame.source), |_, fuel| {
                 nir::copy_budget::clone_term(&frame.result_type, fuel)
                     .map_err(|_| nir::NominalAdmissionError::Budget)
@@ -96,7 +103,10 @@ impl<'world> AdmittedCall<'_, 'world> {
     }
 
     fn execute(&mut self) -> Result<Value, Error> {
-        let active = self.activation.take().expect("live admitted call");
+        let active = self.activation.take().ok_or(Error {
+            kind: ErrorKind::InvalidControlFlow,
+            source: None,
+        })?;
         self.vm.run_activation(active)
     }
 

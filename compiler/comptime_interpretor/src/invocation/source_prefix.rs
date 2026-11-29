@@ -70,7 +70,9 @@ impl<'world> SourceOperandScope<'_, 'world> {
         let target = self
             .vm
             .named_entry_target(declaration, declaration_inputs)?;
-        let definition = target.declaration().expect("named source target");
+        let definition = target
+            .declaration()
+            .ok_or_else(|| self.vm.failure(ErrorKind::InvalidCallPlan, Some(source)))?;
         if definition.is_unsafe {
             return Err(Error::phase(nir::phases::Error {
                 kind: nir::phases::ErrorKind::Invalid,
@@ -111,7 +113,10 @@ impl<'scope, 'world> SourceCallPrefix<'scope, 'world> {
             let defaults = &self
                 .target
                 .declaration()
-                .expect("named source target")
+                .ok_or_else(|| {
+                    self.vm
+                        .failure(ErrorKind::InvalidCallPlan, Some(self.source))
+                })?
                 .defaults;
             self.vm.charge_preparation(defaults.len())?;
             if !defaults.iter().any(|(slot, _)| *slot == argument.parameter) {
@@ -165,7 +170,10 @@ impl<'scope, 'world> SourceCallPrefix<'scope, 'world> {
             >= self
                 .target
                 .declaration()
-                .expect("named source target")
+                .ok_or_else(|| {
+                    self.vm
+                        .failure(ErrorKind::InvalidCallPlan, Some(self.source))
+                })?
                 .parameters
                 .len()
         {

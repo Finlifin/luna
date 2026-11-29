@@ -52,18 +52,19 @@ impl Interpreter<'_> {
             vm.depth += 1;
             vm.tick(Some(left.source))?;
             vm.depth += 1;
-            let ty = vm.check_list_append(&environment[&place.root], &left.ty, left.source)?;
+            let root = environment
+                .get(&place.root)
+                .ok_or_else(|| vm.failure(ErrorKind::MissingBinding, Some(left.source)))?;
+            let ty = vm.check_list_append(root, &left.ty, left.source)?;
             vm.depth -= 1;
             let suffix = match vm.eval(right, environment)? {
                 Flow::Value(value) => value,
                 flow => return Ok(flow),
             };
-            vm.complete_list_append(
-                environment.get_mut(&place.root).unwrap(),
-                suffix,
-                &ty,
-                value.source,
-            )?;
+            let target = environment
+                .get_mut(&place.root)
+                .ok_or_else(|| vm.failure(ErrorKind::MissingBinding, Some(left.source)))?;
+            vm.complete_list_append(target, suffix, &ty, value.source)?;
             Ok(Flow::Value(Value::Unit))
         });
         Some(result)
@@ -112,7 +113,10 @@ impl Interpreter<'_> {
             Flow::Value(value) => value,
             flow => return Ok(flow),
         };
-        self.validate_immutable_input(&other, right_ty.as_ref().unwrap())?;
+        let right_ty = right_ty
+            .as_ref()
+            .ok_or_else(|| self.failure(ErrorKind::Type, Some(expr.source)))?;
+        self.validate_immutable_input(&other, right_ty)?;
         let other_length = match &other {
             Value::List { values, .. } => values.len(),
             _ => return Err(self.failure(ErrorKind::Type, Some(expr.source))),

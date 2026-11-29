@@ -52,7 +52,9 @@ impl Interpreter<'_> {
                         mut container,
                     } => {
                         if index != 0 {
-                            let value = completed.take().expect("completed container field");
+                            let value = completed
+                                .take()
+                                .ok_or_else(|| vm.failure(ErrorKind::InvalidControlFlow, None))?;
                             match &mut container {
                                 Container::List(list) => {
                                     let field = &items[index - 1];
@@ -191,9 +193,9 @@ impl Interpreter<'_> {
                     }
                 }
             }
-            Ok(ControlFlow::Continue(
-                completed.expect("completed source input"),
-            ))
+            Ok(ControlFlow::Continue(completed.ok_or_else(|| {
+                vm.failure(ErrorKind::InvalidControlFlow, None)
+            })?))
         });
         // Transfers and failures discard bindings introduced in the input;
         // mutations to caller-owned bindings remain visible.

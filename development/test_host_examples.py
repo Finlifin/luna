@@ -45,7 +45,9 @@ class NativeExampleOutputTests(unittest.TestCase):
         arguments = host_examples.EXAMPLES['math-fma'].inputs(Path('entry.fl'))
         edges = [tuple(arguments[index + 1:index + 4])
                  for index, value in enumerate(arguments) if value == '--dependency']
-        self.assertIn(('2', 'primitives', '3'), edges)
+        self.assertIn(('2', 'attrs', '3'), edges)
+        self.assertIn(('2', 'primitives', '4'), edges)
+        self.assertIn(('1', 'builtin', '4'), edges)
         self.assertEqual(arguments.count(str(host_examples.ROOT /
                                              'library/builtin/primitives.fl')), 1)
 

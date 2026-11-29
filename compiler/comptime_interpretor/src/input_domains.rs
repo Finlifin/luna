@@ -133,12 +133,12 @@ impl<'a> Node<'a> {
             },
         }
     }
-    fn child(self, index: usize) -> Self {
+    fn child(self, index: usize) -> Option<Self> {
         match self {
-            Self::Source(input, bindings) => Self::Source(
-                match input {
-                    A::List { items, .. } | A::Tuple { items, .. } => &items[index],
-                    A::Match { arms, .. } => &arms[index].body,
+            Self::Source(input, bindings) => {
+                let child = match input {
+                    A::List { items, .. } | A::Tuple { items, .. } => items.get(index)?,
+                    A::Match { arms, .. } => &arms.get(index)?.body,
                     A::If {
                         then_input,
                         else_input,
@@ -150,29 +150,32 @@ impl<'a> Node<'a> {
                             else_input
                         }
                     }
-                    A::Block { result, .. } => result.as_ref().unwrap(),
-                    _ => unreachable!("contextual container child"),
-                },
-                bindings,
-            ),
-            Self::Compiled(shape) => Self::Compiled(match &shape.kind {
-                ShapeKind::List(items) => &items[index].1,
-                ShapeKind::Tuple { items, .. } => &items[index],
-                ShapeKind::Match(arms) => &arms[index].body,
-                ShapeKind::Choice {
-                    then_input,
-                    else_input,
-                    ..
-                } => {
-                    if index == 0 {
-                        then_input
-                    } else {
-                        else_input
+                    A::Block { result, .. } => result.as_deref()?,
+                    _ => return None,
+                };
+                Some(Self::Source(child, bindings))
+            }
+            Self::Compiled(shape) => {
+                let child = match &shape.kind {
+                    ShapeKind::List(items) => &items.get(index)?.1,
+                    ShapeKind::Tuple { items, .. } => items.get(index)?,
+                    ShapeKind::Match(arms) => &arms.get(index)?.body,
+                    ShapeKind::Choice {
+                        then_input,
+                        else_input,
+                        ..
+                    } => {
+                        if index == 0 {
+                            then_input
+                        } else {
+                            else_input
+                        }
                     }
-                }
-                ShapeKind::Block { result } => result.as_ref().unwrap(),
-                _ => unreachable!("compiled container child"),
-            }),
+                    ShapeKind::Block { result } => result.as_deref()?,
+                    _ => return None,
+                };
+                Some(Self::Compiled(child))
+            }
         }
     }
     fn spread(self, index: usize) -> bool {
@@ -239,7 +242,10 @@ impl<'a> Cursor<'a> {
             Children::Tuple { fields } => &fields[index],
             Children::Same | Children::List { .. } => self.expected,
         };
-        let child = self.node.child(index);
+        let child = self
+            .node
+            .child(index)
+            .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(self.node.source())))?;
         Ok((child, expected, child.key(|| self.key.child(index))))
     }
 
@@ -283,8 +289,9 @@ impl Interpreter<'_> {
                     current = parent.next(self)?;
                     break;
                 }
-                let parent = parents.pop().expect("completed domain cursor");
-                if let Some(entry) = parent.finish() {
+                if let Some(parent) = parents.pop()
+                    && let Some(entry) = parent.finish()
+                {
                     entries.push(entry);
                 }
             }

@@ -95,7 +95,7 @@ impl<'a, 'e> Frame<'a, 'e> {
                 let definition = vm
                     .functions
                     .declaration(&declaration)
-                    .expect("source declaration admitted for contextual formation");
+                    .ok_or_else(|| vm.failure(ErrorKind::UnknownFunction, Some(view.source)))?;
                 let (domains, referenced) = vm.query_admission(Some(view.source), |vm, fuel| {
                     let borrowed = function_inputs::input_domains(
                         &vm.declaration_parameter_domains,
@@ -127,11 +127,15 @@ impl<'a, 'e> Frame<'a, 'e> {
                     return Err(vm.failure(ErrorKind::InvalidCallPlan, Some(view.source)));
                 }
                 vm.effect_charge(parameters.len(), Some(view.source))?;
-                let borrowed: Vec<_> = view
+                let borrowed = view
                     .arguments
                     .iter()
-                    .map(|input| &input.expression().expect("checked lexical operand").ty)
-                    .collect();
+                    .map(|input| {
+                        input.expression().map(|expr| &expr.ty).ok_or_else(|| {
+                            vm.failure(ErrorKind::InvalidCallPlan, Some(view.source))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let (domains, referenced) = vm.query_admission(Some(view.source), |_, fuel| {
                     copy_domains(view, &borrowed, fuel)
                 })?;
@@ -341,7 +345,9 @@ impl Frame<'_, '_> {
                 Progress::InputsComplete => {}
                 progress => return Ok(progress),
             }
-            let (receiver, inputs) = self.inputs.take().expect("completed declaration inputs");
+            let (receiver, inputs) = self.inputs.take().ok_or_else(|| {
+                vm.failure(ErrorKind::InvalidControlFlow, Some(self.plan.view().source))
+            })?;
             let view = self.plan.view();
             let (domains, types) = inputs.finish().ok_or_else(|| {
                 let kind = match receiver {

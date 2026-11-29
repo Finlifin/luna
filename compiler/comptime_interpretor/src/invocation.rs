@@ -56,18 +56,15 @@ struct InvocationFrame<'a> {
 impl InvocationFrame<'_> {
     /// Only the active contract or the admitted body can supply execution code.
     /// Entry and exit states do not retain a fallback body expression.
-    fn parts(&mut self) -> (&Expr, Option<CodeOrigin>, &mut Environment) {
+    fn parts(&mut self) -> Result<(&Expr, Option<CodeOrigin>, &mut Environment), ErrorKind> {
         let (expression, identity) = match self.condition.as_deref() {
             Some(condition) => (condition, None),
             None => {
-                let (body, identity) = self
-                    .progress
-                    .body()
-                    .expect("invocation step must prepare its execution code");
+                let (body, identity) = self.progress.body().ok_or(ErrorKind::InvalidControlFlow)?;
                 (body.expression(), identity)
             }
         };
-        (expression, identity, &mut self.environment)
+        Ok((expression, identity, &mut self.environment))
     }
 }
 
@@ -107,13 +104,13 @@ enum Execution<'a> {
 }
 
 impl Execution<'_> {
-    fn parts(&mut self) -> (&Expr, Option<CodeOrigin>, &mut Environment) {
+    fn parts(&mut self) -> Result<(&Expr, Option<CodeOrigin>, &mut Environment), ErrorKind> {
         match self {
             Self::Associated {
                 activation,
                 environment,
                 ..
-            } => (activation.expression.expression(), None, environment),
+            } => Ok((activation.expression.expression(), None, environment)),
             Self::Invocation(activation) => activation.frame.parts(),
             Self::Contract {
                 expression,
@@ -122,7 +119,7 @@ impl Execution<'_> {
             | Self::Default {
                 expression,
                 environment,
-            } => (expression, None, environment),
+            } => Ok((expression, None, environment)),
         }
     }
 }
@@ -455,7 +452,11 @@ impl<'a> Interpreter<'a> {
             if matches!(activation.frame.progress, contracts::Progress::NeedBody) {
                 self.install_invocation_body(&mut activation.frame)?;
             }
-            let (expression, _, environment) = activation.frame.parts();
+            let source = activation.frame.source;
+            let (expression, _, environment) = activation
+                .frame
+                .parts()
+                .map_err(|kind| self.failure(kind, Some(source)))?;
             let flow = self.eval(expression, environment)?;
             if let Some(value) = self.accept_invocation_step(&mut activation.frame, flow)? {
                 return Ok(value);
@@ -559,7 +560,11 @@ impl<'a> Interpreter<'a> {
             return Ok((body, origin));
         };
         let key = match &body {
-            Body::Package(_) => input_bodies::SourceKey::Named(origin.expect("named body origin")),
+            Body::Package(_) => {
+                let origin = origin
+                    .ok_or_else(|| self.failure(ErrorKind::InvalidCallPlan, Some(frame.source)))?;
+                input_bodies::SourceKey::Named(origin)
+            }
             Body::Owned(body) => input_bodies::SourceKey::Owned(body),
         };
         let (prepared, independent) = self.prepare_input_body_key(

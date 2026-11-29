@@ -292,10 +292,9 @@ impl<S: Source> Frame<S> {
                 budget.consume(dependents.len())
             })?;
             for dependent in dependents {
-                let pending = self
-                    .pending
-                    .get_mut(&dependent)
-                    .expect("registered dependent");
+                let pending = self.pending.get_mut(&dependent).ok_or_else(|| {
+                    vm.failure(ErrorKind::InvalidCallPlan, Some(self.source.source()))
+                })?;
                 pending.awaiting.remove(&slot);
                 if pending.awaiting.is_empty() {
                     self.ready.insert(dependent);
@@ -339,7 +338,10 @@ impl<S: Source> Frame<S> {
             vm.prepare_input_domain(input_domains::Node::Source(operand, bindings), &expected, 0)?;
         let mut literals = BTreeMap::new();
         checked.deliver_literals(&mut literals);
-        let pending = self.pending.remove(&slot).expect("awakened input");
+        let pending = self
+            .pending
+            .remove(&slot)
+            .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(operand.source())))?;
         let value =
             vm.finish_staged_normal_argument(pending.staged, &mut literals, operand.source(), 0)?;
         self.bind(vm, env, slot, value)?;

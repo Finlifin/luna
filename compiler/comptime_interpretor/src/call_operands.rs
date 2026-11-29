@@ -178,14 +178,22 @@ impl CallOperands {
             .map_err(|e| vm.failure(e.kind, Some(source)))?;
         for binding in bindings {
             if let Some(&slot) = self.unimported.get(binding) {
-                let supplied = self.slots[slot].as_ref().expect("delivered input");
+                let supplied = self
+                    .slots
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(source)))?;
                 memory::charge_retained_clone(supplied, &mut vm.budget.steps)
                     .map_err(|kind| vm.failure(kind, Some(source)))?;
             }
         }
         for binding in bindings {
             if let Some(slot) = self.unimported.remove(binding) {
-                let supplied = self.slots[slot].as_ref().expect("charged input");
+                let supplied = self
+                    .slots
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| vm.failure(ErrorKind::InvalidCallPlan, Some(source)))?;
                 self.defaults.insert(*binding, supplied.clone());
             }
         }

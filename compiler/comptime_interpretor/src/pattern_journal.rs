@@ -127,7 +127,9 @@ impl PatternJournal {
 
     pub fn rollback(&mut self, mark: usize, env: &mut Environment) {
         while self.changes.len() > mark {
-            let (id, value, origin, rank) = self.changes.pop().unwrap();
+            let Some((id, value, origin, rank)) = self.changes.pop() else {
+                break;
+            };
             if let Some(rank) = rank {
                 self.bindings.1.insert(id, rank);
             } else {

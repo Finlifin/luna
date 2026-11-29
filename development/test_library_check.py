@@ -19,7 +19,21 @@ class LibraryCheckTests(unittest.TestCase):
                 calls.append((label, command))
                 evidence = kwargs['directory']
                 evidence.mkdir(parents=True)
-                count = {'native-resources': 4, 'native-comparison': 6, 'native-math': 13, 'sysroot-qualified-methods': 1, 'native-option': 1, 'native-result': 1, 'native-tuple': 4, 'native-conversion': 3, 'sysroot-iteration': 30, 'sysroot-fallible-iteration': 13, 'sysroot-resources': 3, 'sysroot-patterns': 3, 'sysroot-meta-patterns': 3, 'sysroot-hash': 3, 'sysroot-meta': 1, 'sysroot-builders': 6, 'sysroot-enum-builder': 3, 'sysroot-object-enum-builder': 1, 'sysroot-symbol-enum': 2, 'sysroot-fixed-enum': 2, 'sysroot-build-mode': 1, 'sysroot-build-target': 2}
+                count = {
+                    'native-resources': 4, 'native-comparison': 6, 'native-math': 13,
+                    'sysroot-template-inputs': 3, 'sysroot-qualified-methods': 1,
+                    'native-option': 1, 'native-result': 1, 'native-tuple': 4,
+                    'native-conversion': 3, 'sysroot-iteration': 30,
+                    'sysroot-fallible-iteration': 13, 'sysroot-resources': 3,
+                    'sysroot-patterns': 3, 'sysroot-meta-patterns': 3,
+                    'sysroot-qualified-equality': 4, 'sysroot-hash': 9,
+                    'sysroot-meta': 3, 'sysroot-comptime-ordering': 1,
+                    'sysroot-builders': 6, 'sysroot-object-struct-builder': 1,
+                    'sysroot-enum-builder': 3, 'sysroot-object-enum-builder': 1,
+                    'sysroot-newtype-builder': 1, 'sysroot-symbol-enum': 3,
+                    'sysroot-fixed-enum': 3, 'sysroot-build-mode': 1,
+                    'sysroot-build-target': 2,
+                }
                 text = '(bool false)' if wrong_value else '(bool true)'
                 if label in ('attributes', 'merged-attributes'):
                     text = '(evaluated-attribute (property "__flurry_abi") (symbol "c"))'

@@ -1606,7 +1606,10 @@ impl<'a> Interpreter<'a> {
                     }
                     common = Some(members);
                 }
-                for binding in common.unwrap() {
+                let Some(common) = common else {
+                    return Err(self.failure(ErrorKind::InvalidCallPlan, Some(group.source)));
+                };
+                for binding in common {
                     if !order_members.insert(binding) {
                         return Err(self.failure(ErrorKind::InvalidCallPlan, Some(group.source)));
                     }

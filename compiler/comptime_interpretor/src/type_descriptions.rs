@@ -158,8 +158,14 @@ impl<'t> Telescope<'t> {
     }
 
     pub(super) fn advance(&mut self, parameters: &'t [nir::Parameter], index: usize) {
-        *self.parameters.last_mut().unwrap() = &parameters[..=index];
-        self.sorts.last_mut().unwrap().push(parameters[index].sort);
+        if let (Some(param_slot), Some(sorts_slot), Some(param)) = (
+            self.parameters.last_mut(),
+            self.sorts.last_mut(),
+            parameters.get(index),
+        ) {
+            *param_slot = &parameters[..=index];
+            sorts_slot.push(param.sort);
+        }
     }
 
     pub(super) fn leave(&mut self) {

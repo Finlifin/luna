@@ -134,7 +134,9 @@ impl InterfaceCall {
                         self.phase = Phase::Done;
                         continue;
                     }
-                    let result = self.result.as_ref().unwrap();
+                    let result = self.result.as_ref().ok_or_else(|| {
+                        vm.failure(ErrorKind::InvalidControlFlow, Some(self.source))
+                    })?;
                     vm.retain_prepared(self.result_slot, self.source, result)?;
                     if let Some(binding) = self.program.result_binding {
                         self.environment.insert(binding, result.clone());

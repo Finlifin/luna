@@ -304,16 +304,21 @@ impl Storage {
             let values = match self.root.as_ref() {
                 Node::Leaf(values) => values.clone(),
                 Node::Branch { .. } => {
-                    self.flat();
-                    self.flat.take().unwrap()
+                    if let Some(values) = self.flat.take() {
+                        values
+                    } else {
+                        let mut values = Vec::with_capacity(self.len());
+                        self.root.collect(&mut values);
+                        Arc::new(values)
+                    }
                 }
             };
             self.root = Arc::new(Node::Leaf(values));
         }
         self.flat.take();
-        match Arc::get_mut(&mut self.root).unwrap() {
-            Node::Leaf(values) => Arc::make_mut(values),
-            Node::Branch { .. } => unreachable!(),
+        match Arc::get_mut(&mut self.root) {
+            Some(Node::Leaf(values)) => Arc::make_mut(values),
+            _ => unreachable!("unique leaf after detachment"),
         }
     }
     pub fn into_vec(self) -> Vec<Value> {

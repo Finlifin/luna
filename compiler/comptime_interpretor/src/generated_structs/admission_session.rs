@@ -164,11 +164,13 @@ impl<'world> DefinitionAdmissionSession<'world> {
         prepared: PreparedEnumAdmission,
         commit: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, crate::EnumPublicationError<E>> {
-        let next = self.revision.checked_add(1);
-        if !Arc::ptr_eq(&self.identity, &prepared.identity)
-            || self.revision != prepared.revision
-            || next.is_none()
-        {
+        let Some(next) = self.revision.checked_add(1) else {
+            return Err(crate::EnumPublicationError::Admission(Error {
+                kind: ErrorKind::InvalidCallPlan,
+                source: None,
+            }));
+        };
+        if !Arc::ptr_eq(&self.identity, &prepared.identity) || self.revision != prepared.revision {
             return Err(crate::EnumPublicationError::Admission(Error {
                 kind: ErrorKind::InvalidCallPlan,
                 source: None,
@@ -177,7 +179,7 @@ impl<'world> DefinitionAdmissionSession<'world> {
         let result = self
             .vm
             .commit_admitted_enums_with(prepared.definitions, commit)?;
-        self.revision = next.unwrap();
+        self.revision = next;
         Ok(result)
     }
 
@@ -217,11 +219,13 @@ impl<'world> DefinitionAdmissionSession<'world> {
         prepared: PreparedNewtypeAdmission,
         commit: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, crate::NewtypePublicationError<E>> {
-        let next = self.revision.checked_add(1);
-        if !Arc::ptr_eq(&self.identity, &prepared.identity)
-            || self.revision != prepared.revision
-            || next.is_none()
-        {
+        let Some(next) = self.revision.checked_add(1) else {
+            return Err(crate::NewtypePublicationError::Admission(Error {
+                kind: ErrorKind::InvalidCallPlan,
+                source: None,
+            }));
+        };
+        if !Arc::ptr_eq(&self.identity, &prepared.identity) || self.revision != prepared.revision {
             return Err(crate::NewtypePublicationError::Admission(Error {
                 kind: ErrorKind::InvalidCallPlan,
                 source: None,
@@ -230,7 +234,7 @@ impl<'world> DefinitionAdmissionSession<'world> {
         let result = self
             .vm
             .commit_admitted_newtypes_with(prepared.definitions, commit)?;
-        self.revision = next.unwrap();
+        self.revision = next;
         Ok(result)
     }
 
@@ -242,11 +246,13 @@ impl<'world> DefinitionAdmissionSession<'world> {
         prepared: PreparedStructAdmission,
         commit: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, StructPublicationError<E>> {
-        let next = self.revision.checked_add(1);
-        if !Arc::ptr_eq(&self.identity, &prepared.identity)
-            || self.revision != prepared.revision
-            || next.is_none()
-        {
+        let Some(next) = self.revision.checked_add(1) else {
+            return Err(StructPublicationError::Admission(Error {
+                kind: ErrorKind::InvalidCallPlan,
+                source: None,
+            }));
+        };
+        if !Arc::ptr_eq(&self.identity, &prepared.identity) || self.revision != prepared.revision {
             return Err(StructPublicationError::Admission(Error {
                 kind: ErrorKind::InvalidCallPlan,
                 source: None,
@@ -257,7 +263,7 @@ impl<'world> DefinitionAdmissionSession<'world> {
         let result = Installation::stage(&mut self.vm, definitions)
             .commit_with(commit)
             .map_err(StructPublicationError::Commit)?;
-        self.revision = next.unwrap();
+        self.revision = next;
         Ok(result)
     }
 }

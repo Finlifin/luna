@@ -1537,9 +1537,7 @@ impl<'a> Interpreter<'a> {
             .chain(assumed_interfaces.iter())
             .filter(|_| !matches!(dispatch, SourceDispatch::Resolving(_)))
         {
-            let contract = traits
-                .get(&interface.declaration)
-                .expect("checked interface");
+            let contract = traits.get(&interface.declaration).ok_or_else(invalid)?;
             let arguments = nir::member_types::arguments(
                 subject,
                 &interface.arguments,
@@ -2723,7 +2721,9 @@ impl<'a> Interpreter<'a> {
         let mut result = if matches!(&result,Err(error) if error.kind==ErrorKind::EffectControlTransfer)
             && self.effect_transfer_targets_scope()?
         {
-            let flow = self.effect_state.transfer.take().unwrap().1;
+            let Some((_, flow)) = self.effect_state.transfer.take() else {
+                return Err(self.failure(ErrorKind::InvalidControlFlow, Some(expr.source)));
+            };
             match &flow {
                 Flow::Return(value) => {
                     self.check_scheduled_result(value, expr.source, environment)?;
@@ -3061,19 +3061,24 @@ impl<'a> Interpreter<'a> {
             }
             let arguments = inputs
                 .into_iter()
-                .map(|input| input.into_concrete().expect("concrete input"))
-                .collect();
+                .map(|input| {
+                    input.into_concrete().ok_or_else(|| {
+                        self.failure(ErrorKind::TypeContractUnresolved, Some(source))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             return self.complete_normal_value(head, arguments, result_ty, source);
         }
         if inputs.iter().all(|input| input.is_concrete()) {
-            return self.complete_normal_type(
-                head,
-                inputs
-                    .into_iter()
-                    .map(|input| input.into_concrete().expect("concrete input"))
-                    .collect(),
-                source,
-            );
+            let arguments = inputs
+                .into_iter()
+                .map(|input| {
+                    input.into_concrete().ok_or_else(|| {
+                        self.failure(ErrorKind::TypeContractUnresolved, Some(source))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.complete_normal_type(head, arguments, source);
         }
         let world = self
             .declaration_world
@@ -3722,8 +3727,8 @@ impl<'a> Interpreter<'a> {
         environment: &mut Environment,
         direct_callee: bool,
     ) -> Result<Flow, Error> {
-        let method =
-            comptime_compiler::methods::View::expression(expr).expect("trait method dispatcher");
+        let method = comptime_compiler::methods::View::expression(expr)
+            .ok_or_else(|| self.failure(ErrorKind::InvalidCallPlan, Some(expr.source)))?;
         match self.select_trait_method(method, direct_callee)? {
             trait_methods::Selection::Value(value) => Ok(Flow::Value(value)),
             trait_methods::Selection::Function {
@@ -3997,7 +4002,9 @@ impl<'a> Interpreter<'a> {
         environment: &mut Environment,
     ) -> Result<(), Error> {
         while pending.len() > mark {
-            let item = pending.pop().unwrap();
+            let Some(item) = pending.pop() else {
+                break;
+            };
             self.cleanup_pattern_then_failure(item.source, item.value, environment)?;
         }
         Ok(())
@@ -4434,8 +4441,11 @@ impl<'a> Interpreter<'a> {
             let Value::BitVec(rhs) = value!(self.eval(expression, environment)) else {
                 return Err(self.failure(ErrorKind::Type, Some(expr.source)));
             };
+            let target = environment
+                .get_mut(&place.root)
+                .ok_or_else(|| self.failure(ErrorKind::MissingBinding, Some(expr.source)))?;
             self.write_bit_place(
-                environment.get_mut(&place.root).unwrap(),
+                target,
                 &place.fields,
                 storage_type,
                 start,
@@ -4469,7 +4479,9 @@ impl<'a> Interpreter<'a> {
                     environment,
                 )?;
                 if self.comptime_only {
-                    let target = environment.get_mut(&place.root).unwrap();
+                    let target = environment.get_mut(&place.root).ok_or_else(|| {
+                        self.failure(ErrorKind::MissingBinding, Some(expr.source))
+                    })?;
                     self.write_comptime_place(target, &place.fields, value, expr.source)?;
                     return Ok(Flow::Value(Value::Unit));
                 }
@@ -4494,7 +4506,9 @@ impl<'a> Interpreter<'a> {
                         .map_err(|e| self.failure(e, Some(expr.source)))?;
                     return Ok(Flow::Value(Value::Unit));
                 }
-                let mut target = environment.get_mut(&place.root).unwrap();
+                let mut target = environment
+                    .get_mut(&place.root)
+                    .ok_or_else(|| self.failure(ErrorKind::MissingBinding, Some(expr.source)))?;
                 for (expected, index) in &place.fields {
                     target = match (expected, target) {
                         (
@@ -5220,7 +5234,9 @@ impl fmt::Display for Value {
                 write!(f, "(closure (type {})", closure.ty)?;
                 f.write_str(" (environment")?;
                 for id in &closure.capture_order {
-                    write!(f, " (binding {id} {})", closure.environment[id])?;
+                    if let Some(value) = closure.environment.get(id) {
+                        write!(f, " (binding {id} {value})")?;
+                    }
                 }
                 f.write_str(") (parameters")?;
                 for parameter in &closure.parameters {

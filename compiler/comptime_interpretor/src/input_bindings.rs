@@ -97,7 +97,8 @@ impl Bindings {
                     .insert(slot, (parameter.declaration, data));
                 return Ok(());
             }
-            data.into_concrete().expect("concrete argument")
+            data.into_concrete()
+                .ok_or_else(|| vm.failure(ErrorKind::TypeContractUnresolved, Some(source)))?
         } else {
             vm.residual_input_term(value, source)?
         };

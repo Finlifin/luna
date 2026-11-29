@@ -37,10 +37,9 @@ impl<'a> Interpreter<'a> {
         for argument in arguments {
             charge_term(argument, fuel)?;
         }
-        let indexes = self
-            .graph_indexes
-            .as_ref()
-            .expect("validated graph indexes");
+        let Some(indexes) = self.graph_indexes.as_ref() else {
+            return Ok(None);
+        };
         let signature = if let Some(position) = indexes
             .callables
             .get(&declaration)
@@ -110,10 +109,9 @@ impl<'a> Interpreter<'a> {
         let Some(graph) = self.graph else {
             return Ok(None);
         };
-        let indexes = self
-            .graph_indexes
-            .as_ref()
-            .expect("validated graph indexes");
+        let Some(indexes) = self.graph_indexes.as_ref() else {
+            return Ok(None);
+        };
         let Some((outer, inner)) = indexes.dispatch.get(
             identity.interface.declaration,
             &identity.interface.arguments,

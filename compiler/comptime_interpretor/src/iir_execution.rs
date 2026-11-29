@@ -340,7 +340,13 @@ impl<'a> Interpreter<'a> {
         if let Some(handle) = self.iir_callables.get(&position) {
             return Ok(handle.clone());
         }
-        let instance = &self.graph.expect("indexed graph").functions[position];
+        let graph = self
+            .graph
+            .ok_or_else(|| self.failure(ErrorKind::UnknownFunction, None))?;
+        let instance = graph
+            .functions
+            .get(position)
+            .ok_or_else(|| self.failure(ErrorKind::UnknownFunction, None))?;
         let declaration = &instance.function.interface;
         self.charge_copy_work(Some(declaration.source), |fuel| {
             nir::copy_budget::charge_type_substitution(&declaration.signature, &[], &[], fuel)

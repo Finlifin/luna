@@ -237,7 +237,7 @@ impl<'program> Interpreter<'program> {
                 reserved_declarations: self
                     .reserved_source_declarations
                     .as_ref()
-                    .expect("source VM")
+                    .ok_or_else(|| self.failure(ErrorKind::InvalidCallPlan, None))?
                     .clone(),
                 implementations: self.implemented_interfaces.clone(),
                 methods: self.method_bodies.clone(),
@@ -286,7 +286,9 @@ impl<'program> Interpreter<'program> {
                 traits: self.trait_declarations.positions.clone(),
             }));
         }
-        let indexes = retained.get().expect("completed source indexes");
+        let indexes = retained
+            .get()
+            .ok_or_else(|| self.failure(ErrorKind::InvalidCallPlan, None))?;
         self.structs = layout_catalog::Catalog::from_base(indexes.structs.clone());
         self.enums = layout_catalog::Catalog::from_base(indexes.enums.clone());
         self.phase_inspection = Some(indexes.phase_inspection.clone());
