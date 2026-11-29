@@ -3004,7 +3004,8 @@ fn collect_known_normal_argument(
 }
 
 // Observe ordinary list assembly in leaf order. This shares the bounded
-// payload reader/writer with literal lists and never invokes a producer.
+// payload reader/writer with literal lists and never invokes a producer,
+// preserving symbolic ComptimeValue list spreads via Term::list_concat.
 fn observe_list_concat(
     domain: &Term,
     element: &Term,
@@ -3014,18 +3015,46 @@ fn observe_list_concat(
     mut observe: impl FnMut(&n::Expr, &mut comptime_runtime::Budget) -> Result<Term, Failure>,
 ) -> Result<Term, Failure> {
     nir::type_computations::charge_term(domain, &mut budget.steps)?;
-    let mut fields = Vec::new();
+    if !matches!(domain, Term::NormalForm { arguments, .. }
+        if matches!(arguments.as_slice(), [actual] if actual == element))
+    {
+        return Err(Failure::Unavailable);
+    }
+    let mut parts = Vec::with_capacity(2);
     for input in [left, right] {
         nir::type_computations::charge_term(&input.ty, &mut budget.steps)?;
         if input.ty != *domain {
             return Err(Failure::Unavailable);
         }
         let value = observe(input, budget)?;
-        let values = take_known_list_elements(value, domain, element, budget)?;
-        budget.consume(values.len())?;
-        fields.extend(values);
+        match &value {
+            Term::NominalValue {
+                ty, variant: None, ..
+            } if ty.as_ref() == domain => {
+                let values = take_known_list_elements(value, domain, element, budget)?;
+                budget.consume(values.len())?;
+                parts.push(freeze_known_list(domain, element, values, budget)?);
+            }
+            Term::ListConcat { ty, .. } if ty.as_ref() == domain => {
+                nir::type_computations::charge_term(&value, &mut budget.steps)?;
+                parts.push(value);
+            }
+            Term::Rigid {
+                sort: Sort::ComptimeValue,
+                ..
+            }
+            | Term::Bound {
+                sort: Sort::ComptimeValue,
+                ..
+            } => {
+                nir::type_computations::charge_term(&value, &mut budget.steps)?;
+                parts.push(value);
+            }
+            _ => return Err(Failure::Unavailable),
+        }
     }
-    freeze_known_list(domain, element, fields, budget)
+    let domain = copy_observed_term(domain, budget)?;
+    Term::list_concat(domain, parts).map_err(|reason| Failure::Invalid(reason.to_string()))
 }
 
 // Callers establish the registered list domain before using this representation
@@ -3408,6 +3437,115 @@ mod tests {
         assert_eq!(
             super::take_known_list_elements(value, &domain, &element, &mut Budget::default()),
             Ok(vec![Term::Bool(true), Term::Bool(false)])
+        );
+
+        let rigid = Expr {
+            source: SourceRange { start: 3, end: 4 },
+            ty: domain.clone(),
+            kind: ExprKind::ComptimeValue(Term::Rigid {
+                declaration: nir::DeclarationId {
+                    package: 1,
+                    local: 901,
+                },
+                sort: Sort::ComptimeValue,
+            }),
+        };
+        let bound = Expr {
+            source: SourceRange { start: 5, end: 6 },
+            ty: domain.clone(),
+            kind: ExprKind::ComptimeValue(Term::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::ComptimeValue,
+            }),
+        };
+        let nested_left = Expr {
+            source: SourceRange { start: 7, end: 8 },
+            ty: domain.clone(),
+            kind: ExprKind::ListConcat(Box::new(left.clone()), Box::new(rigid.clone())),
+        };
+        let nested_right = Expr {
+            source: SourceRange { start: 9, end: 10 },
+            ty: domain.clone(),
+            kind: ExprKind::ListConcat(Box::new(bound.clone()), Box::new(right.clone())),
+        };
+        let combined = super::observe_list_concat(
+            &domain,
+            &element,
+            &nested_left,
+            &nested_right,
+            &mut Budget::default(),
+            |expr, budget| match &expr.kind {
+                ExprKind::ComptimeValue(value) => Ok(value.clone()),
+                ExprKind::ListConcat(a, b) => {
+                    super::observe_list_concat(&domain, &element, a, b, budget, read)
+                }
+                _ => unreachable!(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            combined,
+            Term::ListConcat {
+                ty: Box::new(domain.clone()),
+                parts: vec![
+                    read(&left, &mut Budget::default()).unwrap(),
+                    read(&rigid, &mut Budget::default()).unwrap(),
+                    read(&bound, &mut Budget::default()).unwrap(),
+                    read(&right, &mut Budget::default()).unwrap(),
+                ],
+            }
+        );
+
+        let merged_adjacent = super::observe_list_concat(
+            &domain,
+            &element,
+            &left,
+            &nested_left,
+            &mut Budget::default(),
+            |expr, budget| match &expr.kind {
+                ExprKind::ComptimeValue(value) => Ok(value.clone()),
+                ExprKind::ListConcat(a, b) => {
+                    super::observe_list_concat(&domain, &element, a, b, budget, read)
+                }
+                _ => unreachable!(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            merged_adjacent,
+            Term::ListConcat {
+                ty: Box::new(domain.clone()),
+                parts: vec![
+                    Term::NominalValue {
+                        ty: Box::new(domain.clone()),
+                        variant: None,
+                        fields: vec![Term::Bool(true), Term::Bool(true)],
+                    },
+                    read(&rigid, &mut Budget::default()).unwrap(),
+                ],
+            }
+        );
+
+        let bad_bound = Expr {
+            source: SourceRange { start: 11, end: 12 },
+            ty: domain.clone(),
+            kind: ExprKind::ComptimeValue(Term::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::Type,
+            }),
+        };
+        assert_eq!(
+            super::observe_list_concat(
+                &domain,
+                &element,
+                &left,
+                &bad_bound,
+                &mut Budget::default(),
+                read
+            ),
+            Err(Failure::Unavailable)
         );
     }
 

@@ -21,7 +21,7 @@ fn prepare(package: &Package, name: &str, arguments: Vec<Term>) -> luna::memoiza
         &Default::default(),
         id(package, name),
         arguments,
-        8,
+        0,
         Default::default(),
     )
     .unwrap()
@@ -38,7 +38,7 @@ fn memoized_preparation_bounds_source_capture_and_can_share_an_owned_source() {
         &Default::default(),
         entry,
         vec![],
-        8,
+        0,
         elaboration::ptc::Budget {
             steps: 1,
             ..Default::default()
@@ -59,7 +59,7 @@ fn memoized_preparation_bounds_source_capture_and_can_share_an_owned_source() {
         &Default::default(),
         entry,
         vec![],
-        8,
+        0,
         Default::default(),
     )
     .unwrap();
@@ -93,7 +93,7 @@ fn memoized_preparation_bounds_source_capture_and_can_share_an_owned_source() {
         &Default::default(),
         entry,
         vec![],
-        8,
+        0,
         Default::default(),
     )
     .unwrap();
@@ -477,7 +477,7 @@ fn ordinary_data_binds_the_following_domain_in_the_activation_that_runs() {
         &Default::default(),
         id(&package, "read"),
         vec![],
-        8,
+        0,
         Default::default(),
     )
     .unwrap();

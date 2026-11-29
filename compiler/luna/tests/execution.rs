@@ -35946,31 +35946,67 @@ fn type_list_call_inputs_specialize_mixed_tuple_annotations() {
 
 #[test]
 fn ordinary_type_list_annotation_inputs_report_the_phase_boundary() {
-    for (phase, diagnostic) in [
-        ("comptime ", "invocation-time type elaboration"),
-        ("", "ordinary runtime input"),
-    ] {
-        let source = format!(
-            "typealias Type=.Type'builtin;
-            pure comptime fn List<T>->Type {{T}}
-            pure comptime fn Tuple<...Es:List<Type>>->Type {{bool}}
-            {phase}fn Inspect(es:List<Type>)->bool {{
-                let callback:comptime fn(Tuple<bool,...es>)->bool=|value|true;
-                true
-            }}"
+    let selectors = luna::protocols::type_constructors::Selectors {
+        meta_list: Some("input.List"),
+        tuple: Some("input.Tuple"),
+        ..Default::default()
+    };
+    let runtime_local = "typealias Type=.Type'builtin;
+        pure comptime fn List<T>->Type {T}
+        pure comptime fn Tuple<...Es:List<Type>>->Type {bool}
+        fn Inspect(es:List<Type>)->bool {
+            let callback:comptime fn(Tuple<bool,...es>)->bool=|value|true;
+            true
+        }";
+    let runtime_failure =
+        compile_with_source_bindings(runtime_local, &Default::default(), selectors).unwrap_err();
+    assert!(
+        runtime_failure.contains("ordinary runtime input"),
+        "{runtime_failure}"
+    );
+    assert!(
+        !runtime_failure.contains("MissingBinding"),
+        "{runtime_failure}"
+    );
+
+    let comptime_signature = "typealias Type=.Type'builtin;
+        pure comptime fn List<T>->Type {T}
+        pure comptime fn Tuple<...Es:List<Type>>->Type {bool}
+        comptime fn InspectSignature(es:List<Type>,value:Tuple<bool,...es>)->bool {true}";
+    let sig_failure =
+        compile_with_source_bindings(comptime_signature, &Default::default(), selectors)
+            .unwrap_err();
+    assert!(
+        sig_failure.contains("invocation-time type elaboration"),
+        "{sig_failure}"
+    );
+    assert!(!sig_failure.contains("MissingBinding"), "{sig_failure}");
+
+    let comptime_local = "typealias Type=.Type'builtin;
+        pure comptime fn List<T>->Type {T}
+        pure comptime fn Tuple<...Es:List<Type>>->Type {bool}
+        comptime fn Inspect(es:List<Type>)->bool {
+            let callback:comptime fn(Tuple<bool,...es>)->bool=|value|true;
+            true
+        }";
+    let package =
+        compile_with_source_bindings(comptime_local, &Default::default(), selectors).unwrap();
+    let inspect = package
+        .functions
+        .iter()
+        .find(|f| f.name == "Inspect")
+        .unwrap();
+    assert!(inspect.to_string().contains("(with-type-inputs"));
+    let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
+    for elements in [vec![], vec![nir::Term::Primitive(nir::Primitive::Char)]] {
+        assert_eq!(
+            vm.invoke(
+                inspect.declaration,
+                vec![execution_support::type_list_value(&package, elements)],
+            )
+            .unwrap(),
+            Value::Bool(true)
         );
-        let failure = compile_with_source_bindings(
-            &source,
-            &Default::default(),
-            luna::protocols::type_constructors::Selectors {
-                meta_list: Some("input.List"),
-                tuple: Some("input.Tuple"),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(failure.contains(diagnostic), "{failure}");
-        assert!(!failure.contains("MissingBinding"), "{failure}");
     }
 }
 
