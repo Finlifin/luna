@@ -12,6 +12,20 @@ impl Checker<'_, '_> {
         expected: Option<&D>,
         depth: usize,
     ) -> Result<D, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.describe_open_scalar_step(expr, locals, returns, expected, depth)
+        })
+    }
+
+    #[inline(never)]
+    fn describe_open_scalar_step(
+        &mut self,
+        expr: &Expr<'_>,
+        locals: &mut BTreeMap<n::LocalId, D>,
+        returns: Option<&D>,
+        expected: Option<&D>,
+        depth: usize,
+    ) -> Result<D, Error> {
         let result = match &expr.kind {
             H::Unary(UnOp::Not | UnOp::Neg, operand)
                 if !is_numeric_literal(operand)
@@ -263,6 +277,20 @@ impl Checker<'_, '_> {
         expected: Option<&D>,
         depth: usize,
     ) -> Result<D, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.describe_arithmetic_step(expr, locals, returns, expected, depth)
+        })
+    }
+
+    #[inline(never)]
+    fn describe_arithmetic_step(
+        &mut self,
+        expr: &Expr<'_>,
+        locals: &mut BTreeMap<n::LocalId, D>,
+        returns: Option<&D>,
+        expected: Option<&D>,
+        depth: usize,
+    ) -> Result<D, Error> {
         let expected = match expected {
             Some(D::Known(ty)) => Some(ty),
             _ => None,
@@ -281,6 +309,20 @@ impl Checker<'_, '_> {
 
     #[inline(never)]
     fn arithmetic_witness(
+        &mut self,
+        expr: &Expr<'_>,
+        locals: &mut BTreeMap<n::LocalId, D>,
+        returns: Option<&D>,
+        expected: Option<&Term>,
+        depth: usize,
+    ) -> Result<n::Expr, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.arithmetic_witness_step(expr, locals, returns, expected, depth)
+        })
+    }
+
+    #[inline(never)]
+    fn arithmetic_witness_step(
         &mut self,
         expr: &Expr<'_>,
         locals: &mut BTreeMap<n::LocalId, D>,

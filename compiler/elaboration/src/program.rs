@@ -6117,46 +6117,84 @@ impl Checker<'_, '_> {
     ) -> crate::coverage::Coverage {
         let splice_body = |callee: &n::Expr| -> Option<(&[n::LocalId], &n::Expr)> {
             let splice_id = self.protocols.splice?;
-            let K::TraitMethod {
-                interface,
-                member,
-                subject,
-                ..
-            } = &callee.kind
-            else {
-                return None;
+            let is_splice_owner = |owner: OwnerId| {
+                self.checked_implementations.iter().any(|implementation| {
+                    implementation.interface == Some(splice_id)
+                        && implementation.methods.iter().any(|(_, body_id)| {
+                            self.source_declarations.owner(*body_id) == Some(owner)
+                        })
+                }) || self.checked_traits.iter().any(|trait_def| {
+                    trait_def.declaration == splice_id
+                        && trait_def.methods.iter().any(|method| {
+                            method
+                                .default
+                                .and_then(|body_id| self.source_declarations.owner(body_id))
+                                == Some(owner)
+                        })
+                })
             };
-            if *interface != splice_id {
-                return None;
-            }
-            let resolution = self
-                .resolve_trait_capability(
-                    &n::InterfaceInstance {
-                        declaration: splice_id,
-                        arguments: vec![],
-                    },
+            match &callee.kind {
+                K::Function(id)
+                | K::FunctionInstance {
+                    declaration: id, ..
+                } => {
+                    if let Some(function) = self.generated_functions.body(*id)
+                        && (function.name == "<auto-splice>"
+                            || self
+                                .generated_functions
+                                .instance_owner(*id)
+                                .is_some_and(is_splice_owner))
+                    {
+                        return Some((&function.parameters, &function.body));
+                    }
+                    let owner = self.source_declarations.owner(*id)?;
+                    if !is_splice_owner(owner) {
+                        return None;
+                    }
+                    let function = self.checked_runtime_functions.get(&owner)?;
+                    Some((&function.parameters, &function.body))
+                }
+                K::TraitMethod {
+                    interface,
+                    member,
                     subject,
-                    crate::ptc::Budget::default(),
-                )
-                .ok()?;
-            let crate::implementation::Selection::Selected(impl_id) = resolution.selection else {
-                return None;
-            };
-            let pos = *self.implementation_positions.get(&impl_id)?;
-            let implementation = self.checked_implementations.get(pos)?;
-            let method_name = self
-                .checked_traits
-                .iter()
-                .find(|t| t.declaration == *interface)
-                .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
-                .map(|m| m.name.as_str())?;
-            let (_, body_id) = implementation
-                .methods
-                .iter()
-                .find(|(method, _)| method == method_name)?;
-            let owner = self.source_declarations.owner(*body_id)?;
-            let function = self.checked_runtime_functions.get(&owner)?;
-            Some((&function.parameters, &function.body))
+                    ..
+                } => {
+                    if *interface != splice_id {
+                        return None;
+                    }
+                    let resolution = self
+                        .resolve_trait_capability(
+                            &n::InterfaceInstance {
+                                declaration: splice_id,
+                                arguments: vec![],
+                            },
+                            subject,
+                            crate::ptc::Budget::default(),
+                        )
+                        .ok()?;
+                    let crate::implementation::Selection::Selected(impl_id) = resolution.selection
+                    else {
+                        return None;
+                    };
+                    let pos = *self.implementation_positions.get(&impl_id)?;
+                    let implementation = self.checked_implementations.get(pos)?;
+                    let method_name = self
+                        .checked_traits
+                        .iter()
+                        .find(|t| t.declaration == *interface)
+                        .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
+                        .map(|m| m.name.as_str())?;
+                    let (_, body_id) = implementation
+                        .methods
+                        .iter()
+                        .find(|(method, _)| method == method_name)?;
+                    let owner = self.source_declarations.owner(*body_id)?;
+                    let function = self.checked_runtime_functions.get(&owner)?;
+                    Some((&function.parameters, &function.body))
+                }
+                _ => None,
+            }
         };
         crate::coverage::check_metered_with_collections_and_splice_in(
             &self.structs,

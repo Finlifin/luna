@@ -7,6 +7,18 @@ use std::borrow::Cow;
 impl Checker<'_, '_> {
     pub(in crate::program) fn observe_normal_input_in(
         &self,
+        expr: &n::Expr,
+        depth: usize,
+        budget: &mut comptime_runtime::Budget,
+        bindings: &BTreeMap<n::LocalId, std::sync::Arc<Term>>,
+    ) -> Result<Term, Failure> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.observe_normal_input_in_step(expr, depth, budget, bindings)
+        })
+    }
+
+    fn observe_normal_input_in_step(
+        &self,
         mut expr: &n::Expr,
         mut depth: usize,
         budget: &mut comptime_runtime::Budget,

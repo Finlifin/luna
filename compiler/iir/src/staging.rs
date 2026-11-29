@@ -1345,6 +1345,99 @@ fn forwarding_writes(
     })
 }
 
+fn match_arms_use_staged_bindings(
+    heads: Layouts<'_>,
+    arms: &[nir::program::MatchArm],
+    fuel: &mut usize,
+) -> Result<bool, String> {
+    let mut found = false;
+    for arm in arms {
+        let mut bindings = BTreeSet::new();
+        patterns::bindings(&arm.pattern, &mut bindings, fuel)?;
+        if bindings.is_empty() {
+            continue;
+        }
+        let mut check_body = |expr: &Expr, fuel: &mut usize| -> Result<bool, String> {
+            let mut inner_found = false;
+            crate::visit::expression_pruned(expr, fuel, |node, fuel| {
+                if inner_found {
+                    return Ok(false);
+                }
+                if let Some(plan) = preparation_with_layouts(heads, node, fuel)? {
+                    let K::CallPreparation { statements, .. } = &node.kind else {
+                        unreachable!()
+                    };
+                    for index in &plan.indices {
+                        if let Some(statement) = statements.get(*index) {
+                            let free = nir::free_bindings::collect(statement, fuel)?;
+                            if !free.is_disjoint(&bindings) {
+                                inner_found = true;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    return Ok(true);
+                }
+                match &node.kind {
+                    K::ComptimeFunctionInstance { inputs, .. } => {
+                        for input in inputs.expressions() {
+                            if !nir::free_bindings::collect(input, fuel)?.is_disjoint(&bindings) {
+                                inner_found = true;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    K::Closure { captures, .. } if node.ty.is_comptime_callable() => {
+                        for capture in captures {
+                            if bindings.contains(&capture.binding)
+                                || capture.value.as_ref().is_some_and(|value| {
+                                    nir::free_bindings::collect(value, fuel)
+                                        .is_ok_and(|free| !free.is_disjoint(&bindings))
+                                })
+                            {
+                                inner_found = true;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    K::Call {
+                        callee, arguments, ..
+                    } => {
+                        if callee.ty.is_comptime_callable()
+                            && !nir::free_bindings::collect(callee, fuel)?.is_disjoint(&bindings)
+                        {
+                            inner_found = true;
+                            return Ok(false);
+                        }
+                        if let Term::Function { parameters, .. } = callee.ty.callable_signature() {
+                            for argument in arguments {
+                                if parameters
+                                    .get(argument.parameter)
+                                    .is_some_and(|p| p.sort != Sort::Runtime)
+                                    && !nir::free_bindings::collect(&argument.value, fuel)?
+                                        .is_disjoint(&bindings)
+                                {
+                                    inner_found = true;
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            })
+            .map_err(String::from)?;
+            Ok(inner_found)
+        };
+        if check_body(&arm.body, fuel)? {
+            found = true;
+            break;
+        }
+    }
+    Ok(found)
+}
+
 // Callee-frame references in defaults must survive substitution of caller
 // inputs, including recursive calls whose LocalIds share the same owner.
 fn substitute_forwarded_expression<'layout>(
@@ -1442,7 +1535,9 @@ fn substitute_forwarded_expression<'layout>(
             )?;
             return Ok(false);
         }
-        if staged
+        if (staged
+            || (!values.is_empty()
+                && matches!(&expr.kind, K::Match { arms, .. } if match_arms_use_staged_bindings(heads, arms, fuel)?)))
             && let K::Match { value, arms } = &expr.kind
             && !values.is_empty()
             && let Ok(free) = nir::free_bindings::collect(value, fuel)

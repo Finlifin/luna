@@ -702,25 +702,6 @@ impl Checker<'_, '_> {
                 }
             }))
         {
-            let is_block_local = self
-                .package
-                .lexical_parents
-                .get(&owner)
-                .and_then(|parent| self.package.item(*parent))
-                .is_some_and(|item| matches!(item.kind, ItemKind::Fn(..) | ItemKind::Case(..)));
-            let clause_value_params: BTreeSet<_> = if sig.modifiers.is_comptime || is_block_local {
-                BTreeSet::new()
-            } else {
-                self.type_parameters[&owner]
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        self.trait_input_domain(*id).is_some_and(|domain| {
-                            domain != p(P::Type) && !matches!(domain, Term::Lift(_))
-                        })
-                    })
-                    .collect()
-            };
             let mut pending_inputs: BTreeSet<_> = sig
                 .params
                 .iter()
@@ -761,95 +742,6 @@ impl Checker<'_, '_> {
                 }
             }
             if self.scan_callable_requirements(root, |this, expression| {
-                if !is_default && !clause_value_params.is_empty() {
-                    fn arg_value<'h>(arg: &Arg<'h>) -> &'h Expr<'h> {
-                        match arg {
-                            Arg::Positional(value)
-                            | Arg::Named(_, value)
-                            | Arg::Expand(value)
-                            | Arg::Implicit(value)
-                            | Arg::PostLambda(value) => *value,
-                        }
-                    }
-                    let has_value_clause_param = |this: &Self, callee_owner: OwnerId| {
-                        this.type_parameters
-                            .get(&callee_owner)
-                            .is_some_and(|params| {
-                                params.iter().any(|id| {
-                                    this.trait_input_domain(*id).is_some_and(|domain| {
-                                        domain != p(P::Type) && !matches!(domain, Term::Lift(_))
-                                    })
-                                })
-                            })
-                    };
-                    let resolve_callee_def = |this: &Self, node: &Expr<'_>| match node.kind {
-                        H::ResolvedDef { def_id, .. } => Some(def_id),
-                        H::Projection(..) => {
-                            this.package.member_projections.get(&node.hir_id).copied()
-                        }
-                        _ => None,
-                    };
-                    let check_clause_call = match &expression.kind {
-                        H::NFApplication(callee, args) => {
-                            if let Some(def_id) = resolve_callee_def(this, callee)
-                                && let Some(callee_owner) = this.package.definition_owner(def_id)
-                                && let Some(item) = this.package.item(callee_owner)
-                                && let ItemKind::Fn(fn_sig, _) | ItemKind::FnDeclaration(fn_sig) =
-                                    &item.kind
-                                && (fn_sig.modifiers.is_comptime
-                                    || has_value_clause_param(this, callee_owner))
-                            {
-                                args.iter().any(|arg| {
-                                    this.expression_declaration_dependencies(owner, arg_value(arg))
-                                        .is_ok_and(|deps| !deps.is_disjoint(&clause_value_params))
-                                })
-                            } else {
-                                false
-                            }
-                        }
-                        H::Application(callee, args) | H::ExtendedApplication(callee, args) => {
-                            let mut root = *callee;
-                            while let H::NFApplication(inner, _) = root.kind {
-                                root = inner;
-                            }
-                            if let Some(def_id) = resolve_callee_def(this, root)
-                                && let Some(callee_owner) = this.package.definition_owner(def_id)
-                                && let Some(item) = this.package.item(callee_owner)
-                                && let ItemKind::Fn(fn_sig, _) | ItemKind::FnDeclaration(fn_sig) =
-                                    &item.kind
-                            {
-                                if fn_sig.modifiers.is_comptime {
-                                    args.iter().any(|arg| {
-                                        this.expression_declaration_dependencies(
-                                            owner,
-                                            arg_value(arg),
-                                        )
-                                        .is_ok_and(|deps| !deps.is_disjoint(&clause_value_params))
-                                    })
-                                } else {
-                                    fn_sig.params.iter().enumerate().any(|(slot, param)| {
-                                        param.ty.is_comptime()
-                                            && args.get(slot).is_some_and(|arg| {
-                                                this.expression_declaration_dependencies(
-                                                    owner,
-                                                    arg_value(arg),
-                                                )
-                                                .is_ok_and(|deps| {
-                                                    !deps.is_disjoint(&clause_value_params)
-                                                })
-                                            })
-                                    })
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    };
-                    if check_clause_call {
-                        return Ok(true);
-                    }
-                }
                 // A trait query supplied directly to a staged argument can
                 // depend on the caller even when both signatures are closed.
                 // Route that free function through the existing source instance.
@@ -3075,6 +2967,20 @@ impl Checker<'_, '_> {
         expected: Option<&D>,
         depth: usize,
     ) -> Result<D, Error> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.describe_open_expression_step(expr, locals, returns, expected, depth)
+        })
+    }
+
+    #[inline(never)]
+    fn describe_open_expression_step(
+        &mut self,
+        expr: &Expr<'_>,
+        locals: &mut BTreeMap<n::LocalId, D>,
+        returns: Option<&D>,
+        expected: Option<&D>,
+        depth: usize,
+    ) -> Result<D, Error> {
         if depth >= 128 {
             return Err(error(expr.span, "ordinary deferred body depth exhausted"));
         }
@@ -4149,6 +4055,23 @@ impl Checker<'_, '_> {
                         error(expr.span, "loop completion description budget exhausted")
                     })?;
                 let condition_transfers = self.open_loop_transfers.clone();
+                let inferred_expected = if let Some(no_expr) = no {
+                    self.probe_open_conditional_context(
+                        expr,
+                        yes,
+                        no_expr,
+                        locals,
+                        returns,
+                        expected,
+                        &condition_transfers,
+                        inline_if,
+                        choice,
+                        depth,
+                    )?
+                } else {
+                    None
+                };
+                let effective_expected = inferred_expected.as_ref().or(expected);
                 let saved_unresolved = self.in_unresolved_inline_branch;
                 self.in_unresolved_inline_branch =
                     saved_unresolved || (inline_if && choice != Some(true));
@@ -4156,7 +4079,11 @@ impl Checker<'_, '_> {
                     yes,
                     locals,
                     returns,
-                    if no.is_some() { expected } else { None },
+                    if no.is_some() {
+                        effective_expected
+                    } else {
+                        None
+                    },
                     depth + 1,
                 );
                 self.in_unresolved_inline_branch = saved_unresolved;
@@ -4175,7 +4102,7 @@ impl Checker<'_, '_> {
                         no,
                         &mut locals.clone(),
                         returns,
-                        expected,
+                        effective_expected,
                         depth + 1,
                     );
                     self.in_unresolved_inline_branch = saved_unresolved;
@@ -4747,25 +4674,22 @@ impl Checker<'_, '_> {
         // Preserve candidate-local aliases introduced by equality and view
         // patterns; flattening observations loses their staged binding scope.
         self.check_inline_pattern_availability(&pattern, decl.span)?;
-        let mut impossible_guard = false;
+        let mut checked_guard = None;
         if let Some(guard) = decl.guard {
-            self.with_staged_input(true, |this| {
+            let guard_value = self.with_staged_input(true, |this| {
                 let guard_value = this.expr(guard, Some(&p(P::Bool)))?;
                 if this.checking_open_behavior {
                     this.check_open_fragment(&guard_value, guard.span, false)?;
-                    if matches!(guard_value.kind, K::Literal(n::Literal::Bool(false)))
-                        || matches!(
-                            this.try_evaluate_open_closed_expr(guard, &guard_value)?,
-                            Some((_, comptime_interpretor::Value::Bool(false)))
-                        )
-                    {
-                        impossible_guard = true;
-                    }
-                    Ok(())
                 } else {
-                    this.check_inline_input_availability(&guard_value, &BTreeSet::new(), guard.span)
+                    this.check_inline_input_availability(
+                        &guard_value,
+                        &BTreeSet::new(),
+                        guard.span,
+                    )?;
                 }
+                Ok(guard_value)
             })?;
+            checked_guard = Some((guard, guard_value));
         }
         // Only structural Type evidence survives an arbitrary guard. Values
         // (including mutable closure environments) are not frozen before it.
@@ -4783,9 +4707,6 @@ impl Checker<'_, '_> {
         if !self.checking_open_behavior {
             return Ok(unit);
         }
-        if impossible_guard {
-            return Ok(otherwise);
-        }
         if let Some((_, val)) = self.try_evaluate_open_closed_expr(init, &value)? {
             let mut budget = comptime_runtime::Budget {
                 steps: usize::try_from(self.required_steps).unwrap_or(usize::MAX),
@@ -4802,6 +4723,20 @@ impl Checker<'_, '_> {
                 if let Ok((false, _)) = evidence {
                     return Ok(otherwise);
                 }
+            }
+        }
+        if let Some((guard, guard_value)) = checked_guard {
+            let impossible_guard = self.with_staged_input(true, |this| {
+                Ok(
+                    matches!(guard_value.kind, K::Literal(n::Literal::Bool(false)))
+                        || matches!(
+                            this.try_evaluate_open_closed_expr(guard, &guard_value)?,
+                            Some((_, comptime_interpretor::Value::Bool(false)))
+                        ),
+                )
+            })?;
+            if impossible_guard {
+                return Ok(otherwise);
             }
         }
         let selector = n::LocalId {
@@ -6151,6 +6086,7 @@ impl Checker<'_, '_> {
                 )
             })?;
             if binding.otherwise.is_some()
+                && !impossible_const
                 && !self.in_unreachable_open_code
                 && let Ok(checked_guard) = self
                     .with_staged_input(self.in_staged_input || binding.comptime, |this| {
@@ -6200,6 +6136,145 @@ impl Checker<'_, '_> {
     /// Retain the checked region until its consumer has validated behavior.
     /// Domain-only consumers may discard it after their phase check; annotation
     /// consumers also need its bindings and control flow for safe arithmetic.
+    fn wrap_open_branch_context(
+        &self,
+        ty: &Term,
+        context: &crate::calls::InputContext,
+        span: Span,
+    ) -> Result<Term, Error> {
+        use crate::calls::InputContext as C;
+        match context {
+            C::Optional(_) => {
+                let mut depth = 0usize;
+                let mut cursor = context;
+                while let C::Optional(inner) = cursor {
+                    depth += 1;
+                    if depth > 128 {
+                        return Err(error(span, "optional context depth exhausted"));
+                    }
+                    cursor = inner;
+                }
+                let inner = self.wrap_open_branch_context(ty, cursor, span)?;
+                let mut current = inner.clone();
+                let mut present = 0usize;
+                while present < depth {
+                    let Ok(payload) = self.optional_payload(&current, span) else {
+                        break;
+                    };
+                    present += 1;
+                    current = payload;
+                }
+                let mut wrapped = inner;
+                for _ in present..depth {
+                    wrapped = Term::Optional(Box::new(wrapped));
+                }
+                Ok(wrapped)
+            }
+            C::ErrorResult { result, errors } => {
+                let inner = self.wrap_open_branch_context(ty, result, span)?;
+                if matches!(&inner, Term::ErrorResult { .. }) {
+                    Ok(inner)
+                } else {
+                    Ok(Term::error_result(errors.clone(), inner))
+                }
+            }
+            _ => Ok(ty.clone()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_open_conditional_context(
+        &mut self,
+        expr: &Expr<'_>,
+        yes: &hir::expr::Block<'_>,
+        no: &Expr<'_>,
+        locals: &BTreeMap<n::LocalId, D>,
+        returns: Option<&D>,
+        expected: Option<&D>,
+        condition_transfers: &BTreeMap<n::LocalId, LoopTransfers>,
+        inline_if: bool,
+        choice: Option<bool>,
+        depth: usize,
+    ) -> Result<Option<D>, Error> {
+        if !matches!(expected, None | Some(D::Unknown)) {
+            return Ok(None);
+        }
+        let Some((_, context)) = self
+            .structural_result_context
+            .as_ref()
+            .filter(|(id, ctx)| {
+                *id == expr.hir_id
+                    && matches!(
+                        ctx,
+                        crate::calls::InputContext::Optional(_)
+                            | crate::calls::InputContext::ErrorResult { .. }
+                    )
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let saved_unresolved = self.in_unresolved_inline_branch;
+        let saved_context = self.structural_result_context.clone();
+        let saved_needs_instance = self.open_definition_needs_instance;
+        let saved_transfers = self.open_loop_transfers.clone();
+
+        // Probe the then-branch first; if it lacks type context (e.g. `null`)
+        // or diverges, probe the else-branch so either branch can determine ?T.
+        let yes_target = yes.expr.map(|tail| (tail.hir_id, context.clone()));
+        let attempt = crate::program::checking_attempts::Attempt::begin(
+            self,
+            expr.span,
+            false,
+            crate::program::checking_attempts::Disposition::Probe,
+        )?;
+        self.open_loop_transfers = condition_transfers.clone();
+        self.structural_result_context = yes_target;
+        self.in_unresolved_inline_branch = saved_unresolved || (inline_if && choice != Some(true));
+        let mut probe_locals = locals.clone();
+        let probed_yes = self.describe_open_block(yes, &mut probe_locals, returns, None, depth + 1);
+        self.structural_result_context = saved_context.clone();
+        self.in_unresolved_inline_branch = saved_unresolved;
+        self.open_definition_needs_instance = saved_needs_instance;
+        self.open_loop_transfers = saved_transfers.clone();
+        if let Some(D::Known(ty)) = attempt.finish(self, probed_yes)?
+            && !is_never(&ty)
+        {
+            return self
+                .wrap_open_branch_context(&ty, &context, expr.span)
+                .map(|wrapped| Some(D::Known(wrapped)));
+        }
+
+        let no_target = match no.kind {
+            H::Block(block) => block.expr.map(|tail| (tail.hir_id, context.clone())),
+            _ => Some((no.hir_id, context.clone())),
+        };
+        let attempt = crate::program::checking_attempts::Attempt::begin(
+            self,
+            expr.span,
+            false,
+            crate::program::checking_attempts::Disposition::Probe,
+        )?;
+        self.open_loop_transfers = condition_transfers.clone();
+        self.structural_result_context = no_target;
+        self.in_unresolved_inline_branch = saved_unresolved || (inline_if && choice != Some(false));
+        let mut probe_locals = locals.clone();
+        let probed_no =
+            self.describe_open_expression(no, &mut probe_locals, returns, None, depth + 1);
+        self.structural_result_context = saved_context;
+        self.in_unresolved_inline_branch = saved_unresolved;
+        self.open_definition_needs_instance = saved_needs_instance;
+        self.open_loop_transfers = saved_transfers;
+        if let Some(D::Known(ty)) = attempt.finish(self, probed_no)?
+            && !is_never(&ty)
+        {
+            return self
+                .wrap_open_branch_context(&ty, &context, expr.span)
+                .map(|wrapped| Some(D::Known(wrapped)));
+        }
+        Ok(None)
+    }
+
     fn elaborate_known_region(
         &mut self,
         expr: &Expr<'_>,

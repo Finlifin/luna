@@ -110,6 +110,20 @@ impl Checker<'_, '_> {
         budget: &mut comptime_runtime::Budget,
         bindings: &LocalValues,
     ) -> Result<Vec<Term>, Failure> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.observe_declaration_arguments_step(head, arguments, plan, depth, budget, bindings)
+        })
+    }
+
+    fn observe_declaration_arguments_step(
+        &self,
+        head: DeclarationId,
+        arguments: &[n::NormalFormArgument],
+        plan: Plan<'_>,
+        depth: usize,
+        budget: &mut comptime_runtime::Budget,
+        bindings: &LocalValues,
+    ) -> Result<Vec<Term>, Failure> {
         budget.consume(arguments.len().saturating_add(bindings.len()))?;
         let schedule = observable_schedule(plan, arguments.len(), bindings, budget)?
             .ok_or(Failure::Unavailable)?;
