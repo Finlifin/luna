@@ -263,7 +263,7 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         checked: Option<n::Expr>,
     ) -> Result<n::Expr, Error> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
             self.native_unary_expression_inner(expr, expected, checked)
         })
     }
@@ -835,7 +835,7 @@ impl Checker<'_, '_> {
         left: n::Expr,
         right: n::Expr,
     ) -> Result<n::Expr, Error> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
             self.finish_comparison_expression_inner(expr, expected, left, right)
         })
     }
@@ -968,7 +968,7 @@ impl Checker<'_, '_> {
         expr: &Expr<'_>,
         expected: Option<&Term>,
     ) -> Result<n::Expr, Error> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
             self.concat_expression_inner(expr, expected)
         })
     }

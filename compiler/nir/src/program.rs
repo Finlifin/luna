@@ -4770,7 +4770,9 @@ impl Expr {
                     | ExprKind::EffectRequest { .. }
                     | ExprKind::BuildMetadata { .. }
             ) {
-                expr.rewrite_operation(rewriter)?;
+                stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
+                    expr.rewrite_operation(rewriter)
+                })?;
                 continue;
             }
             match &mut expr.kind {
@@ -5936,6 +5938,16 @@ impl Pattern {
     /// Carry the original subject domain through structural patterns. Only
     /// explicit field layouts are used; opaque nominal/normal heads stay opaque.
     fn rewrite_with_domain<R: Rewriter>(
+        &mut self,
+        rewriter: &mut R,
+        domain: Option<&Term>,
+    ) -> Result<(), R::Error> {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
+            self.rewrite_with_domain_inner(rewriter, domain)
+        })
+    }
+
+    fn rewrite_with_domain_inner<R: Rewriter>(
         &mut self,
         rewriter: &mut R,
         domain: Option<&Term>,

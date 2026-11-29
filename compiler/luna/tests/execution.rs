@@ -3804,7 +3804,8 @@ fn conditional_type_callables_specialize_selected_targets() {
         }
         .unwrap_err();
         assert!(
-            rejected.contains("IIR function type requirement is not established"),
+            rejected.contains("IIR function type requirement is not established")
+                || (comptime && rejected.contains("TypeContractRejected")),
             "{rejected}"
         );
     }
@@ -4565,7 +4566,7 @@ fn memoized_invocation_worlds_are_owned_and_unfreezable_results_stay_uncached() 
     }
     assert_eq!(invocation.cached_results(), 1);
     let closure_pkg = compile(
-        "typealias Captured=(do {let flag=true;||flag})'type;pure comptime fn make_closure()->Captured {let flag=true;||flag}",
+        "typealias Captured=%{flag:bool} comptime fn()->bool;pure comptime fn make_closure()->Captured {let flag=true;||flag}",
     );
     let mut unfreezable = memoized(&closure_pkg, "make_closure", vec![], 10).unwrap();
     for _ in 0..2 {

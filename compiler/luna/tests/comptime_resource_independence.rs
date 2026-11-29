@@ -54,13 +54,25 @@ fn keys_and_invocations_are_independent_of_partial_runtime_bindings() {
             )
             .is_err()
         );
-        // A non-Type result needs neither key protocols nor runtime resources.
+        // Parameterized cached invocations require source Eq/Hash rather than runtime resources;
+        // uncached invocations (`capacity == 0`) still run without key protocols.
+        assert!(
+            Invocation::prepare(
+                &package,
+                &resources,
+                entry("flip"),
+                vec![],
+                4,
+                Default::default(),
+            )
+            .is_err()
+        );
         let mut flip = Invocation::prepare(
             &package,
             &resources,
             entry("flip"),
             vec![],
-            4,
+            0,
             Default::default(),
         )
         .unwrap();
@@ -118,5 +130,26 @@ fn keys_and_invocations_are_independent_of_partial_runtime_bindings() {
             assert_eq!(result.reused, reused);
         }
         assert_eq!(select.cached_results(), 2);
+
+        let mut flip_cached = Invocation::prepare(
+            &package,
+            &items,
+            entry("flip"),
+            vec![],
+            4,
+            elaboration::ptc::Budget {
+                steps: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (value, reused) in [(false, false), (true, false), (false, true)] {
+            let result = flip_cached
+                .invoke(vec![Value::Bool(value)], &mut Context::new(1_000_000))
+                .unwrap();
+            assert_eq!(*result.value, Value::Bool(!value));
+            assert_eq!(result.reused, reused);
+        }
+        assert_eq!(flip_cached.cached_results(), 2);
     }
 }

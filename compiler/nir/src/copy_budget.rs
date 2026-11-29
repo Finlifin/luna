@@ -624,6 +624,22 @@ fn walk_node_terms<E: From<CopyBudgetExhausted>>(
         &std::collections::BTreeMap<crate::DeclarationId, usize>,
     ) -> Result<(), E>,
 ) -> Result<(), E> {
+    stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
+        walk_node_terms_inner(root, steps, walk, term)
+    })
+}
+
+fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
+    root: Node<'_>,
+    steps: &mut u64,
+    walk: Walk,
+    mut term: impl FnMut(
+        &Term,
+        usize,
+        &mut usize,
+        &std::collections::BTreeMap<crate::DeclarationId, usize>,
+    ) -> Result<(), E>,
+) -> Result<(), E> {
     fn charge_width(steps: &mut u64, width: usize) -> Result<(), CopyBudgetExhausted> {
         *steps = steps
             .checked_sub(width as u64)

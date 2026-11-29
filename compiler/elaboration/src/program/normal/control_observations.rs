@@ -12,7 +12,7 @@ impl Checker<'_, '_> {
         budget: &mut comptime_runtime::Budget,
         bindings: &BTreeMap<n::LocalId, std::sync::Arc<Term>>,
     ) -> Result<Term, Failure> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
             self.observe_normal_input_in_step(expr, depth, budget, bindings)
         })
     }

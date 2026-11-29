@@ -2146,6 +2146,53 @@ fn elaborate_candidate<'a, 'h>(
             checker.open_functions.remove(&owner);
         }
     }
+    if let Some(splice_id) = checker.protocols.splice {
+        let mut splice_owners = BTreeSet::new();
+        for implementation in &checker.checked_implementations {
+            if implementation.interface == Some(splice_id) {
+                for (_, body_id) in &implementation.methods {
+                    if let Some(owner) = checker.source_declarations.owner(*body_id) {
+                        splice_owners.insert(owner);
+                    }
+                }
+            }
+        }
+        for trait_def in checker.checked_traits.iter() {
+            if trait_def.declaration == splice_id {
+                for method in &trait_def.methods {
+                    if let Some(body_id) = method.default
+                        && let Some(owner) = checker.source_declarations.owner(body_id)
+                    {
+                        splice_owners.insert(owner);
+                    }
+                }
+            }
+        }
+        for &(owner, item, sig) in &functions {
+            if !splice_owners.contains(&owner)
+                || checker.open_functions.contains_key(&owner)
+                || checker.checked_runtime_functions.contains_key(&owner)
+                || checker.code_generators.contains_key(&owner)
+                || checker.pattern_generators.contains_key(&owner)
+                || checker.data_consumers.contains_key(&owner)
+                || matches!(item.kind, ItemKind::FnDeclaration(_))
+                || sig.modifiers.is_function_template
+                || sig.modifiers.is_comptime
+                || sig.modifiers.is_normal_form_head
+                || sig.modifiers.is_spec
+            {
+                continue;
+            }
+            let signature = checker.signatures[&owner].clone();
+            let function = checker.check_source_function(
+                owner,
+                signature,
+                function_bodies::SourceBody::Package,
+                item.span,
+            )?;
+            checker.checked_runtime_functions.insert(owner, function);
+        }
+    }
     for owner in checker
         .pattern_generators
         .keys()

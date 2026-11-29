@@ -8,7 +8,7 @@ pub(super) fn enter<'h, 'a: 'h, 'arena: 'h>(
     checker: &mut Checker<'a, 'arena>,
     request: Request<'h>,
 ) -> Result<Option<Child<'h>>, Error> {
-    stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+    stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
         enter_inner(frames, checker, request)
     })
 }

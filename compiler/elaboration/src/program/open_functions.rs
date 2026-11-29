@@ -2967,7 +2967,7 @@ impl Checker<'_, '_> {
         expected: Option<&D>,
         depth: usize,
     ) -> Result<D, Error> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
             self.describe_open_expression_step(expr, locals, returns, expected, depth)
         })
     }

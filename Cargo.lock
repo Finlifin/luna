@@ -568,6 +568,7 @@ version = "0.1.0"
 dependencies = [
  "comptime_runtime",
  "pattern_automata",
+ "stacker",
 ]
 
 [[package]]
@@ -617,6 +618,7 @@ dependencies = [
  "diagnostic",
  "lex",
  "rustc_span",
+ "stacker",
 ]
 
 [[package]]

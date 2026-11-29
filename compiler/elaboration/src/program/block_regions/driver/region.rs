@@ -31,7 +31,7 @@ pub(super) struct PendingChild<'h, R> {
 
 impl<'h, R> PendingChild<'h, R> {
     pub(super) fn check(self, checker: &mut Checker<'_, '_>) -> Region<'h, R> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.check_inner(checker))
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || self.check_inner(checker))
     }
 
     fn check_inner(mut self, checker: &mut Checker<'_, '_>) -> Region<'h, R> {
@@ -101,7 +101,7 @@ pub(super) struct PendingInvocation<'h, R: Root<'h>> {
 
 impl<'h, R: Root<'h>> PendingInvocation<'h, R> {
     pub(super) fn execute(self, checker: &mut Checker<'_, '_>) -> Region<'h, R> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.execute_inner(checker))
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || self.execute_inner(checker))
     }
 
     fn execute_inner(mut self, checker: &mut Checker<'_, '_>) -> Region<'h, R> {
@@ -278,7 +278,7 @@ impl<'h, R: Root<'h>> Region<'h, R> {
         self,
         checker: &mut Checker<'a, 'arena>,
     ) -> Result<Handoff<'h, R>, Error> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.advance_inner(checker))
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || self.advance_inner(checker))
     }
 
     fn advance_inner<'a: 'h, 'arena: 'h>(

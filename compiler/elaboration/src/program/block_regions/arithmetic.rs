@@ -33,7 +33,7 @@ pub(in crate::program) fn describe<'h>(
         usize,
     ) -> Result<n::Expr, Error>,
 ) -> Result<n::Expr, Error> {
-    stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+    stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
         let destination = Destination::ordinary(
             checker,
             OrdinaryTail {

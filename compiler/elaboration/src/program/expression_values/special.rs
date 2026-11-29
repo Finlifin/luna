@@ -26,7 +26,7 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         partial: Option<&crate::calls::CallableContext>,
     ) -> Result<Option<n::Expr>, Error> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+        stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
             self.special_value_expression_inner(expr, expected, partial)
         })
     }
