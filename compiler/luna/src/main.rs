@@ -56,8 +56,16 @@ fn main() -> ExitCode {
             let frontend::Artifact::Nir(package) = artifact else {
                 return Err("host pipeline requires NIR".into());
             };
+            let toolchain = luna::host::Toolchain {
+                optimization: optimization.unwrap_or_default(),
+                ..Default::default()
+            };
+            let emit_options = luna::host::HostEmitOptions::from_toolchain_and_modes(
+                &toolchain,
+                &bindings.build_modes,
+            );
             let ir = if discard_result {
-                luna::host::llvm_ir_discarding_result(
+                luna::host::llvm_ir_discarding_result_with_options(
                     &package,
                     None,
                     &entry,
@@ -67,6 +75,7 @@ fn main() -> ExitCode {
                         bindings.drop.ok_or("host Drop binding is missing")?,
                     ),
                     inline_functions,
+                    &emit_options,
                 )?
             } else if inline_functions
                 || protocols.is_some()
@@ -74,9 +83,9 @@ fn main() -> ExitCode {
                 || bindings.drop.is_some()
             {
                 let lower = if inline_functions {
-                    luna::host::llvm_ir_inlined_with_protocols
+                    luna::host::llvm_ir_inlined_with_protocols_and_options
                 } else {
-                    luna::host::llvm_ir_with_protocols
+                    luna::host::llvm_ir_with_protocols_and_options
                 };
                 lower(
                     &package,
@@ -84,13 +93,10 @@ fn main() -> ExitCode {
                     fuel,
                     bindings.copy.ok_or("host Copy binding is missing")?,
                     bindings.drop.ok_or("host Drop binding is missing")?,
+                    &emit_options,
                 )?
             } else {
-                luna::host::llvm_ir(&package, &entry, fuel)?
-            };
-            let toolchain = luna::host::Toolchain {
-                optimization: optimization.unwrap_or_default(),
-                ..Default::default()
+                luna::host::llvm_ir_with_options(&package, &entry, fuel, &emit_options)?
             };
             if matches!(
                 output_kind,

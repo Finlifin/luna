@@ -73,6 +73,7 @@ fn emit_synthetic_function(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_emitter<'a>(
     graph: &'a iir::Package,
     schedules: Option<&'a iir::cleanup::Schedule>,
@@ -85,6 +86,8 @@ fn make_emitter<'a>(
     attr_table: &'a mut attributes::AttributeTable,
     bitvec_cache: &'a mut bitvec_opt::SynthesisCache,
     target_triple: Option<&str>,
+    safety_contracts: Option<&'a nir::program::SafetyContracts>,
+    emit_assumes: bool,
     fuel: &'a mut usize,
 ) -> Emitter<'a> {
     Emitter {
@@ -123,6 +126,8 @@ fn make_emitter<'a>(
         text_constants,
         attr_table: Some(attr_table),
         bitvec_cache: Some(bitvec_cache),
+        safety_contracts,
+        emit_assumes,
         serial: 0,
         terminated: false,
         fuel,
@@ -143,6 +148,8 @@ pub(super) fn emit_dyn_vtables(
     bitvec_cache: &mut bitvec_opt::SynthesisCache,
     schedules: Option<&iir::cleanup::Schedule>,
     target_triple: Option<&str>,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    emit_options: &crate::host::HostEmitOptions,
     fuel: &mut usize,
 ) -> Result<(), String> {
     if graph.dyn_vtables.is_empty() {
@@ -183,6 +190,8 @@ pub(super) fn emit_dyn_vtables(
             attr_table,
             bitvec_cache,
             target_triple,
+            safety_contracts,
+            emit_options.emit_assumes_for_package(0),
             fuel,
         );
         if let Some(program) = cleanup_program
@@ -304,6 +313,8 @@ pub(super) fn emit_dyn_vtables(
                 attr_table,
                 bitvec_cache,
                 target_triple,
+                safety_contracts,
+                emit_options.emit_assumes_for_package(f.declaration.package),
                 fuel,
             );
 

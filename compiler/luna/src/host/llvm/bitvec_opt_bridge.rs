@@ -1772,6 +1772,8 @@ mod tests {
             text_constants,
             attr_table: None,
             bitvec_cache: Some(bitvec_cache),
+            safety_contracts: None,
+            emit_assumes: true,
             serial: 0,
             terminated: false,
             fuel,

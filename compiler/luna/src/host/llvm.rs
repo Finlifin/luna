@@ -1259,12 +1259,53 @@ struct Emitter<'a> {
     text_constants: &'a mut strings::TextConstants,
     attr_table: Option<&'a mut attributes::AttributeTable>,
     bitvec_cache: Option<&'a mut bitvec_opt::SynthesisCache>,
+    safety_contracts: Option<&'a nir::program::SafetyContracts>,
+    emit_assumes: bool,
     serial: usize,
     terminated: bool,
     fuel: &'a mut usize,
 }
 
 impl<'a> Emitter<'a> {
+    fn predicate_role(
+        &self,
+        source: nir::program::SourceRange,
+    ) -> Option<nir::program::PredicateRole> {
+        let contracts = self.safety_contracts?;
+        contracts.role(source).or_else(|| {
+            source
+                .original(&self.graph.expansion_sources)
+                .and_then(|original| contracts.role(original))
+        })
+    }
+
+    fn should_elide_assumes(&self, source: nir::program::SourceRange) -> bool {
+        !self.emit_assumes
+            && self.predicate_role(source) == Some(nir::program::PredicateRole::Assume)
+    }
+
+    fn is_elided_assumes_short_circuit_if(
+        &self,
+        expr: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+    ) -> bool {
+        if !self.should_elide_assumes(expr.source) {
+            return false;
+        }
+        if !matches!(then_branch.kind, K::Unit) {
+            return false;
+        }
+        matches!(
+            else_branch,
+            Some(else_expr)
+                if matches!(
+                    &else_expr.kind,
+                    K::CheckPredicate(inner)
+                        if matches!(inner.kind, K::Literal(Literal::Bool(false)))
+                )
+        )
+    }
     pub(super) fn current_instance(&self) -> Option<&'a iir::FunctionInstance> {
         let function = self.function?;
         self.graph
@@ -2231,6 +2272,9 @@ impl Emitter<'_> {
         else {
             unreachable!()
         };
+        if self.is_elided_assumes_short_circuit_if(expr, then_branch, else_branch.as_deref()) {
+            return Ok(Value::unit());
+        }
         let condition = self.expr(condition, depth)?;
         if self.terminated {
             Ok(Value::unit())
@@ -2991,6 +3035,11 @@ impl Emitter<'_> {
                 Ok(Value::unit())
             }
             K::RequirePredicate(e) | K::EnsurePredicate(e) | K::CheckPredicate(e) => {
+                if matches!(&expr.kind, K::CheckPredicate(_))
+                    && self.should_elide_assumes(expr.source)
+                {
+                    return Ok(Value::unit());
+                }
                 let condition = self.expr(e, depth)?;
                 if !self.terminated {
                     self.guard_with_diagnostic(
@@ -3910,7 +3959,7 @@ pub(super) fn emit_with_entry_mode(
     mode: EntryMode,
     attributes: &nir::program::DefinitionAttributes,
 ) -> Result<String, String> {
-    emit_with_entry_mode_for_target(
+    emit_with_entry_mode_and_contracts(
         graph,
         fuel,
         checked,
@@ -3920,11 +3969,67 @@ pub(super) fn emit_with_entry_mode(
         mode,
         attributes,
         None,
+        &crate::host::HostEmitOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_with_entry_mode_and_contracts(
+    graph: &iir::Package,
+    fuel: usize,
+    checked: bool,
+    schedule: Option<&iir::cleanup::Schedule>,
+    entry: Option<&iir::InstanceKey>,
+    dyn_cleanups: &[crate::cleanup::DynCleanup],
+    mode: EntryMode,
+    attributes: &nir::program::DefinitionAttributes,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    emit_options: &crate::host::HostEmitOptions,
+) -> Result<String, String> {
+    emit_with_entry_mode_for_target_and_contracts(
+        graph,
+        fuel,
+        checked,
+        schedule,
+        entry,
+        dyn_cleanups,
+        mode,
+        attributes,
+        None,
+        safety_contracts,
+        emit_options,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_with_entry_mode_for_target(
+    graph: &iir::Package,
+    fuel: usize,
+    checked: bool,
+    schedule: Option<&iir::cleanup::Schedule>,
+    entry: Option<&iir::InstanceKey>,
+    dyn_cleanups: &[crate::cleanup::DynCleanup],
+    mode: EntryMode,
+    attributes: &nir::program::DefinitionAttributes,
+    target_triple: Option<&str>,
+) -> Result<String, String> {
+    emit_with_entry_mode_for_target_and_contracts(
+        graph,
+        fuel,
+        checked,
+        schedule,
+        entry,
+        dyn_cleanups,
+        mode,
+        attributes,
+        target_triple,
+        None,
+        &crate::host::HostEmitOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_with_entry_mode_for_target_and_contracts(
     graph: &iir::Package,
     mut fuel: usize,
     checked: bool,
@@ -3934,6 +4039,8 @@ pub(super) fn emit_with_entry_mode_for_target(
     mode: EntryMode,
     attributes: &nir::program::DefinitionAttributes,
     target_triple: Option<&str>,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    emit_options: &crate::host::HostEmitOptions,
 ) -> Result<String, String> {
     if graph.roots.is_empty() {
         return Err("host pipeline requires one entry".into());
@@ -3956,13 +4063,14 @@ pub(super) fn emit_with_entry_mode_for_target(
     let mut closure_nodes = Vec::new();
     let mut template_identities = callables::TemplateIdentities::new(graph.templates.len());
     for instance in &graph.functions {
+        let owner_package = instance.function.declaration.package;
         nir::visit::expressions(&instance.function, &mut fuel, |expr, fuel| {
             template_identities.observe(graph, expr, fuel)?;
             if let K::Closure { .. } = &expr.kind {
                 let address = expr as *const Expr as usize;
                 if !lambdas.contains_key(&address) {
                     lambdas.insert(address, closure_nodes.len());
-                    closure_nodes.push(expr);
+                    closure_nodes.push((expr, owner_package));
                 }
             }
             Ok(())
@@ -3973,6 +4081,7 @@ pub(super) fn emit_with_entry_mode_for_target(
     let mut bodies = Vec::new();
     for (index, instance) in graph.functions.iter().enumerate() {
         let f = &instance.function;
+        let owner_package = f.declaration.package;
         bodies.push((
             format!("flurry_{index}"),
             &f.signature,
@@ -3981,6 +4090,7 @@ pub(super) fn emit_with_entry_mode_for_target(
             Some(f),
             None,
             None,
+            owner_package,
         ));
         if let Some(schedule) = schedule {
             let scopes = cleanup::schedules_for(schedule, &instance.key, &mut fuel)?;
@@ -3997,11 +4107,12 @@ pub(super) fn emit_with_entry_mode_for_target(
                     Some(f),
                     None,
                     Some(scope),
+                    owner_package,
                 ));
             }
         }
     }
-    for (index, node) in closure_nodes.into_iter().enumerate() {
+    for (index, (node, owner_package)) in closure_nodes.into_iter().enumerate() {
         let K::Closure {
             parameters, body, ..
         } = &node.kind
@@ -4016,6 +4127,7 @@ pub(super) fn emit_with_entry_mode_for_target(
             None,
             Some(node),
             None,
+            owner_package,
         ));
         if let Some(schedule) = schedule {
             for (scope_index, scope) in closures::schedules_for(graph, schedule, node, &mut fuel)? {
@@ -4027,6 +4139,7 @@ pub(super) fn emit_with_entry_mode_for_target(
                     None,
                     Some(node),
                     Some(scope),
+                    owner_package,
                 ));
             }
         }
@@ -4041,7 +4154,9 @@ pub(super) fn emit_with_entry_mode_for_target(
         effects: attributes::EmittedBodyEffects,
     }
     let mut emitted_bodies = Vec::with_capacity(bodies.len());
-    for (symbol, signature, bindings, body, metadata, closure, closure_scope) in bodies {
+    for (symbol, signature, bindings, body, metadata, closure, closure_scope, owner_package) in
+        bodies
+    {
         let Term::Function { parameters, result } = signature else {
             return Err("host function signature is not concrete".into());
         };
@@ -4117,6 +4232,8 @@ pub(super) fn emit_with_entry_mode_for_target(
             text_constants: &mut text_constants,
             attr_table: Some(&mut attr_table),
             bitvec_cache: Some(&mut bitvec_cache),
+            safety_contracts,
+            emit_assumes: emit_options.emit_assumes_for_package(owner_package),
             serial: 0,
             terminated: false,
             fuel: &mut fuel,
@@ -4412,6 +4529,8 @@ pub(super) fn emit_with_entry_mode_for_target(
         &mut bitvec_cache,
         schedule,
         resolved_target_triple.as_deref(),
+        safety_contracts,
+        emit_options,
         &mut fuel,
     )?;
     let attr_defs = attr_table.render_declarations();
@@ -5257,6 +5376,8 @@ mod layout_budget_tests {
                 text_constants,
                 attr_table: None,
                 bitvec_cache: None,
+                safety_contracts: None,
+                emit_assumes: true,
                 serial: 0,
                 terminated: false,
                 fuel,

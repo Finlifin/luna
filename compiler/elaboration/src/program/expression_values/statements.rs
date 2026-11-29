@@ -262,10 +262,10 @@ impl Checker<'_, '_> {
             }
             H::Assumes(condition) => {
                 let condition = self.with_program_predicate(|this| this.boolean_predicate(condition))?;
+                let at = source(expr.span);
                 if !self.program_predicate_shape(&condition, false, expr.span)? {
                     if self.program_predicate_shape(&condition, true, expr.span)? {
                         self.require_stable_predicate(&condition, expr.span)?;
-                        let at = source(expr.span);
                         let failure = Box::new(n::Expr {
                             source: at, ty: p(P::Void),
                             kind: K::CheckPredicate(Box::new(n::Expr {
@@ -273,6 +273,9 @@ impl Checker<'_, '_> {
                                 kind: K::Literal(n::Literal::Bool(false)),
                             })),
                         });
+                        self.safety_contracts
+                            .predicate_roles
+                            .insert(at, n::PredicateRole::Assume);
                         // Evaluate the decision once with normal short circuiting.
                         // The true branch retains its observed facts; the failed
                         // check makes the false branch unreachable. Keeping this
@@ -291,6 +294,9 @@ impl Checker<'_, '_> {
                         "assumes requires a supported effect-free program predicate; calls and type propositions need further contract elaboration",
                     ));
                 }
+                self.safety_contracts
+                    .predicate_roles
+                    .insert(at, n::PredicateRole::Assume);
                 (p(P::Void), K::CheckPredicate(Box::new(condition)))
             }
             H::Asserts(condition) | H::Invariant(condition) => {

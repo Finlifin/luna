@@ -291,6 +291,8 @@ fn handler_arm_cleanup_restores_suspended_storage_on_value_and_resume() {
             text_constants: &mut strings::TextConstants::default(),
             attr_table: None,
             bitvec_cache: None,
+            safety_contracts: None,
+            emit_assumes: true,
             serial: 0,
             terminated: false,
             fuel: &mut fuel,

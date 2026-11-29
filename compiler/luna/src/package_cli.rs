@@ -582,26 +582,26 @@ impl Request {
             return Err("--with-inputs cannot wrap a native binary artifact".into());
         }
         let (artifact, bindings) = self.compile_bound()?;
+        let Artifact::Nir(package) = artifact else {
+            return Err("action requires NIR".into());
+        };
         let identity = self
             .packages
             .iter()
             .find(|p| p.resolution_id == self.primary)
             .ok_or("primary source package is absent")?
             .identity;
-        let ir = Action::EmitHost {
-            assembly: false,
-            host_fma: host_fma.clone(),
-            host_sqrt: host_sqrt.clone(),
-            host_copysign: host_copysign.clone(),
-            host_intrinsics: host_intrinsics.clone(),
-            discard: *discard,
-            entry: entry.clone(),
-            fuel: *fuel,
-            inline: *inline,
-            optimization: None,
-            protocols: protocols.clone(),
-        }
-        .run(artifact, &bindings, identity)?;
+        let ir = Action::emit_raw_host_llvm(
+            &package,
+            identity,
+            &bindings,
+            *discard,
+            entry,
+            *fuel,
+            *inline,
+            protocols,
+            *optimization,
+        )?;
         crate::host::binary(
             &ir,
             &crate::host::Toolchain {
@@ -894,6 +894,54 @@ mod tests {
 }
 
 impl Action {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_raw_host_llvm(
+        package: &nir::program::Package,
+        identity: u64,
+        bindings: &elaboration::program::Protocols,
+        discard: bool,
+        entry: &str,
+        fuel: u64,
+        inline: bool,
+        protocols: &Option<(String, String)>,
+        optimization: Option<crate::host::OptimizationLevel>,
+    ) -> Result<String, String> {
+        let selected = if protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some()
+        {
+            Some((
+                bindings.copy.ok_or("host Copy binding is missing")?,
+                bindings.drop.ok_or("host Drop binding is missing")?,
+            ))
+        } else {
+            None
+        };
+        let emit_options = crate::host::HostEmitOptions {
+            optimization: optimization.unwrap_or_default(),
+            build_modes: bindings.build_modes.clone(),
+        };
+        if discard {
+            crate::host::llvm_ir_discarding_result_with_options(
+                package,
+                Some(identity),
+                entry,
+                fuel,
+                selected.ok_or("discard result requires Copy/Drop bindings")?,
+                inline,
+                &emit_options,
+            )
+        } else {
+            crate::host::llvm_ir_in_package_with_options(
+                package,
+                identity,
+                entry,
+                fuel,
+                selected,
+                inline,
+                &emit_options,
+            )
+        }
+    }
+
     /// Apply an action to checked IR and its resolved language-item bindings.
     /// Names are used only by frontend selectors, never re-resolved in NIR.
     pub fn run(
@@ -939,29 +987,17 @@ impl Action {
                 optimization,
                 protocols,
             } => {
-                let selected =
-                    if protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some() {
-                        Some((
-                            bindings.copy.ok_or("host Copy binding is missing")?,
-                            bindings.drop.ok_or("host Drop binding is missing")?,
-                        ))
-                    } else {
-                        None
-                    };
-                let ir = if *discard {
-                    crate::host::llvm_ir_discarding_result(
-                        &package,
-                        Some(identity),
-                        entry,
-                        *fuel,
-                        selected.ok_or("discard result requires Copy/Drop bindings")?,
-                        *inline,
-                    )?
-                } else {
-                    crate::host::llvm_ir_in_package(
-                        &package, identity, entry, *fuel, selected, *inline,
-                    )?
-                };
+                let ir = Self::emit_raw_host_llvm(
+                    &package,
+                    identity,
+                    bindings,
+                    *discard,
+                    entry,
+                    *fuel,
+                    *inline,
+                    protocols,
+                    *optimization,
+                )?;
                 if *assembly {
                     crate::host::Toolchain {
                         optimization: optimization.unwrap_or_default(),
@@ -999,12 +1035,17 @@ impl Action {
                     optimization: optimization.unwrap_or_default(),
                     ..Default::default()
                 };
-                let report = crate::testing::run_native_report_filtered_with_inlining_and_jobs(
+                let emit_options = crate::host::HostEmitOptions::from_toolchain_and_modes(
+                    &toolchain,
+                    &bindings.build_modes,
+                );
+                let report = crate::testing::run_native_report_filtered_with_options(
                     &package,
                     identity,
                     *fuel,
                     (protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some())
                         .then_some(bindings),
+                    &emit_options,
                     filter.as_deref(),
                     &toolchain,
                     *timeout,

@@ -204,11 +204,12 @@ pub(crate) fn synthesize_error_test_adapter(
 }
 
 /// Emit standalone LLVM IR for a `void` or `!E void` source test declaration.
-pub(crate) fn llvm_ir_test_declaration(
+pub(crate) fn llvm_ir_test_declaration_with_options(
     package: &Package,
     declaration: DeclarationId,
     fuel: u64,
     protocols: Option<(DeclarationId, DeclarationId)>,
+    emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     let function = package
         .functions
@@ -228,6 +229,7 @@ pub(crate) fn llvm_ir_test_declaration(
             fuel,
             protocols,
             llvm::EntryMode::TestVoid,
+            emit_options,
         ),
         Term::ErrorResult { result: ok, .. } if **ok == Term::Primitive(Primitive::Void) => {
             let mut owned = package.clone();
@@ -239,6 +241,7 @@ pub(crate) fn llvm_ir_test_declaration(
                 fuel,
                 protocols,
                 llvm::EntryMode::TestErrorTag { error_descriptions },
+                emit_options,
             )
         }
         _ => Err("test must return void or !E void".into()),

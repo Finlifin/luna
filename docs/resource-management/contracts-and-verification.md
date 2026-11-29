@@ -45,7 +45,14 @@ safe 自动算术限制在总次数不超过三次的多元多项式片段，并
 
 ### assumes 与运行检查
 
-assumes 提供当前位置需要的条件。若已经静态证明，编译器可以消除冗余检查；若静态未知且有合法判定器，编译器在依赖该条件的动作之前保留运行检查。
+assumes 提供当前位置需要的条件。无论在 debug 还是 release 构建中，编译器都会对 assumes 执行完整的静态检查——要求其为合法的无副作用程序谓词，并在静态控制流与资源分析中建立相应的事实。
+
+`assumes` 的运行时检查**仅存在于 debug 构建中**，在 release / 优化构建中会被省略（不生成运行时求值、分支或 trap）：
+
+- 若为包显式指定了构建模式（`--build-mode` / `--package-build-mode`），仅当模式为 `"debug"` 时保留 `assumes` 运行时检查；`"release"` 或其他非 `"debug"` 模式均省略。
+- 若未显式指定构建模式，未优化的 `-O0` 构建视为 debug 构建，保留 `assumes` 运行时检查；`-O1`、`-O2`、`-O3` 构建视为 release 构建，省略 `assumes` 运行时检查。
+- 在 debug 构建中，若条件已经静态证明，编译器仍可消除冗余检查；若静态未知且有合法判定器，编译器在依赖该条件的动作之前保留运行检查。
+- `asserts`、`requires`、`ensures` 与不变量等契约检查不属于 debug-only `assumes`，不因 release 构建模式而被省略。
 
 检查只能发布实际建立的事实。它不能创造所有权、恢复已移出的值，或使旧世代指针复活。失败路径不得继续使用成功事实；检查失败也不等于数学谓词为 false 的普通返回值。
 
@@ -165,7 +172,7 @@ fn increment_checked(value: u32) -> u32 {
 
 C/C++ 的运行时断言和库契约、Rust 的受检 API 与 unsafe 封装、Zig 的运行时安全检查，都是处理部分前提的实际手段；它们不与这里按状态版本交付事实、在 safe 与 verified 间传递证明依赖的完整协议一一对应。
 
-Flurry 的 assumes 在静态未知时依赖合法运行检查，不能照搬后端的无条件假设指令来实现它。[LLVM assume intrinsic](https://llvm.org/docs/LangRef.html#llvm-assume-intrinsic)
+Flurry 的 assumes 在 debug 构建且静态未知时依赖合法运行检查（在 release 构建中省略该运行检查），不能照搬后端的无条件假设指令来实现它。[LLVM assume intrinsic](https://llvm.org/docs/LangRef.html#llvm-assume-intrinsic)
 
 ## 运行时实现设计引导
 

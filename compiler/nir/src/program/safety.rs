@@ -26,9 +26,10 @@ impl fmt::Display for SafetyLevel {
     }
 }
 
-/// Role of a lowered `RequirePredicate` / `EnsurePredicate` obligation in NIR.
+/// Role of a lowered predicate check or obligation in NIR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PredicateRole {
+    Assume,
     Assert,
     Invariant,
     LoopDecreases,
@@ -37,6 +38,7 @@ pub enum PredicateRole {
 impl fmt::Display for PredicateRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Assume => "assume",
             Self::Assert => "assert",
             Self::Invariant => "invariant",
             Self::LoopDecreases => "loop-decreases",
@@ -45,7 +47,7 @@ impl fmt::Display for PredicateRole {
 }
 
 /// Package-wide safety tiers, `decreases` clauses, and statement-level
-/// verification predicate roles (`asserts`, `invariant`, `decreases`).
+/// verification predicate roles (`assumes`, `asserts`, `invariant`, `decreases`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SafetyContracts {
     pub levels: BTreeMap<DeclarationId, SafetyLevel>,

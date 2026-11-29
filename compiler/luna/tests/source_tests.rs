@@ -237,34 +237,48 @@ fn discovery_preserves_order_and_validates_metadata_without_execution() {
 #[test]
 fn native_source_tests_keep_identity_order_and_continue_after_traps() {
     let package = support::compile("test same {} test same {assumes false;} test same {}");
-    for optimization in [
-        luna::host::OptimizationLevel::O0,
-        luna::host::OptimizationLevel::O3,
+    for (optimization, build_mode, expect_trap) in [
+        (luna::host::OptimizationLevel::O0, None, true),
+        (luna::host::OptimizationLevel::O3, Some("debug"), true),
+        (luna::host::OptimizationLevel::O3, None, false),
+        (luna::host::OptimizationLevel::O0, Some("release"), false),
     ] {
         let toolchain = luna::host::Toolchain {
             optimization,
             ..Default::default()
         };
-        let report = luna::testing::run_native_report_filtered(
+        let mut emit_options = luna::host::HostEmitOptions::from_optimization(optimization);
+        if let Some(mode) = build_mode {
+            emit_options.build_modes.insert(0, mode.to_string());
+        }
+        let report = luna::testing::run_native_report_filtered_with_options(
             &package,
             0,
             100_000,
             None,
+            &emit_options,
             None,
             &toolchain,
             std::time::Duration::from_secs(2),
+            false,
+            1,
         )
         .unwrap();
         assert_eq!(report.results.len(), 3);
-        assert_eq!(report.failures(), 1, "{report}");
         assert!(report.results[0].failure.is_none());
-        assert!(
-            report.results[1]
-                .failure
-                .as_ref()
-                .unwrap()
-                .contains("native test failed")
-        );
+        if expect_trap {
+            assert_eq!(report.failures(), 1, "{report}");
+            assert!(
+                report.results[1]
+                    .failure
+                    .as_ref()
+                    .unwrap()
+                    .contains("native test failed")
+            );
+        } else {
+            assert_eq!(report.failures(), 0, "{report}");
+            assert!(report.results[1].failure.is_none(), "{report}");
+        }
         assert!(report.results[2].failure.is_none());
         assert_eq!(
             report
@@ -897,20 +911,25 @@ fn error_result_tests_run_drop_cleanup_on_returned_error_payloads() {
         );
     }
 
-    for optimization in [
-        luna::host::OptimizationLevel::O0,
-        luna::host::OptimizationLevel::O3,
+    for (optimization, debug_assumes) in [
+        (luna::host::OptimizationLevel::O0, true),
+        (luna::host::OptimizationLevel::O3, true),
+        (luna::host::OptimizationLevel::O3, false),
     ] {
         let toolchain = luna::host::Toolchain {
             optimization,
             ..Default::default()
         };
+        let mut build_protocols = protocols.clone();
+        if debug_assumes && optimization != luna::host::OptimizationLevel::O0 {
+            build_protocols.build_modes.insert(0, "debug".to_string());
+        }
         for inline in [false, true] {
             let report = luna::testing::run_native_report_filtered_with_inlining(
                 &package,
                 0,
                 100_000,
-                Some(&protocols),
+                Some(&build_protocols),
                 None,
                 &toolchain,
                 std::time::Duration::from_secs(5),
@@ -928,15 +947,27 @@ fn error_result_tests_run_drop_cleanup_on_returned_error_payloads() {
                 "{valid_err}"
             );
             let invalid_drop = report.results[2].failure.as_ref().unwrap();
-            // A predicate failure inside Drop traps rather than returning control
-            // to the interrupted cleanup caller (exit status 104 / 101).
-            assert!(
-                invalid_drop.contains("native test failed")
-                    && invalid_drop.contains("(runtime-check-failure")
-                    && !invalid_drop.contains("error-result")
-                    && !invalid_drop.contains("exit status: 104"),
-                "{invalid_drop}"
-            );
+            if debug_assumes {
+                // In debug builds, a predicate failure inside Drop traps rather
+                // than returning control to the interrupted cleanup caller (exit status 104 / 101).
+                assert!(
+                    invalid_drop.contains("native test failed")
+                        && invalid_drop.contains("(runtime-check-failure")
+                        && !invalid_drop.contains("error-result")
+                        && !invalid_drop.contains("exit status: 104"),
+                    "{invalid_drop}"
+                );
+            } else {
+                // In release builds, `assumes` inside Drop is omitted while the returned
+                // error payload still propagates cleanly.
+                assert!(
+                    invalid_drop.contains("exit status: 104")
+                        && invalid_drop.contains(
+                            r#"(test-failure (reason error-result) (branch (error 0)) (error-type (string \"OwnedErr\"))"#,
+                        ),
+                    "{invalid_drop}"
+                );
+            }
         }
     }
 }
@@ -986,41 +1017,50 @@ fn checked_native_void_test_reports_structured_failure_and_runs_drop_cleanup() {
         ..Default::default()
     };
 
-    for optimization in [
-        luna::host::OptimizationLevel::O0,
-        luna::host::OptimizationLevel::O3,
+    for (optimization, debug_assumes) in [
+        (luna::host::OptimizationLevel::O0, true),
+        (luna::host::OptimizationLevel::O3, true),
+        (luna::host::OptimizationLevel::O3, false),
     ] {
         let toolchain = luna::host::Toolchain {
             optimization,
             ..Default::default()
         };
+        let mut build_protocols = protocols.clone();
+        if debug_assumes && optimization != luna::host::OptimizationLevel::O0 {
+            build_protocols.build_modes.insert(0, "debug".to_string());
+        }
         for inline in [false, true] {
             let report = luna::testing::run_native_report_filtered_with_inlining(
                 &package,
                 0,
                 100_000,
-                Some(&protocols),
+                Some(&build_protocols),
                 None,
                 &toolchain,
                 std::time::Duration::from_secs(5),
                 inline,
             )
             .unwrap();
-            assert_eq!(report.failures(), 2, "{report}");
             assert!(report.results[0].failure.is_none(), "{report}");
-            let body_fail = report.results[1].failure.as_ref().unwrap();
-            assert!(
-                body_fail.contains("exit status: 101")
-                    && body_fail.contains("(runtime-check-failure")
-                    && body_fail.contains("(test-failure (reason runtime-failure))"),
-                "void_body_fail: {body_fail}"
-            );
-            let drop_fail = report.results[2].failure.as_ref().unwrap();
-            assert!(
-                drop_fail.contains("native test failed")
-                    && drop_fail.contains("(runtime-check-failure"),
-                "void_drop_fail: {drop_fail}"
-            );
+            if debug_assumes {
+                assert_eq!(report.failures(), 2, "{report}");
+                let body_fail = report.results[1].failure.as_ref().unwrap();
+                assert!(
+                    body_fail.contains("exit status: 101")
+                        && body_fail.contains("(runtime-check-failure")
+                        && body_fail.contains("(test-failure (reason runtime-failure))"),
+                    "void_body_fail: {body_fail}"
+                );
+                let drop_fail = report.results[2].failure.as_ref().unwrap();
+                assert!(
+                    drop_fail.contains("native test failed")
+                        && drop_fail.contains("(runtime-check-failure"),
+                    "void_drop_fail: {drop_fail}"
+                );
+            } else {
+                assert_eq!(report.failures(), 0, "{report}");
+            }
         }
     }
 }
@@ -1095,20 +1135,25 @@ fn test_template_instances_execute_natively_with_cleanup_contracts_and_filtering
         ]
     );
 
-    for optimization in [
-        luna::host::OptimizationLevel::O0,
-        luna::host::OptimizationLevel::O3,
+    for (optimization, debug_assumes) in [
+        (luna::host::OptimizationLevel::O0, true),
+        (luna::host::OptimizationLevel::O3, true),
+        (luna::host::OptimizationLevel::O3, false),
     ] {
         let toolchain = luna::host::Toolchain {
             optimization,
             ..Default::default()
         };
+        let mut build_protocols = protocols.clone();
+        if debug_assumes && optimization != luna::host::OptimizationLevel::O0 {
+            build_protocols.build_modes.insert(0, "debug".to_string());
+        }
         for inline in [false, true] {
             let filtered = luna::testing::run_native_report_filtered_with_inlining(
                 &package,
                 0,
                 100_000,
-                Some(&protocols),
+                Some(&build_protocols),
                 Some("templ_ok"),
                 &toolchain,
                 std::time::Duration::from_secs(5),
@@ -1122,7 +1167,7 @@ fn test_template_instances_execute_natively_with_cleanup_contracts_and_filtering
                 &package,
                 0,
                 100_000,
-                Some(&protocols),
+                Some(&build_protocols),
                 None,
                 &toolchain,
                 std::time::Duration::from_secs(5),
@@ -1130,21 +1175,25 @@ fn test_template_instances_execute_natively_with_cleanup_contracts_and_filtering
             )
             .unwrap();
             assert_eq!(report.results.len(), 3, "{report}");
-            assert_eq!(report.failures(), 2, "{report}");
             assert!(report.results[0].failure.is_none(), "{report}");
-            let drop_fail = report.results[1].failure.as_ref().unwrap();
-            assert!(
-                drop_fail.contains("native test failed")
-                    && drop_fail.contains("(runtime-check-failure"),
-                "templ_early_return_drop_fail: {drop_fail}"
-            );
-            let body_fail = report.results[2].failure.as_ref().unwrap();
-            assert!(
-                body_fail.contains("exit status: 101")
-                    && body_fail.contains("(runtime-check-failure")
-                    && body_fail.contains("(test-failure (reason runtime-failure))"),
-                "templ_body_fail: {body_fail}"
-            );
+            if debug_assumes {
+                assert_eq!(report.failures(), 2, "{report}");
+                let drop_fail = report.results[1].failure.as_ref().unwrap();
+                assert!(
+                    drop_fail.contains("native test failed")
+                        && drop_fail.contains("(runtime-check-failure"),
+                    "templ_early_return_drop_fail: {drop_fail}"
+                );
+                let body_fail = report.results[2].failure.as_ref().unwrap();
+                assert!(
+                    body_fail.contains("exit status: 101")
+                        && body_fail.contains("(runtime-check-failure")
+                        && body_fail.contains("(test-failure (reason runtime-failure))"),
+                    "templ_body_fail: {body_fail}"
+                );
+            } else {
+                assert_eq!(report.failures(), 0, "{report}");
+            }
         }
     }
 }

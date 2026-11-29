@@ -545,6 +545,39 @@ pub fn run_native_report_filtered_with_inlining_and_jobs(
     inline: bool,
     jobs: usize,
 ) -> Result<TestReport, String> {
+    let emit_options = crate::host::HostEmitOptions {
+        optimization: toolchain.optimization,
+        build_modes: protocols
+            .map(|protocols| protocols.build_modes.clone())
+            .unwrap_or_default(),
+    };
+    run_native_report_filtered_with_options(
+        package,
+        identity,
+        fuel,
+        protocols,
+        &emit_options,
+        filter,
+        toolchain,
+        timeout,
+        inline,
+        jobs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_report_filtered_with_options(
+    package: &Package,
+    identity: u64,
+    fuel: u64,
+    protocols: Option<&elaboration::program::Protocols>,
+    emit_options: &crate::host::HostEmitOptions,
+    filter: Option<&str>,
+    toolchain: &crate::host::Toolchain,
+    timeout: std::time::Duration,
+    inline: bool,
+    jobs: usize,
+) -> Result<TestReport, String> {
     if fuel == 0 {
         return Err("test fuel must be positive".into());
     }
@@ -592,11 +625,12 @@ pub fn run_native_report_filtered_with_inlining_and_jobs(
             };
             input
                 .and_then(|input| {
-                    crate::host::llvm_ir_test_declaration(
+                    crate::host::llvm_ir_test_declaration_with_options(
                         input,
                         function.declaration,
                         fuel,
                         selected,
+                        emit_options,
                     )
                 })
                 .and_then(|ir| toolchain.execute_test(&ir, timeout))

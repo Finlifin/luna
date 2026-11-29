@@ -5,18 +5,27 @@ pub mod intrinsic;
 mod llvm;
 mod test_entry;
 
-pub use discard::llvm_ir_discarding_result;
+pub use discard::{llvm_ir_discarding_result, llvm_ir_discarding_result_with_options};
 pub(crate) use test_entry::{
-    describe_error_branch, llvm_ir_test_declaration, synthesize_error_test_adapter,
+    describe_error_branch, llvm_ir_test_declaration_with_options, synthesize_error_test_adapter,
 };
 
 mod tools;
 
 use nir::program::Package;
-pub use tools::{OptimizationLevel, TargetLayout, Toolchain};
+pub use tools::{HostEmitOptions, OptimizationLevel, TargetLayout, Toolchain};
 
 pub fn llvm_ir(package: &Package, entry: &str, fuel: u64) -> Result<String, String> {
-    llvm_ir_selected(package, entry, fuel, None)
+    llvm_ir_with_options(package, entry, fuel, &HostEmitOptions::default())
+}
+
+pub fn llvm_ir_with_options(
+    package: &Package,
+    entry: &str,
+    fuel: u64,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
+    llvm_ir_selected(package, entry, fuel, None, emit_options)
 }
 
 /// Native emission after source protocol selection and full cleanup acquisition.
@@ -28,7 +37,25 @@ pub fn llvm_ir_with_protocols(
     copy: nir::DeclarationId,
     drop: nir::DeclarationId,
 ) -> Result<String, String> {
-    llvm_ir_selected(package, entry, fuel, Some((copy, drop)))
+    llvm_ir_with_protocols_and_options(
+        package,
+        entry,
+        fuel,
+        copy,
+        drop,
+        &HostEmitOptions::default(),
+    )
+}
+
+pub fn llvm_ir_with_protocols_and_options(
+    package: &Package,
+    entry: &str,
+    fuel: u64,
+    copy: nir::DeclarationId,
+    drop: nir::DeclarationId,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
+    llvm_ir_selected(package, entry, fuel, Some((copy, drop)), emit_options)
 }
 
 /// Expand eligible inline calls and handlers, then rebuild and validate all
@@ -40,9 +67,27 @@ pub fn llvm_ir_inlined_with_protocols(
     copy: nir::DeclarationId,
     drop: nir::DeclarationId,
 ) -> Result<String, String> {
+    llvm_ir_inlined_with_protocols_and_options(
+        package,
+        entry,
+        fuel,
+        copy,
+        drop,
+        &HostEmitOptions::default(),
+    )
+}
+
+pub fn llvm_ir_inlined_with_protocols_and_options(
+    package: &Package,
+    entry: &str,
+    fuel: u64,
+    copy: nir::DeclarationId,
+    drop: nir::DeclarationId,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
     let expanded = inline_package(package, fuel)?;
     let prepared = prepare_with_protocols(&expanded, entry, fuel, copy, drop)?;
-    llvm_ir_prepared(&prepared, fuel)
+    llvm_ir_prepared_with_options(&prepared, fuel, emit_options)
 }
 
 pub(crate) fn inline_package(package: &Package, fuel: u64) -> Result<Package, String> {
@@ -62,6 +107,26 @@ pub fn llvm_ir_in_package(
     protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
     inline: bool,
 ) -> Result<String, String> {
+    llvm_ir_in_package_with_options(
+        package,
+        identity,
+        entry,
+        fuel,
+        protocols,
+        inline,
+        &HostEmitOptions::default(),
+    )
+}
+
+pub fn llvm_ir_in_package_with_options(
+    package: &Package,
+    identity: u64,
+    entry: &str,
+    fuel: u64,
+    protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
+    inline: bool,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
     if inline && protocols.is_none() {
         return Err("host inlining requires Copy and Drop bindings".into());
     }
@@ -74,7 +139,7 @@ pub fn llvm_ir_in_package(
     };
     let (package, declaration) =
         crate::invocation::prepare_runtime_entry(package, entry, Some(identity), fuel)?;
-    llvm_ir_declaration(&package, declaration, fuel, protocols)
+    llvm_ir_declaration_with_options(&package, declaration, fuel, protocols, emit_options)
 }
 
 /// Immutable checked handoff between source preparation and host lowering.
@@ -82,6 +147,7 @@ pub fn llvm_ir_in_package(
 /// resource admission. Inspection uses the existing S-expression display.
 pub struct Prepared {
     attributes: nir::program::DefinitionAttributes,
+    safety_contracts: nir::program::SafetyContracts,
     executable: crate::cleanup::Executable,
 }
 
@@ -148,25 +214,35 @@ fn prepare_declaration_with_protocols(
     Ok(Prepared {
         executable,
         attributes: package.definition_attributes.clone(),
+        safety_contracts: package.safety_contracts.clone(),
     })
 }
 
 /// Lower exactly the graph/schedule pair produced by checked preparation.
 /// Preserve the schedule until admission; never discard Invoke responsibilities.
 pub fn llvm_ir_prepared(prepared: &Prepared, fuel: u64) -> Result<String, String> {
-    llvm_ir_prepared_with_entry_mode(prepared, fuel, llvm::EntryMode::Display)
+    llvm_ir_prepared_with_options(prepared, fuel, &HostEmitOptions::default())
+}
+
+pub fn llvm_ir_prepared_with_options(
+    prepared: &Prepared,
+    fuel: u64,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
+    llvm_ir_prepared_with_entry_mode(prepared, fuel, llvm::EntryMode::Display, emit_options)
 }
 
 fn llvm_ir_prepared_with_entry_mode(
     prepared: &Prepared,
     fuel: u64,
     mode: llvm::EntryMode,
+    emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     let executable = &prepared.executable;
     let mut steps = host_budget(fuel)?;
     executable.graph.validate(&mut steps)?;
     llvm::validate_cleanup(&executable.graph, &executable.schedule, &mut steps)?;
-    llvm::emit_with_entry_mode(
+    llvm::emit_with_entry_mode_and_contracts(
         &executable.graph,
         steps,
         true,
@@ -175,6 +251,8 @@ fn llvm_ir_prepared_with_entry_mode(
         &executable.dyn_cleanups,
         mode,
         &prepared.attributes,
+        Some(&prepared.safety_contracts),
+        emit_options,
     )
 }
 
@@ -191,14 +269,15 @@ fn llvm_ir_selected(
     entry: &str,
     fuel: u64,
     protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
+    emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     if let Some((copy, drop)) = protocols {
         let executable = prepare_with_protocols(package, entry, fuel, copy, drop)?;
-        return llvm_ir_prepared(&executable, fuel);
+        return llvm_ir_prepared_with_options(&executable, fuel, emit_options);
     }
     let (package, declaration) =
         crate::invocation::prepare_runtime_entry(package, entry, None, fuel)?;
-    llvm_ir_declaration(&package, declaration, fuel, None)
+    llvm_ir_declaration_with_options(&package, declaration, fuel, None, emit_options)
 }
 
 /// Internal identity entry used by source tests; test labels are not names.
@@ -208,12 +287,29 @@ pub(crate) fn llvm_ir_declaration(
     fuel: u64,
     protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
 ) -> Result<String, String> {
+    llvm_ir_declaration_with_options(
+        package,
+        declaration,
+        fuel,
+        protocols,
+        &HostEmitOptions::default(),
+    )
+}
+
+pub(crate) fn llvm_ir_declaration_with_options(
+    package: &Package,
+    declaration: nir::DeclarationId,
+    fuel: u64,
+    protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
     llvm_ir_declaration_with_entry_mode(
         package,
         declaration,
         fuel,
         protocols,
         llvm::EntryMode::Display,
+        emit_options,
     )
 }
 
@@ -223,10 +319,11 @@ fn llvm_ir_declaration_with_entry_mode(
     fuel: u64,
     protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
     mode: llvm::EntryMode,
+    emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     if let Some((copy, drop)) = protocols {
         let prepared = prepare_declaration_with_protocols(package, declaration, fuel, copy, drop)?;
-        return llvm_ir_prepared_with_entry_mode(&prepared, fuel, mode);
+        return llvm_ir_prepared_with_entry_mode(&prepared, fuel, mode, emit_options);
     }
     let steps = host_budget(fuel)?;
     let mut graph = elaboration::materialization::instantiate(
@@ -245,7 +342,7 @@ fn llvm_ir_declaration_with_entry_mode(
     graph.validate(&mut validation_steps)?;
     let mut cert_fuel = steps.max(250_000).min(2_000_000);
     elaboration::verification::behavior::certify_iir_package(&mut graph, None, &mut cert_fuel);
-    llvm::emit_with_entry_mode(
+    llvm::emit_with_entry_mode_and_contracts(
         &graph,
         steps,
         false,
@@ -254,6 +351,8 @@ fn llvm_ir_declaration_with_entry_mode(
         &[],
         mode,
         &package.definition_attributes,
+        Some(&package.safety_contracts),
+        emit_options,
     )
 }
 

@@ -13,6 +13,26 @@ pub fn llvm_ir_discarding_result(
     protocols: (DeclarationId, DeclarationId),
     inline: bool,
 ) -> Result<String, String> {
+    llvm_ir_discarding_result_with_options(
+        package,
+        identity,
+        entry,
+        fuel,
+        protocols,
+        inline,
+        &HostEmitOptions::default(),
+    )
+}
+
+pub fn llvm_ir_discarding_result_with_options(
+    package: &Package,
+    identity: Option<u64>,
+    entry: &str,
+    fuel: u64,
+    protocols: (DeclarationId, DeclarationId),
+    inline: bool,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
     let expanded;
     let package = if inline {
         expanded = inline_package(package, fuel)?;
@@ -107,5 +127,5 @@ pub fn llvm_ir_discarding_result(
     owned.functions.push(wrapper);
     let prepared =
         prepare_declaration_with_protocols(&owned, declaration, fuel, protocols.0, protocols.1)?;
-    llvm_ir_prepared_with_entry_mode(&prepared, fuel, llvm::EntryMode::Silent)
+    llvm_ir_prepared_with_entry_mode(&prepared, fuel, llvm::EntryMode::Silent, emit_options)
 }

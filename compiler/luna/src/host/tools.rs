@@ -25,6 +25,42 @@ impl OptimizationLevel {
     }
 }
 
+/// Controls debug-only `assumes` emission during native LLVM lowering.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostEmitOptions {
+    pub optimization: OptimizationLevel,
+    pub build_modes: std::collections::BTreeMap<u64, String>,
+}
+
+impl HostEmitOptions {
+    pub fn from_optimization(optimization: OptimizationLevel) -> Self {
+        Self {
+            optimization,
+            build_modes: Default::default(),
+        }
+    }
+
+    pub fn from_toolchain_and_modes(
+        toolchain: &Toolchain,
+        build_modes: &std::collections::BTreeMap<u64, String>,
+    ) -> Self {
+        Self {
+            optimization: toolchain.optimization,
+            build_modes: build_modes.clone(),
+        }
+    }
+
+    /// Resolve whether `assumes` runtime checks are emitted for `package_identity`:
+    /// explicit build mode `"debug"` enables them (`"release"` or any non-`"debug"`
+    /// mode disables them); otherwise `O0` enables them and `O1`/`O2`/`O3` omit them.
+    pub fn emit_assumes_for_package(&self, package_identity: u64) -> bool {
+        match self.build_modes.get(&package_identity) {
+            Some(mode) => mode == "debug",
+            None => self.optimization == OptimizationLevel::O0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Toolchain {
     pub llvm_config: PathBuf,

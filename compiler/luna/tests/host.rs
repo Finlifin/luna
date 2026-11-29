@@ -783,7 +783,10 @@ fn native_captured_lambda_checked_capture_transfer_executes() {
     let w = Work::new(&format!(
         "{RESOURCE_HEADER} struct Ticket {{}} impl Retire for Ticket {{fn drop(*self) {{}}}} fn run()->bool {{let ticket=Ticket {{}};let callback=|| {{ticket;true}};callback()}}"
     ));
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -798,6 +801,7 @@ fn native_captured_lambda_checked_capture_transfer_executes() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -1199,9 +1203,8 @@ fn optimization_levels_preserve_shipped_examples() {
 #[test]
 fn optimization_keeps_runtime_verification_traps() {
     for level in ["0", "1", "2", "3"] {
-        let w = Work::new(
-            "fn checked(value:bool)->bool {assumes value;value} fn run()->bool {checked(false)}",
-        );
+        let w =
+            Work::new("fn run(.value:bool=false)->bool where requires value {asserts value;value}");
         let result = w
             .command()
             .args([
@@ -1215,7 +1218,300 @@ fn optimization_keeps_runtime_verification_traps() {
             .output()
             .unwrap();
         success(&result);
-        assert!(!w.execute().status.success(), "level {level}");
+        assert!(
+            !w.execute().status.success(),
+            "requires/asserts level {level}"
+        );
+
+        let assumes_work = Work::new(
+            "fn checked(value:bool)->bool {assumes value;value} fn run()->bool {checked(false)}",
+        );
+        let debug_result = assumes_work
+            .command()
+            .args([
+                "--build",
+                "run",
+                "--opt-level",
+                level,
+                "--build-mode",
+                "debug",
+                "--output",
+                "native program",
+            ])
+            .output()
+            .unwrap();
+        success(&debug_result);
+        assert!(
+            !assumes_work.execute().status.success(),
+            "assumes debug level {level}"
+        );
+    }
+}
+
+#[test]
+fn assumes_runtime_checks_exist_only_in_debug_builds() {
+    let source = "pure fn ok(v:bool)->bool {v}
+        fn direct(.flag:bool=false)->bool {assumes flag; flag}
+        fn short_circuit(.a:bool=true, .b:bool=false)->bool {
+            assumes a and ok(b);
+            a and b
+        }
+        fn guarded_asserts()->bool {assumes false; asserts false; true}";
+    let w = Work::new(source);
+
+    // Release / optimized emission omits `assumes` checks completely (`!llvm.trap()`).
+    for (entry, extra_args) in [
+        ("direct", ["--opt-level", "3"].as_slice()),
+        ("short_circuit", ["--opt-level", "3"].as_slice()),
+        (
+            "direct",
+            ["--opt-level", "0", "--build-mode", "release"].as_slice(),
+        ),
+        (
+            "short_circuit",
+            ["--opt-level", "0", "--build-mode", "release"].as_slice(),
+        ),
+        (
+            "direct",
+            ["--opt-level", "0", "--build-mode", "custom"].as_slice(),
+        ),
+    ] {
+        let ir = w
+            .command()
+            .args(["--emit-llvm", entry])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        success(&ir);
+        let ir_text = String::from_utf8(ir.stdout).unwrap();
+        assert!(
+            !ir_text.contains("call void @llvm.trap()"),
+            "{entry} {extra_args:?} emitted unexpected @llvm.trap():\n{ir_text}"
+        );
+    }
+
+    // Debug emission keeps `assumes` checks (`@llvm.trap()`).
+    for (entry, extra_args) in [
+        ("direct", ["--opt-level", "0"].as_slice()),
+        ("short_circuit", ["--opt-level", "0"].as_slice()),
+        (
+            "direct",
+            ["--opt-level", "3", "--build-mode", "debug"].as_slice(),
+        ),
+        (
+            "short_circuit",
+            ["--opt-level", "3", "--build-mode", "debug"].as_slice(),
+        ),
+    ] {
+        let ir = w
+            .command()
+            .args(["--emit-llvm", entry])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        success(&ir);
+        let ir_text = String::from_utf8(ir.stdout).unwrap();
+        assert!(
+            ir_text.contains("call void @llvm.trap()"),
+            "{entry} {extra_args:?} omitted debug @llvm.trap():\n{ir_text}"
+        );
+    }
+
+    // `asserts` remains checked even in release builds (`--opt-level 3` and `--build-mode release`).
+    for extra_args in [
+        ["--opt-level", "3"].as_slice(),
+        ["--opt-level", "0", "--build-mode", "release"].as_slice(),
+    ] {
+        let ir = w
+            .command()
+            .args(["--emit-llvm", "guarded_asserts"])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        success(&ir);
+        let ir_text = String::from_utf8(ir.stdout).unwrap();
+        assert!(
+            ir_text.contains("call void @llvm.trap()"),
+            "asserts {extra_args:?} should retain @llvm.trap():\n{ir_text}"
+        );
+    }
+
+    // Runtime behavior for false `assumes`: debug traps, release does not trap.
+    let assumes_only = Work::new(
+        "pure fn ok(v:bool)->bool {v}
+         fn check_direct(v:bool)->bool {assumes v; v}
+         fn check_short(a:bool, b:bool)->bool {assumes a and ok(b); a and b}
+         fn run()->bool {check_direct(false) or check_short(true, false)}",
+    );
+    for (extra_args, expect_trap) in [
+        (["--opt-level", "0"].as_slice(), true),
+        (
+            ["--opt-level", "0", "--build-mode", "debug"].as_slice(),
+            true,
+        ),
+        (
+            ["--opt-level", "3", "--build-mode", "debug"].as_slice(),
+            true,
+        ),
+        (["--opt-level", "1"].as_slice(), false),
+        (["--opt-level", "2"].as_slice(), false),
+        (["--opt-level", "3"].as_slice(), false),
+        (
+            ["--opt-level", "0", "--build-mode", "release"].as_slice(),
+            false,
+        ),
+        (
+            ["--opt-level", "0", "--build-mode", "custom"].as_slice(),
+            false,
+        ),
+    ] {
+        let built = assumes_only
+            .command()
+            .args(["--build", "run", "--output", "native program"])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        success(&built);
+        let run = assumes_only.execute();
+        if expect_trap {
+            assert!(!run.status.success(), "{extra_args:?}: {run:?}");
+        } else {
+            success(&run);
+            assert_eq!(run.stdout, b"(bool false)\n", "{extra_args:?}");
+        }
+    }
+
+    // Valid `assumes`-guarded arithmetic compiles and executes cleanly in release builds,
+    // while `asserts` still traps when reached past omitted `assumes` in release.
+    let valid_release = Work::new(
+        "fn div_checked(n:.u32'builtin, d:.u32'builtin)->.u32'builtin {
+             assumes d != 0;
+             n / d
+         }
+         fn fail_asserts()->bool {
+             assumes false;
+             asserts false;
+             true
+         }
+         fn run_valid()->.u32'builtin {div_checked(84, 2)}
+         fn run_asserts_fail()->bool {fail_asserts()}",
+    );
+    for extra_args in [
+        ["--opt-level", "3"].as_slice(),
+        ["--opt-level", "0", "--build-mode", "release"].as_slice(),
+    ] {
+        let built = valid_release
+            .command()
+            .args(["--build", "run_valid", "--output", "native program"])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        success(&built);
+        let run = valid_release.execute();
+        success(&run);
+        assert_eq!(run.stdout, b"(unsigned-integer 42)\n", "{extra_args:?}");
+
+        let asserts_built = valid_release
+            .command()
+            .args(["--build", "run_asserts_fail", "--output", "native program"])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        success(&asserts_built);
+        assert!(
+            !valid_release.execute().status.success(),
+            "asserts must still trap in release {extra_args:?}"
+        );
+    }
+
+    // Static verification still rejects unproven arithmetic and impure predicates in release builds.
+    let unproven = Work::new("fn bad(n:.u32'builtin, d:.u32'builtin)->.u32'builtin {n / d}");
+    let unproven_out = unproven
+        .command()
+        .args([
+            "--build",
+            "bad",
+            "--opt-level",
+            "3",
+            "--build-mode",
+            "release",
+            "--output",
+            "native program",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unproven_out.status.success());
+
+    let impure = Work::new(
+        "var global:bool = true;
+         fn impure()->bool {global = false; true}
+         fn bad()->bool {assumes impure(); true}",
+    );
+    let impure_out = impure
+        .command()
+        .args([
+            "--build",
+            "bad",
+            "--opt-level",
+            "3",
+            "--build-mode",
+            "release",
+            "--output",
+            "native program",
+        ])
+        .output()
+        .unwrap();
+    assert!(!impure_out.status.success());
+
+    // Multi-package per-package build modes control `assumes` independently per owner package.
+    let multi = Work::new("fn run()->bool {dep.from_dep(false)}");
+    primitive_bindings::write_fixture(
+        multi.0.join("dep.fl"),
+        "pub fn from_dep(v:bool)->bool {assumes v; v}",
+    )
+    .unwrap();
+    for (dep_mode, expect_trap) in [("debug", true), ("release", false)] {
+        let built = Command::new(env!("CARGO_BIN_EXE_luna"))
+            .current_dir(&multi.0)
+            .args([
+                "--packages-v1",
+                "--package",
+                "1",
+                "701",
+                "app",
+                "source.fl",
+                "--package",
+                "2",
+                "901",
+                "dep",
+                "dep.fl",
+                "--dependency",
+                "1",
+                "dep",
+                "2",
+                "--primary",
+                "1",
+                "--build",
+                "run",
+                "--opt-level",
+                "3",
+                "--package-build-mode",
+                "701=release",
+                "--package-build-mode",
+                &format!("901={dep_mode}"),
+                "--output",
+                "native program",
+            ])
+            .output()
+            .unwrap();
+        success(&built);
+        let run = multi.execute();
+        if expect_trap {
+            assert!(!run.status.success(), "dep={dep_mode}: {run:?}");
+        } else {
+            success(&run);
+            assert_eq!(run.stdout, b"(bool false)\n");
+        }
     }
 }
 
@@ -2884,7 +3180,10 @@ fn native_predicate_failure_lowers_cleanup_before_propagation() {
             .any(|line| { line.contains("call void @flurry_") && line.contains("_scalar(ptr ") }),
         "the certified destructor must run before failure propagates:\n{failure_path}"
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -2899,6 +3198,7 @@ fn native_predicate_failure_lowers_cleanup_before_propagation() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3055,7 +3355,10 @@ fn native_variant_replacement_and_discard_preserve_cleanup_order() {
         panic!("{error}\n{prepared}");
     }
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3070,6 +3373,7 @@ fn native_variant_replacement_and_discard_preserve_cleanup_order() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3108,7 +3412,10 @@ fn native_sparse_variant_cleanup_selects_before_dropping() {
     let dump = prepared.to_string();
     assert!(dump.contains("cleanup-select"), "{dump}");
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3123,6 +3430,7 @@ fn native_sparse_variant_cleanup_selects_before_dropping() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3140,7 +3448,10 @@ fn native_nested_select_checks_outer_tag_before_payload() {
     let dump = prepared_host(&source).to_string();
     assert!(dump.contains("cleanup-select"), "{dump}");
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3155,6 +3466,7 @@ fn native_nested_select_checks_outer_tag_before_payload() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3175,7 +3487,10 @@ fn native_conditional_whole_move_drops_exactly_once() {
         panic!("{error}\n{dump}");
     }
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3190,6 +3505,7 @@ fn native_conditional_whole_move_drops_exactly_once() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3361,7 +3677,10 @@ fn native_let_else_retains_failed_subject_until_return_cleanup() {
         panic!("{error}\n{prepared}");
     }
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3376,6 +3695,7 @@ fn native_let_else_retains_failed_subject_until_return_cleanup() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3397,7 +3717,10 @@ fn native_or_pattern_tracks_actual_moved_field() {
         panic!("{error}\n{dump}");
     }
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3412,6 +3735,7 @@ fn native_or_pattern_tracks_actual_moved_field() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3441,7 +3765,10 @@ fn native_or_pattern_cleanup_uses_selected_binding_order() {
         panic!("{error}\n{dump}");
     }
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3456,6 +3783,7 @@ fn native_or_pattern_cleanup_uses_selected_binding_order() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3518,7 +3846,10 @@ fn native_nested_partial_construction_unwinds_inner_before_outer() {
         "{RESOURCE_HEADER} struct Watch {{target:*bool,value:bool}}impl Retire for Watch {{fn drop(*self) {{self.target.*.* = self.value.*;}}}}struct Inner {{first:Watch,last:bool}}struct Outer {{first:Watch,last:Inner}}fn consume(stop:bool,target:*bool) {{let value=Outer {{first:Watch {{target:target,value:false}},last:Inner {{first:Watch {{target:target,value:true}},last:do {{if stop {{return;}}false}}}}}};}}fn run()->bool {{var seen=true;consume(true,seen.ref);not seen}}"
     );
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3533,6 +3864,7 @@ fn native_nested_partial_construction_unwinds_inner_before_outer() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3630,7 +3962,10 @@ fn native_named_argument_unwind_uses_reverse_evaluation_order() {
         "{RESOURCE_HEADER} struct Watch {{target:*bool,value:bool}}impl Retire for Watch {{fn drop(*self) {{self.target.*.* = self.value.*;}}}}fn sink(target:*bool,.b:Watch=Watch {{target:target,value:true}},.a:Watch=Watch {{target:target,value:false}},.last:bool=false) {{}}fn consume(stop:bool,target:*bool) {{sink(target,.a=Watch {{target:target,value:false}},.b=Watch {{target:target,value:true}},.last=do {{if stop {{return;}}false}});}}fn run()->bool {{var seen=true;consume(true,seen.ref);let reversed=not seen;seen=false;consume(false,seen.ref);reversed and seen}}"
     );
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3645,6 +3980,7 @@ fn native_named_argument_unwind_uses_reverse_evaluation_order() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3822,7 +4158,10 @@ fn native_default_context_cleans_locals_and_delivers_owned_value() {
         panic!("{error}\n{dump}");
     }
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3837,6 +4176,7 @@ fn native_default_context_cleans_locals_and_delivers_owned_value() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3894,7 +4234,10 @@ fn native_staged_callable_identity_dispatch() {
             String::from_utf8_lossy(&ir.stdout).contains("icmp eq i64"),
             "staged identity dispatch must remain in emitted LLVM"
         );
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -3905,6 +4248,7 @@ fn native_staged_callable_identity_dispatch() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -3920,7 +4264,10 @@ fn native_staged_callable_preserves_selection_and_argument_effects() {
     let w = Work::new(include_str!(
         "../../../development/examples/host-staged-callback-order.fl"
     ));
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -3935,6 +4282,7 @@ fn native_staged_callable_preserves_selection_and_argument_effects() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -3999,7 +4347,10 @@ fn native_trait_callable_dispatch() {
             first.stdout, repeated.stdout,
             "callable identity numbering must be deterministic"
         );
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -4010,6 +4361,7 @@ fn native_trait_callable_dispatch() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -4042,7 +4394,10 @@ fn native_staged_trait_receiver_retains_resource_validation() {
     }
     assert!(preparations > 0);
     let w = Work::new(source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -4057,6 +4412,7 @@ fn native_staged_trait_receiver_retains_resource_validation() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -4087,7 +4443,10 @@ fn native_staged_trait_receiver_is_dropped_after_call() {
     let prepared = prepared_host(&source);
     assert!(prepared.to_string().contains("cleanup-invoke"));
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -4102,6 +4461,7 @@ fn native_staged_trait_receiver_is_dropped_after_call() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -4118,7 +4478,10 @@ fn native_mutable_staged_aliases_keep_unique_cleanup_boundaries() {
     let prepared = prepared_host(source);
     luna::host::llvm_ir_prepared(&prepared, 100_000).unwrap();
     let w = Work::new(source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -4133,6 +4496,7 @@ fn native_mutable_staged_aliases_keep_unique_cleanup_boundaries() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -4396,6 +4760,8 @@ fn native_source_test_packages_select_primary_identity() {
                 "--test-native",
                 "--opt-level",
                 "3",
+                "--build-mode",
+                "debug",
                 "--test-filter",
                 "shared",
             ])
@@ -4781,7 +5147,10 @@ fn native_checked_empty_lambda_parameter_drop_is_executed() {
         "{}",
         String::from_utf8_lossy(&reference.stderr)
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         let out = w
             .command()
             .args([
@@ -4796,6 +5165,7 @@ fn native_checked_empty_lambda_parameter_drop_is_executed() {
                 "--output",
                 "native program",
             ])
+            .args(mode_args)
             .output()
             .unwrap();
         success(&out);
@@ -5006,7 +5376,10 @@ fn native_generic_closure_instances_preserve_distinct_owned_cleanup() {
         if expected {
             assert_eq!(reference.stdout, b"(bool true)\n");
         }
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             let out = w
                 .command()
                 .args([
@@ -5021,6 +5394,7 @@ fn native_generic_closure_instances_preserve_distinct_owned_cleanup() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap();
             success(&out);
@@ -5124,7 +5498,10 @@ fn native_checked_closure_nested_named_parameter_cleanup_is_executed() {
         "{}",
         String::from_utf8_lossy(&reference.stderr)
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         let out = w
             .command()
             .args([
@@ -5139,6 +5516,7 @@ fn native_checked_closure_nested_named_parameter_cleanup_is_executed() {
                 "--output",
                 "native program",
             ])
+            .args(mode_args)
             .output()
             .unwrap();
         success(&out);
@@ -5166,7 +5544,10 @@ fn native_checked_nested_closure_transfers_capture() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -5181,6 +5562,7 @@ fn native_checked_nested_closure_transfers_capture() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -5925,7 +6307,10 @@ entry:
         } else {
             vec![(second, second + 5)]
         };
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -5940,6 +6325,7 @@ entry:
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -6233,7 +6619,10 @@ fn native_checked_direct_handler_cleanup_matches_reference() {
                 success(&reference);
                 assert_eq!(reference.stdout, b"(bool true)\n", "{body}");
             }
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 let out = w
                     .command()
                     .args([
@@ -6248,6 +6637,7 @@ fn native_checked_direct_handler_cleanup_matches_reference() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap();
                 success(&out);
@@ -6345,7 +6735,10 @@ fn native_handler_stable_capture_arithmetic_survives_repeated_requests() {
         let reference = w.command().args(["--interpret", "run"]).output().unwrap();
         success(&reference);
         assert_eq!(reference.stdout, b"(unsigned-integer 42)\n");
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -6356,6 +6749,7 @@ fn native_handler_stable_capture_arithmetic_survives_repeated_requests() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -7178,7 +7572,10 @@ fn native_source_tests_inline_effects_with_cleanup_and_continue_after_failure() 
     assert!(
         String::from_utf8_lossy(&empty.stdout).contains("(count 0) (failures 0) (filtered-out 3)")
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         let out = w
             .command()
             .args([
@@ -7193,6 +7590,7 @@ fn native_source_tests_inline_effects_with_cleanup_and_continue_after_failure() 
                 "--output",
                 "report",
             ])
+            .args(mode_args)
             .output()
             .unwrap();
         assert!(!out.status.success());
@@ -7213,6 +7611,7 @@ fn native_source_tests_inline_effects_with_cleanup_and_continue_after_failure() 
                 "--test-filter",
                 "first",
             ])
+            .args(mode_args)
             .output()
             .unwrap();
         success(&filtered);
@@ -7278,6 +7677,11 @@ fn native_never_return_channels_preserve_control_flow() {
             let w = Work::new(
                 "trait Duplicate {}trait Retire {fn drop(*self);}impl Duplicate for bool {}fn stop()->.NoReturn'builtin {assumes false;while true {}}fn run()->bool {stop()}",
             );
+            let mode_args: &[&str] = if level == "3" {
+                &["--build-mode", "debug"]
+            } else {
+                &[]
+            };
             success(
                 &w.command()
                     .args([
@@ -7292,6 +7696,7 @@ fn native_never_return_channels_preserve_control_flow() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -7368,7 +7773,10 @@ fn native_product_entry_rejects_owned_nominal_results_without_losing_artifacts()
 
 #[test]
 fn native_product_entry_checks_failure_before_display() {
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         for failed in [false, true] {
             let source = format!(
                 "pure comptime fn Elements<T>->.Type'builtin {{T}}pure comptime fn Tuple<...Es:Elements<.Type'builtin>>->.Type'builtin {{bool}}trait Duplicate {{}}trait Retire {{fn drop(*self);}}impl Duplicate for bool {{}}fn run()->Tuple<bool,.void'builtin> {{assumes {}; (true,())}}",
@@ -7393,6 +7801,7 @@ fn native_product_entry_checks_failure_before_display() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -7410,7 +7819,10 @@ fn native_product_entry_checks_failure_before_display() {
 
 #[test]
 fn native_discard_result_retires_owned_entry_values() {
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         for valid in [true, false] {
             let source = format!(
                 "trait Duplicate {{}}trait Retire {{fn drop(*self);}}impl Duplicate for bool {{}}struct Watch {{valid:bool}}impl Retire for Watch {{fn drop(*self) {{assumes self.valid.*;self.valid.* = false;}}}}fn run(.valid:bool={valid})->Watch {{Watch {{valid:valid}}}}"
@@ -7431,6 +7843,7 @@ fn native_discard_result_retires_owned_entry_values() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -7930,7 +8343,10 @@ fn native_unsafe_function_calls_require_and_preserve_lexical_boundary() {
         "unsafe fn raw(value:bool)->bool {value}fn invoke(callback:unsafe fn(bool)->bool)->bool {unsafe {callback(true)}}fn run()->bool {invoke(raw)}",
     ] {
         let w = Work::new(functions);
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -7941,6 +8357,7 @@ fn native_unsafe_function_calls_require_and_preserve_lexical_boundary() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -8196,7 +8613,10 @@ fn native_trait_aggregate_result_preserves_nested_generic_pointer_fields() {
             let result=original.as(Snapshot).snapshot();result.view.pointer.* = true;original.view.pointer.* and flag}}"
     );
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -8211,6 +8631,7 @@ fn native_trait_aggregate_result_preserves_nested_generic_pointer_fields() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -8481,7 +8902,10 @@ fn native_temporary_closure_reinitializes_capture_state_each_iteration() {
         )
         .replace("count == 2", "count == 6");
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -8496,6 +8920,7 @@ fn native_temporary_closure_reinitializes_capture_state_each_iteration() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -10445,7 +10870,10 @@ fn emit_object_packages_preserve_discarded_result_cleanup_and_failure() {
             fn run(.valid:bool={valid})->Watch {{Watch {{valid:valid}}}}"
         );
         let w = Work::new(&source);
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             let out = Command::new(env!("CARGO_BIN_EXE_luna"))
                 .current_dir(&w.0)
                 .args([
@@ -10470,6 +10898,7 @@ fn emit_object_packages_preserve_discarded_result_cleanup_and_failure() {
                     "--output",
                     "module.o",
                 ])
+                .args(mode_args)
                 .env("LUNA_CC", w.0.join("missing-linker"))
                 .output()
                 .unwrap();
@@ -10773,7 +11202,10 @@ fn native_direct_passing_routes_branches_and_overrides() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -10788,6 +11220,7 @@ fn native_direct_passing_routes_branches_and_overrides() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -10850,7 +11283,10 @@ fn native_direct_passing_indirect_abi_with_resource_admission() {
         .unwrap();
     success(&checked_reference);
     assert_eq!(checked_reference.stdout, reference.stdout);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -10865,6 +11301,7 @@ fn native_direct_passing_indirect_abi_with_resource_admission() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -10903,7 +11340,10 @@ fn native_direct_passing_calls_keep_owned_parameter_cleanup() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -10918,6 +11358,7 @@ fn native_direct_passing_calls_keep_owned_parameter_cleanup() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -10982,7 +11423,10 @@ fn native_direct_passing_machine_parameters_keep_wide_float_and_void_layouts() {
         text.contains("i128 %arg0, i128 %effect1, double %effect2"),
         "{text}"
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -10997,6 +11441,7 @@ fn native_direct_passing_machine_parameters_keep_wide_float_and_void_layouts() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11038,7 +11483,10 @@ fn native_direct_passing_closure_environment_and_parameters_remain_distinct() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11053,6 +11501,7 @@ fn native_direct_passing_closure_environment_and_parameters_remain_distinct() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11094,7 +11543,10 @@ fn native_direct_passing_generic_operation_instances_keep_abi_identity() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11109,6 +11561,7 @@ fn native_direct_passing_generic_operation_instances_keep_abi_identity() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11152,7 +11605,10 @@ fn native_direct_passing_owned_closure_cleans_invoked_and_uninvoked_captures() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11167,6 +11623,7 @@ fn native_direct_passing_owned_closure_cleans_invoked_and_uninvoked_captures() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11297,7 +11754,10 @@ fn native_direct_passing_copy_aggregate_crosses_calls_and_overrides() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11312,6 +11772,7 @@ fn native_direct_passing_copy_aggregate_crosses_calls_and_overrides() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11378,7 +11839,10 @@ fn native_direct_passing_copy_enum_preserves_variants_and_payloads() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11393,6 +11857,7 @@ fn native_direct_passing_copy_enum_preserves_variants_and_payloads() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11437,7 +11902,10 @@ fn native_direct_passing_copy_newtypes_preserve_nominal_delivery() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11452,6 +11920,7 @@ fn native_direct_passing_copy_newtypes_preserve_nominal_delivery() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11510,7 +11979,10 @@ fn native_direct_passing_generic_aggregates_keep_identity_through_higher_order_c
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11525,6 +11997,7 @@ fn native_direct_passing_generic_aggregates_keep_identity_through_higher_order_c
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11574,7 +12047,10 @@ fn native_direct_passing_error_results_preserve_success_and_error_payloads() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11589,6 +12065,7 @@ fn native_direct_passing_error_results_preserve_success_and_error_payloads() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11662,7 +12139,10 @@ fn native_cross_function_direct_handlers_preserve_outer_entries_and_fallback() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11677,6 +12157,7 @@ fn native_cross_function_direct_handlers_preserve_outer_entries_and_fallback() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11705,7 +12186,10 @@ fn native_cross_function_direct_handlers_share_captures_and_clean_each_resume() 
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11720,6 +12204,7 @@ fn native_cross_function_direct_handlers_share_captures_and_clean_each_resume() 
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11752,7 +12237,10 @@ fn native_cross_function_direct_handlers_preserve_void_and_wide_arguments() {
             result==value
         }",
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11767,6 +12255,7 @@ fn native_cross_function_direct_handlers_preserve_void_and_wide_arguments() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11813,7 +12302,10 @@ fn native_cross_function_direct_handler_local_loops_clean_break_and_continue() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11828,6 +12320,7 @@ fn native_cross_function_direct_handler_local_loops_clean_break_and_continue() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -11867,7 +12360,10 @@ fn native_cross_function_direct_handler_closure_return_keeps_its_own_boundary() 
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -11882,6 +12378,7 @@ fn native_cross_function_direct_handler_closure_return_keeps_its_own_boundary() 
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12027,7 +12524,10 @@ fn native_cross_function_direct_handlers_keep_aggregate_pointer_provenance() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12042,6 +12542,7 @@ fn native_cross_function_direct_handlers_keep_aggregate_pointer_provenance() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12179,7 +12680,10 @@ fn native_cross_function_direct_return_preserves_destination_type_and_cleanup_or
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12194,6 +12698,7 @@ fn native_cross_function_direct_return_preserves_destination_type_and_cleanup_or
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12228,7 +12733,10 @@ fn native_cross_function_direct_return_checks_only_destination_postconditions() 
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12243,6 +12751,7 @@ fn native_cross_function_direct_return_checks_only_destination_postconditions() 
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12264,7 +12773,10 @@ fn native_cross_function_direct_returns_select_recursive_installation_instances(
         }
         fn run()->bool {not install(true)}",
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12279,6 +12791,7 @@ fn native_cross_function_direct_returns_select_recursive_installation_instances(
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12318,7 +12831,10 @@ fn native_cross_function_direct_return_transfers_owned_result_to_caller() {
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
     let source = fs::read_to_string(w.0.join("source.fl")).unwrap();
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12333,6 +12849,7 @@ fn native_cross_function_direct_return_transfers_owned_result_to_caller() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12345,7 +12862,10 @@ fn native_cross_function_direct_return_transfers_owned_result_to_caller() {
         source.replace("make(true)", "make(false)"),
     )
     .unwrap();
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12360,6 +12880,7 @@ fn native_cross_function_direct_return_transfers_owned_result_to_caller() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12470,7 +12991,10 @@ fn native_cross_function_direct_loop_exits_clean_each_iteration() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12485,6 +13009,7 @@ fn native_cross_function_direct_loop_exits_clean_each_iteration() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12530,7 +13055,10 @@ fn native_cross_function_direct_loop_exits_target_an_enclosing_handler_loop() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12545,6 +13073,7 @@ fn native_cross_function_direct_loop_exits_target_an_enclosing_handler_loop() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12598,7 +13127,10 @@ fn native_cross_function_direct_loop_exits_unwind_lexical_handler_frames() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12613,6 +13145,7 @@ fn native_cross_function_direct_loop_exits_unwind_lexical_handler_frames() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12837,7 +13370,10 @@ fn native_direct_return_destination_belongs_to_the_installing_closure() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12852,6 +13388,7 @@ fn native_direct_return_destination_belongs_to_the_installing_closure() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12897,7 +13434,10 @@ fn native_direct_loop_destination_belongs_to_the_installing_closure() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12912,6 +13452,7 @@ fn native_direct_loop_destination_belongs_to_the_installing_closure() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -12952,7 +13493,10 @@ fn native_direct_nonlocal_error_return_keeps_error_result_abi() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -12967,6 +13511,7 @@ fn native_direct_nonlocal_error_return_keeps_error_result_abi() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13088,7 +13633,10 @@ fn native_cross_function_direct_error_return_transfers_owned_payload_through_emb
                 if passes {
                     assert_eq!(reference.stdout, b"(bool true)\n");
                 }
-                for level in ["0", "3"] {
+                for (level, mode_args) in [
+                    ("0", [].as_slice()),
+                    ("3", ["--build-mode", "debug"].as_slice()),
+                ] {
                     success(
                         &w.command()
                             .args([
@@ -13103,6 +13651,7 @@ fn native_cross_function_direct_error_return_transfers_owned_payload_through_emb
                                 "--output",
                                 "native program",
                             ])
+                            .args(mode_args)
                             .output()
                             .unwrap(),
                     );
@@ -13147,7 +13696,10 @@ fn native_direct_handler_borrows_caller_parameter_storage() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13162,6 +13714,7 @@ fn native_direct_handler_borrows_caller_parameter_storage() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13190,7 +13743,10 @@ fn native_direct_handler_returns_installer_pointer_provenance() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13205,6 +13761,7 @@ fn native_direct_handler_returns_installer_pointer_provenance() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13241,7 +13798,10 @@ fn native_direct_handler_returns_owned_pointer_payload() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13256,6 +13816,7 @@ fn native_direct_handler_returns_owned_pointer_payload() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13333,7 +13894,10 @@ fn native_direct_handler_returns_joined_pointer_provenance() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13348,6 +13912,7 @@ fn native_direct_handler_returns_joined_pointer_provenance() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13390,7 +13955,10 @@ fn native_direct_handler_returns_pointer_through_nested_installations() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13405,6 +13973,7 @@ fn native_direct_handler_returns_pointer_through_nested_installations() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13446,7 +14015,10 @@ fn native_direct_handler_conditional_pointer_return_keeps_absent_payload_absent(
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13461,6 +14033,7 @@ fn native_direct_handler_conditional_pointer_return_keeps_absent_payload_absent(
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13512,7 +14085,10 @@ fn native_direct_handler_return_variant_only_drops_its_selected_pointer_target()
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13527,6 +14103,7 @@ fn native_direct_handler_return_variant_only_drops_its_selected_pointer_target()
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -13568,7 +14145,10 @@ fn native_generic_closure_pointer_payload_cleanup_observes_indirect_slots() {
         if valid {
             assert_eq!(reference.stdout, b"(bool true)\n");
         }
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             let out = w
                 .command()
                 .args([
@@ -13583,6 +14163,7 @@ fn native_generic_closure_pointer_payload_cleanup_observes_indirect_slots() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap();
             success(&out);
@@ -13615,7 +14196,10 @@ fn native_pointer_then_patterns_preserve_indirect_targets() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -13630,6 +14214,7 @@ fn native_pointer_then_patterns_preserve_indirect_targets() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -14101,12 +14686,16 @@ fn checked_ordered_effect_cleanup_with_counter(
                     String::from_utf8_lossy(&reference.stderr).contains("ProgramContractRejected")
                 );
             }
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 success(
                     &w.command()
                         .args(["--build", "run"])
                         .args(protocols)
                         .args(["--opt-level", level, "--output", "native program"])
+                        .args(mode_args)
                         .output()
                         .unwrap(),
                 );
@@ -14255,7 +14844,10 @@ fn native_nested_and_empty_anonymous_records_match_reference_display() {
         let w = Work::new(&source);
         let reference = w.command().args(["--interpret", "run"]).output().unwrap();
         success(&reference);
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -14266,6 +14858,7 @@ fn native_nested_and_empty_anonymous_records_match_reference_display() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -14457,7 +15050,10 @@ fn native_contract_diagnostics_locate_original_predicates() {
         let w = Work::new(source);
         let start = source.find(needle).unwrap() + needle.find(' ').unwrap() + 1;
         let end = source.find(needle).unwrap() + needle.len();
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -14468,6 +15064,7 @@ fn native_contract_diagnostics_locate_original_predicates() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -14494,7 +15091,10 @@ fn native_inlined_predicate_diagnostic_recovers_source_provenance() {
     );
     let start = source.find("assumes flag;").unwrap() + "assumes ".len();
     let w = Work::new(&source);
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -14510,6 +15110,7 @@ fn native_inlined_predicate_diagnostic_recovers_source_provenance() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -14572,7 +15173,10 @@ fn native_scalar_newtype_entry_requires_ownership_adapter() {
                 b"previous executable"
             );
         }
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             for valid in [false, true] {
                 primitive_bindings::write_fixture(
                     w.0.join("source.fl"),
@@ -14594,6 +15198,7 @@ fn native_scalar_newtype_entry_requires_ownership_adapter() {
                             "--output",
                             "native program",
                         ])
+                        .args(mode_args)
                         .output()
                         .unwrap(),
                 );
@@ -14657,7 +15262,10 @@ fn native_discard_entry_selects_only_the_live_owned_error_payload() {
                     "{}",
                     String::from_utf8_lossy(&reference.stderr)
                 );
-                for level in ["0", "3"] {
+                for (level, mode_args) in [
+                    ("0", [].as_slice()),
+                    ("3", ["--build-mode", "debug"].as_slice()),
+                ] {
                     success(
                         &w.command()
                             .args([
@@ -14673,6 +15281,7 @@ fn native_discard_entry_selects_only_the_live_owned_error_payload() {
                                 "--output",
                                 "native program",
                             ])
+                            .args(mode_args)
                             .output()
                             .unwrap(),
                     );
@@ -14991,7 +15600,10 @@ fn native_intrinsic_predicates_preserve_runtime_failure() {
             )
         };
         let w = Work::new(&source);
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -15008,6 +15620,7 @@ fn native_intrinsic_predicates_preserve_runtime_failure() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -15622,7 +16235,10 @@ fn native_float_classification_predicates_check_runtime_values_and_evaluate_once
                     }}
                     fn run()->bool {{var value:F=0.0;value'bitvec[0..{width}]={bits};let observed=once(value);check(value);observed == {expected}}}");
                 let w = Work::new(&source);
-                for level in ["0", "3"] {
+                for (level, mode_args) in [
+                    ("0", [].as_slice()),
+                    ("3", ["--build-mode", "debug"].as_slice()),
+                ] {
                     success(
                         &w.command()
                             .args([
@@ -15639,6 +16255,7 @@ fn native_float_classification_predicates_check_runtime_values_and_evaluate_once
                                 "--output",
                                 "native program",
                             ])
+                            .args(mode_args)
                             .output()
                             .unwrap(),
                     );
@@ -16352,12 +16969,16 @@ fn native_integer_minmax_relations_survive_calls_and_source_writes() {
                 "wrong(10,20)"
             };
             let w = Work::new(&format!("{header}{body}fn run()->bool {{{run}}}"));
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 fs::write(w.0.join("native program"), b"previous").unwrap();
                 let output = w
                     .command()
                     .args(args)
                     .args(["--opt-level", level])
+                    .args(mode_args)
                     .output()
                     .unwrap();
                 // assumes is a runtime check, so use postconditions for static
@@ -16454,7 +17075,10 @@ fn integer_minmax_choice_rejects_false_contracts_and_stale_inputs() {
             ),
         ] {
             let w = Work::new(&format!("{header}{body}fn run()->bool {{{entry}}}"));
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 fs::write(w.0.join("native program"), b"previous").unwrap();
                 let output = w
                     .command()
@@ -16474,6 +17098,7 @@ fn integer_minmax_choice_rejects_false_contracts_and_stale_inputs() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap();
                 if entry == "true" {
@@ -16557,7 +17182,10 @@ fn recursive_data_cleanup_uses_logical_subject_layouts() {
         }
     "#,
     );
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -16572,6 +17200,7 @@ fn recursive_data_cleanup_uses_logical_subject_layouts() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -16671,7 +17300,10 @@ fn linked_list_checks_order_and_does_not_hide_a_missing_link() {
         ),
     ] {
         let w = Work::new(&source);
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -16686,6 +17318,7 @@ fn linked_list_checks_order_and_does_not_hide_a_missing_link() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -16747,7 +17380,10 @@ fn native_loop_closures_reset_capture_state_and_retire_each_environment_once() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -16762,6 +17398,7 @@ fn native_loop_closures_reset_capture_state_and_retire_each_environment_once() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -20553,7 +21190,10 @@ fn wrapping_absolute_relations_do_not_authorize_wrong_or_stale_results() {
     let work = Work::new(&format!(
         "{header} fn stale(n:I)->bool where requires n>=10 and n<=40 {{var input=n;let result=unsafe {{Ops.absolute'intrinsic(input).as(I)}};input=0;assumes result==input;true}} fn run()->bool {{stale(31)}}"
     ));
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         let result = work
             .command()
             .args([
@@ -20566,6 +21206,7 @@ fn wrapping_absolute_relations_do_not_authorize_wrong_or_stale_results() {
                 "--host-intrinsic",
                 "abs=input.Ops.absolute",
             ])
+            .args(mode_args)
             .output()
             .unwrap();
         success(&result);
@@ -21459,7 +22100,10 @@ fn mixed_scalar_ordering_checks_bounds_without_totalizing_nan() {
             .output()
             .unwrap();
         assert!(!reference.status.success(), "accepted {body}");
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &work
                     .command()
@@ -21471,6 +22115,7 @@ fn mixed_scalar_ordering_checks_bounds_without_totalizing_nan() {
                         "--opt-level",
                         level,
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );
@@ -22095,7 +22740,10 @@ fn native_handler_parameter_control_paths_preserve_writes_and_cleanup() {
             } else {
                 assert!(!reference.status.success(), "{failure:?}");
             }
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 success(
                     &w.command()
                         .args([
@@ -22110,6 +22758,7 @@ fn native_handler_parameter_control_paths_preserve_writes_and_cleanup() {
                             "--output",
                             "native program",
                         ])
+                        .args(mode_args)
                         .output()
                         .unwrap(),
                 );
@@ -22547,7 +23196,10 @@ fn native_handler_copy_callback_calls_each_request_once() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -22562,6 +23214,7 @@ fn native_handler_copy_callback_calls_each_request_once() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -22793,7 +23446,10 @@ fn native_handler_borrowed_owned_environment_keeps_state_and_final_cleanup() {
             } else {
                 assert!(!reference.status.success(), "{failure:?}");
             }
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 success(
                     &w.command()
                         .args([
@@ -22808,6 +23464,7 @@ fn native_handler_borrowed_owned_environment_keeps_state_and_final_cleanup() {
                             "--output",
                             "native program",
                         ])
+                        .args(mode_args)
                         .output()
                         .unwrap(),
                 );
@@ -22954,7 +23611,10 @@ fn native_noncopy_field_callee_is_selected_before_argument_rebinding() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -22969,6 +23629,7 @@ fn native_noncopy_field_callee_is_selected_before_argument_rebinding() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -23003,7 +23664,10 @@ fn native_noncopy_field_callee_observes_only_its_owned_position() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -23018,6 +23682,7 @@ fn native_noncopy_field_callee_observes_only_its_owned_position() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -23137,7 +23802,10 @@ fn native_field_closure_pointer_writeback_preserves_siblings() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -23152,6 +23820,7 @@ fn native_field_closure_pointer_writeback_preserves_siblings() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -23238,7 +23907,10 @@ fn native_field_closure_enum_pointer_guards_follow_receiver_path() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -23253,6 +23925,7 @@ fn native_field_closure_enum_pointer_guards_follow_receiver_path() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -23371,7 +24044,10 @@ fn native_owned_field_callback_crosses_generic_return_and_default_frames() {
             if failure.is_none() {
                 assert_eq!(reference.stdout, b"(bool true)\n");
             }
-            for level in ["0", "3"] {
+            for (level, mode_args) in [
+                ("0", [].as_slice()),
+                ("3", ["--build-mode", "debug"].as_slice()),
+            ] {
                 success(
                     &w.command()
                         .args([
@@ -23386,6 +24062,7 @@ fn native_owned_field_callback_crosses_generic_return_and_default_frames() {
                             "--output",
                             "native program",
                         ])
+                        .args(mode_args)
                         .output()
                         .unwrap(),
                 );
@@ -23550,7 +24227,10 @@ fn native_handler_record_named_candidates_preserve_field_identity_and_order() {
         .unwrap();
     success(&reference);
     assert_eq!(reference.stdout, b"(bool true)\n");
-    for level in ["0", "3"] {
+    for (level, mode_args) in [
+        ("0", [].as_slice()),
+        ("3", ["--build-mode", "debug"].as_slice()),
+    ] {
         success(
             &w.command()
                 .args([
@@ -23565,6 +24245,7 @@ fn native_handler_record_named_candidates_preserve_field_identity_and_order() {
                     "--output",
                     "native program",
                 ])
+                .args(mode_args)
                 .output()
                 .unwrap(),
         );
@@ -23765,7 +24446,10 @@ fn native_handler_borrows_owned_data_and_preserves_final_cleanup() {
                 if valid {
                     assert_eq!(reference.stdout, b"(bool true)\n");
                 }
-                for level in ["0", "3"] {
+                for (level, mode_args) in [
+                    ("0", [].as_slice()),
+                    ("3", ["--build-mode", "debug"].as_slice()),
+                ] {
                     success(
                         &w.command()
                             .args([
@@ -23780,6 +24464,7 @@ fn native_handler_borrows_owned_data_and_preserves_final_cleanup() {
                                 "--output",
                                 "native program",
                             ])
+                            .args(mode_args)
                             .output()
                             .unwrap(),
                     );
@@ -23854,7 +24539,10 @@ fn native_handler_restored_owner_preserves_cleanup_across_exits() {
         if !failure {
             assert_eq!(reference.stdout, b"(bool true)\n");
         }
-        for level in ["0", "3"] {
+        for (level, mode_args) in [
+            ("0", [].as_slice()),
+            ("3", ["--build-mode", "debug"].as_slice()),
+        ] {
             success(
                 &w.command()
                     .args([
@@ -23869,6 +24557,7 @@ fn native_handler_restored_owner_preserves_cleanup_across_exits() {
                         "--output",
                         "native program",
                     ])
+                    .args(mode_args)
                     .output()
                     .unwrap(),
             );

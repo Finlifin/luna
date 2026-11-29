@@ -207,6 +207,8 @@ mod tests {
                 text_constants: &mut strings::TextConstants::default(),
                 attr_table: None,
                 bitvec_cache: None,
+                safety_contracts: None,
+                emit_assumes: true,
                 serial: 0,
                 terminated: false,
                 fuel: &mut fuel,

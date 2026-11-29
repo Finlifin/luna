@@ -6365,10 +6365,14 @@ impl Walker<'_> {
                 Some(nir::program::PredicateRole::Assert) => Reason::MissingAssertionProof,
                 Some(nir::program::PredicateRole::Invariant) => Reason::MissingInvariantProof,
                 Some(nir::program::PredicateRole::LoopDecreases) => Reason::MissingTerminationProof,
-                None if matches!(expr.kind, K::RequirePredicate(_)) => {
+                Some(nir::program::PredicateRole::Assume) | None
+                    if matches!(expr.kind, K::RequirePredicate(_)) =>
+                {
                     Reason::MissingPreconditionProof
                 }
-                None => Reason::MissingPostconditionProof,
+                Some(nir::program::PredicateRole::Assume) | None => {
+                    Reason::MissingPostconditionProof
+                }
             };
             // Predicate-local pattern bindings and constructor ghosts
             // cannot escape a void proof obligation. Keep caller roots
