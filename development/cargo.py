@@ -11,7 +11,7 @@ are automatically formatted via `development/rust_fmt.py` (`rustfmt.toml` plus
 item-level blank-line separation, ignoring configured fragment files). Pass
 `--no-fmt` or set `LUNA_SKIP_AUTO_FMT=1` to bypass automatic formatting.
 
-Only /tmp/luna-dev-002/target is cleaned. Source files, Cargo.lock, and the
+Only target/cargo is cleaned. Source files, Cargo.lock, and the
 registry/download cache are never cleanup targets. Builds and cleanup share
 one lock; use this entrypoint instead of concurrent direct Cargo commands.
 Builds allow up to 100% CPU (`CARGO_BUILD_JOBS`, `CODEGEN_UNITS`, and
@@ -21,7 +21,7 @@ process group if `MemAvailable` drops below the reserve threshold.
 
 After an observed storage failure, retain a soft cache cap at 75% of the
 pre-cleanup target footprint (64 MiB minimum, never above the current cap).
-The default is 4 GiB. The cap lives in /tmp/luna-dev-002/target-cache-limit,
+The default is 128 GiB. The cap lives in target/cargo-cache-limit,
 outside Cargo's cleanup scope. Remove that local file after increasing the
 environment's quota to return to the default. It is a headroom heuristic, not
 a measurement or guarantee of available quota; unrelated disk usage can still
@@ -42,8 +42,8 @@ import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGET = Path("/tmp/luna-dev-002/target")
-MAX_CACHE = 4 * 1024**3
+TARGET = ROOT / "target" / "cargo"
+MAX_CACHE = 128 * 1024**3
 MIN_CACHE = 64 * 1024**2
 MIN_FREE = 2 * 1024**3
 DEFAULT_MAX_MEM_PERCENT = 90

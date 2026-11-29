@@ -12,7 +12,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-LUNA = Path('/tmp/luna-dev-002/target/debug/luna')
+LUNA = ROOT / 'target' / 'cargo' / 'debug' / 'luna'
 LOG_LIMIT = 8 * 1024 * 1024
 
 

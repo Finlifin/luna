@@ -33,7 +33,7 @@ SOURCE = '''comptime fn run() -> bool {{
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path,
-                        default=Path('/tmp/luna-dev-002/target/release/luna'))
+                        default=ROOT / 'target' / 'cargo' / 'release' / 'luna')
     parser.add_argument('--counts', default='16,256,4096')
     parser.add_argument('--target', nargs=3, default=['x86_64', 'linux', '64'],
                         metavar=('ARCH', 'OS', 'POINTER_BITS'))

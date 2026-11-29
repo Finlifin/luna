@@ -12,7 +12,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGET = Path('/tmp/luna-dev-002/target')
+TARGET = ROOT / 'target' / 'cargo'
 PACKAGES = ('elaboration', 'luna')
 
 
