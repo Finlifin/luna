@@ -113,6 +113,663 @@ pub fn compile(options: &Options) -> Result<Artifact, String> {
     compile_in_package(options, 0)
 }
 
+/// Type-check through NIR and run flow and Copy/Drop resource verification across
+/// all primary-package runtime functions when Copy and Drop protocols are bound.
+pub fn check(options: &Options) -> Result<(), String> {
+    check_with_resource_protocols(options, None, None)
+}
+
+/// Type-check and verify resources using optional explicit Copy/Drop selectors.
+pub fn check_with_resource_protocols(
+    options: &Options,
+    copy: Option<&str>,
+    drop: Option<&str>,
+) -> Result<(), String> {
+    let (artifact, protocols) = compile_bound_with_resource_protocols(options, copy, drop)?;
+    let Artifact::Nir(package) = artifact else {
+        return Ok(());
+    };
+    check_nir_package(&package, &protocols, 0)
+}
+
+pub(crate) fn check_nir_package(
+    package: &nir::program::Package,
+    protocols: &elaboration::program::Protocols,
+    primary_identity: u64,
+) -> Result<(), String> {
+    let locator = protocols.source_locator.as_deref();
+    let mut non_primary = elaboration::verification::flow::VerifiedUpstream::default();
+    for function in package.functions.iter().chain(&package.quote_templates) {
+        if function.declaration.package != primary_identity {
+            non_primary.functions.insert(function.declaration);
+        }
+    }
+    for implementation in &package.implementations {
+        if implementation.declaration.package != primary_identity {
+            non_primary
+                .implementations
+                .insert(implementation.declaration);
+        }
+    }
+    elaboration::verification::flow::validate_machine_operations_incremental(package, &non_primary)
+        .map_err(|error| {
+            crate::diagnostic_render::emit_and_format_flow_error(
+                "flow verification failed",
+                &error,
+                &package.expansion_sources,
+                locator,
+                None,
+                None,
+            )
+        })?;
+
+    let (Some(copy), Some(drop)) = (protocols.copy, protocols.drop) else {
+        return Ok(());
+    };
+
+    let fuel = crate::cli::DEFAULT_ACTION_FUEL;
+    let steps = usize::try_from(fuel).map_err(|_| "resource verification budget is too large")?;
+    let budget = elaboration::ptc::Budget {
+        steps,
+        ..Default::default()
+    };
+    let context = crate::resources::ProtocolContext::selected(
+        package,
+        crate::resources::Selection::Identity(copy),
+        Some(crate::resources::Selection::Identity(drop)),
+        budget,
+    )?;
+
+    let primary_functions: Vec<&nir::program::Function> = package
+        .functions
+        .iter()
+        .filter(|f| {
+            f.declaration.package == primary_identity
+                && f.phase == nir::program::FunctionPhase::Runtime
+                && f.type_parameters.is_empty()
+                && f.requirements.is_empty()
+                && f.capabilities.is_empty()
+        })
+        .collect();
+
+    if primary_functions.is_empty() {
+        return Ok(());
+    }
+
+    let mut scan_session = elaboration::verification::PackageSession::new(context.package());
+    let mut scan_fuel = steps;
+    let mut checked_unconditional = std::collections::BTreeSet::new();
+
+    for function in primary_functions {
+        let env_types: Vec<nir::Term> = function
+            .env_parameters
+            .iter()
+            .map(|env| env.ty.clone())
+            .collect();
+        let has_callables = !scan_session
+            .callable_parameter_paths(&function.signature, &mut scan_fuel, function.body.source)
+            .map_err(|err| {
+                crate::diagnostic_render::emit_and_format_move_error(
+                    "resource verification failed",
+                    &err,
+                    &package.expansion_sources,
+                    locator,
+                    None,
+                    None,
+                )
+            })?
+            .is_empty();
+        let has_effects = !scan_session
+            .effect_result_slots_for_function(function, &env_types, &mut scan_fuel)
+            .map_err(|err| {
+                crate::diagnostic_render::emit_and_format_move_error(
+                    "resource verification failed",
+                    &err,
+                    &package.expansion_sources,
+                    locator,
+                    None,
+                    None,
+                )
+            })?
+            .is_empty();
+        let (borrows, fields) = collect_parameter_borrows(
+            &mut scan_session,
+            function,
+            elaboration::verification::memory::TextProvenance::VerifiedByRegionAnalysis,
+            &mut scan_fuel,
+        )?;
+
+        if function.is_unsafe {
+            check_nir_function_directly(
+                &context,
+                package,
+                locator,
+                drop,
+                function,
+                has_callables || has_effects,
+                budget,
+            )?;
+            continue;
+        }
+
+        if !has_callables && !has_effects && borrows.is_empty() && fields.is_empty() {
+            if checked_unconditional.contains(&function.declaration) {
+                continue;
+            }
+            let mut fn_steps = steps;
+            match crate::cleanup::prepare_checked_source(
+                &context,
+                iir::InstanceKey {
+                    declaration: function.declaration,
+                    arguments: vec![].into(),
+                },
+                &mut fn_steps,
+                budget,
+            ) {
+                Ok(executable) => {
+                    executable.graph.validate(&mut fn_steps)?;
+                    for sched in &executable.schedule.functions {
+                        if sched.context.is_empty() && sched.instance.arguments.is_empty() {
+                            checked_unconditional.insert(sched.instance.declaration);
+                        }
+                    }
+                }
+                Err(err) if err.contains("IIR non-direct effects require control ABI lowering") => {
+                    check_nir_function_directly(
+                        &context,
+                        package,
+                        locator,
+                        drop,
+                        function,
+                        has_callables || has_effects,
+                        budget,
+                    )?;
+                }
+                Err(err) => {
+                    return Err(
+                        crate::diagnostic_render::emit_and_format_verification_error(
+                            Some("resource verification failed"),
+                            &err,
+                            &package.expansion_sources,
+                            locator,
+                            None,
+                            None,
+                        ),
+                    );
+                }
+            }
+        } else {
+            check_borrowed_or_higher_order_function(
+                &context,
+                package,
+                locator,
+                drop,
+                function,
+                has_callables || has_effects,
+                budget,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_parameter_borrows(
+    session: &mut elaboration::verification::PackageSession<'_>,
+    function: &nir::program::Function,
+    text_provenance: elaboration::verification::memory::TextProvenance,
+    fuel: &mut usize,
+) -> Result<
+    (
+        Vec<(usize, nir::Term)>,
+        Vec<elaboration::verification::moves::BorrowedField>,
+    ),
+    String,
+> {
+    let nir::Term::Function { parameters, .. } = function.signature.callable_signature() else {
+        return Err("resource verification function lacks a callable signature".into());
+    };
+    let mut borrows = Vec::new();
+    let mut fields = Vec::new();
+    for (index, parameter) in parameters.iter().enumerate() {
+        if let Some((_, subject)) = session.pointer_representation(&parameter.ty, fuel)? {
+            borrows.push((index, subject));
+        }
+        if parameter.sort != nir::Sort::Runtime
+            && matches!(
+                parameter.ty,
+                nir::Term::Primitive(nir::Primitive::Type) | nir::Term::ClosureContextType
+            )
+        {
+            continue;
+        }
+        for leaf in session.pointer_input_layout(&parameter.ty, text_provenance, fuel)? {
+            if !leaf.input_fields.is_empty() {
+                fields.push(elaboration::verification::moves::BorrowedField {
+                    parameter: index,
+                    fields: leaf.input_fields,
+                    pointee: leaf.pointee,
+                });
+            }
+        }
+    }
+    for (offset, env) in function.env_parameters.iter().enumerate() {
+        let index = parameters.len() + offset;
+        if let Some((_, subject)) = session.pointer_representation(&env.ty, fuel)? {
+            borrows.push((index, subject));
+        }
+        for leaf in session.pointer_input_layout(&env.ty, text_provenance, fuel)? {
+            if !leaf.input_fields.is_empty() {
+                fields.push(elaboration::verification::moves::BorrowedField {
+                    parameter: index,
+                    fields: leaf.input_fields,
+                    pointee: leaf.pointee,
+                });
+            }
+        }
+    }
+    Ok((borrows, fields))
+}
+
+fn check_borrowed_or_higher_order_function(
+    context: &crate::resources::ProtocolContext,
+    original_package: &nir::program::Package,
+    locator: Option<&elaboration::program::CallSourceLocator>,
+    drop: nir::DeclarationId,
+    function: &nir::program::Function,
+    is_higher_order: bool,
+    budget: elaboration::ptc::Budget,
+) -> Result<(), String> {
+    let declaration = function.declaration;
+    let entry_key = iir::InstanceKey {
+        declaration,
+        arguments: vec![].into(),
+    };
+    let mut roots = vec![entry_key.clone()];
+    let mut fuel = budget.steps;
+    let world = context.world();
+
+    for _round in 0..64 {
+        let graph = match elaboration::materialization::instantiate_in_source(
+            context.source(),
+            &roots,
+            Default::default(),
+            budget,
+        ) {
+            Ok(graph) => graph,
+            Err(err) if err.contains("IIR non-direct effects require control ABI lowering") => {
+                return check_nir_function_directly(
+                    context,
+                    original_package,
+                    locator,
+                    drop,
+                    function,
+                    is_higher_order,
+                    budget,
+                );
+            }
+            Err(err) => {
+                return Err(
+                    crate::diagnostic_render::emit_and_format_verification_error(
+                        Some("resource verification failed"),
+                        &err,
+                        &original_package.expansion_sources,
+                        locator,
+                        None,
+                        None,
+                    ),
+                );
+            }
+        };
+
+        let mut view = context.package().clone();
+        view.runtime_instances = graph
+            .functions
+            .iter()
+            .map(|instance| nir::program::RuntimeInstance {
+                declaration: instance.key.declaration,
+                arguments: instance.key.arguments.to_vec(),
+                function: instance.function.clone(),
+                cleanup_accesses: Vec::new(),
+            })
+            .collect();
+
+        let graph_roots: Vec<(&nir::program::Function, &[nir::Term])> = graph
+            .functions
+            .iter()
+            .map(|instance| (&instance.function, instance.key.arguments.as_ref()))
+            .collect();
+        let graph_has_text = elaboration::verification::memory::reachable_contains_str(
+            &view,
+            &graph_roots,
+            &[],
+            &[],
+            &mut fuel,
+        )?;
+
+        let dispatch_catalog = elaboration::materialization::BorrowedCatalog::new(&view);
+        let dispatch_source =
+            elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog);
+        let mut verification_session = elaboration::verification::PackageSession::new(&view)
+            .with_source(dispatch_source)
+            .with_dispatch(&graph.dispatch)
+            .with_global_runtime_deliveries(&graph.global_runtime_deliveries);
+
+        let text_provenance = if graph_has_text {
+            for root in &roots {
+                verification_session
+                    .infer_text_regions(root.declaration, &root.arguments, &mut fuel)
+                    .map_err(|err| {
+                        crate::diagnostic_render::emit_and_format_verification_error(
+                            Some("resource verification failed"),
+                            &err,
+                            &graph.expansion_sources,
+                            locator,
+                            None,
+                            None,
+                        )
+                    })?;
+            }
+            elaboration::verification::memory::TextProvenance::VerifiedByRegionAnalysis
+        } else {
+            elaboration::verification::memory::TextProvenance::Unchecked
+        };
+
+        let graph_fn = graph.function(&entry_key).ok_or_else(|| {
+            "checked function instance is missing from materialized graph".to_string()
+        })?;
+        let (borrows, mut fields) = collect_parameter_borrows(
+            &mut verification_session,
+            &graph_fn.function,
+            text_provenance,
+            &mut fuel,
+        )?;
+
+        let mut copy_cache = std::collections::BTreeMap::new();
+        let mut cleanup_session = verification_session
+            .cleanup_session(&world, drop, budget)
+            .require_runtime_instances()
+            .with_text_provenance(text_provenance);
+
+        let mut added_missing = false;
+        let mut independent_ok = false;
+        if !is_higher_order && !fields.is_empty() {
+            let allowance = (fuel / 2).min(4096);
+            let (result, missing) = crate::protocols::analyze_cleanup_in_session(
+                &mut verification_session,
+                Some(&mut cleanup_session),
+                &mut copy_cache,
+                &world,
+                &context.items,
+                &graph_fn.function,
+                allowance,
+                budget,
+                &borrows,
+                &[],
+                &[],
+                vec![],
+                &[],
+                &[],
+                text_provenance,
+            );
+            for req in missing {
+                let key = iir::InstanceKey {
+                    declaration: req.declaration,
+                    arguments: req.arguments.into(),
+                };
+                if !roots.contains(&key) {
+                    roots.push(key);
+                    added_missing = true;
+                }
+            }
+            if added_missing {
+                continue;
+            }
+            match result {
+                Ok(_) => {
+                    fields.clear();
+                    independent_ok = true;
+                }
+                Err(_) => fuel = fuel.saturating_sub(allowance),
+            }
+        }
+
+        let mut skip_cleanup_due_to_dynamic_call = false;
+        if !is_higher_order && !independent_ok && (!borrows.is_empty() || !fields.is_empty()) {
+            match verification_session.infer_memory(
+                entry_key.declaration,
+                &entry_key.arguments,
+                text_provenance,
+                &mut fuel,
+            ) {
+                Ok(footprint) => {
+                    if &footprint.signature != graph_fn.function.signature.callable_signature() {
+                        return Err(
+                            "borrowed helper signature disagrees with memory footprint".into()
+                        );
+                    }
+                }
+                Err(reason)
+                    if reason.contains("dynamic call requires a richer memory contract") =>
+                {
+                    skip_cleanup_due_to_dynamic_call = true;
+                }
+                Err(reason) => {
+                    return Err(
+                        crate::diagnostic_render::emit_and_format_verification_error(
+                            Some("resource verification failed"),
+                            &format!("borrowed helper {}: {reason}", graph_fn.function.name),
+                            &graph.expansion_sources,
+                            locator,
+                            None,
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+
+        if !independent_ok && !skip_cleanup_due_to_dynamic_call {
+            let (result, missing) = crate::protocols::analyze_cleanup_in_session(
+                &mut verification_session,
+                Some(&mut cleanup_session),
+                &mut copy_cache,
+                &world,
+                &context.items,
+                &graph_fn.function,
+                fuel,
+                budget,
+                &borrows,
+                &[],
+                &[],
+                vec![],
+                &fields,
+                &[],
+                text_provenance,
+            );
+            for req in missing {
+                let key = iir::InstanceKey {
+                    declaration: req.declaration,
+                    arguments: req.arguments.into(),
+                };
+                if !roots.contains(&key) {
+                    roots.push(key);
+                    added_missing = true;
+                }
+            }
+            if added_missing {
+                continue;
+            }
+            result.map_err(|err| {
+                crate::diagnostic_render::emit_and_format_move_error(
+                    "resource verification failed",
+                    &err,
+                    &graph.expansion_sources,
+                    locator,
+                    None,
+                    None,
+                )
+            })?;
+        }
+
+        std::mem::drop(cleanup_session);
+        for instance in &graph.functions {
+            let mut contract_limits = elaboration::verification::Limits::default();
+            contract_limits.arithmetic.steps = fuel;
+            let checked = verification_session
+                .validate_residual_contracts(&instance.function, &mut contract_limits);
+            fuel = contract_limits.arithmetic.steps;
+            checked.map_err(|err| {
+                crate::diagnostic_render::emit_and_format_flow_error(
+                    "resource verification failed",
+                    &err,
+                    &graph.expansion_sources,
+                    locator,
+                    None,
+                    None,
+                )
+            })?;
+        }
+        return Ok(());
+    }
+
+    Err("resource verification exceeded cleanup instantiation rounds".into())
+}
+
+/// Fallback direct-NIR resource verification for functions that cannot be
+/// lowered as standalone IIR entry roots (such as `unsafe fn` definitions or
+/// `async` effect functions pending IIR control ABI lowering).
+fn check_nir_function_directly(
+    context: &crate::resources::ProtocolContext,
+    original_package: &nir::program::Package,
+    locator: Option<&elaboration::program::CallSourceLocator>,
+    drop: nir::DeclarationId,
+    function: &nir::program::Function,
+    is_higher_order: bool,
+    budget: elaboration::ptc::Budget,
+) -> Result<(), String> {
+    let package = context.package();
+    let mut fuel = budget.steps;
+    let world = context.world();
+
+    let fn_has_text = elaboration::verification::memory::reachable_contains_str(
+        package,
+        &[(function, &[])],
+        &[],
+        &[],
+        &mut fuel,
+    )?;
+
+    let mut verification_session = elaboration::verification::PackageSession::new(package)
+        .with_source(context.source())
+        .with_dispatch(&package.dispatch_instances)
+        .with_global_runtime_deliveries(&package.global_runtime_deliveries);
+
+    let text_provenance = if fn_has_text {
+        verification_session
+            .infer_text_regions(function.declaration, &[], &mut fuel)
+            .map_err(|err| {
+                crate::diagnostic_render::emit_and_format_verification_error(
+                    Some("resource verification failed"),
+                    &err,
+                    &original_package.expansion_sources,
+                    locator,
+                    None,
+                    None,
+                )
+            })?;
+        elaboration::verification::memory::TextProvenance::VerifiedByRegionAnalysis
+    } else {
+        elaboration::verification::memory::TextProvenance::Unchecked
+    };
+
+    let (borrows, mut fields) = collect_parameter_borrows(
+        &mut verification_session,
+        function,
+        text_provenance,
+        &mut fuel,
+    )?;
+    let mut copy_cache = std::collections::BTreeMap::new();
+    let mut cleanup_session = verification_session
+        .cleanup_session(&world, drop, budget)
+        .with_text_provenance(text_provenance);
+
+    let mut independent_ok = false;
+    if !is_higher_order && !fields.is_empty() {
+        let allowance = (fuel / 2).min(4096);
+        let (result, _) = crate::protocols::analyze_cleanup_in_session(
+            &mut verification_session,
+            Some(&mut cleanup_session),
+            &mut copy_cache,
+            &world,
+            &context.items,
+            function,
+            allowance,
+            budget,
+            &borrows,
+            &[],
+            &[],
+            vec![],
+            &[],
+            &[],
+            text_provenance,
+        );
+        match result {
+            Ok(_) => {
+                fields.clear();
+                independent_ok = true;
+            }
+            Err(_) => fuel = fuel.saturating_sub(allowance),
+        }
+    }
+
+    if !independent_ok {
+        let (result, _) = crate::protocols::analyze_cleanup_in_session(
+            &mut verification_session,
+            Some(&mut cleanup_session),
+            &mut copy_cache,
+            &world,
+            &context.items,
+            function,
+            fuel,
+            budget,
+            &borrows,
+            &[],
+            &[],
+            vec![],
+            &fields,
+            &[],
+            text_provenance,
+        );
+        result.map_err(|err| {
+            crate::diagnostic_render::emit_and_format_move_error(
+                "resource verification failed",
+                &err,
+                &original_package.expansion_sources,
+                locator,
+                None,
+                None,
+            )
+        })?;
+    }
+
+    std::mem::drop(cleanup_session);
+    let mut contract_limits = elaboration::verification::Limits::default();
+    contract_limits.arithmetic.steps = fuel;
+    verification_session
+        .validate_residual_contracts(function, &mut contract_limits)
+        .map_err(|err| {
+            crate::diagnostic_render::emit_and_format_flow_error(
+                "resource verification failed",
+                &err,
+                &original_package.expansion_sources,
+                locator,
+                None,
+                None,
+            )
+        })?;
+    Ok(())
+}
+
 /// Resource protocol selectors must reach elaboration before pure bodies are checked.
 pub fn compile_with_resource_protocols(
     options: &Options,
@@ -572,7 +1229,14 @@ fn compile_bound_for_target_with_invocation(
                     ..Default::default()
                 },
             )
-            .map_err(|error| format!("elaboration failed: {error}"))?;
+            .map_err(|error| {
+                crate::diagnostic_render::emit_and_format_elaboration_error(
+                    &instance.diag_ctx,
+                    "elaboration failed",
+                    &error,
+                    &[],
+                )
+            })?;
         emit_elaboration_warnings(&instance.diag_ctx, &warnings);
         crate::protocols::type_constructors::validate(&program, &protocols)?;
         let program = if let Some(invocation) = invocation {

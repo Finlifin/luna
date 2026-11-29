@@ -137,8 +137,8 @@ fn main() -> ExitCode {
         Command::HelpTopic(text) => output::write_stdout(&text),
         Command::Clean { cache_dir } => luna::package_cache::clean_cache(cache_dir.as_deref())
             .and_then(|report| output::write_stdout(&report.to_string())),
-        Command::Check(options) => frontend::compile(&options).map(|_| ()),
-        Command::CheckPackages(request) => request.compile().map(|_| ()),
+        Command::Check(options) => frontend::check(&options),
+        Command::CheckPackages(request) => request.check(),
         Command::Packages(request)
             if matches!(request.action, luna::package_cli::Action::Build { .. }) =>
         {

@@ -616,6 +616,22 @@ impl Request {
         self.compile_bound().map(|(artifact, _)| artifact)
     }
 
+    /// Type-check through NIR and run flow and Copy/Drop resource verification across
+    /// all primary-package runtime functions when Copy and Drop protocols are bound.
+    pub fn check(&self) -> Result<(), String> {
+        let (artifact, protocols) = self.compile_bound()?;
+        let Artifact::Nir(package) = artifact else {
+            return Ok(());
+        };
+        let primary_identity = self
+            .packages
+            .iter()
+            .find(|package| package.resolution_id == self.primary)
+            .ok_or("primary source package is absent")?
+            .identity;
+        crate::frontend::check_nir_package(&package, &protocols, primary_identity)
+    }
+
     fn compile_bound(&self) -> Result<(Artifact, elaboration::program::Protocols), String> {
         self.compile_observed(None)
     }

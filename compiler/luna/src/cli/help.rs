@@ -88,7 +88,7 @@ fn command_help(name: &str) -> Result<String, String> {
     }
     let usage = match name {
         "check" => {
-            "check <input.fl> [options]\n  Check through typed NIR without emitting an output artifact."
+            "check <input.fl> [options]\n  Type-check through NIR and run flow/resource/move verification when\n  Copy/Drop protocols are bound (e.g., via --sysroot) without emitting\n  an output artifact."
         }
         "build" => {
             "build <input.fl> -o <path> [--entry <name>] [--emit executable|object|bitcode]\n  Entry defaults to main; output is required."

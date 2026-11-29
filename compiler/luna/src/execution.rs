@@ -364,7 +364,16 @@ impl CheckedSession {
             &mut steps,
             budget,
         )
-        .map_err(|e| format!("cannot prepare resource-checked execution: {e}"))?;
+        .map_err(|e| {
+            crate::diagnostic_render::emit_and_format_verification_error(
+                Some("cannot prepare resource-checked execution"),
+                &e,
+                &package.expansion_sources,
+                None,
+                None,
+                None,
+            )
+        })?;
         let world = protocols.world();
         // Installed aggregate values need explicit Copy delivery evidence;
         // their representation alone does not authorize repeated requests.

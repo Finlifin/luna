@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod diagnostic_render;
 pub mod frontend;
 pub mod invocation;
 pub mod macro_host;

@@ -209,7 +209,16 @@ fn prepare_declaration_with_protocols(
         &mut steps,
         budget,
     )
-    .map_err(|e| format!("cannot prepare resource-checked native compilation: {e}"))?;
+    .map_err(|e| {
+        crate::diagnostic_render::emit_and_format_verification_error(
+            Some("cannot prepare resource-checked native compilation"),
+            &e,
+            &package.expansion_sources,
+            None,
+            None,
+            None,
+        )
+    })?;
     executable.graph.validate(&mut steps)?;
     Ok(Prepared {
         executable,
