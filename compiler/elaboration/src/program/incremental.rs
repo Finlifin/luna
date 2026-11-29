@@ -26,8 +26,15 @@ pub struct CachedUpstreamFunction {
 /// Pre-checked open definition state and its deterministic side outputs.
 #[derive(Clone)]
 pub(super) struct CachedOpenDefinition {
-    initial_fingerprint: String,
+    initial_owner: OwnerId,
     initial_requires_open: bool,
+    initial_input_domains: Vec<(Sort, Option<Term>)>,
+    initial_declared_signature: Option<Term>,
+    initial_type_parameters: Vec<DeclarationId>,
+    initial_requirements: Vec<n::TypePredicate>,
+    initial_capabilities: Vec<n::TraitRequirement>,
+    initial_result_guarantees: Option<(DeclarationId, Vec<n::TypePredicate>)>,
+    initial_defaults: Vec<(usize, n::Expr)>,
     checked_definition: open_functions::Definition,
     ordinary_behavior_function: Option<n::Function>,
     match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
@@ -139,12 +146,34 @@ fn reflection_span_counts(
     )
 }
 
+fn body_match_plan_bounds(decl_id: DeclarationId) -> (n::MatchPlanKey, n::MatchPlanKey) {
+    (
+        n::MatchPlanKey {
+            function: Some(decl_id),
+            source: n::SourceRange { start: 0, end: 0 },
+        },
+        n::MatchPlanKey {
+            function: Some(decl_id),
+            source: n::SourceRange {
+                start: u32::MAX,
+                end: u32::MAX,
+            },
+        },
+    )
+}
+
 fn checker_body_side_state(
     checker: &Checker<'_, '_>,
     owner: OwnerId,
     decl_id: DeclarationId,
     expected_self_ordinary_behavior: usize,
 ) -> BodySideState {
+    let (plan_start, plan_end) = body_match_plan_bounds(decl_id);
+    let self_match_plans = checker
+        .match_plans
+        .plans
+        .range(plan_start..=plan_end)
+        .count();
     BodySideState {
         next_runtime_id: checker.next_runtime_id,
         definition_identity_next: checker.definition_identities.next(),
@@ -185,9 +214,8 @@ fn checker_body_side_state(
         match_plans_other: checker
             .match_plans
             .plans
-            .keys()
-            .filter(|key| key.function != Some(decl_id))
-            .count(),
+            .len()
+            .saturating_sub(self_match_plans),
         declared_theory_nullary: checker.declared_theory.formed_nullary_nominals().len(),
         spec_functions_other: checker
             .spec_functions
@@ -204,36 +232,6 @@ fn checker_body_side_state(
         signature_type_uses: checker.signature_type_uses.len(),
         pending_const_addresses: checker.pending_const_addresses.len(),
     }
-}
-
-fn definition_is_checked(def: &open_functions::Definition) -> bool {
-    struct Detector {
-        matched: usize,
-        found: bool,
-    }
-    impl std::fmt::Write for Detector {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            const TARGET: &[u8] = b"(definition-checked true)";
-            for &b in s.as_bytes() {
-                if b == TARGET[self.matched] {
-                    self.matched += 1;
-                    if self.matched == TARGET.len() {
-                        self.found = true;
-                        return Err(std::fmt::Error);
-                    }
-                } else {
-                    self.matched = usize::from(b == TARGET[0]);
-                }
-            }
-            Ok(())
-        }
-    }
-    let mut detector = Detector {
-        matched: 0,
-        found: false,
-    };
-    let _ = std::fmt::write(&mut detector, format_args!("{def}"));
-    detector.found
 }
 
 fn predicate_roles_compatible(
@@ -287,11 +285,11 @@ fn collect_body_match_plans(
     checker: &Checker<'_, '_>,
     decl_id: DeclarationId,
 ) -> Vec<(n::MatchPlanKey, n::MatchPlan)> {
+    let (plan_start, plan_end) = body_match_plan_bounds(decl_id);
     checker
         .match_plans
         .plans
-        .iter()
-        .filter(|(key, _)| key.function == Some(decl_id))
+        .range(plan_start..=plan_end)
         .map(|(key, plan)| (*key, plan.clone()))
         .collect()
 }
@@ -304,11 +302,13 @@ pub(super) fn expected_package_defaults(
     if template_behavior {
         return Vec::new();
     }
-    checker.defaults[&owner]
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| value.clone().map(|value| (index, value)))
-        .collect()
+    checker.defaults.get(&owner).map_or_else(Vec::new, |slots| {
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| value.clone().map(|value| (index, value)))
+            .collect()
+    })
 }
 
 pub(super) struct UpstreamBodyRecorder {
@@ -320,8 +320,14 @@ pub(super) struct UpstreamBodyRecorder {
 pub(super) struct PendingOpenRecord {
     owner: OwnerId,
     decl_id: DeclarationId,
-    initial_fingerprint: String,
     initial_requires_open: bool,
+    initial_input_domains: Vec<(Sort, Option<Term>)>,
+    initial_declared_signature: Option<Term>,
+    initial_type_parameters: Vec<DeclarationId>,
+    initial_requirements: Vec<n::TypePredicate>,
+    initial_capabilities: Vec<n::TraitRequirement>,
+    initial_result_guarantees: Option<(DeclarationId, Vec<n::TypePredicate>)>,
+    initial_defaults: Vec<(usize, n::Expr)>,
     before_state: BodySideState,
     before_expansion_len: usize,
     before_temp: u32,
@@ -351,7 +357,7 @@ impl UpstreamBodyRecorder {
         let known_unchecked_open = checker
             .open_functions
             .iter()
-            .filter(|(_, def)| !definition_is_checked(def))
+            .filter(|(_, def)| !def.is_checked())
             .map(|(&owner, _)| owner)
             .collect();
         Self {
@@ -390,14 +396,26 @@ impl UpstreamBodyRecorder {
         decl_id: DeclarationId,
     ) -> Option<PendingOpenRecord> {
         let def = checker.open_functions.get(&owner)?;
-        if definition_is_checked(def) {
+        if def.is_checked() {
             return None;
         }
         Some(PendingOpenRecord {
             owner,
             decl_id,
-            initial_fingerprint: def.to_string(),
             initial_requires_open: def.requires_open_instance(),
+            initial_input_domains: def.input_domains(),
+            initial_declared_signature: checker
+                .declared_signature(owner)
+                .map(|sig| sig.into_owned()),
+            initial_type_parameters: checker.type_parameters[&owner].clone(),
+            initial_requirements: checker.definition_requirements(owner),
+            initial_capabilities: checker
+                .capabilities
+                .get(&owner)
+                .cloned()
+                .unwrap_or_default(),
+            initial_result_guarantees: checker.result_guarantees.get(&owner).cloned(),
+            initial_defaults: expected_package_defaults(checker, owner, false),
             before_state: checker_body_side_state(checker, owner, decl_id, 0),
             before_expansion_len: checker.expansion_sources.len(),
             before_temp: checker.next_temporary_binding,
@@ -414,7 +432,7 @@ impl UpstreamBodyRecorder {
             if checker
                 .open_functions
                 .get(&other)
-                .is_some_and(definition_is_checked)
+                .is_some_and(open_functions::Definition::is_checked)
             {
                 newly_checked.push(other);
                 if other != pending.owner {
@@ -469,14 +487,21 @@ impl UpstreamBodyRecorder {
         let Some(checked_definition) = checker.open_functions.get(&pending.owner).cloned() else {
             return;
         };
-        if !definition_is_checked(&checked_definition) {
+        if !checked_definition.is_checked() {
             return;
         }
         self.bodies.open_definitions.insert(
             pending.decl_id,
             CachedOpenDefinition {
-                initial_fingerprint: pending.initial_fingerprint,
+                initial_owner: pending.owner,
                 initial_requires_open: pending.initial_requires_open,
+                initial_input_domains: pending.initial_input_domains,
+                initial_declared_signature: pending.initial_declared_signature,
+                initial_type_parameters: pending.initial_type_parameters,
+                initial_requirements: pending.initial_requirements,
+                initial_capabilities: pending.initial_capabilities,
+                initial_result_guarantees: pending.initial_result_guarantees,
+                initial_defaults: pending.initial_defaults,
                 checked_definition,
                 ordinary_behavior_function,
                 match_plans: collect_body_match_plans(checker, pending.decl_id),
@@ -599,11 +624,26 @@ pub(super) fn try_reuse_open_definition(
             .ordinary_behavior_functions
             .iter()
             .any(|function| function.declaration == decl_id);
-    if definition_is_checked(current) && !needs_default_behavior {
+    if current.is_checked() && !needs_default_behavior {
         return true;
     }
-    if current.requires_open_instance() != cached.initial_requires_open
-        || current.to_string() != cached.initial_fingerprint
+    if owner != cached.initial_owner
+        || current.requires_open_instance() != cached.initial_requires_open
+        || current.input_domain_refs().ne(cached
+            .initial_input_domains
+            .iter()
+            .map(|(sort, domain)| (*sort, domain.as_ref())))
+        || checker.declared_signature(owner).as_deref()
+            != cached.initial_declared_signature.as_ref()
+        || checker.type_parameters[&owner] != cached.initial_type_parameters
+        || checker.definition_requirements(owner) != cached.initial_requirements
+        || checker
+            .capabilities
+            .get(&owner)
+            .map_or(&[][..], Vec::as_slice)
+            != cached.initial_capabilities.as_slice()
+        || checker.result_guarantees.get(&owner) != cached.initial_result_guarantees.as_ref()
+        || expected_package_defaults(checker, owner, false) != cached.initial_defaults
     {
         return false;
     }

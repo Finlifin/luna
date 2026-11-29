@@ -206,6 +206,10 @@ impl Definition {
         self.requires_open_instance
     }
 
+    pub(super) fn is_checked(&self) -> bool {
+        self.checked
+    }
+
     pub(super) fn checked_empty_iteration(&self, site: hir::HirId) -> bool {
         self.checked && self.regions.tuple_loops.contains(&local(site))
     }

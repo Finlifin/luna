@@ -5,7 +5,7 @@ use crate::frontend::{Artifact, discover_sources_excluding};
 use crate::package_cache::{
     ArtifactKind, CachedParsedFile, CachedParsedPackage, DiskPackageCache, IncrementalConfig,
     PackageSnapshotKey, Sha256, UpstreamKeyInputs, VerifiedUpstreamCertificate,
-    compute_parsed_package_key, compute_upstream_key_with_jobs, decode_parsed_package,
+    compute_parsed_package_key_from_hashes, compute_upstream_key_with_jobs, decode_parsed_package,
     decode_verified_upstream, encode_parsed_package, encode_selectors_tag,
     encode_verified_upstream, global_elaborated_cache, global_parsed_cache, global_verified_cache,
     parallel_map_ordered, partition_closed_upstream,
@@ -1575,7 +1575,8 @@ fn compile_packages_core(
 
         let scan_outputs = parallel_map_ordered(&scan_inputs, jobs, |item| -> Result<_, ()> {
             let mut has_macro_refs = false;
-            let mut key_files: Vec<(PathBuf, &[u8])> = Vec::with_capacity(item.files.len());
+            let mut key_files: Vec<(&std::path::Path, [u8; 32])> =
+                Vec::with_capacity(item.files.len());
             let mut file_meta: Vec<(String, [u8; 32])> = Vec::with_capacity(item.files.len());
             for (_, rel_path, _, src_opt) in &item.files {
                 let Some(src) = src_opt.as_deref() else {
@@ -1591,7 +1592,7 @@ fn compile_packages_core(
                     break;
                 };
                 let hash = Sha256::hash(src.as_bytes());
-                key_files.push((rel_path.clone(), src.as_bytes()));
+                key_files.push((rel_path.as_path(), hash));
                 file_meta.push((rel_str.to_owned(), hash));
             }
             if has_macro_refs {
@@ -1604,7 +1605,11 @@ fn compile_packages_core(
                 });
             }
 
-            let pkg_key = compute_parsed_package_key(&item.pkg_name, &key_files, &item.directories);
+            let pkg_key = compute_parsed_package_key_from_hashes(
+                &item.pkg_name,
+                &key_files,
+                &item.directories,
+            );
             let cached = global_parsed_cache()
                 .get(pkg_key, ArtifactKind::ParsedPackage)
                 .or_else(|| {

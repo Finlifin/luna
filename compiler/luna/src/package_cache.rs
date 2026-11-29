@@ -34,7 +34,7 @@ const DISK_FORMAT_VERSION: u32 = 1;
 
 const KEY_DOMAIN_V1: &[u8] = b"flurry-pkg-snapshot-key-v1";
 
-const PARSED_PKG_KEY_DOMAIN_V1: &[u8] = b"flurry-parsed-pkg-v1";
+const PARSED_PKG_KEY_DOMAIN_V2: &[u8] = b"flurry-parsed-pkg-v2";
 
 const PARSED_PKG_CODEC_VERSION: u32 = 1;
 
@@ -2045,22 +2045,23 @@ impl<T> MemoryPackageCache<T> {
 // Portable ParsedPackage & VerifiedUpstream Snapshot Codecs + Global Caches
 // ---------------------------------------------------------------------------
 
-/// Compute a deterministic key for a package's parsed AST snapshot, preserving
-/// raw `OsStr` path bytes and empty discovered `source_directories`.
-pub fn compute_parsed_package_key(
+/// Compute a deterministic key for a package's parsed AST snapshot from
+/// precomputed per-file SHA-256 digests, preserving raw `OsStr` path bytes
+/// and empty discovered `source_directories`.
+pub fn compute_parsed_package_key_from_hashes(
     package_name: &str,
-    files: &[(PathBuf, &[u8])],
+    files: &[(&Path, [u8; 32])],
     source_directories: &[PathBuf],
 ) -> PackageSnapshotKey {
     let mut sorted_dirs: Vec<&Path> = source_directories.iter().map(PathBuf::as_path).collect();
     sorted_dirs.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     sorted_dirs.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
 
-    let mut sorted: Vec<(&Path, &[u8])> = files.iter().map(|(p, b)| (p.as_path(), *b)).collect();
+    let mut sorted: Vec<(&Path, [u8; 32])> = files.to_vec();
     sorted.sort_by(|(a, _), (b, _)| a.as_os_str().cmp(b.as_os_str()));
 
     let mut hasher = Sha256::new();
-    hasher.update_str(std::str::from_utf8(PARSED_PKG_KEY_DOMAIN_V1).expect("ASCII domain tag"));
+    hasher.update_str(std::str::from_utf8(PARSED_PKG_KEY_DOMAIN_V2).expect("ASCII domain tag"));
     let compiler = compiler_fingerprint();
     hasher.update(&compiler);
     hasher.update_str(package_name);
@@ -2069,11 +2070,25 @@ pub fn compute_parsed_package_key(
         hasher.update_os_str(dir.as_os_str());
     }
     hasher.update_u64(sorted.len() as u64);
-    for (rel, bytes) in sorted {
+    for (rel, digest) in sorted {
         hasher.update_os_str(rel.as_os_str());
-        hasher.update_len_prefixed(bytes);
+        hasher.update(&digest);
     }
     PackageSnapshotKey(hasher.finalize())
+}
+
+/// Compute a deterministic key for a package's parsed AST snapshot, preserving
+/// raw `OsStr` path bytes and empty discovered `source_directories`.
+pub fn compute_parsed_package_key(
+    package_name: &str,
+    files: &[(PathBuf, &[u8])],
+    source_directories: &[PathBuf],
+) -> PackageSnapshotKey {
+    let hashed: Vec<(&Path, [u8; 32])> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_path(), Sha256::hash(bytes)))
+        .collect();
+    compute_parsed_package_key_from_hashes(package_name, &hashed, source_directories)
 }
 
 /// Deterministic byte tag for protocol selectors so upstream verification caches
