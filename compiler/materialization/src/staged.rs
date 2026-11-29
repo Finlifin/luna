@@ -10,6 +10,8 @@ pub(super) struct Snapshot {
     from_published_scope: bool,
     seed_declarations: std::collections::BTreeSet<nir::DeclarationId>,
     seed_runtime_ids: std::collections::BTreeSet<nir::RuntimeId>,
+    seed_primitives: std::collections::BTreeSet<nir::Primitive>,
+    seed_structural: nir::reachable::StructuralKinds,
 }
 
 impl Snapshot {
@@ -25,6 +27,8 @@ impl Snapshot {
             from_published_scope: false,
             seed_declarations: std::collections::BTreeSet::new(),
             seed_runtime_ids: std::collections::BTreeSet::new(),
+            seed_primitives: std::collections::BTreeSet::new(),
+            seed_structural: nir::reachable::StructuralKinds::default(),
         })
     }
 
@@ -59,11 +63,21 @@ impl Snapshot {
         }
         let mut expr_decls = std::collections::BTreeSet::new();
         let mut expr_rts = std::collections::BTreeSet::new();
-        nir::reachable::seed_ids_from_expr(expression, &mut expr_decls, &mut expr_rts);
+        let mut expr_prims = std::collections::BTreeSet::new();
+        let mut expr_structural = nir::reachable::StructuralKinds::default();
+        nir::reachable::seed_shapes_from_expr(
+            expression,
+            &mut expr_decls,
+            &mut expr_rts,
+            &mut expr_prims,
+            &mut expr_structural,
+        );
         let covered = slot.as_ref().is_some_and(|existing| {
             !existing.from_published_scope
                 && expr_decls.is_subset(&existing.seed_declarations)
                 && expr_rts.is_subset(&existing.seed_runtime_ids)
+                && expr_prims.is_subset(&existing.seed_primitives)
+                && expr_structural.is_subset(&existing.seed_structural)
         });
         if covered {
             return Ok(slot.as_mut().expect("source snapshot was captured"));
@@ -80,16 +94,31 @@ impl Snapshot {
             .map(|existing| existing.seed_runtime_ids.clone())
             .unwrap_or_default();
         merged_rts.extend(expr_rts);
+        let mut merged_prims = slot
+            .as_ref()
+            .filter(|existing| !existing.from_published_scope)
+            .map(|existing| existing.seed_primitives.clone())
+            .unwrap_or_default();
+        merged_prims.extend(expr_prims);
+        let mut merged_structural = slot
+            .as_ref()
+            .filter(|existing| !existing.from_published_scope)
+            .map(|existing| existing.seed_structural)
+            .unwrap_or_default();
+        merged_structural.merge(expr_structural);
         *fuel = fuel
             .checked_sub(1)
             .ok_or(nir::copy_budget::CopyBudgetExhausted::Steps)?;
         let decl_vec: Vec<_> = merged_decls.iter().copied().collect();
         let rt_vec: Vec<_> = merged_rts.iter().copied().collect();
+        let mut shape_terms = merged_structural.representative_terms();
+        shape_terms.extend(merged_prims.iter().copied().map(Term::Primitive));
+        let shape_term_refs: Vec<_> = shape_terms.iter().collect();
         let package = scope.declaration_source().package();
         let seeds = nir::reachable::Seeds {
             declarations: &decl_vec,
             runtime_ids: &rt_vec,
-            terms: &[],
+            terms: &shape_term_refs,
             expressions: &[expression],
             include_package_zero: !package.builtin_implementation_packages.is_empty(),
             programs: None,
@@ -103,6 +132,8 @@ impl Snapshot {
             from_published_scope: false,
             seed_declarations: merged_decls,
             seed_runtime_ids: merged_rts,
+            seed_primitives: merged_prims,
+            seed_structural: merged_structural,
         });
         Ok(slot.as_mut().expect("source snapshot was captured"))
     }

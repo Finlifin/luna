@@ -2652,6 +2652,16 @@ impl Checker<'_, '_> {
         include_behavior_inputs: bool,
         span: Span,
     ) -> Result<BTreeSet<n::LocalId>, Error> {
+        self.visible_staged_locals_in(include_open_locals, true, include_behavior_inputs, span)
+    }
+
+    pub(super) fn visible_staged_locals_in(
+        &mut self,
+        include_open_locals: bool,
+        include_normal_parameters: bool,
+        include_behavior_inputs: bool,
+        span: Span,
+    ) -> Result<BTreeSet<n::LocalId>, Error> {
         let mut staged_bindings: BTreeSet<_> = self
             .signature_owner
             .and_then(|owner| self.package.item(owner))
@@ -2665,7 +2675,8 @@ impl Checker<'_, '_> {
                 _ => BTreeSet::new(),
             })
             .unwrap_or_default();
-        if let Some(owner) = self.signature_owner
+        if include_normal_parameters
+            && let Some(owner) = self.signature_owner
             && let Some(parameters) = self.normal_parameters.get(&owner)
         {
             self.required_steps = self

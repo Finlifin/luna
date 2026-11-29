@@ -111,6 +111,21 @@ pub fn seed_ids_from_expr(
     runtime_ids.extend(collected.rt);
 }
 
+pub fn seed_shapes_from_expr(
+    expr: &Expr,
+    declarations: &mut BTreeSet<DeclarationId>,
+    runtime_ids: &mut BTreeSet<RuntimeId>,
+    primitives: &mut BTreeSet<crate::Primitive>,
+    structural: &mut StructuralKinds,
+) {
+    let mut collected = Collected::default();
+    collect_expr_ids(expr, &mut collected);
+    declarations.extend(collected.decls);
+    runtime_ids.extend(collected.rt);
+    primitives.extend(collected.prims);
+    structural.merge(collected.structural);
+}
+
 pub fn prune_package(package: &Package, closure: &Closure) -> Package {
     let keep = &closure.declarations;
     let keep_rt = &closure.runtime_ids;
@@ -986,8 +1001,8 @@ fn scan_code_signature<O>(
     scan_output(collector, &sig.output);
 }
 
-#[derive(Default)]
-struct StructuralKinds {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StructuralKinds {
     optional: bool,
     error_result: bool,
     pointer: bool,
@@ -999,7 +1014,7 @@ struct StructuralKinds {
 }
 
 impl StructuralKinds {
-    fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         self.optional |= other.optional;
         self.error_result |= other.error_result;
         self.pointer |= other.pointer;
@@ -1008,6 +1023,56 @@ impl StructuralKinds {
         self.function |= other.function;
         self.lift |= other.lift;
         self.computation |= other.computation;
+    }
+
+    pub fn is_subset(&self, other: &Self) -> bool {
+        (!self.optional || other.optional)
+            && (!self.error_result || other.error_result)
+            && (!self.pointer || other.pointer)
+            && (!self.tuple || other.tuple)
+            && (!self.record || other.record)
+            && (!self.function || other.function)
+            && (!self.lift || other.lift)
+            && (!self.computation || other.computation)
+    }
+
+    pub fn representative_terms(&self) -> Vec<Term> {
+        let void = || Term::Primitive(crate::Primitive::Void);
+        let mut terms = Vec::new();
+        if self.optional {
+            terms.push(Term::Optional(Box::new(void())));
+        }
+        if self.error_result {
+            terms.push(Term::ErrorResult {
+                errors: Vec::new(),
+                result: Box::new(void()),
+            });
+        }
+        if self.pointer {
+            terms.push(Term::Pointer(Box::new(void())));
+        }
+        if self.tuple {
+            terms.push(Term::Tuple(Vec::new()));
+        }
+        if self.record {
+            terms.push(Term::Record(Vec::new()));
+        }
+        if self.function {
+            terms.push(Term::Function {
+                parameters: Vec::new(),
+                result: Box::new(void()),
+            });
+        }
+        if self.lift {
+            terms.push(Term::Lift(Box::new(void())));
+        }
+        if self.computation {
+            terms.push(Term::Computation {
+                effects: Vec::new(),
+                result: Box::new(void()),
+            });
+        }
+        terms
     }
 }
 

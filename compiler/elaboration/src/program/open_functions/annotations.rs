@@ -171,14 +171,8 @@ impl Checker<'_, '_> {
         &mut self,
         expr: &Expr<'_>,
     ) -> Result<Annotation, Error> {
-        let staged_value_inputs = self.signature_value_inputs(true);
-        let deferred_staged_type = matches!(expr.kind, H::NFApplication(..))
-            && self.nf_annotation_uses_pending_inputs(expr, &staged_value_inputs)?;
         let value = match &expr.kind {
             H::Defer(value) => *value,
-            _ if deferred_staged_type => {
-                return self.finish_deferred_signature_annotation(expr, expr);
-            }
             H::Cast(..) => {
                 let (ty, _) = self.resolve_type_annotation_with_views(expr)?;
                 return Ok(Annotation::Known(ty));
@@ -505,7 +499,6 @@ impl Checker<'_, '_> {
             annotation_source(sig, slot).ok_or_else(|| error(span, "missing live annotation"))?;
         let value = match &source.kind {
             H::Defer(value) => *value,
-            _ if matches!(annotation, Annotation::Pending(_)) => source,
             _ => return Err(error(span, "live annotation must use defer")),
         };
         let assumptions = self.context.assumptions().to_vec();

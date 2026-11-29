@@ -344,14 +344,16 @@ impl Checker<'_, '_> {
                     }
                     _ => false,
                 });
-            return Err(error(
-                value.span,
-                if comptime {
-                    "normal-form annotation depending on an ordinary comptime-function input requires invocation-time type elaboration, which is not yet implemented"
-                } else {
-                    "normal-form annotation cannot read an ordinary runtime input; its value must be available at comptime"
-                },
-            ));
+            if !(comptime && !in_signature && self.locals.contains_key(&binding)) {
+                return Err(error(
+                    value.span,
+                    if comptime {
+                        "normal-form annotation depending on an ordinary comptime-function input requires invocation-time type elaboration, which is not yet implemented"
+                    } else {
+                        "normal-form annotation cannot read an ordinary runtime input; its value must be available at comptime"
+                    },
+                ));
+            }
         }
         if let H::ResolvedClauseParam(_, id) = value.kind {
             // Symbolic inputs use the same contextual conversions as ordinary
@@ -418,9 +420,15 @@ impl Checker<'_, '_> {
                 }
                 return Ok(identity);
             }
-            if let Some(symbol) =
-                self.deferred_definition_input(value.hir_id.owner, &checked, value.span)?
-            {
+            let defer_declaration_inputs = self.in_unreachable_open_code
+                || self.in_unselected_inline
+                || self.in_unresolved_inline_branch;
+            if let Some(symbol) = self.deferred_definition_input_in(
+                value.hir_id.owner,
+                &checked,
+                defer_declaration_inputs,
+                value.span,
+            )? {
                 for (frame, len) in self.captures.iter_mut().zip(saved_capture_lens) {
                     frame.values.truncate(len);
                 }
@@ -460,12 +468,27 @@ impl Checker<'_, '_> {
         checked: &n::Expr,
         span: Span,
     ) -> Result<Option<Term>, Error> {
+        self.deferred_definition_input_in(owner, checked, true, span)
+    }
+
+    pub(super) fn deferred_definition_input_in(
+        &mut self,
+        owner: OwnerId,
+        checked: &n::Expr,
+        include_declaration_inputs: bool,
+        span: Span,
+    ) -> Result<Option<Term>, Error> {
         let sort = Sort::of_comptime_domain(&checked.ty);
         if sort == Sort::Runtime {
             return Ok(None);
         }
-        let staged_bindings = self.visible_staged_locals(true, true, span)?;
-        let declaration_inputs = self.visible_comptime_parameters(span)?;
+        let staged_bindings =
+            self.visible_staged_locals_in(true, include_declaration_inputs, true, span)?;
+        let declaration_inputs = if include_declaration_inputs {
+            self.visible_comptime_parameters(span)?
+        } else {
+            Vec::new()
+        };
         if self.staged_input_can_defer(
             checked,
             false,
@@ -1230,6 +1253,7 @@ impl Checker<'_, '_> {
             && let Some(owner) = self.signature_owner
             && let Some(ItemKind::Fn(signature, _) | ItemKind::FnDeclaration(signature)) =
                 self.package.item(owner).map(|item| &item.kind)
+            && !signature.modifiers.is_comptime
         {
             let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
             let before = fuel;
@@ -1244,11 +1268,7 @@ impl Checker<'_, '_> {
                 {
                     return Err(error(
                         expr.span,
-                        if signature.modifiers.is_comptime {
-                            "normal-form annotation depending on an ordinary comptime-function input requires invocation-time type elaboration, which is not yet implemented"
-                        } else {
-                            "normal-form annotation cannot read an ordinary runtime input; its value must be available at comptime"
-                        },
+                        "normal-form annotation cannot read an ordinary runtime input; its value must be available at comptime",
                     ));
                 }
             }
@@ -1554,6 +1574,19 @@ impl Checker<'_, '_> {
     // value constructors in a separate frame, entered only for non-control nodes.
     #[inline(never)]
     fn observe_normal_value_in(
+        &self,
+        expr: &n::Expr,
+        depth: usize,
+        budget: &mut comptime_runtime::Budget,
+        bindings: &BTreeMap<n::LocalId, std::sync::Arc<Term>>,
+    ) -> Result<Term, Failure> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || {
+            self.observe_normal_value_in_step(expr, depth, budget, bindings)
+        })
+    }
+
+    #[inline(never)]
+    fn observe_normal_value_in_step(
         &self,
         expr: &n::Expr,
         depth: usize,
