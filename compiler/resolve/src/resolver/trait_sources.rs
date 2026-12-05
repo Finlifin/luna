@@ -34,6 +34,14 @@ impl fmt::Display for TraitSourcePlan {
 pub(super) struct TraitSourceIndex {
     declarations: FxHashSet<DefId>,
     names: FxHashMap<ScopeId, Vec<Symbol>>,
+    /// Per-scope flag indicating whether `scope.items` introduces globs,
+    /// trait spellings, or any local declaration/clause whose symbol matches
+    /// some trait spelling in the module tree (and could therefore shadow a
+    /// visible trait name). Indexed by `ScopeId::index()`.
+    scope_may_affect_traits: Vec<bool>,
+    /// Precomputed nearest enclosing scope that can affect static trait-source
+    /// resolution for each `ScopeId::index()`.
+    canonical_scopes: Vec<ScopeId>,
 }
 
 /// Cached trait-source resolution for a static module/file scope (no lexical
@@ -76,7 +84,7 @@ impl TraitSourceIndex {
                 .collect();
             module_exported_traits.insert(module, entries);
         }
-        let mut names = FxHashMap::default();
+        let mut names: FxHashMap<ScopeId, Vec<Symbol>> = FxHashMap::default();
         let mut scope_names: FxHashSet<Symbol> = FxHashSet::default();
         for scope in tree.scope_tree.iter() {
             let direct = module_exported_traits.get(&scope.id);
@@ -107,10 +115,90 @@ impl TraitSourceIndex {
                 names.insert(scope.id, scope_names.iter().copied().collect());
             }
         }
+        let mut all_names: FxHashSet<Symbol> = FxHashSet::default();
+        for spellings in names.values() {
+            all_names.extend(spellings.iter().copied());
+        }
+        let max_scope_len = tree
+            .scope_tree
+            .iter()
+            .map(|scope| scope.id.index() + 1)
+            .max()
+            .unwrap_or(0);
+        let mut scope_may_affect_traits = vec![false; max_scope_len];
+        let mut is_canonical_boundary = vec![false; max_scope_len];
+        for scope in tree.scope_tree.iter() {
+            let idx = scope.id.index();
+            let affects = !scope.items.glob_entries.is_empty()
+                || !scope.items.glob_candidates.is_empty()
+                || names.contains_key(&scope.id)
+                || scope
+                    .items
+                    .declarations()
+                    .keys()
+                    .any(|name| all_names.contains(name))
+                || scope
+                    .items
+                    .clauses()
+                    .iter()
+                    .any(|cb| all_names.contains(&cb.name));
+            scope_may_affect_traits[idx] = affects;
+            is_canonical_boundary[idx] = affects
+                || scope.is_module()
+                || matches!(scope.kind, ScopeKind::Package | ScopeKind::Root);
+        }
+        let mut canonical_scopes = vec![ScopeId::INVALID; max_scope_len];
+        let mut chain: Vec<ScopeId> = Vec::new();
+        for scope in tree.scope_tree.iter() {
+            let mut cur = scope.id;
+            if canonical_scopes[cur.index()].is_valid() {
+                continue;
+            }
+            chain.clear();
+            let resolved = loop {
+                let idx = cur.index();
+                if idx < canonical_scopes.len() && canonical_scopes[idx].is_valid() {
+                    break canonical_scopes[idx];
+                }
+                if idx >= is_canonical_boundary.len() || is_canonical_boundary[idx] {
+                    break cur;
+                }
+                chain.push(cur);
+                let Some(parent) = tree.scope_tree.get(cur).and_then(|s| s.parent) else {
+                    break cur;
+                };
+                cur = parent;
+            };
+            if cur.index() < canonical_scopes.len() {
+                canonical_scopes[cur.index()] = resolved;
+            }
+            for id in &chain {
+                canonical_scopes[id.index()] = resolved;
+            }
+        }
         Self {
             declarations,
             names,
+            scope_may_affect_traits,
+            canonical_scopes,
         }
+    }
+
+    #[inline]
+    pub(super) fn scope_may_affect_traits(&self, scope_id: ScopeId) -> bool {
+        self.scope_may_affect_traits
+            .get(scope_id.index())
+            .copied()
+            .unwrap_or(true)
+    }
+
+    #[inline]
+    pub(super) fn canonical_scope(&self, scope_id: ScopeId) -> ScopeId {
+        self.canonical_scopes
+            .get(scope_id.index())
+            .copied()
+            .filter(|id| id.is_valid())
+            .unwrap_or(scope_id)
     }
 }
 
@@ -262,19 +350,20 @@ impl Resolver<'_> {
                 rib.bindings
                     .keys()
                     .any(|name| entry.name_set.contains(name))
-                    || self.scope_tree().get(rib.scope_id).is_some_and(|scope| {
-                        !scope.items.glob_entries.is_empty()
-                            || scope
-                                .items
-                                .declarations()
-                                .keys()
-                                .any(|name| entry.name_set.contains(name))
-                            || scope
-                                .items
-                                .clauses()
-                                .iter()
-                                .any(|cb| entry.name_set.contains(&cb.name))
-                    })
+                    || (self.trait_sources.scope_may_affect_traits(rib.scope_id)
+                        && self.scope_tree().get(rib.scope_id).is_some_and(|scope| {
+                            !scope.items.glob_entries.is_empty()
+                                || scope
+                                    .items
+                                    .declarations()
+                                    .keys()
+                                    .any(|name| entry.name_set.contains(name))
+                                || scope
+                                    .items
+                                    .clauses()
+                                    .iter()
+                                    .any(|cb| entry.name_set.contains(&cb.name))
+                        }))
             });
             if !shadowed_by_rib && !entry.has_errors {
                 return Arc::clone(&entry.plan);
@@ -284,25 +373,9 @@ impl Resolver<'_> {
         Arc::new(self.compute_visible_trait_sources_with_ribs(requester, span))
     }
 
-    fn canonical_trait_source_scope(&self, mut scope_id: ScopeId) -> ScopeId {
-        let tree = self.scope_tree();
-        while let Some(scope) = tree.get(scope_id) {
-            if scope.is_module()
-                || matches!(scope.kind, ScopeKind::Package | ScopeKind::Root)
-                || !scope.items.declarations().is_empty()
-                || !scope.items.glob_entries.is_empty()
-                || !scope.items.clauses().is_empty()
-                || !scope.items.glob_candidates.is_empty()
-                || self.trait_sources.names.contains_key(&scope.id)
-            {
-                break;
-            }
-            let Some(parent) = scope.parent else {
-                break;
-            };
-            scope_id = parent;
-        }
-        scope_id
+    #[inline]
+    fn canonical_trait_source_scope(&self, scope_id: ScopeId) -> ScopeId {
+        self.trait_sources.canonical_scope(scope_id)
     }
 
     fn compute_visible_trait_sources_with_ribs(

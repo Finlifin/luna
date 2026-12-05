@@ -114,31 +114,39 @@ impl DeclarationSnapshot {
     ) -> Result<Self, AdmissionError> {
         let mut programs = nir::associated_initializers::MemberPrograms::new();
         construction::spend(fuel, package.implementations.len())?;
-        for row in &mut package.implementations {
-            if row.associated_initializers.is_empty() {
-                continue;
-            }
-            construction::spend(
-                fuel,
-                row.associated_initializers
-                    .len()
-                    .saturating_add(row.associated.len()),
-            )?;
-            let mut members = std::collections::BTreeMap::new();
-            for (member, program) in row.associated_initializers.drain(..) {
-                if members.insert(member, program).is_some() {
+        if package
+            .implementations
+            .iter()
+            .any(|row| !row.associated_initializers.is_empty())
+        {
+            for row in &mut package.implementations {
+                if row.associated_initializers.is_empty() {
+                    continue;
+                }
+                construction::spend(
+                    fuel,
+                    row.associated_initializers
+                        .len()
+                        .saturating_add(row.associated.len()),
+                )?;
+                let mut members = std::collections::BTreeMap::new();
+                for (member, program) in row.associated_initializers.drain(..) {
+                    if members.insert(member, program).is_some() {
+                        return Err(
+                            "selected implementation has duplicate associated values".into()
+                        );
+                    }
+                }
+                if row
+                    .associated
+                    .iter()
+                    .any(|(member, _)| members.contains_key(member))
+                {
                     return Err("selected implementation has duplicate associated values".into());
                 }
-            }
-            if row
-                .associated
-                .iter()
-                .any(|(member, _)| members.contains_key(member))
-            {
-                return Err("selected implementation has duplicate associated values".into());
-            }
-            if programs.insert(row.declaration, members).is_some() {
-                return Err("duplicate implementation declaration".into());
+                if programs.insert(row.declaration, members).is_some() {
+                    return Err("duplicate implementation declaration".into());
+                }
             }
         }
         Ok(Self::from_parts(
