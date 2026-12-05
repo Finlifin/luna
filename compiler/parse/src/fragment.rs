@@ -76,6 +76,7 @@ fn is_definition_only_node_kind(kind: NodeKind) -> bool {
             | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
             | NodeKind::NamedImplTraitDef
+            | NodeKind::ImplUse
             | NodeKind::ExtendDef
             | NodeKind::ExtendTraitDef
             | NodeKind::DeriveDef

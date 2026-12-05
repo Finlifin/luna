@@ -574,3 +574,134 @@ fn stage5_hir_hash_classifies_opaque_vs_transparent_and_isolates_impl_method_bod
         hashes_after[&impl_owner].body_hash
     );
 }
+
+#[test]
+fn impl_use_codec_roundtrip_display_and_header_hash_sensitivity() {
+    use hir::codec::{decode_hir_base, encode_hir_base};
+    use hir::item::{ImplUse, UseKind, UsePath};
+    use std::sync::Arc;
+
+    fn build_pkg<'hir>(
+        arena: &'hir HirArena,
+        target_def: DefId,
+        span_shift: u32,
+    ) -> (Package<'hir>, OwnerId, OwnerId, OwnerId) {
+        let mut pkg = Package::new();
+        let mod_owner = pkg.alloc_owner_id();
+        let struct_owner = pkg.alloc_owner_id();
+        let mod_mount_owner = pkg.alloc_owner_id();
+        let struct_mount_owner = pkg.alloc_owner_id();
+        pkg.bind_definition(def(1, 1), mod_owner);
+        pkg.bind_definition(def(1, 2), struct_owner);
+        pkg.root_mod = mod_owner;
+
+        let make_use_path = |lo: u32| UsePath {
+            path: Path {
+                anchor: PathAnchor::Package,
+                segments: arena.alloc_path_segment_slice([
+                    PathSegment {
+                        ident: ident("sorts", lo),
+                        args: &[],
+                    },
+                    PathSegment {
+                        ident: ident("score_impl", lo + 6),
+                        args: &[],
+                    },
+                ]),
+                span: span(lo, lo + 16),
+                res: None,
+            },
+            kind: UseKind::Simple,
+            span: span(lo, lo + 16),
+        };
+
+        insert_item(
+            &mut pkg,
+            arena,
+            mod_mount_owner,
+            "<impl-use>",
+            ItemKind::ImplUse(ImplUse {
+                use_path: make_use_path(10 + span_shift),
+                package: 1,
+                enclosing_type: None,
+                targets: vec![(target_def, span(10 + span_shift, 26 + span_shift))],
+            }),
+            span(10 + span_shift, 26 + span_shift),
+        );
+        insert_item(
+            &mut pkg,
+            arena,
+            struct_mount_owner,
+            "<impl-use>",
+            ItemKind::ImplUse(ImplUse {
+                use_path: make_use_path(40 + span_shift),
+                package: 1,
+                enclosing_type: Some(struct_owner),
+                targets: vec![(target_def, span(40 + span_shift, 56 + span_shift))],
+            }),
+            span(40 + span_shift, 56 + span_shift),
+        );
+        insert_item(
+            &mut pkg,
+            arena,
+            struct_owner,
+            "Boxed",
+            ItemKind::Struct(StructDef {
+                fields: &[],
+                clause_params: &[],
+                clause_constraints: &[],
+                nested_items: vec![struct_mount_owner],
+            }),
+            span(30 + span_shift, 60 + span_shift),
+        );
+        insert_item(
+            &mut pkg,
+            arena,
+            mod_owner,
+            "types",
+            ItemKind::Mod(ModDef {
+                items: vec![struct_owner, mod_mount_owner],
+            }),
+            span(0, 80 + span_shift),
+        );
+        (pkg, mod_owner, struct_owner, mod_mount_owner)
+    }
+
+    let arena1 = HirArena::new();
+    let (pkg1, mod1, struct1, mount1) = build_pkg(&arena1, def(1, 50), 0);
+
+    // 1. S-expression display includes `(impl-use`.
+    let dump = pkg1.dump_to_lisp();
+    assert!(
+        dump.contains("(impl-use "),
+        "expected `(impl-use` in HIR dump:\n{dump}"
+    );
+
+    // 2. Binary FLHB codec round-trip preserves `ItemKind::ImplUse` targets, package, and enclosing_type.
+    let bytes = encode_hir_base(&pkg1, 128).expect("encode_hir_base should succeed");
+    let arena_dec = HirArena::new();
+    let decoded = decode_hir_base(Arc::from(bytes), &arena_dec, Some(128), true)
+        .expect("decode_hir_base should succeed");
+    let ItemKind::ImplUse(decoded_mod_mount) = &decoded.item(mount1).unwrap().kind else {
+        panic!("expected decoded ItemKind::ImplUse");
+    };
+    assert_eq!(decoded_mod_mount.package, 1);
+    assert_eq!(decoded_mod_mount.enclosing_type, None);
+    assert_eq!(decoded_mod_mount.targets.len(), 1);
+    assert_eq!(decoded_mod_mount.targets[0].0, def(1, 50));
+
+    // 3. Span-only shift preserves `Mod` and `Struct` header hashes, while target `DefId` change perturbs both!
+    let arena2 = HirArena::new();
+    let (pkg_shifted, mod2, struct2, _) = build_pkg(&arena2, def(1, 50), 25);
+    let arena3 = HirArena::new();
+    let (pkg_retargeted, mod3, struct3, _) = build_pkg(&arena3, def(1, 51), 0);
+
+    let h1 = hash_package_items(&pkg1);
+    let h2 = hash_package_items(&pkg_shifted);
+    let h3 = hash_package_items(&pkg_retargeted);
+
+    assert_eq!(h1[&mod1].header_hash, h2[&mod2].header_hash);
+    assert_eq!(h1[&struct1].header_hash, h2[&struct2].header_hash);
+    assert_ne!(h1[&mod1].header_hash, h3[&mod3].header_hash);
+    assert_ne!(h1[&struct1].header_hash, h3[&struct3].header_hash);
+}

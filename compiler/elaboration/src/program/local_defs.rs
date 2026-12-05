@@ -565,6 +565,7 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
                 }
             }
             ItemKind::Use(_)
+            | ItemKind::ImplUse(_)
             | ItemKind::Mod(_)
             | ItemKind::EffectGroup(_)
             | ItemKind::Deriver(_)
@@ -1890,7 +1891,7 @@ impl Checker<'_, '_> {
             for &member in &def.items {
                 if matches!(
                     self.package.item(member).map(|i| &i.kind),
-                    Some(ItemKind::Use(_) | ItemKind::Mod(_))
+                    Some(ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Mod(_))
                 ) {
                     continue;
                 }
@@ -1906,7 +1907,10 @@ impl Checker<'_, '_> {
                     .package
                     .item(member)
                     .ok_or_else(|| error(item.span, "local impl member has no HIR item"))?;
-                if matches!(member_item.kind, ItemKind::Use(_) | ItemKind::Mod(_)) {
+                if matches!(
+                    member_item.kind,
+                    ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Mod(_)
+                ) {
                     continue;
                 }
                 let member_name = member_item.ident.name.as_str().to_string();

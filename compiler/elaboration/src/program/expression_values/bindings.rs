@@ -383,7 +383,7 @@ impl Checker<'_, '_> {
                     let item = self.package.item(*owner).ok_or_else(|| {
                         error(expr.span, "block declaration refers to a missing owner")
                     })?;
-                    if !matches!(item.kind, ItemKind::Use(_))
+                    if !matches!(item.kind, ItemKind::Use(_) | ItemKind::ImplUse(_))
                         && self.package.owner_definition(*owner).is_none()
                     {
                         return Err(error(

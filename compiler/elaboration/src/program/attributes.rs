@@ -123,8 +123,10 @@ impl Checker<'_, '_> {
         if !has_matching_attrs && !has_comptime_only_trait {
             return Ok(Vec::new());
         }
-        let (attributes, demanded) =
-            self.evaluate_attributes_filtered(|attr| range.contains(attr_owner(attr)))?;
+        let retain_demands = matches!(range, world_cache::OwnerRange::Prefix(_));
+        let (attributes, demanded) = self.evaluate_attributes_filtered(retain_demands, |attr| {
+            range.contains(attr_owner(attr))
+        })?;
         let mut budget = comptime_runtime::Budget {
             steps: usize::try_from(self.required_steps).unwrap_or(usize::MAX),
             ..Default::default()
@@ -409,6 +411,7 @@ impl Checker<'_, '_> {
 
     pub(super) fn evaluate_attributes_filtered(
         &mut self,
+        retain_demands: bool,
         mut filter: impl FnMut(&hir::DeferredDefinitionAttribute<'_>) -> bool,
     ) -> Result<(Vec<EvaluatedAttribute>, demands::FrozenSuppliers), Error> {
         self.attribute_demands.evaluating = true;
@@ -422,12 +425,27 @@ impl Checker<'_, '_> {
             }
             Ok(requested)
         })();
-        let mut demands = std::mem::take(&mut self.attribute_demands);
-        let attributes = requested?
-            .into_iter()
-            .map(|index| demands.values[index].take().expect("evaluated supplier"))
-            .collect();
-        Ok((attributes, demands.merged))
+        self.attribute_demands.evaluating = false;
+        if retain_demands {
+            let requested = requested?;
+            let attributes = requested
+                .into_iter()
+                .map(|index| {
+                    self.attribute_demands.values[index]
+                        .clone()
+                        .expect("evaluated supplier")
+                })
+                .collect();
+            let merged = self.attribute_demands.merged.clone();
+            Ok((attributes, merged))
+        } else {
+            let mut demands = std::mem::take(&mut self.attribute_demands);
+            let attributes = requested?
+                .into_iter()
+                .map(|index| demands.values[index].take().expect("evaluated supplier"))
+                .collect();
+            Ok((attributes, demands.merged))
+        }
     }
 
     fn evaluate_supplier_body(

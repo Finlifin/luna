@@ -794,7 +794,7 @@ impl<'a, 'h> Reads<'a, 'h> {
                 ));
             }
             ItemKind::Mod(def) => self.members(&def.items)?,
-            ItemKind::Use(_) => {}
+            ItemKind::Use(_) | ItemKind::ImplUse(_) => {}
             ItemKind::Invalid => {
                 return Err(error(item.span, "invalid lexical dependency declaration"));
             }

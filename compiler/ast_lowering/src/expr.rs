@@ -1536,6 +1536,14 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     });
                 }
 
+                NodeKind::ImplUse => {
+                    let stmt_span = self.ast.get_span(stmt_node).unwrap_or(span);
+                    self.emit_malformed(
+                        "`impl use` is only allowed at module or type scope, not inside a block expression",
+                        stmt_span,
+                    );
+                }
+
                 // Expression statements → ExprKind::Semi
                 NodeKind::ExprStatement => {
                     let children = self.ast.get_children(stmt_node);

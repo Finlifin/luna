@@ -191,6 +191,14 @@ impl<'a> Formatter<'a> {
                 let (u_doc, eb, _) = self.format_use_core(inner_node, inner_slot);
                 (u_doc, eb)
             }
+            NodeKind::ImplUse => {
+                let ch = self.parsed.ast.get_children(inner_node);
+                let path_node = ch[0];
+                let path_slot = TokenSlot::new(inner_slot.first + 2, inner_slot.last);
+                let reorder = self.cfg_stack.current().reorder_imports;
+                let (path_doc, ends_b, _) = self.format_use_path(path_node, path_slot, reorder);
+                (Doc::concat([Doc::str("impl use "), path_doc]), ends_b)
+            }
             NodeKind::ModStatement => {
                 let ch = self.parsed.ast.get_children(inner_node);
                 let id_str = self.decode_id(ch[0], inner_slot.first + 1);

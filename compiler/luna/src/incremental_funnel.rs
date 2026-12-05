@@ -1640,7 +1640,7 @@ fn lower_package_stage5(
                 .unwrap_or(stage1.package_identity),
             local: def_id.map_or(owner.def_id.raw(), |d| d.index),
         };
-        if matches!(item.kind, hir::ItemKind::Use(_)) {
+        if matches!(item.kind, hir::ItemKind::Use(_) | hir::ItemKind::ImplUse(_)) {
             use_decls.insert(decl);
             continue;
         }

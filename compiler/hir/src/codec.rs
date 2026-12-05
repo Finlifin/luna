@@ -1673,6 +1673,23 @@ impl HirWriter {
                 self.enc.write_u8(17);
                 self.write_use_path(up)?;
             }
+            ItemKind::ImplUse(mount) => {
+                self.enc.write_u8(21);
+                self.write_use_path(&mount.use_path)?;
+                self.enc.write_var_u32(mount.package);
+                match mount.enclosing_type {
+                    Some(owner) => {
+                        self.enc.write_u8(1);
+                        self.write_owner_id(owner);
+                    }
+                    None => self.enc.write_u8(0),
+                }
+                self.enc.write_var_u32(mount.targets.len() as u32);
+                for &(def_id, span) in &mount.targets {
+                    self.write_def_id(def_id);
+                    self.write_span(span);
+                }
+            }
             ItemKind::Const(ty, val) => {
                 self.enc.write_u8(18);
                 self.write_expr(ty)?;
@@ -3493,6 +3510,28 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                 self.read_opt_expr_alloc()?,
             )),
             20 => Ok(ItemKind::Invalid),
+            21 => {
+                let use_path = self.read_use_path()?;
+                let package = self.dec.read_var_u32()?;
+                let enclosing_type = match self.dec.read_u8()? {
+                    0 => None,
+                    1 => Some(self.read_owner_id()?),
+                    tag => return Err(CodecError::InvalidTag("Option<OwnerId>", u32::from(tag))),
+                };
+                let len = self.read_len("impl_use_targets")?;
+                let mut targets = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let def_id = self.read_def_id()?;
+                    let span = self.read_span()?;
+                    targets.push((def_id, span));
+                }
+                Ok(ItemKind::ImplUse(crate::item::ImplUse {
+                    use_path,
+                    package,
+                    enclosing_type,
+                    targets,
+                }))
+            }
             tag => Err(CodecError::InvalidTag("ItemKind", u32::from(tag))),
         }
     }

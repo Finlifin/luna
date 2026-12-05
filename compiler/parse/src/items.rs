@@ -1330,6 +1330,19 @@ impl Parser<'_> {
     pub fn try_implementation(&mut self) -> ParseResult {
         self.scoped_with_expected_prefix(TokenKind::Impl.as_ref(), |p| {
             p.eat_tokens(1);
+            if p.eat_token(TokenKind::Use) {
+                let path = p.try_path()?;
+                if path == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected a path after `impl use`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                return Ok(NodeBuilder::new(NodeKind::ImplUse, p.current_span())
+                    .add_single_child(path)
+                    .build(&mut p.ast));
+            }
             let impl_name = if p.eat_token(TokenKind::Colon) {
                 let name = p.try_id()?;
                 if name == 0 {

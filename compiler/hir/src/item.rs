@@ -85,6 +85,8 @@ pub enum ItemKind<'hir> {
         &'hir [ClauseConstraint<'hir>],
     ),
     Use(UsePath<'hir>),
+    /// Canonical mounting of same-package named implementations (`impl use path;`).
+    ImplUse(ImplUse<'hir>),
     Const(&'hir Expr<'hir>, &'hir Expr<'hir>),
     Static(&'hir Expr<'hir>, Option<&'hir Expr<'hir>>),
     Invalid,
@@ -384,6 +386,19 @@ pub struct UsePath<'hir> {
     pub span: Span,
 }
 
+/// Canonical mounting of one or more same-package named implementations (`impl use path;`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplUse<'hir> {
+    pub use_path: UsePath<'hir>,
+    /// Package index (`DefId.pkg`) of the enclosing module where this `impl use` is written.
+    pub package: u32,
+    /// Enclosing nominal type owner (`struct`/`enum`) when written directly inside a type body.
+    pub enclosing_type: Option<crate::hir_id::OwnerId>,
+    /// Resolved target definition IDs (each expected to be a same-package non-`pub`
+    /// `impl:name` or `derive:name`) paired with the source span of each mounted path.
+    pub targets: Vec<(crate::common::DefId, Span)>,
+}
+
 /// Import style of a `use` item.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseKind<'hir> {
@@ -416,6 +431,7 @@ pub enum DefKind {
     TypeAlias,
     Newtype,
     Use,
+    ImplUse,
     Const,
     Static,
     Invalid,
@@ -441,6 +457,7 @@ impl DefKind {
             ItemKind::TypeAlias(..) => DefKind::TypeAlias,
             ItemKind::Newtype(..) => DefKind::Newtype,
             ItemKind::Use(..) => DefKind::Use,
+            ItemKind::ImplUse(..) => DefKind::ImplUse,
             ItemKind::Const(..) => DefKind::Const,
             ItemKind::Static(..) => DefKind::Static,
             ItemKind::Invalid => DefKind::Invalid,

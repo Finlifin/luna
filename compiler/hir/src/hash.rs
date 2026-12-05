@@ -287,6 +287,7 @@ fn classify_transparency_with_parents(
         | ItemKind::Derive(_)
         | ItemKind::Newtype(..)
         | ItemKind::Use(_)
+        | ItemKind::ImplUse(_)
         | ItemKind::Static(..)
         | ItemKind::Invalid => BodyTransparency::Opaque,
     }
@@ -549,6 +550,17 @@ fn compute_owner_hash(
             header.hash_use_path(use_path);
             body.tag(b"body:empty");
         }
+        ItemKind::ImplUse(mount) => {
+            header.tag(b"kind:impl-use");
+            header.hash_use_path(&mount.use_path);
+            header.u64(u64::from(mount.package));
+            header.opt(mount.enclosing_type, |h, owner| h.hash_owner_ref(owner));
+            header.u64(mount.targets.len() as u64);
+            for &(def_id, _) in &mount.targets {
+                header.def_id(def_id);
+            }
+            body.tag(b"body:empty");
+        }
         ItemKind::Const(ty, val) => {
             header.tag(b"kind:const");
             header.hash_expr(ty);
@@ -685,6 +697,7 @@ fn def_kind_tag(kind: DefKind) -> u8 {
         DefKind::Const => 18,
         DefKind::Static => 19,
         DefKind::Invalid => 20,
+        DefKind::ImplUse => 21,
     }
 }
 

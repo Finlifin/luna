@@ -1137,6 +1137,7 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::TypealiasDef
                 | NodeKind::NewtypeDef
                 | NodeKind::UseStatement
+                | NodeKind::ImplUse
                 | NodeKind::ModStatement
                 | NodeKind::DeriveDef
                 | NodeKind::NamedDeriveDef

@@ -1277,6 +1277,7 @@ fn elaborate_in_mode(
             protocols.builtin_implementation_packages.iter().copied(),
         ),
         named_implementations: BTreeMap::new(),
+        mounted_named_impls: BTreeMap::new(),
         tracked_build_keys: BTreeSet::new(),
         trait_parameter_types: BTreeMap::new(),
         parameter_domain_owners: std::collections::HashMap::new(),
@@ -1848,6 +1849,7 @@ fn elaborate_declaration_phase<'a, 'h>(
                 && match &info.node.expect_item().kind {
                     ItemKind::Trait(_)
                     | ItemKind::Impl(_)
+                    | ItemKind::ImplUse(_)
                     | ItemKind::Associated(_)
                     | ItemKind::FnDeclaration(_)
                     | ItemKind::Deriver(_)
@@ -2215,7 +2217,11 @@ fn elaborate_declaration_phase<'a, 'h>(
                 phase_added_nominals_or_nf = true;
                 checker.ensure_nominal(owner, item.span)?;
             }
-            ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Trait(_) | ItemKind::Impl(_) => {}
+            ItemKind::Mod(_)
+            | ItemKind::Use(_)
+            | ItemKind::ImplUse(_)
+            | ItemKind::Trait(_)
+            | ItemKind::Impl(_) => {}
             ItemKind::TypeAlias(value, ..) => {
                 checker.check_type_defaults(owner)?;
                 if checker.type_parameters[&owner].is_empty() {
@@ -3589,7 +3595,7 @@ impl Checker<'_, '_> {
         resolved_defaults: &mut BTreeMap<OwnerId, OwnerId>,
         validated_deriver_attrs: &mut BTreeSet<OwnerId>,
     ) -> Result<(), Error> {
-        let (evaluated, _) = self.evaluate_attributes_filtered(|attribute| {
+        let (evaluated, _) = self.evaluate_attributes_filtered(false, |attribute| {
             let hir::AttributeTarget::Definition(owner) = attribute.target else {
                 return false;
             };
@@ -5263,6 +5269,7 @@ struct Checker<'a, 'h> {
     associated_signature_values: BTreeMap<OwnerId, n::Expr>,
     implementation_index: crate::implementation::Index,
     named_implementations: BTreeMap<DeclarationId, NamedImplInfo>,
+    mounted_named_impls: BTreeMap<DeclarationId, String>,
     tracked_build_keys: BTreeSet<String>,
     trait_parameter_types: BTreeMap<OwnerId, Vec<Term>>,
     parameter_domain_owners: std::collections::HashMap<DeclarationId, OwnerId>,

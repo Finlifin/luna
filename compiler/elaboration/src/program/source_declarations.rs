@@ -40,9 +40,10 @@ impl<'a, 'h> SourceDeclarations<'a, 'h> {
             if matches!(item.kind, ItemKind::Case(..)) {
                 case_names.insert(item.ident.name);
             }
-            // Imports have syntax owners, not a new declaration identity. Their
-            // dense indices can coincide with resolver declaration indices.
-            if matches!(item.kind, ItemKind::Use(_)) {
+            // Imports and `impl use` mounts have syntax owners, not a new
+            // declaration identity. Their dense indices can coincide with
+            // resolver declaration indices.
+            if matches!(item.kind, ItemKind::Use(_) | ItemKind::ImplUse(_)) {
                 continue;
             }
             let identity = declaration(package, identities, owner);

@@ -366,6 +366,7 @@ impl Checker<'_, '_> {
                 if matches!(
                     member_item.kind,
                     ItemKind::Use(_)
+                        | ItemKind::ImplUse(_)
                         | ItemKind::Mod(_)
                         | ItemKind::TypeAlias(..)
                         | ItemKind::Newtype(..)
@@ -433,6 +434,7 @@ impl Checker<'_, '_> {
                         self.package.item(*member).unwrap().kind,
                         ItemKind::Associated(_)
                             | ItemKind::Use(_)
+                            | ItemKind::ImplUse(_)
                             | ItemKind::Mod(_)
                             | ItemKind::TypeAlias(..)
                             | ItemKind::Newtype(..)
@@ -545,6 +547,17 @@ impl Checker<'_, '_> {
         } else {
             BTreeMap::new()
         };
+        let mut mounted_named_impls: BTreeMap<DeclarationId, String> = if is_suffix {
+            self.mounted_named_impls.clone()
+        } else {
+            BTreeMap::new()
+        };
+        struct MountedImplSite {
+            name: String,
+            mount_mod: u32,
+            mount_span: Span,
+            enclosing_type: Option<OwnerId>,
+        }
         let saved_associated_initializers = self.associated_initializers.clone();
         let outcome = (|| -> Result<
             (
@@ -552,9 +565,93 @@ impl Checker<'_, '_> {
                 crate::implementation::InherentIndex,
                 Vec<n::Implementation>,
                 BTreeMap<DeclarationId, NamedImplInfo>,
+                BTreeMap<DeclarationId, String>,
             ),
             Error,
         > {
+        let mut mounted_impls: BTreeMap<OwnerId, MountedImplSite> = BTreeMap::new();
+        for (mount_owner, info) in self.package.owners() {
+            if !range.contains(mount_owner) || self.comptime_fn_local_owners.contains(&mount_owner)
+            {
+                continue;
+            }
+            let item = info.node.expect_item();
+            let ItemKind::ImplUse(mount) = &item.kind else {
+                continue;
+            };
+            let mount_pkg = semantic_package(&self.package_identities, mount.package);
+            let mount_mod = self.package.owner_module(mount_owner);
+            for &(target_def, target_span) in &mount.targets {
+                let Some(target_owner) = self.package.definition_owner(target_def) else {
+                    return Err(error(
+                        target_span,
+                        "`impl use` target could not be resolved to a named implementation",
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                };
+                let Some(target_item) = self.package.item(target_owner) else {
+                    return Err(error(
+                        target_span,
+                        "`impl use` target could not be resolved to a named implementation",
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                };
+                let Some(impl_name) = self.package.impl_name(target_owner) else {
+                    return Err(error(
+                        target_span,
+                        "`impl use` requires a named `impl:name` or `derive:name` target",
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                };
+                if !matches!(target_item.kind, ItemKind::Impl(_))
+                    || self.comptime_fn_local_owners.contains(&target_owner)
+                {
+                    return Err(error(
+                        target_span,
+                        "`impl use` requires a named `impl:name` or `derive:name` target",
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                }
+                let target_decl = declaration(self.package, &self.package_identities, target_owner);
+                if target_decl.package != mount_pkg {
+                    return Err(error(
+                        target_span,
+                        "`impl use` can only mount named implementations from the same package",
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                }
+                let impl_name_str = impl_name.as_str().to_string();
+                if self.package.is_public(target_owner) {
+                    return Err(error(
+                        target_span,
+                        format!(
+                            "cannot mount public named implementation `{impl_name_str}` with `impl use`: remove `pub` so it is exported only with its type or trait"
+                        ),
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                }
+                if mounted_impls.contains_key(&target_owner)
+                    || mounted_named_impls.contains_key(&target_decl)
+                {
+                    return Err(error(
+                        target_span,
+                        format!(
+                            "named implementation `{impl_name_str}` is already mounted by another `impl use`"
+                        ),
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                }
+                mounted_impls.insert(
+                    target_owner,
+                    MountedImplSite {
+                        name: impl_name_str,
+                        mount_mod,
+                        mount_span: target_span,
+                        enclosing_type: mount.enclosing_type,
+                    },
+                );
+            }
+        }
         for (owner, info) in self.package.owners() {
             if !range.contains(owner) || self.comptime_fn_local_owners.contains(&owner) {
                 continue;
@@ -570,7 +667,7 @@ impl Checker<'_, '_> {
                     for member in &def.items {
                         if !matches!(
                             self.package.item(*member).unwrap().kind,
-                            ItemKind::Use(_) | ItemKind::Mod(_)
+                            ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Mod(_)
                         ) {
                             self.self_types
                                 .entry(*member)
@@ -752,7 +849,12 @@ impl Checker<'_, '_> {
                     ItemKind::Impl(def) => def.phase,
                     _ => hir::ImplementationPhase::Runtime,
                 };
-                let named_impl_name = self.package.impl_name(owner).map(|s| s.as_str().to_string());
+                let mounted = mounted_impls.get(&owner);
+                let named_impl_name = if mounted.is_some() {
+                    None
+                } else {
+                    self.package.impl_name(owner).map(|s| s.as_str().to_string())
+                };
                 if let Some(impl_name) = named_impl_name {
                     // Named `impl:name` / `derive:name`: package-level orphan
                     // rule only (module restriction relaxed); excluded from
@@ -770,15 +872,18 @@ impl Checker<'_, '_> {
                             .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                         })?;
                 } else {
-                    // Anonymous `impl Trait for T` / `derive Trait for T`:
-                    // module-subtree orphan rule (non-package-root submodules only),
-                    // preserving Wave 0 built-in package exemption on builtin types.
+                    // Anonymous `impl Trait for T` / `derive Trait for T`, or
+                    // package-private `impl:name` / `derive:name` canonically
+                    // mounted via `impl use`: module-subtree orphan rule
+                    // checked at the impl or mount site, preserving Wave 0
+                    // built-in package exemption on builtin types.
                     let is_builtin_subject = index.is_builtin_subject_term(&subject);
+                    let diag_span = mounted.map_or(item.span, |m| m.mount_span);
                     let relationship = index
                         .insert_phase(head, phase, Budget::default())
                         .map_err(|e| {
                             error(
-                                item.span,
+                                diag_span,
                                 format!(
                                     "implementation admission failed: {}",
                                     self.fmt_impl_error(&e)
@@ -788,15 +893,28 @@ impl Checker<'_, '_> {
                         })?;
                     if !own_verified {
                         non_verified_relationships.insert(relationship);
-                        self.check_anonymous_trait_impl_module_locality(
-                            owner,
+                        let locality_mod = mounted.map_or_else(
+                            || self.package.owner_module(owner),
+                            |m| m.mount_mod,
+                        );
+                        self.check_anonymous_trait_impl_module_locality_in_module(
+                            locality_mod,
                             own,
                             interface,
                             &subject,
                             &interface_arguments,
                             is_builtin_subject,
-                            item.span,
+                            diag_span,
                         )?;
+                        if let Some(enclosing_type) = mounted.and_then(|m| m.enclosing_type) {
+                            self.check_mounted_trait_impl_enclosing_type(
+                                enclosing_type,
+                                own,
+                                &subject,
+                                &interface_arguments,
+                                diag_span,
+                            )?;
+                        }
                     }
                     relationships.insert(own, relationship);
                 }
@@ -823,8 +941,13 @@ impl Checker<'_, '_> {
                             .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                         })?;
                 }
-                if let Some(impl_name) = self.package.impl_name(owner).map(|s| s.as_str().to_string())
-                {
+                let mounted = mounted_impls.get(&owner);
+                let named_impl_name = if mounted.is_some() {
+                    None
+                } else {
+                    self.package.impl_name(owner).map(|s| s.as_str().to_string())
+                };
+                if let Some(impl_name) = named_impl_name {
                     let head = crate::implementation::ImplementationHead {
                         parameter_types: self
                             .trait_parameter_types
@@ -852,13 +975,25 @@ impl Checker<'_, '_> {
                         })?;
                 } else if !own_verified && matches!(item.kind, ItemKind::Impl(_)) {
                     let is_builtin_subject = inherent_index.is_builtin_subject_term(&subject);
-                    self.check_anonymous_inherent_impl_module_locality(
-                        owner,
+                    let diag_span = mounted.map_or(item.span, |m| m.mount_span);
+                    let locality_mod = mounted.map_or_else(
+                        || self.package.owner_module(owner),
+                        |m| m.mount_mod,
+                    );
+                    self.check_anonymous_inherent_impl_module_locality_in_module(
+                        locality_mod,
                         own,
                         &subject,
                         is_builtin_subject,
-                        item.span,
+                        diag_span,
                     )?;
+                    if let Some(enclosing_type) = mounted.and_then(|m| m.enclosing_type) {
+                        self.check_mounted_inherent_impl_enclosing_type(
+                            enclosing_type,
+                            &subject,
+                            diag_span,
+                        )?;
+                    }
                 }
             }
             headers.push((
@@ -959,6 +1094,7 @@ impl Checker<'_, '_> {
                 if matches!(
                     member_item.kind,
                     ItemKind::Use(_)
+                        | ItemKind::ImplUse(_)
                         | ItemKind::Mod(_)
                         | ItemKind::TypeAlias(..)
                         | ItemKind::Newtype(..)
@@ -1471,8 +1607,12 @@ impl Checker<'_, '_> {
             } else {
                 methods.extend(supplied.values().map(|m| (m.name.clone(), m.declaration)));
             }
-            let is_named_impl = self.package.impl_name(owner).is_some();
-            if interface.is_none() && !is_named_impl {
+            let is_effective_named =
+                self.package.impl_name(owner).is_some() && !mounted_impls.contains_key(&owner);
+            if interface.is_none() && !is_effective_named {
+                let diag_span = mounted_impls
+                    .get(&owner)
+                    .map_or(item.span, |m| m.mount_span);
                 inherent_index
                     .insert(
                         crate::implementation::InherentHead {
@@ -1492,7 +1632,7 @@ impl Checker<'_, '_> {
                     )
                     .map_err(|e| {
                         error(
-                            item.span,
+                            diag_span,
                             format!(
                                 "inherent implementation admission failed: {}",
                                 self.fmt_impl_error(&e)
@@ -1649,7 +1789,9 @@ impl Checker<'_, '_> {
                 .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
                 .collect();
             let capabilities = self.capabilities[&owner].clone();
-            if let Some(impl_name) = self.package.impl_name(owner) {
+            if let Some(mount) = mounted_impls.get(&owner) {
+                mounted_named_impls.insert(impl_decl, mount.name.clone());
+            } else if let Some(impl_name) = self.package.impl_name(owner) {
                 let hir_phase = match &item.kind {
                     ItemKind::Impl(def) => def.phase,
                     _ => hir::ImplementationPhase::Runtime,
@@ -2183,13 +2325,26 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        Ok((index, inherent_index, implementations, named_implementations))
+        Ok((
+            index,
+            inherent_index,
+            implementations,
+            named_implementations,
+            mounted_named_impls,
+        ))
         })();
         match outcome {
-            Ok((index, inherent_index, implementations, named_implementations)) => {
+            Ok((
+                index,
+                inherent_index,
+                implementations,
+                named_implementations,
+                mounted_named_impls,
+            )) => {
                 self.implementation_index = index;
                 self.inherent_index = inherent_index;
                 self.named_implementations = named_implementations;
+                self.mounted_named_impls = mounted_named_impls;
                 let previously_published =
                     self.published_local_implementations[upstream_published_local_len..].to_vec();
                 if !previously_published.is_empty() {
@@ -2333,18 +2488,19 @@ impl Checker<'_, '_> {
         )
     }
 
-    /// Enforce module-subtree locality for anonymous inherent implementations:
-    /// `impl T` must live in `T`'s declaring module or a non-package-root submodule
-    /// (preserving the Wave 0 exemption for built-in packages on compiler builtin types).
-    fn check_anonymous_inherent_impl_module_locality(
+    /// Enforce module-subtree locality for anonymous inherent implementations
+    /// (and named inherent implementations canonically mounted via `impl use`):
+    /// `impl T` (or its `impl use` mount site) must live in `T`'s declaring
+    /// module or a non-package-root submodule (preserving the Wave 0 exemption
+    /// for built-in packages on compiler builtin types).
+    fn check_anonymous_inherent_impl_module_locality_in_module(
         &self,
-        impl_owner: OwnerId,
+        impl_mod: u32,
         impl_decl: DeclarationId,
         subject: &Term,
         is_builtin_subject: bool,
         span: Span,
     ) -> Result<(), Error> {
-        let impl_mod = self.package.owner_module(impl_owner);
         if impl_mod == 0 {
             return Ok(());
         }
@@ -2377,7 +2533,7 @@ impl Checker<'_, '_> {
             {
                 return Err(error(
                     span,
-                    "orphan inherent implementation: anonymous inherent `impl` must be defined in the type's declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
+                    "orphan inherent implementation: anonymous or `impl use`-mounted inherent `impl` must be defined or mounted in the type's declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
                 )
                 .with_code(codes::TRAIT_BOUND_UNSATISFIED));
             }
@@ -2385,18 +2541,52 @@ impl Checker<'_, '_> {
         Ok(())
     }
 
-    /// Enforce module-subtree locality for anonymous trait implementations and
-    /// anonymous expanded derives:
-    /// - Blanket anonymous impls (`impl Trait for T where ...`) are locked to
-    ///   `Trait`'s declaring module or its non-package-root submodules.
-    /// - Concrete anonymous impls (`impl Trait for Type`) must live in `Type`'s
-    ///   or `Trait`'s declaring module or a non-package-root submodule.
+    fn check_mounted_inherent_impl_enclosing_type(
+        &self,
+        enclosing_type: OwnerId,
+        subject: &Term,
+        span: Span,
+    ) -> Result<(), Error> {
+        let enclosing_decl = declaration(self.package, &self.package_identities, enclosing_type);
+        let type_decl = match subject {
+            Term::Nominal { declaration, .. } => Some(*declaration),
+            Term::NormalForm {
+                head,
+                sort: Sort::Type,
+                ..
+            } => Some(*head),
+            _ => None,
+        };
+        if type_decl != Some(enclosing_decl) {
+            let target_name = self
+                .package
+                .item(enclosing_type)
+                .map(|item| item.ident.name.as_str())
+                .unwrap_or("type");
+            return Err(error(
+                span,
+                format!(
+                    "`impl use` inside `{target_name}` can only mount inherent implementations for `{target_name}`"
+                ),
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+        }
+        Ok(())
+    }
+
+    /// Enforce module-subtree locality for anonymous trait implementations,
+    /// anonymous expanded derives, and named implementations canonically
+    /// mounted via `impl use`:
+    /// - Blanket impls (`impl Trait for T where ...`) are locked to `Trait`'s
+    ///   declaring module or its non-package-root submodules.
+    /// - Concrete impls (`impl Trait for Type`) must live or be mounted in
+    ///   `Type`'s or `Trait`'s declaring module or a non-package-root submodule.
     /// - Package roots (`lib.fl` / `main.fl`) never diffuse downward.
     /// - Preserves the Wave 0 built-in package exemption on compiler builtin types.
     #[allow(clippy::too_many_arguments)]
-    fn check_anonymous_trait_impl_module_locality(
+    fn check_anonymous_trait_impl_module_locality_in_module(
         &self,
-        impl_owner: OwnerId,
+        impl_mod: u32,
         impl_decl: DeclarationId,
         trait_id: DeclarationId,
         subject: &Term,
@@ -2404,7 +2594,6 @@ impl Checker<'_, '_> {
         is_builtin_subject: bool,
         span: Span,
     ) -> Result<(), Error> {
-        let impl_mod = self.package.owner_module(impl_owner);
         if impl_mod == 0 {
             return Ok(());
         }
@@ -2442,7 +2631,7 @@ impl Checker<'_, '_> {
             }
             return Err(error(
                 span,
-                "orphan blanket implementation: anonymous blanket `impl` must be defined in the trait's declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
+                "orphan blanket implementation: anonymous or `impl use`-mounted blanket `impl` must be defined or mounted in the trait's declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
             )
             .with_code(codes::TRAIT_BOUND_UNSATISFIED));
         }
@@ -2465,9 +2654,42 @@ impl Checker<'_, '_> {
         }
         Err(error(
             span,
-            "orphan implementation: anonymous `impl Trait for Type` must be defined in `Type`'s or `Trait`'s declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
+            "orphan implementation: anonymous or `impl use`-mounted `impl Trait for Type` must be defined or mounted in `Type`'s or `Trait`'s declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
         )
         .with_code(codes::TRAIT_BOUND_UNSATISFIED))
+    }
+
+    fn check_mounted_trait_impl_enclosing_type(
+        &self,
+        enclosing_type: OwnerId,
+        impl_decl: DeclarationId,
+        subject: &Term,
+        interface_arguments: &[Term],
+        span: Span,
+    ) -> Result<(), Error> {
+        let enclosing_decl = declaration(self.package, &self.package_identities, enclosing_type);
+        let matches_subject =
+            crate::implementation::local_subject_identity(subject, impl_decl.package)
+                == Some(enclosing_decl);
+        let matches_arg = interface_arguments.iter().any(|arg| {
+            crate::implementation::local_subject_identity(arg, impl_decl.package)
+                == Some(enclosing_decl)
+        });
+        if !matches_subject && !matches_arg {
+            let target_name = self
+                .package
+                .item(enclosing_type)
+                .map(|item| item.ident.name.as_str())
+                .unwrap_or("type");
+            return Err(error(
+                span,
+                format!(
+                    "`impl use` inside `{target_name}` can only mount trait implementations for `{target_name}`"
+                ),
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+        }
+        Ok(())
     }
 
     /// Verify that a standalone `expr.as(named_impl)` view applies to `subject`.
@@ -2477,6 +2699,15 @@ impl Checker<'_, '_> {
         named_decl: DeclarationId,
         span: Span,
     ) -> Result<Vec<Term>, Error> {
+        if let Some(name) = self.mounted_named_impls.get(&named_decl) {
+            return Err(error(
+                span,
+                format!(
+                    "named implementation `{name}` was mounted via `impl use` and cannot be selected explicitly with `.as(...)`; use it through its trait or type directly"
+                ),
+            )
+            .with_code(codes::METHOD_RESOLUTION));
+        }
         let info = self
             .named_implementations
             .get(&named_decl)
@@ -2575,6 +2806,15 @@ impl Checker<'_, '_> {
         allow_miss: bool,
         span: Span,
     ) -> Result<Option<n::Expr>, Error> {
+        if let Some(mounted_name) = self.mounted_named_impls.get(&named_decl) {
+            return Err(error(
+                span,
+                format!(
+                    "named implementation `{mounted_name}` was mounted via `impl use` and cannot be selected explicitly with `.as(...)`; use it through its trait or type directly"
+                ),
+            )
+            .with_code(codes::METHOD_RESOLUTION));
+        }
         let info = self
             .named_implementations
             .get(&named_decl)
@@ -3542,7 +3782,7 @@ impl Checker<'_, '_> {
                     for member in &def.items {
                         if matches!(
                             self.package.item(*member).unwrap().kind,
-                            ItemKind::Use(_) | ItemKind::Mod(_)
+                            ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Mod(_)
                         ) {
                             continue;
                         }
@@ -3595,7 +3835,7 @@ impl Checker<'_, '_> {
                     for member in &def.items {
                         if matches!(
                             self.package.item(*member).unwrap().kind,
-                            ItemKind::Use(_) | ItemKind::Mod(_)
+                            ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Mod(_)
                         ) {
                             continue;
                         }

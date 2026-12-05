@@ -487,6 +487,7 @@ impl Display for ItemKind<'_> {
                 form!(f, "newtype", "parameters" => List(parameters), "constraints" => List(constraints), "representation" => ty)
             }
             Self::Use(path) => form!(f, "use", "import" => path),
+            Self::ImplUse(mount) => form!(f, "impl-use", "mount" => mount.use_path),
             Self::Const(ty, value) => form!(f, "const", "type" => ty, "value" => value),
             Self::Static(ty, initializer) => {
                 form!(f, "static", "type" => ty, "initializer" => Maybe(*initializer))

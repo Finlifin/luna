@@ -365,7 +365,7 @@ fn hash_item_split(
             (kind, extract_id_symbol(ast, name_node, src))
         }
 
-        NodeKind::DeriveDef | NodeKind::UseStatement => {
+        NodeKind::DeriveDef | NodeKind::UseStatement | NodeKind::ImplUse => {
             hash_subtree(ast, node, src, header);
             (kind, None)
         }

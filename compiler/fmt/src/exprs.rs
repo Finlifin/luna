@@ -2796,6 +2796,7 @@ fn can_single_line_block_elem(
                 | NodeKind::TypealiasDef
                 | NodeKind::NewtypeDef
                 | NodeKind::UseStatement
+                | NodeKind::ImplUse
                 | NodeKind::ModStatement
                 | NodeKind::DeriveDef
                 | NodeKind::NamedDeriveDef

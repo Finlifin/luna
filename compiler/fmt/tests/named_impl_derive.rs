@@ -53,3 +53,52 @@ derive Debug for Plain;
         .formatted;
     assert_eq!(formatted, second, "formatting must be idempotent");
 }
+
+#[test]
+fn formats_impl_use_cleanly_and_idempotently() {
+    let src = "\
+use @sorts;
+
+impl use @sorts.sort_impl;
+impl use @sorts.{alpha, beta};
+
+struct Boxed {
+    value: i32,
+    impl use @sorts.boxed_ops;
+}
+
+enum Flag {
+    off,
+    impl use @sorts.flag_ops;
+}
+";
+
+    let cfg = FormatConfig::default();
+    let formatted = format_source(src, "impl_use.fl", &cfg, false)
+        .expect("formatting `impl use` should succeed")
+        .formatted;
+    assert!(
+        formatted.contains("impl use @sorts.sort_impl;"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("impl use @sorts.{alpha, beta}"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("    impl use @sorts.boxed_ops;"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("    impl use @sorts.flag_ops;"),
+        "{formatted}"
+    );
+
+    let second = format_source(&formatted, "impl_use.fl", &cfg, false)
+        .expect("second format pass for `impl use` should succeed")
+        .formatted;
+    assert_eq!(
+        formatted, second,
+        "`impl use` formatting must be idempotent"
+    );
+}

@@ -1087,3 +1087,622 @@ fn main() -> i32 {
         exec.status.code()
     );
 }
+
+#[test]
+fn impl_use_mounts_named_trait_inherent_derive_and_dual_phase_and_runs_natively() {
+    let ws = TempWorkspace::new("impl-use-positive");
+
+    // Sibling module defines package-private (non-`pub`) named trait impl,
+    // inherent impl, derive:name, and dual-phase runtime + comptime impls.
+    ws.write(
+        "app/traits.fl",
+        "\
+pub trait Score {
+    fn score(*self) -> .i32'builtin;
+}
+pub trait Tag {
+    fn tag(*self) -> .i32'builtin;
+}
+pub derive fn tag_by_default for Tag {
+    fn tag(*self) -> .i32'builtin { 10 }
+}
+const ct_phase = { __flurry_comptime_phase: true };
+pub trait Dual {
+    fn value(*self) -> .i32'builtin;
+    ^ct_phase
+    pure comptime fn comptime_value(self) -> .i32'builtin;
+}
+",
+    );
+    ws.write(
+        "app/sorts.fl",
+        "\
+use @traits.{Score, Tag, tag_by_default, Dual};
+use @types.Boxed;
+
+impl:score_impl Score for Boxed {
+    fn score(*self) -> .i32'builtin { self.*.x + 5 }
+}
+
+impl:box_ops Boxed {
+    fn doubled(*self) -> .i32'builtin { self.*.x + self.*.x }
+}
+
+derive:tag_impl Tag.use(tag_by_default) for Boxed;
+
+impl:dual_rt Dual for Boxed {
+    fn value(*self) -> .i32'builtin { self.*.x + 1 }
+}
+
+comptime impl:dual_ct Dual for Boxed {
+    pure comptime fn comptime_value(self) -> .i32'builtin { self.x + 2 }
+}
+",
+    );
+    ws.write(
+        "app/root_impls.fl",
+        "\
+use @traits.Score;
+use @RootItem;
+
+impl:root_score Score for RootItem {
+    fn score(*self) -> .i32'builtin { self.*.v + 3 }
+}
+",
+    );
+    // `types.fl` mounts `box_ops` directly inside `struct Boxed`, and mounts
+    // `score_impl`, `tag_impl`, `dual_rt`, `dual_ct` at module scope.
+    // Also defines a local `fn score_impl()` to prove `impl use` binds NO lexical name!
+    ws.write(
+        "app/types.fl",
+        "\
+impl use @sorts.{score_impl, tag_impl, dual_rt, dual_ct};
+
+pub struct Boxed {
+    x: .i32'builtin,
+    impl use @sorts.box_ops;
+}
+
+pub fn score_impl() -> .i32'builtin { 1 }
+",
+    );
+    let main_fl = ws.write(
+        "app/main.fl",
+        "\
+use traits.{Score, Tag, Dual};
+use types.{Boxed, score_impl};
+
+pub struct RootItem {
+    v: .i32'builtin,
+}
+
+impl use @root_impls.root_score;
+
+fn generic_score(item: *T) -> .i32'builtin where T :- Score {
+    item.score()
+}
+
+pure comptime fn compute_ct() -> .i32'builtin {
+    let b = Boxed { x: 4 };
+    b.comptime_value()
+}
+
+const CT_VAL: .i32'builtin = compute_ct();
+
+fn run() -> .i32'builtin {
+    let b = Boxed { x: 4 };
+    let r = RootItem { v: 7 };
+    -- b.score() = 9, generic_score(b.ref) = 9, b.doubled() = 8,
+    -- b.tag() = 10, b.value() = 5, CT_VAL = 6, r.score() = 10, score_impl() = 1
+    -- Sum = 58
+    b.score() + generic_score(b.ref) + b.doubled() + b.tag() + b.value() + CT_VAL + r.score() + score_impl()
+}
+
+fn main() -> .i32'builtin {
+    if run() == 58 { 0 } else { 1 }
+}
+",
+    );
+
+    let lib = repo_library();
+    let interp = run_luna(&[
+        main_fl.to_str().unwrap(),
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+        "--interpret",
+        "run",
+    ]);
+    assert!(
+        interp.status.success(),
+        "`impl use` interpret failed:\n{}",
+        String::from_utf8_lossy(&interp.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&interp.stdout).trim(),
+        "(signed-integer 58)"
+    );
+
+    let bin = ws.path("impl_use_bin");
+    let build = run_luna(&[
+        "build",
+        main_fl.to_str().unwrap(),
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "-o",
+        bin.to_str().unwrap(),
+    ]);
+    assert!(
+        build.status.success(),
+        "`impl use` native build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exec = Command::new(&bin)
+        .output()
+        .expect("failed to execute native impl_use binary");
+    assert!(
+        exec.status.success(),
+        "native impl_use binary exited with {:?}",
+        exec.status.code()
+    );
+}
+
+#[test]
+fn impl_use_enforces_visibility_locality_coherence_and_syntax_boundaries() {
+    let ws = TempWorkspace::new("impl-use-negative");
+
+    let assert_rejected = |label: &str, entry: &PathBuf, expected_substr: &str| {
+        let out = run_luna(&["check", entry.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "expected `{label}` to be rejected, but `luna check` succeeded!"
+        );
+        assert!(
+            stderr.contains(expected_substr),
+            "expected `{label}` error to contain `{expected_substr}`, got:\n{stderr}"
+        );
+    };
+
+    // 1. Mounting a `pub impl:name` must be rejected ("不再单独导出").
+    ws.write(
+        "pub_target/types.fl",
+        "pub trait Score { fn score(*self) -> .i32'builtin; }\npub struct Boxed { x: .i32'builtin }\nimpl use @sorts.pub_score;\n",
+    );
+    ws.write(
+        "pub_target/sorts.fl",
+        "use @types.{Score, Boxed};\npub impl:pub_score Score for Boxed { fn score(*self) -> .i32'builtin { self.x } }\n",
+    );
+    let e1 = ws.write(
+        "pub_target/main.fl",
+        "use types.{Score, Boxed};\nfn run() -> .i32'builtin { let b = Boxed { x: 1 }; b.score() }\n",
+    );
+    assert_rejected(
+        "pub impl target",
+        &e1,
+        "cannot mount public named implementation",
+    );
+
+    // 2. Unauthorized sibling module mounting an impl for a type/trait in another sibling -> REJECTED.
+    ws.write(
+        "rogue_mod/types.fl",
+        "pub trait Score { fn score(*self) -> .i32'builtin; }\npub struct Boxed { x: .i32'builtin }\n",
+    );
+    ws.write(
+        "rogue_mod/sorts.fl",
+        "use @types.{Score, Boxed};\nimpl:s Score for Boxed { fn score(*self) -> .i32'builtin { self.x } }\n",
+    );
+    ws.write("rogue_mod/rogue.fl", "impl use @sorts.s;\n");
+    let e2 = ws.write(
+        "rogue_mod/main.fl",
+        "use types.{Score, Boxed};\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    assert_rejected("rogue sibling mount", &e2, "orphan implementation");
+
+    // 3. Child module of package root mounting impl for a root-defined type -> REJECTED.
+    ws.write(
+        "root_diffuse/sorts.fl",
+        "use @RootScore;\nuse @RootTy;\nimpl:rs RootScore for RootTy { fn score(*self) -> .i32'builtin { self.x } }\n",
+    );
+    ws.write("root_diffuse/child.fl", "impl use @sorts.rs;\n");
+    let e3 = ws.write(
+        "root_diffuse/main.fl",
+        "pub trait RootScore { fn score(*self) -> .i32'builtin; }\npub struct RootTy { x: .i32'builtin }\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    assert_rejected("child of package root mount", &e3, "orphan implementation");
+
+    // 4. Coherence overlap between anonymous impl and mounted `impl use` -> REJECTED.
+    ws.write(
+        "overlap/types.fl",
+        "\
+pub trait Score { fn score(*self) -> .i32'builtin; }
+pub struct Boxed { x: .i32'builtin }
+impl Score for Boxed { fn score(*self) -> .i32'builtin { self.x } }
+impl use @sorts.dup_score;
+",
+    );
+    ws.write(
+        "overlap/sorts.fl",
+        "use @types.{Score, Boxed};\nimpl:dup_score Score for Boxed { fn score(*self) -> .i32'builtin { self.x + 1 } }\n",
+    );
+    let e4 = ws.write(
+        "overlap/main.fl",
+        "use types.{Score, Boxed};\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    assert_rejected(
+        "coherence overlap",
+        &e4,
+        "implementation overlap is not provably disjoint",
+    );
+
+    // 5. Duplicate `impl use` of the same named impl -> REJECTED.
+    ws.write(
+        "dup_mount/types.fl",
+        "\
+pub trait Score { fn score(*self) -> .i32'builtin; }
+pub struct Boxed { x: .i32'builtin }
+impl use @sorts.s;
+impl use @sorts.s;
+",
+    );
+    ws.write(
+        "dup_mount/sorts.fl",
+        "use @types.{Score, Boxed};\nimpl:s Score for Boxed { fn score(*self) -> .i32'builtin { self.x } }\n",
+    );
+    let e5 = ws.write(
+        "dup_mount/main.fl",
+        "use types.{Score, Boxed};\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    assert_rejected("duplicate impl use", &e5, "already mounted");
+
+    // 6. Explicitly selecting a mounted impl via `.as(name)` -> REJECTED.
+    ws.write(
+        "as_mounted/types.fl",
+        "\
+pub trait Score { fn score(*self) -> .i32'builtin; }
+pub struct Boxed { x: .i32'builtin }
+impl use @sorts.s;
+",
+    );
+    ws.write(
+        "as_mounted/sorts.fl",
+        "use @types.{Score, Boxed};\nimpl:s Score for Boxed { fn score(*self) -> .i32'builtin { self.x } }\n",
+    );
+    let e6 = ws.write(
+        "as_mounted/main.fl",
+        "use types.{Score, Boxed};\nuse sorts.s;\nfn run() -> .i32'builtin { let b = Boxed { x: 1 }; b.as(s).score() }\n",
+    );
+    assert_rejected(
+        "explicit .as on mounted impl",
+        &e6,
+        "mounted via `impl use`",
+    );
+
+    // 7. `impl use` inside `struct Foo` targeting unrelated `struct Bar` -> REJECTED.
+    ws.write(
+        "wrong_enclosing/types.fl",
+        "\
+pub trait Score { fn score(*self) -> .i32'builtin; }
+pub struct Bar { x: .i32'builtin }
+pub struct Foo {
+    y: .i32'builtin,
+    impl use @sorts.bar_score;
+}
+",
+    );
+    ws.write(
+        "wrong_enclosing/sorts.fl",
+        "use @types.{Score, Bar};\nimpl:bar_score Score for Bar { fn score(*self) -> .i32'builtin { self.x } }\n",
+    );
+    let e7 = ws.write(
+        "wrong_enclosing/main.fl",
+        "use types.{Score, Foo, Bar};\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    assert_rejected(
+        "wrong enclosing struct target",
+        &e7,
+        "inside `Foo` can only mount",
+    );
+
+    // 8. Non-impl target (`fn`) -> REJECTED.
+    ws.write("non_impl/other.fl", "fn helper() -> .i32'builtin { 1 }\n");
+    let e8 = ws.write(
+        "non_impl/main.fl",
+        "impl use @other.helper;\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    assert_rejected("non-impl target", &e8, "requires a named `impl:name`");
+
+    // 9. Disallowed syntax forms: glob, alias, pub, comptime, inside fn body, inside impl body.
+    for (name, body, needle) in [
+        ("glob", "impl use @sorts.*;", "wildcard"),
+        ("alias", "impl use @sorts.ops as o;", "alias"),
+        ("pub", "pub impl use @sorts.ops;", "visibility"),
+        ("comptime", "comptime impl use @sorts.ops;", "comptime"),
+        (
+            "fn_body",
+            "fn f() -> .i32'builtin { impl use @sorts.ops; 0 }",
+            "not inside a block expression",
+        ),
+        (
+            "impl_body",
+            "impl Boxed { impl use @sorts.ops; }",
+            "only allowed at module scope",
+        ),
+    ] {
+        let entry = ws.write(
+            &format!("syn_{name}/main.fl"),
+            &format!(
+                "pub struct Boxed {{ x: .i32'builtin }}\n{body}\nfn run() -> .i32'builtin {{ 0 }}\n"
+            ),
+        );
+        ws.write(
+            &format!("syn_{name}/sorts.fl"),
+            "use @Boxed;\nimpl:ops Boxed { fn id(*self) -> .i32'builtin { self.x } }\n",
+        );
+        assert_rejected(name, &entry, needle);
+    }
+}
+
+#[test]
+fn impl_use_cross_package_export_and_incremental_early_cutoff() {
+    // ── Part 1: Multi-package canonical export + warm world-cache parity ────
+    let ws = TempWorkspace::new("impl-use-cross-pkg");
+    let cache_dir = ws.path("cache");
+
+    // Upstream `pkg_a`: `types.fl` mounts package-private `impl:item_score`
+    // and `impl:item_ops` from sibling `impls.fl`. `lib.fl` re-exports ONLY
+    // `Item` and `Score` (the impl names are NOT `pub` and NOT exported!).
+    ws.write(
+        "pkg_a/types.fl",
+        "\
+impl use @impls.item_score;
+
+pub trait Score {
+    fn score(*self) -> .i32'builtin;
+}
+
+pub struct Item {
+    x: .i32'builtin,
+    impl use @impls.item_ops;
+}
+",
+    );
+    ws.write(
+        "pkg_a/impls.fl",
+        "\
+use @types.{Score, Item};
+
+impl:item_score Score for Item {
+    fn score(*self) -> .i32'builtin { self.x + 10 }
+}
+
+impl:item_ops Item {
+    fn bump(*self) -> .i32'builtin { self.x + 1 }
+}
+
+pub impl:public_only Score for Item {
+    fn score(*self) -> .i32'builtin { self.x + 99 }
+}
+",
+    );
+    let pkg_a_lib = ws.write(
+        "pkg_a/lib.fl",
+        "pub use types.{Score, Item};\npub use impls.public_only;\n",
+    );
+    let pkg_b_main = ws.write(
+        "pkg_b/main.fl",
+        "\
+use pkg_a.{Score, Item};
+
+fn run() -> .i32'builtin {
+    let it = Item { x: 5 };
+    it.score() + it.bump()
+}
+",
+    );
+
+    let run_args = [
+        "--packages-v1",
+        "--package",
+        "0",
+        "0",
+        "pkg_b",
+        pkg_b_main.to_str().unwrap(),
+        "--package",
+        "1",
+        "1",
+        "pkg_a",
+        pkg_a_lib.to_str().unwrap(),
+        "--primary",
+        "0",
+        "--dependency",
+        "0",
+        "pkg_a",
+        "1",
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--interpret",
+        "run",
+    ];
+    let cold = run_luna(&run_args);
+    assert!(
+        cold.status.success(),
+        "cross-package `impl use` cold run failed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cold.stdout).trim(),
+        "(signed-integer 21)"
+    );
+
+    // Warm run reusing `pkg_a` VerifiedUpstream + UpstreamDeclarationWorld cache!
+    let warm = run_luna(&run_args);
+    assert!(
+        warm.status.success(),
+        "cross-package `impl use` warm run failed:\n{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&warm.stdout).trim(),
+        "(signed-integer 21)"
+    );
+
+    // Downstream trying to mount upstream's `pub impl:public_only` via `impl use` -> REJECTED!
+    let bad_cross_mount = ws.write(
+        "pkg_b_bad/main.fl",
+        "impl use pkg_a.public_only;\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    let out_bad_cross = run_luna(&[
+        "--packages-v1",
+        "--package",
+        "0",
+        "0",
+        "pkg_b_bad",
+        bad_cross_mount.to_str().unwrap(),
+        "--package",
+        "1",
+        "1",
+        "pkg_a",
+        pkg_a_lib.to_str().unwrap(),
+        "--primary",
+        "0",
+        "--dependency",
+        "0",
+        "pkg_a",
+        "1",
+        "--emit",
+        "nir",
+    ]);
+    assert!(
+        !out_bad_cross.status.success(),
+        "cross-package `impl use` must be rejected\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_bad_cross.stdout),
+        String::from_utf8_lossy(&out_bad_cross.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&out_bad_cross.stderr).contains("same package"),
+        "expected same-package diagnostic, got:\n{}",
+        String::from_utf8_lossy(&out_bad_cross.stderr)
+    );
+
+    // Downstream trying to import the package-private mounted impl name -> REJECTED!
+    let bad_priv_import = ws.write(
+        "pkg_b_priv/main.fl",
+        "use pkg_a.impls.item_score;\nfn run() -> .i32'builtin { 0 }\n",
+    );
+    let out_bad_priv = run_luna(&[
+        "--packages-v1",
+        "--package",
+        "0",
+        "0",
+        "pkg_b_priv",
+        bad_priv_import.to_str().unwrap(),
+        "--package",
+        "1",
+        "1",
+        "pkg_a",
+        pkg_a_lib.to_str().unwrap(),
+        "--primary",
+        "0",
+        "--dependency",
+        "0",
+        "pkg_a",
+        "1",
+        "--emit",
+        "nir",
+    ]);
+    assert!(
+        !out_bad_priv.status.success(),
+        "mounted package-private impl name must not be importable from downstream packages"
+    );
+
+    // ── Part 2: Stage 4/5 Early Cutoff on mounted impl body-only edit ───────
+    let mut session = IncrementalFunnelSession::new();
+    let cfg = Stage1Config::new(0, 991, "impl_use_cutoff");
+    let types_v1 = "\
+impl use @sorts.score_a;
+pub trait Score { fn score(*self) -> .i32'builtin; }
+pub struct Boxed { x: .i32'builtin }
+";
+    let sorts_v1 = "\
+use @types.{Score, Boxed};
+impl:score_a Score for Boxed {
+    fn score(*self) -> .i32'builtin { self.x + 1 }
+}
+impl:score_b Score for Boxed {
+    fn score(*self) -> .i32'builtin { self.x + 2 }
+}
+";
+    let lib_src = "pub use types.{Score, Boxed};\n";
+
+    let r1 = session
+        .update(
+            cfg.clone(),
+            files_map(&[
+                ("lib.fl", lib_src),
+                ("types.fl", types_v1),
+                ("sorts.fl", sorts_v1),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(r1.cutoff, FunnelCutoff::ColdBuild);
+
+    // Edit ONLY the method body of `score_a` in `sorts.fl`:
+    // Stage 5 must hit OpaqueBodyCutoff (`types` module header stays 100% clean!).
+    let sorts_v2 = "\
+use @types.{Score, Boxed};
+impl:score_a Score for Boxed {
+    fn score(*self) -> .i32'builtin { self.x + 99 }
+}
+impl:score_b Score for Boxed {
+    fn score(*self) -> .i32'builtin { self.x + 2 }
+}
+";
+    let r2 = session
+        .update(
+            cfg.clone(),
+            files_map(&[
+                ("lib.fl", lib_src),
+                ("types.fl", types_v1),
+                ("sorts.fl", sorts_v2),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        r2.cutoff,
+        FunnelCutoff::Stage5OpaqueBodyCutoff,
+        "body-only edit of mounted `impl:name` must hit Stage 5 OpaqueBodyCutoff, got {r2}"
+    );
+    let s5_body = r2.stage5.as_ref().unwrap();
+    assert!(
+        s5_body.hir_changes.header_changed.is_empty(),
+        "body-only edit must not perturb any module or struct header hash: {}",
+        s5_body.hir_changes
+    );
+
+    // Now switch `types.fl` from `impl use @sorts.score_a;` to `impl use @sorts.score_b;`:
+    // `types` module header hash MUST change!
+    let types_v2 = "\
+impl use @sorts.score_b;
+pub trait Score { fn score(*self) -> .i32'builtin; }
+pub struct Boxed { x: .i32'builtin }
+";
+    let r3 = session
+        .update(
+            cfg,
+            files_map(&[
+                ("lib.fl", lib_src),
+                ("types.fl", types_v2),
+                ("sorts.fl", sorts_v2),
+            ]),
+        )
+        .unwrap();
+    let s5_retarget = r3.stage5.as_ref().unwrap();
+    assert!(
+        !s5_retarget.hir_changes.header_changed.is_empty(),
+        "retargeting `impl use` must mark the mounting module header dirty"
+    );
+}

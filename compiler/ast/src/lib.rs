@@ -587,6 +587,8 @@ pub enum NodeKind {
     ModStatement, // a
     // use path
     UseStatement, // a
+    // impl use path
+    ImplUse, // a
     // path . id
     ProjectionPath, // a, b
     // path . { paths }
@@ -1014,6 +1016,7 @@ impl NodeKind {
             TestTemplateInstance,
             ModStatement,
             UseStatement,
+            ImplUse,
             ProjectionPath,
             ProjectionMultiPath,
             ProjectionAllPath,
@@ -1132,6 +1135,7 @@ impl NodeKind {
             | ArmImport
             | ModStatement
             | UseStatement
+            | ImplUse
             | ProjectionAllPath
             | SuperPath
             | PackagePath

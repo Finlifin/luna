@@ -203,6 +203,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
             NodeKind::ModuleDef => self.lower_module_def(node),
             NodeKind::UseStatement => self.lower_use_statement(node),
+            NodeKind::ImplUse => self.lower_impl_use(node),
 
             // Attribute-wrapped definitions
             NodeKind::Attribute | NodeKind::AttributeSetTrue => {
@@ -257,6 +258,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
                             return self
                                 .lower_impl_trait_def(cursor, ImplementationPhase::Comptime);
+                        }
+                        Some(NodeKind::ImplUse) => {
+                            self.emit_malformed(
+                                "`comptime` modifier is not allowed on `impl use`; it inherits the phase of the referenced named implementation",
+                                span,
+                            );
+                            return self.lower_impl_use(cursor);
                         }
                         _ => {}
                     }
@@ -393,11 +401,27 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::StaticDef => self.lower_static_def(node),
 
             NodeKind::Pub => {
+                if self.ast.get_node_kind(children[0]) == Some(NodeKind::ImplUse) {
+                    self.emit_malformed(
+                        "visibility modifier is not allowed on `impl use`; mounted implementations follow their type or trait",
+                        span,
+                    );
+                    return self.lower_impl_use(children[0]);
+                }
                 let owner = self.lower_top_level_node(children[0]);
                 self.package.mark_public(owner);
                 owner
             }
-            NodeKind::Private => self.lower_top_level_node(children[0]),
+            NodeKind::Private => {
+                if self.ast.get_node_kind(children[0]) == Some(NodeKind::ImplUse) {
+                    self.emit_malformed(
+                        "visibility modifier is not allowed on `impl use`; mounted implementations follow their type or trait",
+                        span,
+                    );
+                    return self.lower_impl_use(children[0]);
+                }
+                self.lower_top_level_node(children[0])
+            }
 
             other => {
                 self.emit_unsupported_node(
@@ -409,10 +433,8 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         }
     }
 
-    fn lower_use_statement(&mut self, node: NodeIndex) -> OwnerId {
-        let span = self.ast.get_span(node).unwrap();
-        let owner_id = self.package.alloc_owner_id();
-        let mut cursor = self.ast.get_children(node)[0];
+    fn lower_use_path_node(&mut self, path_node: NodeIndex, span: Span) -> UsePath<'hir> {
+        let mut cursor = path_node;
         let mut anchor = hir::common::PathAnchor::Local;
         loop {
             match self.ast.get_node_kind(cursor) {
@@ -506,10 +528,133 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             span,
             res: None,
         };
+        UsePath { path, kind, span }
+    }
+
+    fn lower_use_statement(&mut self, node: NodeIndex) -> OwnerId {
+        let span = self.ast.get_span(node).unwrap();
+        let owner_id = self.package.alloc_owner_id();
+        let use_path = self.lower_use_path_node(self.ast.get_children(node)[0], span);
         let item = self.arena.alloc_item(Item {
             owner_id,
             ident: Ident::new(Symbol::intern("<use>"), span),
-            kind: ItemKind::Use(UsePath { path, kind, span }),
+            kind: ItemKind::Use(use_path),
+            span,
+        });
+        self.package.insert_owner(
+            owner_id,
+            OwnerInfo {
+                node: OwnerNode::Item(item),
+                nodes: OwnerNodes::new(),
+            },
+        );
+        owner_id
+    }
+
+    fn lower_impl_use(&mut self, node: NodeIndex) -> OwnerId {
+        let span = self.ast.get_span(node).unwrap();
+        let owner_id = self.package.alloc_owner_id();
+        let use_path = self.lower_use_path_node(self.ast.get_children(node)[0], span);
+        let mut expanded = Vec::new();
+        fn collect<'h, 'a, 'r: 'a>(
+            ctx: &mut LoweringContext<'h, 'a, 'r>,
+            up: &UsePath<'h>,
+            inherited: hir::common::PathAnchor,
+            mut prefix: Vec<Symbol>,
+            out: &mut Vec<(hir::common::PathAnchor, Vec<Symbol>, Span)>,
+        ) {
+            let own_anchor = up.path.anchor;
+            let anchor = if own_anchor == hir::common::PathAnchor::Local {
+                inherited
+            } else {
+                if !prefix.is_empty() {
+                    ctx.emit_malformed(
+                        "anchored path inside a grouped `impl use` prefix is not allowed",
+                        up.span,
+                    );
+                    return;
+                }
+                own_anchor
+            };
+            for seg in up.path.segments {
+                prefix.push(seg.ident.name);
+            }
+            match &up.kind {
+                UseKind::Simple => out.push((anchor, prefix, up.span)),
+                UseKind::Multi(idents) => {
+                    for ident in *idents {
+                        let mut full = prefix.clone();
+                        full.push(ident.name);
+                        out.push((anchor, full, ident.span));
+                    }
+                }
+                UseKind::Group(paths) => {
+                    for sub in *paths {
+                        collect(ctx, sub, anchor, prefix.clone(), out);
+                    }
+                }
+                UseKind::Glob => {
+                    ctx.emit_malformed(
+                        "wildcard `impl use ...*` is not allowed; list each named implementation explicitly",
+                        up.span,
+                    );
+                }
+                UseKind::Alias(_) => {
+                    ctx.emit_malformed(
+                        "alias (`as`) is not allowed in `impl use`; mounted implementations are not bound by name",
+                        up.span,
+                    );
+                }
+            }
+        }
+        collect(
+            self,
+            &use_path,
+            hir::common::PathAnchor::Local,
+            Vec::new(),
+            &mut expanded,
+        );
+
+        let mut targets = Vec::with_capacity(expanded.len());
+        for (anchor, segments, target_span) in expanded {
+            match self.resolver.resolve_anchored_path(
+                anchor,
+                &segments,
+                self.file_scope,
+                target_span,
+            ) {
+                Ok(res) => match res.kind {
+                    resolve::BindingKind::Definition(def_id, _) => {
+                        targets.push((def_id, target_span));
+                    }
+                    _ => {
+                        self.emit_malformed(
+                            "`impl use` target must be a named implementation definition",
+                            target_span,
+                        );
+                    }
+                },
+                Err(err) => {
+                    self.emit_resolve_error(err);
+                }
+            }
+        }
+
+        let scope_info = self.resolver.scope_tree().get(self.file_scope);
+        let package = scope_info.map_or(0, |s| s.owner_def.pkg);
+        let enclosing_type = scope_info
+            .filter(|s| s.kind == resolve::scope::ScopeKind::AdtBody)
+            .map(|_| self.current_owner);
+
+        let item = self.arena.alloc_item(Item {
+            owner_id,
+            ident: Ident::new(Symbol::intern("<impl-use>"), span),
+            kind: ItemKind::ImplUse(hir::item::ImplUse {
+                use_path,
+                package,
+                enclosing_type,
+                targets,
+            }),
             span,
         });
         self.package.insert_owner(
@@ -1360,7 +1505,8 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ImplTraitDef
                     | NodeKind::NamedImplTraitDef
                     | NodeKind::DeriveDef
-                    | NodeKind::NamedDeriveDef,
+                    | NodeKind::NamedDeriveDef
+                    | NodeKind::ImplUse,
                 ) => {
                     let owner = self.lower_top_level_node(elem);
                     nested_items.push(owner);
@@ -1740,7 +1886,8 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::EnumDef
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
-                    | NodeKind::StaticDef,
+                    | NodeKind::StaticDef
+                    | NodeKind::ImplUse,
                 ) => {
                     let owner = self.lower_top_level_node(elem);
                     nested_items.push(owner);
@@ -2079,6 +2226,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         "private trait/implementation member visibility".into(),
                     ));
                     items.push(self.lower_top_level_node(elem));
+                }
+                Some(NodeKind::ImplUse) => {
+                    self.emit_malformed(
+                        "`impl use` is only allowed at module scope or directly inside a `struct` or `enum` body",
+                        self.ast.get_span(elem).unwrap_or_default(),
+                    );
                 }
                 _ => {
                     self.package.pending_semantics.push((

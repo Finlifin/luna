@@ -24,6 +24,7 @@ pub fn clauses<'hir>(item: &Item<'hir>) -> &'hir [ClauseParam<'hir>] {
         | ItemKind::TestTemplateInstance { .. }
         | ItemKind::Mod(_)
         | ItemKind::Use(_)
+        | ItemKind::ImplUse(_)
         | ItemKind::Const(..)
         | ItemKind::Static(..)
         | ItemKind::Invalid => &[],
@@ -127,6 +128,7 @@ pub(super) fn validate(item: &Item<'_>, fuel: &mut usize) -> Result<(), Error> {
         }
         ItemKind::Mod(_)
         | ItemKind::Use(_)
+        | ItemKind::ImplUse(_)
         | ItemKind::Const(..)
         | ItemKind::Static(..)
         | ItemKind::Invalid => {

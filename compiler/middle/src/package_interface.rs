@@ -121,6 +121,9 @@ pub enum ItemKindSummary {
         clause_param_count: usize,
     },
     Use,
+    ImplUse {
+        target_count: usize,
+    },
     Const,
     Static {
         has_init: bool,
@@ -224,6 +227,9 @@ impl ItemKindSummary {
                 clause_param_count: clause_params.len(),
             },
             ItemKind::Use(_) => Self::Use,
+            ItemKind::ImplUse(mount) => Self::ImplUse {
+                target_count: mount.targets.len(),
+            },
             ItemKind::Const(..) => Self::Const,
             ItemKind::Static(_, init) => Self::Static {
                 has_init: init.is_some(),
@@ -361,6 +367,7 @@ impl fmt::Display for ItemKindSummary {
                 write!(f, "(newtype (clauses {clause_param_count}))")
             }
             Self::Use => f.write_str("(use)"),
+            Self::ImplUse { target_count } => write!(f, "(impl-use (targets {target_count}))"),
             Self::Const => f.write_str("(const)"),
             Self::Static { has_init } => write!(f, "(static (has-init {has_init}))"),
             Self::Invalid => f.write_str("(invalid)"),

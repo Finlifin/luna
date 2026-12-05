@@ -355,6 +355,7 @@ fn item_clauses<'hir>(item: &Item<'hir>) -> &'hir [ClauseParam<'hir>] {
         | ItemKind::TestTemplateInstance { .. }
         | ItemKind::Mod(_)
         | ItemKind::Use(_)
+        | ItemKind::ImplUse(_)
         | ItemKind::Const(..)
         | ItemKind::Static(..)
         | ItemKind::Invalid => &[],
@@ -744,7 +745,10 @@ impl<'a> IndexBuilder<'a> {
             let Some(def_id) = pkg.hir_pkg.owner_definition(owner_id) else {
                 continue;
             };
-            if matches!(item.kind, ItemKind::Invalid | ItemKind::Use(..)) {
+            if matches!(
+                item.kind,
+                ItemKind::Invalid | ItemKind::Use(..) | ItemKind::ImplUse(..)
+            ) {
                 continue;
             }
 
@@ -1426,6 +1430,10 @@ impl<'a> IndexBuilder<'a> {
                 ItemKind::Use(use_path) => {
                     let enclosing_scope = self.enclosing_scope_for_owner(pkg, owner_id, item.span);
                     self.walk_use_path(enclosing_scope, use_path, true);
+                }
+                ItemKind::ImplUse(mount) => {
+                    let enclosing_scope = self.enclosing_scope_for_owner(pkg, owner_id, item.span);
+                    self.walk_use_path(enclosing_scope, &mount.use_path, true);
                 }
                 ItemKind::EffectGroup(eg) => {
                     for c in eg.clause_constraints {
@@ -3039,7 +3047,7 @@ fn item_lsp_kinds(kind: &ItemKind<'_>) -> (u32, u32) {
             (lsp_symbol_kind::TYPE_PARAMETER, lsp_completion_kind::STRUCT)
         }
         DefKind::Const => (lsp_symbol_kind::CONSTANT, lsp_completion_kind::CONSTANT),
-        DefKind::Static | DefKind::Use | DefKind::Invalid => {
+        DefKind::Static | DefKind::Use | DefKind::ImplUse | DefKind::Invalid => {
             (lsp_symbol_kind::VARIABLE, lsp_completion_kind::VARIABLE)
         }
     }
@@ -3179,7 +3187,9 @@ pub fn format_item_signature(
             ),
             Vec::new(),
         ),
-        ItemKind::Use(_) | ItemKind::Invalid => (name.to_owned(), Vec::new()),
+        ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Invalid => {
+            (name.to_owned(), Vec::new())
+        }
     }
 }
 

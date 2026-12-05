@@ -186,6 +186,8 @@ fn fragment_item_accepts_named_impl_and_derive() {
         "impl:ops Foo { fn x() -> i32 { 1 } }",
         "impl:ord Order for Foo {}",
         "derive:dbg Debug for Foo;",
+        "impl use @sorts.sort_impl;",
+        "impl use @sorts.{a, b};",
     ] {
         let sm = SourceMap::new(FilePathMapping::empty());
         let sf = sm.new_source_file(FileName::Custom("frag.fl".into()), src.to_string());
@@ -197,4 +199,50 @@ fn fragment_item_accepts_named_impl_and_derive() {
             .expect("should parse as Item fragment");
         assert_ne!(m.root, 0);
     }
+}
+
+#[test]
+fn parses_impl_use_paths_grouped_and_inside_adts() {
+    let src = r#"
+impl use @sorts.sort_impl;
+impl use .helper.{first, second};
+impl use local_mod.ops;
+
+struct Boxed {
+    x: i32,
+    impl use @sorts.boxed_ops;
+}
+
+enum Choice {
+    empty,
+    impl use @sorts.choice_impl;
+}
+"#;
+    let (ast, _sm, ok) = parse_file(src);
+    assert!(ok, "expected clean parse for `impl use`");
+    ast.validate_structure().expect("valid AST structure");
+
+    let items = top_items(&ast);
+    assert_eq!(items.len(), 5);
+    assert_eq!(ast.get_node_kind(items[0]), Some(NodeKind::ImplUse));
+    assert_eq!(ast.get_node_kind(items[1]), Some(NodeKind::ImplUse));
+    assert_eq!(ast.get_node_kind(items[2]), Some(NodeKind::ImplUse));
+    assert_eq!(ast.get_node_kind(items[3]), Some(NodeKind::StructDef));
+    assert_eq!(ast.get_node_kind(items[4]), Some(NodeKind::EnumDef));
+
+    // Verify nested `impl use` inside `struct` and `enum` bodies (`StructDef`/`EnumDef`: a, N, b where b is Block).
+    let struct_block = ast.get_children(items[3])[2];
+    let struct_members = ast
+        .get_multi_child_slice(ast.get_children(struct_block)[0])
+        .unwrap();
+    assert_eq!(
+        ast.get_node_kind(struct_members[1]),
+        Some(NodeKind::ImplUse)
+    );
+
+    let enum_block = ast.get_children(items[4])[2];
+    let enum_members = ast
+        .get_multi_child_slice(ast.get_children(enum_block)[0])
+        .unwrap();
+    assert_eq!(ast.get_node_kind(enum_members[1]), Some(NodeKind::ImplUse));
 }

@@ -404,6 +404,102 @@ impl<'a> Resolver<'a> {
         self.resolve_member_inner(container, name, requester, span, true)
     }
 
+    /// Resolve an anchored static module path (`a.b.c`, `@a.b`, `.a.b`) from
+    /// `requester` without creating any lexical binding in `requester`.
+    pub fn resolve_anchored_path(
+        &self,
+        anchor: symbol::PathAnchor,
+        segments: &[Symbol],
+        requester: ScopeId,
+        span: rustc_span::Span,
+    ) -> ResolveResult<Resolution> {
+        use crate::binding::BindingKind;
+        use symbol::PathAnchor;
+        let (&first, rest) =
+            segments
+                .split_first()
+                .ok_or_else(|| ResolveError::InvalidNodeType {
+                    message: "expected a non-empty path".into(),
+                    span,
+                })?;
+        let mut current = match anchor {
+            PathAnchor::Local => {
+                self.resolve_name_deferred_in_scope_only(first, requester, span)
+                    .fallback?
+            }
+            PathAnchor::Super(levels) => {
+                let mut sid = requester;
+                for _ in 0..levels {
+                    sid = self
+                        .scope_tree()
+                        .get(sid)
+                        .and_then(|s| s.parent)
+                        .ok_or_else(|| ResolveError::ModuleNotFound {
+                            message: "super scope is unavailable".into(),
+                            span,
+                        })?;
+                }
+                if self
+                    .scope_tree()
+                    .get(sid)
+                    .is_some_and(|s| s.items.ambiguous_glob(first))
+                {
+                    return Err(self.ambiguous_trait_glob(first, sid, span));
+                }
+                let binding = self.lookup_in_scope(first, sid).ok_or_else(|| {
+                    ResolveError::UnresolvedIdentifier {
+                        name: first.to_string(),
+                        span,
+                        suggestion: self.suggest_in_single_scope(first.as_str(), sid, requester),
+                    }
+                })?;
+                self.check_access(&binding, requester, span)?;
+                Resolution::from_binding(&binding)
+            }
+            PathAnchor::Package => {
+                let pkg_scope = self
+                    .scope_tree()
+                    .ancestors(requester)
+                    .find(|scope| scope.kind == ScopeKind::Package)
+                    .map(|scope| scope.id)
+                    .ok_or_else(|| ResolveError::ModuleNotFound {
+                        message: "current package root is unavailable".into(),
+                        span,
+                    })?;
+                if self
+                    .scope_tree()
+                    .get(pkg_scope)
+                    .is_some_and(|s| s.items.ambiguous_glob(first))
+                {
+                    return Err(self.ambiguous_trait_glob(first, pkg_scope, span));
+                }
+                let binding = self.lookup_in_scope(first, pkg_scope).ok_or_else(|| {
+                    ResolveError::UnresolvedIdentifier {
+                        name: first.to_string(),
+                        span,
+                        suggestion: self.suggest_in_single_scope(
+                            first.as_str(),
+                            pkg_scope,
+                            requester,
+                        ),
+                    }
+                })?;
+                self.check_access(&binding, requester, span)?;
+                Resolution::from_binding(&binding)
+            }
+        };
+        for &seg in rest {
+            let BindingKind::Definition(container, _) = current.kind else {
+                return Err(ResolveError::ModuleNotFound {
+                    message: "path prefix is not a static container".into(),
+                    span,
+                });
+            };
+            current = self.resolve_member(container, seg, requester, span)?;
+        }
+        Ok(current)
+    }
+
     /// Probe a static member without computing Levenshtein typo suggestions when
     /// the caller treats `UnresolvedIdentifier` as a non-error fallback (such as
     /// ADT enum-variant projections).

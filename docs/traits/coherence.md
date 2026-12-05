@@ -11,13 +11,14 @@
 ## 语法
 
 ~~~text
-impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
-impl_def -> comptime? impl expr clauses? { (definition | statement)* }
+impl_trait_def -> comptime? impl (':' id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
+impl_use_def -> impl use use_path ';'?
 newtype_def -> newtype id(<parameter*>)? = expr
 typealias_def -> typealias id(<parameter*>)? = expr
 ~~~
 
-包和名称导入沿用模块规则，本篇不增加实现导入语法。
+普通 `use` 仅控制词法名称访问，不改变规范实现世界；`impl use path;` 用于在同包内将包私有的具名实现（`impl:name` / `derive:name`）显式挂载到类型或 trait 的定义作用域，使其升级为规范实现。
 
 ## 正式定义
 
@@ -51,6 +52,15 @@ Inherent implementation 属于主体名义类型的定义包。Trait implementat
 派生产物执行同样的归属和冲突检查。默认方法属于同一份实现，不作为第二份实现参与竞争。
 
 静态定义和 loose 中生成的定义仍遵守各自可见性与最终检查边界。已经交付的实现证据不能通过另一次名称导入被换成其他实现。
+
+### 具名实现的显式挂载（`impl use`）
+
+同包内可将不带 `pub` 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持 `@`、`.` 相对路径及分组 `impl use @m.{a, b}`）显式挂载到合法的规范实现位置（模块作用域，或直接写在 `struct` / `enum` 定义体内）：
+
+1. **只挂载不绑定名称**：`impl use` 不在挂载作用域引入任何词法名称，不支持通配符 `*`、别名 `as`、可见性修饰（`pub` / `private`）或 `comptime` 前缀，且不得出现在函数体或 `trait`/`impl` 体内。
+2. **不再单独导出**：被挂载的目标必须来自同一包且不可声明为 `pub`，防止同一份实现既随类型/trait 规范导出又以具名视图单独对外导出；挂载后的实现不可再通过 `.as(name)` 显式选中。
+3. **升级为规范实现并执行完整局部性与一致性检查**：每个具名实现至多被挂载一次。挂载后它从具名实现表中移出，并进入全局 `ImplSlot` / `InherentIndex` 参与完整的一阶/特化/两相合并与重叠检查；模块子树孤儿规则以挂载点所在模块为准，写在 `struct` / `enum` 体内时还要求目标实现作用于该外层类型。
+4. **随类型/trait 自动导出与增量早停**：上游包通过 `impl use` 挂载的实现作为规范实现直接随类型或 trait 导出给下游包；仅修改被挂载 `impl:name` 的方法体不会扰动挂载模块或类型的 Stage 5 头部哈希。
 
 ## 常见示例
 

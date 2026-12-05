@@ -628,6 +628,16 @@ pub fn compute_package_item_hashes(
 ) -> BTreeMap<DeclarationId, hir::HirItemHash> {
     hir::hash::hash_package_items(package)
         .into_iter()
+        .filter(|(owner, _)| {
+            // Syntax-only import / `impl use` owners have no scanned `DefId`
+            // (so `declaration()` would fall back to dense `OwnerId` and could
+            // collide with real declarations). `ItemKind::ImplUse` is already
+            // folded into its enclosing `Mod`/`Struct`/`Enum` header hash.
+            !matches!(
+                package.item(*owner).map(|item| &item.kind),
+                Some(hir::ItemKind::Use(_) | hir::ItemKind::ImplUse(_))
+            )
+        })
         .map(|(owner, item_hash)| (declaration(package, package_identities, owner), item_hash))
         .collect()
 }
