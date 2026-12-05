@@ -301,6 +301,33 @@ fn semantic_package(identities: &BTreeMap<u32, u64>, source: u32) -> u64 {
         .unwrap_or(u64::from(source))
 }
 
+fn merge_span_intervals(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (lo, hi) in spans {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+fn intervals_contain(intervals: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+    let idx = intervals.partition_point(|&(start, _)| start <= lo);
+    idx > 0 && intervals[idx - 1].1 >= hi
+}
+
+fn intervals_overlap(intervals: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+    let idx = intervals.partition_point(|&(_, end)| end < lo);
+    idx < intervals.len() && intervals[idx].0 <= hi
+}
+
 fn declaration(
     package: &hir::Package<'_>,
     identities: &BTreeMap<u32, u64>,
@@ -1668,7 +1695,8 @@ fn elaborate_candidate<'a, 'h>(
             Vec::new(),
         ));
     }
-    *checker.checked_implementations = checker.check_interfaces()?;
+    *checker.checked_implementations =
+        checker.check_interfaces(&incremental.verified_upstream_packages)?;
     checker.implementation_positions = checker
         .checked_implementations
         .iter()
@@ -2681,22 +2709,70 @@ fn elaborate_candidate<'a, 'h>(
     output.runtime_domains = checker.runtime_domains.clone();
     output.global_runtime_deliveries = checker.global_runtime_deliveries.clone();
     output.reflection_spans = checker.reflection_spans.clone();
-    purity::with_definition_bodies(
-        &mut output,
-        &mut checker.ordinary_behavior_functions,
-        |output| {
-            purity::validate_defaults(
-                output,
-                &checker.pending_default_stability,
-                &checker.protocols,
-            )?;
-            purity::validate_predicates(
-                output,
-                &checker.pending_predicate_stability,
-                &checker.protocols,
-            )
-        },
-    )?;
+    let (filtered_default_stability, filtered_predicate_stability) =
+        if incremental.verified_upstream_packages.is_empty()
+            || (checker.pending_default_stability.is_empty()
+                && checker.pending_predicate_stability.is_empty())
+        {
+            (None, None)
+        } else {
+            let mut verified_spans = Vec::new();
+            let mut unverified_spans = Vec::new();
+            for (owner, info) in package.owners() {
+                let range = source(info.node.expect_item().span);
+                if range.expansion_index().is_some() || range.start >= range.end {
+                    continue;
+                }
+                let pkg = declaration(package, package_identities, owner).package;
+                if incremental.verified_upstream_packages.contains(&pkg) {
+                    verified_spans.push((range.start, range.end));
+                } else {
+                    unverified_spans.push((range.start, range.end));
+                }
+            }
+            let verified_spans = merge_span_intervals(verified_spans);
+            let unverified_spans = merge_span_intervals(unverified_spans);
+            let is_verified = |obs: &purity::StableObservation| {
+                obs.source.expansion_index().is_none()
+                    && obs.source.start < obs.source.end
+                    && intervals_contain(&verified_spans, obs.source.start, obs.source.end)
+                    && !intervals_overlap(&unverified_spans, obs.source.start, obs.source.end)
+            };
+            let defaults: Vec<_> = checker
+                .pending_default_stability
+                .iter()
+                .filter(|obs| !is_verified(obs))
+                .cloned()
+                .collect();
+            let predicates: Vec<_> = checker
+                .pending_predicate_stability
+                .iter()
+                .filter(|obs| !is_verified(obs))
+                .cloned()
+                .collect();
+            (Some(defaults), Some(predicates))
+        };
+    let default_obligations = filtered_default_stability
+        .as_deref()
+        .unwrap_or(&checker.pending_default_stability);
+    let predicate_obligations = filtered_predicate_stability
+        .as_deref()
+        .unwrap_or(&checker.pending_predicate_stability);
+    if !default_obligations.is_empty() || !predicate_obligations.is_empty() {
+        purity::with_definition_bodies(
+            &mut output,
+            &mut checker.ordinary_behavior_functions,
+            |output| {
+                if !default_obligations.is_empty() {
+                    purity::validate_defaults(output, default_obligations, &checker.protocols)?;
+                }
+                if !predicate_obligations.is_empty() {
+                    purity::validate_predicates(output, predicate_obligations, &checker.protocols)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
     cmtt::expand_quote_functions(
         &mut output,
         package,

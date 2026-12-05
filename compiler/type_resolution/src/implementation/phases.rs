@@ -254,19 +254,27 @@ impl Index {
         self.check_ownership(&head, &mut budget.steps, budget.max_depth)?;
         let identity = Relationship::new(&head, &mut budget)?;
         let wanted = slot(phase);
+        let opposite = 1 - wanted;
+        // Preserve exact per-entry budget accounting without scanning every
+        // unrelated interface and already-paired entry in `self.entries`.
+        budget.steps = budget
+            .steps
+            .checked_sub(self.entries.len())
+            .ok_or(Error::BudgetExhausted)?;
         let mut complement = None;
-        for (id, entry) in &self.entries {
-            spend(&mut budget.steps)?;
-            if head.interface.is_none()
-                || entry.head.interface != head.interface
-                || entry.phases[wanted].is_some()
-            {
-                continue;
-            }
-            let other = Relationship::new(&entry.head, &mut budget)?;
-            if identity.equivalent(&other, &mut budget)? {
-                if complement.replace(*id).is_some() {
-                    return Err(Error::AmbiguousPhaseRelationship);
+        if let Some(interface) = head.interface
+            && let Some(candidates) = self.single_phase_by_interface[opposite].get(&interface)
+        {
+            for &id in candidates {
+                let entry = &self.entries[&id];
+                if entry.phases[wanted].is_some() {
+                    continue;
+                }
+                let other = Relationship::new(&entry.head, &mut budget)?;
+                if identity.equivalent(&other, &mut budget)? {
+                    if complement.replace(id).is_some() {
+                        return Err(Error::AmbiguousPhaseRelationship);
+                    }
                 }
             }
         }
@@ -278,10 +286,16 @@ impl Index {
             };
             self.contributions.insert(head.declaration);
             entry.phases[wanted] = Some(head.declaration);
+            if let Some(interface) = head.interface
+                && let Some(list) = self.single_phase_by_interface[opposite].get_mut(&interface)
+            {
+                list.retain(|&existing| existing != id);
+            }
             self.revision += 1;
             return Ok(id);
         }
         let declaration = head.declaration;
+        let interface = head.interface;
         self.insert(head, budget)?;
         let Some(entry) = self.entries.get_mut(&declaration) else {
             return Err(Error::InvalidPhaseHead(
@@ -290,6 +304,17 @@ impl Index {
         };
         entry.phases = [None, None];
         entry.phases[wanted] = Some(declaration);
+        if wanted != 0
+            && let Some(interface) = interface
+        {
+            if let Some(list) = self.single_phase_by_interface[0].get_mut(&interface) {
+                list.retain(|&existing| existing != declaration);
+            }
+            self.single_phase_by_interface[wanted]
+                .entry(interface)
+                .or_default()
+                .push(declaration);
+        }
         Ok(declaration)
     }
 

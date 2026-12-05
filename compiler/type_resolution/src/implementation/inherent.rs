@@ -266,6 +266,25 @@ impl InherentIndex {
     /// heads with a shared member name, equal precision, and non-distinct outer
     /// type heads require solver overlap queries. Unknown never means disjoint.
     pub fn check_coherence(&self, context: &Context, budget: Budget) -> Result<(), String> {
+        self.check_coherence_skipping(context, &BTreeSet::new(), budget)
+    }
+
+    /// Incremental variant of [`Self::check_coherence`] that skips pairs where
+    /// both inherent implementations belong to `verified_packages`.
+    pub fn check_coherence_skipping(
+        &self,
+        context: &Context,
+        verified_packages: &BTreeSet<u64>,
+        budget: Budget,
+    ) -> Result<(), String> {
+        if !verified_packages.is_empty()
+            && self
+                .heads
+                .keys()
+                .all(|decl| verified_packages.contains(&decl.package))
+        {
+            return Ok(());
+        }
         let mut by_member: BTreeMap<&str, Vec<DeclarationId>> = BTreeMap::new();
         let mut member_entries = 0usize;
         for head in self.heads.values() {
@@ -303,8 +322,19 @@ impl InherentIndex {
         let mut seen_pairs = BTreeSet::new();
         let mut solver_pairs = Vec::new();
         for (name, decls) in by_member {
+            if !verified_packages.is_empty()
+                && decls
+                    .iter()
+                    .all(|decl| verified_packages.contains(&decl.package))
+            {
+                continue;
+            }
             for (i, &left_decl) in decls.iter().enumerate() {
+                let left_verified = verified_packages.contains(&left_decl.package);
                 for &right_decl in &decls[i + 1..] {
+                    if left_verified && verified_packages.contains(&right_decl.package) {
+                        continue;
+                    }
                     if !seen_pairs.insert((left_decl, right_decl)) {
                         continue;
                     }

@@ -810,6 +810,18 @@ impl Index {
         context: &Context,
         budget: Budget,
     ) -> CoherenceReport {
+        self.check_type_coherence_by_interface_skipping(context, &BTreeSet::new(), budget)
+    }
+
+    /// Incremental variant of [`Self::check_type_coherence_by_interface`] that
+    /// skips pairwise checks where both implementations belong to
+    /// `verified_packages` (unidirectional upstream coherence isolation).
+    pub fn check_type_coherence_by_interface_skipping(
+        &self,
+        context: &Context,
+        verified_packages: &BTreeSet<u64>,
+        budget: Budget,
+    ) -> CoherenceReport {
         let mut report = CoherenceReport {
             identity: self.identity,
             revision: self.revision,
@@ -826,12 +838,23 @@ impl Index {
             }
         }
         for entries in by_interface.values() {
+            if !verified_packages.is_empty()
+                && entries
+                    .iter()
+                    .all(|entry| verified_packages.contains(&entry.head.declaration.package))
+            {
+                continue;
+            }
             let Some((_, allowances)) = interface_group_allowances(entries, budget) else {
                 report.complete = false;
                 return report;
             };
             for (i, a) in entries.iter().enumerate() {
+                let a_verified = verified_packages.contains(&a.head.declaration.package);
                 for b in &entries[i + 1..] {
+                    if a_verified && verified_packages.contains(&b.head.declaration.package) {
+                        continue;
+                    }
                     let steps = allowances.get(&a.precision).copied().unwrap_or(0);
                     let assessment = assess_same_interface_pair(a, b, context, steps, budget);
                     report
@@ -850,6 +873,17 @@ impl Index {
         context: &Context,
         budget: Budget,
     ) -> bool {
+        self.verify_type_coherence_by_interface_skipping(report, context, &BTreeSet::new(), budget)
+    }
+
+    /// Replay a report produced by `check_type_coherence_by_interface_skipping`.
+    pub fn verify_type_coherence_by_interface_skipping(
+        &self,
+        report: &CoherenceReport,
+        context: &Context,
+        verified_packages: &BTreeSet<u64>,
+        budget: Budget,
+    ) -> bool {
         if !self.type_coherence_is_current(report) || !report.is_proved() {
             return false;
         }
@@ -864,8 +898,25 @@ impl Index {
         let mut total_pairs = 0usize;
         let mut group_allowances = Vec::with_capacity(by_interface.len());
         for entries in by_interface.values() {
-            let Some((pairs, allowances)) = interface_group_allowances(entries, budget) else {
+            if !verified_packages.is_empty()
+                && entries
+                    .iter()
+                    .all(|entry| verified_packages.contains(&entry.head.declaration.package))
+            {
+                continue;
+            }
+            let Some((all_pairs, allowances)) = interface_group_allowances(entries, budget) else {
                 return false;
+            };
+            let pairs = if verified_packages.is_empty() {
+                all_pairs
+            } else {
+                let verified_count = entries
+                    .iter()
+                    .filter(|entry| verified_packages.contains(&entry.head.declaration.package))
+                    .count();
+                let skipped = verified_count * verified_count.saturating_sub(1) / 2;
+                all_pairs.saturating_sub(skipped)
             };
             total_pairs = match total_pairs.checked_add(pairs) {
                 Some(total) => total,
@@ -879,7 +930,11 @@ impl Index {
         let mut reported = report.pairs.iter();
         for (entries, allowances) in group_allowances {
             for (i, a) in entries.iter().enumerate() {
+                let a_verified = verified_packages.contains(&a.head.declaration.package);
                 for b in &entries[i + 1..] {
+                    if a_verified && verified_packages.contains(&b.head.declaration.package) {
+                        continue;
+                    }
                     let Some((left, right, assessment)) = reported.next() else {
                         return false;
                     };
@@ -893,7 +948,7 @@ impl Index {
                 }
             }
         }
-        true
+        reported.next().is_none()
     }
 }
 

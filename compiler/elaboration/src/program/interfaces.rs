@@ -319,7 +319,10 @@ impl Checker<'_, '_> {
         })
     }
 
-    pub(super) fn check_interfaces(&mut self) -> Result<Vec<n::Implementation>, Error> {
+    pub(super) fn check_interfaces(
+        &mut self,
+        verified_upstream: &BTreeSet<u64>,
+    ) -> Result<Vec<n::Implementation>, Error> {
         let mut traits = BTreeMap::new();
         let mut required_members = BTreeSet::new();
         for (owner, info) in self.package.owners() {
@@ -478,6 +481,7 @@ impl Checker<'_, '_> {
         // implementation; keep this index private until all checks succeed.
         let mut headers = Vec::new();
         let mut relationships = BTreeMap::new();
+        let mut non_verified_relationships = BTreeSet::new();
         let mut named_implementations: BTreeMap<DeclarationId, NamedImplInfo> = BTreeMap::new();
         let saved_associated_initializers = self.associated_initializers.clone();
         let outcome = (|| -> Result<
@@ -498,6 +502,19 @@ impl Checker<'_, '_> {
             let (subject, instance, members) = match &item.kind {
                 ItemKind::Impl(def) => {
                     let subject = self.type_expr(def.self_ty)?;
+                    self.self_types
+                        .entry(owner)
+                        .or_insert_with(|| subject.clone());
+                    for member in &def.items {
+                        if !matches!(
+                            self.package.item(*member).unwrap().kind,
+                            ItemKind::Use(_) | ItemKind::Mod(_)
+                        ) {
+                            self.self_types
+                                .entry(*member)
+                                .or_insert_with(|| subject.clone());
+                        }
+                    }
                     let instance = def
                         .trait_ref
                         .map(|expr| self.interface_expr_for(expr, &subject))
@@ -551,8 +568,11 @@ impl Checker<'_, '_> {
                 .map(|i| i.arguments.clone())
                 .unwrap_or_default();
             let interface = instance.as_ref().map(|i| i.declaration);
+            let own = declaration(self.package, &self.package_identities, owner);
+            let own_verified = verified_upstream.contains(&own.package);
             if let Some(interface) = interface {
-                if matches!(&item.kind, ItemKind::Impl(def) if def.generation_trait.is_some())
+                if !own_verified
+                    && matches!(&item.kind, ItemKind::Impl(def) if def.generation_trait.is_some())
                     && (Some(interface) == self.protocols.clone
                         || Some(interface) == self.protocols.default_trait)
                 {
@@ -582,66 +602,68 @@ impl Checker<'_, '_> {
                     }
                 }
                 let contract = &traits[&interface];
-                if contract.comptime_only
-                    && !matches!(&item.kind, ItemKind::Impl(def)
-                        if def.phase == hir::ImplementationPhase::Comptime)
-                {
-                    return Err(error(
-                        item.span,
-                        "comptime-only trait requires comptime impl",
-                    ));
-                }
-                let arguments: Vec<_> = std::iter::once(subject.clone())
-                    .chain(interface_arguments.iter().cloned())
-                    .collect();
-                let context = self.definition_context(owner);
-                for requirement in &contract.requirements {
-                    if !requirement.mentions_rigid(contract.self_parameter) {
-                        continue;
-                    }
-                    let requirement = requirement
-                        .instantiate_parameters(
-                            &contract
-                                .binders_with_self(&mut 100_000)
-                                .map_err(|e| error(item.span, e))?,
-                            &arguments,
-                        )
-                        .map_err(|e| error(item.span, e.to_string()))?;
-                    if !matches!(
-                        context.prove(Formula::from_predicate(&requirement), Budget::default()),
-                        Outcome::Entailed(_)
-                    ) {
+                if !own_verified {
+                    if contract.comptime_only
+                        && !matches!(&item.kind, ItemKind::Impl(def)
+                            if def.phase == hir::ImplementationPhase::Comptime)
+                    {
                         return Err(error(
                             item.span,
-                            "implementation does not establish trait subject requirement",
+                            "comptime-only trait requires comptime impl",
                         ));
                     }
-                }
-                if !matches!(
-                    subject,
-                    Term::Nominal { .. }
-                        | Term::ErrorResult { .. }
-                        | Term::Optional(_)
-                        | Term::Primitive(_)
-                        | Term::Tuple(_)
-                        | Term::Record(_)
-                        | Term::Pointer(_)
-                        | Term::Lift(_)
-                        | Term::Function { .. }
-                        | Term::ComptimeFunction(_)
-                        | Term::NormalFormFunction(..)
-                        | Term::UnsafeFunction(_)
-                        | Term::PureFunction(_)
-                        | Term::Rigid {
-                            sort: Sort::Type,
-                            ..
+                    let arguments: Vec<_> = std::iter::once(subject.clone())
+                        .chain(interface_arguments.iter().cloned())
+                        .collect();
+                    let context = self.definition_context(owner);
+                    for requirement in &contract.requirements {
+                        if !requirement.mentions_rigid(contract.self_parameter) {
+                            continue;
                         }
-                ) && !context.is_builtin_normal_type(&subject)
-                {
-                    return Err(error(
-                        item.span,
-                        "implementation subject eligibility is not established",
-                    ));
+                        let requirement = requirement
+                            .instantiate_parameters(
+                                &contract
+                                    .binders_with_self(&mut 100_000)
+                                    .map_err(|e| error(item.span, e))?,
+                                &arguments,
+                            )
+                            .map_err(|e| error(item.span, e.to_string()))?;
+                        if !matches!(
+                            context.prove(Formula::from_predicate(&requirement), Budget::default()),
+                            Outcome::Entailed(_)
+                        ) {
+                            return Err(error(
+                                item.span,
+                                "implementation does not establish trait subject requirement",
+                            ));
+                        }
+                    }
+                    if !matches!(
+                        subject,
+                        Term::Nominal { .. }
+                            | Term::ErrorResult { .. }
+                            | Term::Optional(_)
+                            | Term::Primitive(_)
+                            | Term::Tuple(_)
+                            | Term::Record(_)
+                            | Term::Pointer(_)
+                            | Term::Lift(_)
+                            | Term::Function { .. }
+                            | Term::ComptimeFunction(_)
+                            | Term::NormalFormFunction(..)
+                            | Term::UnsafeFunction(_)
+                            | Term::PureFunction(_)
+                            | Term::Rigid {
+                                sort: Sort::Type,
+                                ..
+                            }
+                    ) && !context.is_builtin_normal_type(&subject)
+                    {
+                        return Err(error(
+                            item.span,
+                            "implementation subject eligibility is not established",
+                        ));
+                    }
                 }
                 let head = crate::implementation::ImplementationHead {
                     parameter_types: self
@@ -649,7 +671,7 @@ impl Checker<'_, '_> {
                         .get(&owner)
                         .cloned()
                         .unwrap_or_default(),
-                    declaration: declaration(self.package, &self.package_identities, owner),
+                    declaration: own,
                     interface: Some(interface),
                     subject: subject.clone(),
                     type_parameters: parameters.clone(),
@@ -668,7 +690,6 @@ impl Checker<'_, '_> {
                     ItemKind::Impl(def) => def.phase,
                     _ => hir::ImplementationPhase::Runtime,
                 };
-                let own = head.declaration;
                 let named_impl_name = self.package.impl_name(owner).map(|s| s.as_str().to_string());
                 if let Some(impl_name) = named_impl_name {
                     // Named `impl:name` / `derive:name`: package-level orphan
@@ -703,15 +724,18 @@ impl Checker<'_, '_> {
                             )
                             .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                         })?;
-                    self.check_anonymous_trait_impl_module_locality(
-                        owner,
-                        own,
-                        interface,
-                        &subject,
-                        &interface_arguments,
-                        is_builtin_subject,
-                        item.span,
-                    )?;
+                    if !own_verified {
+                        non_verified_relationships.insert(relationship);
+                        self.check_anonymous_trait_impl_module_locality(
+                            owner,
+                            own,
+                            interface,
+                            &subject,
+                            &interface_arguments,
+                            is_builtin_subject,
+                            item.span,
+                        )?;
+                    }
                     relationships.insert(own, relationship);
                 }
             } else {
@@ -723,19 +747,20 @@ impl Checker<'_, '_> {
                     inherent_index.set_normal_form_metadata(normal_forms);
                     inherent_index.set_normal_form_results(normal_form_results);
                 }
-                let own = declaration(self.package, &self.package_identities, owner);
-                inherent_index
-                    .check_ownership(&subject, own.package)
-                    .map_err(|e| {
-                        error(
-                            item.span,
-                            format!(
-                                "inherent implementation admission failed: {}",
-                                self.fmt_impl_error(&e)
-                            ),
-                        )
-                        .with_code(codes::TRAIT_BOUND_UNSATISFIED)
-                    })?;
+                if !own_verified {
+                    inherent_index
+                        .check_ownership(&subject, own.package)
+                        .map_err(|e| {
+                            error(
+                                item.span,
+                                format!(
+                                    "inherent implementation admission failed: {}",
+                                    self.fmt_impl_error(&e)
+                                ),
+                            )
+                            .with_code(codes::TRAIT_BOUND_UNSATISFIED)
+                        })?;
+                }
                 if let Some(impl_name) = self.package.impl_name(owner).map(|s| s.as_str().to_string())
                 {
                     let head = crate::implementation::ImplementationHead {
@@ -763,7 +788,7 @@ impl Checker<'_, '_> {
                             )
                             .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                         })?;
-                } else if matches!(item.kind, ItemKind::Impl(_)) {
+                } else if !own_verified && matches!(item.kind, ItemKind::Impl(_)) {
                     let is_builtin_subject = inherent_index.is_builtin_subject_term(&subject);
                     self.check_anonymous_inherent_impl_module_locality(
                         owner,
@@ -796,11 +821,15 @@ impl Checker<'_, '_> {
         inherent_index.set_normal_form_metadata(normal_forms);
         inherent_index.set_normal_form_results(normal_form_results);
         let coherence_context = self.nominal_context();
-        let coherence =
-            index.check_type_coherence_by_interface(&coherence_context, Budget::default());
-        if !index.verify_type_coherence_by_interface(
+        let coherence = index.check_type_coherence_by_interface_skipping(
+            &coherence_context,
+            verified_upstream,
+            Budget::default(),
+        );
+        if !index.verify_type_coherence_by_interface_skipping(
             &coherence,
             &coherence_context,
+            verified_upstream,
             Budget::default(),
         ) {
             let pair = coherence
@@ -851,6 +880,8 @@ impl Checker<'_, '_> {
             headers
         {
             self.signature_owner = Some(owner);
+            let impl_decl = declaration(self.package, &self.package_identities, owner);
+            let own_verified = verified_upstream.contains(&impl_decl.package);
             let item = self.package.item(owner).unwrap();
             let phase = match &item.kind {
                 ItemKind::Impl(def) if def.phase == hir::ImplementationPhase::Comptime => {
@@ -920,6 +951,90 @@ impl Checker<'_, '_> {
                         continue;
                     }
                     if let Some(actual) = supplied.get(&contract.name) {
+                        if own_verified {
+                            if !traits[&interface].associated.is_empty() {
+                                let substitution_parameters: Vec<_> = traits[&interface]
+                                    .binders_with_self(&mut 100_000)
+                                    .map_err(|e| error(item.span, e))?
+                                    .into_iter()
+                                    .chain(contract.type_parameters.iter().enumerate().map(
+                                        |(slot, id)| {
+                                            let domain = contract
+                                                .signature
+                                                .clause_domains()
+                                                .and_then(|domains| domains.get(slot))
+                                                .cloned()
+                                                .or_else(|| self.trait_input_domain(*id));
+                                            nir::DeclarationParameter {
+                                                declaration: *id,
+                                                sort: domain
+                                                    .as_ref()
+                                                    .map_or(Sort::Type, Sort::of_comptime_domain),
+                                            }
+                                        },
+                                    ))
+                                    .collect();
+                                let substitution_arguments: Vec<_> =
+                                    std::iter::once(subject.clone())
+                                        .chain(interface_arguments.iter().cloned())
+                                        .chain(actual.type_parameters.iter().enumerate().map(
+                                            |(slot, id)| {
+                                                let domain = actual
+                                                    .signature
+                                                    .clause_domains()
+                                                    .and_then(|domains| domains.get(slot))
+                                                    .cloned()
+                                                    .or_else(|| self.trait_input_domain(*id));
+                                                Term::Rigid {
+                                                    declaration: *id,
+                                                    sort: domain.as_ref().map_or(
+                                                        Sort::Type,
+                                                        Sort::of_comptime_domain,
+                                                    ),
+                                                }
+                                            },
+                                        ))
+                                        .collect();
+                                let parameter_ids = substitution_parameters
+                                    .iter()
+                                    .map(|parameter| parameter.declaration)
+                                    .collect::<Vec<_>>();
+                                let substitution = self
+                                    .input_substitution(&parameter_ids, &substitution_arguments, &[])
+                                    .map_err(|e| error(item.span, e.to_string()))?;
+                                let expected_signature = contract
+                                    .signature
+                                    .try_map_types(|ty: &Term| substitution.instantiate(ty))
+                                    .map_err(|e| error(item.span, e.to_string()))?;
+                                let signature_types = expected_signature
+                                    .type_terms()
+                                    .chain(actual.signature.type_terms())
+                                    .map(|ty| self.copy_alias_type(ty, item.span))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let equations = self.candidate_associated_equations(
+                                    &Term::Tuple(signature_types),
+                                    &traits[&interface],
+                                    &subject,
+                                    &interface_arguments,
+                                    &supplied_associated,
+                                    item.span,
+                                )?;
+                                if !equations.is_empty() {
+                                    self.associated_definition_equations
+                                        .insert(actual.declaration, equations);
+                                }
+                            }
+                            if contract.pure
+                                && !actual.pure
+                                && !actual.is_unsafe
+                                && let Some(actual_owner) =
+                                    self.source_declarations.owner(actual.declaration)
+                            {
+                                self.inherited_pure_methods.insert(actual_owner);
+                            }
+                            methods.push((contract.name.clone(), actual.declaration));
+                            continue;
+                        }
                         if members.iter().any(|owner| {
                             self.member_phases
                                 .get(owner)
@@ -1379,32 +1494,34 @@ impl Checker<'_, '_> {
                     let (initializer, parameters, substitution) = if let Some(actual) =
                         supplied_associated.remove(&contract.name)
                     {
-                        let mut context = self.definition_context(owner);
-                        let equations = self.candidate_associated_equations(
-                            &Term::Tuple(vec![expected.clone(), actual.ty.clone()]),
-                            trait_definition,
-                            &subject,
-                            &interface_arguments,
-                            &declared_associated,
-                            item.span,
-                        )?;
-                        for (projection, value) in equations {
-                            context.assume(Formula::equal(projection, value));
-                        }
-                        if !matches!(
-                            context.prove(
-                                Formula::equal(expected.clone(), actual.ty),
-                                Budget::default()
-                            ),
-                            Outcome::Entailed(_)
-                        ) {
-                            return Err(error(
+                        if !own_verified {
+                            let mut context = self.definition_context(owner);
+                            let equations = self.candidate_associated_equations(
+                                &Term::Tuple(vec![expected.clone(), actual.ty.clone()]),
+                                trait_definition,
+                                &subject,
+                                &interface_arguments,
+                                &declared_associated,
                                 item.span,
-                                format!(
-                                    "associated value `{}` does not match its declared type",
-                                    contract.name
+                            )?;
+                            for (projection, value) in equations {
+                                context.assume(Formula::equal(projection, value));
+                            }
+                            if !matches!(
+                                context.prove(
+                                    Formula::equal(expected.clone(), actual.ty),
+                                    Budget::default()
                                 ),
-                            ));
+                                Outcome::Entailed(_)
+                            ) {
+                                return Err(error(
+                                    item.span,
+                                    format!(
+                                        "associated value `{}` does not match its declared type",
+                                        contract.name
+                                    ),
+                                ));
+                            }
                         }
                         (actual.declaration, vec![], vec![])
                     } else {
@@ -1528,7 +1645,7 @@ impl Checker<'_, '_> {
         })?;
         let coherence_context = self.nominal_context();
         inherent_index
-            .check_coherence(&coherence_context, Budget::default())
+            .check_coherence_skipping(&coherence_context, verified_upstream, Budget::default())
             .map_err(|message| error(Span::default(), message))?;
         for (id, domain) in self.implementation_index.parameter_domains() {
             index
@@ -1570,6 +1687,11 @@ impl Checker<'_, '_> {
         }
 
         for implementation in &implementations {
+            if verified_upstream.contains(&implementation.declaration.package)
+                && !non_verified_relationships.contains(&implementation.declaration)
+            {
+                continue;
+            }
             if let Some(interface) = implementation.interface {
                 let contract = &traits[&interface];
                 let owner = self
@@ -1824,6 +1946,43 @@ impl Checker<'_, '_> {
                     else {
                         continue;
                     };
+                    #[derive(PartialEq, Eq)]
+                    struct MscCacheSnapshot {
+                        generated: (u32, usize, usize),
+                        constants: usize,
+                        assoc_sigs: usize,
+                        structs: usize,
+                        enums: usize,
+                        newtypes: usize,
+                        aliases: usize,
+                        completed_aliases: usize,
+                        self_types: usize,
+                        signatures: usize,
+                        req_fns: usize,
+                        rt_fns: usize,
+                        defaults: usize,
+                        open_fns: usize,
+                        expansions: usize,
+                    }
+                    let snapshot_caches = |this: &Self| MscCacheSnapshot {
+                        generated: this.generated_functions.snapshot_counts(),
+                        constants: this.constants.len(),
+                        assoc_sigs: this.associated_signature_values.len(),
+                        structs: this.structs.len(),
+                        enums: this.enums.len(),
+                        newtypes: this.newtypes.len(),
+                        aliases: this.alias_contracts.len(),
+                        completed_aliases: this.completed_aliases.len(),
+                        self_types: this.self_types.len(),
+                        signatures: this.signatures.len(),
+                        req_fns: this.checked_required_functions.len(),
+                        rt_fns: this.checked_runtime_functions.len(),
+                        defaults: this.defaults.len(),
+                        open_fns: this.open_functions.len(),
+                        expansions: this.expansion_sources.len(),
+                    };
+                    let saved_temp_binding = self.next_temporary_binding;
+                    let saved_caches = snapshot_caches(self);
                     let span = self.package.item(owner).unwrap().span;
                     if !parameters.is_empty() {
                         let template = self.associated_default_template(owner, &p(P::Type))?;
@@ -1849,6 +2008,9 @@ impl Checker<'_, '_> {
                             implementation
                                 .associated_initializers
                                 .push((member.declaration, specialized));
+                            if snapshot_caches(self) == saved_caches {
+                                self.next_temporary_binding = saved_temp_binding;
+                            }
                             continue;
                         }
                         if matches!(specialized.expression().kind, K::TypeValue(_)) {
@@ -1856,6 +2018,9 @@ impl Checker<'_, '_> {
                                 .into_expression(&mut self.required_steps)
                                 .map_err(|failure| error(span, failure))?;
                             implementation.associated.push((member.declaration, value));
+                            if snapshot_caches(self) == saved_caches {
+                                self.next_temporary_binding = saved_temp_binding;
+                            }
                             continue;
                         }
                     }
@@ -1880,6 +2045,9 @@ impl Checker<'_, '_> {
                         .instantiate_parameters(&binders, &arguments)
                         .map_err(|reason| error(span, reason.to_string()))?;
                     implementation.associated.push((member.declaration, value));
+                    if snapshot_caches(self) == saved_caches {
+                        self.next_temporary_binding = saved_temp_binding;
+                    }
                 }
             }
             for (pairs, context, assumptions, span, name, clause_domains) in method_signature_checks

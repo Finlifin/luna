@@ -717,6 +717,10 @@ pub struct Index {
     /// implicit `ImplSlot` / `BlanketList` lookup and global coherence overlap checks.
     named_entries: BTreeMap<DeclarationId, NamedEntry>,
     named_contributions: BTreeSet<DeclarationId>,
+    /// Per-interface index of entries currently populated in only one phase
+    /// (`[0]` = runtime-only entries lacking comptime, `[1]` = comptime-only
+    /// entries lacking runtime) for O(1) phase-complement lookup in `insert_phase`.
+    single_phase_by_interface: [BTreeMap<DeclarationId, Vec<DeclarationId>>; 2],
     revision: u64,
 }
 
@@ -739,6 +743,7 @@ impl Default for Index {
             normal_form_slots: BTreeMap::new(),
             named_entries: BTreeMap::new(),
             named_contributions: BTreeSet::new(),
+            single_phase_by_interface: [BTreeMap::new(), BTreeMap::new()],
             revision: 0,
         }
     }
@@ -1307,6 +1312,12 @@ impl Index {
             }
         }
         let phases = [Some(decl), None];
+        if let Some(trait_id) = interface {
+            self.single_phase_by_interface[0]
+                .entry(trait_id)
+                .or_default()
+                .push(decl);
+        }
         self.entries.insert(
             decl,
             Entry {
