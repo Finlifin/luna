@@ -1331,6 +1331,7 @@ pub(in crate::program) fn expand_quote_functions(
     hir: &hir::Package<'_>,
     identities: &BTreeMap<u32, u64>,
     protocols: &Protocols,
+    verified_upstream: &crate::verification::flow::VerifiedUpstream,
     next: &mut u32,
     fuel: &mut u64,
 ) -> Result<(), Error> {
@@ -1347,7 +1348,11 @@ pub(in crate::program) fn expand_quote_functions(
         return Ok(());
     }
     // Erasing an unused template must not erase its declared purity promise.
-    purity::validate_runtime_promises(output, protocols)?;
+    if verified_upstream.functions.is_empty() {
+        purity::validate_runtime_promises(output, protocols)?;
+    } else {
+        purity::validate_runtime_promises_incremental(output, protocols, verified_upstream)?;
+    }
     let mut functions = Vec::new();
     for function in std::mem::take(&mut output.functions) {
         if quotes.contains(&function.declaration) {

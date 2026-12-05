@@ -2634,6 +2634,12 @@ fn compile_packages_core(
         && downstream_identities.is_disjoint(&protocols.builtin_implementation_packages)
         && all_resolved_protocols_in(&protocols, &upstream_identities);
 
+    let check_only_reachable_upstream = check_primary_identity.is_some()
+        && !has_expansion
+        && builder_invocation.is_none()
+        && observed.is_none()
+        && !return_provider_output;
+
     let mut upstream_cache_key: Option<PackageSnapshotKey> = None;
     let mut verified_publish_target: Option<(PackageSnapshotKey, Vec<u64>)> = None;
     let mut cached_upstream_bodies = None;
@@ -2685,15 +2691,32 @@ fn compile_packages_core(
         {
             cached_upstream_bodies = global_elaborated_cache()
                 .get(upstream_key, ArtifactKind::ElaboratedBase)
+                .and_then(|cached| {
+                    if !check_only_reachable_upstream && !cached.has_all_functions_materialized() {
+                        let materialized = Arc::new(cached.with_materialized_functions(jobs).ok()?);
+                        global_elaborated_cache().insert(
+                            upstream_key,
+                            ArtifactKind::ElaboratedBase,
+                            Arc::clone(&materialized),
+                        );
+                        Some(materialized)
+                    } else {
+                        Some(cached)
+                    }
+                })
                 .or_else(|| {
                     let elaborated_key = derive_elaborated_base_key(upstream_key);
                     let decoded = disk_cache.load_with(
                         &elaborated_key,
                         ArtifactKind::ElaboratedBase,
                         |bytes| {
-                            elaboration::program::decode_cached_upstream_bodies(bytes)
-                                .ok()
-                                .map(Arc::new)
+                            elaboration::program::decode_cached_upstream_bodies_lazy(
+                                Arc::from(bytes),
+                                !check_only_reachable_upstream,
+                                jobs,
+                            )
+                            .ok()
+                            .map(Arc::new)
                         },
                     )?;
                     global_elaborated_cache().insert(
@@ -2750,6 +2773,9 @@ fn compile_packages_core(
             (BTreeMap::new(), BTreeSet::new())
         };
 
+    let check_only_reachable_upstream = check_only_reachable_upstream
+        && record_upstream_packages.is_empty()
+        && cached_upstream_bodies.is_some();
     let (mut nir, recorded_bodies, warnings) =
         elaboration::program::elaborate_packages_incremental_with_cache_and_warnings(
             package,
@@ -2763,6 +2789,7 @@ fn compile_packages_core(
                 jobs: Some(jobs),
                 item_hashes: prev_item_hashes,
                 tracked_build_keys: prev_tracked_build_keys,
+                check_only_reachable_upstream,
             },
         )
         .map_err(|e| {

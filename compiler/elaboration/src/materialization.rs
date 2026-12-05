@@ -11,8 +11,9 @@ pub use ::materialization::{
     resolve_method_identity_in_context, resolve_method_instance,
 };
 pub(crate) use ::materialization::{
-    CachedUpstreamDispatch, dispatch_instances_in_context, dispatch_instances_incremental,
-    normalize_inline_annotations, resolve_quote_method_instance,
+    CachedUpstreamDispatch, dispatch_instances_in_context,
+    dispatch_instances_incremental_with_options, normalize_inline_annotations,
+    resolve_quote_method_instance,
 };
 
 struct SourceExpansion;

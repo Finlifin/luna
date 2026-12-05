@@ -374,24 +374,60 @@ pub fn dispatch_instances_incremental(
     seed: Option<&CachedUpstreamDispatch>,
     record_upstream_packages: &BTreeSet<u64>,
 ) -> Result<(Vec<n::DispatchInstance>, Option<CachedUpstreamDispatch>), String> {
+    dispatch_instances_incremental_with_options(
+        package,
+        budget,
+        verified_upstream_packages,
+        seed,
+        record_upstream_packages,
+        false,
+    )
+}
+
+/// Like [`dispatch_instances_incremental`], with `allow_partial_upstream` for
+/// reachable-only `check` mode where verified upstream packages may omit
+/// unreachable function bodies from `package.functions`.
+pub fn dispatch_instances_incremental_with_options(
+    package: &n::Package,
+    budget: Budget,
+    verified_upstream_packages: &BTreeSet<u64>,
+    seed: Option<&CachedUpstreamDispatch>,
+    record_upstream_packages: &BTreeSet<u64>,
+    allow_partial_upstream: bool,
+) -> Result<(Vec<n::DispatchInstance>, Option<CachedUpstreamDispatch>), String> {
     let package_order = collect_dispatch_package_order(package);
     let active_seed = seed.filter(|s| {
-        !s.packages.is_empty()
-            && s.packages.len() <= package_order.len()
-            && package_order[..s.packages.len()] == s.packages[..]
-            && s.packages
+        if s.packages.is_empty()
+            || !s
+                .packages
                 .iter()
                 .all(|pkg| verified_upstream_packages.contains(pkg))
+        {
+            return false;
+        }
+        if allow_partial_upstream {
+            true
+        } else {
+            s.packages.len() <= package_order.len()
+                && package_order[..s.packages.len()] == s.packages[..]
+        }
     });
-    if let Some(seed) = active_seed
-        && seed.packages.len() == package_order.len()
-    {
-        let record_prefix_len = package_order
-            .iter()
-            .take_while(|pkg| record_upstream_packages.contains(pkg))
-            .count();
-        let recorded = (record_prefix_len == seed.packages.len()).then(|| seed.clone());
-        return Ok((seed.instances.clone(), recorded));
+    if let Some(seed) = active_seed {
+        let seeded_pkgs: BTreeSet<u64> = seed.packages.iter().copied().collect();
+        let all_seeded = if allow_partial_upstream {
+            package_order.iter().all(|pkg| seeded_pkgs.contains(pkg))
+        } else {
+            seed.packages.len() == package_order.len()
+        };
+        if all_seeded {
+            let record_prefix_len = package_order
+                .iter()
+                .take_while(|pkg| record_upstream_packages.contains(pkg))
+                .count();
+            let recorded = (!allow_partial_upstream && record_prefix_len == seed.packages.len())
+                .then(|| seed.clone());
+            return Ok((seed.instances.clone(), recorded));
+        }
     }
     let mut recorded = None;
     let result = build(
@@ -402,6 +438,7 @@ pub fn dispatch_instances_incremental(
             seed: active_seed,
             record_upstream: record_upstream_packages,
             recorded: &mut recorded,
+            allow_partial_upstream,
         },
         BTreeSet::new(),
         &[],
@@ -1329,6 +1366,7 @@ enum Roots<'a> {
         seed: Option<&'a CachedUpstreamDispatch>,
         record_upstream: &'a BTreeSet<u64>,
         recorded: &'a mut Option<CachedUpstreamDispatch>,
+        allow_partial_upstream: bool,
     },
     AllWithMethods(&'a [comptime_interpretor::TraitMethodIdentity]),
     Annotations(&'a mut n::Function),
@@ -1542,16 +1580,24 @@ fn build(
     } else if matches!(roots, Roots::All | Roots::AllIncremental { .. }) {
         let empty = BTreeSet::new();
         let mut unused_recorded = None;
-        let (verified_upstream, seed, record_upstream, recorded) = match roots {
-            Roots::All => (&empty, None, &empty, &mut unused_recorded),
-            Roots::AllIncremental {
-                verified_upstream,
-                seed,
-                record_upstream,
-                recorded,
-            } => (verified_upstream, seed, record_upstream, recorded),
-            _ => unreachable!(),
-        };
+        let (verified_upstream, seed, record_upstream, recorded, allow_partial_upstream) =
+            match roots {
+                Roots::All => (&empty, None, &empty, &mut unused_recorded, false),
+                Roots::AllIncremental {
+                    verified_upstream,
+                    seed,
+                    record_upstream,
+                    recorded,
+                    allow_partial_upstream,
+                } => (
+                    verified_upstream,
+                    seed,
+                    record_upstream,
+                    recorded,
+                    allow_partial_upstream,
+                ),
+                _ => unreachable!(),
+            };
         run_package_grouped_dispatch_all(
             &mut builder,
             package,
@@ -1559,6 +1605,7 @@ fn build(
             seed,
             record_upstream,
             recorded,
+            allow_partial_upstream,
         )?;
     } else {
         if let Roots::AllWithMethods(methods) = roots {
@@ -1710,14 +1757,21 @@ fn run_package_grouped_dispatch_all(
     seed: Option<&CachedUpstreamDispatch>,
     record_upstream: &BTreeSet<u64>,
     recorded: &mut Option<CachedUpstreamDispatch>,
+    allow_partial_upstream: bool,
 ) -> Result<(), String> {
     let package_order = collect_dispatch_package_order(package);
     let active_seed = seed.filter(|s| {
-        !s.packages.is_empty()
-            && s.packages.len() <= package_order.len()
-            && package_order[..s.packages.len()] == s.packages[..]
-            && s.packages.iter().all(|pkg| verified_upstream.contains(pkg))
+        if s.packages.is_empty() || !s.packages.iter().all(|pkg| verified_upstream.contains(pkg)) {
+            return false;
+        }
+        if allow_partial_upstream {
+            true
+        } else {
+            s.packages.len() <= package_order.len()
+                && package_order[..s.packages.len()] == s.packages[..]
+        }
     });
+    let mut seeded_pkgs: BTreeSet<u64> = BTreeSet::new();
     let start_index = if let Some(seed) = active_seed {
         builder.output = seed.instances.clone();
         for (slot, instance) in builder.output.iter().enumerate() {
@@ -1733,7 +1787,7 @@ fn run_package_grouped_dispatch_all(
                 builder.associated_demands.insert((slot, *member));
             }
         }
-        let seeded_pkgs: BTreeSet<u64> = seed.packages.iter().copied().collect();
+        seeded_pkgs = seed.packages.iter().copied().collect();
         for function in &package.functions {
             if seeded_pkgs.contains(&function.declaration.package)
                 && function.type_parameters.is_empty()
@@ -1744,14 +1798,22 @@ fn run_package_grouped_dispatch_all(
                     .insert(OrderedFunctionKey::new(function.declaration, &[]));
             }
         }
-        seed.packages.len()
+        if allow_partial_upstream {
+            0
+        } else {
+            seed.packages.len()
+        }
     } else {
         0
     };
-    let record_prefix_len = package_order
-        .iter()
-        .take_while(|pkg| record_upstream.contains(pkg))
-        .count();
+    let record_prefix_len = if allow_partial_upstream {
+        0
+    } else {
+        package_order
+            .iter()
+            .take_while(|pkg| record_upstream.contains(pkg))
+            .count()
+    };
     if record_prefix_len > 0 && start_index >= record_prefix_len {
         *recorded = Some(CachedUpstreamDispatch {
             packages: package_order[..record_prefix_len].to_vec(),
@@ -1781,6 +1843,9 @@ fn run_package_grouped_dispatch_all(
         }
     }
     for (idx, &pkg_id) in package_order.iter().enumerate().skip(start_index) {
+        if allow_partial_upstream && seeded_pkgs.contains(&pkg_id) {
+            continue;
+        }
         if let Some(decls) = fns_by_pkg.get(&pkg_id) {
             for &decl in decls {
                 builder.queue.push_back(Task::Function(decl, vec![]));

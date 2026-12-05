@@ -7357,11 +7357,16 @@ fn compare_values(
 pub struct VerifiedUpstream {
     pub functions: BTreeSet<nir::DeclarationId>,
     pub implementations: BTreeSet<nir::DeclarationId>,
+    /// Verified upstream functions intentionally left deferred (not materialized
+    /// into `Package::functions`) during reachable-only `check` compilation.
+    pub deferred_functions: BTreeSet<nir::DeclarationId>,
 }
 
 impl VerifiedUpstream {
     pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.implementations.is_empty()
+        self.functions.is_empty()
+            && self.implementations.is_empty()
+            && self.deferred_functions.is_empty()
     }
 }
 

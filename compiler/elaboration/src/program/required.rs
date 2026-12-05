@@ -2506,6 +2506,10 @@ impl Checker<'_, '_> {
             }
             let function = if let Some(cached) = self.checked_runtime_functions.get(&owner) {
                 (**cached).clone()
+            } else if let Some(cached) =
+                incremental::try_hydrate_cached_runtime_function_for_required(self, owner, decl_id)
+            {
+                (*cached).clone()
             } else {
                 self.ensure_signature(owner, span)?;
                 self.ensure_contract(owner, span)?;

@@ -98,6 +98,7 @@ use pattern_checking::*;
 mod places;
 mod projections;
 mod purity;
+mod reachability;
 mod receiver_adaptation;
 mod refinements;
 mod required;
@@ -664,8 +665,8 @@ pub struct NamedImplInfo {
 
 pub use incremental::{
     CachedUpstreamBodies, CachedUpstreamFunction, HirChangeKind, HirChangeSet, IncrementalOptions,
-    compute_package_item_hashes, decode_cached_upstream_bodies, diff_hir_changes,
-    encode_cached_upstream_bodies,
+    compute_package_item_hashes, decode_cached_upstream_bodies, decode_cached_upstream_bodies_lazy,
+    diff_hir_changes, encode_cached_upstream_bodies,
 };
 
 pub fn elaborate_packages_with_protocols(
@@ -1285,6 +1286,7 @@ fn elaborate_in_mode(
         alias_type_views: BTreeMap::new(),
         reflection_spans: Default::default(),
         verified_upstream_packages: incremental.verified_upstream_packages.clone(),
+        cached_upstream_bodies: incremental.cached_upstream_bodies.clone(),
         incremental_jobs: incremental.jobs,
         flow_verified_required_functions: BTreeSet::new(),
         checked_required_functions: std::collections::HashMap::new(),
@@ -2488,6 +2490,7 @@ fn elaborate_candidate<'a, 'h>(
     }
     checker.check_all_quote_fn_arms()?;
     checker.check_all_pattern_functions()?;
+    let mut deferred_upstream = BTreeMap::new();
     for (owner, item, sig) in functions {
         if checker.open_functions.contains_key(&owner) {
             continue;
@@ -2519,6 +2522,26 @@ fn elaborate_candidate<'a, 'h>(
                     .is_some_and(|r| r.has_attempted_function(decl_id)))
         {
             output.functions.push((**cached).clone());
+            continue;
+        }
+        if incremental.check_only_reachable_upstream
+            && !template_behavior
+            && !sig.modifiers.is_quote
+            && !sig.modifiers.is_test_template
+            && !should_record
+            && incremental::try_defer_upstream_function(
+                checker,
+                incremental,
+                owner,
+                decl_id,
+                &signature,
+                item.span,
+                sig.modifiers.is_spec,
+                is_plain_runtime,
+                eligible_upstream_decl,
+                &mut deferred_upstream,
+            )
+        {
             continue;
         }
         if incremental::try_reuse_function(
@@ -2676,12 +2699,9 @@ fn elaborate_candidate<'a, 'h>(
         .extend(std::mem::take(&mut checker.generated_functions).into_bodies());
     output.alias_contracts = checker.alias_contracts.values().cloned().collect();
     output.refinements = std::mem::take(&mut checker.refinements);
-    output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
     output.definition_attributes = checker.definition_attributes.clone();
     output.volatile_storage = checker.volatile_storage.clone();
     output.layout_alignments = checker.layout_alignments.clone();
-    output.match_plans = checker.match_plans.clone();
-    output.safety_contracts = checker.safety_contracts.clone();
     let mut verified_upstream = crate::verification::flow::VerifiedUpstream::default();
     if !incremental.verified_upstream_packages.is_empty() {
         for function in output
@@ -2715,6 +2735,24 @@ fn elaborate_candidate<'a, 'h>(
             }
         }
     }
+    let mut reachability_state = if !deferred_upstream.is_empty() {
+        let state = reachability::hydrate_initial_reachable_upstream(
+            checker,
+            &mut output,
+            incremental,
+            &mut deferred_upstream,
+            &mut verified_upstream,
+        )?;
+        verified_upstream
+            .deferred_functions
+            .extend(deferred_upstream.keys().copied());
+        Some(state)
+    } else {
+        None
+    };
+    output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
+    output.match_plans = checker.match_plans.clone();
+    output.safety_contracts = checker.safety_contracts.clone();
     let inherit_result = if verified_upstream.implementations.is_empty() {
         crate::verification::contracts::inherit(&mut output, &mut checker.next_temporary_binding)
     } else {
@@ -2816,6 +2854,7 @@ fn elaborate_candidate<'a, 'h>(
         package,
         package_identities,
         &checker.protocols,
+        &verified_upstream,
         &mut checker.next_temporary_binding,
         &mut checker.required_steps,
     )?;
@@ -2831,6 +2870,46 @@ fn elaborate_candidate<'a, 'h>(
             {
                 verified_upstream.functions.insert(template.declaration);
             }
+        }
+    }
+    if let Some(state) = reachability_state.as_mut()
+        && !deferred_upstream.is_empty()
+        && !output.quote_templates.is_empty()
+    {
+        let newly_hydrated = reachability::hydrate_post_pass_reachable_upstream(
+            state,
+            checker,
+            &mut output,
+            incremental,
+            &mut deferred_upstream,
+            &mut verified_upstream,
+            true,
+            None,
+        )?;
+        if newly_hydrated > 0 {
+            crate::verification::contracts::inherit_incremental_skip_proofs(
+                &mut output,
+                &mut checker.next_temporary_binding,
+                &verified_upstream,
+            )
+            .map_err(|mut failure| {
+                failure.source = failure
+                    .source
+                    .original(&output.expansion_sources)
+                    .unwrap_or(failure.source);
+                Error {
+                    code: None,
+                    source: failure.source,
+                    message: failure.to_string(),
+                    primary_label: None,
+                    notes: Vec::new(),
+                    helps: Vec::new(),
+                    needs_context: false,
+                    needs_tactic: false,
+                    retry_after_capability_progress: false,
+                    incompatible_context: false,
+                }
+            })?;
         }
     }
     output.runtime_domains = checker.runtime_domains.clone();
@@ -2850,27 +2929,75 @@ fn elaborate_candidate<'a, 'h>(
             .saturating_add(output.functions.len().saturating_mul(1_000))
             .saturating_add(output.implementations.len().saturating_mul(1_000))
             .min(16_000_000);
-        let (dispatched, recorded_dispatch) =
-            crate::materialization::dispatch_instances_incremental(
-                &output,
-                crate::ptc::Budget {
-                    steps: checker
-                        .protocols
-                        .dispatch_fuel
-                        .unwrap_or(default_dispatch_fuel),
-                    ..crate::ptc::Budget::default()
-                },
-                &incremental.verified_upstream_packages,
-                incremental
-                    .cached_upstream_bodies
-                    .as_deref()
-                    .and_then(|cached| cached.upstream_dispatch.as_ref()),
-                &incremental.record_upstream_packages,
-            )
-            .map_err(|message| error(Span::default(), message))?;
-        output.dispatch_instances = dispatched.into();
-        if let (Some(bodies), Some(dispatch)) = (recorded_bodies.as_mut(), recorded_dispatch) {
-            bodies.upstream_dispatch = Some(dispatch);
+        let allow_partial =
+            incremental.check_only_reachable_upstream && !deferred_upstream.is_empty();
+        let dispatch_seed = incremental
+            .cached_upstream_bodies
+            .as_deref()
+            .and_then(|cached| cached.upstream_dispatch.as_ref());
+        let seed_len = dispatch_seed.map_or(0, |d| d.instances.len());
+        loop {
+            let (dispatched, recorded_dispatch) =
+                crate::materialization::dispatch_instances_incremental_with_options(
+                    &output,
+                    crate::ptc::Budget {
+                        steps: checker
+                            .protocols
+                            .dispatch_fuel
+                            .unwrap_or(default_dispatch_fuel),
+                        ..crate::ptc::Budget::default()
+                    },
+                    &incremental.verified_upstream_packages,
+                    dispatch_seed,
+                    &incremental.record_upstream_packages,
+                    allow_partial,
+                )
+                .map_err(|message| error(Span::default(), message))?;
+            output.dispatch_instances = dispatched.into();
+            if let (Some(bodies), Some(dispatch)) = (recorded_bodies.as_mut(), recorded_dispatch) {
+                bodies.upstream_dispatch = Some(dispatch);
+            }
+            if let Some(state) = reachability_state.as_mut()
+                && !deferred_upstream.is_empty()
+            {
+                let newly_hydrated = reachability::hydrate_post_pass_reachable_upstream(
+                    state,
+                    checker,
+                    &mut output,
+                    incremental,
+                    &mut deferred_upstream,
+                    &mut verified_upstream,
+                    false,
+                    Some(seed_len),
+                )?;
+                if newly_hydrated > 0 {
+                    crate::verification::contracts::inherit_incremental_skip_proofs(
+                        &mut output,
+                        &mut checker.next_temporary_binding,
+                        &verified_upstream,
+                    )
+                    .map_err(|mut failure| {
+                        failure.source = failure
+                            .source
+                            .original(&output.expansion_sources)
+                            .unwrap_or(failure.source);
+                        Error {
+                            code: None,
+                            source: failure.source,
+                            message: failure.to_string(),
+                            primary_label: None,
+                            notes: Vec::new(),
+                            helps: Vec::new(),
+                            needs_context: false,
+                            needs_tactic: false,
+                            retry_after_capability_progress: false,
+                            incompatible_context: false,
+                        }
+                    })?;
+                    continue;
+                }
+            }
+            break;
         }
     }
     // Ordinary behavior witnesses cover all inline branches but are not
@@ -4763,6 +4890,7 @@ struct Checker<'a, 'h> {
     alias_type_views: BTreeMap<OwnerId, Vec<Term>>,
     reflection_spans: n::ReflectionSpans,
     verified_upstream_packages: BTreeSet<u64>,
+    cached_upstream_bodies: Option<std::sync::Arc<incremental::CachedUpstreamBodies>>,
     incremental_jobs: Option<usize>,
     flow_verified_required_functions: BTreeSet<DeclarationId>,
     checked_required_functions:

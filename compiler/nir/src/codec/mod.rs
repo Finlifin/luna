@@ -389,6 +389,10 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    pub fn position(&self) -> usize {
+        self.offset
+    }
+
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.offset)
     }

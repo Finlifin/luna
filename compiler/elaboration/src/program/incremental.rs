@@ -75,10 +75,195 @@ impl std::fmt::Debug for CachedOpenDefinition {
     }
 }
 
+/// Compact index record for a single cold NIR function in a `FLUB` v5 payload.
+///
+/// Storing side-effect cursor metadata in the hot index lets reachable-only
+/// `check` mode defer unreachable upstream functions in O(1) while preserving
+/// exact cursor determinism (`next_temporary_binding`, `generated_functions`,
+/// `definition_identities`) without decoding the function body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColdFnEntry {
+    pub rel_offset: u32,
+    pub byte_len: u32,
+    pub is_template_behavior: bool,
+    pub is_spec: bool,
+    pub def_identity_escapes: bool,
+    pub expansion_sources_base: u32,
+    pub expansion_sources_len: u32,
+    pub temp_binding_base: u32,
+    pub temp_binding_delta: u32,
+    pub generated_next_base: u32,
+    pub generated_next_delta: u32,
+    pub def_identity_base: u32,
+    pub def_identity_delta: u32,
+}
+
+impl ColdFnEntry {
+    fn from_cached(cached: &CachedUpstreamFunction, rel_offset: u32, byte_len: u32) -> Self {
+        Self {
+            rel_offset,
+            byte_len,
+            is_template_behavior: cached.is_template_behavior,
+            is_spec: cached.is_spec,
+            def_identity_escapes: cached.def_identity_escapes,
+            expansion_sources_base: cached.expansion_sources_base as u32,
+            expansion_sources_len: cached.added_expansion_sources.len() as u32,
+            temp_binding_base: cached.temp_binding_base,
+            temp_binding_delta: cached.temp_binding_delta,
+            generated_next_base: cached.generated_next_base,
+            generated_next_delta: cached.generated_next_delta,
+            def_identity_base: cached.def_identity_base,
+            def_identity_delta: cached.def_identity_delta,
+        }
+    }
+}
+
+/// Thread-safe on-demand decoder for indexed cold NIR function bodies inside a
+/// `FLUB` v5 payload.
+#[derive(Clone)]
+pub struct LazyUpstreamFunctions {
+    bytes: std::sync::Arc<[u8]>,
+    payload_offset: usize,
+    index: std::sync::Arc<BTreeMap<DeclarationId, ColdFnEntry>>,
+    decoded: std::sync::Arc<
+        std::sync::RwLock<
+            std::collections::HashMap<DeclarationId, std::sync::Arc<CachedUpstreamFunction>>,
+        >,
+    >,
+}
+
+impl std::fmt::Debug for LazyUpstreamFunctions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyUpstreamFunctions")
+            .field("indexed", &self.index.len())
+            .field("payload_bytes", &(self.bytes.len() - self.payload_offset))
+            .finish()
+    }
+}
+
+impl LazyUpstreamFunctions {
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn entry(&self, decl_id: DeclarationId) -> Option<ColdFnEntry> {
+        self.index.get(&decl_id).copied()
+    }
+
+    fn raw_slice(&self, entry: ColdFnEntry) -> Option<&[u8]> {
+        let start = self.payload_offset.checked_add(entry.rel_offset as usize)?;
+        let end = start.checked_add(entry.byte_len as usize)?;
+        self.bytes.get(start..end)
+    }
+
+    pub fn get(&self, decl_id: DeclarationId) -> Option<std::sync::Arc<CachedUpstreamFunction>> {
+        if let Ok(guard) = self.decoded.read()
+            && let Some(cached) = guard.get(&decl_id)
+        {
+            return Some(std::sync::Arc::clone(cached));
+        }
+        let entry = self.entry(decl_id)?;
+        let slice = self.raw_slice(entry)?;
+        let mut dec = nir::codec::Decoder::new(slice);
+        let (decoded_id, cached) = decode_cached_function_entry(&mut dec).ok()?;
+        if decoded_id != decl_id || dec.finish().is_err() {
+            return None;
+        }
+        let arc = std::sync::Arc::new(cached);
+        if let Ok(mut guard) = self.decoded.write() {
+            guard
+                .entry(decl_id)
+                .or_insert_with(|| std::sync::Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    /// Decode all indexed cold functions, splitting work across up to `jobs`
+    /// worker threads when multiple entries are present.
+    pub fn decode_all_parallel(
+        &self,
+        jobs: usize,
+    ) -> nir::codec::CodecResult<BTreeMap<DeclarationId, CachedUpstreamFunction>> {
+        let entries: Vec<(DeclarationId, ColdFnEntry)> =
+            self.index.iter().map(|(&id, &entry)| (id, entry)).collect();
+        if entries.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let worker_count = jobs.max(1).min(entries.len());
+        let bytes = &self.bytes[..];
+        let payload_offset = self.payload_offset;
+        if worker_count <= 1 || entries.len() < 32 {
+            let mut out = BTreeMap::new();
+            for (decl_id, entry) in entries {
+                let start = payload_offset + entry.rel_offset as usize;
+                let end = start + entry.byte_len as usize;
+                let mut dec = nir::codec::Decoder::new(&bytes[start..end]);
+                let (decoded_id, cached) = decode_cached_function_entry(&mut dec)?;
+                dec.finish()?;
+                if decoded_id != decl_id {
+                    return Err(nir::codec::CodecError::InvalidValue(
+                        "cold function index declaration mismatch",
+                    ));
+                }
+                out.insert(decl_id, cached);
+            }
+            return Ok(out);
+        }
+        let chunk_size = entries.len().div_ceil(worker_count);
+        let chunk_results: Vec<
+            nir::codec::CodecResult<Vec<(DeclarationId, CachedUpstreamFunction)>>,
+        > = std::thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &(decl_id, entry) in chunk {
+                            let start = payload_offset + entry.rel_offset as usize;
+                            let end = start + entry.byte_len as usize;
+                            let mut dec = nir::codec::Decoder::new(&bytes[start..end]);
+                            let (decoded_id, cached) = decode_cached_function_entry(&mut dec)?;
+                            dec.finish()?;
+                            if decoded_id != decl_id {
+                                return Err(nir::codec::CodecError::InvalidValue(
+                                    "cold function index declaration mismatch",
+                                ));
+                            }
+                            local.push((decl_id, cached));
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or(Err(nir::codec::CodecError::InvalidValue(
+                        "parallel cold function decode worker panicked",
+                    )))
+                })
+                .collect()
+        });
+        let mut out = BTreeMap::new();
+        for res in chunk_results {
+            for (decl_id, cached) in res? {
+                out.insert(decl_id, cached);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Elaborated upstream function bodies and open definitions reusable across compiles.
 #[derive(Clone, Debug, Default)]
 pub struct CachedUpstreamBodies {
     pub functions: BTreeMap<DeclarationId, CachedUpstreamFunction>,
+    /// Optional indexed on-demand cold function store from `FLUB` v5.
+    pub lazy_functions: Option<LazyUpstreamFunctions>,
     pub(super) open_definitions: BTreeMap<DeclarationId, CachedOpenDefinition>,
     /// Stage 5 HIR semantic hashes (`header_hash`, `body_hash`, `transparency`)
     /// keyed by canonical [`DeclarationId`].
@@ -95,8 +280,79 @@ pub struct CachedUpstreamBodies {
 impl CachedUpstreamBodies {
     pub fn is_empty(&self) -> bool {
         self.functions.is_empty()
+            && self
+                .lazy_functions
+                .as_ref()
+                .is_none_or(LazyUpstreamFunctions::is_empty)
             && self.open_definitions.is_empty()
             && self.upstream_dispatch.is_none()
+    }
+
+    pub fn function_count(&self) -> usize {
+        self.functions.len().max(
+            self.lazy_functions
+                .as_ref()
+                .map_or(0, LazyUpstreamFunctions::len),
+        )
+    }
+
+    pub fn cold_entry(&self, decl_id: DeclarationId) -> Option<ColdFnEntry> {
+        if let Some(lazy) = &self.lazy_functions
+            && let Some(entry) = lazy.entry(decl_id)
+        {
+            return Some(entry);
+        }
+        self.functions
+            .get(&decl_id)
+            .map(|cached| ColdFnEntry::from_cached(cached, 0, 0))
+    }
+
+    fn get_cached_fn(&self, decl_id: DeclarationId) -> Option<CachedFnRef<'_>> {
+        if let Some(cached) = self.functions.get(&decl_id) {
+            return Some(CachedFnRef::Borrowed(cached));
+        }
+        self.lazy_functions
+            .as_ref()
+            .and_then(|lazy| lazy.get(decl_id))
+            .map(CachedFnRef::Owned)
+    }
+
+    pub fn has_all_functions_materialized(&self) -> bool {
+        self.lazy_functions
+            .as_ref()
+            .is_none_or(|lazy| self.functions.len() >= lazy.len())
+    }
+
+    /// Return a clone with all indexed cold functions eagerly decoded into
+    /// `self.functions` (in parallel across `jobs` threads).
+    pub fn with_materialized_functions(&self, jobs: usize) -> nir::codec::CodecResult<Self> {
+        let mut materialized = self.clone();
+        if let Some(lazy) = materialized.lazy_functions.take()
+            && materialized.functions.len() < lazy.len()
+        {
+            let mut decoded = lazy.decode_all_parallel(jobs)?;
+            for (id, func) in std::mem::take(&mut materialized.functions) {
+                decoded.insert(id, func);
+            }
+            materialized.functions = decoded;
+        }
+        Ok(materialized)
+    }
+}
+
+enum CachedFnRef<'a> {
+    Borrowed(&'a CachedUpstreamFunction),
+    Owned(std::sync::Arc<CachedUpstreamFunction>),
+}
+
+impl std::ops::Deref for CachedFnRef<'_> {
+    type Target = CachedUpstreamFunction;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(a) => a,
+        }
     }
 }
 
@@ -119,6 +375,10 @@ pub struct IncrementalOptions {
     pub item_hashes: BTreeMap<DeclarationId, hir::HirItemHash>,
     /// Fine-grained `build.*` configuration keys tracked from prior compilation.
     pub tracked_build_keys: BTreeSet<String>,
+    /// When `true` (e.g. `luna check` without NIR dump/build/test), defer
+    /// decoding/materializing plain verified upstream runtime function bodies
+    /// unless transitively reachable from downstream declarations.
+    pub check_only_reachable_upstream: bool,
 }
 
 /// Stage 5 classification of how a single top-level declaration changed between
@@ -1121,6 +1381,38 @@ pub(super) fn try_reuse_open_definition(
     true
 }
 
+fn function_contract_compatible(
+    checker: &Checker<'_, '_>,
+    owner: OwnerId,
+    decl_id: DeclarationId,
+    signature: &Term,
+    template_behavior: bool,
+    is_spec: bool,
+    cached_fn: &CachedUpstreamFunction,
+) -> bool {
+    let (expected_result_binder, expected_result_guarantees) = checker
+        .result_guarantees
+        .get(&owner)
+        .map_or((None, &[][..]), |(binder, guarantees)| {
+            (Some(*binder), guarantees.as_slice())
+        });
+    cached_fn.is_template_behavior == template_behavior
+        && cached_fn.is_spec == is_spec
+        && cached_fn.function.declaration == decl_id
+        && cached_fn.function.interface.signature == *signature
+        && cached_fn.function.interface.result_type_binder == expected_result_binder
+        && cached_fn.function.interface.result_guarantees.as_slice() == expected_result_guarantees
+        && cached_fn.function.interface.type_parameters == checker.type_parameters[&owner]
+        && checker.definition_requirements_eq(owner, &cached_fn.function.interface.requirements)
+        && cached_fn.function.interface.capabilities
+            == checker
+                .capabilities
+                .get(&owner)
+                .map_or(&[][..], Vec::as_slice)
+        && cached_fn.function.interface.defaults
+            == expected_package_defaults(checker, owner, template_behavior)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lookup_reusable_function<'a>(
     checker: &Checker<'_, '_>,
@@ -1131,7 +1423,7 @@ fn lookup_reusable_function<'a>(
     template_behavior: bool,
     is_spec: bool,
     eligible_upstream_decl: bool,
-) -> Option<&'a CachedUpstreamFunction> {
+) -> Option<CachedFnRef<'a>> {
     if !eligible_upstream_decl
         || !incremental
             .verified_upstream_packages
@@ -1140,29 +1432,16 @@ fn lookup_reusable_function<'a>(
         return None;
     }
     let cache = incremental.cached_upstream_bodies.as_ref()?;
-    let cached_fn = cache.functions.get(&decl_id)?;
-    let (expected_result_binder, expected_result_guarantees) = checker
-        .result_guarantees
-        .get(&owner)
-        .map_or((None, &[][..]), |(binder, guarantees)| {
-            (Some(*binder), guarantees.as_slice())
-        });
-    if cached_fn.is_template_behavior != template_behavior
-        || cached_fn.is_spec != is_spec
-        || cached_fn.function.declaration != decl_id
-        || cached_fn.function.interface.signature != *signature
-        || cached_fn.function.interface.result_type_binder != expected_result_binder
-        || cached_fn.function.interface.result_guarantees.as_slice() != expected_result_guarantees
-        || cached_fn.function.interface.type_parameters != checker.type_parameters[&owner]
-        || !checker.definition_requirements_eq(owner, &cached_fn.function.interface.requirements)
-        || cached_fn.function.interface.capabilities
-            != checker
-                .capabilities
-                .get(&owner)
-                .map_or(&[][..], Vec::as_slice)
-        || cached_fn.function.interface.defaults
-            != expected_package_defaults(checker, owner, template_behavior)
-    {
+    let cached_fn = cache.get_cached_fn(decl_id)?;
+    if !function_contract_compatible(
+        checker,
+        owner,
+        decl_id,
+        signature,
+        template_behavior,
+        is_spec,
+        &cached_fn,
+    ) {
         return None;
     }
     if !cached_fn.added_expansion_sources.is_empty()
@@ -1190,6 +1469,268 @@ fn lookup_reusable_function<'a>(
         return None;
     }
     Some(cached_fn)
+}
+
+/// Deferred verified upstream function whose cursor deltas were already
+/// applied in canonical order during the upstream body loop, awaiting on-demand
+/// decoding only if transitively reachable from downstream declarations.
+pub(super) struct DeferredUpstreamFunction {
+    pub(super) owner: OwnerId,
+    pub(super) decl_id: DeclarationId,
+    pub(super) signature: Term,
+    pub(super) span: Span,
+    pub(super) is_spec: bool,
+    pub(super) is_plain_runtime: bool,
+}
+
+/// Attempt to defer decoding/cloning a verified upstream function in
+/// reachable-only `check` mode while keeping all checker cursors bit-exact.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_defer_upstream_function(
+    checker: &mut Checker<'_, '_>,
+    incremental: &IncrementalOptions,
+    owner: OwnerId,
+    decl_id: DeclarationId,
+    signature: &Term,
+    span: Span,
+    is_spec: bool,
+    is_plain_runtime: bool,
+    eligible_upstream_decl: bool,
+    deferred: &mut BTreeMap<DeclarationId, DeferredUpstreamFunction>,
+) -> bool {
+    if !incremental.check_only_reachable_upstream
+        || !eligible_upstream_decl
+        || !incremental
+            .verified_upstream_packages
+            .contains(&decl_id.package)
+    {
+        return false;
+    }
+    let Some(cache) = incremental.cached_upstream_bodies.as_ref() else {
+        return false;
+    };
+    let Some(entry) = cache.cold_entry(decl_id) else {
+        return false;
+    };
+    if entry.is_template_behavior || entry.is_spec != is_spec {
+        return false;
+    }
+    if entry.expansion_sources_len != 0
+        && checker.expansion_sources.len() != entry.expansion_sources_base as usize
+    {
+        return false;
+    }
+    if entry.temp_binding_delta != 0 && checker.next_temporary_binding != entry.temp_binding_base {
+        return false;
+    }
+    if entry.generated_next_delta != 0
+        && checker.generated_functions.next_identity() != entry.generated_next_base
+    {
+        return false;
+    }
+    if entry.def_identity_delta != 0
+        && entry.def_identity_escapes
+        && checker.definition_identities.next() != entry.def_identity_base
+    {
+        return false;
+    }
+    if entry.expansion_sources_len != 0 {
+        let placeholder = n::ExpansionSource {
+            original: n::SourceRange { start: 0, end: 0 },
+            site: n::SourceRange { start: 0, end: 0 },
+        };
+        checker.expansion_sources.resize(
+            checker.expansion_sources.len() + entry.expansion_sources_len as usize,
+            placeholder,
+        );
+    }
+    checker.next_temporary_binding += entry.temp_binding_delta;
+    if entry.generated_next_delta != 0 {
+        checker
+            .generated_functions
+            .advance_next(entry.generated_next_delta);
+    }
+    if entry.def_identity_delta != 0 {
+        checker
+            .definition_identities
+            .advance(entry.def_identity_delta)
+            .expect("definition identity cursor overflow");
+    }
+    deferred.insert(
+        decl_id,
+        DeferredUpstreamFunction {
+            owner,
+            decl_id,
+            signature: signature.clone(),
+            span,
+            is_spec,
+            is_plain_runtime,
+        },
+    );
+    true
+}
+
+/// Hydrate a previously deferred upstream function into `checker` and `output`,
+/// verifying its cached interface/contract against the active checker world and
+/// falling back to full source checking if anything diverged.
+///
+/// Returns `Ok((verified, extra_fn_indices))` where `verified` is `true` when
+/// hydrated from verified upstream cache (safe to mark in
+/// `verified_upstream.functions`) and `extra_fn_indices` lists indices of any
+/// generated helper functions appended to `output.functions`.
+pub(super) fn hydrate_deferred_function(
+    checker: &mut Checker<'_, '_>,
+    output: &mut n::Package,
+    incremental: &IncrementalOptions,
+    deferred: DeferredUpstreamFunction,
+    sync_output_side_tables: bool,
+) -> Result<(bool, Vec<usize>), Error> {
+    if let Some(cache) = incremental.cached_upstream_bodies.as_ref()
+        && let Some(cached_fn) = cache.get_cached_fn(deferred.decl_id)
+        && function_contract_compatible(
+            checker,
+            deferred.owner,
+            deferred.decl_id,
+            &deferred.signature,
+            false,
+            deferred.is_spec,
+            &cached_fn,
+        )
+        && predicate_roles_compatible(checker, &cached_fn.predicate_roles)
+    {
+        if deferred.is_spec {
+            checker
+                .spec_functions
+                .entry(deferred.owner)
+                .or_insert_with(|| (*cached_fn.function).clone());
+        } else if deferred.is_plain_runtime {
+            checker
+                .checked_runtime_functions
+                .entry(deferred.owner)
+                .or_insert_with(|| std::sync::Arc::clone(&cached_fn.function));
+        }
+        output.functions.push((*cached_fn.function).clone());
+        // Patch reserved expansion_sources slots in place without shifting indices.
+        if !cached_fn.added_expansion_sources.is_empty() {
+            let base = cached_fn.expansion_sources_base;
+            let end = base + cached_fn.added_expansion_sources.len();
+            if sync_output_side_tables {
+                if end <= output.expansion_sources.len() {
+                    output.expansion_sources[base..end]
+                        .clone_from_slice(&cached_fn.added_expansion_sources);
+                }
+            } else if end <= checker.expansion_sources.len() {
+                checker.expansion_sources[base..end]
+                    .clone_from_slice(&cached_fn.added_expansion_sources);
+            }
+        }
+        // Append any private generated helper functions owned by this function.
+        let mut extra_indices = Vec::with_capacity(cached_fn.added_generated_functions.len());
+        for gen_fn in &cached_fn.added_generated_functions {
+            let idx = output.functions.len();
+            output.functions.push(gen_fn.clone());
+            extra_indices.push(idx);
+        }
+        // Cursors (`temp_binding`, `generated_next`, `def_identity`) and
+        // `expansion_sources` slots were already reserved in canonical order.
+        replay_side_outputs(
+            checker,
+            deferred.decl_id,
+            &cached_fn.match_plans,
+            cached_fn.safety_level,
+            cached_fn.decreases.as_ref(),
+            &cached_fn.predicate_roles,
+            &[],
+            0,
+            &[],
+            0,
+            0,
+        );
+        if sync_output_side_tables {
+            for (key, plan) in &cached_fn.match_plans {
+                output.match_plans.insert(*key, plan.clone());
+            }
+            if let Some(level) = cached_fn.safety_level {
+                output
+                    .safety_contracts
+                    .levels
+                    .insert(deferred.decl_id, level);
+            }
+            if let Some(decreases) = &cached_fn.decreases {
+                output
+                    .safety_contracts
+                    .decreases
+                    .insert(deferred.decl_id, decreases.clone());
+            }
+            for (site, role) in &cached_fn.predicate_roles {
+                output.safety_contracts.predicate_roles.insert(*site, *role);
+            }
+        }
+        return Ok((true, extra_indices));
+    }
+    let before_gen = checker.generated_functions.bodies_len();
+    let function = checker.check_source_function(
+        deferred.owner,
+        deferred.signature,
+        function_bodies::SourceBody::Package,
+        deferred.span,
+    )?;
+    if deferred.is_spec {
+        checker
+            .spec_functions
+            .entry(deferred.owner)
+            .or_insert_with(|| function.clone());
+    } else if deferred.is_plain_runtime {
+        let shared = std::sync::Arc::new(function.clone());
+        checker
+            .checked_runtime_functions
+            .entry(deferred.owner)
+            .or_insert(shared);
+    }
+    output.functions.push(function);
+    let mut extra_indices = Vec::new();
+    for gen_fn in checker.generated_functions.bodies_since(before_gen) {
+        let idx = output.functions.len();
+        output.functions.push(gen_fn.clone());
+        extra_indices.push(idx);
+    }
+    if sync_output_side_tables {
+        output.match_plans = checker.match_plans.clone();
+        output.safety_contracts = checker.safety_contracts.clone();
+    }
+    Ok((false, extra_indices))
+}
+
+/// On-demand hydration of a verified upstream runtime function when a comptime
+/// invocation inside downstream body checking demands its callee closure.
+pub(super) fn try_hydrate_cached_runtime_function_for_required(
+    checker: &mut Checker<'_, '_>,
+    owner: OwnerId,
+    decl_id: DeclarationId,
+) -> Option<std::sync::Arc<n::Function>> {
+    if !checker
+        .verified_upstream_packages
+        .contains(&decl_id.package)
+        || checker.source_declarations.owner(decl_id) != Some(owner)
+    {
+        return None;
+    }
+    let signature = checker.declared_signature(owner)?.into_owned();
+    let cache = checker.cached_upstream_bodies.as_ref()?;
+    let cached_fn = cache.get_cached_fn(decl_id)?;
+    if !function_contract_compatible(
+        checker, owner, decl_id, &signature, false, false, &cached_fn,
+    ) || !cached_fn.added_expansion_sources.is_empty()
+        || !cached_fn.added_generated_functions.is_empty()
+    {
+        return None;
+    }
+    let func = std::sync::Arc::clone(&cached_fn.function);
+    checker
+        .checked_runtime_functions
+        .entry(owner)
+        .or_insert_with(|| std::sync::Arc::clone(&func));
+    Some(func)
 }
 
 pub(super) fn try_reuse_splice_runtime_function(
@@ -1292,7 +1833,7 @@ pub(super) fn try_reuse_function(
 }
 
 const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
-const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 4;
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 5;
 
 fn encode_cached_function_entry(
     enc: &mut nir::codec::Encoder,
@@ -1622,8 +2163,17 @@ fn decode_cached_open_definition_entry(
     ))
 }
 
-/// Serialize [`CachedUpstreamBodies`] into a deterministic binary payload for
-/// cross-process `.flpkg` persistence (`ArtifactKind::ElaboratedBase`).
+/// Serialize [`CachedUpstreamBodies`] into a deterministic `FLUB` v5 binary
+/// payload for cross-process `.flpkg` persistence (`ArtifactKind::ElaboratedBase`).
+///
+/// Layout:
+/// 1. Header (`FLUB`, codec version 5, `NIR_CODEC_VERSION`)
+/// 2. Hot metadata (`open_definitions`, `item_hashes`, `tracked_build_keys`,
+///    `upstream_dispatch`, and optional declaration-world tag)
+/// 3. Cold function index (`ColdFnEntry` per function with relative offset,
+///    byte length, flags, and cursor deltas)
+/// 4. Cold function payload blob (random-access decodable per function or in
+///    parallel across threads)
 ///
 /// Individual functions or open definitions containing session-local handles
 /// (`Term::Value`, `DescriptionLiteral::Refined` / `Application`) are skipped
@@ -1632,20 +2182,7 @@ fn decode_cached_open_definition_entry(
 pub fn encode_cached_upstream_bodies(
     bodies: &CachedUpstreamBodies,
 ) -> nir::codec::CodecResult<Vec<u8>> {
-    let mut entries_buf = Vec::new();
     let mut entry_enc = nir::codec::Encoder::new();
-    let mut encoded_functions = 0usize;
-    for (&decl_id, cached) in &bodies.functions {
-        entry_enc.clear();
-        match encode_cached_function_entry(&mut entry_enc, decl_id, cached) {
-            Ok(()) => {
-                entries_buf.extend_from_slice(entry_enc.as_slice());
-                encoded_functions += 1;
-            }
-            Err(nir::codec::CodecError::Unserializable(_)) => continue,
-            Err(err) => return Err(err),
-        }
-    }
 
     let mut open_buf = Vec::new();
     let mut encoded_open = 0usize;
@@ -1661,12 +2198,58 @@ pub fn encode_cached_upstream_bodies(
         }
     }
 
-    let mut enc = nir::codec::Encoder::with_capacity(entries_buf.len() + open_buf.len() + 64);
+    let mut cold_payload = Vec::new();
+    let mut cold_index: Vec<(DeclarationId, ColdFnEntry)> = Vec::new();
+    if !bodies.functions.is_empty() {
+        cold_index.reserve(bodies.functions.len());
+        for (&decl_id, cached) in &bodies.functions {
+            entry_enc.clear();
+            match encode_cached_function_entry(&mut entry_enc, decl_id, cached) {
+                Ok(()) => {
+                    let slice = entry_enc.as_slice();
+                    let rel_offset = u32::try_from(cold_payload.len()).map_err(|_| {
+                        nir::codec::CodecError::LimitExceeded("cold function payload offset")
+                    })?;
+                    let byte_len = u32::try_from(slice.len()).map_err(|_| {
+                        nir::codec::CodecError::LimitExceeded("cold function entry length")
+                    })?;
+                    cold_payload.extend_from_slice(slice);
+                    cold_index.push((
+                        decl_id,
+                        ColdFnEntry::from_cached(cached, rel_offset, byte_len),
+                    ));
+                }
+                Err(nir::codec::CodecError::Unserializable(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    } else if let Some(lazy) = &bodies.lazy_functions {
+        cold_index.reserve(lazy.len());
+        for (&decl_id, &entry) in lazy.index.iter() {
+            let Some(slice) = lazy.raw_slice(entry) else {
+                continue;
+            };
+            let rel_offset = u32::try_from(cold_payload.len()).map_err(|_| {
+                nir::codec::CodecError::LimitExceeded("cold function payload offset")
+            })?;
+            let byte_len = u32::try_from(slice.len())
+                .map_err(|_| nir::codec::CodecError::LimitExceeded("cold function entry length"))?;
+            cold_payload.extend_from_slice(slice);
+            let mut copied = entry;
+            copied.rel_offset = rel_offset;
+            copied.byte_len = byte_len;
+            cold_index.push((decl_id, copied));
+        }
+    }
+
+    let mut enc = nir::codec::Encoder::with_capacity(
+        open_buf.len() + cold_payload.len() + cold_index.len() * 32 + 128,
+    );
     enc.write_raw_bytes(&CACHED_UPSTREAM_BODIES_MAGIC);
     enc.write_u32(CACHED_UPSTREAM_BODIES_CODEC_VERSION);
     enc.write_u32(nir::codec::NIR_CODEC_VERSION);
-    enc.write_usize(encoded_functions);
-    enc.write_raw_bytes(&entries_buf);
+
+    // Section 1: Hot metadata.
     enc.write_usize(encoded_open);
     enc.write_raw_bytes(&open_buf);
 
@@ -1711,15 +2294,49 @@ pub fn encode_cached_upstream_bodies(
         }
         None => enc.write_u8(0),
     }
+
+    // Reserved declaration-world section tag (0 = absent).
+    enc.write_u8(0);
+
+    // Section 2: Cold function index.
+    enc.write_usize(cold_index.len());
+    for (decl_id, entry) in cold_index {
+        enc.write_declaration_id(decl_id);
+        enc.write_var_u32(entry.rel_offset);
+        enc.write_var_u32(entry.byte_len);
+        let flags = u8::from(entry.is_template_behavior)
+            | (u8::from(entry.is_spec) << 1)
+            | (u8::from(entry.def_identity_escapes) << 2);
+        enc.write_u8(flags);
+        enc.write_var_u32(entry.expansion_sources_base);
+        enc.write_var_u32(entry.expansion_sources_len);
+        enc.write_var_u32(entry.temp_binding_base);
+        enc.write_var_u32(entry.temp_binding_delta);
+        enc.write_var_u32(entry.generated_next_base);
+        enc.write_var_u32(entry.generated_next_delta);
+        enc.write_var_u32(entry.def_identity_base);
+        enc.write_var_u32(entry.def_identity_delta);
+    }
+
+    // Section 3: Cold function payload blob.
+    enc.write_usize(cold_payload.len());
+    enc.write_raw_bytes(&cold_payload);
     Ok(enc.into_bytes())
 }
 
-/// Deserialize a [`CachedUpstreamBodies`] payload previously encoded by
-/// [`encode_cached_upstream_bodies`].
-pub fn decode_cached_upstream_bodies(
-    bytes: &[u8],
+/// Deserialize a `FLUB` v5 [`CachedUpstreamBodies`] payload.
+///
+/// When `eager_all` is `false`, only hot metadata and the cold function index
+/// are parsed immediately, leaving NIR function bodies indexed in
+/// [`CachedUpstreamBodies::lazy_functions`] for O(1) on-demand decoding.
+/// When `eager_all` is `true`, all cold function bodies are decoded in parallel
+/// across up to `jobs` threads into [`CachedUpstreamBodies::functions`].
+pub fn decode_cached_upstream_bodies_lazy(
+    bytes: std::sync::Arc<[u8]>,
+    eager_all: bool,
+    jobs: usize,
 ) -> nir::codec::CodecResult<CachedUpstreamBodies> {
-    let mut dec = nir::codec::Decoder::new(bytes);
+    let mut dec = nir::codec::Decoder::new(&bytes);
     let magic = dec.read_raw_bytes(4)?;
     if magic != CACHED_UPSTREAM_BODIES_MAGIC {
         return Err(nir::codec::CodecError::InvalidValue(
@@ -1739,13 +2356,7 @@ pub fn decode_cached_upstream_bodies(
         ));
     }
 
-    let fn_count = dec.read_bounded_len(16)?;
-    let mut functions = BTreeMap::new();
-    for _ in 0..fn_count {
-        let (decl_id, cached) = decode_cached_function_entry(&mut dec)?;
-        functions.insert(decl_id, cached);
-    }
-
+    // Section 1: Hot metadata.
     let open_count = dec.read_bounded_len(16)?;
     let mut open_definitions = BTreeMap::new();
     for _ in 0..open_count {
@@ -1809,14 +2420,104 @@ pub fn decode_cached_upstream_bodies(
         }
     };
 
+    match dec.read_u8()? {
+        0 => {}
+        tag => {
+            return Err(nir::codec::CodecError::InvalidTag(
+                "DeclarationWorld tag",
+                u32::from(tag),
+            ));
+        }
+    }
+
+    // Section 2: Cold function index.
+    let fn_count = dec.read_bounded_len(16)?;
+    let mut index = BTreeMap::new();
+    for _ in 0..fn_count {
+        let decl_id = dec.read_declaration_id()?;
+        let rel_offset = dec.read_var_u32()?;
+        let byte_len = dec.read_var_u32()?;
+        let flags = dec.read_u8()?;
+        if (flags & !0x07) != 0 {
+            return Err(nir::codec::CodecError::InvalidValue("ColdFnEntry flags"));
+        }
+        let expansion_sources_base = dec.read_var_u32()?;
+        let expansion_sources_len = dec.read_var_u32()?;
+        let temp_binding_base = dec.read_var_u32()?;
+        let temp_binding_delta = dec.read_var_u32()?;
+        let generated_next_base = dec.read_var_u32()?;
+        let generated_next_delta = dec.read_var_u32()?;
+        let def_identity_base = dec.read_var_u32()?;
+        let def_identity_delta = dec.read_var_u32()?;
+        index.insert(
+            decl_id,
+            ColdFnEntry {
+                rel_offset,
+                byte_len,
+                is_template_behavior: (flags & 0x01) != 0,
+                is_spec: (flags & 0x02) != 0,
+                def_identity_escapes: (flags & 0x04) != 0,
+                expansion_sources_base,
+                expansion_sources_len,
+                temp_binding_base,
+                temp_binding_delta,
+                generated_next_base,
+                generated_next_delta,
+                def_identity_base,
+                def_identity_delta,
+            },
+        );
+    }
+
+    // Section 3: Cold function payload blob.
+    let payload_len = dec.read_usize()?;
+    let payload_offset = dec.position();
+    let _ = dec.read_raw_bytes(payload_len)?;
     dec.finish()?;
+
+    for entry in index.values() {
+        let end = (entry.rel_offset as usize)
+            .checked_add(entry.byte_len as usize)
+            .ok_or(nir::codec::CodecError::InvalidValue(
+                "cold function range overflow",
+            ))?;
+        if end > payload_len {
+            return Err(nir::codec::CodecError::UnexpectedEof);
+        }
+    }
+
+    let lazy = LazyUpstreamFunctions {
+        bytes,
+        payload_offset,
+        index: std::sync::Arc::new(index),
+        decoded: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+    };
+    let (functions, lazy_functions) = if eager_all {
+        (lazy.decode_all_parallel(jobs)?, None)
+    } else {
+        (BTreeMap::new(), Some(lazy))
+    };
+
     Ok(CachedUpstreamBodies {
         functions,
+        lazy_functions,
         open_definitions,
         item_hashes,
         tracked_build_keys,
         upstream_dispatch,
     })
+}
+
+/// Deserialize a [`CachedUpstreamBodies`] payload previously encoded by
+/// [`encode_cached_upstream_bodies`], eagerly decoding all function bodies in
+/// parallel.
+pub fn decode_cached_upstream_bodies(
+    bytes: &[u8],
+) -> nir::codec::CodecResult<CachedUpstreamBodies> {
+    let jobs = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    decode_cached_upstream_bodies_lazy(std::sync::Arc::from(bytes), true, jobs)
 }
 
 #[cfg(test)]
@@ -2032,6 +2733,7 @@ mod codec_tests {
         let bytes = encode_cached_upstream_bodies(&bodies).expect("encode");
         let decoded = decode_cached_upstream_bodies(&bytes).expect("decode");
         assert_eq!(decoded.functions.len(), 1);
+        assert!(decoded.lazy_functions.is_none());
         assert_eq!(
             decoded.functions.get(&good_id),
             bodies.functions.get(&good_id)
@@ -2046,5 +2748,34 @@ mod codec_tests {
         assert_eq!(decoded.item_hashes, bodies.item_hashes);
         assert_eq!(decoded.tracked_build_keys, bodies.tracked_build_keys);
         assert_eq!(decoded.upstream_dispatch, bodies.upstream_dispatch);
+
+        // Verify FLUB v5 lazy decode mode leaves functions indexed until queried
+        // and materializes identically on demand or in parallel.
+        let lazy =
+            decode_cached_upstream_bodies_lazy(std::sync::Arc::from(bytes.as_slice()), false, 2)
+                .expect("lazy decode");
+        assert!(lazy.functions.is_empty());
+        assert_eq!(lazy.function_count(), 1);
+        assert!(!lazy.has_all_functions_materialized());
+        let entry = lazy.cold_entry(good_id).expect("cold entry");
+        assert!(entry.is_spec);
+        assert_eq!(entry.expansion_sources_base, 3);
+        assert_eq!(entry.expansion_sources_len, 1);
+        assert_eq!(entry.temp_binding_base, 10);
+        assert_eq!(entry.temp_binding_delta, 2);
+        let on_demand = lazy
+            .lazy_functions
+            .as_ref()
+            .unwrap()
+            .get(good_id)
+            .expect("on-demand decode");
+        assert_eq!(Some(on_demand.as_ref()), bodies.functions.get(&good_id));
+        assert!(lazy.cold_entry(bad_id).is_none());
+        let materialized = lazy.with_materialized_functions(2).expect("materialize");
+        assert!(materialized.has_all_functions_materialized());
+        assert_eq!(
+            materialized.functions.get(&good_id),
+            bodies.functions.get(&good_id)
+        );
     }
 }

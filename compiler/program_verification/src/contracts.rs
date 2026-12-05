@@ -431,6 +431,14 @@ fn prepare(
                 continue;
             }
             let Some(index) = function_indices.get(body).copied() else {
+                // In reachable-only `check` mode, unreachable verified upstream
+                // implementation bodies are intentionally omitted from `functions`.
+                if let Some(IncrementalFilter::SkipProofs(v)) = verified
+                    && skip_proof
+                    && v.deferred_functions.contains(body)
+                {
+                    continue;
+                }
                 // In a required snapshot this slot can name a declaration whose
                 // body belongs to a different receiver. Full source checks it.
                 if method_links.contains(body)
