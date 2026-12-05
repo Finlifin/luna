@@ -230,3 +230,76 @@ fn bad_fallback(value: T) -> u32 where T {
         "expected clean surface type equality diagnostic, got:\n{stderr}"
     );
 }
+
+#[test]
+fn primitive_as_and_branch_typed_return_survive_unselected_inline_arms() {
+    let sandbox = Sandbox::new("occ-as-unselected");
+    sandbox.write(
+        "main.fl",
+        r#"
+use std.prelude.*;
+
+fn first_of_pair(pair: Tuple<u32, u32>) -> u32 {
+    let (left, _) = pair;
+    left
+}
+
+fn inspect_container(value: T) -> usize where T {
+    inline if T is do {
+        Array<'u32, length> => length,
+        Tuple<'u32, 'u32> => first_of_pair(value).as(usize),
+        'u32 => value.as(usize),
+        _ => 0usize,
+    }
+}
+
+fn extract_u32(value: T) -> u32 where T {
+    inline if T is do {
+        'u32 => value,
+        _ => 0u32,
+    }
+}
+
+fn main() -> i32 {
+    let arr: Array<u32, 4> = [10u32, 20u32, 30u32, 40u32];
+    let pair: Tuple<u32, u32> = (42u32, 99u32);
+
+    if inspect_container(arr) != 4usize {
+        return 1i32;
+    }
+    if inspect_container(pair) != 42usize {
+        return 2i32;
+    }
+    if inspect_container(7u32) != 7usize {
+        return 3i32;
+    }
+    if inspect_container(true) != 0usize {
+        return 4i32;
+    }
+    if extract_u32(123u32) != 123u32 {
+        return 5i32;
+    }
+    if extract_u32(false) != 0u32 {
+        return 6i32;
+    }
+    0i32
+}
+"#,
+    );
+    let bin = sandbox.0.join("occ_as_bin");
+    let build = sandbox.run_sysroot(&["build", "main.fl", "-o", bin.to_str().unwrap()]);
+    assert!(
+        build.status.success(),
+        "build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "binary exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

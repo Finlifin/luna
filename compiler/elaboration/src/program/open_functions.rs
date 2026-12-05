@@ -5415,6 +5415,13 @@ impl Checker<'_, '_> {
                     &mut self.open_loop_transfers,
                     incoming_transfers.clone(),
                 ));
+                let branch = if matches!(&branch, D::Known(ty) if !is_never(ty))
+                    && let Some(D::Known(expected_ty)) = expected
+                {
+                    D::Known(expected_ty.clone())
+                } else {
+                    branch
+                };
                 result = match (&result, &branch) {
                     (D::Known(ty), _) if is_never(ty) => branch,
                     (_, D::Known(ty)) if is_never(ty) => result,

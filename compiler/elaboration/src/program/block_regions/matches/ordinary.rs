@@ -152,15 +152,26 @@ impl Ordinary {
         pattern: n::Pattern,
         body: CheckedBlock,
         input: &Term,
+        expected: Option<&Term>,
         span: Span,
     ) -> Result<(n::Pattern, CheckedBlock), Error> {
         let selected_exit = body.selected_exit();
         let body = body.ordinary(span)?;
         if !is_never(&body.ty) {
-            if !is_never(&self.result) {
-                checker.require(&body.ty, &self.result, span)?;
+            if let Some(expected) = expected {
+                // Each arm was already checked against `expected` under its own
+                // branch premises; keep the outer expected type as the join
+                // result so branch-local equalities (e.g. `T == u32`) do not
+                // leak `T` out of the branch or fail re-checking outside it.
+                if is_never(&self.result) {
+                    self.result = expected.clone();
+                }
+            } else {
+                if !is_never(&self.result) {
+                    checker.require(&body.ty, &self.result, span)?;
+                }
+                self.result = body.ty.clone();
             }
-            self.result = body.ty.clone();
         }
         let mut arm = n::MatchArm {
             pattern,

@@ -354,10 +354,7 @@ impl Checker<'_, '_> {
                 }
                 let src_shape = self.structural_type(&value.ty, expr.span)?;
                 let Term::Primitive(P::BitVec(width)) = src_shape else {
-                    if self
-                        .require_type_identity(&value.ty, &target, expr.span)
-                        .is_ok()
-                    {
+                    if value.ty == target {
                         if let Some(expected) = expected {
                             self.require_expression(&value.ty, expected, expr.span)?;
                         }
@@ -379,7 +376,13 @@ impl Checker<'_, '_> {
                             kind: K::ComptimeIntegerConvert(Box::new(value)),
                         });
                     }
-                    if nir::program::primitive_convert_valid(&src_shape, &dst_shape, self.target) {
+                    if src_shape != dst_shape
+                        && nir::program::primitive_convert_valid(
+                            &src_shape,
+                            &dst_shape,
+                            self.target,
+                        )
+                    {
                         if let Some(expected) = expected {
                             self.require_expression(&target, expected, expr.span)?;
                         }
@@ -388,6 +391,15 @@ impl Checker<'_, '_> {
                             source: source(expr.span),
                             kind: K::PrimitiveConvert(Box::new(value)),
                         });
+                    }
+                    if self
+                        .require_type_identity(&value.ty, &target, expr.span)
+                        .is_ok()
+                    {
+                        if let Some(expected) = expected {
+                            self.require_expression(&target, expected, expr.span)?;
+                        }
+                        return Ok(value);
                     }
                     let src = self.fmt_term(&value.ty);
                     let dst = self.fmt_term(&target);

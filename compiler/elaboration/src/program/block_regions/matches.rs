@@ -236,7 +236,14 @@ impl<'h> Frame<'h> {
                     self.prior_negations.push(neg);
                 }
                 let checked = if let Some(ordinary) = &mut self.ordinary {
-                    ordinary.accept_body(checker, pattern, body, &value.ty, arm.span)?
+                    ordinary.accept_body(
+                        checker,
+                        pattern,
+                        body,
+                        &value.ty,
+                        self.destination.expected(),
+                        arm.span,
+                    )?
                 } else {
                     (
                         pattern,
@@ -286,6 +293,7 @@ impl<'h> Frame<'h> {
                 pattern,
                 CheckedBlock::Ordinary(body),
                 &value.ty,
+                expected_res.as_ref(),
                 import_expr.span,
             )?;
             self.arms.push(checked);
