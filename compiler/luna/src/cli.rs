@@ -1574,6 +1574,7 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
             cache_dir,
             no_cache,
             jobs,
+            single_shot: false,
         },
     };
     options.build_modes.validate_stage(options.emit)?;

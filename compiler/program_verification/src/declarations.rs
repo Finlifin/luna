@@ -20,6 +20,7 @@ pub(crate) fn is_budget_error(error: &str) -> bool {
 
 pub(crate) struct Metadata<'a> {
     package: Option<&'a Package>,
+    runtime_instances_override: Option<&'a [nir::program::RuntimeInstance]>,
     domains: OnceCell<Arc<BTreeMap<DeclarationId, Term>>>,
     sorts: OnceCell<Arc<BTreeMap<DeclarationId, Sort>>>,
     function_index: OnceCell<Arc<BTreeMap<DeclarationId, usize>>>,
@@ -371,12 +372,36 @@ impl<'a> Metadata<'a> {
     pub(crate) fn new(package: Option<&'a Package>) -> Self {
         Self {
             package,
+            runtime_instances_override: None,
             domains: OnceCell::new(),
             sorts: OnceCell::new(),
             function_index: OnceCell::new(),
             source_function_index: OnceCell::new(),
             runtime_instance_index: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn with_runtime_instances(
+        package: Option<&'a Package>,
+        runtime_instances: &'a [nir::program::RuntimeInstance],
+    ) -> Self {
+        Self {
+            package,
+            runtime_instances_override: Some(runtime_instances),
+            domains: OnceCell::new(),
+            sorts: OnceCell::new(),
+            function_index: OnceCell::new(),
+            source_function_index: OnceCell::new(),
+            runtime_instance_index: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn runtime_instances(&self) -> &'a [nir::program::RuntimeInstance] {
+        if let Some(instances) = self.runtime_instances_override {
+            return instances;
+        }
+        self.package
+            .map_or(&[], |package| package.runtime_instances.as_slice())
     }
 
     pub(crate) fn package(&self) -> Option<&'a Package> {
@@ -414,18 +439,19 @@ impl<'a> Metadata<'a> {
         arguments: &[Term],
         fuel: &mut usize,
     ) -> Result<Option<&'a Function>, &'static str> {
-        let Some(package) = self.package else {
+        if self.package.is_none() && self.runtime_instances_override.is_none() {
             return Ok(None);
-        };
+        }
+        let runtime_instances = self.runtime_instances();
         let index = if let Some(index) = self.runtime_instance_index.get() {
             Arc::clone(index)
         } else {
-            let cost = package.runtime_instances.len().max(1);
+            let cost = runtime_instances.len().max(1);
             *fuel = fuel
                 .checked_sub(cost)
                 .ok_or("runtime instance index budget exhausted")?;
             let mut grouped: BTreeMap<DeclarationId, Vec<usize>> = BTreeMap::new();
-            for (slot, instance) in package.runtime_instances.iter().enumerate() {
+            for (slot, instance) in runtime_instances.iter().enumerate() {
                 grouped.entry(instance.declaration).or_default().push(slot);
             }
             let index = Arc::new(grouped);
@@ -443,7 +469,7 @@ impl<'a> Metadata<'a> {
             .ok_or("runtime instance lookup budget exhausted")?;
         let mut matches = slots
             .iter()
-            .map(|&slot| &package.runtime_instances[slot])
+            .map(|&slot| &runtime_instances[slot])
             .filter(|instance| instance.arguments == arguments);
         if let Some(instance) = matches.next() {
             if matches.next().is_some()
@@ -539,6 +565,19 @@ impl<'a> Metadata<'a> {
         function
             .instantiate_declaration_parameters(&domains, arguments, fuel)
             .map(Cow::Owned)
+    }
+
+    pub(crate) fn seed_domains_and_sorts(
+        &self,
+        domains: Option<&Arc<BTreeMap<DeclarationId, Term>>>,
+        sorts: Option<&Arc<BTreeMap<DeclarationId, Sort>>>,
+    ) {
+        if let Some(domains) = domains {
+            let _ = self.domains.set(Arc::clone(domains));
+        }
+        if let Some(sorts) = sorts {
+            let _ = self.sorts.set(Arc::clone(sorts));
+        }
     }
 
     pub(crate) fn domains(

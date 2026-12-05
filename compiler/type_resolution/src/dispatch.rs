@@ -12,6 +12,7 @@ use std::{collections::HashMap, sync::Arc};
 mod catalog;
 pub use catalog::{
     BorrowedCatalog, ClosedDeclarations, DeclarationSnapshot, DeclarationSource, MemberDataSource,
+    PreparedCatalog,
 };
 mod inputs;
 mod methods;

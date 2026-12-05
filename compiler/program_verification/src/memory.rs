@@ -11088,8 +11088,12 @@ fn infer_borrowed_context_with_full_context_inner<'cleanup, 'ctx, 'pkg>(
             }
         };
         let mut summary = result.map_err(failure)?;
+        let runtime_instances = declarations
+            .map(|meta| meta.runtime_instances())
+            .unwrap_or(&package.runtime_instances);
         finish_instance_summary(
             package,
+            runtime_instances,
             key.instance.declaration,
             &key.instance.arguments,
             &mut summary,
@@ -11165,14 +11169,14 @@ fn infer_borrowed_context_with_full_context_inner<'cleanup, 'ctx, 'pkg>(
 // Import the same completed cleanup footprint for ordinary and composed calls.
 fn finish_instance_summary(
     package: &Package,
+    runtime_instances: &[nir::program::RuntimeInstance],
     declaration: DeclarationId,
     arguments: &[Term],
     summary: &mut Summary,
     fuel: &mut usize,
 ) -> Result<(), String> {
     summary.arguments = arguments.to_vec();
-    if let Some(instance) = package
-        .runtime_instances
+    if let Some(instance) = runtime_instances
         .iter()
         .find(|instance| instance.declaration == declaration && instance.arguments == arguments)
     {

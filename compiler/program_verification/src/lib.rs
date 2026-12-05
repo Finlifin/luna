@@ -150,7 +150,27 @@ impl<'a> PackageSession<'a> {
     }
 
     pub fn with_source(mut self, source: ::materialization::DeclarationSource<'a>) -> Self {
+        self.declarations.seed_domains_and_sorts(
+            source.cached_parameter_domains(),
+            source.cached_parameter_sorts(),
+        );
         self.source = Some(source);
+        self
+    }
+
+    pub fn with_runtime_instances(
+        mut self,
+        runtime_instances: &'a [nir::program::RuntimeInstance],
+    ) -> Self {
+        let metadata =
+            declarations::Metadata::with_runtime_instances(Some(self.package), runtime_instances);
+        if let Some(source) = self.source {
+            metadata.seed_domains_and_sorts(
+                source.cached_parameter_domains(),
+                source.cached_parameter_sorts(),
+            );
+        }
+        self.declarations = std::rc::Rc::new(metadata);
         self
     }
 

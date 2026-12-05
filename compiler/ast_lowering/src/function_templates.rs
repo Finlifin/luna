@@ -254,13 +254,23 @@ pub(crate) fn link<'hir>(
     arena: &'hir HirArena,
     diagnostics: &DiagnosticContext<'_>,
 ) {
+    link_from_owner(package, arena, diagnostics, 0);
+}
+
+pub(crate) fn link_from_owner<'hir>(
+    package: &mut Package<'hir>,
+    arena: &'hir HirArena,
+    diagnostics: &DiagnosticContext<'_>,
+    min_owner_raw: u32,
+) {
     let instances = package
         .owners()
         .filter_map(|(owner, info)| {
-            matches!(
-                info.node.expect_item().kind,
-                ItemKind::FunctionTemplateInstance { .. }
-            )
+            (owner.def_id.raw() >= min_owner_raw
+                && matches!(
+                    info.node.expect_item().kind,
+                    ItemKind::FunctionTemplateInstance { .. }
+                ))
             .then_some(owner)
         })
         .collect::<Vec<_>>();

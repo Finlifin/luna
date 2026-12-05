@@ -40,6 +40,18 @@ impl HirPackageBox {
         Self { package, arena }
     }
 
+    /// Mutate the owned package in place while allocating any new HIR nodes in
+    /// the same arena.
+    pub fn with_mut(&mut self, f: impl for<'hir> FnOnce(&mut Package<'hir>, &'hir HirArena)) {
+        // SAFETY: `self.arena` is pinned on the heap inside `Box` for the
+        // entire lifetime of `self` and drops after `self.package`. Because `f`
+        // is higher-ranked over `'hir` and returns `()`, it cannot smuggle
+        // shorter-lived borrows into `self.package` or leak `'hir` references.
+        let arena_ptr: *const HirArena = &*self.arena;
+        let pkg_ptr: *mut Package<'static> = &mut self.package;
+        f(unsafe { &mut *pkg_ptr }, unsafe { &*arena_ptr });
+    }
+
     pub fn package(&self) -> &Package<'_> {
         &self.package
     }
@@ -48,3 +60,9 @@ impl HirPackageBox {
         &self.arena
     }
 }
+
+// SAFETY: `HirPackageBox` uniquely owns both its `HirArena` allocation and the
+// `Package` borrowing only from that arena (or `'static`). Moving exclusive
+// ownership across threads does not share the arena concurrently; `HirPackageBox`
+// remains `!Sync` so `Arc<HirPackageBox>` cannot be sent across threads.
+unsafe impl Send for HirPackageBox {}

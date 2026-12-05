@@ -556,8 +556,9 @@ impl MacroHost {
 
     pub(crate) fn with_incremental(
         mut self,
-        incremental: crate::package_cache::IncrementalConfig,
+        mut incremental: crate::package_cache::IncrementalConfig,
     ) -> Self {
+        incremental.single_shot = false;
         self.incremental = incremental;
         self
     }

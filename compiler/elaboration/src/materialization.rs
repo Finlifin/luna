@@ -5,15 +5,15 @@ use std::collections::BTreeSet;
 
 pub use ::materialization::{
     AssociatedAnswer, BorrowedCatalog, ClosedDeclarations, DeclarationSnapshot, DeclarationSource,
-    SelectedSourceRequest, SourceInvocationQueries, check_world_predicate, dispatch_instances,
-    dispatch_instances_for_invocation, dispatch_instances_for_roots,
+    PreparedCatalog, SelectedSourceRequest, SourceInvocationQueries, check_world_predicate,
+    dispatch_instances, dispatch_instances_for_invocation, dispatch_instances_for_roots,
     resolve_associated_value_for_invocation, resolve_method_for_invocation,
     resolve_method_identity_in_context, resolve_method_instance,
 };
 pub(crate) use ::materialization::{
     CachedUpstreamDispatch, dispatch_instances_in_context,
-    dispatch_instances_incremental_with_options, normalize_inline_annotations,
-    resolve_quote_method_instance,
+    dispatch_instances_incremental_with_options, dispatch_instances_incremental_with_source,
+    normalize_inline_annotations, resolve_quote_method_instance,
 };
 
 struct SourceExpansion;

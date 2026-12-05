@@ -158,11 +158,24 @@ pub(crate) fn check_nir_package_owned(
     primary_identity: u64,
     jobs: usize,
 ) -> Result<(), String> {
+    check_nir_package_owned_with_catalog(package, protocols, primary_identity, jobs, None, false)
+}
+
+pub(crate) fn check_nir_package_owned_with_catalog(
+    package: nir::program::Package,
+    protocols: &elaboration::program::Protocols,
+    primary_identity: u64,
+    jobs: usize,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+    single_shot: bool,
+) -> Result<(), String> {
     check_nir_package_arc(
         std::sync::Arc::new(package),
         protocols,
         primary_identity,
         jobs,
+        prepared_catalog,
+        single_shot,
     )
 }
 
@@ -171,6 +184,8 @@ fn check_nir_package_arc(
     protocols: &elaboration::program::Protocols,
     primary_identity: u64,
     jobs: usize,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+    single_shot: bool,
 ) -> Result<(), String> {
     let locator = protocols.source_locator.as_deref();
     // Machine arithmetic and flow verification already ran during elaboration
@@ -187,12 +202,23 @@ fn check_nir_package_arc(
         steps,
         ..Default::default()
     };
-    let context = crate::resources::ProtocolContext::selected_arc(
-        std::sync::Arc::clone(&package),
+    let snapshot = match prepared_catalog {
+        Some(catalog) => elaboration::materialization::DeclarationSnapshot::from_prepared(
+            std::sync::Arc::clone(&package),
+            catalog,
+        ),
+        None => {
+            elaboration::materialization::DeclarationSnapshot::new(std::sync::Arc::clone(&package))
+        }
+    };
+    let context = crate::resources::ProtocolContext::selected_in_source(
+        snapshot,
         crate::resources::Selection::Identity(copy),
         Some(crate::resources::Selection::Identity(drop)),
         budget,
     )?;
+    let mut sort_fuel = steps;
+    let _ = context.source().warm_parameter_sorts(&mut sort_fuel);
 
     let primary_functions: Vec<&nir::program::Function> = package
         .functions
@@ -207,10 +233,14 @@ fn check_nir_package_arc(
         .collect();
 
     if primary_functions.is_empty() {
+        if single_shot {
+            std::mem::forget((context, package));
+        }
         return Ok(());
     }
 
-    let mut scan_session = elaboration::verification::PackageSession::new(context.package());
+    let mut scan_session = elaboration::verification::PackageSession::new(context.package())
+        .with_source(context.source());
     let mut scan_fuel = steps;
     let mut classified = Vec::with_capacity(primary_functions.len());
     let mut precheck_roots = Vec::new();
@@ -276,20 +306,49 @@ fn check_nir_package_arc(
         let _ = instantiation_session.precheck_reachable_roots(&precheck_roots, &mut precheck_fuel);
     }
 
-    let worker_count = jobs.max(1).min(classified.len());
+    let worker_count = jobs.clamp(1, 10).min(classified.len());
     if worker_count > 1 {
-        let chunk_size = classified.len().div_ceil(worker_count);
-        let chunks: Vec<&[(&nir::program::Function, bool, bool, bool)]> =
-            classified.chunks(chunk_size).collect();
+        // Schedule heaviest function bodies first (LPT) so long tails start at
+        // t=0 and shorter functions fill in dynamically across persistent workers,
+        // while preserving deterministic earliest-original-index error reporting.
+        let mut indexed: Vec<(usize, (&nir::program::Function, bool, bool, bool))> =
+            classified.into_iter().enumerate().collect();
+        indexed.sort_by(|a, b| {
+            let span_a =
+                a.1.0
+                    .body
+                    .source
+                    .end
+                    .saturating_sub(a.1.0.body.source.start);
+            let span_b =
+                b.1.0
+                    .body
+                    .source
+                    .end
+                    .saturating_sub(b.1.0.body.source.start);
+            span_b.cmp(&span_a).then_with(|| a.0.cmp(&b.0))
+        });
         let package_ref: &nir::program::Package = &package;
         let base_session = &instantiation_session;
         let context_ref = &context;
-        crate::package_cache::parallel_map_ordered(&chunks, worker_count, |chunk| {
+        let next_pos = std::sync::atomic::AtomicUsize::new(0);
+        let earliest_err_idx = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let first_err: std::sync::Mutex<Option<(usize, String)>> = std::sync::Mutex::new(None);
+        crate::package_cache::run_in_scoped_pool(worker_count, &|| {
             let mut checked_unconditional = std::collections::BTreeSet::new();
             let mut cleanup_scratch_package = None;
             let mut local_session = base_session.clone_phase_state();
-            for &(function, has_callables, has_effects, is_unconditional) in *chunk {
-                check_classified_primary_function(
+            loop {
+                let pos = next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pos >= indexed.len() {
+                    break;
+                }
+                let (orig_idx, (function, has_callables, has_effects, is_unconditional)) =
+                    indexed[pos];
+                if orig_idx > earliest_err_idx.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                if let Err(err) = check_classified_primary_function(
                     context_ref,
                     package_ref,
                     locator,
@@ -303,10 +362,18 @@ fn check_nir_package_arc(
                     &mut checked_unconditional,
                     &mut cleanup_scratch_package,
                     &mut local_session,
-                )?;
+                ) {
+                    earliest_err_idx.fetch_min(orig_idx, std::sync::atomic::Ordering::Release);
+                    let mut guard = first_err.lock().expect("check_nir err lock poisoned");
+                    if guard.as_ref().is_none_or(|(prev, _)| orig_idx < *prev) {
+                        *guard = Some((orig_idx, err));
+                    }
+                }
             }
-            Ok::<(), String>(())
-        })?;
+        });
+        if let Some((_, err)) = first_err.into_inner().expect("check_nir err lock poisoned") {
+            return Err(err);
+        }
     } else {
         let mut checked_unconditional = std::collections::BTreeSet::new();
         let mut cleanup_scratch_package = None;
@@ -327,6 +394,11 @@ fn check_nir_package_arc(
                 &mut instantiation_session,
             )?;
         }
+    }
+    if single_shot {
+        std::mem::forget(scan_session);
+        std::mem::forget(instantiation_session);
+        std::mem::forget((context, package));
     }
     Ok(())
 }
@@ -1349,6 +1421,7 @@ fn compile_bound_for_target_with_invocation(
                 &elaboration::program::IncrementalOptions {
                     verified_upstream_packages: std::collections::BTreeSet::new(),
                     jobs: Some(options.incremental.effective_jobs()),
+                    single_shot: options.incremental.single_shot,
                     ..Default::default()
                 },
             )
@@ -1383,24 +1456,37 @@ fn compile_bound_for_target_with_invocation(
 pub(crate) fn source_locator_from_map(
     source_map: &rustc_span::SourceMap,
 ) -> elaboration::program::CallSourceLocator {
+    source_locator_from_map_with_preloaded(source_map, None, None)
+}
+
+pub(crate) fn source_locator_from_map_with_preloaded(
+    source_map: &rustc_span::SourceMap,
+    root: Option<&std::path::Path>,
+    preloaded: Option<&std::collections::HashMap<std::path::PathBuf, std::sync::Arc<str>>>,
+) -> elaboration::program::CallSourceLocator {
     use rustc_span::FileNameDisplayPreference;
     let files = source_map
         .files()
         .iter()
         .map(|sf| {
-            let lines = sf.src.as_deref().map_or_else(
-                || vec![sf.start_pos.0],
-                |text| {
-                    std::iter::once(sf.start_pos.0)
-                        .chain(
-                            text.match_indices('\n')
-                                .map(|(idx, _)| sf.start_pos.0.saturating_add(idx as u32 + 1)),
-                        )
-                        .collect::<Vec<u32>>()
-                },
-            );
             let end_pos = sf.src.as_deref().map_or(sf.start_pos.0, |text| {
                 sf.start_pos.0.saturating_add(text.len() as u32)
+            });
+            let preloaded_src = preloaded.and_then(|map| {
+                let rustc_span::FileName::Real(real) = &sf.name else {
+                    return None;
+                };
+                let local_path = real.local_path()?;
+                if let Some(arc) = map.get(local_path) {
+                    return Some(std::sync::Arc::clone(arc));
+                }
+                root.and_then(|base| map.get(&base.join(local_path)))
+                    .map(std::sync::Arc::clone)
+            });
+            let src = preloaded_src.or_else(|| {
+                sf.src
+                    .as_deref()
+                    .map(|text| std::sync::Arc::<str>::from(text.as_str()))
             });
             elaboration::program::CallSourceFile {
                 name: sf
@@ -1409,11 +1495,8 @@ pub(crate) fn source_locator_from_map(
                     .to_string(),
                 start_pos: sf.start_pos.0,
                 end_pos,
-                lines,
-                src: sf
-                    .src
-                    .as_deref()
-                    .map(|text| std::sync::Arc::from(text.as_str())),
+                lines: std::sync::OnceLock::new(),
+                src,
             }
         })
         .collect();

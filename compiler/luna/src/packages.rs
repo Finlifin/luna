@@ -3,19 +3,20 @@
 use crate::cli::Emit;
 use crate::frontend::{Artifact, discover_sources_excluding};
 use crate::package_cache::{
-    ArtifactKind, CachedParsedFile, CachedParsedPackage, DiskPackageCache, IncrementalConfig,
-    PackageSnapshotKey, PreloadedPackageSources, ResolvedExportSnapshot, Sha256,
+    ArtifactKind, CachedParsedFile, CachedParsedPackage, CachedUpstreamProtocols, DiskPackageCache,
+    IncrementalConfig, PackageSnapshotKey, PreloadedPackageSources, ResolvedExportSnapshot, Sha256,
     Stage4AstCacheSnapshot, UpstreamKeyInputs, VerifiedCheckCertificate,
     VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
-    compute_upstream_key_with_preloaded, decode_parsed_package, decode_resolved_export_snapshot,
-    decode_verified_check, decode_verified_upstream, derive_elaborated_base_key,
-    derive_hir_base_key, derive_resolved_base_key, derive_resolved_export_key,
-    derive_stage4_ast_key, derive_verified_check_key, encode_parsed_package,
-    encode_resolved_export_snapshot, encode_selectors_tag, encode_stage4_ast_cache,
-    encode_verified_check, encode_verified_upstream, global_elaborated_cache,
-    global_hir_base_cache, global_parsed_cache, global_resolved_base_cache,
-    global_resolved_export_cache, global_stage4_cache, global_verified_cache,
-    global_verified_check_cache, parallel_map_ordered, partition_closed_upstream,
+    compute_upstream_key_with_preloaded, compute_upstream_key_with_preloaded_digests,
+    decode_parsed_package, decode_verified_check, decode_verified_upstream,
+    derive_elaborated_base_key, derive_hir_base_key, derive_resolved_base_key,
+    derive_resolved_export_key, derive_stage4_ast_key, derive_verified_check_key,
+    encode_parsed_package, encode_resolved_export_snapshot, encode_selectors_tag,
+    encode_stage4_ast_cache, encode_verified_check, encode_verified_upstream,
+    global_elaborated_cache, global_hir_base_cache, global_parsed_cache,
+    global_resolved_base_cache, global_resolved_export_cache, global_stage4_cache,
+    global_verified_cache, global_verified_check_cache, parallel_map_ordered,
+    partition_closed_upstream,
 };
 use diagnostic::FlurryError;
 use interface::{CompilerConfig, CompilerInstance, Session};
@@ -1272,6 +1273,7 @@ fn compile_packages_core(
         return Err("at least one source package is required".into());
     }
     let jobs = incremental.effective_jobs();
+    let single_shot = incremental.single_shot;
     let cache_enabled = incremental.cache_enabled();
     let disk_cache = if cache_enabled {
         incremental.disk_cache()
@@ -1505,6 +1507,8 @@ fn compile_packages_core(
     // zero-warning check certificate (and no package uses scripts/macros),
     // skip frontend/elaboration/resource re-checking immediately.
     let mut verified_check_publish: Option<(PackageSnapshotKey, VerifiedCheckCertificate)> = None;
+    let mut precomputed_package_macros: Option<Vec<bool>> = None;
+    let mut package_source_digests: HashMap<u32, [u8; 32]> = HashMap::new();
     if let Some(primary_identity) = check_primary_identity
         && cache_enabled
         && emit == Emit::Nir
@@ -1529,7 +1533,8 @@ fn compile_packages_core(
             Ok(false)
         })
         .expect("check macro scan never returns Err");
-        let any_package_macros = check_macro_scan.into_iter().any(|b| b);
+        let any_package_macros = check_macro_scan.iter().any(|&b| b);
+        precomputed_package_macros = Some(check_macro_scan);
         if !any_package_macros {
             let mut check_config_files: Vec<PathBuf> = extra_config_files.to_vec();
             for package in caller_packages {
@@ -1548,7 +1553,7 @@ fn compile_packages_core(
             let all_res_ids: Vec<u32> = packages.iter().map(|p| p.resolution_id).collect();
             let mut all_identities: Vec<u64> = packages.iter().map(|p| p.identity).collect();
             all_identities.sort_unstable();
-            let (closure_key, _) = compute_upstream_key_with_preloaded(
+            let closure_key = compute_upstream_key_with_preloaded_digests(
                 &UpstreamKeyInputs {
                     all_packages: packages,
                     upstream_ids: &all_res_ids,
@@ -1564,6 +1569,7 @@ fn compile_packages_core(
                 jobs,
                 Some(&boundaries),
                 Some(&preloaded_for_key),
+                &mut package_source_digests,
             )?;
             let check_key = derive_verified_check_key(
                 closure_key,
@@ -1578,20 +1584,25 @@ fn compile_packages_core(
                 primary_identity,
                 package_identities: all_identities,
             };
-            let cached_check = global_verified_check_cache()
-                .get(check_key, ArtifactKind::VerifiedCheck)
-                .or_else(|| {
-                    let decoded =
-                        disk_cache.load_with(&check_key, ArtifactKind::VerifiedCheck, |bytes| {
-                            decode_verified_check(bytes).ok().map(Arc::new)
-                        })?;
+            let cached_check = if single_shot {
+                None
+            } else {
+                global_verified_check_cache().get(check_key, ArtifactKind::VerifiedCheck)
+            }
+            .or_else(|| {
+                let decoded =
+                    disk_cache.load_with(&check_key, ArtifactKind::VerifiedCheck, |bytes| {
+                        decode_verified_check(bytes).ok().map(Arc::new)
+                    })?;
+                if !single_shot {
                     global_verified_check_cache().insert(
                         check_key,
                         ArtifactKind::VerifiedCheck,
                         Arc::clone(&decoded),
                     );
-                    Some(decoded)
-                });
+                }
+                Some(decoded)
+            });
             if cached_check.as_deref() == Some(&expected_cert) {
                 return Ok((CoreArtifact::Checked, protocols.clone()));
             }
@@ -1600,6 +1611,248 @@ fn compile_packages_core(
     }
 
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+
+    // Launch closed-upstream background decode threads (HirBase + FLUB/world
+    // prebake) immediately after Stage 1 misses so they overlap completely with
+    // SourceMap + VFS construction on the main thread.
+    let upstream_count = if reordered_packages {
+        partition.upstream.len()
+    } else {
+        0
+    };
+    let mut pre_scanned_upstream_macros = false;
+    let mut early_upstream_key: Option<PackageSnapshotKey> = None;
+    let mut preloaded_resolved_base: Option<resolve::PackageSetBase> = None;
+    let mut preloaded_resolved_handle: Option<
+        std::thread::JoinHandle<Option<resolve::PackageSetBase>>,
+    > = None;
+    let mut preloaded_hir_base: Option<Arc<[u8]>> = None;
+    let mut predecoded_hir_handle: Option<
+        std::thread::JoinHandle<Option<(Arc<[u8]>, u32, Option<middle::HirPackageBox>)>>,
+    > = None;
+    let mut hir_peek_rx: Option<std::sync::mpsc::Receiver<Option<u32>>> = None;
+    let mut prefetched_elab_handle: Option<
+        std::thread::JoinHandle<(
+            Option<Arc<VerifiedUpstreamCertificate>>,
+            Option<Arc<elaboration::program::CachedUpstreamBodies>>,
+        )>,
+    > = None;
+    if cache_enabled
+        && reordered_packages
+        && upstream_count > 0
+        && virtual_sources.is_empty()
+        && preludes.iter().all(|p| upstream_set.contains(p))
+    {
+        let any_upstream_macro = if let Some(ref flags) = precomputed_package_macros
+            && flags.len() >= upstream_count
+        {
+            flags[..upstream_count].iter().any(|&b| b)
+        } else {
+            let upstream_macro_flags = parallel_map_ordered(
+                &packages[..upstream_count],
+                jobs,
+                |pkg| -> Result<bool, ()> {
+                    if crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some() {
+                        return Ok(true);
+                    }
+                    let Some(pre) = preloaded_for_key.get(&pkg.resolution_id) else {
+                        return Ok(true);
+                    };
+                    for text in pre.file_texts.values() {
+                        if macro_expander::scan_referenced_macro_roots(text).has_non_builtin_macros
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                },
+            )
+            .expect("upstream macro scan never returns Err");
+            upstream_macro_flags.into_iter().any(|b| b)
+        };
+        if any_upstream_macro {
+            pre_scanned_upstream_macros = true;
+        } else {
+            let key = compute_upstream_key_with_preloaded_digests(
+                &UpstreamKeyInputs {
+                    all_packages: packages,
+                    upstream_ids: &partition.upstream,
+                    upstream_edges: &partition.upstream_edges,
+                    builtin,
+                    preludes,
+                    extra_config_files,
+                    target: target.clone(),
+                    protocols,
+                    selector_tag: &selector_tag,
+                    compiler_override: None,
+                },
+                jobs,
+                Some(&boundaries),
+                Some(&preloaded_for_key),
+                &mut package_source_digests,
+            )?;
+            early_upstream_key = Some(key);
+            if jobs > 1 {
+                let resolved_key = derive_resolved_base_key(key);
+                let disk_for_res = disk_cache.clone();
+                preloaded_resolved_handle = Some(std::thread::spawn(move || {
+                    if single_shot {
+                        None
+                    } else {
+                        global_resolved_base_cache()
+                            .get(key, ArtifactKind::ResolvedBase)
+                            .map(|cached| (*cached).clone())
+                    }
+                    .or_else(|| {
+                        disk_for_res.load_with(&resolved_key, ArtifactKind::ResolvedBase, |bytes| {
+                            resolve::decode_package_set_base(bytes).ok()
+                        })
+                    })
+                }));
+
+                let hir_key = derive_hir_base_key(key);
+                let materialize_hir_bodies = emit == Emit::Hir;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Option<u32>>(1);
+                hir_peek_rx = Some(rx);
+                let disk_for_hir = disk_cache.clone();
+                predecoded_hir_handle = Some(std::thread::spawn(move || {
+                    let loaded = if single_shot {
+                        None
+                    } else {
+                        global_hir_base_cache()
+                            .get(key, ArtifactKind::HirBase)
+                            .and_then(|cached| {
+                                let end_pos =
+                                    hir::codec::peek_hir_base_source_end_pos(&*cached).ok()?;
+                                Some((Arc::clone(&*cached), end_pos))
+                            })
+                    }
+                    .or_else(|| {
+                        disk_for_hir.load_with(&hir_key, ArtifactKind::HirBase, |bytes| {
+                            let end_pos = hir::codec::peek_hir_base_source_end_pos(bytes).ok()?;
+                            Some((Arc::<[u8]>::from(bytes), end_pos))
+                        })
+                    });
+                    let Some((bytes, peeked_end_pos)) = loaded else {
+                        let _ = tx.send(None);
+                        return None;
+                    };
+                    let _ = tx.send(Some(peeked_end_pos));
+                    let mut decode_ok = false;
+                    let decoded_box = middle::HirPackageBox::new(|arena| {
+                        match hir::codec::decode_hir_base(
+                            Arc::clone(&bytes),
+                            arena,
+                            None,
+                            materialize_hir_bodies,
+                        ) {
+                            Ok(pkg) => {
+                                decode_ok = true;
+                                pkg
+                            }
+                            Err(_) => hir::Package::new(),
+                        }
+                    });
+                    Some((bytes, peeked_end_pos, decode_ok.then_some(decoded_box)))
+                }));
+
+                if emit == Emit::Nir && expansion.is_none() {
+                    let prefetch_check_only = check_primary_identity.is_some()
+                        && expansion.is_none()
+                        && builder_invocation.is_none()
+                        && observed.is_none()
+                        && !return_provider_output;
+                    let disk_for_elab = disk_cache.clone();
+                    let expected_sorted: Vec<u64> = {
+                        let mut v: Vec<u64> = packages[..upstream_count]
+                            .iter()
+                            .map(|p| p.identity)
+                            .collect();
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    };
+                    prefetched_elab_handle = Some(std::thread::spawn(move || {
+                        let cached_cert = if single_shot {
+                            None
+                        } else {
+                            global_verified_cache().get(key, ArtifactKind::VerifiedUpstream)
+                        }
+                        .or_else(|| {
+                            let decoded = disk_for_elab.load_with(
+                                &key,
+                                ArtifactKind::VerifiedUpstream,
+                                |bytes| decode_verified_upstream(bytes).ok().map(Arc::new),
+                            )?;
+                            if !single_shot {
+                                global_verified_cache().insert(
+                                    key,
+                                    ArtifactKind::VerifiedUpstream,
+                                    Arc::clone(&decoded),
+                                );
+                            }
+                            Some(decoded)
+                        });
+                        if !cached_cert
+                            .as_ref()
+                            .is_some_and(|cert| cert.upstream_identities == expected_sorted)
+                        {
+                            return (cached_cert, None);
+                        }
+                        let bodies = if single_shot {
+                            None
+                        } else {
+                            global_elaborated_cache()
+                                .get(key, ArtifactKind::ElaboratedBase)
+                                .and_then(|cached| {
+                                    if !prefetch_check_only
+                                        && !cached.has_all_functions_materialized()
+                                    {
+                                        let materialized =
+                                            Arc::new(cached.with_materialized_functions(jobs).ok()?);
+                                        global_elaborated_cache().insert(
+                                            key,
+                                            ArtifactKind::ElaboratedBase,
+                                            Arc::clone(&materialized),
+                                        );
+                                        Some(materialized)
+                                    } else {
+                                        Some(cached)
+                                    }
+                                })
+                        }
+                        .or_else(|| {
+                            let elaborated_key = derive_elaborated_base_key(key);
+                            let decoded = disk_for_elab.load_with(
+                                &elaborated_key,
+                                ArtifactKind::ElaboratedBase,
+                                |bytes| {
+                                    elaboration::program::decode_cached_upstream_bodies_lazy_with_options(
+                                        Arc::from(bytes),
+                                        !prefetch_check_only,
+                                        jobs,
+                                        true,
+                                        single_shot,
+                                    )
+                                    .ok()
+                                    .map(Arc::new)
+                                },
+                            )?;
+                            if !single_shot {
+                                global_elaborated_cache().insert(
+                                    key,
+                                    ArtifactKind::ElaboratedBase,
+                                    Arc::clone(&decoded),
+                                );
+                            }
+                            Some(decoded)
+                        });
+                        (cached_cert, bodies)
+                    }));
+                }
+            }
+        }
+    }
     let mut preloaded_texts: HashMap<PathBuf, Arc<str>> = HashMap::new();
     for (package, read_pkg) in packages.iter().zip(&parallel_reads) {
         if let Some(Ok(text)) = &read_pkg.entry_read {
@@ -1786,67 +2039,29 @@ fn compile_packages_core(
     // Early closed-upstream ResolvedBase + HirBase lookup. When both hit on a
     // macro-free upstream prefix, skip upstream ParsedPackage AST decoding,
     // upstream VfsScanner/resolve, and upstream AST->HIR lowering completely.
-    let upstream_count = if reordered_packages {
-        partition.upstream.len()
-    } else {
-        0
-    };
-    let mut pre_scanned_upstream_macros = false;
-    let mut early_upstream_key: Option<PackageSnapshotKey> = None;
-    let mut preloaded_resolved_base: Option<resolve::PackageSetBase> = None;
-    let mut preloaded_hir_base: Option<Arc<[u8]>> = None;
-    if cache_enabled
-        && reordered_packages
-        && upstream_count > 0
-        && virtual_sources.is_empty()
-        && preludes.iter().all(|p| upstream_set.contains(p))
-    {
-        let upstream_macro_flags = parallel_map_ordered(
-            &packages[..upstream_count],
-            jobs,
-            |pkg| -> Result<bool, ()> {
-                if crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some() {
-                    return Ok(true);
-                }
-                let Some(pre) = preloaded_for_key.get(&pkg.resolution_id) else {
-                    return Ok(true);
-                };
-                for text in pre.file_texts.values() {
-                    if macro_expander::scan_referenced_macro_roots(text).has_non_builtin_macros {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            },
-        )
-        .expect("upstream macro scan never returns Err");
-        if upstream_macro_flags.into_iter().any(|b| b) {
-            pre_scanned_upstream_macros = true;
+    let mut hir_base_available = false;
+    if let Some(key) = early_upstream_key {
+        let expected_upstream_ids: Vec<u32> = packages[..upstream_count]
+            .iter()
+            .map(|p| p.resolution_id)
+            .collect();
+        let resolved_key = derive_resolved_base_key(key);
+        preloaded_resolved_base = if let Some(handle) = preloaded_resolved_handle.take() {
+            handle.join().ok().flatten().filter(|base| {
+                base.source_end_pos == upstream_source_end_pos
+                    && base.upstream_ids == expected_upstream_ids
+            })
+        } else if single_shot {
+            disk_cache
+                .load_with(&resolved_key, ArtifactKind::ResolvedBase, |bytes| {
+                    resolve::decode_package_set_base(bytes).ok()
+                })
+                .filter(|base| {
+                    base.source_end_pos == upstream_source_end_pos
+                        && base.upstream_ids == expected_upstream_ids
+                })
         } else {
-            let (key, _) = compute_upstream_key_with_preloaded(
-                &UpstreamKeyInputs {
-                    all_packages: packages,
-                    upstream_ids: &partition.upstream,
-                    upstream_edges: &partition.upstream_edges,
-                    builtin,
-                    preludes,
-                    extra_config_files,
-                    target: target.clone(),
-                    protocols,
-                    selector_tag: &selector_tag,
-                    compiler_override: None,
-                },
-                jobs,
-                Some(&boundaries),
-                Some(&preloaded_for_key),
-            )?;
-            early_upstream_key = Some(key);
-            let expected_upstream_ids: Vec<u32> = packages[..upstream_count]
-                .iter()
-                .map(|p| p.resolution_id)
-                .collect();
-            let resolved_key = derive_resolved_base_key(key);
-            preloaded_resolved_base = global_resolved_base_cache()
+            global_resolved_base_cache()
                 .get(key, ArtifactKind::ResolvedBase)
                 .filter(|base| {
                     base.source_end_pos == upstream_source_end_pos
@@ -1862,29 +2077,38 @@ fn compile_packages_core(
                             base.source_end_pos == upstream_source_end_pos
                                 && base.upstream_ids == expected_upstream_ids
                         })
-                });
-            let hir_key = derive_hir_base_key(key);
-            preloaded_hir_base = global_hir_base_cache()
-                .get(key, ArtifactKind::HirBase)
-                .filter(|arc| {
-                    hir::codec::peek_hir_base_source_end_pos(arc).ok()
-                        == Some(upstream_source_end_pos)
                 })
-                .map(|cached| Arc::clone(&*cached))
-                .or_else(|| {
-                    disk_cache.load_with(&hir_key, ArtifactKind::HirBase, |bytes| {
-                        if hir::codec::peek_hir_base_source_end_pos(bytes).ok()
+        };
+        if let Some(rx) = hir_peek_rx.take() {
+            hir_base_available = rx.recv().ok().flatten() == Some(upstream_source_end_pos);
+        } else {
+            let hir_key = derive_hir_base_key(key);
+            preloaded_hir_base = if single_shot {
+                None
+            } else {
+                global_hir_base_cache()
+                    .get(key, ArtifactKind::HirBase)
+                    .filter(|arc| {
+                        hir::codec::peek_hir_base_source_end_pos(arc).ok()
                             == Some(upstream_source_end_pos)
-                        {
-                            Some(Arc::<[u8]>::from(bytes))
-                        } else {
-                            None
-                        }
                     })
-                });
+                    .map(|cached| Arc::clone(&*cached))
+            }
+            .or_else(|| {
+                disk_cache.load_with(&hir_key, ArtifactKind::HirBase, |bytes| {
+                    if hir::codec::peek_hir_base_source_end_pos(bytes).ok()
+                        == Some(upstream_source_end_pos)
+                    {
+                        Some(Arc::<[u8]>::from(bytes))
+                    } else {
+                        None
+                    }
+                })
+            });
+            hir_base_available = preloaded_hir_base.is_some();
         }
     }
-    let skip_upstream_parse = preloaded_resolved_base.is_some() && preloaded_hir_base.is_some();
+    let skip_upstream_parse = preloaded_resolved_base.is_some() && hir_base_available;
 
     // Closed-upstream ParsedPackage AST cache lookup (memory LRU + `.flpkg`).
     struct PendingParsedCache {
@@ -2442,6 +2666,14 @@ fn compile_packages_core(
         &session.source_map,
         Arc::clone(&instance.diag_ctx),
     );
+    let mut predecoded_hir_box = None;
+    if let Some(handle) = predecoded_hir_handle.take()
+        && let Ok(Some((bytes, peeked_end_pos, decoded_box))) = handle.join()
+        && peeked_end_pos == upstream_source_end_pos
+    {
+        preloaded_hir_base = Some(bytes);
+        predecoded_hir_box = decoded_box;
+    }
     let hir_base_capture_slot = if preloaded_hir_base.is_none()
         && early_upstream_key.is_some()
         && !any_upstream_used_macros
@@ -2461,6 +2693,12 @@ fn compile_packages_core(
     {
         input.upstream_hir_base = Some(hir_bytes);
         input.materialize_hir_base_bodies = emit == Emit::Hir;
+        if let Some(decoded_box) = predecoded_hir_box.take() {
+            *input
+                .predecoded_hir_base
+                .lock()
+                .expect("predecoded_hir_base lock") = Some(decoded_box);
+        }
         true
     } else {
         false
@@ -2573,16 +2811,92 @@ fn compile_packages_core(
         .iter()
         .map(|p| (p.resolution_id, p.identity))
         .collect();
+    let upstream_identities: BTreeSet<u64> = packages
+        .iter()
+        .filter(|pkg| upstream_set.contains(&pkg.resolution_id))
+        .map(|pkg| pkg.identity)
+        .collect();
+    let downstream_identities: BTreeSet<u64> = packages
+        .iter()
+        .filter(|pkg| !upstream_set.contains(&pkg.resolution_id))
+        .map(|pkg| pkg.identity)
+        .collect();
+    let expected_upstream_sorted: Vec<u64> = upstream_identities.iter().copied().collect();
+
+    let mut early_prefetched_elab: Option<(
+        Option<Arc<VerifiedUpstreamCertificate>>,
+        Option<Arc<elaboration::program::CachedUpstreamBodies>>,
+    )> = None;
     let initial_protocols = protocols;
-    let mut protocols = crate::protocols::type_constructors::resolve_source(
-        package,
-        &packages
+    let mut cached_protocols_restored = None;
+    if cache_enabled
+        && emit == Emit::Nir
+        && !has_expansion
+        && virtual_sources.is_empty()
+        && !partition.upstream.is_empty()
+        && !any_upstream_used_macros
+        && let Some(upstream_key) = early_upstream_key
+    {
+        let prefetched = prefetched_elab_handle.take().and_then(|h| h.join().ok());
+        let (prefetched_cert, prefetched_bodies) = match prefetched {
+            Some((cert, bodies)) => (cert, bodies),
+            None => {
+                let cert = if single_shot {
+                    None
+                } else {
+                    global_verified_cache().get(upstream_key, ArtifactKind::VerifiedUpstream)
+                }
+                .or_else(|| {
+                    let decoded = disk_cache.load_with(
+                        &upstream_key,
+                        ArtifactKind::VerifiedUpstream,
+                        |bytes| decode_verified_upstream(bytes).ok().map(Arc::new),
+                    )?;
+                    if !single_shot {
+                        global_verified_cache().insert(
+                            upstream_key,
+                            ArtifactKind::VerifiedUpstream,
+                            Arc::clone(&decoded),
+                        );
+                    }
+                    Some(decoded)
+                });
+                (cert, None)
+            }
+        };
+        let upstream_names: HashSet<&str> = packages
             .iter()
-            .map(|p| (p.resolution_id, p.identity, p.name.as_str()))
-            .collect::<Vec<_>>(),
-        selectors,
-        initial_protocols,
-    )?;
+            .filter(|p| upstream_set.contains(&p.resolution_id))
+            .map(|p| p.name.as_str())
+            .collect();
+        let downstream_collides_upstream_name = packages
+            .iter()
+            .filter(|p| !upstream_set.contains(&p.resolution_id))
+            .any(|p| upstream_names.contains(p.name.as_str()));
+        if !downstream_collides_upstream_name
+            && let Some(ref cert) = prefetched_cert
+            && cert.upstream_identities == expected_upstream_sorted
+            && let Some(ref cached_protos) = cert.resolved_protocols
+        {
+            let mut restored = initial_protocols.clone();
+            if cached_protos.apply_to(&mut restored) {
+                cached_protocols_restored = Some(restored);
+            }
+        }
+        early_prefetched_elab = Some((prefetched_cert, prefetched_bodies));
+    }
+    let mut protocols = match cached_protocols_restored {
+        Some(restored) => restored,
+        None => crate::protocols::type_constructors::resolve_source(
+            package,
+            &packages
+                .iter()
+                .map(|p| (p.resolution_id, p.identity, p.name.as_str()))
+                .collect::<Vec<_>>(),
+            selectors,
+            initial_protocols,
+        )?,
+    };
     for pkg in packages {
         protocols
             .package_names
@@ -2591,7 +2905,11 @@ fn compile_packages_core(
     }
     if protocols.source_locator.is_none() {
         protocols.source_locator = Some(std::sync::Arc::new(
-            crate::frontend::source_locator_from_map(&session.source_map),
+            crate::frontend::source_locator_from_map_with_preloaded(
+                &session.source_map,
+                Some(&cwd),
+                Some(&loader.preloaded),
+            ),
         ));
     }
     if let Some(selected) = builtin {
@@ -2616,16 +2934,6 @@ fn compile_packages_core(
         ));
     }
 
-    let upstream_identities: BTreeSet<u64> = packages
-        .iter()
-        .filter(|pkg| upstream_set.contains(&pkg.resolution_id))
-        .map(|pkg| pkg.identity)
-        .collect();
-    let downstream_identities: BTreeSet<u64> = packages
-        .iter()
-        .filter(|pkg| !upstream_set.contains(&pkg.resolution_id))
-        .map(|pkg| pkg.identity)
-        .collect();
     let upstream_verification_eligible = emit == Emit::Nir
         && !has_expansion
         && virtual_sources.is_empty()
@@ -2674,40 +2982,82 @@ fn compile_packages_core(
             }
         };
         upstream_cache_key = Some(upstream_key);
-        let expected_sorted: Vec<u64> = upstream_identities.iter().copied().collect();
-        let cached_cert = global_verified_cache()
-            .get(upstream_key, ArtifactKind::VerifiedUpstream)
+        let expected_sorted = expected_upstream_sorted;
+        let prefetched = if early_upstream_key == Some(upstream_key) {
+            early_prefetched_elab
+                .take()
+                .or_else(|| prefetched_elab_handle.take().and_then(|h| h.join().ok()))
+        } else {
+            None
+        };
+        let (prefetched_cert, prefetched_bodies) = match prefetched {
+            Some((cert, bodies)) => (cert, bodies),
+            None => (None, None),
+        };
+        let cached_cert = prefetched_cert.or_else(|| {
+            if single_shot {
+                None
+            } else {
+                global_verified_cache().get(upstream_key, ArtifactKind::VerifiedUpstream)
+            }
             .or_else(|| {
                 let decoded = disk_cache.load_with(
                     &upstream_key,
                     ArtifactKind::VerifiedUpstream,
                     |bytes| decode_verified_upstream(bytes).ok().map(Arc::new),
                 )?;
-                global_verified_cache().insert(
-                    upstream_key,
-                    ArtifactKind::VerifiedUpstream,
-                    Arc::clone(&decoded),
-                );
+                if !single_shot {
+                    global_verified_cache().insert(
+                        upstream_key,
+                        ArtifactKind::VerifiedUpstream,
+                        Arc::clone(&decoded),
+                    );
+                }
                 Some(decoded)
-            });
+            })
+        });
         if cached_cert
             .as_ref()
             .is_some_and(|cert| cert.upstream_identities == expected_sorted)
         {
-            cached_upstream_bodies = global_elaborated_cache()
-                .get(upstream_key, ArtifactKind::ElaboratedBase)
+            cached_upstream_bodies = prefetched_bodies
                 .and_then(|cached| {
                     if !check_only_reachable_upstream && !cached.has_all_functions_materialized() {
                         let materialized = Arc::new(cached.with_materialized_functions(jobs).ok()?);
-                        global_elaborated_cache().insert(
-                            upstream_key,
-                            ArtifactKind::ElaboratedBase,
-                            Arc::clone(&materialized),
-                        );
+                        if !single_shot {
+                            global_elaborated_cache().insert(
+                                upstream_key,
+                                ArtifactKind::ElaboratedBase,
+                                Arc::clone(&materialized),
+                            );
+                        }
                         Some(materialized)
                     } else {
                         Some(cached)
                     }
+                })
+                .or_else(|| {
+                    if single_shot {
+                        return None;
+                    }
+                    global_elaborated_cache()
+                        .get(upstream_key, ArtifactKind::ElaboratedBase)
+                        .and_then(|cached| {
+                            if !check_only_reachable_upstream
+                                && !cached.has_all_functions_materialized()
+                            {
+                                let materialized =
+                                    Arc::new(cached.with_materialized_functions(jobs).ok()?);
+                                global_elaborated_cache().insert(
+                                    upstream_key,
+                                    ArtifactKind::ElaboratedBase,
+                                    Arc::clone(&materialized),
+                                );
+                                Some(materialized)
+                            } else {
+                                Some(cached)
+                            }
+                        })
                 })
                 .or_else(|| {
                     let elaborated_key = derive_elaborated_base_key(upstream_key);
@@ -2715,20 +3065,24 @@ fn compile_packages_core(
                         &elaborated_key,
                         ArtifactKind::ElaboratedBase,
                         |bytes| {
-                            elaboration::program::decode_cached_upstream_bodies_lazy(
+                            elaboration::program::decode_cached_upstream_bodies_lazy_with_options(
                                 Arc::from(bytes),
                                 !check_only_reachable_upstream,
                                 jobs,
+                                true,
+                                single_shot,
                             )
                             .ok()
                             .map(Arc::new)
                         },
                     )?;
-                    global_elaborated_cache().insert(
-                        upstream_key,
-                        ArtifactKind::ElaboratedBase,
-                        Arc::clone(&decoded),
-                    );
+                    if !single_shot {
+                        global_elaborated_cache().insert(
+                            upstream_key,
+                            ArtifactKind::ElaboratedBase,
+                            Arc::clone(&decoded),
+                        );
+                    }
                     Some(decoded)
                 });
             if cached_upstream_bodies.is_none() {
@@ -2744,45 +3098,13 @@ fn compile_packages_core(
         BTreeSet::new()
     };
 
-    let (prev_item_hashes, prev_tracked_build_keys) =
-        if let Some(ref bodies) = cached_upstream_bodies {
-            (
-                bodies.item_hashes.clone(),
-                bodies.tracked_build_keys.clone(),
-            )
-        } else if let Some(upstream_key) = upstream_cache_key {
-            let export_key = derive_resolved_export_key(upstream_key);
-            let cached_snapshot = global_resolved_export_cache()
-                .get(export_key, ArtifactKind::ResolvedExportSnapshot)
-                .or_else(|| {
-                    let decoded = disk_cache.load_with(
-                        &export_key,
-                        ArtifactKind::ResolvedExportSnapshot,
-                        |bytes| decode_resolved_export_snapshot(bytes).ok().map(Arc::new),
-                    )?;
-                    global_resolved_export_cache().insert(
-                        export_key,
-                        ArtifactKind::ResolvedExportSnapshot,
-                        Arc::clone(&decoded),
-                    );
-                    Some(decoded)
-                });
-            match cached_snapshot {
-                Some(snapshot) => (
-                    snapshot.to_hir_item_hashes(),
-                    snapshot.tracked_build_keys.clone(),
-                ),
-                None => (BTreeMap::new(), BTreeSet::new()),
-            }
-        } else {
-            (BTreeMap::new(), BTreeSet::new())
-        };
+    let (prev_item_hashes, prev_tracked_build_keys) = (BTreeMap::new(), BTreeSet::new());
 
     let check_only_reachable_upstream = check_only_reachable_upstream
         && record_upstream_packages.is_empty()
         && cached_upstream_bodies.is_some();
-    let (mut nir, recorded_bodies, warnings) =
-        elaboration::program::elaborate_packages_incremental_with_cache_and_warnings(
+    let (mut nir, recorded_bodies, warnings, prepared_catalog) =
+        elaboration::program::elaborate_packages_incremental_with_catalog(
             package,
             &identities,
             &protocols,
@@ -2796,6 +3118,7 @@ fn compile_packages_core(
                 item_hashes: prev_item_hashes,
                 tracked_build_keys: prev_tracked_build_keys,
                 check_only_reachable_upstream,
+                single_shot,
             },
         )
         .map_err(|e| {
@@ -2863,13 +3186,16 @@ fn compile_packages_core(
     if let Some((upstream_key, upstream_sorted)) = verified_publish_target {
         let cert = VerifiedUpstreamCertificate {
             upstream_identities: upstream_sorted,
+            resolved_protocols: Some(CachedUpstreamProtocols::from_protocols(&protocols)),
         };
         let encoded = encode_verified_upstream(&cert);
-        global_verified_cache().insert(
-            upstream_key,
-            ArtifactKind::VerifiedUpstream,
-            Arc::new(cert),
-        );
+        if !single_shot {
+            global_verified_cache().insert(
+                upstream_key,
+                ArtifactKind::VerifiedUpstream,
+                Arc::new(cert),
+            );
+        }
         if let Err(err) = disk_cache.store(&upstream_key, ArtifactKind::VerifiedUpstream, &encoded)
         {
             if incremental.cache_dir.is_some() {
@@ -2899,23 +3225,37 @@ fn compile_packages_core(
         ));
     }
     if let Some(primary_identity) = check_primary_identity {
-        crate::frontend::check_nir_package_owned(nir, &protocols, primary_identity, jobs)?;
+        crate::frontend::check_nir_package_owned_with_catalog(
+            nir,
+            &protocols,
+            primary_identity,
+            jobs,
+            Some(prepared_catalog),
+            single_shot,
+        )?;
         if let Some((check_key, cert)) = verified_check_publish
             && warnings.is_empty()
             && !instance.diag_ctx.has_warnings()
             && !instance.diag_ctx.has_errors()
         {
             let encoded = encode_verified_check(&cert);
-            global_verified_check_cache().insert(
-                check_key,
-                ArtifactKind::VerifiedCheck,
-                Arc::new(cert),
-            );
+            if !single_shot {
+                global_verified_check_cache().insert(
+                    check_key,
+                    ArtifactKind::VerifiedCheck,
+                    Arc::new(cert),
+                );
+            }
             if let Err(err) = disk_cache.store(&check_key, ArtifactKind::VerifiedCheck, &encoded)
                 && incremental.cache_dir.is_some()
             {
                 return Err(err);
             }
+        }
+        if single_shot {
+            std::mem::forget(hir);
+            std::mem::forget(instance);
+            std::mem::forget((session, inputs, module_tree_arc, preloaded_for_key, loader));
         }
         return Ok((CoreArtifact::Checked, protocols));
     }

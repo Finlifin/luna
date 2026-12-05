@@ -132,6 +132,29 @@ impl Refinements {
         self.0.len()
     }
 
+    /// Build a prefix view of length `len` sharing this registry's exact world
+    /// token and published `Refinement` handle identities.
+    pub fn prefix(&self, len: usize) -> Self {
+        let clamped = len.min(self.0.len());
+        Self(Arc::new(self.0[..clamped].to_vec()), Arc::clone(&self.1))
+    }
+
+    /// Check whether `self` shares `source`'s world token and sits exactly at
+    /// `start` so `[start..end)` from `source` can be appended without handle drift.
+    pub fn can_extend_from_world(&self, source: &Self, start: usize, end: usize) -> bool {
+        Arc::ptr_eq(&self.1, &source.1) && self.0.len() == start && end <= source.0.len()
+    }
+
+    /// Append `[start..end)` from `source`, preserving exact `Refinement` handle
+    /// identities when `can_extend_from_world` holds.
+    pub fn extend_from_world(&mut self, source: &Self, start: usize, end: usize) -> bool {
+        if !self.can_extend_from_world(source, start, end) {
+            return false;
+        }
+        Arc::make_mut(&mut self.0).extend(source.0[start..end].iter().cloned());
+        true
+    }
+
     pub(crate) fn world_token(&self) -> &Arc<()> {
         &self.1
     }

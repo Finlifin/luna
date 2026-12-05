@@ -7355,6 +7355,7 @@ fn compare_values(
 /// while keeping their signatures and postconditions visible to downstream callers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifiedUpstream {
+    pub packages: BTreeSet<u64>,
     pub functions: BTreeSet<nir::DeclarationId>,
     pub implementations: BTreeSet<nir::DeclarationId>,
     /// Verified upstream functions intentionally left deferred (not materialized
@@ -7364,7 +7365,8 @@ pub struct VerifiedUpstream {
 
 impl VerifiedUpstream {
     pub fn is_empty(&self) -> bool {
-        self.functions.is_empty()
+        self.packages.is_empty()
+            && self.functions.is_empty()
             && self.implementations.is_empty()
             && self.deferred_functions.is_empty()
     }

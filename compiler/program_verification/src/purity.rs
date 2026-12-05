@@ -1494,6 +1494,32 @@ pub fn validate_runtime_promises_incremental(
     protocols: &Protocols,
     verified: &crate::flow::VerifiedUpstream,
 ) -> Result<(), Error> {
+    validate_runtime_promises_incremental_with_optional_catalog(package, protocols, verified, None)
+}
+
+/// Like [`validate_runtime_promises_incremental`], reusing an already-prepared
+/// [`BorrowedCatalog`](type_resolution::dispatch::BorrowedCatalog) so declaration
+/// theory and the implementation index are not rebuilt per pass.
+pub fn validate_runtime_promises_incremental_with_catalog<'a>(
+    package: &'a n::Package,
+    protocols: &Protocols,
+    verified: &crate::flow::VerifiedUpstream,
+    catalog: &'a ::type_resolution::dispatch::BorrowedCatalog<'a>,
+) -> Result<(), Error> {
+    validate_runtime_promises_incremental_with_optional_catalog(
+        package,
+        protocols,
+        verified,
+        Some(catalog),
+    )
+}
+
+fn validate_runtime_promises_incremental_with_optional_catalog<'a>(
+    package: &'a n::Package,
+    protocols: &Protocols,
+    verified: &crate::flow::VerifiedUpstream,
+    shared_catalog: Option<&'a ::type_resolution::dispatch::BorrowedCatalog<'a>>,
+) -> Result<(), Error> {
     let prep_fuel = package_preparation_fuel(package);
     let mut targets = Vec::new();
     for function in &package.functions {
@@ -1517,6 +1543,9 @@ pub fn validate_runtime_promises_incremental(
     }
     let mut static_targets = Vec::new();
     for static_item in &package.statics {
+        if verified.packages.contains(&static_item.declaration.package) {
+            continue;
+        }
         let Some(init) = &static_item.initializer else {
             continue;
         };
@@ -1535,7 +1564,7 @@ pub fn validate_runtime_promises_incremental(
     else {
         return Ok(());
     };
-    let mut analysis = Analysis::with_fuel(package, false, prep_fuel);
+    let mut analysis = Analysis::with_fuel_and_catalog(package, false, prep_fuel, shared_catalog);
     analysis.protocols = protocols.clone();
     let Some(parameter_sorts) = analysis.parameter_sorts.clone() else {
         return Err(error(
@@ -1653,7 +1682,27 @@ pub fn validate_runtime_promises_incremental(
     Ok(())
 }
 
-type ResourceWorld = std::sync::Arc<(crate::ptc::Context, crate::implementation::Index)>;
+type ResourceWorld = std::sync::Arc<(
+    crate::ptc::Context,
+    std::sync::Arc<crate::implementation::Index>,
+)>;
+
+#[derive(Clone)]
+enum CatalogRef<'a> {
+    Borrowed(&'a ::type_resolution::dispatch::BorrowedCatalog<'a>),
+    Owned(std::rc::Rc<::type_resolution::dispatch::BorrowedCatalog<'a>>),
+}
+
+impl<'a> std::ops::Deref for CatalogRef<'a> {
+    type Target = ::type_resolution::dispatch::BorrowedCatalog<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(catalog) => catalog,
+            Self::Owned(catalog) => catalog,
+        }
+    }
+}
 
 struct Analysis<'a> {
     package: &'a n::Package,
@@ -1661,7 +1710,7 @@ struct Analysis<'a> {
     protocols: Protocols,
     // Only immutable declarations are shared; each query supplies its own assumptions.
     resource_world: Option<ResourceWorld>,
-    declaration_catalog: std::rc::Rc<::type_resolution::dispatch::BorrowedCatalog<'a>>,
+    declaration_catalog: CatalogRef<'a>,
     functions: std::rc::Rc<BTreeMap<DeclarationId, &'a n::Function>>,
     tuple_heads: std::rc::Rc<BTreeMap<DeclarationId, &'a nir::normal_forms::Head>>,
     declarations: std::rc::Rc<crate::declarations::Metadata<'a>>,
@@ -1692,7 +1741,16 @@ impl<'a> Analysis<'a> {
         Self::with_fuel(package, finite, PER_FUNCTION_FUEL)
     }
 
-    fn with_fuel(package: &'a n::Package, finite: bool, mut fuel: usize) -> Self {
+    fn with_fuel(package: &'a n::Package, finite: bool, fuel: usize) -> Self {
+        Self::with_fuel_and_catalog(package, finite, fuel, None)
+    }
+
+    fn with_fuel_and_catalog(
+        package: &'a n::Package,
+        finite: bool,
+        mut fuel: usize,
+        shared_catalog: Option<&'a ::type_resolution::dispatch::BorrowedCatalog<'a>>,
+    ) -> Self {
         let declarations = std::rc::Rc::new(crate::declarations::Metadata::new(Some(package)));
         let parameter_sorts = declarations.sorts(&mut fuel).ok().cloned();
         let mut staged_parameters = BTreeSet::new();
@@ -1710,6 +1768,12 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
+        let declaration_catalog = match shared_catalog {
+            Some(catalog) => CatalogRef::Borrowed(catalog),
+            None => CatalogRef::Owned(std::rc::Rc::new(
+                ::type_resolution::dispatch::BorrowedCatalog::new(package),
+            )),
+        };
         Self {
             finite_loop_breaks: BTreeSet::new(),
             parameter_sorts,
@@ -1719,9 +1783,7 @@ impl<'a> Analysis<'a> {
             method_callees: Default::default(),
             protocols: Protocols::default(),
             resource_world: None,
-            declaration_catalog: std::rc::Rc::new(
-                ::type_resolution::dispatch::BorrowedCatalog::new(package),
-            ),
+            declaration_catalog,
             functions: std::rc::Rc::new(
                 package
                     .functions
@@ -1948,8 +2010,10 @@ impl<'a> Analysis<'a> {
         if let Some(world) = &self.resource_world {
             return Some(world.clone());
         }
-        let context =
-            crate::ptc::Context::from_package_metered(self.package, &mut self.fuel).ok()?;
+        let context = self
+            .declaration_catalog
+            .package_context(&mut self.fuel)
+            .ok()?;
         // Use the completed-package construction contract shared by dispatch.
         // Each failed insertion consumes this same allowance; no fresh budget
         // or partially prepared world becomes visible to later observations.
@@ -1957,7 +2021,7 @@ impl<'a> Analysis<'a> {
             steps: self.fuel,
             ..Default::default()
         };
-        let index = crate::implementation::Index::from_package_metered(self.package, &mut budget);
+        let index = self.declaration_catalog.index(&mut budget);
         self.fuel = budget.steps;
         let index = index.ok()?;
         let world = std::sync::Arc::new((context, index));

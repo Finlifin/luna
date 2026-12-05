@@ -25,6 +25,9 @@ pub struct HirQueryInput<'session> {
     /// Optional serialized `FLHB` upstream HIR prefix; when set, replaces
     /// lowering `prefix_files`.
     pub upstream_hir_base: Option<Arc<[u8]>>,
+    /// Optional already-decoded upstream `HirPackageBox` prepared concurrently
+    /// on a background thread before HIR lowering starts.
+    pub predecoded_hir_base: Mutex<Option<crate::HirPackageBox>>,
     /// When `true`, materialize cold opaque bodies from `upstream_hir_base`
     /// eagerly (used for `--emit hir`).
     pub materialize_hir_base_bodies: bool,
@@ -56,6 +59,7 @@ impl<'session> HirQueryInput<'session> {
             module_tree,
             file_scope,
             upstream_hir_base: None,
+            predecoded_hir_base: Mutex::new(None),
             materialize_hir_base_bodies: false,
             upstream_source_end_pos: 0,
             upstream_package_ids: Vec::new(),

@@ -1,21 +1,20 @@
-//! Compact two-section binary codec for upstream [`Package`] prefixes
-//! (`ArtifactKind::HirBase`, format `FLHB` v1).
+//! Compact parallel-decodable binary codec for upstream [`Package`] prefixes
+//! (`ArtifactKind::HirBase`, format `FLHB` v2).
 //!
-//! Layout (`FLHB` v1):
-//! 1. Header: magic `b"FLHB"`, version `u32` (1), `source_end_pos: u32`
-//! 2. Deduplicated tables:
-//!    - `Symbol` string table (`u32` index -> `Symbol`, interned once per decode)
-//!    - `Arc<TraitSourcePlan>` table (`u32` index -> shared `Arc`)
-//!    - `Arc<[(DefId, DefId)]>` table (`u32` index -> shared `Arc`)
-//!    - `Arc<[DefId]>` table (`u32` index -> shared `Arc`)
-//! 3. Hot section: all `OwnerInfo` item headers (reconstructing `OwnerNodes`
-//!    during decode), all package side maps, and all **eager** (transparent,
-//!    comptime, quote, inline, spec, template, trait default, case, deriver)
-//!    bodies.
-//! 4. Cold section: indexed `(BodyId, offset, len)` table followed by raw
-//!    encoded opaque ordinary runtime [`Body`] payloads. Decoded on demand by
-//!    [`LazyHirBodies`] directly into [`HirArena`] if ever queried via
-//!    [`Package::body`].
+//! Layout (`FLHB` v2):
+//! 1. Header: magic `b"FLHB"`, version `u32` (2), `source_end_pos: u32`
+//! 2. Shared `Symbol` string table (`u32` index -> `Symbol`, interned once per decode)
+//! 3. Section A (`arena_bytes_len: u32` + `arena_bytes`): arena-backed `OwnerInfo`
+//!    item headers (reconstructing `OwnerNodes` during decode) and arena-backed
+//!    metadata tables (`definition_attributes`, templates, `quote_fn_arms`, etc.).
+//! 4. Section B (arena-free, decoded in parallel with Section A via `std::thread::scope`):
+//!    - Deduplicated `Arc<TraitSourcePlan>`, `Arc<[(DefId, DefId)]>`, and `Arc<[DefId]>` tables
+//!    - All arena-free lookup maps (`definitions`, `member_projections`, `trait_sources`,
+//!      `member_access`, `owner_modules`, etc.)
+//!    - Cold body index `(BodyId, offset, len)` and `cold_payload_len: u32`
+//! 5. Cold payload: raw encoded [`Body`] payloads for **all** upstream bodies.
+//!    Decoded lazily on demand by [`LazyHirBodies`] directly into [`HirArena`]
+//!    only if queried via [`Package::body`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use nir::codec::{CodecError, CodecResult, Decoder, Encoder};
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::FxHashMap;
 use rustc_span::{BytePos, DUMMY_SP, Span};
 use symbol::{DefId, PathAnchor, Symbol};
 
@@ -58,10 +57,11 @@ use crate::trait_sources::{TraitSourceName, TraitSourcePlan};
 use crate::{AttributeTarget, DeferredDefinitionAttribute, Package};
 
 const MAGIC: [u8; 4] = *b"FLHB";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_COLLECTION_LEN: usize = 16 * 1024 * 1024;
+const PARALLEL_DECODE_MIN_BYTES: usize = 32 * 1024;
 
-/// On-demand decoder for cold opaque upstream HIR [`Body`] payloads.
+/// On-demand decoder for lazy upstream HIR [`Body`] payloads.
 ///
 /// Stores decoded pointers as `*const Body<'static>` inside `RefCell` so
 /// `LazyHirBodies<'hir>` (and therefore [`Package<'hir>`]) stays covariant in
@@ -91,9 +91,6 @@ impl<'hir> LazyHirBodies<'hir> {
             dec: Decoder::new(slice),
             arena: self.arena,
             symbols: &self.symbols,
-            trait_plans: &[],
-            def_pair_lists: &[],
-            def_lists: &[],
         };
         let body = r.read_body().ok()?;
         let allocated: &'hir Body<'hir> = self.arena.alloc_body(body);
@@ -102,7 +99,7 @@ impl<'hir> LazyHirBodies<'hir> {
         Some(allocated)
     }
 
-    /// Number of cold bodies indexed by this loader.
+    /// Number of lazy bodies indexed by this loader.
     pub fn len(&self) -> usize {
         self.index.len()
     }
@@ -115,7 +112,7 @@ impl<'hir> LazyHirBodies<'hir> {
         self.index.contains_key(&body_id)
     }
 
-    /// Decode all remaining cold bodies into `target`.
+    /// Decode all remaining lazy bodies into `target`.
     pub fn materialize_into(&self, target: &mut FxHashMap<BodyId, Body<'hir>>) {
         for &body_id in self.index.keys() {
             if !target.contains_key(&body_id)
@@ -125,461 +122,6 @@ impl<'hir> LazyHirBodies<'hir> {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Classification of eager vs cold (opaque runtime) bodies
-// ---------------------------------------------------------------------------
-
-fn collect_nested_body_ids(expr: &Expr<'_>, out: &mut Vec<BodyId>) {
-    match &expr.kind {
-        ExprKind::PostLambdaBody(id) | ExprKind::Closure(_, _, id) => {
-            out.push(*id);
-        }
-        ExprKind::ConstantObjectEntry(e, _)
-        | ExprKind::TacticArgument(e)
-        | ExprKind::Unary(_, e)
-        | ExprKind::EffectRequest(e)
-        | ExprKind::Assumes(e)
-        | ExprKind::Asserts(e)
-        | ExprKind::Invariant(e)
-        | ExprKind::Decreases(e)
-        | ExprKind::Defer(e)
-        | ExprKind::InlineControl(e)
-        | ExprKind::OptionPropagate(e)
-        | ExprKind::Projection(e, _)
-        | ExprKind::Ref(e)
-        | ExprKind::Deref(e)
-        | ExprKind::ErrorNew(e)
-        | ExprKind::ErrorPropagate(e)
-        | ExprKind::Semi(e)
-        | ExprKind::TyPtr(e)
-        | ExprKind::TyOptional(e)
-        | ExprKind::TyTraitObject(e)
-        | ExprKind::LiftType(e)
-        | ExprKind::TakeOld(e)
-        | ExprKind::TakeBitVec(e)
-        | ExprKind::TakeTagName(e)
-        | ExprKind::TakeAttribute(e)
-        | ExprKind::TakeIntrinsic(e)
-        | ExprKind::TakeTupleEnumerate(e)
-        | ExprKind::TakeTupleIndexed(e)
-        | ExprKind::TypeOf(e)
-        | ExprKind::MultiDeref(e) => collect_nested_body_ids(e, out),
-        ExprKind::LiteralConversion { literal, .. } => collect_nested_body_ids(literal, out),
-        ExprKind::CodeQuote(e, subs) | ExprKind::CodeSplice(e, subs) => {
-            collect_nested_body_ids(e, out);
-            for s in subs {
-                collect_nested_body_ids(s.binding, out);
-            }
-        }
-        ExprKind::CodePatternQuote(pat, subs) => {
-            collect_pattern_body_ids(pat, out);
-            for s in subs {
-                collect_nested_body_ids(s.binding, out);
-            }
-        }
-        ExprKind::ContextualExprType(bindings, e)
-        | ExprKind::ContextualPatternType(e, bindings) => {
-            for b in bindings {
-                collect_nested_body_ids(b.ty, out);
-                if let Some(d) = b.default {
-                    collect_nested_body_ids(d, out);
-                }
-            }
-            collect_nested_body_ids(e, out);
-        }
-        ExprKind::Path(path) => {
-            for seg in path.segments {
-                for arg in seg.args {
-                    collect_arg_body_ids(arg, out);
-                }
-            }
-        }
-        ExprKind::Index(e, args)
-        | ExprKind::Application(e, args)
-        | ExprKind::ExtendedApplication(e, args)
-        | ExprKind::NFApplication(e, args) => {
-            collect_nested_body_ids(e, out);
-            for arg in *args {
-                collect_arg_body_ids(arg, out);
-            }
-        }
-        ExprKind::CollectedProperties(fields) => {
-            for f in *fields {
-                collect_nested_body_ids(f.expr, out);
-            }
-        }
-        ExprKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                collect_nested_body_ids(s, out);
-            }
-            if let Some(e) = end {
-                collect_nested_body_ids(e, out);
-            }
-        }
-        ExprKind::Binary(_, l, r)
-        | ExprKind::HandlerApplication(l, r)
-        | ExprKind::Assign(l, r)
-        | ExprKind::AssignOp(_, l, r)
-        | ExprKind::Cast(l, r)
-        | ExprKind::DynCast(l, r)
-        | ExprKind::TyClosure(l, r)
-        | ExprKind::TyFnArrow(l, r)
-        | ExprKind::ErrorQualifiedType(l, r)
-        | ExprKind::EffectQualifiedType(l, r)
-        | ExprKind::TraitBound(l, r) => {
-            collect_nested_body_ids(l, out);
-            collect_nested_body_ids(r, out);
-        }
-        ExprKind::RefinedType { requirement, base } => {
-            collect_nested_body_ids(requirement, out);
-            collect_nested_body_ids(base, out);
-        }
-        ExprKind::If(c, then_b, else_e) => {
-            collect_nested_body_ids(c, out);
-            collect_block_body_ids(then_b, out);
-            if let Some(e) = else_e {
-                collect_nested_body_ids(e, out);
-            }
-        }
-        ExprKind::When(arms) => {
-            for arm in *arms {
-                if let Some(c) = arm.cond {
-                    collect_nested_body_ids(c, out);
-                }
-                collect_nested_body_ids(arm.body, out);
-            }
-        }
-        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) | ExprKind::Loop(b) => {
-            collect_block_body_ids(b, out);
-        }
-        ExprKind::Match(scrut, arms) | ExprKind::EffectHandle(scrut, arms) => {
-            collect_nested_body_ids(scrut, out);
-            for arm in *arms {
-                collect_arm_body_ids(arm, out);
-            }
-        }
-        ExprKind::ErrorHandle {
-            value,
-            before,
-            arms,
-            after,
-        } => {
-            collect_nested_body_ids(value, out);
-            if let Some(a) = before {
-                collect_arm_body_ids(a, out);
-            }
-            for a in *arms {
-                collect_arm_body_ids(a, out);
-            }
-            if let Some(a) = after {
-                collect_arm_body_ids(a, out);
-            }
-        }
-        ExprKind::Return(e) | ExprKind::Resume(e) => {
-            if let Some(e) = e {
-                collect_nested_body_ids(e, out);
-            }
-        }
-        ExprKind::Tuple(es) | ExprKind::List(es) => {
-            for e in *es {
-                collect_nested_body_ids(e, out);
-            }
-        }
-        ExprKind::Object(entries) => {
-            for entry in entries {
-                match entry {
-                    ObjectEntry::Value(e) => collect_nested_body_ids(e, out),
-                    ObjectEntry::Property(f) => collect_nested_body_ids(f.expr, out),
-                }
-            }
-        }
-        ExprKind::Let(decl) => {
-            collect_pattern_body_ids(&decl.pattern, out);
-            if let Some(g) = decl.guard {
-                collect_nested_body_ids(g, out);
-            }
-            if let Some(o) = decl.otherwise {
-                collect_nested_body_ids(o, out);
-            }
-            if let Some(t) = decl.ty {
-                collect_nested_body_ids(t, out);
-            }
-            if let Some(i) = decl.init {
-                collect_nested_body_ids(i, out);
-            }
-        }
-        ExprKind::For {
-            pat,
-            guard,
-            iter,
-            body,
-            ..
-        } => {
-            collect_pattern_body_ids(pat, out);
-            if let Some(g) = guard {
-                collect_nested_body_ids(g, out);
-            }
-            collect_nested_body_ids(iter, out);
-            collect_block_body_ids(body, out);
-        }
-        ExprKind::InlineIf {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_nested_body_ids(cond, out);
-            collect_nested_body_ids(then_expr, out);
-            if let Some(e) = else_expr {
-                collect_nested_body_ids(e, out);
-            }
-        }
-        ExprKind::InlineMatch(arms) => {
-            for arm in *arms {
-                collect_arm_body_ids(arm, out);
-            }
-        }
-        ExprKind::InlineFor {
-            pat, iter, body, ..
-        } => {
-            collect_pattern_body_ids(pat, out);
-            collect_nested_body_ids(iter, out);
-            collect_nested_body_ids(body, out);
-        }
-        ExprKind::TyClosureEnvironment(bindings) => {
-            for b in *bindings {
-                collect_nested_body_ids(b.ty, out);
-                if let Some(v) = b.value {
-                    collect_nested_body_ids(v, out);
-                }
-            }
-        }
-        ExprKind::TyFn(params)
-        | ExprKind::TyComptimeFn(params)
-        | ExprKind::TyModifiedFn(_, params)
-        | ExprKind::TyNFFn(params) => {
-            for p in *params {
-                collect_ty_param_body_ids(p, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_arg_body_ids(arg: &Arg<'_>, out: &mut Vec<BodyId>) {
-    match arg {
-        Arg::Positional(e)
-        | Arg::Named(_, e)
-        | Arg::Expand(e)
-        | Arg::Implicit(e)
-        | Arg::PostLambda(e) => collect_nested_body_ids(e, out),
-    }
-}
-
-fn collect_block_body_ids(block: &Block<'_>, out: &mut Vec<BodyId>) {
-    for stmt in block.stmts {
-        collect_nested_body_ids(stmt, out);
-    }
-    if let Some(e) = block.expr {
-        collect_nested_body_ids(e, out);
-    }
-}
-
-fn collect_arm_body_ids(arm: &PatternArm<'_>, out: &mut Vec<BodyId>) {
-    collect_pattern_body_ids(&arm.pat, out);
-    if let Some(g) = arm.guard {
-        collect_nested_body_ids(g, out);
-    }
-    collect_nested_body_ids(arm.body, out);
-}
-
-fn collect_ty_param_body_ids(tp: &TyParam<'_>, out: &mut Vec<BodyId>) {
-    match &tp.kind {
-        TyParamKind::PositionalDependencyCatched(_, e)
-        | TyParamKind::Positional(e)
-        | TyParamKind::Varadic(_, e) => collect_nested_body_ids(e, out),
-        TyParamKind::Optional(_, t, d) => {
-            collect_nested_body_ids(t, out);
-            collect_nested_body_ids(d, out);
-        }
-        TyParamKind::Case(pat) => collect_pattern_body_ids(pat, out),
-        TyParamKind::Itself { .. } => {}
-    }
-}
-
-fn collect_pattern_body_ids(pat: &Pattern<'_>, out: &mut Vec<BodyId>) {
-    match &pat.kind {
-        PatternKind::CodeSplice(e, _) | PatternKind::Const(e) | PatternKind::Comptime(e) => {
-            collect_nested_body_ids(e, out);
-        }
-        PatternKind::Then(a, e, b) => {
-            collect_pattern_body_ids(a, out);
-            collect_nested_body_ids(e, out);
-            collect_pattern_body_ids(b, out);
-        }
-        PatternKind::Guard(p, e) | PatternKind::Typed(p, e) => {
-            collect_pattern_body_ids(p, out);
-            collect_nested_body_ids(e, out);
-        }
-        PatternKind::Projection(p, _)
-        | PatternKind::OptionSome(p)
-        | PatternKind::ErrorOk(p)
-        | PatternKind::ErrorErr(p)
-        | PatternKind::Not(p)
-        | PatternKind::Ref(p) => collect_pattern_body_ids(p, out),
-        PatternKind::Binding(_, _, Some(p)) => collect_pattern_body_ids(p, out),
-        PatternKind::Tuple(ps) | PatternKind::Or(ps) => {
-            for p in *ps {
-                collect_pattern_body_ids(p, out);
-            }
-        }
-        PatternKind::NormalForm(e, args) => {
-            collect_nested_body_ids(e, out);
-            for a in *args {
-                collect_pattern_body_ids(&a.pattern, out);
-            }
-        }
-        PatternKind::Struct(p, fields, _) | PatternKind::AppStruct(p, fields) => {
-            collect_pattern_body_ids(p, out);
-            for f in *fields {
-                collect_pattern_body_ids(&f.pat, out);
-            }
-        }
-        PatternKind::List(ps, rest) => {
-            for p in *ps {
-                collect_pattern_body_ids(p, out);
-            }
-            if let Some(r) = rest {
-                collect_pattern_body_ids(r, out);
-            }
-        }
-        PatternKind::AppTuple(p, ps) => {
-            collect_pattern_body_ids(p, out);
-            for sub in *ps {
-                collect_pattern_body_ids(sub, out);
-            }
-        }
-        PatternKind::Concat(a, b) => {
-            collect_pattern_body_ids(a, out);
-            collect_pattern_body_ids(b, out);
-        }
-        PatternKind::Range(a, b, _) => {
-            if let Some(e) = a {
-                collect_nested_body_ids(e, out);
-            }
-            if let Some(e) = b {
-                collect_nested_body_ids(e, out);
-            }
-        }
-        PatternKind::BitVec { segments, .. } => {
-            for seg in segments {
-                match seg {
-                    BitSegment::Literal { .. } => {}
-                    BitSegment::Typed { pattern, ty } => {
-                        collect_pattern_body_ids(pattern, out);
-                        collect_nested_body_ids(ty, out);
-                    }
-                    BitSegment::Computed(e) => collect_nested_body_ids(e, out),
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn classify_cold_bodies(package: &Package<'_>) -> FxHashSet<BodyId> {
-    // Collect trait member owners so trait default method bodies always stay eager.
-    let mut trait_members: FxHashSet<OwnerId> = FxHashSet::default();
-    for (_, info) in package.owners() {
-        if let ItemKind::Trait(def) = &info.node.expect_item().kind {
-            trait_members.extend(def.items.iter().copied());
-        }
-    }
-
-    let mut cold_candidates: FxHashSet<BodyId> = FxHashSet::default();
-    let mut eager_roots: Vec<BodyId> = Vec::new();
-
-    for (owner, info) in package.owners() {
-        let item = info.node.expect_item();
-        match &item.kind {
-            ItemKind::Fn(sig, body_id) => {
-                let is_contextual_return = sig.return_ty.is_some_and(|ty| {
-                    matches!(
-                        ty.kind,
-                        ExprKind::ContextualExprType(..) | ExprKind::ContextualPatternType(..)
-                    )
-                });
-                let is_opaque_runtime = !sig.modifiers.is_comptime
-                    && !sig.modifiers.is_quote
-                    && !sig.modifiers.is_inline
-                    && !sig.modifiers.is_spec
-                    && !sig.modifiers.is_function_template
-                    && !sig.modifiers.is_test_template
-                    && !sig.modifiers.is_normal_form_head
-                    && !is_contextual_return
-                    && !trait_members.contains(&owner)
-                    && !package.is_pattern_fn_arm(owner)
-                    && !package.quote_fn_arms.contains_key(&owner)
-                    && !package.function_template_bodies.contains_key(&owner)
-                    && !package.function_template_applications.contains_key(&owner)
-                    && !package.lexical_parents.contains_key(&owner);
-                if is_opaque_runtime {
-                    cold_candidates.insert(*body_id);
-                } else {
-                    eager_roots.push(*body_id);
-                }
-            }
-            ItemKind::Case(_, body_id)
-            | ItemKind::FunctionTemplateInstance { body: body_id, .. }
-            | ItemKind::TestTemplateInstance { body: body_id, .. } => {
-                eager_roots.push(*body_id);
-            }
-            ItemKind::Deriver(def) => {
-                eager_roots.push(def.body);
-            }
-            _ => {}
-        }
-    }
-    for arm in package.quote_fn_arms.values() {
-        eager_roots.push(arm.body);
-    }
-    for ftb in package.function_template_bodies.values() {
-        if let Some(id) = ftb.supplied {
-            eager_roots.push(id);
-        }
-    }
-
-    // Any body transitively nested inside an opaque cold body (e.g. closures)
-    // is also cold, unless reachable from an eager root.
-    let mut eager_set: FxHashSet<BodyId> = FxHashSet::default();
-    let mut work = eager_roots;
-    while let Some(id) = work.pop() {
-        if !eager_set.insert(id) {
-            continue;
-        }
-        if let Some(body) = package.body(id) {
-            for p in body.params {
-                collect_ty_param_body_ids(&p.ty, &mut work);
-            }
-            collect_nested_body_ids(body.value, &mut work);
-        }
-    }
-
-    let mut cold_set: FxHashSet<BodyId> = FxHashSet::default();
-    let mut cold_work: Vec<BodyId> = cold_candidates.into_iter().collect();
-    while let Some(id) = cold_work.pop() {
-        if eager_set.contains(&id) || !cold_set.insert(id) {
-            continue;
-        }
-        if let Some(body) = package.body(id) {
-            for p in body.params {
-                collect_ty_param_body_ids(&p.ty, &mut cold_work);
-            }
-            collect_nested_body_ids(body.value, &mut cold_work);
-        }
-    }
-    cold_set
 }
 
 // ---------------------------------------------------------------------------
@@ -2158,14 +1700,17 @@ impl HirWriter {
     }
 }
 
-/// Encode a complete upstream [`Package`] prefix into a compact two-section
-/// `FLHB` v1 binary snapshot.
+/// Encode a complete upstream [`Package`] prefix into a compact `FLHB` v2
+/// binary snapshot with parallel-decodable arena/map sections and all-lazy
+/// body payloads.
 pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResult<Vec<u8>> {
-    let cold_ids = classify_cold_bodies(package);
-
     let mut w = HirWriter::new();
 
-    // 1. Owners dense array
+    // -----------------------------------------------------------------------
+    // Section A: arena-backed items and metadata (decoded with `HirArena`)
+    // -----------------------------------------------------------------------
+
+    // A1. Owners dense array
     let raw_owners = package.raw_owners();
     w.enc.write_var_u32(raw_owners.len() as u32);
     for opt in raw_owners.iter() {
@@ -2178,11 +1723,130 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         }
     }
 
-    // 2. Scalar fields
+    // A2. Scalar fields
     w.write_owner_id(package.root_mod);
     w.enc.write_var_u32(package.next_definition_index());
 
-    // 3. Definitions maps
+    // A3. Arena-backed definition attributes
+    w.enc
+        .write_var_u32(package.definition_attributes.len() as u32);
+    for attr in &package.definition_attributes {
+        match attr.target {
+            AttributeTarget::Definition(o) => {
+                w.enc.write_u8(0);
+                w.write_owner_id(o);
+            }
+            AttributeTarget::Member(h) => {
+                w.enc.write_u8(1);
+                w.write_hir_id(h);
+            }
+        }
+        w.write_owner_id(attr.lexical_owner);
+        w.enc.write_str(&attr.expression);
+        w.write_expr(attr.value)?;
+        match &attr.configuration_key {
+            Some(k) => {
+                w.enc.write_bool(true);
+                w.enc.write_str(k);
+            }
+            None => w.enc.write_bool(false),
+        }
+        w.write_span(attr.span);
+    }
+
+    // A4. Arena-backed template/quote metadata
+    let mut ft_bodies: Vec<(OwnerId, &FunctionTemplateBody<'_>)> = package
+        .function_template_bodies
+        .iter()
+        .map(|(&o, b)| (o, b))
+        .collect();
+    ft_bodies.sort_by_key(|(o, _)| o.def_id.raw());
+    w.enc.write_var_u32(ft_bodies.len() as u32);
+    for (o, b) in ft_bodies {
+        w.write_owner_id(o);
+        w.write_ft_interface(&b.interface)?;
+        w.write_ft_inputs(&b.ports);
+        match b.supplied {
+            Some(bid) => {
+                w.enc.write_bool(true);
+                w.write_body_id(bid);
+            }
+            None => w.enc.write_bool(false),
+        }
+    }
+
+    let mut ft_apps: Vec<(OwnerId, &FunctionTemplateApplication<'_>)> = package
+        .function_template_applications
+        .iter()
+        .map(|(&o, a)| (o, a))
+        .collect();
+    ft_apps.sort_by_key(|(o, _)| o.def_id.raw());
+    w.enc.write_var_u32(ft_apps.len() as u32);
+    for (o, a) in ft_apps {
+        w.write_owner_id(o);
+        w.write_expr(a.template)?;
+        w.write_ft_clauses(&a.clauses);
+    }
+
+    w.enc.write_var_u32(package.match_arm_imports.len() as u32);
+    for (&h, &e) in &package.match_arm_imports {
+        w.write_hir_id(h);
+        w.write_expr(e)?;
+    }
+
+    w.enc.write_var_u32(package.quote_fn_arms.len() as u32);
+    for (&o, arm) in &package.quote_fn_arms {
+        w.write_owner_id(o);
+        w.write_expr(arm.template)?;
+        w.write_owner_id(arm.template_owner);
+        w.write_ft_clauses(&arm.clauses);
+        w.write_pattern(arm.pattern)?;
+        w.write_opt_expr(arm.guard)?;
+        w.write_fn_sig(&arm.sig)?;
+        w.write_body_id(arm.body);
+        w.write_span(arm.span);
+    }
+
+    let arena_bytes = w.enc.into_bytes();
+    w.enc = Encoder::with_capacity(256 * 1024);
+
+    // -----------------------------------------------------------------------
+    // Section B: arena-free maps (decoded in parallel with Section A)
+    // -----------------------------------------------------------------------
+
+    // B0. Arena-free diagnostics, template origins, pattern arms, lexical locals
+    w.enc.write_var_u32(package.pending_semantics.len() as u32);
+    for (sp, msg) in &package.pending_semantics {
+        w.write_span(*sp);
+        w.enc.write_str(msg);
+    }
+
+    w.enc
+        .write_var_u32(package.function_template_origins.len() as u32);
+    for (&k, &v) in &package.function_template_origins {
+        w.write_owner_id(k);
+        w.write_owner_id(v);
+    }
+
+    w.enc.write_var_u32(package.pattern_fn_arms.len() as u32);
+    for arm in &package.pattern_fn_arms {
+        w.write_def_id(arm.target);
+        w.write_owner_id(arm.arm);
+        w.write_span(arm.span);
+    }
+
+    w.enc
+        .write_var_u32(package.lexical_call_locals.len() as u32);
+    for (&h, map) in &package.lexical_call_locals {
+        w.write_hir_id(h);
+        w.enc.write_var_u32(map.len() as u32);
+        for (name, &local_h) in map {
+            w.enc.write_str(name);
+            w.write_hir_id(local_h);
+        }
+    }
+
+    // B1. Definitions maps
     let mut defs: Vec<(DefId, OwnerId)> = package
         .raw_definitions()
         .iter()
@@ -2219,39 +1883,7 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         w.enc.write_var_u32(c as u32);
     }
 
-    // 4. Pending semantics & definition attributes
-    w.enc.write_var_u32(package.pending_semantics.len() as u32);
-    for (sp, msg) in &package.pending_semantics {
-        w.write_span(*sp);
-        w.enc.write_str(msg);
-    }
-    w.enc
-        .write_var_u32(package.definition_attributes.len() as u32);
-    for attr in &package.definition_attributes {
-        match attr.target {
-            AttributeTarget::Definition(o) => {
-                w.enc.write_u8(0);
-                w.write_owner_id(o);
-            }
-            AttributeTarget::Member(h) => {
-                w.enc.write_u8(1);
-                w.write_hir_id(h);
-            }
-        }
-        w.write_owner_id(attr.lexical_owner);
-        w.enc.write_str(&attr.expression);
-        w.write_expr(attr.value)?;
-        match &attr.configuration_key {
-            Some(k) => {
-                w.enc.write_bool(true);
-                w.enc.write_str(k);
-            }
-            None => w.enc.write_bool(false),
-        }
-        w.write_span(attr.span);
-    }
-
-    // 5. HirId-keyed maps (deduplicated via Arc tables)
+    // B2. HirId-keyed maps (deduplicated via Arc tables)
     let mut mem_proj: Vec<(HirId, DefId)> = package
         .member_projections
         .iter()
@@ -2309,7 +1941,7 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         w.enc.write_var_u32(idx);
     }
 
-    // 6. Owner/template/locality side tables
+    // B3. Owner/module side tables
     let mut lex_parents: Vec<(OwnerId, OwnerId)> = package
         .lexical_parents
         .iter()
@@ -2335,46 +1967,6 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         w.enc.write_var_u32(idx);
     }
 
-    let mut ft_bodies: Vec<(OwnerId, &FunctionTemplateBody<'_>)> = package
-        .function_template_bodies
-        .iter()
-        .map(|(&o, b)| (o, b))
-        .collect();
-    ft_bodies.sort_by_key(|(o, _)| o.def_id.raw());
-    w.enc.write_var_u32(ft_bodies.len() as u32);
-    for (o, b) in ft_bodies {
-        w.write_owner_id(o);
-        w.write_ft_interface(&b.interface)?;
-        w.write_ft_inputs(&b.ports);
-        match b.supplied {
-            Some(bid) => {
-                w.enc.write_bool(true);
-                w.write_body_id(bid);
-            }
-            None => w.enc.write_bool(false),
-        }
-    }
-
-    let mut ft_apps: Vec<(OwnerId, &FunctionTemplateApplication<'_>)> = package
-        .function_template_applications
-        .iter()
-        .map(|(&o, a)| (o, a))
-        .collect();
-    ft_apps.sort_by_key(|(o, _)| o.def_id.raw());
-    w.enc.write_var_u32(ft_apps.len() as u32);
-    for (o, a) in ft_apps {
-        w.write_owner_id(o);
-        w.write_expr(a.template)?;
-        w.write_ft_clauses(&a.clauses);
-    }
-
-    w.enc
-        .write_var_u32(package.function_template_origins.len() as u32);
-    for (&k, &v) in &package.function_template_origins {
-        w.write_owner_id(k);
-        w.write_owner_id(v);
-    }
-
     let mut staged_params: Vec<(HirId, DefId)> = package
         .staged_parameter_definitions
         .iter()
@@ -2385,43 +1977,6 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
     for (h, d) in staged_params {
         w.write_hir_id(h);
         w.write_def_id(d);
-    }
-
-    w.enc.write_var_u32(package.match_arm_imports.len() as u32);
-    for (&h, &e) in &package.match_arm_imports {
-        w.write_hir_id(h);
-        w.write_expr(e)?;
-    }
-
-    w.enc.write_var_u32(package.quote_fn_arms.len() as u32);
-    for (&o, arm) in &package.quote_fn_arms {
-        w.write_owner_id(o);
-        w.write_expr(arm.template)?;
-        w.write_owner_id(arm.template_owner);
-        w.write_ft_clauses(&arm.clauses);
-        w.write_pattern(arm.pattern)?;
-        w.write_opt_expr(arm.guard)?;
-        w.write_fn_sig(&arm.sig)?;
-        w.write_body_id(arm.body);
-        w.write_span(arm.span);
-    }
-
-    w.enc.write_var_u32(package.pattern_fn_arms.len() as u32);
-    for arm in &package.pattern_fn_arms {
-        w.write_def_id(arm.target);
-        w.write_owner_id(arm.arm);
-        w.write_span(arm.span);
-    }
-
-    w.enc
-        .write_var_u32(package.lexical_call_locals.len() as u32);
-    for (&h, map) in &package.lexical_call_locals {
-        w.write_hir_id(h);
-        w.enc.write_var_u32(map.len() as u32);
-        for (name, &local_h) in map {
-            w.enc.write_str(name);
-            w.write_hir_id(local_h);
-        }
     }
 
     let mut named_impls: Vec<(OwnerId, Symbol)> =
@@ -2495,28 +2050,15 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         w.enc.write_var_u32(m);
     }
 
-    // 7. Split bodies into eager vs cold
-    let mut eager_bodies: Vec<(BodyId, &Body<'_>)> = Vec::new();
-    let mut cold_bodies: Vec<(BodyId, &Body<'_>)> = Vec::new();
-    for (&bid, body) in package.bodies() {
-        if cold_ids.contains(&bid) {
-            cold_bodies.push((bid, body));
-        } else {
-            eager_bodies.push((bid, body));
-        }
-    }
-    eager_bodies.sort_by_key(|(b, _)| (b.hir_id.owner.def_id.raw(), b.hir_id.local_id.raw()));
-    cold_bodies.sort_by_key(|(b, _)| (b.hir_id.owner.def_id.raw(), b.hir_id.local_id.raw()));
-
-    w.enc.write_var_u32(eager_bodies.len() as u32);
-    for (bid, body) in eager_bodies {
-        w.write_body_id(bid);
-        w.write_body(body)?;
-    }
-
-    // Encode cold bodies using the SAME shared symbol table into a separate buffer.
-    let hot_bytes = w.enc.into_bytes();
+    let maps_bytes = w.enc.into_bytes();
     w.enc = Encoder::with_capacity(256 * 1024);
+
+    // -----------------------------------------------------------------------
+    // Cold section: encode ALL bodies lazily using the shared symbol table.
+    // -----------------------------------------------------------------------
+    let mut cold_bodies: Vec<(BodyId, &Body<'_>)> =
+        package.bodies().map(|(&bid, body)| (bid, body)).collect();
+    cold_bodies.sort_by_key(|(b, _)| (b.hir_id.owner.def_id.raw(), b.hir_id.local_id.raw()));
     let mut cold_index: Vec<(BodyId, u32, u32)> = Vec::with_capacity(cold_bodies.len());
     for (bid, body) in cold_bodies {
         let start = w.enc.as_slice().len() as u32;
@@ -2534,20 +2076,29 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         }
     }
 
-    // Assemble final buffer:
-    // [MAGIC][VERSION][source_end_pos][tables][hot_bytes][cold_index][cold_payload]
-    let mut out = Encoder::with_capacity(64 * 1024 + hot_bytes.len() + cold_payload.len());
+    // Assemble final buffer (`FLHB` v2):
+    // [MAGIC][VERSION=2][source_end_pos][symbol_table]
+    // [arena_bytes_len: u32][arena_bytes]
+    // [trait_plan_table][def_pair_list_table][def_list_table][maps_bytes]
+    // [cold_index][cold_payload_len: u32][cold_payload]
+    let mut out = Encoder::with_capacity(
+        64 * 1024 + arena_bytes.len() + maps_bytes.len() + cold_payload.len(),
+    );
     out.write_raw_bytes(&MAGIC);
     out.write_u32(VERSION);
     out.write_u32(source_end_pos);
 
-    // Symbol table
+    // Shared symbol table
     out.write_var_u32(w.sym_list.len() as u32);
     for sym in &w.sym_list {
         out.write_str(sym.as_str());
     }
 
-    // TraitSourcePlan table
+    // Section A: arena-backed items + metadata
+    out.write_u32(arena_bytes.len() as u32);
+    out.write_raw_bytes(&arena_bytes);
+
+    // Section B: deduplicated tables + arena-free maps + cold body index
     out.write_var_u32(trait_plan_list.len() as u32);
     for plan in &trait_plan_list {
         out.write_var_u32(plan.names.len() as u32);
@@ -2590,7 +2141,6 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         }
     }
 
-    // DefPairList table
     out.write_var_u32(w.def_pair_list.len() as u32);
     for pairs in &w.def_pair_list {
         out.write_var_u32(pairs.len() as u32);
@@ -2602,7 +2152,6 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         }
     }
 
-    // DefList table
     out.write_var_u32(w.def_list_list.len() as u32);
     for defs in &w.def_list_list {
         out.write_var_u32(defs.len() as u32);
@@ -2612,10 +2161,8 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         }
     }
 
-    // Hot bytes
-    out.write_raw_bytes(&hot_bytes);
+    out.write_raw_bytes(&maps_bytes);
 
-    // Cold body index + cold payload
     out.write_var_u32(cold_index.len() as u32);
     for (bid, off, len) in cold_index {
         out.write_var_u32(bid.hir_id.owner.def_id.raw());
@@ -2637,9 +2184,6 @@ struct HirReader<'a, 'hir> {
     dec: Decoder<'a>,
     arena: &'hir HirArena,
     symbols: &'a [Symbol],
-    trait_plans: &'a [Arc<TraitSourcePlan>],
-    def_pair_lists: &'a [Arc<[(DefId, DefId)]>],
-    def_lists: &'a [Arc<[DefId]>],
 }
 
 impl<'a, 'hir> HirReader<'a, 'hir> {
@@ -3989,44 +3533,95 @@ pub fn peek_hir_base_source_end_pos(bytes: &[u8]) -> CodecResult<u32> {
     ]))
 }
 
-/// Decode an upstream [`Package`] prefix from a `FLHB` v1 byte buffer directly
-/// into `arena`. Cold opaque runtime bodies stay indexed in [`LazyHirBodies`]
-/// unless `materialize_all_bodies` is `true`.
-pub fn decode_hir_base<'hir>(
-    bytes: Arc<[u8]>,
-    arena: &'hir HirArena,
-    expected_source_end_pos: Option<u32>,
-    materialize_all_bodies: bool,
-) -> CodecResult<Package<'hir>> {
-    let mut dec = Decoder::new(&bytes);
-    let magic = dec.read_raw_bytes(4)?;
-    if magic != MAGIC {
-        return Err(CodecError::InvalidValue("invalid FLHB magic"));
-    }
-    let version = dec.read_u32()?;
-    if version != VERSION {
-        return Err(CodecError::InvalidValue("unsupported FLHB version"));
-    }
-    let source_end_pos = dec.read_u32()?;
-    if let Some(expected) = expected_source_end_pos
-        && source_end_pos != expected
-    {
-        return Err(CodecError::InvalidValue("FLHB source_end_pos mismatch"));
-    }
+struct SectionBDecoded {
+    pending_semantics: Vec<(Span, String)>,
+    function_template_origins: BTreeMap<OwnerId, OwnerId>,
+    pattern_fn_arms: Vec<PatternFnArm>,
+    lexical_call_locals: BTreeMap<HirId, BTreeMap<String, HirId>>,
+    definitions: FxHashMap<DefId, OwnerId>,
+    owner_definitions: FxHashMap<OwnerId, DefId>,
+    clause_definitions: FxHashMap<DefId, usize>,
+    member_projections: FxHashMap<HirId, DefId>,
+    source_origins: FxHashMap<HirId, DefId>,
+    deferred_member_projections: FxHashMap<HirId, Arc<[(DefId, DefId)]>>,
+    trait_sources: FxHashMap<HirId, Arc<TraitSourcePlan>>,
+    member_access: FxHashMap<HirId, Arc<[(DefId, DefId)]>>,
+    lexical_parents: FxHashMap<OwnerId, OwnerId>,
+    derive_visible_strategies: FxHashMap<OwnerId, Arc<[DefId]>>,
+    staged_parameter_definitions: FxHashMap<HirId, DefId>,
+    named_impls: HashMap<OwnerId, Symbol>,
+    named_derives: HashMap<OwnerId, Symbol>,
+    public_owners: HashSet<OwnerId>,
+    owner_modules: HashMap<OwnerId, u32>,
+    module_parents: HashMap<u32, u32>,
+    package_root_modules: HashSet<u32>,
+    pattern_fn_arm_modules: HashMap<HirId, u32>,
+    cold_index: FxHashMap<BodyId, (u32, u32)>,
+    cold_base: usize,
+}
 
-    // 1. Symbol table
-    let sym_len = dec.read_var_u32()? as usize;
-    if sym_len > MAX_COLLECTION_LEN {
-        return Err(CodecError::InvalidValue("FLHB symbol table too large"));
+#[inline]
+fn read_span_raw(dec: &mut Decoder<'_>) -> CodecResult<Span> {
+    if dec.read_bool()? {
+        Ok(DUMMY_SP)
+    } else {
+        let lo = dec.read_u32()?;
+        let hi = dec.read_u32()?;
+        if lo > hi {
+            return Err(CodecError::InvalidValue("inverted HIR span bounds"));
+        }
+        Ok(Span::new(BytePos(lo), BytePos(hi)))
     }
-    let mut symbols_vec = Vec::with_capacity(sym_len);
-    for _ in 0..sym_len {
-        let s = dec.read_str()?;
-        symbols_vec.push(Symbol::intern(s));
-    }
-    let symbols: Arc<[Symbol]> = symbols_vec.into();
+}
 
-    // 2. TraitSourcePlan table
+#[inline]
+fn read_len_raw(dec: &mut Decoder<'_>, what: &'static str) -> CodecResult<usize> {
+    let n = dec.read_var_u32()? as usize;
+    if n > MAX_COLLECTION_LEN {
+        return Err(CodecError::InvalidValue(what));
+    }
+    Ok(n)
+}
+
+#[inline]
+fn read_def_id_raw(dec: &mut Decoder<'_>) -> CodecResult<DefId> {
+    Ok(DefId::new(dec.read_var_u32()?, dec.read_var_u32()?))
+}
+
+#[inline]
+fn read_owner_id_raw(dec: &mut Decoder<'_>) -> CodecResult<OwnerId> {
+    Ok(OwnerId::new(LocalDefId::new(dec.read_var_u32()?)))
+}
+
+#[inline]
+fn read_hir_id_raw(dec: &mut Decoder<'_>) -> CodecResult<HirId> {
+    let owner = read_owner_id_raw(dec)?;
+    let local = ItemLocalId::new(dec.read_var_u32()?);
+    Ok(HirId::new(owner, local))
+}
+
+#[inline]
+fn read_body_id_raw(dec: &mut Decoder<'_>) -> CodecResult<BodyId> {
+    Ok(BodyId::new(read_hir_id_raw(dec)?))
+}
+
+#[inline]
+fn read_sym_raw(dec: &mut Decoder<'_>, symbols: &[Symbol]) -> CodecResult<Symbol> {
+    let idx = dec.read_var_u32()? as usize;
+    symbols
+        .get(idx)
+        .copied()
+        .ok_or(CodecError::InvalidValue("symbol index out of bounds"))
+}
+
+fn decode_section_b(
+    slice: &[u8],
+    total_bytes_len: usize,
+    symbols: &[Symbol],
+) -> CodecResult<SectionBDecoded> {
+    let mut dec = Decoder::new(slice);
+
+    // 1. TraitSourcePlan table
     let tp_len = dec.read_var_u32()? as usize;
     if tp_len > MAX_COLLECTION_LEN {
         return Err(CodecError::InvalidValue("FLHB trait plan table too large"));
@@ -4084,7 +3679,7 @@ pub fn decode_hir_base<'hir>(
         }));
     }
 
-    // 3. DefPairList table
+    // 2. DefPairList table
     let dpl_len = dec.read_var_u32()? as usize;
     if dpl_len > MAX_COLLECTION_LEN {
         return Err(CodecError::InvalidValue("FLHB def pair table too large"));
@@ -4101,7 +3696,7 @@ pub fn decode_hir_base<'hir>(
         def_pair_lists.push(list.into());
     }
 
-    // 4. DefList table
+    // 3. DefList table
     let dl_len = dec.read_var_u32()? as usize;
     if dl_len > MAX_COLLECTION_LEN {
         return Err(CodecError::InvalidValue("FLHB def list table too large"));
@@ -4116,311 +3711,191 @@ pub fn decode_hir_base<'hir>(
         def_lists.push(list.into());
     }
 
-    let mut r = HirReader {
-        dec,
-        arena,
-        symbols: &symbols,
-        trait_plans: &trait_plans,
-        def_pair_lists: &def_pair_lists,
-        def_lists: &def_lists,
-    };
-
-    // 5. Owners
-    let owners_len = r.read_len("owners")?;
-    let mut owners: IndexVec<LocalDefId, Option<OwnerInfo<'hir>>> = IndexVec::new();
-    for _ in 0..owners_len {
-        if r.dec.read_bool()? {
-            owners.push(Some(r.read_owner_info()?));
-        } else {
-            owners.push(None);
-        }
-    }
-
-    let root_mod = r.read_owner_id()?;
-    let next_definition_index = r.dec.read_var_u32()?;
-
-    let defs_len = r.read_len("definitions")?;
-    let mut definitions = FxHashMap::with_capacity_and_hasher(defs_len, Default::default());
-    for _ in 0..defs_len {
-        definitions.insert(r.read_def_id()?, r.read_owner_id()?);
-    }
-
-    let odefs_len = r.read_len("owner_definitions")?;
-    let mut owner_definitions = FxHashMap::with_capacity_and_hasher(odefs_len, Default::default());
-    for _ in 0..odefs_len {
-        owner_definitions.insert(r.read_owner_id()?, r.read_def_id()?);
-    }
-
-    let cdefs_len = r.read_len("clause_definitions")?;
-    let mut clause_definitions = FxHashMap::with_capacity_and_hasher(cdefs_len, Default::default());
-    for _ in 0..cdefs_len {
-        clause_definitions.insert(r.read_def_id()?, r.dec.read_var_u32()? as usize);
-    }
-
-    let ps_len = r.read_len("pending_semantics")?;
+    // 4. Arena-free metadata and maps
+    let ps_len = read_len_raw(&mut dec, "pending_semantics")?;
     let mut pending_semantics = Vec::with_capacity(ps_len);
     for _ in 0..ps_len {
-        pending_semantics.push((r.read_span()?, r.dec.read_string()?));
+        pending_semantics.push((read_span_raw(&mut dec)?, dec.read_string()?));
     }
 
-    let da_len = r.read_len("definition_attributes")?;
-    let mut definition_attributes = Vec::with_capacity(da_len);
-    for _ in 0..da_len {
-        let target = match r.dec.read_u8()? {
-            0 => AttributeTarget::Definition(r.read_owner_id()?),
-            1 => AttributeTarget::Member(r.read_hir_id()?),
-            tag => return Err(CodecError::InvalidTag("AttributeTarget", u32::from(tag))),
-        };
-        let lexical_owner = r.read_owner_id()?;
-        let expression = r.dec.read_string()?;
-        let value = r.read_expr_alloc()?;
-        let configuration_key = if r.dec.read_bool()? {
-            Some(r.dec.read_string()?)
-        } else {
-            None
-        };
-        let span = r.read_span()?;
-        definition_attributes.push(DeferredDefinitionAttribute {
-            target,
-            lexical_owner,
-            expression,
-            value,
-            configuration_key,
-            span,
+    let fto_len = read_len_raw(&mut dec, "function_template_origins")?;
+    let mut function_template_origins = BTreeMap::new();
+    for _ in 0..fto_len {
+        function_template_origins
+            .insert(read_owner_id_raw(&mut dec)?, read_owner_id_raw(&mut dec)?);
+    }
+
+    let pfa_len = read_len_raw(&mut dec, "pattern_fn_arms")?;
+    let mut pattern_fn_arms = Vec::with_capacity(pfa_len);
+    for _ in 0..pfa_len {
+        pattern_fn_arms.push(PatternFnArm {
+            target: read_def_id_raw(&mut dec)?,
+            arm: read_owner_id_raw(&mut dec)?,
+            span: read_span_raw(&mut dec)?,
         });
     }
 
-    let mp_len = r.read_len("member_projections")?;
+    let lcl_len = read_len_raw(&mut dec, "lexical_call_locals")?;
+    let mut lexical_call_locals = BTreeMap::new();
+    for _ in 0..lcl_len {
+        let h = read_hir_id_raw(&mut dec)?;
+        let mlen = read_len_raw(&mut dec, "lexical_call_locals entries")?;
+        let mut inner = BTreeMap::new();
+        for _ in 0..mlen {
+            inner.insert(dec.read_string()?, read_hir_id_raw(&mut dec)?);
+        }
+        lexical_call_locals.insert(h, inner);
+    }
+
+    let defs_len = read_len_raw(&mut dec, "definitions")?;
+    let mut definitions = FxHashMap::with_capacity_and_hasher(defs_len, Default::default());
+    for _ in 0..defs_len {
+        definitions.insert(read_def_id_raw(&mut dec)?, read_owner_id_raw(&mut dec)?);
+    }
+
+    let odefs_len = read_len_raw(&mut dec, "owner_definitions")?;
+    let mut owner_definitions = FxHashMap::with_capacity_and_hasher(odefs_len, Default::default());
+    for _ in 0..odefs_len {
+        owner_definitions.insert(read_owner_id_raw(&mut dec)?, read_def_id_raw(&mut dec)?);
+    }
+
+    let cdefs_len = read_len_raw(&mut dec, "clause_definitions")?;
+    let mut clause_definitions = FxHashMap::with_capacity_and_hasher(cdefs_len, Default::default());
+    for _ in 0..cdefs_len {
+        clause_definitions.insert(read_def_id_raw(&mut dec)?, dec.read_var_u32()? as usize);
+    }
+
+    let mp_len = read_len_raw(&mut dec, "member_projections")?;
     let mut member_projections = FxHashMap::with_capacity_and_hasher(mp_len, Default::default());
     for _ in 0..mp_len {
-        member_projections.insert(r.read_hir_id()?, r.read_def_id()?);
+        member_projections.insert(read_hir_id_raw(&mut dec)?, read_def_id_raw(&mut dec)?);
     }
 
-    let so_len = r.read_len("source_origins")?;
+    let so_len = read_len_raw(&mut dec, "source_origins")?;
     let mut source_origins = FxHashMap::with_capacity_and_hasher(so_len, Default::default());
     for _ in 0..so_len {
-        source_origins.insert(r.read_hir_id()?, r.read_def_id()?);
+        source_origins.insert(read_hir_id_raw(&mut dec)?, read_def_id_raw(&mut dec)?);
     }
 
-    let dmp_len = r.read_len("deferred_member_projections")?;
+    let dmp_len = read_len_raw(&mut dec, "deferred_member_projections")?;
     let mut deferred_member_projections =
         FxHashMap::with_capacity_and_hasher(dmp_len, Default::default());
     for _ in 0..dmp_len {
-        let h = r.read_hir_id()?;
-        let idx = r.dec.read_var_u32()? as usize;
-        let arc = r
-            .def_pair_lists
+        let h = read_hir_id_raw(&mut dec)?;
+        let idx = dec.read_var_u32()? as usize;
+        let arc = def_pair_lists
             .get(idx)
             .ok_or(CodecError::InvalidValue("def_pair_list OOB"))?;
         deferred_member_projections.insert(h, Arc::clone(arc));
     }
 
-    let ts_len = r.read_len("trait_sources")?;
+    let ts_len = read_len_raw(&mut dec, "trait_sources")?;
     let mut trait_sources = FxHashMap::with_capacity_and_hasher(ts_len, Default::default());
     for _ in 0..ts_len {
-        let h = r.read_hir_id()?;
-        let idx = r.dec.read_var_u32()? as usize;
-        let arc = r
-            .trait_plans
+        let h = read_hir_id_raw(&mut dec)?;
+        let idx = dec.read_var_u32()? as usize;
+        let arc = trait_plans
             .get(idx)
             .ok_or(CodecError::InvalidValue("trait_plan OOB"))?;
         trait_sources.insert(h, Arc::clone(arc));
     }
 
-    let ma_len = r.read_len("member_access")?;
+    let ma_len = read_len_raw(&mut dec, "member_access")?;
     let mut member_access = FxHashMap::with_capacity_and_hasher(ma_len, Default::default());
     for _ in 0..ma_len {
-        let h = r.read_hir_id()?;
-        let idx = r.dec.read_var_u32()? as usize;
-        let arc = r
-            .def_pair_lists
+        let h = read_hir_id_raw(&mut dec)?;
+        let idx = dec.read_var_u32()? as usize;
+        let arc = def_pair_lists
             .get(idx)
             .ok_or(CodecError::InvalidValue("member_access def_pair_list OOB"))?;
         member_access.insert(h, Arc::clone(arc));
     }
 
-    let lp_len = r.read_len("lexical_parents")?;
+    let lp_len = read_len_raw(&mut dec, "lexical_parents")?;
     let mut lexical_parents = FxHashMap::with_capacity_and_hasher(lp_len, Default::default());
     for _ in 0..lp_len {
-        lexical_parents.insert(r.read_owner_id()?, r.read_owner_id()?);
+        lexical_parents.insert(read_owner_id_raw(&mut dec)?, read_owner_id_raw(&mut dec)?);
     }
 
-    let dvs_len = r.read_len("derive_visible_strategies")?;
+    let dvs_len = read_len_raw(&mut dec, "derive_visible_strategies")?;
     let mut derive_visible_strategies =
         FxHashMap::with_capacity_and_hasher(dvs_len, Default::default());
     for _ in 0..dvs_len {
-        let o = r.read_owner_id()?;
-        let idx = r.dec.read_var_u32()? as usize;
-        let arc = r
-            .def_lists
+        let o = read_owner_id_raw(&mut dec)?;
+        let idx = dec.read_var_u32()? as usize;
+        let arc = def_lists
             .get(idx)
             .ok_or(CodecError::InvalidValue("def_list OOB"))?;
         derive_visible_strategies.insert(o, Arc::clone(arc));
     }
 
-    let ftb_len = r.read_len("function_template_bodies")?;
-    let mut function_template_bodies =
-        FxHashMap::with_capacity_and_hasher(ftb_len, Default::default());
-    for _ in 0..ftb_len {
-        let o = r.read_owner_id()?;
-        let interface = r.read_ft_interface()?;
-        let ports = r.read_ft_inputs()?;
-        let supplied = if r.dec.read_bool()? {
-            Some(r.read_body_id()?)
-        } else {
-            None
-        };
-        function_template_bodies.insert(
-            o,
-            FunctionTemplateBody {
-                interface,
-                ports,
-                supplied,
-            },
-        );
-    }
-
-    let fta_len = r.read_len("function_template_applications")?;
-    let mut function_template_applications =
-        FxHashMap::with_capacity_and_hasher(fta_len, Default::default());
-    for _ in 0..fta_len {
-        let o = r.read_owner_id()?;
-        let template = r.read_expr_alloc()?;
-        let clauses = r.read_ft_clauses()?;
-        function_template_applications.insert(o, FunctionTemplateApplication { template, clauses });
-    }
-
-    let fto_len = r.read_len("function_template_origins")?;
-    let mut function_template_origins = BTreeMap::new();
-    for _ in 0..fto_len {
-        function_template_origins.insert(r.read_owner_id()?, r.read_owner_id()?);
-    }
-
-    let sp_len = r.read_len("staged_parameter_definitions")?;
+    let sp_len = read_len_raw(&mut dec, "staged_parameter_definitions")?;
     let mut staged_parameter_definitions =
         FxHashMap::with_capacity_and_hasher(sp_len, Default::default());
     for _ in 0..sp_len {
-        staged_parameter_definitions.insert(r.read_hir_id()?, r.read_def_id()?);
+        staged_parameter_definitions.insert(read_hir_id_raw(&mut dec)?, read_def_id_raw(&mut dec)?);
     }
 
-    let mai_len = r.read_len("match_arm_imports")?;
-    let mut match_arm_imports = BTreeMap::new();
-    for _ in 0..mai_len {
-        match_arm_imports.insert(r.read_hir_id()?, r.read_expr_alloc()?);
-    }
-
-    let qfa_len = r.read_len("quote_fn_arms")?;
-    let mut quote_fn_arms = BTreeMap::new();
-    for _ in 0..qfa_len {
-        let o = r.read_owner_id()?;
-        let template = r.read_expr_alloc()?;
-        let template_owner = r.read_owner_id()?;
-        let clauses = r.read_ft_clauses()?;
-        let pattern = r.read_pattern_alloc()?;
-        let guard = r.read_opt_expr_alloc()?;
-        let sig = r.read_fn_sig()?;
-        let body = r.read_body_id()?;
-        let span = r.read_span()?;
-        quote_fn_arms.insert(
-            o,
-            QuoteFnArm {
-                template,
-                template_owner,
-                clauses,
-                pattern,
-                guard,
-                sig,
-                body,
-                span,
-            },
+    let ni_len = read_len_raw(&mut dec, "named_impls")?;
+    let mut named_impls = HashMap::with_capacity(ni_len);
+    for _ in 0..ni_len {
+        named_impls.insert(
+            read_owner_id_raw(&mut dec)?,
+            read_sym_raw(&mut dec, symbols)?,
         );
     }
 
-    let pfa_len = r.read_len("pattern_fn_arms")?;
-    let mut pattern_fn_arms = Vec::with_capacity(pfa_len);
-    for _ in 0..pfa_len {
-        pattern_fn_arms.push(PatternFnArm {
-            target: r.read_def_id()?,
-            arm: r.read_owner_id()?,
-            span: r.read_span()?,
-        });
-    }
-
-    let lcl_len = r.read_len("lexical_call_locals")?;
-    let mut lexical_call_locals = BTreeMap::new();
-    for _ in 0..lcl_len {
-        let h = r.read_hir_id()?;
-        let mlen = r.read_len("lexical_call_locals entries")?;
-        let mut inner = BTreeMap::new();
-        for _ in 0..mlen {
-            inner.insert(r.dec.read_string()?, r.read_hir_id()?);
-        }
-        lexical_call_locals.insert(h, inner);
-    }
-
-    let ni_len = r.read_len("named_impls")?;
-    let mut named_impls = HashMap::with_capacity(ni_len);
-    for _ in 0..ni_len {
-        named_impls.insert(r.read_owner_id()?, r.read_sym()?);
-    }
-
-    let nd_len = r.read_len("named_derives")?;
+    let nd_len = read_len_raw(&mut dec, "named_derives")?;
     let mut named_derives = HashMap::with_capacity(nd_len);
     for _ in 0..nd_len {
-        named_derives.insert(r.read_owner_id()?, r.read_sym()?);
+        named_derives.insert(
+            read_owner_id_raw(&mut dec)?,
+            read_sym_raw(&mut dec, symbols)?,
+        );
     }
 
-    let po_len = r.read_len("public_owners")?;
+    let po_len = read_len_raw(&mut dec, "public_owners")?;
     let mut public_owners = HashSet::with_capacity(po_len);
     for _ in 0..po_len {
-        public_owners.insert(r.read_owner_id()?);
+        public_owners.insert(read_owner_id_raw(&mut dec)?);
     }
 
-    let om_len = r.read_len("owner_modules")?;
+    let om_len = read_len_raw(&mut dec, "owner_modules")?;
     let mut owner_modules = HashMap::with_capacity(om_len);
     for _ in 0..om_len {
-        owner_modules.insert(r.read_owner_id()?, r.dec.read_var_u32()?);
+        owner_modules.insert(read_owner_id_raw(&mut dec)?, dec.read_var_u32()?);
     }
 
-    let mpar_len = r.read_len("module_parents")?;
+    let mpar_len = read_len_raw(&mut dec, "module_parents")?;
     let mut module_parents = HashMap::with_capacity(mpar_len);
     for _ in 0..mpar_len {
-        module_parents.insert(r.dec.read_var_u32()?, r.dec.read_var_u32()?);
+        module_parents.insert(dec.read_var_u32()?, dec.read_var_u32()?);
     }
 
-    let prm_len = r.read_len("package_root_modules")?;
+    let prm_len = read_len_raw(&mut dec, "package_root_modules")?;
     let mut package_root_modules = HashSet::with_capacity(prm_len);
     for _ in 0..prm_len {
-        package_root_modules.insert(r.dec.read_var_u32()?);
+        package_root_modules.insert(dec.read_var_u32()?);
     }
 
-    let pfam_len = r.read_len("pattern_fn_arm_modules")?;
+    let pfam_len = read_len_raw(&mut dec, "pattern_fn_arm_modules")?;
     let mut pattern_fn_arm_modules = HashMap::with_capacity(pfam_len);
     for _ in 0..pfam_len {
-        pattern_fn_arm_modules.insert(r.read_hir_id()?, r.dec.read_var_u32()?);
+        pattern_fn_arm_modules.insert(read_hir_id_raw(&mut dec)?, dec.read_var_u32()?);
     }
 
-    // 6. Eager bodies
-    let eager_len = r.read_len("eager_bodies")?;
-    let mut bodies = FxHashMap::with_capacity_and_hasher(eager_len, Default::default());
-    for _ in 0..eager_len {
-        let bid = r.read_body_id()?;
-        let body = r.read_body()?;
-        bodies.insert(bid, body);
-    }
-
-    // 7. Cold body index + bounds validation
-    let cold_count = r.read_len("cold_bodies")?;
+    // 5. Cold body index + bounds validation
+    let cold_count = read_len_raw(&mut dec, "cold_bodies")?;
     let mut cold_index = FxHashMap::with_capacity_and_hasher(cold_count, Default::default());
     for _ in 0..cold_count {
-        let bid = r.read_body_id()?;
-        let off = r.dec.read_var_u32()?;
-        let len = r.dec.read_var_u32()?;
+        let bid = read_body_id_raw(&mut dec)?;
+        let off = dec.read_var_u32()?;
+        let len = dec.read_var_u32()?;
         cold_index.insert(bid, (off, len));
     }
-    let cold_payload_len = r.dec.read_u32()? as usize;
-    let cold_base = bytes.len() - r.dec.remaining();
-    if r.dec.remaining() != cold_payload_len {
+    let cold_payload_len = dec.read_u32()? as usize;
+    let cold_base = total_bytes_len - dec.remaining();
+    if dec.remaining() != cold_payload_len {
         return Err(CodecError::InvalidValue(
             "FLHB cold payload length mismatch",
         ));
@@ -4436,48 +3911,22 @@ pub fn decode_hir_base<'hir>(
         }
     }
 
-    // Drop `r` so `bytes` and `symbols` can move into `LazyHirBodies`.
-    drop(r);
-
-    let lazy_bodies = if cold_index.is_empty() {
-        None
-    } else {
-        Some(Rc::new(LazyHirBodies {
-            arena,
-            bytes,
-            symbols,
-            cold_base,
-            index: cold_index,
-            decoded: RefCell::new(FxHashMap::default()),
-        }))
-    };
-
-    let mut pkg = Package::from_decoded_parts(
-        owners,
-        bodies,
-        lazy_bodies,
-        root_mod,
+    Ok(SectionBDecoded {
         pending_semantics,
-        definition_attributes,
+        function_template_origins,
+        pattern_fn_arms,
+        lexical_call_locals,
+        definitions,
+        owner_definitions,
+        clause_definitions,
         member_projections,
         source_origins,
         deferred_member_projections,
         trait_sources,
         member_access,
-        definitions,
-        owner_definitions,
-        clause_definitions,
-        next_definition_index,
         lexical_parents,
         derive_visible_strategies,
-        function_template_bodies,
-        function_template_applications,
-        function_template_origins,
         staged_parameter_definitions,
-        match_arm_imports,
-        quote_fn_arms,
-        pattern_fn_arms,
-        lexical_call_locals,
         named_impls,
         named_derives,
         public_owners,
@@ -4485,6 +3934,263 @@ pub fn decode_hir_base<'hir>(
         module_parents,
         package_root_modules,
         pattern_fn_arm_modules,
+        cold_index,
+        cold_base,
+    })
+}
+
+/// Decode an upstream [`Package`] prefix from a `FLHB` v2 byte buffer directly
+/// into `arena`. Section A (arena-backed owners/metadata) and Section B
+/// (arena-free tables/maps/cold index) are decoded in parallel. All upstream
+/// bodies remain indexed in [`LazyHirBodies`] until queried via
+/// [`Package::body`], unless `materialize_all_bodies` is `true`.
+pub fn decode_hir_base<'hir>(
+    bytes: Arc<[u8]>,
+    arena: &'hir HirArena,
+    expected_source_end_pos: Option<u32>,
+    materialize_all_bodies: bool,
+) -> CodecResult<Package<'hir>> {
+    let mut dec = Decoder::new(&bytes);
+    let magic = dec.read_raw_bytes(4)?;
+    if magic != MAGIC {
+        return Err(CodecError::InvalidValue("invalid FLHB magic"));
+    }
+    let version = dec.read_u32()?;
+    if version != VERSION {
+        return Err(CodecError::InvalidValue("unsupported FLHB version"));
+    }
+    let source_end_pos = dec.read_u32()?;
+    if let Some(expected) = expected_source_end_pos
+        && source_end_pos != expected
+    {
+        return Err(CodecError::InvalidValue("FLHB source_end_pos mismatch"));
+    }
+
+    // 1. Shared symbol table
+    let sym_len = dec.read_var_u32()? as usize;
+    if sym_len > MAX_COLLECTION_LEN {
+        return Err(CodecError::InvalidValue("FLHB symbol table too large"));
+    }
+    let mut symbols_vec = Vec::with_capacity(sym_len);
+    for _ in 0..sym_len {
+        let s = dec.read_str()?;
+        symbols_vec.push(Symbol::intern(s));
+    }
+    let symbols: Arc<[Symbol]> = symbols_vec.into();
+
+    // 2. Split Section A (arena-backed) and Section B (arena-free) byte slices
+    let arena_len = dec.read_u32()? as usize;
+    let arena_slice = dec.read_raw_bytes(arena_len)?;
+    let sec_b_offset = bytes.len() - dec.remaining();
+    let sec_b_slice = &bytes[sec_b_offset..];
+    let total_bytes_len = bytes.len();
+
+    let run_section_a = |slice: &[u8], syms: &[Symbol]| -> CodecResult<_> {
+        let mut r = HirReader {
+            dec: Decoder::new(slice),
+            arena,
+            symbols: syms,
+        };
+
+        let owners_len = r.read_len("owners")?;
+        let mut owners: IndexVec<LocalDefId, Option<OwnerInfo<'hir>>> =
+            IndexVec::with_capacity(owners_len);
+        for _ in 0..owners_len {
+            if r.dec.read_bool()? {
+                owners.push(Some(r.read_owner_info()?));
+            } else {
+                owners.push(None);
+            }
+        }
+        let root_mod = r.read_owner_id()?;
+        let next_definition_index = r.dec.read_var_u32()?;
+
+        let da_len = r.read_len("definition_attributes")?;
+        let mut definition_attributes = Vec::with_capacity(da_len);
+        for _ in 0..da_len {
+            let target = match r.dec.read_u8()? {
+                0 => AttributeTarget::Definition(r.read_owner_id()?),
+                1 => AttributeTarget::Member(r.read_hir_id()?),
+                tag => return Err(CodecError::InvalidTag("AttributeTarget", u32::from(tag))),
+            };
+            let lexical_owner = r.read_owner_id()?;
+            let expression = r.dec.read_string()?;
+            let value = r.read_expr_alloc()?;
+            let configuration_key = if r.dec.read_bool()? {
+                Some(r.dec.read_string()?)
+            } else {
+                None
+            };
+            let span = r.read_span()?;
+            definition_attributes.push(DeferredDefinitionAttribute {
+                target,
+                lexical_owner,
+                expression,
+                value,
+                configuration_key,
+                span,
+            });
+        }
+
+        let ftb_len = r.read_len("function_template_bodies")?;
+        let mut function_template_bodies =
+            FxHashMap::with_capacity_and_hasher(ftb_len, Default::default());
+        for _ in 0..ftb_len {
+            let o = r.read_owner_id()?;
+            let interface = r.read_ft_interface()?;
+            let ports = r.read_ft_inputs()?;
+            let supplied = if r.dec.read_bool()? {
+                Some(r.read_body_id()?)
+            } else {
+                None
+            };
+            function_template_bodies.insert(
+                o,
+                FunctionTemplateBody {
+                    interface,
+                    ports,
+                    supplied,
+                },
+            );
+        }
+
+        let fta_len = r.read_len("function_template_applications")?;
+        let mut function_template_applications =
+            FxHashMap::with_capacity_and_hasher(fta_len, Default::default());
+        for _ in 0..fta_len {
+            let o = r.read_owner_id()?;
+            let template = r.read_expr_alloc()?;
+            let clauses = r.read_ft_clauses()?;
+            function_template_applications
+                .insert(o, FunctionTemplateApplication { template, clauses });
+        }
+
+        let mai_len = r.read_len("match_arm_imports")?;
+        let mut match_arm_imports = BTreeMap::new();
+        for _ in 0..mai_len {
+            match_arm_imports.insert(r.read_hir_id()?, r.read_expr_alloc()?);
+        }
+
+        let qfa_len = r.read_len("quote_fn_arms")?;
+        let mut quote_fn_arms = BTreeMap::new();
+        for _ in 0..qfa_len {
+            let o = r.read_owner_id()?;
+            let template = r.read_expr_alloc()?;
+            let template_owner = r.read_owner_id()?;
+            let clauses = r.read_ft_clauses()?;
+            let pattern = r.read_pattern_alloc()?;
+            let guard = r.read_opt_expr_alloc()?;
+            let sig = r.read_fn_sig()?;
+            let body = r.read_body_id()?;
+            let span = r.read_span()?;
+            quote_fn_arms.insert(
+                o,
+                QuoteFnArm {
+                    template,
+                    template_owner,
+                    clauses,
+                    pattern,
+                    guard,
+                    sig,
+                    body,
+                    span,
+                },
+            );
+        }
+
+        if r.dec.remaining() != 0 {
+            return Err(CodecError::InvalidValue(
+                "FLHB trailing arena section bytes",
+            ));
+        }
+
+        Ok((
+            owners,
+            root_mod,
+            next_definition_index,
+            definition_attributes,
+            function_template_bodies,
+            function_template_applications,
+            match_arm_imports,
+            quote_fn_arms,
+        ))
+    };
+
+    let (sec_a_res, sec_b_res) = if sec_b_slice.len() >= PARALLEL_DECODE_MIN_BYTES {
+        let syms_ref: &[Symbol] = &symbols;
+        std::thread::scope(|scope| {
+            let b_handle =
+                scope.spawn(move || decode_section_b(sec_b_slice, total_bytes_len, syms_ref));
+            let a_res = run_section_a(arena_slice, syms_ref);
+            let b_res = b_handle
+                .join()
+                .map_err(|_| CodecError::InvalidValue("FLHB parallel decode thread panicked"))?;
+            Ok::<_, CodecError>((a_res, b_res))
+        })?
+    } else {
+        let a_res = run_section_a(arena_slice, &symbols);
+        let b_res = decode_section_b(sec_b_slice, total_bytes_len, &symbols);
+        (a_res, b_res)
+    };
+
+    let (
+        owners,
+        root_mod,
+        next_definition_index,
+        definition_attributes,
+        function_template_bodies,
+        function_template_applications,
+        match_arm_imports,
+        quote_fn_arms,
+    ) = sec_a_res?;
+    let sec_b = sec_b_res?;
+
+    let lazy_bodies = if sec_b.cold_index.is_empty() {
+        None
+    } else {
+        Some(Rc::new(LazyHirBodies {
+            arena,
+            bytes,
+            symbols,
+            cold_base: sec_b.cold_base,
+            index: sec_b.cold_index,
+            decoded: RefCell::new(FxHashMap::default()),
+        }))
+    };
+
+    let mut pkg = Package::from_decoded_parts(
+        owners,
+        FxHashMap::default(),
+        lazy_bodies,
+        root_mod,
+        sec_b.pending_semantics,
+        definition_attributes,
+        sec_b.member_projections,
+        sec_b.source_origins,
+        sec_b.deferred_member_projections,
+        sec_b.trait_sources,
+        sec_b.member_access,
+        sec_b.definitions,
+        sec_b.owner_definitions,
+        sec_b.clause_definitions,
+        next_definition_index,
+        sec_b.lexical_parents,
+        sec_b.derive_visible_strategies,
+        function_template_bodies,
+        function_template_applications,
+        sec_b.function_template_origins,
+        sec_b.staged_parameter_definitions,
+        match_arm_imports,
+        quote_fn_arms,
+        sec_b.pattern_fn_arms,
+        sec_b.lexical_call_locals,
+        sec_b.named_impls,
+        sec_b.named_derives,
+        sec_b.public_owners,
+        sec_b.owner_modules,
+        sec_b.module_parents,
+        sec_b.package_root_modules,
+        sec_b.pattern_fn_arm_modules,
     );
     if materialize_all_bodies {
         pkg.materialize_lazy_bodies();
@@ -4598,7 +4304,7 @@ mod tests {
         let encoded = encode_hir_base(&pkg, 100).expect("encode");
         assert_eq!(peek_hir_base_source_end_pos(&encoded).unwrap(), 100);
 
-        // Decode lazily into a fresh arena: ct_body is eager, rt_body is lazy.
+        // Decode lazily into a fresh arena: all bodies are lazy and decode on demand.
         let arena2 = HirArena::new();
         let bytes: Arc<[u8]> = encoded.clone().into();
         let mut lazy_pkg =

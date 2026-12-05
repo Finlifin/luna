@@ -82,6 +82,21 @@ pub(super) fn validate_runtime_promises_incremental(
         .map_err(diagnostic)
 }
 
+pub(super) fn validate_runtime_promises_incremental_with_catalog<'a>(
+    package: &'a n::Package,
+    identities: &Protocols,
+    verified: &crate::verification::flow::VerifiedUpstream,
+    catalog: &'a crate::materialization::BorrowedCatalog<'a>,
+) -> Result<(), Error> {
+    purity::validate_runtime_promises_incremental_with_catalog(
+        package,
+        &protocols(identities),
+        verified,
+        catalog,
+    )
+    .map_err(diagnostic)
+}
+
 pub(super) fn validate_defaults(
     package: &n::Package,
     obligations: &[StableObservation],

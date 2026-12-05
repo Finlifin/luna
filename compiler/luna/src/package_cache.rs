@@ -22,7 +22,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const MAX_CODEC_BYTES: usize = 256 * 1024 * 1024;
 
@@ -38,7 +38,7 @@ const PARSED_PKG_KEY_DOMAIN_V2: &[u8] = b"flurry-parsed-pkg-v2";
 
 const PARSED_PKG_CODEC_VERSION: u32 = 1;
 
-const VERIFIED_UPSTREAM_CODEC_VERSION: u32 = 1;
+const VERIFIED_UPSTREAM_CODEC_VERSION: u32 = 2;
 
 const VERIFIED_CHECK_CODEC_VERSION: u32 = 1;
 
@@ -607,6 +607,208 @@ pub fn resolve_jobs(explicit: Option<usize>) -> usize {
         .clamp(1, 64)
 }
 
+struct ActivePoolJob {
+    generation: u64,
+    trampoline: fn(*const ()),
+    data: *const (),
+    target_helpers: usize,
+    claimed_helpers: usize,
+    remaining_helpers: usize,
+}
+
+// SAFETY: `data` points to a `Sync` closure reference on the calling thread's
+// stack, and `ScopedWorkerPool::run` blocks on `done_cvar` until every helper
+// has finished executing `trampoline(data)` (even if the caller or a helper
+// panics).
+unsafe impl Send for ActivePoolJob {}
+
+struct PoolState {
+    generation: u64,
+    active: Option<ActivePoolJob>,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+struct ScopedWorkerPool {
+    dispatch_lock: Mutex<()>,
+    spawned: Mutex<usize>,
+    shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
+}
+
+thread_local! {
+    static IN_SCOPED_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl ScopedWorkerPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ScopedWorkerPool> = OnceLock::new();
+        POOL.get_or_init(|| Self {
+            dispatch_lock: Mutex::new(()),
+            spawned: Mutex::new(0),
+            shared: Arc::new((
+                Mutex::new(PoolState {
+                    generation: 0,
+                    active: None,
+                    panic: None,
+                }),
+                Condvar::new(),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    fn ensure_workers(&self, needed: usize) -> usize {
+        let mut spawned = self
+            .spawned
+            .lock()
+            .expect("worker pool spawn lock poisoned");
+        while *spawned < needed {
+            let shared = Arc::clone(&self.shared);
+            let builder = std::thread::Builder::new().stack_size(WORKER_STACK_BYTES);
+            let Ok(_) = builder.spawn(move || {
+                IN_SCOPED_POOL_WORKER.with(|flag| flag.set(true));
+                let (state_lock, work_cvar, done_cvar) = &*shared;
+                let mut last_gen = 0u64;
+                loop {
+                    let (trampoline, data, job_gen) = {
+                        let mut guard = state_lock.lock().expect("worker pool state poisoned");
+                        loop {
+                            if let Some(job) = guard.active.as_mut()
+                                && job.generation != last_gen
+                                && job.claimed_helpers < job.target_helpers
+                            {
+                                job.claimed_helpers += 1;
+                                break (job.trampoline, job.data, job.generation);
+                            }
+                            guard = work_cvar
+                                .wait(guard)
+                                .expect("worker pool work_cvar poisoned");
+                        }
+                    };
+                    last_gen = job_gen;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        trampoline(data);
+                    }));
+                    let mut guard = state_lock.lock().expect("worker pool state poisoned");
+                    if let Err(payload) = result
+                        && guard.panic.is_none()
+                    {
+                        guard.panic = Some(payload);
+                    }
+                    if let Some(job) = guard.active.as_mut() {
+                        job.remaining_helpers -= 1;
+                        if job.remaining_helpers == 0 {
+                            done_cvar.notify_one();
+                        }
+                    }
+                }
+            }) else {
+                break;
+            };
+            *spawned += 1;
+        }
+        *spawned
+    }
+
+    /// Try to run `f` across `worker_count` threads (the calling thread plus
+    /// `worker_count - 1` persistent helper threads). Returns `false` if this
+    /// call is re-entrant or another thread is already dispatching on the pool,
+    /// allowing the caller to fall back cleanly to `std::thread::scope`.
+    fn try_run<F: Fn() + Sync>(&self, worker_count: usize, f: &F) -> bool {
+        if IN_SCOPED_POOL_WORKER.with(|flag| flag.get()) {
+            return false;
+        }
+        let Ok(_dispatch_guard) = self.dispatch_lock.try_lock() else {
+            return false;
+        };
+        let requested_helpers = worker_count.saturating_sub(1);
+        if requested_helpers == 0 {
+            f();
+            return true;
+        }
+        let available_helpers = self.ensure_workers(requested_helpers);
+        let helpers = requested_helpers.min(available_helpers);
+        if helpers == 0 {
+            f();
+            return true;
+        }
+
+        fn call_fn<F: Fn() + Sync>(ptr: *const ()) {
+            // SAFETY: `ptr` originates from `f: &F` in `try_run` and remains
+            // valid until `remaining_helpers == 0` is signaled on `done_cvar`.
+            let func = unsafe { &*(ptr as *const F) };
+            func();
+        }
+
+        let (state_lock, work_cvar, done_cvar) = &*self.shared;
+        {
+            let mut guard = state_lock.lock().expect("worker pool state poisoned");
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            let generation = guard.generation;
+            guard.panic = None;
+            guard.active = Some(ActivePoolJob {
+                generation,
+                trampoline: call_fn::<F>,
+                data: (f as *const F) as *const (),
+                target_helpers: helpers,
+                claimed_helpers: 0,
+                remaining_helpers: helpers,
+            });
+            work_cvar.notify_all();
+        }
+
+        let caller_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+
+        let worker_panic = {
+            let mut guard = state_lock.lock().expect("worker pool state poisoned");
+            while guard
+                .active
+                .as_ref()
+                .is_some_and(|job| job.remaining_helpers > 0)
+            {
+                guard = done_cvar
+                    .wait(guard)
+                    .expect("worker pool done_cvar poisoned");
+            }
+            guard.active = None;
+            guard.panic.take()
+        };
+
+        if let Err(payload) = caller_result {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
+        true
+    }
+}
+
+/// Run `f` across `worker_count` threads (the calling thread plus
+/// `worker_count - 1` persistent pool workers), falling back cleanly to
+/// `std::thread::scope` when nested or contended.
+pub(crate) fn run_in_scoped_pool<F: Fn() + Sync>(worker_count: usize, f: &F) {
+    if worker_count <= 1 {
+        f();
+        return;
+    }
+    if !ScopedWorkerPool::global().try_run(worker_count, f) {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count.saturating_sub(1));
+            for _ in 1..worker_count {
+                let builder = std::thread::Builder::new().stack_size(WORKER_STACK_BYTES);
+                let handle = builder
+                    .spawn_scoped(scope, f)
+                    .expect("failed to spawn package-cache worker thread");
+                handles.push(handle);
+            }
+            f();
+            for handle in handles {
+                handle.join().expect("package-cache worker thread panicked");
+            }
+        });
+    }
+}
+
 /// Execute `f` over `items` with up to `jobs` scoped worker threads while
 /// guaranteeing output order and returning the deterministic earliest-index error.
 pub fn parallel_map_ordered<T, R, E, F>(items: &[T], jobs: usize, f: F) -> Result<Vec<R>, E>
@@ -633,35 +835,23 @@ where
     let slots: Vec<Mutex<Option<Result<R, E>>>> =
         (0..items.len()).map(|_| Mutex::new(None)).collect();
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let builder = std::thread::Builder::new().stack_size(WORKER_STACK_BYTES);
-            let handle = builder
-                .spawn_scoped(scope, || {
-                    loop {
-                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                        if idx >= items.len() {
-                            break;
-                        }
-                        if idx > earliest_error.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let outcome = f(&items[idx]);
-                        let failed = outcome.is_err();
-                        *slots[idx].lock().expect("parallel slot lock poisoned") = Some(outcome);
-                        if failed {
-                            earliest_error.fetch_min(idx, Ordering::Release);
-                        }
-                    }
-                })
-                .expect("failed to spawn package-cache worker thread");
-            handles.push(handle);
+    let run_worker = || loop {
+        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+        if idx >= items.len() {
+            break;
         }
-        for handle in handles {
-            handle.join().expect("package-cache worker thread panicked");
+        if idx > earliest_error.load(Ordering::Acquire) {
+            break;
         }
-    });
+        let outcome = f(&items[idx]);
+        let failed = outcome.is_err();
+        *slots[idx].lock().expect("parallel slot lock poisoned") = Some(outcome);
+        if failed {
+            earliest_error.fetch_min(idx, Ordering::Release);
+        }
+    };
+
+    run_in_scoped_pool(worker_count, &run_worker);
 
     let mut ordered = Vec::with_capacity(items.len());
     for slot in slots {
@@ -1446,7 +1636,7 @@ pub fn compute_upstream_key_with_jobs(
     inputs: &UpstreamKeyInputs<'_>,
     jobs: usize,
 ) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
-    compute_unit_merkle_key_with_preloaded(inputs, &[], jobs, None, None)
+    compute_unit_merkle_key_with_preloaded(inputs, &[], jobs, None, None, None)
 }
 
 /// Variant of [`compute_upstream_key_with_jobs`] that reuses pre-discovered and
@@ -1458,7 +1648,28 @@ pub(crate) fn compute_upstream_key_with_preloaded(
     boundaries: Option<&[(u32, PathBuf)]>,
     preloaded: Option<&HashMap<u32, PreloadedPackageSources>>,
 ) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
-    compute_unit_merkle_key_with_preloaded(inputs, &[], jobs, boundaries, preloaded)
+    compute_unit_merkle_key_with_preloaded(inputs, &[], jobs, boundaries, preloaded, None)
+}
+
+/// Variant of [`compute_upstream_key_with_preloaded`] that reuses and/or
+/// populates per-package source digests so Stage 1 closure hashing and
+/// closed-upstream base key hashing never SHA-256 the same upstream package twice.
+pub(crate) fn compute_upstream_key_with_preloaded_digests(
+    inputs: &UpstreamKeyInputs<'_>,
+    jobs: usize,
+    boundaries: Option<&[(u32, PathBuf)]>,
+    preloaded: Option<&HashMap<u32, PreloadedPackageSources>>,
+    digest_cache: &mut HashMap<u32, [u8; 32]>,
+) -> Result<PackageSnapshotKey, String> {
+    let (key, _) = compute_unit_merkle_key_with_preloaded(
+        inputs,
+        &[],
+        jobs,
+        boundaries,
+        preloaded,
+        Some(digest_cache),
+    )?;
+    Ok(key)
 }
 
 /// Normalize an external config path (canonicalizing when possible, otherwise
@@ -1496,7 +1707,7 @@ pub fn compute_unit_merkle_key(
     dependency_keys: &[(usize, PackageSnapshotKey)],
     jobs: usize,
 ) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
-    compute_unit_merkle_key_with_preloaded(inputs, dependency_keys, jobs, None, None)
+    compute_unit_merkle_key_with_preloaded(inputs, dependency_keys, jobs, None, None, None)
 }
 
 fn compute_unit_merkle_key_with_preloaded(
@@ -1505,6 +1716,7 @@ fn compute_unit_merkle_key_with_preloaded(
     jobs: usize,
     preloaded_boundaries: Option<&[(u32, PathBuf)]>,
     preloaded: Option<&HashMap<u32, PreloadedPackageSources>>,
+    mut digest_cache: Option<&mut HashMap<u32, [u8; 32]>>,
 ) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
     let owned_boundaries;
     let boundaries: &[(u32, PathBuf)] = match preloaded_boundaries {
@@ -1529,16 +1741,6 @@ fn compute_unit_merkle_key_with_preloaded(
         .collect();
     upstream_packages.sort_by_key(|pkg| pkg.resolution_id);
 
-    let hashed_packages = parallel_map_ordered(&upstream_packages, jobs, |&pkg| {
-        hash_single_package_sources(
-            pkg,
-            boundaries,
-            inputs.builtin == Some(pkg.resolution_id),
-            prelude_set.contains(&pkg.resolution_id),
-            preloaded.and_then(|map| map.get(&pkg.resolution_id)),
-        )
-    })?;
-
     let mut hasher = Sha256::new();
     hasher.update_str(std::str::from_utf8(KEY_DOMAIN_V1).expect("ASCII domain tag"));
     let compiler = inputs
@@ -1547,12 +1749,48 @@ fn compute_unit_merkle_key_with_preloaded(
     hasher.update(&compiler);
 
     // 1. Canonical upstream package source & directory digests.
-    hasher.update_u64(hashed_packages.len() as u64);
-    let mut manifest_packages = Vec::with_capacity(hashed_packages.len());
-    for entry in hashed_packages {
-        hasher.update_u32(entry.resolution_id);
-        hasher.update(&entry.digest);
-        manifest_packages.push(entry.discovered);
+    hasher.update_u64(upstream_packages.len() as u64);
+    let mut manifest_packages = Vec::with_capacity(upstream_packages.len());
+    if let Some(cache) = digest_cache.as_deref_mut() {
+        let missing: Vec<&SourcePackage> = upstream_packages
+            .iter()
+            .copied()
+            .filter(|pkg| !cache.contains_key(&pkg.resolution_id))
+            .collect();
+        if !missing.is_empty() {
+            let computed = parallel_map_ordered(&missing, jobs, |&pkg| {
+                hash_single_package_sources(
+                    pkg,
+                    boundaries,
+                    inputs.builtin == Some(pkg.resolution_id),
+                    prelude_set.contains(&pkg.resolution_id),
+                    preloaded.and_then(|map| map.get(&pkg.resolution_id)),
+                )
+            })?;
+            for entry in computed {
+                cache.insert(entry.resolution_id, entry.digest);
+            }
+        }
+        for pkg in &upstream_packages {
+            let digest = cache[&pkg.resolution_id];
+            hasher.update_u32(pkg.resolution_id);
+            hasher.update(&digest);
+        }
+    } else {
+        let hashed_packages = parallel_map_ordered(&upstream_packages, jobs, |&pkg| {
+            hash_single_package_sources(
+                pkg,
+                boundaries,
+                inputs.builtin == Some(pkg.resolution_id),
+                prelude_set.contains(&pkg.resolution_id),
+                preloaded.and_then(|map| map.get(&pkg.resolution_id)),
+            )
+        })?;
+        for entry in hashed_packages {
+            hasher.update_u32(entry.resolution_id);
+            hasher.update(&entry.digest);
+            manifest_packages.push(entry.discovered);
+        }
     }
 
     // 2. Canonical upstream dependency edges (filtering out any accidental non-upstream edge).
@@ -1877,6 +2115,11 @@ pub struct IncrementalConfig {
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
     pub jobs: Option<usize>,
+    /// True for one-shot CLI invocations (`luna check`/`build`/`test`/`dump`)
+    /// where the process exits right after one compilation: enables zero-copy
+    /// owned world hydration and skips inserting decoded artifacts into
+    /// process-global in-memory LRU caches.
+    pub single_shot: bool,
 }
 
 impl IncrementalConfig {
@@ -2839,9 +3082,270 @@ pub fn decode_parsed_package(data: &[u8]) -> Result<CachedParsedPackage, CodecEr
     Ok(CachedParsedPackage { files })
 }
 
+/// Cached selector-resolved protocol declaration IDs and host intrinsic tags
+/// for a verified closed-upstream prefix, allowing warm downstream compiles to
+/// skip scanning all upstream HIR owners during `protocols::resolve_source`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedUpstreamProtocols {
+    pub dispatch_fuel: Option<usize>,
+    pub host_fma: Option<(nir::DeclarationId, String)>,
+    pub host_sqrt: Option<(nir::DeclarationId, String)>,
+    pub host_copysign: Option<(nir::DeclarationId, String)>,
+    pub comptime_intrinsics: Vec<((nir::DeclarationId, String), nir::intrinsics::Operation)>,
+    pub host_intrinsics: Vec<((nir::DeclarationId, String), nir::intrinsics::Operation)>,
+    pub single_decls: Vec<Option<nir::DeclarationId>>,
+    pub arithmetic: [Option<nir::DeclarationId>; 7],
+    pub compound_arithmetic: [Option<nir::DeclarationId>; 5],
+    pub comptime_compound_arithmetic: [Option<nir::DeclarationId>; 5],
+    pub comptime_arithmetic: [Option<nir::DeclarationId>; 7],
+}
+
+impl CachedUpstreamProtocols {
+    const SINGLE_DECL_COUNT: usize = 57;
+
+    pub fn from_protocols(p: &elaboration::program::Protocols) -> Self {
+        let single_decls = vec![
+            p.clone,
+            p.copy,
+            p.default_trait,
+            p.drop,
+            p.index,
+            p.index_mut,
+            p.space_apply,
+            p.comptime_index,
+            p.iterator,
+            p.into_iterator,
+            p.variadic_collector,
+            p.try_variadic_collector,
+            p.extended_variadic_collector,
+            p.ordering,
+            p.equality,
+            p.comptime_ordering,
+            p.comptime_equality,
+            p.list_pattern,
+            p.comptime_list_pattern,
+            p.stable_list_pattern,
+            p.list_pattern_endless,
+            p.stable_list_pattern_endless,
+            p.range_full,
+            p.range_from,
+            p.range_to,
+            p.range_to_inclusive,
+            p.range,
+            p.range_inclusive,
+            p.range_end,
+            p.range_pattern,
+            p.stable_range_pattern,
+            p.concat,
+            p.comptime_concat,
+            p.concat_pattern,
+            p.stable_concat_pattern,
+            p.map_pattern,
+            p.stable_map_pattern,
+            p.struct_pattern,
+            p.stable_struct_pattern,
+            p.type_pattern,
+            p.literal_into,
+            p.implies,
+            p.comptime_implies,
+            p.handle_error,
+            p.deref,
+            p.deref_mut,
+            p.reference,
+            p.implicit_passing,
+            p.call_context,
+            p.call_description,
+            p.source_span,
+            p.splice,
+            p.meta_list,
+            p.tuple,
+            p.array,
+            p.maybe_uninit_storage,
+            p.manually_drop_storage,
+        ];
+        debug_assert_eq!(single_decls.len(), Self::SINGLE_DECL_COUNT);
+        Self {
+            dispatch_fuel: p.dispatch_fuel,
+            host_fma: p.host_fma.clone(),
+            host_sqrt: p.host_sqrt.clone(),
+            host_copysign: p.host_copysign.clone(),
+            comptime_intrinsics: p.comptime_intrinsics.clone(),
+            host_intrinsics: p.host_intrinsics.clone(),
+            single_decls,
+            arithmetic: p.arithmetic,
+            compound_arithmetic: p.compound_arithmetic,
+            comptime_compound_arithmetic: p.comptime_compound_arithmetic,
+            comptime_arithmetic: p.comptime_arithmetic,
+        }
+    }
+
+    pub fn apply_to(&self, p: &mut elaboration::program::Protocols) -> bool {
+        if self.single_decls.len() != Self::SINGLE_DECL_COUNT {
+            return false;
+        }
+        p.dispatch_fuel = self.dispatch_fuel;
+        p.host_fma = self.host_fma.clone();
+        p.host_sqrt = self.host_sqrt.clone();
+        p.host_copysign = self.host_copysign.clone();
+        p.comptime_intrinsics = self.comptime_intrinsics.clone();
+        p.host_intrinsics = self.host_intrinsics.clone();
+        let mut it = self.single_decls.iter().copied();
+        let mut next = || it.next().expect("validated single_decls len");
+        p.clone = next();
+        p.copy = next();
+        p.default_trait = next();
+        p.drop = next();
+        p.index = next();
+        p.index_mut = next();
+        p.space_apply = next();
+        p.comptime_index = next();
+        p.iterator = next();
+        p.into_iterator = next();
+        p.variadic_collector = next();
+        p.try_variadic_collector = next();
+        p.extended_variadic_collector = next();
+        p.ordering = next();
+        p.equality = next();
+        p.comptime_ordering = next();
+        p.comptime_equality = next();
+        p.list_pattern = next();
+        p.comptime_list_pattern = next();
+        p.stable_list_pattern = next();
+        p.list_pattern_endless = next();
+        p.stable_list_pattern_endless = next();
+        p.range_full = next();
+        p.range_from = next();
+        p.range_to = next();
+        p.range_to_inclusive = next();
+        p.range = next();
+        p.range_inclusive = next();
+        p.range_end = next();
+        p.range_pattern = next();
+        p.stable_range_pattern = next();
+        p.concat = next();
+        p.comptime_concat = next();
+        p.concat_pattern = next();
+        p.stable_concat_pattern = next();
+        p.map_pattern = next();
+        p.stable_map_pattern = next();
+        p.struct_pattern = next();
+        p.stable_struct_pattern = next();
+        p.type_pattern = next();
+        p.literal_into = next();
+        p.implies = next();
+        p.comptime_implies = next();
+        p.handle_error = next();
+        p.deref = next();
+        p.deref_mut = next();
+        p.reference = next();
+        p.implicit_passing = next();
+        p.call_context = next();
+        p.call_description = next();
+        p.source_span = next();
+        p.splice = next();
+        p.meta_list = next();
+        p.tuple = next();
+        p.array = next();
+        p.maybe_uninit_storage = next();
+        p.manually_drop_storage = next();
+        p.arithmetic = self.arithmetic;
+        p.compound_arithmetic = self.compound_arithmetic;
+        p.comptime_compound_arithmetic = self.comptime_compound_arithmetic;
+        p.comptime_arithmetic = self.comptime_arithmetic;
+        true
+    }
+}
+
+fn write_opt_decl(writer: &mut BinaryWriter, decl: Option<nir::DeclarationId>) {
+    match decl {
+        Some(id) => {
+            writer.write_u8(1);
+            writer.write_u64(id.package);
+            writer.write_u32(id.local);
+        }
+        None => writer.write_u8(0),
+    }
+}
+
+fn read_opt_decl(reader: &mut BinaryReader<'_>) -> Result<Option<nir::DeclarationId>, CodecError> {
+    match reader.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(nir::DeclarationId {
+            package: reader.read_u64()?,
+            local: reader.read_u32()?,
+        })),
+        _ => Err(CodecError::InvalidStructure(
+            "invalid Option<DeclarationId> tag",
+        )),
+    }
+}
+
+fn write_opt_host_pair(writer: &mut BinaryWriter, pair: &Option<(nir::DeclarationId, String)>) {
+    match pair {
+        Some((id, name)) => {
+            writer.write_u8(1);
+            writer.write_u64(id.package);
+            writer.write_u32(id.local);
+            writer.write_str(name);
+        }
+        None => writer.write_u8(0),
+    }
+}
+
+fn read_opt_host_pair(
+    reader: &mut BinaryReader<'_>,
+) -> Result<Option<(nir::DeclarationId, String)>, CodecError> {
+    match reader.read_u8()? {
+        0 => Ok(None),
+        1 => {
+            let package = reader.read_u64()?;
+            let local = reader.read_u32()?;
+            let name = reader.read_str()?.to_owned();
+            Ok(Some((nir::DeclarationId { package, local }, name)))
+        }
+        _ => Err(CodecError::InvalidStructure("invalid host pair tag")),
+    }
+}
+
+fn write_intrinsic_list(
+    writer: &mut BinaryWriter,
+    items: &[((nir::DeclarationId, String), nir::intrinsics::Operation)],
+) {
+    writer.write_u64(items.len() as u64);
+    for ((id, name), op) in items {
+        writer.write_u64(id.package);
+        writer.write_u32(id.local);
+        writer.write_str(name);
+        let idx = nir::intrinsics::Operation::ALL
+            .iter()
+            .position(|cand| cand == op)
+            .expect("intrinsic operation in ALL") as u32;
+        writer.write_u32(idx);
+    }
+}
+
+fn read_intrinsic_list(
+    reader: &mut BinaryReader<'_>,
+) -> Result<Vec<((nir::DeclarationId, String), nir::intrinsics::Operation)>, CodecError> {
+    let count = bounded_count(reader, 16)?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let package = reader.read_u64()?;
+        let local = reader.read_u32()?;
+        let name = reader.read_str()?.to_owned();
+        let op_idx = reader.read_u32()? as usize;
+        let op = *nir::intrinsics::Operation::ALL
+            .get(op_idx)
+            .ok_or(CodecError::InvalidStructure("invalid intrinsic op index"))?;
+        out.push(((nir::DeclarationId { package, local }, name), op));
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedUpstreamCertificate {
     pub upstream_identities: Vec<u64>,
+    pub resolved_protocols: Option<CachedUpstreamProtocols>,
 }
 
 pub fn encode_verified_upstream(cert: &VerifiedUpstreamCertificate) -> Vec<u8> {
@@ -2850,6 +3354,40 @@ pub fn encode_verified_upstream(cert: &VerifiedUpstreamCertificate) -> Vec<u8> {
     writer.write_u64(cert.upstream_identities.len() as u64);
     for &id in &cert.upstream_identities {
         writer.write_u64(id);
+    }
+    match &cert.resolved_protocols {
+        Some(proto) => {
+            writer.write_u8(1);
+            match proto.dispatch_fuel {
+                Some(fuel) => {
+                    writer.write_u8(1);
+                    writer.write_u64(fuel as u64);
+                }
+                None => writer.write_u8(0),
+            }
+            write_opt_host_pair(&mut writer, &proto.host_fma);
+            write_opt_host_pair(&mut writer, &proto.host_sqrt);
+            write_opt_host_pair(&mut writer, &proto.host_copysign);
+            write_intrinsic_list(&mut writer, &proto.comptime_intrinsics);
+            write_intrinsic_list(&mut writer, &proto.host_intrinsics);
+            writer.write_u64(proto.single_decls.len() as u64);
+            for &decl in &proto.single_decls {
+                write_opt_decl(&mut writer, decl);
+            }
+            for &decl in &proto.arithmetic {
+                write_opt_decl(&mut writer, decl);
+            }
+            for &decl in &proto.compound_arithmetic {
+                write_opt_decl(&mut writer, decl);
+            }
+            for &decl in &proto.comptime_compound_arithmetic {
+                write_opt_decl(&mut writer, decl);
+            }
+            for &decl in &proto.comptime_arithmetic {
+                write_opt_decl(&mut writer, decl);
+            }
+        }
+        None => writer.write_u8(0),
     }
     writer.into_vec()
 }
@@ -2867,6 +3405,63 @@ pub fn decode_verified_upstream(data: &[u8]) -> Result<VerifiedUpstreamCertifica
     for _ in 0..count {
         upstream_identities.push(reader.read_u64()?);
     }
+    let resolved_protocols = match reader.read_u8()? {
+        0 => None,
+        1 => {
+            let dispatch_fuel = match reader.read_u8()? {
+                0 => None,
+                1 => Some(
+                    usize::try_from(reader.read_u64()?)
+                        .map_err(|_| CodecError::InvalidStructure("dispatch_fuel overflow"))?,
+                ),
+                _ => return Err(CodecError::InvalidStructure("invalid dispatch_fuel tag")),
+            };
+            let host_fma = read_opt_host_pair(&mut reader)?;
+            let host_sqrt = read_opt_host_pair(&mut reader)?;
+            let host_copysign = read_opt_host_pair(&mut reader)?;
+            let comptime_intrinsics = read_intrinsic_list(&mut reader)?;
+            let host_intrinsics = read_intrinsic_list(&mut reader)?;
+            let single_len = bounded_count(&mut reader, 1)?;
+            let mut single_decls = Vec::with_capacity(single_len);
+            for _ in 0..single_len {
+                single_decls.push(read_opt_decl(&mut reader)?);
+            }
+            let mut arithmetic = [None; 7];
+            for slot in &mut arithmetic {
+                *slot = read_opt_decl(&mut reader)?;
+            }
+            let mut compound_arithmetic = [None; 5];
+            for slot in &mut compound_arithmetic {
+                *slot = read_opt_decl(&mut reader)?;
+            }
+            let mut comptime_compound_arithmetic = [None; 5];
+            for slot in &mut comptime_compound_arithmetic {
+                *slot = read_opt_decl(&mut reader)?;
+            }
+            let mut comptime_arithmetic = [None; 7];
+            for slot in &mut comptime_arithmetic {
+                *slot = read_opt_decl(&mut reader)?;
+            }
+            Some(CachedUpstreamProtocols {
+                dispatch_fuel,
+                host_fma,
+                host_sqrt,
+                host_copysign,
+                comptime_intrinsics,
+                host_intrinsics,
+                single_decls,
+                arithmetic,
+                compound_arithmetic,
+                comptime_compound_arithmetic,
+                comptime_arithmetic,
+            })
+        }
+        _ => {
+            return Err(CodecError::InvalidStructure(
+                "invalid resolved_protocols tag",
+            ));
+        }
+    };
     if reader.remaining() != 0 {
         return Err(CodecError::InvalidStructure(
             "trailing bytes in verified upstream certificate",
@@ -2874,6 +3469,7 @@ pub fn decode_verified_upstream(data: &[u8]) -> Result<VerifiedUpstreamCertifica
     }
     Ok(VerifiedUpstreamCertificate {
         upstream_identities,
+        resolved_protocols,
     })
 }
 

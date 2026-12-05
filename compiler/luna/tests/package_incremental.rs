@@ -217,6 +217,7 @@ pub fn check(x: Word) -> Word { x }
     // VerifiedUpstreamCertificate roundtrip & corruption rejection.
     let cert = VerifiedUpstreamCertificate {
         upstream_identities: vec![1, 2, 3, 4, 5, 6],
+        resolved_protocols: None,
     };
     let cert_bytes = encode_verified_upstream(&cert);
     let cert_key = PackageSnapshotKey(Sha256::hash(b"verified-key"));

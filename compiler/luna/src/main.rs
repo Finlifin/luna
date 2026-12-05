@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let command = match cli::parse(std::env::args_os().skip(1)) {
+    let mut command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(message) => {
             report_error(&message);
@@ -26,6 +26,29 @@ fn main() -> ExitCode {
     }
 
     luna::diagnostic_render::reset_emitted_diagnostic();
+
+    match &mut command {
+        Command::Check(options)
+        | Command::Compile(options)
+        | Command::Host { options, .. }
+        | Command::Test { options, .. }
+        | Command::Invoke { options, .. }
+        | Command::Interpret { options, .. }
+        | Command::Instantiate { options, .. }
+        | Command::AnalyzeTextRegions { options, .. }
+        | Command::AnalyzeResources { options, .. } => {
+            options.incremental.single_shot = true;
+        }
+        Command::CheckPackages(request) | Command::Packages(request) => {
+            request.options.incremental.single_shot = true;
+        }
+        Command::Fmt(_)
+        | Command::Lsp(_)
+        | Command::PackageStream { .. }
+        | Command::Help
+        | Command::HelpTopic(_)
+        | Command::Clean { .. } => {}
+    }
 
     let result = match command {
         Command::Fmt(_) | Command::Lsp(_) => unreachable!(),

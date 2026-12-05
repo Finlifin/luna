@@ -118,6 +118,10 @@ impl CheckedTraits {
         let contract = &self.contracts[index];
         Some((contract, &contract.methods[slot]))
     }
+
+    pub(in crate::program) fn into_vec(self) -> Vec<n::Trait> {
+        self.contracts
+    }
 }
 
 impl std::ops::Deref for CheckedTraits {

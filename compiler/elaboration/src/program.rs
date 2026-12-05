@@ -366,7 +366,7 @@ pub fn elaborate_with_warnings(
         &mut invocation_steps,
         &IncrementalOptions::default(),
     )
-    .map(|(program, _, _, warnings)| (program, warnings))
+    .map(|(program, _, _, warnings, _)| (program, warnings))
 }
 
 /// The driver supplies a stable build/package identity. HIR owner IDs remain
@@ -392,8 +392,26 @@ pub struct CallSourceFile {
     pub name: String,
     pub start_pos: u32,
     pub end_pos: u32,
-    pub lines: Vec<u32>,
+    pub lines: std::sync::OnceLock<Vec<u32>>,
     pub src: Option<std::sync::Arc<str>>,
+}
+
+impl CallSourceFile {
+    pub fn lines(&self) -> &[u32] {
+        self.lines.get_or_init(|| {
+            self.src.as_deref().map_or_else(
+                || vec![self.start_pos],
+                |text| {
+                    std::iter::once(self.start_pos)
+                        .chain(
+                            text.match_indices('\n')
+                                .map(|(idx, _)| self.start_pos.saturating_add(idx as u32 + 1)),
+                        )
+                        .collect()
+                },
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -445,9 +463,9 @@ impl CallSourceLocator {
         else {
             return CallSiteLocation::fallback(span);
         };
-        let line = sf.lines.partition_point(|&start| start <= lo).max(1) as u32;
-        let line_start = sf
-            .lines
+        let lines = sf.lines();
+        let line = lines.partition_point(|&start| start <= lo).max(1) as u32;
+        let line_start = lines
             .get((line - 1) as usize)
             .copied()
             .unwrap_or(sf.start_pos);
@@ -667,7 +685,8 @@ pub struct NamedImplInfo {
 pub use incremental::{
     CachedUpstreamBodies, CachedUpstreamFunction, HirChangeKind, HirChangeSet, IncrementalOptions,
     compute_package_item_hashes, decode_cached_upstream_bodies, decode_cached_upstream_bodies_lazy,
-    diff_hir_changes, encode_cached_upstream_bodies,
+    decode_cached_upstream_bodies_lazy_with_options, diff_hir_changes,
+    encode_cached_upstream_bodies,
 };
 
 pub fn elaborate_packages_with_protocols(
@@ -741,6 +760,31 @@ pub fn elaborate_packages_incremental_with_cache_and_warnings(
     target: Option<nir::target::TargetData>,
     incremental: &IncrementalOptions,
 ) -> Result<(n::Package, Option<CachedUpstreamBodies>, Vec<Warning>), Error> {
+    elaborate_packages_incremental_with_catalog(
+        package,
+        package_identities,
+        protocols,
+        target,
+        incremental,
+    )
+    .map(|(program, cache, warnings, _)| (program, cache, warnings))
+}
+
+pub fn elaborate_packages_incremental_with_catalog(
+    package: &hir::Package<'_>,
+    package_identities: &BTreeMap<u32, u64>,
+    protocols: &Protocols,
+    target: Option<nir::target::TargetData>,
+    incremental: &IncrementalOptions,
+) -> Result<
+    (
+        n::Package,
+        Option<CachedUpstreamBodies>,
+        Vec<Warning>,
+        crate::materialization::PreparedCatalog,
+    ),
+    Error,
+> {
     let mut invocation_steps = default_elaboration_steps(package_identities.len());
     elaborate_with_attributes_incremental(
         package,
@@ -751,7 +795,7 @@ pub fn elaborate_packages_incremental_with_cache_and_warnings(
         &mut invocation_steps,
         incremental,
     )
-    .map(|(program, _, cache, warnings)| (program, cache, warnings))
+    .map(|(program, _, cache, warnings, catalog)| (program, cache, warnings, catalog))
 }
 
 /// Share required comptime invocation/preparation fuel across elaborations.
@@ -810,7 +854,7 @@ pub fn elaborate_packages_with_invocation_budget_incremental_with_cache(
         invocation_steps,
         incremental,
     )
-    .map(|(program, _, cache, _)| (program, cache))
+    .map(|(program, _, cache, _, _)| (program, cache))
 }
 
 enum ElaborationMode<'r> {
@@ -839,7 +883,7 @@ fn elaborate_with_attributes(
         invocation_steps,
         &IncrementalOptions::default(),
     )
-    .map(|(program, attrs, _, _)| (program, attrs))
+    .map(|(program, attrs, _, _, _)| (program, attrs))
 }
 
 fn elaborate_with_attributes_incremental(
@@ -856,6 +900,7 @@ fn elaborate_with_attributes_incremental(
         Vec<attributes::EvaluatedAttribute>,
         Option<CachedUpstreamBodies>,
         Vec<Warning>,
+        crate::materialization::PreparedCatalog,
     ),
     Error,
 > {
@@ -889,6 +934,7 @@ fn elaborate_in_mode(
         Vec<attributes::EvaluatedAttribute>,
         Option<CachedUpstreamBodies>,
         Vec<Warning>,
+        crate::materialization::PreparedCatalog,
     ),
     Error,
 > {
@@ -909,6 +955,7 @@ fn elaborate_in_mode(
             incremental,
         );
     }
+    let mut skip_verified_upstream_derivations = false;
     if matches!(mode, ElaborationMode::Full)
         && package
             .pending_semantics
@@ -922,36 +969,23 @@ fn elaborate_in_mode(
             package_identities,
             &incremental.upstream_packages,
         );
-        let has_unselected_derive = package.owners().any(|(_, info)| {
-            matches!(
-                &info.node.expect_item().kind,
-                ItemKind::Derive(request) if request.strategy.is_none()
-            )
-        });
-        let has_derivation_attrs = package.definition_attributes.iter().any(|attribute| {
-            let target_owner = match attribute.target {
-                hir::AttributeTarget::Definition(owner) => owner,
-                hir::AttributeTarget::Member(id) => id.owner,
-            };
-            matches!(
-                package.item(target_owner).map(|item| &item.kind),
-                Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
-            )
-        });
-        let reused_upstream_derivations = if let Some(end) = upstream_end
-            && let Some(world) = incremental
+        let world_matches_upstream = upstream_end.is_some_and(|end| {
+            incremental
                 .cached_upstream_bodies
                 .as_ref()
-                .and_then(|c| c.declaration_world.as_ref())
-            && world.upstream_owner_end == end
-            && world.upstream_packages == incremental.verified_upstream_packages
+                .and_then(|c| c.world_derivation_meta())
+                .is_some_and(|(w_end, w_pkgs, _, _)| {
+                    w_end == end && *w_pkgs == incremental.verified_upstream_packages
+                })
+        });
+        if incremental.check_only_reachable_upstream
+            && world_matches_upstream
+            && let Some(end) = upstream_end
         {
-            let has_downstream_unselected_derive = package.owners().any(|(owner, info)| {
-                owner.def_id.raw() >= end
-                    && matches!(
-                        &info.node.expect_item().kind,
-                        ItemKind::Derive(request) if request.strategy.is_none()
-                    )
+            let has_any_derive_or_downstream_deriver = package.owners().any(|(owner, info)| {
+                matches!(info.node.expect_item().kind, ItemKind::Derive(_))
+                    || (owner.def_id.raw() >= end
+                        && matches!(info.node.expect_item().kind, ItemKind::Deriver(_)))
             });
             let has_downstream_derivation_attrs =
                 package.definition_attributes.iter().any(|attribute| {
@@ -965,69 +999,119 @@ fn elaborate_in_mode(
                             Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
                         )
                 });
-            if !has_downstream_unselected_derive && !has_downstream_derivation_attrs {
-                resolved_defaults = world.derivation_defaults.clone();
-                validated_deriver_attrs = world.validated_deriver_attrs.clone();
-                true
+            if !has_any_derive_or_downstream_deriver && !has_downstream_derivation_attrs {
+                skip_verified_upstream_derivations = true;
+            }
+        }
+        if !skip_verified_upstream_derivations {
+            let has_unselected_derive = package.owners().any(|(_, info)| {
+                matches!(
+                    &info.node.expect_item().kind,
+                    ItemKind::Derive(request) if request.strategy.is_none()
+                )
+            });
+            let has_derivation_attrs = package.definition_attributes.iter().any(|attribute| {
+                let target_owner = match attribute.target {
+                    hir::AttributeTarget::Definition(owner) => owner,
+                    hir::AttributeTarget::Member(id) => id.owner,
+                };
+                matches!(
+                    package.item(target_owner).map(|item| &item.kind),
+                    Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
+                )
+            });
+            let reused_upstream_derivations = if let Some(end) = upstream_end
+                && let Some((w_end, w_pkgs, w_defaults, w_attrs)) = incremental
+                    .cached_upstream_bodies
+                    .as_ref()
+                    .and_then(|c| c.world_derivation_meta())
+                && w_end == end
+                && *w_pkgs == incremental.verified_upstream_packages
+            {
+                let has_downstream_unselected_derive = package.owners().any(|(owner, info)| {
+                    owner.def_id.raw() >= end
+                        && matches!(
+                            &info.node.expect_item().kind,
+                            ItemKind::Derive(request) if request.strategy.is_none()
+                        )
+                });
+                let has_downstream_derivation_attrs =
+                    package.definition_attributes.iter().any(|attribute| {
+                        let target_owner = match attribute.target {
+                            hir::AttributeTarget::Definition(owner) => owner,
+                            hir::AttributeTarget::Member(id) => id.owner,
+                        };
+                        target_owner.def_id.raw() >= end
+                            && matches!(
+                                package.item(target_owner).map(|item| &item.kind),
+                                Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
+                            )
+                    });
+                if !has_downstream_unselected_derive && !has_downstream_derivation_attrs {
+                    resolved_defaults = w_defaults.clone();
+                    validated_deriver_attrs = w_attrs.clone();
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
+            };
+            if !reused_upstream_derivations && (has_unselected_derive || has_derivation_attrs) {
+                elaborate_in_mode(
+                    package,
+                    package_identities,
+                    protocols,
+                    target.clone(),
+                    ElaborationMode::ResolveDerivationDefaults {
+                        resolved_defaults: &mut resolved_defaults,
+                        validated_deriver_attrs: &mut validated_deriver_attrs,
+                    },
+                    invocation_steps,
+                    incremental,
+                )?;
             }
-        } else {
-            false
-        };
-        if !reused_upstream_derivations && (has_unselected_derive || has_derivation_attrs) {
-            elaborate_in_mode(
+            let arena = hir::HirArena::new();
+            let mut expand_fuel = usize::try_from(*invocation_steps)
+                .unwrap_or(usize::MAX)
+                .min(4_000_000);
+            let expanded = derivation::expand(
                 package,
+                &arena,
+                &resolved_defaults,
+                &validated_deriver_attrs,
+                &mut expand_fuel,
+            )
+            .map_err(|failure| derivation::with_context(package, failure))?;
+            let mut full_result = elaborate_in_mode(
+                &expanded,
                 package_identities,
                 protocols,
-                target.clone(),
-                ElaborationMode::ResolveDerivationDefaults {
-                    resolved_defaults: &mut resolved_defaults,
-                    validated_deriver_attrs: &mut validated_deriver_attrs,
-                },
+                target,
+                ElaborationMode::Full,
                 invocation_steps,
                 incremental,
-            )?;
+            )
+            .map_err(|failure| derivation::with_context(package, failure))?;
+            if let Some(end) = upstream_end
+                && let Some(bodies) = full_result.2.as_mut()
+                && let Some(world_arc) = bodies.declaration_world.as_mut()
+            {
+                let world = std::sync::Arc::make_mut(world_arc);
+                world.derivation_defaults = resolved_defaults
+                    .into_iter()
+                    .filter(|(k, _)| k.def_id.raw() < end)
+                    .collect();
+                world.validated_deriver_attrs = validated_deriver_attrs
+                    .into_iter()
+                    .filter(|k| k.def_id.raw() < end)
+                    .collect();
+            }
+            return Ok(full_result);
         }
-        let arena = hir::HirArena::new();
-        let mut expand_fuel = usize::try_from(*invocation_steps)
-            .unwrap_or(usize::MAX)
-            .min(4_000_000);
-        let expanded = derivation::expand(
-            package,
-            &arena,
-            &resolved_defaults,
-            &validated_deriver_attrs,
-            &mut expand_fuel,
-        )
-        .map_err(|failure| derivation::with_context(package, failure))?;
-        let mut full_result = elaborate_in_mode(
-            &expanded,
-            package_identities,
-            protocols,
-            target,
-            ElaborationMode::Full,
-            invocation_steps,
-            incremental,
-        )
-        .map_err(|failure| derivation::with_context(package, failure))?;
-        if let Some(end) = upstream_end
-            && let Some(bodies) = full_result.2.as_mut()
-            && let Some(world_arc) = bodies.declaration_world.as_mut()
-        {
-            let world = std::sync::Arc::make_mut(world_arc);
-            world.derivation_defaults = resolved_defaults
-                .into_iter()
-                .filter(|(k, _)| k.def_id.raw() < end)
-                .collect();
-            world.validated_deriver_attrs = validated_deriver_attrs
-                .into_iter()
-                .filter(|k| k.def_id.raw() < end)
-                .collect();
-        }
-        return Ok(full_result);
     }
-    let allow_derivation_pending = !matches!(mode, ElaborationMode::Full);
+    let allow_derivation_pending =
+        !matches!(mode, ElaborationMode::Full) || skip_verified_upstream_derivations;
     if let Some((span, feature)) = package.pending_semantics.iter().find(|(_, feature)| {
         !(allow_derivation_pending && feature == "derivation expansion")
             && !matches!(
@@ -1068,17 +1152,13 @@ fn elaborate_in_mode(
     let (definition_attributes, attribute_demands) =
         attributes::index_suppliers(package, package_identities, invocation_steps)?;
     let package_metadata = build_package_metadata(package, package_identities, protocols)?;
-    let declaration_paths =
-        std::sync::Arc::new(build_declaration_paths(package, package_identities));
-    let short_name_counts = build_short_name_counts(&declaration_paths);
-    let clause_param_names = build_clause_param_names(package, package_identities);
     let mut checker = Box::new(Checker {
         declared_theory: source_declarations.nominal_context.clone(),
         source_declarations,
         package_metadata,
-        declaration_paths,
-        short_name_counts,
-        clause_param_names,
+        declaration_paths: std::cell::OnceCell::new(),
+        short_name_counts: std::cell::OnceCell::new(),
+        clause_param_names: std::cell::OnceCell::new(),
         definition_identities: package
             .next_definition_index()
             .max(u32::try_from(package.num_defs()).unwrap_or(u32::MAX))
@@ -1362,6 +1442,9 @@ fn elaborate_in_mode(
         )
     }));
     *invocation_steps = checker.required_steps;
+    if incremental.single_shot && matches!(result, Ok(Ok(_))) {
+        std::mem::forget(checker);
+    }
     match result {
         Ok(result) => result,
         Err(payload) => std::panic::resume_unwind(payload),
@@ -2435,6 +2518,7 @@ fn elaborate_candidate<'a, 'h>(
         Vec<attributes::EvaluatedAttribute>,
         Option<CachedUpstreamBodies>,
         Vec<Warning>,
+        crate::materialization::PreparedCatalog,
     ),
     Error,
 > {
@@ -2458,16 +2542,27 @@ fn elaborate_candidate<'a, 'h>(
         if checker.definition_identities.next() < STRATIFIED_DEF_ID_BASE {
             checker.definition_identities = STRATIFIED_DEF_ID_BASE.into();
         }
-        let hydrated_world = incremental
+        let can_hydrate_world = incremental
             .cached_upstream_bodies
             .as_ref()
-            .and_then(|c| c.declaration_world.as_ref())
-            .filter(|w| w.matches(checker, end, &incremental.verified_upstream_packages));
+            .is_some_and(|c| {
+                c.world_matches(checker, end, &incremental.verified_upstream_packages)
+            });
 
-        let upstream_functions = if let Some(world) = hydrated_world {
-            world.hydrate(checker)?;
-            let mut up_fns = Vec::with_capacity(world.upstream_function_owners.len());
-            for &owner in &world.upstream_function_owners {
+        let upstream_functions = if can_hydrate_world {
+            let cache = incremental
+                .cached_upstream_bodies
+                .as_ref()
+                .expect("matched cached upstream bodies");
+            let hydrated_owners = if let Some(owned_world) = cache.take_declaration_world() {
+                owned_world.hydrate_owned(checker)?
+            } else if let Some(shared_world) = cache.declaration_world.as_ref() {
+                shared_world.hydrate(checker)?
+            } else {
+                unreachable!("world_matches implies takeable_world or declaration_world")
+            };
+            let mut up_fns = Vec::with_capacity(hydrated_owners.len());
+            for owner in hydrated_owners {
                 let item = package
                     .item(owner)
                     .ok_or_else(|| error(Span::default(), "hydrated function owner missing"))?;
@@ -2536,121 +2631,77 @@ fn elaborate_candidate<'a, 'h>(
             false,
         )?;
         if let Some(early_pkg) = phase_all.early_return {
-            return Ok((early_pkg, phase_all.prepared_attributes, None, Vec::new()));
+            return Ok((
+                early_pkg,
+                phase_all.prepared_attributes,
+                None,
+                Vec::new(),
+                crate::materialization::PreparedCatalog::default(),
+            ));
         }
         (phase_all.functions, phase_all.prepared_attributes)
     };
-    let implementations = checker.checked_implementations.clone();
     let mut output = n::Package::default();
     output.target = target;
     output.builtin_implementation_packages =
         checker.protocols.builtin_implementation_packages.clone();
     output.package_metadata = checker.package_metadata.clone();
-    output.declaration_paths = checker.declaration_paths.clone();
-    for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
-            continue;
-        }
-        if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test) {
-            output
-                .tests
-                .push(declaration(package, package_identities, owner));
-        }
-    }
-
-    output.normal_forms = checker.normal_form_metadata().into();
-    output.normal_form_results = checker.normal_form_results();
-    output.function_parameters = checker.function_parameter_metadata().into();
+    output.declaration_paths = checker.declaration_paths().clone();
     for (owner, info) in package.owners() {
         if checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         let item = info.node.expect_item();
-        if let ItemKind::Effect(sig, modifiers) = &item.kind {
-            output.effects.push(nir::effects::Declaration {
-                declaration: declaration(package, package_identities, owner),
-                group: checker
-                    .effect_parents
-                    .get(&owner)
-                    .map(|group| declaration(package, package_identities, *group)),
-                name: item.ident.name.as_str().into(),
-                type_parameters: checker.type_parameters[&owner].clone(),
-                parameter_types: checker.type_parameters[&owner]
-                    .iter()
-                    .map(|id| {
-                        checker
-                            .trait_input_domain(*id)
-                            .unwrap_or_else(|| p(P::Type))
-                    })
-                    .collect(),
-                signature: checker.signatures[&owner].clone(),
-                abi: if checker
-                    .direct_passing_effects
-                    .get(&owner)
-                    .copied()
-                    .unwrap_or(modifiers.is_direct_passing)
-                {
-                    nir::effects::Abi::DirectPassing
-                } else if modifiers.is_async {
-                    nir::effects::Abi::Async
-                } else if sig.params.iter().any(|param| param.ty.is_catch()) {
-                    nir::effects::Abi::Capturing
-                } else {
-                    nir::effects::Abi::Direct
-                },
-                inline: modifiers.is_inline,
-                requirements: checker.definition_requirements(owner),
-                capabilities: checker
-                    .capabilities
-                    .get(&owner)
-                    .cloned()
-                    .unwrap_or_default(),
-            });
+        match &item.kind {
+            ItemKind::Fn(sig, _) if sig.modifiers.is_test => {
+                output
+                    .tests
+                    .push(declaration(package, package_identities, owner));
+            }
+            ItemKind::Effect(sig, modifiers) => {
+                output.effects.push(nir::effects::Declaration {
+                    declaration: declaration(package, package_identities, owner),
+                    group: checker
+                        .effect_parents
+                        .get(&owner)
+                        .map(|group| declaration(package, package_identities, *group)),
+                    name: item.ident.name.as_str().into(),
+                    type_parameters: checker.type_parameters[&owner].clone(),
+                    parameter_types: checker.type_parameters[&owner]
+                        .iter()
+                        .map(|id| {
+                            checker
+                                .trait_input_domain(*id)
+                                .unwrap_or_else(|| p(P::Type))
+                        })
+                        .collect(),
+                    signature: checker.signatures[&owner].clone(),
+                    abi: if checker
+                        .direct_passing_effects
+                        .get(&owner)
+                        .copied()
+                        .unwrap_or(modifiers.is_direct_passing)
+                    {
+                        nir::effects::Abi::DirectPassing
+                    } else if modifiers.is_async {
+                        nir::effects::Abi::Async
+                    } else if sig.params.iter().any(|param| param.ty.is_catch()) {
+                        nir::effects::Abi::Capturing
+                    } else {
+                        nir::effects::Abi::Direct
+                    },
+                    inline: modifiers.is_inline,
+                    requirements: checker.definition_requirements(owner),
+                    capabilities: checker
+                        .capabilities
+                        .get(&owner)
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+            _ => {}
         }
     }
-    output.traits = checker.checked_traits.to_vec().into();
-    for (&decl_id, info) in &checker.named_implementations {
-        output.set_named_implementation(decl_id, info.name.clone());
-    }
-    for implementation in &implementations {
-        if !output.is_named_implementation(implementation.declaration)
-            && let Some(trait_id) = implementation.interface
-        {
-            output.set_impl_slot_key(
-                implementation.declaration,
-                nir::ImplSlotKey::from_subject(trait_id, &implementation.subject),
-            );
-        }
-    }
-    output.implementations = implementations.into();
-    output.statics = checker.statics.values().cloned().collect();
-    // Code methods belong to the elaboration world. Ordinary execution keeps
-    // the same trait/implementation identities but no code-only member slots.
-    let code_methods: BTreeSet<_> = checker
-        .code_generators
-        .keys()
-        .chain(checker.pattern_generators.keys())
-        .chain(checker.data_consumers.keys())
-        .map(|owner| declaration(package, package_identities, *owner))
-        .collect();
-    for interface in &mut output.traits {
-        interface.methods.retain(|method| {
-            !matches!(
-                method.signature,
-                nir::code_interfaces::MethodSignature::Generator(_)
-                    | nir::code_interfaces::MethodSignature::PatternGenerator(_)
-                    | nir::code_interfaces::MethodSignature::DataConsumer(_)
-            )
-        });
-    }
-    for implementation in &mut output.implementations {
-        implementation
-            .methods
-            .retain(|(_, body)| !code_methods.contains(body));
-    }
-    output.newtypes = checker.newtypes.values().cloned().collect();
-    output.structs = checker.structs.values().cloned().collect();
-    output.enums = checker.enums.values().cloned().collect();
     let mut body_recorder = (!incremental.record_upstream_packages.is_empty())
         .then(|| incremental::UpstreamBodyRecorder::new(checker));
     for owner in checker.open_functions.keys().copied().collect::<Vec<_>>() {
@@ -2771,13 +2822,92 @@ fn elaborate_candidate<'a, 'h>(
         .copied()
         .collect::<Vec<_>>()
     {
+        let decl_id = declaration(package, package_identities, owner);
+        if incremental::try_reuse_generator(
+            checker,
+            incremental,
+            owner,
+            decl_id,
+            incremental::GeneratorKind::Pattern,
+        ) {
+            continue;
+        }
+        let pending = body_recorder.as_ref().and_then(|recorder| {
+            (incremental
+                .record_upstream_packages
+                .contains(&decl_id.package)
+                && checker.source_declarations.owner(decl_id) == Some(owner))
+            .then(|| {
+                recorder.begin_generator(
+                    checker,
+                    owner,
+                    decl_id,
+                    incremental::GeneratorKind::Pattern,
+                )
+            })
+            .flatten()
+        });
         checker.check_pattern_generator(owner)?;
+        if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
+            recorder.finish_generator(checker, pending);
+        }
     }
     for owner in checker.code_generators.keys().copied().collect::<Vec<_>>() {
+        let decl_id = declaration(package, package_identities, owner);
+        if incremental::try_reuse_generator(
+            checker,
+            incremental,
+            owner,
+            decl_id,
+            incremental::GeneratorKind::Code,
+        ) {
+            continue;
+        }
+        let pending = body_recorder.as_ref().and_then(|recorder| {
+            (incremental
+                .record_upstream_packages
+                .contains(&decl_id.package)
+                && checker.source_declarations.owner(decl_id) == Some(owner))
+            .then(|| {
+                recorder.begin_generator(checker, owner, decl_id, incremental::GeneratorKind::Code)
+            })
+            .flatten()
+        });
         checker.check_code_generator(owner)?;
+        if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
+            recorder.finish_generator(checker, pending);
+        }
     }
     for owner in checker.data_consumers.keys().copied().collect::<Vec<_>>() {
+        let decl_id = declaration(package, package_identities, owner);
+        if incremental::try_reuse_generator(
+            checker,
+            incremental,
+            owner,
+            decl_id,
+            incremental::GeneratorKind::DataConsumer,
+        ) {
+            continue;
+        }
+        let pending = body_recorder.as_ref().and_then(|recorder| {
+            (incremental
+                .record_upstream_packages
+                .contains(&decl_id.package)
+                && checker.source_declarations.owner(decl_id) == Some(owner))
+            .then(|| {
+                recorder.begin_generator(
+                    checker,
+                    owner,
+                    decl_id,
+                    incremental::GeneratorKind::DataConsumer,
+                )
+            })
+            .flatten()
+        });
         checker.check_data_consumer(owner)?;
+        if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
+            recorder.finish_generator(checker, pending);
+        }
     }
     checker.check_all_quote_fn_arms()?;
     checker.check_all_pattern_functions()?;
@@ -2787,7 +2917,6 @@ fn elaborate_candidate<'a, 'h>(
             continue;
         }
         let decl_id = declaration(package, package_identities, owner);
-        let signature = checker.signatures[&owner].clone();
         let template_behavior = sig.modifiers.is_function_template;
         let skip_non_pure_template = template_behavior && !sig.modifiers.is_pure;
         let eligible_upstream_decl =
@@ -2825,7 +2954,6 @@ fn elaborate_candidate<'a, 'h>(
                 incremental,
                 owner,
                 decl_id,
-                &signature,
                 item.span,
                 sig.modifiers.is_spec,
                 is_plain_runtime,
@@ -2841,7 +2969,6 @@ fn elaborate_candidate<'a, 'h>(
             incremental,
             owner,
             decl_id,
-            &signature,
             template_behavior,
             sig.modifiers.is_spec,
             is_plain_runtime,
@@ -2849,6 +2976,7 @@ fn elaborate_candidate<'a, 'h>(
         ) {
             continue;
         }
+        let signature = checker.signatures[&owner].clone();
         let pending = body_recorder.as_ref().filter(|_| should_record).map(|r| {
             r.begin_function(
                 checker,
@@ -2898,55 +3026,25 @@ fn elaborate_candidate<'a, 'h>(
         let mut bodies = recorder.bodies;
         bodies.item_hashes = incremental::compute_package_item_hashes(package, package_identities);
         bodies.tracked_build_keys = checker.tracked_build_keys.clone();
+        let mut max_ref_len = recorded_world.as_ref().map_or(0, |w| w.refinements.len());
+        for cached in bodies.functions.values() {
+            let end = cached.refinements_base as usize + cached.refinements_delta as usize;
+            if end > max_ref_len {
+                max_ref_len = end;
+            }
+        }
+        bodies.body_refinements = checker.refinements.prefix(max_ref_len);
         bodies.declaration_world = recorded_world;
         bodies
     });
     let attributes = prepared_attributes;
-    for function in checker.checked_pattern_functions.values().cloned() {
-        output.functions.push(function);
-    }
-    checker.expand_test_templates(&mut output)?;
-    output.formed_nullary_nominals = checker.declared_theory.formed_nullary_nominals().clone();
-    // Required invocations in bodies, defaults and templates can publish types
-    // after the initial layout snapshot. Consumers below need their complete
-    // descriptions for contract, purity and quote analysis, not just emission.
-    fn append_descriptions<'a, T: Clone + 'a>(
-        output: &mut Vec<T>,
-        descriptions: impl IntoIterator<Item = &'a T>,
-        identity: impl Fn(&T) -> DeclarationId,
-    ) {
-        let mut emitted: BTreeSet<_> = output.iter().map(&identity).collect();
-        for description in descriptions {
-            if emitted.insert(identity(description)) {
-                output.push(description.clone());
-            }
-        }
-    }
-    append_descriptions(&mut output.structs, checker.structs.values(), |item| {
-        item.declaration
-    });
-    append_descriptions(&mut output.enums, checker.enums.values(), |item| {
-        item.declaration
-    });
-    append_descriptions(&mut output.newtypes, checker.newtypes.values(), |item| {
-        item.declaration
-    });
-    append_descriptions(
-        &mut output.implementations,
-        &checker.published_local_implementations,
-        |item| item.declaration,
-    );
-    // Internal scalar packets use the same description publication boundary;
-    // their return-transport role is metadata, not a separate enum emission path.
     output
-        .internal_return_packets
-        .extend(checker.computed_scalar_packets.iter().copied());
-    output.internal_return_empty_replacements.extend(
-        checker
-            .internal_return_empty_replacements
-            .iter()
-            .map(|(key, value)| (*key, *value)),
-    );
+        .functions
+        .extend(std::mem::take(&mut checker.checked_pattern_functions).into_values());
+    checker.expand_test_templates(&mut output)?;
+    output.normal_forms = checker.normal_form_metadata().into();
+    output.normal_form_results = checker.normal_form_results();
+    output.formed_nullary_nominals = checker.declared_theory.formed_nullary_nominals().clone();
     // Staged declaration values can remain in checked default descriptions and
     // invocation inputs even though only concrete residual bodies are emitted.
     // Identity metadata admits their phase; it never authorizes execution.
@@ -2989,13 +3087,90 @@ fn elaborate_candidate<'a, 'h>(
     output
         .functions
         .extend(std::mem::take(&mut checker.generated_functions).into_bodies());
-    output.alias_contracts = checker.alias_contracts.values().cloned().collect();
+    // Move finalized declaration tables out of `checker` without deep cloning.
+    // Code methods belong to the elaboration world; ordinary execution keeps
+    // the same trait/implementation identities without code-only member slots.
+    let code_methods: BTreeSet<_> = checker
+        .code_generators
+        .keys()
+        .chain(checker.pattern_generators.keys())
+        .chain(checker.data_consumers.keys())
+        .map(|owner| declaration(package, package_identities, *owner))
+        .collect();
+    let mut traits = std::sync::Arc::try_unwrap(std::mem::take(&mut checker.checked_traits))
+        .map_or_else(|arc| arc.to_vec(), |owned| owned.into_vec());
+    for interface in &mut traits {
+        interface.methods.retain(|method| {
+            !matches!(
+                method.signature,
+                nir::code_interfaces::MethodSignature::Generator(_)
+                    | nir::code_interfaces::MethodSignature::PatternGenerator(_)
+                    | nir::code_interfaces::MethodSignature::DataConsumer(_)
+            )
+        });
+    }
+    output.traits = traits.into();
+    for (&decl_id, info) in &checker.named_implementations {
+        output.set_named_implementation(decl_id, info.name.clone());
+    }
+    let mut implementations = std::mem::take(&mut *checker.checked_implementations);
+    let published_local = std::mem::take(&mut checker.published_local_implementations);
+    let had_published_local_impls = !published_local.is_empty();
+    if !published_local.is_empty() {
+        let mut emitted: BTreeSet<_> = implementations.iter().map(|i| i.declaration).collect();
+        for imp in published_local {
+            if emitted.insert(imp.declaration) {
+                implementations.push(imp);
+            }
+        }
+    }
+    for implementation in &mut implementations {
+        if !output.is_named_implementation(implementation.declaration)
+            && let Some(trait_id) = implementation.interface
+        {
+            output.set_impl_slot_key(
+                implementation.declaration,
+                nir::ImplSlotKey::from_subject(trait_id, &implementation.subject),
+            );
+        }
+        if !code_methods.is_empty() {
+            implementation
+                .methods
+                .retain(|(_, body)| !code_methods.contains(body));
+        }
+    }
+    output.implementations = implementations.into();
+    output.statics = std::mem::take(&mut *checker.statics)
+        .into_values()
+        .collect();
+    output.newtypes = std::mem::take(&mut *checker.newtypes)
+        .into_values()
+        .collect();
+    output.structs = std::mem::take(&mut *checker.structs)
+        .into_values()
+        .collect();
+    output.enums = std::mem::take(&mut *checker.enums).into_values().collect();
+    output.alias_contracts = std::mem::take(&mut *checker.alias_contracts)
+        .into_values()
+        .collect();
+    // Internal scalar packets use the same description publication boundary;
+    // their return-transport role is metadata, not a separate enum emission path.
+    output
+        .internal_return_packets
+        .extend(checker.computed_scalar_packets.iter().copied());
+    output.internal_return_empty_replacements.extend(
+        checker
+            .internal_return_empty_replacements
+            .iter()
+            .map(|(key, value)| (*key, *value)),
+    );
     output.refinements = std::mem::take(&mut checker.refinements);
-    output.definition_attributes = checker.definition_attributes.clone();
-    output.volatile_storage = checker.volatile_storage.clone();
-    output.layout_alignments = checker.layout_alignments.clone();
+    output.definition_attributes = std::mem::take(&mut checker.definition_attributes);
+    output.volatile_storage = std::mem::take(&mut checker.volatile_storage);
+    output.layout_alignments = std::mem::take(&mut checker.layout_alignments);
     let mut verified_upstream = crate::verification::flow::VerifiedUpstream::default();
     if !incremental.verified_upstream_packages.is_empty() {
+        verified_upstream.packages = incremental.verified_upstream_packages.clone();
         for function in output
             .functions
             .iter()
@@ -3043,8 +3218,8 @@ fn elaborate_candidate<'a, 'h>(
         None
     };
     output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
-    output.match_plans = checker.match_plans.clone();
-    output.safety_contracts = checker.safety_contracts.clone();
+    output.match_plans = std::mem::take(&mut checker.match_plans);
+    output.safety_contracts = std::mem::take(&mut checker.safety_contracts);
     let inherit_result = if verified_upstream.implementations.is_empty() {
         crate::verification::contracts::inherit(&mut output, &mut checker.next_temporary_binding)
     } else {
@@ -3074,9 +3249,9 @@ fn elaborate_candidate<'a, 'h>(
     })?;
     // Definition-side witnesses are analysis-only, including suppliers whose
     // inline alternatives must be checked before their inputs are supplied.
-    output.runtime_domains = checker.runtime_domains.clone();
-    output.global_runtime_deliveries = checker.global_runtime_deliveries.clone();
-    output.reflection_spans = checker.reflection_spans.clone();
+    output.runtime_domains = std::mem::take(&mut checker.runtime_domains);
+    output.global_runtime_deliveries = std::mem::take(&mut checker.global_runtime_deliveries);
+    output.reflection_spans = std::mem::take(&mut checker.reflection_spans);
     let (filtered_default_stability, filtered_predicate_stability) =
         if incremental.verified_upstream_packages.is_empty()
             || (checker.pending_default_stability.is_empty()
@@ -3204,13 +3379,49 @@ fn elaborate_candidate<'a, 'h>(
             })?;
         }
     }
-    output.runtime_domains = checker.runtime_domains.clone();
-    output.global_runtime_deliveries = checker.global_runtime_deliveries.clone();
-    output.reflection_spans = checker.reflection_spans.clone();
     output.quote_identity_cursor = checker.next_temporary_binding;
     output.definition_identity_cursor = checker.definition_identities.next();
     output.observed_associated_types =
         std::sync::Arc::new(std::mem::take(&mut checker.observed_associated_types));
+    let mut prepared_catalog = if !had_published_local_impls {
+        let mut index = std::mem::take(&mut checker.implementation_index);
+        index.set_normal_form_metadata(output.normal_forms.clone());
+        index.set_normal_form_results(output.normal_form_results.clone());
+        index.sync_nominal_layouts(&output.structs, &output.enums, &output.newtypes);
+        let mut domain_steps = usize::MAX / 4;
+        if let Ok(domains) = output.declaration_parameter_domains_checked(&mut domain_steps) {
+            let mut ok = true;
+            for (&id, domain) in &domains {
+                if !index.parameter_domains().contains_key(&id)
+                    && index.register_parameter_domain(id, domain.clone()).is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for (&runtime, domain) in &output.runtime_domains {
+                    if index
+                        .register_runtime_domain(runtime, domain.clone())
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                crate::materialization::PreparedCatalog::from_index(std::sync::Arc::new(index))
+                    .with_parameter_domains(std::sync::Arc::new(domains))
+            } else {
+                crate::materialization::PreparedCatalog::default()
+            }
+        } else {
+            crate::materialization::PreparedCatalog::default()
+        }
+    } else {
+        crate::materialization::PreparedCatalog::default()
+    };
     if output
         .implementations
         .iter()
@@ -3229,9 +3440,13 @@ fn elaborate_candidate<'a, 'h>(
             .and_then(|cached| cached.upstream_dispatch.as_ref());
         let seed_len = dispatch_seed.map_or(0, |d| d.instances.len());
         loop {
+            let catalog = crate::materialization::BorrowedCatalog::from_prepared(
+                &output,
+                std::mem::take(&mut prepared_catalog),
+            );
             let (dispatched, recorded_dispatch) =
-                crate::materialization::dispatch_instances_incremental_with_options(
-                    &output,
+                crate::materialization::dispatch_instances_incremental_with_source(
+                    crate::materialization::DeclarationSource::Prepared(&catalog),
                     crate::ptc::Budget {
                         steps: checker
                             .protocols
@@ -3245,6 +3460,7 @@ fn elaborate_candidate<'a, 'h>(
                     allow_partial,
                 )
                 .map_err(|message| error(Span::default(), message))?;
+            prepared_catalog = catalog.into_prepared();
             output.dispatch_instances = dispatched.into();
             if let (Some(bodies), Some(dispatch)) = (recorded_bodies.as_mut(), recorded_dispatch) {
                 bodies.upstream_dispatch = Some(dispatch);
@@ -3299,15 +3515,27 @@ fn elaborate_candidate<'a, 'h>(
             &mut output,
             &mut checker.ordinary_behavior_functions,
             |output| {
-                if verified_upstream.functions.is_empty() {
-                    purity::validate_runtime_promises(output, &checker.protocols)
+                let catalog = crate::materialization::BorrowedCatalog::from_prepared(
+                    output,
+                    std::mem::take(&mut prepared_catalog),
+                );
+                let result = if verified_upstream.functions.is_empty() {
+                    purity::validate_runtime_promises_incremental_with_catalog(
+                        output,
+                        &checker.protocols,
+                        &crate::verification::flow::VerifiedUpstream::default(),
+                        &catalog,
+                    )
                 } else {
-                    purity::validate_runtime_promises_incremental(
+                    purity::validate_runtime_promises_incremental_with_catalog(
                         output,
                         &checker.protocols,
                         &verified_upstream,
+                        &catalog,
                     )
-                }
+                };
+                prepared_catalog = catalog.into_prepared();
+                result
             },
         )?;
     }
@@ -3346,7 +3574,13 @@ fn elaborate_candidate<'a, 'h>(
         &mut checker.required_steps,
     )?;
     let warnings = std::mem::take(&mut checker.warnings);
-    Ok((output, attributes, recorded_bodies, warnings))
+    Ok((
+        output,
+        attributes,
+        recorded_bodies,
+        warnings,
+        prepared_catalog,
+    ))
 }
 
 impl Checker<'_, '_> {
@@ -4835,6 +5069,16 @@ pub(super) struct TypeParametersMap {
 }
 
 impl TypeParametersMap {
+    pub(super) fn from_map(by_owner: BTreeMap<OwnerId, Vec<DeclarationId>>) -> Self {
+        let mut counts = BTreeMap::new();
+        for params in by_owner.values() {
+            for &id in params {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        Self { by_owner, counts }
+    }
+
     pub(super) fn insert(
         &mut self,
         owner: OwnerId,
@@ -5175,9 +5419,10 @@ struct Checker<'a, 'h> {
     local_write_versions: BTreeMap<n::LocalId, u64>,
     active_env_parameters: BTreeMap<DeclarationId, (n::LocalId, Term)>,
     package_metadata: BTreeMap<u64, n::PackageMetadata>,
-    declaration_paths: std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>,
-    short_name_counts: BTreeMap<String, usize>,
-    clause_param_names: BTreeMap<DeclarationId, (String, Span)>,
+    declaration_paths:
+        std::cell::OnceCell<std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>>,
+    short_name_counts: std::cell::OnceCell<BTreeMap<String, usize>>,
+    clause_param_names: std::cell::OnceCell<BTreeMap<DeclarationId, (String, Span)>>,
     local_type_views: LocalBindings<Vec<Term>>,
     alias_type_views: BTreeMap<OwnerId, Vec<Term>>,
     reflection_spans: n::ReflectionSpans,
@@ -5391,16 +5636,45 @@ fn unwrap_normal_form_variadic_index(mut ty: &Term) -> Option<usize> {
     }
 }
 
+impl Checker<'_, '_> {
+    pub(super) fn declaration_paths(
+        &self,
+    ) -> &std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>> {
+        self.declaration_paths.get_or_init(|| {
+            std::sync::Arc::new(build_declaration_paths(
+                self.package,
+                &self.package_identities,
+            ))
+        })
+    }
+
+    fn short_name_counts(&self) -> &BTreeMap<String, usize> {
+        self.short_name_counts
+            .get_or_init(|| build_short_name_counts(self.declaration_paths()))
+    }
+
+    fn clause_param_names(&self) -> &BTreeMap<DeclarationId, (String, Span)> {
+        self.clause_param_names
+            .get_or_init(|| build_clause_param_names(self.package, &self.package_identities))
+    }
+}
+
 impl nir::surface_fmt::SurfaceNames for Checker<'_, '_> {
     fn declaration_name(&self, id: DeclarationId) -> Option<String> {
-        if let Some((name, _)) = self.clause_param_names.get(&id) {
+        if let Some((name, _)) = self.clause_param_names().get(&id) {
             return Some(name.clone());
         }
-        let path = self.declaration_paths.get(&id)?;
+        let path = self.declaration_paths().get(&id)?;
         if path.name.starts_with("impl#") {
             return Some(path.name.clone());
         }
-        if self.short_name_counts.get(&path.name).copied().unwrap_or(0) <= 1 {
+        if self
+            .short_name_counts()
+            .get(&path.name)
+            .copied()
+            .unwrap_or(0)
+            <= 1
+        {
             return Some(path.name.clone());
         }
         if !path.modules.is_empty() {
@@ -5559,7 +5833,7 @@ impl Checker<'_, '_> {
         let Term::Rigid { declaration, sort } = term else {
             return None;
         };
-        let (name, span) = self.clause_param_names.get(declaration)?;
+        let (name, span) = self.clause_param_names().get(declaration)?;
         if span.is_dummy() {
             return None;
         }
@@ -5624,9 +5898,31 @@ fn build_declaration_paths(
     package: &hir::Package<'_>,
     package_identities: &BTreeMap<u32, u64>,
 ) -> BTreeMap<DeclarationId, n::CanonicalDeclarationPath> {
+    build_declaration_paths_range(package, package_identities, world_cache::OwnerRange::All)
+}
+
+fn build_declaration_paths_range(
+    package: &hir::Package<'_>,
+    package_identities: &BTreeMap<u32, u64>,
+    range: world_cache::OwnerRange,
+) -> BTreeMap<DeclarationId, n::CanonicalDeclarationPath> {
+    let mut paths = BTreeMap::new();
+    extend_declaration_paths_range(package, package_identities, range, &mut paths);
+    paths
+}
+
+fn extend_declaration_paths_range(
+    package: &hir::Package<'_>,
+    package_identities: &BTreeMap<u32, u64>,
+    range: world_cache::OwnerRange,
+    paths: &mut BTreeMap<DeclarationId, n::CanonicalDeclarationPath>,
+) {
     let mut contained = BTreeSet::new();
     let mut children: BTreeMap<OwnerId, &[OwnerId]> = BTreeMap::new();
     for (owner, info) in package.owners() {
+        if !range.contains(owner) {
+            continue;
+        }
         let slice = match &info.node.expect_item().kind {
             ItemKind::Mod(item) => item.items.as_slice(),
             ItemKind::Struct(item) => item.nested_items.as_slice(),
@@ -5641,6 +5937,9 @@ fn build_declaration_paths(
 
     let mut roots = Vec::new();
     for (owner, info) in package.owners() {
+        if !range.contains(owner) {
+            continue;
+        }
         if matches!(info.node.expect_item().kind, ItemKind::Mod(_)) && !contained.contains(&owner) {
             if let Some(def_id) = package.owner_definition(owner) {
                 roots.push((def_id.pkg, def_id.index, owner));
@@ -5649,7 +5948,6 @@ fn build_declaration_paths(
     }
     roots.sort_by_key(|&(pkg, index, _)| (pkg, index));
 
-    let mut paths = BTreeMap::new();
     let mut visited_owners = BTreeSet::new();
 
     #[allow(clippy::too_many_arguments)]
@@ -5736,14 +6034,14 @@ fn build_declaration_paths(
             true,
             &mut modules,
             None,
-            &mut paths,
+            paths,
             &mut visited_owners,
         );
     }
 
     // Cover any remaining owners (e.g. declarations inside bodies) via lexical_parents.
     for (owner, info) in package.owners() {
-        if visited_owners.contains(&owner) {
+        if !range.contains(owner) || visited_owners.contains(&owner) {
             continue;
         }
         let item = info.node.expect_item();
@@ -5781,8 +6079,6 @@ fn build_declaration_paths(
             },
         );
     }
-
-    paths
 }
 
 impl Checker<'_, '_> {

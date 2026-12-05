@@ -71,7 +71,14 @@ pub fn infer_method_with_code_inputs(
         return Err("composed memory summary retained an incomplete fixed point".into());
     }
     summary.may_run_cleanup |= round.used_external_cleanup && round.mutates_pointer_storage;
-    finish_instance_summary(package, *declaration, arguments, &mut summary, fuel)?;
+    finish_instance_summary(
+        package,
+        &package.runtime_instances,
+        *declaration,
+        arguments,
+        &mut summary,
+        fuel,
+    )?;
     Ok(MethodSummary {
         callee: invocation.callee,
         summary,

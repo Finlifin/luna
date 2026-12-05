@@ -657,6 +657,7 @@ fn prepare_source_impl<'a>(
     let mut retained_caches = elaboration::verification::SessionCaches::default();
     let mut copy_cache = std::collections::BTreeMap::new();
     let mut cached_graph: Option<(Vec<iir::InstanceKey>, Vec<nir::Term>, iir::Package)> = None;
+    let mut local_runtime_instances: Vec<nir::program::RuntimeInstance> = Vec::new();
 
     loop {
         *fuel = fuel
@@ -849,9 +850,8 @@ fn prepare_source_impl<'a>(
         let mut cleanup_changed = false;
         let mut changed_cleanup_keys = std::collections::BTreeSet::new();
         let mut round_affected = std::collections::BTreeSet::new();
-        let view = owned_layouts.get_or_insert_with(|| package.clone());
-        if graph_changed || view.runtime_instances.len() != graph.functions.len() {
-            view.runtime_instances = graph
+        if graph_changed || local_runtime_instances.len() != graph.functions.len() {
+            local_runtime_instances = graph
                 .functions
                 .iter()
                 .map(|instance| nir::program::RuntimeInstance {
@@ -870,7 +870,7 @@ fn prepare_source_impl<'a>(
             *fuel = fuel
                 .checked_sub(access_count.saturating_add(1))
                 .ok_or("cleanup footprint overlay budget exhausted")?;
-            for runtime_instance in &mut view.runtime_instances {
+            for runtime_instance in &mut local_runtime_instances {
                 if let Some((_, accesses)) = cleanup_accesses.iter().find(|(key, _)| {
                     key.declaration == runtime_instance.declaration
                         && key.arguments.as_ref() == runtime_instance.arguments.as_slice()
@@ -880,7 +880,11 @@ fn prepare_source_impl<'a>(
                 }
             }
         }
-        let package: &Package = &*view;
+        let package: &Package = if generated_layouts.is_empty() {
+            package
+        } else {
+            owned_layouts.as_ref().unwrap_or(package)
+        };
         let dispatch_catalog;
         let dispatch_source = if generated_layouts.is_empty() {
             source
@@ -889,6 +893,7 @@ fn prepare_source_impl<'a>(
             elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog)
         };
         let mut verification_session = elaboration::verification::PackageSession::new(package)
+            .with_runtime_instances(&local_runtime_instances)
             .with_source(dispatch_source)
             .with_dispatch(&graph.dispatch)
             .with_global_runtime_deliveries(&graph.global_runtime_deliveries)
@@ -1755,6 +1760,16 @@ fn prepare_source_impl<'a>(
                     child_context.push(key);
                     scopes.push_back((child_context, child, default.evaluation, vec![]));
                 }
+                hooks.sort_unstable_by_key(|&(sr, _)| (sr.start, sr.end));
+                let hook_count = |target: nir::program::SourceRange, boundary: Boundary| -> usize {
+                    let key = (target.start, target.end);
+                    let idx = hooks.partition_point(|&(sr, _)| (sr.start, sr.end) < key);
+                    hooks[idx..]
+                        .iter()
+                        .take_while(|&&(sr, _)| (sr.start, sr.end) == key)
+                        .filter(|&&(_, kind)| kind == boundary)
+                        .count()
+                };
                 let mut sites: Vec<Site> = vec![];
                 let mut discards: Vec<DiscardCleanup> = vec![];
                 for mut site in report.cleanup_sites {
@@ -1915,22 +1930,11 @@ fn prepare_source_impl<'a>(
                             ));
                         }
                     };
-                        if hooks
-                            .iter()
-                            .filter(|(source, kind)| *source == site.source && *kind == boundary)
-                            .count()
-                            != 1
-                        {
+                        let matched_hooks = hook_count(site.source, boundary);
+                        if matched_hooks != 1 {
                             return Err(format!(
-                                "cleanup site has no unique runtime boundary in {} at {}..{} ({boundary:?}, {} matches)",
-                                function.name,
-                                site.source.start,
-                                site.source.end,
-                                hooks
-                                    .iter()
-                                    .filter(|(source, kind)| *source == site.source
-                                        && *kind == boundary)
-                                    .count()
+                                "cleanup site has no unique runtime boundary in {} at {}..{} ({boundary:?}, {matched_hooks} matches)",
+                                function.name, site.source.start, site.source.end,
                             ));
                         }
                         let mut methods = vec![];
@@ -1970,11 +1974,7 @@ fn prepare_source_impl<'a>(
                         });
                     }
                     if boundary == Boundary::InterfacePostconditionFailure
-                        && hooks
-                            .iter()
-                            .filter(|(source, kind)| *source == site.source && *kind == boundary)
-                            .count()
-                            != 1
+                        && hook_count(site.source, boundary) != 1
                     {
                         return Err(
                             "interface result cleanup lacks a unique runtime boundary".into()

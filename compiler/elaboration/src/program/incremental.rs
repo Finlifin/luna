@@ -27,6 +27,8 @@ pub struct CachedUpstreamFunction {
     pub def_identity_base: u32,
     pub def_identity_delta: u32,
     pub def_identity_escapes: bool,
+    pub refinements_base: u32,
+    pub refinements_delta: u32,
 }
 
 /// Pre-checked open definition state and its deterministic side outputs.
@@ -75,6 +77,33 @@ impl std::fmt::Debug for CachedOpenDefinition {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum GeneratorKind {
+    Pattern = 0,
+    Code = 1,
+    DataConsumer = 2,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CachedUpstreamGenerator {
+    checked_operands: Vec<hir::HirId>,
+    match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
+    predicate_roles: Vec<(n::SourceRange, n::PredicateRole)>,
+    expansion_sources_base: usize,
+    added_expansion_sources: Vec<n::ExpansionSource>,
+    temp_binding_base: u32,
+    temp_binding_delta: u32,
+    added_generated_functions: Vec<n::Function>,
+    generated_next_base: u32,
+    generated_next_delta: u32,
+    def_identity_base: u32,
+    def_identity_delta: u32,
+    def_identity_escapes: bool,
+    refinements_base: u32,
+    refinements_delta: u32,
+}
+
 /// Compact index record for a single cold NIR function in a `FLUB` v5 payload.
 ///
 /// Storing side-effect cursor metadata in the hot index lets reachable-only
@@ -96,6 +125,8 @@ pub struct ColdFnEntry {
     pub generated_next_delta: u32,
     pub def_identity_base: u32,
     pub def_identity_delta: u32,
+    pub refinements_base: u32,
+    pub refinements_delta: u32,
 }
 
 impl ColdFnEntry {
@@ -114,6 +145,8 @@ impl ColdFnEntry {
             generated_next_delta: cached.generated_next_delta,
             def_identity_base: cached.def_identity_base,
             def_identity_delta: cached.def_identity_delta,
+            refinements_base: cached.refinements_base,
+            refinements_delta: cached.refinements_delta,
         }
     }
 }
@@ -270,7 +303,10 @@ pub struct CachedUpstreamBodies {
     pub functions: BTreeMap<DeclarationId, CachedUpstreamFunction>,
     /// Optional indexed on-demand cold function store from `FLUB` v5.
     pub lazy_functions: Option<LazyUpstreamFunctions>,
+    /// Pre-elaborated upstream open definitions.
     pub(super) open_definitions: BTreeMap<DeclarationId, CachedOpenDefinition>,
+    /// Pre-checked upstream pattern generators, code generators, and data consumers.
+    pub(super) checked_generators: BTreeMap<(DeclarationId, u8), CachedUpstreamGenerator>,
     /// Stage 5 HIR semantic hashes (`header_hash`, `body_hash`, `transparency`)
     /// keyed by canonical [`DeclarationId`].
     pub item_hashes: BTreeMap<DeclarationId, hir::HirItemHash>,
@@ -284,6 +320,19 @@ pub struct CachedUpstreamBodies {
     /// Pre-elaborated post-Phase-A declaration world for the closed upstream
     /// package prefix, enabling direct `Checker` hydration on downstream edits.
     pub declaration_world: Option<std::sync::Arc<world_cache::UpstreamDeclarationWorld>>,
+    /// Compact match metadata copied out of the decoded declaration world so
+    /// pre-hydration checks work even when the world is stored in `takeable_world`.
+    pub world_meta: Option<world_cache::WorldMatchMeta>,
+    /// Single-shot owned declaration world slot enabling zero-clone move
+    /// hydration (`hydrate_owned`) when this `CachedUpstreamBodies` is not
+    /// shared across queries in a resident cache.
+    pub(super) takeable_world: Option<
+        std::sync::Arc<std::sync::Mutex<Option<Box<world_cache::UpstreamDeclarationWorld>>>>,
+    >,
+    /// Unified post-upstream-body refinement registry sharing world-token and
+    /// `Refinement` handle identities with both `declaration_world.refinements`
+    /// and cached upstream functions that publish refinements.
+    pub body_refinements: nir::refinements::Refinements,
 }
 
 impl CachedUpstreamBodies {
@@ -294,8 +343,58 @@ impl CachedUpstreamBodies {
                 .as_ref()
                 .is_none_or(LazyUpstreamFunctions::is_empty)
             && self.open_definitions.is_empty()
+            && self.checked_generators.is_empty()
             && self.upstream_dispatch.is_none()
             && self.declaration_world.is_none()
+            && self.takeable_world.is_none()
+    }
+
+    pub(super) fn world_derivation_meta(
+        &self,
+    ) -> Option<(
+        u32,
+        &BTreeSet<u64>,
+        &BTreeMap<OwnerId, OwnerId>,
+        &BTreeSet<OwnerId>,
+    )> {
+        if let Some(meta) = self.world_meta.as_ref() {
+            return Some((
+                meta.upstream_owner_end,
+                &meta.upstream_packages,
+                &meta.derivation_defaults,
+                &meta.validated_deriver_attrs,
+            ));
+        }
+        self.declaration_world.as_ref().map(|w| {
+            (
+                w.upstream_owner_end,
+                &w.upstream_packages,
+                &w.derivation_defaults,
+                &w.validated_deriver_attrs,
+            )
+        })
+    }
+
+    pub(super) fn world_matches(
+        &self,
+        checker: &Checker<'_, '_>,
+        upstream_owner_end: u32,
+        verified_upstream_packages: &BTreeSet<u64>,
+    ) -> bool {
+        if let Some(meta) = self.world_meta.as_ref() {
+            return meta.matches(checker, upstream_owner_end, verified_upstream_packages);
+        }
+        self.declaration_world
+            .as_ref()
+            .is_some_and(|w| w.matches(checker, upstream_owner_end, verified_upstream_packages))
+    }
+
+    pub(super) fn take_declaration_world(&self) -> Option<world_cache::UpstreamDeclarationWorld> {
+        self.takeable_world
+            .as_ref()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|mut guard| guard.take())
+            .map(|boxed| *boxed)
     }
 
     pub fn function_count(&self) -> usize {
@@ -394,6 +493,10 @@ pub struct IncrementalOptions {
     /// (downstream suffix), ensuring identical cold and warm NIR output even
     /// when `declaration_world` is hydrated from cache.
     pub upstream_packages: BTreeSet<u64>,
+    /// When `true` (one-shot CLI invocations only, never daemon/LSP/tests),
+    /// skip synchronous `Checker` deallocation after elaboration succeeds
+    /// so the OS reclaims process memory on exit.
+    pub single_shot: bool,
 }
 
 /// Stage 5 classification of how a single top-level declaration changed between
@@ -583,9 +686,6 @@ struct BodySideState {
     code_packet_nominals: usize,
     runtime_domains: usize,
     global_runtime_deliveries: usize,
-    pending_default_stability: usize,
-    pending_predicate_stability: usize,
-    refinements: usize,
     pending_refinements: usize,
     volatile_storage: usize,
     layout_alignments: usize,
@@ -663,9 +763,6 @@ fn checker_body_side_state(
         code_packet_nominals: checker.code_packet_nominals.len(),
         runtime_domains: checker.runtime_domains.len(),
         global_runtime_deliveries: checker.global_runtime_deliveries.len(),
-        pending_default_stability: checker.pending_default_stability.len(),
-        pending_predicate_stability: checker.pending_predicate_stability.len(),
-        refinements: checker.refinements.len(),
         pending_refinements: checker.pending_refinements.len(),
         volatile_storage: checker.volatile_storage.entry_count(),
         layout_alignments: checker.layout_alignments.entry_count(),
@@ -938,6 +1035,7 @@ pub(super) struct PendingOpenRecord {
     before_gen_next: u32,
     before_gen_bodies: usize,
     before_def_id: u32,
+    before_refinements_len: usize,
 }
 
 pub(super) struct PendingFunctionRecord {
@@ -952,6 +1050,7 @@ pub(super) struct PendingFunctionRecord {
     before_gen_next: u32,
     before_gen_bodies: usize,
     before_def_id: u32,
+    before_refinements_len: usize,
 }
 
 impl UpstreamBodyRecorder {
@@ -1037,6 +1136,7 @@ impl UpstreamBodyRecorder {
             before_gen_next: checker.generated_functions.next_identity(),
             before_gen_bodies: checker.generated_functions.bodies_len(),
             before_def_id: checker.definition_identities.next(),
+            before_refinements_len: checker.refinements.len(),
         })
     }
 
@@ -1086,7 +1186,9 @@ impl UpstreamBodyRecorder {
             pending.decl_id,
             expected_self_ordinary,
         );
-        if after_state != pending.before_state {
+        if after_state != pending.before_state
+            || checker.refinements.len() != pending.before_refinements_len
+        {
             return;
         }
         let Some(temp_binding_delta) = checker
@@ -1196,6 +1298,7 @@ impl UpstreamBodyRecorder {
             before_gen_next: checker.generated_functions.next_identity(),
             before_gen_bodies: checker.generated_functions.bodies_len(),
             before_def_id: checker.definition_identities.next(),
+            before_refinements_len: checker.refinements.len(),
         }
     }
 
@@ -1236,6 +1339,19 @@ impl UpstreamBodyRecorder {
         }
         let after_def_id = checker.definition_identities.next();
         let Some(def_identity_delta) = after_def_id.checked_sub(pending.before_def_id) else {
+            return;
+        };
+        let Some(refinements_delta) = checker
+            .refinements
+            .len()
+            .checked_sub(pending.before_refinements_len)
+        else {
+            return;
+        };
+        let (Ok(refinements_base), Ok(refinements_delta)) = (
+            u32::try_from(pending.before_refinements_len),
+            u32::try_from(refinements_delta),
+        ) else {
             return;
         };
         let added_expansion_sources =
@@ -1282,6 +1398,8 @@ impl UpstreamBodyRecorder {
                 def_identity_base: pending.before_def_id,
                 def_identity_delta,
                 def_identity_escapes,
+                refinements_base,
+                refinements_delta,
             },
         );
     }
@@ -1483,7 +1601,296 @@ fn lookup_reusable_function<'a>(
     if !predicate_roles_compatible(checker, &cached_fn.predicate_roles) {
         return None;
     }
+    if cached_fn.refinements_delta != 0
+        && !checker.refinements.can_extend_from_world(
+            &cache.body_refinements,
+            cached_fn.refinements_base as usize,
+            (cached_fn.refinements_base + cached_fn.refinements_delta) as usize,
+        )
+    {
+        return None;
+    }
     Some(cached_fn)
+}
+
+pub(super) struct PendingGeneratorRecord {
+    owner: OwnerId,
+    decl_id: DeclarationId,
+    kind: GeneratorKind,
+    before_state: BodySideState,
+    before_checked_generators: usize,
+    before_expansion_len: usize,
+    before_temp: u32,
+    before_roles_len: usize,
+    before_gen_next: u32,
+    before_gen_bodies: usize,
+    before_def_id: u32,
+    before_refinements_len: usize,
+}
+
+fn count_checked_generators(checker: &Checker<'_, '_>) -> usize {
+    checker
+        .pattern_generators
+        .values()
+        .filter(|g| g.checked_operand_ids().is_some())
+        .count()
+        + checker
+            .code_generators
+            .values()
+            .filter(|g| g.checked_operand_ids().is_some())
+            .count()
+        + checker
+            .data_consumers
+            .values()
+            .filter(|g| g.checked_operand_ids().is_some())
+            .count()
+}
+
+fn generator_checked_operands(
+    checker: &Checker<'_, '_>,
+    owner: OwnerId,
+    kind: GeneratorKind,
+) -> Option<Vec<hir::HirId>> {
+    match kind {
+        GeneratorKind::Pattern => checker
+            .pattern_generators
+            .get(&owner)
+            .and_then(|g| g.checked_operand_ids()),
+        GeneratorKind::Code => checker
+            .code_generators
+            .get(&owner)
+            .and_then(|g| g.checked_operand_ids()),
+        GeneratorKind::DataConsumer => checker
+            .data_consumers
+            .get(&owner)
+            .and_then(|g| g.checked_operand_ids()),
+    }
+}
+
+impl UpstreamBodyRecorder {
+    pub(super) fn begin_generator(
+        &self,
+        checker: &Checker<'_, '_>,
+        owner: OwnerId,
+        decl_id: DeclarationId,
+        kind: GeneratorKind,
+    ) -> Option<PendingGeneratorRecord> {
+        if generator_checked_operands(checker, owner, kind).is_some() {
+            return None;
+        }
+        Some(PendingGeneratorRecord {
+            owner,
+            decl_id,
+            kind,
+            before_state: checker_body_side_state(checker, owner, decl_id, 0),
+            before_checked_generators: count_checked_generators(checker),
+            before_expansion_len: checker.expansion_sources.len(),
+            before_temp: checker.next_temporary_binding,
+            before_roles_len: checker.safety_contracts.predicate_roles.len(),
+            before_gen_next: checker.generated_functions.next_identity(),
+            before_gen_bodies: checker.generated_functions.bodies_len(),
+            before_def_id: checker.definition_identities.next(),
+            before_refinements_len: checker.refinements.len(),
+        })
+    }
+
+    pub(super) fn finish_generator(
+        &mut self,
+        checker: &Checker<'_, '_>,
+        pending: PendingGeneratorRecord,
+    ) {
+        let Some(predicate_roles) =
+            self.take_new_predicate_roles(checker, pending.before_roles_len)
+        else {
+            return;
+        };
+        if count_checked_generators(checker) != pending.before_checked_generators + 1 {
+            return;
+        }
+        let Some(checked_operands) =
+            generator_checked_operands(checker, pending.owner, pending.kind)
+        else {
+            return;
+        };
+        let after_state = checker_body_side_state(checker, pending.owner, pending.decl_id, 0);
+        if after_state != pending.before_state {
+            return;
+        }
+        let Some(temp_binding_delta) = checker
+            .next_temporary_binding
+            .checked_sub(pending.before_temp)
+        else {
+            return;
+        };
+        if checker.expansion_sources.len() < pending.before_expansion_len {
+            return;
+        }
+        let Some(generated_next_delta) = checker
+            .generated_functions
+            .next_identity()
+            .checked_sub(pending.before_gen_next)
+        else {
+            return;
+        };
+        let after_def_id = checker.definition_identities.next();
+        let Some(def_identity_delta) = after_def_id.checked_sub(pending.before_def_id) else {
+            return;
+        };
+        let Some(refinements_delta) = checker
+            .refinements
+            .len()
+            .checked_sub(pending.before_refinements_len)
+        else {
+            return;
+        };
+        let added_expansion_sources =
+            checker.expansion_sources[pending.before_expansion_len..].to_vec();
+        let added_generated_functions = checker
+            .generated_functions
+            .bodies_since(pending.before_gen_bodies)
+            .to_vec();
+        let match_plans = collect_body_match_plans(checker, pending.decl_id);
+        let def_identity_escapes = if def_identity_delta == 0 {
+            false
+        } else {
+            let mut enc = nir::codec::Encoder::new();
+            enc.set_refinements(Some(checker.refinements.clone()));
+            enc.set_watched_declaration_local_range(pending.before_def_id, after_def_id);
+            let res = (|| -> nir::codec::CodecResult {
+                for (key, plan) in &match_plans {
+                    enc.write_match_plan_key(*key);
+                    enc.write_match_plan(plan)?;
+                }
+                for gen_fn in &added_generated_functions {
+                    enc.write_function(gen_fn)?;
+                }
+                Ok(())
+            })();
+            res.is_err() || enc.watched_declaration_local_hit()
+        };
+        self.bodies.checked_generators.insert(
+            (pending.decl_id, pending.kind as u8),
+            CachedUpstreamGenerator {
+                checked_operands,
+                match_plans,
+                predicate_roles,
+                expansion_sources_base: pending.before_expansion_len,
+                added_expansion_sources,
+                temp_binding_base: pending.before_temp,
+                temp_binding_delta,
+                added_generated_functions,
+                generated_next_base: pending.before_gen_next,
+                generated_next_delta,
+                def_identity_base: pending.before_def_id,
+                def_identity_delta,
+                def_identity_escapes,
+                refinements_base: pending.before_refinements_len as u32,
+                refinements_delta: refinements_delta as u32,
+            },
+        );
+    }
+}
+
+pub(super) fn try_reuse_generator(
+    checker: &mut Checker<'_, '_>,
+    incremental: &IncrementalOptions,
+    owner: OwnerId,
+    decl_id: DeclarationId,
+    kind: GeneratorKind,
+) -> bool {
+    if !incremental
+        .verified_upstream_packages
+        .contains(&decl_id.package)
+        || checker.source_declarations.owner(decl_id) != Some(owner)
+    {
+        return false;
+    }
+    if generator_checked_operands(checker, owner, kind).is_some() {
+        return true;
+    }
+    let Some(cache) = incremental.cached_upstream_bodies.as_ref() else {
+        return false;
+    };
+    let Some(cached) = cache.checked_generators.get(&(decl_id, kind as u8)) else {
+        return false;
+    };
+    if !cached.added_expansion_sources.is_empty()
+        && checker.expansion_sources.len() != cached.expansion_sources_base
+    {
+        return false;
+    }
+    if cached.temp_binding_delta != 0 && checker.next_temporary_binding != cached.temp_binding_base
+    {
+        return false;
+    }
+    if !generated_and_def_id_compatible(
+        checker,
+        &cached.added_generated_functions,
+        cached.generated_next_base,
+        cached.generated_next_delta,
+        cached.def_identity_base,
+        cached.def_identity_delta,
+        cached.def_identity_escapes,
+    ) {
+        return false;
+    }
+    if !predicate_roles_compatible(checker, &cached.predicate_roles) {
+        return false;
+    }
+    if cached.refinements_delta != 0
+        && !checker.refinements.can_extend_from_world(
+            &cache.body_refinements,
+            cached.refinements_base as usize,
+            (cached.refinements_base + cached.refinements_delta) as usize,
+        )
+    {
+        return false;
+    }
+    match kind {
+        GeneratorKind::Pattern => {
+            if let Some(g) = checker.pattern_generators.get_mut(&owner) {
+                g.restore_checked_operand_ids(&cached.checked_operands);
+            } else {
+                return false;
+            }
+        }
+        GeneratorKind::Code => {
+            if let Some(g) = checker.code_generators.get_mut(&owner) {
+                g.restore_checked_operand_ids(&cached.checked_operands);
+            } else {
+                return false;
+            }
+        }
+        GeneratorKind::DataConsumer => {
+            if let Some(g) = checker.data_consumers.get_mut(&owner) {
+                g.restore_checked_operand_ids(&cached.checked_operands);
+            } else {
+                return false;
+            }
+        }
+    }
+    if cached.refinements_delta != 0 {
+        let ok = checker.refinements.extend_from_world(
+            &cache.body_refinements,
+            cached.refinements_base as usize,
+            (cached.refinements_base + cached.refinements_delta) as usize,
+        );
+        debug_assert!(ok);
+    }
+    replay_side_outputs(
+        checker,
+        decl_id,
+        &cached.match_plans,
+        None,
+        None,
+        &cached.predicate_roles,
+        &cached.added_expansion_sources,
+        cached.temp_binding_delta,
+        &cached.added_generated_functions,
+        cached.generated_next_delta,
+        cached.def_identity_delta,
+    );
+    true
 }
 
 /// Deferred verified upstream function whose cursor deltas were already
@@ -1492,7 +1899,6 @@ fn lookup_reusable_function<'a>(
 pub(super) struct DeferredUpstreamFunction {
     pub(super) owner: OwnerId,
     pub(super) decl_id: DeclarationId,
-    pub(super) signature: Term,
     pub(super) span: Span,
     pub(super) is_spec: bool,
     pub(super) is_plain_runtime: bool,
@@ -1506,7 +1912,6 @@ pub(super) fn try_defer_upstream_function(
     incremental: &IncrementalOptions,
     owner: OwnerId,
     decl_id: DeclarationId,
-    signature: &Term,
     span: Span,
     is_spec: bool,
     is_plain_runtime: bool,
@@ -1549,6 +1954,15 @@ pub(super) fn try_defer_upstream_function(
     {
         return false;
     }
+    if entry.refinements_delta != 0
+        && !checker.refinements.can_extend_from_world(
+            &cache.body_refinements,
+            entry.refinements_base as usize,
+            (entry.refinements_base + entry.refinements_delta) as usize,
+        )
+    {
+        return false;
+    }
     if entry.expansion_sources_len != 0 {
         let placeholder = n::ExpansionSource {
             original: n::SourceRange { start: 0, end: 0 },
@@ -1571,12 +1985,19 @@ pub(super) fn try_defer_upstream_function(
             .advance(entry.def_identity_delta)
             .expect("definition identity cursor overflow");
     }
+    if entry.refinements_delta != 0 {
+        let ok = checker.refinements.extend_from_world(
+            &cache.body_refinements,
+            entry.refinements_base as usize,
+            (entry.refinements_base + entry.refinements_delta) as usize,
+        );
+        debug_assert!(ok);
+    }
     deferred.insert(
         decl_id,
         DeferredUpstreamFunction {
             owner,
             decl_id,
-            signature: signature.clone(),
             span,
             is_spec,
             is_plain_runtime,
@@ -1606,7 +2027,7 @@ pub(super) fn hydrate_deferred_function(
             checker,
             deferred.owner,
             deferred.decl_id,
-            &deferred.signature,
+            &checker.signatures[&deferred.owner],
             false,
             deferred.is_spec,
             &cached_fn,
@@ -1684,9 +2105,10 @@ pub(super) fn hydrate_deferred_function(
         return Ok((true, extra_indices));
     }
     let before_gen = checker.generated_functions.bodies_len();
+    let signature = checker.signatures[&deferred.owner].clone();
     let function = checker.check_source_function(
         deferred.owner,
-        deferred.signature,
+        signature,
         function_bodies::SourceBody::Package,
         deferred.span,
     )?;
@@ -1737,6 +2159,7 @@ pub(super) fn try_hydrate_cached_runtime_function_for_required(
         checker, owner, decl_id, &signature, false, false, &cached_fn,
     ) || !cached_fn.added_expansion_sources.is_empty()
         || !cached_fn.added_generated_functions.is_empty()
+        || cached_fn.refinements_delta != 0
     {
         return None;
     }
@@ -1772,6 +2195,16 @@ pub(super) fn try_reuse_splice_runtime_function(
         .checked_runtime_functions
         .entry(owner)
         .or_insert_with(|| std::sync::Arc::clone(&cached_fn.function));
+    if cached_fn.refinements_delta != 0
+        && let Some(cache) = incremental.cached_upstream_bodies.as_ref()
+    {
+        let ok = checker.refinements.extend_from_world(
+            &cache.body_refinements,
+            cached_fn.refinements_base as usize,
+            (cached_fn.refinements_base + cached_fn.refinements_delta) as usize,
+        );
+        debug_assert!(ok);
+    }
     replay_side_outputs(
         checker,
         decl_id,
@@ -1795,7 +2228,6 @@ pub(super) fn try_reuse_function(
     incremental: &IncrementalOptions,
     owner: OwnerId,
     decl_id: DeclarationId,
-    signature: &Term,
     template_behavior: bool,
     is_spec: bool,
     is_plain_runtime: bool,
@@ -1806,7 +2238,7 @@ pub(super) fn try_reuse_function(
         incremental,
         owner,
         decl_id,
-        signature,
+        &checker.signatures[&owner],
         template_behavior,
         is_spec,
         eligible_upstream_decl,
@@ -1831,6 +2263,16 @@ pub(super) fn try_reuse_function(
     } else {
         output.functions.push((*cached_fn.function).clone());
     }
+    if cached_fn.refinements_delta != 0
+        && let Some(cache) = incremental.cached_upstream_bodies.as_ref()
+    {
+        let ok = checker.refinements.extend_from_world(
+            &cache.body_refinements,
+            cached_fn.refinements_base as usize,
+            (cached_fn.refinements_base + cached_fn.refinements_delta) as usize,
+        );
+        debug_assert!(ok);
+    }
     replay_side_outputs(
         checker,
         decl_id,
@@ -1848,7 +2290,7 @@ pub(super) fn try_reuse_function(
 }
 
 const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
-const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 5;
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 8;
 
 fn encode_cached_function_entry(
     enc: &mut nir::codec::Encoder,
@@ -1891,6 +2333,8 @@ fn encode_cached_function_entry(
     enc.write_var_u32(cached.generated_next_delta);
     enc.write_var_u32(cached.def_identity_base);
     enc.write_var_u32(cached.def_identity_delta);
+    enc.write_var_u32(cached.refinements_base);
+    enc.write_var_u32(cached.refinements_delta);
     Ok(())
 }
 
@@ -1929,6 +2373,8 @@ fn decode_cached_function_entry(
     let generated_next_delta = dec.read_var_u32()?;
     let def_identity_base = dec.read_var_u32()?;
     let def_identity_delta = dec.read_var_u32()?;
+    let refinements_base = dec.read_var_u32()?;
+    let refinements_delta = dec.read_var_u32()?;
     Ok((
         decl_id,
         CachedUpstreamFunction {
@@ -1949,6 +2395,8 @@ fn decode_cached_function_entry(
             def_identity_base,
             def_identity_delta,
             def_identity_escapes,
+            refinements_base,
+            refinements_delta,
         },
     ))
 }
@@ -2215,15 +2663,18 @@ pub fn encode_cached_upstream_bodies(
 
     let mut cold_payload = Vec::new();
     let mut cold_index: Vec<(DeclarationId, ColdFnEntry)> = Vec::new();
-    let world_refinements = bodies
-        .declaration_world
-        .as_ref()
-        .map(|w| w.refinements.clone());
+    let shared_refinements = if !bodies.body_refinements.is_empty() {
+        bodies.body_refinements.clone()
+    } else if let Some(world) = bodies.declaration_world.as_ref() {
+        world.refinements.clone()
+    } else {
+        nir::refinements::Refinements::default()
+    };
     if !bodies.functions.is_empty() {
         cold_index.reserve(bodies.functions.len());
         for (&decl_id, cached) in &bodies.functions {
             entry_enc.clear();
-            entry_enc.set_refinements(world_refinements.clone());
+            entry_enc.set_refinements(Some(shared_refinements.clone()));
             match encode_cached_function_entry(&mut entry_enc, decl_id, cached) {
                 Ok(()) => {
                     let slice = entry_enc.as_slice();
@@ -2315,10 +2766,12 @@ pub fn encode_cached_upstream_bodies(
         None => enc.write_u8(0),
     }
 
+    enc.write_refinements(&shared_refinements)?;
+
     let mut world_buf = None;
     if let Some(world) = &bodies.declaration_world {
         entry_enc.clear();
-        match world.encode(&mut entry_enc) {
+        match world.encode_with_shared_refinements(&mut entry_enc, &shared_refinements) {
             Ok(()) => world_buf = Some(entry_enc.as_slice().to_vec()),
             Err(nir::codec::CodecError::Unserializable(_)) => {}
             Err(err) => return Err(err),
@@ -2332,6 +2785,59 @@ pub fn encode_cached_upstream_bodies(
         }
         None => enc.write_u8(0),
     }
+
+    let mut gen_buf = Vec::new();
+    let mut encoded_gens = 0usize;
+    for (&(decl_id, kind), cached) in &bodies.checked_generators {
+        entry_enc.clear();
+        entry_enc.set_refinements(Some(shared_refinements.clone()));
+        let res = (|| -> nir::codec::CodecResult {
+            entry_enc.write_declaration_id(decl_id);
+            entry_enc.write_u8(kind);
+            entry_enc.write_slice(&cached.checked_operands, |enc, hid| {
+                enc.write_var_u32(hid.owner.def_id.raw());
+                enc.write_var_u32(hid.local_id.raw());
+                Ok(())
+            })?;
+            entry_enc.write_slice(&cached.match_plans, |enc, (key, plan)| {
+                enc.write_match_plan_key(*key);
+                enc.write_match_plan(plan)
+            })?;
+            entry_enc.write_slice(&cached.predicate_roles, |enc, (site, role)| {
+                enc.write_source_range(*site);
+                enc.write_predicate_role(*role);
+                Ok(())
+            })?;
+            entry_enc.write_usize(cached.expansion_sources_base);
+            entry_enc.write_slice(&cached.added_expansion_sources, |enc, src| {
+                enc.write_expansion_source(src);
+                Ok(())
+            })?;
+            entry_enc.write_var_u32(cached.temp_binding_base);
+            entry_enc.write_var_u32(cached.temp_binding_delta);
+            entry_enc.write_slice(&cached.added_generated_functions, |enc, f| {
+                enc.write_function(f)
+            })?;
+            entry_enc.write_var_u32(cached.generated_next_base);
+            entry_enc.write_var_u32(cached.generated_next_delta);
+            entry_enc.write_var_u32(cached.def_identity_base);
+            entry_enc.write_var_u32(cached.def_identity_delta);
+            entry_enc.write_bool(cached.def_identity_escapes);
+            entry_enc.write_var_u32(cached.refinements_base);
+            entry_enc.write_var_u32(cached.refinements_delta);
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                gen_buf.extend_from_slice(entry_enc.as_slice());
+                encoded_gens += 1;
+            }
+            Err(nir::codec::CodecError::Unserializable(_)) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    enc.write_usize(encoded_gens);
+    enc.write_raw_bytes(&gen_buf);
 
     // Section 2: Cold function index.
     enc.write_usize(cold_index.len());
@@ -2351,6 +2857,8 @@ pub fn encode_cached_upstream_bodies(
         enc.write_var_u32(entry.generated_next_delta);
         enc.write_var_u32(entry.def_identity_base);
         enc.write_var_u32(entry.def_identity_delta);
+        enc.write_var_u32(entry.refinements_base);
+        enc.write_var_u32(entry.refinements_delta);
     }
 
     // Section 3: Cold function payload blob.
@@ -2370,6 +2878,19 @@ pub fn decode_cached_upstream_bodies_lazy(
     bytes: std::sync::Arc<[u8]>,
     eager_all: bool,
     jobs: usize,
+) -> nir::codec::CodecResult<CachedUpstreamBodies> {
+    decode_cached_upstream_bodies_lazy_with_options(bytes, eager_all, jobs, false, false)
+}
+
+/// Deserialize a `FLUB` v7 [`CachedUpstreamBodies`] payload with optional
+/// background index pre-baking (`prebake_world`) and single-shot owned
+/// hydration (`takeable_world`).
+pub fn decode_cached_upstream_bodies_lazy_with_options(
+    bytes: std::sync::Arc<[u8]>,
+    eager_all: bool,
+    jobs: usize,
+    prebake_world: bool,
+    takeable_world: bool,
 ) -> nir::codec::CodecResult<CachedUpstreamBodies> {
     let mut dec = nir::codec::Decoder::new(&bytes);
     let magic = dec.read_raw_bytes(4)?;
@@ -2455,15 +2976,13 @@ pub fn decode_cached_upstream_bodies_lazy(
         }
     };
 
-    let declaration_world = match dec.read_u8()? {
+    let body_refinements = dec.read_refinements()?;
+
+    let world_bytes = match dec.read_u8()? {
         0 => None,
         1 => {
             let world_len = dec.read_usize()?;
-            let world_bytes = dec.read_raw_bytes(world_len)?;
-            let mut world_dec = nir::codec::Decoder::new(world_bytes);
-            let world = world_cache::UpstreamDeclarationWorld::decode(&mut world_dec)?;
-            world_dec.finish()?;
-            Some(std::sync::Arc::new(world))
+            Some(dec.read_raw_bytes(world_len)?)
         }
         tag => {
             return Err(nir::codec::CodecError::InvalidTag(
@@ -2473,67 +2992,186 @@ pub fn decode_cached_upstream_bodies_lazy(
         }
     };
 
-    // Section 2: Cold function index.
-    let fn_count = dec.read_bounded_len(16)?;
-    let mut index = BTreeMap::new();
-    for _ in 0..fn_count {
-        let decl_id = dec.read_declaration_id()?;
-        let rel_offset = dec.read_var_u32()?;
-        let byte_len = dec.read_var_u32()?;
-        let flags = dec.read_u8()?;
-        if (flags & !0x07) != 0 {
-            return Err(nir::codec::CodecError::InvalidValue("ColdFnEntry flags"));
+    let decode_world = |wbytes: &[u8]| -> nir::codec::CodecResult<(
+        Option<std::sync::Arc<world_cache::UpstreamDeclarationWorld>>,
+        Option<world_cache::WorldMatchMeta>,
+        Option<
+            std::sync::Arc<std::sync::Mutex<Option<Box<world_cache::UpstreamDeclarationWorld>>>>,
+        >,
+    )> {
+        let mut world_dec = nir::codec::Decoder::new(wbytes);
+        let world = world_cache::UpstreamDeclarationWorld::decode_with_shared_refinements(
+            &mut world_dec,
+            &body_refinements,
+        )?;
+        world_dec.finish()?;
+        if prebake_world {
+            world.prebake_indices();
         }
-        let expansion_sources_base = dec.read_var_u32()?;
-        let expansion_sources_len = dec.read_var_u32()?;
-        let temp_binding_base = dec.read_var_u32()?;
-        let temp_binding_delta = dec.read_var_u32()?;
-        let generated_next_base = dec.read_var_u32()?;
-        let generated_next_delta = dec.read_var_u32()?;
-        let def_identity_base = dec.read_var_u32()?;
-        let def_identity_delta = dec.read_var_u32()?;
-        index.insert(
-            decl_id,
-            ColdFnEntry {
-                rel_offset,
-                byte_len,
-                is_template_behavior: (flags & 0x01) != 0,
-                is_spec: (flags & 0x02) != 0,
-                def_identity_escapes: (flags & 0x04) != 0,
-                expansion_sources_base,
-                expansion_sources_len,
-                temp_binding_base,
-                temp_binding_delta,
-                generated_next_base,
-                generated_next_delta,
-                def_identity_base,
-                def_identity_delta,
-            },
-        );
-    }
-
-    // Section 3: Cold function payload blob.
-    let payload_len = dec.read_usize()?;
-    let payload_offset = dec.position();
-    let _ = dec.read_raw_bytes(payload_len)?;
-    dec.finish()?;
-
-    for entry in index.values() {
-        let end = (entry.rel_offset as usize)
-            .checked_add(entry.byte_len as usize)
-            .ok_or(nir::codec::CodecError::InvalidValue(
-                "cold function range overflow",
-            ))?;
-        if end > payload_len {
-            return Err(nir::codec::CodecError::UnexpectedEof);
+        let meta = Some(world.match_meta());
+        if takeable_world {
+            Ok((
+                None,
+                meta,
+                Some(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+                    world,
+                ))))),
+            ))
+        } else {
+            Ok((Some(std::sync::Arc::new(world)), meta, None))
         }
-    }
+    };
+
+    let decode_tail = |mut dec: nir::codec::Decoder<'_>,
+                       refinements: &nir::refinements::Refinements|
+     -> nir::codec::CodecResult<(
+        BTreeMap<(DeclarationId, u8), CachedUpstreamGenerator>,
+        BTreeMap<DeclarationId, ColdFnEntry>,
+        usize,
+    )> {
+        dec.set_refinements(Some(refinements.clone()));
+        let gen_count = dec.read_bounded_len(12)?;
+        let mut checked_generators = BTreeMap::new();
+        for _ in 0..gen_count {
+            let decl_id = dec.read_declaration_id()?;
+            let kind = dec.read_u8()?;
+            let checked_operands = dec.read_vec(2, |dec| {
+                let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+                let local_id = hir::ItemLocalId::new(dec.read_var_u32()?);
+                Ok(hir::HirId::new(owner, local_id))
+            })?;
+            let match_plans = dec.read_vec(8, |dec| {
+                let key = dec.read_match_plan_key()?;
+                let plan = dec.read_match_plan()?;
+                Ok((key, plan))
+            })?;
+            let predicate_roles = dec.read_vec(3, |dec| {
+                let site = dec.read_source_range()?;
+                let role = dec.read_predicate_role()?;
+                Ok((site, role))
+            })?;
+            let expansion_sources_base = dec.read_usize()?;
+            let added_expansion_sources = dec.read_vec(4, |dec| dec.read_expansion_source())?;
+            let temp_binding_base = dec.read_var_u32()?;
+            let temp_binding_delta = dec.read_var_u32()?;
+            let added_generated_functions = dec.read_vec(8, |dec| dec.read_function())?;
+            let generated_next_base = dec.read_var_u32()?;
+            let generated_next_delta = dec.read_var_u32()?;
+            let def_identity_base = dec.read_var_u32()?;
+            let def_identity_delta = dec.read_var_u32()?;
+            let def_identity_escapes = dec.read_bool()?;
+            let refinements_base = dec.read_var_u32()?;
+            let refinements_delta = dec.read_var_u32()?;
+            checked_generators.insert(
+                (decl_id, kind),
+                CachedUpstreamGenerator {
+                    checked_operands,
+                    match_plans,
+                    predicate_roles,
+                    expansion_sources_base,
+                    added_expansion_sources,
+                    temp_binding_base,
+                    temp_binding_delta,
+                    added_generated_functions,
+                    generated_next_base,
+                    generated_next_delta,
+                    def_identity_base,
+                    def_identity_delta,
+                    def_identity_escapes,
+                    refinements_base,
+                    refinements_delta,
+                },
+            );
+        }
+
+        // Section 2: Cold function index.
+        let fn_count = dec.read_bounded_len(16)?;
+        let mut index = BTreeMap::new();
+        for _ in 0..fn_count {
+            let decl_id = dec.read_declaration_id()?;
+            let rel_offset = dec.read_var_u32()?;
+            let byte_len = dec.read_var_u32()?;
+            let flags = dec.read_u8()?;
+            if (flags & !0x07) != 0 {
+                return Err(nir::codec::CodecError::InvalidValue("ColdFnEntry flags"));
+            }
+            let expansion_sources_base = dec.read_var_u32()?;
+            let expansion_sources_len = dec.read_var_u32()?;
+            let temp_binding_base = dec.read_var_u32()?;
+            let temp_binding_delta = dec.read_var_u32()?;
+            let generated_next_base = dec.read_var_u32()?;
+            let generated_next_delta = dec.read_var_u32()?;
+            let def_identity_base = dec.read_var_u32()?;
+            let def_identity_delta = dec.read_var_u32()?;
+            let refinements_base = dec.read_var_u32()?;
+            let refinements_delta = dec.read_var_u32()?;
+            index.insert(
+                decl_id,
+                ColdFnEntry {
+                    rel_offset,
+                    byte_len,
+                    is_template_behavior: (flags & 0x01) != 0,
+                    is_spec: (flags & 0x02) != 0,
+                    def_identity_escapes: (flags & 0x04) != 0,
+                    expansion_sources_base,
+                    expansion_sources_len,
+                    temp_binding_base,
+                    temp_binding_delta,
+                    generated_next_base,
+                    generated_next_delta,
+                    def_identity_base,
+                    def_identity_delta,
+                    refinements_base,
+                    refinements_delta,
+                },
+            );
+        }
+
+        // Section 3: Cold function payload blob.
+        let payload_len = dec.read_usize()?;
+        let payload_offset = dec.position();
+        let _ = dec.read_raw_bytes(payload_len)?;
+        dec.finish()?;
+
+        for entry in index.values() {
+            let end = (entry.rel_offset as usize)
+                .checked_add(entry.byte_len as usize)
+                .ok_or(nir::codec::CodecError::InvalidValue(
+                    "cold function range overflow",
+                ))?;
+            if end > payload_len {
+                return Err(nir::codec::CodecError::UnexpectedEof);
+            }
+        }
+        Ok((checked_generators, index, payload_offset))
+    };
+
+    let (
+        (declaration_world, world_meta, takeable_world_slot),
+        (checked_generators, index, payload_offset),
+    ) = if let Some(wbytes) = world_bytes {
+        if jobs > 1 && wbytes.len() >= 32 * 1024 {
+            let refinements_ref = &body_refinements;
+            std::thread::scope(|scope| {
+                let tail_handle = scope.spawn(move || decode_tail(dec, refinements_ref));
+                let world_res = decode_world(wbytes);
+                let tail_res = tail_handle.join().map_err(|_| {
+                    nir::codec::CodecError::InvalidValue("FLUB parallel decode thread panicked")
+                })?;
+                Ok::<_, nir::codec::CodecError>((world_res?, tail_res?))
+            })?
+        } else {
+            (decode_world(wbytes)?, decode_tail(dec, &body_refinements)?)
+        }
+    } else {
+        ((None, None, None), decode_tail(dec, &body_refinements)?)
+    };
 
     let lazy = LazyUpstreamFunctions {
         bytes,
         payload_offset,
         index: std::sync::Arc::new(index),
-        refinements: declaration_world.as_ref().map(|w| w.refinements.clone()),
+        refinements: Some(body_refinements.clone()),
         decoded: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
     let (functions, lazy_functions) = if eager_all {
@@ -2546,10 +3184,14 @@ pub fn decode_cached_upstream_bodies_lazy(
         functions,
         lazy_functions,
         open_definitions,
+        checked_generators,
         item_hashes,
         tracked_build_keys,
         upstream_dispatch,
         declaration_world,
+        world_meta,
+        takeable_world: takeable_world_slot,
+        body_refinements,
     })
 }
 
@@ -2657,6 +3299,8 @@ mod codec_tests {
                 def_identity_base: 50,
                 def_identity_delta: 1,
                 def_identity_escapes: false,
+                refinements_base: 0,
+                refinements_delta: 0,
             },
         );
         bodies.functions.insert(
@@ -2679,6 +3323,8 @@ mod codec_tests {
                 def_identity_base: 0,
                 def_identity_delta: 0,
                 def_identity_escapes: false,
+                refinements_base: 0,
+                refinements_delta: 0,
             },
         );
         let open_good_id = DeclarationId {

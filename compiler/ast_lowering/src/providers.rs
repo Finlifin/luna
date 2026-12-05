@@ -99,6 +99,75 @@ fn synthesize_and_link_modules<'hir>(
     }
 }
 
+/// Lower downstream files, synthesize downstream directory modules, and link
+/// templates for downstream owners (or all owners when not loaded from base).
+#[allow(clippy::too_many_arguments)]
+fn finish_downstream<'hir>(
+    input: &middle::HirQueryInput,
+    upstream_pkgs: &std::collections::HashSet<u32>,
+    all_mod_scopes: &[&resolve::Scope],
+    package: &mut Package<'hir>,
+    arena: &'hir hir::HirArena,
+    loaded_from_base: bool,
+) {
+    let source_map = input.source_map();
+    let diag_ctx = input.diag_ctx();
+    let mut resolver = Resolver::new(&input.module_tree);
+    let upstream_end = if !upstream_pkgs.is_empty() {
+        let end = package.num_defs() as u32;
+        package.upstream_owner_end = Some(end);
+        end
+    } else {
+        0
+    };
+
+    package.reserve_definition_prefix(resolver.next_definition_index());
+    crate::populate_module_provenance_filtered(
+        package,
+        resolver.scope_tree(),
+        loaded_from_base.then_some(upstream_pkgs),
+    );
+    crate::lower_file_only_to_hir(
+        input.ast(),
+        input.file_id(),
+        arena,
+        source_map,
+        diag_ctx,
+        package,
+        &mut resolver,
+        input.file_scope(),
+    );
+
+    let root = package.root_mod;
+    for (file_id, ast, scope) in &input.additional_files {
+        crate::lower_file_only_to_hir(
+            ast,
+            *file_id,
+            arena,
+            source_map,
+            diag_ctx,
+            package,
+            &mut resolver,
+            *scope,
+        );
+    }
+    package.root_mod = root;
+    if upstream_pkgs.is_empty() {
+        synthesize_and_link_modules(package, arena, &input.module_tree, all_mod_scopes);
+    } else {
+        let downstream_scopes: Vec<_> = all_mod_scopes
+            .iter()
+            .copied()
+            .filter(|s| !upstream_pkgs.contains(&s.owner_def.pkg))
+            .collect();
+        synthesize_and_link_modules(package, arena, &input.module_tree, &downstream_scopes);
+    }
+
+    let min_link_owner = if loaded_from_base { upstream_end } else { 0 };
+    crate::test_templates::link_from_owner(package, arena, diag_ctx, min_link_owner);
+    crate::function_templates::link_from_owner(package, arena, diag_ctx, min_link_owner);
+}
+
 /// Provider for the `hir_package` query.
 ///
 /// Reads all inputs from `db.hir_input()`, runs `lower_to_hir`, and returns
@@ -111,23 +180,42 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
     let source_map = input.source_map();
     let diag_ctx = input.diag_ctx();
 
+    let upstream_pkgs: std::collections::HashSet<u32> =
+        input.upstream_package_ids.iter().copied().collect();
+
+    let all_mod_scopes: Vec<_> = input
+        .module_tree
+        .scope_tree
+        .iter()
+        .filter(|scope| {
+            matches!(
+                scope.kind,
+                resolve::scope::ScopeKind::Package | resolve::scope::ScopeKind::Module
+            )
+        })
+        .collect();
+
+    if let Some(mut predecoded) = input
+        .predecoded_hir_base
+        .lock()
+        .expect("predecoded_hir_base lock")
+        .take()
+    {
+        predecoded.with_mut(|package, arena| {
+            finish_downstream(
+                &input,
+                &upstream_pkgs,
+                &all_mod_scopes,
+                package,
+                arena,
+                true,
+            );
+        });
+        return Arc::new(predecoded);
+    }
+
     Arc::new(HirPackageBox::new(|arena| {
         let mut resolver = Resolver::new(&input.module_tree);
-        let upstream_pkgs: std::collections::HashSet<u32> =
-            input.upstream_package_ids.iter().copied().collect();
-
-        let all_mod_scopes: Vec<_> = input
-            .module_tree
-            .scope_tree
-            .iter()
-            .filter(|scope| {
-                matches!(
-                    scope.kind,
-                    resolve::scope::ScopeKind::Package | resolve::scope::ScopeKind::Module
-                )
-            })
-            .collect();
-
         let mut loaded_from_base = false;
         let mut package = if let Some(base_bytes) = &input.upstream_hir_base {
             match hir::codec::decode_hir_base(
@@ -185,56 +273,14 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
                 }
             }
         }
-        if !upstream_pkgs.is_empty() {
-            package.upstream_owner_end = Some(package.num_defs() as u32);
-        }
-
-        crate::lower_to_hir(
-            input.ast(),
-            input.file_id(),
-            arena,
-            source_map,
-            diag_ctx,
+        finish_downstream(
+            &input,
+            &upstream_pkgs,
+            &all_mod_scopes,
             &mut package,
-            &mut resolver,
-            input.file_scope(),
+            arena,
+            loaded_from_base,
         );
-
-        let root = package.root_mod;
-        for (file_id, ast, scope) in &input.additional_files {
-            crate::lower_to_hir(
-                ast,
-                *file_id,
-                arena,
-                source_map,
-                diag_ctx,
-                &mut package,
-                &mut resolver,
-                *scope,
-            );
-        }
-        package.root_mod = root;
-        // Directory-only modules have no file to lower, but remain real HIR
-        // containers. Reconstruct their parent edges from resolved scope identity.
-        if upstream_pkgs.is_empty() {
-            synthesize_and_link_modules(&mut package, arena, &input.module_tree, &all_mod_scopes);
-        } else {
-            let downstream_scopes: Vec<_> = all_mod_scopes
-                .iter()
-                .copied()
-                .filter(|s| !upstream_pkgs.contains(&s.owner_def.pkg))
-                .collect();
-            synthesize_and_link_modules(
-                &mut package,
-                arena,
-                &input.module_tree,
-                &downstream_scopes,
-            );
-        }
-
-        crate::test_templates::link(&mut package, arena, diag_ctx);
-        crate::function_templates::link(&mut package, arena, diag_ctx);
-
         package
     }))
 }

@@ -16,7 +16,7 @@ impl Checker<'_, '_> {
             .get(&id.package)
             .map(|meta| meta.name.clone())
             .unwrap_or_default();
-        if let Some(path) = self.declaration_paths.get(&id) {
+        if let Some(path) = self.declaration_paths().get(&id) {
             let module_path = if path.modules.is_empty() {
                 package_name.clone()
             } else if package_name.is_empty() {

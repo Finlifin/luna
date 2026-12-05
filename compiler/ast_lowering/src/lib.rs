@@ -83,10 +83,20 @@ pub fn module_id_for_scope(scope: ScopeId) -> u32 {
 }
 
 /// Populate `package.module_parents` and `package.package_root_modules` from
-/// the resolver's [`ScopeTree`](resolve::scope::ScopeTree).
-fn populate_module_provenance(package: &mut Package<'_>, scope_tree: &resolve::scope::ScopeTree) {
+/// the resolver's [`ScopeTree`](resolve::scope::ScopeTree), optionally
+/// skipping scopes belonging to already-populated `skip_pkgs`.
+pub(crate) fn populate_module_provenance_filtered(
+    package: &mut Package<'_>,
+    scope_tree: &resolve::scope::ScopeTree,
+    skip_pkgs: Option<&std::collections::HashSet<u32>>,
+) {
     use resolve::scope::ScopeKind;
     for scope in scope_tree.iter() {
+        if let Some(skip) = skip_pkgs
+            && skip.contains(&scope.owner_def.pkg)
+        {
+            continue;
+        }
         match scope.kind {
             ScopeKind::Package => {
                 package
@@ -122,7 +132,23 @@ pub fn lower_to_hir<'hir, 'ast, 'resolver: 'ast>(
     file_scope: ScopeId,
 ) {
     package.reserve_definition_prefix(resolver.next_definition_index());
-    populate_module_provenance(package, resolver.scope_tree());
+    populate_module_provenance_filtered(package, resolver.scope_tree(), None);
+    lower_file_only_to_hir(
+        ast, file_id, arena, source_map, diag_ctx, package, resolver, file_scope,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_file_only_to_hir<'hir, 'ast, 'resolver: 'ast>(
+    ast: &'ast Ast,
+    file_id: vfs::FileId,
+    arena: &'hir HirArena,
+    source_map: &'ast SourceMap,
+    diag_ctx: &'ast DiagnosticContext<'ast>,
+    package: &'ast mut Package<'hir>,
+    resolver: &'ast mut Resolver<'resolver>,
+    file_scope: ScopeId,
+) {
     let mut ctx = LoweringContext::new(
         ast, file_id, arena, source_map, diag_ctx, package, resolver, file_scope,
     );

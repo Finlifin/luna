@@ -217,6 +217,7 @@ impl PartialOrd for OrderedOperation {
 use type_resolution::dispatch::DeclarationWorld;
 pub use type_resolution::dispatch::{
     BorrowedCatalog, ClosedDeclarations, DeclarationSnapshot, DeclarationSource, MemberDataSource,
+    PreparedCatalog,
 };
 
 // Interface defaults use interface parameter identities, independently of the
@@ -395,6 +396,28 @@ pub fn dispatch_instances_incremental_with_options(
     record_upstream_packages: &BTreeSet<u64>,
     allow_partial_upstream: bool,
 ) -> Result<(Vec<n::DispatchInstance>, Option<CachedUpstreamDispatch>), String> {
+    dispatch_instances_incremental_with_source(
+        DeclarationSource::Borrowed(package),
+        budget,
+        verified_upstream_packages,
+        seed,
+        record_upstream_packages,
+        allow_partial_upstream,
+    )
+}
+
+/// Like [`dispatch_instances_incremental_with_options`], accepting a prepared
+/// [`DeclarationSource`] so callers can share its declaration theory and
+/// implementation index with subsequent analyses.
+pub fn dispatch_instances_incremental_with_source(
+    source: DeclarationSource<'_>,
+    budget: Budget,
+    verified_upstream_packages: &BTreeSet<u64>,
+    seed: Option<&CachedUpstreamDispatch>,
+    record_upstream_packages: &BTreeSet<u64>,
+    allow_partial_upstream: bool,
+) -> Result<(Vec<n::DispatchInstance>, Option<CachedUpstreamDispatch>), String> {
+    let package = source.package();
     let package_order = collect_dispatch_package_order(package);
     let active_seed = seed.filter(|s| {
         if s.packages.is_empty()
@@ -431,7 +454,7 @@ pub fn dispatch_instances_incremental_with_options(
     }
     let mut recorded = None;
     let result = build(
-        DeclarationSource::Borrowed(package),
+        source,
         budget,
         Roots::AllIncremental {
             verified_upstream: verified_upstream_packages,

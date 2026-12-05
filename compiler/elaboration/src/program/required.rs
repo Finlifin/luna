@@ -2008,7 +2008,7 @@ impl Checker<'_, '_> {
                     .builtin_implementation_packages
                     .clone(),
                 package_metadata: self.package_metadata.clone(),
-                declaration_paths: self.declaration_paths.clone(),
+                declaration_paths: self.declaration_paths().clone(),
                 refinements: self.refinements.clone(),
                 definition_identity_cursor: self.definition_identities.next(),
                 target: self.target,

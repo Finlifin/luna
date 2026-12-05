@@ -1,6 +1,7 @@
 //! Immutable declaration metadata is owned by the exact source snapshot.
 use super::*;
 use crate::ptc::DeclarationTheory;
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 /// An exact immutable source owner. Declaration theory and the implementation
@@ -23,12 +24,42 @@ impl MemberDataSource {
     }
 }
 
+/// Detached immutable declaration theory and implementation index captured
+/// from a [`BorrowedCatalog`] so downstream phases (such as resource checking)
+/// can construct a [`DeclarationSnapshot`] without rebuilding either table.
+#[derive(Default)]
+pub struct PreparedCatalog {
+    theory: Option<DeclarationTheory>,
+    index: Option<Arc<Index>>,
+    parameter_domains: Option<Arc<BTreeMap<Id, Term>>>,
+    parameter_sorts: Option<Arc<BTreeMap<Id, nir::Sort>>>,
+}
+
+impl PreparedCatalog {
+    pub fn from_index(index: Arc<Index>) -> Self {
+        Self {
+            theory: None,
+            index: Some(index),
+            parameter_domains: None,
+            parameter_sorts: None,
+        }
+    }
+
+    pub fn with_parameter_domains(mut self, domains: Arc<BTreeMap<Id, Term>>) -> Self {
+        self.parameter_domains = Some(domains);
+        self
+    }
+}
+
 struct SnapshotData {
     data: Option<MemberDataSource>,
     package: Arc<n::Package>,
     programs: Arc<nir::associated_initializers::MemberPrograms>,
     theory: OnceLock<DeclarationTheory>,
+    prepared_index: Option<Arc<Index>>,
     metadata: OnceLock<Arc<DeclarationMetadata>>,
+    parameter_domains: OnceLock<Arc<BTreeMap<Id, Term>>>,
+    parameter_sorts: OnceLock<Arc<BTreeMap<Id, nir::Sort>>>,
 }
 
 /// A closed proof context and the complete directory of its exact source.
@@ -87,6 +118,35 @@ impl std::fmt::Display for ClosedDeclarations {
 impl DeclarationSnapshot {
     pub fn new(package: Arc<n::Package>) -> Self {
         Self::from_parts(package, Default::default(), None)
+    }
+
+    /// Construct a snapshot seeded with a [`PreparedCatalog`] computed over
+    /// the same package's declarations (reusing its declaration theory and
+    /// implementation index while indexing function/normal-form slots directly
+    /// against `package`).
+    pub fn from_prepared(package: Arc<n::Package>, prepared: PreparedCatalog) -> Self {
+        let theory = OnceLock::new();
+        if let Some(t) = prepared.theory {
+            let _ = theory.set(t);
+        }
+        let parameter_domains = OnceLock::new();
+        if let Some(d) = prepared.parameter_domains {
+            let _ = parameter_domains.set(d);
+        }
+        let parameter_sorts = OnceLock::new();
+        if let Some(s) = prepared.parameter_sorts {
+            let _ = parameter_sorts.set(s);
+        }
+        Self(Arc::new(SnapshotData {
+            package,
+            programs: Default::default(),
+            data: None,
+            theory,
+            prepared_index: prepared.index,
+            metadata: OnceLock::new(),
+            parameter_domains,
+            parameter_sorts,
+        }))
     }
 
     /// Freeze one source, moving executable member templates out of its proof
@@ -166,8 +226,56 @@ impl DeclarationSnapshot {
             programs,
             data,
             theory: OnceLock::new(),
+            prepared_index: None,
             metadata: OnceLock::new(),
+            parameter_domains: OnceLock::new(),
+            parameter_sorts: OnceLock::new(),
         }))
+    }
+
+    pub fn cached_parameter_domains(&self) -> Option<&Arc<BTreeMap<Id, Term>>> {
+        self.0.parameter_domains.get()
+    }
+
+    pub fn cached_parameter_sorts(&self) -> Option<&Arc<BTreeMap<Id, nir::Sort>>> {
+        self.0.parameter_sorts.get()
+    }
+
+    pub fn parameter_domains(
+        &self,
+        fuel: &mut usize,
+    ) -> Result<&Arc<BTreeMap<Id, Term>>, nir::type_computations::Error> {
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or(nir::type_computations::Error::Budget)?;
+        if let Some(domains) = self.0.parameter_domains.get() {
+            return Ok(domains);
+        }
+        let computed = Arc::new(self.0.package.declaration_parameter_domains_checked(fuel)?);
+        Ok(self.0.parameter_domains.get_or_init(|| computed))
+    }
+
+    pub fn parameter_sorts(
+        &self,
+        fuel: &mut usize,
+    ) -> Result<&Arc<BTreeMap<Id, nir::Sort>>, nir::type_computations::Error> {
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or(nir::type_computations::Error::Budget)?;
+        if let Some(sorts) = self.0.parameter_sorts.get() {
+            return Ok(sorts);
+        }
+        let domains = self.parameter_domains(fuel)?;
+        *fuel = fuel
+            .checked_sub(domains.len())
+            .ok_or(nir::type_computations::Error::Budget)?;
+        let computed = Arc::new(
+            domains
+                .iter()
+                .map(|(id, domain)| (*id, nir::Sort::of_comptime_domain(domain)))
+                .collect(),
+        );
+        Ok(self.0.parameter_sorts.get_or_init(|| computed))
     }
 
     pub(super) fn accepts_data(&self, owner: &MemberDataSource, row: Id, member: Id) -> bool {
@@ -246,7 +354,11 @@ impl DeclarationSnapshot {
         if let Some(metadata) = self.0.metadata.get() {
             return Ok(metadata);
         }
-        let completed = DeclarationMetadata::build(&self.0.package, budget)?;
+        let completed = DeclarationMetadata::build_with_index(
+            &self.0.package,
+            self.0.prepared_index.as_ref(),
+            budget,
+        )?;
         Ok(self.0.metadata.get_or_init(|| completed))
     }
 }
@@ -256,7 +368,10 @@ impl DeclarationSnapshot {
 pub struct BorrowedCatalog<'a> {
     package: &'a n::Package,
     theory: OnceLock<DeclarationTheory>,
+    prepared_index: Option<Arc<Index>>,
     metadata: OnceLock<Arc<DeclarationMetadata>>,
+    parameter_domains: OnceLock<Arc<BTreeMap<Id, Term>>>,
+    parameter_sorts: OnceLock<Arc<BTreeMap<Id, nir::Sort>>>,
 }
 
 impl<'a> BorrowedCatalog<'a> {
@@ -264,8 +379,42 @@ impl<'a> BorrowedCatalog<'a> {
         Self {
             package,
             theory: OnceLock::new(),
+            prepared_index: None,
             metadata: OnceLock::new(),
+            parameter_domains: OnceLock::new(),
+            parameter_sorts: OnceLock::new(),
         }
+    }
+
+    pub fn from_prepared(package: &'a n::Package, prepared: PreparedCatalog) -> Self {
+        let theory = OnceLock::new();
+        if let Some(t) = prepared.theory {
+            let _ = theory.set(t);
+        }
+        let parameter_domains = OnceLock::new();
+        if let Some(d) = prepared.parameter_domains {
+            let _ = parameter_domains.set(d);
+        }
+        let parameter_sorts = OnceLock::new();
+        if let Some(s) = prepared.parameter_sorts {
+            let _ = parameter_sorts.set(s);
+        }
+        Self {
+            package,
+            theory,
+            prepared_index: prepared.index,
+            metadata: OnceLock::new(),
+            parameter_domains,
+            parameter_sorts,
+        }
+    }
+
+    pub fn cached_parameter_domains(&self) -> Option<&Arc<BTreeMap<Id, Term>>> {
+        self.parameter_domains.get()
+    }
+
+    pub fn cached_parameter_sorts(&self) -> Option<&Arc<BTreeMap<Id, nir::Sort>>> {
+        self.parameter_sorts.get()
     }
 
     pub fn package(&self) -> &'a n::Package {
@@ -293,6 +442,24 @@ impl<'a> BorrowedCatalog<'a> {
         self.ensure_metadata(budget).map(|_| ())
     }
 
+    pub fn index(&self, budget: &mut Budget) -> Result<Arc<Index>, AdmissionError> {
+        Ok(Arc::clone(&self.ensure_metadata(budget)?.index))
+    }
+
+    pub fn into_prepared(self) -> PreparedCatalog {
+        let index = self
+            .metadata
+            .into_inner()
+            .map(|m| Arc::clone(&m.index))
+            .or(self.prepared_index);
+        PreparedCatalog {
+            theory: self.theory.into_inner(),
+            index,
+            parameter_domains: self.parameter_domains.into_inner(),
+            parameter_sorts: self.parameter_sorts.into_inner(),
+        }
+    }
+
     fn metadata(&self, budget: &mut Budget) -> Result<Arc<DeclarationMetadata>, AdmissionError> {
         construction::spend(&mut budget.steps, 1)?;
         Ok(Arc::clone(self.ensure_metadata(budget)?))
@@ -305,7 +472,11 @@ impl<'a> BorrowedCatalog<'a> {
         if let Some(metadata) = self.metadata.get() {
             return Ok(metadata);
         }
-        let completed = DeclarationMetadata::build(self.package, budget)?;
+        let completed = DeclarationMetadata::build_with_index(
+            self.package,
+            self.prepared_index.as_ref(),
+            budget,
+        )?;
         Ok(self.metadata.get_or_init(|| completed))
     }
 }
@@ -336,6 +507,32 @@ impl<'a> DeclarationSource<'a> {
             Self::Prepared(catalog) => catalog.package(),
             Self::Snapshot(snapshot) => snapshot.package(),
         }
+    }
+
+    pub fn cached_parameter_domains(self) -> Option<&'a Arc<BTreeMap<Id, Term>>> {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.cached_parameter_domains(),
+            Self::Prepared(catalog) => catalog.cached_parameter_domains(),
+            Self::Borrowed(_) => None,
+        }
+    }
+
+    pub fn cached_parameter_sorts(self) -> Option<&'a Arc<BTreeMap<Id, nir::Sort>>> {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.cached_parameter_sorts(),
+            Self::Prepared(catalog) => catalog.cached_parameter_sorts(),
+            Self::Borrowed(_) => None,
+        }
+    }
+
+    pub fn warm_parameter_sorts(
+        self,
+        fuel: &mut usize,
+    ) -> Result<(), nir::type_computations::Error> {
+        if let Self::Snapshot(snapshot) = self {
+            let _ = snapshot.parameter_sorts(fuel)?;
+        }
+        Ok(())
     }
 
     pub fn package_context(
@@ -475,7 +672,7 @@ impl<'a> DeclarationSource<'a> {
 }
 
 pub(super) struct DeclarationMetadata {
-    pub index: Index,
+    pub index: Arc<Index>,
     pub callable_functions: HashMap<Id, usize>,
     pub runtime_callables: HashMap<Id, usize>,
     pub normal_heads: HashMap<Id, usize>,
@@ -508,7 +705,18 @@ impl DeclarationMetadata {
     }
 
     fn build(package: &n::Package, budget: &mut Budget) -> Result<Arc<Self>, AdmissionError> {
-        let index = Index::from_package_metered(package, budget)?;
+        Self::build_with_index(package, None, budget)
+    }
+
+    fn build_with_index(
+        package: &n::Package,
+        prepared_index: Option<&Arc<Index>>,
+        budget: &mut Budget,
+    ) -> Result<Arc<Self>, AdmissionError> {
+        let index = match prepared_index {
+            Some(existing) => Arc::clone(existing),
+            None => Arc::new(Index::from_package_metered(package, budget)?),
+        };
         let input_fuel = &mut budget.steps;
         // Immutable declaration metadata is indexed once per world. No function
         // invocation result, predicate outcome or mutable state is cached here.

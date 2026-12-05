@@ -37,6 +37,22 @@ pub(in crate::program) struct Generator<O = Interface> {
 }
 
 impl<O> Generator<O> {
+    pub(in crate::program) fn checked_operand_ids(&self) -> Option<Vec<hir::HirId>> {
+        self.checked_operands.as_ref().map(|ops| {
+            let mut ids: Vec<hir::HirId> = ops.iter().map(|(&id, _)| id).collect();
+            ids.sort_unstable();
+            ids
+        })
+    }
+
+    pub(in crate::program) fn restore_checked_operand_ids(&mut self, ids: &[hir::HirId]) {
+        let mut bindings = SourceBindings::default();
+        for &hid in ids {
+            bindings.insert(hid, ());
+        }
+        self.checked_operands = Some(bindings);
+    }
+
     pub(in crate::program) fn encode_with(
         &self,
         enc: &mut nir::codec::Encoder,

@@ -91,6 +91,80 @@ struct SerializedObservedAssoc {
     conflict: Option<n::SourceRange>,
 }
 
+/// Runtime-only pre-built indices computed in parallel during `FLUB` decoding
+/// so `hydrate` / `hydrate_owned` can move them directly into `Checker` in O(1).
+pub(super) struct PrebakedWorldIndices {
+    builtin_implementation_packages: BTreeSet<u64>,
+    target: Option<nir::target::TargetData>,
+    checked_traits: Arc<interfaces::CheckedTraits>,
+    checked_traits_steps: u64,
+    implementation_index: crate::implementation::Index,
+    inherent_index: crate::implementation::InherentIndex,
+}
+
+#[derive(Default)]
+struct PrebakedSlot(std::sync::Mutex<Option<Box<PrebakedWorldIndices>>>);
+
+impl PrebakedSlot {
+    fn put(&self, indices: PrebakedWorldIndices) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(Box::new(indices));
+        }
+    }
+
+    fn take(&self) -> Option<Box<PrebakedWorldIndices>> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+impl Clone for PrebakedSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for PrebakedSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrebakedSlot")
+    }
+}
+
+/// Compact match metadata copied out of [`UpstreamDeclarationWorld`] so
+/// pre-hydration checks (`world_matches_upstream`, `derivation_defaults`) never
+/// need to hold or clone the full declaration world when moving it in single-shot mode.
+#[derive(Clone, Debug)]
+pub struct WorldMatchMeta {
+    pub upstream_owner_end: u32,
+    pub upstream_packages: BTreeSet<u64>,
+    pub def_identity_base: u32,
+    pub def_identity_delta: u32,
+    pub def_identity_escapes: bool,
+    pub(super) derivation_defaults: BTreeMap<OwnerId, OwnerId>,
+    pub(super) validated_deriver_attrs: BTreeSet<OwnerId>,
+}
+
+impl WorldMatchMeta {
+    pub(super) fn matches(
+        &self,
+        checker: &Checker<'_, '_>,
+        upstream_owner_end: u32,
+        verified_upstream_packages: &BTreeSet<u64>,
+    ) -> bool {
+        if self.upstream_owner_end != upstream_owner_end
+            || self.upstream_packages != *verified_upstream_packages
+        {
+            return false;
+        }
+        if self.def_identity_delta != 0
+            && self.def_identity_escapes
+            && checker.definition_identities.next() != self.def_identity_base
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Complete, immutable snapshot of `Checker` after elaborating the closed
 /// upstream prefix `[0 .. upstream_owner_end)` through Phase A (all declaration,
 /// attribute, interface, coherence, nominal, alias, constant, contract, and
@@ -202,6 +276,15 @@ pub struct UpstreamDeclarationWorld {
     /// skip the full pre-expansion `ResolveDerivationDefaults` pass.
     pub(super) derivation_defaults: BTreeMap<OwnerId, OwnerId>,
     pub(super) validated_deriver_attrs: BTreeSet<OwnerId>,
+    /// Inputs needed to prebake `CheckedTraits`, `implementation_index`, and
+    /// `inherent_index` standalone on a background worker thread.
+    builtin_implementation_packages: BTreeSet<u64>,
+    target: Option<nir::target::TargetData>,
+    normal_form_metadata: Vec<nir::normal_forms::Head>,
+    normal_form_results: BTreeMap<DeclarationId, Term>,
+    /// Pre-computed canonical declaration paths for upstream owners `< upstream_owner_end`.
+    declaration_paths: BTreeMap<DeclarationId, n::CanonicalDeclarationPath>,
+    prebaked: PrebakedSlot,
 }
 
 fn item_clause_constraints<'h>(
@@ -551,6 +634,19 @@ impl UpstreamDeclarationWorld {
             tracked_build_keys: checker.tracked_build_keys.clone(),
             derivation_defaults: BTreeMap::new(),
             validated_deriver_attrs: BTreeSet::new(),
+            builtin_implementation_packages: checker
+                .protocols
+                .builtin_implementation_packages
+                .clone(),
+            target: checker.target,
+            normal_form_metadata: checker.normal_form_metadata().to_vec(),
+            normal_form_results: checker.normal_form_results(),
+            declaration_paths: build_declaration_paths_range(
+                checker.package,
+                &checker.package_identities,
+                OwnerRange::Prefix(upstream_owner_end),
+            ),
+            prebaked: PrebakedSlot::default(),
         };
 
         if def_identity_delta > 0 {
@@ -561,6 +657,160 @@ impl UpstreamDeclarationWorld {
                 probe_res.is_err() || probe.watched_declaration_local_hit();
         }
         Some(world)
+    }
+
+    pub(super) fn match_meta(&self) -> WorldMatchMeta {
+        WorldMatchMeta {
+            upstream_owner_end: self.upstream_owner_end,
+            upstream_packages: self.upstream_packages.clone(),
+            def_identity_base: self.def_identity_base,
+            def_identity_delta: self.def_identity_delta,
+            def_identity_escapes: self.def_identity_escapes,
+            derivation_defaults: self.derivation_defaults.clone(),
+            validated_deriver_attrs: self.validated_deriver_attrs.clone(),
+        }
+    }
+
+    /// Pre-build `CheckedTraits`, `implementation_index`, and `inherent_index`
+    /// standalone (without touching `hir::Package` or `Checker`) so a background
+    /// prefetch thread can complete index construction in parallel with HIR lowering.
+    pub(super) fn prebake_indices(&self) {
+        let trait_map: BTreeMap<DeclarationId, n::Trait> = self
+            .checked_traits
+            .iter()
+            .map(|tr| (tr.declaration, tr.clone()))
+            .collect();
+        let initial_steps = u64::MAX / 4;
+        let mut steps = initial_steps;
+        let Ok(checked_traits) = interfaces::CheckedTraits::new(trait_map, &mut steps) else {
+            return;
+        };
+        let checked_traits_steps = initial_steps.saturating_sub(steps);
+
+        let mut implementation_index = crate::implementation::Index::for_builtin_packages(
+            self.target,
+            self.builtin_implementation_packages.iter().copied(),
+        );
+        let mut inherent_index = crate::implementation::InherentIndex::for_builtin_packages(
+            self.target,
+            self.builtin_implementation_packages.iter().copied(),
+        );
+
+        for (&owner, domains) in &self.trait_parameter_types {
+            if let Some(params) = self.type_parameters.get(&owner) {
+                for (&param_id, domain) in params.iter().zip(domains.iter()) {
+                    if implementation_index
+                        .register_parameter_domain(param_id, domain.clone())
+                        .is_err()
+                        || inherent_index
+                            .register_parameter_domain(param_id, domain.clone())
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut complementary_decl_by_primary: BTreeMap<DeclarationId, DeclarationId> =
+            BTreeMap::new();
+        for (&source_decl, &primary_decl) in &self.implementation_relationships {
+            if source_decl != primary_decl {
+                complementary_decl_by_primary.insert(primary_decl, source_decl);
+            }
+        }
+        let normal_forms = nir::SharedVec::from_vec(self.normal_form_metadata.clone());
+        let normal_form_results = self.normal_form_results.clone();
+        implementation_index.set_normal_form_metadata(normal_forms.clone());
+        implementation_index.set_normal_form_results(normal_form_results.clone());
+        inherent_index.set_normal_form_metadata(normal_forms);
+        inherent_index.set_normal_form_results(normal_form_results);
+
+        let budget = crate::ptc::Budget::default();
+        for imp in &self.checked_implementations {
+            if let Some(named) = self.named_implementations.get(&imp.declaration) {
+                let head = crate::implementation::ImplementationHead {
+                    parameter_types: named.parameter_types.clone(),
+                    declaration: named.declaration,
+                    interface: named.interface,
+                    subject: named.subject.clone(),
+                    type_parameters: named.type_parameters.clone(),
+                    interface_arguments: named.interface_arguments.clone(),
+                    requirements: named.requirements.clone(),
+                };
+                let ok = if named.interface.is_some() {
+                    implementation_index
+                        .insert_named_phase(named.name.clone(), head, named.phase, budget)
+                        .is_ok()
+                } else {
+                    implementation_index
+                        .insert_named(named.name.clone(), head, budget)
+                        .is_ok()
+                };
+                if !ok {
+                    return;
+                }
+            } else if imp.interface.is_some() {
+                let head = crate::implementation::ImplementationHead {
+                    parameter_types: imp.parameter_types.clone(),
+                    declaration: imp.declaration,
+                    interface: imp.interface,
+                    subject: imp.subject.clone(),
+                    type_parameters: imp.type_parameters.clone(),
+                    interface_arguments: imp.interface_arguments.clone(),
+                    requirements: imp.requirements.clone(),
+                };
+                let comp = complementary_decl_by_primary.get(&imp.declaration).copied();
+                if implementation_index
+                    .insert_hydrated_entry(head, imp.phases, comp, budget)
+                    .is_err()
+                {
+                    return;
+                }
+            } else if inherent_index
+                .insert(
+                    crate::implementation::InherentHead {
+                        parameter_types: imp.parameter_types.clone(),
+                        declaration: imp.declaration,
+                        subject: imp.subject.clone(),
+                        type_parameters: imp.type_parameters.clone(),
+                        requirements: imp.requirements.clone(),
+                        members: imp.methods.iter().map(|(name, _)| name.clone()).collect(),
+                    },
+                    budget,
+                )
+                .is_err()
+            {
+                return;
+            }
+        }
+        let structs_snap = nir::SharedVec::from_vec(self.structs.values().cloned().collect());
+        let enums_snap = nir::SharedVec::from_vec(self.enums.values().cloned().collect());
+        let newtypes_snap = nir::SharedVec::from_vec(self.newtypes.values().cloned().collect());
+        implementation_index.set_nominal_layouts(
+            structs_snap.clone(),
+            enums_snap.clone(),
+            newtypes_snap.clone(),
+        );
+        inherent_index.set_nominal_layouts(structs_snap, enums_snap, newtypes_snap);
+        for (&id, domain) in &self.runtime_domains {
+            if implementation_index
+                .register_runtime_domain(id, domain.clone())
+                .is_err()
+                || inherent_index
+                    .register_runtime_domain(id, domain.clone())
+                    .is_err()
+            {
+                return;
+            }
+        }
+        self.prebaked.put(PrebakedWorldIndices {
+            builtin_implementation_packages: self.builtin_implementation_packages.clone(),
+            target: self.target,
+            checked_traits: Arc::new(checked_traits),
+            checked_traits_steps,
+            implementation_index,
+            inherent_index,
+        });
     }
 
     /// Check whether this cached world matches the current upstream prefix and
@@ -586,66 +836,89 @@ impl UpstreamDeclarationWorld {
     }
 
     /// Hydrate `checker` directly to the exact post-Phase-A state represented by
-    /// this snapshot, rebuilding `implementation_index`, `inherent_index`,
-    /// `declared_theory`, `enum_sources`, `program_requirements`, and
-    /// `member_sources` without re-elaborating any upstream owner.
-    pub(super) fn hydrate(&self, checker: &mut Checker<'_, '_>) -> Result<(), Error> {
-        checker.refinements = self.refinements.clone();
-        for (&owner, params) in &self.type_parameters {
-            checker.type_parameters.insert(owner, params.clone());
+    /// this snapshot, reusing any prebaked indices without cloning them.
+    pub(super) fn hydrate(&self, checker: &mut Checker<'_, '_>) -> Result<Vec<OwnerId>, Error> {
+        let prebaked = self.prebaked.take();
+        self.clone().hydrate_owned_inner(checker, prebaked)
+    }
+
+    /// Zero-copy owned hydration: moves every map, vector, and prebaked index
+    /// directly from `self` into `checker` without deep cloning.
+    pub(super) fn hydrate_owned(
+        self,
+        checker: &mut Checker<'_, '_>,
+    ) -> Result<Vec<OwnerId>, Error> {
+        let prebaked = self.prebaked.take();
+        self.hydrate_owned_inner(checker, prebaked)
+    }
+
+    fn hydrate_owned_inner(
+        self,
+        checker: &mut Checker<'_, '_>,
+        prebaked: Option<Box<PrebakedWorldIndices>>,
+    ) -> Result<Vec<OwnerId>, Error> {
+        let use_prebaked = prebaked.filter(|p| {
+            p.builtin_implementation_packages == checker.protocols.builtin_implementation_packages
+                && p.target == checker.target
+        });
+        if !self.declaration_paths.is_empty() {
+            let mut merged_paths = self.declaration_paths;
+            extend_declaration_paths_range(
+                checker.package,
+                &checker.package_identities,
+                OwnerRange::Suffix(self.upstream_owner_end),
+                &mut merged_paths,
+            );
+            let _ = checker.declaration_paths.set(Arc::new(merged_paths));
         }
-        checker.trait_parameter_types = self.trait_parameter_types.clone();
-        checker.parameter_domain_owners = self.parameter_domain_owners.iter().copied().collect();
-        checker.self_types = self.self_types.clone();
-        checker.self_containers = self.self_containers.clone();
-        checker.trait_memberships = self
-            .trait_memberships
-            .iter()
-            .map(|(o, list)| (*o, list.clone()))
-            .collect();
-        checker.signatures = self.signatures.clone();
-        checker.interface_signatures = self.interface_signatures.clone();
-        checker.signature_domains = self.signature_domains.clone();
-        checker.normal_parameters = self.normal_parameters.clone();
-        checker.lexical_input_domains = self.lexical_input_domains.clone();
+        checker.refinements = self.refinements;
+        checker.type_parameters = TypeParametersMap::from_map(self.type_parameters);
+        checker.trait_parameter_types = self.trait_parameter_types;
+        checker.parameter_domain_owners = self.parameter_domain_owners.into_iter().collect();
+        checker.self_types = self.self_types;
+        checker.self_containers = self.self_containers;
+        checker.trait_memberships = self.trait_memberships.into_iter().collect();
+        checker.signatures = self.signatures;
+        checker.interface_signatures = self.interface_signatures;
+        checker.signature_domains = self.signature_domains;
+        checker.normal_parameters = self.normal_parameters;
+        checker.lexical_input_domains = self.lexical_input_domains;
         checker.lexical_input_plans = self
             .lexical_input_plans
-            .iter()
-            .map(|(&owner, parts)| {
+            .into_iter()
+            .map(|(owner, parts)| {
                 (
                     owner,
-                    lexical_inputs::LexicalInputPlan::from_raw_parts(parts.clone()),
+                    lexical_inputs::LexicalInputPlan::from_raw_parts(parts),
                 )
             })
             .collect();
         checker.callable_type_inputs = self
             .callable_type_inputs
-            .iter()
-            .map(|(&local_id, staged)| {
+            .into_iter()
+            .map(|(local_id, staged)| {
                 (
                     local_id,
-                    staged
-                        .as_ref()
-                        .map(|(declaration, domain)| function_types::StagedParameter {
-                            declaration: *declaration,
-                            domain: domain.clone(),
-                        }),
+                    staged.map(|(declaration, domain)| function_types::StagedParameter {
+                        declaration,
+                        domain,
+                    }),
                 )
             })
             .collect();
 
-        checker.requirements = self.requirements.clone();
-        checker.result_guarantees = self.result_guarantees.clone();
-        checker.capabilities = self.capabilities.clone();
         for &owner in self.requirements.keys() {
             checker.program_requirements.insert(owner, Vec::new());
             checker.program_postconditions.insert(owner, Vec::new());
             checker.program_decreases.insert(owner, Vec::new());
         }
-        for (owner, req_idx, post_idx, dec_idx) in &self.program_contract_indices {
+        checker.requirements = self.requirements;
+        checker.result_guarantees = self.result_guarantees;
+        checker.capabilities = self.capabilities;
+        for (owner, req_idx, post_idx, dec_idx) in self.program_contract_indices {
             let item = checker
                 .package
-                .item(*owner)
+                .item(owner)
                 .ok_or_else(|| error(Span::default(), "hydrated contract owner missing in HIR"))?;
             let clauses = item_clause_constraints(item);
             let resolve_list = |indices: &[usize]| -> Result<Vec<_>, Error> {
@@ -660,39 +933,13 @@ impl UpstreamDeclarationWorld {
             };
             checker
                 .program_requirements
-                .insert(*owner, resolve_list(req_idx)?);
+                .insert(owner, resolve_list(&req_idx)?);
             checker
                 .program_postconditions
-                .insert(*owner, resolve_list(post_idx)?);
+                .insert(owner, resolve_list(&post_idx)?);
             checker
                 .program_decreases
-                .insert(*owner, resolve_list(dec_idx)?);
-        }
-
-        *checker.structs = self.structs.clone();
-        *checker.enums = self.enums.clone();
-        *checker.newtypes = self.newtypes.clone();
-        *checker.alias_contracts = self.alias_contracts.clone();
-        *checker.statics = self.statics.clone();
-        checker.aliases = self.aliases.clone();
-        checker.completed_aliases = self
-            .completed_aliases
-            .iter()
-            .map(|(owner, args, caps, completed)| {
-                (
-                    aliases::Application::from_raw_parts(*owner, args.clone(), caps.clone()),
-                    Arc::new(completed.clone()),
-                )
-            })
-            .collect();
-        checker.checked_alias_definitions = self.checked_alias_definitions.clone();
-        checker.abstract_alias_types = self.abstract_alias_types.clone();
-        checker.alias_scopes = self.alias_scopes.clone();
-        checker.alias_type_views = self.alias_type_views.clone();
-        checker.constants = self.constants.clone();
-        checker.defaults = self.defaults.clone();
-        for (hir_id, expr) in &self.field_defaults {
-            checker.field_defaults.insert(*hir_id, expr.clone());
+                .insert(owner, resolve_list(&dec_idx)?);
         }
 
         // Reconstruct `enum_sources` directly from HIR for hydrated upstream enums.
@@ -708,50 +955,65 @@ impl UpstreamDeclarationWorld {
                 );
             }
         }
+        *checker.structs = self.structs;
+        *checker.enums = self.enums;
+        *checker.newtypes = self.newtypes;
+        *checker.alias_contracts = self.alias_contracts;
+        *checker.statics = self.statics;
+        checker.aliases = self.aliases;
+        checker.completed_aliases = self
+            .completed_aliases
+            .into_iter()
+            .map(|(owner, args, caps, completed)| {
+                (
+                    aliases::Application::from_raw_parts(owner, args, caps),
+                    Arc::new(completed),
+                )
+            })
+            .collect();
+        checker.checked_alias_definitions = self.checked_alias_definitions;
+        checker.abstract_alias_types = self.abstract_alias_types;
+        checker.alias_scopes = self.alias_scopes;
+        checker.alias_type_views = self.alias_type_views;
+        checker.constants = self.constants;
+        checker.defaults = self.defaults;
+        for (hir_id, expr) in self.field_defaults {
+            checker.field_defaults.insert(hir_id, expr);
+        }
 
         // Hydrate attributes, layout, storage, reflection, and flags.
-        checker.member_phases = self.member_phases.clone();
-        checker.inherited_pure_methods = self.inherited_pure_methods.clone();
-        checker.definition_attributes = self.definition_attributes.clone();
-        checker.packed_structs = self.packed_structs.clone();
-        checker.packed_struct_sources = self.packed_struct_sources.clone();
+        checker.member_phases = self.member_phases;
+        checker.inherited_pure_methods = self.inherited_pure_methods;
+        checker.definition_attributes = self.definition_attributes;
+        checker.packed_structs = self.packed_structs;
+        checker.packed_struct_sources = self.packed_struct_sources;
         checker.bit_packed_validation_ready = true;
-        checker.volatile_storage = self.volatile_storage.clone();
-        checker.layout_alignments = self.layout_alignments.clone();
-        checker.intrinsic_enums = self.intrinsic_enums.clone();
-        checker.direct_passing_effects = self.direct_passing_effects.clone();
-        checker.pattern_stable_cases = self.pattern_stable_cases.clone();
-        checker.quote_fn_template_flags = self.quote_fn_template_flags.clone();
-        checker.quote_fn_arms_by_template = self.quote_fn_arms_by_template.clone();
-        checker.pattern_fn_arm_targets = self.pattern_fn_arm_targets.clone();
-        checker.computed_scalar_packets = self.computed_scalar_packets.clone();
-        checker.code_packet_nominals = self.code_packet_nominals.clone();
-        checker.internal_return_empty_replacements =
-            self.internal_return_empty_replacements.clone();
-        checker.reflection_spans = self.reflection_spans.clone();
+        checker.volatile_storage = self.volatile_storage;
+        checker.layout_alignments = self.layout_alignments;
+        checker.intrinsic_enums = self.intrinsic_enums;
+        checker.direct_passing_effects = self.direct_passing_effects;
+        checker.pattern_stable_cases = self.pattern_stable_cases;
+        checker.quote_fn_template_flags = self.quote_fn_template_flags;
+        checker.quote_fn_arms_by_template = self.quote_fn_arms_by_template;
+        checker.pattern_fn_arm_targets = self.pattern_fn_arm_targets;
+        checker.computed_scalar_packets = self.computed_scalar_packets;
+        checker.code_packet_nominals = self.code_packet_nominals;
+        checker.internal_return_empty_replacements = self.internal_return_empty_replacements;
+        checker.reflection_spans = self.reflection_spans;
 
-        // Hydrate interfaces, implementations, and rebuild implementation indices.
-        let trait_map: BTreeMap<DeclarationId, n::Trait> = self
-            .checked_traits
-            .iter()
-            .map(|tr| (tr.declaration, tr.clone()))
-            .collect();
-        checker.checked_traits = Arc::new(interfaces::CheckedTraits::new(
-            trait_map,
-            &mut checker.required_steps,
-        )?);
-        *checker.checked_implementations = self.checked_implementations.clone();
-        checker.implementation_positions = checker
+        // Hydrate interfaces, implementations, and indices.
+        checker.implementation_positions = self
             .checked_implementations
             .iter()
             .enumerate()
             .map(|(idx, imp)| (imp.declaration, idx))
             .collect();
-        checker.named_implementations = self.named_implementations.clone();
-        checker.associated_initializers = self.associated_initializers.clone();
-        checker.implementation_relationships = self.implementation_relationships.clone();
-        checker.complementary_associated = self.complementary_associated.clone();
-        checker.associated_definition_equations = self.associated_definition_equations.clone();
+        *checker.checked_implementations = self.checked_implementations;
+        checker.named_implementations = self.named_implementations;
+        checker.associated_initializers = self.associated_initializers;
+        checker.implementation_relationships = self.implementation_relationships;
+        checker.complementary_associated = self.complementary_associated;
+        checker.associated_definition_equations = self.associated_definition_equations;
 
         // Reconnect `ObservedAssociatedTypes` `ProgramIdentity` weak pointers.
         if !self.observed_associated_types.is_empty() {
@@ -765,7 +1027,7 @@ impl UpstreamDeclarationWorld {
                 }
             }
             let mut observed = n::ObservedAssociatedTypes::default();
-            for entry in &self.observed_associated_types {
+            for entry in self.observed_associated_types {
                 let program = init_lookup
                     .get(&(entry.implementation, entry.member))
                     .cloned()
@@ -776,12 +1038,12 @@ impl UpstreamDeclarationWorld {
                         )
                     })?;
                 observed.insert_decoded(
-                    entry.projection.clone(),
+                    entry.projection,
                     nir::program::ObservedAssociatedType {
                         implementation: entry.implementation,
-                        arguments: entry.arguments.clone(),
+                        arguments: entry.arguments,
                         program,
-                        result: entry.result.clone(),
+                        result: entry.result,
                         source: entry.source,
                     },
                     entry.conflict,
@@ -790,114 +1052,146 @@ impl UpstreamDeclarationWorld {
             checker.observed_associated_types = observed;
         }
 
-        // Register all parameter domains in implementation and inherent indices.
-        for (&owner, domains) in &self.trait_parameter_types {
-            if let Some(params) = self.type_parameters.get(&owner) {
-                for (&param_id, domain) in params.iter().zip(domains.iter()) {
-                    checker
-                        .implementation_index
-                        .register_parameter_domain(param_id, domain.clone())
-                        .map_err(|msg| error(Span::default(), msg))?;
-                    checker
-                        .inherent_index
-                        .register_parameter_domain(param_id, domain.clone())
-                        .map_err(|msg| error(Span::default(), msg))?;
+        if let Some(prebaked) = use_prebaked {
+            checker.required_steps = checker
+                .required_steps
+                .checked_sub(prebaked.checked_traits_steps)
+                .ok_or_else(|| {
+                    error(
+                        Span::default(),
+                        "source interface directory budget exhausted",
+                    )
+                })?;
+            checker.checked_traits = prebaked.checked_traits;
+            checker.implementation_index = prebaked.implementation_index;
+            checker.inherent_index = prebaked.inherent_index;
+        } else {
+            let trait_map: BTreeMap<DeclarationId, n::Trait> = self
+                .checked_traits
+                .into_iter()
+                .map(|tr| (tr.declaration, tr))
+                .collect();
+            checker.checked_traits = Arc::new(interfaces::CheckedTraits::new(
+                trait_map,
+                &mut checker.required_steps,
+            )?);
+            for (&owner, domains) in &checker.trait_parameter_types {
+                if let Some(params) = checker.type_parameters.get(&owner) {
+                    for (&param_id, domain) in params.iter().zip(domains.iter()) {
+                        checker
+                            .implementation_index
+                            .register_parameter_domain(param_id, domain.clone())
+                            .map_err(|msg| error(Span::default(), msg))?;
+                        checker
+                            .inherent_index
+                            .register_parameter_domain(param_id, domain.clone())
+                            .map_err(|msg| error(Span::default(), msg))?;
+                    }
                 }
             }
-        }
-        // Build reverse map from canonical impl declaration -> complementary phase decl.
-        let mut complementary_decl_by_primary: BTreeMap<DeclarationId, DeclarationId> =
-            BTreeMap::new();
-        for (&source_decl, &primary_decl) in &self.implementation_relationships {
-            if source_decl != primary_decl {
-                complementary_decl_by_primary.insert(primary_decl, source_decl);
+            let mut complementary_decl_by_primary: BTreeMap<DeclarationId, DeclarationId> =
+                BTreeMap::new();
+            for (&source_decl, &primary_decl) in &checker.implementation_relationships {
+                if source_decl != primary_decl {
+                    complementary_decl_by_primary.insert(primary_decl, source_decl);
+                }
             }
-        }
-        // Populate implementation_index and inherent_index from hydrated impls.
-        let normal_forms = checker.normal_form_metadata();
-        let normal_form_results = checker.normal_form_results();
-        checker
-            .implementation_index
-            .set_normal_form_metadata(normal_forms.clone());
-        checker
-            .implementation_index
-            .set_normal_form_results(normal_form_results.clone());
-        checker
-            .inherent_index
-            .set_normal_form_metadata(normal_forms);
-        checker
-            .inherent_index
-            .set_normal_form_results(normal_form_results);
+            let normal_forms = checker.normal_form_metadata();
+            let normal_form_results = checker.normal_form_results();
+            checker
+                .implementation_index
+                .set_normal_form_metadata(normal_forms.clone());
+            checker
+                .implementation_index
+                .set_normal_form_results(normal_form_results.clone());
+            checker
+                .inherent_index
+                .set_normal_form_metadata(normal_forms);
+            checker
+                .inherent_index
+                .set_normal_form_results(normal_form_results);
 
-        let budget = crate::ptc::Budget::default();
-        for imp in &self.checked_implementations {
-            if let Some(named) = self.named_implementations.get(&imp.declaration) {
-                let head = crate::implementation::ImplementationHead {
-                    parameter_types: named.parameter_types.clone(),
-                    declaration: named.declaration,
-                    interface: named.interface,
-                    subject: named.subject.clone(),
-                    type_parameters: named.type_parameters.clone(),
-                    interface_arguments: named.interface_arguments.clone(),
-                    requirements: named.requirements.clone(),
-                };
-                if named.interface.is_some() {
+            let budget = crate::ptc::Budget::default();
+            for imp in checker.checked_implementations.iter() {
+                if let Some(named) = checker.named_implementations.get(&imp.declaration) {
+                    let head = crate::implementation::ImplementationHead {
+                        parameter_types: named.parameter_types.clone(),
+                        declaration: named.declaration,
+                        interface: named.interface,
+                        subject: named.subject.clone(),
+                        type_parameters: named.type_parameters.clone(),
+                        interface_arguments: named.interface_arguments.clone(),
+                        requirements: named.requirements.clone(),
+                    };
+                    if named.interface.is_some() {
+                        checker
+                            .implementation_index
+                            .insert_named_phase(named.name.clone(), head, named.phase, budget)
+                            .map_err(|e| error(Span::default(), checker.fmt_impl_error(&e)))?;
+                    } else {
+                        checker
+                            .implementation_index
+                            .insert_named(named.name.clone(), head, budget)
+                            .map_err(|e| error(Span::default(), checker.fmt_impl_error(&e)))?;
+                    }
+                } else if imp.interface.is_some() {
+                    let head = crate::implementation::ImplementationHead {
+                        parameter_types: imp.parameter_types.clone(),
+                        declaration: imp.declaration,
+                        interface: imp.interface,
+                        subject: imp.subject.clone(),
+                        type_parameters: imp.type_parameters.clone(),
+                        interface_arguments: imp.interface_arguments.clone(),
+                        requirements: imp.requirements.clone(),
+                    };
+                    let comp = complementary_decl_by_primary.get(&imp.declaration).copied();
                     checker
                         .implementation_index
-                        .insert_named_phase(named.name.clone(), head, named.phase, budget)
+                        .insert_hydrated_entry(head, imp.phases, comp, budget)
                         .map_err(|e| error(Span::default(), checker.fmt_impl_error(&e)))?;
                 } else {
                     checker
-                        .implementation_index
-                        .insert_named(named.name.clone(), head, budget)
+                        .inherent_index
+                        .insert(
+                            crate::implementation::InherentHead {
+                                parameter_types: imp.parameter_types.clone(),
+                                declaration: imp.declaration,
+                                subject: imp.subject.clone(),
+                                type_parameters: imp.type_parameters.clone(),
+                                requirements: imp.requirements.clone(),
+                                members: imp.methods.iter().map(|(name, _)| name.clone()).collect(),
+                            },
+                            budget,
+                        )
                         .map_err(|e| error(Span::default(), checker.fmt_impl_error(&e)))?;
                 }
-            } else if imp.interface.is_some() {
-                let head = crate::implementation::ImplementationHead {
-                    parameter_types: imp.parameter_types.clone(),
-                    declaration: imp.declaration,
-                    interface: imp.interface,
-                    subject: imp.subject.clone(),
-                    type_parameters: imp.type_parameters.clone(),
-                    interface_arguments: imp.interface_arguments.clone(),
-                    requirements: imp.requirements.clone(),
-                };
-                let comp = complementary_decl_by_primary.get(&imp.declaration).copied();
+            }
+            checker.implementation_index.set_nominal_layouts(
+                checker.structs.values_snapshot(),
+                checker.enums.values_snapshot(),
+                checker.newtypes.values_snapshot(),
+            );
+            checker.inherent_index.set_nominal_layouts(
+                checker.structs.values_snapshot(),
+                checker.enums.values_snapshot(),
+                checker.newtypes.values_snapshot(),
+            );
+            for (&id, domain) in &self.runtime_domains {
                 checker
                     .implementation_index
-                    .insert_hydrated_entry(head, imp.phases, comp, budget)
-                    .map_err(|e| error(Span::default(), checker.fmt_impl_error(&e)))?;
-            } else {
+                    .register_runtime_domain(id, domain.clone())
+                    .map_err(|msg| error(Span::default(), msg))?;
                 checker
                     .inherent_index
-                    .insert(
-                        crate::implementation::InherentHead {
-                            parameter_types: imp.parameter_types.clone(),
-                            declaration: imp.declaration,
-                            subject: imp.subject.clone(),
-                            type_parameters: imp.type_parameters.clone(),
-                            requirements: imp.requirements.clone(),
-                            members: imp.methods.iter().map(|(name, _)| name.clone()).collect(),
-                        },
-                        budget,
-                    )
-                    .map_err(|e| error(Span::default(), checker.fmt_impl_error(&e)))?;
+                    .register_runtime_domain(id, domain.clone())
+                    .map_err(|msg| error(Span::default(), msg))?;
             }
         }
-        checker.implementation_index.set_nominal_layouts(
-            checker.structs.values_snapshot(),
-            checker.enums.values_snapshot(),
-            checker.newtypes.values_snapshot(),
-        );
-        checker.inherent_index.set_nominal_layouts(
-            checker.structs.values_snapshot(),
-            checker.enums.values_snapshot(),
-            checker.newtypes.values_snapshot(),
-        );
 
         // Admit normal-form heads and nominal structures into `declared_theory`
-        // BEFORE rebuilding indices or running any Phase B / body checks.
-        for &owner in self.normal_parameters.keys() {
+        // BEFORE running any Phase B / body checks.
+        let normal_owners: Vec<OwnerId> = checker.normal_parameters.keys().copied().collect();
+        for owner in normal_owners {
             checker.publish_normal_head(owner);
         }
         for (&id, def) in checker.structs.iter() {
@@ -978,50 +1272,36 @@ impl UpstreamDeclarationWorld {
                 );
             }
         }
-        for (&id, domain) in &self.runtime_domains {
-            checker
-                .implementation_index
-                .register_runtime_domain(id, domain.clone())
-                .map_err(|msg| error(Span::default(), msg))?;
-            checker
-                .inherent_index
-                .register_runtime_domain(id, domain.clone())
-                .map_err(|msg| error(Span::default(), msg))?;
-        }
         checker.member_sources = required::MemberSources::capture(checker)?;
         checker.interfaces_ready = true;
         checker.bit_packed_validation_ready = true;
 
         // Hydrate open functions, runtime domains, side tables, and cursors.
-        for (&owner, def) in &self.open_functions {
+        for (owner, def) in self.open_functions {
             let params = def
                 .parameters
-                .iter()
-                .map(|(sort, ann)| (*sort, deserialize_annotation(ann.clone())))
+                .into_iter()
+                .map(|(sort, ann)| (sort, deserialize_annotation(ann)))
                 .collect();
-            let result = deserialize_annotation(def.result.clone());
+            let result = deserialize_annotation(def.result);
             checker.open_functions.insert(
                 owner,
                 open_functions::Definition::from_raw_parts(
                     params,
                     result,
-                    def.default_types.clone(),
-                    def.default_dependencies.clone(),
-                    def.regions.clone(),
+                    def.default_types,
+                    def.default_dependencies,
+                    def.regions,
                     def.checked,
                     def.requires_open_instance,
                 ),
             );
         }
-        checker.default_behavior_functions = self.default_behavior_functions.clone();
-        checker.closed_const_regions = self.closed_const_regions.clone();
-        checker.runtime_domains = self.runtime_domains.clone();
-        checker.global_runtime_origin_ids = self
-            .global_runtime_origin_ids
-            .iter()
-            .map(|(origin, id)| (origin.clone(), *id))
-            .collect();
-        checker.global_runtime_deliveries = self.global_runtime_deliveries.clone();
+        checker.default_behavior_functions = self.default_behavior_functions;
+        checker.closed_const_regions = self.closed_const_regions;
+        checker.runtime_domains = self.runtime_domains;
+        checker.global_runtime_origin_ids = self.global_runtime_origin_ids.into_iter().collect();
+        checker.global_runtime_deliveries = self.global_runtime_deliveries;
         checker.next_runtime_id = self.next_runtime_id;
         checker.next_temporary_binding = self.next_temporary_binding;
         if self.def_identity_delta != 0 {
@@ -1030,33 +1310,48 @@ impl UpstreamDeclarationWorld {
                 .advance(self.def_identity_delta)
                 .expect("definition identity cursor overflow");
         }
-        checker.expansion_sources = self.expansion_sources.clone();
+        checker.expansion_sources = self.expansion_sources;
         checker.generated_functions.restore_hydrated(
             self.generated_functions_next,
-            self.generated_functions_bodies.clone(),
+            self.generated_functions_bodies,
         );
-        checker.match_plans = self.match_plans.clone();
-        checker.safety_contracts = self.safety_contracts.clone();
-        checker.ordinary_behavior_functions = self.ordinary_behavior_functions.clone();
+        checker.match_plans = self.match_plans;
+        checker.safety_contracts = self.safety_contracts;
+        checker.ordinary_behavior_functions = self.ordinary_behavior_functions;
         checker.checked_runtime_functions = self
             .checked_runtime_functions
-            .iter()
-            .map(|(&owner, func)| (owner, Arc::new(func.clone())))
+            .into_iter()
+            .map(|(owner, func)| (owner, Arc::new(func)))
             .collect();
-        checker.spec_functions = self.spec_functions.clone();
-        checker.published_local_implementations = self.published_local_implementations.clone();
-        checker.published_local_method_templates = self.published_local_method_templates.clone();
-        checker.tracked_build_keys = self.tracked_build_keys.clone();
-        checker.code_generators = self.code_generators.clone();
-        checker.pattern_generators = self.pattern_generators.clone();
-        checker.data_consumers = self.data_consumers.clone();
+        checker.spec_functions = self.spec_functions;
+        checker.published_local_implementations = self.published_local_implementations;
+        checker.published_local_method_templates = self.published_local_method_templates;
+        checker.tracked_build_keys = self.tracked_build_keys;
+        checker.code_generators = self.code_generators;
+        checker.pattern_generators = self.pattern_generators;
+        checker.data_consumers = self.data_consumers;
         checker.context = checker.nominal_context();
         checker.signature_owner = None;
-        checker.context = checker.nominal_context();
-        Ok(())
+        Ok(self.upstream_function_owners)
     }
 
     pub(super) fn encode(&self, enc: &mut nir::codec::Encoder) -> nir::codec::CodecResult {
+        self.encode_inner(enc, None)
+    }
+
+    pub(super) fn encode_with_shared_refinements(
+        &self,
+        enc: &mut nir::codec::Encoder,
+        shared_refinements: &nir::refinements::Refinements,
+    ) -> nir::codec::CodecResult {
+        self.encode_inner(enc, Some(shared_refinements))
+    }
+
+    fn encode_inner(
+        &self,
+        enc: &mut nir::codec::Encoder,
+        shared_refinements: Option<&nir::refinements::Refinements>,
+    ) -> nir::codec::CodecResult {
         enc.write_var_u32(self.upstream_owner_end);
         enc.write_usize(self.upstream_packages.len());
         for &pkg in &self.upstream_packages {
@@ -1066,7 +1361,12 @@ impl UpstreamDeclarationWorld {
             enc.write_var_u32(o.def_id.raw());
             Ok(())
         })?;
-        enc.write_refinements(&self.refinements)?;
+        if let Some(shared) = shared_refinements {
+            enc.set_refinements(Some(shared.clone()));
+            enc.write_usize(self.refinements.len());
+        } else {
+            enc.write_refinements(&self.refinements)?;
+        }
 
         write_owner_map(enc, &self.type_parameters, |enc, ids| {
             enc.write_slice(ids, |enc, id| {
@@ -1477,10 +1777,37 @@ impl UpstreamDeclarationWorld {
             Ok(())
         })?;
         write_owner_set(enc, &self.validated_deriver_attrs);
+        enc.write_usize(self.builtin_implementation_packages.len());
+        for &pkg in &self.builtin_implementation_packages {
+            enc.write_u64(pkg);
+        }
+        enc.write_option(self.target.as_ref(), |enc, t| {
+            enc.write_var_u32(t.pointer_bits());
+            Ok(())
+        })?;
+        enc.write_slice(&self.normal_form_metadata, write_nf_head)?;
+        enc.write_usize(self.normal_form_results.len());
+        for (&id, ty) in &self.normal_form_results {
+            enc.write_declaration_id(id);
+            enc.write_term(ty)?;
+        }
+        enc.write_usize(self.declaration_paths.len());
+        for (&id, path) in &self.declaration_paths {
+            enc.write_declaration_id(id);
+            enc.write_u64(path.package);
+            enc.write_slice(&path.modules, |enc, seg| {
+                enc.write_str(seg);
+                Ok(())
+            })?;
+            enc.write_str(&path.name);
+        }
         Ok(())
     }
 
-    pub(super) fn decode(dec: &mut nir::codec::Decoder<'_>) -> nir::codec::CodecResult<Self> {
+    pub(super) fn decode_with_shared_refinements(
+        dec: &mut nir::codec::Decoder<'_>,
+        shared_refinements: &nir::refinements::Refinements,
+    ) -> nir::codec::CodecResult<Self> {
         let upstream_owner_end = dec.read_var_u32()?;
         let pkg_len = dec.read_bounded_len(8)?;
         let mut upstream_packages = BTreeSet::new();
@@ -1490,7 +1817,14 @@ impl UpstreamDeclarationWorld {
         let upstream_function_owners = dec.read_vec(1, |dec| {
             Ok(OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?)))
         })?;
-        let refinements = dec.read_refinements()?;
+        let world_ref_len = dec.read_usize()?;
+        if world_ref_len > shared_refinements.len() {
+            return Err(nir::codec::CodecError::InvalidValue(
+                "world refinement prefix exceeds shared refinements",
+            ));
+        }
+        let refinements = shared_refinements.prefix(world_ref_len);
+        dec.set_refinements(Some(shared_refinements.clone()));
 
         let type_parameters = read_owner_map(dec, 2, |dec| {
             dec.read_vec(2, |dec| dec.read_declaration_id())
@@ -1923,6 +2257,40 @@ impl UpstreamDeclarationWorld {
             Ok(OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?)))
         })?;
         let validated_deriver_attrs = read_owner_set(dec)?;
+        let bip_len = dec.read_bounded_len(8)?;
+        let mut builtin_implementation_packages = BTreeSet::new();
+        for _ in 0..bip_len {
+            builtin_implementation_packages.insert(dec.read_u64()?);
+        }
+        let target = dec.read_option(|dec| {
+            let bits = dec.read_var_u32()?;
+            nir::target::TargetData::new(bits)
+                .map_err(|_| nir::codec::CodecError::InvalidValue("TargetData pointer_bits"))
+        })?;
+        let normal_form_metadata = dec.read_vec(4, read_nf_head)?;
+        let nfr_len = dec.read_bounded_len(3)?;
+        let mut normal_form_results = BTreeMap::new();
+        for _ in 0..nfr_len {
+            let id = dec.read_declaration_id()?;
+            let ty = dec.read_term()?;
+            normal_form_results.insert(id, ty);
+        }
+        let dp_len = dec.read_bounded_len(12)?;
+        let mut declaration_paths = BTreeMap::new();
+        for _ in 0..dp_len {
+            let id = dec.read_declaration_id()?;
+            let package = dec.read_u64()?;
+            let modules = dec.read_vec(1, |dec| dec.read_string())?;
+            let name = dec.read_string()?;
+            declaration_paths.insert(
+                id,
+                n::CanonicalDeclarationPath {
+                    package,
+                    modules,
+                    name,
+                },
+            );
+        }
 
         Ok(Self {
             upstream_owner_end,
@@ -2012,6 +2380,12 @@ impl UpstreamDeclarationWorld {
             tracked_build_keys,
             derivation_defaults,
             validated_deriver_attrs,
+            builtin_implementation_packages,
+            target,
+            normal_form_metadata,
+            normal_form_results,
+            declaration_paths,
+            prebaked: PrebakedSlot::default(),
         })
     }
 }
@@ -2176,5 +2550,91 @@ fn read_checked_regions(
     Ok(open_functions::CheckedRegions {
         tuple_loops,
         const_continuation_blocks,
+    })
+}
+
+fn write_nf_head(
+    enc: &mut nir::codec::Encoder,
+    head: &nir::normal_forms::Head,
+) -> nir::codec::CodecResult {
+    enc.write_option(head.collector.as_ref(), |enc, c| {
+        enc.write_usize(c.slot);
+        enc.write_option(c.name.as_ref(), |enc, name| {
+            enc.write_str(name);
+            Ok(())
+        })
+    })?;
+    enc.write_u8(match head.role {
+        nir::normal_forms::Role::Opaque => 0,
+        nir::normal_forms::Role::Tuple => 1,
+        nir::normal_forms::Role::TypeList => 2,
+        nir::normal_forms::Role::Array => 3,
+        nir::normal_forms::Role::MaybeUninitStorage => 4,
+        nir::normal_forms::Role::ManuallyDropStorage => 5,
+    });
+    enc.write_declaration_id(head.declaration);
+    enc.write_slice(&head.parameters, |enc, p| {
+        enc.write_declaration_id(p.declaration);
+        enc.write_local_id(p.binding);
+        enc.write_u8(match p.kind {
+            nir::normal_forms::Kind::Type => 0,
+            nir::normal_forms::Kind::Value => 1,
+        });
+        enc.write_term(&p.ty)
+    })?;
+    enc.write_slice(&head.requirements, |enc, req| enc.write_type_predicate(req))
+}
+
+fn read_nf_head(
+    dec: &mut nir::codec::Decoder<'_>,
+) -> nir::codec::CodecResult<nir::normal_forms::Head> {
+    let collector = dec.read_option(|dec| {
+        let slot = dec.read_usize()?;
+        let name = dec.read_option(|dec| Ok(std::sync::Arc::<str>::from(dec.read_string()?)))?;
+        Ok(nir::normal_forms::Collector { slot, name })
+    })?;
+    let role = match dec.read_u8()? {
+        0 => nir::normal_forms::Role::Opaque,
+        1 => nir::normal_forms::Role::Tuple,
+        2 => nir::normal_forms::Role::TypeList,
+        3 => nir::normal_forms::Role::Array,
+        4 => nir::normal_forms::Role::MaybeUninitStorage,
+        5 => nir::normal_forms::Role::ManuallyDropStorage,
+        tag => {
+            return Err(nir::codec::CodecError::InvalidTag(
+                "normal_forms::Role",
+                u32::from(tag),
+            ));
+        }
+    };
+    let declaration = dec.read_declaration_id()?;
+    let parameters = dec.read_vec(5, |dec| {
+        let declaration = dec.read_declaration_id()?;
+        let binding = dec.read_local_id()?;
+        let kind = match dec.read_u8()? {
+            0 => nir::normal_forms::Kind::Type,
+            1 => nir::normal_forms::Kind::Value,
+            tag => {
+                return Err(nir::codec::CodecError::InvalidTag(
+                    "normal_forms::Kind",
+                    u32::from(tag),
+                ));
+            }
+        };
+        let ty = dec.read_term()?;
+        Ok(nir::normal_forms::Parameter {
+            declaration,
+            binding,
+            kind,
+            ty,
+        })
+    })?;
+    let requirements = dec.read_vec(1, |dec| dec.read_type_predicate())?;
+    Ok(nir::normal_forms::Head {
+        collector,
+        role,
+        declaration,
+        parameters,
+        requirements,
     })
 }

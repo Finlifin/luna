@@ -132,11 +132,9 @@ fn resolve_in_locator(
         file.src.is_some() && file.start_pos <= range.start && range.end <= file.end_pos
     })?;
     let src = sf.src.as_deref()?;
-    let line = sf
-        .lines
-        .partition_point(|&start| start <= range.start)
-        .max(1);
-    let line_start = sf.lines.get(line - 1).copied().unwrap_or(sf.start_pos);
+    let lines = sf.lines();
+    let line = lines.partition_point(|&start| start <= range.start).max(1);
+    let line_start = lines.get(line - 1).copied().unwrap_or(sf.start_pos);
     let rel_line = line_start.saturating_sub(sf.start_pos) as usize;
     let rel_lo = range.start.saturating_sub(sf.start_pos) as usize;
     let rel_hi = range.end.saturating_sub(sf.start_pos) as usize;
@@ -1004,7 +1002,7 @@ mod tests {
                 name: "app.fl".into(),
                 start_pos: 100,
                 end_pos: 100 + text.len() as u32,
-                lines: vec![100, 112, 131],
+                lines: std::sync::OnceLock::from(vec![100, 112, 131]),
                 src: Some(std::sync::Arc::from(text)),
             }],
         };

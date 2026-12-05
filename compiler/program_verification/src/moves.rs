@@ -6695,9 +6695,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         // invent child-body or returned-callable evidence here. Concrete
         // materialization must select and verify the actual implementation.
         if matches!(callee.kind, K::TraitMethod { .. })
-            && self
-                .package
-                .is_some_and(|package| package.runtime_instances.is_empty())
+            && self.declarations.runtime_instances().is_empty()
             && !self.storage_inputs_are_closed(&callee.ty, source)?
         {
             flow.value_callables.clear();
@@ -15291,9 +15289,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         // behavior-only selection would erase invocation obligations here.
         if flow.live
             && matches!(expr.kind, K::TraitMethod { .. })
-            && self
-                .package
-                .is_some_and(|package| !package.runtime_instances.is_empty())
+            && !self.declarations.runtime_instances().is_empty()
             && matches!(expr.ty.callable_signature(), Term::Function { parameters, .. }
                 if parameters.iter().all(|parameter| parameter.sort == nir::Sort::Runtime))
         {
