@@ -1,0 +1,28 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.parser_protocol`.
+    Defines cursor, token-source, streaming, allocator-aware, error-recovering,
+    and CMTT compile-time parser generation protocols outside the six Tier 1
+    builtin packages.
+-}
+use comptime_traits;
+use domain_attrs;
+use errors;
+use traits;
+use types;
+
+pub use comptime_traits.{CompiledParserCode, ComptimeParser, ComptimeParserCompiler}
+pub use errors.ParseErr;
+pub use traits.{AllocParser, ErrorRecoveringParser, Parser, StreamingParser, TokenSource}
+pub use types.{
+    Associativity,
+    CursorCheckpoint,
+    ParseCursor,
+    ParseDiagnostic,
+    ParseSpan,
+    ParseStep,
+    PrecedenceLevel,
+}
+
+pub mod attrs {
+    pub use .domain_attrs.{grammar, precedence, skip_whitespace, token_alias}
+}

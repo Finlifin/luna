@@ -1,0 +1,13 @@
+use builtin.{u32, u64}
+
+{-
+    Compile-time dual of `RngCore` for deterministic comptime generation
+    (e.g. static hash seeds, compile-time test vectors).
+
+    Uses Flurry's comptime value-reference `self` semantics (zero comptime
+    pointers) and keeps exact method names matching `RngCore`.
+-}
+pub pure comptime trait ComptimeRngCore {
+    comptime fn next_u32(self) -> u32;
+    comptime fn next_u64(self) -> u64;
+}

@@ -1,0 +1,569 @@
+{-
+    Pure value descriptors for pixel memory layouts, alpha representation,
+    transfer functions, CIE primaries, white points, and basic pixel values.
+
+    No conversion matrices, ICC profile parsers, or SIMD pipelines live here;
+    those belong in Tier 3 color-math/CMS packages.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Array, Clone, Copy, Eq, Symbol, bool, f32, u8, usize}
+
+pub enum PixelLayout {
+    rgba8_unorm,
+    bgra8_unorm,
+    rgb8_unorm,
+    rgba16_unorm,
+    rgba16_float,
+    rgba32_float,
+    r8_unorm,
+    rg8_unorm,
+    yuv420_planar,
+    yuv422_planar,
+    yuv444_planar,
+    nv12_biplanar,
+}
+
+impl PixelLayout {
+    pub pure fn bits_per_pixel(self) -> usize {
+        self match {
+            .rgba8_unorm => 32usize,
+            .bgra8_unorm => 32usize,
+            .rgb8_unorm => 24usize,
+            .rgba16_unorm => 64usize,
+            .rgba16_float => 64usize,
+            .rgba32_float => 128usize,
+            .r8_unorm => 8usize,
+            .rg8_unorm => 16usize,
+            .yuv420_planar => 12usize,
+            .yuv422_planar => 16usize,
+            .yuv444_planar => 24usize,
+            .nv12_biplanar => 12usize,
+        }
+    }
+
+    pub pure fn is_planar(self) -> bool {
+        self match {
+            .yuv420_planar => true,
+            .yuv422_planar => true,
+            .yuv444_planar => true,
+            .nv12_biplanar => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn channel_count(self) -> usize {
+        self match {
+            .r8_unorm => 1usize,
+            .rg8_unorm => 2usize,
+            .rgb8_unorm => 3usize,
+            .yuv420_planar => 3usize,
+            .yuv422_planar => 3usize,
+            .yuv444_planar => 3usize,
+            .nv12_biplanar => 3usize,
+            .rgba8_unorm => 4usize,
+            .bgra8_unorm => 4usize,
+            .rgba16_unorm => 4usize,
+            .rgba16_float => 4usize,
+            .rgba32_float => 4usize,
+        }
+    }
+
+    pub pure fn has_alpha(self) -> bool {
+        self match {
+            .rgba8_unorm => true,
+            .bgra8_unorm => true,
+            .rgba16_unorm => true,
+            .rgba16_float => true,
+            .rgba32_float => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn bytes_per_pixel_packed(self) -> ?usize {
+        if self.is_planar() {
+            return null;
+        }
+        self.bits_per_pixel() / 8usize
+    }
+}
+
+impl Clone for PixelLayout {
+    fn clone(*self) -> Self {
+        self.* match {
+            .rgba8_unorm => .rgba8_unorm,
+            .bgra8_unorm => .bgra8_unorm,
+            .rgb8_unorm => .rgb8_unorm,
+            .rgba16_unorm => .rgba16_unorm,
+            .rgba16_float => .rgba16_float,
+            .rgba32_float => .rgba32_float,
+            .r8_unorm => .r8_unorm,
+            .rg8_unorm => .rg8_unorm,
+            .yuv420_planar => .yuv420_planar,
+            .yuv422_planar => .yuv422_planar,
+            .yuv444_planar => .yuv444_planar,
+            .nv12_biplanar => .nv12_biplanar,
+        }
+    }
+}
+
+impl Copy for PixelLayout {}
+
+impl Eq for PixelLayout {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.rgba8_unorm, .rgba8_unorm) => true,
+            (.bgra8_unorm, .bgra8_unorm) => true,
+            (.rgb8_unorm, .rgb8_unorm) => true,
+            (.rgba16_unorm, .rgba16_unorm) => true,
+            (.rgba16_float, .rgba16_float) => true,
+            (.rgba32_float, .rgba32_float) => true,
+            (.r8_unorm, .r8_unorm) => true,
+            (.rg8_unorm, .rg8_unorm) => true,
+            (.yuv420_planar, .yuv420_planar) => true,
+            (.yuv422_planar, .yuv422_planar) => true,
+            (.yuv444_planar, .yuv444_planar) => true,
+            (.nv12_biplanar, .nv12_biplanar) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for PixelLayout {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .rgba8_unorm => output.write_str("PixelLayout.rgba8_unorm"),
+            .bgra8_unorm => output.write_str("PixelLayout.bgra8_unorm"),
+            .rgb8_unorm => output.write_str("PixelLayout.rgb8_unorm"),
+            .rgba16_unorm => output.write_str("PixelLayout.rgba16_unorm"),
+            .rgba16_float => output.write_str("PixelLayout.rgba16_float"),
+            .rgba32_float => output.write_str("PixelLayout.rgba32_float"),
+            .r8_unorm => output.write_str("PixelLayout.r8_unorm"),
+            .rg8_unorm => output.write_str("PixelLayout.rg8_unorm"),
+            .yuv420_planar => output.write_str("PixelLayout.yuv420_planar"),
+            .yuv422_planar => output.write_str("PixelLayout.yuv422_planar"),
+            .yuv444_planar => output.write_str("PixelLayout.yuv444_planar"),
+            .nv12_biplanar => output.write_str("PixelLayout.nv12_biplanar"),
+        }
+    }
+}
+
+pub enum AlphaMode {
+    opaque_alpha,
+    straight,
+    premultiplied,
+}
+
+impl Clone for AlphaMode {
+    fn clone(*self) -> Self {
+        self.* match {
+            .opaque_alpha => .opaque_alpha,
+            .straight => .straight,
+            .premultiplied => .premultiplied,
+        }
+    }
+}
+
+impl Copy for AlphaMode {}
+
+impl Eq for AlphaMode {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.opaque_alpha, .opaque_alpha) => true,
+            (.straight, .straight) => true,
+            (.premultiplied, .premultiplied) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for AlphaMode {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .opaque_alpha => output.write_str("AlphaMode.opaque_alpha"),
+            .straight => output.write_str("AlphaMode.straight"),
+            .premultiplied => output.write_str("AlphaMode.premultiplied"),
+        }
+    }
+}
+
+pub enum TransferFunction {
+    linear,
+    srgb,
+    pq_st2084,
+    hlg,
+    gamma22,
+    gamma24,
+    custom,
+}
+
+impl Clone for TransferFunction {
+    fn clone(*self) -> Self {
+        self.* match {
+            .linear => .linear,
+            .srgb => .srgb,
+            .pq_st2084 => .pq_st2084,
+            .hlg => .hlg,
+            .gamma22 => .gamma22,
+            .gamma24 => .gamma24,
+            .custom => .custom,
+        }
+    }
+}
+
+impl Copy for TransferFunction {}
+
+impl Eq for TransferFunction {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.linear, .linear) => true,
+            (.srgb, .srgb) => true,
+            (.pq_st2084, .pq_st2084) => true,
+            (.hlg, .hlg) => true,
+            (.gamma22, .gamma22) => true,
+            (.gamma24, .gamma24) => true,
+            (.custom, .custom) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for TransferFunction {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .linear => output.write_str("TransferFunction.linear"),
+            .srgb => output.write_str("TransferFunction.srgb"),
+            .pq_st2084 => output.write_str("TransferFunction.pq_st2084"),
+            .hlg => output.write_str("TransferFunction.hlg"),
+            .gamma22 => output.write_str("TransferFunction.gamma22"),
+            .gamma24 => output.write_str("TransferFunction.gamma24"),
+            .custom => output.write_str("TransferFunction.custom"),
+        }
+    }
+}
+
+pub enum ColorPrimaries {
+    bt709_srgb,
+    display_p3,
+    bt2020,
+    aces_ap0,
+    aces_ap1,
+    xyz_d65,
+    custom,
+}
+
+impl Clone for ColorPrimaries {
+    fn clone(*self) -> Self {
+        self.* match {
+            .bt709_srgb => .bt709_srgb,
+            .display_p3 => .display_p3,
+            .bt2020 => .bt2020,
+            .aces_ap0 => .aces_ap0,
+            .aces_ap1 => .aces_ap1,
+            .xyz_d65 => .xyz_d65,
+            .custom => .custom,
+        }
+    }
+}
+
+impl Copy for ColorPrimaries {}
+
+impl Eq for ColorPrimaries {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.bt709_srgb, .bt709_srgb) => true,
+            (.display_p3, .display_p3) => true,
+            (.bt2020, .bt2020) => true,
+            (.aces_ap0, .aces_ap0) => true,
+            (.aces_ap1, .aces_ap1) => true,
+            (.xyz_d65, .xyz_d65) => true,
+            (.custom, .custom) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for ColorPrimaries {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .bt709_srgb => output.write_str("ColorPrimaries.bt709_srgb"),
+            .display_p3 => output.write_str("ColorPrimaries.display_p3"),
+            .bt2020 => output.write_str("ColorPrimaries.bt2020"),
+            .aces_ap0 => output.write_str("ColorPrimaries.aces_ap0"),
+            .aces_ap1 => output.write_str("ColorPrimaries.aces_ap1"),
+            .xyz_d65 => output.write_str("ColorPrimaries.xyz_d65"),
+            .custom => output.write_str("ColorPrimaries.custom"),
+        }
+    }
+}
+
+pub struct Chromaticity {
+    x: f32,
+    y: f32,
+}
+
+impl Clone for Chromaticity {
+    fn clone(*self) -> Self {
+        Chromaticity { x: self.x.*, y: self.y.* }
+    }
+}
+
+impl Copy for Chromaticity {}
+
+impl Eq for Chromaticity {
+    fn eq(*self, other: *Self) -> bool {
+        self.x.* == other.x.* and self.y.* == other.y.*
+    }
+}
+
+impl Debug for Chromaticity {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Chromaticity { x: ")!;
+        self.x.as(Display).fmt(output)!;
+        output.write_str(", y: ")!;
+        self.y.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub struct WhitePoint {
+    x: f32,
+    y: f32,
+}
+
+impl WhitePoint {
+    pub const D65: WhitePoint = WhitePoint { x: 0.3127f32, y: 0.3290f32 }
+    pub const D50: WhitePoint = WhitePoint { x: 0.34567f32, y: 0.35850f32 }
+    pub const DCI_P3: WhitePoint = WhitePoint { x: 0.314f32, y: 0.351f32 }
+    pub const E: WhitePoint = WhitePoint {
+        x: 0.33333334f32,
+        y: 0.33333334f32,
+    }
+}
+
+impl Clone for WhitePoint {
+    fn clone(*self) -> Self {
+        WhitePoint { x: self.x.*, y: self.y.* }
+    }
+}
+
+impl Copy for WhitePoint {}
+
+impl Eq for WhitePoint {
+    fn eq(*self, other: *Self) -> bool {
+        self.x.* == other.x.* and self.y.* == other.y.*
+    }
+}
+
+impl Debug for WhitePoint {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("WhitePoint { x: ")!;
+        self.x.as(Display).fmt(output)!;
+        output.write_str(", y: ")!;
+        self.y.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub struct ColorSpaceDescriptor {
+    space: Symbol,
+    primaries: ColorPrimaries,
+    transfer: TransferFunction,
+    alpha: AlphaMode,
+    white_point: WhitePoint,
+}
+
+impl ColorSpaceDescriptor {
+    pub const SRGB: ColorSpaceDescriptor = ColorSpaceDescriptor {
+        space: .srgb,
+        primaries: .bt709_srgb,
+        transfer: .srgb,
+        alpha: .straight,
+        white_point: WhitePoint.D65,
+    }
+
+    pub const LINEAR_SRGB: ColorSpaceDescriptor = ColorSpaceDescriptor {
+        space: .linear_srgb,
+        primaries: .bt709_srgb,
+        transfer: .linear,
+        alpha: .premultiplied,
+        white_point: WhitePoint.D65,
+    }
+
+    pub const DISPLAY_P3: ColorSpaceDescriptor = ColorSpaceDescriptor {
+        space: .display_p3,
+        primaries: .display_p3,
+        transfer: .srgb,
+        alpha: .straight,
+        white_point: WhitePoint.D65,
+    }
+}
+
+impl Clone for ColorSpaceDescriptor {
+    fn clone(*self) -> Self {
+        ColorSpaceDescriptor {
+            space: self.space.*,
+            primaries: self.primaries.*,
+            transfer: self.transfer.*,
+            alpha: self.alpha.*,
+            white_point: self.white_point.*,
+        }
+    }
+}
+
+impl Copy for ColorSpaceDescriptor {}
+
+impl Eq for ColorSpaceDescriptor {
+    fn eq(*self, other: *Self) -> bool {
+        self.space.as(Eq).eq(other.space)
+            and self.primaries.as(Eq).eq(other.primaries)
+            and self.transfer.as(Eq).eq(other.transfer)
+            and self.alpha.as(Eq).eq(other.alpha)
+            and self.white_point.as(Eq).eq(other.white_point)
+    }
+}
+
+impl Debug for ColorSpaceDescriptor {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("ColorSpaceDescriptor { space: ")!;
+        self.space.as(Debug).write_debug(output)!;
+        output.write_str(", primaries: ")!;
+        self.primaries.as(Debug).write_debug(output)!;
+        output.write_str(", transfer: ")!;
+        self.transfer.as(Debug).write_debug(output)!;
+        output.write_str(", alpha: ")!;
+        self.alpha.as(Debug).write_debug(output)!;
+        output.write_str(", white_point: ")!;
+        self.white_point.as(Debug).write_debug(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub struct LinearXyz {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl LinearXyz {
+    pub pure fn new(x: f32, y: f32, z: f32) -> LinearXyz {
+        LinearXyz { x: x, y: y, z: z }
+    }
+
+    pub pure fn to_array(self) -> Array<f32, 3usize> {
+        [self.x, self.y, self.z]
+    }
+
+    pub pure fn from_array(v: Array<f32, 3usize>) -> LinearXyz {
+        LinearXyz {
+            x: v.ref[0usize].*,
+            y: v.ref[1usize].*,
+            z: v.ref[2usize].*,
+        }
+    }
+}
+
+impl Clone for LinearXyz {
+    fn clone(*self) -> Self {
+        LinearXyz {
+            x: self.x.*,
+            y: self.y.*,
+            z: self.z.*,
+        }
+    }
+}
+
+impl Copy for LinearXyz {}
+
+impl Eq for LinearXyz {
+    fn eq(*self, other: *Self) -> bool {
+        self.x.* == other.x.* and self.y.* == other.y.* and self.z.* == other.z.*
+    }
+}
+
+impl Debug for LinearXyz {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("LinearXyz { x: ")!;
+        self.x.as(Display).fmt(output)!;
+        output.write_str(", y: ")!;
+        self.y.as(Display).fmt(output)!;
+        output.write_str(", z: ")!;
+        self.z.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub struct Rgba8 {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+impl Rgba8 {
+    pub const OPAQUE_BLACK: Rgba8 = Rgba8 {
+        r: 0u8,
+        g: 0u8,
+        b: 0u8,
+        a: 255u8,
+    }
+    pub const OPAQUE_WHITE: Rgba8 = Rgba8 {
+        r: 255u8,
+        g: 255u8,
+        b: 255u8,
+        a: 255u8,
+    }
+    pub const TRANSPARENT: Rgba8 = Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+
+    pub pure fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+        Rgba8 { r: r, g: g, b: b, a: a }
+    }
+
+    pub pure fn to_array(self) -> Array<u8, 4usize> {
+        [self.r, self.g, self.b, self.a]
+    }
+
+    pub pure fn from_array(v: Array<u8, 4usize>) -> Rgba8 {
+        Rgba8 {
+            r: v.ref[0usize].*,
+            g: v.ref[1usize].*,
+            b: v.ref[2usize].*,
+            a: v.ref[3usize].*,
+        }
+    }
+}
+
+impl Clone for Rgba8 {
+    fn clone(*self) -> Self {
+        Rgba8 {
+            r: self.r.*,
+            g: self.g.*,
+            b: self.b.*,
+            a: self.a.*,
+        }
+    }
+}
+
+impl Copy for Rgba8 {}
+
+impl Eq for Rgba8 {
+    fn eq(*self, other: *Self) -> bool {
+        self.r.* == other.r.*
+            and self.g.* == other.g.*
+            and self.b.* == other.b.*
+            and self.a.* == other.a.*
+    }
+}
+
+impl Debug for Rgba8 {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Rgba8 { r: ")!;
+        self.r.as(Display).fmt(output)!;
+        output.write_str(", g: ")!;
+        self.g.as(Display).fmt(output)!;
+        output.write_str(", b: ")!;
+        self.b.as(Display).fmt(output)!;
+        output.write_str(", a: ")!;
+        self.a.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}

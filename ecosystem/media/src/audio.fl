@@ -1,0 +1,41 @@
+{-
+    Format-parameterized audio codec and container format-probing protocols.
+
+    Canonical format symbols include `.wav`, `.flac`, `.opus`, `.vorbis`, `.aac`.
+    No concrete audio codecs or demuxers live in Tier 2.
+-}
+use builtin.fmt.ByteWriter;
+use builtin.{Slice, Symbol, Tuple, Type, u8, usize}
+use descriptors.{AudioDescriptor, MediaKind}
+use errors.MediaErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+pub trait AudioCodec where fmt: Symbol {
+    fn probe_audio(*self, input: Slice<u8>) -> !MediaErr AudioDescriptor;
+
+    -- Returns Tuple<consumed_encoded_bytes, written_pcm_bytes>.
+    fn decode_frames(*self, input: Slice<u8>, pcm_out: *Slice<u8>) -> !MediaErr Tuple<usize, usize>;
+
+    fn encode_frames(
+        *self,
+        desc: AudioDescriptor,
+        pcm_in: Slice<u8>,
+        out: *W,
+    ) -> ![MediaErr, W.as(ByteWriter).Err] usize where W :- ByteWriter;
+
+    fn decode_frames_vec(
+        *self,
+        input: Slice<u8>,
+    ) -> ![MediaErr, AllocErr] Tuple<AudioDescriptor, Vec<u8, .A = A, .allocator = allocator>>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn reset(*self);
+}
+
+pub trait MediaContainerProbe {
+    fn detect_format(*self, magic_prefix: Slice<u8>) -> ?Tuple<MediaKind, Symbol>;
+}

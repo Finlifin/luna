@@ -1,0 +1,15 @@
+use builtin.{bool, str, usize}
+use meta.List;
+use types.RegexSpan;
+
+{-
+    Comptime dual of `RegexMatchOps`. Uses `self` value-reference semantics
+    (no comptime pointers) and identical method names with no `comptime_` prefix.
+-}
+pub pure comptime trait ComptimeRegexMatchOps {
+    comptime fn is_match(self, input: str) -> bool;
+    comptime fn find_first(self, input: str) -> ?RegexSpan;
+    comptime fn find_from(self, input: str, byte_offset: usize) -> ?RegexSpan;
+    comptime fn find_all_spans(self, input: str) -> List<RegexSpan>;
+    comptime fn is_full_match(self, input: str) -> bool;
+}

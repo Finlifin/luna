@@ -1,0 +1,42 @@
+{-
+    Package manifest for lang.flurry.tensor_protocol.
+    Official Tier 2 thin protocol package for heterogeneous tensor storage,
+    operator dispatch, automatic differentiation, and GPU pipeline projection.
+-}
+use builtin.{Symbol, str}
+use meta.Object;
+
+pub const NAMESPACE: str = "lang.flurry";
+pub const NAME: str = "tensor_protocol";
+pub const VERSION: str = "0.1.0";
+pub const TIER: Symbol = .tier2_protocol;
+pub const ENTRY: str = "src/lib.fl";
+
+pub const PACKAGE: Object = {
+    namespace: "lang.flurry",
+    name: "tensor_protocol",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    description: "Official Tier 2 thin protocol package for heterogeneous tensor storage, operator dispatch, differentiation, and GPU pipeline projection.",
+    dependencies: {
+        builtin: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        meta: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        std: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        numerics: {
+            namespace: "lang.flurry",
+            version: "0.1.0",
+            tier: .tier2_protocol,
+            path: "../numerics",
+        },
+    },
+}

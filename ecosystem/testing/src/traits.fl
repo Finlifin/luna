@@ -1,0 +1,64 @@
+use builtin.{Symbol, Type, emit_item, u64, usize, void}
+use errors.TestErr;
+use random.RngCore;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.time.Duration;
+use types.{BenchSummary, TestCaseInfo, TestOutcome}
+
+{-
+    Strategy-parameterized random value generator protocol for property-based
+    testing (e.g. `.uniform`, `.boundary`, `.ascii`, `.shrunk`).
+-}
+pub trait Arbitrary where strategy: Symbol {
+    fn arbitrary(rng: *R, size_hint: usize) -> !TestErr Self where R :- RngCore;
+}
+
+{-
+    Allocator-parameterized random generator protocol for owned containers
+    using Flurry's runtime-dependent allocator clause.
+-}
+pub trait AllocArbitrary where strategy: Symbol {
+    fn arbitrary_with(rng: *R, size_hint: usize) -> ![TestErr, AllocErr] Self
+    where
+        R :- RngCore,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Push-based counterexample shrinking protocol using `builtin.emit_item` so
+    candidate shrunken values stream without allocating an intermediate list.
+-}
+pub trait Shrink {
+    inline fn shrink(*self) -> #emit_item<Self> void;
+}
+
+{-
+    Micro-benchmarking harness protocol consumed by benchmark functions while
+    leaving timing, warmup, and statistical analysis to Tier 3 runners.
+-}
+pub trait Bencher {
+    fn iter_bench(*self, body: %c fn()) where c: Type.vars.Closure;
+
+    fn black_box(value: T) -> T where T;
+
+    fn report_bytes(*self, bytes_per_iter: u64);
+}
+
+{-
+    Structured test suite lifecycle reporter (JUnit, TAP, JSON, or terminal
+    renderers implement this in Tier 3).
+-}
+pub trait TestReporter {
+    fn on_suite_start(*self, total_cases: usize);
+    fn on_case_result(*self, info: TestCaseInfo, outcome: TestOutcome, elapsed: Duration);
+    fn on_suite_finish(*self, passed_count: usize, failed_count: usize, ignored_count: usize);
+}
+
+{-
+    Structured micro-benchmark summary reporter protocol.
+-}
+pub trait BenchReporter {
+    fn on_bench_result(*self, summary: BenchSummary);
+}

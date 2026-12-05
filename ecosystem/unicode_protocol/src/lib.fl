@@ -1,0 +1,38 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.unicode_protocol`.
+    Defines high-level Unicode segmentation (UAX #29), normalization (UAX #15),
+    collation (UTS #10), locale-aware casing, and UCD property query contracts
+    cleanly separated from Tier 1 UTF-8 `builtin.text` and `char`.
+-}
+use comptime_traits;
+use domain_attrs;
+use errors;
+use traits;
+use types;
+
+pub use comptime_traits.{
+    ComptimeCaseMapper,
+    ComptimeCollator,
+    ComptimeNormalizer,
+    ComptimeSegmenter,
+    ComptimeUnicodeProperties,
+}
+pub use errors.UnicodeErr;
+pub use traits.{CaseMapper, Collator, Normalizer, Segmenter, UnicodeProperties}
+pub use types.{
+    BoundaryKind,
+    CaseFirst,
+    CaseMappingKind,
+    CollationOptions,
+    CollationStrength,
+    EastAsianWidth,
+    GeneralCategory,
+    LocaleTag,
+    NormalizationForm,
+    QuickCheckAnswer,
+    TextSegment,
+}
+
+pub mod attrs {
+    pub use .domain_attrs.{locale, normalization, tailoring}
+}

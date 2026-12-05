@@ -1,0 +1,27 @@
+use builtin.{Symbol, str}
+use meta.Object;
+use types.NormalizationForm;
+
+{-
+    Tier 2 domain metadata attribute constructors for Unicode-aware derivers
+    and text schemas. Uses plain domain-prefixed keys outside the
+    compiler-reserved internal attribute namespace.
+-}
+pub pure comptime fn locale(bcp47_tag: str) -> Object {
+    let attr: Object = {
+        unicode_protocol_locale: bcp47_tag,
+    }
+    attr
+}
+
+pub pure comptime fn normalization(form: NormalizationForm) -> Object {
+    let attr: Object = {
+        unicode_protocol_normalization: form,
+    }
+    attr
+}
+
+pub pure comptime fn tailoring(tag: Symbol) -> Object {
+    let attr: Object = { unicode_protocol_tailoring: tag }
+    attr
+}

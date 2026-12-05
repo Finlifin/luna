@@ -1,0 +1,79 @@
+use builtin.bool;
+use builtin.fmt.{ByteWriter, Debug}
+use ffi_bridge.FfiMarshalErr;
+
+{-
+    Failure categories for plugin ABI version handshakes, 128-bit `Type.type_id`
+    verification, and plugin lifecycle state transitions.
+-}
+pub enum PluginAbiErr {
+    InvalidMagic,
+    AbiVersionMismatch,
+    TypeIdMismatch,
+    LayoutMismatch,
+    IncompatibleMinVersion,
+    MissingEntryPoint,
+    InitFailed,
+    ShutdownFailed,
+    MarshalFailed(FfiMarshalErr),
+}
+
+impl Clone for PluginAbiErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .InvalidMagic => .InvalidMagic,
+            .AbiVersionMismatch => .AbiVersionMismatch,
+            .TypeIdMismatch => .TypeIdMismatch,
+            .LayoutMismatch => .LayoutMismatch,
+            .IncompatibleMinVersion => .IncompatibleMinVersion,
+            .MissingEntryPoint => .MissingEntryPoint,
+            .InitFailed => .InitFailed,
+            .ShutdownFailed => .ShutdownFailed,
+            .MarshalFailed(err) => .MarshalFailed(err),
+        }
+    }
+}
+
+impl Copy for PluginAbiErr {}
+
+impl Eq for PluginAbiErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .InvalidMagic => other.* matches .InvalidMagic,
+            .AbiVersionMismatch => other.* matches .AbiVersionMismatch,
+            .TypeIdMismatch => other.* matches .TypeIdMismatch,
+            .LayoutMismatch => other.* matches .LayoutMismatch,
+            .IncompatibleMinVersion => other.* matches .IncompatibleMinVersion,
+            .MissingEntryPoint => other.* matches .MissingEntryPoint,
+            .InitFailed => other.* matches .InitFailed,
+            .ShutdownFailed => other.* matches .ShutdownFailed,
+            .MarshalFailed(
+                lhs,
+            ) =>
+                other.* match {
+                    .MarshalFailed(rhs) => lhs.as(Eq).eq(rhs.ref),
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for PluginAbiErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .InvalidMagic => output.write_str("PluginAbiErr.InvalidMagic"),
+            .AbiVersionMismatch => output.write_str("PluginAbiErr.AbiVersionMismatch"),
+            .TypeIdMismatch => output.write_str("PluginAbiErr.TypeIdMismatch"),
+            .LayoutMismatch => output.write_str("PluginAbiErr.LayoutMismatch"),
+            .IncompatibleMinVersion => output.write_str("PluginAbiErr.IncompatibleMinVersion"),
+            .MissingEntryPoint => output.write_str("PluginAbiErr.MissingEntryPoint"),
+            .InitFailed => output.write_str("PluginAbiErr.InitFailed"),
+            .ShutdownFailed => output.write_str("PluginAbiErr.ShutdownFailed"),
+            .MarshalFailed(err) => {
+                output.write_str("PluginAbiErr.MarshalFailed(")!;
+                err.as(Debug).write_debug(output)!;
+                output.write_str(")")
+            },
+        }
+    }
+}

@@ -1,0 +1,10 @@
+use builtin.str;
+use std.time.SystemTime;
+
+{-
+    Injectable wall-clock and local timezone effects.
+    Decouples domain logic from non-deterministic hardware clock and OS
+    timezone reads so tests can supply fixed deterministic handlers.
+-}
+pub effect system_clock() -> SystemTime;
+pub effect local_timezone() -> str;

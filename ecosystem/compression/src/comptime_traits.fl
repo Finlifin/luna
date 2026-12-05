@@ -1,0 +1,17 @@
+use builtin.{Symbol, u8}
+use errors.CompressErr;
+use meta.List;
+
+{-
+    Comptime dual-phase compression and decompression protocols.
+
+    Methods intentionally share the exact names of their runtime counterparts
+    and use `self` value-reference semantics with zero comptime pointers.
+-}
+pub pure comptime trait ComptimeCompress where codec: Symbol {
+    comptime fn compress_chunk(self, input: List<u8>) -> !CompressErr List<u8>;
+}
+
+pub pure comptime trait ComptimeDecompress where codec: Symbol {
+    comptime fn decompress_chunk(self, input: List<u8>) -> !CompressErr List<u8>;
+}

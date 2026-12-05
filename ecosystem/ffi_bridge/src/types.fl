@@ -1,0 +1,199 @@
+use builtin.{Symbol, Type, bool, usize}
+
+{-
+    Standard calling convention descriptor aligned with official `^attrs.abi(...)`
+    attributes.
+-}
+pub enum CallingConvention {
+    c_abi,
+    system_abi,
+    fastcall_abi,
+    win64_abi,
+    sysv64_abi,
+}
+
+impl Clone for CallingConvention {
+    fn clone(*self) -> Self {
+        self.* match {
+            .c_abi => .c_abi,
+            .system_abi => .system_abi,
+            .fastcall_abi => .fastcall_abi,
+            .win64_abi => .win64_abi,
+            .sysv64_abi => .sysv64_abi,
+        }
+    }
+}
+
+impl Copy for CallingConvention {}
+
+impl Eq for CallingConvention {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .c_abi => other.* matches .c_abi,
+            .system_abi => other.* matches .system_abi,
+            .fastcall_abi => other.* matches .fastcall_abi,
+            .win64_abi => other.* matches .win64_abi,
+            .sysv64_abi => other.* matches .sysv64_abi,
+        }
+    }
+}
+
+{-
+    ABI-stable opaque raw address wrapper for pointers crossing foreign
+    boundaries. Zero (`RawForeignAddr.NULL`) explicitly represents a null
+    foreign pointer.
+-}
+^stable_since("1.0.0")
+pub newtype RawForeignAddr = usize;
+
+impl Clone for RawForeignAddr {
+    fn clone(*self) -> Self {
+        self.*.as(usize).as(RawForeignAddr)
+    }
+}
+
+impl Copy for RawForeignAddr {}
+
+impl Eq for RawForeignAddr {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as(usize) == other.*.as(usize)
+    }
+}
+
+impl RawForeignAddr {
+    pub const NULL: RawForeignAddr = 0usize.as(RawForeignAddr);
+
+    pub pure fn addr(self) -> usize {
+        self.as(usize)
+    }
+
+    pub pure fn is_null(self) -> bool {
+        self.as(usize) == 0
+    }
+}
+
+{-
+    ABI-stable `(data_addr, len)` pair for passing contiguous element buffers
+    across FFI boundaries without imposing a Flurry-internal slice layout.
+-}
+^stable_since("1.0.0")
+pub struct FfiSliceRepr where T {
+    data_addr: usize,
+    len: usize,
+}
+
+impl Clone for FfiSliceRepr<T> where T {
+    fn clone(*self) -> Self {
+        FfiSliceRepr<T> {
+            data_addr: self.data_addr.*,
+            len: self.len.*,
+        }
+    }
+}
+
+impl Copy for FfiSliceRepr<T> where T {}
+
+impl Eq for FfiSliceRepr<T> where T {
+    fn eq(*self, other: *Self) -> bool {
+        self.data_addr.* == other.data_addr.* and self.len.* == other.len.*
+    }
+}
+
+impl FfiSliceRepr<T> where T {
+    pub pure fn empty() -> Self {
+        FfiSliceRepr<T> { data_addr: 0, len: 0 }
+    }
+
+    pub pure fn is_null(self) -> bool {
+        self.data_addr == 0
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+{-
+    ABI-stable non-NUL-terminated UTF-8 byte-slice representation for foreign
+    string interchange.
+-}
+^stable_since("1.0.0")
+pub struct FfiStrRepr {
+    data_addr: usize,
+    byte_len: usize,
+}
+
+impl Clone for FfiStrRepr {
+    fn clone(*self) -> Self {
+        FfiStrRepr {
+            data_addr: self.data_addr.*,
+            byte_len: self.byte_len.*,
+        }
+    }
+}
+
+impl Copy for FfiStrRepr {}
+
+impl Eq for FfiStrRepr {
+    fn eq(*self, other: *Self) -> bool {
+        self.data_addr.* == other.data_addr.* and self.byte_len.* == other.byte_len.*
+    }
+}
+
+impl FfiStrRepr {
+    pub const EMPTY: FfiStrRepr = FfiStrRepr { data_addr: 0, byte_len: 0 }
+
+    pub pure fn is_null(self) -> bool {
+        self.data_addr == 0
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.byte_len == 0
+    }
+}
+
+{-
+    Compile-time and runtime layout fingerprint for verifying binary layout
+    agreement across a foreign ABI boundary.
+-}
+pub struct ForeignLayoutSpec {
+    byte_size: usize,
+    byte_align: usize,
+    abi_tag: Symbol,
+}
+
+impl Clone for ForeignLayoutSpec {
+    fn clone(*self) -> Self {
+        ForeignLayoutSpec {
+            byte_size: self.byte_size.*,
+            byte_align: self.byte_align.*,
+            abi_tag: self.abi_tag.*,
+        }
+    }
+}
+
+impl Copy for ForeignLayoutSpec {}
+
+impl Eq for ForeignLayoutSpec {
+    fn eq(*self, other: *Self) -> bool {
+        self.byte_size.* == other.byte_size.*
+            and self.byte_align.* == other.byte_align.*
+            and self.abi_tag.* == other.abi_tag.*
+    }
+}
+
+impl ForeignLayoutSpec {
+    pub pure comptime fn of(comptime T: Type, abi_tag: Symbol) -> Self {
+        ForeignLayoutSpec {
+            byte_size: Type.size_of(T),
+            byte_align: Type.align_of(T),
+            abi_tag: abi_tag,
+        }
+    }
+
+    pub pure fn matches_layout(self, other: Self) -> bool {
+        self.byte_size == other.byte_size
+            and self.byte_align == other.byte_align
+            and self.abi_tag == other.abi_tag
+    }
+}

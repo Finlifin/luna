@@ -1,0 +1,52 @@
+use builtin.{Symbol, Type, void}
+use errors.FfiMarshalErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use types.ForeignLayoutSpec;
+
+{-
+    Owned cross-boundary marshaling protocol parameterized by target ABI
+    (e.g. `.c`, `.wasm`, `.python_capi`, `.jni`). Allocation is strictly
+    explicit via Flurry's runtime-dependent allocator clause.
+-}
+pub trait FfiMarshal where abi: Symbol {
+    assoc ForeignRepr: Type;
+
+    unsafe fn to_foreign(*self) -> ![FfiMarshalErr, AllocErr] ForeignRepr
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    unsafe fn from_foreign(raw: ForeignRepr) -> ![FfiMarshalErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Zero-allocation borrowed marshaling protocol for scalars, views, and
+    stack-resident FFI representations that require no allocator.
+-}
+pub trait FfiBorrowedMarshal where abi: Symbol {
+    assoc ForeignView: Type;
+
+    unsafe fn as_foreign_view(*self) -> !FfiMarshalErr ForeignView;
+    unsafe fn from_foreign_view(view: ForeignView) -> !FfiMarshalErr Self;
+}
+
+{-
+    Explicit destructor protocol for foreign-owned handles or heap allocations
+    whose release must invoke the foreign runtime's free routine.
+-}
+pub trait ForeignDrop where abi: Symbol {
+    unsafe fn drop_foreign(self);
+}
+
+{-
+    Compile-time layout contract allowing FFI wrappers and derivers to assert
+    size, alignment, and ABI tag agreement before linking.
+-}
+pub trait FfiLayoutCheck where abi: Symbol {
+    pure comptime fn foreign_layout() -> ForeignLayoutSpec;
+}

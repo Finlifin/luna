@@ -1,0 +1,102 @@
+use builtin.{Type, bool, str, usize, void}
+use errors.ValidationErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.string.String;
+
+{-
+    Allocator-parameterized validation issue and multi-error report containers.
+    Callers may supply any `Allocator` (including stack-backed
+    `FixedBufferAllocator` or per-request arenas) without global heap coupling.
+-}
+pub struct ValidationIssue
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    field_path: String<.A = A, .allocator = allocator>,
+    code: str,
+    message: str,
+}
+
+impl ValidationIssue<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(field_path: str, code: str, message: str) -> !AllocErr Self {
+        let path_buf = String<.A = A, .allocator = alloc>.from_str(field_path)!;
+        ValidationIssue<.A = A, .allocator = alloc> {
+            field_path: path_buf,
+            code: code,
+            message: message,
+        }
+    }
+
+    pub fn field_path(*self) -> *String<.A = A, .allocator = alloc> {
+        self.field_path
+    }
+
+    pub fn code(*self) -> str {
+        self.code.*
+    }
+
+    pub fn message(*self) -> str {
+        self.message.*
+    }
+}
+
+pub struct ValidationReport
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    issues: Vec<
+        ValidationIssue<.A = A, .allocator = allocator>,
+        .A = A,
+        .allocator = allocator>,
+}
+
+impl ValidationReport<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        ValidationReport<.A = A, .allocator = alloc> {
+            issues: Vec<
+                ValidationIssue<.A = A, .allocator = alloc>,
+                .A = A,
+                .allocator = alloc>
+                .new(),
+        }
+    }
+
+    pub fn is_valid(*self) -> bool {
+        self.issues.is_empty()
+    }
+
+    pub fn issue_count(*self) -> usize {
+        self.issues.len()
+    }
+
+    pub fn push_issue(*self, field_path: str, code: str, message: str) -> !AllocErr void {
+        let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message)!;
+        self.issues.push(issue)
+    }
+
+    pub fn clear(*self) {
+        self.issues.clear();
+    }
+
+    pub fn into_result(self) -> !ValidationErr void {
+        if self.ref.is_valid() {
+            return ();
+        }
+        error ValidationErr.RuleFailed
+    }
+}

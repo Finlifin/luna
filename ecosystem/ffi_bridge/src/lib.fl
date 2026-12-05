@@ -1,0 +1,18 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.ffi_bridge`.
+    Defines ABI-parameterized cross-language marshaling, borrowed FFI views,
+    foreign handle release, and layout-check contracts above Tier 1 `std.ffi`
+    and `^attrs.abi(...)` without embedding any OS loader or runtime bridge.
+-}
+use domain_attrs;
+use errors;
+use traits;
+use types;
+
+pub use errors.FfiMarshalErr;
+pub use traits.{FfiBorrowedMarshal, FfiLayoutCheck, FfiMarshal, ForeignDrop}
+pub use types.{CallingConvention, FfiSliceRepr, FfiStrRepr, ForeignLayoutSpec, RawForeignAddr}
+
+pub mod attrs {
+    pub use .domain_attrs.{foreign_symbol, nullable, opaque_handle, target_abi}
+}

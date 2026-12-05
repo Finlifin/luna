@@ -1,0 +1,59 @@
+use builtin.{Slice, Symbol, Tuple, Type, u8, usize, void}
+use descriptors.{CompressStatus, FlushMode}
+use errors.CompressErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Codec-parameterized streaming and allocating compression/decompression
+    protocols (e.g., `.gzip`, `.zlib`, `.zstd`, `.lz4`, `.brotli`).
+
+    Flurry unifies slice views in `builtin.Slice` rather than splitting
+    immutable/mutable slice types: `output: Slice<u8>` designates the
+    caller-provided destination buffer slice whose write footprint is governed
+    by Flurry memory views and `outcomes` contracts.
+-}
+pub trait Compress where codec: Symbol {
+    -- Returns `Tuple<bytes_consumed, bytes_written, status>`.
+    fn compress_chunk(
+        *self,
+        input: Slice<u8>,
+        output: Slice<u8>,
+        flush: FlushMode,
+    ) -> !CompressErr Tuple<usize, usize, CompressStatus>;
+
+    fn compress_to_vec(
+        *self,
+        input: Slice<u8>,
+    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn reset(*self);
+}
+
+pub trait Decompress where codec: Symbol {
+    -- Returns `Tuple<bytes_consumed, bytes_written, status>`.
+    fn decompress_chunk(
+        *self,
+        input: Slice<u8>,
+        output: Slice<u8>,
+    ) -> !CompressErr Tuple<usize, usize, CompressStatus>;
+
+    fn decompress_to_vec(
+        *self,
+        input: Slice<u8>,
+    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn reset(*self);
+}
+
+pub trait BoundedCompress where codec: Symbol {
+    fn max_compressed_len(*self, input_len: usize) -> ?usize;
+}

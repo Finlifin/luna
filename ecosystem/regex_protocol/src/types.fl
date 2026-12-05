@@ -1,0 +1,151 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{bool, str, usize}
+
+{-
+    Half-open UTF-8 byte range `[start, end)` identifying a regular expression
+    match or capture group inside a source `str`.
+-}
+pub struct RegexSpan {
+    start: usize,
+    end: usize,
+}
+
+impl Clone for RegexSpan {
+    fn clone(*self) -> Self {
+        RegexSpan {
+            start: self.start.*,
+            end: self.end.*,
+        }
+    }
+}
+
+impl Copy for RegexSpan {}
+
+impl Eq for RegexSpan {
+    fn eq(*self, other: *Self) -> bool {
+        self.start.* == other.start.* and self.end.* == other.end.*
+    }
+}
+
+impl RegexSpan {
+    pub pure fn new(start: usize, end: usize) -> Self {
+        RegexSpan { start: start, end: end }
+    }
+
+    pub fn len(self) -> usize {
+        if self.end >= self.start {
+            self.end - self.start
+        } else {
+            0usize
+        }
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+}
+
+impl Debug for RegexSpan {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("RegexSpan { start: ")!;
+        self.start.as(Display).fmt(output)!;
+        output.write_str(", end: ")!;
+        self.end.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+{-
+    Flavor-independent compilation flags forwarded to Tier 3 regex compilers.
+-}
+pub struct RegexFlags {
+    case_insensitive: bool = false,
+    multi_line: bool = false,
+    dot_matches_newline: bool = false,
+    unicode: bool = true,
+    swap_greed: bool = false,
+}
+
+impl RegexFlags {
+    pub const DEFAULT: RegexFlags = RegexFlags {
+        case_insensitive: false,
+        multi_line: false,
+        dot_matches_newline: false,
+        unicode: true,
+        swap_greed: false,
+    }
+}
+
+impl Clone for RegexFlags {
+    fn clone(*self) -> Self {
+        RegexFlags {
+            case_insensitive: self.case_insensitive.*,
+            multi_line: self.multi_line.*,
+            dot_matches_newline: self.dot_matches_newline.*,
+            unicode: self.unicode.*,
+            swap_greed: self.swap_greed.*,
+        }
+    }
+}
+
+impl Copy for RegexFlags {}
+
+impl Eq for RegexFlags {
+    fn eq(*self, other: *Self) -> bool {
+        self.case_insensitive.* == other.case_insensitive.*
+            and self.multi_line.* == other.multi_line.*
+            and self.dot_matches_newline.* == other.dot_matches_newline.*
+            and self.unicode.* == other.unicode.*
+            and self.swap_greed.* == other.swap_greed.*
+    }
+}
+
+{-
+    Anchoring mode descriptor for match execution protocols.
+-}
+pub enum MatchAnchor {
+    unanchored,
+    anchored_start,
+    full_match,
+}
+
+impl Clone for MatchAnchor {
+    fn clone(*self) -> Self {
+        self.* match {
+            .unanchored => .unanchored,
+            .anchored_start => .anchored_start,
+            .full_match => .full_match,
+        }
+    }
+}
+
+impl Copy for MatchAnchor {}
+
+impl Eq for MatchAnchor {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .unanchored => other.* matches .unanchored,
+            .anchored_start => other.* matches .anchored_start,
+            .full_match => other.* matches .full_match,
+        }
+    }
+}
+
+{-
+    Metadata describing one capture group slot in a compiled pattern.
+-}
+pub struct CaptureGroupInfo {
+    index: usize,
+    name: ?str,
+}
+
+impl Clone for CaptureGroupInfo {
+    fn clone(*self) -> Self {
+        CaptureGroupInfo {
+            index: self.index.*,
+            name: self.name.*,
+        }
+    }
+}
+
+impl Copy for CaptureGroupInfo {}

@@ -1,0 +1,24 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.testing`.
+    Depends on Tier 2 `random` (`RngCore`, `ComptimeRngCore`) and defines
+    property testing, push-based shrinking, benchmarking, reporting, and
+    `template test` integration contracts outside the six Tier 1 builtin packages.
+-}
+use comptime_traits;
+use domain_attrs;
+use effects;
+use errors;
+use templates;
+use traits;
+use types;
+
+pub use comptime_traits.{ComptimeArbitrary, ComptimeShrink}
+pub use effects.{record_assertion, test_note}
+pub use errors.TestErr;
+pub use templates.property_case;
+pub use traits.{AllocArbitrary, Arbitrary, BenchReporter, Bencher, Shrink, TestReporter}
+pub use types.{BenchSummary, PropertyConfig, TestCaseInfo, TestOutcome}
+
+pub mod attrs {
+    pub use .domain_attrs.{ignore, property_iterations, tag, timeout_ms}
+}

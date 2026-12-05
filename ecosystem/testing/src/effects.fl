@@ -1,0 +1,8 @@
+use builtin.{bool, str}
+
+{-
+    Thin algebraic effects allowing test bodies to report assertions and notes
+    without coupling to a specific Tier 3 test runner or reporter.
+-}
+pub effect record_assertion(passed: bool, message: str);
+pub effect test_note(message: str);

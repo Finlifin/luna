@@ -1,0 +1,10 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.wire`.
+
+    Defines generic network framing codecs (`Codec<proto: Symbol>`),
+    zero-copy and allocator-parameterized URI descriptors (`UriView`,
+    `OwnedUri`), and unified wire-layer errors (`WireErr`).
+-}
+pub use codec.Codec;
+pub use errors.WireErr;
+pub use uri.{OwnedUri, UriView}

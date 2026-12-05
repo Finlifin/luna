@@ -1,0 +1,20 @@
+use builtin.{Symbol, bool}
+use meta.Object;
+use types.RegexFlags;
+
+{-
+    Tier 2 domain metadata attribute constructors for regex protocol consumers.
+    Uses plain domain-prefixed keys and never occupies the compiler-reserved
+    internal attribute namespace.
+-}
+pub pure comptime fn flavor(tag: Symbol) -> Object {
+    let attr: Object = { regex_protocol_flavor: tag }
+    attr
+}
+
+pub pure comptime fn flags(value: RegexFlags) -> Object {
+    let attr: Object = { regex_protocol_flags: value }
+    attr
+}
+
+pub const anchored: Object = { regex_protocol_anchored: true }

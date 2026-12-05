@@ -1,0 +1,131 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, Slice, bool, f64, i64, str, u8, void}
+
+{-
+    Transaction isolation levels and borrowed zero-copy SQL value references.
+-}
+pub enum IsolationLevel {
+    read_uncommitted,
+    read_committed,
+    repeatable_read,
+    serializable,
+}
+
+impl Clone for IsolationLevel {
+    fn clone(*self) -> Self {
+        self.* match {
+            .read_uncommitted => .read_uncommitted,
+            .read_committed => .read_committed,
+            .repeatable_read => .repeatable_read,
+            .serializable => .serializable,
+        }
+    }
+}
+
+impl Copy for IsolationLevel {}
+
+impl Eq for IsolationLevel {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .read_uncommitted =>
+                other.* match {
+                    .read_uncommitted => true,
+                    _ => false,
+                },
+            .read_committed =>
+                other.* match {
+                    .read_committed => true,
+                    _ => false,
+                },
+            .repeatable_read =>
+                other.* match {
+                    .repeatable_read => true,
+                    _ => false,
+                },
+            .serializable =>
+                other.* match {
+                    .serializable => true,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for IsolationLevel {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .read_uncommitted => output.write_str("IsolationLevel.read_uncommitted"),
+            .read_committed => output.write_str("IsolationLevel.read_committed"),
+            .repeatable_read => output.write_str("IsolationLevel.repeatable_read"),
+            .serializable => output.write_str("IsolationLevel.serializable"),
+        }
+    }
+}
+
+pub enum SqlValueRef {
+    null_val,
+    bool_val(bool),
+    i64_val(i64),
+    f64_val(f64),
+    text_val(str),
+    bytes_val(Slice<u8>),
+}
+
+impl SqlValueRef {
+    pub pure fn is_null(self) -> bool {
+        self match {
+            .null_val => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn as_bool(self) -> ?bool {
+        self match {
+            .bool_val(v) => v,
+            _ => null,
+        }
+    }
+
+    pub pure fn as_i64(self) -> ?i64 {
+        self match {
+            .i64_val(v) => v,
+            _ => null,
+        }
+    }
+
+    pub pure fn as_f64(self) -> ?f64 {
+        self match {
+            .f64_val(v) => v,
+            _ => null,
+        }
+    }
+
+    pub pure fn as_text(self) -> ?str {
+        self match {
+            .text_val(v) => v,
+            _ => null,
+        }
+    }
+
+    pub pure fn as_bytes(self) -> ?Slice<u8> {
+        self match {
+            .bytes_val(v) => v,
+            _ => null,
+        }
+    }
+}
+
+impl Clone for SqlValueRef {
+    fn clone(*self) -> Self {
+        self.* match {
+            .null_val => .null_val,
+            .bool_val(v) => .bool_val(v),
+            .i64_val(v) => .i64_val(v),
+            .f64_val(v) => .f64_val(v),
+            .text_val(v) => .text_val(v),
+            .bytes_val(v) => .bytes_val(v),
+        }
+    }
+}
+
+impl Copy for SqlValueRef {}

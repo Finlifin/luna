@@ -1,0 +1,87 @@
+{-
+    General graph inspection, directed graph traversal, and mutable graph
+    protocols using push-based inline `builtin.iterator.emit_item` iteration
+    with zero iterator heap allocation.
+
+    Concrete adjacency-list, CSR, and matrix graph implementations live in
+    Tier 3 packages.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.iterator.emit_item;
+use builtin.{Clone, Copy, Eq, Tuple, Type, bool, usize, void}
+use errors.GraphErr;
+use std.mem.AllocErr;
+
+pub enum EdgeDirection {
+    outgoing,
+    incoming,
+}
+
+impl Clone for EdgeDirection {
+    fn clone(*self) -> Self {
+        self.* match {
+            .outgoing => .outgoing,
+            .incoming => .incoming,
+        }
+    }
+}
+
+impl Copy for EdgeDirection {}
+
+impl Eq for EdgeDirection {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.outgoing, .outgoing) => true,
+            (.incoming, .incoming) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for EdgeDirection {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .outgoing => output.write_str("EdgeDirection.outgoing"),
+            .incoming => output.write_str("EdgeDirection.incoming"),
+        }
+    }
+}
+
+pub trait GraphView {
+    assoc NodeId: Type;
+    assoc EdgeId: Type;
+    assoc NodeWeight: Type;
+    assoc EdgeWeight: Type;
+
+    fn node_count(*self) -> usize;
+    fn edge_count(*self) -> usize;
+    fn node_weight(*self, node: NodeId) -> ?*NodeWeight;
+    fn edge_weight(*self, edge: EdgeId) -> ?*EdgeWeight;
+    fn edge_endpoints(*self, edge: EdgeId) -> ?Tuple<NodeId, NodeId>;
+    inline fn neighbors(*self, node: NodeId) -> #emit_item<Tuple<EdgeId, NodeId>> void;
+}
+
+pub trait DirectedGraphView :- GraphView {
+    inline fn directed_neighbors(
+        *self,
+        node: NodeId,
+        dir: EdgeDirection,
+    ) -> #emit_item<Tuple<EdgeId, NodeId>> void;
+
+    fn in_degree(*self, node: NodeId) -> usize;
+    fn out_degree(*self, node: NodeId) -> usize;
+}
+
+pub trait MutGraph :- GraphView {
+    fn add_node(*self, weight: NodeWeight) -> !AllocErr NodeId;
+    fn add_edge(
+        *self,
+        from: NodeId,
+        to: NodeId,
+        weight: EdgeWeight,
+    ) -> ![GraphErr, AllocErr] EdgeId;
+    fn remove_node(*self, node: NodeId) -> ?NodeWeight;
+    fn remove_edge(*self, edge: EdgeId) -> ?EdgeWeight;
+    fn node_weight_mut(*self, node: NodeId) -> ?*NodeWeight;
+    fn edge_weight_mut(*self, edge: EdgeId) -> ?*EdgeWeight;
+}

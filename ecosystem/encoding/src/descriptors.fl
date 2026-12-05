@@ -1,0 +1,153 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{bool, str, u8, void}
+
+{-
+    Pure value descriptors for wire padding modes, unmappable-character
+    policies, and character set metadata.
+-}
+pub enum PaddingMode {
+    required,
+    optional,
+    forbidden,
+}
+
+impl Clone for PaddingMode {
+    fn clone(*self) -> Self {
+        self.* match {
+            .required => .required,
+            .optional => .optional,
+            .forbidden => .forbidden,
+        }
+    }
+}
+
+impl Copy for PaddingMode {}
+
+impl Eq for PaddingMode {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .required => other.* matches .required,
+            .optional => other.* matches .optional,
+            .forbidden => other.* matches .forbidden,
+        }
+    }
+}
+
+impl Debug for PaddingMode {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .required => output.write_str("PaddingMode.required"),
+            .optional => output.write_str("PaddingMode.optional"),
+            .forbidden => output.write_str("PaddingMode.forbidden"),
+        }
+    }
+}
+
+pub enum UnmappablePolicy {
+    reject,
+    replace_default,
+    skip,
+}
+
+impl Clone for UnmappablePolicy {
+    fn clone(*self) -> Self {
+        self.* match {
+            .reject => .reject,
+            .replace_default => .replace_default,
+            .skip => .skip,
+        }
+    }
+}
+
+impl Copy for UnmappablePolicy {}
+
+impl Eq for UnmappablePolicy {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .reject => other.* matches .reject,
+            .replace_default => other.* matches .replace_default,
+            .skip => other.* matches .skip,
+        }
+    }
+}
+
+impl Debug for UnmappablePolicy {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .reject => output.write_str("UnmappablePolicy.reject"),
+            .replace_default => output.write_str("UnmappablePolicy.replace_default"),
+            .skip => output.write_str("UnmappablePolicy.skip"),
+        }
+    }
+}
+
+pub struct CharsetInfo {
+    canonical_name: str,
+    fixed_unit_bytes: ?u8,
+    is_ascii_superset: bool,
+}
+
+impl CharsetInfo {
+    pub pure fn new(canonical_name: str, fixed_unit_bytes: ?u8, is_ascii_superset: bool) -> Self {
+        CharsetInfo {
+            canonical_name: canonical_name,
+            fixed_unit_bytes: fixed_unit_bytes,
+            is_ascii_superset: is_ascii_superset,
+        }
+    }
+
+    pub pure fn canonical_name(self) -> str {
+        self.canonical_name
+    }
+
+    pub pure fn fixed_unit_bytes(self) -> ?u8 {
+        self.fixed_unit_bytes
+    }
+
+    pub pure fn is_ascii_superset(self) -> bool {
+        self.is_ascii_superset
+    }
+}
+
+impl Clone for CharsetInfo {
+    fn clone(*self) -> Self {
+        CharsetInfo {
+            canonical_name: self.canonical_name.*,
+            fixed_unit_bytes: self.fixed_unit_bytes.*,
+            is_ascii_superset: self.is_ascii_superset.*,
+        }
+    }
+}
+
+impl Copy for CharsetInfo {}
+
+impl Eq for CharsetInfo {
+    fn eq(*self, other: *Self) -> bool {
+        let same_unit = self.fixed_unit_bytes.* match {
+            a? =>
+                other.fixed_unit_bytes.* match {
+                    b? => a == b,
+                    null => false,
+                },
+            null => other.fixed_unit_bytes.* matches null,
+        }
+        self.is_ascii_superset.* == other.is_ascii_superset.*
+            and same_unit
+            and self.canonical_name.* == other.canonical_name.*
+    }
+}
+
+impl Debug for CharsetInfo {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("CharsetInfo { canonical_name: \"")!;
+        output.write_str(self.canonical_name.*)!;
+        output.write_str("\", fixed_unit_bytes: ")!;
+        self.fixed_unit_bytes.* match {
+            width? => width.ref.as(Display).fmt(output)!,
+            null => output.write_str("null")!,
+        }
+        output.write_str(", is_ascii_superset: ")!;
+        self.is_ascii_superset.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}

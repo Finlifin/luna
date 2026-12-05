@@ -1,0 +1,137 @@
+use async_runtime.{PollState, WakerHandle}
+use builtin.{Type, bool, u64}
+use errors.HttpErr;
+use headers.Headers;
+use std.mem.{Allocator, DefaultAllocator}
+use types.{Method, StatusCode, Version}
+use wire.OwnedUri;
+
+{-
+    Streaming HTTP message body trait and allocator-parameterized request /
+    response envelopes. Depends explicitly on Tier 2 `wire.OwnedUri` and
+    `async_runtime.{PollState, WakerHandle}`.
+-}
+pub trait HttpBody {
+    assoc Data: Type;
+
+    fn is_end_stream(*self) -> bool;
+    fn size_hint(*self) -> ?u64;
+    fn next_chunk(*self, waker: *dyn WakerHandle) -> !HttpErr PollState<?Data>;
+}
+
+pub struct HttpRequest
+where
+    B,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    method: Method,
+    uri: OwnedUri<.A = A, .allocator = allocator>,
+    version: Version,
+    headers: Headers<.A = A, .allocator = allocator>,
+    body: B,
+}
+
+impl HttpRequest<B, .A = A, .allocator = alloc>
+where
+    B,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        method: Method,
+        uri: OwnedUri<.A = A, .allocator = alloc>,
+        version: Version,
+        headers: Headers<.A = A, .allocator = alloc>,
+        body: B,
+    ) -> Self {
+        HttpRequest<B, .A = A, .allocator = alloc> {
+            method: method,
+            uri: uri,
+            version: version,
+            headers: headers,
+            body: body,
+        }
+    }
+
+    pub fn method(*self) -> Method {
+        self.method.*
+    }
+
+    pub fn version(*self) -> Version {
+        self.version.*
+    }
+
+    pub fn uri(*self) -> *OwnedUri<.A = A, .allocator = alloc> {
+        self.uri
+    }
+
+    pub fn headers(*self) -> *Headers<.A = A, .allocator = alloc> {
+        self.headers
+    }
+
+    pub fn body(*self) -> *B {
+        self.body
+    }
+
+    pub fn into_body(self) -> B {
+        self.body
+    }
+}
+
+pub struct HttpResponse
+where
+    B,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    status: StatusCode,
+    version: Version,
+    headers: Headers<.A = A, .allocator = allocator>,
+    body: B,
+}
+
+impl HttpResponse<B, .A = A, .allocator = alloc>
+where
+    B,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        status: StatusCode,
+        version: Version,
+        headers: Headers<.A = A, .allocator = alloc>,
+        body: B,
+    ) -> Self {
+        HttpResponse<B, .A = A, .allocator = alloc> {
+            status: status,
+            version: version,
+            headers: headers,
+            body: body,
+        }
+    }
+
+    pub fn status(*self) -> StatusCode {
+        self.status.*
+    }
+
+    pub fn version(*self) -> Version {
+        self.version.*
+    }
+
+    pub fn headers(*self) -> *Headers<.A = A, .allocator = alloc> {
+        self.headers
+    }
+
+    pub fn body(*self) -> *B {
+        self.body
+    }
+
+    pub fn into_body(self) -> B {
+        self.body
+    }
+}

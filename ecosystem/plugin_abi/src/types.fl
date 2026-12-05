@@ -1,0 +1,179 @@
+use builtin.{Tuple, Type, bool, str, u128, u16, u32, u64, usize}
+use ffi_bridge.{FfiStrRepr, RawForeignAddr}
+
+{-
+    Canonical 64-bit magic tag (`"FLRYPLGN"` in ASCII big-endian) marking a
+    Flurry plugin ABI handshake header.
+-}
+pub const PLUGIN_HEADER_MAGIC: u64 = 0x464C5259504C474Eu64;
+
+{-
+    Splits a 128-bit Merkle `Type.type_id` digest into `(low_64, high_64)` words
+    for C-ABI struct interchange across targets without 128-bit C ABI agreement.
+-}
+pub pure comptime fn split_type_id(id: u128) -> Tuple<u64, u64> {
+    let bits = id'bitvec;
+    let lo = bits[0..64].as(u64);
+    let hi = bits[64..128].as(u64);
+    (lo, hi)
+}
+
+{-
+    ABI identity and layout descriptor derived from `Type.type_id`,
+    `^attrs.stable_since`, `Type.size_of`, and `Type.align_of`.
+-}
+^stable_since("1.0.0")
+pub struct AbiDescriptor {
+    type_id_lo: u64,
+    type_id_hi: u64,
+    min_version: str,
+    byte_size: usize,
+    byte_align: usize,
+}
+
+impl Clone for AbiDescriptor {
+    fn clone(*self) -> Self {
+        AbiDescriptor {
+            type_id_lo: self.type_id_lo.*,
+            type_id_hi: self.type_id_hi.*,
+            min_version: self.min_version.*,
+            byte_size: self.byte_size.*,
+            byte_align: self.byte_align.*,
+        }
+    }
+}
+
+impl Copy for AbiDescriptor {}
+
+impl AbiDescriptor {
+    pub pure comptime fn from_type(comptime T: Type, min_version: str) -> Self {
+        let (lo, hi) = split_type_id(T.type_id());
+        AbiDescriptor {
+            type_id_lo: lo,
+            type_id_hi: hi,
+            min_version: min_version,
+            byte_size: Type.size_of(T),
+            byte_align: Type.align_of(T),
+        }
+    }
+
+    pub pure fn matches_id_and_layout(self, other: Self) -> bool {
+        self.type_id_lo == other.type_id_lo
+            and self.type_id_hi == other.type_id_hi
+            and self.byte_size == other.byte_size
+            and self.byte_align == other.byte_align
+    }
+}
+
+{-
+    Minimal C-ABI plugin handshake header verified by hosts before dereferencing
+    any plugin vtable pointer. Uses `^stable_since("1.0.0")` so any field
+    or layout drift changes the 128-bit `type_id` automatically.
+-}
+^stable_since("1.0.0")
+pub struct PluginHeader {
+    magic: u64,
+    api_type_id_lo: u64,
+    api_type_id_hi: u64,
+}
+
+impl Clone for PluginHeader {
+    fn clone(*self) -> Self {
+        PluginHeader {
+            magic: self.magic.*,
+            api_type_id_lo: self.api_type_id_lo.*,
+            api_type_id_hi: self.api_type_id_hi.*,
+        }
+    }
+}
+
+impl Copy for PluginHeader {}
+
+impl Eq for PluginHeader {
+    fn eq(*self, other: *Self) -> bool {
+        self.magic.* == other.magic.*
+            and self.api_type_id_lo.* == other.api_type_id_lo.*
+            and self.api_type_id_hi.* == other.api_type_id_hi.*
+    }
+}
+
+impl PluginHeader {
+    pub pure comptime fn for_api(comptime Api: Type) -> Self {
+        let (lo, hi) = split_type_id(Api.type_id());
+        PluginHeader {
+            magic: PLUGIN_HEADER_MAGIC,
+            api_type_id_lo: lo,
+            api_type_id_hi: hi,
+        }
+    }
+
+    pub pure fn has_valid_magic(self) -> bool {
+        self.magic == PLUGIN_HEADER_MAGIC
+    }
+}
+
+{-
+    Extended C-ABI plugin metadata header pairing `PluginHeader` with explicit
+    version fields, foreign string name, and opaque vtable address.
+-}
+^stable_since("1.0.0")
+pub struct PluginInfoHeader {
+    header: PluginHeader,
+    abi_major: u16,
+    abi_minor: u16,
+    flags: u32,
+    plugin_name: FfiStrRepr,
+    vtable_addr: RawForeignAddr,
+}
+
+impl Clone for PluginInfoHeader {
+    fn clone(*self) -> Self {
+        PluginInfoHeader {
+            header: self.header.*,
+            abi_major: self.abi_major.*,
+            abi_minor: self.abi_minor.*,
+            flags: self.flags.*,
+            plugin_name: self.plugin_name.*,
+            vtable_addr: self.vtable_addr.*,
+        }
+    }
+}
+
+impl Copy for PluginInfoHeader {}
+
+{-
+    Lifecycle phase descriptor for dynamically loaded plugin instances.
+-}
+pub enum PluginState {
+    unloaded,
+    handshake_verified,
+    initialized,
+    shutting_down,
+    failed,
+}
+
+impl Clone for PluginState {
+    fn clone(*self) -> Self {
+        self.* match {
+            .unloaded => .unloaded,
+            .handshake_verified => .handshake_verified,
+            .initialized => .initialized,
+            .shutting_down => .shutting_down,
+            .failed => .failed,
+        }
+    }
+}
+
+impl Copy for PluginState {}
+
+impl Eq for PluginState {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .unloaded => other.* matches .unloaded,
+            .handshake_verified => other.* matches .handshake_verified,
+            .initialized => other.* matches .initialized,
+            .shutting_down => other.* matches .shutting_down,
+            .failed => other.* matches .failed,
+        }
+    }
+}

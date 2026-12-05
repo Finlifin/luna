@@ -1,0 +1,63 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, bool, void}
+
+{-
+    Error enum for telemetry export and sink protocols.
+-}
+pub enum TelemetryErr {
+    SinkUnavailable,
+    BufferFull,
+    InvalidSpan,
+    ExportFailed,
+}
+
+impl Clone for TelemetryErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .SinkUnavailable => .SinkUnavailable,
+            .BufferFull => .BufferFull,
+            .InvalidSpan => .InvalidSpan,
+            .ExportFailed => .ExportFailed,
+        }
+    }
+}
+
+impl Copy for TelemetryErr {}
+
+impl Eq for TelemetryErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .SinkUnavailable =>
+                other.* match {
+                    .SinkUnavailable => true,
+                    _ => false,
+                },
+            .BufferFull =>
+                other.* match {
+                    .BufferFull => true,
+                    _ => false,
+                },
+            .InvalidSpan =>
+                other.* match {
+                    .InvalidSpan => true,
+                    _ => false,
+                },
+            .ExportFailed =>
+                other.* match {
+                    .ExportFailed => true,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for TelemetryErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .SinkUnavailable => output.write_str("TelemetryErr.SinkUnavailable"),
+            .BufferFull => output.write_str("TelemetryErr.BufferFull"),
+            .InvalidSpan => output.write_str("TelemetryErr.InvalidSpan"),
+            .ExportFailed => output.write_str("TelemetryErr.ExportFailed"),
+        }
+    }
+}

@@ -1,0 +1,14 @@
+use builtin.str;
+use meta.Object;
+
+{-
+    Domain metadata attribute constructors for `telemetry` field redaction
+    and renaming. Uses plain domain-prefixed keys (`telemetry_*`) and avoids
+    compiler-reserved internal attribute keys.
+-}
+pub const redact: Object = { telemetry_redact: true }
+
+pub pure comptime fn field_name(name: str) -> Object {
+    let metadata = { telemetry_field_name: name }
+    metadata
+}

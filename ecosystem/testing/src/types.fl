@@ -1,0 +1,115 @@
+use builtin.{bool, str, u64, usize}
+use std.time.Duration;
+
+{-
+    Outcome classification reported for each executed test case.
+-}
+pub enum TestOutcome {
+    passed,
+    failed,
+    ignored,
+    panicked,
+    timed_out,
+}
+
+impl Clone for TestOutcome {
+    fn clone(*self) -> Self {
+        self.* match {
+            .passed => .passed,
+            .failed => .failed,
+            .ignored => .ignored,
+            .panicked => .panicked,
+            .timed_out => .timed_out,
+        }
+    }
+}
+
+impl Copy for TestOutcome {}
+
+impl Eq for TestOutcome {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .passed => other.* matches .passed,
+            .failed => other.* matches .failed,
+            .ignored => other.* matches .ignored,
+            .panicked => other.* matches .panicked,
+            .timed_out => other.* matches .timed_out,
+        }
+    }
+}
+
+{-
+    Static metadata describing a discovered test case.
+-}
+pub struct TestCaseInfo {
+    name: str,
+    module_path: str,
+    is_ignored: bool,
+}
+
+impl Clone for TestCaseInfo {
+    fn clone(*self) -> Self {
+        TestCaseInfo {
+            name: self.name.*,
+            module_path: self.module_path.*,
+            is_ignored: self.is_ignored.*,
+        }
+    }
+}
+
+impl Copy for TestCaseInfo {}
+
+{-
+    Pure configuration descriptor passed to Tier 3 property-testing runners.
+-}
+pub struct PropertyConfig {
+    iterations: usize = 100usize,
+    max_shrink_steps: usize = 256usize,
+    max_size_hint: usize = 64usize,
+    seed: ?u64 = null,
+}
+
+impl PropertyConfig {
+    pub const DEFAULT: PropertyConfig = PropertyConfig {
+        iterations: 100usize,
+        max_shrink_steps: 256usize,
+        max_size_hint: 64usize,
+        seed: null,
+    }
+}
+
+impl Clone for PropertyConfig {
+    fn clone(*self) -> Self {
+        PropertyConfig {
+            iterations: self.iterations.*,
+            max_shrink_steps: self.max_shrink_steps.*,
+            max_size_hint: self.max_size_hint.*,
+            seed: self.seed.*,
+        }
+    }
+}
+
+impl Copy for PropertyConfig {}
+
+{-
+    Summary measurements reported by a Tier 3 benchmarking runner.
+-}
+pub struct BenchSummary {
+    name: str,
+    iterations: u64,
+    total_elapsed: Duration,
+    bytes_per_iter: ?u64,
+}
+
+impl Clone for BenchSummary {
+    fn clone(*self) -> Self {
+        BenchSummary {
+            name: self.name.*,
+            iterations: self.iterations.*,
+            total_elapsed: self.total_elapsed.*,
+            bytes_per_iter: self.bytes_per_iter.*,
+        }
+    }
+}
+
+impl Copy for BenchSummary {}

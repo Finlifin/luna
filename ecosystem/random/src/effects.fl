@@ -1,0 +1,11 @@
+use builtin.{Slice, u64, u8, void}
+use errors.RngErr;
+
+{-
+    Injectable randomness effects decoupling application logic from concrete
+    RNG engines and OS entropy syscalls. Production handlers can delegate to a
+    CSPRNG or OS entropy source while tests install deterministic seeded
+    handlers.
+-}
+pub effect random_bytes(output: Slice<u8>) -> !RngErr void;
+pub effect random_u64() -> !RngErr u64;

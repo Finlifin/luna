@@ -1,0 +1,57 @@
+use builtin.{Symbol, bool, f64, i64, str, u64, usize}
+use meta.Object;
+
+{-
+    Domain metadata attribute constructors for validation derivers.
+
+    All keys use the plain `validation_*` prefix and NEVER use
+    compiler-reserved internal attribute keys. Distinct keys compose cleanly
+    when multiple validation attributes decorate the same field.
+-}
+pub pure comptime fn min_len(limit: usize) -> Object {
+    let metadata = { validation_min_len: limit }
+    metadata
+}
+
+pub pure comptime fn max_len(limit: usize) -> Object {
+    let metadata = { validation_max_len: limit }
+    metadata
+}
+
+pub pure comptime fn range_i64(low: i64, high: i64) -> Object {
+    let bounds = { min: low, max: high }
+    let metadata = { validation_range_i64: bounds }
+    metadata
+}
+
+pub pure comptime fn range_u64(low: u64, high: u64) -> Object {
+    let bounds = { min: low, max: high }
+    let metadata = { validation_range_u64: bounds }
+    metadata
+}
+
+pub pure comptime fn range_f64(low: f64, high: f64) -> Object {
+    let bounds = { min: low, max: high }
+    let metadata = { validation_range_f64: bounds }
+    metadata
+}
+
+pub const non_empty: Object = { validation_non_empty: true }
+pub const nested: Object = { validation_nested: true }
+
+pub pure comptime fn format(format_name: Symbol) -> Object {
+    let metadata = { validation_format: format_name }
+    metadata
+}
+
+pub pure comptime fn pattern(expr: str) -> Object {
+    let metadata = { validation_pattern: expr }
+    metadata
+}
+
+pub pure comptime fn custom_rule(rule_name: str) -> Object {
+    let metadata = {
+        validation_custom_rule: rule_name,
+    }
+    metadata
+}

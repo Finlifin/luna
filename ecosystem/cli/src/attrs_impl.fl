@@ -1,0 +1,22 @@
+use builtin.{bool, char, str, usize}
+use meta.Object;
+
+{-
+    Domain-prefixed attribute constructors for `cli` (`cli_*` plain keys only;
+    never uses compiler-reserved internal attribute keys).
+-}
+pub pure comptime fn short(flag: char) -> Object = { cli_short: flag }
+
+pub pure comptime fn long(flag: str) -> Object = { cli_long: flag }
+
+pub pure comptime fn positional(index: usize) -> Object = { cli_positional: index }
+
+pub pure comptime fn env_fallback(var_name: str) -> Object = { cli_env_fallback: var_name }
+
+pub pure comptime fn help(text: str) -> Object = { cli_help: text }
+
+pub pure comptime fn value_name(label: str) -> Object = { cli_value_name: label }
+
+pub const subcommand: Object = { cli_subcommand: true }
+
+pub const required: Object = { cli_required: true }

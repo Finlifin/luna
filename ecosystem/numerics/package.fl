@@ -1,0 +1,31 @@
+{-
+    Package manifest for lang.flurry.numerics.
+    Official Tier 2 thin protocol package for abstract algebraic structures.
+-}
+use builtin.{Symbol, str}
+use meta.Object;
+
+pub const NAMESPACE: str = "lang.flurry";
+pub const NAME: str = "numerics";
+pub const VERSION: str = "0.1.0";
+pub const TIER: Symbol = .tier2_protocol;
+pub const ENTRY: str = "src/lib.fl";
+
+pub const PACKAGE: Object = {
+    namespace: "lang.flurry",
+    name: "numerics",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    description: "Official Tier 2 thin algebraic hierarchy and vector/metric space protocols.",
+    dependencies: {
+        builtin: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        meta: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+    },
+}

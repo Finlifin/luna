@@ -1,0 +1,34 @@
+use builtin.{bool, u64, usize}
+use types.PropertyConfig;
+
+{-
+    Language-level `template test` hook connecting Flurry's `test name use ...`
+    syntax to `PropertyConfig` without bundling any PRNG or shrinking runner
+    engine in Tier 2.
+
+    Per Flurry's `template test` contract, `body` is the single anchored
+    contextual code parameter; all configuration inputs are optional clauses.
+-}
+pub template test property_case
+where
+    body: < iteration: usize, config: PropertyConfig |- bool >,
+    .iterations: usize = 100usize,
+    .max_shrink_steps: usize = 256usize,
+    .max_size_hint: usize = 64usize,
+    .seed: ?u64 = null,
+{
+    let config = PropertyConfig {
+        iterations: iterations,
+        max_shrink_steps: max_shrink_steps,
+        max_size_hint: max_size_hint,
+        seed: seed,
+    }
+    var iteration: usize = 0usize;
+    while iteration < iterations {
+        let passed = ~<body>;
+        if not passed {
+            return;
+        }
+        iteration = iteration + 1usize;
+    }
+}

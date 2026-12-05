@@ -1,0 +1,23 @@
+{-
+    Domain metadata attribute constructors for tensor_protocol.
+    All keys use domain-prefixed ordinary identifiers (never `__flurry_*`).
+-}
+use builtin.{Symbol, bool}
+use meta.Object;
+
+pub pure comptime fn target_device(device: Symbol) -> Object {
+    let metadata = { tensor_target_device: device }
+    metadata
+}
+
+pub pure comptime fn memory_order(order: Symbol) -> Object {
+    let metadata = { tensor_memory_order: order }
+    metadata
+}
+
+pub const differentiable: Object = { tensor_differentiable: true }
+
+pub pure comptime fn fuse_group(group: Symbol) -> Object {
+    let metadata = { tensor_fuse_group: group }
+    metadata
+}

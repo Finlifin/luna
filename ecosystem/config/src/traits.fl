@@ -1,0 +1,30 @@
+use builtin.{Slice, Symbol, Type, str, u8}
+use errors.ConfigErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Format-parameterized configuration deserialization protocol
+    (e.g. `ConfigLoad<.toml>`, `ConfigLoad<.yaml>`, `ConfigLoad<.ini>`,
+    `ConfigLoad<.dotenv>`).
+
+    Accepts raw configuration bytes and Flurry's runtime-dependent allocator
+    clause without hardcoding a global OS allocator or embedding any format
+    parser.
+-}
+pub trait ConfigLoad where format: Symbol {
+    fn load_config(bytes: Slice<u8>) -> ![ConfigErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Read-only key/value configuration source protocol implemented by Tier 3
+    layered providers (environment maps, `.env` stores, TOML tables, remote
+    secret managers, or in-memory test fixtures).
+-}
+pub trait ConfigSource {
+    fn source_name(*self) -> str;
+    fn get_raw(*self, key: str) -> !ConfigErr ?str;
+}

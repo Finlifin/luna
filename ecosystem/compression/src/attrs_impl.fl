@@ -1,0 +1,26 @@
+use builtin.{Symbol, i32, str}
+use meta.Object;
+
+{-
+    Domain metadata attribute constructors for compression-aware derivers
+    and asset pipelines.
+
+    All keys use the plain `compression_*` prefix and NEVER use
+    compiler-reserved internal attribute keys.
+-}
+pub pure comptime fn codec(name: Symbol) -> Object {
+    let metadata = { compression_codec: name }
+    metadata
+}
+
+pub pure comptime fn level(value: i32) -> Object {
+    let metadata = { compression_level: value }
+    metadata
+}
+
+pub pure comptime fn dictionary(dict_name: str) -> Object {
+    let metadata = {
+        compression_dictionary: dict_name,
+    }
+    metadata
+}

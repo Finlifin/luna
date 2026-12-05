@@ -1,0 +1,13 @@
+{-
+    Official Tier 2 `random` thin protocol package (`lang.flurry`).
+
+    Exports core RNG traits (`RngCore`, `CryptoRng`, `SeedableRng`, `RngExt`),
+    distribution protocols (`Distribution`, `Uniform`), compile-time dual
+    `ComptimeRngCore`, `RngErr`, and injectable randomness effects
+    (`random_bytes`, `random_u64`).
+-}
+pub use comptime_traits.ComptimeRngCore;
+pub use distributions.{Distribution, Uniform}
+pub use effects.{random_bytes, random_u64}
+pub use errors.RngErr;
+pub use traits.{CryptoRng, RngCore, RngExt, SeedableRng}

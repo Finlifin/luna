@@ -1,0 +1,94 @@
+{-
+    Backend-parameterized tensor operator dispatch, algebraic scalar operations
+    bridged to `numerics.{Ring, Field}`, and forward/reverse automatic
+    differentiation protocols.
+-}
+use builtin.{Slice, Symbol, Tuple, Type, usize, void}
+use errors.TensorErr;
+use numerics.{Field, Ring}
+
+pub trait TensorOp where backend: Symbol {
+    assoc Storage: Type;
+    assoc Element: Type;
+
+    fn matmul(
+        *self,
+        a: *Storage,
+        b: *Storage,
+        out: *Storage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> !TensorErr void;
+
+    fn elementwise_add(
+        *self,
+        a: *Storage,
+        b: *Storage,
+        out: *Storage,
+        len: usize,
+    ) -> !TensorErr void;
+
+    fn elementwise_mul(
+        *self,
+        a: *Storage,
+        b: *Storage,
+        out: *Storage,
+        len: usize,
+    ) -> !TensorErr void;
+
+    fn broadcast_add(
+        *self,
+        a: *Storage,
+        a_shape: Slice<usize>,
+        b: *Storage,
+        b_shape: Slice<usize>,
+        out: *Storage,
+        out_shape: Slice<usize>,
+    ) -> !TensorErr void;
+
+    fn reduce_sum(
+        *self,
+        input: *Storage,
+        in_shape: Slice<usize>,
+        axis: usize,
+        out: *Storage,
+    ) -> !TensorErr void;
+}
+
+pub trait AlgebraicTensorOp where backend: Symbol, Scalar :- Ring {
+    assoc Storage: Type;
+
+    fn scale_by(
+        *self,
+        input: *Storage,
+        scalar: *Scalar,
+        out: *Storage,
+        len: usize,
+    ) -> !TensorErr void;
+
+    fn axpy(
+        *self,
+        alpha: *Scalar,
+        x: *Storage,
+        y: *Storage,
+        out: *Storage,
+        len: usize,
+    ) -> !TensorErr void;
+
+    fn dot_product(*self, lhs: *Storage, rhs: *Storage, len: usize) -> !TensorErr Scalar;
+}
+
+pub trait Differentiable where mode: Symbol {
+    assoc Tangent: Type;
+    assoc Cotangent: Type;
+
+    fn jvp(*self, tangent: Tangent) -> Tuple<Self, Tangent>;
+    fn vjp(*self, cotangent: Cotangent) -> Self;
+}
+
+pub trait ScalarDifferentiable where mode: Symbol, Scalar :- Field {
+    assoc Grad: Type;
+
+    fn directional_derivative(*self, direction: *Grad) -> !TensorErr Scalar;
+}

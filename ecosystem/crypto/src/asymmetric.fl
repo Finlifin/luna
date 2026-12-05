@@ -1,0 +1,63 @@
+use builtin.{Slice, Symbol, Type, u8, void}
+use digest.Digest;
+use errors.CryptoErr;
+
+{-
+    Algorithm-parameterized digital signature signer protocol
+    (e.g. `.ed25519`, `.ecdsa_p256`, `.ml_dsa_65`).
+-}
+pub trait Signer where alg: Symbol {
+    assoc Signature: Type;
+    assoc VerifyingKey: Type;
+
+    fn sign(*self, message: Slice<u8>) -> !CryptoErr Signature;
+    fn verifying_key(*self) -> VerifyingKey;
+}
+
+{-
+    Algorithm-parameterized digital signature verifier protocol.
+-}
+pub trait Verifier where alg: Symbol {
+    assoc Signature: Type;
+
+    fn verify(*self, message: Slice<u8>, signature: *Signature) -> !CryptoErr void;
+}
+
+{-
+    Pre-hashed / streaming digest signer bridging `crypto` with Tier 2
+    `digest.Digest<hash_alg>` (e.g. `DigestSigner<.ecdsa_p256, .sha256>`).
+-}
+pub trait DigestSigner where alg: Symbol, hash_alg: Symbol {
+    assoc Signature: Type;
+    assoc VerifyingKey: Type;
+
+    fn sign_digest(*self, state: D) -> !CryptoErr Signature where D :- Digest<hash_alg>;
+    fn verifying_key(*self) -> VerifyingKey;
+}
+
+{-
+    Pre-hashed / streaming digest verifier bridging `crypto` with Tier 2
+    `digest.Digest<hash_alg>`.
+-}
+pub trait DigestVerifier where alg: Symbol, hash_alg: Symbol {
+    assoc Signature: Type;
+
+    fn verify_digest(
+        *self,
+        state: D,
+        signature: *Signature,
+    ) -> !CryptoErr void where D :- Digest<hash_alg>;
+}
+
+{-
+    Algorithm-parameterized key-agreement / Diffie-Hellman protocol
+    (e.g. `.x25519`, `.ecdh_p256`). Consumes the ephemeral private key `self`
+    affinely so single-use secrets cannot be accidentally reused.
+-}
+pub trait KeyExchange where alg: Symbol {
+    assoc PublicKey: Type;
+    assoc SharedSecret: Type;
+
+    fn public_key(*self) -> PublicKey;
+    fn diffie_hellman(self, peer_public: *PublicKey) -> !CryptoErr SharedSecret;
+}

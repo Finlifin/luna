@@ -1,0 +1,32 @@
+use builtin.{bool, str}
+use meta.Object;
+
+{-
+    Domain metadata attribute constructors for external schema derivers.
+
+    All keys use the plain `schema_*` prefix and NEVER use compiler-reserved
+    internal attribute keys.
+-}
+pub pure comptime fn title(text: str) -> Object {
+    let metadata = { schema_title: text }
+    metadata
+}
+
+pub pure comptime fn description(text: str) -> Object {
+    let metadata = { schema_description: text }
+    metadata
+}
+
+pub pure comptime fn format(format_name: str) -> Object {
+    let metadata = { schema_format: format_name }
+    metadata
+}
+
+pub pure comptime fn example(text: str) -> Object {
+    let metadata = { schema_example: text }
+    metadata
+}
+
+pub const deprecated: Object = { schema_deprecated: true }
+pub const read_only: Object = { schema_read_only: true }
+pub const write_only: Object = { schema_write_only: true }

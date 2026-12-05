@@ -1,0 +1,216 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{
+    Clone,
+    Copy,
+    Eq,
+    Hash,
+    Hasher,
+    Ord,
+    Order,
+    Slice,
+    Symbol,
+    Type,
+    bool,
+    f64,
+    i64,
+    str,
+    u64,
+    u8,
+    void,
+}
+
+{-
+    Zero-allocation value descriptors for structured logging, distributed
+    tracing, and metrics.
+
+    Note: `Severity.err` follows `meta.diagnostics.DiagnosticLevel.err`
+    because `error` is a reserved keyword in Flurry's lexical specification.
+-}
+pub enum Severity {
+    trace,
+    debug,
+    info,
+    warn,
+    err,
+    fatal,
+}
+
+impl Severity {
+    pub pure fn as_rank(self) -> u8 {
+        self match {
+            .trace => 0u8,
+            .debug => 1u8,
+            .info => 2u8,
+            .warn => 3u8,
+            .err => 4u8,
+            .fatal => 5u8,
+        }
+    }
+
+    pub pure fn as_str(self) -> str {
+        self match {
+            .trace => "TRACE",
+            .debug => "DEBUG",
+            .info => "INFO",
+            .warn => "WARN",
+            .err => "ERROR",
+            .fatal => "FATAL",
+        }
+    }
+}
+
+impl Clone for Severity {
+    fn clone(*self) -> Self {
+        self.* match {
+            .trace => .trace,
+            .debug => .debug,
+            .info => .info,
+            .warn => .warn,
+            .err => .err,
+            .fatal => .fatal,
+        }
+    }
+}
+
+impl Copy for Severity {}
+
+impl Eq for Severity {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as_rank() == other.*.as_rank()
+    }
+}
+
+impl Ord for Severity {
+    fn cmp(*self, other: *Self) -> Order {
+        let left = self.*.as_rank();
+        let right = other.*.as_rank();
+        if left < right {
+            return .less;
+        }
+        if left > right {
+            return .greater;
+        }
+        .equal
+    }
+}
+
+impl Debug for Severity {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .trace => output.write_str("Severity.trace"),
+            .debug => output.write_str("Severity.debug"),
+            .info => output.write_str("Severity.info"),
+            .warn => output.write_str("Severity.warn"),
+            .err => output.write_str("Severity.err"),
+            .fatal => output.write_str("Severity.fatal"),
+        }
+    }
+}
+
+pub newtype SpanId = u64;
+
+impl SpanId {
+    pub const INVALID: SpanId = 0u64.as(SpanId);
+
+    pub pure fn new(raw: u64) -> Self {
+        raw.as(SpanId)
+    }
+
+    pub pure fn as_u64(self) -> u64 {
+        self.as(u64)
+    }
+
+    pub pure fn is_valid(self) -> bool {
+        self.as(u64) != 0u64
+    }
+}
+
+impl Clone for SpanId {
+    fn clone(*self) -> Self {
+        self.*.as(u64).as(SpanId)
+    }
+}
+
+impl Copy for SpanId {}
+
+impl Eq for SpanId {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as(u64) == other.*.as(u64)
+    }
+}
+
+impl Hash for SpanId {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let raw = self.*.as(u64);
+        raw.ref.as(Hash).hash(state);
+    }
+}
+
+impl Debug for SpanId {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("SpanId(")!;
+        let raw = self.*.as(u64);
+        raw.ref.as(Display).fmt(output)!;
+        output.write_byte(41)
+    }
+}
+
+pub enum FieldScalar {
+    bool_val(bool),
+    i64_val(i64),
+    u64_val(u64),
+    f64_val(f64),
+    str_val(str),
+    bytes_val(Slice<u8>),
+    symbol_val(Symbol),
+}
+
+impl Clone for FieldScalar {
+    fn clone(*self) -> Self {
+        self.* match {
+            .bool_val(v) => .bool_val(v),
+            .i64_val(v) => .i64_val(v),
+            .u64_val(v) => .u64_val(v),
+            .f64_val(v) => .f64_val(v),
+            .str_val(v) => .str_val(v),
+            .bytes_val(v) => .bytes_val(v),
+            .symbol_val(v) => .symbol_val(v),
+        }
+    }
+}
+
+impl Copy for FieldScalar {}
+
+pub struct LogField {
+    key: str,
+    value: FieldScalar,
+}
+
+impl LogField {
+    pub pure fn new(key: str, value: FieldScalar) -> Self {
+        LogField { key: key, value: value }
+    }
+
+    pub pure fn key(self) -> str {
+        self.key
+    }
+
+    pub pure fn value(self) -> FieldScalar {
+        self.value
+    }
+}
+
+impl Clone for LogField {
+    fn clone(*self) -> Self {
+        LogField {
+            key: self.key.*,
+            value: self.value.*,
+        }
+    }
+}
+
+impl Copy for LogField {}

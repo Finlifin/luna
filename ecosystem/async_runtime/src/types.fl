@@ -1,0 +1,251 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Clone, Copy, Eq, Hash, Hasher, Ord, Order, Type, bool, u64, usize, void}
+
+{-
+    Core value descriptors for pluggable async runtimes:
+    task identifiers, raw OS I/O handles, readiness interests, and poll states.
+-}
+pub newtype TaskId = u64;
+
+impl TaskId {
+    pub pure fn new(raw: u64) -> Self {
+        raw.as(TaskId)
+    }
+
+    pub pure fn as_u64(self) -> u64 {
+        self.as(u64)
+    }
+}
+
+impl Clone for TaskId {
+    fn clone(*self) -> Self {
+        self.*.as(u64).as(TaskId)
+    }
+}
+
+impl Copy for TaskId {}
+
+impl Eq for TaskId {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as(u64) == other.*.as(u64)
+    }
+}
+
+impl Ord for TaskId {
+    fn cmp(*self, other: *Self) -> Order {
+        let left = self.*.as(u64);
+        let right = other.*.as(u64);
+        if left < right {
+            return .less;
+        }
+        if left > right {
+            return .greater;
+        }
+        .equal
+    }
+}
+
+impl Hash for TaskId {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let raw = self.*.as(u64);
+        raw.ref.as(Hash).hash(state);
+    }
+}
+
+impl Debug for TaskId {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("TaskId(")!;
+        let raw = self.*.as(u64);
+        raw.ref.as(Display).fmt(output)!;
+        output.write_byte(41)
+    }
+}
+
+pub newtype RawIoHandle = usize;
+
+impl RawIoHandle {
+    pub pure fn new(raw: usize) -> Self {
+        raw.as(RawIoHandle)
+    }
+
+    pub pure fn as_usize(self) -> usize {
+        self.as(usize)
+    }
+}
+
+impl Clone for RawIoHandle {
+    fn clone(*self) -> Self {
+        self.*.as(usize).as(RawIoHandle)
+    }
+}
+
+impl Copy for RawIoHandle {}
+
+impl Eq for RawIoHandle {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as(usize) == other.*.as(usize)
+    }
+}
+
+impl Hash for RawIoHandle {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let raw = self.*.as(usize);
+        raw.ref.as(Hash).hash(state);
+    }
+}
+
+impl Debug for RawIoHandle {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("RawIoHandle(")!;
+        let raw = self.*.as(usize);
+        raw.ref.as(Display).fmt(output)!;
+        output.write_byte(41)
+    }
+}
+
+pub enum Interest {
+    readable,
+    writable,
+    both,
+}
+
+impl Interest {
+    pub pure fn is_readable(self) -> bool {
+        self match {
+            .readable => true,
+            .writable => false,
+            .both => true,
+        }
+    }
+
+    pub pure fn is_writable(self) -> bool {
+        self match {
+            .readable => false,
+            .writable => true,
+            .both => true,
+        }
+    }
+}
+
+impl Clone for Interest {
+    fn clone(*self) -> Self {
+        self.* match {
+            .readable => .readable,
+            .writable => .writable,
+            .both => .both,
+        }
+    }
+}
+
+impl Copy for Interest {}
+
+impl Eq for Interest {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .readable =>
+                other.* match {
+                    .readable => true,
+                    _ => false,
+                },
+            .writable =>
+                other.* match {
+                    .writable => true,
+                    _ => false,
+                },
+            .both =>
+                other.* match {
+                    .both => true,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for Interest {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .readable => output.write_str("Interest.readable"),
+            .writable => output.write_str("Interest.writable"),
+            .both => output.write_str("Interest.both"),
+        }
+    }
+}
+
+pub enum PollState where T {
+    ready(T),
+    pending,
+}
+
+impl PollState<T> where T {
+    pub fn is_ready(*self) -> bool {
+        self match {
+            ref .ready(_) => true,
+            ref .pending => false,
+        }
+    }
+
+    pub fn is_pending(*self) -> bool {
+        self match {
+            ref .ready(_) => false,
+            ref .pending => true,
+        }
+    }
+
+    pub fn into_ready(self) -> ?T {
+        self match {
+            .ready(val) => val,
+            .pending => null,
+        }
+    }
+}
+
+impl Clone for PollState<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        self match {
+            ref .ready(val) => .ready(val.as(Clone).clone()),
+            ref .pending => .pending,
+        }
+    }
+}
+
+impl Copy for PollState<T> where T :- Copy {}
+
+impl Eq for PollState<T> where T :- Eq {
+    fn eq(*self, other: *Self) -> bool {
+        self match {
+            ref .ready(
+                left,
+            ) =>
+                other match {
+                    ref .ready(right) => left.as(Eq).eq(right),
+                    ref .pending => false,
+                },
+            ref .pending =>
+                other match {
+                    ref .ready(_) => false,
+                    ref .pending => true,
+                },
+        }
+    }
+}
+
+impl Debug for PollState<T> where T :- Debug {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self match {
+            ref .ready(val) => {
+                output.write_str("PollState.ready(")!;
+                val.as(Debug).write_debug(output)!;
+                output.write_byte(41)
+            },
+            ref .pending => output.write_str("PollState.pending"),
+        }
+    }
+}

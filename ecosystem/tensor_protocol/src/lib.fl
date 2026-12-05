@@ -1,0 +1,24 @@
+{-
+    lang.flurry.tensor_protocol — Official Tier 2 thin protocol package for
+    heterogeneous tensor storage, backend operator dispatch, automatic
+    differentiation, static shape broadcasting, and GPU pipeline projection.
+-}
+use attrs_impl;
+
+pub use errors.TensorErr;
+pub use gpu.{BlockDim, DeviceStream, GpuProjection, GridDim, LaunchBounds}
+pub use ops.{AlgebraicTensorOp, Differentiable, ScalarDifferentiable, TensorOp}
+pub use storage.{HostTensorAlloc, TensorStorage, TensorView}
+pub use types.{
+    DTypeTag,
+    DeviceId,
+    MemoryOrder,
+    TensorLayout,
+    broadcast_shape,
+    is_broadcastable,
+    shape_element_count,
+}
+
+pub mod attrs {
+    pub use attrs_impl.{differentiable, fuse_group, memory_order, target_device}
+}

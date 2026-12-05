@@ -1,0 +1,48 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, bool, void}
+
+{-
+    Unified error enum for keyless cryptographic digest and extendable-output
+    (XOF) protocols.
+-}
+pub enum DigestErr {
+    InvalidLength,
+    AlreadyFinalized,
+    OutputTooSmall,
+    UnsupportedAlgorithm,
+}
+
+impl Clone for DigestErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .InvalidLength => .InvalidLength,
+            .AlreadyFinalized => .AlreadyFinalized,
+            .OutputTooSmall => .OutputTooSmall,
+            .UnsupportedAlgorithm => .UnsupportedAlgorithm,
+        }
+    }
+}
+
+impl Copy for DigestErr {}
+
+impl Eq for DigestErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .InvalidLength => other.* matches .InvalidLength,
+            .AlreadyFinalized => other.* matches .AlreadyFinalized,
+            .OutputTooSmall => other.* matches .OutputTooSmall,
+            .UnsupportedAlgorithm => other.* matches .UnsupportedAlgorithm,
+        }
+    }
+}
+
+impl Debug for DigestErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .InvalidLength => output.write_str("DigestErr.InvalidLength"),
+            .AlreadyFinalized => output.write_str("DigestErr.AlreadyFinalized"),
+            .OutputTooSmall => output.write_str("DigestErr.OutputTooSmall"),
+            .UnsupportedAlgorithm => output.write_str("DigestErr.UnsupportedAlgorithm"),
+        }
+    }
+}

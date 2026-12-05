@@ -1,0 +1,21 @@
+use builtin.{Symbol, bool, str}
+use meta.Object;
+
+{-
+    Tier 2 domain metadata attribute constructors for FFI bridge derivers.
+    Uses plain domain-prefixed keys outside the compiler-reserved internal
+    attribute namespace. For actual compiler calling convention and ABI
+    stability, attach Tier 1 `^attrs.abi(...)` and `^attrs.stable_since(...)`.
+-}
+pub pure comptime fn target_abi(abi_tag: Symbol) -> Object {
+    let attr: Object = { ffi_bridge_abi: abi_tag }
+    attr
+}
+
+pub pure comptime fn foreign_symbol(symbol_name: str) -> Object {
+    let attr: Object = { ffi_bridge_symbol: symbol_name }
+    attr
+}
+
+pub const opaque_handle: Object = { ffi_bridge_opaque: true }
+pub const nullable: Object = { ffi_bridge_nullable: true }

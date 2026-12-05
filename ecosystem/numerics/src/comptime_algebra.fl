@@ -1,0 +1,66 @@
+{-
+    Compile-time dual-phase algebraic protocols (`pure comptime trait`).
+
+    All methods use Flurry comptime `self` value-reference semantics (no `*self`,
+    `.ref`, or `.*`) and share identical method names with their runtime trait
+    counterparts (no `comptime_` prefix).
+-}
+use errors.NumericErr;
+
+pub pure comptime trait ComptimeSemigroup {
+    comptime fn op_combine(self, rhs: Self) -> Self;
+}
+
+pub pure comptime trait ComptimeMonoid :- ComptimeSemigroup {
+    comptime fn identity() -> Self;
+}
+
+pub pure comptime trait ComptimeGroup :- ComptimeMonoid {
+    comptime fn inverse(self) -> Self;
+
+    comptime fn op_diff(self, rhs: Self) -> Self {
+        self.op_combine(rhs.inverse())
+    }
+}
+
+pub pure comptime trait ComptimeAbelianGroup :- ComptimeGroup {}
+
+pub pure comptime trait ComptimeRing {
+    comptime fn zero() -> Self;
+    comptime fn one() -> Self;
+    comptime fn ring_add(self, rhs: Self) -> Self;
+    comptime fn ring_neg(self) -> Self;
+    comptime fn ring_mul(self, rhs: Self) -> Self;
+
+    comptime fn ring_sub(self, rhs: Self) -> Self {
+        self.ring_add(rhs.ring_neg())
+    }
+}
+
+pub pure comptime trait ComptimeCommutativeRing :- ComptimeRing {}
+
+pub pure comptime trait ComptimeField :- ComptimeCommutativeRing {
+    comptime fn try_recip(self) -> !NumericErr Self;
+
+    comptime fn field_div(self, rhs: Self) -> !NumericErr Self {
+        let inv = rhs.try_recip()!;
+        self.ring_mul(inv)
+    }
+}
+
+pub pure comptime trait ComptimeVectorSpace where Scalar :- ComptimeField {
+    comptime fn vadd(self, rhs: Self) -> Self;
+    comptime fn vscale(self, scalar: Scalar) -> Self;
+
+    comptime fn vsub(self, rhs: Self) -> Self {
+        self.vadd(rhs.vscale(Scalar.one().ring_neg()))
+    }
+}
+
+pub pure comptime trait ComptimeInnerProductSpace where Scalar :- ComptimeField {
+    comptime fn dot(self, rhs: Self) -> Scalar;
+}
+
+pub pure comptime trait ComptimeNormedSpace where Scalar :- ComptimeField {
+    comptime fn norm(self) -> Scalar;
+}

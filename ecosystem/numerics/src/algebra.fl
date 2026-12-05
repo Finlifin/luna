@@ -1,0 +1,71 @@
+{-
+    Runtime abstract algebraic hierarchy protocols:
+    Semigroup -> Monoid -> Group -> AbelianGroup, and
+    Ring -> CommutativeRing -> EuclideanDomain / Field -> OrderedField -> RealField.
+
+    Tier 2 defines only pure interfaces and default algebraic identities.
+    Concrete scalar adapters, BigInt/BigDecimal, Complex, and solver engines
+    belong in Tier 3 packages.
+-}
+use builtin.{Ord, Tuple}
+use errors.NumericErr;
+
+pub trait Semigroup {
+    fn op_combine(*self, rhs: *Self) -> Self;
+}
+
+pub trait Monoid :- Semigroup {
+    fn identity() -> Self;
+}
+
+pub trait Group :- Monoid {
+    fn inverse(*self) -> Self;
+
+    fn op_diff(*self, rhs: *Self) -> Self {
+        let inv = rhs.inverse();
+        self.op_combine(inv.ref)
+    }
+}
+
+pub trait AbelianGroup :- Group {}
+
+pub trait Ring {
+    fn zero() -> Self;
+    fn one() -> Self;
+    fn ring_add(*self, rhs: *Self) -> Self;
+    fn ring_neg(*self) -> Self;
+    fn ring_mul(*self, rhs: *Self) -> Self;
+
+    fn ring_sub(*self, rhs: *Self) -> Self {
+        let neg = rhs.ring_neg();
+        self.ring_add(neg.ref)
+    }
+}
+
+pub trait CommutativeRing :- Ring {}
+
+pub trait EuclideanDomain :- CommutativeRing {
+    fn try_div_rem(*self, rhs: *Self) -> !NumericErr Tuple<Self, Self>;
+}
+
+pub trait Field :- CommutativeRing {
+    fn try_recip(*self) -> !NumericErr Self;
+
+    fn field_div(*self, rhs: *Self) -> !NumericErr Self {
+        let inv = rhs.try_recip()!;
+        self.ring_mul(inv.ref)
+    }
+}
+
+pub trait OrderedField :- Field + Ord {
+    fn field_abs(*self) -> Self;
+    fn field_signum(*self) -> Self;
+}
+
+pub trait RealField :- OrderedField {
+    fn try_sqrt(*self) -> !NumericErr Self;
+    fn try_ln(*self) -> !NumericErr Self;
+    fn field_exp(*self) -> Self;
+    fn field_sin(*self) -> Self;
+    fn field_cos(*self) -> Self;
+}

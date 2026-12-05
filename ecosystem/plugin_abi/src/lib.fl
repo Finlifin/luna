@@ -1,0 +1,27 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.plugin_abi`.
+    Depends on Tier 2 `ffi_bridge` and builds 128-bit Merkle `Type.type_id` +
+    `^attrs.stable_since` ABI handshake and plugin lifecycle contracts outside
+    the six Tier 1 builtin packages.
+-}
+use domain_attrs;
+use errors;
+use handshake;
+use traits;
+use types;
+
+pub use errors.PluginAbiErr;
+pub use handshake.{check_plugin_header, verify_plugin_header}
+pub use traits.{PluginInterface, PluginLifecycle, StableAbi}
+pub use types.{
+    AbiDescriptor,
+    PLUGIN_HEADER_MAGIC,
+    PluginHeader,
+    PluginInfoHeader,
+    PluginState,
+    split_type_id,
+}
+
+pub mod attrs {
+    pub use .domain_attrs.{entry_symbol, interface_tag, min_host_version}
+}

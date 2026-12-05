@@ -1,0 +1,24 @@
+use builtin.{Symbol, Tuple, bool, i128, i32, i64, str, u8}
+use errors.DateTimeErr;
+use types.{CivilDate, UtcOffset, Weekday}
+
+{-
+    Compile-time dual of `Calendar<system: Symbol>`.
+    Uses Flurry's comptime value-reference `self` semantics (zero comptime
+    pointers) and exact matching method names.
+-}
+pub pure comptime trait ComptimeCalendar where system: Symbol {
+    comptime fn to_epoch_days(self, date: CivilDate) -> !DateTimeErr i64;
+    comptime fn from_epoch_days(self, epoch_days: i64) -> !DateTimeErr CivilDate;
+    comptime fn days_in_month(self, year: i32, month: u8) -> !DateTimeErr u8;
+    comptime fn is_leap_year(self, year: i32) -> bool;
+    comptime fn weekday_of(self, date: CivilDate) -> !DateTimeErr Weekday;
+}
+
+{-
+    Compile-time dual of `DateTimeFormat<fmt: Symbol>` for parsing static
+    timestamp literals at compile time.
+-}
+pub pure comptime trait ComptimeDateTimeFormat where fmt: Symbol {
+    comptime fn parse_timestamp(self, input: str) -> !DateTimeErr Tuple<i128, UtcOffset>;
+}

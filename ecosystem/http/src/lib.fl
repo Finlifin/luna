@@ -1,0 +1,13 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.http`.
+
+    Defines version-independent HTTP methods, status codes, protocol versions,
+    allocator-parameterized headers, streaming bodies, requests, responses,
+    and composable service / middleware interfaces layered on `wire` and
+    `async_runtime`.
+-}
+pub use errors.HttpErr;
+pub use headers.{HeaderEntry, Headers}
+pub use message.{HttpBody, HttpRequest, HttpResponse}
+pub use service.{HttpService, Middleware}
+pub use types.{Method, StatusCode, Version}

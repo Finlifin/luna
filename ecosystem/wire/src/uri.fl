@@ -1,0 +1,237 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, Tuple, Type, bool, str, usize, void}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.string.String;
+
+{-
+    Zero-copy borrowed URI descriptor (`UriView`) and allocator-parameterized
+    owned URI descriptor (`OwnedUri`).
+
+    Per Tier 2 thin-protocol boundaries, URI syntax parsing (RFC 3986) and
+    percent-encoding live in Tier 3 packages; `wire` supplies only pure value
+    representations and component range accessors.
+-}
+pub struct UriView {
+    scheme: ?str,
+    authority: ?str,
+    path: str,
+    query: ?str,
+    fragment: ?str,
+}
+
+impl UriView {
+    pub pure fn new(scheme: ?str, authority: ?str, path: str, query: ?str, fragment: ?str) -> Self {
+        UriView {
+            scheme: scheme,
+            authority: authority,
+            path: path,
+            query: query,
+            fragment: fragment,
+        }
+    }
+
+    pub pure fn from_path(path: str) -> Self {
+        UriView {
+            scheme: null,
+            authority: null,
+            path: path,
+            query: null,
+            fragment: null,
+        }
+    }
+
+    pub pure fn scheme(self) -> ?str {
+        self.scheme
+    }
+
+    pub pure fn authority(self) -> ?str {
+        self.authority
+    }
+
+    pub pure fn path(self) -> str {
+        self.path
+    }
+
+    pub pure fn query(self) -> ?str {
+        self.query
+    }
+
+    pub pure fn fragment(self) -> ?str {
+        self.fragment
+    }
+
+    pub pure fn is_absolute(self) -> bool {
+        self.scheme match {
+            _? => true,
+            null => false,
+        }
+    }
+}
+
+impl Clone for UriView {
+    fn clone(*self) -> Self {
+        UriView {
+            scheme: self.scheme.*,
+            authority: self.authority.*,
+            path: self.path.*,
+            query: self.query.*,
+            fragment: self.fragment.*,
+        }
+    }
+}
+
+impl Copy for UriView {}
+
+impl Eq for UriView {
+    fn eq(*self, other: *Self) -> bool {
+        self.scheme.as(Eq).eq(other.scheme)
+            and self.authority.as(Eq).eq(other.authority)
+            and self.path.as(Eq).eq(other.path)
+            and self.query.as(Eq).eq(other.query)
+            and self.fragment.as(Eq).eq(other.fragment)
+    }
+}
+
+impl Debug for UriView {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("UriView { path: ")!;
+        self.path.as(Debug).write_debug(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub struct OwnedUri
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    raw: String<.A = A, .allocator = allocator>,
+    scheme_len: usize,
+    authority_start: usize,
+    authority_len: usize,
+    path_start: usize,
+    path_len: usize,
+    query_start: usize,
+    query_len: usize,
+    fragment_start: usize,
+    fragment_len: usize,
+}
+
+impl OwnedUri<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn from_parts(
+        raw: String<.A = A, .allocator = alloc>,
+        scheme_len: usize,
+        authority_start: usize,
+        authority_len: usize,
+        path_start: usize,
+        path_len: usize,
+        query_start: usize,
+        query_len: usize,
+        fragment_start: usize,
+        fragment_len: usize,
+    ) -> Self {
+        OwnedUri<.A = A, .allocator = alloc> {
+            raw: raw,
+            scheme_len: scheme_len,
+            authority_start: authority_start,
+            authority_len: authority_len,
+            path_start: path_start,
+            path_len: path_len,
+            query_start: query_start,
+            query_len: query_len,
+            fragment_start: fragment_start,
+            fragment_len: fragment_len,
+        }
+    }
+
+    pub fn from_path(path: str) -> !AllocErr Self {
+        let raw = String<.A = A, .allocator = alloc>.from_str(path)!;
+        let path_len = raw.ref.len();
+        OwnedUri<.A = A, .allocator = alloc> {
+            raw: raw,
+            scheme_len: 0usize,
+            authority_start: 0usize,
+            authority_len: 0usize,
+            path_start: 0usize,
+            path_len: path_len,
+            query_start: 0usize,
+            query_len: 0usize,
+            fragment_start: 0usize,
+            fragment_len: 0usize,
+        }
+    }
+
+    pub fn raw(*self) -> *String<.A = A, .allocator = alloc> {
+        self.raw
+    }
+
+    pub fn byte_len(*self) -> usize {
+        self.raw.len()
+    }
+
+    pub fn has_scheme(*self) -> bool {
+        self.scheme_len.* > 0usize
+    }
+
+    pub fn has_authority(*self) -> bool {
+        self.authority_len.* > 0usize
+    }
+
+    pub fn has_query(*self) -> bool {
+        self.query_len.* > 0usize
+    }
+
+    pub fn has_fragment(*self) -> bool {
+        self.fragment_len.* > 0usize
+    }
+
+    pub fn scheme_range(*self) -> ?Tuple<usize, usize> {
+        let len = self.scheme_len.*;
+        if len == 0usize {
+            return null;
+        }
+        (0usize, len)
+    }
+
+    pub fn authority_range(*self) -> ?Tuple<usize, usize> {
+        let len = self.authority_len.*;
+        if len == 0usize {
+            return null;
+        }
+        let start = self.authority_start.*;
+        (start, start + len)
+    }
+
+    pub fn path_range(*self) -> Tuple<usize, usize> {
+        let start = self.path_start.*;
+        (start, start + self.path_len.*)
+    }
+
+    pub fn query_range(*self) -> ?Tuple<usize, usize> {
+        let len = self.query_len.*;
+        if len == 0usize {
+            return null;
+        }
+        let start = self.query_start.*;
+        (start, start + len)
+    }
+
+    pub fn fragment_range(*self) -> ?Tuple<usize, usize> {
+        let len = self.fragment_len.*;
+        if len == 0usize {
+            return null;
+        }
+        let start = self.fragment_start.*;
+        (start, start + len)
+    }
+
+    pub fn into_raw(self) -> String<.A = A, .allocator = alloc> {
+        self.raw
+    }
+}

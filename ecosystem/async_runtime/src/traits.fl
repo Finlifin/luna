@@ -1,0 +1,72 @@
+use builtin.{Slice, Type, bool, u8, usize, void}
+use errors.AsyncRuntimeErr;
+use std.time.{Duration, Instant}
+use types.{Interest, PollState, RawIoHandle}
+
+{-
+    Pluggable async runtime protocol traits:
+    WakerHandle, Executor, TaskSpawner, Reactor, Timer, AsyncReader, AsyncWriter.
+
+    Per Flurry's final design (WL-10 §5 Q3 & OQ-08-07), `builtin.Slice<u8>` is
+    used for both readable and writable byte buffers.
+    Concrete event loops (`io_uring`, `epoll`, `kqueue`, Silver VSync loop)
+    live exclusively in Tier 3 packages.
+-}
+pub trait WakerHandle {
+    fn wake(*self);
+    fn wake_by_ref(*self);
+}
+
+pub trait Executor {
+    fn block_on(*self, entry: %c fn() -> R) -> !AsyncRuntimeErr R where R, c: Type.vars.Closure;
+
+    -- Cooperative single-step advance for UI frame loops (e.g. Silver) and embedded loops.
+    fn tick(*self) -> usize;
+    fn is_idle(*self) -> bool;
+}
+
+pub trait TaskSpawner {
+    assoc JoinHandle: Type;
+
+    fn spawn(
+        *self,
+        task: %c fn() -> R,
+    ) -> !AsyncRuntimeErr JoinHandle where R, c: Type.vars.Closure;
+}
+
+pub trait Reactor {
+    assoc SourceHandle: Type;
+
+    fn register(
+        *self,
+        handle: RawIoHandle,
+        interest: Interest,
+        waker: dyn WakerHandle,
+    ) -> !AsyncRuntimeErr SourceHandle;
+    fn reregister(*self, source: *SourceHandle, interest: Interest) -> !AsyncRuntimeErr void;
+    fn deregister(*self, source: SourceHandle) -> !AsyncRuntimeErr void;
+    fn poll_events(*self, timeout: ?Duration) -> !AsyncRuntimeErr usize;
+}
+
+pub trait Timer {
+    fn sleep_for(*self, duration: Duration) -> !AsyncRuntimeErr void;
+    fn sleep_until(*self, deadline: Instant) -> !AsyncRuntimeErr void;
+}
+
+pub trait AsyncReader {
+    fn poll_read(
+        *self,
+        buf: Slice<u8>,
+        waker: *dyn WakerHandle,
+    ) -> !AsyncRuntimeErr PollState<usize>;
+}
+
+pub trait AsyncWriter {
+    fn poll_write(
+        *self,
+        buf: Slice<u8>,
+        waker: *dyn WakerHandle,
+    ) -> !AsyncRuntimeErr PollState<usize>;
+    fn poll_flush(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>;
+    fn poll_close(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>;
+}

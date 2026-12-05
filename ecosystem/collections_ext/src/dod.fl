@@ -1,0 +1,100 @@
+{-
+    Data-Oriented Design (DOD) and ECS protocols: generational-handle arenas
+    and Struct-of-Arrays (SoA) table/column view abstractions.
+
+    Per Flurry's Tier 1 vs Tier 2 boundary (WL-10 §3.17 / Q3), `SlotMap` and
+    `SoA` are protocolized here while concrete containers live in Tier 3 ECS /
+    DOD packages. Contiguous column views use `builtin.Slice` (no `MutSlice`).
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.iterator.emit_item;
+use builtin.{Clone, Copy, Eq, Slice, Symbol, Tuple, Type, bool, u32, usize, void}
+use errors.GraphErr;
+use std.mem.AllocErr;
+
+pub struct GenerationKey {
+    index: u32,
+    generation: u32,
+}
+
+impl GenerationKey {
+    pub pure fn from_parts(index: u32, generation: u32) -> GenerationKey {
+        GenerationKey {
+            index: index,
+            generation: generation,
+        }
+    }
+
+    pub pure fn index(self) -> u32 {
+        self.index
+    }
+
+    pub pure fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+impl Clone for GenerationKey {
+    fn clone(*self) -> Self {
+        GenerationKey {
+            index: self.index.*,
+            generation: self.generation.*,
+        }
+    }
+}
+
+impl Copy for GenerationKey {}
+
+impl Eq for GenerationKey {
+    fn eq(*self, other: *Self) -> bool {
+        self.index.* == other.index.* and self.generation.* == other.generation.*
+    }
+}
+
+impl Debug for GenerationKey {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("GenerationKey { index: ")!;
+        self.index.as(Display).fmt(output)!;
+        output.write_str(", generation: ")!;
+        self.generation.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub trait GenerationalArena {
+    assoc Handle: Type;
+    assoc Value: Type;
+
+    fn len(*self) -> usize;
+
+    fn is_empty(*self) -> bool {
+        self.len() == 0usize
+    }
+
+    fn insert(*self, value: Value) -> !AllocErr Handle;
+    fn remove(*self, handle: Handle) -> ?Value;
+    fn get(*self, handle: Handle) -> ?*Value;
+    fn contains(*self, handle: Handle) -> bool;
+    inline fn iter_handles(*self) -> #emit_item<Tuple<Handle, *Value>> void;
+}
+
+pub trait SoaTable {
+    assoc RowRecord: Type;
+
+    fn row_count(*self) -> usize;
+
+    fn is_empty(*self) -> bool {
+        self.row_count() == 0usize
+    }
+
+    fn push_row(*self, row: RowRecord) -> !AllocErr usize;
+    fn swap_remove_row(*self, index: usize) -> !GraphErr void;
+    fn clear(*self);
+}
+
+pub trait SoaColumnView where column: Symbol {
+    assoc ColumnElement: Type;
+
+    fn column_slice(*self) -> Slice<ColumnElement>;
+    fn column_get(*self, row: usize) -> ?*ColumnElement;
+}

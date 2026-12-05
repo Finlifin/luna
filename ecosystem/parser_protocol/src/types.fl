@@ -1,0 +1,245 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{bool, str, u16, usize}
+use errors.ParseErr;
+
+{-
+    Half-open byte span `[start_byte, end_byte)` within a parsed input buffer.
+-}
+pub struct ParseSpan {
+    start_byte: usize,
+    end_byte: usize,
+}
+
+impl Clone for ParseSpan {
+    fn clone(*self) -> Self {
+        ParseSpan {
+            start_byte: self.start_byte.*,
+            end_byte: self.end_byte.*,
+        }
+    }
+}
+
+impl Copy for ParseSpan {}
+
+impl Eq for ParseSpan {
+    fn eq(*self, other: *Self) -> bool {
+        self.start_byte.* == other.start_byte.* and self.end_byte.* == other.end_byte.*
+    }
+}
+
+impl ParseSpan {
+    pub pure fn new(start_byte: usize, end_byte: usize) -> Self {
+        ParseSpan {
+            start_byte: start_byte,
+            end_byte: end_byte,
+        }
+    }
+
+    pub fn len(self) -> usize {
+        if self.end_byte >= self.start_byte {
+            self.end_byte - self.start_byte
+        } else {
+            0usize
+        }
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.start_byte >= self.end_byte
+    }
+}
+
+impl Debug for ParseSpan {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("ParseSpan { start_byte: ")!;
+        self.start_byte.as(Display).fmt(output)!;
+        output.write_str(", end_byte: ")!;
+        self.end_byte.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+{-
+    Opaque backtrack checkpoint capturing a `ParseCursor` byte offset.
+-}
+pub newtype CursorCheckpoint = usize;
+
+impl Clone for CursorCheckpoint {
+    fn clone(*self) -> Self {
+        self.*.as(usize).as(CursorCheckpoint)
+    }
+}
+
+impl Copy for CursorCheckpoint {}
+
+impl Eq for CursorCheckpoint {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as(usize) == other.*.as(usize)
+    }
+}
+
+impl CursorCheckpoint {
+    pub pure fn byte_offset(self) -> usize {
+        self.as(usize)
+    }
+}
+
+{-
+    Lightweight borrowing cursor over a UTF-8 input slice for prefix,
+    backtracking, and combinator parsers.
+-}
+pub struct ParseCursor {
+    input: str,
+    byte_offset: usize,
+}
+
+impl Clone for ParseCursor {
+    fn clone(*self) -> Self {
+        ParseCursor {
+            input: self.input.*,
+            byte_offset: self.byte_offset.*,
+        }
+    }
+}
+
+impl Copy for ParseCursor {}
+
+impl ParseCursor {
+    pub pure fn new(input: str) -> Self {
+        ParseCursor {
+            input: input,
+            byte_offset: 0usize,
+        }
+    }
+
+    pub fn source(*self) -> str {
+        self.input.*
+    }
+
+    pub fn offset(*self) -> usize {
+        self.byte_offset.*
+    }
+
+    pub fn checkpoint(*self) -> CursorCheckpoint {
+        self.byte_offset.*.as(CursorCheckpoint)
+    }
+
+    pub fn rewind(*self, mark: CursorCheckpoint) {
+        self.byte_offset.* = mark.as(usize);
+    }
+
+    pub fn advance_bytes(*self, delta: usize) {
+        self.byte_offset.* = self.byte_offset.* + delta;
+    }
+}
+
+{-
+    Operator associativity descriptor for Pratt and precedence-climbing parsers.
+-}
+pub enum Associativity {
+    left,
+    right,
+    non_associative,
+}
+
+impl Clone for Associativity {
+    fn clone(*self) -> Self {
+        self.* match {
+            .left => .left,
+            .right => .right,
+            .non_associative => .non_associative,
+        }
+    }
+}
+
+impl Copy for Associativity {}
+
+impl Eq for Associativity {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .left => other.* matches .left,
+            .right => other.* matches .right,
+            .non_associative => other.* matches .non_associative,
+        }
+    }
+}
+
+{-
+    Binding power and associativity specification for operator tables.
+-}
+pub struct PrecedenceLevel {
+    binding_power: u16,
+    associativity: Associativity,
+}
+
+impl Clone for PrecedenceLevel {
+    fn clone(*self) -> Self {
+        PrecedenceLevel {
+            binding_power: self.binding_power.*,
+            associativity: self.associativity.*,
+        }
+    }
+}
+
+impl Copy for PrecedenceLevel {}
+
+impl Eq for PrecedenceLevel {
+    fn eq(*self, other: *Self) -> bool {
+        self.binding_power.* == other.binding_power.*
+            and self.associativity.as(Eq).eq(other.associativity)
+    }
+}
+
+{-
+    Incremental progress status returned by chunked `StreamingParser` feeds.
+-}
+pub enum ParseStep {
+    needs_input,
+    progress,
+    finished,
+}
+
+impl Clone for ParseStep {
+    fn clone(*self) -> Self {
+        self.* match {
+            .needs_input => .needs_input,
+            .progress => .progress,
+            .finished => .finished,
+        }
+    }
+}
+
+impl Copy for ParseStep {}
+
+impl Eq for ParseStep {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .needs_input => other.* matches .needs_input,
+            .progress => other.* matches .progress,
+            .finished => other.* matches .finished,
+        }
+    }
+}
+
+{-
+    Structured syntax diagnostic emitted by error-recovering parsers without
+    forcing a concrete diagnostic allocator or renderer.
+-}
+pub struct ParseDiagnostic {
+    span: ParseSpan,
+    expected: str,
+    found: ?str,
+    code: ParseErr,
+}
+
+impl Clone for ParseDiagnostic {
+    fn clone(*self) -> Self {
+        ParseDiagnostic {
+            span: self.span.*,
+            expected: self.expected.*,
+            found: self.found.*,
+            code: self.code.*,
+        }
+    }
+}
+
+impl Copy for ParseDiagnostic {}

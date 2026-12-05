@@ -1,0 +1,19 @@
+use builtin.{Symbol, str, u8}
+use errors.CodecErr;
+use meta.List;
+
+{-
+    Comptime dual-phase text charset and wire encoding protocols.
+
+    Methods intentionally share the exact names of their runtime counterparts
+    and use `self` value-reference semantics with zero comptime pointers.
+-}
+pub pure comptime trait ComptimeTextCodec where charset: Symbol {
+    comptime fn decode_to_utf8(self, input: List<u8>) -> !CodecErr str;
+    comptime fn encode_from_utf8(self, input: str) -> !CodecErr List<u8>;
+}
+
+pub pure comptime trait ComptimeWireEncode where scheme: Symbol {
+    comptime fn encode_wire(self, input: List<u8>) -> !CodecErr str;
+    comptime fn decode_wire(self, input: str) -> !CodecErr List<u8>;
+}

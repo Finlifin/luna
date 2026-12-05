@@ -1,0 +1,14 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.database`.
+
+    Defines dialect-parameterized SQL value binding (`ToSql<dialect>`),
+    value decoding (`FromSql<dialect>`), row mapping (`FromRow<dialect>`),
+    connection/transaction protocols, and domain metadata attributes (`attrs`).
+-}
+pub use errors.SqlErr;
+pub use traits.{Connection, FromRow, FromSql, RowAccessor, SqlParamSink, ToSql, Transaction}
+pub use types.{IsolationLevel, SqlValueRef}
+
+pub mod attrs {
+    pub use .attrs_impl.{column, primary_key, skip, table}
+}

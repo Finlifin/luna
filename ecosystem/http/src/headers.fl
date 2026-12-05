@@ -1,0 +1,110 @@
+use builtin.{Type, bool, str, usize, void}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.string.String;
+
+{-
+    Allocator-parameterized HTTP header entry and header list containers.
+    Follows Flurry's runtime-dependent allocator paradigm with no hardcoded
+    global allocator references.
+-}
+pub struct HeaderEntry
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    name: String<.A = A, .allocator = allocator>,
+    value: String<.A = A, .allocator = allocator>,
+}
+
+impl HeaderEntry<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        name: String<.A = A, .allocator = alloc>,
+        value: String<.A = A, .allocator = alloc>,
+    ) -> Self {
+        HeaderEntry<.A = A, .allocator = alloc> { name: name, value: value }
+    }
+
+    pub fn from_strs(name: str, value: str) -> !AllocErr Self {
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        let owned_value = String<.A = A, .allocator = alloc>.from_str(value)!;
+        HeaderEntry<.A = A, .allocator = alloc> {
+            name: owned_name,
+            value: owned_value,
+        }
+    }
+
+    pub fn name(*self) -> *String<.A = A, .allocator = alloc> {
+        self.name
+    }
+
+    pub fn value(*self) -> *String<.A = A, .allocator = alloc> {
+        self.value
+    }
+}
+
+pub struct Headers
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    entries: Vec<
+        HeaderEntry<.A = A, .allocator = allocator>,
+        .A = A,
+        .allocator = allocator>,
+}
+
+impl Headers<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Headers<.A = A, .allocator = alloc> {
+            entries: Vec<
+                HeaderEntry<.A = A, .allocator = alloc>,
+                .A = A,
+                .allocator = alloc>
+                .new(),
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> !AllocErr Self {
+        let entries =
+            Vec<
+                HeaderEntry<.A = A, .allocator = alloc>,
+                .A = A,
+                .allocator = alloc>
+                .with_capacity(capacity)!;
+        Headers<.A = A, .allocator = alloc> { entries: entries }
+    }
+
+    pub fn len(*self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !AllocErr void {
+        self.entries.push(entry)
+    }
+
+    pub fn append_strs(*self, name: str, value: str) -> !AllocErr void {
+        let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value)!;
+        self.entries.push(entry)
+    }
+
+    pub fn clear(*self) {
+        self.entries.clear();
+    }
+}

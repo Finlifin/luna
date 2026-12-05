@@ -1,0 +1,19 @@
+use builtin.{Symbol, str, u8}
+use errors.{DeserializeErr, SerializeErr}
+use meta.List;
+
+{-
+    Comptime dual-phase serialization protocols.
+
+    Methods intentionally share the exact names of their runtime counterparts
+    (no `comptime_` prefix) and use Flurry's `self` value-reference semantics
+    with zero comptime pointers.
+-}
+pub pure comptime trait ComptimeSerialize where format: Symbol {
+    comptime fn serialize(self) -> !SerializeErr List<u8>;
+    comptime fn serialize_str(self) -> !SerializeErr str;
+}
+
+pub pure comptime trait ComptimeDeserialize where format: Symbol {
+    comptime fn deserialize(input: List<u8>) -> !DeserializeErr Self;
+}

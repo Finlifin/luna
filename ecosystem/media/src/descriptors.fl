@@ -1,0 +1,390 @@
+{-
+    Pure image, audio, channel-layout, and timestamp descriptor value types.
+    No codec state machines or container demuxers live in Tier 2.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.mem.checked_mul_usize;
+use builtin.{Clone, Copy, Eq, TryFrom, bool, i64, u16, u32, u64, usize}
+use color.{ColorSpaceDescriptor, PixelLayout}
+
+pub struct ImageDescriptor {
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    stride_bytes: usize,
+    color_space: ?ColorSpaceDescriptor = null,
+}
+
+impl ImageDescriptor {
+    pub pure fn pixel_count(self) -> u64 {
+        let w = self.width.as(u64);
+        let h = self.height.as(u64);
+        w * h
+    }
+
+    pub pure fn is_planar(self) -> bool {
+        self.layout.is_planar()
+    }
+
+    pub fn min_buffer_bytes(self) -> ?usize {
+        if self.layout.is_planar() {
+            let pixels = self.pixel_count();
+            let bpp = u64
+                .as(TryFrom<usize>)
+                .try_from(self.layout.bits_per_pixel()) match {
+                value! => value,
+                error _ => return null,
+            }
+            let total_bits = pixels * bpp;
+            let total_bytes = (total_bits + 7u64) / 8u64;
+            return usize.as(TryFrom<u64>).try_from(total_bytes) match {
+                value! => value,
+                error _ => null,
+            }
+        }
+        let h = self.height.as(usize);
+        checked_mul_usize(self.stride_bytes, h)
+    }
+}
+
+impl Clone for ImageDescriptor {
+    fn clone(*self) -> Self {
+        ImageDescriptor {
+            width: self.width.*,
+            height: self.height.*,
+            layout: self.layout.*,
+            stride_bytes: self.stride_bytes.*,
+            color_space: self.color_space.*,
+        }
+    }
+}
+
+impl Copy for ImageDescriptor {}
+
+impl Eq for ImageDescriptor {
+    fn eq(*self, other: *Self) -> bool {
+        if
+            self.width.* != other.width.*
+                or self.height.* != other.height.*
+                or not self.layout.as(Eq).eq(other.layout)
+                or self.stride_bytes.* != other.stride_bytes.*
+        {
+            return false;
+        }
+        (self.color_space.*, other.color_space.*) match {
+            (lhs?, rhs?) => lhs.ref.as(Eq).eq(rhs.ref),
+            (null, null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for ImageDescriptor {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("ImageDescriptor { width: ")!;
+        self.width.as(Display).fmt(output)!;
+        output.write_str(", height: ")!;
+        self.height.as(Display).fmt(output)!;
+        output.write_str(", layout: ")!;
+        self.layout.as(Debug).write_debug(output)!;
+        output.write_str(", stride_bytes: ")!;
+        self.stride_bytes.as(Display).fmt(output)!;
+        output.write_str(", color_space: ")!;
+        self.color_space.* match {
+            cs? => cs.ref.as(Debug).write_debug(output)!,
+            null => output.write_str("null")!,
+        }
+        output.write_str(" }")
+    }
+}
+
+pub enum AudioSampleFormat {
+    u8_unsigned,
+    i16_le,
+    i24_le,
+    i32_le,
+    f32_le,
+    f64_le,
+}
+
+impl AudioSampleFormat {
+    pub pure fn bytes_per_sample(self) -> usize {
+        self match {
+            .u8_unsigned => 1usize,
+            .i16_le => 2usize,
+            .i24_le => 3usize,
+            .i32_le => 4usize,
+            .f32_le => 4usize,
+            .f64_le => 8usize,
+        }
+    }
+
+    pub pure fn bits_per_sample(self) -> usize {
+        self.bytes_per_sample() * 8usize
+    }
+
+    pub pure fn is_floating(self) -> bool {
+        self match {
+            .f32_le => true,
+            .f64_le => true,
+            _ => false,
+        }
+    }
+}
+
+impl Clone for AudioSampleFormat {
+    fn clone(*self) -> Self {
+        self.* match {
+            .u8_unsigned => .u8_unsigned,
+            .i16_le => .i16_le,
+            .i24_le => .i24_le,
+            .i32_le => .i32_le,
+            .f32_le => .f32_le,
+            .f64_le => .f64_le,
+        }
+    }
+}
+
+impl Copy for AudioSampleFormat {}
+
+impl Eq for AudioSampleFormat {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.u8_unsigned, .u8_unsigned) => true,
+            (.i16_le, .i16_le) => true,
+            (.i24_le, .i24_le) => true,
+            (.i32_le, .i32_le) => true,
+            (.f32_le, .f32_le) => true,
+            (.f64_le, .f64_le) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for AudioSampleFormat {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .u8_unsigned => output.write_str("AudioSampleFormat.u8_unsigned"),
+            .i16_le => output.write_str("AudioSampleFormat.i16_le"),
+            .i24_le => output.write_str("AudioSampleFormat.i24_le"),
+            .i32_le => output.write_str("AudioSampleFormat.i32_le"),
+            .f32_le => output.write_str("AudioSampleFormat.f32_le"),
+            .f64_le => output.write_str("AudioSampleFormat.f64_le"),
+        }
+    }
+}
+
+pub enum ChannelLayout {
+    mono,
+    stereo,
+    surround_5_1,
+    surround_7_1,
+    custom(u16),
+}
+
+impl ChannelLayout {
+    pub pure fn channel_count(self) -> u16 {
+        self match {
+            .mono => 1u16,
+            .stereo => 2u16,
+            .surround_5_1 => 6u16,
+            .surround_7_1 => 8u16,
+            .custom(count) => count,
+        }
+    }
+}
+
+impl Clone for ChannelLayout {
+    fn clone(*self) -> Self {
+        self.* match {
+            .mono => .mono,
+            .stereo => .stereo,
+            .surround_5_1 => .surround_5_1,
+            .surround_7_1 => .surround_7_1,
+            .custom(n) => .custom(n),
+        }
+    }
+}
+
+impl Copy for ChannelLayout {}
+
+impl Eq for ChannelLayout {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.mono, .mono) => true,
+            (.stereo, .stereo) => true,
+            (.surround_5_1, .surround_5_1) => true,
+            (.surround_7_1, .surround_7_1) => true,
+            (.custom(lhs), .custom(rhs)) => lhs == rhs,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for ChannelLayout {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .mono => output.write_str("ChannelLayout.mono"),
+            .stereo => output.write_str("ChannelLayout.stereo"),
+            .surround_5_1 => output.write_str("ChannelLayout.surround_5_1"),
+            .surround_7_1 => output.write_str("ChannelLayout.surround_7_1"),
+            .custom(n) => {
+                output.write_str("ChannelLayout.custom(")!;
+                n.ref.as(Display).fmt(output)!;
+                output.write_str(")")
+            },
+        }
+    }
+}
+
+pub struct AudioDescriptor {
+    sample_rate_hz: u32,
+    channels: u16,
+    sample_format: AudioSampleFormat,
+    channel_layout: ?ChannelLayout = null,
+}
+
+impl AudioDescriptor {
+    pub fn bytes_per_frame(self) -> ?usize {
+        let ch = self.channels.as(usize);
+        checked_mul_usize(ch, self.sample_format.bytes_per_sample())
+    }
+
+    pub fn byte_rate(self) -> ?u64 {
+        let rate = self.sample_rate_hz.as(u64);
+        let ch = self.channels.as(u64);
+        let bps = u64
+            .as(TryFrom<usize>)
+            .try_from(self.sample_format.bytes_per_sample()) match {
+            value! => value,
+            error _ => return null,
+        }
+        rate * ch * bps
+    }
+}
+
+impl Clone for AudioDescriptor {
+    fn clone(*self) -> Self {
+        AudioDescriptor {
+            sample_rate_hz: self.sample_rate_hz.*,
+            channels: self.channels.*,
+            sample_format: self.sample_format.*,
+            channel_layout: self.channel_layout.*,
+        }
+    }
+}
+
+impl Copy for AudioDescriptor {}
+
+impl Eq for AudioDescriptor {
+    fn eq(*self, other: *Self) -> bool {
+        if
+            self.sample_rate_hz.* != other.sample_rate_hz.*
+                or self.channels.* != other.channels.*
+                or not self.sample_format.as(Eq).eq(other.sample_format)
+        {
+            return false;
+        }
+        (self.channel_layout.*, other.channel_layout.*) match {
+            (lhs?, rhs?) => lhs.ref.as(Eq).eq(rhs.ref),
+            (null, null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for AudioDescriptor {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("AudioDescriptor { sample_rate_hz: ")!;
+        self.sample_rate_hz.as(Display).fmt(output)!;
+        output.write_str(", channels: ")!;
+        self.channels.as(Display).fmt(output)!;
+        output.write_str(", sample_format: ")!;
+        self.sample_format.as(Debug).write_debug(output)!;
+        output.write_str(", channel_layout: ")!;
+        self.channel_layout.* match {
+            cl? => cl.ref.as(Debug).write_debug(output)!,
+            null => output.write_str("null")!,
+        }
+        output.write_str(" }")
+    }
+}
+
+pub struct FrameTimestamp {
+    pts_num: i64,
+    pts_den: u32,
+}
+
+impl Clone for FrameTimestamp {
+    fn clone(*self) -> Self {
+        FrameTimestamp {
+            pts_num: self.pts_num.*,
+            pts_den: self.pts_den.*,
+        }
+    }
+}
+
+impl Copy for FrameTimestamp {}
+
+impl Eq for FrameTimestamp {
+    fn eq(*self, other: *Self) -> bool {
+        self.pts_num.* == other.pts_num.* and self.pts_den.* == other.pts_den.*
+    }
+}
+
+impl Debug for FrameTimestamp {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("FrameTimestamp { pts_num: ")!;
+        self.pts_num.as(Display).fmt(output)!;
+        output.write_str(", pts_den: ")!;
+        self.pts_den.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+pub enum MediaKind {
+    image_media,
+    audio_media,
+    video_media,
+    subtitle_media,
+    container_media,
+}
+
+impl Clone for MediaKind {
+    fn clone(*self) -> Self {
+        self.* match {
+            .image_media => .image_media,
+            .audio_media => .audio_media,
+            .video_media => .video_media,
+            .subtitle_media => .subtitle_media,
+            .container_media => .container_media,
+        }
+    }
+}
+
+impl Copy for MediaKind {}
+
+impl Eq for MediaKind {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.image_media, .image_media) => true,
+            (.audio_media, .audio_media) => true,
+            (.video_media, .video_media) => true,
+            (.subtitle_media, .subtitle_media) => true,
+            (.container_media, .container_media) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for MediaKind {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .image_media => output.write_str("MediaKind.image_media"),
+            .audio_media => output.write_str("MediaKind.audio_media"),
+            .video_media => output.write_str("MediaKind.video_media"),
+            .subtitle_media => output.write_str("MediaKind.subtitle_media"),
+            .container_media => output.write_str("MediaKind.container_media"),
+        }
+    }
+}

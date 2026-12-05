@@ -1,0 +1,41 @@
+{-
+    Device-agnostic heterogeneous tensor storage and view protocols.
+
+    Per Flurry's final design, contiguous byte/dimension views use `builtin.Slice`
+    (with `*Slice<u8>` for mutable host transfer destinations); there is no
+    separate `MutSlice` type.
+-}
+use builtin.{Slice, Symbol, Type, bool, u8, usize, void}
+use errors.TensorErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout}
+use types.DeviceId;
+
+pub trait TensorStorage where device: Symbol {
+    assoc Buffer: Type;
+    assoc DType: Type;
+
+    fn device_id(*self) -> DeviceId;
+    fn allocate_storage(*self, elem_count: usize, elem_layout: Layout) -> !TensorErr Buffer;
+    fn copy_from_host(*self, dst: *Buffer, src: Slice<u8>) -> !TensorErr void;
+    fn copy_to_host(*self, src: *Buffer, dst: *Slice<u8>) -> !TensorErr void;
+    fn shape_dims(*self, buf: *Buffer) -> Slice<usize>;
+    fn byte_len(*self, buf: *Buffer) -> usize;
+}
+
+pub trait TensorView {
+    assoc Element: Type;
+
+    fn rank(*self) -> usize;
+    fn shape(*self) -> Slice<usize>;
+    fn strides(*self) -> Slice<usize>;
+    fn is_contiguous(*self) -> bool;
+}
+
+pub trait HostTensorAlloc {
+    fn to_host_vec(*self) -> ![TensorErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}

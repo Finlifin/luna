@@ -1,0 +1,49 @@
+use builtin.{Symbol, str}
+use meta.{List, Object}
+
+{-
+    Package manifest for the official Tier 2 `crypto` thin protocol package.
+    Defines keyed cryptographic primitive traits, constant-time/zeroize
+    security contracts, digest-bridged signing protocols, and the `csprng_fill`
+    effect; concrete cipher/MAC/KDF/signature engines belong in Tier 3.
+-}
+pub const NAME: str = "crypto";
+pub const NAMESPACE: str = "lang.flurry";
+pub const VERSION: str = "0.1.0";
+pub const TIER: Symbol = .tier2_protocol;
+pub const ENTRY: str = "src/lib.fl";
+
+pub const DEPENDENCIES: List<Object> =
+    [
+        {
+            name: "builtin",
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        {
+            name: "attrs",
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        {
+            name: "std",
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        {
+            name: "digest",
+            namespace: "lang.flurry",
+            tier: .tier2_protocol,
+            version: "0.1.0",
+        },
+    ];
+
+pub const MANIFEST: Object = {
+    name: NAME,
+    namespace: NAMESPACE,
+    version: VERSION,
+    tier: TIER,
+    entry: ENTRY,
+    implicit_prelude: false,
+    dependencies: DEPENDENCIES,
+}

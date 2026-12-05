@@ -1,0 +1,268 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Clone, Copy, Eq, Hash, Hasher, Ord, Order, Type, bool, str, u16, void}
+use errors.HttpErr;
+
+{-
+    Version-independent HTTP method, protocol version, and status code value types.
+-}
+pub enum Method {
+    get,
+    head,
+    post,
+    put,
+    delete,
+    connect,
+    options,
+    trace,
+    patch,
+    custom(str),
+}
+
+impl Method {
+    pub pure fn as_str(self) -> str {
+        self match {
+            .get => "GET",
+            .head => "HEAD",
+            .post => "POST",
+            .put => "PUT",
+            .delete => "DELETE",
+            .connect => "CONNECT",
+            .options => "OPTIONS",
+            .trace => "TRACE",
+            .patch => "PATCH",
+            .custom(name) => name,
+        }
+    }
+
+    pub pure fn is_safe(self) -> bool {
+        self match {
+            .get => true,
+            .head => true,
+            .options => true,
+            .trace => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn is_idempotent(self) -> bool {
+        self match {
+            .get => true,
+            .head => true,
+            .put => true,
+            .delete => true,
+            .options => true,
+            .trace => true,
+            _ => false,
+        }
+    }
+}
+
+impl Clone for Method {
+    fn clone(*self) -> Self {
+        self.* match {
+            .get => .get,
+            .head => .head,
+            .post => .post,
+            .put => .put,
+            .delete => .delete,
+            .connect => .connect,
+            .options => .options,
+            .trace => .trace,
+            .patch => .patch,
+            .custom(name) => .custom(name),
+        }
+    }
+}
+
+impl Copy for Method {}
+
+impl Eq for Method {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as_str().ref.as(Eq).eq(other.*.as_str().ref)
+    }
+}
+
+impl Debug for Method {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Method.")!;
+        output.write_str(self.*.as_str())
+    }
+}
+
+pub enum Version {
+    http_1_0,
+    http_1_1,
+    http_2,
+    http_3,
+}
+
+impl Version {
+    pub pure fn as_str(self) -> str {
+        self match {
+            .http_1_0 => "HTTP/1.0",
+            .http_1_1 => "HTTP/1.1",
+            .http_2 => "HTTP/2.0",
+            .http_3 => "HTTP/3.0",
+        }
+    }
+}
+
+impl Clone for Version {
+    fn clone(*self) -> Self {
+        self.* match {
+            .http_1_0 => .http_1_0,
+            .http_1_1 => .http_1_1,
+            .http_2 => .http_2,
+            .http_3 => .http_3,
+        }
+    }
+}
+
+impl Copy for Version {}
+
+impl Eq for Version {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .http_1_0 =>
+                other.* match {
+                    .http_1_0 => true,
+                    _ => false,
+                },
+            .http_1_1 =>
+                other.* match {
+                    .http_1_1 => true,
+                    _ => false,
+                },
+            .http_2 =>
+                other.* match {
+                    .http_2 => true,
+                    _ => false,
+                },
+            .http_3 =>
+                other.* match {
+                    .http_3 => true,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for Version {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .http_1_0 => output.write_str("Version.http_1_0"),
+            .http_1_1 => output.write_str("Version.http_1_1"),
+            .http_2 => output.write_str("Version.http_2"),
+            .http_3 => output.write_str("Version.http_3"),
+        }
+    }
+}
+
+pub newtype StatusCode = u16;
+
+impl StatusCode {
+    pub const CONTINUE: StatusCode = 100u16.as(StatusCode);
+    pub const OK: StatusCode = 200u16.as(StatusCode);
+    pub const CREATED: StatusCode = 201u16.as(StatusCode);
+    pub const ACCEPTED: StatusCode = 202u16.as(StatusCode);
+    pub const NO_CONTENT: StatusCode = 204u16.as(StatusCode);
+    pub const MOVED_PERMANENTLY: StatusCode = 301u16.as(StatusCode);
+    pub const FOUND: StatusCode = 302u16.as(StatusCode);
+    pub const NOT_MODIFIED: StatusCode = 304u16.as(StatusCode);
+    pub const BAD_REQUEST: StatusCode = 400u16.as(StatusCode);
+    pub const UNAUTHORIZED: StatusCode = 401u16.as(StatusCode);
+    pub const FORBIDDEN: StatusCode = 403u16.as(StatusCode);
+    pub const NOT_FOUND: StatusCode = 404u16.as(StatusCode);
+    pub const METHOD_NOT_ALLOWED: StatusCode = 405u16.as(StatusCode);
+    pub const CONFLICT: StatusCode = 409u16.as(StatusCode);
+    pub const PAYLOAD_TOO_LARGE: StatusCode = 413u16.as(StatusCode);
+    pub const TOO_MANY_REQUESTS: StatusCode = 429u16.as(StatusCode);
+    pub const INTERNAL_SERVER_ERROR: StatusCode = 500u16.as(StatusCode);
+    pub const BAD_GATEWAY: StatusCode = 502u16.as(StatusCode);
+    pub const SERVICE_UNAVAILABLE: StatusCode = 503u16.as(StatusCode);
+    pub const GATEWAY_TIMEOUT: StatusCode = 504u16.as(StatusCode);
+
+    pub pure fn from_u16(code: u16) -> !HttpErr StatusCode {
+        if code < 100u16 or code > 999u16 {
+            return error HttpErr.InvalidStatus;
+        }
+        code.as(StatusCode)
+    }
+
+    pub pure fn as_u16(self) -> u16 {
+        self.as(u16)
+    }
+
+    pub pure fn is_informational(self) -> bool {
+        let code = self.as(u16);
+        code >= 100u16 and code < 200u16
+    }
+
+    pub pure fn is_success(self) -> bool {
+        let code = self.as(u16);
+        code >= 200u16 and code < 300u16
+    }
+
+    pub pure fn is_redirection(self) -> bool {
+        let code = self.as(u16);
+        code >= 300u16 and code < 400u16
+    }
+
+    pub pure fn is_client_error(self) -> bool {
+        let code = self.as(u16);
+        code >= 400u16 and code < 500u16
+    }
+
+    pub pure fn is_server_error(self) -> bool {
+        let code = self.as(u16);
+        code >= 500u16 and code < 600u16
+    }
+}
+
+impl Clone for StatusCode {
+    fn clone(*self) -> Self {
+        self.*.as(u16).as(StatusCode)
+    }
+}
+
+impl Copy for StatusCode {}
+
+impl Eq for StatusCode {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.as(u16) == other.*.as(u16)
+    }
+}
+
+impl Ord for StatusCode {
+    fn cmp(*self, other: *Self) -> Order {
+        let left = self.*.as(u16);
+        let right = other.*.as(u16);
+        if left < right {
+            return .less;
+        }
+        if left > right {
+            return .greater;
+        }
+        .equal
+    }
+}
+
+impl Hash for StatusCode {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let raw = self.*.as(u16);
+        raw.ref.as(Hash).hash(state);
+    }
+}
+
+impl Debug for StatusCode {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("StatusCode(")!;
+        let raw = self.*.as(u16);
+        raw.ref.as(Display).fmt(output)!;
+        output.write_byte(41)
+    }
+}

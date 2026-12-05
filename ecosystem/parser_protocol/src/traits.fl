@@ -1,0 +1,78 @@
+use builtin.{Slice, Symbol, Type, bool, emit_item, str, u8, void}
+use errors.ParseErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use types.{ParseCursor, ParseDiagnostic, ParseSpan, ParseStep}
+
+{-
+    Lookahead and backtracking token stream protocol consumed by Tier 3 parsers.
+-}
+pub trait TokenSource {
+    assoc Token: Type;
+    assoc Checkpoint: Type;
+
+    fn peek(*self) -> ?Token;
+    fn bump(*self) -> ?Token;
+    fn checkpoint(*self) -> Checkpoint;
+    fn rewind(*self, mark: Checkpoint);
+    fn current_span(*self) -> ParseSpan;
+}
+
+{-
+    Core grammar-parameterized runtime parser protocol (e.g. `.peg`, `.ll1`,
+    `.pratt`, `.lr1`). Supports both prefix parsing over a borrowed cursor and
+    complete-input parsing.
+-}
+pub trait Parser where grammar: Symbol {
+    assoc Output: Type;
+
+    fn parse_prefix(*self, cursor: *ParseCursor) -> !ParseErr Output;
+    fn parse_all(*self, input: str) -> !ParseErr Output;
+}
+
+{-
+    Allocator-parameterized parser protocol for AST and syntax-tree builders
+    that allocate nodes using the caller's runtime-dependent allocator.
+-}
+pub trait AllocParser where grammar: Symbol {
+    assoc Output: Type;
+
+    fn parse_prefix_with(*self, cursor: *ParseCursor) -> ![ParseErr, AllocErr] Output
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn parse_all_with(*self, input: str) -> ![ParseErr, AllocErr] Output
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Incremental chunk-driven parser protocol for streaming byte sources
+    (network frames, large documents) without buffering entire inputs.
+-}
+pub trait StreamingParser where grammar: Symbol {
+    assoc ParserState: Type;
+    assoc Output: Type;
+
+    fn begin_parse(*self) -> !ParseErr ParserState;
+    fn feed_chunk(
+        *self,
+        state: *ParserState,
+        chunk: Slice<u8>,
+        is_eof: bool,
+    ) -> !ParseErr ParseStep;
+    fn finish_parse(*self, state: ParserState) -> !ParseErr Output;
+}
+
+{-
+    Error-recovering parser protocol that streams diagnostics via push-based
+    `emit_item` while optionally producing a partial syntax result.
+-}
+pub trait ErrorRecoveringParser where grammar: Symbol {
+    assoc Output: Type;
+
+    inline fn parse_recovering(*self, input: str) -> #emit_item<ParseDiagnostic> ?Output;
+}

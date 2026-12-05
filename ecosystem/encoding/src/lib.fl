@@ -1,0 +1,12 @@
+{-
+    `lang.flurry.encoding` — Official Tier 2 thin protocol package for
+    non-UTF-8 text charset transcoding and binary-to-text wire encoding.
+-}
+pub use comptime_traits.{ComptimeTextCodec, ComptimeWireEncode}
+pub use descriptors.{CharsetInfo, PaddingMode, UnmappablePolicy}
+pub use errors.CodecErr;
+pub use traits.{TextCodec, WireEncode}
+
+pub mod attrs {
+    pub use .attrs_impl.{charset, padding, unmappable, wire_scheme}
+}

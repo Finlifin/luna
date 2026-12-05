@@ -1,0 +1,42 @@
+use builtin.fmt.ByteWriter;
+use builtin.{Symbol, Tuple, bool, i128, i32, i64, str, u8, void}
+use errors.DateTimeErr;
+use types.{CivilDate, CivilTime, UtcOffset, Weekday}
+
+{-
+    Calendar-system-parameterized date arithmetic protocol
+    (e.g. `.gregorian`, `.iso8601`, `.chinese_lunar`).
+-}
+pub trait Calendar where system: Symbol {
+    fn to_epoch_days(*self, date: CivilDate) -> !DateTimeErr i64;
+    fn from_epoch_days(*self, epoch_days: i64) -> !DateTimeErr CivilDate;
+    fn days_in_month(*self, year: i32, month: u8) -> !DateTimeErr u8;
+    fn is_leap_year(*self, year: i32) -> bool;
+    fn weekday_of(*self, date: CivilDate) -> !DateTimeErr Weekday;
+}
+
+{-
+    Time-zone rule resolution protocol. Concrete IANA `tzdata` or POSIX TZ
+    databases live in Tier 3 packages implementing this trait.
+-}
+pub trait TimeZone {
+    fn zone_name(*self) -> str;
+    fn offset_at_utc(*self, utc_epoch_nanos: i128) -> !DateTimeErr UtcOffset;
+    fn resolve_local(*self, date: CivilDate, time: CivilTime) -> !DateTimeErr i128;
+}
+
+{-
+    Format-parameterized timestamp serializer and parser protocol
+    (e.g. `.rfc3339`, `.rfc2822`, `.iso8601`). Writes formatted output into any
+    `ByteWriter` without requiring heap allocation.
+-}
+pub trait DateTimeFormat where fmt: Symbol {
+    fn format_timestamp(
+        *self,
+        utc_epoch_nanos: i128,
+        offset: UtcOffset,
+        out: *W,
+    ) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+
+    fn parse_timestamp(*self, input: str) -> !DateTimeErr Tuple<i128, UtcOffset>;
+}

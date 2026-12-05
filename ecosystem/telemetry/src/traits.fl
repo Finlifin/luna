@@ -1,0 +1,25 @@
+use builtin.str;
+use types.FieldScalar;
+
+{-
+    Zero-allocation structured field emission traits and the single-phase
+    comptime scalar summary trait `ComptimeLogScalar`.
+
+    `ComptimeLogScalar` strictly follows Flurry's comptime value-reference
+    semantics (`self`, never `*self`, `.ref`, or `.*`).
+-}
+pub trait LogFieldSink {
+    fn emit_field(*self, key: str, value: FieldScalar);
+}
+
+pub trait LogValue {
+    fn emit_log_value(*self, key: str, sink: *S) where S :- LogFieldSink;
+}
+
+pub trait StructuredField {
+    fn record_fields(*self, sink: *S) where S :- LogFieldSink;
+}
+
+pub pure comptime trait ComptimeLogScalar {
+    comptime fn to_log_scalar(self) -> FieldScalar;
+}

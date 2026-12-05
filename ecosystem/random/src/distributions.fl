@@ -1,0 +1,68 @@
+use builtin.{Clone, Copy, Eq, Ord, Order, bool}
+use errors.RngErr;
+use traits.RngCore;
+
+{-
+    Generic probability distribution protocol sampling values of `T` from any
+    `RngCore` engine.
+-}
+pub trait Distribution where T {
+    fn sample(*self, rng: *R) -> T where R :- RngCore;
+}
+
+{-
+    Half-open uniform range descriptor `[low, high_exclusive)`.
+    Pure value descriptor only; sampling implementations for numeric domains
+    live in Tier 3 packages implementing `Distribution<T>`.
+-}
+pub struct Uniform where T {
+    low: T,
+    high_exclusive: T,
+}
+
+impl Uniform<T> where T {
+    pub pure fn new_unchecked(low: T, high_exclusive: T) -> Self {
+        Uniform<T> {
+            low: low,
+            high_exclusive: high_exclusive,
+        }
+    }
+
+    pub fn low(*self) -> *T {
+        self.low
+    }
+
+    pub fn high_exclusive(*self) -> *T {
+        self.high_exclusive
+    }
+}
+
+impl Uniform<T> where T :- Ord {
+    pub fn new(low: T, high_exclusive: T) -> !RngErr Self {
+        let ordering = low.ref.as(Ord).cmp(high_exclusive.ref);
+        if not (ordering matches Order.less) {
+            return error RngErr.InvalidRange;
+        }
+        Uniform<T> {
+            low: low,
+            high_exclusive: high_exclusive,
+        }
+    }
+}
+
+impl Clone for Uniform<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        Uniform<T> {
+            low: self.low.as(Clone).clone(),
+            high_exclusive: self.high_exclusive.as(Clone).clone(),
+        }
+    }
+}
+
+impl Copy for Uniform<T> where T :- Copy {}
+
+impl Eq for Uniform<T> where T :- Eq {
+    fn eq(*self, other: *Self) -> bool {
+        self.low.as(Eq).eq(other.low) and self.high_exclusive.as(Eq).eq(other.high_exclusive)
+    }
+}

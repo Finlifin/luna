@@ -1,0 +1,44 @@
+{-
+    Parameterized color space, direct conversion, gamut mapping, and
+    compile-time dual-phase color space protocols.
+
+    Canonical space symbols include `.srgb`, `.linear_srgb`, `.oklch`,
+    `.oklab`, `.display_p3`, `.bt2020`, and `.aces_cg`.
+-}
+use builtin.{Array, Symbol, f32, usize}
+use errors.ColorErr;
+use layout.ColorSpaceDescriptor;
+
+pub trait ColorSpace where space: Symbol {
+    assoc CHANNELS: usize;
+
+    fn to_linear_xyz(*self, channels: Array<f32, CHANNELS>) -> Array<f32, 3usize>;
+    fn from_linear_xyz(*self, xyz: Array<f32, 3usize>) -> !ColorErr Array<f32, CHANNELS>;
+    fn descriptor(*self) -> ColorSpaceDescriptor;
+}
+
+pub trait GamutMap where strategy: Symbol {
+    fn map_into_gamut(*self, channels: Array<f32, N>) -> Array<f32, N> where N: usize;
+}
+
+pub trait ColorConvert where from_space: Symbol, to_space: Symbol {
+    assoc IN_CHANNELS: usize;
+    assoc OUT_CHANNELS: usize;
+
+    fn convert_channels(
+        *self,
+        input: Array<f32, IN_CHANNELS>,
+    ) -> !ColorErr Array<f32, OUT_CHANNELS>;
+}
+
+{-
+    Compile-time dual-phase color space protocol using `self` value-reference
+    semantics (no `*self`, `.ref`, or `.*`) and identical method names.
+-}
+pub pure comptime trait ComptimeColorSpace where space: Symbol {
+    assoc CHANNELS: usize;
+
+    comptime fn to_linear_xyz(self, channels: Array<f32, CHANNELS>) -> Array<f32, 3usize>;
+    comptime fn from_linear_xyz(self, xyz: Array<f32, 3usize>) -> !ColorErr Array<f32, CHANNELS>;
+    comptime fn descriptor(self) -> ColorSpaceDescriptor;
+}

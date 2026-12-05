@@ -1,0 +1,49 @@
+use builtin.{Slice, Symbol, Type, str, u64, usize, void}
+use errors.SqlErr;
+use std.mem.AllocErr;
+use types.{IsolationLevel, SqlValueRef}
+
+{-
+    Dialect-parameterized SQL binding, decoding, row mapping, connection,
+    and transaction protocols.
+
+    Open `Symbol` dialect tags (e.g. `.postgres`, `.sqlite`, `.mysql`) isolate
+    driver instances without registering default derivation strategies in Tier 2.
+    Allocator-bearing row targets (such as structs containing `String<.A, .allocator>`)
+    carry their own runtime-dependent allocator environment directly in `Self`.
+-}
+pub trait SqlParamSink {
+    fn push_param(*self, value: SqlValueRef) -> !SqlErr void;
+}
+
+pub trait RowAccessor {
+    fn column_count(*self) -> usize;
+    fn column_index(*self, name: str) -> ?usize;
+    fn column_value(*self, index: usize) -> !SqlErr SqlValueRef;
+}
+
+pub trait ToSql where dialect: Symbol {
+    fn to_sql(*self, sink: *S) -> !SqlErr void where S :- SqlParamSink;
+}
+
+pub trait FromSql where dialect: Symbol {
+    fn from_sql(value: SqlValueRef) -> ![SqlErr, AllocErr] Self;
+}
+
+pub trait FromRow where dialect: Symbol {
+    fn from_row(row: *R) -> ![SqlErr, AllocErr] Self where R :- RowAccessor;
+}
+
+pub trait Transaction {
+    fn commit(self) -> !SqlErr void;
+    fn rollback(self) -> !SqlErr void;
+}
+
+pub trait Connection where dialect: Symbol {
+    assoc Tx: Type;
+    assoc RowIter: Type;
+
+    fn execute(*self, sql: str, params: Slice<dyn ToSql<dialect>>) -> !SqlErr u64;
+    fn query(*self, sql: str, params: Slice<dyn ToSql<dialect>>) -> !SqlErr RowIter;
+    fn begin_tx(*self, isolation: IsolationLevel) -> !SqlErr Tx;
+}

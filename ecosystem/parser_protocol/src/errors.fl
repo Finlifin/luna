@@ -1,0 +1,64 @@
+use builtin.bool;
+use builtin.fmt.{ByteWriter, Debug}
+
+{-
+    Failure categories shared across cursor-based, streaming, combinator,
+    Pratt, PEG, and compile-time grammar parser protocols.
+-}
+pub enum ParseErr {
+    UnexpectedToken,
+    UnexpectedEof,
+    BacktrackLimitExceeded,
+    RecursionLimitExceeded,
+    AmbiguousGrammar,
+    InvalidSyntax,
+    InvalidGrammarSpec,
+    AllocFailed,
+}
+
+impl Clone for ParseErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .UnexpectedToken => .UnexpectedToken,
+            .UnexpectedEof => .UnexpectedEof,
+            .BacktrackLimitExceeded => .BacktrackLimitExceeded,
+            .RecursionLimitExceeded => .RecursionLimitExceeded,
+            .AmbiguousGrammar => .AmbiguousGrammar,
+            .InvalidSyntax => .InvalidSyntax,
+            .InvalidGrammarSpec => .InvalidGrammarSpec,
+            .AllocFailed => .AllocFailed,
+        }
+    }
+}
+
+impl Copy for ParseErr {}
+
+impl Eq for ParseErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .UnexpectedToken => other.* matches .UnexpectedToken,
+            .UnexpectedEof => other.* matches .UnexpectedEof,
+            .BacktrackLimitExceeded => other.* matches .BacktrackLimitExceeded,
+            .RecursionLimitExceeded => other.* matches .RecursionLimitExceeded,
+            .AmbiguousGrammar => other.* matches .AmbiguousGrammar,
+            .InvalidSyntax => other.* matches .InvalidSyntax,
+            .InvalidGrammarSpec => other.* matches .InvalidGrammarSpec,
+            .AllocFailed => other.* matches .AllocFailed,
+        }
+    }
+}
+
+impl Debug for ParseErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnexpectedToken => output.write_str("ParseErr.UnexpectedToken"),
+            .UnexpectedEof => output.write_str("ParseErr.UnexpectedEof"),
+            .BacktrackLimitExceeded => output.write_str("ParseErr.BacktrackLimitExceeded"),
+            .RecursionLimitExceeded => output.write_str("ParseErr.RecursionLimitExceeded"),
+            .AmbiguousGrammar => output.write_str("ParseErr.AmbiguousGrammar"),
+            .InvalidSyntax => output.write_str("ParseErr.InvalidSyntax"),
+            .InvalidGrammarSpec => output.write_str("ParseErr.InvalidGrammarSpec"),
+            .AllocFailed => output.write_str("ParseErr.AllocFailed"),
+        }
+    }
+}

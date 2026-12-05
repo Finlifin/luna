@@ -1,0 +1,20 @@
+use builtin.str;
+use meta.Object;
+
+{-
+    Domain metadata attribute constructors for `database` row/table mapping.
+    Uses plain domain-prefixed keys (`database_*`) and avoids compiler-reserved
+    internal attribute keys.
+-}
+pub pure comptime fn column(name: str) -> Object {
+    let metadata = { database_column: name }
+    metadata
+}
+
+pub pure comptime fn table(name: str) -> Object {
+    let metadata = { database_table: name }
+    metadata
+}
+
+pub const primary_key: Object = { database_primary_key: true }
+pub const skip: Object = { database_skip: true }

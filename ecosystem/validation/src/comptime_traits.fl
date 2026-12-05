@@ -1,0 +1,12 @@
+use builtin.{Symbol, void}
+use errors.ValidationErr;
+
+{-
+    Comptime dual-phase validation protocol.
+
+    Methods intentionally share the exact name of their runtime counterpart
+    and use `self` value-reference semantics with zero comptime pointers.
+-}
+pub pure comptime trait ComptimeValidate where profile: Symbol {
+    comptime fn validate(self) -> !ValidationErr void;
+}

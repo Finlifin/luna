@@ -1,0 +1,345 @@
+{-
+    Pure tensor metadata descriptors, data type tags, memory order enums,
+    runtime-dependent allocator TensorLayout descriptor, and pure comptime
+    static shape broadcasting utilities.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Clone, Copy, Eq, Integer, Slice, Symbol, Type, bool, u32, usize}
+use errors.TensorErr;
+use meta.List;
+use std.collections.Vec;
+use std.mem.{Allocator, DefaultAllocator}
+
+pub enum DTypeTag {
+    bool_dt,
+    i8_dt,
+    i16_dt,
+    i32_dt,
+    i64_dt,
+    u8_dt,
+    u16_dt,
+    u32_dt,
+    u64_dt,
+    f16_dt,
+    bf16_dt,
+    f32_dt,
+    f64_dt,
+}
+
+impl DTypeTag {
+    pub pure fn byte_width(self) -> usize {
+        self match {
+            .bool_dt => 1usize,
+            .i8_dt => 1usize,
+            .u8_dt => 1usize,
+            .i16_dt => 2usize,
+            .u16_dt => 2usize,
+            .f16_dt => 2usize,
+            .bf16_dt => 2usize,
+            .i32_dt => 4usize,
+            .u32_dt => 4usize,
+            .f32_dt => 4usize,
+            .i64_dt => 8usize,
+            .u64_dt => 8usize,
+            .f64_dt => 8usize,
+        }
+    }
+
+    pub pure fn is_floating(self) -> bool {
+        self match {
+            .f16_dt => true,
+            .bf16_dt => true,
+            .f32_dt => true,
+            .f64_dt => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn is_integer(self) -> bool {
+        self match {
+            .i8_dt => true,
+            .i16_dt => true,
+            .i32_dt => true,
+            .i64_dt => true,
+            .u8_dt => true,
+            .u16_dt => true,
+            .u32_dt => true,
+            .u64_dt => true,
+            _ => false,
+        }
+    }
+}
+
+impl Clone for DTypeTag {
+    fn clone(*self) -> Self {
+        self.* match {
+            .bool_dt => .bool_dt,
+            .i8_dt => .i8_dt,
+            .i16_dt => .i16_dt,
+            .i32_dt => .i32_dt,
+            .i64_dt => .i64_dt,
+            .u8_dt => .u8_dt,
+            .u16_dt => .u16_dt,
+            .u32_dt => .u32_dt,
+            .u64_dt => .u64_dt,
+            .f16_dt => .f16_dt,
+            .bf16_dt => .bf16_dt,
+            .f32_dt => .f32_dt,
+            .f64_dt => .f64_dt,
+        }
+    }
+}
+
+impl Copy for DTypeTag {}
+
+impl Eq for DTypeTag {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.bool_dt, .bool_dt) => true,
+            (.i8_dt, .i8_dt) => true,
+            (.i16_dt, .i16_dt) => true,
+            (.i32_dt, .i32_dt) => true,
+            (.i64_dt, .i64_dt) => true,
+            (.u8_dt, .u8_dt) => true,
+            (.u16_dt, .u16_dt) => true,
+            (.u32_dt, .u32_dt) => true,
+            (.u64_dt, .u64_dt) => true,
+            (.f16_dt, .f16_dt) => true,
+            (.bf16_dt, .bf16_dt) => true,
+            (.f32_dt, .f32_dt) => true,
+            (.f64_dt, .f64_dt) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for DTypeTag {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .bool_dt => output.write_str("DTypeTag.bool_dt"),
+            .i8_dt => output.write_str("DTypeTag.i8_dt"),
+            .i16_dt => output.write_str("DTypeTag.i16_dt"),
+            .i32_dt => output.write_str("DTypeTag.i32_dt"),
+            .i64_dt => output.write_str("DTypeTag.i64_dt"),
+            .u8_dt => output.write_str("DTypeTag.u8_dt"),
+            .u16_dt => output.write_str("DTypeTag.u16_dt"),
+            .u32_dt => output.write_str("DTypeTag.u32_dt"),
+            .u64_dt => output.write_str("DTypeTag.u64_dt"),
+            .f16_dt => output.write_str("DTypeTag.f16_dt"),
+            .bf16_dt => output.write_str("DTypeTag.bf16_dt"),
+            .f32_dt => output.write_str("DTypeTag.f32_dt"),
+            .f64_dt => output.write_str("DTypeTag.f64_dt"),
+        }
+    }
+}
+
+pub enum MemoryOrder {
+    row_major,
+    col_major,
+    strided,
+}
+
+impl Clone for MemoryOrder {
+    fn clone(*self) -> Self {
+        self.* match {
+            .row_major => .row_major,
+            .col_major => .col_major,
+            .strided => .strided,
+        }
+    }
+}
+
+impl Copy for MemoryOrder {}
+
+impl Eq for MemoryOrder {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.row_major, .row_major) => true,
+            (.col_major, .col_major) => true,
+            (.strided, .strided) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for MemoryOrder {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .row_major => output.write_str("MemoryOrder.row_major"),
+            .col_major => output.write_str("MemoryOrder.col_major"),
+            .strided => output.write_str("MemoryOrder.strided"),
+        }
+    }
+}
+
+pub struct DeviceId {
+    backend: Symbol,
+    ordinal: u32,
+}
+
+impl DeviceId {
+    pub pure fn new(backend: Symbol, ordinal: u32) -> DeviceId {
+        DeviceId {
+            backend: backend,
+            ordinal: ordinal,
+        }
+    }
+
+    pub pure fn backend(self) -> Symbol {
+        self.backend
+    }
+
+    pub pure fn ordinal(self) -> u32 {
+        self.ordinal
+    }
+}
+
+impl Clone for DeviceId {
+    fn clone(*self) -> Self {
+        DeviceId {
+            backend: self.backend.*,
+            ordinal: self.ordinal.*,
+        }
+    }
+}
+
+impl Copy for DeviceId {}
+
+impl Eq for DeviceId {
+    fn eq(*self, other: *Self) -> bool {
+        self.backend.as(Eq).eq(other.backend) and self.ordinal.* == other.ordinal.*
+    }
+}
+
+impl Debug for DeviceId {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("DeviceId { backend: ")!;
+        self.backend.as(Debug).write_debug(output)!;
+        output.write_str(", ordinal: ")!;
+        self.ordinal.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+{-
+    Runtime tensor layout descriptor carrying shape and stride metadata through
+    Flurry's runtime-dependent allocator clause (zero storage overhead for the
+    default global allocator).
+-}
+pub struct TensorLayout
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+{
+    dtype: DTypeTag,
+    order: MemoryOrder,
+    shape: Vec<usize, .A = A, .allocator = allocator>,
+    strides: Vec<usize, .A = A, .allocator = allocator>,
+    byte_offset: usize,
+}
+
+impl TensorLayout<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn rank(*self) -> usize {
+        self.shape.len()
+    }
+
+    pub fn dtype(*self) -> DTypeTag {
+        self.dtype.*
+    }
+
+    pub fn order(*self) -> MemoryOrder {
+        self.order.*
+    }
+
+    pub fn byte_offset(*self) -> usize {
+        self.byte_offset.*
+    }
+
+    pub fn shape_slice(*self) -> Slice<usize> {
+        self.shape.as_slice()
+    }
+
+    pub fn strides_slice(*self) -> Slice<usize> {
+        self.strides.as_slice()
+    }
+}
+
+{-
+    Compile-time static shape broadcasting rules aligned with
+    docs/comptime/static-shaped-tensors.md. Dimensions are aligned right-to-left:
+    equal dimensions pair, a dimension of 1 broadcasts to the peer dimension,
+    and missing leading dimensions act as 1.
+-}
+pub pure comptime fn is_broadcastable(lhs: List<Integer>, rhs: List<Integer>) -> bool {
+    let lhs_len = lhs.length();
+    let rhs_len = rhs.length();
+    let rank = if lhs_len >= rhs_len { lhs_len } else { rhs_len }
+    var idx: Integer = 0;
+    while idx < rank {
+        let lhs_pos = lhs_len - 1 - idx;
+        let rhs_pos = rhs_len - 1 - idx;
+        let x = if lhs_pos >= 0 { lhs[lhs_pos] } else { 1 }
+        let y = if rhs_pos >= 0 { rhs[rhs_pos] } else { 1 }
+        if x <= 0 or y <= 0 {
+            return false;
+        }
+        if x != y and x != 1 and y != 1 {
+            return false;
+        }
+        idx = idx + 1;
+    }
+    true
+}
+
+pub pure comptime fn broadcast_shape(
+    lhs: List<Integer>,
+    rhs: List<Integer>,
+) -> !TensorErr List<Integer> {
+    let lhs_len = lhs.length();
+    let rhs_len = rhs.length();
+    let rank = if lhs_len >= rhs_len { lhs_len } else { rhs_len }
+    var out: List<Integer> = [];
+    var idx: Integer = 0;
+    while idx < rank {
+        let lhs_pad = rank - lhs_len;
+        let rhs_pad = rank - rhs_len;
+        let x = if idx < lhs_pad { 1 } else { lhs[idx - lhs_pad] }
+        let y = if idx < rhs_pad { 1 } else { rhs[idx - rhs_pad] }
+        if x <= 0 or y <= 0 {
+            return error TensorErr.BroadcastFailed;
+        }
+        let dim = if x == y {
+            x
+        } else if x == 1 {
+            y
+        } else if y == 1 {
+            x
+        } else {
+            return error TensorErr.BroadcastFailed;
+        }
+        out = out.concat([dim]);
+        idx = idx + 1;
+    }
+    out
+}
+
+pub pure comptime fn shape_element_count(shape: List<Integer>) -> !TensorErr Integer {
+    let rank = shape.length();
+    var total: Integer = 1;
+    var idx: Integer = 0;
+    while idx < rank {
+        let dim = shape[idx];
+        if dim <= 0 {
+            return error TensorErr.ShapeMismatch;
+        }
+        total = total * dim;
+        idx = idx + 1;
+    }
+    total
+}

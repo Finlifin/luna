@@ -1,0 +1,23 @@
+{-
+    Official Tier 2 `cli` thin protocol package (`lang.flurry`).
+
+    Exports style-parameterized CLI argument deserialization traits
+    (`FromArgs`, `ArgValue`), pure `ArgDescriptor` metadata, `CliErr`, and
+    domain-prefixed attribute constructors under `cli.attrs`.
+-}
+pub use descriptors.ArgDescriptor;
+pub use errors.CliErr;
+pub use traits.{ArgValue, FromArgs}
+
+pub mod attrs {
+    pub use .attrs_impl.{
+        env_fallback,
+        help,
+        long,
+        positional,
+        required,
+        short,
+        subcommand,
+        value_name,
+    }
+}

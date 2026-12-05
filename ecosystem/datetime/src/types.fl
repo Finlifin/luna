@@ -1,0 +1,251 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Clone, Copy, Eq, bool, i32, u32, u8, void}
+use errors.DateTimeErr;
+
+{-
+    Days of the seven-day week (`snake_case` ordinary enum variants).
+-}
+pub enum Weekday {
+    monday,
+    tuesday,
+    wednesday,
+    thursday,
+    friday,
+    saturday,
+    sunday,
+}
+
+impl Weekday {
+    pub pure fn day_number_from_monday(self) -> u8 {
+        self match {
+            .monday => 1u8,
+            .tuesday => 2u8,
+            .wednesday => 3u8,
+            .thursday => 4u8,
+            .friday => 5u8,
+            .saturday => 6u8,
+            .sunday => 7u8,
+        }
+    }
+
+    pub pure fn is_weekend(self) -> bool {
+        self match {
+            .saturday => true,
+            .sunday => true,
+            _ => false,
+        }
+    }
+}
+
+impl Clone for Weekday {
+    fn clone(*self) -> Self {
+        self.* match {
+            .monday => .monday,
+            .tuesday => .tuesday,
+            .wednesday => .wednesday,
+            .thursday => .thursday,
+            .friday => .friday,
+            .saturday => .saturday,
+            .sunday => .sunday,
+        }
+    }
+}
+
+impl Copy for Weekday {}
+
+impl Eq for Weekday {
+    fn eq(*self, other: *Self) -> bool {
+        self.*.day_number_from_monday() == other.*.day_number_from_monday()
+    }
+}
+
+impl Debug for Weekday {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .monday => output.write_str("Weekday.monday"),
+            .tuesday => output.write_str("Weekday.tuesday"),
+            .wednesday => output.write_str("Weekday.wednesday"),
+            .thursday => output.write_str("Weekday.thursday"),
+            .friday => output.write_str("Weekday.friday"),
+            .saturday => output.write_str("Weekday.saturday"),
+            .sunday => output.write_str("Weekday.sunday"),
+        }
+    }
+}
+
+{-
+    Calendar-system-agnostic civil date value descriptor.
+    Validation and epoch conversion are delegated to `Calendar<system>`.
+-}
+pub struct CivilDate {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+impl CivilDate {
+    pub pure fn year(self) -> i32 {
+        self.year
+    }
+
+    pub pure fn month(self) -> u8 {
+        self.month
+    }
+
+    pub pure fn day(self) -> u8 {
+        self.day
+    }
+}
+
+impl Clone for CivilDate {
+    fn clone(*self) -> Self {
+        CivilDate {
+            year: self.year.*,
+            month: self.month.*,
+            day: self.day.*,
+        }
+    }
+}
+
+impl Copy for CivilDate {}
+
+impl Eq for CivilDate {
+    fn eq(*self, other: *Self) -> bool {
+        self.year.* == other.year.* and self.month.* == other.month.* and self.day.* == other.day.*
+    }
+}
+
+impl Debug for CivilDate {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("CivilDate { year: ")!;
+        self.year.as(Display).fmt(output)!;
+        output.write_str(", month: ")!;
+        self.month.as(Display).fmt(output)!;
+        output.write_str(", day: ")!;
+        self.day.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+{-
+    Wall-clock civil time-of-day value descriptor (hour, minute, second,
+    nanosecond) independent of timezone or calendar system.
+-}
+pub struct CivilTime {
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanosecond: u32,
+}
+
+impl CivilTime {
+    pub const MIDNIGHT: CivilTime = CivilTime {
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+        nanosecond: 0u32,
+    }
+
+    pub pure fn hour(self) -> u8 {
+        self.hour
+    }
+
+    pub pure fn minute(self) -> u8 {
+        self.minute
+    }
+
+    pub pure fn second(self) -> u8 {
+        self.second
+    }
+
+    pub pure fn nanosecond(self) -> u32 {
+        self.nanosecond
+    }
+}
+
+impl Clone for CivilTime {
+    fn clone(*self) -> Self {
+        CivilTime {
+            hour: self.hour.*,
+            minute: self.minute.*,
+            second: self.second.*,
+            nanosecond: self.nanosecond.*,
+        }
+    }
+}
+
+impl Copy for CivilTime {}
+
+impl Eq for CivilTime {
+    fn eq(*self, other: *Self) -> bool {
+        self.hour.* == other.hour.*
+            and self.minute.* == other.minute.*
+            and self.second.* == other.second.*
+            and self.nanosecond.* == other.nanosecond.*
+    }
+}
+
+impl Debug for CivilTime {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("CivilTime { hour: ")!;
+        self.hour.as(Display).fmt(output)!;
+        output.write_str(", minute: ")!;
+        self.minute.as(Display).fmt(output)!;
+        output.write_str(", second: ")!;
+        self.second.as(Display).fmt(output)!;
+        output.write_str(", nanosecond: ")!;
+        self.nanosecond.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+{-
+    Fixed signed offset east of UTC in whole seconds (positive east, negative
+    west).
+-}
+pub struct UtcOffset {
+    total_seconds: i32,
+}
+
+impl UtcOffset {
+    pub const UTC: UtcOffset = UtcOffset { total_seconds: 0i32 }
+
+    pub pure fn from_whole_seconds(total_seconds: i32) -> !DateTimeErr Self {
+        if total_seconds < -86400i32 or total_seconds > 86400i32 {
+            return error DateTimeErr.Overflow;
+        }
+        UtcOffset { total_seconds: total_seconds }
+    }
+
+    pub pure fn total_seconds(self) -> i32 {
+        self.total_seconds
+    }
+
+    pub pure fn is_utc(self) -> bool {
+        self.total_seconds == 0i32
+    }
+}
+
+impl Clone for UtcOffset {
+    fn clone(*self) -> Self {
+        UtcOffset {
+            total_seconds: self.total_seconds.*,
+        }
+    }
+}
+
+impl Copy for UtcOffset {}
+
+impl Eq for UtcOffset {
+    fn eq(*self, other: *Self) -> bool {
+        self.total_seconds.* == other.total_seconds.*
+    }
+}
+
+impl Debug for UtcOffset {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("UtcOffset { total_seconds: ")!;
+        self.total_seconds.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}

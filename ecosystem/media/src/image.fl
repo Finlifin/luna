@@ -1,0 +1,96 @@
+{-
+    Format-parameterized image encoding, zero-allocation decoding into caller
+    buffers (`*Slice<u8>`), allocator-passing `Vec<u8>` decoding, and streaming
+    incremental image decode protocols.
+
+    Canonical format symbols include `.png`, `.jpeg`, `.webp`, `.qoi`, `.avif`.
+    No concrete codecs live in Tier 2.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Clone, Copy, Eq, Slice, Symbol, Tuple, Type, bool, u32, u8, usize, void}
+use descriptors.ImageDescriptor;
+use errors.MediaErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+pub enum DecodeStep {
+    need_more_input,
+    row_ready(u32),
+    frame_complete,
+}
+
+impl Clone for DecodeStep {
+    fn clone(*self) -> Self {
+        self.* match {
+            .need_more_input => .need_more_input,
+            .row_ready(row) => .row_ready(row),
+            .frame_complete => .frame_complete,
+        }
+    }
+}
+
+impl Copy for DecodeStep {}
+
+impl Eq for DecodeStep {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.need_more_input, .need_more_input) => true,
+            (.row_ready(lhs), .row_ready(rhs)) => lhs == rhs,
+            (.frame_complete, .frame_complete) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for DecodeStep {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .need_more_input => output.write_str("DecodeStep.need_more_input"),
+            .row_ready(row) => {
+                output.write_str("DecodeStep.row_ready(")!;
+                row.ref.as(Display).fmt(output)!;
+                output.write_str(")")
+            },
+            .frame_complete => output.write_str("DecodeStep.frame_complete"),
+        }
+    }
+}
+
+pub trait ImageEncode where fmt: Symbol {
+    fn encode_image(
+        *self,
+        desc: ImageDescriptor,
+        pixels: Slice<u8>,
+        out: *W,
+    ) -> ![MediaErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+}
+
+pub trait ImageDecode where fmt: Symbol {
+    fn probe_header(*self, input: Slice<u8>) -> !MediaErr ImageDescriptor;
+
+    fn decode_into(*self, input: Slice<u8>, dst: *Slice<u8>) -> !MediaErr ImageDescriptor;
+
+    fn decode_vec(
+        *self,
+        input: Slice<u8>,
+    ) -> ![MediaErr, AllocErr] Tuple<ImageDescriptor, Vec<u8, .A = A, .allocator = allocator>>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+pub trait StreamingImageDecode where fmt: Symbol {
+    assoc State: Type;
+
+    fn begin_decode(*self) -> !MediaErr State;
+
+    fn feed_bytes(
+        *self,
+        state: *State,
+        input: Slice<u8>,
+        dst: *Slice<u8>,
+    ) -> !MediaErr Tuple<usize, DecodeStep>;
+
+    fn current_descriptor(*self, state: *State) -> ?ImageDescriptor;
+}

@@ -1,0 +1,20 @@
+use builtin.{Symbol, Type}
+use doc.SchemaDoc;
+use errors.SchemaSpecErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Specification-parameterized schema export protocol (e.g. `.json_schema_2020`,
+    `.openapi_3_1`, `.protobuf_v3`).
+
+    No concrete specification serializer or schema emitter lives in this Tier 2
+    package; Tier 3 packages implement `SchemaDescribe<.spec>` or export named
+    derivation strategies.
+-}
+pub trait SchemaDescribe where specification: Symbol {
+    fn describe_schema() -> ![SchemaSpecErr, AllocErr] SchemaDoc<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}

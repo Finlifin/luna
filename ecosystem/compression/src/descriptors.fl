@@ -1,0 +1,122 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{bool, i32, void}
+
+{-
+    Pure value descriptors for streaming flush modes, incremental chunk status,
+    and codec-agnostic compression effort levels.
+-}
+pub enum FlushMode {
+    none,
+    sync,
+    finish,
+}
+
+impl Clone for FlushMode {
+    fn clone(*self) -> Self {
+        self.* match {
+            .none => .none,
+            .sync => .sync,
+            .finish => .finish,
+        }
+    }
+}
+
+impl Copy for FlushMode {}
+
+impl Eq for FlushMode {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .none => other.* matches .none,
+            .sync => other.* matches .sync,
+            .finish => other.* matches .finish,
+        }
+    }
+}
+
+impl Debug for FlushMode {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .none => output.write_str("FlushMode.none"),
+            .sync => output.write_str("FlushMode.sync"),
+            .finish => output.write_str("FlushMode.finish"),
+        }
+    }
+}
+
+pub enum CompressStatus {
+    needs_input,
+    has_more_output,
+    finished,
+}
+
+impl Clone for CompressStatus {
+    fn clone(*self) -> Self {
+        self.* match {
+            .needs_input => .needs_input,
+            .has_more_output => .has_more_output,
+            .finished => .finished,
+        }
+    }
+}
+
+impl Copy for CompressStatus {}
+
+impl Eq for CompressStatus {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .needs_input => other.* matches .needs_input,
+            .has_more_output => other.* matches .has_more_output,
+            .finished => other.* matches .finished,
+        }
+    }
+}
+
+impl Debug for CompressStatus {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .needs_input => output.write_str("CompressStatus.needs_input"),
+            .has_more_output => output.write_str("CompressStatus.has_more_output"),
+            .finished => output.write_str("CompressStatus.finished"),
+        }
+    }
+}
+
+pub struct CompressionLevel {
+    value: i32,
+}
+
+impl CompressionLevel {
+    pub const FAST: CompressionLevel = CompressionLevel { value: 1i32 }
+    pub const DEFAULT: CompressionLevel = CompressionLevel { value: 6i32 }
+    pub const BEST: CompressionLevel = CompressionLevel { value: 9i32 }
+
+    pub pure fn new(value: i32) -> Self {
+        CompressionLevel { value: value }
+    }
+
+    pub pure fn level(self) -> i32 {
+        self.value
+    }
+}
+
+impl Clone for CompressionLevel {
+    fn clone(*self) -> Self {
+        CompressionLevel { value: self.value.* }
+    }
+}
+
+impl Copy for CompressionLevel {}
+
+impl Eq for CompressionLevel {
+    fn eq(*self, other: *Self) -> bool {
+        self.value.* == other.value.*
+    }
+}
+
+impl Debug for CompressionLevel {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("CompressionLevel { value: ")!;
+        self.value.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}

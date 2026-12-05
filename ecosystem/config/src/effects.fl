@@ -1,0 +1,21 @@
+use builtin.str;
+use errors.ConfigErr;
+
+{-
+    Injectable configuration lookup effects decoupling callers from OS
+    environment variables, filesystem layout, or concrete config file formats.
+    Tests can supply pure in-memory handlers cleanly.
+-}
+pub effect config_get(key: str) -> ?str;
+pub effect config_require(key: str) -> !ConfigErr str;
+
+{-
+    Thin convenience helper returning `fallback` when `config_get(key)#` yields
+    `null`.
+-}
+pub fn config_get_or(key: str, fallback: str) -> #config_get str {
+    config_get(key)# match {
+        found? => found,
+        null => fallback,
+    }
+}

@@ -1,0 +1,23 @@
+{-
+    `lang.flurry.serialization` — Official Tier 2 thin protocol package for
+    format-parameterized serialization, streaming encoding, owned and zero-copy
+    deserialization, structural schema reflection, comptime duals, and domain
+    metadata attributes.
+-}
+pub use comptime_traits.{ComptimeDeserialize, ComptimeSerialize}
+pub use descriptors.{SchemaDescriptor, SchemaField, SchemaKind, StreamStep}
+pub use errors.{DeserializeErr, SchemaErr, SerializeErr}
+pub use traits.{Deserialize, Schema, Serialize, StreamingSerialize, ZeroCopyDeserialize}
+
+pub mod attrs {
+    pub use .attrs_impl.{
+        content_field,
+        default_with,
+        flatten,
+        rename,
+        skip,
+        skip_if_null,
+        tag_field,
+        untagged,
+    }
+}

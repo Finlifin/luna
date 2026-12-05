@@ -1,0 +1,43 @@
+use builtin.{Array, Symbol, u8, usize}
+use errors.DigestErr;
+use meta.List;
+
+{-
+    Compile-time dual of `Digest<alg: Symbol>` for verifiable comptime hashing
+    (e.g. build-script content digests, static lookup-table fingerprints).
+
+    Uses Flurry's comptime value-reference `self` semantics (zero comptime
+    pointers) and keeps exact method names matching `Digest`.
+-}
+pub pure comptime trait ComptimeDigest where alg: Symbol {
+    assoc DIGEST_BYTES: usize;
+    assoc BLOCK_BYTES: usize;
+
+    comptime fn new() -> Self;
+    comptime fn update(self, data: List<u8>);
+    comptime fn finalize(self) -> Array<u8, DIGEST_BYTES>;
+    comptime fn reset(self);
+
+    comptime fn digest_once(data: List<u8>) -> Array<u8, DIGEST_BYTES> {
+        var hasher = Self.new();
+        hasher.update(data);
+        hasher.finalize()
+    }
+}
+
+{-
+    Compile-time dual of `ExtendableOutput<alg: Symbol>`.
+    Produces `output_len` squeezed bytes as a `meta.List<u8>` without pointers.
+-}
+pub pure comptime trait ComptimeExtendableOutput where alg: Symbol {
+    comptime fn new_xof() -> Self;
+    comptime fn absorb(self, data: List<u8>);
+    comptime fn squeeze(self, output_len: usize) -> !DigestErr List<u8>;
+    comptime fn reset(self);
+
+    comptime fn xof_once(data: List<u8>, output_len: usize) -> !DigestErr List<u8> {
+        var state = Self.new_xof();
+        state.absorb(data);
+        state.squeeze(output_len)
+    }
+}

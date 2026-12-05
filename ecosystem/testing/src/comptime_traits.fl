@@ -1,0 +1,19 @@
+use builtin.{Symbol, usize}
+use errors.TestErr;
+use meta.List;
+use random.ComptimeRngCore;
+
+{-
+    Comptime dual of `Arbitrary` using `self`/value semantics (zero comptime
+    pointers) and identical method names without `comptime_` prefixes.
+-}
+pub pure comptime trait ComptimeArbitrary where strategy: Symbol {
+    comptime fn arbitrary(rng: R, size_hint: usize) -> !TestErr Self where R :- ComptimeRngCore;
+}
+
+{-
+    Comptime dual of `Shrink` using `self` value-reference semantics.
+-}
+pub pure comptime trait ComptimeShrink {
+    comptime fn shrink(self) -> List<Self>;
+}

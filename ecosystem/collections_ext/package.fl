@@ -1,0 +1,36 @@
+{-
+    Package manifest for lang.flurry.collections_ext.
+    Official Tier 2 thin protocol package for persistent/immutable collections,
+    graph inspection/mutation, generational arenas, and SoA table protocols.
+-}
+use builtin.{Symbol, str}
+use meta.Object;
+
+pub const NAMESPACE: str = "lang.flurry";
+pub const NAME: str = "collections_ext";
+pub const VERSION: str = "0.1.0";
+pub const TIER: Symbol = .tier2_protocol;
+pub const ENTRY: str = "src/lib.fl";
+
+pub const PACKAGE: Object = {
+    namespace: "lang.flurry",
+    name: "collections_ext",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    description: "Official Tier 2 thin protocols for persistent collections, graphs, generational arenas, and data-oriented SoA tables.",
+    dependencies: {
+        builtin: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        meta: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        std: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+    },
+}

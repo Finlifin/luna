@@ -1,0 +1,94 @@
+use builtin.{Array, Slice, Symbol, Type, u8, usize, void}
+use errors.CryptoErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Algorithm-parameterized Message Authentication Code protocol
+    (e.g. `.hmac_sha256`, `.hmac_sha512`, `.poly1305`, `.blake3_keyed`).
+
+    Implementations of `verify_tag` must compare tags in constant time
+    (consistent with `ConstantTimeEq`) and return `CryptoErr.AuthenticationFailed`
+    on mismatch.
+-}
+pub trait Mac where alg: Symbol {
+    assoc KEY_BYTES: usize;
+    assoc TAG_BYTES: usize;
+
+    fn new_from_key(key: Slice<u8>) -> !CryptoErr Self;
+    fn update(*self, data: Slice<u8>);
+    fn finalize(self) -> Array<u8, TAG_BYTES>;
+    fn verify_tag(self, expected_tag: Slice<u8>) -> !CryptoErr void;
+}
+
+{-
+    Algorithm-parameterized Authenticated Encryption with Associated Data (AEAD)
+    protocol (e.g. `.aes_256_gcm`, `.chacha20_poly1305`, `.xchacha20_poly1305`).
+
+    In-place methods (`seal_in_place`, `open_in_place`) require zero allocation
+    and operate on Flurry's unified `builtin.Slice<u8>` buffer views; on
+    `CryptoErr.AuthenticationFailed`, `open_in_place` must scrub `buffer` so
+    unauthenticated plaintext is never leaked.
+
+    Allocating methods (`seal`, `open`) accept Flurry's runtime-dependent
+    allocator clause without hardcoding a global OS allocator.
+-}
+pub trait Aead where alg: Symbol {
+    assoc KEY_BYTES: usize;
+    assoc NONCE_BYTES: usize;
+    assoc TAG_BYTES: usize;
+
+    fn new(key: Array<u8, KEY_BYTES>) -> !CryptoErr Self;
+
+    fn seal_in_place(
+        *self,
+        nonce: Array<u8, NONCE_BYTES>,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+        tag_out: Slice<u8>,
+    ) -> !CryptoErr void;
+
+    fn open_in_place(
+        *self,
+        nonce: Array<u8, NONCE_BYTES>,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+        tag: Slice<u8>,
+    ) -> !CryptoErr void;
+
+    fn seal(
+        *self,
+        nonce: Array<u8, NONCE_BYTES>,
+        aad: Slice<u8>,
+        plaintext: Slice<u8>,
+    ) -> ![CryptoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn open(
+        *self,
+        nonce: Array<u8, NONCE_BYTES>,
+        aad: Slice<u8>,
+        ciphertext_with_tag: Slice<u8>,
+    ) -> ![CryptoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Algorithm-parameterized Key Derivation Function protocol
+    (e.g. `.hkdf_sha256`, `.hkdf_sha512`, `.argon2id`, `.scrypt`).
+-}
+pub trait Kdf where alg: Symbol {
+    fn derive_key(
+        *self,
+        ikm: Slice<u8>,
+        salt: ?Slice<u8>,
+        info: Slice<u8>,
+        output: Slice<u8>,
+    ) -> !CryptoErr void;
+}

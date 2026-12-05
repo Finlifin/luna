@@ -1,0 +1,13 @@
+{-
+    `lang.flurry.schema` — Official Tier 2 thin protocol package for
+    specification-parameterized external schema description and compile-time
+    schema summaries.
+-}
+pub use comptime_traits.ComptimeSchemaSummary;
+pub use doc.{SchemaDoc, SchemaPrimitiveKind, SchemaProperty}
+pub use errors.SchemaSpecErr;
+pub use traits.SchemaDescribe;
+
+pub mod attrs {
+    pub use .attrs_impl.{deprecated, description, example, format, read_only, title, write_only}
+}

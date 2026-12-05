@@ -1,0 +1,28 @@
+use builtin.Type;
+use message.{HttpRequest, HttpResponse}
+use std.mem.{Allocator, DefaultAllocator}
+
+{-
+    Composable HTTP service and middleware protocol traits.
+    Requests and responses carry caller-supplied runtime-dependent allocators.
+-}
+pub trait HttpService {
+    assoc ReqBody: Type;
+    assoc ResBody: Type;
+    assoc Err: Type;
+
+    fn call(
+        *self,
+        req: HttpRequest<ReqBody, .A = A, .allocator = allocator>,
+    ) -> !Err HttpResponse<ResBody, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+pub trait Middleware {
+    assoc Wrapped: Type;
+
+    fn wrap(self, inner: S) -> Wrapped where S :- HttpService;
+}

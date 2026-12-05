@@ -1,0 +1,29 @@
+{-
+    Package manifest for `lang.flurry.serialization`.
+    Tier 2 official thin protocol package — defines format-parameterized
+    serialization traits, comptime duals, errors, pure value descriptors,
+    and domain attributes without bundling any concrete wire format engine.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "serialization",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Thin format-parameterized serialization and deserialization protocols for Flurry",
+    dependencies: {
+        builtin: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        meta: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        std: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+    },
+}

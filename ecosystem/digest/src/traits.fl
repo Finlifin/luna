@@ -1,0 +1,44 @@
+use builtin.{Array, Slice, Symbol, u8, usize, void}
+use errors.DigestErr;
+
+{-
+    Algorithm-parameterized fixed-output cryptographic digest protocol.
+
+    Algorithm tags are ordinary `Symbol` values (e.g. `.sha256`, `.sha512`,
+    `.sha3_256`, `.blake3`) so independent algorithm instances never collide.
+-}
+pub trait Digest where alg: Symbol {
+    assoc DIGEST_BYTES: usize;
+    assoc BLOCK_BYTES: usize;
+
+    fn new() -> Self;
+    fn update(*self, data: Slice<u8>);
+    fn finalize(self) -> Array<u8, DIGEST_BYTES>;
+    fn reset(*self);
+
+    fn digest_once(data: Slice<u8>) -> Array<u8, DIGEST_BYTES> {
+        var hasher = Self.new();
+        hasher.ref.update(data);
+        hasher.finalize()
+    }
+}
+
+{-
+    Algorithm-parameterized extendable-output function (XOF) protocol
+    (e.g. `.shake128`, `.shake256`, `.blake3_xof`).
+
+    Per Flurry's unified slice model (`builtin.Slice`), `output` is a writable
+    contiguous byte slice view filled in place without heap allocation.
+-}
+pub trait ExtendableOutput where alg: Symbol {
+    fn new_xof() -> Self;
+    fn absorb(*self, data: Slice<u8>);
+    fn squeeze(*self, output: Slice<u8>) -> !DigestErr void;
+    fn reset(*self);
+
+    fn xof_once(data: Slice<u8>, output: Slice<u8>) -> !DigestErr void {
+        var state = Self.new_xof();
+        state.ref.absorb(data);
+        state.ref.squeeze(output)
+    }
+}

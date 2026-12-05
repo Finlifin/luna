@@ -1,0 +1,43 @@
+{-
+    Algebraic modules, vector spaces, inner-product spaces, normed spaces,
+    metric spaces, and linear map protocols over algebraic Ring / Field scalars.
+-}
+use algebra.{Field, Ring}
+use builtin.Type;
+use errors.NumericErr;
+
+pub trait Module where Scalar :- Ring {
+    fn madd(*self, rhs: *Self) -> Self;
+    fn mscale(*self, scalar: *Scalar) -> Self;
+}
+
+pub trait VectorSpace where Scalar :- Field {
+    fn vadd(*self, rhs: *Self) -> Self;
+    fn vscale(*self, scalar: *Scalar) -> Self;
+
+    fn vsub(*self, rhs: *Self) -> Self {
+        let one = Scalar.one();
+        let neg_one = one.ref.ring_neg();
+        let scaled = rhs.vscale(neg_one.ref);
+        self.vadd(scaled.ref)
+    }
+}
+
+pub trait InnerProductSpace where Scalar :- Field {
+    fn dot(*self, rhs: *Self) -> Scalar;
+}
+
+pub trait NormedSpace where Scalar :- Field {
+    fn norm(*self) -> Scalar;
+}
+
+pub trait MetricSpace where Scalar :- Field {
+    fn distance(*self, rhs: *Self) -> Scalar;
+}
+
+pub trait LinearMap where Scalar :- Field {
+    assoc Domain: Type;
+    assoc Codomain: Type;
+
+    fn apply(*self, input: *Domain) -> !NumericErr Codomain;
+}

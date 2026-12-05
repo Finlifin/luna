@@ -1,0 +1,34 @@
+use builtin.{Slice, Symbol, Type, str}
+use descriptors.ArgDescriptor;
+use errors.CliErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Style-parameterized CLI argument deserialization protocol
+    (e.g. `FromArgs<.gnu>`, `FromArgs<.posix>`, `FromArgs<.subcommand>`).
+
+    Accepts a slice of argument strings and Flurry's runtime-dependent
+    allocator clause without hardcoding a global OS allocator or coupling
+    directly to process-global `std.env.args`.
+-}
+pub trait FromArgs where style: Symbol {
+    fn arg_descriptors() -> Slice<ArgDescriptor>;
+
+    fn from_args(args: Slice<str>) -> ![CliErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Style-parameterized scalar/owned argument value parser protocol used by
+    Tier 3 `FromArgs` derivers to decode individual option values.
+-}
+pub trait ArgValue where style: Symbol {
+    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}

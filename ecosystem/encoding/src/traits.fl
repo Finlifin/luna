@@ -1,0 +1,112 @@
+use builtin.fmt.ByteWriter;
+use builtin.{Slice, Symbol, Type, str, u8, usize, void}
+use errors.CodecErr;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.string.{String, Utf8Err}
+
+{-
+    Charset-parameterized non-UTF-8 text transcoding and scheme-parameterized
+    wire encoding protocols.
+
+    `builtin.text` (`str`) and `std.string` (`String`) remain strictly UTF-8
+    (RFC 3629). All legacy/external charsets (`.utf16_le`, `.utf16_be`,
+    `.shift_jis`, `.gb18030`, `.latin1`) and binary-to-text wire schemes
+    (`.base64_std`, `.base64_url`, `.hex_lower`, `.percent`) implement these
+    thin Tier 2 protocols in Tier 3 packages.
+-}
+pub trait TextCodec where charset: Symbol {
+    fn decode_to_utf8(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] usize where W :- ByteWriter;
+
+    fn encode_from_utf8(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] usize where W :- ByteWriter;
+
+    fn decoded_len_upper_bound(*self, input_len: usize) -> usize;
+
+    fn decode_to_string(
+        *self,
+        input: Slice<u8>,
+    ) -> ![CodecErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    {
+        let bound =
+            self
+                .as(TextCodec<charset>)
+                .decoded_len_upper_bound(input.len());
+        var buffer = Vec<u8, .A = A, .allocator = allocator>.with_capacity(bound)!;
+        let _ =
+            self
+                .as(TextCodec<charset>)
+                .decode_to_utf8(input, buffer.ref)!;
+        String<.A = A, .allocator = allocator>.from_utf8(buffer)
+    }
+
+    fn encode_to_vec(
+        *self,
+        input: str,
+    ) -> ![CodecErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    {
+        var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
+        let _ =
+            self
+                .as(TextCodec<charset>)
+                .encode_from_utf8(input, buffer.ref)!;
+        buffer
+    }
+}
+
+pub trait WireEncode where scheme: Symbol {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+
+    fn encode_wire_to_string(
+        *self,
+        input: Slice<u8>,
+    ) -> ![CodecErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    {
+        var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
+        self.as(WireEncode<scheme>).encode_wire(input, buffer.ref)!;
+        String<.A = A, .allocator = allocator>.from_utf8(buffer)
+    }
+
+    fn decode_wire_to_vec(
+        *self,
+        input: str,
+    ) -> ![CodecErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    {
+        var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
+        self.as(WireEncode<scheme>).decode_wire(input, buffer.ref)!;
+        buffer
+    }
+}

@@ -1,0 +1,107 @@
+use builtin.fmt.ByteWriter;
+use builtin.{Symbol, Type, bool, emit_item, str, usize, void}
+use errors.RegexErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.string.String;
+use types.{CaptureGroupInfo, RegexFlags, RegexSpan}
+
+{-
+    Core runtime matching protocol implemented by compiled Tier 3 matchers
+    (DFA, NFA, PikeVM, SIMD literal matchers). Uses push-based `emit_item`
+    iteration to avoid heap allocation when enumerating matches.
+-}
+pub trait RegexMatchOps {
+    fn is_match(*self, input: str) -> bool;
+    fn find_first(*self, input: str) -> ?RegexSpan;
+    fn find_from(*self, input: str, byte_offset: usize) -> ?RegexSpan;
+    inline fn find_all_spans(*self, input: str) -> #emit_item<RegexSpan> void;
+
+    fn is_full_match(*self, input: str) -> bool {
+        self.find_first(input) match {
+            span? => span.start == 0usize and span.end.as(u64) == input.byte_length(),
+            null => false,
+        }
+    }
+}
+
+{-
+    Capture-extracting extension for matchers that track submatch groups.
+-}
+pub trait RegexCapturesOps :- RegexMatchOps {
+    assoc Captures: Type;
+
+    fn capture_count(*self) -> usize;
+    fn capture_info(*self, index: usize) -> ?CaptureGroupInfo;
+    fn captures_first(*self, input: str) -> ?Captures;
+    inline fn captures_all(*self, input: str) -> #emit_item<Captures> void;
+}
+
+{-
+    Replacement protocol separating zero-allocation `ByteWriter` streaming from
+    allocator-parameterized owned `String` construction.
+-}
+pub trait RegexReplace :- RegexMatchOps {
+    fn replace_all_into(
+        *self,
+        input: str,
+        replacement: str,
+        out: *W,
+    ) -> ![RegexErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+
+    fn replace_all(
+        *self,
+        input: str,
+        replacement: str,
+    ) -> ![RegexErr, AllocErr] String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+{-
+    Transparent contextual code alias for a compiled pattern matcher expecting
+    a runtime `input: str` binding and yielding `?T` captures.
+-}
+pub typealias PatternMatchCode<T: Type> = < input: str |- ?T >;
+
+{-
+    Compile-time pattern compilation protocol parameterized by regex flavor
+    (e.g. `.dfa_linear`, `.pike_nfa`, `.pcre_compat`). Returns CMTT contextual
+    code so Tier 3 engines integrate directly with `meta.patterns.TuplePatternView`
+    and `match` expressions without residing in `builtin` or `std`.
+-}
+pub trait PatternCompile where flavor: Symbol {
+    assoc CompiledMatcher: Type;
+
+    pure comptime fn is_valid_pattern(pattern: str) -> bool;
+
+    {-
+        Computes the capture tuple layout `Tuple<...>` for a valid pattern.
+        Returns `void` on invalid patterns so `?CaptureLayout(pattern)` remains
+        a well-formed Type while `compile_pattern` reports `RegexErr`.
+    -}
+    pure comptime fn CaptureLayout(pattern: str) -> Type;
+
+    comptime fn compile_pattern(
+        pattern: str,
+        .flags: RegexFlags = RegexFlags.DEFAULT,
+    ) -> !RegexErr PatternMatchCode<CaptureLayout(pattern)>;
+}
+
+{-
+    Runtime compilation protocol for patterns not statically known at compile time.
+    Allocation is strictly explicit via Flurry's runtime-dependent allocator clause.
+-}
+pub trait DynamicRegexCompile where flavor: Symbol {
+    assoc Matcher: Type;
+
+    fn compile_dynamic(
+        pattern: str,
+        .flags: RegexFlags = RegexFlags.DEFAULT,
+    ) -> ![RegexErr, AllocErr] Matcher
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}

@@ -1,0 +1,192 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{bool, str, void}
+
+{-
+    Unified domain error enumerations for format-parameterized serialization,
+    deserialization, and compile-time structural schema derivation.
+-}
+pub enum SerializeErr {
+    UnsupportedType,
+    InvalidValue,
+    DepthLimitExceeded,
+    SequenceLengthUnknown,
+    WriterFailed,
+    AllocFailed,
+    Custom(str),
+}
+
+impl Clone for SerializeErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .UnsupportedType => .UnsupportedType,
+            .InvalidValue => .InvalidValue,
+            .DepthLimitExceeded => .DepthLimitExceeded,
+            .SequenceLengthUnknown => .SequenceLengthUnknown,
+            .WriterFailed => .WriterFailed,
+            .AllocFailed => .AllocFailed,
+            .Custom(message) => .Custom(message),
+        }
+    }
+}
+
+impl Copy for SerializeErr {}
+
+impl Eq for SerializeErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .UnsupportedType => other.* matches .UnsupportedType,
+            .InvalidValue => other.* matches .InvalidValue,
+            .DepthLimitExceeded => other.* matches .DepthLimitExceeded,
+            .SequenceLengthUnknown => other.* matches .SequenceLengthUnknown,
+            .WriterFailed => other.* matches .WriterFailed,
+            .AllocFailed => other.* matches .AllocFailed,
+            .Custom(
+                left,
+            ) =>
+                other.* match {
+                    .Custom(right) => left == right,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for SerializeErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnsupportedType => output.write_str("SerializeErr.UnsupportedType"),
+            .InvalidValue => output.write_str("SerializeErr.InvalidValue"),
+            .DepthLimitExceeded => output.write_str("SerializeErr.DepthLimitExceeded"),
+            .SequenceLengthUnknown => output.write_str("SerializeErr.SequenceLengthUnknown"),
+            .WriterFailed => output.write_str("SerializeErr.WriterFailed"),
+            .AllocFailed => output.write_str("SerializeErr.AllocFailed"),
+            .Custom(message) => {
+                output.write_str("SerializeErr.Custom(\"")!;
+                output.write_str(message)!;
+                output.write_str("\")")
+            },
+        }
+    }
+}
+
+pub enum DeserializeErr {
+    UnexpectedEof,
+    SyntaxError,
+    TypeMismatch,
+    MissingField,
+    DuplicateField,
+    UnknownField,
+    NumericOverflow,
+    InvalidUtf8,
+    TrailingData,
+    DepthLimitExceeded,
+    AllocFailed,
+    Custom(str),
+}
+
+impl Clone for DeserializeErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .UnexpectedEof => .UnexpectedEof,
+            .SyntaxError => .SyntaxError,
+            .TypeMismatch => .TypeMismatch,
+            .MissingField => .MissingField,
+            .DuplicateField => .DuplicateField,
+            .UnknownField => .UnknownField,
+            .NumericOverflow => .NumericOverflow,
+            .InvalidUtf8 => .InvalidUtf8,
+            .TrailingData => .TrailingData,
+            .DepthLimitExceeded => .DepthLimitExceeded,
+            .AllocFailed => .AllocFailed,
+            .Custom(message) => .Custom(message),
+        }
+    }
+}
+
+impl Copy for DeserializeErr {}
+
+impl Eq for DeserializeErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .UnexpectedEof => other.* matches .UnexpectedEof,
+            .SyntaxError => other.* matches .SyntaxError,
+            .TypeMismatch => other.* matches .TypeMismatch,
+            .MissingField => other.* matches .MissingField,
+            .DuplicateField => other.* matches .DuplicateField,
+            .UnknownField => other.* matches .UnknownField,
+            .NumericOverflow => other.* matches .NumericOverflow,
+            .InvalidUtf8 => other.* matches .InvalidUtf8,
+            .TrailingData => other.* matches .TrailingData,
+            .DepthLimitExceeded => other.* matches .DepthLimitExceeded,
+            .AllocFailed => other.* matches .AllocFailed,
+            .Custom(
+                left,
+            ) =>
+                other.* match {
+                    .Custom(right) => left == right,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for DeserializeErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnexpectedEof => output.write_str("DeserializeErr.UnexpectedEof"),
+            .SyntaxError => output.write_str("DeserializeErr.SyntaxError"),
+            .TypeMismatch => output.write_str("DeserializeErr.TypeMismatch"),
+            .MissingField => output.write_str("DeserializeErr.MissingField"),
+            .DuplicateField => output.write_str("DeserializeErr.DuplicateField"),
+            .UnknownField => output.write_str("DeserializeErr.UnknownField"),
+            .NumericOverflow => output.write_str("DeserializeErr.NumericOverflow"),
+            .InvalidUtf8 => output.write_str("DeserializeErr.InvalidUtf8"),
+            .TrailingData => output.write_str("DeserializeErr.TrailingData"),
+            .DepthLimitExceeded => output.write_str("DeserializeErr.DepthLimitExceeded"),
+            .AllocFailed => output.write_str("DeserializeErr.AllocFailed"),
+            .Custom(message) => {
+                output.write_str("DeserializeErr.Custom(\"")!;
+                output.write_str(message)!;
+                output.write_str("\")")
+            },
+        }
+    }
+}
+
+pub enum SchemaErr {
+    UnsupportedType,
+    CycleDetected,
+    InvalidMetadata,
+}
+
+impl Clone for SchemaErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .UnsupportedType => .UnsupportedType,
+            .CycleDetected => .CycleDetected,
+            .InvalidMetadata => .InvalidMetadata,
+        }
+    }
+}
+
+impl Copy for SchemaErr {}
+
+impl Eq for SchemaErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .UnsupportedType => other.* matches .UnsupportedType,
+            .CycleDetected => other.* matches .CycleDetected,
+            .InvalidMetadata => other.* matches .InvalidMetadata,
+        }
+    }
+}
+
+impl Debug for SchemaErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnsupportedType => output.write_str("SchemaErr.UnsupportedType"),
+            .CycleDetected => output.write_str("SchemaErr.CycleDetected"),
+            .InvalidMetadata => output.write_str("SchemaErr.InvalidMetadata"),
+        }
+    }
+}

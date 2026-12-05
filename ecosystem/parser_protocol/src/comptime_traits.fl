@@ -1,0 +1,28 @@
+use builtin.{Any, Symbol, Tuple, Type, str}
+use errors.ParseErr;
+use types.ParseCursor;
+
+{-
+    Transparent CMTT contextual code alias representing a compiled parser
+    fragment parameterized by a runtime `input: str` binding.
+-}
+pub typealias CompiledParserCode = < input: str |- !ParseErr Any >;
+
+{-
+    Comptime dual of `Parser` using `self` value-reference semantics (no
+    comptime pointers) and identical method names without `comptime_` prefixes.
+-}
+pub pure comptime trait ComptimeParser where grammar: Symbol {
+    assoc Output: Type;
+
+    comptime fn parse_prefix(self, cursor: ParseCursor) -> !ParseErr Tuple<Output, ParseCursor>;
+    comptime fn parse_all(self, input: str) -> !ParseErr Output;
+}
+
+{-
+    Single-phase compile-time grammar compiler protocol generating staged CMTT
+    parser code from a declarative grammar specification.
+-}
+pub pure comptime trait ComptimeParserCompiler where grammar: Symbol {
+    comptime fn compile_parser(grammar_spec: str) -> !ParseErr CompiledParserCode;
+}

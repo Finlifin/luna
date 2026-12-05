@@ -1,0 +1,81 @@
+use builtin.fmt.ByteWriter;
+use builtin.{Slice, Symbol, Type, u8, void}
+use descriptors.{SchemaField, SchemaKind, StreamStep}
+use errors.{DeserializeErr, SchemaErr, SerializeErr}
+use meta.List;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Format-parameterized runtime serialization, streaming serialization,
+    allocating/zero-copy deserialization, and structural schema traits.
+
+    No concrete format (JSON/CBOR/TOML/YAML) and no default derivation strategy
+    for open Symbol parameters are registered in this Tier 2 package; Tier 3
+    crates supply named derivation strategies via `derive Serialize<.fmt>.use(...)`.
+-}
+pub trait Serialize where format: Symbol {
+    fn serialize_into(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+
+    fn serialize(*self) -> ![SerializeErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    {
+        var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
+        self.as(Serialize<format>).serialize_into(buffer.ref)!;
+        buffer
+    }
+}
+
+pub trait StreamingSerialize where format: Symbol {
+    assoc EncoderState: Type;
+
+    fn begin_stream(*self) -> !SerializeErr EncoderState;
+
+    fn step_stream(
+        state: *EncoderState,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] StreamStep where W :- ByteWriter;
+
+    fn finish_stream(state: EncoderState) -> !SerializeErr void;
+
+    fn write_all_stream(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        var state = self.as(StreamingSerialize<format>).begin_stream()!;
+        while true {
+            let step =
+                Self
+                    .as(StreamingSerialize<format>)
+                    .step_stream(state.ref, writer)!;
+            step match {
+                .more_needed => {},
+                .completed => break,
+            }
+        }
+        Self.as(StreamingSerialize<format>).finish_stream(state)
+    }
+}
+
+pub trait Deserialize where format: Symbol {
+    fn deserialize(input: Slice<u8>) -> ![DeserializeErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+}
+
+pub trait ZeroCopyDeserialize where format: Symbol {
+    fn deserialize_borrowed(input: Slice<u8>) -> !DeserializeErr Self;
+}
+
+pub trait Schema where format: Symbol {
+    pure comptime fn schema_kind() -> !SchemaErr SchemaKind;
+    pure comptime fn schema_fields() -> !SchemaErr List<SchemaField>;
+}

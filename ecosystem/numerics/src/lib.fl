@@ -1,0 +1,30 @@
+{-
+    lang.flurry.numerics — Official Tier 2 thin protocol package for abstract
+    algebraic structures and vector/inner-product/normed/metric spaces.
+-}
+pub use algebra.{
+    AbelianGroup,
+    CommutativeRing,
+    EuclideanDomain,
+    Field,
+    Group,
+    Monoid,
+    OrderedField,
+    RealField,
+    Ring,
+    Semigroup,
+}
+pub use comptime_algebra.{
+    ComptimeAbelianGroup,
+    ComptimeCommutativeRing,
+    ComptimeField,
+    ComptimeGroup,
+    ComptimeInnerProductSpace,
+    ComptimeMonoid,
+    ComptimeNormedSpace,
+    ComptimeRing,
+    ComptimeSemigroup,
+    ComptimeVectorSpace,
+}
+pub use errors.NumericErr;
+pub use spaces.{InnerProductSpace, LinearMap, MetricSpace, Module, NormedSpace, VectorSpace}

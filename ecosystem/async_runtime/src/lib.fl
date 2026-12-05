@@ -1,0 +1,12 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.async_runtime`.
+
+    Defines pluggable asynchronous executor, task spawning, OS readiness
+    reactor, timer, non-blocking byte I/O, and `async effect` interfaces
+    layered above Tier 1 (`builtin.Continuation`, `std.runtime.StackPool`,
+    and `std.time`).
+-}
+pub use effects.{AsyncRuntimeOps, flush_async, read_async, write_async}
+pub use errors.AsyncRuntimeErr;
+pub use traits.{AsyncReader, AsyncWriter, Executor, Reactor, TaskSpawner, Timer, WakerHandle}
+pub use types.{Interest, PollState, RawIoHandle, TaskId}

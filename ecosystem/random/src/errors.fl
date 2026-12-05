@@ -1,0 +1,48 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, bool, void}
+
+{-
+    Unified error enum for random number generation, seeding, distribution range
+    validation, and entropy-source effects.
+-}
+pub enum RngErr {
+    EntropyUnavailable,
+    InvalidRange,
+    EmptySlice,
+    ReseedFailed,
+}
+
+impl Clone for RngErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .EntropyUnavailable => .EntropyUnavailable,
+            .InvalidRange => .InvalidRange,
+            .EmptySlice => .EmptySlice,
+            .ReseedFailed => .ReseedFailed,
+        }
+    }
+}
+
+impl Copy for RngErr {}
+
+impl Eq for RngErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .EntropyUnavailable => other.* matches .EntropyUnavailable,
+            .InvalidRange => other.* matches .InvalidRange,
+            .EmptySlice => other.* matches .EmptySlice,
+            .ReseedFailed => other.* matches .ReseedFailed,
+        }
+    }
+}
+
+impl Debug for RngErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .EntropyUnavailable => output.write_str("RngErr.EntropyUnavailable"),
+            .InvalidRange => output.write_str("RngErr.InvalidRange"),
+            .EmptySlice => output.write_str("RngErr.EmptySlice"),
+            .ReseedFailed => output.write_str("RngErr.ReseedFailed"),
+        }
+    }
+}

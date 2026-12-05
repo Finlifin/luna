@@ -1,0 +1,10 @@
+{-
+    Official Tier 2 `digest` thin protocol package (`lang.flurry`).
+
+    Exports keyless cryptographic digest and extendable-output (XOF) traits,
+    their compile-time duals, and `DigestErr`. Concrete hash algorithms live in
+    Tier 3 packages.
+-}
+pub use comptime_traits.{ComptimeDigest, ComptimeExtendableOutput}
+pub use errors.DigestErr;
+pub use traits.{Digest, ExtendableOutput}

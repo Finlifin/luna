@@ -1,0 +1,50 @@
+use builtin.{Symbol, Type, void}
+use errors.PluginAbiErr;
+use ffi_bridge.FfiMarshalErr;
+use types.{AbiDescriptor, PluginHeader, PluginState}
+
+{-
+    Contract for types anchored with `^attrs.stable_since(...)` that expose a
+    cross-version 128-bit `Type.type_id` + layout fingerprint for runtime ABI
+    handshakes.
+-}
+pub trait StableAbi {
+    pure comptime fn abi_descriptor() -> AbiDescriptor;
+
+    fn verify_remote_abi(remote: AbiDescriptor) -> !FfiMarshalErr void {
+        let local = Self.as(StableAbi).abi_descriptor();
+        if
+            local.type_id_lo != remote.type_id_lo
+                or local.type_id_hi != remote.type_id_hi
+                or local.byte_size != remote.byte_size
+                or local.byte_align != remote.byte_align
+        {
+            return error FfiMarshalErr.AbiVersionMismatch;
+        }
+    }
+}
+
+{-
+    Interface-parameterized plugin contract (e.g. `.audio_dsp`, `.codec`,
+    `.editor_ext`) associating a stable vtable type, initialization config, and
+    expected `PluginHeader`.
+-}
+pub trait PluginInterface where interface: Symbol {
+    assoc Vtable: Type;
+    assoc InitConfig: Type;
+
+    pure comptime fn api_descriptor() -> AbiDescriptor;
+    pure comptime fn expected_header() -> PluginHeader;
+}
+
+{-
+    Minimal lifecycle protocol implemented by Tier 3 plugin wrappers once ABI
+    handshake validation succeeds.
+-}
+pub trait PluginLifecycle {
+    assoc Context: Type;
+
+    fn state(*self) -> PluginState;
+    unsafe fn initialize(*self, ctx: *Context) -> !PluginAbiErr void;
+    unsafe fn shutdown(*self) -> !PluginAbiErr void;
+}

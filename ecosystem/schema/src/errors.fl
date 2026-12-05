@@ -1,0 +1,48 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{bool, void}
+
+{-
+    Unified domain error enumeration for external schema specification
+    export (e.g. `.json_schema_2020`, `.openapi_3_1`, `.protobuf_v3`).
+-}
+pub enum SchemaSpecErr {
+    UnsupportedType,
+    RecursiveCycle,
+    InvalidConstraint,
+    AllocFailed,
+}
+
+impl Clone for SchemaSpecErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .UnsupportedType => .UnsupportedType,
+            .RecursiveCycle => .RecursiveCycle,
+            .InvalidConstraint => .InvalidConstraint,
+            .AllocFailed => .AllocFailed,
+        }
+    }
+}
+
+impl Copy for SchemaSpecErr {}
+
+impl Eq for SchemaSpecErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .UnsupportedType => other.* matches .UnsupportedType,
+            .RecursiveCycle => other.* matches .RecursiveCycle,
+            .InvalidConstraint => other.* matches .InvalidConstraint,
+            .AllocFailed => other.* matches .AllocFailed,
+        }
+    }
+}
+
+impl Debug for SchemaSpecErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnsupportedType => output.write_str("SchemaSpecErr.UnsupportedType"),
+            .RecursiveCycle => output.write_str("SchemaSpecErr.RecursiveCycle"),
+            .InvalidConstraint => output.write_str("SchemaSpecErr.InvalidConstraint"),
+            .AllocFailed => output.write_str("SchemaSpecErr.AllocFailed"),
+        }
+    }
+}

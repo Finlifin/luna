@@ -1,0 +1,16 @@
+use builtin.{bool, str}
+use meta.Object;
+
+{-
+    Domain-prefixed attribute constructors for `config` (`config_*` plain keys
+    only; never uses compiler-reserved internal attribute keys).
+-}
+pub pure comptime fn key(path: str) -> Object = { config_key: path }
+
+pub pure comptime fn env(var_name: str) -> Object = { config_env: var_name }
+
+pub pure comptime fn default_str(value: str) -> Object = { config_default: value }
+
+pub const secret: Object = { config_secret: true }
+
+pub const optional: Object = { config_optional: true }

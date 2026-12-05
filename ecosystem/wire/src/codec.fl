@@ -1,0 +1,26 @@
+use builtin.fmt.ByteWriter;
+use builtin.{Slice, Symbol, Tuple, Type, u8, usize, void}
+use errors.WireErr;
+
+{-
+    Protocol-parameterized framing codec interface (`Codec<proto: Symbol>`).
+
+    Each protocol tag (e.g. `.http1`, `.http2`, `.grpc`, `.websocket`,
+    `.length_delimited`) identifies a distinct trait instance.
+    Per Flurry's final design (WL-10 §5 Q3 & OQ-08-07), `builtin.Slice<u8>`
+    carries the caller's byte buffer directly.
+-}
+pub trait Codec where proto: Symbol {
+    assoc Item: Type;
+    assoc FrameErr: Type;
+
+    -- Returns `null` when `src` does not yet hold a complete frame;
+    -- otherwise returns `(decoded_item, bytes_consumed)`.
+    fn decode(*self, src: Slice<u8>) -> ![FrameErr, WireErr] ?Tuple<Item, usize>;
+
+    fn encode(
+        *self,
+        item: *Item,
+        dst: *W,
+    ) -> ![FrameErr, WireErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+}

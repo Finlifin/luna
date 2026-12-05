@@ -1,0 +1,24 @@
+use builtin.{Symbol, str}
+use meta.Object;
+
+{-
+    Tier 2 domain metadata attribute constructors for plugin ABI descriptors
+    and entry point annotations. Uses plain domain-prefixed keys outside the
+    compiler-reserved internal attribute namespace. Attach Tier 1
+    `^attrs.stable_since(...)` and `^attrs.abi(...)` directly for
+    compiler-enforced ABI guarantees.
+-}
+pub pure comptime fn interface_tag(tag: Symbol) -> Object {
+    let attr: Object = { plugin_abi_interface: tag }
+    attr
+}
+
+pub pure comptime fn entry_symbol(symbol_name: str) -> Object {
+    let attr: Object = { plugin_abi_entry: symbol_name }
+    attr
+}
+
+pub pure comptime fn min_host_version(version: str) -> Object {
+    let attr: Object = { plugin_abi_min_host: version }
+    attr
+}

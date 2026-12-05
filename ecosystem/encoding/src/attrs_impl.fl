@@ -1,0 +1,29 @@
+use builtin.Symbol;
+use descriptors.{PaddingMode, UnmappablePolicy}
+use meta.Object;
+
+{-
+    Domain metadata attribute constructors for encoding-aware derivers.
+
+    All keys use the plain `encoding_*` prefix and NEVER use compiler-reserved
+    internal attribute keys.
+-}
+pub pure comptime fn charset(name: Symbol) -> Object {
+    let metadata = { encoding_charset: name }
+    metadata
+}
+
+pub pure comptime fn wire_scheme(name: Symbol) -> Object {
+    let metadata = { encoding_wire_scheme: name }
+    metadata
+}
+
+pub pure comptime fn padding(mode: PaddingMode) -> Object {
+    let metadata = { encoding_padding: mode }
+    metadata
+}
+
+pub pure comptime fn unmappable(policy: UnmappablePolicy) -> Object {
+    let metadata = { encoding_unmappable: policy }
+    metadata
+}

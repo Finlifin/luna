@@ -1,0 +1,30 @@
+use builtin.{Drop, bool, void}
+
+{-
+    Constant-time equality contract for secret values, MAC tags, and keys.
+    Implementations must inspect all relevant bytes without secret-dependent
+    early returns or branches to avoid timing side channels.
+-}
+pub trait ConstantTimeEq {
+    fn ct_eq(*self, other: *Self) -> bool;
+
+    fn ct_ne(*self, other: *Self) -> bool {
+        not self.ct_eq(other)
+    }
+}
+
+{-
+    Explicit in-place memory scrubbing contract for sensitive key material.
+    Implementations must overwrite secret storage using volatile writes
+    (backed by `^attrs.mem.volatile` or volatile memory intrinsics) so dead-store
+    elimination cannot remove the clearing operation.
+-}
+pub trait Zeroize {
+    fn zeroize(*self);
+}
+
+{-
+    Marker contract for secret-bearing types whose `Drop` implementation
+    unconditionally calls `Zeroize.zeroize` before releasing memory.
+-}
+pub trait ZeroizeOnDrop :- Zeroize + Drop {}

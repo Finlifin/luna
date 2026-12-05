@@ -1,0 +1,84 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, bool, char, str, usize, void}
+
+{-
+    Pure metadata descriptor for a single CLI option, flag, or positional
+    argument. Used by Tier 3 parsers, help renderers, and shell-completion
+    generators without embedding any parser state machine in Tier 2.
+-}
+pub struct ArgDescriptor {
+    long_name: ?str,
+    short_name: ?char,
+    positional_index: ?usize,
+    takes_value: bool,
+    required: bool,
+    help_text: str,
+}
+
+impl ArgDescriptor {
+    pub pure fn is_positional(self) -> bool {
+        self.positional_index matches _?
+    }
+
+    pub pure fn is_flag(self) -> bool {
+        (self.long_name matches _?) or (self.short_name matches _?)
+    }
+}
+
+impl Clone for ArgDescriptor {
+    fn clone(*self) -> Self {
+        ArgDescriptor {
+            long_name: self.long_name.*,
+            short_name: self.short_name.*,
+            positional_index: self.positional_index.*,
+            takes_value: self.takes_value.*,
+            required: self.required.*,
+            help_text: self.help_text.*,
+        }
+    }
+}
+
+impl Copy for ArgDescriptor {}
+
+impl Eq for ArgDescriptor {
+    fn eq(*self, other: *Self) -> bool {
+        self.long_name.as(Eq).eq(other.long_name)
+            and self.short_name.as(Eq).eq(other.short_name)
+            and self.positional_index.as(Eq).eq(other.positional_index)
+            and self.takes_value.* == other.takes_value.*
+            and self.required.* == other.required.*
+            and self.help_text.as(Eq).eq(other.help_text)
+    }
+}
+
+fn write_opt_debug(value: *?T, output: *W) -> !W.as(ByteWriter).Err void
+where
+    T :- Copy + Debug,
+    W :- ByteWriter,
+{
+    value.* match {
+        present? => {
+            present.ref.as(Debug).write_debug(output)!;
+            output.write_str("?")
+        },
+        null => output.write_str("null"),
+    }
+}
+
+impl Debug for ArgDescriptor {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("ArgDescriptor { long_name: ")!;
+        write_opt_debug(self.long_name, output)!;
+        output.write_str(", short_name: ")!;
+        write_opt_debug(self.short_name, output)!;
+        output.write_str(", positional_index: ")!;
+        write_opt_debug(self.positional_index, output)!;
+        output.write_str(", takes_value: ")!;
+        self.takes_value.as(Debug).write_debug(output)!;
+        output.write_str(", required: ")!;
+        self.required.as(Debug).write_debug(output)!;
+        output.write_str(", help_text: ")!;
+        self.help_text.as(Debug).write_debug(output)!;
+        output.write_str(" }")
+    }
+}

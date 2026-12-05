@@ -1,0 +1,65 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{bool, void}
+
+{-
+    Unified domain error enumeration for runtime business/input validation.
+    Strictly orthogonal to compiler PTC type propositions and formal program
+    verification (`verification`).
+-}
+pub enum ValidationErr {
+    RuleFailed,
+    MissingRequired,
+    OutOfRange,
+    InvalidLength,
+    PatternMismatch,
+    InvalidFormat,
+    CustomRuleFailed,
+    AllocFailed,
+}
+
+impl Clone for ValidationErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .RuleFailed => .RuleFailed,
+            .MissingRequired => .MissingRequired,
+            .OutOfRange => .OutOfRange,
+            .InvalidLength => .InvalidLength,
+            .PatternMismatch => .PatternMismatch,
+            .InvalidFormat => .InvalidFormat,
+            .CustomRuleFailed => .CustomRuleFailed,
+            .AllocFailed => .AllocFailed,
+        }
+    }
+}
+
+impl Copy for ValidationErr {}
+
+impl Eq for ValidationErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .RuleFailed => other.* matches .RuleFailed,
+            .MissingRequired => other.* matches .MissingRequired,
+            .OutOfRange => other.* matches .OutOfRange,
+            .InvalidLength => other.* matches .InvalidLength,
+            .PatternMismatch => other.* matches .PatternMismatch,
+            .InvalidFormat => other.* matches .InvalidFormat,
+            .CustomRuleFailed => other.* matches .CustomRuleFailed,
+            .AllocFailed => other.* matches .AllocFailed,
+        }
+    }
+}
+
+impl Debug for ValidationErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .RuleFailed => output.write_str("ValidationErr.RuleFailed"),
+            .MissingRequired => output.write_str("ValidationErr.MissingRequired"),
+            .OutOfRange => output.write_str("ValidationErr.OutOfRange"),
+            .InvalidLength => output.write_str("ValidationErr.InvalidLength"),
+            .PatternMismatch => output.write_str("ValidationErr.PatternMismatch"),
+            .InvalidFormat => output.write_str("ValidationErr.InvalidFormat"),
+            .CustomRuleFailed => output.write_str("ValidationErr.CustomRuleFailed"),
+            .AllocFailed => output.write_str("ValidationErr.AllocFailed"),
+        }
+    }
+}

@@ -1,0 +1,30 @@
+use builtin.{Slice, bool, f64, str, u64}
+use types.{LogField, Severity, SpanId}
+
+{-
+    Zero-allocation algebraic effect groups for structured logging,
+    distributed tracing, and metrics.
+
+    Applications declare `#Log`, `#Trace`, or `#Metric` in their effect rows
+    and remain decoupled from console writers, OTLP/Prometheus exporters, or
+    in-memory test collectors installed via `.use(...)` / `# { ... }`.
+
+    Note: None of these operations carry `^attrs.effects.direct_passing`, as
+    `direct_passing` is strictly restricted to zero-argument synchronous effects.
+-}
+pub effect enum Log {
+    event(level: Severity, target: str, message: str, fields: Slice<LogField>),
+    enabled(level: Severity, target: str) -> bool,
+}
+
+pub effect enum Trace {
+    enter_span(name: str, target: str, fields: Slice<LogField>) -> SpanId,
+    exit_span(id: SpanId),
+    record_field(id: SpanId, field: LogField),
+}
+
+pub effect enum Metric {
+    counter_add(name: str, delta: u64, labels: Slice<LogField>),
+    gauge_set(name: str, value: f64, labels: Slice<LogField>),
+    histogram_record(name: str, value: f64, labels: Slice<LogField>),
+}

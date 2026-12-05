@@ -1,0 +1,35 @@
+use builtin.{bool, u64, void}
+use errors.PluginAbiErr;
+use types.{AbiDescriptor, PLUGIN_HEADER_MAGIC, PluginHeader}
+
+{-
+    C-ABI handshake entry point validating magic number and 128-bit API
+    `Type.type_id` halves via official `^abi(.c)` from `attrs.prelude`.
+-}
+^abi(.c)
+pub unsafe fn check_plugin_header(
+    header: *PluginHeader,
+    expected_lo: u64,
+    expected_hi: u64,
+) -> bool {
+    if header.magic.* != PLUGIN_HEADER_MAGIC {
+        return false;
+    }
+    header.api_type_id_lo.* == expected_lo and header.api_type_id_hi.* == expected_hi
+}
+
+{-
+    Typed Flurry handshake validator returning structured `PluginAbiErr`
+    diagnostics distinguishing bad magic from 128-bit `type_id` drift.
+-}
+pub fn verify_plugin_header(header: *PluginHeader, expected: AbiDescriptor) -> !PluginAbiErr void {
+    if header.magic.* != PLUGIN_HEADER_MAGIC {
+        return error PluginAbiErr.InvalidMagic;
+    }
+    if
+        header.api_type_id_lo.* != expected.type_id_lo
+            or header.api_type_id_hi.* != expected.type_id_hi
+    {
+        return error PluginAbiErr.TypeIdMismatch;
+    }
+}

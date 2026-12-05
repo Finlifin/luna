@@ -1,0 +1,12 @@
+{-
+    Official Tier 2 `crypto` thin protocol package (`lang.flurry`).
+
+    Exports keyed cryptographic primitive protocols (MAC, AEAD, KDF, digital
+    signatures, digest-bridged signing, key exchange), constant-time and
+    zeroization contracts, `CryptoErr`, and the `csprng_fill` effect.
+-}
+pub use asymmetric.{DigestSigner, DigestVerifier, KeyExchange, Signer, Verifier}
+pub use effects.csprng_fill;
+pub use errors.CryptoErr;
+pub use security.{ConstantTimeEq, Zeroize, ZeroizeOnDrop}
+pub use symmetric.{Aead, Kdf, Mac}

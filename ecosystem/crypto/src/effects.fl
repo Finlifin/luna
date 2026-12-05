@@ -1,0 +1,10 @@
+use builtin.{Slice, u8, void}
+use errors.CryptoErr;
+
+{-
+    Cryptographically secure random-byte generation effect.
+    Decouples key/nonce generation from any concrete OS syscall or CSPRNG
+    engine; production handlers bind OS entropy or a `CryptoRng`, while test
+    harnesses can install deterministic test-vector handlers.
+-}
+pub effect csprng_fill(output: Slice<u8>) -> !CryptoErr void;

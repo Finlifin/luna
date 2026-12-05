@@ -1,0 +1,41 @@
+use builtin.{Order, Symbol, bool, char, str, u8, usize}
+use errors.UnicodeErr;
+use meta.List;
+use types.{CaseMappingKind, EastAsianWidth, GeneralCategory, QuickCheckAnswer, TextSegment}
+
+{-
+    Comptime duals of Unicode segmentation, normalization, collation, casing,
+    and property traits. All methods use `self` value-reference semantics
+    (no comptime pointers) and keep identical names without `comptime_` prefixes.
+-}
+pub pure comptime trait ComptimeSegmenter where boundary: Symbol {
+    comptime fn segments(self, input: str) -> List<TextSegment>;
+    comptime fn next_boundary(self, input: str, byte_offset: usize) -> ?usize;
+    comptime fn prev_boundary(self, input: str, byte_offset: usize) -> ?usize;
+    comptime fn is_boundary(self, input: str, byte_offset: usize) -> bool;
+    comptime fn count_segments(self, input: str) -> usize;
+}
+
+pub pure comptime trait ComptimeNormalizer where form: Symbol {
+    comptime fn quick_check(self, input: str) -> QuickCheckAnswer;
+    comptime fn is_normalized(self, input: str) -> bool;
+    comptime fn normalize_str(self, input: str) -> !UnicodeErr str;
+}
+
+pub pure comptime trait ComptimeCollator where tailoring: Symbol {
+    comptime fn compare(self, left: str, right: str) -> !UnicodeErr Order;
+    comptime fn sort_key(self, input: str) -> !UnicodeErr List<u8>;
+}
+
+pub pure comptime trait ComptimeCaseMapper where locale: Symbol {
+    comptime fn map_case(self, input: str, kind: CaseMappingKind) -> !UnicodeErr str;
+    comptime fn caseless_eq(self, left: str, right: str) -> !UnicodeErr bool;
+}
+
+pub pure comptime trait ComptimeUnicodeProperties where version: Symbol {
+    comptime fn general_category(self, ch: char) -> GeneralCategory;
+    comptime fn east_asian_width(self, ch: char) -> EastAsianWidth;
+    comptime fn combining_class(self, ch: char) -> u8;
+    comptime fn is_xid_start(self, ch: char) -> bool;
+    comptime fn is_xid_continue(self, ch: char) -> bool;
+}

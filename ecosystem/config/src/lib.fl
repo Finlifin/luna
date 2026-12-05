@@ -1,0 +1,16 @@
+{-
+    Official Tier 2 `config` thin protocol package (`lang.flurry`).
+
+    Exports format-parameterized configuration loading (`ConfigLoad`,
+    `ComptimeConfigLoad`), `ConfigSource`, `ConfigErr`, injectable
+    `config_get` / `config_require` / `config_get_or` effects, and plain
+    domain-prefixed `config.attrs` constructors.
+-}
+pub use comptime_traits.ComptimeConfigLoad;
+pub use effects.{config_get, config_get_or, config_require}
+pub use errors.ConfigErr;
+pub use traits.{ConfigLoad, ConfigSource}
+
+pub mod attrs {
+    pub use .attrs_impl.{default_str, env, key, optional, secret}
+}

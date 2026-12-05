@@ -1,0 +1,16 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.telemetry`.
+
+    Defines zero-allocation structured logging, distributed tracing, and
+    metrics algebraic effects (`Log`, `Trace`, `Metric`), field visitor
+    traits, single-phase `ComptimeLogScalar`, and domain metadata attributes
+    (`attrs`).
+-}
+pub use effects.{Log, Metric, Trace}
+pub use errors.TelemetryErr;
+pub use traits.{ComptimeLogScalar, LogFieldSink, LogValue, StructuredField}
+pub use types.{FieldScalar, LogField, Severity, SpanId}
+
+pub mod attrs {
+    pub use .attrs_impl.{field_name, redact}
+}

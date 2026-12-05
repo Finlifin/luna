@@ -1,0 +1,78 @@
+{-
+    Unified domain error type for tensor storage, broadcasting, kernel dispatch,
+    and device projection protocols.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, bool}
+use numerics.NumericErr;
+
+pub enum TensorErr {
+    ShapeMismatch,
+    BroadcastFailed,
+    DeviceMismatch,
+    OutOfDeviceMemory,
+    UnsupportedDtype,
+    KernelLaunchFailed,
+    InvalidLayout,
+    NonContiguous,
+    Numeric(NumericErr),
+    AllocFailed,
+}
+
+impl Clone for TensorErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .ShapeMismatch => .ShapeMismatch,
+            .BroadcastFailed => .BroadcastFailed,
+            .DeviceMismatch => .DeviceMismatch,
+            .OutOfDeviceMemory => .OutOfDeviceMemory,
+            .UnsupportedDtype => .UnsupportedDtype,
+            .KernelLaunchFailed => .KernelLaunchFailed,
+            .InvalidLayout => .InvalidLayout,
+            .NonContiguous => .NonContiguous,
+            .Numeric(err) => .Numeric(err),
+            .AllocFailed => .AllocFailed,
+        }
+    }
+}
+
+impl Copy for TensorErr {}
+
+impl Eq for TensorErr {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.ShapeMismatch, .ShapeMismatch) => true,
+            (.BroadcastFailed, .BroadcastFailed) => true,
+            (.DeviceMismatch, .DeviceMismatch) => true,
+            (.OutOfDeviceMemory, .OutOfDeviceMemory) => true,
+            (.UnsupportedDtype, .UnsupportedDtype) => true,
+            (.KernelLaunchFailed, .KernelLaunchFailed) => true,
+            (.InvalidLayout, .InvalidLayout) => true,
+            (.NonContiguous, .NonContiguous) => true,
+            (.Numeric(lhs), .Numeric(rhs)) => lhs.ref.as(Eq).eq(rhs.ref),
+            (.AllocFailed, .AllocFailed) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Debug for TensorErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .ShapeMismatch => output.write_str("TensorErr.ShapeMismatch"),
+            .BroadcastFailed => output.write_str("TensorErr.BroadcastFailed"),
+            .DeviceMismatch => output.write_str("TensorErr.DeviceMismatch"),
+            .OutOfDeviceMemory => output.write_str("TensorErr.OutOfDeviceMemory"),
+            .UnsupportedDtype => output.write_str("TensorErr.UnsupportedDtype"),
+            .KernelLaunchFailed => output.write_str("TensorErr.KernelLaunchFailed"),
+            .InvalidLayout => output.write_str("TensorErr.InvalidLayout"),
+            .NonContiguous => output.write_str("TensorErr.NonContiguous"),
+            .Numeric(err) => {
+                output.write_str("TensorErr.Numeric(")!;
+                err.ref.as(Debug).write_debug(output)!;
+                output.write_str(")")
+            },
+            .AllocFailed => output.write_str("TensorErr.AllocFailed"),
+        }
+    }
+}

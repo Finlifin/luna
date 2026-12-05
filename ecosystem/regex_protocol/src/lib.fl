@@ -1,0 +1,26 @@
+{-
+    Official Tier 2 thin protocol package `lang.flurry.regex_protocol`.
+    Defines flavor-parameterized compile-time and runtime regular expression
+    contracts cleanly outside the six Tier 1 builtin packages.
+-}
+use comptime_traits;
+use domain_attrs;
+use errors;
+use traits;
+use types;
+
+pub use comptime_traits.ComptimeRegexMatchOps;
+pub use errors.RegexErr;
+pub use traits.{
+    DynamicRegexCompile,
+    PatternCompile,
+    PatternMatchCode,
+    RegexCapturesOps,
+    RegexMatchOps,
+    RegexReplace,
+}
+pub use types.{CaptureGroupInfo, MatchAnchor, RegexFlags, RegexSpan}
+
+pub mod attrs {
+    pub use .domain_attrs.{anchored, flags, flavor}
+}

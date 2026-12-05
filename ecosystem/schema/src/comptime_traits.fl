@@ -1,0 +1,15 @@
+use builtin.{Symbol, str}
+use doc.SchemaPrimitiveKind;
+use errors.SchemaSpecErr;
+
+{-
+    Single-phase compile-time lightweight schema summary protocol (distinct
+    from runtime `SchemaDescribe`, returning value-level title/kind summaries
+    for compile-time inspection and code generation).
+
+    Uses `self` value-reference semantics with zero comptime pointers.
+-}
+pub pure comptime trait ComptimeSchemaSummary where specification: Symbol {
+    comptime fn schema_title(self) -> !SchemaSpecErr str;
+    comptime fn schema_kind(self) -> !SchemaSpecErr SchemaPrimitiveKind;
+}

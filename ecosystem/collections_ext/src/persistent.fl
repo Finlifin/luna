@@ -1,0 +1,121 @@
+{-
+    Immutable / structural-sharing persistent sequence, map, and set protocols,
+    plus their compile-time `pure comptime trait` duals.
+
+    Runtime structural-sharing operations accept Flurry's runtime-dependent
+    allocator clause and support zero-allocation push traversal via
+    `builtin.iterator.emit_item`. Concrete RRB-Tree, HAMT, and persistent
+    B-Tree implementations live in Tier 3 packages.
+-}
+use builtin.iterator.emit_item;
+use builtin.{Tuple, Type, bool, usize, void}
+use errors.GraphErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+pub trait PersistentSeq {
+    assoc Element: Type;
+
+    fn len(*self) -> usize;
+
+    fn is_empty(*self) -> bool {
+        self.len() == 0usize
+    }
+
+    fn get(*self, index: usize) -> ?*Element;
+
+    fn push_back_persistent(*self, value: Element) -> !AllocErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn pop_back_persistent(*self) -> !AllocErr ?Tuple<Self, Element>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn update_persistent(*self, index: usize, value: Element) -> ![GraphErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    inline fn iter_elements(*self) -> #emit_item<*Element> void;
+}
+
+pub trait PersistentMap {
+    assoc Key: Type;
+    assoc Value: Type;
+
+    fn len(*self) -> usize;
+
+    fn is_empty(*self) -> bool {
+        self.len() == 0usize
+    }
+
+    fn lookup(*self, key: *Key) -> ?*Value;
+
+    fn insert_persistent(*self, key: Key, value: Value) -> !AllocErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn remove_persistent(*self, key: *Key) -> !AllocErr Tuple<Self, ?Value>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    inline fn iter_entries(*self) -> #emit_item<Tuple<*Key, *Value>> void;
+}
+
+pub trait PersistentSet {
+    assoc Element: Type;
+
+    fn len(*self) -> usize;
+
+    fn is_empty(*self) -> bool {
+        self.len() == 0usize
+    }
+
+    fn contains(*self, elem: *Element) -> bool;
+
+    fn insert_persistent(*self, elem: Element) -> !AllocErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn remove_persistent(*self, elem: *Element) -> !AllocErr Tuple<Self, bool>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    inline fn iter_elements(*self) -> #emit_item<*Element> void;
+}
+
+{-
+    Compile-time dual-phase persistent protocols using `self` value-reference
+    semantics (no `*self`, `.ref`, or `.*`) and identical method names.
+-}
+pub pure comptime trait ComptimePersistentSeq {
+    assoc Element: Type;
+
+    comptime fn len(self) -> usize;
+    comptime fn get(self, index: usize) -> ?Element;
+    comptime fn push_back_persistent(self, value: Element) -> Self;
+    comptime fn update_persistent(self, index: usize, value: Element) -> !GraphErr Self;
+}
+
+pub pure comptime trait ComptimePersistentMap {
+    assoc Key: Type;
+    assoc Value: Type;
+
+    comptime fn len(self) -> usize;
+    comptime fn lookup(self, key: Key) -> ?Value;
+    comptime fn insert_persistent(self, key: Key, value: Value) -> Self;
+    comptime fn remove_persistent(self, key: Key) -> Tuple<Self, ?Value>;
+}

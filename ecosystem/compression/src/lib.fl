@@ -1,0 +1,12 @@
+{-
+    `lang.flurry.compression` — Official Tier 2 thin protocol package for
+    codec-parameterized streaming and one-shot compression/decompression.
+-}
+pub use comptime_traits.{ComptimeCompress, ComptimeDecompress}
+pub use descriptors.{CompressStatus, CompressionLevel, FlushMode}
+pub use errors.CompressErr;
+pub use traits.{BoundedCompress, Compress, Decompress}
+
+pub mod attrs {
+    pub use .attrs_impl.{codec, dictionary, level}
+}

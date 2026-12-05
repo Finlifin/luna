@@ -1,0 +1,30 @@
+{-
+    Package manifest for `lang.flurry.schema`.
+    Tier 2 official thin protocol package — defines specification-parameterized
+    external schema description traits, schema document descriptors, comptime
+    summary protocols, errors, and domain attributes without bundling any
+    JSON Schema, OpenAPI, or Protobuf generator engine.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "schema",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Thin specification-parameterized external schema description protocols for Flurry",
+    dependencies: {
+        builtin: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        meta: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+        std: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+    },
+}

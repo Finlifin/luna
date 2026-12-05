@@ -1,0 +1,17 @@
+{-
+    lang.flurry.color — Official Tier 2 thin protocol package for color spaces,
+    gamut mapping, pixel memory layouts, and chromaticity descriptors.
+-}
+pub use errors.ColorErr;
+pub use layout.{
+    AlphaMode,
+    Chromaticity,
+    ColorPrimaries,
+    ColorSpaceDescriptor,
+    LinearXyz,
+    PixelLayout,
+    Rgba8,
+    TransferFunction,
+    WhitePoint,
+}
+pub use space.{ColorConvert, ColorSpace, ComptimeColorSpace, GamutMap}

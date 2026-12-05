@@ -1,0 +1,29 @@
+use builtin.{Symbol, str, u64, usize}
+use meta.Object;
+
+{-
+    Tier 2 domain metadata attribute constructors for test discovery and runner
+    filtering. Uses plain domain-prefixed keys outside the compiler-reserved
+    internal attribute namespace.
+-}
+pub pure comptime fn ignore(reason: str) -> Object {
+    let attr: Object = { testing_ignore: reason }
+    attr
+}
+
+pub pure comptime fn timeout_ms(duration_ms: u64) -> Object {
+    let attr: Object = { testing_timeout_ms: duration_ms }
+    attr
+}
+
+pub pure comptime fn tag(label: Symbol) -> Object {
+    let attr: Object = { testing_tag: label }
+    attr
+}
+
+pub pure comptime fn property_iterations(count: usize) -> Object {
+    let attr: Object = {
+        testing_property_iterations: count,
+    }
+    attr
+}

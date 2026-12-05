@@ -1,0 +1,52 @@
+use builtin.{Array, Slice, bool, f64, u32, u64, u8, usize, void}
+use distributions.Distribution;
+use errors.RngErr;
+
+{-
+    Core runtime pseudo-random number generator protocol.
+
+    Per Flurry's unified slice model (`builtin.Slice`), `dest` is a writable
+    contiguous byte slice view filled in place without allocation.
+-}
+pub trait RngCore {
+    fn next_u32(*self) -> u32;
+    fn next_u64(*self) -> u64;
+    fn fill_bytes(*self, dest: Slice<u8>);
+    fn try_fill_bytes(*self, dest: Slice<u8>) -> !RngErr void;
+}
+
+{-
+    Cryptographic unpredictability marker contract.
+    Only generators backed by true entropy or a CSPRNG may implement this trait;
+    ordinary non-cryptographic PRNGs (e.g. PCG, Xoshiro) must not satisfy it.
+-}
+pub trait CryptoRng :- RngCore {}
+
+{-
+    Deterministic seeding protocol for reproducible RNG engines (e.g. property
+    testing, simulation replay, procedural generation).
+-}
+pub trait SeedableRng :- RngCore {
+    assoc SEED_BYTES: usize;
+
+    fn from_seed(seed: Array<u8, SEED_BYTES>) -> Self;
+    fn from_rng(source: *R) -> !RngErr Self where R :- RngCore;
+}
+
+{-
+    Thin convenience extension layer over `RngCore` for sampling distributions
+    and Bernoulli booleans without embedding any concrete generator engine.
+-}
+pub trait RngExt :- RngCore {
+    fn sample_with(*self, dist: *D) -> T where T, D :- Distribution<T> {
+        dist.sample(self)
+    }
+
+    fn gen_bool(*self, probability: f64) -> !RngErr bool {
+        if probability < 0.0 or probability > 1.0 {
+            return error RngErr.InvalidRange;
+        }
+        let scale: f64 = (self.next_u64() / 2048u64).as(f64) / 9007199254740992.0;
+        scale < probability
+    }
+}

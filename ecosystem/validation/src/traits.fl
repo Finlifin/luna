@@ -1,0 +1,32 @@
+use builtin.{Symbol, Type, bool, void}
+use errors.ValidationErr;
+use report.ValidationReport;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+
+{-
+    Profile-parameterized runtime domain validation protocol (e.g. `.strict`,
+    `.lenient`, `.create`, `.update`).
+
+    `validate` performs fast-fail single-error checking without allocating;
+    `validate_into` accumulates all violations into a caller-supplied
+    `ValidationReport` using the caller's runtime-dependent allocator.
+-}
+pub trait Validate where profile: Symbol {
+    fn validate(*self) -> !ValidationErr void;
+
+    fn validate_into(
+        *self,
+        report: *ValidationReport<.A = A, .allocator = allocator>,
+    ) -> !AllocErr bool
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+
+    fn is_valid(*self) -> bool {
+        self.as(Validate<profile>).validate() match {
+            _! => true,
+            error _ => false,
+        }
+    }
+}
