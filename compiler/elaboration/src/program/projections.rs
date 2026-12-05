@@ -1111,26 +1111,77 @@ impl Checker<'_, '_> {
         let mut parameters = self.type_parameters[&parent].clone();
         parameters.extend(self.nominal_captures(parent, expr.span)?);
         if constant && self.runtime_value_context() {
-            // Formation belongs to comptime; only the Splice result may enter
-            // runtime storage. Reuse the already checked container expression.
-            let prepared = self.prepare_required_expression(
-                base,
-                Some(&p(P::Type)),
-                Some(instance),
-                Vec::new(),
-                false,
-            )?;
-            let (value, _) = self.invoke_required_publishing(
-                prepared,
-                Vec::new(),
-                base.hir_id.owner,
-                base.span,
-            )?;
-            let comptime_interpretor::Value::Type(Term::Nominal { arguments, .. }) = value else {
-                return Err(error(
+            // Closed nullary nominal containers already formed as a literal
+            // TypeValue (or formed nullary NominalType, optionally wrapped in
+            // an empty Block from a transparent typealias) require no comptime
+            // VM evaluation or argument binding.
+            let is_closed_nullary_nominal = {
+                let mut cursor = &instance;
+                while let K::Block {
+                    statements,
+                    result: Some(inner),
+                } = &cursor.kind
+                {
+                    if !statements.is_empty() {
+                        break;
+                    }
+                    cursor = inner;
+                }
+                match &cursor.kind {
+                    K::TypeValue(Term::Nominal { arguments, .. }) => arguments.is_empty(),
+                    K::NominalType {
+                        declaration,
+                        arguments,
+                        preparations,
+                        ..
+                    } => {
+                        let kind = self.package.item(parent).and_then(|item| match item.kind {
+                            ItemKind::Struct(_) => Some(nir::NominalKind::Struct),
+                            ItemKind::Enum(_) => Some(nir::NominalKind::Enum),
+                            ItemKind::Newtype(..) => Some(nir::NominalKind::Newtype),
+                            _ => None,
+                        });
+                        arguments.is_empty()
+                            && preparations.is_empty()
+                            && kind.is_some_and(|kind| {
+                                self.declared_theory
+                                    .formed_nullary_nominals()
+                                    .contains(kind, *declaration)
+                            })
+                    }
+                    _ => false,
+                }
+            };
+            let arguments = if parameters.is_empty()
+                && self.interfaces_ready
+                && self.initializer_substitution().is_none()
+                && is_closed_nullary_nominal
+            {
+                Vec::new()
+            } else {
+                // Formation belongs to comptime; only the Splice result may enter
+                // runtime storage. Reuse the already checked container expression.
+                let prepared = self.prepare_required_expression(
+                    base,
+                    Some(&p(P::Type)),
+                    Some(instance),
+                    Vec::new(),
+                    false,
+                )?;
+                let (value, _) = self.invoke_required_publishing(
+                    prepared,
+                    Vec::new(),
+                    base.hir_id.owner,
                     base.span,
-                    "constant member container is not a completed nominal type",
-                ));
+                )?;
+                let comptime_interpretor::Value::Type(Term::Nominal { arguments, .. }) = value
+                else {
+                    return Err(error(
+                        base.span,
+                        "constant member container is not a completed nominal type",
+                    ));
+                };
+                arguments
             };
             if parameters.len() != arguments.len() {
                 return Err(error(

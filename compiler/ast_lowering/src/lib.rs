@@ -118,7 +118,7 @@ pub fn lower_to_hir<'hir, 'ast, 'resolver: 'ast>(
     source_map: &'ast SourceMap,
     diag_ctx: &'ast DiagnosticContext<'ast>,
     package: &'ast mut Package<'hir>,
-    resolver: &'resolver mut Resolver<'resolver>,
+    resolver: &'ast mut Resolver<'resolver>,
     file_scope: ScopeId,
 ) {
     package.reserve_definition_prefix(resolver.next_definition_index());
@@ -152,7 +152,7 @@ pub struct LoweringContext<'hir, 'ast, 'resolver> {
     )>,
 
     /// Early name resolver – performs module-level name lookup.
-    pub(crate) resolver: &'resolver mut Resolver<'resolver>,
+    pub(crate) resolver: &'ast mut Resolver<'resolver>,
     pub(crate) ast_ref_to_hir_id: HashMap<AstNodeRef, HirId>,
     pub(crate) expanded_locals: HashMap<(AstNodeRef, u32), HirId>,
     /// Lexically declared output names only; elaboration still verifies the
@@ -176,7 +176,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         source_map: &'ast SourceMap,
         diag_ctx: &'ast DiagnosticContext<'ast>,
         package: &'ast mut Package<'hir>,
-        resolver: &'resolver mut Resolver<'resolver>,
+        resolver: &'ast mut Resolver<'resolver>,
         file_scope: ScopeId,
     ) -> Self {
         LoweringContext {

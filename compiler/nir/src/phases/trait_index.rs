@@ -128,11 +128,11 @@ impl Index {
         }
         charge(fuel, package.implementations.len(), None)?;
         for definition in &package.implementations {
-            let impl_source = super::implementation_entry_source(package, definition);
             let interface = definition.interface.and_then(|id| interfaces.get(&id));
             if definition.phases.runtime
                 && interface.is_some_and(|entry| package.traits[entry.contract].comptime_only)
             {
+                let impl_source = super::implementation_entry_source(package, definition);
                 return Err(invalid(
                     impl_source,
                     "comptime-only trait has a runtime implementation",
@@ -143,43 +143,55 @@ impl Index {
                     && definition.phases.runtime
                     && definition.phases.comptime)
             {
+                let impl_source = super::implementation_entry_source(package, definition);
                 return Err(invalid(
                     impl_source,
                     "invalid implementation phase availability",
                 ));
             }
             if let Some(entry) = interface {
-                charge(fuel, definition.methods.len(), impl_source)?;
-                for (name, method_id) in &definition.methods {
-                    let method_source = package
-                        .functions
-                        .iter()
-                        .find(|f| f.declaration == *method_id)
-                        .map(|f| f.source)
-                        .or_else(|| {
-                            package
-                                .quote_templates
+                if !definition.methods.is_empty() {
+                    if *fuel < definition.methods.len() {
+                        let impl_source = super::implementation_entry_source(package, definition);
+                        return Err(Error::Budget(impl_source));
+                    }
+                    *fuel -= definition.methods.len();
+                    let phases = &phase_maps[entry.contract];
+                    for (name, method_id) in &definition.methods {
+                        let need_source = *fuel < name.len()
+                            || phases
+                                .get(name.as_str())
+                                .is_some_and(|phase| !definition.phases.contains(*phase));
+                        if need_source {
+                            let impl_source =
+                                super::implementation_entry_source(package, definition);
+                            let method_source = package
+                                .functions
                                 .iter()
                                 .find(|f| f.declaration == *method_id)
                                 .map(|f| f.source)
-                        })
-                        .or_else(|| {
-                            package
-                                .method_links
-                                .iter()
-                                .find(|link| link.declaration == *method_id)
-                                .map(|link| link.source)
-                        })
-                        .or(impl_source);
-                    charge(fuel, name.len(), method_source)?;
-                    if phase_maps[entry.contract]
-                        .get(name.as_str())
-                        .is_some_and(|phase| !definition.phases.contains(*phase))
-                    {
-                        return Err(invalid(
-                            method_source,
-                            "implementation method belongs to an unavailable trait phase",
-                        ));
+                                .or_else(|| {
+                                    package
+                                        .quote_templates
+                                        .iter()
+                                        .find(|f| f.declaration == *method_id)
+                                        .map(|f| f.source)
+                                })
+                                .or_else(|| {
+                                    package
+                                        .method_links
+                                        .iter()
+                                        .find(|link| link.declaration == *method_id)
+                                        .map(|link| link.source)
+                                })
+                                .or(impl_source);
+                            charge(fuel, name.len(), method_source)?;
+                            return Err(invalid(
+                                method_source,
+                                "implementation method belongs to an unavailable trait phase",
+                            ));
+                        }
+                        *fuel -= name.len();
                     }
                 }
             }

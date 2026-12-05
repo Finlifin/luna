@@ -574,6 +574,13 @@ impl Trait {
         layouts: Option<&crate::program::Package>,
     ) -> Result<(), AdmissionError> {
         let target = layouts.and_then(|package| package.target);
+        if self.type_parameters.is_empty() && self.parameter_types.is_empty() {
+            *fuel = fuel.checked_sub(1).ok_or(AdmissionError::Budget)?;
+            if !arguments.is_empty() {
+                return Err("trait interface argument count mismatch".into());
+            }
+            return Ok(());
+        }
         let binders = self.parameter_binders_checked(fuel)?;
         if arguments.len() != binders.len() {
             return Err("trait interface argument count mismatch".into());
@@ -1056,17 +1063,79 @@ impl crate::program::Package {
 
         let mut result = std::collections::BTreeMap::new();
         for declaration in &self.traits {
-            for (index, binder) in declaration
-                .binders_with_self_checked(fuel)?
-                .into_iter()
-                .enumerate()
+            *fuel = fuel
+                .checked_sub(declaration.type_parameters.len().saturating_add(1))
+                .ok_or(crate::type_computations::Error::Budget)?;
+            if !declaration.parameter_types.is_empty()
+                && declaration.parameter_types.len() != declaration.type_parameters.len()
             {
-                let domain = index
-                    .checked_sub(1)
-                    .and_then(|i| declaration.parameter_types.get(i))
+                return Err(crate::type_computations::Error::Structure(
+                    "trait parameter domain count mismatch".into(),
+                ));
+            }
+            if declaration.type_parameters.len() <= 16 {
+                for (index, &param_id) in declaration.type_parameters.iter().enumerate() {
+                    if param_id == declaration.self_parameter
+                        || declaration.type_parameters[..index].contains(&param_id)
+                    {
+                        return Err(crate::type_computations::Error::Structure(
+                            "duplicate trait parameter identity".into(),
+                        ));
+                    }
+                    let domain = declaration
+                        .parameter_types
+                        .get(index)
+                        .unwrap_or(&Term::Primitive(Primitive::Type));
+                    crate::type_computations::charge_term(domain, fuel)?;
+                    if !matches!(domain, Term::Primitive(Primitive::Type))
+                        && domain.sort() != Sort::Type
+                    {
+                        return Err(crate::type_computations::Error::Structure(
+                            "trait parameter domain must be a Type".into(),
+                        ));
+                    }
+                }
+            } else {
+                let mut seen = BTreeSet::from([declaration.self_parameter]);
+                for (index, &param_id) in declaration.type_parameters.iter().enumerate() {
+                    if !seen.insert(param_id) {
+                        return Err(crate::type_computations::Error::Structure(
+                            "duplicate trait parameter identity".into(),
+                        ));
+                    }
+                    let domain = declaration
+                        .parameter_types
+                        .get(index)
+                        .unwrap_or(&Term::Primitive(Primitive::Type));
+                    crate::type_computations::charge_term(domain, fuel)?;
+                    if !matches!(domain, Term::Primitive(Primitive::Type))
+                        && domain.sort() != Sort::Type
+                    {
+                        return Err(crate::type_computations::Error::Structure(
+                            "trait parameter domain must be a Type".into(),
+                        ));
+                    }
+                }
+            }
+            // Charge and insert Self parameter, matching binders_with_self_checked + loop.
+            *fuel = fuel
+                .checked_sub(1)
+                .ok_or(crate::type_computations::Error::Budget)?;
+            if result
+                .insert(declaration.self_parameter, Term::Primitive(Primitive::Type))
+                .is_some()
+            {
+                return Err(crate::type_computations::Error::Structure(
+                    "duplicate trait parameter identity across declarations".into(),
+                ));
+            }
+            for (index, &param_id) in declaration.type_parameters.iter().enumerate() {
+                let domain = declaration
+                    .parameter_types
+                    .get(index)
                     .unwrap_or(&Term::Primitive(Primitive::Type));
                 crate::type_computations::charge_term(domain, fuel)?;
-                if result.insert(binder.declaration, domain.clone()).is_some() {
+                if result.insert(param_id, domain.clone()).is_some() {
                     return Err(crate::type_computations::Error::Structure(
                         "duplicate trait parameter identity across declarations".into(),
                     ));

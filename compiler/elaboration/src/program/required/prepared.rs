@@ -66,6 +66,8 @@ impl RequiredWorld {
         span: Span,
         expansions: &[n::ExpansionSource],
         owner: &::materialization::MemberDataSource,
+        verified: &crate::verification::flow::VerifiedUpstream,
+        jobs: usize,
     ) -> Result<Arc<Self>, Error> {
         use crate::verification::flow;
         let before = usize::try_from(*steps).unwrap_or(usize::MAX);
@@ -77,7 +79,7 @@ impl RequiredWorld {
                 .check_package_with_evidence(&mut fuel)
                 .map_err(|e| flow::Error { source: e.source, reason: flow::Reason::Phase(e.message) })
                 .and_then(|phase| {
-                    flow::validate_machine_operations_checked(&phase)?;
+                    flow::validate_machine_operations_checked_with_jobs(&phase, verified, jobs)?;
                     Ok(phase)
                 })
                 .map_err(|mut failure| {

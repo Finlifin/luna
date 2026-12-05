@@ -138,30 +138,9 @@ pub(crate) fn check_nir_package(
     primary_identity: u64,
 ) -> Result<(), String> {
     let locator = protocols.source_locator.as_deref();
-    let mut non_primary = elaboration::verification::flow::VerifiedUpstream::default();
-    for function in package.functions.iter().chain(&package.quote_templates) {
-        if function.declaration.package != primary_identity {
-            non_primary.functions.insert(function.declaration);
-        }
-    }
-    for implementation in &package.implementations {
-        if implementation.declaration.package != primary_identity {
-            non_primary
-                .implementations
-                .insert(implementation.declaration);
-        }
-    }
-    elaboration::verification::flow::validate_machine_operations_incremental(package, &non_primary)
-        .map_err(|error| {
-            crate::diagnostic_render::emit_and_format_flow_error(
-                "flow verification failed",
-                &error,
-                &package.expansion_sources,
-                locator,
-                None,
-                None,
-            )
-        })?;
+    // Machine arithmetic and flow verification already ran during elaboration
+    // over all unverified upstream and primary declarations. Proceed directly
+    // to Copy/Drop resource verification for primary-package runtime functions.
 
     let (Some(copy), Some(drop)) = (protocols.copy, protocols.drop) else {
         return Ok(());

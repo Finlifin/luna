@@ -516,12 +516,67 @@ pub fn charge_term(root: &Term, fuel: &mut usize) -> Result<(), Error> {
 }
 
 /// Apply a caller's tighter depth limit as well as the implementation ceiling.
+#[inline]
 pub fn charge_term_with_depth(
     root: &Term,
     fuel: &mut usize,
     max_depth: usize,
 ) -> Result<(), Error> {
-    charge_expanded_term(root, fuel, max_depth, &BTreeMap::new())
+    charge_term_tree(root, fuel, max_depth).map_err(|_| Error::Budget)
+}
+
+/// Fast-path structural and payload charging with no substitution or visitor.
+#[inline]
+pub(crate) fn charge_term_tree(
+    root: &Term,
+    fuel: &mut usize,
+    max_depth: usize,
+) -> Result<(), crate::copy_budget::CopyBudgetExhausted> {
+    use crate::copy_budget::CopyBudgetExhausted as Limit;
+    if matches!(
+        root,
+        Term::Primitive(_)
+            | Term::Bound { .. }
+            | Term::Rigid { .. }
+            | Term::Hole { .. }
+            | Term::Runtime(_)
+    ) {
+        *fuel = fuel.checked_sub(1).ok_or(Limit::Steps)?;
+        if max_depth == 0 {
+            return Err(Limit::Depth);
+        }
+        return Ok(());
+    }
+    charge_term_tree_slow(root, fuel, max_depth)
+}
+
+fn charge_term_tree_slow(
+    root: &Term,
+    fuel: &mut usize,
+    max_depth: usize,
+) -> Result<(), crate::copy_budget::CopyBudgetExhausted> {
+    use crate::copy_budget::CopyBudgetExhausted as Limit;
+    let limit = max_depth.min(128);
+    let mut next = Some((root, 0usize));
+    let mut siblings = Vec::new();
+    while let Some((term, depth)) = next.take().or_else(|| siblings.pop()) {
+        *fuel = fuel.checked_sub(1).ok_or(Limit::Steps)?;
+        if depth >= limit {
+            return Err(Limit::Depth);
+        }
+        crate::copy_budget::charge_term_payload(term, fuel)?;
+        let mut push = |child| {
+            if siblings.len() + usize::from(next.is_some()) >= *fuel {
+                return Err(Limit::Steps);
+            }
+            if let Some(previous) = next.replace((child, depth + 1)) {
+                siblings.push(previous);
+            }
+            Ok(())
+        };
+        term.visit_children(&mut push)?;
+    }
+    Ok(())
 }
 
 /// Preflight simultaneous substitution before allocating its expanded result.

@@ -1254,6 +1254,10 @@ fn elaborate_in_mode(
         local_type_views: LocalBindings::default(),
         alias_type_views: BTreeMap::new(),
         reflection_spans: Default::default(),
+        verified_upstream_packages: incremental.verified_upstream_packages.clone(),
+        incremental_jobs: incremental.jobs,
+        flow_verified_required_functions: BTreeSet::new(),
+        checked_required_functions: std::collections::HashMap::new(),
     });
     // Account even on unwinding, then preserve the original panic. Candidate
     // state remains private; this does not recover or reuse a panicking checker.
@@ -4623,6 +4627,11 @@ struct Checker<'a, 'h> {
     local_type_views: LocalBindings<Vec<Term>>,
     alias_type_views: BTreeMap<OwnerId, Vec<Term>>,
     reflection_spans: n::ReflectionSpans,
+    verified_upstream_packages: BTreeSet<u64>,
+    incremental_jobs: Option<usize>,
+    flow_verified_required_functions: BTreeSet<DeclarationId>,
+    checked_required_functions:
+        std::collections::HashMap<(OwnerId, bool, bool), required::CachedRequiredFunction>,
 }
 
 fn build_short_name_counts(

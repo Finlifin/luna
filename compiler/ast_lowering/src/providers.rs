@@ -31,8 +31,8 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
 
     Arc::new(HirPackageBox::new(|arena| {
         let mut package = Package::new();
+        let mut resolver = Resolver::new(&input.module_tree);
         for (file_id, ast, scope) in &input.prefix_files {
-            let mut resolver = Resolver::new(&input.module_tree);
             crate::lower_to_hir(
                 ast,
                 *file_id,
@@ -45,7 +45,6 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
             );
         }
 
-        let mut resolver = Resolver::new(&input.module_tree);
         crate::lower_to_hir(
             input.ast(),
             input.file_id(),
@@ -59,7 +58,6 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
 
         let root = package.root_mod;
         for (file_id, ast, scope) in &input.additional_files {
-            let mut resolver = Resolver::new(&input.module_tree);
             crate::lower_to_hir(
                 ast,
                 *file_id,

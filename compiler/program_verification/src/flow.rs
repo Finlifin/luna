@@ -7365,7 +7365,7 @@ impl VerifiedUpstream {
     }
 }
 
-fn default_verification_jobs() -> usize {
+pub fn default_verification_jobs() -> usize {
     if let Ok(value) = std::env::var("LUNA_JOBS") {
         if let Ok(parsed) = value.trim().parse::<usize>() {
             return parsed.clamp(1, 64);
@@ -7399,7 +7399,16 @@ pub fn validate_machine_operations_with_jobs(
     verified: &VerifiedUpstream,
     jobs: usize,
 ) -> Result<(), Error> {
-    let owners = nir::phases::machine_arithmetic_obligations(package).map_err(|e| Error {
+    let owners = if verified.is_empty() {
+        nir::phases::machine_arithmetic_obligations(package)
+    } else {
+        nir::phases::machine_arithmetic_obligations_skipping(
+            package,
+            &verified.functions,
+            &verified.implementations,
+        )
+    }
+    .map_err(|e| Error {
         source: e.source,
         reason: Reason::Phase(e.message),
     })?;
@@ -7420,6 +7429,20 @@ pub fn validate_definition_region_with_declarations(
     imports: &RegionDeclarations,
     region: &nir::program::DefinitionRegion,
 ) -> Result<(), Error> {
+    validate_definition_region_with_declarations_with_jobs(
+        package,
+        imports,
+        region,
+        default_verification_jobs(),
+    )
+}
+
+pub fn validate_definition_region_with_declarations_with_jobs(
+    package: &nir::program::Package,
+    imports: &RegionDeclarations,
+    region: &nir::program::DefinitionRegion,
+    jobs: usize,
+) -> Result<(), Error> {
     let (owners, arithmetic) = nir::phases::inspect_definition_region_obligations(
         package, imports, region,
     )
@@ -7427,13 +7450,7 @@ pub fn validate_definition_region_with_declarations(
         source: e.source,
         reason: Reason::Phase(e.message),
     })?;
-    validate_machine_owners(
-        package,
-        &owners,
-        Some(imports),
-        None,
-        default_verification_jobs(),
-    )?;
+    validate_machine_owners(package, &owners, Some(imports), None, jobs.max(1))?;
     if arithmetic {
         validate_machine_instances(
             package,
@@ -7461,13 +7478,22 @@ pub fn validate_machine_operations_checked_incremental(
     phase: &nir::phases::PhaseCheckedPackage<'_>,
     verified: &VerifiedUpstream,
 ) -> Result<(), Error> {
+    validate_machine_operations_checked_with_jobs(phase, verified, default_verification_jobs())
+}
+
+/// Deterministic worker-count control for [`validate_machine_operations_checked_incremental`].
+pub fn validate_machine_operations_checked_with_jobs(
+    phase: &nir::phases::PhaseCheckedPackage<'_>,
+    verified: &VerifiedUpstream,
+    jobs: usize,
+) -> Result<(), Error> {
     let filter = (!verified.is_empty()).then_some(verified);
     validate_machine_owners(
         phase.package(),
         phase.arithmetic_obligations(),
         None,
         filter,
-        default_verification_jobs(),
+        jobs.max(1),
     )
 }
 

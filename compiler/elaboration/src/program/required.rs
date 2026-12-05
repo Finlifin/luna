@@ -33,6 +33,16 @@ pub(super) enum RootKind {
     CallableInputs,
 }
 
+pub(super) struct CachedRequiredFunction {
+    signature: Term,
+    type_parameters: Vec<DeclarationId>,
+    requirements: Vec<n::TypePredicate>,
+    capabilities: Vec<n::TraitRequirement>,
+    result_guarantees: Option<(DeclarationId, Vec<n::TypePredicate>)>,
+    function: n::Function,
+    pending_type_uses: Vec<(Option<OwnerId>, bool, OwnerId, FormationInputs, Span)>,
+}
+
 // Preparing code for the VM also checks unentered branches and callable bodies.
 // Only carry entry evidence along edges reached before any preceding computation.
 fn entry_call(mut expr: &Expr<'_>, steps: &mut u64) -> Result<Option<(hir::HirId, Span)>, Error> {
@@ -2029,13 +2039,52 @@ impl Checker<'_, '_> {
                         .unwrap_or(failure.source);
                     error(expr.span, failure.to_string())
                 })?;
+            let mut verified = crate::verification::flow::VerifiedUpstream::default();
+            let mut newly_verified_functions = Vec::new();
+            for f in &package.functions {
+                if self.source_declarations.owner(f.declaration).is_some() {
+                    if self
+                        .verified_upstream_packages
+                        .contains(&f.declaration.package)
+                        || (self.interfaces_ready
+                            && self
+                                .flow_verified_required_functions
+                                .contains(&f.declaration))
+                    {
+                        verified.functions.insert(f.declaration);
+                    } else if self.interfaces_ready {
+                        newly_verified_functions.push(f.declaration);
+                    }
+                }
+            }
+            if !self.verified_upstream_packages.is_empty() {
+                for row in &package.implementations {
+                    if !row.associated_initializers.is_empty()
+                        && self
+                            .verified_upstream_packages
+                            .contains(&row.declaration.package)
+                        && self.source_declarations.owner(row.declaration).is_some()
+                    {
+                        verified.implementations.insert(row.declaration);
+                    }
+                }
+            }
+            let jobs = self
+                .incremental_jobs
+                .unwrap_or_else(crate::verification::flow::default_verification_jobs);
             let world = prepared::RequiredWorld::capture(
                 package,
                 &mut self.required_steps,
                 expr.span,
                 &self.expansion_sources,
                 &self.member_sources.owner,
+                &verified,
+                jobs,
             )?;
+            if !newly_verified_functions.is_empty() {
+                self.flow_verified_required_functions
+                    .extend(newly_verified_functions);
+            }
             // The snapshot contains demanded layouts only. Nominal identities
             // are admitted from source declarations even when no value/layout
             // of that type is needed by this comptime invocation.
@@ -2263,12 +2312,70 @@ impl Checker<'_, '_> {
                     "required comptime function signature still needs invocation inputs",
                 )
             })?;
-        self.check_source_function(
+        let can_cache = !self.comptime_fn_local_owners.contains(&owner)
+            && self.alias_substitution.is_empty()
+            && self.alias_value_bindings.is_empty()
+            && self.forbidden_default_inputs.is_empty()
+            && (self.normal_default_bindings.is_empty()
+                || (!self.type_parameters.get(&owner).is_some_and(|params| {
+                    params
+                        .iter()
+                        .any(|id| self.normal_default_bindings.contains_key(id))
+                }) && !self
+                    .nominal_capture_ids(owner)
+                    .iter()
+                    .any(|id| self.normal_default_bindings.contains_key(id))));
+        let cache_key = (owner, self.interfaces_ready, self.in_required_comptime);
+        if can_cache
+            && let Some(cached) = self.checked_required_functions.get(&cache_key)
+            && cached.signature == signature
+            && cached.type_parameters == self.type_parameters[&owner]
+            && cached.requirements == self.definition_requirements(owner)
+            && cached.capabilities.as_slice()
+                == self.capabilities.get(&owner).map_or(&[][..], Vec::as_slice)
+            && cached.result_guarantees.as_ref() == self.result_guarantees.get(&owner)
+        {
+            let cloned =
+                nir::copy_budget::clone_function(&cached.function, &mut self.required_steps)
+                    .map_err(|_| error(span, "required function snapshot budget exhausted"))?;
+            if let Some(pending) = self.pending_type_uses.as_mut()
+                && !cached.pending_type_uses.is_empty()
+            {
+                pending.extend(cached.pending_type_uses.iter().cloned());
+            }
+            return Ok(cloned);
+        }
+        let pending_before = self.pending_type_uses.as_ref().map_or(0, Vec::len);
+        let checked = self.check_source_function(
             owner,
-            signature,
+            signature.clone(),
             function_bodies::SourceBody::Required,
             span,
-        )
+        )?;
+        if can_cache {
+            let added_pending = self
+                .pending_type_uses
+                .as_ref()
+                .map(|pending| {
+                    if pending.len() > pending_before {
+                        pending[pending_before..].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default();
+            let entry = CachedRequiredFunction {
+                signature,
+                type_parameters: self.type_parameters[&owner].clone(),
+                requirements: self.definition_requirements(owner),
+                capabilities: self.capabilities.get(&owner).cloned().unwrap_or_default(),
+                result_guarantees: self.result_guarantees.get(&owner).cloned(),
+                function: checked.clone(),
+                pending_type_uses: added_pending,
+            };
+            self.checked_required_functions.insert(cache_key, entry);
+        }
+        Ok(checked)
     }
 
     fn retain_bounded_stack_targets(

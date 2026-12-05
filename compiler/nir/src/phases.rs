@@ -196,6 +196,26 @@ pub fn machine_arithmetic_obligations(package: &Package) -> Result<ArithmeticObl
     arithmetic_obligations_with_budgets(package, &mut 1_000_000, &mut 1_000_000)
 }
 
+/// Incremental version of [`machine_arithmetic_obligations`] that skips phase
+/// re-inspection of already-verified upstream functions and implementations.
+pub fn machine_arithmetic_obligations_skipping(
+    package: &Package,
+    skip_declarations: &BTreeSet<crate::DeclarationId>,
+    skip_implementations: &BTreeSet<crate::DeclarationId>,
+) -> Result<ArithmeticObligations, Error> {
+    let mut declaration_fuel = 1_000_000;
+    let mut inspection_fuel = 1_000_000;
+    let declarations = declarations::Declarations::new(package, &mut declaration_fuel)?;
+    PhaseContext::new(package, &declarations).check_package_skipping(
+        skip_declarations,
+        skip_implementations,
+        &BTreeSet::new(),
+        false,
+        &mut inspection_fuel,
+        None,
+    )
+}
+
 fn arithmetic_obligations_with_budgets(
     package: &Package,
     declaration_fuel: &mut usize,

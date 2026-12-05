@@ -22,15 +22,6 @@ pub(in crate::program) enum Member {
     Method(DeclarationId),
 }
 
-impl Dependency {
-    pub(in crate::program) fn callable(self) -> Option<DeclarationId> {
-        match self {
-            Self::Callable(id) => Some(id),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Worklist {
     discovered: BTreeSet<Dependency>,

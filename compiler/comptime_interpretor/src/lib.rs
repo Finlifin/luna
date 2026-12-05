@@ -1173,8 +1173,9 @@ impl<'a> Interpreter<'a> {
             .as_ref()
             .map(|index| layout_catalog::Catalog::from_base(index.enums.clone()))
             .unwrap_or_default();
+        let skip_enum_validation = positions.is_some() || admitted_domains.is_some();
         for definition in &package.enums {
-            if definition.validate_encoding_in(package.target).is_err() {
+            if !skip_enum_validation && definition.validate_encoding_in(package.target).is_err() {
                 return Err(Error {
                     kind: ErrorKind::InvalidCallPlan,
                     source: None,
@@ -1303,21 +1304,21 @@ impl<'a> Interpreter<'a> {
             }
             let concrete =
                 implementation.type_parameters.is_empty() && implementation.requirements.is_empty();
-            let Some(interface) = implementation.interface_instance() else {
+            let Some(interface_id) = implementation.interface else {
                 if implementation.phases.runtime && implementation.phases.comptime {
                     return Err(invalid());
                 }
                 continue;
             };
-            let contract = traits.get(&interface.declaration).ok_or_else(invalid)?;
-            if interface.arguments.len() != contract.type_parameters.len() {
+            let contract = traits.get(&interface_id).ok_or_else(invalid)?;
+            if implementation.interface_arguments.len() != contract.type_parameters.len() {
                 return Err(invalid());
             }
             if concrete {
                 contract
                     .validate_arguments_with_layouts(
                         &implementation.subject,
-                        &interface.arguments,
+                        &implementation.interface_arguments,
                         &[],
                         &package.traits,
                         &BTreeMap::new(),
@@ -1337,15 +1338,19 @@ impl<'a> Interpreter<'a> {
                         nir::NominalAdmissionError::Invalid(_) => invalid(),
                     })?;
             }
-            let implicit_methods = if concrete && closed_dispatch {
+            let implicit_interface = if concrete && closed_dispatch {
+                let interface = nir::program::InterfaceInstance {
+                    declaration: interface_id,
+                    arguments: implementation.interface_arguments.clone(),
+                };
                 let key = (interface.clone(), implementation.subject.clone());
                 let implicit = !explicit.contains_key(&key);
                 if worlds.insert(key, implementation.declaration).is_some() {
                     return Err(invalid());
                 }
-                implicit
+                implicit.then_some(interface)
             } else {
-                false
+                None
             };
             let mut supplied = BTreeMap::new();
             for (name, body) in &implementation.methods {
@@ -1400,7 +1405,9 @@ impl<'a> Interpreter<'a> {
                 {
                     return Err(invalid());
                 }
-                if implicit_methods && !member.is_quote {
+                if let Some(interface) = &implicit_interface
+                    && !member.is_quote
+                {
                     let arguments = if member.default == Some(body) {
                         std::iter::once(implementation.subject.clone())
                             .chain(interface.arguments.iter().cloned())

@@ -215,7 +215,7 @@ impl Checker<'_, '_> {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let imports = self.fragment_declarations(&value, span)?;
+        let (imports, referenced_methods) = self.fragment_declarations_and_methods(&value, span)?;
         let region = n::DefinitionRegion {
             owner: declaration(self.package, &self.package_identities, owner),
             phase: if self.in_staged_input || sig.modifiers.is_comptime {
@@ -246,7 +246,28 @@ impl Checker<'_, '_> {
             body: value,
         };
         let normal_forms = self.normal_form_metadata();
-        let traits = self.checked_traits.to_vec();
+        let mut traits = Vec::with_capacity(self.checked_traits.len());
+        for interface in self.checked_traits.iter() {
+            let mut methods = Vec::new();
+            for method in &interface.methods {
+                if referenced_methods.contains(&method.declaration) {
+                    methods.push(method.clone());
+                }
+            }
+            traits.push(n::Trait {
+                declaration: interface.declaration,
+                name: interface.name.clone(),
+                comptime_only: interface.comptime_only,
+                self_parameter: interface.self_parameter,
+                type_parameters: interface.type_parameters.clone(),
+                parameter_types: interface.parameter_types.clone(),
+                parents: interface.parents.clone(),
+                requirements: interface.requirements.clone(),
+                capabilities: interface.capabilities.clone(),
+                associated: interface.associated.clone(),
+                methods,
+            });
+        }
         let mut keep_param_decls = BTreeSet::new();
         let mut extra_param_owners = BTreeSet::new();
         keep_param_decls.insert(region.owner);
@@ -302,8 +323,11 @@ impl Checker<'_, '_> {
             ..Default::default()
         };
         if arithmetic {
-            crate::verification::flow::validate_definition_region_with_declarations(
-                &package, &imports, &region,
+            let jobs = self
+                .incremental_jobs
+                .unwrap_or_else(crate::verification::flow::default_verification_jobs);
+            crate::verification::flow::validate_definition_region_with_declarations_with_jobs(
+                &package, &imports, &region, jobs,
             )
             .map_err(|mut failure| {
                 failure.source = failure
@@ -319,81 +343,138 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn fragment_declarations(
+    fn fragment_declarations_and_methods(
         &mut self,
         root: &n::Expr,
         span: Span,
-    ) -> Result<nir::callable_source::RegionDeclarations, Error> {
+    ) -> Result<
+        (
+            nir::callable_source::RegionDeclarations,
+            BTreeSet<DeclarationId>,
+        ),
+        Error,
+    > {
         let mut imports = nir::callable_source::RegionDeclarations::new();
-        // The phase pass inspects these method contracts as well as the fragment.
-        // Their references are roots even if the fragment never calls that method.
-        let contracts = self
-            .checked_traits
-            .iter()
-            .flat_map(|interface| &interface.methods)
-            .flat_map(|method| {
-                method
+        let mut referenced_methods = BTreeSet::new();
+        let mut pending_callables = Vec::new();
+        let mut pending_methods = Vec::new();
+        let mut seen_callables = BTreeSet::new();
+
+        let enqueue_deps = |this: &Self,
+                            deps: BTreeSet<required::Dependency>,
+                            referenced_methods: &mut BTreeSet<DeclarationId>,
+                            pending_methods: &mut Vec<DeclarationId>,
+                            pending_callables: &mut Vec<DeclarationId>| {
+            for dep in deps {
+                match dep {
+                    required::Dependency::InterfaceMember(required::Member::Method(member)) => {
+                        if referenced_methods.insert(member) {
+                            pending_methods.push(member);
+                        }
+                    }
+                    required::Dependency::Callable(id) => {
+                        if this.checked_traits.method(id).is_some() {
+                            if referenced_methods.insert(id) {
+                                pending_methods.push(id);
+                            }
+                        } else {
+                            pending_callables.push(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let root_deps = required::Discovery::Declarations
+            .references(root, &mut self.required_steps)
+            .map_err(|failure| error(span, failure.to_string()))?;
+        enqueue_deps(
+            self,
+            root_deps,
+            &mut referenced_methods,
+            &mut pending_methods,
+            &mut pending_callables,
+        );
+
+        while !pending_methods.is_empty() || !pending_callables.is_empty() {
+            while let Some(member_id) = pending_methods.pop() {
+                let Some((_, method)) = self.checked_traits.method(member_id) else {
+                    continue;
+                };
+                let contract_exprs: Vec<n::Expr> = method
                     .program
                     .preconditions
                     .iter()
                     .chain(&method.program.postconditions)
-            });
-        let mut pending = Vec::new();
-        for expression in std::iter::once(root).chain(contracts) {
-            pending.extend(
-                required::Discovery::Declarations
-                    .references(expression, &mut self.required_steps)
-                    .map_err(|failure| error(span, failure.to_string()))?
-                    .into_iter()
-                    .filter_map(required::Dependency::callable),
-            );
-        }
-        let mut seen = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
+                    .cloned()
+                    .collect();
+                for expr in &contract_exprs {
+                    let deps = required::Discovery::Declarations
+                        .references(expr, &mut self.required_steps)
+                        .map_err(|failure| error(span, failure.to_string()))?;
+                    enqueue_deps(
+                        self,
+                        deps,
+                        &mut referenced_methods,
+                        &mut pending_methods,
+                        &mut pending_callables,
+                    );
+                }
             }
-            let declaration = if let Some(declaration) = self.generated_functions.declaration(id) {
-                let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
-                let mut fuel = before;
-                let copy = nir::copy_budget::clone_function_declaration(declaration, &mut fuel);
-                self.required_steps -= (before - fuel) as u64;
-                copy.map_err(|_| error(span, "region declaration snapshot budget exhausted"))?
-            } else {
-                let Some(owner) = self.source_declarations.owner(id) else {
-                    continue;
-                };
-                self.ensure_signature(owner, span)?;
-                let Some(ItemKind::Fn(sig, _)) = self.package.item(owner).map(|item| &item.kind)
-                else {
-                    continue;
-                };
-                if sig.modifiers.is_normal_form_head {
+            while let Some(id) = pending_callables.pop() {
+                if !seen_callables.insert(id) {
                     continue;
                 }
-                self.ensure_contract(owner, span)?;
-                let Some(signature) = self.declared_signature(owner).map(|sig| sig.into_owned())
-                else {
-                    continue;
+                let declaration = if let Some(declaration) =
+                    self.generated_functions.declaration(id)
+                {
+                    let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+                    let mut fuel = before;
+                    let copy = nir::copy_budget::clone_function_declaration(declaration, &mut fuel);
+                    self.required_steps -= (before - fuel) as u64;
+                    copy.map_err(|_| error(span, "region declaration snapshot budget exhausted"))?
+                } else {
+                    let Some(owner) = self.source_declarations.owner(id) else {
+                        continue;
+                    };
+                    self.ensure_signature(owner, span)?;
+                    let Some(ItemKind::Fn(sig, _)) =
+                        self.package.item(owner).map(|item| &item.kind)
+                    else {
+                        continue;
+                    };
+                    if sig.modifiers.is_normal_form_head {
+                        continue;
+                    }
+                    self.ensure_contract(owner, span)?;
+                    let Some(signature) =
+                        self.declared_signature(owner).map(|sig| sig.into_owned())
+                    else {
+                        continue;
+                    };
+                    self.check_source_interface(owner, signature, span)?
                 };
-                self.check_source_interface(owner, signature, span)?
-            };
-            for contract in declaration
-                .preconditions
-                .iter()
-                .chain(&declaration.postconditions)
-                .chain(declaration.defaults.iter().map(|(_, expr)| expr))
-            {
-                pending.extend(
-                    required::Discovery::Declarations
+                for contract in declaration
+                    .preconditions
+                    .iter()
+                    .chain(&declaration.postconditions)
+                    .chain(declaration.defaults.iter().map(|(_, expr)| expr))
+                {
+                    let deps = required::Discovery::Declarations
                         .references(contract, &mut self.required_steps)
-                        .map_err(|failure| error(span, failure.to_string()))?
-                        .into_iter()
-                        .filter_map(required::Dependency::callable),
-                );
+                        .map_err(|failure| error(span, failure.to_string()))?;
+                    enqueue_deps(
+                        self,
+                        deps,
+                        &mut referenced_methods,
+                        &mut pending_methods,
+                        &mut pending_callables,
+                    );
+                }
+                imports.insert(id, declaration);
             }
-            imports.insert(id, declaration);
         }
-        Ok(imports)
+        Ok((imports, referenced_methods))
     }
 }

@@ -63,18 +63,13 @@ pub fn clone_term(value: &Term, fuel: &mut usize) -> Result<Term, CopyBudgetExha
 /// Preflight a term embedded in a larger owned description. The caller supplies
 /// the remaining depth allowance and shares its work budget with other fields.
 /// Successful charging permits copying only; it is not a formation proof.
+#[inline]
 pub fn charge_term_copy(
     value: &Term,
     fuel: &mut usize,
     max_depth: usize,
 ) -> Result<(), CopyBudgetExhausted> {
-    crate::type_computations::visit_expanded_term_for_copy(
-        value,
-        fuel,
-        max_depth,
-        &std::collections::BTreeMap::new(),
-        &mut |_| {},
-    )
+    crate::type_computations::charge_term_tree(value, fuel, max_depth)
 }
 
 pub fn charge_expression(value: &n::Expr, steps: &mut u64) -> Result<(), CopyBudgetExhausted> {
