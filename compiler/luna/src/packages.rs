@@ -4,14 +4,17 @@ use crate::cli::Emit;
 use crate::frontend::{Artifact, discover_sources_excluding};
 use crate::package_cache::{
     ArtifactKind, CachedParsedFile, CachedParsedPackage, DiskPackageCache, IncrementalConfig,
-    PackageSnapshotKey, ResolvedExportSnapshot, Sha256, Stage4AstCacheSnapshot, UpstreamKeyInputs,
+    PackageSnapshotKey, PreloadedPackageSources, ResolvedExportSnapshot, Sha256,
+    Stage4AstCacheSnapshot, UpstreamKeyInputs, VerifiedCheckCertificate,
     VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
-    compute_upstream_key_with_jobs, decode_parsed_package, decode_resolved_export_snapshot,
-    decode_verified_upstream, derive_elaborated_base_key, derive_resolved_export_key,
-    derive_stage4_ast_key, encode_parsed_package, encode_resolved_export_snapshot,
-    encode_selectors_tag, encode_stage4_ast_cache, encode_verified_upstream,
+    compute_upstream_key_with_preloaded, decode_parsed_package, decode_resolved_export_snapshot,
+    decode_verified_check, decode_verified_upstream, derive_elaborated_base_key,
+    derive_resolved_export_key, derive_stage4_ast_key, derive_verified_check_key,
+    encode_parsed_package, encode_resolved_export_snapshot, encode_selectors_tag,
+    encode_stage4_ast_cache, encode_verified_check, encode_verified_upstream,
     global_elaborated_cache, global_parsed_cache, global_resolved_export_cache,
-    global_stage4_cache, global_verified_cache, parallel_map_ordered, partition_closed_upstream,
+    global_stage4_cache, global_verified_cache, global_verified_check_cache, parallel_map_ordered,
+    partition_closed_upstream,
 };
 use diagnostic::FlurryError;
 use interface::{CompilerConfig, CompilerInstance, Session};
@@ -628,6 +631,35 @@ pub(crate) fn compile_observed_for_target_with_invocation(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn check_for_target_with_incremental(
+    packages: &[SourcePackage],
+    dependencies: &[resolve::DependencyEdge],
+    primary: u32,
+    builtin: Option<u32>,
+    output: Option<&std::path::Path>,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    target: Option<nir::target::TargetData>,
+    incremental: &IncrementalConfig,
+) -> Result<(), String> {
+    let preludes = default_preludes_for_builtin(packages, builtin);
+    check_packages_with_incremental(
+        packages,
+        dependencies,
+        primary,
+        builtin,
+        output,
+        protocols,
+        selectors,
+        None,
+        target,
+        &preludes,
+        incremental,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_observed_for_target_with_incremental(
     packages: &[SourcePackage],
     dependencies: &[resolve::DependencyEdge],
@@ -957,6 +989,57 @@ pub(crate) struct ProviderCompileOutput {
 enum CoreArtifact {
     Driver(Artifact),
     Provider(ProviderCompileOutput),
+    Checked,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_packages_with_incremental(
+    packages: &[SourcePackage],
+    dependencies: &[resolve::DependencyEdge],
+    primary: u32,
+    builtin: Option<u32>,
+    output: Option<&std::path::Path>,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    macro_selectors: Option<crate::protocols::type_constructors::Selectors<'_>>,
+    target: Option<nir::target::TargetData>,
+    preludes: &[u32],
+    incremental: &IncrementalConfig,
+    extra_config_files: &[PathBuf],
+) -> Result<(), String> {
+    let primary_identity = packages
+        .iter()
+        .find(|package| package.resolution_id == primary)
+        .ok_or("primary source package is absent")?
+        .identity;
+    let empty_virtual = BTreeMap::new();
+    let (artifact, _) = compile_packages_core(
+        packages,
+        dependencies,
+        primary,
+        builtin,
+        Emit::Nir,
+        output,
+        protocols,
+        selectors,
+        None,
+        target,
+        preludes,
+        None,
+        None,
+        None,
+        macro_selectors,
+        &empty_virtual,
+        false,
+        false,
+        incremental,
+        extra_config_files,
+        Some(primary_identity),
+    )?;
+    match artifact {
+        CoreArtifact::Checked => Ok(()),
+        CoreArtifact::Driver(_) | CoreArtifact::Provider(_) => unreachable!(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -996,10 +1079,11 @@ pub(crate) fn compile_for_macro_provider(
         true,
         incremental,
         &[],
+        None,
     )?;
     match artifact {
         CoreArtifact::Provider(out) => Ok(out),
-        CoreArtifact::Driver(_) => unreachable!(),
+        CoreArtifact::Driver(_) | CoreArtifact::Checked => unreachable!(),
     }
 }
 
@@ -1044,10 +1128,11 @@ fn compile_with_expansion(
         false,
         incremental,
         extra_config_files,
+        None,
     )?;
     match artifact {
         CoreArtifact::Driver(out) => Ok((out, protocols)),
-        CoreArtifact::Provider(_) => unreachable!(),
+        CoreArtifact::Provider(_) | CoreArtifact::Checked => unreachable!(),
     }
 }
 
@@ -1179,6 +1264,7 @@ fn compile_packages_core(
     return_provider_output: bool,
     incremental: &IncrementalConfig,
     extra_config_files: &[PathBuf],
+    check_primary_identity: Option<u64>,
 ) -> Result<(CoreArtifact, elaboration::program::Protocols), String> {
     selectors.validate_stage(emit)?;
     if packages.is_empty() {
@@ -1250,33 +1336,42 @@ fn compile_packages_core(
     let packages: &[SourcePackage] = &ordered_packages;
     // Ownership comes from the explicit package inputs, not incidental root
     // filenames found while walking another package's directory.
-    let boundaries = parallel_map_ordered(packages, jobs, |package| -> Result<_, String> {
-        let entry = if virtual_sources.contains_key(&package.entry) {
-            let parent = package
-                .entry
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(std::path::Path::new("."));
-            let canon_dir = std::fs::canonicalize(parent)
-                .map_err(|e| format!("cannot read package {}: {e}", package.name))?;
-            return Ok((package.resolution_id, canon_dir));
-        } else {
-            std::fs::canonicalize(&package.entry)
-                .map_err(|e| format!("cannot read package {}: {e}", package.name))?
-        };
-        let path = if matches!(
-            package.entry.file_name().and_then(|n| n.to_str()),
-            Some("lib.fl" | "main.fl")
-        ) {
-            entry
-                .parent()
-                .ok_or_else(|| "package entry has no parent".to_string())?
-                .to_path_buf()
-        } else {
-            entry
-        };
-        Ok((package.resolution_id, path))
-    })?;
+    let boundaries_with_entries =
+        parallel_map_ordered(packages, jobs, |package| -> Result<_, String> {
+            let entry = if virtual_sources.contains_key(&package.entry) {
+                let parent = package
+                    .entry
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                let canon_dir = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("cannot read package {}: {e}", package.name))?;
+                return Ok((package.resolution_id, canon_dir.clone(), canon_dir));
+            } else {
+                std::fs::canonicalize(&package.entry)
+                    .map_err(|e| format!("cannot read package {}: {e}", package.name))?
+            };
+            let path = if matches!(
+                package.entry.file_name().and_then(|n| n.to_str()),
+                Some("lib.fl" | "main.fl")
+            ) {
+                entry
+                    .parent()
+                    .ok_or_else(|| "package entry has no parent".to_string())?
+                    .to_path_buf()
+            } else {
+                entry.clone()
+            };
+            Ok((package.resolution_id, path, entry))
+        })?;
+    let boundaries: Vec<(u32, PathBuf)> = boundaries_with_entries
+        .iter()
+        .map(|(id, path, _)| (*id, path.clone()))
+        .collect();
+    let canonical_entries: HashMap<u32, PathBuf> = boundaries_with_entries
+        .into_iter()
+        .map(|(id, _, entry)| (id, entry))
+        .collect();
 
     // Discover sources and read all package files in parallel before registering
     // them deterministically in SourceMap.
@@ -1344,6 +1439,164 @@ fn compile_packages_core(
             discovery,
         })
     })?;
+
+    // Build preloaded source table for zero-duplicate-IO Merkle key hashing
+    // across both Stage 1 full-check lookup and closed-upstream base lookup.
+    let mut preloaded_for_key: HashMap<u32, PreloadedPackageSources> =
+        HashMap::with_capacity(packages.len());
+    for (package, read_pkg) in packages.iter().zip(&parallel_reads) {
+        if virtual_sources.contains_key(&package.entry) {
+            continue;
+        }
+        let Some(Ok(entry_text)) = &read_pkg.entry_read else {
+            continue;
+        };
+        let Some(filename) = package.entry.file_name() else {
+            continue;
+        };
+        let Some(canonical_entry) = canonical_entries.get(&package.resolution_id) else {
+            continue;
+        };
+        let mut file_texts: HashMap<PathBuf, Arc<str>> = HashMap::new();
+        file_texts.insert(PathBuf::from(filename), Arc::clone(entry_text));
+        let (files, directories, canonical_root) = if let Some(disc) = &read_pkg.discovery {
+            let mut all_ok = true;
+            for (rel, read) in &disc.discovered_reads {
+                if let Ok(text) = read {
+                    file_texts.insert(rel.clone(), Arc::clone(text));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            (
+                disc.files.clone(),
+                disc.directories.clone(),
+                disc.canonical_root.clone(),
+            )
+        } else {
+            let root = canonical_entry
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (vec![PathBuf::from(filename)], Vec::new(), root)
+        };
+        preloaded_for_key.insert(
+            package.resolution_id,
+            PreloadedPackageSources {
+                canonical_entry: canonical_entry.clone(),
+                canonical_root,
+                files,
+                directories,
+                file_texts,
+            },
+        );
+    }
+
+    let selector_tag = encode_selectors_tag(&selectors);
+
+    // Stage 1 full-closure verified check certificate lookup (`luna check`).
+    // When every package, file, directory, config file, target, build mode,
+    // protocol, selector, and compiler fingerprint matches an already-verified
+    // zero-warning check certificate (and no package uses scripts/macros),
+    // skip frontend/elaboration/resource re-checking immediately.
+    let mut verified_check_publish: Option<(PackageSnapshotKey, VerifiedCheckCertificate)> = None;
+    if let Some(primary_identity) = check_primary_identity
+        && cache_enabled
+        && emit == Emit::Nir
+        && expansion.is_none()
+        && virtual_sources.is_empty()
+        && observed.is_none()
+        && builder_invocation.is_none()
+        && preloaded_for_key.len() == packages.len()
+    {
+        let check_macro_scan = parallel_map_ordered(packages, jobs, |pkg| -> Result<bool, ()> {
+            if crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some() {
+                return Ok(true);
+            }
+            let Some(pre) = preloaded_for_key.get(&pkg.resolution_id) else {
+                return Ok(true);
+            };
+            for text in pre.file_texts.values() {
+                if macro_expander::scan_referenced_macro_roots(text).has_non_builtin_macros {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .expect("check macro scan never returns Err");
+        let any_package_macros = check_macro_scan.into_iter().any(|b| b);
+        if !any_package_macros {
+            let mut check_config_files: Vec<PathBuf> = extra_config_files.to_vec();
+            for package in caller_packages {
+                if (builtin == Some(package.resolution_id) || package.name == "builtin")
+                    && package.entry.file_name().and_then(|n| n.to_str()) == Some("lib.fl")
+                    && let Some(pkg_dir) = package.entry.parent()
+                    && pkg_dir.file_name().and_then(|n| n.to_str()) == Some("builtin")
+                    && let Some(sysroot_dir) = pkg_dir.parent()
+                {
+                    let conf = sysroot_dir.join("language-items.conf");
+                    if !check_config_files.contains(&conf) {
+                        check_config_files.push(conf);
+                    }
+                }
+            }
+            let all_res_ids: Vec<u32> = packages.iter().map(|p| p.resolution_id).collect();
+            let mut all_identities: Vec<u64> = packages.iter().map(|p| p.identity).collect();
+            all_identities.sort_unstable();
+            let (closure_key, _) = compute_upstream_key_with_preloaded(
+                &UpstreamKeyInputs {
+                    all_packages: packages,
+                    upstream_ids: &all_res_ids,
+                    upstream_edges: dependencies,
+                    builtin,
+                    preludes,
+                    extra_config_files: &check_config_files,
+                    target: target.clone(),
+                    protocols,
+                    selector_tag: &selector_tag,
+                    compiler_override: None,
+                },
+                jobs,
+                Some(&boundaries),
+                Some(&preloaded_for_key),
+            )?;
+            let check_key = derive_verified_check_key(
+                closure_key,
+                primary,
+                primary_identity,
+                builtin,
+                preludes,
+                force_directory_discovery_for_primary,
+            );
+            let expected_cert = VerifiedCheckCertificate {
+                primary,
+                primary_identity,
+                package_identities: all_identities,
+            };
+            let cached_check = global_verified_check_cache()
+                .get(check_key, ArtifactKind::VerifiedCheck)
+                .or_else(|| {
+                    let decoded =
+                        disk_cache.load_with(&check_key, ArtifactKind::VerifiedCheck, |bytes| {
+                            decode_verified_check(bytes).ok().map(Arc::new)
+                        })?;
+                    global_verified_check_cache().insert(
+                        check_key,
+                        ArtifactKind::VerifiedCheck,
+                        Arc::clone(&decoded),
+                    );
+                    Some(decoded)
+                });
+            if cached_check.as_deref() == Some(&expected_cert) {
+                return Ok((CoreArtifact::Checked, protocols.clone()));
+            }
+            verified_check_publish = Some((check_key, expected_cert));
+        }
+    }
 
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut preloaded_texts: HashMap<PathBuf, Arc<str>> = HashMap::new();
@@ -2159,13 +2412,12 @@ fn compile_packages_core(
         && downstream_identities.is_disjoint(&protocols.builtin_implementation_packages)
         && all_resolved_protocols_in(&protocols, &upstream_identities);
 
-    let selector_tag = encode_selectors_tag(&selectors);
     let mut upstream_cache_key: Option<PackageSnapshotKey> = None;
     let mut verified_publish_target: Option<(PackageSnapshotKey, Vec<u64>)> = None;
     let mut cached_upstream_bodies = None;
     let mut record_upstream_packages = BTreeSet::new();
     let verified_upstream_packages = if cache_enabled && upstream_verification_eligible {
-        let (upstream_key, _) = compute_upstream_key_with_jobs(
+        let (upstream_key, _) = compute_upstream_key_with_preloaded(
             &UpstreamKeyInputs {
                 all_packages: packages,
                 upstream_ids: &partition.upstream,
@@ -2179,6 +2431,8 @@ fn compile_packages_core(
                 compiler_override: None,
             },
             jobs,
+            Some(&boundaries),
+            Some(&preloaded_for_key),
         )?;
         upstream_cache_key = Some(upstream_key);
         let expected_sorted: Vec<u64> = upstream_identities.iter().copied().collect();
@@ -2382,6 +2636,27 @@ fn compile_packages_core(
             }),
             protocols,
         ));
+    }
+    if let Some(primary_identity) = check_primary_identity {
+        crate::frontend::check_nir_package_owned(nir, &protocols, primary_identity, jobs)?;
+        if let Some((check_key, cert)) = verified_check_publish
+            && warnings.is_empty()
+            && !instance.diag_ctx.has_warnings()
+            && !instance.diag_ctx.has_errors()
+        {
+            let encoded = encode_verified_check(&cert);
+            global_verified_check_cache().insert(
+                check_key,
+                ArtifactKind::VerifiedCheck,
+                Arc::new(cert),
+            );
+            if let Err(err) = disk_cache.store(&check_key, ArtifactKind::VerifiedCheck, &encoded)
+                && incremental.cache_dir.is_some()
+            {
+                return Err(err);
+            }
+        }
+        return Ok((CoreArtifact::Checked, protocols));
     }
     Ok((CoreArtifact::Driver(Artifact::Nir(nir)), protocols))
 }

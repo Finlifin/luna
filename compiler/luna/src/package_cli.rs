@@ -619,6 +619,9 @@ impl Request {
     /// Type-check through NIR and run flow and Copy/Drop resource verification across
     /// all primary-package runtime functions when Copy and Drop protocols are bound.
     pub fn check(&self) -> Result<(), String> {
+        if self.options.emit == Emit::Nir {
+            return self.check_via_incremental();
+        }
         let (artifact, protocols) = self.compile_bound()?;
         let Artifact::Nir(package) = artifact else {
             return Ok(());
@@ -631,6 +634,183 @@ impl Request {
             .identity;
         let jobs = crate::package_cache::resolve_jobs(self.options.incremental.jobs);
         crate::frontend::check_nir_package_owned(package, &protocols, primary_identity, jobs)
+    }
+
+    fn check_via_incremental(&self) -> Result<(), String> {
+        let dependencies = self
+            .dependencies
+            .iter()
+            .map(|(requester, alias, provider)| resolve::DependencyEdge {
+                requester: *requester,
+                alias: alias.clone(),
+                provider: *provider,
+            })
+            .collect::<Vec<_>>();
+        let options = &self.options;
+        options.build_modes.validate_stage(options.emit)?;
+        options.build_targets.validate_stage(options.emit)?;
+        let (copy, drop) = match &self.action {
+            Action::Tests {
+                protocols: Some((copy, drop)),
+                ..
+            }
+            | Action::Build {
+                protocols: Some((copy, drop)),
+                ..
+            }
+            | Action::EmitHost {
+                protocols: Some((copy, drop)),
+                ..
+            }
+            | Action::Invoke {
+                protocols: Some((copy, drop)),
+                ..
+            }
+            | Action::Interpret {
+                protocols: Some((copy, drop)),
+                ..
+            } => (Some(copy.as_str()), Some(drop.as_str())),
+            Action::Analyze { copy, drop, .. } => (Some(copy.as_str()), drop.as_deref()),
+            _ => (None, None),
+        };
+        let target = self.semantic_target()?;
+        let primary_identity = self
+            .packages
+            .iter()
+            .find(|package| package.resolution_id == self.primary)
+            .ok_or("primary source package is absent")?
+            .identity;
+        let configured = options.build_modes.bind(
+            self.packages.iter().map(|package| package.identity),
+            primary_identity,
+            &Default::default(),
+        )?;
+        let mut configured = options.build_targets.bind(
+            self.packages.iter().map(|package| package.identity),
+            primary_identity,
+            &configured,
+        )?;
+        for id in &self.builtin_implementation_packages {
+            let package = self
+                .packages
+                .iter()
+                .find(|package| package.resolution_id == *id)
+                .ok_or_else(|| format!("builtin implementation package {id} is absent"))?;
+            configured
+                .builtin_implementation_packages
+                .insert(package.identity);
+        }
+        if let Some(inputs) = &self.metadata {
+            let mut fuel = 100_000usize
+                .checked_sub(inputs.len())
+                .ok_or("package metadata input budget exceeded")?;
+            for input in inputs {
+                fuel = fuel
+                    .checked_sub(input.fields.len())
+                    .ok_or("package metadata input budget exceeded")?;
+                for (name, entry) in &input.fields {
+                    fuel = fuel
+                        .checked_sub(name.len())
+                        .ok_or("package metadata input budget exceeded")?;
+                    for term in [entry.ty(), entry.value()] {
+                        nir::type_computations::charge_term(term, &mut fuel)
+                            .map_err(|_| "package metadata input budget exceeded")?;
+                    }
+                }
+            }
+            crate::build_context::metadata::Snapshot::new(
+                crate::build_context::metadata::VERSION,
+                &self.packages,
+                &dependencies,
+                inputs.clone(),
+                &mut fuel,
+            )
+            .map_err(|error| error.to_string())?
+            .configure(&mut configured);
+        }
+        crate::packages::check_for_target_with_incremental(
+            &self.packages,
+            &dependencies,
+            self.primary,
+            self.builtin,
+            options.output.as_deref(),
+            &configured,
+            crate::protocols::type_constructors::Selectors {
+                dispatch_fuel: self.options.dispatch_fuel,
+                comptime_intrinsics: &options.comptime_intrinsics,
+                copy,
+                drop,
+                splice: options.splice_protocol.as_deref(),
+                meta_list: options.meta_list_type.as_deref(),
+                tuple: options.tuple_type.as_deref(),
+                array: options.array_type.as_deref(),
+                maybe_uninit_storage: options.maybe_uninit_storage_type.as_deref(),
+                manually_drop_storage: options.manually_drop_storage_type.as_deref(),
+                list_pattern: options.list_pattern_protocol.as_deref(),
+                comptime_list_pattern: options.comptime_list_pattern_protocol.as_deref(),
+                stable_list_pattern: options.stable_list_pattern_protocol.as_deref(),
+                list_pattern_endless: options.list_pattern_endless_protocol.as_deref(),
+                stable_list_pattern_endless: options
+                    .stable_list_pattern_endless_protocol
+                    .as_deref(),
+                range_full: options.range_full_type.as_deref(),
+                range_from: options.range_from_type.as_deref(),
+                range_to: options.range_to_type.as_deref(),
+                range_to_inclusive: options.range_to_inclusive_type.as_deref(),
+                range: options.range_type.as_deref(),
+                range_inclusive: options.range_inclusive_type.as_deref(),
+                range_end: options.range_end_type.as_deref(),
+                range_pattern: options.range_pattern_protocol.as_deref(),
+                stable_range_pattern: options.stable_range_pattern_protocol.as_deref(),
+                concat: options.concat_protocol.as_deref(),
+                comptime_concat: options.comptime_concat_protocol.as_deref(),
+                concat_pattern: options.concat_pattern_protocol.as_deref(),
+                stable_concat_pattern: options.stable_concat_pattern_protocol.as_deref(),
+                map_pattern: options.map_pattern_protocol.as_deref(),
+                stable_map_pattern: options.stable_map_pattern_protocol.as_deref(),
+                struct_pattern: options.struct_pattern_protocol.as_deref(),
+                stable_struct_pattern: options.stable_struct_pattern_protocol.as_deref(),
+                type_pattern: options.type_pattern_protocol.as_deref(),
+                iterator: options.iterator_protocol.as_deref(),
+                into_iterator: options.into_iterator_protocol.as_deref(),
+                variadic_collector: options.variadic_collector_protocol.as_deref(),
+                try_variadic_collector: options.try_variadic_collector_protocol.as_deref(),
+                extended_variadic_collector: options
+                    .extended_variadic_collector_protocol
+                    .as_deref(),
+                index: options.index_protocol.as_deref(),
+                index_mut: options.index_mut_protocol.as_deref(),
+                space_apply: options.space_apply_protocol.as_deref(),
+                comptime_index: options.comptime_index_protocol.as_deref(),
+                ordering: options.ord_protocol.as_deref(),
+                equality: options.eq_protocol.as_deref(),
+                comptime_ordering: options.comptime_ord_protocol.as_deref(),
+                comptime_equality: options.comptime_eq_protocol.as_deref(),
+                literal_into: options.literal_into_protocol.as_deref(),
+                implies: options.implies_protocol.as_deref(),
+                comptime_implies: options.comptime_implies_protocol.as_deref(),
+                deref: options.deref_protocol.as_deref(),
+                deref_mut: options.deref_mut_protocol.as_deref(),
+                reference: options.reference_protocol.as_deref(),
+                implicit_passing: options.implicit_passing_protocol.as_deref(),
+                call_context: options.call_context_type.as_deref(),
+                call_description: options.call_description_type.as_deref(),
+                source_span: options.source_span_type.as_deref(),
+                arithmetic: std::array::from_fn(|i| options.arithmetic_protocols[i].as_deref()),
+                compound_arithmetic: std::array::from_fn(|i| {
+                    options.compound_arithmetic_protocols[i].as_deref()
+                }),
+                comptime_compound_arithmetic: std::array::from_fn(|i| {
+                    options.comptime_compound_arithmetic_protocols[i].as_deref()
+                }),
+                comptime_arithmetic: std::array::from_fn(|i| {
+                    options.comptime_arithmetic_protocols[i].as_deref()
+                }),
+                ..Default::default()
+            },
+            target,
+            &self.options.incremental,
+        )
     }
 
     fn compile_bound(&self) -> Result<(Artifact, elaboration::program::Protocols), String> {

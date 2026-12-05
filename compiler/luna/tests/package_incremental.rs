@@ -6,8 +6,9 @@ use luna::cli::{self, Command};
 use luna::frontend::{self, Artifact};
 use luna::package_cache::{
     ArtifactKind, CachedParsedFile, CachedParsedPackage, DiskPackageCache, PackageSnapshotKey,
-    Sha256, VerifiedUpstreamCertificate, decode_parsed_package, decode_verified_upstream,
-    encode_parsed_package, encode_verified_upstream, global_elaborated_cache,
+    Sha256, VerifiedCheckCertificate, VerifiedUpstreamCertificate, decode_parsed_package,
+    decode_verified_check, decode_verified_upstream, encode_parsed_package, encode_verified_check,
+    encode_verified_upstream, global_elaborated_cache,
 };
 use parse::ast::{Ast, NodeBuilder, NodeKind};
 use parse::parser::Parser;
@@ -86,6 +87,28 @@ fn collect_flpkg_files(dir: &Path) -> Vec<PathBuf> {
     visit(dir, &mut out);
     out.sort();
     out
+}
+
+fn flpkg_artifact_kind(path: &Path) -> Option<u32> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() < 12 {
+        return None;
+    }
+    Some(u32::from_le_bytes(raw[8..12].try_into().ok()?))
+}
+
+fn collect_flpkg_files_of_kind(dir: &Path, kind: ArtifactKind) -> Vec<PathBuf> {
+    collect_flpkg_files(dir)
+        .into_iter()
+        .filter(|path| flpkg_artifact_kind(path) == Some(kind as u32))
+        .collect()
+}
+
+fn collect_upstream_flpkg_files(dir: &Path) -> Vec<PathBuf> {
+    collect_flpkg_files(dir)
+        .into_iter()
+        .filter(|path| flpkg_artifact_kind(path) != Some(ArtifactKind::VerifiedCheck as u32))
+        .collect()
 }
 
 fn setup_minimal_sysroot(ws: &TempWorkspace, builtin_lib: &str) {
@@ -472,9 +495,12 @@ fn scoped_build_mode_and_target_invalidation_and_corrupt_cache_recovery() {
         "--build-mode",
         "debug",
     ]);
-    let count_base = collect_flpkg_files(&cache_dir).len();
+    let count_base = collect_upstream_flpkg_files(&cache_dir).len();
+    let check_base = collect_flpkg_files_of_kind(&cache_dir, ArtifactKind::VerifiedCheck).len();
+    assert_eq!(check_base, 1);
 
-    // Downstream-only build.mode change must NOT bust upstream cache.
+    // Downstream-only build.mode change must NOT bust upstream cache,
+    // while publishing a separate downstream VerifiedCheck certificate.
     run(&[
         "--build-target",
         "x86_64",
@@ -483,7 +509,11 @@ fn scoped_build_mode_and_target_invalidation_and_corrupt_cache_recovery() {
         "--build-mode",
         "release",
     ]);
-    assert_eq!(collect_flpkg_files(&cache_dir).len(), count_base);
+    assert_eq!(collect_upstream_flpkg_files(&cache_dir).len(), count_base);
+    assert_eq!(
+        collect_flpkg_files_of_kind(&cache_dir, ArtifactKind::VerifiedCheck).len(),
+        check_base + 1
+    );
 
     // Upstream package build.mode change DOES bust VerifiedUpstream certificate.
     run(&[
@@ -494,7 +524,7 @@ fn scoped_build_mode_and_target_invalidation_and_corrupt_cache_recovery() {
         "--package-build-mode",
         "1=release",
     ]);
-    let count_up_mode = collect_flpkg_files(&cache_dir).len();
+    let count_up_mode = collect_upstream_flpkg_files(&cache_dir).len();
     assert!(count_up_mode > count_base);
 
     // Build target pointer width change DOES bust VerifiedUpstream certificate.
@@ -506,7 +536,7 @@ fn scoped_build_mode_and_target_invalidation_and_corrupt_cache_recovery() {
         "--build-mode",
         "release",
     ]);
-    assert!(collect_flpkg_files(&cache_dir).len() > count_up_mode);
+    assert!(collect_upstream_flpkg_files(&cache_dir).len() > count_up_mode);
 
     // Corrupt every .flpkg file on disk; compiler must cleanly fall back and succeed.
     for path in collect_flpkg_files(&cache_dir) {
@@ -1222,5 +1252,194 @@ pub fn upstream_inc(x: u8) -> u8 where requires x < 200 { x + 1 }
     assert_eq!(
         healed_decoded.functions.len(),
         decoded_bodies.functions.len()
+    );
+}
+
+#[test]
+fn verified_check_certificate_hits_invalidates_and_recovers() {
+    // 1. Codec round-trip and corruption rejection.
+    let cert = VerifiedCheckCertificate {
+        primary: 0,
+        primary_identity: 0,
+        package_identities: vec![0, 1, 2, 3],
+    };
+    let encoded = encode_verified_check(&cert);
+    assert_eq!(decode_verified_check(&encoded).unwrap(), cert);
+    let mut bad = encoded.clone();
+    bad[0] ^= 0xff;
+    assert!(decode_verified_check(&bad).is_err());
+    assert!(decode_verified_check(&encoded[..encoded.len() - 1]).is_err());
+
+    // 2. End-to-end --sysroot `luna check`: publishes VerifiedCheck, hits without
+    //    creating new artifacts, invalidates on primary/upstream/config edits,
+    //    and recovers from corrupted cache files.
+    let ws = TempWorkspace::new("verified-check-cert");
+    let cache_dir = ws.path("cache");
+    let lib = ws.path("library");
+    setup_minimal_sysroot(
+        &ws,
+        concat!(
+            "pub typealias bool = .bool'builtin;\n",
+            "pub typealias u8 = .u8'builtin;\n",
+            "pub fn helper(x: u8) -> u8 { x }\n",
+            "pub mod prelude { pub use .bool; pub use .u8; pub use .helper; }\n",
+        ),
+    );
+    let input = ws.write("input.fl", "fn main() -> u8 { helper(7) }\n");
+
+    let run = |extra: &[&str]| -> Output {
+        let mut args = vec![
+            "check",
+            input.to_str().unwrap(),
+            "--sysroot",
+            lib.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--build-target",
+            "x86_64",
+            "linux",
+            "64",
+        ];
+        args.extend_from_slice(extra);
+        run_luna(&args)
+    };
+
+    let cold = run(&[]);
+    assert!(
+        cold.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let certs_after_cold = collect_flpkg_files_of_kind(&cache_dir, ArtifactKind::VerifiedCheck);
+    assert_eq!(certs_after_cold.len(), 1);
+    let all_after_cold = collect_flpkg_files(&cache_dir);
+
+    // Repeat with identical inputs: hits VerifiedCheck cleanly, exact same files.
+    let warm = run(&[]);
+    assert!(
+        warm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(collect_flpkg_files(&cache_dir), all_after_cold);
+
+    // Corrupt VerifiedCheck on disk: must fall back cleanly, succeed, and self-heal.
+    let cert_path = &certs_after_cold[0];
+    std::fs::write(cert_path, b"CORRUPT_VERIFIED_CHECK").unwrap();
+    let healed = run(&[]);
+    assert!(
+        healed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&healed.stderr)
+    );
+    let healed_raw = std::fs::read(cert_path).unwrap();
+    assert!(healed_raw.len() > 84);
+    assert!(decode_verified_check(&healed_raw[84..]).is_ok());
+
+    // 1-byte downstream edit introducing a type error MUST invalidate and fail.
+    ws.write("input.fl", "fn main() -> u8 { true }\n");
+    let bad_downstream = run(&[]);
+    assert!(
+        !bad_downstream.status.success(),
+        "invalid primary edit must not hit VerifiedCheck"
+    );
+    ws.write("input.fl", "fn main() -> u8 { helper(7) }\n");
+
+    // Upstream signature edit breaking downstream MUST invalidate and fail.
+    ws.write(
+        "library/builtin/lib.fl",
+        concat!(
+            "pub typealias bool = .bool'builtin;\n",
+            "pub typealias u8 = .u8'builtin;\n",
+            "pub fn helper(x: bool) -> bool { x }\n",
+            "pub mod prelude { pub use .bool; pub use .u8; pub use .helper; }\n",
+        ),
+    );
+    let bad_upstream = run(&[]);
+    assert!(
+        !bad_upstream.status.success(),
+        "incompatible upstream edit must not hit VerifiedCheck"
+    );
+
+    // Restore valid upstream and check language-items.conf invalidation.
+    ws.write(
+        "library/builtin/lib.fl",
+        concat!(
+            "pub typealias bool = .bool'builtin;\n",
+            "pub typealias u8 = .u8'builtin;\n",
+            "pub fn helper(x: u8) -> u8 { x }\n",
+            "pub mod prelude { pub use .bool; pub use .u8; pub use .helper; }\n",
+        ),
+    );
+    ws.write(
+        "library/language-items.conf",
+        "version = 1\n[protocols]\ncopy = \"nonexistent.MissingTrait\"\n",
+    );
+    let bad_config = run(&[]);
+    assert!(
+        !bad_config.status.success(),
+        "invalid language-items.conf edit must not hit VerifiedCheck"
+    );
+
+    // 3. Multi-package `luna packages check` also publishes and hits VerifiedCheck.
+    ws.write("library/language-items.conf", "version = 1\n");
+    let pkg_cache = ws.path("pkg-cache");
+    let app = ws.write(
+        "app/lib.fl",
+        "use builtin.u8;\nuse builtin.helper;\npub fn run() -> u8 { helper(9) }\n",
+    );
+    let builtin_lib = lib.join("builtin/lib.fl");
+    let pkg_check_args = [
+        "packages",
+        "check",
+        "--package",
+        "0",
+        "0",
+        "app",
+        app.to_str().unwrap(),
+        "--package",
+        "1",
+        "1",
+        "builtin",
+        builtin_lib.to_str().unwrap(),
+        "--primary",
+        "0",
+        "--builtin",
+        "1",
+        "--dependency",
+        "0",
+        "builtin",
+        "1",
+        "--cache-dir",
+        pkg_cache.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ];
+    let pkg_cold = run_luna(&pkg_check_args);
+    assert!(
+        pkg_cold.status.success(),
+        "packages check cold failed: {}",
+        String::from_utf8_lossy(&pkg_cold.stderr)
+    );
+    assert_eq!(
+        collect_flpkg_files_of_kind(&pkg_cache, ArtifactKind::VerifiedCheck).len(),
+        1
+    );
+    let pkg_warm = run_luna(&pkg_check_args);
+    assert!(
+        pkg_warm.status.success(),
+        "packages check warm failed: {}",
+        String::from_utf8_lossy(&pkg_warm.stderr)
+    );
+    ws.write(
+        "app/lib.fl",
+        "use builtin.bool;\nuse builtin.u8;\npub fn run() -> u8 { true }\n",
+    );
+    let pkg_bad = run_luna(&pkg_check_args);
+    assert!(
+        !pkg_bad.status.success(),
+        "multi-package edit must invalidate VerifiedCheck"
     );
 }

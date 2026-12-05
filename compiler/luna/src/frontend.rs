@@ -125,6 +125,25 @@ pub fn check_with_resource_protocols(
     copy: Option<&str>,
     drop: Option<&str>,
 ) -> Result<(), String> {
+    if let Some(path) = &options.sysroot
+        && options.emit == Emit::Nir
+    {
+        let mut selectors = source_protocols(options);
+        selectors.copy = copy;
+        selectors.drop = drop;
+        options.build_modes.validate_stage(options.emit)?;
+        options.build_targets.validate_stage(options.emit)?;
+        let target = options.build_targets.resolve_layout(0, None)?;
+        source_protocols(options).validate_stage(options.emit)?;
+        selectors.validate_stage(options.emit)?;
+        if !intrinsic::sysroot::Sysroot::is_valid_minimal_dir(path) {
+            return Err(format!(
+                "invalid sysroot '{}': expected a directory containing builtin/",
+                path.display()
+            ));
+        }
+        return check_sysroot_internal(options, 0, path, &Default::default(), selectors, target);
+    }
     let (artifact, protocols) = compile_bound_with_resource_protocols(options, copy, drop)?;
     let Artifact::Nir(package) = artifact else {
         return Ok(());
@@ -1521,6 +1540,111 @@ pub fn compile_sysroot_with_extra_packages(
         selectors,
         target,
         None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_sysroot_internal(
+    options: &Options,
+    identity: u64,
+    root: &std::path::Path,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    target: Option<nir::target::TargetData>,
+) -> Result<(), String> {
+    use crate::packages::SourcePackage;
+    let mut packages = vec![SourcePackage {
+        resolution_id: 0,
+        identity,
+        name: "input".into(),
+        entry: options.input.clone(),
+    }];
+    let mut next_identity = 1u64;
+    for name in ["builtin", "std", "meta", "build", "attrs", "verification"] {
+        let directory = root.join(name);
+        if !directory.exists() && directory.symlink_metadata().is_err() && name != "builtin" {
+            continue;
+        }
+        let entry = directory.join("lib.fl");
+        if !entry.is_file() {
+            return Err(format!(
+                "sysroot package '{name}' requires '{}'",
+                entry.display()
+            ));
+        }
+        while next_identity == identity {
+            next_identity += 1;
+        }
+        packages.push(SourcePackage {
+            resolution_id: packages.len() as u32,
+            identity: next_identity,
+            name: name.into(),
+            entry,
+        });
+        next_identity += 1;
+    }
+    let sysroot_end = packages.len();
+    let configured = options.build_modes.bind(
+        packages.iter().map(|package| package.identity),
+        identity,
+        protocols,
+    )?;
+    let mut configured = options.build_targets.bind(
+        packages.iter().map(|package| package.identity),
+        identity,
+        &configured,
+    )?;
+    configured.builtin_implementation_packages.extend(
+        packages[1..sysroot_end]
+            .iter()
+            .map(|package| package.identity),
+    );
+    let protocols = &configured;
+    let mut dependencies = Vec::new();
+    for requester in &packages {
+        for provider in &packages[1..sysroot_end] {
+            if requester.resolution_id != provider.resolution_id {
+                dependencies.push(resolve::DependencyEdge {
+                    requester: requester.resolution_id,
+                    alias: provider.name.clone(),
+                    provider: provider.resolution_id,
+                });
+            }
+        }
+    }
+    selectors.validate_stage(options.emit)?;
+    let config_path = root.join("language-items.conf");
+    crate::packages::protect_source_output(&config_path, options.output.as_deref())?;
+    let defaults = crate::protocols::type_constructors::SysrootBindings::load(root)?;
+    let host_intrinsics = defaults.merged_host_intrinsics(selectors, protocols);
+    let comptime_intrinsics = defaults.merged_comptime_intrinsics(selectors, protocols);
+    let full_selectors = defaults.apply(
+        crate::protocols::type_constructors::Selectors {
+            host_intrinsics: &host_intrinsics,
+            comptime_intrinsics: &comptime_intrinsics,
+            ..selectors
+        },
+        protocols,
+    );
+    let preludes: Vec<_> = packages[1..sysroot_end]
+        .iter()
+        .filter(|package| package.name != "std")
+        .map(|package| package.resolution_id)
+        .collect();
+    let config_files = [config_path];
+    crate::packages::check_packages_with_incremental(
+        &packages,
+        &dependencies,
+        0,
+        Some(1),
+        options.output.as_deref(),
+        protocols,
+        full_selectors,
+        Some(full_selectors),
+        target,
+        &preludes,
+        &options.incremental,
+        &config_files,
     )
 }
 

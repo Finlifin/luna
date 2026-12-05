@@ -40,6 +40,8 @@ const PARSED_PKG_CODEC_VERSION: u32 = 1;
 
 const VERIFIED_UPSTREAM_CODEC_VERSION: u32 = 1;
 
+const VERIFIED_CHECK_CODEC_VERSION: u32 = 1;
+
 const STAGE4_AST_CACHE_CODEC_VERSION: u32 = 1;
 
 const RESOLVED_EXPORT_SNAPSHOT_CODEC_VERSION: u32 = 1;
@@ -49,6 +51,8 @@ const STAGE4_KEY_DOMAIN_V1: &[u8] = b"flurry-stage4-ast-cache-v1";
 const RESOLVED_EXPORT_KEY_DOMAIN_V1: &[u8] = b"flurry-resolved-export-snapshot-v1";
 
 const ELABORATED_BASE_KEY_DOMAIN_V1: &[u8] = b"flurry-elaborated-base-v1";
+
+const VERIFIED_CHECK_KEY_DOMAIN_V1: &[u8] = b"flurry-verified-check-v1";
 
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1160,32 +1164,9 @@ fn read_elf_gnu_build_id(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-fn probe_tool_version(tool: &std::ffi::OsStr, hasher: &mut Sha256) {
-    hasher.update_os_str(tool);
-    match std::process::Command::new(tool).arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            hasher.update_bool(true);
-            hasher.update_len_prefixed(&out.stdout);
-        }
-        Ok(out) => {
-            hasher.update_bool(false);
-            hasher.update_u32(out.status.code().unwrap_or(-1) as u32);
-        }
-        Err(_) => {
-            hasher.update_bool(false);
-            hasher.update_u32(u32::MAX);
-        }
-    }
-}
-
-fn toolchain_fingerprint() -> [u8; 32] {
+fn host_platform_fingerprint() -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update_str("flurry-toolchain-v1");
-    let llvm_config =
-        std::env::var_os("LUNA_LLVM_CONFIG").unwrap_or_else(|| "llvm-config-21".into());
-    let linker = std::env::var_os("LUNA_CC").unwrap_or_else(|| "cc".into());
-    probe_tool_version(&llvm_config, &mut hasher);
-    probe_tool_version(&linker, &mut hasher);
+    hasher.update_str("flurry-host-platform-v1");
     hasher.update_str(env!("CARGO_PKG_VERSION"));
     hasher.update_str(std::env::consts::ARCH);
     hasher.update_str(std::env::consts::OS);
@@ -1209,25 +1190,25 @@ fn hash_file_streaming(path: &Path) -> Option<[u8; 32]> {
 pub fn compiler_fingerprint() -> [u8; 32] {
     static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
     *FINGERPRINT.get_or_init(|| {
-        let toolchain = toolchain_fingerprint();
+        let platform = host_platform_fingerprint();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(build_id) = read_elf_gnu_build_id(&exe) {
                 let mut hasher = Sha256::new();
-                hasher.update_str("flurry-compiler-elf-build-id-v2");
+                hasher.update_str("flurry-compiler-elf-build-id-v3");
                 hasher.update(&build_id);
-                hasher.update(&toolchain);
+                hasher.update(&platform);
                 return hasher.finalize();
             }
             if let Some(exe_hash) = hash_file_streaming(&exe) {
                 let mut hasher = Sha256::new();
-                hasher.update_str("flurry-compiler-exe-sha256-v2");
+                hasher.update_str("flurry-compiler-exe-sha256-v3");
                 hasher.update(&exe_hash);
-                hasher.update(&toolchain);
+                hasher.update(&platform);
                 return hasher.finalize();
             }
             if let Ok(meta) = fs::metadata(&exe) {
                 let mut hasher = Sha256::new();
-                hasher.update_str("flurry-compiler-stat-v2");
+                hasher.update_str("flurry-compiler-stat-v3");
                 hasher.update_u64(meta.len());
                 match meta
                     .modified()
@@ -1249,19 +1230,19 @@ pub fn compiler_fingerprint() -> [u8; 32] {
                     hasher.update_u64(meta.ctime() as u64);
                     hasher.update_u64(meta.ctime_nsec() as u64);
                 }
-                hasher.update(&toolchain);
+                hasher.update(&platform);
                 return hasher.finalize();
             }
         }
         let mut fallback = Sha256::new();
-        fallback.update_str("flurry-compiler-fallback-v2");
+        fallback.update_str("flurry-compiler-fallback-v3");
         if let Some(argv0) = std::env::args_os().next() {
             fallback.update_bool(true);
             fallback.update_os_str(&argv0);
         } else {
             fallback.update_bool(false);
         }
-        fallback.update(&toolchain);
+        fallback.update(&platform);
         fallback.finalize()
     })
 }
@@ -1292,6 +1273,16 @@ pub struct UpstreamKeyInputs<'a> {
     pub compiler_override: Option<[u8; 32]>,
 }
 
+/// Pre-discovered and pre-read sources for a single package, enabling zero
+/// duplicate filesystem traversal or disk reads during Merkle key hashing.
+pub(crate) struct PreloadedPackageSources {
+    pub canonical_entry: PathBuf,
+    pub canonical_root: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
+    pub file_texts: HashMap<PathBuf, Arc<str>>,
+}
+
 struct HashedPackageData {
     resolution_id: u32,
     discovered: DiscoveredPackageSources,
@@ -1320,6 +1311,7 @@ fn hash_single_package_sources(
     boundaries: &[(u32, PathBuf)],
     is_builtin: bool,
     is_prelude: bool,
+    preloaded: Option<&PreloadedPackageSources>,
 ) -> Result<HashedPackageData, String> {
     let mut hasher = Sha256::new();
     hasher.update_u32(package.resolution_id);
@@ -1328,8 +1320,12 @@ fn hash_single_package_sources(
     hasher.update_bool(is_builtin);
     hasher.update_bool(is_prelude);
 
-    let canonical_entry = fs::canonicalize(&package.entry)
-        .map_err(|e| format!("cannot canonicalize package {}: {e}", package.name))?;
+    let canonical_entry = if let Some(pre) = preloaded {
+        pre.canonical_entry.clone()
+    } else {
+        fs::canonicalize(&package.entry)
+            .map_err(|e| format!("cannot canonicalize package {}: {e}", package.name))?
+    };
     hasher.update_os_str(canonical_entry.as_os_str());
 
     let directory = package
@@ -1343,26 +1339,35 @@ fn hash_single_package_sources(
         .file_name()
         .ok_or_else(|| format!("package {} entry has no filename", package.name))?;
 
-    let mut files = vec![PathBuf::from(filename)];
-    let mut directories = Vec::new();
-
-    if matches!(filename.to_str(), Some("lib.fl" | "main.fl")) {
-        let mut exclusions: Vec<PathBuf> = boundaries
-            .iter()
-            .filter(|(id, _)| *id != package.resolution_id)
-            .map(|(_, path)| path.clone())
-            .collect();
-        if let Some(scripts_dir) = crate::macro_host::scripts_exclusion(&package.entry) {
-            exclusions.push(scripts_dir);
-        }
-        let (discovered_files, discovered_dirs) =
-            crate::frontend::discover_sources_excluding(&directory, &exclusions)?;
-        files = discovered_files;
-        directories = discovered_dirs;
+    let (mut files, mut directories, root) = if let Some(pre) = preloaded {
+        let mut files = pre.files.clone();
         if !files.contains(&PathBuf::from(filename)) {
             files.push(PathBuf::from(filename));
         }
-    }
+        (files, pre.directories.clone(), pre.canonical_root.clone())
+    } else {
+        let mut files = vec![PathBuf::from(filename)];
+        let mut directories = Vec::new();
+        if matches!(filename.to_str(), Some("lib.fl" | "main.fl")) {
+            let mut exclusions: Vec<PathBuf> = boundaries
+                .iter()
+                .filter(|(id, _)| *id != package.resolution_id)
+                .map(|(_, path)| path.clone())
+                .collect();
+            if let Some(scripts_dir) = crate::macro_host::scripts_exclusion(&package.entry) {
+                exclusions.push(scripts_dir);
+            }
+            let (discovered_files, discovered_dirs) =
+                crate::frontend::discover_sources_excluding(&directory, &exclusions)?;
+            files = discovered_files;
+            directories = discovered_dirs;
+            if !files.contains(&PathBuf::from(filename)) {
+                files.push(PathBuf::from(filename));
+            }
+        }
+        let root = fs::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
+        (files, directories, root)
+    };
 
     directories.sort();
     directories.dedup();
@@ -1376,11 +1381,15 @@ fn hash_single_package_sources(
 
     hasher.update_u64(files.len() as u64);
     for rel in &files {
-        let full = directory.join(rel);
-        let bytes =
-            fs::read(&full).map_err(|e| format!("cannot read source '{}': {e}", full.display()))?;
         hasher.update_os_str(rel.as_os_str());
-        hasher.update_len_prefixed(&bytes);
+        if let Some(text) = preloaded.and_then(|pre| pre.file_texts.get(rel)) {
+            hasher.update_len_prefixed(text.as_bytes());
+        } else {
+            let full = directory.join(rel);
+            let bytes = fs::read(&full)
+                .map_err(|e| format!("cannot read source '{}': {e}", full.display()))?;
+            hasher.update_len_prefixed(&bytes);
+        }
     }
 
     if let Some(scripts_dir) = crate::macro_host::find_package_scripts_dir(&package.entry) {
@@ -1407,7 +1416,6 @@ fn hash_single_package_sources(
         hasher.update_bool(false);
     }
 
-    let root = fs::canonicalize(&directory).unwrap_or(directory);
     Ok(HashedPackageData {
         resolution_id: package.resolution_id,
         discovered: DiscoveredPackageSources {
@@ -1434,7 +1442,19 @@ pub fn compute_upstream_key_with_jobs(
     inputs: &UpstreamKeyInputs<'_>,
     jobs: usize,
 ) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
-    compute_unit_merkle_key(inputs, &[], jobs)
+    compute_unit_merkle_key_with_preloaded(inputs, &[], jobs, None, None)
+}
+
+/// Variant of [`compute_upstream_key_with_jobs`] that reuses pre-discovered and
+/// pre-read package files in memory, producing a bit-for-bit identical digest
+/// without re-walking or re-reading source files from disk.
+pub(crate) fn compute_upstream_key_with_preloaded(
+    inputs: &UpstreamKeyInputs<'_>,
+    jobs: usize,
+    boundaries: Option<&[(u32, PathBuf)]>,
+    preloaded: Option<&HashMap<u32, PreloadedPackageSources>>,
+) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
+    compute_unit_merkle_key_with_preloaded(inputs, &[], jobs, boundaries, preloaded)
 }
 
 /// Normalize an external config path (canonicalizing when possible, otherwise
@@ -1472,11 +1492,28 @@ pub fn compute_unit_merkle_key(
     dependency_keys: &[(usize, PackageSnapshotKey)],
     jobs: usize,
 ) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
-    let boundaries: Vec<(u32, PathBuf)> = inputs
-        .all_packages
-        .iter()
-        .map(package_boundary_path)
-        .collect::<Result<Vec<_>, _>>()?;
+    compute_unit_merkle_key_with_preloaded(inputs, dependency_keys, jobs, None, None)
+}
+
+fn compute_unit_merkle_key_with_preloaded(
+    inputs: &UpstreamKeyInputs<'_>,
+    dependency_keys: &[(usize, PackageSnapshotKey)],
+    jobs: usize,
+    preloaded_boundaries: Option<&[(u32, PathBuf)]>,
+    preloaded: Option<&HashMap<u32, PreloadedPackageSources>>,
+) -> Result<(PackageSnapshotKey, UpstreamSourceManifest), String> {
+    let owned_boundaries;
+    let boundaries: &[(u32, PathBuf)] = match preloaded_boundaries {
+        Some(existing) => existing,
+        None => {
+            owned_boundaries = inputs
+                .all_packages
+                .iter()
+                .map(package_boundary_path)
+                .collect::<Result<Vec<_>, _>>()?;
+            &owned_boundaries
+        }
+    };
 
     let upstream_set: BTreeSet<u32> = inputs.upstream_ids.iter().copied().collect();
     let prelude_set: BTreeSet<u32> = inputs.preludes.iter().copied().collect();
@@ -1491,9 +1528,10 @@ pub fn compute_unit_merkle_key(
     let hashed_packages = parallel_map_ordered(&upstream_packages, jobs, |&pkg| {
         hash_single_package_sources(
             pkg,
-            &boundaries,
+            boundaries,
             inputs.builtin == Some(pkg.resolution_id),
             prelude_set.contains(&pkg.resolution_id),
+            preloaded.and_then(|map| map.get(&pkg.resolution_id)),
         )
     })?;
 
@@ -1879,6 +1917,7 @@ pub enum ArtifactKind {
     VerifiedUpstream = 4,
     Stage4AstCache = 5,
     ResolvedExportSnapshot = 6,
+    VerifiedCheck = 7,
 }
 
 impl ArtifactKind {
@@ -1890,6 +1929,7 @@ impl ArtifactKind {
             4 => Some(Self::VerifiedUpstream),
             5 => Some(Self::Stage4AstCache),
             6 => Some(Self::ResolvedExportSnapshot),
+            7 => Some(Self::VerifiedCheck),
             _ => None,
         }
     }
@@ -2172,6 +2212,7 @@ impl fmt::Display for CleanReport {
 pub fn clean_cache(cache_dir: Option<&Path>) -> Result<CleanReport, String> {
     global_parsed_cache().clear();
     global_verified_cache().clear();
+    global_verified_check_cache().clear();
     global_elaborated_cache().clear();
     global_stage4_cache().clear();
     global_resolved_export_cache().clear();
@@ -2835,6 +2876,95 @@ pub fn global_parsed_cache() -> &'static MemoryPackageCache<CachedParsedPackage>
 
 pub fn global_verified_cache() -> &'static MemoryPackageCache<VerifiedUpstreamCertificate> {
     static CACHE: OnceLock<MemoryPackageCache<VerifiedUpstreamCertificate>> = OnceLock::new();
+    CACHE.get_or_init(|| MemoryPackageCache::new(64))
+}
+
+/// Stage 1 full-closure verification certificate for `luna check`.
+///
+/// Keyed by the complete closure Merkle hash (all packages including primary,
+/// all dependency edges, config files, target layout, build modes/targets,
+/// selectors including Copy/Drop, and compiler fingerprint). Recorded only when
+/// elaboration, flow, purity, and Copy/Drop resource verification all succeed
+/// with zero diagnostics and zero warnings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedCheckCertificate {
+    pub primary: u32,
+    pub primary_identity: u64,
+    pub package_identities: Vec<u64>,
+}
+
+pub fn derive_verified_check_key(
+    closure_key: PackageSnapshotKey,
+    primary: u32,
+    primary_identity: u64,
+    builtin: Option<u32>,
+    preludes: &[u32],
+    force_directory_discovery_for_primary: bool,
+) -> PackageSnapshotKey {
+    let mut hasher = Sha256::new();
+    hasher.update_str(std::str::from_utf8(VERIFIED_CHECK_KEY_DOMAIN_V1).expect("ASCII domain tag"));
+    hasher.update(&closure_key.0);
+    hasher.update_u32(primary);
+    hasher.update_u64(primary_identity);
+    match builtin {
+        Some(id) => {
+            hasher.update_bool(true);
+            hasher.update_u32(id);
+        }
+        None => hasher.update_bool(false),
+    }
+    let mut sorted_preludes = preludes.to_vec();
+    sorted_preludes.sort_unstable();
+    sorted_preludes.dedup();
+    hasher.update_u64(sorted_preludes.len() as u64);
+    for id in sorted_preludes {
+        hasher.update_u32(id);
+    }
+    hasher.update_bool(force_directory_discovery_for_primary);
+    PackageSnapshotKey(hasher.finalize())
+}
+
+pub fn encode_verified_check(cert: &VerifiedCheckCertificate) -> Vec<u8> {
+    let mut writer = BinaryWriter::new();
+    writer.write_u32(VERIFIED_CHECK_CODEC_VERSION);
+    writer.write_u32(cert.primary);
+    writer.write_u64(cert.primary_identity);
+    writer.write_u64(cert.package_identities.len() as u64);
+    for &id in &cert.package_identities {
+        writer.write_u64(id);
+    }
+    writer.into_vec()
+}
+
+pub fn decode_verified_check(bytes: &[u8]) -> Result<VerifiedCheckCertificate, CodecError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u32()?;
+    if version != VERIFIED_CHECK_CODEC_VERSION {
+        return Err(CodecError::InvalidStructure(
+            "unsupported verified check certificate version",
+        ));
+    }
+    let primary = reader.read_u32()?;
+    let primary_identity = reader.read_u64()?;
+    let count = bounded_count(&mut reader, 8)?;
+    let mut package_identities = Vec::with_capacity(count);
+    for _ in 0..count {
+        package_identities.push(reader.read_u64()?);
+    }
+    if reader.remaining() != 0 {
+        return Err(CodecError::InvalidStructure(
+            "trailing bytes in verified check certificate",
+        ));
+    }
+    Ok(VerifiedCheckCertificate {
+        primary,
+        primary_identity,
+        package_identities,
+    })
+}
+
+pub fn global_verified_check_cache() -> &'static MemoryPackageCache<VerifiedCheckCertificate> {
+    static CACHE: OnceLock<MemoryPackageCache<VerifiedCheckCertificate>> = OnceLock::new();
     CACHE.get_or_init(|| MemoryPackageCache::new(64))
 }
 
