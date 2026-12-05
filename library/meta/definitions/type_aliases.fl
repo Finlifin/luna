@@ -1,0 +1,75 @@
+use List;
+use builtin.{Symbol, Type, void}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, is_reserved_name}
+use reflection_impl.structure.Visibility;
+
+{-
+    Transactional draft builder for transparent type aliases (`WL-05-18`).
+    `EvalType()` resolves concrete non-generic alias targets directly without
+    unfolding opaque normal-form heads; `publish()` validates and reserves
+    item-level publication once compiler item-publisher hooks are wired.
+-}
+pub struct TypeAliasBuilder {
+    name: Symbol,
+    visibility: Visibility,
+    clauses: List<ClauseSpec>,
+    attributes: List<AttributeSpec>,
+    target: ?Type,
+}
+
+impl TypeAliasBuilder {
+    pub pure comptime fn new(name: Symbol) -> Self {
+        Self {
+            name: name,
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
+            target: null,
+        }
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
+    }
+
+    pub comptime fn set_target(self, target: Type) {
+        self.target = target;
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+        self.target match {
+            _? => {},
+            null => {
+                return error BuildErr.InvalidLayout;
+            },
+        }
+        if self.clauses.length() > 0 {
+            return error BuildErr.UnresolvedClause;
+        }
+    }
+
+    pub pure comptime fn EvalType(self) -> !BuildErr Type {
+        self.validate()!;
+        self.target match {
+            ty? => ty,
+            null => error BuildErr.InvalidLayout,
+        }
+    }
+
+    pub comptime fn publish(self) -> !BuildErr ItemHandle {
+        self.validate()!;
+        -- Compiler item-level typealias publication hook is not yet wired.
+        error BuildErr.UnresolvedClause
+    }
+}

@@ -1,0 +1,106 @@
+use List;
+use ast_impl.span.SourceSpan;
+use builtin.{Symbol, Type, bool, str}
+use reflection_impl.structure.Visibility;
+
+pub use definitions.fields.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    has_duplicate_paths,
+    has_duplicate_symbols,
+    is_reserved_name,
+    repeat_visibility,
+    symbol_list_eq,
+    validate_symbol_names,
+};
+
+{- Builder-side function parameter specification. -}
+pub struct ParamSpec {
+    name: Symbol,
+    param_type: Type,
+    is_named_optional: bool,
+    default_source: ?str,
+}
+
+impl ParamSpec {
+    pub pure comptime fn new(
+        name: Symbol,
+        param_type: Type,
+        .is_named_optional: bool = false,
+        .default_source: ?str = null,
+    ) -> Self {
+        Self {
+            name: name,
+            param_type: param_type,
+            is_named_optional: is_named_optional,
+            default_source: default_source,
+        }
+    }
+
+    pub pure comptime fn ParamType(self) -> Type {
+        self.param_type
+    }
+}
+
+{- Builder-side associated type or constant specification for TraitBuilder. -}
+pub struct AssocItemSpec {
+    name: Symbol,
+    is_type: bool,
+    item_type: ?Type,
+}
+
+impl AssocItemSpec {
+    pub pure comptime fn assoc_type(name: Symbol, .default_type: ?Type = null) -> Self {
+        Self {
+            name: name,
+            is_type: true,
+            item_type: default_type,
+        }
+    }
+
+    pub pure comptime fn assoc_const(name: Symbol, const_type: Type) -> Self {
+        Self {
+            name: name,
+            is_type: false,
+            item_type: const_type,
+        }
+    }
+
+    pub pure comptime fn ItemType(self) -> ?Type {
+        self.item_type
+    }
+}
+
+{- Handle identifying a published non-Type program item (alias, fn, impl, module). -}
+pub struct ItemHandle {
+    raw_full_path: List<Symbol>,
+    raw_visibility: Visibility,
+    raw_span: SourceSpan,
+}
+
+impl ItemHandle {
+    pub pure comptime fn new(
+        full_path: List<Symbol>,
+        .visibility: Visibility = Visibility.package,
+        .span: SourceSpan = SourceSpan.synthetic(),
+    ) -> Self {
+        Self {
+            raw_full_path: full_path,
+            raw_visibility: visibility,
+            raw_span: span,
+        }
+    }
+
+    pub pure comptime fn full_path(self) -> List<Symbol> {
+        self.raw_full_path
+    }
+
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.raw_visibility
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}

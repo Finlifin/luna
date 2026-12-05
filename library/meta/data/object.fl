@@ -8,6 +8,11 @@ use structs_impl;
 pub use bindings.Object;
 
 impl Object {
+    pub pure comptime fn empty() -> Object {
+        let out: Object = {}
+        out
+    }
+
     {-
         Visit a fixed snapshot in declaration order. Each callback receives a
         one-entry Object, retaining its optional key, exact domain and value.
@@ -161,11 +166,19 @@ impl Object {
         bindings.compiler_object_key(self, index)
     }
 
+    pub pure comptime fn key_at(self, index: Integer) -> ?Symbol {
+        bindings.compiler_object_key(self, index)
+    }
+
     pub pure comptime fn EntryType(self, index: Integer) -> Type {
         bindings.CompilerObjectEntryType(self, index)
     }
 
     pub pure comptime fn value(self, index: Integer) -> ?T where T {
+        bindings.compiler_object_value(T, self, index)
+    }
+
+    pub pure comptime fn value_at(self, index: Integer) -> ?T where T {
         bindings.compiler_object_value(T, self, index)
     }
 
@@ -200,6 +213,35 @@ impl Object {
     -}
     pub comptime fn set(self, index: Integer, value: T) where T {
         self = bindings.object_replace<T>(self, index, value);
+    }
+
+    pub comptime fn push(self, value: T, .key: ?Symbol = null) where T {
+        self = bindings.object_append<T>(self, value, .key = key);
+    }
+
+    pub comptime fn extend_with(self, other: Object) {
+        self = bindings.object_concat(self, other);
+    }
+
+    pub comptime fn set_at(self, index: Integer, value: T) -> bool where T {
+        if index < 0 or index >= self.length() {
+            return false;
+        }
+        self = bindings.object_replace<T>(self, index, value);
+        true
+    }
+
+    pub comptime fn remove_at(self, index: Integer) -> bool {
+        if index < 0 or index >= self.length() {
+            return false;
+        }
+        self = bindings.object_remove(self, index);
+        true
+    }
+
+    pub comptime fn clear(self) {
+        let empty: Object = {}
+        self = empty;
     }
 
     pub pure comptime fn remove(self, index: Integer) -> Object {

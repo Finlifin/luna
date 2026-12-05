@@ -1,0 +1,59 @@
+use List;
+use builtin.{Symbol, void}
+use definitions.common.{AttributeSpec, BuildErr, ItemHandle, is_reserved_name}
+use reflection_impl.structure.Visibility;
+
+{-
+    Transactional draft builder for module declarations (`WL-05-19`).
+-}
+pub struct ModuleBuilder {
+    name: Symbol,
+    visibility: Visibility,
+    attributes: List<AttributeSpec>,
+    items: List<ItemHandle>,
+    submodules: List<ItemHandle>,
+}
+
+impl ModuleBuilder {
+    pub pure comptime fn new(name: Symbol) -> Self {
+        Self {
+            name: name,
+            visibility: Visibility.package,
+            attributes: [],
+            items: [],
+            submodules: [],
+        }
+    }
+
+    pub pure comptime fn name(self) -> Symbol {
+        self.name
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_item(self, item: ItemHandle) {
+        self.items.append(item);
+    }
+
+    pub comptime fn add_submodule(self, sub: ItemHandle) {
+        self.submodules.append(sub);
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+    }
+
+    pub comptime fn publish(self) -> !BuildErr ItemHandle {
+        self.validate()!;
+        -- Compiler item-level module publication hook is not yet wired.
+        error BuildErr.InvalidVisibility
+    }
+}

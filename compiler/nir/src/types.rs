@@ -534,7 +534,7 @@ pub enum Term {
     EffectRowType,
     /// Domain marker for error-row type parameters (`Type.vars.ErrorRow`).
     ErrorRowType,
-    /// Domain marker for reachability-set type parameters (`Type.vars.Reachability`).
+    /// Domain marker for reachability-set type parameters (`Type.vars.ReachSet`).
     ReachabilityType,
     /// Domain marker for unrestricted quantified parameters (`Type.vars.Any`).
     AnyType,

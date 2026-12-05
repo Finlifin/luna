@@ -357,6 +357,26 @@ impl nir::LayoutWorld for InterpreterTypeIdWorld<'_, '_> {
         super::observations::InterpreterLayoutWorld(self.0).is_list_head(head)
     }
 
+    fn is_array_head(&self, head: DeclarationId) -> bool {
+        super::observations::InterpreterLayoutWorld(self.0).is_array_head(head)
+    }
+
+    fn is_maybe_uninit_storage_head(&self, head: DeclarationId) -> bool {
+        super::observations::InterpreterLayoutWorld(self.0).is_maybe_uninit_storage_head(head)
+    }
+
+    fn is_manually_drop_storage_head(&self, head: DeclarationId) -> bool {
+        super::observations::InterpreterLayoutWorld(self.0).is_manually_drop_storage_head(head)
+    }
+
+    fn declaration_alignment(&self, declaration: DeclarationId) -> Option<u64> {
+        super::observations::InterpreterLayoutWorld(self.0).declaration_alignment(declaration)
+    }
+
+    fn field_alignment(&self, declaration: DeclarationId, index: usize) -> Option<u64> {
+        super::observations::InterpreterLayoutWorld(self.0).field_alignment(declaration, index)
+    }
+
     fn nominal_kind(&self, ty: &Term) -> Option<nir::NominalKind> {
         super::observations::InterpreterLayoutWorld(self.0).nominal_kind(ty)
     }

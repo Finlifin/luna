@@ -5,9 +5,12 @@
 //!   never `true` or `false`.
 //! - Unknown/opaque type parameters or unresolved heads remain `Unknown` (neither `true`
 //!   nor `false`).
-use crate::declaration_theory::ConstructorContracts;
+use crate::declaration_theory::{ConstructorContracts, DeclarationTheory, StructFieldSummary};
 use nir::{DeclarationId, Primitive, Sort, Term};
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NotSizedQuery {
@@ -33,18 +36,30 @@ pub(crate) enum NotSizedStatus {
 const COMPTIME_ONLY_REASON: &str =
     "comptime-only type has no runtime representation for Type.predicates.is_not_sized";
 
+pub(crate) fn evaluate_in(ty: &Term, theory: &DeclarationTheory) -> NotSizedStatus {
+    evaluate_at(
+        ty,
+        &theory.constructors,
+        &theory.list_inference_heads,
+        Some(&theory.struct_fields),
+        0,
+    )
+}
+
+#[allow(dead_code)]
 pub(crate) fn evaluate(
     ty: &Term,
     constructors: &ConstructorContracts,
     list_heads: &BTreeSet<DeclarationId>,
 ) -> NotSizedStatus {
-    evaluate_at(ty, constructors, list_heads, 0)
+    evaluate_at(ty, constructors, list_heads, None, 0)
 }
 
 fn evaluate_at(
     ty: &Term,
     constructors: &ConstructorContracts,
     list_heads: &BTreeSet<DeclarationId>,
+    struct_fields: Option<&BTreeMap<DeclarationId, StructFieldSummary>>,
     depth: usize,
 ) -> NotSizedStatus {
     if depth >= 128 {
@@ -74,7 +89,7 @@ fn evaluate_at(
             }
         }
         Term::UnsafeFunction(inner) | Term::PureFunction(inner) => {
-            evaluate_at(inner, constructors, list_heads, depth + 1)
+            evaluate_at(inner, constructors, list_heads, struct_fields, depth + 1)
         }
         Term::Closure {
             environment,
@@ -89,7 +104,13 @@ fn evaluate_at(
             {
                 return NotSizedStatus::InvalidRepresentation(COMPTIME_ONLY_REASON);
             }
-            evaluate_aggregate(environment.iter(), constructors, list_heads, depth + 1)
+            evaluate_aggregate(
+                environment.iter(),
+                constructors,
+                list_heads,
+                struct_fields,
+                depth + 1,
+            )
         }
         Term::Primitive(
             Primitive::Bool
@@ -119,20 +140,28 @@ fn evaluate_at(
         ) => NotSizedStatus::Known(false),
         // Pointers and bare dynamic trait objects carry fixed target pointer representation.
         Term::Pointer(_) | Term::TraitObject { .. } => NotSizedStatus::Known(false),
-        Term::Optional(inner) => evaluate_at(inner, constructors, list_heads, depth + 1),
-        Term::Tuple(elements) => {
-            evaluate_aggregate(elements.iter(), constructors, list_heads, depth + 1)
+        Term::Optional(inner) => {
+            evaluate_at(inner, constructors, list_heads, struct_fields, depth + 1)
         }
+        Term::Tuple(elements) => evaluate_aggregate(
+            elements.iter(),
+            constructors,
+            list_heads,
+            struct_fields,
+            depth + 1,
+        ),
         Term::Record(fields) => evaluate_aggregate(
             fields.iter().map(|(_, field_ty)| field_ty),
             constructors,
             list_heads,
+            struct_fields,
             depth + 1,
         ),
         Term::ErrorResult { errors, result } => evaluate_aggregate(
             errors.iter().chain(std::iter::once(result.as_ref())),
             constructors,
             list_heads,
+            struct_fields,
             depth + 1,
         ),
         Term::NormalForm {
@@ -153,6 +182,7 @@ fn evaluate_at(
                         elements.iter(),
                         constructors,
                         list_heads,
+                        struct_fields,
                         depth + 1,
                     );
                 }
@@ -162,11 +192,18 @@ fn evaluate_at(
                     arguments[..1].iter(),
                     constructors,
                     list_heads,
+                    struct_fields,
                     depth + 1,
                 );
             }
             if constructors.storage_heads.contains(head) && arguments.len() == 1 {
-                return evaluate_aggregate(arguments.iter(), constructors, list_heads, depth + 1);
+                return evaluate_aggregate(
+                    arguments.iter(),
+                    constructors,
+                    list_heads,
+                    struct_fields,
+                    depth + 1,
+                );
             }
             NotSizedStatus::Unknown
         }
@@ -176,15 +213,41 @@ fn evaluate_at(
         } => {
             if arguments.is_empty() {
                 if constructors.comptime_only_nominals.contains(declaration) {
-                    NotSizedStatus::InvalidRepresentation(COMPTIME_ONLY_REASON)
-                } else if constructors.sized_nominals.contains(declaration) {
-                    NotSizedStatus::Known(false)
-                } else {
-                    NotSizedStatus::Unknown
+                    return NotSizedStatus::InvalidRepresentation(COMPTIME_ONLY_REASON);
                 }
-            } else {
-                NotSizedStatus::Unknown
+                if constructors.sized_nominals.contains(declaration) {
+                    return NotSizedStatus::Known(false);
+                }
             }
+            if let Some(summary) = struct_fields.and_then(|map| map.get(declaration)) {
+                if summary.binders.is_empty() && arguments.is_empty() {
+                    return evaluate_aggregate(
+                        summary.fields.iter().map(|(_, ty)| ty),
+                        constructors,
+                        list_heads,
+                        struct_fields,
+                        depth + 1,
+                    );
+                }
+                if summary.binders.len() == arguments.len() {
+                    let mut instantiated = Vec::with_capacity(summary.fields.len());
+                    for (_, field_ty) in &summary.fields {
+                        let Ok(ty) = field_ty.instantiate_parameters(&summary.binders, arguments)
+                        else {
+                            return NotSizedStatus::Unknown;
+                        };
+                        instantiated.push(ty);
+                    }
+                    return evaluate_aggregate(
+                        instantiated.iter(),
+                        constructors,
+                        list_heads,
+                        struct_fields,
+                        depth + 1,
+                    );
+                }
+            }
+            NotSizedStatus::Unknown
         }
         _ => NotSizedStatus::Unknown,
     }
@@ -194,12 +257,13 @@ fn evaluate_aggregate<'a>(
     fields: impl Iterator<Item = &'a Term>,
     constructors: &ConstructorContracts,
     list_heads: &BTreeSet<DeclarationId>,
+    struct_fields: Option<&BTreeMap<DeclarationId, StructFieldSummary>>,
     depth: usize,
 ) -> NotSizedStatus {
     let mut saw_unknown = false;
     let mut saw_unsized = false;
     for field in fields {
-        match evaluate_at(field, constructors, list_heads, depth) {
+        match evaluate_at(field, constructors, list_heads, struct_fields, depth) {
             invalid @ NotSizedStatus::InvalidRepresentation(_) => return invalid,
             NotSizedStatus::Unknown => saw_unknown = true,
             NotSizedStatus::Known(true) => saw_unsized = true,
@@ -239,7 +303,7 @@ pub(crate) fn evaluate_fields(
     constructors: &ConstructorContracts,
     list_heads: &BTreeSet<DeclarationId>,
 ) -> NotSizedStatus {
-    evaluate_aggregate(fields.iter(), constructors, list_heads, 0)
+    evaluate_aggregate(fields.iter(), constructors, list_heads, None, 0)
 }
 
 /// Classify an unconditional nullary nominal declaration's runtime layout status
@@ -258,14 +322,16 @@ pub(crate) fn evaluate_definition(
             def.fields.iter().map(|(_, ty)| ty),
             constructors,
             list_heads,
+            None,
             0,
         ),
         D::Enum(def) => evaluate_aggregate(
             def.variants.iter().flat_map(|v| v.fields.iter()),
             constructors,
             list_heads,
+            None,
             0,
         ),
-        D::Newtype(def) => evaluate_at(&def.representation, constructors, list_heads, 0),
+        D::Newtype(def) => evaluate_at(&def.representation, constructors, list_heads, None, 0),
     }
 }

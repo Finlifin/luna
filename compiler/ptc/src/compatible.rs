@@ -61,6 +61,9 @@ pub(crate) fn evaluate_concrete(
     }
     match domain {
         CompatibilityDomain::Type => {
+            if matches!(left, Term::AnyType) || matches!(right, Term::AnyType) {
+                return Ok(Some(true));
+            }
             if types_incompatible(context, left, right, 0) {
                 Ok(Some(false))
             } else {
@@ -155,6 +158,9 @@ pub(crate) fn eval_model(
     }
     match domain {
         CompatibilityDomain::Type => {
+            if matches!(left, Term::AnyType) || matches!(right, Term::AnyType) {
+                return Some(true);
+            }
             let nominal = &theory.constructors.nominal_constructors;
             if !closed_type(left, nominal) || !closed_type(right, nominal) {
                 return None;
@@ -198,10 +204,24 @@ impl Search<'_> {
                 }
                 continue;
             }
-            // Check concrete incompatibility across EUF class members.
-            if *truth {
-                for la in classes.ordered_members(ra, &mut self.steps)? {
-                    for lb in classes.ordered_members(rb, &mut self.steps)? {
+            let ra_members = classes.ordered_members(ra, &mut self.steps)?;
+            let rb_members = classes.ordered_members(rb, &mut self.steps)?;
+            // `Any` is compatible with every Type without inducing transitivity.
+            let involves_any = query.domain == CompatibilityDomain::Type
+                && (ra_members
+                    .iter()
+                    .any(|&id| matches!(self.terms.nodes[id], Term::AnyType))
+                    || rb_members
+                        .iter()
+                        .any(|&id| matches!(self.terms.nodes[id], Term::AnyType)));
+            if involves_any {
+                if !*truth {
+                    return Ok(false);
+                }
+            } else if *truth {
+                // Check concrete incompatibility across EUF class members.
+                for &la in &ra_members {
+                    for &lb in &rb_members {
                         if evaluate_concrete(
                             self.context,
                             query.domain,

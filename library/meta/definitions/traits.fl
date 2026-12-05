@@ -1,0 +1,103 @@
+use List;
+use builtin.{Integer, Symbol, Type, bool, void}
+use definitions.common.{
+    AssocItemSpec,
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    has_duplicate_symbols,
+    is_reserved_name,
+}
+use definitions.functions.FunctionBuilder;
+use reflection_impl.structure.Visibility;
+
+{-
+    Transactional draft builder for traits (`WL-05-19`).
+-}
+pub struct TraitBuilder {
+    name: Symbol,
+    visibility: Visibility,
+    is_pure_comptime: bool,
+    clauses: List<ClauseSpec>,
+    supertraits: List<Type>,
+    assoc_items: List<AssocItemSpec>,
+    method_sigs: List<FunctionBuilder>,
+    attributes: List<AttributeSpec>,
+}
+
+impl TraitBuilder {
+    pub pure comptime fn new(name: Symbol, .is_pure_comptime: bool = false) -> Self {
+        Self {
+            name: name,
+            visibility: Visibility.package,
+            is_pure_comptime: is_pure_comptime,
+            clauses: [],
+            supertraits: [],
+            assoc_items: [],
+            method_sigs: [],
+            attributes: [],
+        }
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
+    }
+
+    pub comptime fn add_supertrait(self, super_trait: Type) {
+        self.supertraits.append(super_trait);
+    }
+
+    pub comptime fn add_assoc_item(self, item: AssocItemSpec) {
+        self.assoc_items.append(item);
+    }
+
+    pub comptime fn add_method(self, method: FunctionBuilder) {
+        self.method_sigs.append(method);
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+        var assoc_names: List<Symbol> = [];
+        let acount = self.assoc_items.length();
+        var i: Integer = 0;
+        while i < acount {
+            let item_name = self.assoc_items[i].name;
+            if is_reserved_name(item_name) {
+                return error BuildErr.ReservedName;
+            }
+            assoc_names.append(item_name);
+            i += 1;
+        }
+        if has_duplicate_symbols(assoc_names) {
+            return error BuildErr.DuplicateField;
+        }
+        var method_names: List<Symbol> = [];
+        let mcount = self.method_sigs.length();
+        var j: Integer = 0;
+        while j < mcount {
+            let method = self.method_sigs[j];
+            method.validate()!;
+            method_names.append(method.name());
+            j += 1;
+        }
+        if has_duplicate_symbols(method_names) {
+            return error BuildErr.DuplicateMethod;
+        }
+    }
+
+    pub comptime fn Build(self) -> !BuildErr Type {
+        self.validate()!;
+        -- Compiler trait publication intrinsic is not yet wired.
+        error BuildErr.UnresolvedClause
+    }
+}

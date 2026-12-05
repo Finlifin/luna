@@ -18,6 +18,10 @@ pure comptime fn xor_u64(left: u64, right: u64) -> u64 {
 }
 
 impl Set<T> where T {
+    pub pure comptime fn empty() -> Set<T> {
+        Set<T> { raw_elements: [] }
+    }
+
     pub comptime fn new() -> Set<T> {
         Set<T> { raw_elements: [] }
     }
@@ -36,6 +40,14 @@ impl Set<T> where T {
 
     pub comptime fn clear(self) {
         self.raw_elements = [];
+    }
+
+    pub comptime fn foreach(self, visit: %c comptime fn(T)) where c: Type.vars.Closure {
+        let items = self.raw_elements;
+        let count = items.length();
+        inline for index in 0..count {
+            visit(items[index]);
+        }
     }
 }
 
@@ -137,6 +149,24 @@ impl Set<T> where T :- ComptimeEq {
             index = index + 1;
         }
         result
+    }
+
+    pub comptime fn symmetric_difference(self, other: Set<T>) -> Set<T> {
+        self.difference(other).union_with(other.difference(self))
+    }
+
+    pub comptime fn extend_with(self, other: Set<T>) {
+        let rhs = other;
+        let count = rhs.raw_elements.length();
+        var index: Integer = 0;
+        while index < count {
+            self.insert(rhs.raw_elements[index]);
+            index = index + 1;
+        }
+    }
+
+    pub comptime fn is_subset_of(self, other: Set<T>) -> bool {
+        self.is_subset(other)
     }
 
     pub comptime fn is_subset(self, other: Set<T>) -> bool {

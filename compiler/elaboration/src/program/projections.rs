@@ -1775,6 +1775,36 @@ impl Checker<'_, '_> {
     ) -> Result<splicing::Operand, Error> {
         let allow_packed_projection =
             std::mem::replace(&mut self.allow_packed_pointer_projection, false);
+        if let H::Projection(base, namespace) = &value.kind
+            && namespace.name.as_str() == "vars"
+            && self.is_metatype_namespace_receiver(base)?
+        {
+            let term = match field.name.as_str() {
+                "Closure" => Term::ClosureContextType,
+                "EffectRow" => Term::EffectRowType,
+                "ErrorRow" => Term::ErrorRowType,
+                "ReachSet" | "Reachability" => Term::ReachabilityType,
+                "Any" => Term::AnyType,
+                _ => {
+                    return Err(error(
+                        field.span,
+                        format!(
+                            "unknown Type.vars domain `{}`; expected one of Closure, EffectRow, ErrorRow, ReachSet, Any",
+                            field.name
+                        ),
+                    ));
+                }
+            };
+            let result = n::Expr {
+                source: source(expr.span),
+                ty: p(P::Type),
+                kind: K::TypeValue(term),
+            };
+            if let Some(expected) = expected {
+                self.require(&result.ty, expected, expr.span)?;
+            }
+            return Ok(splicing::Operand::Value(result));
+        }
         // Type members preserve invocation-time inputs in their prepared
         // receiver. Classify them before probing enum namespaces, whose type
         // identity must already be complete.
@@ -1950,7 +1980,23 @@ impl Checker<'_, '_> {
                     None
                 };
                 let subject = resolved_subject.as_ref().unwrap_or(subject);
-                let candidate_shape = self.structural_type(subject, field.span)?;
+                let candidate_shape = match self.structural_type(subject, field.span) {
+                    Ok(shape) => shape,
+                    Err(err) => {
+                        let field_sym = Term::Symbol(field.name.as_str().into());
+                        let has_field_pred = n::TypePredicate::HasField {
+                            subject: subject.clone(),
+                            field: field_sym,
+                        };
+                        if self
+                            .establish_type_requirement(&has_field_pred, field.span)
+                            .is_ok()
+                        {
+                            break subject.clone();
+                        }
+                        return Err(err);
+                    }
+                };
                 self.ensure_nominal_type(&candidate_shape, field.span)?;
                 let has_direct_field = match &candidate_shape {
                     Term::Record(fields) => {
@@ -2080,9 +2126,13 @@ impl Checker<'_, '_> {
                         n::Expr {
                             source: source(expr.span),
                             ty: field_ty,
-                            kind: K::NamedField {
+                            kind: K::FieldValue {
                                 value: Box::new(value),
-                                name: field.name.to_string(),
+                                field: Box::new(n::Expr {
+                                    source: source(field.span),
+                                    ty: p(P::Symbol),
+                                    kind: K::Literal(n::Literal::Symbol(field.name.to_string())),
+                                }),
                             },
                         }
                     };

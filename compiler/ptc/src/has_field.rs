@@ -34,11 +34,44 @@ pub(crate) fn has_field_known(theory: &DeclarationTheory, ty: &Term, field: &str
                 None
             }
         }
+        Term::NormalForm {
+            head,
+            sort: nir::Sort::Type,
+            ..
+        } if theory.constructors.tuple_heads.contains(head)
+            || theory.list_inference_heads.contains(head)
+            || theory.constructors.array_heads.contains(head)
+            || theory.constructors.storage_heads.contains(head) =>
+        {
+            Some(false)
+        }
+        Term::ErrorResult { errors, result } if errors.is_empty() => {
+            has_field_known(theory, result, field)
+        }
+        Term::Computation { effects, result } if effects.is_empty() => {
+            has_field_known(theory, result, field)
+        }
+        Term::Closure {
+            environment,
+            signature,
+        } if environment.is_empty() => has_field_known(theory, signature, field),
         Term::Primitive(_)
         | Term::Tuple(_)
         | Term::Function { .. }
+        | Term::ComptimeFunction(_)
+        | Term::NormalFormFunction(..)
+        | Term::UnsafeFunction(_)
+        | Term::PureFunction(_)
         | Term::Pointer(_)
         | Term::Optional(_)
+        | Term::Lift(_)
+        | Term::TraitObject { .. }
+        | Term::Closure { .. }
+        | Term::ClosureContextType
+        | Term::AnyType
+        | Term::EffectRowType
+        | Term::ErrorRowType
+        | Term::ReachabilityType
         | Term::ErrorResult { .. }
         | Term::Computation { .. }
         | Term::Unit => Some(false),

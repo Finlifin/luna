@@ -1,16 +1,28 @@
-use bindings;
-use builtin.{Integer, Symbol, Type}
-
 use List;
+use bindings;
 use bindings.Object;
-use definitions.fields.FieldDescription;
+use builtin.{Integer, Symbol, Type, bool, str, void}
+use definitions.fields.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    FieldDescription,
+    has_duplicate_paths,
+    has_duplicate_symbols,
+    is_reserved_name,
+    validate_symbol_names,
+}
+use reflection_impl.structure.Visibility;
 
 {-
   A concrete enum draft. Variant paths and groups retain declaration order;
-  Build checks payload Types and publishes one fresh nominal identity.
+  Build/TryBuild check payload Types and publish one fresh nominal identity.
 -}
 pub struct EnumBuilder {
     name: Symbol,
+    visibility: Visibility,
+    clauses: List<ClauseSpec>,
+    attributes: List<AttributeSpec>,
     groups: List<List<Symbol>>,
     variant_names: List<List<Symbol>>,
     shapes: List<Symbol>,
@@ -22,6 +34,9 @@ impl EnumBuilder {
     pub comptime fn new(.name: Symbol = .Generated) -> Self {
         Self {
             name: name,
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
             groups: [],
             variant_names: [],
             shapes: [],
@@ -33,12 +48,27 @@ impl EnumBuilder {
     pub comptime fn from_type(subject: Type, .name: Symbol = .Generated) -> Self {
         Self {
             name: name,
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
             groups: subject.enum_group_paths(),
             variant_names: subject.enum_variant_paths(),
             shapes: subject.enum_variant_shapes(),
             field_names: subject.enum_variant_field_names(),
             field_types: subject.enum_variant_field_types(),
         }
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
     }
 
     pub comptime fn add_group(self, name: Symbol, .parent: List<Symbol> = []) {
@@ -70,6 +100,47 @@ impl EnumBuilder {
         self.shapes.append(.named);
         self.field_names.append(names);
         self.field_types.append(fields);
+    }
+
+    {- Stage a pattern-variant entry (docs/type/user-defined-types/enums.md). -}
+    pub comptime fn add_pattern_variant(
+        self,
+        name: Symbol,
+        pattern_source: str,
+        .group: List<Symbol> = [],
+    ) {
+        let _ = pattern_source;
+        self.variant_names.append(group.concat([name]));
+        self.shapes.append(.pattern);
+        self.field_names.append([]);
+        self.field_types.append([]);
+    }
+
+    {- Stage an expression-variant entry (docs/type/user-defined-types/enums.md). -}
+    pub comptime fn add_expr_variant(
+        self,
+        name: Symbol,
+        expr_source: str,
+        .group: List<Symbol> = [],
+    ) {
+        let _ = expr_source;
+        self.variant_names.append(group.concat([name]));
+        self.shapes.append(.expr);
+        self.field_names.append([]);
+        self.field_types.append([]);
+    }
+
+    {- Stage a nested sub-enum delegation variant entry. -}
+    pub comptime fn add_sub_enum(
+        self,
+        name: Symbol,
+        sub_enum_type: Type,
+        .group: List<Symbol> = [],
+    ) {
+        self.variant_names.append(group.concat([name]));
+        self.shapes.append(.sub_enum);
+        self.field_names.append([]);
+        self.field_types.append([sub_enum_type]);
     }
 
     {-
@@ -351,6 +422,133 @@ impl EnumBuilder {
         }
         self.groups = next;
         true
+    }
+
+    comptime fn validate_common(self) -> !BuildErr void {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+        if self.clauses.length() > 0 {
+            return error BuildErr.UnresolvedClause;
+        }
+        let count = self.variant_names.length();
+        if self.shapes.length() != count
+            or self.field_names.length() != count
+            or self.field_types.length() != count
+        {
+            return error BuildErr.InvalidLayout;
+        }
+        if has_duplicate_paths(self.groups) or has_duplicate_paths(self.variant_names) {
+            return error BuildErr.DuplicateVariant;
+        }
+        var i: Integer = 0;
+        while i < count {
+            let shape = self.shapes[i];
+            let names = self.field_names[i];
+            let types = self.field_types[i];
+            if shape == .named {
+                if names.length() != types.length() {
+                    return error BuildErr.InvalidLayout;
+                }
+                validate_symbol_names(names)!;
+            } else if shape == .unit {
+                if names.length() != 0 or types.length() != 0 {
+                    return error BuildErr.InvalidLayout;
+                }
+            } else if shape == .tuple {
+                if names.length() != 0 {
+                    return error BuildErr.InvalidLayout;
+                }
+            } else {
+                return error BuildErr.InvalidLayout;
+            }
+            i += 1;
+        }
+    }
+
+    {- Transactional validation + publication returning `!BuildErr Type`. -}
+    pub comptime fn TryBuild(self) -> !BuildErr Type {
+        self.validate_common()!;
+        bindings
+            .BuildEnum(
+                self.name,
+                self.groups,
+                self.variant_names,
+                self.shapes,
+                self.field_names,
+                self.field_types,
+            )
+    }
+
+    pub comptime fn TryBuildSymbol(self, codes: List<Symbol>) -> !BuildErr Type {
+        self.validate_common()!;
+        let count = self.variant_names.length();
+        if codes.length() != count {
+            return error BuildErr.InvalidSymbolCode;
+        }
+        if has_duplicate_symbols(codes) {
+            return error BuildErr.InvalidSymbolCode;
+        }
+        var i: Integer = 0;
+        while i < count {
+            if self.shapes[i] != .unit {
+                return error BuildErr.InvalidSymbolCode;
+            }
+            i += 1;
+        }
+        bindings
+            .BuildSymbolEnum(
+                self.name,
+                self.groups,
+                self.variant_names,
+                self.shapes,
+                self.field_names,
+                self.field_types,
+                codes,
+            )
+    }
+
+    pub comptime fn TryBuildBits(
+        self,
+        width: Integer,
+        masks: List<Integer>,
+        values: List<Integer>,
+        offsets: List<List<Integer>>,
+        .base_type: ?Type = null,
+    ) -> !BuildErr Type {
+        self.validate_common()!;
+        let count = self.variant_names.length();
+        if width <= 0
+            or masks.length() != count
+            or values.length() != count
+            or offsets.length() != count
+        {
+            return error BuildErr.BitWidthMismatch;
+        }
+        var i: Integer = 0;
+        while i < count {
+            if masks[i] < 0 or values[i] < 0 {
+                return error BuildErr.BitWidthMismatch;
+            }
+            if offsets[i].length() != self.field_types[i].length() {
+                return error BuildErr.BitWidthMismatch;
+            }
+            i += 1;
+        }
+        bindings
+            .BuildBitsEnum(
+                self.name,
+                self.groups,
+                self.variant_names,
+                self.shapes,
+                self.field_names,
+                self.field_types,
+                width,
+                base_type,
+                masks,
+                values,
+                offsets,
+            )
     }
 
     pub comptime fn Build(self) -> Type {

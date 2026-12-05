@@ -1,6 +1,32 @@
 use bindings;
 use builtin.{
-    Integer, compiler, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize,
+    Integer,
+    compiler,
+    i128,
+    i16,
+    i32,
+    i64,
+    i8,
+    isize,
+    u128,
+    u16,
+    u32,
+    u64,
+    u8,
+    usize,
+}
+
+{- Structured error domain for checked meta.data operations (`WL-05-20`/`WL-05-21`). -}
+pub enum DataErr {
+    IndexOutOfBounds,
+    KeyNotFound,
+    DuplicateKey,
+    TypeMismatch,
+    DomainOverflow,
+    InvalidUtf8Slice,
+    InvalidSymbolText,
+    NaNOrInfinity,
+    DivisionByZero,
 }
 
 {-
@@ -86,8 +112,67 @@ impl Integer {
         bindings.rem_trunc(self, divisor)
     }
 
+    pub pure comptime fn checked_div_trunc(self, divisor: Integer) -> !DataErr Integer {
+        if divisor == 0 {
+            return error DataErr.DivisionByZero;
+        }
+        bindings.div_trunc(self, divisor)
+    }
+
+    pub pure comptime fn checked_rem_trunc(self, divisor: Integer) -> !DataErr Integer {
+        if divisor == 0 {
+            return error DataErr.DivisionByZero;
+        }
+        bindings.rem_trunc(self, divisor)
+    }
+
     pub pure comptime fn abs(self) -> Integer {
         if self < 0 { -self } else { self }
+    }
+
+    pub pure comptime fn min(self, other: Integer) -> Integer {
+        if self <= other { self } else { other }
+    }
+
+    pub pure comptime fn max(self, other: Integer) -> Integer {
+        if self >= other { self } else { other }
+    }
+
+    {-
+        Minimal binary bit width of `abs(self)`. `0.bit_length() == 0`,
+        `1.bit_length() == 1`, `255.bit_length() == 8`, `(-16).bit_length() == 5`.
+    -}
+    pub pure comptime fn bit_length(self) -> Integer {
+        var n = self.abs();
+        var bits: Integer = 0;
+        while n > 0 {
+            n = bindings.div_trunc(n, 2);
+            bits = bits + 1;
+        }
+        bits
+    }
+
+    {-
+        Arbitrary-precision non-negative exponentiation (`0.pow(0) == 1`).
+        Negative exponents return `DataErr.DomainOverflow`.
+    -}
+    pub pure comptime fn pow(self, exp: Integer) -> !DataErr Integer {
+        if exp < 0 {
+            return error DataErr.DomainOverflow;
+        }
+        var result: Integer = 1;
+        var base = self;
+        var e = exp;
+        while e > 0 {
+            if bindings.rem_trunc(e, 2) != 0 {
+                result = result * base;
+            }
+            e = bindings.div_trunc(e, 2);
+            if e > 0 {
+                base = base * base;
+            }
+        }
+        result
     }
 
     {-
@@ -116,6 +201,20 @@ impl Integer {
         } else {
             remainder
         }
+    }
+
+    pub pure comptime fn checked_div_euclid(self, divisor: Integer) -> !DataErr Integer {
+        if divisor == 0 {
+            return error DataErr.DivisionByZero;
+        }
+        self.div_euclid(divisor)
+    }
+
+    pub pure comptime fn checked_rem_euclid(self, divisor: Integer) -> !DataErr Integer {
+        if divisor == 0 {
+            return error DataErr.DivisionByZero;
+        }
+        self.rem_euclid(divisor)
     }
 
     {-

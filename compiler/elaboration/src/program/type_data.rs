@@ -161,17 +161,23 @@ impl Checker<'_, '_> {
                 && namespace.name.as_str() == "vars"
                 && self.metatype_namespace_receiver(base)?
             {
-                let marker = match field.name.as_str() {
-                    "Closure" => Some(Term::ClosureContextType),
-                    "EffectRow" => Some(Term::EffectRowType),
-                    "ErrorRow" => Some(Term::ErrorRowType),
-                    "Reachability" => Some(Term::ReachabilityType),
-                    "Any" => Some(Term::AnyType),
-                    _ => None,
+                let term = match field.name.as_str() {
+                    "Closure" => Term::ClosureContextType,
+                    "EffectRow" => Term::EffectRowType,
+                    "ErrorRow" => Term::ErrorRowType,
+                    "ReachSet" | "Reachability" => Term::ReachabilityType,
+                    "Any" => Term::AnyType,
+                    _ => {
+                        return Err(error(
+                            field.span,
+                            format!(
+                                "unknown Type.vars domain `{}`; expected one of Closure, EffectRow, ErrorRow, ReachSet, Any",
+                                field.name
+                            ),
+                        ));
+                    }
                 };
-                if let Some(term) = marker {
-                    return Ok(CompletedType::Identity(term));
-                }
+                return Ok(CompletedType::Identity(term));
             }
         }
         // This is a type position: computed member receivers are required

@@ -1,6 +1,8 @@
 use List;
 use bindings.Object;
-use builtin.{Integer, Symbol, Type}
+use builtin.{Integer, Symbol, Type, bool, str, u64, void}
+use data.text.ComptimeTextBytes;
+use reflection_impl.structure.{AttributeArg, Visibility}
 
 {- Shared, unpublished field descriptions. Parsing preserves entry order and
    duplicate names; checked definition publication validates storage and names.
@@ -31,4 +33,249 @@ impl FieldDescription {
         }
         Self { names: names, types: types }
     }
+}
+
+{- Structured transactional build failure reasons shared across meta.definitions builders. -}
+pub enum BuildErr {
+    DuplicateField,
+    DuplicateVariant,
+    DuplicateMethod,
+    InvalidLayout,
+    CycleByValue,
+    EmptyUnion,
+    InvalidSymbolCode,
+    BitWidthMismatch,
+    InvalidVisibility,
+    OrphanViolation,
+    InvalidStage,
+    UnresolvedClause,
+    InvalidAttribute,
+    ConflictingImpl,
+    AlreadyPublished,
+    ReservedName,
+}
+
+{- Builder-side attribute attachment specification. -}
+pub struct AttributeSpec {
+    path: List<Symbol>,
+    positional_args: List<AttributeArg>,
+    named_keys: List<Symbol>,
+    named_values: List<AttributeArg>,
+}
+
+impl AttributeSpec {
+    pub pure comptime fn new(path: List<Symbol>) -> Self {
+        Self {
+            path: path,
+            positional_args: [],
+            named_keys: [],
+            named_values: [],
+        }
+    }
+
+    pub pure comptime fn with_args(
+        path: List<Symbol>,
+        positional_args: List<AttributeArg>,
+        named_keys: List<Symbol>,
+        named_values: List<AttributeArg>,
+    ) -> Self {
+        Self {
+            path: path,
+            positional_args: positional_args,
+            named_keys: named_keys,
+            named_values: named_values,
+        }
+    }
+}
+
+{- Builder-side `where` clause parameter or bound specification. -}
+pub struct ClauseSpec {
+    is_value_param: bool,
+    name: Symbol,
+    bound_or_type: Type,
+    is_optional: bool,
+    default_source: ?str,
+}
+
+impl ClauseSpec {
+    pub pure comptime fn type_param(
+        name: Symbol,
+        .bound: Type = Type,
+        .is_optional: bool = false,
+        .default_source: ?str = null,
+    ) -> Self {
+        Self {
+            is_value_param: false,
+            name: name,
+            bound_or_type: bound,
+            is_optional: is_optional,
+            default_source: default_source,
+        }
+    }
+
+    pub pure comptime fn value_param(
+        name: Symbol,
+        value_type: Type,
+        .is_optional: bool = false,
+        .default_source: ?str = null,
+    ) -> Self {
+        Self {
+            is_value_param: true,
+            name: name,
+            bound_or_type: value_type,
+            is_optional: is_optional,
+            default_source: default_source,
+        }
+    }
+
+    pub pure comptime fn BoundOrType(self) -> Type {
+        self.bound_or_type
+    }
+}
+
+pure comptime fn symbol_equals_str(sym: Symbol, expected: str) -> bool {
+    let len = sym.byte_length();
+    if len != expected.as(ComptimeTextBytes).byte_length() {
+        return false;
+    }
+    var index: u64 = 0;
+    while index < len {
+        let actual_byte = sym.byte(index) match {
+            b? => b,
+            null => return false,
+        };
+        let expected_byte = expected.as(ComptimeTextBytes).byte(index) match {
+            b? => b,
+            null => return false,
+        };
+        if actual_byte != expected_byte {
+            return false;
+        }
+        index = index + 1;
+    }
+    true
+}
+
+pure comptime fn symbol_starts_with_str(sym: Symbol, prefix: str) -> bool {
+    let plen = prefix.as(ComptimeTextBytes).byte_length();
+    if sym.byte_length() < plen {
+        return false;
+    }
+    var index: u64 = 0;
+    while index < plen {
+        let actual_byte = sym.byte(index) match {
+            b? => b,
+            null => return false,
+        };
+        let expected_byte = prefix.as(ComptimeTextBytes).byte(index) match {
+            b? => b,
+            null => return false,
+        };
+        if actual_byte != expected_byte {
+            return false;
+        }
+        index = index + 1;
+    }
+    true
+}
+
+pub pure comptime fn is_reserved_name(name: Symbol) -> bool {
+    if name.byte_length() == 0 {
+        return true;
+    }
+    if symbol_starts_with_str(name, "__flurry_") {
+        return true;
+    }
+    let reserved: List<str> = [
+        "self",
+        "Self",
+        "super",
+        "Itself",
+        "void",
+        "never",
+        "null",
+        "true",
+        "false",
+        "Type",
+    ];
+    let count = reserved.length();
+    var i: Integer = 0;
+    while i < count {
+        if symbol_equals_str(name, reserved[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub pure comptime fn has_duplicate_symbols(names: List<Symbol>) -> bool {
+    let count = names.length();
+    var i: Integer = 0;
+    while i < count {
+        var j = i + 1;
+        while j < count {
+            if names[i] == names[j] {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub pure comptime fn symbol_list_eq(left: List<Symbol>, right: List<Symbol>) -> bool {
+    let count = left.length();
+    if count != right.length() {
+        return false;
+    }
+    var i: Integer = 0;
+    while i < count {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub pure comptime fn has_duplicate_paths(paths: List<List<Symbol>>) -> bool {
+    let count = paths.length();
+    var i: Integer = 0;
+    while i < count {
+        var j = i + 1;
+        while j < count {
+            if symbol_list_eq(paths[i], paths[j]) {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub pure comptime fn validate_symbol_names(names: List<Symbol>) -> !BuildErr void {
+    let count = names.length();
+    var i: Integer = 0;
+    while i < count {
+        if is_reserved_name(names[i]) {
+            return error BuildErr.ReservedName;
+        }
+        i += 1;
+    }
+    if has_duplicate_symbols(names) {
+        return error BuildErr.DuplicateField;
+    }
+}
+
+pub pure comptime fn repeat_visibility(count: Integer, vis: Visibility) -> List<Visibility> {
+    var out: List<Visibility> = [];
+    var i: Integer = 0;
+    while i < count {
+        out.append(vis);
+        i += 1;
+    }
+    out
 }

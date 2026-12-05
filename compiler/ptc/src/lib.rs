@@ -776,11 +776,7 @@ impl Context {
 
     /// Validate that `ty` lies in the runtime-representable domain of A11 `NotSized`.
     pub fn check_not_sized_domain(&self, ty: &Term) -> Result<(), &'static str> {
-        match not_sized::evaluate(
-            ty,
-            &self.theory.constructors,
-            &self.theory.list_inference_heads,
-        ) {
+        match not_sized::evaluate_in(ty, &self.theory) {
             not_sized::NotSizedStatus::InvalidRepresentation(message) => Err(message),
             not_sized::NotSizedStatus::Known(_) | not_sized::NotSizedStatus::Unknown => Ok(()),
         }
@@ -1855,6 +1851,16 @@ fn has_bound(term: &Term) -> bool {
     }
 }
 
+fn is_scoped_effect_row_term(term: &Term) -> bool {
+    matches!(term, Term::EffectRowType)
+        || matches!(term, Term::Computation { effects, .. } if !effects.is_empty())
+}
+
+fn is_error_row_term(term: &Term) -> bool {
+    matches!(term, Term::ErrorRowType | Term::DeferredErrorResult { .. })
+        || matches!(term, Term::ErrorResult { errors, .. } if !errors.is_empty())
+}
+
 // Shared admission rules for validation-only checks and proof collection.
 fn validate_atom_inputs(
     formula: &Formula,
@@ -1888,11 +1894,9 @@ fn validate_atom_inputs(
                 .ty
                 .check_scope(scope)
                 .map_err(|e| format!("invalid is_not_sized type: {e:?}"))?;
-            if let not_sized::NotSizedStatus::InvalidRepresentation(message) = not_sized::evaluate(
-                &query.ty,
-                &theory.constructors,
-                &theory.list_inference_heads,
-            ) {
+            if let not_sized::NotSizedStatus::InvalidRepresentation(message) =
+                not_sized::evaluate_in(&query.ty, theory)
+            {
                 return Err(message.into());
             }
         }
@@ -1964,6 +1968,9 @@ fn validate_atom_inputs(
                 .map_err(|e| format!("invalid RowContains row type: {e:?}"))?;
             match (query.kind, &query.label) {
                 (RowKind::Error, RowLabel::Error(ty)) => {
+                    if is_scoped_effect_row_term(&query.row) {
+                        return Err("error RowContains cannot inspect a scoped effect row".into());
+                    }
                     if ty.sort() != Sort::Type {
                         return Err("error RowContains requires a Type error label".into());
                     }
@@ -1971,6 +1978,11 @@ fn validate_atom_inputs(
                         .map_err(|e| format!("invalid RowContains error label: {e:?}"))?;
                 }
                 (RowKind::Effect, RowLabel::Effect(op)) => {
+                    if is_error_row_term(&query.row) {
+                        return Err(
+                            "effect RowContains cannot inspect an unordered error row".into()
+                        );
+                    }
                     for arg in &op.arguments {
                         arg.check_scope(scope).map_err(|e| {
                             format!("invalid RowContains operation argument: {e:?}")
@@ -1987,6 +1999,12 @@ fn validate_atom_inputs(
                 if term.sort() != Sort::Type {
                     return Err("RowSubset requires Type row terms".into());
                 }
+                if is_scoped_effect_row_term(term) {
+                    return Err(
+                        "RowSubset applies only to unordered error rows, not scoped effect rows"
+                            .into(),
+                    );
+                }
                 term.check_scope(scope)
                     .map_err(|e| format!("invalid RowSubset row type: {e:?}"))?;
             }
@@ -1995,6 +2013,12 @@ fn validate_atom_inputs(
             for term in [&query.left, &query.right] {
                 if term.sort() != Sort::Type {
                     return Err("RowDisjoint requires Type row terms".into());
+                }
+                if is_scoped_effect_row_term(term) {
+                    return Err(
+                        "RowDisjoint applies only to unordered error rows, not scoped effect rows"
+                            .into(),
+                    );
                 }
                 term.check_scope(scope)
                     .map_err(|e| format!("invalid RowDisjoint row type: {e:?}"))?;
@@ -2396,6 +2420,11 @@ enum Head {
     Closure(usize),
     Nominal(DeclarationId, usize),
     TraitObject(DeclarationId, usize),
+    ClosureContextType,
+    EffectRowType,
+    ErrorRowType,
+    ReachabilityType,
+    AnyType,
 }
 
 fn constructor(term: &Term) -> Option<Head> {
@@ -2421,6 +2450,11 @@ fn constructor(term: &Term) -> Option<Head> {
             interface,
             arguments,
         } => Some(Head::TraitObject(*interface, arguments.len())),
+        Term::ClosureContextType => Some(Head::ClosureContextType),
+        Term::EffectRowType => Some(Head::EffectRowType),
+        Term::ErrorRowType => Some(Head::ErrorRowType),
+        Term::ReachabilityType => Some(Head::ReachabilityType),
+        Term::AnyType => Some(Head::AnyType),
         _ => None,
     }
 }
@@ -2483,7 +2517,12 @@ pub fn distinct_outer_type_heads(left: &Term, right: &Term) -> bool {
         | Term::PureFunction(_)
         | Term::Tuple(_)
         | Term::Nominal { .. }
-        | Term::TraitObject { .. } => constructor(term),
+        | Term::TraitObject { .. }
+        | Term::ClosureContextType
+        | Term::EffectRowType
+        | Term::ErrorRowType
+        | Term::ReachabilityType
+        | Term::AnyType => constructor(term),
         _ => None,
     };
     matches!((head(left), head(right)), (Some(left), Some(right)) if left != right)
@@ -3174,11 +3213,7 @@ impl Search<'_> {
             let root = classes.root(self.terms.ids[&query.ty]);
             for id in classes.ordered_members(root, &mut self.steps)? {
                 self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
-                match not_sized::evaluate(
-                    &self.terms.nodes[id],
-                    &self.context.theory.constructors,
-                    &self.context.theory.list_inference_heads,
-                ) {
+                match not_sized::evaluate_in(&self.terms.nodes[id], &self.context.theory) {
                     not_sized::NotSizedStatus::InvalidRepresentation(message) => {
                         return Err(UnknownReason::UnresolvedPrerequisite(message.into()));
                     }
@@ -3762,7 +3797,7 @@ fn model_atom(
             {
                 return Some(false);
             }
-            match not_sized::evaluate(&ty, &theory.constructors, &theory.list_inference_heads) {
+            match not_sized::evaluate_in(&ty, theory) {
                 not_sized::NotSizedStatus::Known(value) => Some(value),
                 not_sized::NotSizedStatus::InvalidRepresentation(_)
                 | not_sized::NotSizedStatus::Unknown => None,

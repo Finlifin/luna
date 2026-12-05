@@ -1,5 +1,5 @@
 use List;
-use builtin.{Integer, MapPatternView, StableMapPatternView, Symbol, Type, bool, u64}
+use builtin.{Integer, MapPatternView, StableMapPatternView, Symbol, Type, bool, u64, void}
 use hashing.{ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
 use numeric.equality.ComptimeEq;
 
@@ -30,6 +30,13 @@ pure comptime fn xor_u64(left: u64, right: u64) -> u64 {
 }
 
 impl Map<K, V> where K, V {
+    pub pure comptime fn empty() -> Map<K, V> {
+        Map<K, V> {
+            raw_keys: [],
+            raw_values: [],
+        }
+    }
+
     pub comptime fn new() -> Map<K, V> {
         Map<K, V> {
             raw_keys: [],
@@ -70,6 +77,32 @@ impl Map<K, V> where K, V {
     pub comptime fn clear(self) {
         self.raw_keys = [];
         self.raw_values = [];
+    }
+
+    pub comptime fn foreach(self, visit: %c comptime fn(K, V)) where c: Type.vars.Closure {
+        let keys = self.raw_keys;
+        let values = self.raw_values;
+        let count = keys.length();
+        inline for index in 0..count {
+            visit(keys[index], values[index]);
+        }
+    }
+
+    pub comptime fn try_foreach(
+        self,
+        visit: %c comptime fn(K, V) -> !E void,
+    ) -> !E void where E, c: Type.vars.Closure {
+        let keys = self.raw_keys;
+        let values = self.raw_values;
+        let count = keys.length();
+        inline for index in 0..count {
+            visit(keys[index], values[index]) match {
+                _! => {},
+                error failure => {
+                    return error failure;
+                },
+            };
+        }
     }
 }
 
@@ -148,6 +181,22 @@ impl Map<K, V> where K :- ComptimeEq, V {
             },
             null => null,
         }
+    }
+
+    {- Return the existing value for `key`, or insert and return `default`. -}
+    pub comptime fn get_or_insert(self, key: K, default: V) -> V {
+        self.get(key) match {
+            existing? => existing,
+            null => {
+                self.insert(key, default);
+                default
+            },
+        }
+    }
+
+    {- Insert all entries from `other` in order, overwriting matching keys. -}
+    pub comptime fn extend_with(self, other: Map<K, V>) {
+        self.insert_all(other);
     }
 
     {- Insert all entries from `other` in order, overwriting matching keys. -}

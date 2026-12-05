@@ -1,0 +1,147 @@
+use bindings;
+use builtin.{Integer, bool, f64, u32}
+use integer.DataErr;
+use numeric.equality.ComptimeEq;
+use numeric.scalar_math;
+use resources.ComptimeClone;
+
+{-
+    Deterministic compile-time floating-point wrapper (`WL-05-21`).
+    Backed by IEEE-754 `f64` with explicit checked rounding, division, and
+    arbitrary-precision `Integer` conversion.
+-}
+pub struct Float {
+    bits_f64: f64,
+}
+
+pure comptime fn f64_zero() -> f64 {
+    let z: u32 = 0;
+    z.as(f64)
+}
+
+pure comptime fn f64_one() -> f64 {
+    let one: u32 = 1;
+    one.as(f64)
+}
+
+pure comptime fn f64_two() -> f64 {
+    let two: u32 = 2;
+    two.as(f64)
+}
+
+impl Float {
+    pub pure comptime fn from_f64(value: f64) -> Float {
+        Float { bits_f64: value }
+    }
+
+    pub pure comptime fn from_integer(value: Integer) -> !DataErr Float {
+        let negative = value < 0;
+        var n = value.abs();
+        var acc = f64_zero();
+        var scale = f64_one();
+        while n > 0 {
+            if bindings.rem_trunc(n, 2) != 0 {
+                acc = acc + scale;
+                if not scalar_math.isfinite(acc) {
+                    return error DataErr.DomainOverflow;
+                }
+            }
+            n = bindings.div_trunc(n, 2);
+            if n > 0 {
+                scale = scale * f64_two();
+                if not scalar_math.isfinite(scale) {
+                    return error DataErr.DomainOverflow;
+                }
+            }
+        }
+        let signed = if negative { -acc } else { acc };
+        Float { bits_f64: signed }
+    }
+
+    pub pure comptime fn to_f64(self) -> f64 {
+        self.bits_f64
+    }
+
+    pub pure comptime fn is_nan(self) -> bool {
+        scalar_math.isnan(self.bits_f64)
+    }
+
+    pub pure comptime fn is_infinite(self) -> bool {
+        scalar_math.isinf(self.bits_f64)
+    }
+
+    pub pure comptime fn is_finite(self) -> bool {
+        scalar_math.isfinite(self.bits_f64)
+    }
+
+    pub pure comptime fn abs(self) -> Float {
+        Float { bits_f64: scalar_math.abs(self.bits_f64) }
+    }
+
+    pub pure comptime fn neg(self) -> Float {
+        Float { bits_f64: -self.bits_f64 }
+    }
+
+    pub pure comptime fn floor(self) -> !DataErr Float {
+        if not self.is_finite() {
+            return error DataErr.NaNOrInfinity;
+        }
+        Float { bits_f64: scalar_math.floor(self.bits_f64) }
+    }
+
+    pub pure comptime fn ceil(self) -> !DataErr Float {
+        if not self.is_finite() {
+            return error DataErr.NaNOrInfinity;
+        }
+        Float { bits_f64: scalar_math.ceil(self.bits_f64) }
+    }
+
+    pub pure comptime fn round(self) -> !DataErr Float {
+        if not self.is_finite() {
+            return error DataErr.NaNOrInfinity;
+        }
+        Float { bits_f64: scalar_math.round(self.bits_f64) }
+    }
+
+    pub pure comptime fn trunc(self) -> !DataErr Float {
+        if not self.is_finite() {
+            return error DataErr.NaNOrInfinity;
+        }
+        Float { bits_f64: scalar_math.trunc(self.bits_f64) }
+    }
+
+    pub pure comptime fn add(self, other: Float) -> Float {
+        Float { bits_f64: self.bits_f64 + other.bits_f64 }
+    }
+
+    pub pure comptime fn sub(self, other: Float) -> Float {
+        Float { bits_f64: self.bits_f64 - other.bits_f64 }
+    }
+
+    pub pure comptime fn mul(self, other: Float) -> Float {
+        Float { bits_f64: self.bits_f64 * other.bits_f64 }
+    }
+
+    pub pure comptime fn div(self, other: Float) -> !DataErr Float {
+        if other.bits_f64 == f64_zero() {
+            return error DataErr.DivisionByZero;
+        }
+        let quotient = self.bits_f64 / other.bits_f64;
+        if not scalar_math.isfinite(quotient) {
+            return error DataErr.NaNOrInfinity;
+        }
+        Float { bits_f64: quotient }
+    }
+}
+
+comptime impl ComptimeEq for Float {
+    comptime fn eq(self, other: Self) -> bool {
+        self.bits_f64 == other.bits_f64
+    }
+}
+
+comptime impl ComptimeClone for Float {
+    pure comptime fn clone(self) -> Self {
+        self
+    }
+}

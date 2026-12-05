@@ -1,9 +1,23 @@
 use bindings;
-use builtin.{Integer, Type, void}
+use builtin.{Integer, Type, bool, void}
 
 use List;
 use integer.div_trunc;
+use numeric.equality.ComptimeEq;
+use numeric.ordering.ComptimeOrd;
 use ops_impl.ComptimeIndex;
+
+{- Ordered element pair produced by `List.zip`, avoiding a circular dependency on `builtin.Tuple`. -}
+pub struct ListPair where A, B {
+    first: A,
+    second: B,
+}
+
+{- Index-and-value entry produced by `List.enumerate`, avoiding a circular dependency on `builtin.Tuple`. -}
+pub struct IndexedItem where T {
+    index: Integer,
+    value: T,
+}
 
 comptime impl ComptimeIndex<Integer> for List<T> where T {
     assoc Output: Type = T;
@@ -18,8 +32,16 @@ impl List<T> where T {
       Immutable list operations execute at comptime. Concatenation preserves the
       element domain and order, including empty lists and nested List values.
     -}
+    pub pure comptime fn empty() -> List<T> {
+        []
+    }
+
     pub pure comptime fn length(self) -> Integer {
         bindings.list_length(self)
+    }
+
+    pub pure comptime fn is_empty(self) -> bool {
+        bindings.list_length(self) == 0
     }
 
     {-
@@ -46,6 +68,47 @@ impl List<T> where T {
         bindings.compiler_list_concat(T, self, right)
     }
 
+    pub pure comptime fn reverse(self) -> List<T> {
+        let count = self.length();
+        var output: List<T> = [];
+        var index = count;
+        while index > 0 {
+            index = index - 1;
+            output.append(self[index]);
+        }
+        output
+    }
+
+    pub pure comptime fn zip(self, other: List<U>) -> List<ListPair<T, U>> where U {
+        let left_count = self.length();
+        let right_count = other.length();
+        let count = if left_count < right_count {
+            left_count
+        } else {
+            right_count
+        }
+        var output: List<ListPair<T, U>> = [];
+        inline for index in 0..count {
+            output.append(ListPair<T, U> {
+                first: self[index],
+                second: other[index],
+            });
+        }
+        output
+    }
+
+    pub pure comptime fn enumerate(self) -> List<IndexedItem<T>> {
+        let count = self.length();
+        var output: List<IndexedItem<T>> = [];
+        inline for index in 0..count {
+            output.append(IndexedItem<T> {
+                index: index,
+                value: self[index],
+            });
+        }
+        output
+    }
+
     {-
       Replace a list slot with its old contents followed by one value. Existing
       snapshots remain independent. Form and validate the concatenation before
@@ -61,6 +124,82 @@ impl List<T> where T {
     -}
     pub comptime fn append_all(self, values: List<T>) {
         self = bindings.compiler_list_concat(T, self, values);
+    }
+
+    pub comptime fn prepend(self, value: T) {
+        self = bindings.compiler_list_concat(T, [value], self);
+    }
+
+    pub comptime fn insert(self, index: Integer, value: T) -> bool {
+        self.replace_range(index, index, [value]) match {
+            updated? => {
+                self = updated;
+                true
+            },
+            null => false,
+        }
+    }
+
+    pub comptime fn replace(self, index: Integer, value: T) -> bool {
+        self.replace_range(index, index + 1, [value]) match {
+            updated? => {
+                self = updated;
+                true
+            },
+            null => false,
+        }
+    }
+
+    pub comptime fn remove(self, index: Integer) -> ?T {
+        let removed = self.get(index) match {
+            value? => value,
+            null => return null,
+        };
+        self.replace_range(index, index + 1, []) match {
+            updated? => {
+                self = updated;
+                removed
+            },
+            null => null,
+        }
+    }
+
+    pub comptime fn pop(self) -> ?T {
+        let count = self.length();
+        if count == 0 {
+            return null;
+        }
+        self.remove(count - 1)
+    }
+
+    pub comptime fn clear(self) {
+        self = [];
+    }
+
+    pub comptime fn reverse_in_place(self) {
+        self = self.reverse();
+    }
+
+    pub comptime fn retain(self, pred: %c comptime fn(T) -> bool) where c: Type.vars.Closure {
+        self = self.filter(pred);
+    }
+
+    pub comptime fn try_flat_map(
+        self,
+        transform: %c comptime fn(T) -> !E List<U>,
+    ) -> !E List<U> where E, U, c: Type.vars.Closure {
+        let input = self;
+        let count = input.length();
+        var output: List<U> = [];
+        inline for index in 0..count {
+            transform(input[index]) match {
+                inner! => output.append_all(inner),
+                error failure => {
+                    return error failure;
+                },
+            };
+        }
+        output
     }
 
     {-
@@ -605,6 +744,38 @@ impl List<T> where T {
         inline for index in start..end {
             self.append(values[index]);
         }
+    }
+}
+
+impl List<T> where T :- ComptimeEq {
+    pub comptime fn index_of(self, target: T) -> ?Integer {
+        let input = self;
+        let count = input.length();
+        var index: Integer = 0;
+        while index < count {
+            if input[index].as(ComptimeEq).eq(target) {
+                return index;
+            }
+            index = index + 1;
+        }
+        null
+    }
+
+    pub comptime fn contains(self, target: T) -> bool {
+        self.index_of(target) match {
+            _? => true,
+            null => false,
+        }
+    }
+}
+
+impl List<T> where T :- ComptimeOrd {
+    pub comptime fn sort(self) -> List<T> {
+        self.sort_by(|left, right| left.as(ComptimeOrd).lt(right))
+    }
+
+    pub comptime fn sort_in_place(self) {
+        self = self.sort();
     }
 }
 

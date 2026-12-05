@@ -309,10 +309,9 @@ impl Search<'_> {
                     if inferred.is_none() {
                         for id in state.classes.ordered_members(root, fuel).ok()? {
                             charge(fuel, 1)?;
-                            match crate::not_sized::evaluate(
+                            match crate::not_sized::evaluate_in(
                                 &self.terms.nodes[id],
-                                &self.context.theory.constructors,
-                                &self.context.theory.list_inference_heads,
+                                &self.context.theory,
                             ) {
                                 crate::not_sized::NotSizedStatus::Known(value) => {
                                     inferred = Some(value);

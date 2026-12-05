@@ -1055,6 +1055,49 @@ impl nir::LayoutWorld for InterpreterLayoutWorld<'_, '_> {
             .is_some_and(|meta| meta.role == nir::normal_forms::Role::TypeList)
     }
 
+    fn is_array_head(&self, head: DeclarationId) -> bool {
+        self.0
+            .normal_forms
+            .get(&head)
+            .is_some_and(|meta| meta.role == nir::normal_forms::Role::Array)
+    }
+
+    fn is_maybe_uninit_storage_head(&self, head: DeclarationId) -> bool {
+        self.0
+            .normal_forms
+            .get(&head)
+            .is_some_and(|meta| meta.role == nir::normal_forms::Role::MaybeUninitStorage)
+    }
+
+    fn is_manually_drop_storage_head(&self, head: DeclarationId) -> bool {
+        self.0
+            .normal_forms
+            .get(&head)
+            .is_some_and(|meta| meta.role == nir::normal_forms::Role::ManuallyDropStorage)
+    }
+
+    fn declaration_alignment(&self, declaration: DeclarationId) -> Option<u64> {
+        self.0
+            .graph
+            .and_then(|graph| graph.layout_alignments.declaration_align(declaration))
+            .or_else(|| {
+                self.0
+                    .declaration_world
+                    .and_then(|world| world.layout_alignments.declaration_align(declaration))
+            })
+    }
+
+    fn field_alignment(&self, declaration: DeclarationId, index: usize) -> Option<u64> {
+        self.0
+            .graph
+            .and_then(|graph| graph.layout_alignments.field_align(declaration, index))
+            .or_else(|| {
+                self.0
+                    .declaration_world
+                    .and_then(|world| world.layout_alignments.field_align(declaration, index))
+            })
+    }
+
     fn nominal_kind(&self, ty: &Term) -> Option<nir::NominalKind> {
         let Term::Nominal { declaration, .. } = ty else {
             return None;

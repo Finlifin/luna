@@ -1,0 +1,94 @@
+use List;
+use bindings.Object;
+use builtin.{Integer, Symbol, Type, void}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    ItemHandle,
+    has_duplicate_symbols,
+}
+use definitions.functions.FunctionBuilder;
+
+{-
+    Transactional draft builder for inherent and trait `impl` blocks (`WL-05-19`).
+-}
+pub struct ImplBuilder {
+    target_type: Type,
+    trait_type: ?Type,
+    clauses: List<ClauseSpec>,
+    assoc_bindings: Object,
+    methods: List<FunctionBuilder>,
+    attributes: List<AttributeSpec>,
+}
+
+impl ImplBuilder {
+    pub pure comptime fn new_inherent(target: Type) -> Self {
+        let empty_bindings: Object = {}
+        Self {
+            target_type: target,
+            trait_type: null,
+            clauses: [],
+            assoc_bindings: empty_bindings,
+            methods: [],
+            attributes: [],
+        }
+    }
+
+    pub pure comptime fn new_trait(target: Type, trait_type: Type) -> Self {
+        let empty_bindings: Object = {}
+        Self {
+            target_type: target,
+            trait_type: trait_type,
+            clauses: [],
+            assoc_bindings: empty_bindings,
+            methods: [],
+            attributes: [],
+        }
+    }
+
+    pub pure comptime fn TargetType(self) -> Type {
+        self.target_type
+    }
+
+    pub pure comptime fn TraitType(self) -> ?Type {
+        self.trait_type
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
+    }
+
+    pub comptime fn set_assoc_type(self, name: Symbol, ty: Type) {
+        self.assoc_bindings = self.assoc_bindings.append(ty, .key = name);
+    }
+
+    pub comptime fn add_method(self, method: FunctionBuilder) {
+        self.methods.append(method);
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        var method_names: List<Symbol> = [];
+        let count = self.methods.length();
+        var i: Integer = 0;
+        while i < count {
+            let method = self.methods[i];
+            method.validate()!;
+            method_names.append(method.name());
+            i += 1;
+        }
+        if has_duplicate_symbols(method_names) {
+            return error BuildErr.DuplicateMethod;
+        }
+    }
+
+    pub comptime fn publish(self) -> !BuildErr ItemHandle {
+        self.validate()!;
+        -- Compiler item-level impl publication hook (with orphan & coherence checking) is not yet wired.
+        error BuildErr.ConflictingImpl
+    }
+}

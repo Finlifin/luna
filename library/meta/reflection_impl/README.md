@@ -101,8 +101,9 @@ enum、primitive 和 opaque normal-form 头不能冒充 newtype。
 - `target'attribute` 返回目标声明经由
   attribute merge 后冻结的 `Object`（无属性或非定义值返回空 `{}`；属性仍在
   求值期间发生环引用或目标未完成时诊断拒绝）。
-- `Type.packed_mode(self) -> ?Symbol` 查询合并后的紧凑布局模式：读取 `__flurry_packed_mode`（`.byte` 或 `.bit`），未启用返回 `null`。
-- `Type.is_packed(self) -> bool` 查询合并后是否启用任一紧凑布局（即 `packed_mode()` 非空）。
+- `attributes_of(subject)` 与 `get_attribute(subject, key)`（以及 `Type.attributes()` / `Type.attribute(key)`）按合并后顺序返回只读 `AttributeInfo`。
+- `Type.packed_mode(self) -> ?Symbol` 查询合并后的紧凑布局模式：仅读取 `__flurry_packed_mode`（`.byte` 或 `.bit`），无旧 `.packed` 裸键回退；`is_packed()`、`is_byte_packed()`、`is_bit_packed()`、`explicit_align()`（`__flurry_align`）、`stable_since()`（`__flurry_stable_since`）、`is_zst()`、`has_padding()`、`repr_of()`（`TypeRepr`）与 `EnumBitBaseType()` 均定义在 `impl Type`。
+- 结构化反射拆分在 `structure.fl` 与 `items.fl` 中：`structure.fl` 提供 `reflect_struct`（`StructInfo`）、`reflect_record`（匿名记录 `Ps` 的 `RecordInfo`）、`reflect_enum` / `reflect_symbol_enum` / `reflect_bits_enum`（`EnumInfo`、`VariantInfo` 与全 6 种 `VariantKind`）、`reflect_newtype`（`NewtypeInfo`）、`attributes_of` / `get_attribute`（`AttributeInfo`，含 `entry_object()`）；`items.fl` 提供 `reflect_function`（`FunctionInfo`）、`UnionInfo`/`TupleInfo`/`TraitInfo`/`ImplInfo`/`ModuleInfo`/`ClauseInfo` 描述类型与对应反射入口。
 - `Object.{is_empty, has_key, keys, merge}` 保留异构值域与未命名位置项，`merge`
   对重复 Symbol 键按最后一次出现保留条目。
 - `Symbol.{byte_length, byte}` 提供 comptime UTF-8 字节观测。

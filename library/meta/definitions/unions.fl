@@ -1,0 +1,94 @@
+use List;
+use builtin.{Integer, Symbol, Type, bool, void}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name, validate_symbol_names}
+use reflection_impl.structure.Visibility;
+
+{-
+    Transactional draft builder for C-ABI unions (`WL-05-18`).
+    Validates non-emptiness, reserved names, and duplicate fields before
+    attempting publication. Drafts are ordinary values until Build succeeds.
+-}
+pub struct UnionBuilder {
+    name: Symbol,
+    visibility: Visibility,
+    clauses: List<ClauseSpec>,
+    attributes: List<AttributeSpec>,
+    field_names: List<Symbol>,
+    field_types: List<Type>,
+    is_c_abi: bool,
+}
+
+impl UnionBuilder {
+    pub pure comptime fn new(.name: Symbol = .Generated, .is_c_abi: bool = true) -> Self {
+        Self {
+            name: name,
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
+            field_names: [],
+            field_types: [],
+            is_c_abi: is_c_abi,
+        }
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
+    }
+
+    pub comptime fn add_field(self, name: Symbol, field_type: Type) {
+        self.field_names.append(name);
+        self.field_types.append(field_type);
+    }
+
+    pub comptime fn remove_field(self, index: Integer) -> bool {
+        let next_names = self.field_names.replace_range(index, index + 1, []) match {
+            value? => value,
+            null => return false,
+        }
+        let next_types = self.field_types.replace_range(index, index + 1, []) match {
+            value? => value,
+            null => return false,
+        }
+        self.field_names = next_names;
+        self.field_types = next_types;
+        true
+    }
+
+    pub pure comptime fn field_names(self) -> List<Symbol> {
+        self.field_names
+    }
+
+    pub pure comptime fn field_types(self) -> List<Type> {
+        self.field_types
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+        if self.field_names.length() == 0 {
+            return error BuildErr.EmptyUnion;
+        }
+        if self.field_names.length() != self.field_types.length() {
+            return error BuildErr.InvalidLayout;
+        }
+        if self.clauses.length() > 0 {
+            return error BuildErr.UnresolvedClause;
+        }
+        validate_symbol_names(self.field_names)!;
+    }
+
+    pub comptime fn Build(self) -> !BuildErr Type {
+        self.validate()!;
+        -- Compiler `build_union` publication intrinsic is not yet wired in the VM.
+        error BuildErr.InvalidLayout
+    }
+}

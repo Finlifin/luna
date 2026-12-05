@@ -410,6 +410,42 @@ impl LayoutWorld for PackageTypeIdWorld<'_> {
         PackageLayoutWorld(self.0).is_list_head(head)
     }
 
+    fn is_array_head(&self, head: DeclarationId) -> bool {
+        PackageLayoutWorld(self.0).is_array_head(head)
+    }
+
+    fn is_maybe_uninit_storage_head(&self, head: DeclarationId) -> bool {
+        PackageLayoutWorld(self.0).is_maybe_uninit_storage_head(head)
+    }
+
+    fn is_manually_drop_storage_head(&self, head: DeclarationId) -> bool {
+        PackageLayoutWorld(self.0).is_manually_drop_storage_head(head)
+    }
+
+    fn declaration_alignment(&self, declaration: DeclarationId) -> Option<u64> {
+        PackageLayoutWorld(self.0).declaration_alignment(declaration)
+    }
+
+    fn field_alignment(&self, declaration: DeclarationId, index: usize) -> Option<u64> {
+        PackageLayoutWorld(self.0).field_alignment(declaration, index)
+    }
+
+    fn is_c_abi_nominal(&self, declaration: DeclarationId) -> bool {
+        PackageLayoutWorld(self.0).is_c_abi_nominal(declaration)
+    }
+
+    fn drop_trait(&self) -> Option<DeclarationId> {
+        PackageLayoutWorld(self.0).drop_trait()
+    }
+
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        PackageLayoutWorld(self.0).nominal_implements_drop(ty, fuel)
+    }
+
     fn nominal_kind(&self, ty: &Term) -> Option<crate::NominalKind> {
         PackageLayoutWorld(self.0).nominal_kind(ty)
     }
@@ -592,6 +628,255 @@ pub fn compute_type_id_with_world(
     };
     let (digest, _) = engine.type_digest(ty, 0)?;
     Ok(digest_to_non_zero_u128(digest))
+}
+
+/// Format a human-readable diagnostic type name (`Type.type_name`) using canonical
+/// dot-separated paths from `package`. Never use this as an ABI key or identity test.
+pub fn format_package_type_name(
+    package: &Package,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<String, TypeIdError> {
+    format_canonical_type_name(&PackageTypeIdWorld(package), ty, fuel)
+}
+
+/// Format a human-readable diagnostic type name (`Type.type_name`) using `world`.
+pub fn format_canonical_type_name(
+    world: &impl TypeIdWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<String, TypeIdError> {
+    if ty.sort() != Sort::Type {
+        return Err(TypeIdError::NotAType(ty.clone()));
+    }
+    let mut out = String::new();
+    format_type_name_at(world, ty, 0, fuel, &mut out)?;
+    Ok(out)
+}
+
+fn format_decl_name(world: &impl TypeIdWorld, declaration: DeclarationId, out: &mut String) {
+    if let Some(path) = world.declaration_path(declaration) {
+        if let Some(meta) = world.package_metadata(path.package)
+            && !meta.name.is_empty()
+        {
+            out.push_str(&meta.name);
+            out.push('.');
+        }
+        for seg in &path.modules {
+            out.push_str(seg);
+            out.push('.');
+        }
+        out.push_str(&path.name);
+    } else if let Some(name) = world
+        .nominal_name_fallback(declaration)
+        .or_else(|| world.normal_form_name_fallback(declaration))
+    {
+        out.push_str(name);
+    } else {
+        use std::fmt::Write;
+        let _ = write!(out, "decl_{}_{}", declaration.package, declaration.local);
+    }
+}
+
+fn format_type_name_at(
+    world: &impl TypeIdWorld,
+    ty: &Term,
+    depth: usize,
+    fuel: &mut usize,
+    out: &mut String,
+) -> Result<(), TypeIdError> {
+    *fuel = fuel.checked_sub(1).ok_or(TypeIdError::BudgetExhausted)?;
+    if depth >= 128 {
+        return Err(TypeIdError::BudgetExhausted);
+    }
+    use std::fmt::Write;
+    match ty {
+        Term::Primitive(prim) => {
+            let _ = write!(out, "{prim}");
+        }
+        Term::Pointer(inner) => {
+            out.push('*');
+            format_type_name_at(world, inner, depth + 1, fuel, out)?;
+        }
+        Term::Optional(inner) => {
+            out.push('?');
+            format_type_name_at(world, inner, depth + 1, fuel, out)?;
+        }
+        Term::Lift(inner) => {
+            out.push_str("lift ");
+            format_type_name_at(world, inner, depth + 1, fuel, out)?;
+        }
+        Term::ErrorResult { errors, result } => {
+            out.push('!');
+            if errors.len() == 1 {
+                format_type_name_at(world, &errors[0], depth + 1, fuel, out)?;
+            } else {
+                out.push('[');
+                for (idx, err) in errors.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    format_type_name_at(world, err, depth + 1, fuel, out)?;
+                }
+                out.push(']');
+            }
+            out.push(' ');
+            format_type_name_at(world, result, depth + 1, fuel, out)?;
+        }
+        Term::Computation { effects, result } => {
+            out.push('#');
+            if effects.len() == 1 {
+                format_decl_name(world, effects[0].declaration, out);
+            } else {
+                out.push('[');
+                for (idx, op) in effects.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    format_decl_name(world, op.declaration, out);
+                }
+                out.push(']');
+            }
+            out.push(' ');
+            format_type_name_at(world, result, depth + 1, fuel, out)?;
+        }
+        Term::Tuple(elems) => {
+            out.push_str("Tuple<");
+            for (idx, elem) in elems.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                format_type_name_at(world, elem, depth + 1, fuel, out)?;
+            }
+            out.push('>');
+        }
+        Term::Record(fields) => {
+            out.push_str("{ ");
+            for (idx, (name, field_ty)) in fields.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(name);
+                out.push_str(": ");
+                format_type_name_at(world, field_ty, depth + 1, fuel, out)?;
+            }
+            out.push_str(" }");
+        }
+        Term::Nominal {
+            declaration,
+            arguments,
+        } => {
+            format_decl_name(world, *declaration, out);
+            if !arguments.is_empty() {
+                out.push('<');
+                for (idx, arg) in arguments.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    if arg.sort() == Sort::Type {
+                        format_type_name_at(world, arg, depth + 1, fuel, out)?;
+                    } else {
+                        let _ = write!(out, "{arg}");
+                    }
+                }
+                out.push('>');
+            }
+        }
+        Term::NormalForm {
+            head,
+            sort: Sort::Type,
+            arguments,
+        } => {
+            if world.is_tuple_head(*head)
+                && let Some(elements) =
+                    crate::normal_forms::type_list_fields_with_layouts(arguments, &|id| {
+                        world.is_list_head(id)
+                    })
+            {
+                out.push_str("Tuple<");
+                for (idx, elem) in elements.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    format_type_name_at(world, elem, depth + 1, fuel, out)?;
+                }
+                out.push('>');
+            } else {
+                format_decl_name(world, *head, out);
+                if !arguments.is_empty() {
+                    out.push('<');
+                    for (idx, arg) in arguments.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        if arg.sort() == Sort::Type {
+                            format_type_name_at(world, arg, depth + 1, fuel, out)?;
+                        } else {
+                            let _ = write!(out, "{arg}");
+                        }
+                    }
+                    out.push('>');
+                }
+            }
+        }
+        Term::TraitObject {
+            interface,
+            arguments,
+        } => {
+            out.push_str("dyn ");
+            format_decl_name(world, *interface, out);
+            if !arguments.is_empty() {
+                out.push('<');
+                for (idx, arg) in arguments.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    if arg.sort() == Sort::Type {
+                        format_type_name_at(world, arg, depth + 1, fuel, out)?;
+                    } else {
+                        let _ = write!(out, "{arg}");
+                    }
+                }
+                out.push('>');
+            }
+        }
+        Term::PureFunction(inner) => {
+            out.push_str("pure ");
+            format_type_name_at(world, inner, depth + 1, fuel, out)?;
+        }
+        Term::UnsafeFunction(inner) => {
+            out.push_str("unsafe ");
+            format_type_name_at(world, inner, depth + 1, fuel, out)?;
+        }
+        Term::ComptimeFunction(inner) => {
+            out.push_str("comptime ");
+            format_type_name_at(world, inner, depth + 1, fuel, out)?;
+        }
+        Term::Function { parameters, result } => {
+            out.push_str("fn(");
+            for (idx, param) in parameters.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if param.ty.sort() == Sort::Type {
+                    format_type_name_at(world, &param.ty, depth + 1, fuel, out)?;
+                } else {
+                    let _ = write!(out, "{}", param.ty);
+                }
+            }
+            out.push_str(") -> ");
+            format_type_name_at(world, result, depth + 1, fuel, out)?;
+        }
+        Term::ClosureContextType => out.push_str("Type.vars.Closure"),
+        Term::EffectRowType => out.push_str("Type.vars.EffectRow"),
+        Term::ErrorRowType => out.push_str("Type.vars.ErrorRow"),
+        Term::ReachabilityType => out.push_str("Type.vars.ReachSet"),
+        Term::AnyType => out.push_str("Type.vars.Any"),
+        other => {
+            let _ = write!(out, "{other}");
+        }
+    }
+    Ok(())
 }
 
 struct MerkleEngine<'a, W: TypeIdWorld> {
@@ -830,6 +1115,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 let esc = self.hash_sequential_fields(
                     &mut digest,
                     None,
+                    None,
                     fields.iter().map(|t| (None, t)),
                     false,
                     binder_depth,
@@ -840,6 +1126,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 digest.tag(b"record");
                 let esc = self.hash_sequential_fields(
                     &mut digest,
+                    None,
                     None,
                     fields.iter().map(|(name, t)| (Some(name.as_str()), t)),
                     false,
@@ -852,6 +1139,9 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 sort: Sort::Type,
                 arguments,
             } => {
+                if self.world.is_list_head(*head) {
+                    return Err(TypeIdError::ComptimeOnly(ty.clone()));
+                }
                 if self.world.is_tuple_head(*head) {
                     let elements =
                         crate::normal_forms::type_list_fields_with_layouts(arguments, &|id| {
@@ -863,11 +1153,34 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                     let esc = self.hash_sequential_fields(
                         &mut digest,
                         None,
+                        None,
                         elements.iter().map(|t| (None, t)),
                         false,
                         binder_depth,
                     )?;
                     min_escape = min_escape.min(esc);
+                } else if let Some((elem, len)) =
+                    crate::normal_forms::array_element_and_len_with(ty, &|id| {
+                        self.world.is_array_head(id)
+                    })
+                {
+                    digest.tag(b"nf_array");
+                    self.hash_declaration_identity(&mut digest, *head)?;
+                    digest.usize(len);
+                    let (ed, esc) = self.type_digest(elem, binder_depth)?;
+                    min_escape = min_escape.min(esc);
+                    digest.digest32(&ed);
+                } else if let Some(inner) =
+                    crate::normal_forms::storage_inner_type_with(ty, &|id| {
+                        self.world.is_maybe_uninit_storage_head(id)
+                            || self.world.is_manually_drop_storage_head(id)
+                    })
+                {
+                    digest.tag(b"nf_storage");
+                    self.hash_declaration_identity(&mut digest, *head)?;
+                    let (id_digest, esc) = self.type_digest(inner, binder_depth)?;
+                    min_escape = min_escape.min(esc);
+                    digest.digest32(&id_digest);
                 } else {
                     return Err(TypeIdError::Unsupported(ty.clone()));
                 }
@@ -902,6 +1215,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 digest.tag(b"closure");
                 let esc = self.hash_sequential_fields(
                     &mut digest,
+                    None,
                     None,
                     environment.iter().map(|t| (None, t)),
                     false,
@@ -1060,6 +1374,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
         let mut min_escape = usize::MAX;
         digest.tag(b"nominal");
         self.hash_declaration_identity(digest, declaration)?;
+        digest.u64(self.world.declaration_alignment(declaration).unwrap_or(0));
         let arg_esc = self.hash_term_arguments(digest, arguments, binder_depth)?;
         min_escape = min_escape.min(arg_esc);
 
@@ -1085,6 +1400,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                             let esc = self.hash_sequential_fields(
                                 digest,
                                 None,
+                                (info.packed == PackedMode::None).then_some(declaration),
                                 info.fields.iter().map(|(n, t)| (Some(n.as_str()), t)),
                                 info.packed == PackedMode::Byte,
                                 binder_depth,
@@ -1118,6 +1434,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                             let esc = self.hash_sequential_fields(
                                 digest,
                                 None,
+                                Some(declaration),
                                 fields.iter().map(|t| (None, t)),
                                 false,
                                 binder_depth,
@@ -1128,6 +1445,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                             digest.u8(11);
                             let esc = self.hash_sequential_fields(
                                 digest,
+                                None,
                                 None,
                                 fields.iter().map(|t| (None, t)),
                                 true,
@@ -1200,6 +1518,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                             let esc = self.hash_sequential_fields(
                                 digest,
                                 None,
+                                None,
                                 fields.iter().map(|t| (None, t)),
                                 false,
                                 binder_depth,
@@ -1269,6 +1588,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                         let esc = self.hash_sequential_fields(
                             digest,
                             None,
+                            None,
                             variant.fields.iter().map(|t| (None, t)),
                             false,
                             binder_depth,
@@ -1287,6 +1607,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
         &mut self,
         digest: &mut CanonicalDigest,
         initial_offset: Option<usize>,
+        owner_decl: Option<DeclarationId>,
         fields: impl Iterator<Item = (Option<&'b str>, &'b Term)>,
         packed_byte: bool,
         binder_depth: u32,
@@ -1296,12 +1617,22 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
         digest.bool(packed_byte);
         let mut min_escape = usize::MAX;
         let mut cursor = initial_offset.unwrap_or(0) as u64;
-        for (name, field_ty) in collected {
+        for (index, (name, field_ty)) in collected.into_iter().enumerate() {
             let field_layout = compute_layout_and_niche(self.world, field_ty, self.fuel)?;
+            let explicit_field_align =
+                owner_decl.and_then(|decl| self.world.field_alignment(decl, index));
+            let effective_align = if packed_byte {
+                1
+            } else {
+                field_layout
+                    .layout
+                    .align
+                    .max(explicit_field_align.unwrap_or(1))
+            };
             let offset = if packed_byte {
                 cursor
             } else {
-                align_up(cursor, field_layout.layout.align)?
+                align_up(cursor, effective_align)?
             };
             cursor = offset
                 .checked_add(field_layout.layout.size)
@@ -1313,6 +1644,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 digest.bool(false);
             }
             digest.u64(offset);
+            digest.u64(explicit_field_align.unwrap_or(0));
             Self::hash_layout_with_niche(digest, &field_layout);
             let (fd, esc) = self.type_digest(field_ty, binder_depth)?;
             min_escape = min_escape.min(esc);
@@ -2579,5 +2911,133 @@ mod tests {
             compute_type_id(&pkg_struct, &s_ty, &mut fuel_cc),
             Err(TypeIdError::InvalidAbiMetadata { declaration, .. }) if declaration == s_id
         ));
+    }
+
+    #[test]
+    fn alignment_arrays_storage_records_and_type_name_work_accurately() {
+        let mut pkg = base_package(64, "0.2.0");
+        let s_id = decl(1, 40);
+        let arr_id = decl(1, 41);
+        let md_id = decl(1, 42);
+        pkg.normal_forms.push(crate::normal_forms::Head {
+            declaration: arr_id,
+            role: crate::normal_forms::Role::Array,
+            parameters: vec![],
+            collector: None,
+            requirements: vec![],
+        });
+        pkg.normal_forms.push(crate::normal_forms::Head {
+            declaration: md_id,
+            role: crate::normal_forms::Role::ManuallyDropStorage,
+            parameters: vec![],
+            collector: None,
+            requirements: vec![],
+        });
+        pkg.structs.push(Struct {
+            parameter_types: vec![],
+            capabilities: vec![],
+            requirements: vec![],
+            type_parameters: vec![],
+            declaration: s_id,
+            name: "AlignedBox".into(),
+            fields: vec![
+                ("tag".into(), Term::Primitive(Primitive::U8)),
+                ("val".into(), Term::Primitive(Primitive::U32)),
+            ],
+            packed: PackedMode::None,
+        });
+        Arc::make_mut(&mut pkg.declaration_paths).insert(
+            s_id,
+            CanonicalDeclarationPath {
+                package: 1,
+                modules: vec!["mem".into()],
+                name: "AlignedBox".into(),
+            },
+        );
+        let s_ty = Term::Nominal {
+            declaration: s_id,
+            arguments: vec![],
+        };
+        let mut fuel = 100_000;
+        let base_id = compute_type_id(&pkg, &s_ty, &mut fuel).unwrap();
+        assert_ne!(base_id, 0);
+
+        // Adding field alignment changes field offset and therefore type_id.
+        let mut pkg_field_aligned = pkg.clone();
+        pkg_field_aligned
+            .layout_alignments
+            .fields
+            .insert((s_id, 1), 16);
+        let field_aligned_id = compute_type_id(&pkg_field_aligned, &s_ty, &mut fuel).unwrap();
+        assert_ne!(base_id, field_aligned_id);
+
+        // Adding declaration alignment changes overall alignment and therefore type_id.
+        let mut pkg_decl_aligned = pkg.clone();
+        pkg_decl_aligned
+            .layout_alignments
+            .declarations
+            .insert(s_id, 32);
+        let decl_aligned_id = compute_type_id(&pkg_decl_aligned, &s_ty, &mut fuel).unwrap();
+        assert_ne!(base_id, decl_aligned_id);
+        assert_ne!(field_aligned_id, decl_aligned_id);
+
+        // Arrays and storage normal-form heads produce distinct non-zero type_ids.
+        let arr4 = Term::NormalForm {
+            head: arr_id,
+            sort: Sort::Type,
+            arguments: vec![
+                Term::Primitive(Primitive::U32),
+                Term::Integer(comptime_runtime::Integer::from_i128(4)),
+            ],
+        };
+        let arr8 = Term::NormalForm {
+            head: arr_id,
+            sort: Sort::Type,
+            arguments: vec![
+                Term::Primitive(Primitive::U32),
+                Term::Integer(comptime_runtime::Integer::from_i128(8)),
+            ],
+        };
+        let md_u32 = Term::NormalForm {
+            head: md_id,
+            sort: Sort::Type,
+            arguments: vec![Term::Primitive(Primitive::U32)],
+        };
+        let id_arr4 = compute_type_id(&pkg, &arr4, &mut fuel).unwrap();
+        let id_arr8 = compute_type_id(&pkg, &arr8, &mut fuel).unwrap();
+        let id_md = compute_type_id(&pkg, &md_u32, &mut fuel).unwrap();
+        assert_ne!(id_arr4, 0);
+        assert_ne!(id_arr4, id_arr8);
+        assert_ne!(
+            id_md,
+            compute_type_id(&pkg, &Term::Primitive(Primitive::U32), &mut fuel).unwrap()
+        );
+
+        // Anonymous Record type_id sensitivity & canonical formatting.
+        let rec_a = Term::Record(vec![
+            ("id".into(), Term::Primitive(Primitive::U64)),
+            ("flag".into(), Term::Primitive(Primitive::Bool)),
+        ]);
+        let rec_b = Term::Record(vec![
+            ("flag".into(), Term::Primitive(Primitive::Bool)),
+            ("id".into(), Term::Primitive(Primitive::U64)),
+        ]);
+        assert_ne!(
+            compute_type_id(&pkg, &rec_a, &mut fuel).unwrap(),
+            compute_type_id(&pkg, &rec_b, &mut fuel).unwrap()
+        );
+
+        assert_eq!(
+            format_package_type_name(&pkg, &s_ty, &mut fuel).unwrap(),
+            "acme.mem.AlignedBox"
+        );
+        assert_eq!(
+            format_package_type_name(&pkg, &rec_a, &mut fuel).unwrap(),
+            "{ id: u64, flag: bool }"
+        );
+        assert_eq!(
+            format_package_type_name(&pkg, &Term::ReachabilityType, &mut fuel).unwrap(),
+            "Type.vars.ReachSet"
+        );
     }
 }

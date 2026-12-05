@@ -1,50 +1,91 @@
-use bindings;
-use builtin.{Integer, Symbol, Type}
-
 use List;
+use bindings;
 use bindings.Object;
-use definitions.fields.FieldDescription;
+use builtin.{Integer, Symbol, Type, bool}
+use definitions.fields.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    FieldDescription,
+    is_reserved_name,
+    repeat_visibility,
+    validate_symbol_names,
+}
+use reflection_impl.structure.{TypeRepr, Visibility}
 
 {-
   Private construction data for a concrete struct. Fields retain their supplied
-  Type identities and declaration order. Build validates and publishes through
-  the compiler's checked definition service; drafts are not observable Types.
+  Type identities and declaration order. Build/TryBuild validate and publish
+  through the compiler's checked definition service; drafts are not observable Types.
 -}
 pub struct StructBuilder {
     name: Symbol,
+    visibility: Visibility,
+    clauses: List<ClauseSpec>,
+    attributes: List<AttributeSpec>,
     field_names: List<Symbol>,
     field_types: List<Type>,
+    field_vis: List<Visibility>,
+    repr: TypeRepr,
 }
 
 impl StructBuilder {
     pub comptime fn new(.name: Symbol = .Generated) -> Self {
         Self {
             name: name,
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
             field_names: [],
             field_types: [],
+            field_vis: [],
+            repr: TypeRepr.standard,
         }
     }
 
     pub comptime fn from_type(subject: Type, .name: Symbol = .Generated) -> Self {
+        let names = subject.struct_field_names();
+        let types = subject.struct_field_types();
         Self {
             name: name,
-            field_names: subject.struct_field_names(),
-            field_types: subject.struct_field_types(),
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
+            field_names: names,
+            field_types: types,
+            field_vis: repeat_visibility(names.length(), Visibility.public),
+            repr: TypeRepr.standard,
         }
     }
 
     {-
         A field description is an ordered Object of named Type values.
         Positional entries or other value domains reject the entire input.
-        Duplicate field names remain visible to checked publication at Build.
+        Duplicate field names remain visible to checked publication at Build/TryBuild.
     -}
     pub comptime fn from_object(fields: Object, .name: Symbol = .Generated) -> ?Self {
-        let draft = Self.new(.name = name);
+        var draft = Self.new(.name = name);
         if draft.add_fields_from_object(fields) {
             draft
         } else {
             null
         }
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn set_repr(self, repr: TypeRepr) {
+        self.repr = repr;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
     }
 
     pub comptime fn add_fields_from_object(self, fields: Object) -> bool {
@@ -72,9 +113,15 @@ impl StructBuilder {
         self.replace_fields(start, end, description.names, description.types)
     }
 
-    pub comptime fn add_field(self, name: Symbol, field_type: Type) {
+    pub comptime fn add_field(
+        self,
+        name: Symbol,
+        field_type: Type,
+        .vis: Visibility = Visibility.public,
+    ) {
         self.field_names.append(name);
         self.field_types.append(field_type);
+        self.field_vis.append(vis);
     }
 
     {-
@@ -103,7 +150,7 @@ impl StructBuilder {
     {-
         Edit by declaration-order index. Invalid bounds leave both snapshots
         unchanged. Names and Types are prepared together before either write;
-        Build remains responsible for duplicate names and layout admission.
+        Build/TryBuild remain responsible for duplicate names and layout admission.
     -}
     pub comptime fn insert_field(self, index: Integer, name: Symbol, field_type: Type) -> bool {
         self.edit_fields(index, index, [name], [field_type])
@@ -132,9 +179,46 @@ impl StructBuilder {
             value? => value,
             null => return false,
         }
+        let vis_patch = repeat_visibility(names.length(), Visibility.public);
+        let next_vis = self.field_vis.replace_range(start, end, vis_patch) match {
+            value? => value,
+            null => return false,
+        }
         self.field_names = next_names;
         self.field_types = next_types;
+        self.field_vis = next_vis;
         true
+    }
+
+    {-
+        Validate the draft before publishing so invalid definitions fail
+        atomically as `!BuildErr Type` without leaking partial compiler items.
+    -}
+    pub comptime fn TryBuild(self) -> !BuildErr Type {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+        if self.field_names.length() != self.field_types.length() {
+            return error BuildErr.InvalidLayout;
+        }
+        if self.clauses.length() > 0 {
+            return error BuildErr.UnresolvedClause;
+        }
+        self.repr match {
+            .bit_packed(width) => {
+                if width == bindings.to_usize(0) {
+                    return error BuildErr.InvalidLayout;
+                }
+            },
+            .custom_aligned(align) => {
+                if align == bindings.to_usize(0) {
+                    return error BuildErr.InvalidLayout;
+                }
+            },
+            _ => {},
+        }
+        validate_symbol_names(self.field_names)!;
+        bindings.BuildStruct(self.name, self.field_names, self.field_types)
     }
 
     pub comptime fn Build(self) -> Type {

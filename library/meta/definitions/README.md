@@ -1,6 +1,6 @@
 # 受检定义构造
 
-structs.fl、enums.fl 包含已接通的 builder；结构反射接口及 Type 固有方法位于 ../reflection/structure.fl。草稿到 Type 的发布必须经过编译器检查；尚未交付的 fn/trait/impl builder 不用占位实现伪装。builder 复用 Type 的受检反射方法。
+`structs.fl`、`enums.fl`、`newtypes.fl` 提供已接通编译器发布服务的具体类型构造器，在保持既有 `Build` 兼容的同时新增事务型 `TryBuild` / `TryBuildSymbol` / `TryBuildBits -> !BuildErr Type`，发布前原子校验保留名、重名字段/变体、编码长度与位宽约束，失败不污染编译器符号表。`common.fl` 集中定义 `BuildErr`、`AttributeSpec`、`ClauseSpec`、`ParamSpec`、`AssocItemSpec` 与 `ItemHandle`；`unions.fl`、`type_aliases.fl`（支持具体目标 `EvalType`）、`functions.fl`、`traits.fl`、`impls.fl`、`modules.fl` 定义其余程序项草稿与前置校验接口（对应项级发布 intrinsic 尚未接通时显式返回 `BuildErr`，不用占位成功伪装）。全部可变方法严格遵循 comptime `self` 值引用语义，不使用 `*self`、`.ref` 或 `.*`。结构反射接口及 `Type` 固有方法位于 `../reflection_impl/structure.fl`。
 
 ## Object 字段描述
 

@@ -214,6 +214,43 @@ pub struct LayoutWithNiche {
     pub niche: Option<Niche>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TypeRepr {
+    Standard,
+    CAbi,
+    BytePacked,
+    BitPacked(u32),
+    Transparent(Term),
+    TaglessEnum,
+    TaggedEnum { tag_bits: u32, tag_offset: u64 },
+    NicheEnum { niche_bits: u32 },
+    CustomAligned(u64),
+}
+
+impl fmt::Display for TypeRepr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standard => f.write_str("(type-repr standard)"),
+            Self::CAbi => f.write_str("(type-repr c-abi)"),
+            Self::BytePacked => f.write_str("(type-repr byte-packed)"),
+            Self::BitPacked(bits) => write!(f, "(type-repr (bit-packed {bits}))"),
+            Self::Transparent(inner) => write!(f, "(type-repr (transparent {inner}))"),
+            Self::TaglessEnum => f.write_str("(type-repr tagless-enum)"),
+            Self::TaggedEnum {
+                tag_bits,
+                tag_offset,
+            } => write!(
+                f,
+                "(type-repr (tagged-enum (tag-bits {tag_bits}) (tag-offset {tag_offset})))"
+            ),
+            Self::NicheEnum { niche_bits } => {
+                write!(f, "(type-repr (niche-enum (niche-bits {niche_bits})))")
+            }
+            Self::CustomAligned(align) => write!(f, "(type-repr (custom-aligned {align}))"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldLookup {
     Index(usize),
@@ -246,6 +283,22 @@ pub trait LayoutWorld {
 
     fn field_alignment(&self, _declaration: DeclarationId, _index: usize) -> Option<u64> {
         None
+    }
+
+    fn is_c_abi_nominal(&self, _declaration: DeclarationId) -> bool {
+        false
+    }
+
+    fn drop_trait(&self) -> Option<DeclarationId> {
+        None
+    }
+
+    fn nominal_implements_drop(
+        &self,
+        _ty: &Term,
+        _fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        Ok(None)
     }
 
     fn nominal_kind(&self, ty: &Term) -> Option<crate::NominalKind>;
@@ -429,6 +482,728 @@ pub fn compute_type_layout_query(
             };
             compute_field_offset(world, ty, field, fuel)
         }
+    }
+}
+
+/// Compute the exact LSB-first bit offset of `field` inside a struct (ordinary,
+/// byte-packed, or bit-packed) or anonymous record `Term::Record`.
+pub fn compute_bit_field_offset(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    field: &str,
+    fuel: &mut usize,
+) -> Result<u64, LayoutError> {
+    compute_layout(world, ty, fuel)?;
+    if let Term::Nominal { .. } = ty {
+        let Some(definition) = world.nominal_layout(ty, fuel)? else {
+            return Err(LayoutError::Unresolved(ty.clone()));
+        };
+        if let NominalLayout::BitPackedStruct(fields) = definition {
+            let index = match world.nominal_field_index(ty, field, fuel)? {
+                FieldLookup::Index(index) => index,
+                FieldLookup::NotFound => {
+                    return Err(LayoutError::UnknownField {
+                        ty: ty.clone(),
+                        field: field.to_string(),
+                    });
+                }
+                FieldLookup::Unavailable => return Err(LayoutError::Unresolved(ty.clone())),
+            };
+            let bp = bit_packed_struct_layout(world, &fields, fuel).map_err(|err| match err {
+                BitPackedError::Layout(layout_err) => layout_err,
+                BitPackedError::UnsupportedField { .. } => LayoutError::Unsupported(ty.clone()),
+                BitPackedError::WidthOverflow => LayoutError::Overflow,
+            })?;
+            let Some(field_layout) = bp.fields.get(index) else {
+                return Err(LayoutError::UnknownField {
+                    ty: ty.clone(),
+                    field: field.to_string(),
+                });
+            };
+            return Ok(u64::from(field_layout.bit_offset));
+        }
+    }
+    compute_field_offset(world, ty, field, fuel)?
+        .checked_mul(8)
+        .ok_or(LayoutError::Overflow)
+}
+
+/// Compute the byte offset of an enum's discriminant tag, or `None` when the enum
+/// is tagless (empty, single-variant, 0-bit fixed encoding, or niche-eliminated).
+/// Rejects non-enum types with `LayoutError::Unsupported`.
+pub fn compute_variant_tag_offset(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<Option<u64>, LayoutError> {
+    compute_layout(world, ty, fuel)?;
+    let Term::Nominal { .. } = ty else {
+        return Err(LayoutError::Unsupported(ty.clone()));
+    };
+    if world.nominal_kind(ty) != Some(crate::NominalKind::Enum) {
+        return Err(LayoutError::Unsupported(ty.clone()));
+    }
+    let Some(definition) = world.nominal_layout(ty, fuel)? else {
+        return Err(LayoutError::Unresolved(ty.clone()));
+    };
+    match definition {
+        NominalLayout::EnumUnit(count) => Ok((count > 1).then_some(0)),
+        NominalLayout::EnumSymbol => Ok(Some(0)),
+        NominalLayout::EnumFixedBits { width, .. } => Ok((width > 0).then_some(0)),
+        NominalLayout::EnumAggregate(variants) => {
+            if variants.len() <= 1 {
+                return Ok(None);
+            }
+            let mut non_empty = variants
+                .iter()
+                .enumerate()
+                .filter(|(_, fields)| !fields.is_empty());
+            let single_data = match (non_empty.next(), non_empty.next()) {
+                (Some((idx, _)), None) => Some(idx),
+                _ => None,
+            };
+            if let Some(data_idx) = single_data {
+                let empty_count = (variants.len() - 1) as u64;
+                let mut visiting = vec![ty.clone()];
+                let data = variant_payload_layout_with_niche(
+                    world,
+                    &variants[data_idx],
+                    1,
+                    &mut visiting,
+                    fuel,
+                )?;
+                if data.niche.is_some_and(|niche| niche.count >= empty_count) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(0))
+        }
+        _ => Err(LayoutError::Unsupported(ty.clone())),
+    }
+}
+
+/// Compute the structured ABI representation classification of `ty`.
+pub fn compute_repr(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<TypeRepr, LayoutError> {
+    compute_layout_and_niche(world, ty, fuel)?;
+    let Term::Nominal { declaration, .. } = ty else {
+        return Ok(TypeRepr::Standard);
+    };
+    let Some(definition) = world.nominal_layout(ty, fuel)? else {
+        return Err(LayoutError::Unresolved(ty.clone()));
+    };
+    let decl_align = world.declaration_alignment(*declaration);
+    match definition {
+        NominalLayout::Struct(fields) => {
+            let mut natural_align = 1u64;
+            for (index, field_ty) in fields.iter().enumerate() {
+                let fl = compute_layout(world, field_ty, fuel)?;
+                let fa = fl
+                    .align
+                    .max(world.field_alignment(*declaration, index).unwrap_or(1));
+                natural_align = natural_align.max(fa);
+            }
+            if let Some(explicit) = decl_align
+                && explicit > natural_align
+            {
+                return Ok(TypeRepr::CustomAligned(explicit));
+            }
+            if world.is_c_abi_nominal(*declaration) {
+                Ok(TypeRepr::CAbi)
+            } else {
+                Ok(TypeRepr::Standard)
+            }
+        }
+        NominalLayout::PackedStruct(_) => Ok(TypeRepr::BytePacked),
+        NominalLayout::BitPackedStruct(fields) => {
+            let bp = bit_packed_struct_layout(world, &fields, fuel).map_err(|err| match err {
+                BitPackedError::Layout(layout_err) => layout_err,
+                BitPackedError::UnsupportedField { .. } => LayoutError::Unsupported(ty.clone()),
+                BitPackedError::WidthOverflow => LayoutError::Overflow,
+            })?;
+            Ok(TypeRepr::BitPacked(bp.total_bits))
+        }
+        NominalLayout::Newtype(repr) => {
+            let repr_layout = compute_layout(world, &repr, fuel)?;
+            if let Some(explicit) = decl_align
+                && explicit > repr_layout.align
+            {
+                return Ok(TypeRepr::CustomAligned(explicit));
+            }
+            Ok(TypeRepr::Transparent(repr))
+        }
+        NominalLayout::EnumUnit(count) => {
+            if count <= 1 {
+                Ok(TypeRepr::TaglessEnum)
+            } else {
+                Ok(TypeRepr::TaggedEnum {
+                    tag_bits: unit_enum_tag_bits(count)?,
+                    tag_offset: 0,
+                })
+            }
+        }
+        NominalLayout::EnumSymbol => Ok(TypeRepr::Standard),
+        NominalLayout::EnumFixedBits { width, .. } => Ok(TypeRepr::BitPacked(width)),
+        NominalLayout::EnumAggregate(variants) => {
+            if variants.len() <= 1 {
+                return Ok(TypeRepr::TaglessEnum);
+            }
+            let mut non_empty = variants
+                .iter()
+                .enumerate()
+                .filter(|(_, fields)| !fields.is_empty());
+            let single_data = match (non_empty.next(), non_empty.next()) {
+                (Some((idx, _)), None) => Some(idx),
+                _ => None,
+            };
+            if let Some(data_idx) = single_data {
+                let empty_count = (variants.len() - 1) as u64;
+                let mut visiting = vec![ty.clone()];
+                let data = variant_payload_layout_with_niche(
+                    world,
+                    &variants[data_idx],
+                    1,
+                    &mut visiting,
+                    fuel,
+                )?;
+                if let Some(niche) = data.niche
+                    && niche.count >= empty_count
+                {
+                    let niche_bits = match niche.scalar {
+                        NicheScalar::Pointer => world
+                            .target()
+                            .ok_or(LayoutError::TargetRequired)?
+                            .pointer_bits(),
+                        NicheScalar::Int { bits } => bits,
+                    };
+                    return Ok(TypeRepr::NicheEnum { niche_bits });
+                }
+            }
+            Ok(TypeRepr::TaggedEnum {
+                tag_bits: sum_tag_bits(variants.len())?,
+                tag_offset: 0,
+            })
+        }
+    }
+}
+
+/// Report whether `ty` exposes at least one invalid bit-pattern niche usable by `?T` / enums.
+pub fn compute_has_niche(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    Ok(compute_layout_and_niche(world, ty, fuel)?.niche.is_some())
+}
+
+/// Report whether `ty` is a zero-sized runtime type (`size_of(ty) == 0`).
+pub fn compute_is_zst(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    Ok(compute_layout(world, ty, fuel)?.size == 0)
+}
+
+/// Report whether the physical storage layout of `ty` contains any inter-field,
+/// union-slack, or trailing alignment padding bytes.
+pub fn compute_has_padding(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    let mut visiting = Vec::new();
+    has_padding_at(world, ty, 0, &mut visiting, fuel)
+}
+
+fn fields_have_padding(
+    world: &impl LayoutWorld,
+    total_size: u64,
+    fields: &[Term],
+    depth: usize,
+    visiting: &mut Vec<Term>,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    let mut sum = 0u64;
+    for field_ty in fields {
+        let fl = layout_with_niche_at(world, field_ty, depth, visiting, fuel)?.layout;
+        sum = sum.checked_add(fl.size).ok_or(LayoutError::Overflow)?;
+        if has_padding_at(world, field_ty, depth, visiting, fuel)? {
+            return Ok(true);
+        }
+    }
+    Ok(total_size > sum)
+}
+
+fn has_padding_at(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    depth: usize,
+    visiting: &mut Vec<Term>,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    charge(fuel, 1)?;
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Err(LayoutError::BudgetExhausted);
+    }
+    let overall = layout_with_niche_at(world, ty, depth, visiting, fuel)?;
+    match ty {
+        Term::Primitive(Primitive::Str | Primitive::Symbol) => {
+            let ptr = pointer_layout(world, ty)?;
+            let raw = ptr.size.checked_add(8).ok_or(LayoutError::Overflow)?;
+            Ok(overall.layout.size > raw)
+        }
+        Term::Primitive(Primitive::BitVec(width)) => {
+            let raw_bytes = u64::try_from(*width)
+                .map_err(|_| LayoutError::Unsupported(ty.clone()))?
+                .div_ceil(8);
+            Ok(overall.layout.size > raw_bytes)
+        }
+        Term::Primitive(_)
+        | Term::Pointer(_)
+        | Term::TraitObject { .. }
+        | Term::Function { .. }
+        | Term::UnsafeFunction(_)
+        | Term::PureFunction(_) => Ok(false),
+        Term::Optional(payload) => {
+            if **payload == Term::Primitive(Primitive::Never) {
+                return Ok(false);
+            }
+            let inner = layout_with_niche_at(world, payload, depth + 1, visiting, fuel)?;
+            if inner.niche.is_some_and(|n| n.count >= 1) {
+                has_padding_at(world, payload, depth + 1, visiting, fuel)
+            } else {
+                let raw = 1u64
+                    .checked_add(inner.layout.size)
+                    .ok_or(LayoutError::Overflow)?;
+                if overall.layout.size > raw {
+                    return Ok(true);
+                }
+                has_padding_at(world, payload, depth + 1, visiting, fuel)
+            }
+        }
+        Term::ErrorResult { errors, result } => {
+            let tag_size = integer_layout(sum_tag_bits(errors.len() + 1)?)?.size;
+            let success_size = if **result == Term::Primitive(Primitive::Never) {
+                0
+            } else {
+                layout_with_niche_at(world, result, depth + 1, visiting, fuel)?
+                    .layout
+                    .size
+            };
+            let mut min_branch = success_size;
+            if **result != Term::Primitive(Primitive::Never)
+                && has_padding_at(world, result, depth + 1, visiting, fuel)?
+            {
+                return Ok(true);
+            }
+            for err in errors {
+                let el = layout_with_niche_at(world, err, depth + 1, visiting, fuel)?.layout;
+                min_branch = min_branch.min(el.size);
+                if has_padding_at(world, err, depth + 1, visiting, fuel)? {
+                    return Ok(true);
+                }
+            }
+            let used = tag_size
+                .checked_add(min_branch)
+                .ok_or(LayoutError::Overflow)?;
+            Ok(overall.layout.size > used)
+        }
+        Term::Tuple(fields) => fields_have_padding(
+            world,
+            overall.layout.size,
+            fields,
+            depth + 1,
+            visiting,
+            fuel,
+        ),
+        Term::Record(fields) => {
+            let field_types: Vec<Term> = fields.iter().map(|(_, t)| t.clone()).collect();
+            fields_have_padding(
+                world,
+                overall.layout.size,
+                &field_types,
+                depth + 1,
+                visiting,
+                fuel,
+            )
+        }
+        Term::NormalForm {
+            head,
+            sort: Sort::Type,
+            arguments,
+        } => {
+            if world.is_tuple_head(*head)
+                && let Some(elements) =
+                    crate::normal_forms::type_list_fields_with_layouts(arguments, &|id| {
+                        world.is_list_head(id)
+                    })
+            {
+                return fields_have_padding(
+                    world,
+                    overall.layout.size,
+                    elements,
+                    depth + 1,
+                    visiting,
+                    fuel,
+                );
+            }
+            if let Some((elem, len)) =
+                crate::normal_forms::array_element_and_len_with(ty, &|id| world.is_array_head(id))
+            {
+                if len == 0 {
+                    return Ok(false);
+                }
+                let elem_layout =
+                    layout_with_niche_at(world, elem, depth + 1, visiting, fuel)?.layout;
+                let stride = align_up(elem_layout.size, elem_layout.align)?;
+                if stride > elem_layout.size {
+                    return Ok(true);
+                }
+                return has_padding_at(world, elem, depth + 1, visiting, fuel);
+            }
+            if let Some(inner) = crate::normal_forms::storage_inner_type_with(ty, &|id| {
+                world.is_maybe_uninit_storage_head(id) || world.is_manually_drop_storage_head(id)
+            }) {
+                return has_padding_at(world, inner, depth + 1, visiting, fuel);
+            }
+            Ok(false)
+        }
+        Term::Nominal { .. } => {
+            if visiting.contains(ty) {
+                return Err(LayoutError::Cycle(ty.clone()));
+            }
+            let Some(definition) = world.nominal_layout(ty, fuel)? else {
+                return Err(LayoutError::Unresolved(ty.clone()));
+            };
+            visiting.push(ty.clone());
+            let result = match definition {
+                NominalLayout::Struct(fields) | NominalLayout::PackedStruct(fields) => {
+                    fields_have_padding(
+                        world,
+                        overall.layout.size,
+                        &fields,
+                        depth + 1,
+                        visiting,
+                        fuel,
+                    )
+                }
+                NominalLayout::BitPackedStruct(fields) => {
+                    let bp = bit_packed_struct_layout_at(world, &fields, depth + 1, visiting, fuel)
+                        .map_err(|err| match err {
+                            BitPackedError::Layout(layout_err) => layout_err,
+                            BitPackedError::UnsupportedField { .. } => {
+                                LayoutError::Unsupported(ty.clone())
+                            }
+                            BitPackedError::WidthOverflow => LayoutError::Overflow,
+                        })?;
+                    let raw_bytes = u64::from(bp.total_bits).div_ceil(8);
+                    Ok(overall.layout.size > raw_bytes)
+                }
+                NominalLayout::Newtype(repr) => {
+                    let repr_layout =
+                        layout_with_niche_at(world, &repr, depth + 1, visiting, fuel)?.layout;
+                    if overall.layout.size > repr_layout.size {
+                        Ok(true)
+                    } else {
+                        has_padding_at(world, &repr, depth + 1, visiting, fuel)
+                    }
+                }
+                NominalLayout::EnumUnit(count) => {
+                    let natural = integer_layout(unit_enum_tag_bits(count)?)?.size;
+                    Ok(overall.layout.size > natural)
+                }
+                NominalLayout::EnumSymbol => {
+                    let ptr = pointer_layout(world, ty)?;
+                    let raw = ptr.size.checked_add(8).ok_or(LayoutError::Overflow)?;
+                    Ok(overall.layout.size > raw)
+                }
+                NominalLayout::EnumFixedBits { width, .. } => {
+                    let raw_bytes = u64::from(width).div_ceil(8);
+                    Ok(overall.layout.size > raw_bytes)
+                }
+                NominalLayout::EnumAggregate(variants) => {
+                    if variants.is_empty() {
+                        Ok(overall.layout.size > 0)
+                    } else if variants.len() == 1 {
+                        fields_have_padding(
+                            world,
+                            overall.layout.size,
+                            &variants[0],
+                            depth + 1,
+                            visiting,
+                            fuel,
+                        )
+                    } else {
+                        let mut non_empty = variants
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, fields)| !fields.is_empty());
+                        let single_data = match (non_empty.next(), non_empty.next()) {
+                            (Some((idx, _)), None) => Some(idx),
+                            _ => None,
+                        };
+                        let niche_elided = if let Some(data_idx) = single_data {
+                            let empty_count = (variants.len() - 1) as u64;
+                            let data = variant_payload_layout_with_niche(
+                                world,
+                                &variants[data_idx],
+                                depth + 1,
+                                visiting,
+                                fuel,
+                            )?;
+                            data.niche
+                                .is_some_and(|n| n.count >= empty_count)
+                                .then_some(data_idx)
+                        } else {
+                            None
+                        };
+                        if let Some(data_idx) = niche_elided {
+                            fields_have_padding(
+                                world,
+                                overall.layout.size,
+                                &variants[data_idx],
+                                depth + 1,
+                                visiting,
+                                fuel,
+                            )
+                        } else {
+                            let tag_size = integer_layout(sum_tag_bits(variants.len())?)?.size;
+                            let mut min_variant = u64::MAX;
+                            let mut any_internal = false;
+                            for variant_fields in &variants {
+                                let v_layouts = variant_fields
+                                    .iter()
+                                    .map(|f_ty| {
+                                        layout_with_niche_at(world, f_ty, depth + 1, visiting, fuel)
+                                            .map(|r| r.layout)
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let v_layout = struct_layout(&v_layouts)?;
+                                min_variant = min_variant.min(v_layout.size);
+                                if fields_have_padding(
+                                    world,
+                                    v_layout.size,
+                                    variant_fields,
+                                    depth + 1,
+                                    visiting,
+                                    fuel,
+                                )? {
+                                    any_internal = true;
+                                }
+                            }
+                            if any_internal {
+                                Ok(true)
+                            } else {
+                                let used = tag_size
+                                    .checked_add(min_variant)
+                                    .ok_or(LayoutError::Overflow)?;
+                                Ok(overall.layout.size > used)
+                            }
+                        }
+                    }
+                }
+            };
+            visiting.pop();
+            result
+        }
+        Term::Closure { environment, .. } => {
+            let ptr = pointer_layout(world, ty)?;
+            let state_count = closure_env_state_count(world, environment, depth + 1, fuel)?;
+            let mut env_sum = 0u64;
+            for f_ty in environment {
+                let fl = layout_with_niche_at(world, f_ty, depth + 1, visiting, fuel)?.layout;
+                env_sum = env_sum.checked_add(fl.size).ok_or(LayoutError::Overflow)?;
+                if has_padding_at(world, f_ty, depth + 1, visiting, fuel)? {
+                    return Ok(true);
+                }
+            }
+            let min_bytes = ptr
+                .size
+                .checked_add(env_sum)
+                .and_then(|v| v.checked_add(u64::try_from(state_count).ok()?))
+                .ok_or(LayoutError::Overflow)?;
+            Ok(overall.layout.size > min_bytes)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Report whether dropping a value of type `ty` requires running `Drop` destructor glue.
+/// Orthogonal to `Once`: affine/linear types without a `Drop` implementation return `false`.
+pub fn compute_needs_drop(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    compute_layout(world, ty, fuel)?;
+    let mut visiting = Vec::new();
+    needs_drop_at(world, ty, 0, &mut visiting, fuel)
+}
+
+fn needs_drop_at(
+    world: &impl LayoutWorld,
+    ty: &Term,
+    depth: usize,
+    visiting: &mut Vec<Term>,
+    fuel: &mut usize,
+) -> Result<bool, LayoutError> {
+    charge(fuel, 1)?;
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Err(LayoutError::BudgetExhausted);
+    }
+    match ty {
+        Term::Primitive(
+            Primitive::Type
+            | Primitive::Object
+            | Primitive::Integer
+            | Primitive::Float
+            | Primitive::Unit,
+        )
+        | Term::ComptimeFunction(_)
+        | Term::NormalFormFunction(..)
+        | Term::Lift(_)
+        | Term::ClosureContextType
+        | Term::EffectRowType
+        | Term::ErrorRowType
+        | Term::ReachabilityType
+        | Term::AnyType => Err(LayoutError::ComptimeOnly(ty.clone())),
+        Term::Primitive(_)
+        | Term::Pointer(_)
+        | Term::Function { .. }
+        | Term::UnsafeFunction(_)
+        | Term::PureFunction(_) => Ok(false),
+        Term::TraitObject { .. } => Ok(true),
+        Term::Optional(inner) => {
+            if **inner == Term::Primitive(Primitive::Never) {
+                Ok(false)
+            } else {
+                needs_drop_at(world, inner, depth + 1, visiting, fuel)
+            }
+        }
+        Term::ErrorResult { errors, result } => {
+            if **result != Term::Primitive(Primitive::Never)
+                && needs_drop_at(world, result, depth + 1, visiting, fuel)?
+            {
+                return Ok(true);
+            }
+            for err in errors {
+                if needs_drop_at(world, err, depth + 1, visiting, fuel)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Term::Tuple(fields) => {
+            for field in fields {
+                if needs_drop_at(world, field, depth + 1, visiting, fuel)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Term::Record(fields) => {
+            for (_, field) in fields {
+                if needs_drop_at(world, field, depth + 1, visiting, fuel)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Term::Closure { environment, .. } => {
+            for cap in environment {
+                if needs_drop_at(world, cap, depth + 1, visiting, fuel)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Term::NormalForm {
+            head,
+            sort: Sort::Type,
+            arguments,
+        } => {
+            if world.is_list_head(*head) {
+                return Err(LayoutError::ComptimeOnly(ty.clone()));
+            }
+            if world.is_maybe_uninit_storage_head(*head)
+                || world.is_manually_drop_storage_head(*head)
+            {
+                return Ok(false);
+            }
+            if world.is_tuple_head(*head)
+                && let Some(elements) =
+                    crate::normal_forms::type_list_fields_with_layouts(arguments, &|id| {
+                        world.is_list_head(id)
+                    })
+            {
+                for elem in elements {
+                    if needs_drop_at(world, elem, depth + 1, visiting, fuel)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            if let Some((elem, len)) =
+                crate::normal_forms::array_element_and_len_with(ty, &|id| world.is_array_head(id))
+            {
+                if len == 0 {
+                    return Ok(false);
+                }
+                return needs_drop_at(world, elem, depth + 1, visiting, fuel);
+            }
+            Err(LayoutError::Unsupported(ty.clone()))
+        }
+        Term::Nominal { .. } => {
+            if visiting.contains(ty) {
+                return Err(LayoutError::Cycle(ty.clone()));
+            }
+            if world.nominal_implements_drop(ty, fuel)? == Some(true) {
+                return Ok(true);
+            }
+            let Some(definition) = world.nominal_layout(ty, fuel)? else {
+                return Err(LayoutError::Unresolved(ty.clone()));
+            };
+            visiting.push(ty.clone());
+            let result = match definition {
+                NominalLayout::Struct(fields)
+                | NominalLayout::PackedStruct(fields)
+                | NominalLayout::BitPackedStruct(fields) => {
+                    let mut needs = false;
+                    for field in &fields {
+                        if needs_drop_at(world, field, depth + 1, visiting, fuel)? {
+                            needs = true;
+                            break;
+                        }
+                    }
+                    Ok(needs)
+                }
+                NominalLayout::Newtype(repr) => {
+                    needs_drop_at(world, &repr, depth + 1, visiting, fuel)
+                }
+                NominalLayout::EnumUnit(_)
+                | NominalLayout::EnumSymbol
+                | NominalLayout::EnumFixedBits { .. } => Ok(false),
+                NominalLayout::EnumAggregate(variants) => {
+                    let mut needs = false;
+                    'outer: for variant in &variants {
+                        for field in variant {
+                            if needs_drop_at(world, field, depth + 1, visiting, fuel)? {
+                                needs = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Ok(needs)
+                }
+            };
+            visiting.pop();
+            result
+        }
+        _ => Err(LayoutError::Unresolved(ty.clone())),
     }
 }
 
@@ -1332,20 +2107,18 @@ fn layout_with_niche_at(
                                 } else {
                                     None
                                 };
-                                return {
-                                    visiting.pop();
-                                    Ok(LayoutWithNiche {
-                                        layout: data.layout,
-                                        niche: remaining,
-                                    })
-                                };
+                                Ok(LayoutWithNiche {
+                                    layout: data.layout,
+                                    niche: remaining,
+                                })
+                            } else {
+                                let tag_bits = sum_tag_bits(variants.len())?;
+                                let tag = integer_layout(tag_bits)?;
+                                let payload = union_layout(&[data.layout])?;
+                                let layout = struct_layout(&[tag, payload])?;
+                                let niche = tag_niche(variants.len(), tag_bits);
+                                Ok(LayoutWithNiche { layout, niche })
                             }
-                            let tag_bits = sum_tag_bits(variants.len())?;
-                            let tag = integer_layout(tag_bits)?;
-                            let payload = union_layout(&[data.layout])?;
-                            let layout = struct_layout(&[tag, payload])?;
-                            let niche = tag_niche(variants.len(), tag_bits);
-                            Ok(LayoutWithNiche { layout, niche })
                         } else {
                             let mut variant_layouts = Vec::with_capacity(variants.len());
                             for variant_fields in variants {
@@ -1859,6 +2632,57 @@ impl LayoutWorld for PackageLayoutWorld<'_> {
 
     fn field_alignment(&self, declaration: DeclarationId, index: usize) -> Option<u64> {
         self.0.layout_alignments.field_align(declaration, index)
+    }
+
+    fn is_c_abi_nominal(&self, declaration: DeclarationId) -> bool {
+        let mut fuel = 128;
+        matches!(
+            self.0
+                .definition_attributes
+                .calling_convention(declaration, &mut fuel),
+            Ok(Some(crate::program::CallingConvention::C))
+        )
+    }
+
+    fn drop_trait(&self) -> Option<DeclarationId> {
+        self.0
+            .traits
+            .iter()
+            .find(|t| !t.comptime_only && t.name == "Drop")
+            .map(|t| t.declaration)
+    }
+
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        charge(fuel, 1)?;
+        let Some(drop_id) = self.drop_trait() else {
+            return Ok(Some(false));
+        };
+        let Term::Nominal { declaration, .. } = ty else {
+            return Ok(Some(false));
+        };
+        for imp in self.0.implementations.iter() {
+            charge(fuel, 1)?;
+            if imp.interface != Some(drop_id) {
+                continue;
+            }
+            if &imp.subject == ty {
+                return Ok(Some(true));
+            }
+            if let Term::Nominal {
+                declaration: imp_decl,
+                ..
+            } = &imp.subject
+                && imp_decl == declaration
+                && !imp.type_parameters.is_empty()
+            {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
     }
 
     fn nominal_kind(&self, ty: &Term) -> Option<crate::NominalKind> {
@@ -2948,5 +3772,369 @@ mod tests {
         ]);
         assert_eq!(compute_field_offset(&world, &rec, "x", &mut fuel), Ok(0));
         assert_eq!(compute_field_offset(&world, &rec, "y", &mut fuel), Ok(4));
+        assert_eq!(
+            compute_bit_field_offset(&world, &rec, "y", &mut fuel),
+            Ok(32)
+        );
+        assert_eq!(
+            compute_bit_field_offset(&world, &bp_st, "b", &mut fuel),
+            Ok(5)
+        );
+        assert_eq!(
+            compute_bit_field_offset(&world, &bp_st, "c", &mut fuel),
+            Ok(8)
+        );
+    }
+
+    #[test]
+    fn abi_queries_cover_niche_zst_padding_repr_tag_offset_and_needs_drop() {
+        struct RichWorld {
+            target: TargetData,
+            nominals: Vec<(Term, NominalLayout)>,
+            decl_aligns: Vec<(DeclarationId, u64)>,
+            drop_types: Vec<Term>,
+            c_abi: Vec<DeclarationId>,
+            manually_drop_head: DeclarationId,
+        }
+
+        impl LayoutWorld for RichWorld {
+            fn target(&self) -> Option<TargetData> {
+                Some(self.target)
+            }
+            fn is_tuple_head(&self, _: DeclarationId) -> bool {
+                false
+            }
+            fn is_list_head(&self, _: DeclarationId) -> bool {
+                false
+            }
+            fn is_manually_drop_storage_head(&self, head: DeclarationId) -> bool {
+                head == self.manually_drop_head
+            }
+            fn declaration_alignment(&self, declaration: DeclarationId) -> Option<u64> {
+                self.decl_aligns
+                    .iter()
+                    .find(|(d, _)| *d == declaration)
+                    .map(|(_, a)| *a)
+            }
+            fn is_c_abi_nominal(&self, declaration: DeclarationId) -> bool {
+                self.c_abi.contains(&declaration)
+            }
+            fn nominal_implements_drop(
+                &self,
+                ty: &Term,
+                _fuel: &mut usize,
+            ) -> Result<Option<bool>, LayoutError> {
+                Ok(Some(self.drop_types.contains(ty)))
+            }
+            fn nominal_kind(&self, ty: &Term) -> Option<crate::NominalKind> {
+                let (_, desc) = self.nominals.iter().find(|(k, _)| k == ty)?;
+                Some(match desc {
+                    NominalLayout::Struct(_)
+                    | NominalLayout::PackedStruct(_)
+                    | NominalLayout::BitPackedStruct(_) => crate::NominalKind::Struct,
+                    NominalLayout::Newtype(_) => crate::NominalKind::Newtype,
+                    _ => crate::NominalKind::Enum,
+                })
+            }
+            fn nominal_layout(
+                &self,
+                ty: &Term,
+                _fuel: &mut usize,
+            ) -> Result<Option<NominalLayout>, LayoutError> {
+                Ok(self
+                    .nominals
+                    .iter()
+                    .find(|(k, _)| k == ty)
+                    .map(|(_, d)| d.clone()))
+            }
+        }
+
+        let id = |local| DeclarationId { package: 9, local };
+        let md_head = id(1);
+        let padded_st = Term::Nominal {
+            declaration: id(10),
+            arguments: vec![],
+        };
+        let packed_st = Term::Nominal {
+            declaration: id(11),
+            arguments: vec![],
+        };
+        let bp_st = Term::Nominal {
+            declaration: id(12),
+            arguments: vec![],
+        };
+        let c_st = Term::Nominal {
+            declaration: id(13),
+            arguments: vec![],
+        };
+        let aligned_st = Term::Nominal {
+            declaration: id(14),
+            arguments: vec![],
+        };
+        let nt_ty = Term::Nominal {
+            declaration: id(15),
+            arguments: vec![],
+        };
+        let unit1_enum = Term::Nominal {
+            declaration: id(16),
+            arguments: vec![],
+        };
+        let unit3_enum = Term::Nominal {
+            declaration: id(17),
+            arguments: vec![],
+        };
+        let niche_enum = Term::Nominal {
+            declaration: id(18),
+            arguments: vec![],
+        };
+        let tagged_enum = Term::Nominal {
+            declaration: id(19),
+            arguments: vec![],
+        };
+        let drop_res = Term::Nominal {
+            declaration: id(20),
+            arguments: vec![],
+        };
+        let holder = Term::Nominal {
+            declaration: id(21),
+            arguments: vec![],
+        };
+
+        let world = RichWorld {
+            target: TargetData::new(64).unwrap(),
+            nominals: vec![
+                (
+                    padded_st.clone(),
+                    NominalLayout::Struct(vec![
+                        Term::Primitive(Primitive::U8),
+                        Term::Primitive(Primitive::U64),
+                    ]),
+                ),
+                (
+                    packed_st.clone(),
+                    NominalLayout::PackedStruct(vec![
+                        Term::Primitive(Primitive::U8),
+                        Term::Primitive(Primitive::U64),
+                    ]),
+                ),
+                (
+                    bp_st.clone(),
+                    NominalLayout::BitPackedStruct(vec![
+                        Term::Primitive(Primitive::Bool),
+                        Term::Primitive(Primitive::BitVec(7)),
+                    ]),
+                ),
+                (
+                    c_st.clone(),
+                    NominalLayout::Struct(vec![
+                        Term::Primitive(Primitive::U32),
+                        Term::Primitive(Primitive::U32),
+                    ]),
+                ),
+                (
+                    aligned_st.clone(),
+                    NominalLayout::Struct(vec![Term::Primitive(Primitive::U32)]),
+                ),
+                (
+                    nt_ty.clone(),
+                    NominalLayout::Newtype(Term::Primitive(Primitive::U64)),
+                ),
+                (unit1_enum.clone(), NominalLayout::EnumUnit(1)),
+                (unit3_enum.clone(), NominalLayout::EnumUnit(3)),
+                (
+                    niche_enum.clone(),
+                    NominalLayout::EnumAggregate(vec![
+                        vec![],
+                        vec![Term::Pointer(Box::new(Term::Primitive(Primitive::U8)))],
+                    ]),
+                ),
+                (
+                    tagged_enum.clone(),
+                    NominalLayout::EnumAggregate(vec![
+                        vec![Term::Primitive(Primitive::U8)],
+                        vec![Term::Primitive(Primitive::U64)],
+                    ]),
+                ),
+                (
+                    drop_res.clone(),
+                    NominalLayout::Struct(vec![Term::Primitive(Primitive::U64)]),
+                ),
+                (
+                    holder.clone(),
+                    NominalLayout::Struct(vec![drop_res.clone()]),
+                ),
+            ],
+            decl_aligns: vec![(id(14), 16), (id(18), 16)],
+            drop_types: vec![drop_res.clone()],
+            c_abi: vec![id(13)],
+            manually_drop_head: md_head,
+        };
+
+        let mut fuel = 100_000;
+        // Niche & ZST
+        assert_eq!(
+            compute_has_niche(&world, &Term::Primitive(Primitive::Bool), &mut fuel),
+            Ok(true)
+        );
+        assert_eq!(
+            compute_has_niche(&world, &Term::Primitive(Primitive::U64), &mut fuel),
+            Ok(false)
+        );
+        assert_eq!(
+            compute_has_niche(
+                &world,
+                &Term::Pointer(Box::new(Term::Primitive(Primitive::U8))),
+                &mut fuel
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            compute_is_zst(&world, &Term::Primitive(Primitive::Void), &mut fuel),
+            Ok(true)
+        );
+        assert_eq!(compute_is_zst(&world, &unit1_enum, &mut fuel), Ok(true));
+        assert_eq!(
+            compute_is_zst(&world, &Term::Primitive(Primitive::U8), &mut fuel),
+            Ok(false)
+        );
+
+        // Padding
+        assert_eq!(compute_has_padding(&world, &padded_st, &mut fuel), Ok(true));
+        assert_eq!(
+            compute_has_padding(&world, &packed_st, &mut fuel),
+            Ok(false)
+        );
+        assert_eq!(compute_has_padding(&world, &bp_st, &mut fuel), Ok(false));
+        assert_eq!(compute_has_padding(&world, &c_st, &mut fuel), Ok(false));
+        assert_eq!(
+            compute_has_padding(&world, &aligned_st, &mut fuel),
+            Ok(true)
+        );
+        assert_eq!(
+            compute_has_padding(
+                &world,
+                &Term::Record(vec![
+                    ("a".into(), Term::Primitive(Primitive::U8)),
+                    ("b".into(), Term::Primitive(Primitive::U32)),
+                ]),
+                &mut fuel,
+            ),
+            Ok(true)
+        );
+
+        // Niche-optimized enum with explicit decl_align(16) must respect decl_align!
+        let niche_layout = compute_layout(&world, &niche_enum, &mut fuel).unwrap();
+        assert_eq!(niche_layout.align, 16);
+        assert_eq!(niche_layout.size, 16);
+
+        // Variant tag offset
+        assert_eq!(
+            compute_variant_tag_offset(&world, &unit1_enum, &mut fuel),
+            Ok(None)
+        );
+        assert_eq!(
+            compute_variant_tag_offset(&world, &unit3_enum, &mut fuel),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            compute_variant_tag_offset(&world, &niche_enum, &mut fuel),
+            Ok(None)
+        );
+        assert_eq!(
+            compute_variant_tag_offset(&world, &tagged_enum, &mut fuel),
+            Ok(Some(0))
+        );
+        assert!(matches!(
+            compute_variant_tag_offset(&world, &padded_st, &mut fuel),
+            Err(LayoutError::Unsupported(_))
+        ));
+
+        // Repr & S-expression Display
+        assert_eq!(
+            compute_repr(&world, &padded_st, &mut fuel),
+            Ok(TypeRepr::Standard)
+        );
+        assert_eq!(compute_repr(&world, &c_st, &mut fuel), Ok(TypeRepr::CAbi));
+        assert_eq!(
+            compute_repr(&world, &packed_st, &mut fuel),
+            Ok(TypeRepr::BytePacked)
+        );
+        assert_eq!(
+            compute_repr(&world, &bp_st, &mut fuel),
+            Ok(TypeRepr::BitPacked(8))
+        );
+        assert_eq!(
+            compute_repr(&world, &aligned_st, &mut fuel),
+            Ok(TypeRepr::CustomAligned(16))
+        );
+        assert_eq!(
+            compute_repr(&world, &nt_ty, &mut fuel),
+            Ok(TypeRepr::Transparent(Term::Primitive(Primitive::U64)))
+        );
+        assert_eq!(
+            compute_repr(&world, &unit1_enum, &mut fuel),
+            Ok(TypeRepr::TaglessEnum)
+        );
+        assert_eq!(
+            compute_repr(&world, &unit3_enum, &mut fuel),
+            Ok(TypeRepr::TaggedEnum {
+                tag_bits: 8,
+                tag_offset: 0
+            })
+        );
+        assert_eq!(
+            compute_repr(&world, &niche_enum, &mut fuel),
+            Ok(TypeRepr::NicheEnum { niche_bits: 64 })
+        );
+        assert_eq!(
+            compute_repr(&world, &tagged_enum, &mut fuel),
+            Ok(TypeRepr::TaggedEnum {
+                tag_bits: 8,
+                tag_offset: 0
+            })
+        );
+        assert_eq!(TypeRepr::CAbi.to_string(), "(type-repr c-abi)");
+        assert_eq!(
+            TypeRepr::BitPacked(12).to_string(),
+            "(type-repr (bit-packed 12))"
+        );
+
+        // needs_drop (recursive, orthogonal to Once, suppressed by ManuallyDropStorage)
+        assert_eq!(
+            compute_needs_drop(&world, &Term::Primitive(Primitive::U64), &mut fuel),
+            Ok(false)
+        );
+        assert_eq!(compute_needs_drop(&world, &c_st, &mut fuel), Ok(false));
+        assert_eq!(compute_needs_drop(&world, &drop_res, &mut fuel), Ok(true));
+        assert_eq!(compute_needs_drop(&world, &holder, &mut fuel), Ok(true));
+        assert_eq!(
+            compute_needs_drop(
+                &world,
+                &Term::Record(vec![("r".into(), drop_res.clone())]),
+                &mut fuel,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            compute_needs_drop(
+                &world,
+                &Term::Pointer(Box::new(drop_res.clone())),
+                &mut fuel
+            ),
+            Ok(false)
+        );
+        let manually_dropped = Term::NormalForm {
+            head: md_head,
+            sort: Sort::Type,
+            arguments: vec![drop_res.clone()],
+        };
+        assert_eq!(
+            compute_needs_drop(&world, &manually_dropped, &mut fuel),
+            Ok(false)
+        );
+        assert!(matches!(
+            compute_needs_drop(&world, &Term::Primitive(Primitive::Integer), &mut fuel),
+            Err(LayoutError::ComptimeOnly(_))
+        ));
     }
 }

@@ -293,7 +293,7 @@ fn example() -> bool {
 
 结构反射也作为 `Type` 的固有方法提供，例如 `Source.struct_field_names()`、
 `subject.struct_field_types()` 和 `Event.enum_variant_paths()`。七项方法的返回值及
-边界见 [reflection](reflection/README.md)。已有 `meta.struct_field_names(subject)`
+边界见 [reflection](reflection_impl/README.md)。已有 `meta.struct_field_names(subject)`
 等自由函数保留相同语义；builder 的 `from_type` 统一复用这些固有方法。
 
 草稿也支持按声明顺序编辑字段，索引为 comptime `Integer`：
@@ -764,3 +764,10 @@ comptime fn MirrorEnum(source: Type) -> Type {
 常量别名链引用；调用仍使用原操作的阶段、参数及类型检查。当前实现要求直接调用，
 不把操作绑定作为普通函数值放入局部变量或传给回调；需要函数值时使用公开包装函数。
 这不影响 `Type` 等普通内置值及其类型别名。
+
+### 编译期数据容器、结构化反射与事务型构造器扩展
+
+- `data/integer.fl` 新增 `DataErr` 与 `Integer.{pow, min, max, bit_length, checked_div_trunc, checked_rem_trunc, checked_div_euclid, checked_rem_euclid}`；`data/float.fl` 新增编译期 IEEE-754 `Float` 包装类型（`from_f64`、`from_integer`、`to_f64`、`is_nan`、`is_infinite`、`is_finite`、`abs`、`neg`、`floor`、`ceil`、`round`、`trunc`、`add`、`sub`、`mul`、`div`、`ComptimeEq`、`ComptimeClone`）。
+- `data/list.fl` 新增 `ListPair<A, B>`、`IndexedItem<T>` 与 `empty`、`is_empty`、`reverse`、`zip`、`enumerate`、`contains`、`index_of`、`sort`、`prepend`、`insert`、`replace`、`remove`、`pop`、`clear`、`reverse_in_place`、`sort_in_place`、`retain`、`try_flat_map`；`data/map.fl`、`data/set.fl` 与 `data/object.fl` 补齐空构造、就地值引用更新与遍历方法（全部使用 `self` 值引用，不使用 comptime 指针）。
+- `reflection_impl/structure.fl` 与 `reflection_impl/items.fl` 提供 `RecordInfo`、`StructInfo`、`EnumInfo`（含 6 种 `VariantKind` 与 symbol/bits 反射）、`NewtypeInfo`、`AttributeInfo`（`attributes_of`/`get_attribute`）、`TypeRepr`（`Type.{is_zst, has_padding, repr_of, explicit_align, stable_since}`）及 `FunctionInfo`/`UnionInfo`/`TupleInfo`/`TraitInfo`/`ImplInfo`/`ModuleInfo`/`ClauseInfo`。
+- `definitions/` 在 `StructBuilder`、`EnumBuilder`、`NewtypeBuilder` 上新增事务型 `TryBuild` / `TryBuildSymbol` / `TryBuildBits -> !BuildErr Type`（保持既有 `Build` 兼容），并在 `common.fl`、`unions.fl`、`type_aliases.fl`、`functions.fl`、`traits.fl`、`impls.fl`、`modules.fl` 中补充其余程序项草稿与校验构造器。

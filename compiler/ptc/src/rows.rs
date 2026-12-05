@@ -460,31 +460,37 @@ impl<'a> Search<'a> {
             }
         }
         // 2. Relational consistency: transitivity of RowSubset, monotonicity of RowContains,
-        //    and RowDisjoint vs shared RowContains.
-        if !subsets_true.is_empty() {
-            let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            for &(l, r) in &subsets_true {
-                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
-                adj.entry(l).or_default().push(r);
-            }
-            let reaches =
-                |start: usize, target: usize, steps: &mut usize| -> Result<bool, UnknownReason> {
-                    let mut stack = vec![start];
-                    let mut visited = BTreeSet::new();
-                    while let Some(node) = stack.pop() {
-                        *steps = steps.checked_sub(1).ok_or(UnknownReason::BudgetExhausted)?;
-                        if node == target {
-                            return Ok(true);
-                        }
-                        if !visited.insert(node) {
-                            continue;
-                        }
-                        if let Some(nexts) = adj.get(&node) {
-                            stack.extend(nexts.iter().copied());
-                        }
+        //    and RowDisjoint vs shared RowContains (including transitive RowSubset closure).
+        let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(l, r) in &subsets_true {
+            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+            adj.entry(l).or_default().push(r);
+        }
+        let reaches =
+            |start: usize, target: usize, steps: &mut usize| -> Result<bool, UnknownReason> {
+                if start == target {
+                    return Ok(true);
+                }
+                if adj.is_empty() {
+                    return Ok(false);
+                }
+                let mut stack = vec![start];
+                let mut visited = BTreeSet::new();
+                while let Some(node) = stack.pop() {
+                    *steps = steps.checked_sub(1).ok_or(UnknownReason::BudgetExhausted)?;
+                    if node == target {
+                        return Ok(true);
                     }
-                    Ok(false)
-                };
+                    if !visited.insert(node) {
+                        continue;
+                    }
+                    if let Some(nexts) = adj.get(&node) {
+                        stack.extend(nexts.iter().copied());
+                    }
+                }
+                Ok(false)
+            };
+        if !subsets_true.is_empty() {
             for &(l, r) in &subsets_false {
                 if reaches(l, r, &mut self.steps)? {
                     return Ok(false);
@@ -503,7 +509,7 @@ impl<'a> Search<'a> {
             }
         }
         // Check direct positive/negative RowContains clashes on the same (row, label),
-        // and RowDisjoint(R, S) = true vs l in R and l in S (or via subset).
+        // and RowDisjoint(R, S) = true vs l in R' and l in S' with R' <= R, S' <= S.
         for i in 0..err_contains.len() {
             let (r1, l1, t1) = err_contains[i];
             for &(r2, l2, t2) in &err_contains[i + 1..] {
@@ -514,8 +520,6 @@ impl<'a> Search<'a> {
         }
         for &(a, b, is_disjoint) in &disjoints {
             if !is_disjoint {
-                // Disjoint(R, S) = false requires intersection; contradictory if already known disjoint
-                // is checked in evaluate_row_disjoint above. Also R <= S and Disjoint(S, S) etc.
                 continue;
             }
             for &(r1, l1, t1) in &err_contains {
@@ -526,7 +530,10 @@ impl<'a> Search<'a> {
                     if !t2 || l1 != l2 {
                         continue;
                     }
-                    if (r1 == a && r2 == b) || (r1 == b && r2 == a) {
+                    let direct = (reaches(r1, a, &mut self.steps)?
+                        && reaches(r2, b, &mut self.steps)?)
+                        || (reaches(r1, b, &mut self.steps)? && reaches(r2, a, &mut self.steps)?);
+                    if direct {
                         return Ok(false);
                     }
                 }

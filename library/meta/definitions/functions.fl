@@ -1,0 +1,130 @@
+use List;
+use builtin.{Integer, Symbol, Type, bool, str, void}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    ItemHandle,
+    ParamSpec,
+    has_duplicate_symbols,
+    is_reserved_name,
+}
+use reflection_impl.items.FunctionStage;
+use reflection_impl.structure.Visibility;
+
+{-
+    Transactional draft builder for function items and trait method signatures (`WL-05-19`).
+-}
+pub struct FunctionBuilder {
+    name: Symbol,
+    visibility: Visibility,
+    stage: FunctionStage,
+    is_inline: bool,
+    is_unsafe: bool,
+    abi: ?Symbol,
+    clauses: List<ClauseSpec>,
+    params: List<ParamSpec>,
+    return_type: Type,
+    error_row: ?Type,
+    effect_row: ?Type,
+    body_source: ?str,
+    attributes: List<AttributeSpec>,
+}
+
+impl FunctionBuilder {
+    pub pure comptime fn new(name: Symbol, return_type: Type) -> Self {
+        Self {
+            name: name,
+            visibility: Visibility.package,
+            stage: FunctionStage.runtime_fn,
+            is_inline: false,
+            is_unsafe: false,
+            abi: null,
+            clauses: [],
+            params: [],
+            return_type: return_type,
+            error_row: null,
+            effect_row: null,
+            body_source: null,
+            attributes: [],
+        }
+    }
+
+    pub pure comptime fn name(self) -> Symbol {
+        self.name
+    }
+
+    pub pure comptime fn ReturnType(self) -> Type {
+        self.return_type
+    }
+
+    pub comptime fn set_visibility(self, vis: Visibility) {
+        self.visibility = vis;
+    }
+
+    pub comptime fn set_stage(self, stage: FunctionStage) {
+        self.stage = stage;
+    }
+
+    pub comptime fn set_inline(self, inline_flag: bool) {
+        self.is_inline = inline_flag;
+    }
+
+    pub comptime fn set_unsafe(self, unsafe_flag: bool) {
+        self.is_unsafe = unsafe_flag;
+    }
+
+    pub comptime fn set_abi(self, abi_name: ?Symbol) {
+        self.abi = abi_name;
+    }
+
+    pub comptime fn add_attribute(self, attr: AttributeSpec) {
+        self.attributes.append(attr);
+    }
+
+    pub comptime fn add_clause(self, clause: ClauseSpec) {
+        self.clauses.append(clause);
+    }
+
+    pub comptime fn add_param(self, param: ParamSpec) {
+        self.params.append(param);
+    }
+
+    pub comptime fn set_error_row(self, err_row: ?Type) {
+        self.error_row = err_row;
+    }
+
+    pub comptime fn set_effect_row(self, eff_row: ?Type) {
+        self.effect_row = eff_row;
+    }
+
+    pub comptime fn set_body_source(self, body: str) {
+        self.body_source = body;
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        if is_reserved_name(self.name) {
+            return error BuildErr.ReservedName;
+        }
+        var param_names: List<Symbol> = [];
+        let count = self.params.length();
+        var i: Integer = 0;
+        while i < count {
+            let param_name = self.params[i].name;
+            if is_reserved_name(param_name) {
+                return error BuildErr.ReservedName;
+            }
+            param_names.append(param_name);
+            i += 1;
+        }
+        if has_duplicate_symbols(param_names) {
+            return error BuildErr.DuplicateField;
+        }
+    }
+
+    pub comptime fn publish(self) -> !BuildErr ItemHandle {
+        self.validate()!;
+        -- Compiler item-level function publication hook is not yet wired.
+        error BuildErr.InvalidStage
+    }
+}
