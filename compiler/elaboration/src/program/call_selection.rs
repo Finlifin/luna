@@ -38,23 +38,43 @@ impl<'pkg, 'arena> Checker<'pkg, 'arena> {
         'arena: 'h,
     {
         if let H::Projection(base, name) = &callee.kind {
-            if let Some(method) =
-                self.static_method(base, name.name.as_str(), callee.span, callee.hir_id)?
-            {
+            if let Some((method, consumed)) = self.static_method_with_args(
+                base,
+                name.name.as_str(),
+                Some(args),
+                callee.span,
+                callee.hir_id,
+            )? {
+                if consumed {
+                    let value = if allow_optional {
+                        method
+                    } else {
+                        self.callable_value_view(method, expected, expr.span)?
+                    };
+                    return Ok(block_regions::ExplicitInstance::Ready(value));
+                }
                 return self
                     .explicit_method_instance(expr, method, args, expected, allow_optional)
                     .map(block_regions::ExplicitInstance::Ready);
             }
-            if let Some(assoc) =
-                self.associated_projection(base, name.name.as_str(), callee.span, callee.hir_id)?
-                && assoc.ty.is_comptime_callable()
-            {
-                let call = if assoc.ty.is_normal_form_callable() {
-                    self.dynamic_normal_form_application(expr, callee, assoc, args, expected)?
-                } else {
-                    self.finish_call(expr, assoc, args, Vec::new(), expected, None)?
-                };
-                return Ok(block_regions::ExplicitInstance::Ready(call));
+            if let Some((assoc, consumed)) = self.associated_projection_with_args(
+                base,
+                name.name.as_str(),
+                Some(args),
+                callee.span,
+                callee.hir_id,
+            )? {
+                if consumed {
+                    return Ok(block_regions::ExplicitInstance::Ready(assoc));
+                }
+                if assoc.ty.is_comptime_callable() {
+                    let call = if assoc.ty.is_normal_form_callable() {
+                        self.dynamic_normal_form_application(expr, callee, assoc, args, expected)?
+                    } else {
+                        self.finish_call(expr, assoc, args, Vec::new(), expected, None)?
+                    };
+                    return Ok(block_regions::ExplicitInstance::Ready(call));
+                }
             }
         }
         let H::ResolvedDef { def_id, .. } = callee.kind else {
@@ -200,9 +220,17 @@ impl<'pkg, 'arena> Checker<'pkg, 'arena> {
         partial: Option<&crate::calls::CallableContext>,
     ) -> Result<Result<n::Expr, n::Expr>, Error> {
         if let H::Projection(base, name) = &head.kind
-            && let Some(method) =
-                self.static_method(base, name.name.as_str(), head.span, head.hir_id)?
+            && let Some((method, consumed)) = self.static_method_with_args(
+                base,
+                name.name.as_str(),
+                Some(types),
+                head.span,
+                head.hir_id,
+            )?
         {
+            if consumed {
+                return Ok(Err(method));
+            }
             let mut prefix = Some(Vec::new());
             if let Some(call) = self.partial_named_method_call(
                 expr,

@@ -22,7 +22,9 @@ mod ownership;
 mod phases;
 mod source;
 
-pub use applicability::{HeadMatch, TypeAssessment, TypeEvidence, TypeResolution};
+pub use applicability::{
+    HeadMatch, SubjectCompatibility, TypeAssessment, TypeEvidence, TypeResolution,
+};
 use nir::{DeclarationId, Sort, Term};
 pub use ownership::{
     Ownership, OwnershipError, default_strategy as default_strategy_ownership,

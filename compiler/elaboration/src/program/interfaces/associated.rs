@@ -247,8 +247,21 @@ impl Checker<'_, '_> {
         span: Span,
         site: hir::HirId,
     ) -> Result<Option<n::Expr>, Error> {
+        Ok(self
+            .associated_projection_with_args(view, name, None, span, site)?
+            .map(|(value, _)| value))
+    }
+
+    pub(in crate::program) fn associated_projection_with_args(
+        &mut self,
+        view: &Expr<'_>,
+        name: &str,
+        clause_args: Option<&[Arg<'_>]>,
+        span: Span,
+        site: hir::HirId,
+    ) -> Result<Option<(n::Expr, bool)>, Error> {
         stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
-            self.associated_projection_inner(view, name, span, site)
+            self.associated_projection_inner(view, name, clause_args, span, site)
         })
     }
 
@@ -256,14 +269,15 @@ impl Checker<'_, '_> {
         &mut self,
         view: &Expr<'_>,
         name: &str,
+        clause_args: Option<&[Arg<'_>]>,
         span: Span,
         site: hir::HirId,
-    ) -> Result<Option<n::Expr>, Error> {
+    ) -> Result<Option<(n::Expr, bool)>, Error> {
         let (base, explicit) = match view.kind {
             H::Cast(base, interface) => (base, Some(interface)),
             _ => (view, None),
         };
-        let mut subject = if self.is_type_receiver(base)? {
+        let subject = if self.is_type_receiver(base)? {
             self.type_expr(base)?
         } else if let H::Projection(view, field) = &base.kind {
             match self.associated_projection(view, field.name.as_str(), base.span, base.hir_id)? {
@@ -276,10 +290,12 @@ impl Checker<'_, '_> {
         } else {
             return Ok(None);
         };
-        let mut requested = if let Some(interface) = explicit {
-            self.interface_expr_for(interface, &subject)?
-        } else if let Some(interface) = self.context_member_interface(&subject, name, span)? {
-            interface
+        let (requested, consumed_clause_args) = if let Some(interface) = explicit {
+            (self.interface_expr_for(interface, &subject)?, false)
+        } else if let Some(resolved) =
+            self.context_member_interface_with_args(&subject, name, clause_args, span)?
+        {
+            (resolved.interface, resolved.consumed_clause_args)
         } else {
             // Inherent methods precede implicit trait discovery. This probe
             // checks membership only; it does not evaluate a receiver, body, or
@@ -287,12 +303,30 @@ impl Checker<'_, '_> {
             if self.has_inherent_method(subject.clone(), name, span)? {
                 return Ok(None);
             }
-            let Some(interface) = self.discovered_member_interface(&subject, name, site, span)?
+            let Some(resolved) = self.discovered_member_interface_with_args(
+                &subject,
+                name,
+                site,
+                clause_args,
+                span,
+            )?
             else {
                 return Ok(None);
             };
-            interface
+            (resolved.interface, resolved.consumed_clause_args)
         };
+        Ok(self
+            .associated_projection_for_interface(subject, requested, name, span)?
+            .map(|value| (value, consumed_clause_args)))
+    }
+
+    fn associated_projection_for_interface(
+        &mut self,
+        mut subject: Term,
+        mut requested: n::InterfaceInstance,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<n::Expr>, Error> {
         // The declaration is checked separately under its abstract binders.
         // While evaluating a selected initializer, queries use its concrete
         // (or implementation-generic) Self and interface arguments.

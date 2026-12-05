@@ -6010,6 +6010,77 @@ impl TypePredicate {
         self.try_map_types(&mut |ty| substitution.term(ty))
     }
 
+    /// Observe rigid declaration references across this predicate without
+    /// cloning terms. Bounded by `fuel`.
+    pub fn rigid_declarations_bounded(
+        &self,
+        fuel: &mut usize,
+        declarations: &mut std::collections::BTreeSet<DeclarationId>,
+    ) -> Result<(), crate::type_computations::Error> {
+        use crate::type_computations::{Error, rigid_declarations_bounded as term_rigids};
+        let mut stack = vec![self];
+        while let Some(predicate) = stack.pop() {
+            *fuel = fuel.checked_sub(1).ok_or(Error::Budget)?;
+            match predicate {
+                Self::Bool(_) => {}
+                Self::Trait(requirement) => {
+                    term_rigids(&requirement.subject, fuel, declarations)?;
+                    for argument in &requirement.interface_arguments {
+                        term_rigids(argument, fuel, declarations)?;
+                    }
+                }
+                Self::Equal(left, right)
+                | Self::Compatible { left, right, .. }
+                | Self::Subtype {
+                    sub: left,
+                    sup: right,
+                }
+                | Self::BvUnsignedLe { left, right, .. }
+                | Self::BvSignedLe { left, right, .. } => {
+                    term_rigids(left, fuel, declarations)?;
+                    term_rigids(right, fuel, declarations)?;
+                }
+                Self::IntLe(left, right) => {
+                    if let Some(id) = left.variable {
+                        declarations.insert(id);
+                    }
+                    if let Some(id) = right.variable {
+                        declarations.insert(id);
+                    }
+                }
+                Self::Kind(ty, _)
+                | Self::NotSized(ty)
+                | Self::InUniverse(ty, _)
+                | Self::Qualified(ty, _)
+                | Self::HasSlot { subject: ty, .. } => {
+                    term_rigids(ty, fuel, declarations)?;
+                }
+                Self::HasField { subject, field } => {
+                    term_rigids(subject, fuel, declarations)?;
+                    term_rigids(field, fuel, declarations)?;
+                }
+                Self::Matches {
+                    subject, pattern, ..
+                } => {
+                    term_rigids(subject, fuel, declarations)?;
+                    let mut terms = Vec::new();
+                    pattern.collect_terms(&mut terms);
+                    for term in terms {
+                        term_rigids(term, fuel, declarations)?;
+                    }
+                }
+                Self::PredicateCall { arguments, .. } => {
+                    for argument in arguments {
+                        term_rigids(argument, fuel, declarations)?;
+                    }
+                }
+                Self::Not(inner) => stack.push(inner),
+                Self::And(parts) | Self::Or(parts) => stack.extend(parts.iter()),
+            }
+        }
+        Ok(())
+    }
+
     /// A bounded proof shortcut, not a disequality theory. Distinct terms remain
     /// unknown; callers must use their type solver for nontrivial relations.
     pub fn trivial_truth(&self) -> Option<bool> {

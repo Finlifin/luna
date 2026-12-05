@@ -1,6 +1,15 @@
 use super::*;
 use std::collections::HashSet;
 
+#[derive(Clone, Debug)]
+pub(in crate::program) struct ResolvedMemberInterface {
+    pub(in crate::program) interface: n::InterfaceInstance,
+    /// `true` when the projection's trailing `<...>` clause arguments were
+    /// consumed to instantiate the open parameterized trait declaration;
+    /// `false` when they remain available for the member's own clause params.
+    pub(in crate::program) consumed_clause_args: bool,
+}
+
 impl Checker<'_, '_> {
     /// Classify an explicit method view by declaration identity, not by the
     /// spelling of a Type producer or the shape of its application syntax.
@@ -550,12 +559,44 @@ impl Checker<'_, '_> {
                     }))
     }
 
-    pub(in crate::program) fn context_member_interface(
+    pub(in crate::program) fn instantiate_trait_declaration_args(
+        &mut self,
+        trait_decl: DeclarationId,
+        args: &[Arg<'_>],
+        subject: &Term,
+        span: Span,
+    ) -> Result<n::InterfaceInstance, Error> {
+        let owner = self
+            .source_declarations
+            .owner(trait_decl)
+            .ok_or_else(|| error(span, "parameterized interface source has no declaration"))?;
+        if !matches!(
+            self.package.item(owner).map(|item| &item.kind),
+            Some(ItemKind::Trait(_))
+        ) {
+            return Err(error(span, "interface expression must be a trait"));
+        }
+        let arguments = self
+            .type_clause_arguments(owner, args, Some(subject), span)
+            .map_err(|mut failure| {
+                if failure.message == "type argument count mismatch" {
+                    failure.message = "interface type argument count mismatch".into();
+                }
+                failure
+            })?;
+        self.check_type_application(owner, &arguments, span)?;
+        Ok(n::InterfaceInstance {
+            declaration: trait_decl,
+            arguments,
+        })
+    }
+
+    fn collect_context_member_sources(
         &self,
         subject: &Term,
         name: &str,
         span: Span,
-    ) -> Result<Option<n::InterfaceInstance>, Error> {
+    ) -> Result<(Vec<n::InterfaceInstance>, Vec<Vec<n::InterfaceInstance>>), Error> {
         let mut sources = Vec::new();
         let mut pending_sources = Vec::new();
         let mut inherited_ambiguities = Vec::new();
@@ -622,30 +663,128 @@ impl Checker<'_, '_> {
                 "capability member source remains unresolved; cannot select a fallback",
             ));
         }
-        let mut sources = self.unique_interfaces(sources, span, &mut fuel)?;
-        if sources.len() > 1 {
-            let mut inherited_ambiguity = false;
-            for group in &inherited_ambiguities {
-                let mut count = 0;
-                for source in &sources {
-                    if self.contains_interface(group, source, span, &mut fuel)? {
-                        count += 1;
-                    }
-                }
-                if count > 1 {
-                    inherited_ambiguity = true;
-                    break;
+        let sources = self.unique_interfaces(sources, span, &mut fuel)?;
+        Ok((sources, inherited_ambiguities))
+    }
+
+    fn context_member_ambiguity_error(
+        &self,
+        sources: &[n::InterfaceInstance],
+        inherited_ambiguities: &[Vec<n::InterfaceInstance>],
+        span: Span,
+    ) -> Result<Error, Error> {
+        let mut fuel = Budget::default().steps;
+        let mut inherited_ambiguity = false;
+        for group in inherited_ambiguities {
+            let mut count = 0;
+            for source in sources {
+                if self.contains_interface(group, source, span, &mut fuel)? {
+                    count += 1;
                 }
             }
-            return Err(error(
+            if count > 1 {
+                inherited_ambiguity = true;
+                break;
+            }
+        }
+        Ok(error(
+            span,
+            if inherited_ambiguity {
+                "ambiguous inherited member; specify its interface source"
+            } else {
+                "ambiguous capability member; specify its interface source"
+            },
+        ))
+    }
+
+    pub(in crate::program) fn context_member_interface(
+        &self,
+        subject: &Term,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<n::InterfaceInstance>, Error> {
+        let (mut sources, inherited_ambiguities) =
+            self.collect_context_member_sources(subject, name, span)?;
+        if sources.len() > 1 {
+            return Err(self.context_member_ambiguity_error(
+                &sources,
+                &inherited_ambiguities,
                 span,
-                if inherited_ambiguity {
-                    "ambiguous inherited member; specify its interface source"
-                } else {
-                    "ambiguous capability member; specify its interface source"
-                },
-            ));
+            )?);
         }
         Ok(sources.pop())
+    }
+
+    pub(in crate::program) fn context_member_interface_with_args(
+        &mut self,
+        subject: &Term,
+        name: &str,
+        clause_args: Option<&[Arg<'_>]>,
+        span: Span,
+    ) -> Result<Option<ResolvedMemberInterface>, Error> {
+        let (mut sources, inherited_ambiguities) =
+            self.collect_context_member_sources(subject, name, span)?;
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let Some(args) = clause_args else {
+            if sources.len() > 1 {
+                return Err(self.context_member_ambiguity_error(
+                    &sources,
+                    &inherited_ambiguities,
+                    span,
+                )?);
+            }
+            return Ok(sources.pop().map(|interface| ResolvedMemberInterface {
+                interface,
+                consumed_clause_args: false,
+            }));
+        };
+        let distinct_decls: BTreeSet<DeclarationId> =
+            sources.iter().map(|source| source.declaration).collect();
+        if distinct_decls.len() > 1 {
+            return Err(self.context_member_ambiguity_error(
+                &sources,
+                &inherited_ambiguities,
+                span,
+            )?);
+        }
+        let decl = *distinct_decls.iter().next().unwrap();
+        let (is_parameterized, method_has_local_params) = self
+            .checked_traits
+            .by_id(decl)
+            .map(|contract| {
+                let has_local = contract
+                    .methods
+                    .iter()
+                    .find(|method| method.name == name)
+                    .is_some_and(|method| !method.type_parameters.is_empty());
+                (!contract.type_parameters.is_empty(), has_local)
+            })
+            .unwrap_or((false, false));
+        // When a single complete capability instance is already fixed in the
+        // context (e.g. `where T :- Keep<.px>`) and the member itself declares
+        // method-local clause parameters (`fn keep<U>(...)`), preserve `<...>`
+        // for the member's own parameters. When multiple instances of the same
+        // parameterized trait exist in context or the member has no local
+        // clause parameters, `<...>` selects the parameterized trait instance.
+        if is_parameterized && (sources.len() > 1 || !method_has_local_params) {
+            let interface = self.instantiate_trait_declaration_args(decl, args, subject, span)?;
+            return Ok(Some(ResolvedMemberInterface {
+                interface,
+                consumed_clause_args: true,
+            }));
+        }
+        if sources.len() > 1 {
+            return Err(self.context_member_ambiguity_error(
+                &sources,
+                &inherited_ambiguities,
+                span,
+            )?);
+        }
+        Ok(sources.pop().map(|interface| ResolvedMemberInterface {
+            interface,
+            consumed_clause_args: false,
+        }))
     }
 }

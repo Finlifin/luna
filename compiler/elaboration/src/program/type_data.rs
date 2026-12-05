@@ -211,6 +211,25 @@ impl Checker<'_, '_> {
             // manufacture an opaque normal-form head for unavailable inputs.
             return self.completed_type(value);
         }
+        if let H::NFApplication(head, args) = &expr.kind
+            && let H::Projection(value, field) = &head.kind
+        {
+            let saved_mode = (!describe_input && !self.collecting_named_types())
+                .then(|| std::mem::replace(&mut self.in_required_comptime, true));
+            let projected = self.associated_projection_with_args(
+                value,
+                field.name.as_str(),
+                Some(args),
+                head.span,
+                head.hir_id,
+            );
+            if let Some(saved_mode) = saved_mode {
+                self.in_required_comptime = saved_mode;
+            }
+            if let Some((value, true)) = projected? {
+                return self.associated_type_data(value, expr);
+            }
+        }
         if let H::Projection(value, field) = &expr.kind {
             let saved_mode = (!describe_input && !self.collecting_named_types())
                 .then(|| std::mem::replace(&mut self.in_required_comptime, true));

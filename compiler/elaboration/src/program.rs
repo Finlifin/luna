@@ -5744,6 +5744,20 @@ impl Checker<'_, '_> {
         nir::surface_fmt::fmt_decl(id, self)
     }
 
+    pub(crate) fn fmt_interface(&self, interface: &n::InterfaceInstance) -> String {
+        let name = self.fmt_decl(interface.declaration);
+        if interface.arguments.is_empty() {
+            name
+        } else {
+            let args: Vec<String> = interface
+                .arguments
+                .iter()
+                .map(|arg| self.fmt_term(arg))
+                .collect();
+            format!("{name}<{}>", args.join(", "))
+        }
+    }
+
     pub(crate) fn fmt_predicate(&self, pred: &n::TypePredicate) -> String {
         nir::surface_fmt::fmt_predicate(pred, self)
     }

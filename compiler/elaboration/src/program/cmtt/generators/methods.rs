@@ -351,11 +351,26 @@ impl Checker<'_, '_> {
         };
         if let Some((subject, name, requested_owner, receiver)) = candidate {
             if requested_owner.is_none() {
-                if let Some(interface) =
-                    self.context_member_interface(&subject, name.name.as_str(), head.span)?
-                {
+                if let Some(resolved) = self.context_member_interface_with_args(
+                    &subject,
+                    name.name.as_str(),
+                    arguments,
+                    head.span,
+                )? {
+                    let method_args = if resolved.consumed_clause_args {
+                        None
+                    } else {
+                        arguments
+                    };
                     return self.with_trait_code_method_instance(
-                        callee, head, arguments, subject, receiver, interface, name, invoke,
+                        callee,
+                        head,
+                        method_args,
+                        subject,
+                        receiver,
+                        resolved.interface,
+                        name,
+                        invoke,
                     );
                 }
             }

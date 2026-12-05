@@ -903,7 +903,139 @@ impl ImplementationHead {
             arguments,
         })
     }
+}
 
+/// Subject-only compatibility check for parameterized trait member discovery.
+/// Unlike `infer_interface_from_subject`, parameters that appear only in
+/// `interface_arguments` remain open instead of forcing `Pending`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubjectCompatibility {
+    Compatible {
+        parameters: Vec<DeclarationId>,
+        arguments: Vec<Term>,
+    },
+    Excluded,
+    Pending,
+}
+
+impl ImplementationHead {
+    /// Check whether `subject` can match `self.subject` while leaving
+    /// interface-only parameters open. Requirements that depend only on
+    /// subject-bound parameters are still enforced so non-matching blanket
+    /// implementations do not create spurious ambiguity.
+    pub fn subject_compatible_with_runtime_domains_metered(
+        &self,
+        subject: &Term,
+        context: &Context,
+        budget: &mut Budget,
+        domains: &BTreeMap<DeclarationId, Term>,
+        runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
+        layouts: Option<&nir::program::Package>,
+    ) -> Result<SubjectCompatibility, TypeAssessment> {
+        if self.interface.is_none() {
+            return Ok(SubjectCompatibility::Pending);
+        }
+        match self.refute_closed_subject_metered(subject, context, budget) {
+            Ok(Some(_)) => return Ok(SubjectCompatibility::Excluded),
+            Ok(None) => {}
+            Err(Error::BudgetExhausted) => return Err(TypeAssessment::BudgetExhausted),
+            Err(error) => return Err(TypeAssessment::Invalid(format!("{error:?}"))),
+        }
+        let computation = |error: nir::type_computations::Error| match error {
+            nir::type_computations::Error::Budget => TypeAssessment::BudgetExhausted,
+            error => TypeAssessment::Invalid(error.to_string()),
+        };
+        budget.steps = budget
+            .steps
+            .checked_sub(self.type_parameters.len())
+            .ok_or_else(|| {
+                budget.steps = 0;
+                TypeAssessment::BudgetExhausted
+            })?;
+        let mut subject_rigids = BTreeSet::new();
+        nir::type_computations::rigid_declarations_bounded(
+            &self.subject,
+            &mut budget.steps,
+            &mut subject_rigids,
+        )
+        .map_err(computation)?;
+        for (index, id) in self.type_parameters.iter().enumerate().rev() {
+            if subject_rigids.contains(id)
+                && let Some(domain) = self.parameter_types.get(index)
+            {
+                nir::type_computations::rigid_declarations_bounded(
+                    domain,
+                    &mut budget.steps,
+                    &mut subject_rigids,
+                )
+                .map_err(computation)?;
+            }
+        }
+        let mut subject_parameters = Vec::new();
+        let mut subject_parameter_types = Vec::new();
+        let mut open_parameters = BTreeSet::new();
+        for (index, id) in self.type_parameters.iter().enumerate() {
+            if subject_rigids.contains(id) {
+                subject_parameters.push(*id);
+                if let Some(domain) = self.parameter_types.get(index) {
+                    subject_parameter_types.push(domain.clone());
+                }
+            } else {
+                open_parameters.insert(*id);
+            }
+        }
+        let mut subject_requirements = Vec::new();
+        for requirement in &self.requirements {
+            let mut mentioned = BTreeSet::new();
+            requirement
+                .rigid_declarations_bounded(&mut budget.steps, &mut mentioned)
+                .map_err(computation)?;
+            if !mentioned.iter().any(|id| open_parameters.contains(id)) {
+                subject_requirements.push(requirement.clone());
+            }
+        }
+        let receiver = Self {
+            declaration: self.declaration,
+            interface: self.interface,
+            interface_arguments: Vec::new(),
+            parameter_types: subject_parameter_types,
+            type_parameters: subject_parameters.clone(),
+            requirements: subject_requirements,
+            subject: self.subject.clone(),
+        };
+        let matching_steps = budget.steps / 2;
+        budget.steps -= matching_steps;
+        let mut match_budget = Budget {
+            steps: matching_steps,
+            ..*budget
+        };
+        let result = receiver.match_subject_types_with_domains_metered(
+            subject,
+            &[],
+            context,
+            &mut match_budget,
+            domains,
+            runtime_domains,
+            layouts,
+        );
+        budget.steps += match_budget.steps;
+        match result {
+            Ok(matched) => Ok(SubjectCompatibility::Compatible {
+                parameters: subject_parameters,
+                arguments: matched.type_arguments().to_vec(),
+            }),
+            Err(
+                TypeAssessment::Excluded(_)
+                | TypeAssessment::ValueIndexMismatch { .. }
+                | TypeAssessment::ForbiddenSubject(_),
+            ) => Ok(SubjectCompatibility::Excluded),
+            Err(TypeAssessment::Pending(_)) => Ok(SubjectCompatibility::Pending),
+            Err(other) => Err(other),
+        }
+    }
+}
+
+impl ImplementationHead {
     pub fn match_types(
         &self,
         subject: &Term,

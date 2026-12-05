@@ -373,6 +373,36 @@ impl Checker<'_, '_> {
             }
         }
         if let H::NFApplication(head, arguments) = &expr.kind {
+            if let H::Projection(base, name) = &head.kind {
+                if let Some((assoc, true)) = self.associated_projection_with_args(
+                    base,
+                    name.name.as_str(),
+                    Some(arguments),
+                    head.span,
+                    head.hir_id,
+                )? {
+                    if let Some(expected) = expected {
+                        self.require_expression(&assoc.ty, expected, expr.span)?;
+                    }
+                    return Ok(Some(assoc));
+                }
+                if let Some((method, true)) = self.static_method_with_args(
+                    base,
+                    name.name.as_str(),
+                    Some(arguments),
+                    head.span,
+                    head.hir_id,
+                )? {
+                    if self.incomplete_method_instance(&method) {
+                        return self
+                            .contextual_method_instance(expr, method, expected, partial)
+                            .map(Some);
+                    }
+                    return self
+                        .callable_value_view(method, expected, expr.span)
+                        .map(Some);
+                }
+            }
             if !matches!(head.kind, H::ResolvedDef { .. }) {
                 // Resolve an application head without demanding a complete
                 // function value before its explicit clause inputs arrive.

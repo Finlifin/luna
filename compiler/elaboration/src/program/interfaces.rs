@@ -2676,6 +2676,19 @@ impl Checker<'_, '_> {
         span: Span,
         projection: hir::HirId,
     ) -> Result<Option<n::Expr>, Error> {
+        Ok(self
+            .static_method_with_args(value, name, None, span, projection)?
+            .map(|(method, _)| method))
+    }
+
+    pub(super) fn static_method_with_args(
+        &mut self,
+        value: &Expr<'_>,
+        name: &str,
+        clause_args: Option<&[Arg<'_>]>,
+        span: Span,
+        projection: hir::HirId,
+    ) -> Result<Option<(n::Expr, bool)>, Error> {
         if let H::ResolvedDef { def_id, .. } = value.kind {
             if self.package.definition_owner(def_id).is_some_and(|owner| {
                 matches!(
@@ -2713,14 +2726,19 @@ impl Checker<'_, '_> {
             let selected =
                 self.selected_named_impl_method(named_decl, subject, name, false, span)?;
             self.check_selected_method_access(selected.as_ref(), projection, span)?;
-            return Ok(selected);
+            return Ok(selected.map(|method| (method, false)));
         }
-        let interface = interface_expr
+        let explicit_interface = interface_expr
             .map(|expr| self.interface_expr_for(expr, &subject))
             .transpose()?;
-        let interface = match interface {
-            Some(interface) => Some(interface),
-            None => self.context_member_interface(&subject, name, span)?,
+        let (interface, mut consumed_clause_args) = match explicit_interface {
+            Some(interface) => (Some(interface), false),
+            None => {
+                match self.context_member_interface_with_args(&subject, name, clause_args, span)? {
+                    Some(resolved) => (Some(resolved.interface), resolved.consumed_clause_args),
+                    None => (None, false),
+                }
+            }
         };
         let subject = match interface
             .as_ref()
@@ -2736,14 +2754,19 @@ impl Checker<'_, '_> {
         let implicit = interface.is_none();
         let mut selected = self.selected_method(subject.clone(), interface, name, span)?;
         if selected.is_none() && implicit {
-            if let Some(interface) =
-                self.discovered_member_interface(&subject, name, projection, span)?
-            {
-                selected = self.selected_method(subject, Some(interface), name, span)?;
+            if let Some(resolved) = self.discovered_member_interface_with_args(
+                &subject,
+                name,
+                projection,
+                clause_args,
+                span,
+            )? {
+                consumed_clause_args = resolved.consumed_clause_args;
+                selected = self.selected_method(subject, Some(resolved.interface), name, span)?;
             }
         }
         self.check_selected_method_access(selected.as_ref(), projection, span)?;
-        Ok(selected)
+        Ok(selected.map(|method| (method, consumed_clause_args)))
     }
 
     fn check_selected_method_access(
@@ -3004,7 +3027,7 @@ impl Checker<'_, '_> {
                         return Err(error(span, given_error.to_string()));
                     }
                     let subj = self.fmt_term(&subject);
-                    let iface_name = self.fmt_decl(interface.declaration);
+                    let iface_name = self.fmt_interface(interface);
                     return Err(error(
                         span,
                         format!(
@@ -3628,6 +3651,54 @@ impl Checker<'_, '_> {
 }
 
 impl Checker<'_, '_> {
+    fn interface_absent_at_pointer(
+        &self,
+        subject: &Term,
+        interface: &n::InterfaceInstance,
+        span: Span,
+    ) -> Result<bool, Error> {
+        if !matches!(subject, Term::Pointer(_)) {
+            return Ok(false);
+        }
+        match self.symbolic_interface_evidence(subject, interface) {
+            Ok(true) => Ok(false),
+            Ok(false) => Ok(matches!(
+                self.resolve_trait_capability(interface, subject, Budget::default())
+                    .map_err(|message| error(span, message))?
+                    .selection,
+                crate::implementation::Selection::NoApplicableCandidate
+            )),
+            Err(nir::NominalAdmissionError::Unresolved(_)) => {
+                let assumptions = self.capability_assumptions();
+                let world = crate::capabilities::World {
+                    index: &self.implementation_index,
+                    implementations: &self.checked_implementations,
+                    traits: &self.checked_traits,
+                    assumptions: &assumptions,
+                    context: &self.context,
+                };
+                let closed = match world.closed_inputs_metered(
+                    std::iter::once(subject).chain(&interface.arguments),
+                    &mut Budget::default(),
+                ) {
+                    Ok(closed) => closed,
+                    Err(nir::NominalAdmissionError::Unresolved(_)) => false,
+                    Err(failure) => {
+                        return Err(error(span, failure.to_string()));
+                    }
+                };
+                Ok(closed
+                    && matches!(
+                        self.resolve_trait_capability(interface, subject, Budget::default())
+                            .map_err(|message| error(span, message))?
+                            .selection,
+                        crate::implementation::Selection::NoApplicableCandidate
+                    ))
+            }
+            Err(e) => Err(error(span, e.to_string())),
+        }
+    }
+
     pub(super) fn receiver_call(
         &mut self,
         expr: &Expr<'_>,
@@ -3640,9 +3711,16 @@ impl Checker<'_, '_> {
             return Ok(Some(call));
         }
         if let H::NFApplication(head, clause_args) = callee.kind {
-            let Some((method, prefix)) = self.resolve_receiver(expr, head)? else {
+            let Some((method, prefix, consumed)) =
+                self.resolve_receiver_with_args(expr, head, Some(clause_args))?
+            else {
                 return Ok(None);
             };
+            if consumed {
+                return self
+                    .finish_call(expr, method, args, prefix, expected, partial)
+                    .map(Some);
+            }
             let mut prefix = Some(prefix);
             if let Some(call) = self.partial_named_method_call(
                 expr,
@@ -3683,11 +3761,27 @@ impl Checker<'_, '_> {
         expr: &Expr<'_>,
         callee: &Expr<'_>,
     ) -> Result<Option<(n::Expr, Vec<n::Expr>)>, Error> {
+        Ok(self
+            .resolve_receiver_with_args(expr, callee, None)?
+            .map(|(method, prefix, _)| (method, prefix)))
+    }
+
+    pub(super) fn resolve_receiver_with_args(
+        &mut self,
+        expr: &Expr<'_>,
+        callee: &Expr<'_>,
+        clause_args: Option<&[Arg<'_>]>,
+    ) -> Result<Option<(n::Expr, Vec<n::Expr>, bool)>, Error> {
         if let H::NFApplication(head, arguments) = callee.kind {
-            if let Some((method, prefix)) = self.resolve_receiver(expr, head)? {
-                let method =
-                    self.explicit_method_instance(callee, method, arguments, None, true)?;
-                return Ok(Some((method, prefix)));
+            if let Some((method, prefix, consumed)) =
+                self.resolve_receiver_with_args(expr, head, Some(arguments))?
+            {
+                let method = if consumed {
+                    method
+                } else {
+                    self.explicit_method_instance(callee, method, arguments, None, true)?
+                };
+                return Ok(Some((method, prefix, false)));
             }
             return Ok(None);
         }
@@ -3706,9 +3800,17 @@ impl Checker<'_, '_> {
         // call preparation, including invocation-time inputs and side effects.
         let mut domain_method =
             if let Some(domain) = self.computed_type_receiver_domain(view, callee.hir_id)? {
-                let interface =
-                    self.context_member_interface(&domain, name.name.as_str(), expr.span)?;
+                let (interface, consumed) = match self.context_member_interface_with_args(
+                    &domain,
+                    name.name.as_str(),
+                    clause_args,
+                    expr.span,
+                )? {
+                    Some(resolved) => (Some(resolved.interface), resolved.consumed_clause_args),
+                    None => (None, false),
+                };
                 self.selected_method(domain, interface, name.name.as_str(), expr.span)?
+                    .map(|method| (method, consumed))
             } else {
                 None
             };
@@ -3730,10 +3832,14 @@ impl Checker<'_, '_> {
                 || cast_type_subject
                 || trait_subject)
         {
-            if let Some(method) =
-                self.static_method(view, name.name.as_str(), callee.span, callee.hir_id)?
-            {
-                return Ok(Some((method, vec![])));
+            if let Some((method, consumed)) = self.static_method_with_args(
+                view,
+                name.name.as_str(),
+                clause_args,
+                callee.span,
+                callee.hir_id,
+            )? {
+                return Ok(Some((method, vec![], consumed)));
             }
         }
         if cast_type_subject
@@ -3809,7 +3915,12 @@ impl Checker<'_, '_> {
         {
             let subject = self.method_subject_view(&receiver.ty, base.span)?;
             if self
-                .context_member_interface(&subject, name.name.as_str(), expr.span)?
+                .context_member_interface_with_args(
+                    &subject,
+                    name.name.as_str(),
+                    clause_args,
+                    expr.span,
+                )?
                 .is_none()
                 && self.receiver_has_field(&subject, name.name.as_str(), base.span)?
             {
@@ -3827,8 +3938,16 @@ impl Checker<'_, '_> {
         if interface.is_none() && named_impl_target.is_none() {
             let view_candidates = self.receiver_type_views(base);
             for view_ty in view_candidates {
-                let candidate_interface =
-                    self.context_member_interface(&view_ty, name.name.as_str(), expr.span)?;
+                let (candidate_interface, mut view_consumed) = match self
+                    .context_member_interface_with_args(
+                        &view_ty,
+                        name.name.as_str(),
+                        clause_args,
+                        expr.span,
+                    )? {
+                    Some(resolved) => (Some(resolved.interface), resolved.consumed_clause_args),
+                    None => (None, false),
+                };
                 let mut selected = self.selected_method(
                     view_ty.clone(),
                     candidate_interface.clone(),
@@ -3836,15 +3955,17 @@ impl Checker<'_, '_> {
                     expr.span,
                 )?;
                 if selected.is_none() && candidate_interface.is_none() {
-                    if let Some(discovered) = self.discovered_member_interface(
+                    if let Some(discovered) = self.discovered_member_interface_with_args(
                         &view_ty,
                         name.name.as_str(),
                         callee.hir_id,
+                        clause_args,
                         expr.span,
                     )? {
+                        view_consumed = discovered.consumed_clause_args;
                         selected = self.selected_method(
                             view_ty.clone(),
-                            Some(discovered),
+                            Some(discovered.interface),
                             name.name.as_str(),
                             expr.span,
                         )?;
@@ -3895,7 +4016,7 @@ impl Checker<'_, '_> {
                         converted
                     };
                     self.require(&adapted.ty, &target, base.span)?;
-                    return Ok(Some((method, vec![adapted])));
+                    return Ok(Some((method, vec![adapted], view_consumed)));
                 }
             }
         }
@@ -3914,7 +4035,7 @@ impl Checker<'_, '_> {
         let mut deref_steps: Vec<receiver_adaptation::Layer2Step> = Vec::new();
         let mut visited_subjects = vec![self.normalize_adaptation_key(&subject)];
         let mut terminal_reference: Option<receiver_adaptation::ReferenceStep> = None;
-        let method = loop {
+        let (method, consumed_clause_args) = loop {
             if let Some(method) = domain_method.take() {
                 break method;
             }
@@ -3927,7 +4048,7 @@ impl Checker<'_, '_> {
                     can_deref,
                     expr.span,
                 )? {
-                    break method;
+                    break (method, false);
                 }
                 if let Term::Pointer(inner) = subject {
                     let next = self.method_subject_view(&inner, base.span)?;
@@ -3939,10 +4060,21 @@ impl Checker<'_, '_> {
                 }
                 return Ok(None);
             }
-            let candidate_interface = match &interface {
-                Some(interface) if subject == receiver.ty => Some(interface.clone()),
-                Some(_) => Some(self.interface_expr_for(interface_source.unwrap(), &subject)?),
-                None => self.context_member_interface(&subject, name.name.as_str(), expr.span)?,
+            let (candidate_interface, context_consumed) = match &interface {
+                Some(interface) if subject == receiver.ty => (Some(interface.clone()), false),
+                Some(_) => (
+                    Some(self.interface_expr_for(interface_source.unwrap(), &subject)?),
+                    false,
+                ),
+                None => match self.context_member_interface_with_args(
+                    &subject,
+                    name.name.as_str(),
+                    clause_args,
+                    expr.span,
+                )? {
+                    Some(resolved) => (Some(resolved.interface), resolved.consumed_clause_args),
+                    None => (None, false),
+                },
             };
             // Structural callable fields keep their source priority.
             if candidate_interface.is_none()
@@ -3950,54 +4082,11 @@ impl Checker<'_, '_> {
             {
                 return Ok(None);
             }
-            let absent_at_pointer = if let Some(interface) = &candidate_interface {
-                if !matches!(subject, Term::Pointer(_)) {
-                    false
-                } else {
-                    match self.symbolic_interface_evidence(&subject, interface) {
-                        Ok(true) => false,
-                        Ok(false) => matches!(
-                            self.resolve_trait_capability(interface, &subject, Budget::default())
-                                .map_err(|message| error(expr.span, message))?
-                                .selection,
-                            crate::implementation::Selection::NoApplicableCandidate
-                        ),
-                        Err(nir::NominalAdmissionError::Unresolved(_)) => {
-                            let assumptions = self.capability_assumptions();
-                            let world = crate::capabilities::World {
-                                index: &self.implementation_index,
-                                implementations: &self.checked_implementations,
-                                traits: &self.checked_traits,
-                                assumptions: &assumptions,
-                                context: &self.context,
-                            };
-                            let closed = match world.closed_inputs_metered(
-                                std::iter::once(&subject).chain(&interface.arguments),
-                                &mut Budget::default(),
-                            ) {
-                                Ok(closed) => closed,
-                                Err(nir::NominalAdmissionError::Unresolved(_)) => false,
-                                Err(failure) => {
-                                    return Err(error(expr.span, failure.to_string()));
-                                }
-                            };
-                            closed
-                                && matches!(
-                                    self.resolve_trait_capability(
-                                        interface,
-                                        &subject,
-                                        Budget::default(),
-                                    )
-                                    .map_err(|message| error(expr.span, message))?
-                                    .selection,
-                                    crate::implementation::Selection::NoApplicableCandidate
-                                )
-                        }
-                        Err(e) => return Err(error(expr.span, e.to_string())),
-                    }
+            let absent_at_pointer = match &candidate_interface {
+                Some(interface) => {
+                    self.interface_absent_at_pointer(&subject, interface, expr.span)?
                 }
-            } else {
-                false
+                None => false,
             };
             let discover = candidate_interface.is_none();
             if !absent_at_pointer {
@@ -4007,23 +4096,30 @@ impl Checker<'_, '_> {
                     name.name.as_str(),
                     expr.span,
                 )? {
-                    break method;
+                    break (method, context_consumed);
                 }
             }
             if discover {
-                if let Some(interface) = self.discovered_member_interface(
+                if let Some(resolved) = self.discovered_member_interface_with_args(
                     &subject,
                     name.name.as_str(),
                     callee.hir_id,
+                    clause_args,
                     expr.span,
                 )? {
-                    if let Some(method) = self.selected_method(
-                        subject.clone(),
-                        Some(interface),
-                        name.name.as_str(),
+                    if !self.interface_absent_at_pointer(
+                        &subject,
+                        &resolved.interface,
                         expr.span,
                     )? {
-                        break method;
+                        if let Some(method) = self.selected_method(
+                            subject.clone(),
+                            Some(resolved.interface),
+                            name.name.as_str(),
+                            expr.span,
+                        )? {
+                            break (method, resolved.consumed_clause_args);
+                        }
                     }
                 }
             }
@@ -4046,8 +4142,16 @@ impl Checker<'_, '_> {
                 }
                 if let Some(ref_step) = self.query_reference_step(&subject, expr.span)? {
                     let ref_subject = self.method_subject_view(&ref_step.target, base.span)?;
-                    let ref_iface =
-                        self.context_member_interface(&ref_subject, name.name.as_str(), expr.span)?;
+                    let (ref_iface, mut ref_consumed) = match self
+                        .context_member_interface_with_args(
+                            &ref_subject,
+                            name.name.as_str(),
+                            clause_args,
+                            expr.span,
+                        )? {
+                        Some(resolved) => (Some(resolved.interface), resolved.consumed_clause_args),
+                        None => (None, false),
+                    };
                     let mut ref_method = self.selected_method(
                         ref_subject.clone(),
                         ref_iface.clone(),
@@ -4055,15 +4159,17 @@ impl Checker<'_, '_> {
                         expr.span,
                     )?;
                     if ref_method.is_none() && ref_iface.is_none() {
-                        if let Some(discovered) = self.discovered_member_interface(
+                        if let Some(discovered) = self.discovered_member_interface_with_args(
                             &ref_subject,
                             name.name.as_str(),
                             callee.hir_id,
+                            clause_args,
                             expr.span,
                         )? {
+                            ref_consumed = discovered.consumed_clause_args;
                             ref_method = self.selected_method(
                                 ref_subject,
-                                Some(discovered),
+                                Some(discovered.interface),
                                 name.name.as_str(),
                                 expr.span,
                             )?;
@@ -4071,7 +4177,7 @@ impl Checker<'_, '_> {
                     }
                     if let Some(method) = ref_method {
                         terminal_reference = Some(ref_step);
-                        break method;
+                        break (method, ref_consumed);
                     }
                 }
             }
@@ -4245,7 +4351,7 @@ impl Checker<'_, '_> {
             }
         }
         self.require(&receiver.ty, target, base.span)?;
-        Ok(Some((method, vec![receiver])))
+        Ok(Some((method, vec![receiver], consumed_clause_args)))
     }
 
     fn field_could_be_callable(&self, ty: &Term) -> bool {
@@ -4729,6 +4835,35 @@ impl Checker<'_, '_> {
                 },
             });
         }
+        if let H::NFApplication(head, arguments) = &callee.kind
+            && let H::Projection(base, name) = &head.kind
+        {
+            if let Some((value, true)) = self.associated_projection_with_args(
+                base,
+                name.name.as_str(),
+                Some(arguments),
+                head.span,
+                head.hir_id,
+            )? {
+                return Ok(n::Expr {
+                    ty: value.ty.clone(),
+                    source: value.source,
+                    kind: K::Block {
+                        statements: vec![],
+                        result: Some(Box::new(value)),
+                    },
+                });
+            }
+            if let Some((method, true)) = self.static_method_with_args(
+                base,
+                name.name.as_str(),
+                Some(arguments),
+                head.span,
+                head.hir_id,
+            )? {
+                return Ok(method);
+            }
+        }
         if let H::Projection(base, name) = &callee.kind {
             // Associated values may themselves be callable. Resolve the shared
             // member namespace before asking for a method declaration.
@@ -4956,8 +5091,11 @@ impl Checker<'_, '_> {
         let remaining = self.type_parameters[&owner]
             .len()
             .saturating_sub(fixed.len());
+        if remaining == 0 {
+            return Err(error(expr.span, "method type argument count mismatch"));
+        }
         let inputs = self.expanded_type_inputs(args, remaining, expr.span)?;
-        if remaining == 0 || inputs.len() != remaining {
+        if inputs.len() != remaining {
             return Err(error(expr.span, "method type argument count mismatch"));
         }
         for (name, ty) in inputs {

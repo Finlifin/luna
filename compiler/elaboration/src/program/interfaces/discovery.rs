@@ -1,4 +1,5 @@
 //! Concrete member source discovery preserves lexical visibility and phase tiers.
+use super::parents::ResolvedMemberInterface;
 use super::*;
 
 impl Checker<'_, '_> {
@@ -41,13 +42,19 @@ impl Checker<'_, '_> {
         Ok(false)
     }
 
-    pub(super) fn discovered_member_interface(
+    pub(super) fn discovered_member_interface_with_args(
         &mut self,
         subject: &Term,
         name: &str,
         site: hir::HirId,
+        clause_args: Option<&[Arg<'_>]>,
         span: Span,
-    ) -> Result<Option<n::InterfaceInstance>, Error> {
+    ) -> Result<Option<ResolvedMemberInterface>, Error> {
+        enum Discovered {
+            Closed(n::InterfaceInstance),
+            Parameterized(DeclarationId),
+        }
+
         let Some(plan) = self.package.trait_sources.get(&site).cloned() else {
             return Ok(None);
         };
@@ -58,7 +65,8 @@ impl Checker<'_, '_> {
             ..Budget::default()
         };
         let initial = budget.steps;
-        let result = (|| {
+        let frames = self.call_input_frames();
+        let result = (|| -> Result<Option<Discovered>, Error> {
             plan.charge(&mut budget.steps)
                 .map_err(|message| error(span, message))?;
             if !plan.pending_exports.is_empty()
@@ -153,6 +161,8 @@ impl Checker<'_, '_> {
                     }
                 }
                 let mut sources = Vec::new();
+                let mut parameterized_decls = BTreeSet::new();
+                let mut pending_decls = BTreeSet::new();
                 let mut queried_fixed_interfaces = BTreeSet::new();
                 let mut pending = false;
                 for id in candidates.declarations() {
@@ -180,9 +190,135 @@ impl Checker<'_, '_> {
                     {
                         continue;
                     }
-                    let source = if contract.type_parameters.is_empty()
-                        && head.interface_arguments.is_empty()
-                    {
+                    let is_fixed_trait =
+                        contract.type_parameters.is_empty() && head.interface_arguments.is_empty();
+                    if clause_args.is_some() && !is_fixed_trait {
+                        if parameterized_decls.contains(&interface) {
+                            continue;
+                        }
+                        let mut allowance = Budget {
+                            steps: budget.steps.min(10_000),
+                            ..budget
+                        };
+                        let reserved = allowance.steps;
+                        let compatibility = head.subject_compatible_with_runtime_domains_metered(
+                            subject,
+                            &self.context,
+                            &mut allowance,
+                            self.implementation_index.parameter_domains(),
+                            self.implementation_index.runtime_domains(),
+                            Some(self.implementation_index.nominal_layouts()),
+                        );
+                        budget.steps -= reserved - allowance.steps;
+                        match compatibility {
+                            Ok(crate::implementation::SubjectCompatibility::Excluded) => continue,
+                            Ok(crate::implementation::SubjectCompatibility::Pending) => {
+                                pending_decls.insert(interface);
+                                continue;
+                            }
+                            Ok(crate::implementation::SubjectCompatibility::Compatible {
+                                parameters,
+                                arguments,
+                            }) => {
+                                let mut cap_excluded = false;
+                                let mut cap_pending = false;
+                                if let Some(&position) = self.implementation_positions.get(id) {
+                                    let checked_impl = &self.checked_implementations[position];
+                                    if !checked_impl.capabilities.is_empty() {
+                                        let bound_set: BTreeSet<DeclarationId> =
+                                            parameters.iter().copied().collect();
+                                        let open_set: BTreeSet<DeclarationId> = checked_impl
+                                            .type_parameters
+                                            .iter()
+                                            .copied()
+                                            .filter(|param| !bound_set.contains(param))
+                                            .collect();
+                                        for cap in &checked_impl.capabilities {
+                                            let mut mentioned = BTreeSet::new();
+                                            nir::type_computations::rigid_declarations_bounded(
+                                                &cap.subject,
+                                                &mut budget.steps,
+                                                &mut mentioned,
+                                            )
+                                            .map_err(|failure| error(span, failure.to_string()))?;
+                                            for argument in &cap.interface_arguments {
+                                                nir::type_computations::rigid_declarations_bounded(
+                                                    argument,
+                                                    &mut budget.steps,
+                                                    &mut mentioned,
+                                                )
+                                                .map_err(|failure| {
+                                                    error(span, failure.to_string())
+                                                })?;
+                                            }
+                                            if mentioned.iter().any(|decl| open_set.contains(decl))
+                                            {
+                                                continue;
+                                            }
+                                            let substitution = self
+                                                .bounded_input_substitution(
+                                                    &parameters,
+                                                    &arguments,
+                                                    &frames,
+                                                    &mut budget.steps,
+                                                )
+                                                .map_err(|failure| {
+                                                    error(span, failure.to_string())
+                                                })?;
+                                            let inst_subject = substitution
+                                                .instantiate_bounded(
+                                                    &cap.subject,
+                                                    &mut budget.steps,
+                                                )
+                                                .map_err(|failure| {
+                                                    error(span, failure.to_string())
+                                                })?;
+                                            let inst_interface = substitution
+                                                .instantiate_interface_bounded(
+                                                    &cap.interface_instance(),
+                                                    &mut budget.steps,
+                                                )
+                                                .map_err(|failure| {
+                                                    error(span, failure.to_string())
+                                                })?;
+                                            let resolution = self
+                                                .resolve_trait_capability_metered(
+                                                    &inst_interface,
+                                                    &inst_subject,
+                                                    &mut budget,
+                                                )
+                                                .map_err(|message| error(span, message))?;
+                                            match resolution.selection {
+                                                crate::implementation::Selection::Selected(_) => {}
+                                                crate::implementation::Selection::NoApplicableCandidate => {
+                                                    cap_excluded = true;
+                                                    break;
+                                                }
+                                                _ => {
+                                                    cap_pending = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if cap_excluded {
+                                    continue;
+                                }
+                                if cap_pending {
+                                    pending_decls.insert(interface);
+                                    continue;
+                                }
+                                parameterized_decls.insert(interface);
+                                continue;
+                            }
+                            Err(_) => {
+                                pending_decls.insert(interface);
+                                continue;
+                            }
+                        }
+                    }
+                    let source = if is_fixed_trait {
                         // There are no interface inputs to infer. Discover the
                         // trait once, then let complete implementation selection
                         // assess every head and requirement for this receiver.
@@ -269,20 +405,28 @@ impl Checker<'_, '_> {
                         _ => pending = true,
                     }
                 }
-                if pending {
+                pending_decls.retain(|decl| !parameterized_decls.contains(decl));
+                if !parameterized_decls.is_empty() {
+                    sources.retain(|source| !parameterized_decls.contains(&source.declaration));
+                }
+                if pending || !pending_decls.is_empty() {
                     return Err(error(
                         span,
                         "trait member source remains unresolved; cannot select a fallback",
                     ));
                 }
-                if sources.len() > 1 {
+                let total_sources = sources.len() + parameterized_decls.len();
+                if total_sources > 1 {
                     return Err(error(
                         span,
                         "ambiguous visible trait member; specify its interface source",
                     ));
                 }
+                if let Some(&decl) = parameterized_decls.iter().next() {
+                    return Ok(Some(Discovered::Parameterized(decl)));
+                }
                 if let Some(source) = sources.pop() {
-                    return Ok(Some(source));
+                    return Ok(Some(Discovered::Closed(source)));
                 }
             }
             Ok(None)
@@ -290,6 +434,21 @@ impl Checker<'_, '_> {
         self.required_steps = self
             .required_steps
             .saturating_sub((initial - budget.steps) as u64);
-        result
+        match result? {
+            None => Ok(None),
+            Some(Discovered::Closed(interface)) => Ok(Some(ResolvedMemberInterface {
+                interface,
+                consumed_clause_args: false,
+            })),
+            Some(Discovered::Parameterized(decl)) => {
+                let args = clause_args.expect("parameterized discovery requires clause args");
+                let interface =
+                    self.instantiate_trait_declaration_args(decl, args, subject, span)?;
+                Ok(Some(ResolvedMemberInterface {
+                    interface,
+                    consumed_clause_args: true,
+                }))
+            }
+        }
     }
 }
