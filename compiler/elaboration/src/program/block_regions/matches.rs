@@ -28,6 +28,7 @@ pub(super) struct Frame<'h> {
     next_source: usize,
     arms: Vec<(n::Pattern, CheckedBlock)>,
     arm_spans: Vec<Span>,
+    prior_negations: Vec<crate::ptc::Formula>,
     scope: Option<LexicalScope>,
     premise: Option<refinements::TypeConditionScope>,
 }
@@ -62,6 +63,7 @@ impl<'h> Frame<'h> {
             next_source: 0,
             arms: Vec::new(),
             arm_spans: Vec::new(),
+            prior_negations: Vec::new(),
             scope: None,
             premise: None,
         })
@@ -101,6 +103,7 @@ impl<'h> Frame<'h> {
             next_source: 0,
             arms: Vec::new(),
             arm_spans: Vec::new(),
+            prior_negations: Vec::new(),
             scope: None,
             premise: None,
         })
@@ -192,7 +195,7 @@ impl<'h> Frame<'h> {
                 let pattern = if self
                     .ordinary
                     .as_ref()
-                    .is_some_and(|ordinary| ordinary.behavior_pattern)
+                    .is_some_and(|ordinary| ordinary.behavior_pattern || ordinary.staged_match)
                 {
                     checker
                         .with_staged_input(true, |checker| checker.match_arm_pattern(arm, &value))?
@@ -212,9 +215,10 @@ impl<'h> Frame<'h> {
                 } else {
                     self.destination.clone()
                 };
-                self.premise = Some(checker.enter_matched_pattern_type_facts(
+                self.premise = Some(checker.enter_matched_pattern_type_facts_with_prior(
                     &pattern,
                     &value,
+                    &self.prior_negations,
                     arm.body.span,
                 )?);
                 self.state = State::Body(value, pattern);
@@ -226,6 +230,11 @@ impl<'h> Frame<'h> {
                 self.leave_body(checker);
                 let arm = &arms[self.next_source];
                 self.next_source += 1;
+                if let Some(neg) =
+                    checker.pattern_fallthrough_negation(&pattern, &value, arm.span)?
+                {
+                    self.prior_negations.push(neg);
+                }
                 let checked = if let Some(ordinary) = &mut self.ordinary {
                     ordinary.accept_body(checker, pattern, body, &value.ty, arm.span)?
                 } else {
@@ -564,6 +573,7 @@ mod tests {
             next_source: 0,
             arms: Vec::new(),
             arm_spans: Vec::new(),
+            prior_negations: Vec::new(),
             scope: None,
             premise: None,
         };

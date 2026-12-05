@@ -262,7 +262,7 @@ fn staged_callback_specialization_preserves_target_and_wrapper_contracts() {
         assert!(
             failure.contains("precondition")
                 || failure.contains("contract")
-                || failure.contains("ProgramContractRejected"),
+                || failure.contains("program contract assertion failed"),
             "{failure}"
         );
     }
@@ -398,7 +398,7 @@ fn staged_trait_callback_does_not_erase_interface_preconditions() {
     let package = support::compile(source);
     let failure = luna::execution::interpret(&package, "run", 100_000).unwrap_err();
     assert!(
-        failure.contains("precondition") || failure.contains("ProgramContractRejected"),
+        failure.contains("precondition") || failure.contains("program contract assertion failed"),
         "{failure}"
     );
     let accepted = source.replace("callback(true,false)", "callback(true,true)");

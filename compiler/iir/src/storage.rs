@@ -31,7 +31,8 @@ pub(super) fn validate(
         .map_err(|message| {
             format!(
                 "IIR runtime environment storage in {} at {}: {message}",
-                function.name, function.source
+                function.name,
+                crate::fmt_source_range(function.source)
             )
         })?;
     }
@@ -131,7 +132,8 @@ fn validate_expressions_with_local_cache(
             .map_err(|message| {
                 format!(
                     "IIR runtime storage in {} at {}: {message}",
-                    owner_name, expression.source
+                    owner_name,
+                    crate::fmt_source_range(expression.source)
                 )
             })?;
             match &expression.kind {

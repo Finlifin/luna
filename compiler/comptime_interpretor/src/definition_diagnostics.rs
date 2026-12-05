@@ -39,18 +39,17 @@ pub enum DefinitionBuildError {
 impl fmt::Display for DefinitionBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use nir::QuotedDisplay as Q;
-        f.write_str("(definition-build-error ")?;
         match self {
             Self::FieldCount { names, types } => {
-                write!(f, "(field-count (names {names}) (types {types}))")?
+                write!(
+                    f,
+                    "struct definition has {names} field names but {types} field types"
+                )
             }
-            Self::DuplicateField { owner, name } => write!(
-                f,
-                "(duplicate-field (owner {}) (name {}))",
-                Q(owner),
-                Q(name)
-            )?,
-            Self::DuplicateVariant { name } => write!(f, "(duplicate-variant (name {}))", Q(name))?,
+            Self::DuplicateField { owner, name } => {
+                write!(f, "duplicate field {} in definition {}", Q(name), Q(owner))
+            }
+            Self::DuplicateVariant { name } => write!(f, "duplicate enum variant {}", Q(name)),
             Self::VariantShape {
                 name,
                 shape,
@@ -58,24 +57,31 @@ impl fmt::Display for DefinitionBuildError {
                 types,
             } => write!(
                 f,
-                "(variant-shape (name {}) (shape {}) (names {names}) (types {types}))",
+                "enum variant {} with shape {} has {names} field names and {types} field types",
                 Q(name),
                 Q(shape)
-            )?,
+            ),
             Self::SymbolCodeCount { variants, codes } => write!(
                 f,
-                "(symbol-code-count (variants {variants}) (codes {codes}))"
-            )?,
-            Self::SymbolPayload { name } => write!(f, "(symbol-payload (name {}))", Q(name))?,
+                "symbol-encoded enum has {variants} variants but {codes} symbol codes"
+            ),
+            Self::SymbolPayload { name } => {
+                write!(
+                    f,
+                    "symbol-encoded enum variant {} cannot carry a payload",
+                    Q(name)
+                )
+            }
             Self::SymbolEncoding { reason } => {
-                write!(f, "(symbol-encoding (reason {}))", Q(reason))?
+                write!(f, "invalid symbol enum encoding: {}", Q(reason))
             }
-            Self::FixedEncoding { reason } => write!(f, "(fixed-encoding (reason {}))", Q(reason))?,
-            Self::InvalidPath => {
-                f.write_str("(invalid-path (expected nonempty-symbol-segments-without-dots))")?
+            Self::FixedEncoding { reason } => {
+                write!(f, "invalid fixed enum encoding: {}", Q(reason))
             }
+            Self::InvalidPath => f.write_str(
+                "invalid definition path: expected nonempty symbol segments without dots",
+            ),
         }
-        f.write_str(")")
     }
 }
 
@@ -93,7 +99,41 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "interpretation (definition-build-error (duplicate-field (owner \"owner\\n\\\"\") (name \"field\\\\name\"))) at (source 3 9)"
+            "invalid comptime definition: duplicate field \"field\\\\name\" in definition \"owner\\n\\\"\" at (source 3 9)"
         );
+    }
+
+    #[test]
+    fn comptime_errors_format_as_human_readable_sentences() {
+        let cases = [
+            (
+                crate::ErrorKind::DivisionByZero,
+                "division or remainder by zero during comptime evaluation",
+            ),
+            (
+                crate::ErrorKind::IndexOutOfBounds,
+                "index out of bounds during comptime evaluation",
+            ),
+            (
+                crate::ErrorKind::Type,
+                "type mismatch during comptime evaluation",
+            ),
+            (
+                crate::ErrorKind::Arity,
+                "wrong number of arguments in comptime call",
+            ),
+            (
+                crate::ErrorKind::Unsupported,
+                "unsupported operation in comptime evaluation",
+            ),
+            (
+                crate::ErrorKind::NonExhaustiveMatch,
+                "non-exhaustive match during comptime evaluation",
+            ),
+        ];
+        for (kind, expected) in cases {
+            let err = crate::Error { kind, source: None };
+            assert_eq!(err.to_string(), expected);
+        }
     }
 }

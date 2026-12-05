@@ -119,6 +119,105 @@ pub(super) fn predicate(
             subject: normalize(subject, values, fuel, depth + 1)?,
             field: normalize(field, values, fuel, depth + 1)?,
         },
+        P::InUniverse(ty, universe) => {
+            P::InUniverse(normalize(ty, values, fuel, depth + 1)?, *universe)
+        }
+        P::Qualified(ty, qualifier) => {
+            P::Qualified(normalize(ty, values, fuel, depth + 1)?, *qualifier)
+        }
+        P::HasSlot { subject, slot } => P::HasSlot {
+            subject: normalize(subject, values, fuel, depth + 1)?,
+            slot: slot.clone(),
+        },
+        P::Matches {
+            domain,
+            subject,
+            pattern,
+        } => {
+            fn normalize_pattern(
+                pattern: &nir::MatchPattern,
+                values: &Values<'_>,
+                fuel: &mut usize,
+                depth: usize,
+            ) -> Result<nir::MatchPattern, ErrorKind> {
+                if depth >= 64 {
+                    return Err(ErrorKind::DepthExhausted);
+                }
+                *fuel = fuel.checked_sub(1).ok_or(ErrorKind::StepsExhausted)?;
+                Ok(match pattern {
+                    nir::MatchPattern::Wild => nir::MatchPattern::Wild,
+                    nir::MatchPattern::Head(head) => nir::MatchPattern::Head(*head),
+                    nir::MatchPattern::Exact(term) => {
+                        nir::MatchPattern::Exact(normalize(term, values, fuel, depth + 1)?)
+                    }
+                    nir::MatchPattern::Tuple(items) => {
+                        if items.len() > *fuel {
+                            return Err(ErrorKind::StepsExhausted);
+                        }
+                        nir::MatchPattern::Tuple(
+                            items
+                                .iter()
+                                .map(|item| normalize_pattern(item, values, fuel, depth + 1))
+                                .collect::<Result<_, _>>()?,
+                        )
+                    }
+                    nir::MatchPattern::Or(items) => {
+                        if items.len() > *fuel {
+                            return Err(ErrorKind::StepsExhausted);
+                        }
+                        nir::MatchPattern::Or(
+                            items
+                                .iter()
+                                .map(|item| normalize_pattern(item, values, fuel, depth + 1))
+                                .collect::<Result<_, _>>()?,
+                        )
+                    }
+                })
+            }
+            P::Matches {
+                domain: *domain,
+                subject: normalize(subject, values, fuel, depth + 1)?,
+                pattern: normalize_pattern(pattern, values, fuel, depth + 1)?,
+            }
+        }
+        P::Compatible {
+            domain,
+            left,
+            right,
+        } => P::Compatible {
+            domain: *domain,
+            left: normalize(left, values, fuel, depth + 1)?,
+            right: normalize(right, values, fuel, depth + 1)?,
+        },
+        P::Subtype { sub, sup } => P::Subtype {
+            sub: normalize(sub, values, fuel, depth + 1)?,
+            sup: normalize(sup, values, fuel, depth + 1)?,
+        },
+        P::BvUnsignedLe { left, right, width } => P::BvUnsignedLe {
+            left: normalize(left, values, fuel, depth + 1)?,
+            right: normalize(right, values, fuel, depth + 1)?,
+            width: *width,
+        },
+        P::BvSignedLe { left, right, width } => P::BvSignedLe {
+            left: normalize(left, values, fuel, depth + 1)?,
+            right: normalize(right, values, fuel, depth + 1)?,
+            width: *width,
+        },
+        P::PredicateCall {
+            definition,
+            arguments,
+        } => {
+            if arguments.len() > *fuel {
+                return Err(ErrorKind::StepsExhausted);
+            }
+            P::PredicateCall {
+                definition: *definition,
+                arguments: arguments
+                    .iter()
+                    .map(|term| normalize(term, values, fuel, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            }
+        }
         P::Not(inner) => P::Not(Box::new(predicate(inner, values, fuel, depth + 1)?)),
         P::And(items) | P::Or(items) => {
             if items.len() > *fuel {

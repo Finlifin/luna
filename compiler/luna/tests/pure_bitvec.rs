@@ -559,7 +559,10 @@ fn guard_bit_range_assumptions_keep_runtime_rejection_obligations() {
                 assert_eq!(result.unwrap(), Value::Bool(true));
             } else {
                 let error = result.unwrap_err().to_string();
-                assert!(error.contains("ProgramContractRejected"), "{body}: {error}");
+                assert!(
+                    error.contains("program contract assertion failed"),
+                    "{body}: {error}"
+                );
             }
         }
     }

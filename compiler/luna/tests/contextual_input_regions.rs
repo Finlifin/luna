@@ -1209,7 +1209,7 @@ fn partial_arm_probes_restore_return_targets_and_reject_foreign_error_rows() {
         assert!(!failure.contains("parsing failed"), "{failure}");
         assert!(!failure.contains("budget exhausted"), "{failure}");
         assert!(
-            failure.contains("type mismatch: expected (primitive bool), found (primitive u8)"),
+            failure.contains("type mismatch: expected `bool`, found `u8`"),
             "{failure}"
         );
     }

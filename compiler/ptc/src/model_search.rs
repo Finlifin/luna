@@ -57,13 +57,26 @@ impl Search<'_> {
         let mut domains = Vec::new();
         let mut expandable = Vec::new();
         let mut seen = BTreeSet::new();
-        for &(root, _, _) in &theory.kinds {
+        let constrained_roots: Vec<usize> = theory
+            .kinds
+            .iter()
+            .map(|&(root, _, _)| root)
+            .chain(theory.universes.iter().map(|&(root, _, _)| root))
+            .chain(theory.qualifiers.iter().map(|&(root, _, _)| root))
+            .collect();
+        for root in constrained_roots {
             self.steps = self.steps.checked_sub(1)?;
             if representatives.contains_key(&root) || !seen.insert(root) {
                 continue;
             }
             let mut candidates = Vec::new();
-            let seeds = classification::witnesses();
+            let mut seeds = classification::witnesses();
+            if theory.universes.iter().any(|&(other, _, _)| other == root) {
+                seeds.extend(universe::witnesses());
+            }
+            if theory.qualifiers.iter().any(|&(other, _, _)| other == root) {
+                seeds.extend(qualifier::witnesses());
+            }
             // A structural category has arbitrarily many Type inhabitants.
             // One representative cannot satisfy even two distinct pointer
             // inputs. Generate a bounded supply of fresh shapes; their count
@@ -102,6 +115,27 @@ impl Search<'_> {
                     if other == root && self.context.evaluate_kind(kind, candidate) != Some(truth) {
                         accepts = false;
                         break;
+                    }
+                }
+                if accepts {
+                    for &(other, u, truth) in &theory.universes {
+                        self.steps = self.steps.checked_sub(1)?;
+                        if other == root
+                            && universe::evaluate_term(candidate, u, &self.context.theory)
+                                != Some(truth)
+                        {
+                            accepts = false;
+                            break;
+                        }
+                    }
+                }
+                if accepts {
+                    for &(other, q, truth) in &theory.qualifiers {
+                        self.steps = self.steps.checked_sub(1)?;
+                        if other == root && qualifier::evaluate_term(candidate, q) != Some(truth) {
+                            accepts = false;
+                            break;
+                        }
                     }
                 }
                 if accepts {
@@ -258,6 +292,29 @@ impl Search<'_> {
                             {
                                 accepts = false;
                                 break;
+                            }
+                        }
+                        if accepts {
+                            for &(other, u, truth) in &theory.universes {
+                                self.steps = self.steps.checked_sub(1)?;
+                                if other == *root
+                                    && universe::evaluate_term(candidate, u, &self.context.theory)
+                                        != Some(truth)
+                                {
+                                    accepts = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if accepts {
+                            for &(other, q, truth) in &theory.qualifiers {
+                                self.steps = self.steps.checked_sub(1)?;
+                                if other == *root
+                                    && qualifier::evaluate_term(candidate, q) != Some(truth)
+                                {
+                                    accepts = false;
+                                    break;
+                                }
                             }
                         }
                         if !accepts {
@@ -446,7 +503,7 @@ impl Search<'_> {
             self.steps = evaluation_fuel.get();
             match value {
                 Some(b) => atom_values.push(Some(b)),
-                None if matches!(atom, Atom::Trait(_)) => {
+                None if matches!(atom, Atom::Trait(_) | Atom::PredicateCall(_)) => {
                     has_trait_none = true;
                     atom_values.push(None);
                 }

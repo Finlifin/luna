@@ -68,8 +68,9 @@ impl Checker<'_, '_> {
                             .map_err(|reason| {
                                 error(
                                     expr.span,
-                                    format!("iteration capability query failed: {reason:?}"),
+                                    format!("iteration capability query failed: {reason}"),
                                 )
+                                .with_code(codes::ITERATION)
                             })?;
                         match resolution.selection {
                             crate::implementation::Selection::Selected(_) => true,
@@ -77,8 +78,12 @@ impl Checker<'_, '_> {
                             other => {
                                 return Err(error(
                                     expr.span,
-                                    format!("iteration capability is not established: {other}"),
-                                ));
+                                    format!(
+                                        "iteration capability is not established: {}",
+                                        self.fmt_selection(&other)
+                                    ),
+                                )
+                                .with_code(codes::ITERATION));
                             }
                         }
                     }
@@ -91,8 +96,9 @@ impl Checker<'_, '_> {
                             .map_err(|reason| {
                                 error(
                                     expr.span,
-                                    format!("iteration capability query failed: {reason:?}"),
+                                    format!("iteration capability query failed: {reason}"),
                                 )
+                                .with_code(codes::ITERATION)
                             })?;
                         match resolution.selection {
                             crate::implementation::Selection::Selected(_) => true,
@@ -103,8 +109,12 @@ impl Checker<'_, '_> {
                                 }
                                 return Err(error(
                                     expr.span,
-                                    format!("iteration capability is not established: {other}"),
-                                ));
+                                    format!(
+                                        "iteration capability is not established: {}",
+                                        self.fmt_selection(&other)
+                                    ),
+                                )
+                                .with_code(codes::ITERATION));
                             }
                         }
                     }
@@ -124,8 +134,9 @@ impl Checker<'_, '_> {
                                 .map_err(|reason| {
                                     error(
                                         expr.span,
-                                        format!("iteration capability query failed: {reason:?}"),
+                                        format!("iteration capability query failed: {reason}"),
                                     )
+                                    .with_code(codes::ITERATION)
                                 })?;
                             match resolution.selection {
                                 crate::implementation::Selection::Selected(_) => true,
@@ -136,8 +147,12 @@ impl Checker<'_, '_> {
                                     }
                                     return Err(error(
                                         expr.span,
-                                        format!("iteration capability is not established: {other}"),
-                                    ));
+                                        format!(
+                                            "iteration capability is not established: {}",
+                                            self.fmt_selection(&other)
+                                        ),
+                                    )
+                                    .with_code(codes::ITERATION));
                                 }
                             }
                         }

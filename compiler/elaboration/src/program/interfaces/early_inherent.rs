@@ -3,7 +3,10 @@ use super::*;
 
 impl Checker<'_, '_> {
     pub(super) fn early_inherent_name_available(&self, name: &str) -> bool {
-        self.package.owners().any(|(_, info)| {
+        self.package.owners().any(|(owner, info)| {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                return false;
+            }
             let members = match &info.node.expect_item().kind {
                 ItemKind::Impl(def) if def.trait_ref.is_none() => &def.items,
                 ItemKind::Struct(def) => &def.nested_items,
@@ -86,6 +89,9 @@ impl Checker<'_, '_> {
         // Enumerate all source declarations for this name. An incomplete world
         // must never silently choose the first currently available candidate.
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             self.required_steps = self
                 .required_steps
                 .checked_sub(1)

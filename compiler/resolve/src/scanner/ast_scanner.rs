@@ -1047,17 +1047,22 @@ impl<'a> AstScanner<'a> {
             vis,
             entry: None,
         };
+        let span = ast_node
+            .and_then(|n| self.ast.get_span(n))
+            .unwrap_or_default();
 
         if let Some(scope) = self.scope_tree.get_mut(scope_id) {
-            if let Err(_old) = scope.items.define(name, binding) {
+            if let Err(_old) = scope.items.define_with_span(name, binding, span) {
                 // In an unordered scope, duplicate is an error
                 if !scope.ordered {
+                    let first_span = scope
+                        .items
+                        .get_declaration_span(name)
+                        .unwrap_or(rustc_span::DUMMY_SP);
                     return Err(ResolveError::DuplicateDefinition {
                         name: name.as_str().to_string(),
-                        first_span: rustc_span::DUMMY_SP,
-                        second_span: ast_node
-                            .and_then(|n| self.ast.get_span(n))
-                            .unwrap_or_default(),
+                        first_span,
+                        second_span: span,
                     });
                 }
             }

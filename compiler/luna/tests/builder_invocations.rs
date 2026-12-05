@@ -1598,7 +1598,7 @@ fn effectful_reflection_indexing_preserves_order_and_bounds() {
         let result = fixture.invoke_meta("inspect");
         if position != "0" {
             let failure = result.err().expect("out-of-range index must fail");
-            assert!(failure.contains("IndexOutOfBounds"), "{failure}");
+            assert!(failure.contains("index out of bounds"), "{failure}");
             continue;
         }
         let (Artifact::Nir(package), _, _) = result.unwrap() else {
@@ -2565,10 +2565,7 @@ fn struct_builder_edits_do_not_bypass_duplicate_field_validation() {
             }}"
         ));
         let error = fixture.invoke_meta("Make").err().unwrap();
-        assert!(
-            error.contains("duplicate-field") && error.contains("(name \"first\")"),
-            "{error}"
-        );
+        assert!(error.contains("duplicate field \"first\""), "{error}");
         assert_eq!(
             fixture.invoke_meta("repaired").unwrap().1,
             Value::Bool(true)
@@ -2581,19 +2578,19 @@ fn builder_diagnostics_identify_malformed_source_drafts() {
     for (body, expected) in [
         (
             ".build_struct'builtin(.Bad,[.first,.second],[bool])",
-            "(field-count (names 2) (types 1))",
+            "struct definition has 2 field names but 1 field types",
         ),
         (
             "var b=meta.EnumBuilder.new();b.add_unit(.ready);b.add_unit(.ready);b.Build()",
-            "(duplicate-variant (name \"ready\"))",
+            "duplicate enum variant \"ready\"",
         ),
         (
             "var b=meta.EnumBuilder.new();b.add_named(.data,[.flag,.flag],[bool,bool]);b.Build()",
-            "(duplicate-field (owner \"data\") (name \"flag\"))",
+            "duplicate field \"flag\" in definition \"data\"",
         ),
         (
             "var b=meta.EnumBuilder.new();b.add_named(.data,[.flag],[bool,bool]);b.Build()",
-            "(variant-shape (name \"data\") (shape \"named\") (names 1) (types 2))",
+            "enum variant \"data\" with shape \"named\" has 1 field names and 2 field types",
         ),
     ] {
         let fixture = Fixture::new(&format!("comptime fn Bad()->.Type'builtin {{{body}}}"));
@@ -2986,7 +2983,7 @@ fn fixed_enum_builder_rejects_invalid_partitions_and_domains() {
             "fixture did not reach encoding checks: {error}"
         );
         assert!(
-            error.contains("FixedEncoding") || error.contains("fixed-encoding"),
+            error.contains("invalid fixed enum encoding"),
             "unexpected rejection for {members} {encoding}: {error}"
         );
     }

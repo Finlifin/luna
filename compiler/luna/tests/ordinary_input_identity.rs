@@ -62,7 +62,7 @@ fn unobserved_dependencies_do_not_start_an_isolated_invocation() {
         assert!(
             failure.contains("type mismatch")
                 && failure.contains("supply the Type in slot 0")
-                && !failure.contains("IndexOutOfBounds"),
+                && !failure.contains("index out of bounds"),
             "{call}: {failure}"
         );
     }
@@ -103,7 +103,7 @@ fn direct_type_results_keep_argument_effects_and_the_selected_binding() {
     let wrong = source.replace("let right: ?char", "let right: ?Left");
     let failure = sysroot::compile(&wrong).unwrap_err();
     assert!(
-        failure.contains("type mismatch") && failure.contains("(primitive char)"),
+        failure.contains("type mismatch") && failure.contains("char"),
         "{failure}"
     );
 }
@@ -292,7 +292,7 @@ fn only_selected_defaults_write_the_type_seen_by_later_parameters() {
     );
     let failure = sysroot::compile(&source.replace("CALL", "accept(true)")).unwrap_err();
     assert!(
-        failure.contains("not established") && failure.contains("(primitive char)"),
+        failure.contains("not established") && failure.contains("char"),
         "{failure}"
     );
     check_events(
@@ -360,10 +360,7 @@ fn store_annotations_follow_the_callers_type_inputs() {
     let error =
         sysroot::compile(&source.replace("Selected([], .S = char)", "Selected([true], .S = char)"))
             .unwrap_err();
-    assert!(
-        error.contains("expected (primitive char), found (primitive bool)"),
-        "{error}"
-    );
+    assert!(error.contains("expected `char`, found `bool`"), "{error}");
 }
 
 #[test]
@@ -397,7 +394,7 @@ fn writes_inside_a_default_replace_its_entry_snapshot() {
     let error =
         sysroot::compile(&source.replace("impl Flag for char", "impl Flag for bool")).unwrap_err();
     assert!(
-        error.contains("not established") && error.contains("(primitive char)"),
+        error.contains("not established") && error.contains("char"),
         "{error}"
     );
 }
@@ -416,7 +413,7 @@ fn a_default_can_determine_its_result_without_observing_the_overwritten_input() 
     let failure =
         sysroot::compile(&source.replace("impl Flag for char", "impl Flag for bool")).unwrap_err();
     assert!(
-        failure.contains("not established") && failure.contains("(primitive char)"),
+        failure.contains("not established") && failure.contains("char"),
         "{failure}"
     );
     // A self-assignment still reads the entry value.
@@ -448,7 +445,10 @@ fn an_unobserved_runtime_default_restores_captures_for_required_execution() {
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let failure =
         sysroot::compile(&source.replace("accept('z')", "accept('z', .flag = false)")).unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -811,7 +811,10 @@ fn required_runtime_inputs_resume_their_own_call_and_default_slots() {
         fn run() -> u8 {{ choose(255, .flag = false) }}"
     ))
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 
     // Supplying T removes the failing default from this invocation.
     let source = format!(
@@ -865,10 +868,7 @@ fn staged_runtime_defaults_share_writes_but_keep_delivered_arguments() {
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let error =
         sysroot::compile(&source.replace("gate(true, 'z')", "gate(true, false)")).unwrap_err();
-    assert!(
-        error.contains("expected (primitive char), found (primitive bool)"),
-        "{error}"
-    );
+    assert!(error.contains("expected `char`, found `bool`"), "{error}");
 }
 
 #[test]
@@ -900,10 +900,7 @@ fn closed_staged_default_writes_survive_required_invocation_and_argument_erasure
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let error = sysroot::compile(&source.replace("deliver(true, 'z')", "deliver(true, false)"))
         .unwrap_err();
-    assert!(
-        error.contains("expected (primitive char), found (primitive bool)"),
-        "{error}"
-    );
+    assert!(error.contains("expected `char`, found `bool`"), "{error}");
 }
 
 #[test]
@@ -988,10 +985,7 @@ fn open_comptime_defaults_keep_mutable_slots_through_the_residual_suffix() {
         fn run() -> bool { written and not skipped and not overridden }";
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let error = sysroot::compile(&source.replace("= 'z'", "= true")).unwrap_err();
-    assert!(
-        error.contains("expected (primitive char), found (primitive bool)"),
-        "{error}"
-    );
+    assert!(error.contains("expected `char`, found `bool`"), "{error}");
 }
 
 #[test]
@@ -1023,10 +1017,7 @@ fn explicit_operands_wait_for_default_dependent_comptime_domains() {
     assert!(error.contains("integer does not fit"), "{error}");
     let wrong_field = source.replace("select(.value = flag())", "select(.value = 'x')");
     let error = sysroot::compile(&wrong_field).unwrap_err();
-    assert!(
-        error.contains("expected (primitive bool), found (primitive char)"),
-        "{error}"
-    );
+    assert!(error.contains("expected `bool`, found `char`"), "{error}");
 }
 
 #[test]
@@ -1111,7 +1102,10 @@ fn unobserved_open_calls_do_not_start_contextual_producers() {
         error.contains("awaits control reaching its original comptime invocation"),
         "{error}"
     );
-    assert!(!error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        !error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1180,7 +1174,10 @@ fn pending_operands_execute_before_an_omitted_comptime_default() {
         const rejected = accept(bad_input());
         fn run() -> bool { rejected }";
     let error = sysroot::compile(source).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1236,7 +1233,7 @@ fn projected_type_inputs_use_the_public_normal_form_interface() {
         (
             "Container.Payload, bool",
             "Container.Payload, true",
-            "expected (primitive Type), found (primitive bool)",
+            "expected `Type`, found `bool`",
         ),
     ] {
         let error = sysroot::compile(&declarations.replace(before, after)).unwrap_err();
@@ -1267,7 +1264,10 @@ fn const_opaque_heads_keep_projected_member_inputs_until_instantiation() {
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let invalid = source.replace("const same =", "let wrong: actual = true; const same =");
     let diagnostic = sysroot::compile(&invalid).unwrap_err();
-    assert!(diagnostic.contains("normal-form"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("expected `Mark<bool, true>`, found `bool`"),
+        "{diagnostic}"
+    );
 }
 
 #[test]

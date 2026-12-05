@@ -386,7 +386,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::Pub | NodeKind::Private => self.lower_top_level_node(children[0]),
 
             other => {
-                self.emit_unsupported_node(&format!("top-level {other}"), span);
+                self.emit_unsupported_node(
+                    &format!("top-level {}", crate::error::describe_node_kind(other)),
+                    span,
+                );
                 self.make_error_item(span)
             }
         }
@@ -474,7 +477,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     }
                 }
                 _ => {
-                    ctx.emit_unsupported_node("import path form", ctx.ast.get_span(node).unwrap());
+                    ctx.emit_unsupported_node(
+                        "import path form",
+                        ctx.ast.get_span(node).unwrap_or_default(),
+                    );
                     UseKind::Simple
                 }
             }
@@ -513,6 +519,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             .ok_or_else(|| resolve::ResolveError::UnresolvedIdentifier {
                 name: ident.name.to_string(),
                 span: ident.span,
+                suggestion: None,
             })
     }
 
@@ -573,12 +580,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let rib = self.local_enter(RibKind::FnParam);
         let site = self.ast_node_ref(node);
         let mut ports = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         for (index, (name, name_span)) in names.into_iter().enumerate() {
-            if !seen.insert(name) {
-                self.emit_malformed("duplicate test template context binding", name_span);
+            if let Some(&first_span) = seen.get(&name) {
+                self.emit_duplicate_binding(
+                    "test template context binding",
+                    name.as_str(),
+                    Some(first_span),
+                    name_span,
+                );
                 continue;
             }
+            seen.insert(name, name_span);
             let name = Ident::new(name, name_span);
             let binding = self.next_hir_id();
             let index = index as u32;
@@ -747,20 +760,36 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         // Parameters
         let mut fn_params = Vec::new();
-        let mut seen_param_binders = std::collections::HashSet::new();
+        let mut seen_param_binders: std::collections::HashMap<Symbol, Span> =
+            std::collections::HashMap::new();
         for param_node in param_nodes.to_vec() {
             if let Some(mut param) = self.lower_fn_param(param_node) {
                 let is_case = matches!(param.ty.kind, TyParamKind::Case(_));
-                if !is_case && !seen_param_binders.insert(param.name.name) {
-                    self.emit_malformed("duplicate function parameter", param.span);
+                if !is_case {
+                    if let Some(&first_span) = seen_param_binders.get(&param.name.name) {
+                        self.emit_duplicate_binding(
+                            "function parameter",
+                            param.name.name.as_str(),
+                            Some(first_span),
+                            param.span,
+                        );
+                    } else {
+                        seen_param_binders.insert(param.name.name, param.span);
+                    }
                 }
                 if let TyParamKind::Case(pat) = param.ty.kind {
-                    check_case_param_duplicate_binders(pat, &mut seen_param_binders, |dup_span| {
-                        self.emit_malformed(
-                            "duplicate pattern binding across function parameters",
-                            dup_span,
-                        );
-                    });
+                    check_case_param_duplicate_binders(
+                        pat,
+                        &mut seen_param_binders,
+                        |dup_name, first_span, dup_span| {
+                            self.emit_duplicate_binding(
+                                "pattern binding across function parameters",
+                                dup_name.as_str(),
+                                Some(first_span),
+                                dup_span,
+                            );
+                        },
+                    );
                 }
                 param.index = fn_params.len() as u32;
                 if !is_case {
@@ -790,8 +819,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let (return_type_node, result_binding) = match self.ast.get_node(return_type_node) {
             Some((NodeKind::ResultWithId, _, children)) => {
                 let name = self.node_to_ident(children[0]);
-                if fn_params.iter().any(|p| p.name.name == name.name) {
-                    self.emit_malformed("result name duplicates a function parameter", name.span);
+                if let Some(existing) = fn_params.iter().find(|p| p.name.name == name.name) {
+                    self.emit_duplicate_binding(
+                        "result binding (conflicts with function parameter)",
+                        name.name.as_str(),
+                        Some(existing.span),
+                        name.span,
+                    );
                 }
                 (children[1], Some((name, children[0], self.next_hir_id())))
             }
@@ -2254,11 +2288,16 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             .to_vec()
         {
             if let Some(mut param) = self.lower_fn_param(parameter) {
-                if parameters
+                if let Some(old) = parameters
                     .iter()
-                    .any(|old| old.name.name == param.name.name)
+                    .find(|old| old.name.name == param.name.name)
                 {
-                    self.emit_malformed("duplicate associated parameter", param.span);
+                    self.emit_duplicate_binding(
+                        "associated parameter",
+                        param.name.name.as_str(),
+                        Some(old.span),
+                        param.span,
+                    );
                 }
                 param.index = parameters.len() as u32;
                 self.define_fn_param(param.name, parameter, param.hir_id);
@@ -2658,7 +2697,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 })
             }
             _ => {
-                self.emit_invalid_parameter(&format!("{:?}", kind), span);
+                self.emit_invalid_parameter(
+                    &format!(
+                        "{} is not a valid function parameter",
+                        crate::error::describe_node_kind(kind)
+                    ),
+                    span,
+                );
                 None
             }
         };
@@ -2853,13 +2898,13 @@ fn ast_node_has_case_param(ast: &ast::Ast, mut node: NodeIndex) -> bool {
 
 fn check_case_param_duplicate_binders(
     pat: &hir::Pattern<'_>,
-    seen: &mut std::collections::HashSet<Symbol>,
-    mut on_dup: impl FnMut(Span),
+    seen: &mut std::collections::HashMap<Symbol, Span>,
+    mut on_dup: impl FnMut(Symbol, Span, Span),
 ) {
     fn walk(
         pat: &hir::Pattern<'_>,
-        seen: &mut std::collections::HashSet<Symbol>,
-        on_dup: &mut impl FnMut(Span),
+        seen: &mut std::collections::HashMap<Symbol, Span>,
+        on_dup: &mut impl FnMut(Symbol, Span, Span),
     ) {
         use hir::PatternKind as PK;
         match &pat.kind {
@@ -2870,8 +2915,10 @@ fn check_case_param_duplicate_binders(
             | PK::Async
             | PK::Invalid => {}
             PK::Binding(_, ident, sub) => {
-                if !seen.insert(ident.name) {
-                    on_dup(ident.span);
+                if let Some(&first_span) = seen.get(&ident.name) {
+                    on_dup(ident.name, first_span, ident.span);
+                } else {
+                    seen.insert(ident.name, ident.span);
                 }
                 if let Some(sub) = sub {
                     walk(sub, seen, on_dup);
@@ -2921,8 +2968,10 @@ fn check_case_param_duplicate_binders(
             }
             PK::CodeSplice(_, outputs) => {
                 for out in outputs {
-                    if !seen.insert(out.name.name) {
-                        on_dup(out.name.span);
+                    if let Some(&first_span) = seen.get(&out.name.name) {
+                        on_dup(out.name.name, first_span, out.name.span);
+                    } else {
+                        seen.insert(out.name.name, out.name.span);
                     }
                 }
             }

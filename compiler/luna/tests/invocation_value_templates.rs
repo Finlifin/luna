@@ -211,7 +211,10 @@ fn prepared_value_templates_recheck_contracts_and_recover_after_failures() {
                 .err()
                 .expect("assumes must be checked on every call")
                 .to_string();
-            assert!(failure.contains("ProgramContractRejected"), "{failure}");
+            assert!(
+                failure.contains("program contract assertion failed"),
+                "{failure}"
+            );
         }
         assert_eq!(call.cached_results(), 0);
     }

@@ -23,6 +23,15 @@ impl Interpreter<'_> {
             | P::IntLe(..)
             | P::NotSized(_)
             | P::HasField { .. }
+            | P::InUniverse(..)
+            | P::Qualified(..)
+            | P::HasSlot { .. }
+            | P::Matches { .. }
+            | P::Compatible { .. }
+            | P::Subtype { .. }
+            | P::BvUnsignedLe { .. }
+            | P::BvSignedLe { .. }
+            | P::PredicateCall { .. }
             | P::Trait(_) => {
                 return Ok(None);
             }
@@ -50,6 +59,15 @@ impl Interpreter<'_> {
                 | P::IntLe(..)
                 | P::NotSized(_)
                 | P::HasField { .. }
+                | P::InUniverse(..)
+                | P::Qualified(..)
+                | P::HasSlot { .. }
+                | P::Matches { .. }
+                | P::Compatible { .. }
+                | P::Subtype { .. }
+                | P::BvUnsignedLe { .. }
+                | P::BvSignedLe { .. }
+                | P::PredicateCall { .. }
                 | P::Trait(_) => {}
             }
         }
@@ -113,11 +131,26 @@ impl Interpreter<'_> {
                     None => Unknown,
                 }
             }
-            P::IntLe(..) => match predicate.trivial_truth() {
-                Some(true) => Satisfied,
-                Some(false) => Rejected,
-                None => Unknown,
-            },
+            P::IntLe(..)
+            | P::InUniverse(..)
+            | P::Qualified(..)
+            | P::HasSlot { .. }
+            | P::Matches { .. }
+            | P::Compatible { .. }
+            | P::Subtype { .. }
+            | P::BvUnsignedLe { .. }
+            | P::BvSignedLe { .. }
+            | P::PredicateCall { .. } => {
+                self.charge_copy_work(None, |fuel| {
+                    nir::copy_budget::charge_predicate_substitution(predicate, &[], &[], fuel)
+                })
+                .map_err(|error| error.kind)?;
+                match predicate.trivial_truth() {
+                    Some(true) => Satisfied,
+                    Some(false) => Rejected,
+                    None => Unknown,
+                }
+            }
             P::Kind(ty, kind) => {
                 self.charge_copy_work(None, |fuel| {
                     nir::copy_budget::charge_type_substitution(ty, &[], &[], fuel)

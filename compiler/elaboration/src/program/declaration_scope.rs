@@ -90,6 +90,7 @@ impl Checker<'_, '_> {
         let saved_dependent_signature =
             std::mem::replace(&mut self.dependent_signature_instantiation, false);
         let saved_locals = std::mem::take(&mut self.locals);
+        let saved_local_type_bindings = std::mem::take(&mut self.local_type_bindings);
         let saved_local_type_views = std::mem::take(&mut self.local_type_views);
         let saved_code = std::mem::take(&mut self.in_code_body);
         let saved_unsafe = std::mem::replace(&mut self.unsafe_depth, 0);
@@ -153,6 +154,7 @@ impl Checker<'_, '_> {
         self.dependent_result_instantiation = saved_dependent_result;
         self.dependent_signature_instantiation = saved_dependent_signature;
         self.locals = saved_locals;
+        self.local_type_bindings = saved_local_type_bindings;
         self.local_type_views = saved_local_type_views;
         self.pattern_codes = saved_patterns;
         self.code_values = saved_code_values;

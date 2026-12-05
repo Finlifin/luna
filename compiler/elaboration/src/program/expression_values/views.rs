@@ -352,13 +352,67 @@ impl Checker<'_, '_> {
                         kind: K::TypeValue(base_ty),
                     });
                 }
-                let Term::Primitive(P::BitVec(width)) =
-                    self.structural_type(&value.ty, expr.span)?
-                else {
+                let src_shape = self.structural_type(&value.ty, expr.span)?;
+                let Term::Primitive(P::BitVec(width)) = src_shape else {
+                    if self
+                        .require_type_identity(&value.ty, &target, expr.span)
+                        .is_ok()
+                    {
+                        if let Some(expected) = expected {
+                            self.require_expression(&value.ty, expected, expr.span)?;
+                        }
+                        return Ok(value);
+                    }
+                    let dst_shape = self.structural_type(&target, expr.span)?;
+                    let is_machine_int = |prim: P| {
+                        prim.fixed_integer_layout().is_some() || matches!(prim, P::Usize | P::Isize)
+                    };
+                    if src_shape == p(P::Integer)
+                        && matches!(dst_shape, Term::Primitive(dst) if is_machine_int(dst))
+                    {
+                        if let Some(expected) = expected {
+                            self.require_expression(&target, expected, expr.span)?;
+                        }
+                        return Ok(n::Expr {
+                            ty: target,
+                            source: source(expr.span),
+                            kind: K::ComptimeIntegerConvert(Box::new(value)),
+                        });
+                    }
+                    if nir::program::primitive_convert_valid(&src_shape, &dst_shape, self.target) {
+                        if let Some(expected) = expected {
+                            self.require_expression(&target, expected, expr.span)?;
+                        }
+                        return Ok(n::Expr {
+                            ty: target,
+                            source: source(expr.span),
+                            kind: K::PrimitiveConvert(Box::new(value)),
+                        });
+                    }
+                    let src = self.fmt_term(&value.ty);
+                    let dst = self.fmt_term(&target);
+                    if nir::program::try_integer_convert_valid(
+                        &src_shape,
+                        &Term::Optional(Box::new(dst_shape.clone())),
+                    ) {
+                        return Err(error(
+                            expr.span,
+                            format!(
+                                "cannot convert `{src}` to `{dst}` via `.as({dst})`: `.as({dst})` only allows lossless widening conversions"
+                            ),
+                        )
+                        .with_primary_label(format!("lossy conversion from `{src}` to `{dst}`"))
+                        .with_help(format!(
+                            "use `.try_into()` or `{dst}.try_from(...)` for checked narrowing or sign-changing conversions"
+                        )));
+                    }
                     return Err(error(
                         expr.span,
-                        "this conversion requires a protocol not yet implemented",
-                    ));
+                        format!("cannot convert `{src}` to `{dst}` via `.as({dst})`"),
+                    )
+                    .with_primary_label(format!(
+                        "unsupported conversion from `{src}` to `{dst}`"
+                    )));
                 };
                 let shape = self.structural_type(&target, expr.span)?;
                 let (target_width, widening) = match shape {

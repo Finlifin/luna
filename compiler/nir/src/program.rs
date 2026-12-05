@@ -1220,6 +1220,76 @@ pub fn try_integer_convert_valid(input: &Term, result: &Term) -> bool {
     }
 }
 
+/// Lossless value-preserving primitive conversion for `.as(Target)`.
+pub fn primitive_convert_valid(
+    input: &Term,
+    result: &Term,
+    target: Option<crate::target::TargetData>,
+) -> bool {
+    use crate::Primitive as P;
+    let (Term::Primitive(src), Term::Primitive(dst)) = (input, result) else {
+        return false;
+    };
+    if *src == P::Never {
+        return *dst == P::Never;
+    }
+    if src == dst {
+        return true;
+    }
+    let ptr_bits = target.map(|t| t.pointer_bits() as u32);
+    let src_int_layout = |p: P| -> Option<(bool, u32)> {
+        if let Some(layout) = p.fixed_integer_layout() {
+            return Some(layout);
+        }
+        match p {
+            P::Usize => ptr_bits.map(|w| (false, w)),
+            P::Isize => ptr_bits.map(|w| (true, w)),
+            _ => None,
+        }
+    };
+    let dst_int_layout = |p: P| -> Option<(bool, u32)> {
+        if let Some(layout) = p.fixed_integer_layout() {
+            return Some(layout);
+        }
+        // Without explicit target, usize/isize are guaranteed at least 32-bit for widening into them.
+        let min_ptr = ptr_bits.unwrap_or(32);
+        match p {
+            P::Usize => Some((false, min_ptr)),
+            P::Isize => Some((true, min_ptr)),
+            _ => None,
+        }
+    };
+    let is_machine_int =
+        |p: P| p.fixed_integer_layout().is_some() || matches!(p, P::Usize | P::Isize);
+    match (*src, *dst) {
+        // Bool -> any machine integer (false => 0, true => 1)
+        (P::Bool, d) if is_machine_int(d) => true,
+        // Char <-> unsigned integer (lossless Unicode scalar value)
+        (P::Char, P::U32 | P::U64 | P::U128) => true,
+        (P::Char, P::Usize) => ptr_bits.unwrap_or(32) >= 32,
+        (P::U8, P::Char) => true,
+        // Lossless float widening
+        (P::F16 | P::Bf16, P::F32 | P::F64) | (P::F32, P::F64) => true,
+        // Exact integer -> float (fits in significand without rounding)
+        (P::U8 | P::I8 | P::U16 | P::I16, P::F32 | P::F64) | (P::U32 | P::I32, P::F64) => true,
+        // Machine integer -> comptime arbitrary-precision Integer
+        (s, P::Integer) if is_machine_int(s) => true,
+        // Lossless machine integer widening
+        (s, d) => {
+            let (Some((s_signed, s_bits)), Some((d_signed, d_bits))) =
+                (src_int_layout(s), dst_int_layout(d))
+            else {
+                return false;
+            };
+            match (s_signed, d_signed) {
+                (false, false) | (true, true) => s_bits <= d_bits,
+                (false, true) => s_bits < d_bits,
+                (true, false) => false,
+            }
+        }
+    }
+}
+
 /// UTF-8 byte observations, independent of target pointer width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextQueryKind {
@@ -1897,6 +1967,8 @@ pub enum ExprKind {
     IntegerRepresentation(Box<Expr>),
     /// Checked conversion between machine integer domains returning `?Dst`.
     TryIntegerConvert(Box<Expr>),
+    /// Lossless value-preserving primitive conversion (`.as(Target)`).
+    PrimitiveConvert(Box<Expr>),
     /// Exact comptime Integer/machine-integer conversion; never truncates.
     ComptimeIntegerConvert(Box<Expr>),
     /// UTF-8 observations; packet is (str) or (str, u64), in evaluation order.
@@ -1910,6 +1982,12 @@ pub enum ExprKind {
     BitConcat(Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
+    /// Instantiate and publish a comptime-local declaration (`struct`, `enum`,
+    /// `newtype`, or `impl`) at comptime invocation time using evaluated captures.
+    PublishLocalDef {
+        template: DeclarationId,
+        captures: Vec<(LocalId, Expr)>,
+    },
 }
 
 /// Layout family for a field in a program place. Anonymous records have no
@@ -4311,6 +4389,7 @@ impl fmt::Display for ExprKind {
             Self::EnumName(x) => write!(f, "(enum-name {x})"),
             Self::IntegerRepresentation(x) => write!(f, "(integer-representation {x})"),
             Self::TryIntegerConvert(x) => write!(f, "(try-integer-convert {x})"),
+            Self::PrimitiveConvert(x) => write!(f, "(primitive-convert {x})"),
             Self::ComptimeIntegerConvert(x) => write!(f, "(comptime-integer-convert {x})"),
             Self::SymbolName(x) => write!(f, "(symbol-name {x})"),
             Self::TextQuery { subject, query } => write!(f, "(text-query {query} {subject})"),
@@ -4320,6 +4399,13 @@ impl fmt::Display for ExprKind {
             Self::BitConcat(a, b) => write!(f, "(bit-concat {a} {b})"),
             Self::And(a, b) => write!(f, "(and {a} {b})"),
             Self::Or(a, b) => write!(f, "(or {a} {b})"),
+            Self::PublishLocalDef { template, captures } => {
+                write!(f, "(publish-local-def {template} (captures")?;
+                for (binding, value) in captures {
+                    write!(f, " ({binding} {value})")?;
+                }
+                f.write_str("))")
+            }
         }
     }
 }
@@ -4721,6 +4807,7 @@ impl Expr {
                     | ExprKind::TextQuery { subject: _, .. }
                     | ExprKind::IntegerRepresentation(_)
                     | ExprKind::TryIntegerConvert(_)
+                    | ExprKind::PrimitiveConvert(_)
                     | ExprKind::ComptimeIntegerConvert(_)
                     | ExprKind::SymbolName(_)
                     | ExprKind::EnumName(_)
@@ -4769,6 +4856,7 @@ impl Expr {
                     | ExprKind::EffectComputation { .. }
                     | ExprKind::EffectRequest { .. }
                     | ExprKind::BuildMetadata { .. }
+                    | ExprKind::PublishLocalDef { .. }
             ) {
                 stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
                     expr.rewrite_operation(rewriter)
@@ -4858,6 +4946,7 @@ impl Expr {
                 | ExprKind::TextQuery { subject: value, .. }
                 | ExprKind::IntegerRepresentation(value)
                 | ExprKind::TryIntegerConvert(value)
+                | ExprKind::PrimitiveConvert(value)
                 | ExprKind::ComptimeIntegerConvert(value)
                 | ExprKind::SymbolName(value)
                 | ExprKind::EnumName(value)
@@ -5014,6 +5103,14 @@ impl Expr {
                 ExprKind::Closure { captures, body, .. } => {
                     work.push(Work::ClosureBody(body));
                     work.extend(captures.iter_mut().rev().map(Work::Capture));
+                }
+                ExprKind::PublishLocalDef { captures, .. } => {
+                    work.extend(
+                        captures
+                            .iter_mut()
+                            .rev()
+                            .map(|(_, value)| Work::Expr(value)),
+                    );
                 }
                 ExprKind::ClosureType {
                     environment,
@@ -5227,6 +5324,11 @@ impl Expr {
                 }
                 Arc::make_mut(body).rewrite_with(rewriter)?;
             }
+            ExprKind::PublishLocalDef { captures, .. } => {
+                for (_, value) in captures {
+                    value.rewrite_with(rewriter)?;
+                }
+            }
             kind @ (ExprKind::PlannedFunctionInstance { .. }
             | ExprKind::NormalFormType { .. }
             | ExprKind::ApplyNormalForm { .. }) => {
@@ -5421,6 +5523,7 @@ impl Expr {
             | ExprKind::TextQuery { subject: value, .. }
             | ExprKind::IntegerRepresentation(value)
             | ExprKind::TryIntegerConvert(value)
+            | ExprKind::PrimitiveConvert(value)
             | ExprKind::ComptimeIntegerConvert(value)
             | ExprKind::SymbolName(value)
             | ExprKind::EnumName(value)
@@ -5652,7 +5755,44 @@ pub enum TypePredicate {
     IntLe(crate::IntegerTerm, crate::IntegerTerm),
     Kind(Term, crate::TypeKind),
     NotSized(Term),
-    HasField { subject: Term, field: Term },
+    HasField {
+        subject: Term,
+        field: Term,
+    },
+    InUniverse(Term, crate::Universe),
+    Qualified(Term, crate::TypeQualifier),
+    HasSlot {
+        subject: Term,
+        slot: crate::SlotSelector,
+    },
+    Matches {
+        domain: crate::MatchDomain,
+        subject: Term,
+        pattern: crate::MatchPattern,
+    },
+    Compatible {
+        domain: crate::CompatibilityDomain,
+        left: Term,
+        right: Term,
+    },
+    Subtype {
+        sub: Term,
+        sup: Term,
+    },
+    BvUnsignedLe {
+        left: Term,
+        right: Term,
+        width: u32,
+    },
+    BvSignedLe {
+        left: Term,
+        right: Term,
+        width: u32,
+    },
+    PredicateCall {
+        definition: DeclarationId,
+        arguments: Vec<Term>,
+    },
     Not(Box<TypePredicate>),
     And(Vec<TypePredicate>),
     Or(Vec<TypePredicate>),
@@ -5686,6 +5826,54 @@ impl TypePredicate {
             Self::HasField { subject, field } => Self::HasField {
                 subject: transform(subject)?,
                 field: transform(field)?,
+            },
+            Self::InUniverse(ty, universe) => Self::InUniverse(transform(ty)?, *universe),
+            Self::Qualified(ty, qualifier) => Self::Qualified(transform(ty)?, *qualifier),
+            Self::HasSlot { subject, slot } => Self::HasSlot {
+                subject: transform(subject)?,
+                slot: slot.clone(),
+            },
+            Self::Matches {
+                domain,
+                subject,
+                pattern,
+            } => Self::Matches {
+                domain: *domain,
+                subject: transform(subject)?,
+                pattern: pattern.try_map_types(transform)?,
+            },
+            Self::Compatible {
+                domain,
+                left,
+                right,
+            } => Self::Compatible {
+                domain: *domain,
+                left: transform(left)?,
+                right: transform(right)?,
+            },
+            Self::Subtype { sub, sup } => Self::Subtype {
+                sub: transform(sub)?,
+                sup: transform(sup)?,
+            },
+            Self::BvUnsignedLe { left, right, width } => Self::BvUnsignedLe {
+                left: transform(left)?,
+                right: transform(right)?,
+                width: *width,
+            },
+            Self::BvSignedLe { left, right, width } => Self::BvSignedLe {
+                left: transform(left)?,
+                right: transform(right)?,
+                width: *width,
+            },
+            Self::PredicateCall {
+                definition,
+                arguments,
+            } => Self::PredicateCall {
+                definition: *definition,
+                arguments: arguments
+                    .iter()
+                    .map(|arg| transform(arg))
+                    .collect::<Result<_, _>>()?,
             },
             Self::Not(inner) => Self::Not(Box::new(
                 inner.try_map_types_with_invalid_integer(transform, invalid_integer)?,
@@ -5729,7 +5917,17 @@ impl TypePredicate {
             match predicate {
                 TypePredicate::Bool(value) => Some(*value),
                 TypePredicate::Trait(_) => None,
-                TypePredicate::Kind(..) | TypePredicate::NotSized(_) => None,
+                TypePredicate::Kind(..)
+                | TypePredicate::NotSized(_)
+                | TypePredicate::InUniverse(..)
+                | TypePredicate::Qualified(..)
+                | TypePredicate::HasSlot { .. }
+                | TypePredicate::Matches { .. }
+                | TypePredicate::Compatible { .. }
+                | TypePredicate::Subtype { .. }
+                | TypePredicate::BvUnsignedLe { .. }
+                | TypePredicate::BvSignedLe { .. }
+                | TypePredicate::PredicateCall { .. } => None,
                 TypePredicate::HasField { subject, field } => match (subject, field) {
                     (Term::Record(fields), Term::Symbol(name)) => {
                         Some(fields.iter().any(|(label, _)| label == name.as_ref()))
@@ -5777,7 +5975,17 @@ impl TypePredicate {
                     terms.push(&requirement.subject);
                     terms.extend(&requirement.interface_arguments);
                 }
-                Self::Equal(a, b) => {
+                Self::Equal(a, b)
+                | Self::Compatible {
+                    left: a, right: b, ..
+                }
+                | Self::Subtype { sub: a, sup: b }
+                | Self::BvUnsignedLe {
+                    left: a, right: b, ..
+                }
+                | Self::BvSignedLe {
+                    left: a, right: b, ..
+                } => {
                     terms.push(a);
                     terms.push(b);
                 }
@@ -5786,11 +5994,22 @@ impl TypePredicate {
                         return true;
                     }
                 }
-                Self::Kind(ty, _) | Self::NotSized(ty) => terms.push(ty),
+                Self::Kind(ty, _)
+                | Self::NotSized(ty)
+                | Self::InUniverse(ty, _)
+                | Self::Qualified(ty, _)
+                | Self::HasSlot { subject: ty, .. } => terms.push(ty),
                 Self::HasField { subject, field } => {
                     terms.push(subject);
                     terms.push(field);
                 }
+                Self::Matches {
+                    subject, pattern, ..
+                } => {
+                    terms.push(subject);
+                    pattern.collect_terms(&mut terms);
+                }
+                Self::PredicateCall { arguments, .. } => terms.extend(arguments),
                 Self::Not(p) => predicates.push(p),
                 Self::And(ps) | Self::Or(ps) => predicates.extend(ps),
                 Self::Bool(_) => {}
@@ -5847,6 +6066,36 @@ impl fmt::Display for TypePredicate {
             Self::Kind(ty, kind) => write!(f, "(kind {kind} {ty})"),
             Self::NotSized(ty) => write!(f, "(not-sized {ty})"),
             Self::HasField { subject, field } => write!(f, "(has-field {subject} {field})"),
+            Self::InUniverse(ty, universe) => write!(f, "(in-universe {ty} {universe})"),
+            Self::Qualified(ty, qualifier) => write!(f, "(qualified {ty} {qualifier})"),
+            Self::HasSlot { subject, slot } => write!(f, "(has-slot {subject} {slot})"),
+            Self::Matches {
+                domain,
+                subject,
+                pattern,
+            } => write!(f, "(matches {domain} {subject} {pattern})"),
+            Self::Compatible {
+                domain,
+                left,
+                right,
+            } => write!(f, "(compatible {domain} {left} {right})"),
+            Self::Subtype { sub, sup } => write!(f, "(subtype {sub} {sup})"),
+            Self::BvUnsignedLe { left, right, width } => {
+                write!(f, "(bv-unsigned-le {width} {left} {right})")
+            }
+            Self::BvSignedLe { left, right, width } => {
+                write!(f, "(bv-signed-le {width} {left} {right})")
+            }
+            Self::PredicateCall {
+                definition,
+                arguments,
+            } => {
+                write!(f, "(predicate-call {definition}")?;
+                for arg in arguments {
+                    write!(f, " {arg}")?;
+                }
+                f.write_str(")")
+            }
             Self::Not(p) => write!(f, "(not {p})"),
             Self::And(ps) | Self::Or(ps) => {
                 f.write_str(if matches!(self, Self::And(_)) {

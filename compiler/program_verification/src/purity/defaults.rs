@@ -213,6 +213,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::TextQuery { subject: value, .. }
         | K::IntegerRepresentation(value)
         | K::TryIntegerConvert(value)
+        | K::PrimitiveConvert(value)
         | K::ComptimeIntegerConvert(value)
         | K::SymbolName(value)
         | K::EnumName(value)
@@ -292,6 +293,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::BuildStruct(_)
         | K::BuildNewtype(_)
         | K::BuildEnum(_)
+        | K::PublishLocalDef { .. }
         | K::EnumStructure { .. }
         | K::ObjectQuery { .. }
         | K::ObjectEdit { .. }

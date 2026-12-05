@@ -1186,6 +1186,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             K::Not(a)
             | K::FloatNegate(a)
             | K::TryIntegerConvert(a)
+            | K::PrimitiveConvert(a)
             | K::IntegerRepresentation(a)
             | K::TakeBits(a)
             | K::BitSlice { value: a, .. }

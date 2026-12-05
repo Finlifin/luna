@@ -1278,7 +1278,9 @@ fn source_package_metadata_reports_unknown_alias_and_missing_input() {
         let error = luna::invocation::invoke(&package, "run", luna::cli::DEFAULT_COMPTIME_FUEL)
             .unwrap_err();
         assert!(
-            error.to_string().contains("BuildMetadataUnavailable"),
+            error
+                .to_string()
+                .contains("build metadata for dependency alias"),
             "{error}"
         );
     }

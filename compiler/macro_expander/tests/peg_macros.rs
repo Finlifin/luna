@@ -326,7 +326,7 @@ fn define_macro2_static_validator_rejects_invalid_and_left_recursive_grammars() 
             MacroErrorKind::PegGrammarError,
             "case #{idx} wrong kind: {err}"
         );
-        assert_eq!(err.kind.error_code(), 4013);
+        assert_eq!(err.kind.error_code(), 3013);
     }
 
     // Without `@use meta.macros.*`
@@ -342,7 +342,7 @@ fn define_macro2_static_validator_rejects_invalid_and_left_recursive_grammars() 
     )
     .unwrap_err();
     assert_eq!(err_delim.kind, MacroErrorKind::DelimiterMismatch);
-    assert_eq!(err_delim.kind.error_code(), 4011);
+    assert_eq!(err_delim.kind.error_code(), 3011);
 
     // Guarded recursion (`"(" ~ Entry ~ ")"` and `"+"+ ~ Entry`) MUST be allowed!
     assert!(
@@ -558,19 +558,19 @@ fn mode2_enforces_delimiters_trailing_tokens_depth_steps_and_memo_budgets() {
     let mut b = MacroBudget::default();
     let err_delim = expand_with_ctx("@scripts.dsl(set x = 1;)", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_delim.kind, MacroErrorKind::DelimiterMismatch);
-    assert_eq!(err_delim.kind.error_code(), 4011);
+    assert_eq!(err_delim.kind.error_code(), 3011);
 
     let err_unterm = expand_with_ctx("@scripts.dsl { set x = 1;", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_unterm.kind, MacroErrorKind::UnterminatedMacroInput);
 
     let err_nomatch = expand_with_ctx("@scripts.dsl { inc x; }", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_nomatch.kind, MacroErrorKind::PegInputParseError);
-    assert_eq!(err_nomatch.kind.error_code(), 4014);
+    assert_eq!(err_nomatch.kind.error_code(), 3014);
 
     let err_trailing =
         expand_with_ctx("@scripts.dsl { set x = 1; extra }", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_trailing.kind, MacroErrorKind::PegInputParseError);
-    assert_eq!(err_trailing.kind.error_code(), 4014);
+    assert_eq!(err_trailing.kind.error_code(), 3014);
 
     let mut memo_budget = MacroBudget {
         max_memo_entries: 1,
@@ -579,7 +579,7 @@ fn mode2_enforces_delimiters_trailing_tokens_depth_steps_and_memo_budgets() {
     let err_memo =
         expand_with_ctx("@scripts.dsl { set x = 1; }", &mut ctx, &mut memo_budget).unwrap_err();
     assert_eq!(err_memo.kind, MacroErrorKind::BudgetExhausted);
-    assert_eq!(err_memo.kind.error_code(), 4006);
+    assert_eq!(err_memo.kind.error_code(), 3006);
 
     let mut step_budget = MacroBudget {
         max_steps: 2,

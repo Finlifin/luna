@@ -15906,7 +15906,9 @@ fn conditional_scalar_writers_and_default_factories_preserve_loop_footprints() {
             assert!(executed.is_ok(), "{body}: {executed:?}");
         } else {
             assert!(
-                executed.unwrap_err().contains("ProgramContractRejected"),
+                executed
+                    .unwrap_err()
+                    .contains("program contract assertion failed"),
                 "{body}: expected a failing runtime check"
             );
         }
@@ -16001,7 +16003,10 @@ fn conditional_loop_dependencies_exclude_unrelated_sibling_fields() {
                 assert!(executed.is_ok(), "{body}: {executed:?}");
             } else {
                 let error = executed.unwrap_err();
-                assert!(error.contains("ProgramContractRejected"), "{body}: {error}");
+                assert!(
+                    error.contains("program contract assertion failed"),
+                    "{body}: {error}"
+                );
             }
         }
     }
@@ -16075,7 +16080,10 @@ fn tuple_pointer_slots_cross_calls_without_losing_snapshot_or_write_identity() {
                     assert!(result.is_ok(), "{result:?}");
                 } else {
                     let error = result.unwrap_err();
-                    assert!(error.contains("ProgramContractRejected"), "{error}");
+                    assert!(
+                        error.contains("program contract assertion failed"),
+                        "{error}"
+                    );
                 }
             }
         }
@@ -16142,7 +16150,10 @@ fn completed_aggregate_constants_supply_field_facts_without_sharing_mutable_stor
                 assert!(result.is_ok(), "{result:?}");
             } else {
                 let error = result.unwrap_err();
-                assert!(error.contains("ProgramContractRejected"), "{error}");
+                assert!(
+                    error.contains("program contract assertion failed"),
+                    "{error}"
+                );
             }
         }
     }

@@ -143,7 +143,7 @@ fn abstract_type_operands_still_check_unused_definitions() {
             .err()
             .expect("invalid open body accepted");
         assert!(
-            error.contains(expected) && !error.contains("AbstractValueUnresolved"),
+            error.contains(expected) && !error.contains("abstract value could not be resolved"),
             "{error}"
         );
     }

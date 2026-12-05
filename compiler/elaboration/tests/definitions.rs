@@ -148,7 +148,7 @@ fn generated_definition_attributes_cannot_bypass_semantic_admission() {
         .unwrap();
     for configuration_key in [None, Some("representation".into())] {
         let expected = if configuration_key.is_none() {
-            "type mismatch: expected (primitive Object), found (primitive bool)"
+            "type mismatch: expected `Object`, found `bool`"
         } else {
             "elaboration is not implemented for definition attribute or modifier `representation`"
         };

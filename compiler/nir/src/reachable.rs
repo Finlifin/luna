@@ -612,12 +612,51 @@ impl<'a> Collector<'a> {
                 TypePredicate::IntLe(a, b) => {
                     let _ = (a, b);
                 }
-                TypePredicate::Kind(t, _) | TypePredicate::NotSized(t) => {
+                TypePredicate::Kind(t, _)
+                | TypePredicate::NotSized(t)
+                | TypePredicate::InUniverse(t, _)
+                | TypePredicate::Qualified(t, _)
+                | TypePredicate::HasSlot { subject: t, .. } => {
                     self.scan_term(t);
                 }
                 TypePredicate::HasField { subject, field } => {
                     self.scan_term(subject);
                     self.scan_term(field);
+                }
+                TypePredicate::Matches {
+                    subject, pattern, ..
+                } => {
+                    self.scan_term(subject);
+                    let mut patterns = vec![pattern];
+                    while let Some(pat) = patterns.pop() {
+                        match pat {
+                            crate::MatchPattern::Wild => {}
+                            crate::MatchPattern::Exact(term) => self.scan_term(term),
+                            crate::MatchPattern::Head(decl) => self.push_declaration(*decl),
+                            crate::MatchPattern::Tuple(items) | crate::MatchPattern::Or(items) => {
+                                patterns.extend(items.iter());
+                            }
+                        }
+                    }
+                }
+                TypePredicate::Compatible { left, right, .. }
+                | TypePredicate::Subtype {
+                    sub: left,
+                    sup: right,
+                }
+                | TypePredicate::BvUnsignedLe { left, right, .. }
+                | TypePredicate::BvSignedLe { left, right, .. } => {
+                    self.scan_term(left);
+                    self.scan_term(right);
+                }
+                TypePredicate::PredicateCall {
+                    definition,
+                    arguments,
+                } => {
+                    self.push_declaration(*definition);
+                    for a in arguments {
+                        self.scan_term(a);
+                    }
                 }
                 TypePredicate::Not(inner) => stack.push(inner),
                 TypePredicate::And(items) | TypePredicate::Or(items) => {
@@ -1325,7 +1364,11 @@ fn collect_expr_ids(expr: &Expr, out: &mut Collected) {
                 | K::PointerField { declaration, .. }
                 | K::Field { declaration, .. }
                 | K::Record { declaration, .. }
-                | K::Variant { declaration, .. } => out.decls.push(*declaration),
+                | K::Variant { declaration, .. }
+                | K::PublishLocalDef {
+                    template: declaration,
+                    ..
+                } => out.decls.push(*declaration),
                 K::NormalFormType { head, .. } => out.decls.push(*head),
                 K::ApplyNormalForm { input_ids, .. } => out.decls.extend(input_ids.iter().copied()),
                 K::TraitMethod {

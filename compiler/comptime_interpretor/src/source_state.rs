@@ -223,6 +223,7 @@ impl<'a> Interpreter<'a> {
             instances: Default::default(),
             iir_callables: Default::default(),
             functions,
+            published_functions: BTreeMap::new(),
             graph_indexes: None,
             normal_forms,
             structs,

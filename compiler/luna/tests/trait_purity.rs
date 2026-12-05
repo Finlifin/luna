@@ -248,7 +248,10 @@ fn default_behavior_selection_preserves_runtime_interface_rejection() {
     .unwrap();
     assert_eq!(changed, 1);
     let failure = luna::execution::interpret(&package, "run", 100_000).unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -283,7 +286,10 @@ fn predicate_bearing_trait_body_can_supply_finite_default_evidence() {
         .unwrap();
     keep.body.kind = nir::program::ExprKind::Literal(nir::program::Literal::Bool(false));
     let failure = luna::execution::interpret(&package, "run", 100_000).unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]

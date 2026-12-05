@@ -724,8 +724,9 @@ impl Checker<'_, '_> {
                         .map_err(|query_err| {
                             error(
                                 expr.span,
-                                format!("HandleError capability query failed: {query_err:?}"),
+                                format!("`HandleError` capability query failed: {query_err}"),
                             )
+                            .with_code(codes::EFFECT)
                         })?;
                     if matches!(
                         resolution.selection,
@@ -743,8 +744,9 @@ impl Checker<'_, '_> {
                     .map_err(|e| {
                         error(
                             expr.span,
-                            format!("HandleError capability query failed: {e:?}"),
+                            format!("`HandleError` capability query failed: {e}"),
                         )
+                        .with_code(codes::EFFECT)
                     })?;
                 if matches!(
                     resolution.selection,

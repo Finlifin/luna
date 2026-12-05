@@ -654,7 +654,7 @@ fn builtin_str_raw_aligned_skips_first_blank_line_dedents_and_keeps_closing_newl
         run_expand_builtins("const X = @builtin.str.raw_aligned {\n    { unclosed\n").unwrap_err();
     assert_eq!(err_unclosed.kind, MacroErrorKind::UnterminatedMacroInput);
 
-    // Generated token stream invoking `@builtin.str.raw_aligned` must fail with `[4015]`.
+    // Generated token stream invoking `@builtin.str.raw_aligned` must fail with `[3015]`.
     struct MockGenAligned;
     impl MacroExecutor for MockGenAligned {
         fn execute_raw_source(
@@ -742,5 +742,5 @@ fn builtin_str_raw_aligned_skips_first_blank_line_dedents_and_keeps_closing_newl
     };
     let err_gen = run_expand_with_context("@scripts.emit_aligned {}", &mut ctx).unwrap_err();
     assert_eq!(err_gen.kind, MacroErrorKind::HandlerExecutionError);
-    assert_eq!(err_gen.kind.error_code(), 4015);
+    assert_eq!(err_gen.kind.error_code(), 3015);
 }

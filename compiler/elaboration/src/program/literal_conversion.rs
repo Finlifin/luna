@@ -150,7 +150,14 @@ impl Checker<'_, '_> {
                 Budget::default(),
             )
             .map_err(|reason| {
-                error(span, format!("literal candidate lookup failed: {reason:?}"))
+                error(
+                    span,
+                    format!(
+                        "literal candidate lookup failed: {}",
+                        self.fmt_impl_error(&reason)
+                    ),
+                )
+                .with_code(codes::LITERAL)
             })?;
         if candidates.declarations().len() > 128 {
             return Err(error(
@@ -205,7 +212,8 @@ impl Checker<'_, '_> {
                     &scope,
                 )
                 .map_err(|reason| {
-                    error(span, format!("literal result inference failed: {reason:?}"))
+                    error(span, format!("literal result inference failed: {reason}"))
+                        .with_code(codes::LITERAL)
                 })?;
             // Only positive conjunctive equalities propose substitutions.
             // The complete implementation requirements are still checked by
@@ -246,8 +254,9 @@ impl Checker<'_, '_> {
                 .map_err(|reason| {
                     error(
                         span,
-                        format!("literal requirement inference failed: {reason:?}"),
+                        format!("literal requirement inference failed: {reason}"),
                     )
+                    .with_code(codes::LITERAL)
                 })?;
             if candidate.engine().has_refuted_obligation() {
                 continue;
@@ -259,10 +268,10 @@ impl Checker<'_, '_> {
                     crate::InferenceError::Unresolved(_),
                 ))) => return Ok(None),
                 Err(reason) => {
-                    return Err(error(
-                        span,
-                        format!("literal result inference failed: {reason:?}"),
-                    ));
+                    return Err(
+                        error(span, format!("literal result inference failed: {reason}"))
+                            .with_code(codes::LITERAL),
+                    );
                 }
             };
             let instance = n::InterfaceInstance {

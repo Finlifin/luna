@@ -658,7 +658,7 @@ fn local_pointer_writes_update_template_domains_without_replaying_stores() {
         assert!(
             luna::execution::interpret(&package, "run", 500_000)
                 .unwrap_err()
-                .contains("Unsupported")
+                .contains("unsupported operation")
         );
         assert_eq!(
             luna::execution::interpret_with_protocols(
@@ -863,7 +863,7 @@ fn captured_trait_templates_keep_method_arguments_and_resource_observation() {
     );
     let error = luna::execution::interpret(&contracted, "run", 500_000).unwrap_err();
     assert!(
-        error.contains("precondition") || error.contains("ProgramContractRejected"),
+        error.contains("precondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
 }
@@ -903,7 +903,7 @@ fn captured_runtime_method_templates_enforce_interface_preconditions() {
     );
     let error = luna::execution::interpret(&package, "bad", 500_000).unwrap_err();
     assert!(
-        error.contains("precondition") || error.contains("ProgramContractRejected"),
+        error.contains("precondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
     // Raw NIR execution must not silently replace this identity with the
@@ -953,7 +953,7 @@ fn captured_runtime_method_templates_retain_result_postconditions() {
         nir::program::ExprKind::Literal(nir::program::Literal::Bool(false));
     let error = luna::execution::interpret(&package, "run", 500_000).unwrap_err();
     assert!(
-        error.contains("postcondition") || error.contains("ProgramContractRejected"),
+        error.contains("postcondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
 }
@@ -988,7 +988,7 @@ fn captured_runtime_method_templates_snapshot_entry_values_before_mutation() {
     implementation.body.kind = nir::program::ExprKind::Literal(nir::program::Literal::Bool(false));
     let error = luna::execution::interpret(&package, "run", 500_000).unwrap_err();
     assert!(
-        error.contains("postcondition") || error.contains("ProgramContractRejected"),
+        error.contains("postcondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
 }
@@ -1012,7 +1012,7 @@ fn comptime_factories_transport_contracted_runtime_method_templates() {
     );
     let error = luna::execution::interpret(&package, "bad", 500_000).unwrap_err();
     assert!(
-        error.contains("precondition") || error.contains("ProgramContractRejected"),
+        error.contains("precondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
     let value = luna::invocation::invoke(&package, "make", 500_000).unwrap();
@@ -1044,7 +1044,7 @@ fn computed_method_templates_keep_selected_interface_domains() {
     );
     let error = luna::execution::interpret(&package, "bad", 500_000).unwrap_err();
     assert!(
-        error.contains("precondition") || error.contains("ProgramContractRejected"),
+        error.contains("precondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
     let error = support::compile_with_protocols(
@@ -1079,7 +1079,7 @@ fn captured_named_templates_preserve_selected_preconditions_and_entry_snapshots(
     );
     let error = luna::execution::interpret(&package, "bad", 500_000).unwrap_err();
     assert!(
-        error.contains("precondition") || error.contains("ProgramContractRejected"),
+        error.contains("precondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
     let mut broken = package.clone();
@@ -1092,7 +1092,7 @@ fn captured_named_templates_preserve_selected_preconditions_and_entry_snapshots(
         .kind = nir::program::ExprKind::Literal(nir::program::Literal::Bool(false));
     let error = luna::execution::interpret(&broken, "run", 500_000).unwrap_err();
     assert!(
-        error.contains("postcondition") || error.contains("ProgramContractRejected"),
+        error.contains("postcondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
 }
@@ -1117,7 +1117,7 @@ fn comptime_factories_transport_contracted_named_templates() {
     );
     let error = luna::execution::interpret(&package, "bad", 500_000).unwrap_err();
     assert!(
-        error.contains("precondition") || error.contains("ProgramContractRejected"),
+        error.contains("precondition") || error.contains("program contract assertion failed"),
         "{error}"
     );
     assert_eq!(
@@ -1259,7 +1259,10 @@ fn residual_template_preconditions_require_explicit_assumptions() {
                 500_000,
             )
             .unwrap_err();
-            assert!(error.contains("ProgramContractRejected"), "{error}");
+            assert!(
+                error.contains("program contract assertion failed"),
+                "{error}"
+            );
         } else {
             let error = result.unwrap_err();
             assert!(

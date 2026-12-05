@@ -84,16 +84,18 @@ fn helper_double_move() -> bool {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("move-error"),
-        "expected move-error keyword in stderr:\n{stderr}"
+        stderr.contains("[E710"),
+        "expected move error code [E710x] in stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("double_move.fl:12:"),
         "expected user file:line:col pointing to line 12 in stderr:\n{stderr}"
     );
     assert!(
-        !stderr.contains("(source (source "),
-        "did not expect raw unmapped byte-offset tuple in stderr:\n{stderr}"
+        !stderr.contains("(source (source ")
+            && !stderr.contains("(owned-place ")
+            && !stderr.contains("luna: error:"),
+        "did not expect raw internal S-expression or duplicate wrapper in stderr:\n{stderr}"
     );
 }
 
@@ -127,8 +129,10 @@ fn main() -> bool {
         "expected luna check to reject use-after-move in non-main helper"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("move-error"), "{stderr}");
+    assert!(stderr.contains("[E710"), "{stderr}");
     assert!(stderr.contains("use_after_move.fl:12:"), "{stderr}");
+    assert!(!stderr.contains("(owned-place "), "{stderr}");
+    assert!(!stderr.contains("luna: error:"), "{stderr}");
 
     let moved_var_read = "\
 struct Handle {
@@ -152,8 +156,9 @@ fn read_moved_var() -> bool {
         "expected luna check to reject read after move from var"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("move-error"), "{stderr}");
+    assert!(stderr.contains("[E710"), "{stderr}");
     assert!(stderr.contains("moved_var.fl:12:"), "{stderr}");
+    assert!(!stderr.contains("luna: error:"), "{stderr}");
 
     let help_out = sandbox.run(&["check", "--help"]);
     assert!(help_out.status.success());
@@ -182,7 +187,7 @@ fn add_unproven(a: U, b: U) -> U {
         "expected luna check to reject unproven u8 overflow"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("flow-error"), "{stderr}");
+    assert!(stderr.contains("[E7001]"), "{stderr}");
     assert!(
         stderr.contains("overflow.fl:4:"),
         "expected overflow.fl:4:<col> in stderr:\n{stderr}"
@@ -192,8 +197,8 @@ fn add_unproven(a: U, b: U) -> U {
         "expected source snippet `a + b` in stderr:\n{stderr}"
     );
     assert!(
-        !stderr.contains("(source "),
-        "did not expect raw byte-offset S-expression in stderr:\n{stderr}"
+        !stderr.contains("(source ") && !stderr.contains("luna: error:"),
+        "did not expect raw byte-offset S-expression or duplicate wrapper in stderr:\n{stderr}"
     );
 }
 
@@ -213,7 +218,7 @@ fn add_unproven(a: u8, b: u8) -> u8 {
         "expected luna check --sysroot to reject unproven u8 overflow"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("flow-error"), "{stderr}");
+    assert!(stderr.contains("[E7001]"), "{stderr}");
     assert!(
         stderr.contains("sys_overflow.fl:2:"),
         "expected sys_overflow.fl:2:<col> in stderr:\n{stderr}"
@@ -223,8 +228,8 @@ fn add_unproven(a: u8, b: u8) -> u8 {
         "expected source snippet `a + b` in stderr:\n{stderr}"
     );
     assert!(
-        !stderr.contains("(source "),
-        "did not expect raw byte-offset S-expression in stderr:\n{stderr}"
+        !stderr.contains("(source ") && !stderr.contains("luna: error:"),
+        "did not expect raw byte-offset S-expression or duplicate wrapper in stderr:\n{stderr}"
     );
 }
 
@@ -291,11 +296,12 @@ fn mismatch(x: U) -> B {
     let out = sandbox.run(&["check", "bad_type.fl"]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("elaboration failed"), "{stderr}");
+    assert!(stderr.contains("[E6001]"), "{stderr}");
     assert!(
         stderr.contains("bad_type.fl:5:"),
         "expected bad_type.fl:5:<col> in stderr:\n{stderr}"
     );
+    assert!(!stderr.contains("luna: error:"), "{stderr}");
 
     sandbox.write(
         "pkg_overflow.fl",
@@ -319,14 +325,11 @@ fn f(x: U, y: U) -> U {
     ]);
     assert!(!pkg_out.status.success());
     let pkg_stderr = String::from_utf8_lossy(&pkg_out.stderr);
-    assert!(
-        pkg_stderr.contains("multi-package elaboration failed"),
-        "{pkg_stderr}"
-    );
-    assert!(pkg_stderr.contains("flow-error"), "{pkg_stderr}");
+    assert!(pkg_stderr.contains("[E7001]"), "{pkg_stderr}");
     assert!(
         pkg_stderr.contains("pkg_overflow.fl:3:"),
         "expected pkg_overflow.fl:3:<col> in stderr:\n{pkg_stderr}"
     );
     assert!(pkg_stderr.contains("x + y"), "{pkg_stderr}");
+    assert!(!pkg_stderr.contains("luna: error:"), "{pkg_stderr}");
 }

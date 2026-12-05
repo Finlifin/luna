@@ -265,13 +265,54 @@ impl Checker<'_, '_> {
                         return true;
                     }
                 }
-                n::TypePredicate::Kind(term, _) | n::TypePredicate::NotSized(term) => {
+                n::TypePredicate::Kind(term, _)
+                | n::TypePredicate::NotSized(term)
+                | n::TypePredicate::InUniverse(term, _)
+                | n::TypePredicate::Qualified(term, _)
+                | n::TypePredicate::HasSlot { subject: term, .. } => {
                     if term_is_open(term) {
                         return true;
                     }
                 }
                 n::TypePredicate::HasField { subject, field } => {
                     if term_is_open(subject) || term_is_open(field) {
+                        return true;
+                    }
+                }
+                n::TypePredicate::Matches {
+                    subject, pattern, ..
+                } => {
+                    if term_is_open(subject) {
+                        return true;
+                    }
+                    let mut pat_stack = vec![pattern];
+                    while let Some(pat) = pat_stack.pop() {
+                        match pat {
+                            nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => {}
+                            nir::MatchPattern::Exact(term) => {
+                                if term_is_open(term) {
+                                    return true;
+                                }
+                            }
+                            nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                                pat_stack.extend(items.iter());
+                            }
+                        }
+                    }
+                }
+                n::TypePredicate::Compatible { left, right, .. }
+                | n::TypePredicate::Subtype {
+                    sub: left,
+                    sup: right,
+                }
+                | n::TypePredicate::BvUnsignedLe { left, right, .. }
+                | n::TypePredicate::BvSignedLe { left, right, .. } => {
+                    if term_is_open(left) || term_is_open(right) {
+                        return true;
+                    }
+                }
+                n::TypePredicate::PredicateCall { arguments, .. } => {
+                    if arguments.iter().any(term_is_open) {
                         return true;
                     }
                 }

@@ -15,6 +15,7 @@ pub(super) enum Plan {
     ComptimeIntegerConvert,
     IntegerRepresentation,
     TryIntegerConvert,
+    PrimitiveConvert,
     Integer(Option<IntegerOp>),
     Machine {
         signed: bool,
@@ -70,6 +71,23 @@ impl Interpreter<'_> {
                     return Err(invalid());
                 }
                 Ok(Plan::TryIntegerConvert)
+            }
+            ScalarKind::PrimitiveConvert => {
+                if matches!(scalar.result, Term::Primitive(Primitive::Integer))
+                    && !self.comptime_only
+                {
+                    return Err(self.failure(ErrorKind::PhaseMismatch, Some(source)));
+                }
+                if scalar.right.is_some()
+                    || !nir::program::primitive_convert_valid(
+                        scalar.left,
+                        scalar.result,
+                        self.target,
+                    )
+                {
+                    return Err(invalid());
+                }
+                Ok(Plan::PrimitiveConvert)
             }
 
             ScalarKind::Float(op) => {
@@ -182,6 +200,7 @@ impl Interpreter<'_> {
                 | Plan::ComptimeIntegerConvert
                 | Plan::IntegerRepresentation
                 | Plan::TryIntegerConvert
+                | Plan::PrimitiveConvert
         ) {
             return Ok(());
         }
@@ -195,7 +214,8 @@ impl Interpreter<'_> {
             Plan::Compare(_)
             | Plan::ComptimeIntegerConvert
             | Plan::IntegerRepresentation
-            | Plan::TryIntegerConvert => {
+            | Plan::TryIntegerConvert
+            | Plan::PrimitiveConvert => {
                 unreachable!()
             }
         };
@@ -218,6 +238,7 @@ impl Interpreter<'_> {
             Plan::ComptimeIntegerConvert => self.convert_comptime_integer(scalar, a, source),
             Plan::IntegerRepresentation => self.read_integer_representation(scalar, a, source),
             Plan::TryIntegerConvert => self.try_convert_integer(scalar, a, source),
+            Plan::PrimitiveConvert => self.convert_primitive(scalar, a, source),
             Plan::Float(op) => self.float_values(scalar, op, a, b, source),
             Plan::Integer(op) => {
                 let Value::Integer(left) = a else {

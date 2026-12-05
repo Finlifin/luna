@@ -910,8 +910,10 @@ impl<'a> Contracts<'a> {
                 return Ok(entry);
             }
         }
+        let names = crate::IirSurfaceNames(self.graph);
         Err(format!(
-            "IIR effect operation contract missing: {operation}"
+            "IIR effect operation contract missing: {}",
+            crate::fmt_operation(operation, &names)
         ))
     }
 

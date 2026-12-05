@@ -252,6 +252,7 @@ impl<'world> Interpreter<'world> {
             || self.newtypes.contains_key(&id)
             || self.normal_forms.contains_key(&id)
             || self.functions.method_slot(&id).is_some()
+            || self.published_functions.contains_key(&id)
             || self.alias_contracts.contains_key(&id)
             || self.effect_declarations.contains_key(&id)
             || self.declaration_parameter_domains.contains_key(&id)

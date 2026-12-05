@@ -630,6 +630,13 @@ fn walk_mut(
                     K::EffectRequest { arguments, .. } => {
                         extend!(work, fuel, arguments.iter_mut().map(Node::Expr))
                     }
+                    K::PublishLocalDef { captures, .. } => {
+                        extend!(
+                            work,
+                            fuel,
+                            captures.iter_mut().map(|(_, value)| Node::Expr(value))
+                        )
+                    }
                     K::Closure { captures, body, .. } => {
                         work::charge_entries(fuel, captures.len())?;
                         if scope == MutableScope::Complete {
@@ -804,6 +811,7 @@ fn walk_mut(
                     | K::TextQuery { subject: value, .. }
                     | K::IntegerRepresentation(value)
                     | K::TryIntegerConvert(value)
+                    | K::PrimitiveConvert(value)
                     | K::ComptimeIntegerConvert(value)
                     | K::SymbolName(value)
                     | K::EnumName(value)

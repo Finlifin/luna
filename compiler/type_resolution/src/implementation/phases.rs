@@ -74,10 +74,46 @@ fn predicate_scope(predicate: &TypePredicate) -> Result<(), nir::TypeError> {
             left.check_scope(&[])?;
             right.check_scope(&[])
         }
-        TypePredicate::Kind(ty, _) | TypePredicate::NotSized(ty) => ty.check_scope(&[]),
+        TypePredicate::Kind(ty, _)
+        | TypePredicate::NotSized(ty)
+        | TypePredicate::InUniverse(ty, _)
+        | TypePredicate::Qualified(ty, _)
+        | TypePredicate::HasSlot { subject: ty, .. } => ty.check_scope(&[]),
         TypePredicate::HasField { subject, field } => {
             subject.check_scope(&[])?;
             field.check_scope(&[])
+        }
+        TypePredicate::Matches {
+            subject, pattern, ..
+        } => {
+            subject.check_scope(&[])?;
+            let mut stack = vec![pattern];
+            while let Some(pat) = stack.pop() {
+                match pat {
+                    nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => {}
+                    nir::MatchPattern::Exact(t) => t.check_scope(&[])?,
+                    nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                        stack.extend(items);
+                    }
+                }
+            }
+            Ok(())
+        }
+        TypePredicate::Compatible { left, right, .. }
+        | TypePredicate::BvUnsignedLe { left, right, .. }
+        | TypePredicate::BvSignedLe { left, right, .. } => {
+            left.check_scope(&[])?;
+            right.check_scope(&[])
+        }
+        TypePredicate::Subtype { sub, sup } => {
+            sub.check_scope(&[])?;
+            sup.check_scope(&[])
+        }
+        TypePredicate::PredicateCall { arguments, .. } => {
+            for argument in arguments {
+                argument.check_scope(&[])?;
+            }
+            Ok(())
         }
         TypePredicate::Not(inner) => predicate_scope(inner),
         TypePredicate::And(parts) | TypePredicate::Or(parts) => {

@@ -2105,6 +2105,7 @@ impl Emitter<'_> {
             | K::TypeHasField { .. }
             | K::IntegerRepresentation(_)
             | K::TryIntegerConvert(_)
+            | K::PrimitiveConvert(_)
             | K::TakeBits(_)
             | K::BitEqual(..)
             | K::BitConcat(..)
@@ -3582,6 +3583,17 @@ impl Emitter<'_> {
                     self.emit_try_integer_convert(&value, &expr.ty)
                 }
             }
+            K::PrimitiveConvert(e) => {
+                if !nir::program::primitive_convert_valid(&e.ty, &expr.ty, self.graph.target) {
+                    return Err("host primitive convert domain mismatch".into());
+                }
+                let value = self.expr(e, depth)?;
+                if self.terminated {
+                    Ok(Value::unit())
+                } else {
+                    self.emit_primitive_convert(&value, &e.ty, &expr.ty)
+                }
+            }
             K::TakeBits(e) => {
                 if let Some(value) = self.try_lower_bitvec_expr(expr, depth)? {
                     return Ok(value);
@@ -3719,6 +3731,69 @@ impl Emitter<'_> {
             "host LLVM lowering is not implemented at {}..{} for {}",
             expr.source.start, expr.source.end, expr.kind
         ))
+    }
+
+    fn emit_primitive_convert(
+        &mut self,
+        value: &Value,
+        src_ty: &Term,
+        dst_ty: &Term,
+    ) -> Result<Value, String> {
+        if src_ty == dst_ty {
+            return Ok(value.clone());
+        }
+        let dst = repr(self.graph, dst_ty, self.checked)?;
+        if value.ty == dst {
+            return Ok(Value {
+                ty: dst,
+                text: value.text.clone(),
+            });
+        }
+        match (&value.ty, &dst) {
+            (Ty::Bool, Ty::Int(_, _)) => Ok(self.instruction(
+                dst.clone(),
+                format!("zext i1 {} to {}", value.text, dst.llvm()),
+            )),
+            (Ty::Int(src_bits, src_signed), Ty::Int(dst_bits, _)) => {
+                if src_bits == dst_bits {
+                    Ok(Value {
+                        ty: dst,
+                        text: value.text.clone(),
+                    })
+                } else if src_bits < dst_bits {
+                    let op = if *src_signed { "sext" } else { "zext" };
+                    Ok(self.instruction(
+                        dst.clone(),
+                        format!("{op} {} {} to {}", value.ty.llvm(), value.text, dst.llvm()),
+                    ))
+                } else {
+                    Err("host primitive convert cannot narrow integer width".into())
+                }
+            }
+            (Ty::BFloat16, Ty::Float32) => Ok(self.widen_bfloat(value)),
+            (Ty::BFloat16, Ty::Float64) => {
+                let f32_val = self.widen_bfloat(value);
+                Ok(self.instruction(
+                    Ty::Float64,
+                    format!("fpext float {} to double", f32_val.text),
+                ))
+            }
+            (Ty::Float16, Ty::Float32 | Ty::Float64) | (Ty::Float32, Ty::Float64) => Ok(self
+                .instruction(
+                    dst.clone(),
+                    format!("fpext {} {} to {}", value.ty.llvm(), value.text, dst.llvm()),
+                )),
+            (Ty::Int(_, src_signed), Ty::Float32 | Ty::Float64) => {
+                let op = if *src_signed { "sitofp" } else { "uitofp" };
+                Ok(self.instruction(
+                    dst.clone(),
+                    format!("{op} {} {} to {}", value.ty.llvm(), value.text, dst.llvm()),
+                ))
+            }
+            _ => Err(format!(
+                "host primitive convert unsupported from {src_ty} to {dst_ty}"
+            )),
+        }
     }
 
     fn emit_try_integer_convert(

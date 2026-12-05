@@ -764,34 +764,36 @@ impl Checker<'_, '_> {
                         .map(|encoding| (encoding.bits, encoding.symbols))
                         .unwrap_or_default();
                     let parameter_types = self.nominal_parameter_types(owner, span)?;
-                    self.enums.insert(
-                        declaration(self.package, &self.package_identities, owner),
-                        n::Enum {
-                            is_intrinsic: def.is_intrinsic || self.intrinsic_enums.contains(&owner),
-                            parameter_types,
-                            capabilities: self
-                                .capabilities
-                                .get(&owner)
-                                .cloned()
-                                .unwrap_or_default(),
-                            requirements: self
-                                .requirements
-                                .get(&owner)
-                                .cloned()
-                                .unwrap_or_default(),
-                            type_parameters: self.type_parameters[&owner]
-                                .iter()
-                                .copied()
-                                .chain(self.nominal_captures(owner, span)?)
-                                .collect(),
-                            declaration: declaration(self.package, &self.package_identities, owner),
-                            name: item.ident.name.to_string(),
-                            variants,
-                            groups,
-                            encoding,
-                            symbol_encoding,
-                        },
-                    );
+                    let enum_decl_id = declaration(self.package, &self.package_identities, owner);
+                    let enum_def = n::Enum {
+                        is_intrinsic: def.is_intrinsic || self.intrinsic_enums.contains(&owner),
+                        parameter_types,
+                        capabilities: self.capabilities.get(&owner).cloned().unwrap_or_default(),
+                        requirements: self.requirements.get(&owner).cloned().unwrap_or_default(),
+                        type_parameters: self.type_parameters[&owner]
+                            .iter()
+                            .copied()
+                            .chain(self.nominal_captures(owner, span)?)
+                            .collect(),
+                        declaration: enum_decl_id,
+                        name: item.ident.name.to_string(),
+                        variants,
+                        groups,
+                        encoding,
+                        symbol_encoding,
+                    };
+                    if let Ok(binders) = enum_def.parameter_binders() {
+                        let variant_names: Vec<String> =
+                            enum_def.variants.iter().map(|v| v.name.clone()).collect();
+                        self.declared_theory.admit_enum_variants(
+                            enum_decl_id,
+                            binders.clone(),
+                            variant_names.clone(),
+                        );
+                        self.context
+                            .admit_enum_variants(enum_decl_id, binders, variant_names);
+                    }
+                    self.enums.insert(enum_decl_id, enum_def);
                     self.enum_sources
                         .insert(id, leaves.into_iter().map(|(variant, _)| variant).collect());
                     self.reflection_spans.enums.insert(
@@ -825,35 +827,37 @@ impl Checker<'_, '_> {
                         .struct_fields
                         .insert(decl_id, field_spans);
                     let parameter_types = self.nominal_parameter_types(owner, span)?;
-                    self.structs.insert(
-                        declaration(self.package, &self.package_identities, owner),
-                        n::Struct {
-                            parameter_types,
-                            capabilities: self
-                                .capabilities
-                                .get(&owner)
-                                .cloned()
-                                .unwrap_or_default(),
-                            requirements: self
-                                .requirements
-                                .get(&owner)
-                                .cloned()
-                                .unwrap_or_default(),
-                            type_parameters: self.type_parameters[&owner]
-                                .iter()
-                                .copied()
-                                .chain(self.nominal_captures(owner, span)?)
-                                .collect(),
-                            declaration: declaration(self.package, &self.package_identities, owner),
-                            name: item.ident.name.as_str().into(),
-                            fields,
-                            packed: self
-                                .packed_structs
-                                .get(&owner)
-                                .copied()
-                                .unwrap_or(n::PackedMode::None),
-                        },
-                    );
+                    let struct_def = n::Struct {
+                        parameter_types,
+                        capabilities: self.capabilities.get(&owner).cloned().unwrap_or_default(),
+                        requirements: self.requirements.get(&owner).cloned().unwrap_or_default(),
+                        type_parameters: self.type_parameters[&owner]
+                            .iter()
+                            .copied()
+                            .chain(self.nominal_captures(owner, span)?)
+                            .collect(),
+                        declaration: decl_id,
+                        name: item.ident.name.as_str().into(),
+                        fields,
+                        packed: self
+                            .packed_structs
+                            .get(&owner)
+                            .copied()
+                            .unwrap_or(n::PackedMode::None),
+                    };
+                    if let Ok(binders) = struct_def.parameter_binders() {
+                        self.declared_theory.admit_struct_fields(
+                            decl_id,
+                            binders.clone(),
+                            struct_def.fields.clone(),
+                        );
+                        self.context.admit_struct_fields(
+                            decl_id,
+                            binders,
+                            struct_def.fields.clone(),
+                        );
+                    }
+                    self.structs.insert(decl_id, struct_def);
                 }
                 _ => return Err(error(span, "declaration is not a struct or enum")),
             }

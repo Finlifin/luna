@@ -2098,6 +2098,20 @@ impl<'a> PhaseContext<'a> {
                         K::ConstructStruct { fields: value } | K::EnumVariantIndex(value) => {
                             work.push(Work::Expr(value, false, ct), inspection_fuel)?;
                         }
+                        K::PublishLocalDef { captures, .. } => {
+                            if !ct {
+                                return Err(fail(
+                                    expr.source,
+                                    "local declaration publication is unavailable in runtime execution",
+                                ));
+                            }
+                            work.extend(
+                                captures
+                                    .iter()
+                                    .map(|(_, value)| Work::Expr(value, false, true)),
+                                inspection_fuel,
+                            )?;
+                        }
                         K::AddressOf(value)
                         | K::ConstAddress { value, .. }
                         | K::ReadPointer(value)
@@ -2157,6 +2171,16 @@ impl<'a> PhaseContext<'a> {
                                 return Err(fail(
                                     expr.source,
                                     "try integer conversion domain mismatch",
+                                ));
+                            }
+                            work.push(Work::Expr(value, false, ct), inspection_fuel)?;
+                        }
+                        K::PrimitiveConvert(value) => {
+                            if matches!(expr.ty, Term::Primitive(crate::Primitive::Integer)) && !ct
+                            {
+                                return Err(fail(
+                                    expr.source,
+                                    "conversion to comptime Integer is unavailable in runtime execution",
                                 ));
                             }
                             work.push(Work::Expr(value, false, ct), inspection_fuel)?;
@@ -2839,5 +2863,104 @@ mod higher_order_nf_tests {
         Inspection::new(&package)
             .check_package(&mut 10_000)
             .unwrap();
+    }
+
+    #[test]
+    fn publish_local_def_is_comptime_only() {
+        let template_decl = DeclarationId {
+            package: 1,
+            local: 50,
+        };
+        let fn_decl = DeclarationId {
+            package: 1,
+            local: 51,
+        };
+        let param_binding = LocalId {
+            owner: 51,
+            index: 0,
+        };
+        let capture_slot = LocalId {
+            owner: 50,
+            index: 0,
+        };
+        let make_package = |phase: Phase| {
+            let result_ty = if phase == Phase::Comptime {
+                Term::Primitive(Primitive::Type)
+            } else {
+                Term::Primitive(Primitive::Void)
+            };
+            let sig = Term::Function {
+                parameters: vec![Parameter {
+                    sort: if phase == Phase::Comptime {
+                        Sort::ComptimeValue
+                    } else {
+                        Sort::Runtime
+                    },
+                    ty: Term::Primitive(Primitive::U32),
+                }],
+                result: Box::new(result_ty.clone()),
+            };
+            let signature = if phase == Phase::Comptime {
+                Term::ComptimeFunction(Box::new(sig))
+            } else {
+                sig
+            };
+            Package {
+                functions: vec![Function {
+                    interface: FunctionDeclaration {
+                        source: SourceRange { start: 1, end: 20 },
+                        declaration: fn_decl,
+                        name: "make_local".to_string(),
+                        phase,
+                        inline: false,
+                        pure: true,
+                        is_unsafe: false,
+                        signature,
+                        parameters: vec![param_binding],
+                        env_parameters: vec![],
+                        type_parameters: vec![],
+                        defaults: vec![],
+                        preconditions: vec![],
+                        postconditions: vec![],
+                        result_binding: None,
+                        result_type_binder: None,
+                        result_guarantees: vec![],
+                        entry_snapshots: vec![],
+                        requirements: vec![],
+                        capabilities: vec![],
+                    },
+                    body: Expr {
+                        source: SourceRange { start: 5, end: 18 },
+                        ty: result_ty,
+                        kind: K::PublishLocalDef {
+                            template: template_decl,
+                            captures: vec![(
+                                capture_slot,
+                                Expr {
+                                    source: SourceRange { start: 10, end: 14 },
+                                    ty: Term::Primitive(Primitive::U32),
+                                    kind: K::Local(param_binding),
+                                },
+                            )],
+                        },
+                    },
+                    runtime_deliveries: Default::default(),
+                }],
+                ..Default::default()
+            }
+        };
+
+        let ct_pkg = make_package(Phase::Comptime);
+        Inspection::new(&ct_pkg).check_package(&mut 10_000).unwrap();
+
+        let rt_pkg = make_package(Phase::Runtime);
+        let err = Inspection::new(&rt_pkg)
+            .check_package(&mut 10_000)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("local declaration publication is unavailable in runtime execution"),
+            "unexpected phase error: {err}"
+        );
     }
 }

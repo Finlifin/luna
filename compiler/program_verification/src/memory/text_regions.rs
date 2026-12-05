@@ -3264,6 +3264,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             | K::TakeBits(value)
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::TypeKind { operand: value, .. }
             | K::TypeNotSized { operand: value }

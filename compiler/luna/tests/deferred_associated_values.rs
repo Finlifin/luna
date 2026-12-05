@@ -463,7 +463,10 @@ fn associated_type_invocation_failure_at_a_call_preserves_the_contract_diagnosti
         comptime fn run() -> bool { keep<false, Holder<false>>(true) }
     "#;
     let error = support::compile_with_protocols(source, &Default::default()).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -683,7 +686,7 @@ fn a_late_type_initializer_enforces_its_source_contract() {
     assert!(package.observed_associated_types.is_empty());
     let error = luna::instantiation::instantiate(&package, "no", 100_000).unwrap_err();
     assert!(
-        error.contains("ProgramContractRejected") && error.contains("(source "),
+        error.contains("program contract assertion failed") && error.contains("(source "),
         "{error}"
     );
     let graph = luna::instantiation::instantiate(&package, "yes", 100_000).unwrap();

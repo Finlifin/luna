@@ -135,6 +135,11 @@ pub enum Op {
         value: Register,
         build: Arc<definitions::Build>,
     },
+    CheckPublishLocalDef(Arc<definitions::LocalDef>),
+    PublishLocalDef {
+        destination: Register,
+        local_def: Arc<definitions::LocalDef>,
+    },
     CheckObservation(Arc<observations::Observation>),
     Observe {
         destination: Register,
@@ -648,6 +653,56 @@ pub enum Error {
     UnresolvedTypeEvidence(SourceRange),
 }
 
+impl Error {
+    pub fn source(&self) -> SourceRange {
+        match *self {
+            Self::Unsupported(source)
+            | Self::Budget(source)
+            | Self::Depth(source)
+            | Self::InvalidControl(source)
+            | Self::InvalidPreparation(source)
+            | Self::UnresolvedTypeEvidence(source) => source,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(source) => {
+                write!(
+                    f,
+                    "expression is not supported by the comptime bytecode compiler at {source}"
+                )
+            }
+            Self::Budget(source) => {
+                write!(
+                    f,
+                    "comptime bytecode compilation budget exhausted at {source}"
+                )
+            }
+            Self::Depth(source) => write!(
+                f,
+                "comptime bytecode compilation nesting depth limit exceeded at {source}"
+            ),
+            Self::InvalidControl(source) => write!(
+                f,
+                "invalid control flow target during comptime bytecode compilation at {source}"
+            ),
+            Self::InvalidPreparation(source) => write!(
+                f,
+                "invalid input or type preparation during comptime bytecode compilation at {source}"
+            ),
+            Self::UnresolvedTypeEvidence(source) => write!(
+                f,
+                "unresolved definition-checking type evidence reached executable comptime pattern lowering at {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "(engine-code (registers {}) (locals", self.registers)?;
@@ -782,6 +837,13 @@ impl fmt::Display for Program {
                     value,
                     build,
                 } => write!(f, "(build-definition %{destination} %{value} {build})")?,
+                Op::CheckPublishLocalDef(local_def) => {
+                    write!(f, "(check-publish-local-def {local_def})")?
+                }
+                Op::PublishLocalDef {
+                    destination,
+                    local_def,
+                } => write!(f, "(publish-local-def %{destination} {local_def})")?,
                 Op::PrepareNewtypeConversion {
                     identity,
                     input,
@@ -1700,6 +1762,7 @@ fn compile_root<'a>(
                     K::ComptimeIntegerConvert(_)
                     | K::IntegerRepresentation(_)
                     | K::TryIntegerConvert(_)
+                    | K::PrimitiveConvert(_)
                     | K::IntegerBinary { .. }
                     | K::IntegerNegate(_)
                     | K::FloatNegate(_)
@@ -1878,6 +1941,33 @@ fn compile_root<'a>(
                         );
                         work.push(Work::Expression(request, value));
                         emit(&mut work, Op::CheckDefinitionBuild(build));
+                    }
+                    K::PublishLocalDef { template, captures } => {
+                        *fuel = fuel
+                            .checked_sub(captures.len())
+                            .ok_or(Error::Budget(source))?;
+                        let capture_regs: Vec<(LocalId, Register)> = captures
+                            .iter()
+                            .map(|(local, _)| (*local, fresh()))
+                            .collect();
+                        let local_def = Arc::new(definitions::LocalDef {
+                            template: *template,
+                            captures: capture_regs.clone(),
+                            output: copy_term(&expr.ty, fuel, source)?,
+                        });
+                        emit(
+                            &mut work,
+                            Op::PublishLocalDef {
+                                destination: dst,
+                                local_def: local_def.clone(),
+                            },
+                        );
+                        for ((_, capture_expr), (_, reg)) in
+                            captures.iter().zip(capture_regs.iter()).rev()
+                        {
+                            work.push(Work::Expression(capture_expr, *reg));
+                        }
+                        emit(&mut work, Op::CheckPublishLocalDef(local_def));
                     }
                     K::EnumName(_)
                     | K::SymbolName(_)
@@ -3799,4 +3889,98 @@ fn copy_term(ty: &Term, fuel: &mut usize, source: SourceRange) -> Result<Term, E
     nir::copy_budget::charge_type_substitution(ty, &[], &[], fuel)
         .map_err(|error| copy_error(error, source))?;
     Ok(ty.clone())
+}
+
+#[cfg(test)]
+mod error_display_tests {
+    use super::*;
+    use nir::{DeclarationId, program::Literal};
+
+    #[test]
+    fn comptime_compiler_errors_display_human_readable_messages() {
+        let src = SourceRange { start: 1, end: 5 };
+        let gen_src = SourceRange::generated(2);
+        assert!(
+            Error::Unsupported(src)
+                .to_string()
+                .contains("not supported")
+        );
+        assert!(Error::Budget(src).to_string().contains("budget exhausted"));
+        assert!(Error::Depth(src).to_string().contains("depth limit"));
+        assert!(
+            Error::InvalidControl(src)
+                .to_string()
+                .contains("control flow")
+        );
+        assert!(
+            Error::InvalidPreparation(src)
+                .to_string()
+                .contains("preparation")
+        );
+        assert!(
+            Error::UnresolvedTypeEvidence(gen_src)
+                .to_string()
+                .contains("(generated-source 2)")
+        );
+    }
+
+    #[test]
+    fn publish_local_def_emits_check_captures_in_order_and_publish_op() {
+        let src = SourceRange { start: 10, end: 20 };
+        let template = DeclarationId {
+            package: 1,
+            local: 42,
+        };
+        let cap0 = LocalId { owner: 7, index: 0 };
+        let cap1 = LocalId { owner: 7, index: 1 };
+        let expr = Expr {
+            source: src,
+            ty: Term::Primitive(Primitive::Type),
+            kind: K::PublishLocalDef {
+                template,
+                captures: vec![
+                    (
+                        cap0,
+                        Expr {
+                            source: SourceRange { start: 11, end: 12 },
+                            ty: Term::Primitive(Primitive::Type),
+                            kind: K::TypeValue(Term::Primitive(Primitive::U32)),
+                        },
+                    ),
+                    (
+                        cap1,
+                        Expr {
+                            source: SourceRange { start: 13, end: 14 },
+                            ty: Term::Primitive(Primitive::Bool),
+                            kind: K::Literal(Literal::Bool(true)),
+                        },
+                    ),
+                ],
+            },
+        };
+        let program = compile(&expr, &mut 1000).expect("compile publish_local_def");
+        let ops = program.instructions();
+        assert_eq!(ops.len(), 5);
+        assert!(matches!(ops[0].op, Op::CheckPublishLocalDef(_)));
+        let r0 = match ops[1].op {
+            Op::Constant { destination, .. } => destination,
+            ref other => panic!("expected first capture constant, got {other:?}"),
+        };
+        let r1 = match ops[2].op {
+            Op::Constant { destination, .. } => destination,
+            ref other => panic!("expected second capture constant, got {other:?}"),
+        };
+        match &ops[3].op {
+            Op::PublishLocalDef { local_def, .. } => {
+                assert_eq!(local_def.template, template);
+                assert_eq!(local_def.captures, vec![(cap0, r0), (cap1, r1)]);
+                assert_eq!(local_def.output, Term::Primitive(Primitive::Type));
+            }
+            other => panic!("expected PublishLocalDef op, got {other:?}"),
+        }
+        assert!(matches!(ops[4].op, Op::Finish { .. }));
+        let dump = program.to_string();
+        assert!(dump.contains("(check-publish-local-def (local-def-build"));
+        assert!(dump.contains("(publish-local-def %"));
+    }
 }

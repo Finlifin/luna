@@ -48,6 +48,84 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Stable diagnostic code in `7201..=7299` for purity verification errors.
+    pub fn error_code(&self) -> u32 {
+        let m = self.message.as_str();
+        if m.contains("terminate")
+            || m.contains("recursive")
+            || m.contains("P5")
+            || m.contains("P3")
+            || m.contains("stability")
+        {
+            7201
+        } else if m.contains("effect") {
+            7202
+        } else if m.contains("purity tier") || m.contains("below required") {
+            7204
+        } else if m.contains("volatile")
+            || m.contains("mutate")
+            || m.contains("storage")
+            || m.contains("external")
+        {
+            7203
+        } else if m.contains("trap") {
+            7205
+        } else if m.contains("depth") || m.contains("budget") || m.contains("exhausted") {
+            7206
+        } else {
+            7207
+        }
+    }
+
+    /// Concise human-readable diagnostic headline.
+    pub fn headline(&self) -> String {
+        match self.error_code() {
+            7201 => "purity or termination guarantee is not satisfied".to_string(),
+            7202 => "unclosed algebraic effect is not allowed in a pure context".to_string(),
+            7203 => "side effect or external storage access is not allowed in a pure context"
+                .to_string(),
+            7204 => "callee does not satisfy the required purity tier".to_string(),
+            7205 => "operation may trap in a no-trap pure context".to_string(),
+            7206 => "purity verification limit exceeded".to_string(),
+            _ => "purity verification failed".to_string(),
+        }
+    }
+
+    /// Primary span label describing the purity violation at `self.source`.
+    pub fn primary_label(&self) -> String {
+        self.message.clone()
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn purity_error_structured_diagnostics_cover_codes_and_headlines() {
+        let cases = [
+            ("recursive calls are not guaranteed to terminate", 7201),
+            ("unclosed algebraic effects are forbidden", 7202),
+            ("volatile storage access is forbidden", 7203),
+            ("calls external function below required purity tier", 7204),
+            ("preconditions or postconditions may trap", 7205),
+            ("purity verification recursion depth exceeded", 7206),
+            ("other purity failure", 7207),
+        ];
+        for (msg, expected_code) in cases {
+            let err = Error {
+                source: n::SourceRange { start: 0, end: 4 },
+                message: msg.into(),
+            };
+            assert_eq!(err.error_code(), expected_code);
+            assert!((7201..=7299).contains(&err.error_code()));
+            assert!(!err.headline().is_empty());
+            assert_eq!(err.primary_label(), msg);
+        }
+    }
+}
+
 fn error(source: n::SourceRange, message: impl Into<String>) -> Error {
     Error {
         source,
@@ -3616,6 +3694,12 @@ impl<'a> Analysis<'a> {
             K::TryIntegerConvert(inner) => {
                 nir::program::try_integer_convert_valid(&inner.ty, &value.ty)
                     && self.copy_type(&inner.ty)
+                    && self.expression(inner, private, returns, depth + 1)
+            }
+            K::PrimitiveConvert(inner) => {
+                nir::program::primitive_convert_valid(&inner.ty, &value.ty, self.package.target)
+                    && (is_never(&value.ty) || self.copy_type(&value.ty))
+                    && (is_never(&inner.ty) || self.copy_type(&inner.ty))
                     && self.expression(inner, private, returns, depth + 1)
             }
             K::Not(inner)

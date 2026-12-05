@@ -4,6 +4,15 @@ use super::*;
 
 use ::materialization::MemberDataSource;
 
+pub(in crate::program) type LocalDefPreparer<'a> = dyn Fn(
+        &comptime_interpretor::LocalDefBuildRequest,
+        &crate::definitions::PublishedDefinitions,
+        &local_defs::PublishedLocalDefs,
+        &dyn Fn(n::SourceRange) -> Result<DeclarationId, comptime_interpretor::Error>,
+        &mut u64,
+    ) -> Result<local_defs::PreparedLocalDefPayload, comptime_interpretor::Error>
+    + 'a;
+
 #[derive(Clone, Copy)]
 pub(super) struct Reader<'a> {
     pub owner: &'a MemberDataSource,
@@ -14,6 +23,7 @@ pub(super) struct Reader<'a> {
         DeclarationId,
         &mut u64,
     ) -> Result<n::Expr, comptime_interpretor::Error>,
+    pub local_defs: Option<&'a LocalDefPreparer<'a>>,
 }
 
 #[derive(Default)]

@@ -802,9 +802,12 @@ impl Checker<'_, '_> {
                 return Err(error(
                     span,
                     format!(
-                        "ordinary input type requirement is not established: {requirement}: {outcome}"
+                        "ordinary input type requirement is not established: `{}` ({})",
+                        self.fmt_predicate(&requirement),
+                        self.fmt_outcome(&outcome)
                     ),
-                ));
+                )
+                .with_code(codes::TYPE_REQUIREMENT_UNSATISFIED));
             }
         }
         Ok(())

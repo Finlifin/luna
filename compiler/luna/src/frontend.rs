@@ -1056,14 +1056,20 @@ fn compile_bound_for_target_with_invocation(
             Ok(result) => result,
             Err(error) => {
                 error.emit(&instance.diag_ctx, source_file.start_pos);
-                return Err(instance.diag_ctx.failure_summary("macro expansion"));
+                return Err(crate::diagnostic_render::failure_summary(
+                    &instance.diag_ctx,
+                    "macro expansion",
+                ));
             }
         };
     for error in &lex_errors {
         error.emit(&instance.diag_ctx, source_file.start_pos);
     }
     if instance.diag_ctx.has_errors() {
-        return Err(instance.diag_ctx.failure_summary("lexing"));
+        return Err(crate::diagnostic_render::failure_summary(
+            &instance.diag_ctx,
+            "lexing",
+        ));
     }
 
     let mut parser = Parser::new(
@@ -1074,7 +1080,10 @@ fn compile_bound_for_target_with_invocation(
     );
     parser.parse(&instance.diag_ctx);
     if instance.diag_ctx.has_errors() {
-        return Err(instance.diag_ctx.failure_summary("parsing"));
+        return Err(crate::diagnostic_render::failure_summary(
+            &instance.diag_ctx,
+            "parsing",
+        ));
     }
     let ast = parser.finalize();
     ast.validate_structure()
@@ -1139,7 +1148,10 @@ fn compile_bound_for_target_with_invocation(
         error.emit(&instance.diag_ctx, source_file.start_pos);
     }
     if instance.diag_ctx.has_errors() {
-        return Err(instance.diag_ctx.failure_summary("name resolution"));
+        return Err(crate::diagnostic_render::failure_summary(
+            &instance.diag_ctx,
+            "name resolution",
+        ));
     }
     let file_scope = module_tree
         .file_scopes
@@ -1183,7 +1195,10 @@ fn compile_bound_for_target_with_invocation(
         .enter(|compiler| compiler.try_hir_package())
         .map_err(|err| format!("HIR lowering query failed: {err}"))?;
     if instance.diag_ctx.has_errors() {
-        return Err(instance.diag_ctx.failure_summary("HIR lowering"));
+        return Err(crate::diagnostic_render::failure_summary(
+            &instance.diag_ctx,
+            "HIR lowering",
+        ));
     }
     if matches!(
         options.emit,

@@ -1881,7 +1881,10 @@ fn adjacent_list_dedup_propagates_unknown_type_equality() {
     )
     .unwrap();
     let error = luna::invocation::invoke(&package, "run", 1_000_000).unwrap_err();
-    assert!(error.contains("TypeContractUnresolved"), "{error}");
+    assert!(
+        error.contains("type contract could not be resolved"),
+        "{error}"
+    );
 }
 
 #[test]

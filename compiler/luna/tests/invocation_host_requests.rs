@@ -303,6 +303,7 @@ fn public_builders_suspend_cross_kind_publication_and_reuse_completed_types() {
                         comptime_interpretor::DefinitionBuildRequest::Struct(_) => "struct",
                         comptime_interpretor::DefinitionBuildRequest::Enum(_) => "enum",
                         comptime_interpretor::DefinitionBuildRequest::Newtype(_) => "newtype",
+                        comptime_interpretor::DefinitionBuildRequest::LocalDef(_) => "local_def",
                     });
                     assert!(matches!(
                         active.poll().unwrap(),

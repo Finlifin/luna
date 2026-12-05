@@ -55,6 +55,21 @@ impl Checker<'_, '_> {
                 return self.expr_context(&resolved, expected, partial);
             }
             H::ResolvedLocal(_, id) | H::ResolvedFnParam(_, id) => {
+                if let Some((term, domain)) = self.local_def_capture(local(*id)).cloned() {
+                    if let Some(expected) = expected {
+                        self.require_expression(&domain, expected, expr.span)?;
+                    }
+                    let kind = if domain == p(P::Type) {
+                        K::TypeValue(term)
+                    } else {
+                        K::ComptimeValue(term)
+                    };
+                    return Ok(n::Expr {
+                        source: source(expr.span),
+                        ty: domain,
+                        kind,
+                    });
+                }
                 if let Some(value) =
                     self.callable_type_input_expression(expr, local(*id), expected)?
                 {
@@ -356,21 +371,28 @@ impl Checker<'_, '_> {
                 return self.closure(expr, parameters, *annotation, *body, expected, partial);
             }
             H::Item(owner) => {
-                // Declaration owners are checked by the package-wide declaration
-                // and body passes, including owners nested in a block. Their
-                // lexical occurrence does not evaluate a runtime value.
-                let item = self.package.item(*owner).ok_or_else(|| {
-                    error(expr.span, "block declaration refers to a missing owner")
-                })?;
-                if !matches!(item.kind, ItemKind::Use(_))
-                    && self.package.owner_definition(*owner).is_none()
-                {
-                    return Err(error(
-                        expr.span,
-                        "block declaration requires a scanned identity",
-                    ));
+                // Comptime-function-local nominal (`struct`, `enum`, `newtype`)
+                // and `impl` items are deferred under loose normalization and
+                // published dynamically when the enclosing `comptime fn` runs.
+                if let Some(lowered) = self.lower_comptime_local_item(expr, *owner)? {
+                    lowered
+                } else {
+                    // Declaration owners are checked by the package-wide declaration
+                    // and body passes, including owners nested in a block. Their
+                    // lexical occurrence does not evaluate a runtime value.
+                    let item = self.package.item(*owner).ok_or_else(|| {
+                        error(expr.span, "block declaration refers to a missing owner")
+                    })?;
+                    if !matches!(item.kind, ItemKind::Use(_))
+                        && self.package.owner_definition(*owner).is_none()
+                    {
+                        return Err(error(
+                            expr.span,
+                            "block declaration requires a scanned identity",
+                        ));
+                    }
+                    (p(P::Void), K::Unit)
                 }
-                (p(P::Void), K::Unit)
             }
             _ => unreachable!("value expression category was checked by the dispatcher"),
         };

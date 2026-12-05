@@ -221,22 +221,45 @@ impl<'a> Interpreter<'a> {
             return Err(self.failure(ErrorKind::InvalidControlFlow, None));
         }
         let instruction = &code.instructions()[instruction];
-        let Op::BuildDefinition {
-            destination,
-            value,
-            build,
-        } = &instruction.op
-        else {
-            return Err(self.failure(ErrorKind::InvalidControlFlow, Some(instruction.source)));
-        };
-        if build.output != Term::Primitive(Primitive::Type) {
-            return Err(self.failure(ErrorKind::Type, Some(instruction.source)));
+        match &instruction.op {
+            Op::BuildDefinition {
+                destination,
+                value,
+                build,
+            } => {
+                if build.output != Term::Primitive(Primitive::Type) {
+                    return Err(self.failure(ErrorKind::Type, Some(instruction.source)));
+                }
+                let value = frame.slots[*value].take().ok_or_else(|| {
+                    self.failure(ErrorKind::MissingBinding, Some(instruction.source))
+                })?;
+                self.decode_definition_build(build.kind, value, instruction.source)
+                    .map(|request| (*destination, request))
+            }
+            Op::PublishLocalDef {
+                destination,
+                local_def,
+            } => {
+                let mut captures = Vec::with_capacity(local_def.captures.len());
+                for (local, register) in &local_def.captures {
+                    let value = frame.slots[*register].take().ok_or_else(|| {
+                        self.failure(ErrorKind::MissingBinding, Some(instruction.source))
+                    })?;
+                    let term = self.local_def_capture_term(value, instruction.source)?;
+                    captures.push((*local, term));
+                }
+                Ok((
+                    *destination,
+                    DefinitionBuildRequest::LocalDef(LocalDefBuildRequest {
+                        template: local_def.template,
+                        captures,
+                        output: local_def.output.clone(),
+                        source: instruction.source,
+                    }),
+                ))
+            }
+            _ => Err(self.failure(ErrorKind::InvalidControlFlow, Some(instruction.source))),
         }
-        let value = frame.slots[*value]
-            .take()
-            .ok_or_else(|| self.failure(ErrorKind::MissingBinding, Some(instruction.source)))?;
-        self.decode_definition_build(build.kind, value, instruction.source)
-            .map(|request| (*destination, request))
     }
 
     pub(crate) fn finish_bytecode_definition(

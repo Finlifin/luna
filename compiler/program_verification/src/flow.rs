@@ -213,9 +213,413 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "(flow-error (source {} {}) (reason {}))",
-            self.source.start, self.source.end, self.reason
+            "(flow-error (source {}) (reason {}))",
+            self.source, self.reason
         )
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Error {
+    /// Stable diagnostic code in `7001..=7099` for static flow verification errors.
+    pub fn error_code(&self) -> u32 {
+        use comptime_runtime::Error as A;
+        match &self.reason {
+            Reason::MissingMachineProof => 7001,
+            Reason::MissingDivisionProof => 7002,
+            Reason::MissingBitIndexProof => 7003,
+            Reason::MissingBitWindowProof => 7004,
+            Reason::MissingPreconditionProof => 7005,
+            Reason::MissingPostconditionProof => 7006,
+            Reason::MissingAssertionProof => 7007,
+            Reason::MissingInvariantProof => 7008,
+            Reason::MissingTerminationProof => 7009,
+            Reason::Phase(_) => 7010,
+            Reason::IntegerFormation(_) => 7011,
+            Reason::InvalidSignature => 7012,
+            Reason::Unsupported => 7013,
+            Reason::DepthLimit => 7014,
+            Reason::Unknown(unknown) => match unknown {
+                Unknown::Arithmetic(A::BudgetExhausted) => 7015,
+                Unknown::Arithmetic(A::SizeLimit) => 7016,
+                Unknown::Arithmetic(A::DivisionByZero) => 7017,
+                Unknown::Arithmetic(A::InvalidLiteral) => 7018,
+                Unknown::Arithmetic(A::OutOfRange) => 7019,
+                Unknown::DegreeLimit => 7020,
+                Unknown::TermLimit => 7021,
+                Unknown::InvalidInterval => 7022,
+                Unknown::InvalidMachineWidth => 7023,
+                Unknown::MissingBound(_) => 7024,
+                Unknown::StaleValue(_) => 7025,
+                Unknown::VersionExhausted => 7026,
+                Unknown::InsufficientBounds => 7027,
+                Unknown::UnreachablePath => 7028,
+                Unknown::UnrelatedFacts => 7029,
+                Unknown::ConditionDepthLimit => 7030,
+            },
+        }
+    }
+
+    /// Concise human-readable diagnostic headline.
+    pub fn headline(&self) -> String {
+        use comptime_runtime::Error as A;
+        match &self.reason {
+            Reason::MissingMachineProof => {
+                "machine integer arithmetic could not be proven free of overflow".to_string()
+            }
+            Reason::MissingDivisionProof => {
+                "integer division or remainder could not be proven safe".to_string()
+            }
+            Reason::MissingBitIndexProof => {
+                "BitVec index could not be proven in bounds".to_string()
+            }
+            Reason::MissingBitWindowProof => {
+                "BitVec slice could not be proven in bounds".to_string()
+            }
+            Reason::MissingPreconditionProof => {
+                "callee precondition could not be proven".to_string()
+            }
+            Reason::MissingPostconditionProof => {
+                "function postcondition could not be proven".to_string()
+            }
+            Reason::MissingAssertionProof => "static assertion could not be proven".to_string(),
+            Reason::MissingInvariantProof => "loop invariant could not be proven".to_string(),
+            Reason::MissingTerminationProof => {
+                "loop or recursion termination could not be proven".to_string()
+            }
+            Reason::Phase(message) => format!("verification phase error: {message}"),
+            Reason::IntegerFormation(_) => "invalid integer type or value formation".to_string(),
+            Reason::InvalidSignature => {
+                "invalid function signature for static flow verification".to_string()
+            }
+            Reason::Unsupported => {
+                "construct is not supported by static flow verification".to_string()
+            }
+            Reason::DepthLimit => {
+                "static flow verification nesting depth limit exceeded".to_string()
+            }
+            Reason::Unknown(unknown) => match unknown {
+                Unknown::Arithmetic(A::BudgetExhausted) => {
+                    "static flow verification arithmetic budget exhausted".to_string()
+                }
+                Unknown::Arithmetic(A::SizeLimit) => {
+                    "static flow verification integer size limit exceeded".to_string()
+                }
+                Unknown::Arithmetic(A::DivisionByZero) => {
+                    "division by zero encountered during static flow verification".to_string()
+                }
+                Unknown::Arithmetic(A::InvalidLiteral) => {
+                    "invalid numeric literal encountered during static flow verification"
+                        .to_string()
+                }
+                Unknown::Arithmetic(A::OutOfRange) => {
+                    "numeric value out of representable range during static flow verification"
+                        .to_string()
+                }
+                Unknown::DegreeLimit => {
+                    "polynomial degree limit exceeded during static flow verification".to_string()
+                }
+                Unknown::TermLimit => {
+                    "expression term limit exceeded during static flow verification".to_string()
+                }
+                Unknown::InvalidInterval => {
+                    "invalid value interval encountered during static flow verification".to_string()
+                }
+                Unknown::InvalidMachineWidth => {
+                    "invalid machine integer width during static flow verification".to_string()
+                }
+                Unknown::MissingBound(_) => {
+                    "value lacks static bounds required for verification".to_string()
+                }
+                Unknown::StaleValue(_) => {
+                    "value was modified after its proven facts were established".to_string()
+                }
+                Unknown::VersionExhausted => {
+                    "static flow verification version limit exceeded".to_string()
+                }
+                Unknown::InsufficientBounds => {
+                    "known value bounds are insufficient to prove this condition".to_string()
+                }
+                Unknown::UnreachablePath => "verification path is unreachable".to_string(),
+                Unknown::UnrelatedFacts => {
+                    "known control-flow facts do not constrain this condition".to_string()
+                }
+                Unknown::ConditionDepthLimit => {
+                    "boolean condition nesting depth limit exceeded during static flow verification"
+                        .to_string()
+                }
+            },
+        }
+    }
+
+    /// Primary span label describing why verification failed at `self.source`.
+    pub fn primary_label(&self) -> String {
+        use comptime_runtime::Error as A;
+        match &self.reason {
+            Reason::MissingMachineProof => {
+                "arithmetic result is not proven to fit in its machine integer type".to_string()
+            }
+            Reason::MissingDivisionProof => "divisor is not proven to be nonzero".to_string(),
+            Reason::MissingBitIndexProof => {
+                "index is not proven to be within the BitVec width".to_string()
+            }
+            Reason::MissingBitWindowProof => {
+                "slice bounds or constant width are not proven valid for this BitVec".to_string()
+            }
+            Reason::MissingPreconditionProof => {
+                "precondition required by this call is not proven here".to_string()
+            }
+            Reason::MissingPostconditionProof => {
+                "postcondition is not proven on this return path".to_string()
+            }
+            Reason::MissingAssertionProof => {
+                "assertion condition is not proven to hold here".to_string()
+            }
+            Reason::MissingInvariantProof => {
+                "loop invariant is not proven at loop entry or preserved across the loop body"
+                    .to_string()
+            }
+            Reason::MissingTerminationProof => {
+                "decreases measure is not proven to be non-negative and strictly decreasing"
+                    .to_string()
+            }
+            Reason::Phase(message) => (*message).to_string(),
+            Reason::IntegerFormation(message) => message.clone(),
+            Reason::InvalidSignature => {
+                "function declaration signature could not be validated for flow analysis"
+                    .to_string()
+            }
+            Reason::Unsupported => "static flow verifier cannot analyze this construct".to_string(),
+            Reason::DepthLimit => {
+                "expression or control-flow nesting exceeded the verifier depth limit".to_string()
+            }
+            Reason::Unknown(unknown) => match unknown {
+                Unknown::Arithmetic(A::BudgetExhausted) => {
+                    "verification ran out of arithmetic work budget while checking this expression"
+                        .to_string()
+                }
+                Unknown::Arithmetic(A::SizeLimit) => {
+                    "intermediate integer value exceeded the verifier representation size limit"
+                        .to_string()
+                }
+                Unknown::Arithmetic(A::DivisionByZero) => {
+                    "constant or interval arithmetic encountered division by zero".to_string()
+                }
+                Unknown::Arithmetic(A::InvalidLiteral) => {
+                    "numeric literal could not be parsed for range analysis".to_string()
+                }
+                Unknown::Arithmetic(A::OutOfRange) => {
+                    "value fell outside the representable range for verification arithmetic"
+                        .to_string()
+                }
+                Unknown::DegreeLimit => {
+                    "arithmetic expression exceeded the polynomial degree supported by the verifier"
+                        .to_string()
+                }
+                Unknown::TermLimit => {
+                    "arithmetic constraint expanded beyond the verifier term limit".to_string()
+                }
+                Unknown::InvalidInterval => {
+                    "verifier encountered an inconsistent or malformed numeric interval".to_string()
+                }
+                Unknown::InvalidMachineWidth => {
+                    "machine integer width is not valid for range analysis".to_string()
+                }
+                Unknown::MissingBound(_) => {
+                    "required numeric bound is not known at this point".to_string()
+                }
+                Unknown::StaleValue(_) => {
+                    "earlier range facts are no longer valid after mutation".to_string()
+                }
+                Unknown::VersionExhausted => {
+                    "too many value updates occurred within a single function for flow tracking"
+                        .to_string()
+                }
+                Unknown::InsufficientBounds => {
+                    "known value ranges are too wide to prove this obligation".to_string()
+                }
+                Unknown::UnreachablePath => {
+                    "control-flow facts on this path are contradictory".to_string()
+                }
+                Unknown::UnrelatedFacts => {
+                    "available control-flow facts are unrelated to the required condition"
+                        .to_string()
+                }
+                Unknown::ConditionDepthLimit => {
+                    "boolean condition exceeded the verifier depth limit".to_string()
+                }
+            },
+        }
+    }
+
+    /// Additional explanatory notes for this flow verification failure.
+    pub fn notes(&self) -> Vec<String> {
+        match &self.reason {
+            Reason::MissingMachineProof => vec![
+                "Flurry requires machine integer arithmetic to be statically proven free of overflow"
+                    .to_string(),
+            ],
+            Reason::MissingDivisionProof => vec![
+                "Flurry requires integer division and remainder divisors to be statically proven nonzero"
+                    .to_string(),
+            ],
+            Reason::Unknown(Unknown::StaleValue(_)) => vec![
+                "facts established before a variable is reassigned do not automatically carry over"
+                    .to_string(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Actionable suggestions for resolving this flow verification failure.
+    pub fn helps(&self) -> Vec<String> {
+        use comptime_runtime::Error as A;
+        match &self.reason {
+            Reason::MissingMachineProof => vec![
+                "add an earlier checked assumption (`assumes`) or strengthen the function's contract to bound the operands"
+                    .to_string(),
+            ],
+            Reason::MissingDivisionProof => vec![
+                "establish a strictly positive or strictly negative range for the divisor before dividing"
+                    .to_string(),
+            ],
+            Reason::MissingBitIndexProof => vec![
+                "add an earlier checked assumption (`assumes`) or strengthen the contract to bound the bit index"
+                    .to_string(),
+            ],
+            Reason::MissingBitWindowProof => vec![
+                "add an earlier checked assumption (`assumes`) or strengthen the contract to establish the slice bounds"
+                    .to_string(),
+            ],
+            Reason::MissingPreconditionProof => vec![
+                "establish the precondition before the call using a branch, earlier check, or `assumes`"
+                    .to_string(),
+            ],
+            Reason::MissingPostconditionProof => vec![
+                "ensure every return path establishes the declared postcondition".to_string(),
+            ],
+            Reason::MissingAssertionProof => {
+                vec!["establish the asserted condition statically before this point".to_string()]
+            }
+            Reason::MissingInvariantProof => vec![
+                "ensure the invariant holds before entering the loop and is preserved at the end of every iteration"
+                    .to_string(),
+            ],
+            Reason::MissingTerminationProof => vec![
+                "provide a decreases measure that remains non-negative and strictly decreases on every iteration or recursive call"
+                    .to_string(),
+            ],
+            Reason::DepthLimit => vec![
+                "simplify deeply nested expressions or split the function into smaller helpers"
+                    .to_string(),
+            ],
+            Reason::Unknown(unknown) => match unknown {
+                Unknown::Arithmetic(A::BudgetExhausted) => vec![
+                    "simplify the arithmetic constraints or split the proof into smaller steps"
+                        .to_string(),
+                ],
+                Unknown::DegreeLimit => vec![
+                    "introduce intermediate bindings or explicit assumptions to keep constraints linear"
+                        .to_string(),
+                ],
+                Unknown::TermLimit => vec![
+                    "simplify the arithmetic expression or break it into intermediate bindings"
+                        .to_string(),
+                ],
+                Unknown::MissingBound(_) => {
+                    vec!["establish explicit lower and upper bounds before this operation".to_string()]
+                }
+                Unknown::StaleValue(_) => vec![
+                    "re-establish the required condition after mutating the variable".to_string(),
+                ],
+                Unknown::VersionExhausted => {
+                    vec!["split the function into smaller functions".to_string()]
+                }
+                Unknown::InsufficientBounds => vec![
+                    "add narrower bounds or an earlier checked assumption (`assumes`)".to_string(),
+                ],
+                Unknown::UnrelatedFacts => vec![
+                    "add an explicit check or `assumes` constraining the relevant values"
+                        .to_string(),
+                ],
+                Unknown::ConditionDepthLimit => vec![
+                    "break complex boolean conditions into simpler sequential checks".to_string(),
+                ],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn flow_error_display_handles_normal_and_generated_sources() {
+        let normal = Error {
+            source: SourceRange { start: 10, end: 20 },
+            reason: Reason::MissingDivisionProof,
+        };
+        assert!(
+            normal
+                .to_string()
+                .starts_with("(flow-error (source (source 10 20)) (reason "),
+            "{normal}"
+        );
+
+        let generated = Error {
+            source: SourceRange::generated(3),
+            reason: Reason::Unsupported,
+        };
+        assert_eq!(
+            generated.to_string(),
+            "(flow-error (source (generated-source 3)) (reason unsupported-construct))"
+        );
+    }
+
+    #[test]
+    fn flow_error_structured_diagnostics_use_prose_and_codes_in_range() {
+        let reasons = [
+            Reason::MissingMachineProof,
+            Reason::MissingDivisionProof,
+            Reason::MissingBitIndexProof,
+            Reason::MissingBitWindowProof,
+            Reason::MissingPreconditionProof,
+            Reason::MissingPostconditionProof,
+            Reason::MissingAssertionProof,
+            Reason::MissingInvariantProof,
+            Reason::MissingTerminationProof,
+            Reason::Phase("comptime value required"),
+            Reason::IntegerFormation("width must be positive".into()),
+            Reason::InvalidSignature,
+            Reason::Unsupported,
+            Reason::DepthLimit,
+            Reason::Unknown(Unknown::Arithmetic(
+                comptime_runtime::Error::BudgetExhausted,
+            )),
+            Reason::Unknown(Unknown::DegreeLimit),
+            Reason::Unknown(Unknown::InsufficientBounds),
+            Reason::Unknown(Unknown::ConditionDepthLimit),
+        ];
+        for reason in reasons {
+            let err = Error {
+                source: SourceRange { start: 0, end: 1 },
+                reason,
+            };
+            let code = err.error_code();
+            assert!((7001..=7099).contains(&code), "code {code} out of range");
+            let headline = err.headline();
+            let label = err.primary_label();
+            assert!(!headline.is_empty());
+            assert!(!label.is_empty());
+            assert!(!headline.contains("unsupported-construct"));
+            assert!(!headline.contains("depth-limit"));
+            assert!(!headline.contains("(verification-unknown"));
+            assert!(!label.contains("(verification-unknown"));
+        }
     }
 }
 
@@ -8116,6 +8520,7 @@ fn exportable_postcondition(
             | K::TextQuery { subject: a, .. }
             | K::IntegerRepresentation(a)
             | K::TryIntegerConvert(a)
+            | K::PrimitiveConvert(a)
             | K::ComptimeIntegerConvert(a)
             | K::SymbolName(a)
             | K::EnumName(a)

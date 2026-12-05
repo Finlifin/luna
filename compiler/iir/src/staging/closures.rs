@@ -172,7 +172,7 @@ fn check_closure_body_closed(
     fuel: &mut usize,
 ) -> Result<(), String> {
     let free = nir::free_bindings::collect(body, fuel)
-        .map_err(|error| format!("staged closure binding check failed: {error:?}"))?;
+        .map_err(|error| format!("staged closure binding check failed: {error}"))?;
     if free.into_iter().any(|id| !allowed.contains(&id)) {
         return Err("staged closure cannot reference uncaptured local bindings".into());
     }

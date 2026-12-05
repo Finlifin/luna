@@ -74,6 +74,7 @@ pub(super) struct Invocation {
 pub(super) struct CompletedInvocation {
     result: (Value, Term),
     definitions: crate::definitions::PublishedDefinitions,
+    local_defs: local_defs::PublishedLocalDefs,
     diagnostics: Vec<comptime_interpretor::EmittedDiagnostic>,
     span: Span,
 }
@@ -108,6 +109,7 @@ impl Invocation {
                     return Ok(CompletedInvocation {
                         result: cached,
                         definitions,
+                        local_defs: local_defs::PublishedLocalDefs::default(),
                         diagnostics: Vec::new(),
                         span: self.span,
                     });
@@ -156,6 +158,33 @@ impl Invocation {
                 }
             })
         };
+        let local_def_preparer =
+            |request: &comptime_interpretor::LocalDefBuildRequest,
+             in_flight_nominals: &crate::definitions::PublishedDefinitions,
+             in_flight_locals: &local_defs::PublishedLocalDefs,
+             reserve_id: &dyn Fn(
+                n::SourceRange,
+            )
+                -> Result<DeclarationId, comptime_interpretor::Error>,
+             remaining: &mut u64| {
+                let mut checker = checker.borrow_mut();
+                std::mem::swap(remaining, &mut checker.required_steps);
+                let result = checker.prepare_local_def_request(
+                    request,
+                    in_flight_nominals,
+                    in_flight_locals,
+                    reserve_id,
+                );
+                std::mem::swap(remaining, &mut checker.required_steps);
+                result.map_err(|failure| {
+                    let source = Some(failure.source);
+                    source_failure.set(Some(failure));
+                    comptime_interpretor::Error {
+                        source,
+                        kind: comptime_interpretor::ErrorKind::Type,
+                    }
+                })
+            };
         let mut diagnostics = Vec::new();
         let result = prepared.invoke_publishing_collecting_diagnostics(
             self.values,
@@ -168,6 +197,7 @@ impl Invocation {
                 attributes: supply_attributes.then_some(&attributes),
                 implicit_call_site: implicit_call_site.as_ref(),
                 form: &lookup,
+                local_defs: Some(&local_def_preparer),
             }),
             Some(&mut diagnostics),
         );
@@ -175,10 +205,11 @@ impl Invocation {
         if let Some(failure) = source_failure.take() {
             return Err(failure);
         }
-        let (result, definitions) = result?;
+        let (result, definitions, local_defs) = result?;
         Ok(CompletedInvocation {
             result,
             definitions,
+            local_defs,
             diagnostics,
             span: self.span,
         })
@@ -220,6 +251,29 @@ impl CompletedInvocation {
             implementation_index: &mut checker.implementation_index,
         }
         .register(&self.definitions, &mut checker.required_steps, self.span)?;
+        checker.inherent_index.sync_nominal_layouts(
+            checker.structs.values(),
+            checker.enums.values(),
+            checker.newtypes.values(),
+        );
+        if !self.local_defs.is_empty() {
+            for function in self.local_defs.functions {
+                if checker
+                    .generated_functions
+                    .body(function.declaration)
+                    .is_none()
+                {
+                    checker.generated_functions.publish(function);
+                }
+            }
+            for (decl, owner) in self.local_defs.method_templates {
+                checker.published_local_method_templates.insert(decl, owner);
+            }
+            for implementation in self.local_defs.implementations {
+                checker.register_single_local_implementation(&implementation, self.span)?;
+                checker.published_local_implementations.push(implementation);
+            }
+        }
         if checker.attribute_demands.tracks_publications() {
             checker
                 .attribute_demands
@@ -2608,10 +2662,46 @@ pub(super) fn requirement_terms<'a>(
                 terms.push(a);
                 terms.push(b);
             }
-            n::TypePredicate::Kind(ty, _) | n::TypePredicate::NotSized(ty) => terms.push(ty),
+            n::TypePredicate::Kind(ty, _)
+            | n::TypePredicate::NotSized(ty)
+            | n::TypePredicate::InUniverse(ty, _)
+            | n::TypePredicate::Qualified(ty, _)
+            | n::TypePredicate::HasSlot { subject: ty, .. } => terms.push(ty),
             n::TypePredicate::HasField { subject, field } => {
                 terms.push(subject);
                 terms.push(field);
+            }
+            n::TypePredicate::Matches {
+                subject, pattern, ..
+            } => {
+                terms.push(subject);
+                let mut pat_stack = vec![(pattern, depth + 1)];
+                while let Some((pat, pat_depth)) = pat_stack.pop() {
+                    if pat_depth >= 128 || fuel == 0 {
+                        return Err(error(span, "type requirement traversal budget exhausted"));
+                    }
+                    fuel -= 1;
+                    match pat {
+                        nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => {}
+                        nir::MatchPattern::Exact(term) => terms.push(term),
+                        nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                            pat_stack.extend(items.iter().map(|item| (item, pat_depth + 1)));
+                        }
+                    }
+                }
+            }
+            n::TypePredicate::Compatible { left, right, .. }
+            | n::TypePredicate::Subtype {
+                sub: left,
+                sup: right,
+            }
+            | n::TypePredicate::BvUnsignedLe { left, right, .. }
+            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+                terms.push(left);
+                terms.push(right);
+            }
+            n::TypePredicate::PredicateCall { arguments, .. } => {
+                terms.extend(arguments);
             }
             n::TypePredicate::Not(p) => pending.push((p, depth + 1)),
             n::TypePredicate::And(ps) | n::TypePredicate::Or(ps) => {
@@ -2660,9 +2750,83 @@ pub(super) fn map_requirement(
         ),
         Q::Kind(ty, kind) => Q::Kind(map(ty)?, *kind),
         Q::NotSized(ty) => Q::NotSized(map(ty)?),
+        Q::InUniverse(ty, universe) => Q::InUniverse(map(ty)?, *universe),
+        Q::Qualified(ty, qualifier) => Q::Qualified(map(ty)?, *qualifier),
+        Q::HasSlot { subject, slot } => Q::HasSlot {
+            subject: map(subject)?,
+            slot: slot.clone(),
+        },
         Q::HasField { subject, field } => Q::HasField {
             subject: map(subject)?,
             field: map(field)?,
+        },
+        Q::Matches {
+            domain,
+            subject,
+            pattern,
+        } => {
+            fn map_pattern(
+                pattern: &nir::MatchPattern,
+                map: &mut impl FnMut(&Term) -> Result<Term, Error>,
+                span: Span,
+                depth: usize,
+            ) -> Result<nir::MatchPattern, Error> {
+                if depth >= 128 {
+                    return Err(error(span, "type requirement mapping depth exhausted"));
+                }
+                Ok(match pattern {
+                    nir::MatchPattern::Wild => nir::MatchPattern::Wild,
+                    nir::MatchPattern::Head(decl) => nir::MatchPattern::Head(*decl),
+                    nir::MatchPattern::Exact(term) => nir::MatchPattern::Exact(map(term)?),
+                    nir::MatchPattern::Tuple(items) => nir::MatchPattern::Tuple(
+                        items
+                            .iter()
+                            .map(|item| map_pattern(item, map, span, depth + 1))
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    nir::MatchPattern::Or(items) => nir::MatchPattern::Or(
+                        items
+                            .iter()
+                            .map(|item| map_pattern(item, map, span, depth + 1))
+                            .collect::<Result<_, _>>()?,
+                    ),
+                })
+            }
+            Q::Matches {
+                domain: *domain,
+                subject: map(subject)?,
+                pattern: map_pattern(pattern, map, span, depth + 1)?,
+            }
+        }
+        Q::Compatible {
+            domain,
+            left,
+            right,
+        } => Q::Compatible {
+            domain: *domain,
+            left: map(left)?,
+            right: map(right)?,
+        },
+        Q::Subtype { sub, sup } => Q::Subtype {
+            sub: map(sub)?,
+            sup: map(sup)?,
+        },
+        Q::BvUnsignedLe { left, right, width } => Q::BvUnsignedLe {
+            left: map(left)?,
+            right: map(right)?,
+            width: *width,
+        },
+        Q::BvSignedLe { left, right, width } => Q::BvSignedLe {
+            left: map(left)?,
+            right: map(right)?,
+            width: *width,
+        },
+        Q::PredicateCall {
+            definition,
+            arguments,
+        } => Q::PredicateCall {
+            definition: *definition,
+            arguments: arguments.iter().map(&mut *map).collect::<Result<_, _>>()?,
         },
         Q::Not(p) => Q::Not(Box::new(map_requirement(p, map, span, depth + 1)?)),
         Q::And(ps) | Q::Or(ps) => {
@@ -2877,6 +3041,7 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             K::BuildStruct(_)
             | K::BuildNewtype(_)
             | K::BuildEnum(_)
+            | K::PublishLocalDef { .. }
             | K::BuildMetadata { .. }
             | K::DefinitionAttributes(_)
             | K::AssociatedValue { .. }
@@ -3021,6 +3186,7 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::TakeBits(value)
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::ListLength(value)
             | K::TupleLen(value)

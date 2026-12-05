@@ -7,6 +7,37 @@ use rustc_span::{
     source_map::FilePathMapping,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static EMITTED_ANY_ERROR_DIAGNOSTIC: AtomicBool = AtomicBool::new(false);
+
+/// Reset the per-process flag tracking whether an Ariadne error diagnostic has
+/// already been rendered to stderr. Called by the CLI binary before executing a
+/// command.
+pub fn reset_emitted_diagnostic() {
+    EMITTED_ANY_ERROR_DIAGNOSTIC.store(false, Ordering::SeqCst);
+}
+
+/// Record that at least one Ariadne error diagnostic was rendered to stderr.
+pub(crate) fn record_emitted_diagnostic() {
+    EMITTED_ANY_ERROR_DIAGNOSTIC.store(true, Ordering::SeqCst);
+}
+
+/// Return `true` when at least one Ariadne error diagnostic has already been
+/// emitted to stderr since the last reset.
+pub fn has_emitted_diagnostic() -> bool {
+    EMITTED_ANY_ERROR_DIAGNOSTIC.load(Ordering::SeqCst)
+}
+
+/// Format a `DiagnosticContext` failure summary for library callers and record
+/// that Ariadne error diagnostics were already emitted when `diag_ctx` holds
+/// errors.
+pub(crate) fn failure_summary(diag_ctx: &DiagnosticContext<'_>, stage: &str) -> String {
+    if diag_ctx.has_errors() {
+        record_emitted_diagnostic();
+    }
+    diag_ctx.failure_summary(stage)
+}
 
 /// Recover the originating source location when `range` identifies a hygienic expansion.
 pub(crate) fn unwind_source(range: SourceRange, expansions: &[ExpansionSource]) -> SourceRange {
@@ -125,11 +156,15 @@ fn resolve_in_locator(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_with_locator(
     locator: &CallSourceLocator,
+    code: Option<u32>,
     primary: Option<SourceRange>,
     headline: &str,
+    primary_label: Option<&str>,
     notes: &[(Option<SourceRange>, String)],
+    helps: &[String],
 ) {
     let mut needed_files: Vec<usize> = Vec::new();
     let primary_idx = primary
@@ -181,12 +216,13 @@ fn emit_with_locator(
     };
 
     let mut builder = DiagnosticBuilder::error(headline.to_string());
+    if let Some(c) = code {
+        builder = builder.with_code(c);
+    }
     if let (Some(range), Some(idx)) = (primary, primary_idx)
         && let Some(span) = map_span(range, idx)
     {
-        builder = builder
-            .with_primary_span(span)
-            .with_error_label(span, headline.to_string());
+        builder = builder.with_primary_label(span, primary_label.unwrap_or("").to_string());
     }
     for ((range, msg), maybe_idx) in notes.iter().zip(note_indices) {
         if let (Some(range), Some(idx)) = (range, maybe_idx)
@@ -197,15 +233,23 @@ fn emit_with_locator(
         }
         builder = builder.with_note(msg.clone());
     }
+    for help in helps {
+        builder = builder.with_help(help.clone());
+    }
     let diag_ctx = DiagnosticContext::new(&temp_sm);
     builder.emit(&diag_ctx);
+    record_emitted_diagnostic();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_with_context(
     diag_ctx: &DiagnosticContext<'_>,
+    code: Option<u32>,
     primary: Option<SourceRange>,
     headline: &str,
+    primary_label: Option<&str>,
     notes: &[(Option<SourceRange>, String)],
+    helps: &[String],
 ) {
     let sm = diag_ctx.source_map();
     let primary_span = primary.and_then(|r| span_in_source_map(sm, r));
@@ -217,10 +261,11 @@ fn emit_with_context(
         return;
     }
     let mut builder = DiagnosticBuilder::error(headline.to_string());
+    if let Some(c) = code {
+        builder = builder.with_code(c);
+    }
     if let Some(span) = primary_span {
-        builder = builder
-            .with_primary_span(span)
-            .with_error_label(span, headline.to_string());
+        builder = builder.with_primary_label(span, primary_label.unwrap_or("").to_string());
     }
     for ((_, msg), maybe_span) in notes.iter().zip(note_spans) {
         if let Some(span) = maybe_span {
@@ -229,7 +274,11 @@ fn emit_with_context(
             builder = builder.with_note(msg.clone());
         }
     }
+    for help in helps {
+        builder = builder.with_help(help.clone());
+    }
     builder.emit(diag_ctx);
+    record_emitted_diagnostic();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,6 +449,14 @@ fn parse_reason_field(s: &str, start: usize) -> Option<(String, usize)> {
     let inner = skip_ws(s, start + "(reason ".len());
     let (reason, after_val) = if s.as_bytes().get(inner) == Some(&b'"') {
         parse_string_literal(s, inner)?
+    } else if s[inner..].starts_with("(string ") {
+        let str_start = skip_ws(s, inner + "(string ".len());
+        let (unquoted, after_str) = parse_string_literal(s, str_start)?;
+        let after_str_ws = skip_ws(s, after_str);
+        if s.as_bytes().get(after_str_ws) != Some(&b')') {
+            return None;
+        }
+        (unquoted, after_str_ws + 1)
     } else if s.as_bytes().get(inner) == Some(&b'(') {
         let end = parse_balanced_sexp(s, inner)?;
         (s[inner..end].to_string(), end)
@@ -485,25 +542,123 @@ fn resolve_location(
     None
 }
 
+struct ClassifiedVerification {
+    code: u32,
+    headline: String,
+    primary_label: String,
+    notes: Vec<(Option<SourceRange>, String)>,
+    helps: Vec<String>,
+}
+
+fn clean_move_primary_label(label: String) -> String {
+    if let Some(pos) = label.find(" (owned-place ") {
+        let prefix = label[..pos].trim();
+        if prefix == "use of unavailable value" {
+            return "this value has already been moved or is unavailable".to_string();
+        }
+        return prefix.to_string();
+    }
+    label
+}
+
+fn classify_parsed_verification(
+    kind: VerificationKind,
+    source: SourceRange,
+    reason: &str,
+) -> ClassifiedVerification {
+    match kind {
+        VerificationKind::MoveError => {
+            let err = elaboration::verification::moves::Error {
+                source,
+                reason: reason.to_string(),
+            };
+            ClassifiedVerification {
+                code: err.error_code(),
+                headline: err.headline(),
+                primary_label: clean_move_primary_label(err.primary_label()),
+                notes: Vec::new(),
+                helps: err.helps(),
+            }
+        }
+        VerificationKind::FlowError => {
+            use elaboration::verification::flow::{Error as FlowError, Reason};
+            let clean_reason = unquote_reason_display(reason);
+            let mapped = if clean_reason.contains("machine arithmetic range is not proven") {
+                Some(Reason::MissingMachineProof)
+            } else if clean_reason.contains("integer divisor is not proven nonzero") {
+                Some(Reason::MissingDivisionProof)
+            } else if clean_reason.contains("BitVec index is not proven in bounds") {
+                Some(Reason::MissingBitIndexProof)
+            } else if clean_reason.contains("BitVec slice bounds or constant width are not proven")
+            {
+                Some(Reason::MissingBitWindowProof)
+            } else if clean_reason.contains("program precondition is not proven") {
+                Some(Reason::MissingPreconditionProof)
+            } else if clean_reason.contains("program postcondition is not proven") {
+                Some(Reason::MissingPostconditionProof)
+            } else if clean_reason.contains("assertion is not proven") {
+                Some(Reason::MissingAssertionProof)
+            } else if clean_reason.contains("loop invariant is not proven") {
+                Some(Reason::MissingInvariantProof)
+            } else if clean_reason.contains("termination decreases measure is not proven") {
+                Some(Reason::MissingTerminationProof)
+            } else if clean_reason == "unsupported-construct" {
+                Some(Reason::Unsupported)
+            } else if clean_reason == "depth-limit" {
+                Some(Reason::DepthLimit)
+            } else if clean_reason == "invalid-signature" {
+                Some(Reason::InvalidSignature)
+            } else {
+                None
+            };
+            if let Some(flow_reason) = mapped {
+                let err = FlowError {
+                    source,
+                    reason: flow_reason,
+                };
+                ClassifiedVerification {
+                    code: err.error_code(),
+                    headline: err.headline(),
+                    primary_label: err.primary_label(),
+                    notes: err.notes().into_iter().map(|n| (None, n)).collect(),
+                    helps: err.helps(),
+                }
+            } else {
+                ClassifiedVerification {
+                    code: 7010,
+                    headline: "static flow verification failed".to_string(),
+                    primary_label: clean_reason,
+                    notes: Vec::new(),
+                    helps: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_diagnostic(
+    code: Option<u32>,
     primary: Option<SourceRange>,
     headline: &str,
+    primary_label: Option<&str>,
     notes: &[(Option<SourceRange>, String)],
+    helps: &[String],
     diag_ctx: Option<&DiagnosticContext<'_>>,
     source_map: Option<&SourceMap>,
     locator: Option<&CallSourceLocator>,
 ) {
     if let Some(ctx) = diag_ctx {
-        emit_with_context(ctx, primary, headline, notes);
+        emit_with_context(ctx, code, primary, headline, primary_label, notes, helps);
         return;
     }
     if let Some(sm) = source_map {
         let ctx = DiagnosticContext::new(sm);
-        emit_with_context(&ctx, primary, headline, notes);
+        emit_with_context(&ctx, code, primary, headline, primary_label, notes, helps);
         return;
     }
     if let Some(loc) = locator {
-        emit_with_locator(loc, primary, headline, notes);
+        emit_with_locator(loc, code, primary, headline, primary_label, notes, helps);
     }
 }
 
@@ -518,19 +673,37 @@ pub(crate) fn emit_and_format_elaboration_error(
     let sm = diag_ctx.source_map();
     if let Some(parsed) = parse_verification_sexp(&error.message) {
         let unwound = unwind_source(parsed.source, expansions);
-        let headline = format!("{}: {}", parsed.kind.tag(), parsed.reason);
-        let note_items: Vec<(Option<SourceRange>, String)> = error
+        let classified = classify_parsed_verification(parsed.kind, unwound, &parsed.reason);
+        let mut note_items: Vec<(Option<SourceRange>, String)> = error
             .notes
             .iter()
             .map(|n| (Some(unwind_source(n.source, expansions)), n.message.clone()))
             .collect();
-        emit_with_context(diag_ctx, Some(unwound), &headline, &note_items);
+        note_items.extend(classified.notes);
+        let helps = if error.helps.is_empty() {
+            classified.helps
+        } else {
+            error.helps.clone()
+        };
+        emit_with_context(
+            diag_ctx,
+            error.code.or(Some(classified.code)),
+            Some(unwound),
+            &classified.headline,
+            error
+                .primary_label
+                .as_deref()
+                .or(Some(&classified.primary_label)),
+            &note_items,
+            &helps,
+        );
+        let text_headline = format!("{}: {}", parsed.kind.tag(), parsed.reason);
         let mut out = if let Some((_, loc)) = resolve_in_source_map(sm, unwound) {
             format!(
                 "{prefix}: {}: {}{}{}{}",
                 loc.file_line_col(),
                 parsed.before,
-                headline,
+                text_headline,
                 loc.inline_snippet(),
                 parsed.after
             )
@@ -545,6 +718,7 @@ pub(crate) fn emit_and_format_elaboration_error(
             )
         };
         append_formatted_notes(&mut out, &error.notes, expansions, Some(sm), None);
+        append_formatted_helps(&mut out, &error.helps);
         return out;
     }
 
@@ -554,7 +728,15 @@ pub(crate) fn emit_and_format_elaboration_error(
         .iter()
         .map(|n| (Some(unwind_source(n.source, expansions)), n.message.clone()))
         .collect();
-    emit_with_context(diag_ctx, Some(primary), &error.message, &note_items);
+    emit_with_context(
+        diag_ctx,
+        error.code,
+        Some(primary),
+        &error.message,
+        error.primary_label.as_deref(),
+        &note_items,
+        &error.helps,
+    );
 
     let mut out = if let Some((_, loc)) = resolve_in_source_map(sm, primary) {
         format!(
@@ -570,6 +752,7 @@ pub(crate) fn emit_and_format_elaboration_error(
         )
     };
     append_formatted_notes(&mut out, &error.notes, expansions, Some(sm), None);
+    append_formatted_helps(&mut out, &error.helps);
     out
 }
 
@@ -601,6 +784,13 @@ fn append_formatted_notes(
     }
 }
 
+fn append_formatted_helps(out: &mut String, helps: &[String]) {
+    use std::fmt::Write as _;
+    for help in helps {
+        let _ = write!(out, "\n  help: {help}");
+    }
+}
+
 /// Emit an Ariadne diagnostic and return a `file:line:col` formatted `flow::Error` string.
 pub(crate) fn emit_and_format_flow_error(
     prefix: &str,
@@ -611,18 +801,37 @@ pub(crate) fn emit_and_format_flow_error(
     diag_ctx: Option<&DiagnosticContext<'_>>,
 ) -> String {
     let unwound = unwind_source(error.source, expansions);
-    let reason = unquote_reason_display(&error.reason.to_string());
-    let headline = format!("flow-error: {reason}");
-    emit_diagnostic(Some(unwound), &headline, &[], diag_ctx, source_map, locator);
+    let code = error.error_code();
+    let headline = error.headline();
+    let primary_label = error.primary_label();
+    let notes: Vec<(Option<SourceRange>, String)> =
+        error.notes().into_iter().map(|n| (None, n)).collect();
+    let helps = error.helps();
+    emit_diagnostic(
+        Some(code),
+        Some(unwound),
+        &headline,
+        Some(&primary_label),
+        &notes,
+        &helps,
+        diag_ctx,
+        source_map,
+        locator,
+    );
     let sm = diag_ctx.map(|c| c.source_map()).or(source_map);
+    let reason = unquote_reason_display(&error.reason.to_string());
+    let text_headline = format!("flow-error: {reason}");
     if let Some(loc) = resolve_location(unwound, sm, locator) {
         format!(
-            "{prefix}: {}: {headline}{}",
+            "{prefix}: {}: {text_headline}{}",
             loc.file_line_col(),
             loc.inline_snippet()
         )
     } else {
-        format!("{prefix}: {headline} {}", format_source_fallback(unwound))
+        format!(
+            "{prefix}: {text_headline} {}",
+            format_source_fallback(unwound)
+        )
     }
 }
 
@@ -636,17 +845,34 @@ pub(crate) fn emit_and_format_move_error(
     diag_ctx: Option<&DiagnosticContext<'_>>,
 ) -> String {
     let unwound = unwind_source(error.source, expansions);
-    let headline = format!("move-error: {}", error.reason);
-    emit_diagnostic(Some(unwound), &headline, &[], diag_ctx, source_map, locator);
+    let code = error.error_code();
+    let headline = error.headline();
+    let primary_label = clean_move_primary_label(error.primary_label());
+    let helps = error.helps();
+    emit_diagnostic(
+        Some(code),
+        Some(unwound),
+        &headline,
+        Some(&primary_label),
+        &[],
+        &helps,
+        diag_ctx,
+        source_map,
+        locator,
+    );
     let sm = diag_ctx.map(|c| c.source_map()).or(source_map);
+    let text_headline = format!("move-error: {}", error.reason);
     if let Some(loc) = resolve_location(unwound, sm, locator) {
         format!(
-            "{prefix}: {}: {headline}{}",
+            "{prefix}: {}: {text_headline}{}",
             loc.file_line_col(),
             loc.inline_snippet()
         )
     } else {
-        format!("{prefix}: {headline} {}", format_source_fallback(unwound))
+        format!(
+            "{prefix}: {text_headline} {}",
+            format_source_fallback(unwound)
+        )
     }
 }
 
@@ -663,14 +889,25 @@ pub(crate) fn emit_and_format_verification_error(
     let sm = diag_ctx.map(|c| c.source_map()).or(source_map);
     if let Some(parsed) = parse_verification_sexp(message) {
         let unwound = unwind_source(parsed.source, expansions);
-        let headline = format!("{}: {}", parsed.kind.tag(), parsed.reason);
-        emit_diagnostic(Some(unwound), &headline, &[], diag_ctx, source_map, locator);
+        let classified = classify_parsed_verification(parsed.kind, unwound, &parsed.reason);
+        emit_diagnostic(
+            Some(classified.code),
+            Some(unwound),
+            &classified.headline,
+            Some(&classified.primary_label),
+            &classified.notes,
+            &classified.helps,
+            diag_ctx,
+            source_map,
+            locator,
+        );
+        let text_headline = format!("{}: {}", parsed.kind.tag(), parsed.reason);
         let formatted_inner = if let Some(loc) = resolve_location(unwound, sm, locator) {
             format!(
                 "{}{}: {}{}{}",
                 parsed.before,
                 loc.file_line_col(),
-                headline,
+                text_headline,
                 loc.inline_snippet(),
                 parsed.after
             )
@@ -678,7 +915,7 @@ pub(crate) fn emit_and_format_verification_error(
             format!(
                 "{}{} {} {}{}",
                 parsed.before,
-                headline,
+                text_headline,
                 format_source_fallback(unwound),
                 parsed.after,
                 ""

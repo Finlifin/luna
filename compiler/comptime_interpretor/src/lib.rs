@@ -140,7 +140,8 @@ pub use enum_build::{EnumBuildRequest, PreparedEnumBuild};
 mod definition_build;
 
 pub use definition_build::{
-    DefinitionBuildRequest, DefinitionBuildService, PreparedDefinitionBuild,
+    DefinitionBuildRequest, DefinitionBuildService, LocalDefBuildRequest, PreparedDefinitionBuild,
+    PreparedLocalDefBuild,
 };
 
 mod newtype_build;
@@ -701,36 +702,123 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ErrorKind::MissingAssociatedSource(demand) => {
-                write!(f, "missing declaration source: {demand}")?
-            }
-            ErrorKind::PendingDefinitionAttributes(target) => write!(
+            ErrorKind::FunctionInputRejected(reason) => write!(
                 f,
-                "definition attributes for {target} are pending publication"
+                "comptime call argument #{} was rejected: {}",
+                reason.index + 1,
+                reason.reason
             )?,
-            ErrorKind::CyclicAssociatedInitializer(member) => {
-                write!(f, "cyclic associated initializer for member {member}")?
+            ErrorKind::InvalidDefinition(reason) => {
+                write!(f, "invalid comptime definition: {reason}")?
             }
-            ErrorKind::InvalidDefinition(reason) => write!(f, "interpretation {reason}")?,
+            ErrorKind::BuildMetadataUnavailable { alias, .. } => write!(
+                f,
+                "build metadata for dependency alias `{alias}` is not available"
+            )?,
+            ErrorKind::DivisionByZero => {
+                f.write_str("division or remainder by zero during comptime evaluation")?
+            }
+            ErrorKind::IndexOutOfBounds => {
+                f.write_str("index out of bounds during comptime evaluation")?
+            }
+            ErrorKind::MachineOverflow => {
+                f.write_str("machine integer overflow during comptime evaluation")?
+            }
+            ErrorKind::PhaseMismatch => f.write_str("phase mismatch during comptime evaluation")?,
+            ErrorKind::InvalidPhase(reason) => {
+                write!(f, "invalid comptime phase: {}", reason.message)?
+            }
+            ErrorKind::InvalidBitWidth => {
+                f.write_str("invalid bit width during comptime evaluation")?
+            }
             ErrorKind::FloatLiteralOverflow(domain) => write!(
                 f,
                 "finite float literal exceeds the selected {domain} representation"
             )?,
             ErrorKind::EnumVariant(reason) => write!(f, "{reason}")?,
-            ErrorKind::InvalidTypeContract(reason) => write!(f, "invalid type contract: {reason}")?,
-            ErrorKind::InvalidPhase(reason) => {
-                write!(f, "interpretation phase: {}", reason.message)?
+            ErrorKind::ProgramContractRejected => {
+                f.write_str("program contract assertion failed during comptime evaluation")?
             }
-            ErrorKind::FunctionInputRejected(reason) => write!(f, "interpretation {reason}")?,
+            ErrorKind::TypeContractRejected => {
+                f.write_str("type contract was violated during comptime evaluation")?
+            }
+            ErrorKind::TypeContractUnresolved => {
+                f.write_str("type contract could not be resolved during comptime evaluation")?
+            }
+            ErrorKind::InvalidTypeContract(reason) => write!(f, "invalid type contract: {reason}")?,
+            ErrorKind::AbstractValueUnresolved => {
+                f.write_str("abstract value could not be resolved during comptime evaluation")?
+            }
+            ErrorKind::PendingDefinitionAttributes(target) => write!(
+                f,
+                "definition attributes for declaration {target} are still pending publication"
+            )?,
+            ErrorKind::StepsExhausted => {
+                f.write_str("comptime evaluation step budget exhausted")?
+            }
+            ErrorKind::RepresentationSizeLimit => {
+                f.write_str("comptime value exceeded the representation size limit")?
+            }
+            ErrorKind::DepthExhausted => {
+                f.write_str("comptime evaluation call or nesting depth limit exceeded")?
+            }
+            ErrorKind::UnknownFunction => {
+                f.write_str("unknown function referenced during comptime evaluation")?
+            }
+            ErrorKind::MissingBinding => {
+                f.write_str("missing local or parameter binding during comptime evaluation")?
+            }
+            ErrorKind::InvalidCallPlan => {
+                f.write_str("invalid call plan during comptime evaluation")?
+            }
+            ErrorKind::ExpiredPointer => {
+                f.write_str("dereference of an expired pointer during comptime evaluation")?
+            }
+            ErrorKind::InvalidPointer => {
+                f.write_str("invalid pointer operation during comptime evaluation")?
+            }
+            ErrorKind::InvalidValueReference => {
+                f.write_str("invalid value reference during comptime evaluation")?
+            }
+            ErrorKind::UnmaterializedDispatch => {
+                f.write_str("trait dispatch target is not materialized for comptime evaluation")?
+            }
+            ErrorKind::AssociatedSourceFailure => f.write_str(
+                "associated declaration source evaluation failed during comptime evaluation",
+            )?,
+            ErrorKind::MissingAssociatedSource(demand) => write!(
+                f,
+                "missing associated declaration source for member {}",
+                demand.member
+            )?,
+            ErrorKind::Arity => f.write_str("wrong number of arguments in comptime call")?,
+            ErrorKind::Type => f.write_str("type mismatch during comptime evaluation")?,
+            ErrorKind::Unsupported => {
+                f.write_str("unsupported operation in comptime evaluation")?
+            }
+            ErrorKind::InvalidControlFlow => {
+                f.write_str("invalid control flow during comptime evaluation")?
+            }
+            ErrorKind::CyclicAssociatedInitializer(member) => {
+                write!(f, "cyclic associated initializer for member {member}")?
+            }
+            ErrorKind::NonExhaustiveMatch => {
+                f.write_str("non-exhaustive match during comptime evaluation")?
+            }
+            ErrorKind::InvalidEffectEnvironment => {
+                f.write_str("invalid algebraic effect environment during comptime evaluation")?
+            }
+            ErrorKind::EffectControlTransfer => f.write_str(
+                "unhandled algebraic effect control transfer during comptime evaluation",
+            )?,
+            ErrorKind::EffectValueConsumed => f.write_str(
+                "effect resumption or value was already consumed during comptime evaluation",
+            )?,
             ErrorKind::MissingImplicitCallSite => write!(
                 f,
                 "implicit call-site intrinsic requires an active ImplicitPassing resolution context"
             )?,
             ErrorKind::CustomDiagnostic(reason) => write!(f, "{reason}")?,
-            _ => write!(f, "interpretation {:?}", self.kind)?,
-        }
-        if self.kind == ErrorKind::StepsExhausted {
-            f.write_str(" (step budget exhausted)")?;
         }
         if let Some(source) = self.source {
             write!(f, " at {source}")?;
@@ -950,6 +1038,7 @@ pub struct Interpreter<'a> {
     instances: function_instances::Instances<Expr>,
     iir_callables: BTreeMap<usize, Arc<IirCallable>>,
     functions: nir::callable_source::Callables<'a>,
+    published_functions: BTreeMap<DeclarationId, Arc<nir::program::Function>>,
 
     graph_indexes: Option<Arc<iir_execution::GraphIndexes>>,
     normal_forms: declaration_index::NormalForms<'a>,
@@ -2884,6 +2973,7 @@ impl<'a> Interpreter<'a> {
             K::BuildStruct(_) | K::BuildEnum(_) | K::BuildNewtype(_) => {
                 self.eval_definition_build(expr, environment)
             }
+            K::PublishLocalDef { .. } => self.eval_publish_local_def(expr, environment),
             K::EnumStructure { .. } => self.eval_observation(expr, environment),
             K::ComptimeFunctionInstance { .. } => {
                 self.eval_comptime_function_instance(expr, environment)
@@ -2978,6 +3068,7 @@ impl<'a> Interpreter<'a> {
             K::ComptimeIntegerConvert(_) => self.eval_scalar_operation(expr, environment),
             K::IntegerRepresentation(_) => self.eval_scalar_operation(expr, environment),
             K::TryIntegerConvert(_) => self.eval_scalar_operation(expr, environment),
+            K::PrimitiveConvert(_) => self.eval_scalar_operation(expr, environment),
             K::TakeBits(..) => self.eval_bit_values(expr, environment),
             K::Not(..) => self.eval_not(expr, environment),
             K::And(..) | K::Or(..) => self.eval_and(expr, environment),

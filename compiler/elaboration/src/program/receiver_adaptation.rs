@@ -145,8 +145,12 @@ impl Checker<'_, '_> {
         if visited.contains(&key) {
             return Err(error(
                 span,
-                format!("cyclic Deref chain detected at type `{}`", key),
-            ));
+                format!(
+                    "cyclic `Deref` chain detected at type `{}`",
+                    self.fmt_term(&key)
+                ),
+            )
+            .with_code(codes::METHOD_RESOLUTION));
         }
         visited.push(key);
         Ok(())
@@ -177,8 +181,12 @@ impl Checker<'_, '_> {
                 if unresolved {
                     Err(context_error(
                         span,
-                        format!("{label} lookup blocked on unresolved type `{subject}`"),
-                    ))
+                        format!(
+                            "{label} lookup blocked on unresolved type `{}`",
+                            self.fmt_term(subject)
+                        ),
+                    )
+                    .with_code(codes::METHOD_RESOLUTION))
                 } else {
                     Ok(false)
                 }
@@ -186,20 +194,30 @@ impl Checker<'_, '_> {
             Selection::Deferred { .. } | Selection::UnresolvedInterface | Selection::StaleIndex => {
                 Err(context_error(
                     span,
-                    format!("{label} lookup blocked on unresolved obligations for `{subject}`"),
-                ))
+                    format!(
+                        "{label} lookup blocked on unresolved obligations for `{}`",
+                        self.fmt_term(subject)
+                    ),
+                )
+                .with_code(codes::METHOD_RESOLUTION))
             }
             Selection::Conflict(candidates) => Err(error(
                 span,
                 format!(
-                    "ambiguous {label} implementations for `{subject}` ({} candidates)",
+                    "ambiguous {label} implementations for `{}` ({} candidates)",
+                    self.fmt_term(subject),
                     candidates.len()
                 ),
-            )),
+            )
+            .with_code(codes::METHOD_RESOLUTION)),
             Selection::InvalidCandidate(_) => Err(error(
                 span,
-                format!("invalid {label} implementation for `{subject}`"),
-            )),
+                format!(
+                    "invalid {label} implementation for `{}`",
+                    self.fmt_term(subject)
+                ),
+            )
+            .with_code(codes::METHOD_RESOLUTION)),
         }
     }
 
@@ -229,9 +247,11 @@ impl Checker<'_, '_> {
                 return Err(error(
                     span,
                     format!(
-                        "`{subject}` implements `Deref`, but mutable dereference requires a bound `DerefMut` protocol"
+                        "`{}` implements `Deref`, but mutable dereference requires a bound `DerefMut` protocol",
+                        self.fmt_term(subject)
                     ),
-                ));
+                )
+                .with_code(codes::OPERATOR));
             };
             let deref_mut_iface = n::InterfaceInstance {
                 declaration: deref_mut_decl,
@@ -241,9 +261,11 @@ impl Checker<'_, '_> {
                 return Err(error(
                     span,
                     format!(
-                        "`{subject}` implements `Deref` but not `DerefMut`; cannot mutably dereference"
+                        "`{}` implements `Deref` but not `DerefMut`; cannot mutably dereference",
+                        self.fmt_term(subject)
                     ),
-                ));
+                )
+                .with_code(codes::TRAIT_BOUND_UNSATISFIED));
             }
             (deref_mut_iface, "deref_mut")
         } else {
@@ -260,21 +282,30 @@ impl Checker<'_, '_> {
             .ok_or_else(|| {
                 error(
                     span,
-                    format!("`{method_name}` method on `{subject}` did not resolve"),
+                    format!(
+                        "`{method_name}` method on `{}` did not resolve",
+                        self.fmt_term(subject)
+                    ),
                 )
+                .with_code(codes::METHOD_RESOLUTION)
             })?;
         let Some(Term::Function { result, .. }) = Some(method.ty.callable_signature()) else {
             return Err(error(
                 span,
                 format!("`{method_name}` did not resolve to a function signature"),
-            ));
+            )
+            .with_code(codes::METHOD_RESOLUTION));
         };
         let resolved_result = self.callable_input_view(result.as_ref(), span)?;
         let Term::Pointer(target) = resolved_result else {
             return Err(error(
                 span,
-                format!("`{method_name}` must return `*Target`, found `{resolved_result}`"),
-            ));
+                format!(
+                    "`{method_name}` must return `*Target`, found `{}`",
+                    self.fmt_term(&resolved_result)
+                ),
+            )
+            .with_code(codes::TYPE_MISMATCH));
         };
         Ok(Some(DerefStep {
             target: *target,
@@ -305,21 +336,30 @@ impl Checker<'_, '_> {
             .ok_or_else(|| {
                 error(
                     span,
-                    format!("`reference` method on `{subject}` did not resolve"),
+                    format!(
+                        "`reference` method on `{}` did not resolve",
+                        self.fmt_term(subject)
+                    ),
                 )
+                .with_code(codes::METHOD_RESOLUTION)
             })?;
         let Term::Function { result, .. } = method.ty.callable_signature() else {
             return Err(error(
                 span,
                 "`Reference.reference` did not resolve to a function signature",
-            ));
+            )
+            .with_code(codes::METHOD_RESOLUTION));
         };
         let resolved_result = self.callable_input_view(result.as_ref(), span)?;
         let Term::Pointer(target) = resolved_result else {
             return Err(error(
                 span,
-                format!("`Reference.reference` must return `*Target`, found `{resolved_result}`"),
-            ));
+                format!(
+                    "`Reference.reference` must return `*Target`, found `{}`",
+                    self.fmt_term(&resolved_result)
+                ),
+            )
+            .with_code(codes::TYPE_MISMATCH));
         };
         Ok(Some(ReferenceStep {
             target: *target,
@@ -377,11 +417,19 @@ impl Checker<'_, '_> {
                 ty: (**pointee).clone(),
                 kind: K::ReadPointer(Box::new(pointer)),
             }),
-            CopyStatus::NotCopy => Err(error(span, format!("{reason}: `{pointee}` is not `Copy`"))),
+            CopyStatus::NotCopy => Err(error(
+                span,
+                format!("{reason}: `{}` is not `Copy`", self.fmt_term(pointee)),
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED)),
             CopyStatus::Unknown => Err(context_error(
                 span,
-                format!("{reason}: `{pointee}` lacks established `Copy` evidence"),
-            )),
+                format!(
+                    "{reason}: `{}` lacks established `Copy` evidence",
+                    self.fmt_term(pointee)
+                ),
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED)),
         }
     }
 
@@ -409,9 +457,12 @@ impl Checker<'_, '_> {
             return Err(error(
                 span,
                 format!(
-                    "type view `{view}` requires a bidirectional newtype relationship with `{base}`"
+                    "type view `{}` requires a bidirectional newtype relationship with `{}`",
+                    self.fmt_term(view),
+                    self.fmt_term(base)
                 ),
-            ));
+            )
+            .with_code(codes::TYPE_MISMATCH));
         }
         Ok(())
     }

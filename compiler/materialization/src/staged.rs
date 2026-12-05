@@ -294,9 +294,12 @@ pub(super) fn type_initializer_host<'a>(
                     steps: budget.steps,
                     max_limbs: 4096,
                 };
-                let value = other
-                    .to_normal_term(&mut rt_budget)
-                    .map_err(|error| format!("comptime call result export failed: {error:?}"))?;
+                let value = other.to_normal_term(&mut rt_budget).map_err(|error| {
+                    format!(
+                        "comptime call result export failed: {}",
+                        crate::fmt_comptime_error_kind(error)
+                    )
+                })?;
                 budget.steps = rt_budget.steps;
                 Ok(crate::associated::TypeInitializerResult { value, publication })
             }
@@ -368,7 +371,12 @@ impl Builder<'_, '_> {
         let mut remaining = self.fuel as u64;
         let copied = nir::copy_budget::charge_expression(expression, &mut remaining);
         self.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
-        copied.map_err(|limit| format!("staged data copy budget exhausted: {limit:?}"))?;
+        copied.map_err(|limit| {
+            format!(
+                "staged data copy budget exhausted: {}",
+                crate::fmt_copy_budget(limit)
+            )
+        })?;
         Ok(expression.clone())
     }
 
@@ -380,7 +388,12 @@ impl Builder<'_, '_> {
             expression,
             &mut self.fuel,
         )
-        .map_err(|error| format!("staged source retention budget exhausted: {error:?}"))?;
+        .map_err(|error| {
+            format!(
+                "staged source retention budget exhausted: {}",
+                crate::fmt_copy_budget(error)
+            )
+        })?;
         let mut snapshot = self
             .invocation_snapshot
             .take()
@@ -572,7 +585,10 @@ impl ValueFreezer<'_, '_> {
                 let checked = nir::copy_budget::charge_type_rewrite(closure.body(), &mut steps);
                 self.budget.steps = usize::try_from(steps).unwrap_or(usize::MAX);
                 checked.map_err(|error| {
-                    format!("staged closure body exceeds copy limits: {error:?}")
+                    format!(
+                        "staged closure body exceeds copy limits: {}",
+                        crate::fmt_copy_budget(error)
+                    )
                 })?;
                 self.budget.steps = self
                     .budget
@@ -597,7 +613,12 @@ impl ValueFreezer<'_, '_> {
                             result
                         });
                         self.budget.steps = usize::try_from(steps).unwrap_or(usize::MAX);
-                        result.map_err(|e| format!("staged capture storage: {e:?}"))??
+                        result.map_err(|e| {
+                            format!(
+                                "staged capture storage: {}",
+                                crate::fmt_comptime_error_kind(e)
+                            )
+                        })??
                     } else {
                         self.freeze_staged_value_in(value, capture_type, source, depth + 1, graph)?
                     };

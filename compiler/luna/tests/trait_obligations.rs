@@ -88,7 +88,7 @@ fn unrelated_premises_cannot_supply_a_missing_implementation() {
             );
             if !clause_input {
                 assert!(
-                    failure.contains("UnvalidatedModel"),
+                    failure.contains("type equality could not be proved"),
                     "a missing implementation cannot erase the unresolved premise: {failure}"
                 );
             }

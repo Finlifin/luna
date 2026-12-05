@@ -357,7 +357,11 @@ impl Checker<'_, '_> {
                             mentions |= var_mentions;
                         }
                     }
-                    n::TypePredicate::Kind(ty, _) | n::TypePredicate::NotSized(ty) => {
+                    n::TypePredicate::Kind(ty, _)
+                    | n::TypePredicate::NotSized(ty)
+                    | n::TypePredicate::InUniverse(ty, _)
+                    | n::TypePredicate::Qualified(ty, _)
+                    | n::TypePredicate::HasSlot { subject: ty, .. } => {
                         let (ty_ok, ty_mentions) =
                             term_in_scope(ty, type_scope, required_steps, span)?;
                         if !ty_ok {
@@ -374,6 +378,62 @@ impl Checker<'_, '_> {
                             return Ok(false);
                         }
                         mentions |= s_mentions | f_mentions;
+                    }
+                    n::TypePredicate::Matches {
+                        subject, pattern, ..
+                    } => {
+                        let (s_ok, s_mentions) =
+                            term_in_scope(subject, type_scope, required_steps, span)?;
+                        if !s_ok {
+                            return Ok(false);
+                        }
+                        mentions |= s_mentions;
+                        let mut pat_stack = vec![pattern];
+                        while let Some(pat) = pat_stack.pop() {
+                            *required_steps = required_steps.checked_sub(1).ok_or_else(|| {
+                                error(span, "snapshot contract inspection budget exhausted")
+                            })?;
+                            match pat {
+                                nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => {}
+                                nir::MatchPattern::Exact(term) => {
+                                    let (ok, t_mentions) =
+                                        term_in_scope(term, type_scope, required_steps, span)?;
+                                    if !ok {
+                                        return Ok(false);
+                                    }
+                                    mentions |= t_mentions;
+                                }
+                                nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                                    pat_stack.extend(items);
+                                }
+                            }
+                        }
+                    }
+                    n::TypePredicate::Compatible { left, right, .. }
+                    | n::TypePredicate::Subtype {
+                        sub: left,
+                        sup: right,
+                    }
+                    | n::TypePredicate::BvUnsignedLe { left, right, .. }
+                    | n::TypePredicate::BvSignedLe { left, right, .. } => {
+                        let (l_ok, l_mentions) =
+                            term_in_scope(left, type_scope, required_steps, span)?;
+                        let (r_ok, r_mentions) =
+                            term_in_scope(right, type_scope, required_steps, span)?;
+                        if !l_ok || !r_ok {
+                            return Ok(false);
+                        }
+                        mentions |= l_mentions | r_mentions;
+                    }
+                    n::TypePredicate::PredicateCall { arguments, .. } => {
+                        for arg in arguments {
+                            let (arg_ok, arg_mentions) =
+                                term_in_scope(arg, type_scope, required_steps, span)?;
+                            if !arg_ok {
+                                return Ok(false);
+                            }
+                            mentions |= arg_mentions;
+                        }
                     }
                     n::TypePredicate::Trait(req) => {
                         let (subject_ok, subject_mentions) =

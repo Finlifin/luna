@@ -113,6 +113,13 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             K::EffectRequest { arguments, .. } => {
                 extend!(work, fuel, arguments.iter().map(Node::Expr))
             }
+            K::PublishLocalDef { captures, .. } => {
+                extend!(
+                    work,
+                    fuel,
+                    captures.iter().map(|(_, value)| Node::Expr(value))
+                )
+            }
             K::Closure { captures, body, .. } => {
                 work::charge_entries(fuel, captures.len())?;
                 if include_closure_bodies {
@@ -272,6 +279,7 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             | K::TextQuery { subject: value, .. }
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)

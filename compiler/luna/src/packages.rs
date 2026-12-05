@@ -1874,14 +1874,20 @@ fn compile_packages_core(
                     Ok(res) => res,
                     Err(err) => {
                         err.emit(&instance.diag_ctx, source_file.start_pos);
-                        return Err(instance.diag_ctx.failure_summary("macro expansion"));
+                        return Err(crate::diagnostic_render::failure_summary(
+                            &instance.diag_ctx,
+                            "macro expansion",
+                        ));
                     }
                 };
                 for err in lex_errors {
                     err.emit(&instance.diag_ctx, source_file.start_pos);
                 }
                 if instance.diag_ctx.has_errors() {
-                    return Err(instance.diag_ctx.failure_summary("lexing"));
+                    return Err(crate::diagnostic_render::failure_summary(
+                        &instance.diag_ctx,
+                        "lexing",
+                    ));
                 }
                 let mut parser = parse::parser::Parser::new(
                     &session.source_map,
@@ -1890,7 +1896,10 @@ fn compile_packages_core(
                     expanded.start_pos,
                 );
                 if !parser.parse(&instance.diag_ctx) {
-                    return Err(instance.diag_ctx.failure_summary("parsing"));
+                    return Err(crate::diagnostic_render::failure_summary(
+                        &instance.diag_ctx,
+                        "parsing",
+                    ));
                 }
                 let ast = parser.finalize();
                 ast.validate_structure().map_err(|e| e.to_string())?;
@@ -1914,13 +1923,18 @@ fn compile_packages_core(
         builtin,
         preludes,
     )
-    .map_err(|e| format!("package resolution failed: {}", e.message()))?;
-    if instance.diag_ctx.has_errors() || !resolved.tree.errors.is_empty() {
-        let mut message = instance.diag_ctx.failure_summary("package resolution");
-        if !resolved.tree.errors.is_empty() {
-            message.push_str(&format!(": {:?}", resolved.tree.errors));
-        }
-        return Err(message);
+    .map_err(|e| {
+        e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
+        crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+    })?;
+    for error in &resolved.tree.errors {
+        error.emit(&instance.diag_ctx, rustc_span::BytePos(0));
+    }
+    if instance.diag_ctx.has_errors() {
+        return Err(crate::diagnostic_render::failure_summary(
+            &instance.diag_ctx,
+            "package resolution",
+        ));
     }
     let (_, selected) = inputs.iter().find(|(id, _)| *id == primary).unwrap();
     let selected_file = selected.selected_root.unwrap();
@@ -1968,9 +1982,10 @@ fn compile_packages_core(
         .enter(|compiler| compiler.try_hir_package())
         .map_err(|err| format!("HIR lowering query failed: {err}"))?;
     if instance.diag_ctx.has_errors() {
-        return Err(instance
-            .diag_ctx
-            .failure_summary("multi-package HIR lowering"));
+        return Err(crate::diagnostic_render::failure_summary(
+            &instance.diag_ctx,
+            "multi-package HIR lowering",
+        ));
     }
     let has_expansion = expansion.is_some();
     let expanded;

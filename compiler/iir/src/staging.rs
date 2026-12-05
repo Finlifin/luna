@@ -298,12 +298,37 @@ fn specialize_bound_inputs<C>(
                 *left = scope.rebind(left).map_err(|e| e.to_string())?;
                 *right = scope.rebind(right).map_err(|e| e.to_string())?;
             }
-            P::Kind(ty, _) | P::NotSized(ty) => {
+            P::Kind(ty, _)
+            | P::NotSized(ty)
+            | P::InUniverse(ty, _)
+            | P::Qualified(ty, _)
+            | P::HasSlot { subject: ty, .. } => {
                 *ty = scope.rebind(ty).map_err(|e| e.to_string())?;
             }
             P::HasField { subject, field } => {
                 *subject = scope.rebind(subject).map_err(|e| e.to_string())?;
                 *field = scope.rebind(field).map_err(|e| e.to_string())?;
+            }
+            P::Matches {
+                subject, pattern, ..
+            } => {
+                *subject = scope.rebind(subject).map_err(|e| e.to_string())?;
+                rebind_match_pattern(pattern, scope, fuel)?;
+            }
+            P::Compatible { left, right, .. }
+            | P::BvUnsignedLe { left, right, .. }
+            | P::BvSignedLe { left, right, .. } => {
+                *left = scope.rebind(left).map_err(|e| e.to_string())?;
+                *right = scope.rebind(right).map_err(|e| e.to_string())?;
+            }
+            P::Subtype { sub, sup } => {
+                *sub = scope.rebind(sub).map_err(|e| e.to_string())?;
+                *sup = scope.rebind(sup).map_err(|e| e.to_string())?;
+            }
+            P::PredicateCall { arguments, .. } => {
+                for argument in arguments {
+                    *argument = scope.rebind(argument).map_err(|e| e.to_string())?;
+                }
             }
             P::Not(value) => predicates.push(value),
             P::And(values) | P::Or(values) => predicates.extend(values),
@@ -432,6 +457,27 @@ fn rebind_requirement(
         *ty = scope.rebind(ty).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn rebind_match_pattern(
+    pattern: &mut nir::MatchPattern,
+    scope: &nir::FunctionInputBinding,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    charge(fuel, 1)?;
+    match pattern {
+        nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => Ok(()),
+        nir::MatchPattern::Exact(term) => {
+            *term = scope.rebind(term).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        nir::MatchPattern::Tuple(elements) | nir::MatchPattern::Or(elements) => {
+            for element in elements {
+                rebind_match_pattern(element, scope, fuel)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 // Forwarding reads the compile-time input, so it must not silently observe a

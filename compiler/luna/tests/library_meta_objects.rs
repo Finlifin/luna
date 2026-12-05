@@ -240,7 +240,7 @@ fn object_queries_reject_bounds_and_runtime_transport() {
                 "comptime fn run()->bool {{let value={{true}}; meta.{query}(value,{index}); true}}"
             ))
             .unwrap_err();
-            assert!(error.contains("IndexOutOfBounds"), "{error}");
+            assert!(error.contains("index out of bounds"), "{error}");
         }
     }
     let error = compile(&format!(
@@ -462,7 +462,7 @@ fn object_edits_check_indices_and_runtime_phase() {
                 "comptime fn run()->meta.Object {{let object={{flag:true}}; {operation}}}"
             ))
             .unwrap_err();
-            assert!(error.contains("IndexOutOfBounds"), "{error}");
+            assert!(error.contains("index out of bounds"), "{error}");
         }
     }
     let error=compile(&format!("mod meta {{{meta}}} fn run()->meta.Object {{let object={{flag:true}};meta.Object.remove(object,0)}}")).unwrap_err();
@@ -961,7 +961,10 @@ fn entry_combinators_propagate_callback_failure_and_reject_runtime_use() {
             "comptime fn run()->bool {{let entries:meta.Object={{flag:true}};{expression};true}}"
         ));
         let error = result.unwrap_err();
-        assert!(error.contains("IndexOutOfBounds"), "{expression}: {error}");
+        assert!(
+            error.contains("index out of bounds"),
+            "{expression}: {error}"
+        );
     }
     let meta = include!("support/meta_source.rs");
     assert!(compile(&format!("mod meta {{{meta}}} fn bad()->meta.Object {{let data:meta.Object={{}};data.filter(|entry|true)}}")).is_err());

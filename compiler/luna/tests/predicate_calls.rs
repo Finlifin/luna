@@ -47,7 +47,7 @@ fn predicate_calls_preserve_short_circuit_order_and_failed_checks() {
     assert!(
         luna::execution::interpret(&package, "fail", 100_000)
             .unwrap_err()
-            .contains("ProgramContractRejected")
+            .contains("program contract assertion failed")
     );
 }
 
@@ -103,5 +103,8 @@ fn comptime_decisions_check_their_results_before_returning_types() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }

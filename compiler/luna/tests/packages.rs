@@ -163,7 +163,10 @@ fn imported_alias_guards_survive_required_invocation_snapshots() {
     let failure = packages::compile(&packages, &edges, 1)
         .err()
         .expect("unchecked imported alias");
-    assert!(failure.contains("TypeContractUnresolved"), "{failure}");
+    assert!(
+        failure.contains("type contract could not be resolved"),
+        "{failure}"
+    );
     write_fixture(&packages[0].entry, source).unwrap();
     assert!(packages::compile(&packages, &edges, 1).is_ok());
 }

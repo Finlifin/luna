@@ -193,14 +193,14 @@ fn default_entry_failure_does_not_become_cached_success_or_contaminate_another_s
     let mut failed = PreparedInvocation::new(package, "run", None).unwrap();
     for _ in 0..2 {
         let error = failed.invoke(1_000_000).unwrap_err();
-        assert!(error.contains("DivisionByZero"), "{error}");
+        assert!(error.contains("division or remainder by zero"), "{error}");
     }
     let package =
         Arc::new(sysroot::compile("comptime fn run(.value:Integer=1)->bool {value==1}").unwrap());
     let mut recovered = PreparedInvocation::new(package, "run", None).unwrap();
     assert_eq!(recovered.invoke(1_000_000).unwrap(), Value::Bool(true));
     let error = failed.invoke(1_000_000).unwrap_err();
-    assert!(error.contains("DivisionByZero"), "{error}");
+    assert!(error.contains("division or remainder by zero"), "{error}");
 }
 
 #[test]

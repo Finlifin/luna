@@ -8,6 +8,7 @@ pub enum ScalarKind {
     ComptimeIntegerConvert,
     IntegerRepresentation,
     TryIntegerConvert,
+    PrimitiveConvert,
     Integer(Option<IntegerOp>),
     Compare(IntegerOp),
     Float(Option<FloatOp>),
@@ -29,6 +30,7 @@ impl<'a> Scalar<'a> {
                 (ScalarKind::IntegerRepresentation, value.as_ref(), None)
             }
             K::TryIntegerConvert(value) => (ScalarKind::TryIntegerConvert, value.as_ref(), None),
+            K::PrimitiveConvert(value) => (ScalarKind::PrimitiveConvert, value.as_ref(), None),
             K::IntegerBinary { op, left, right } => (
                 ScalarKind::Integer(Some(*op)),
                 left.as_ref(),
@@ -86,6 +88,7 @@ impl fmt::Display for Scalar<'_> {
             ScalarKind::ComptimeIntegerConvert => write!(f, "(comptime-integer-convert")?,
             ScalarKind::IntegerRepresentation => write!(f, "(integer-representation")?,
             ScalarKind::TryIntegerConvert => write!(f, "(try-integer-convert")?,
+            ScalarKind::PrimitiveConvert => write!(f, "(primitive-convert")?,
             ScalarKind::Float(None) => write!(f, "(float negate")?,
             ScalarKind::Float(Some(op)) => write!(f, "(float {op}")?,
             ScalarKind::Integer(None) => write!(f, "(integer negate")?,

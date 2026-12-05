@@ -78,10 +78,62 @@ fn predicate_cost(value: &TypePredicate, fuel: &mut usize, depth: usize) -> Resu
             charge(left, fuel, depth - 1)?;
             charge(right, fuel, depth - 1)
         }
-        TypePredicate::Kind(ty, _) | TypePredicate::NotSized(ty) => charge(ty, fuel, depth - 1),
+        TypePredicate::Kind(ty, _)
+        | TypePredicate::NotSized(ty)
+        | TypePredicate::InUniverse(ty, _)
+        | TypePredicate::Qualified(ty, _)
+        | TypePredicate::HasSlot { subject: ty, .. } => charge(ty, fuel, depth - 1),
         TypePredicate::HasField { subject, field } => {
             charge(subject, fuel, depth - 1)?;
             charge(field, fuel, depth - 1)
+        }
+        TypePredicate::Matches {
+            subject, pattern, ..
+        } => {
+            fn pattern_cost(
+                pattern: &nir::MatchPattern,
+                fuel: &mut usize,
+                depth: usize,
+            ) -> Result<(), Error> {
+                if *fuel == 0 || depth == 0 {
+                    return Err(Error::BudgetExhausted);
+                }
+                *fuel -= 1;
+                match pattern {
+                    nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => Ok(()),
+                    nir::MatchPattern::Exact(term) => charge(term, fuel, depth - 1),
+                    nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                        if items.len() > *fuel {
+                            return Err(Error::BudgetExhausted);
+                        }
+                        for item in items {
+                            pattern_cost(item, fuel, depth - 1)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            charge(subject, fuel, depth - 1)?;
+            pattern_cost(pattern, fuel, depth - 1)
+        }
+        TypePredicate::Compatible { left, right, .. }
+        | TypePredicate::Subtype {
+            sub: left,
+            sup: right,
+        }
+        | TypePredicate::BvUnsignedLe { left, right, .. }
+        | TypePredicate::BvSignedLe { left, right, .. } => {
+            charge(left, fuel, depth - 1)?;
+            charge(right, fuel, depth - 1)
+        }
+        TypePredicate::PredicateCall { arguments, .. } => {
+            if arguments.len() > *fuel {
+                return Err(Error::BudgetExhausted);
+            }
+            for argument in arguments {
+                charge(argument, fuel, depth - 1)?;
+            }
+            Ok(())
         }
         TypePredicate::Trait(requirement) => {
             charge(&requirement.subject, fuel, depth - 1)?;

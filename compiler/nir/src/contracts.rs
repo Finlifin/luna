@@ -333,6 +333,7 @@ pub fn remap_predicate_metered(
             | K::TextQuery { subject: v, .. }
             | K::IntegerRepresentation(v)
             | K::TryIntegerConvert(v)
+            | K::PrimitiveConvert(v)
             | K::ComptimeIntegerConvert(v)
             | K::SymbolName(v)
             | K::EnumName(v)
@@ -441,6 +442,9 @@ pub fn remap_predicate_metered(
             K::Block { statements, result } | K::CallPreparation { statements, result } => {
                 pending.extend(statements);
                 pending.extend(result.as_deref_mut());
+            }
+            K::PublishLocalDef { .. } => {
+                return Err("invalid expression in program contract substitution");
             }
             _ => return Err("invalid expression in program contract substitution"),
         }

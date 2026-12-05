@@ -2779,9 +2779,12 @@ impl Checker<'_, '_> {
                         error(
                             span,
                             format!(
-                                "error result conversion: {e}; input {unwrapped}; output {expected}"
+                                "error result conversion failed ({e}): expected `{}`, found `{}`",
+                                self.fmt_term(expected),
+                                self.fmt_term(&unwrapped)
                             ),
                         )
+                        .with_code(codes::TYPE_MISMATCH)
                     });
                 }
             }
@@ -5361,6 +5364,7 @@ impl Checker<'_, '_> {
             let incoming_transfers = self.open_loop_transfers.clone();
             let mut branch_transfers = Vec::new();
             let mut branch_never = Vec::new();
+            let mut prior_negations = Vec::new();
             for arm in arms {
                 self.required_steps = self
                     .required_steps
@@ -5386,8 +5390,12 @@ impl Checker<'_, '_> {
                 });
                 let saved_unresolved = self.in_unresolved_inline_branch;
                 self.in_unresolved_inline_branch = saved_unresolved || staged;
-                let branch =
-                    self.under_matched_pattern_type_facts(&pattern, &value, arm.span, |this| {
+                let branch = self.under_matched_pattern_type_facts_with_prior(
+                    &pattern,
+                    &value,
+                    &prior_negations,
+                    arm.span,
+                    |this| {
                         this.describe_open_expression(
                             arm.body,
                             &mut branch_locals,
@@ -5395,9 +5403,13 @@ impl Checker<'_, '_> {
                             context,
                             depth + 1,
                         )
-                    });
+                    },
+                );
                 self.in_unresolved_inline_branch = saved_unresolved;
                 let branch = branch?;
+                if let Some(neg) = self.pattern_fallthrough_negation(&pattern, &value, arm.span)? {
+                    prior_negations.push(neg);
+                }
                 branch_never.push(matches!(&branch, D::Known(ty) if is_never(ty)));
                 branch_transfers.push(std::mem::replace(
                     &mut self.open_loop_transfers,
@@ -8136,9 +8148,12 @@ impl Checker<'_, '_> {
                 return Err(error(
                     span,
                     format!(
-                        "open function type requirement is not established: {requirement}: {outcome}"
+                        "open function type requirement is not established: `{}` ({})",
+                        self.fmt_predicate(&requirement),
+                        self.fmt_outcome(&outcome)
                     ),
-                ));
+                )
+                .with_code(codes::TYPE_REQUIREMENT_UNSATISFIED));
             }
         }
         Ok(())

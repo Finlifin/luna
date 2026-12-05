@@ -122,8 +122,13 @@ impl Checker<'_, '_> {
             Err(crate::ptc::UnknownReason::UnvalidatedModel) => Ok(ty.clone()),
             Err(reason) => Err(error(
                 span,
-                format!("method subject view remains unresolved: {reason:?}; type {ty}"),
-            )),
+                format!(
+                    "method subject view remains unresolved for `{}`: {}",
+                    self.fmt_term(ty),
+                    Self::fmt_unknown_reason(&reason)
+                ),
+            )
+            .with_code(codes::METHOD_RESOLUTION)),
         }
     }
 
@@ -318,6 +323,9 @@ impl Checker<'_, '_> {
         let mut traits = BTreeMap::new();
         let mut required_members = BTreeSet::new();
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             let item = info.node.expect_item();
             let ItemKind::Trait(def) = &item.kind else {
                 continue;
@@ -380,6 +388,9 @@ impl Checker<'_, '_> {
         // preconditions, nor make ordering in the source determine guarantees.
         let premise_traits = traits.values().cloned().collect::<Vec<_>>();
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             let ItemKind::Trait(def) = &info.node.expect_item().kind else {
                 continue;
             };
@@ -414,6 +425,9 @@ impl Checker<'_, '_> {
             traits.get_mut(&trait_decl).unwrap().methods = methods;
         }
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             let item = info.node.expect_item();
             if matches!(item.kind, ItemKind::Associated(_)) && !required_members.contains(&owner)
                 && !self.self_containers.get(&owner).is_some_and(|parent| matches!(self.package.item(*parent).map(|i| &i.kind), Some(ItemKind::Impl(def)) if def.trait_ref.is_some()))
@@ -474,6 +488,9 @@ impl Checker<'_, '_> {
             Error,
         > {
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             let item = info.node.expect_item();
             self.signature_owner = Some(owner);
             let (subject, instance, members) = match &item.kind {
@@ -654,7 +671,14 @@ impl Checker<'_, '_> {
                     index
                         .insert_phase(head, phase, Budget::default())
                         .map_err(|e| {
-                            error(item.span, format!("implementation admission failed: {e:?}"))
+                            error(
+                                item.span,
+                                format!(
+                                    "implementation admission failed: {}",
+                                    self.fmt_impl_error(&e)
+                                ),
+                            )
+                            .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                         })?;
                 relationships.insert(own, relationship);
             } else {
@@ -674,8 +698,12 @@ impl Checker<'_, '_> {
                     .map_err(|e| {
                         error(
                             item.span,
-                            format!("inherent implementation admission failed: {e:?}"),
+                            format!(
+                                "inherent implementation admission failed: {}",
+                                self.fmt_impl_error(&e)
+                            ),
                         )
+                        .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                     })?;
             }
             headers.push((
@@ -722,16 +750,34 @@ impl Checker<'_, '_> {
                     .find(|item| matches!(item.kind, ItemKind::Impl(_)))
             };
             let span = item.map(|item| item.span).unwrap_or_default();
-            return Err(error(
+            let mut err = error(
                 span,
                 format!(
                     "implementation overlap is not provably disjoint{}",
                     pair.map_or_else(
                         || " (coherence budget or proof replay incomplete)".into(),
-                        |(left, right, reason)| format!(" between {left} and {right}: {reason}")
+                        |(left, right, reason)| format!(
+                            " between `{}` and `{}`: {reason}",
+                            self.fmt_decl(*left),
+                            self.fmt_decl(*right)
+                        )
                     )
                 ),
-            ));
+            )
+            .with_code(codes::COHERENCE_OVERLAP)
+            .with_primary_label("conflicting implementation");
+            if let Some((left, _, _)) = pair
+                && let Some(left_item) = self.source_declarations.item(*left)
+            {
+                err.notes.push(DiagnosticNote {
+                    source: source(left_item.span),
+                    message: format!(
+                        "conflicting implementation `{}` defined here",
+                        self.fmt_decl(*left)
+                    ),
+                });
+            }
+            return Err(err);
         }
         for (owner, subject, interface, interface_arguments, parameters, requirements, members) in
             headers
@@ -1201,8 +1247,12 @@ impl Checker<'_, '_> {
                     .map_err(|e| {
                         error(
                             item.span,
-                            format!("inherent implementation admission failed: {e:?}"),
+                            format!(
+                                "inherent implementation admission failed: {}",
+                                self.fmt_impl_error(&e)
+                            ),
                         )
+                        .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                     })?;
             }
             let associated = Vec::new();
@@ -1793,7 +1843,25 @@ impl Checker<'_, '_> {
             Ok((index, inherent_index, implementations)) => {
                 self.implementation_index = index;
                 self.inherent_index = inherent_index;
-                Ok(implementations)
+                let previously_published = self.published_local_implementations.clone();
+                if !previously_published.is_empty() {
+                    self.checked_implementations = implementations;
+                    self.implementation_positions = self
+                        .checked_implementations
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, implementation)| (implementation.declaration, slot))
+                        .collect();
+                    for implementation in &previously_published {
+                        self.register_single_local_implementation(
+                            implementation,
+                            rustc_span::DUMMY_SP,
+                        )?;
+                    }
+                    Ok(self.checked_implementations.clone())
+                } else {
+                    Ok(implementations)
+                }
             }
             Err(err) => {
                 self.associated_initializers = saved_associated_initializers;
@@ -2050,7 +2118,10 @@ impl Checker<'_, '_> {
         );
         let resolution = self
             .resolve_inherent_capability(name, subject, Budget::default())
-            .map_err(|e| error(span, format!("inherent method query failed: {e:?}")))?;
+            .map_err(|e| {
+                error(span, format!("inherent method query failed: {e}"))
+                    .with_code(codes::METHOD_RESOLUTION)
+            })?;
         Ok(match resolution.types.selection {
             crate::implementation::Selection::Selected(id) => {
                 let Some(crate::implementation::TypeAssessment::Applicable(evidence)) =
@@ -2081,19 +2152,16 @@ impl Checker<'_, '_> {
             }
             crate::implementation::Selection::NoApplicableCandidate => None,
             other => {
+                let subj = self.fmt_term(subject);
                 return Err(error(
                     span,
                     format!(
-                        "inherent method applicability is unresolved: {other}; candidates: {}",
-                        resolution
-                            .types
-                            .assessments
-                            .iter()
-                            .map(|(id, assessment)| format!("{id}: {assessment}"))
-                            .collect::<Vec<_>>()
-                            .join("; ")
+                        "inherent method `{name}` on `{subj}` is unresolved: {}",
+                        self.fmt_selection(&other)
                     ),
-                ));
+                )
+                .with_code(codes::METHOD_RESOLUTION)
+                .with_primary_label(format!("could not resolve method `{name}` on `{subj}`")));
             }
         })
     }
@@ -2155,7 +2223,10 @@ impl Checker<'_, '_> {
                 if let Some(incomplete) = incomplete_child {
                     let resolution = self
                         .resolve_trait_capability(interface, &subject, Budget::default())
-                        .map_err(|e| error(span, format!("interface view query failed: {e:?}")))?;
+                        .map_err(|e| {
+                            error(span, format!("interface view query failed: {e}"))
+                                .with_code(codes::METHOD_RESOLUTION)
+                        })?;
                     if !matches!(
                         resolution.selection,
                         crate::implementation::Selection::Selected(_)
@@ -2221,7 +2292,10 @@ impl Checker<'_, '_> {
         let selected = if let Some(interface) = interface.as_ref() {
             let resolution = self
                 .resolve_trait_capability(interface, &subject, Budget::default())
-                .map_err(|e| error(span, format!("method implementation query failed: {e:?}")))?;
+                .map_err(|e| {
+                    error(span, format!("method implementation query failed: {e}"))
+                        .with_code(codes::METHOD_RESOLUTION)
+                })?;
             match resolution.selection {
                 crate::implementation::Selection::Selected(id) => {
                     let Some(crate::implementation::TypeAssessment::Applicable(evidence)) =
@@ -2236,18 +2310,19 @@ impl Checker<'_, '_> {
                     if let Some(given_error) = incomplete_given {
                         return Err(error(span, given_error.to_string()));
                     }
+                    let subj = self.fmt_term(&subject);
+                    let iface_name = self.fmt_decl(interface.declaration);
                     return Err(error(
                         span,
                         format!(
-                            "method implementation is not uniquely established: {other}; candidates: {}",
-                            resolution
-                                .assessments
-                                .iter()
-                                .map(|(id, assessment)| format!("{id}: {assessment}"))
-                                .collect::<Vec<_>>()
-                                .join("; ")
+                            "method `{name}` for `{subj}` as `{iface_name}` is not uniquely established: {}",
+                            self.fmt_selection(&other)
                         ),
-                    ));
+                    )
+                    .with_code(codes::METHOD_RESOLUTION)
+                    .with_primary_label(format!(
+                        "no unique `{iface_name}` implementation for `{subj}`"
+                    )));
                 }
             }
         } else {
@@ -2322,13 +2397,16 @@ impl Checker<'_, '_> {
             let body_owner = self.source_declarations.owner(body);
             let spliceable_comptime_method = self.protocols.splice.is_some()
                 && self.runtime_value_context()
-                && body_owner.is_some_and(|owner| {
+                && (body_owner.is_some_and(|owner| {
                     matches!(
                         self.package.item(owner).map(|item| &item.kind),
                         Some(ItemKind::Fn(sig, _) | ItemKind::Case(sig, _))
                             if sig.modifiers.is_comptime && !sig.modifiers.is_normal_form_head
                     )
-                });
+                }) || self
+                    .generated_functions
+                    .declaration(body)
+                    .is_some_and(|f| f.phase == n::FunctionPhase::Comptime));
             if !self.comptime_member_context() && !spliceable_comptime_method {
                 return Err(error(
                     span,
@@ -2377,6 +2455,33 @@ impl Checker<'_, '_> {
                 },
             }));
         }
+        if self.source_declarations.owner(body).is_none()
+            && let Some(published) = self.generated_functions.declaration(body).cloned()
+        {
+            let ty = if published.type_parameters.is_empty() {
+                published.signature
+            } else {
+                self.instantiate_input_types(
+                    &published.signature,
+                    &published.type_parameters,
+                    &implementation_arguments,
+                    span,
+                )?
+            };
+            let kind = if implementation_arguments.is_empty() && published.requirements.is_empty() {
+                K::Function(body)
+            } else {
+                K::FunctionInstance {
+                    declaration: body,
+                    arguments: implementation_arguments,
+                }
+            };
+            return Ok(Some(n::Expr {
+                ty,
+                source: source(span),
+                kind,
+            }));
+        }
         let owner = self.source_declarations.owner(body).unwrap();
         let arguments = if self.type_parameters[&owner].is_empty() {
             Vec::new()
@@ -2405,7 +2510,10 @@ impl Checker<'_, '_> {
         }
         let resolution = self
             .resolve_trait_capability(interface, subject, Budget::default())
-            .map_err(|e| error(span, format!("method implementation query failed: {e:?}")))?;
+            .map_err(|e| {
+                error(span, format!("method implementation query failed: {e}"))
+                    .with_code(codes::METHOD_RESOLUTION)
+            })?;
         let crate::implementation::Selection::Selected(id) = resolution.selection else {
             return Ok(None);
         };
@@ -2643,6 +2751,7 @@ impl Checker<'_, '_> {
              * cannot suppress independent implementation evidence.
              */
             let assumptions = self.capability_assumptions();
+            let predicate = n::TypePredicate::Trait(requirement);
             let outcome = crate::capabilities::World {
                 index: &self.implementation_index,
                 implementations: &self.checked_implementations,
@@ -2650,13 +2759,18 @@ impl Checker<'_, '_> {
                 assumptions: &assumptions,
                 context: &self.context,
             }
-            .check_predicate(&n::TypePredicate::Trait(requirement), Budget::default())
+            .check_predicate(&predicate, Budget::default())
             .map_err(|e| error(span, format!("ordinary input trait query failed: {e}")))?;
             if !matches!(outcome, crate::ptc::Outcome::Entailed(_)) {
                 return Err(error(
                     span,
-                    format!("ordinary input trait bound is not established: {outcome}"),
-                ));
+                    format!(
+                        "ordinary input trait bound `{}` is not established: {}",
+                        self.fmt_predicate(&predicate),
+                        self.fmt_outcome(&outcome)
+                    ),
+                )
+                .with_code(codes::TRAIT_BOUND_UNSATISFIED));
             }
         }
         Ok(())
@@ -2681,6 +2795,9 @@ impl Checker<'_, '_> {
 
     pub(super) fn prepare_self_types(&mut self) -> Result<(), Error> {
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             let item = info.node.expect_item();
             match &item.kind {
                 ItemKind::Trait(def) => {
@@ -3237,7 +3354,11 @@ impl Checker<'_, '_> {
             | K::FunctionInstance {
                 declaration: body, ..
             } => {
-                let owner = self.source_declarations.owner(*body).unwrap();
+                let owner = self
+                    .source_declarations
+                    .owner(*body)
+                    .or_else(|| self.published_local_method_templates.get(body).copied())
+                    .unwrap();
                 let (ItemKind::Fn(sig, _) | ItemKind::Case(sig, _)) =
                     &self.package.item(owner).unwrap().kind
                 else {
@@ -3354,22 +3475,24 @@ impl Checker<'_, '_> {
                 match self.type_copy_status(&receiver.ty, base.span)? {
                     receiver_adaptation::CopyStatus::Copy => {}
                     receiver_adaptation::CopyStatus::NotCopy => {
+                        let ty = self.fmt_term(&receiver.ty);
                         return Err(error(
                             base.span,
                             format!(
-                                "by-value pointer receiver requires memory transfer contracts: `{}` is not `Copy`",
-                                receiver.ty
+                                "by-value pointer receiver requires memory transfer contracts: `{ty}` is not `Copy`"
                             ),
-                        ));
+                        )
+                        .with_code(codes::TRAIT_BOUND_UNSATISFIED));
                     }
                     receiver_adaptation::CopyStatus::Unknown => {
+                        let ty = self.fmt_term(&receiver.ty);
                         return Err(context_error(
                             base.span,
                             format!(
-                                "by-value pointer receiver requires memory transfer contracts: `{}` lacks established `Copy` evidence",
-                                receiver.ty
+                                "by-value pointer receiver requires memory transfer contracts: `{ty}` lacks established `Copy` evidence"
                             ),
-                        ));
+                        )
+                        .with_code(codes::TRAIT_BOUND_UNSATISFIED));
                     }
                 }
             } else if !self.intrinsic_pointer_input(&receiver.ty) {
@@ -3619,10 +3742,16 @@ impl Checker<'_, '_> {
                     if let Some(given_error) = incomplete_given {
                         return Err(error(span, given_error.to_string()));
                     }
+                    let pred = self.fmt_predicate(&n::TypePredicate::Trait(requirement.clone()));
                     return Err(error(
                         span,
-                        format!("trait bound is not established: {}", resolution.selection),
-                    ));
+                        format!(
+                            "trait bound `{pred}` is not established: {}",
+                            self.fmt_selection(&resolution.selection)
+                        ),
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED)
+                    .with_primary_label(format!("trait bound `{pred}` is not satisfied")));
                 }
             }
         }
@@ -3698,7 +3827,7 @@ impl Checker<'_, '_> {
         budget: &mut Budget,
     ) -> Result<crate::implementation::TypeResolution, nir::NominalAdmissionError> {
         let assumptions = self.capability_assumptions();
-        crate::capabilities::World {
+        let resolved = crate::capabilities::World {
             index: &self.implementation_index,
             implementations: &self.checked_implementations,
             traits: &self.checked_traits,
@@ -3706,7 +3835,34 @@ impl Checker<'_, '_> {
             context: &self.context,
         }
         .resolve_instance_metered(interface, subject, budget)
-        .map(|r| r.types)
+        .map(|r| r.types)?;
+        if self.in_unselected_inline
+            && !matches!(
+                resolved.selection,
+                crate::implementation::Selection::Selected(_)
+            )
+            && matches!(
+                self.context.prove(
+                    crate::ptc::Formula::Not(Box::new(crate::ptc::Formula::equal(
+                        p(P::Bool),
+                        p(P::Bool),
+                    ))),
+                    Budget::default(),
+                ),
+                crate::ptc::Outcome::Entailed(_)
+            )
+        {
+            return crate::capabilities::World {
+                index: &self.implementation_index,
+                implementations: &self.checked_implementations,
+                traits: &self.checked_traits,
+                assumptions: &assumptions,
+                context: &self.declared_theory,
+            }
+            .resolve_instance_metered(interface, subject, budget)
+            .map(|r| r.types);
+        }
+        Ok(resolved)
     }
 
     pub(super) fn resolve_inherent_capability(

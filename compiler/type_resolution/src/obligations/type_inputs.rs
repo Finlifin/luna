@@ -203,10 +203,39 @@ fn existing_inputs(
                 }
                 Formula::Kind(query) => pending.push(Input::Term(&query.ty)),
                 Formula::NotSized(query) => pending.push(Input::Term(&query.ty)),
+                Formula::InUniverse(query) => pending.push(Input::Term(&query.ty)),
+                Formula::Qualified(query) => pending.push(Input::Term(&query.ty)),
+                Formula::HasSlot(query) => pending.push(Input::Term(&query.ty)),
                 Formula::HasHeadShape(query) => pending.push(Input::Term(&query.ty)),
                 Formula::HasField(query) => {
                     pending.push(Input::Term(&query.ty));
                     pending.push(Input::Term(&query.field));
+                }
+                Formula::Matches(query) => {
+                    let mut terms = Vec::new();
+                    query.collect_terms(&mut terms);
+                    for term in terms {
+                        charge(budget)?;
+                        pending.push(Input::Term(term));
+                    }
+                }
+                Formula::Compatible(query) => {
+                    pending.extend([Input::Term(&query.left), Input::Term(&query.right)]);
+                }
+                Formula::Subtype(query) => {
+                    pending.extend([Input::Term(&query.sub), Input::Term(&query.sup)]);
+                }
+                Formula::BvUnsignedLe(query) => {
+                    pending.extend([Input::Term(&query.left), Input::Term(&query.right)]);
+                }
+                Formula::BvSignedLe(query) => {
+                    pending.extend([Input::Term(&query.left), Input::Term(&query.right)]);
+                }
+                Formula::PredicateCall(query) => {
+                    for arg in &query.arguments {
+                        charge(budget)?;
+                        pending.push(Input::Term(arg));
+                    }
                 }
                 Formula::RowContains(query) => {
                     pending.push(Input::Term(&query.row));

@@ -86,7 +86,16 @@ pub fn llvm_ir_inlined_with_protocols_and_options(
     emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     let expanded = inline_package(package, fuel)?;
-    let prepared = prepare_with_protocols(&expanded, entry, fuel, copy, drop)?;
+    let (package, declaration) =
+        crate::invocation::prepare_runtime_entry(&expanded, entry, None, fuel)?;
+    let prepared = prepare_declaration_with_protocols(
+        &package,
+        declaration,
+        fuel,
+        copy,
+        drop,
+        emit_options.source_locator.as_deref(),
+    )?;
     llvm_ir_prepared_with_options(&prepared, fuel, emit_options)
 }
 
@@ -179,7 +188,7 @@ pub fn prepare_with_protocols(
 ) -> Result<Prepared, String> {
     let (package, declaration) =
         crate::invocation::prepare_runtime_entry(package, entry, None, fuel)?;
-    prepare_declaration_with_protocols(&package, declaration, fuel, copy, drop)
+    prepare_declaration_with_protocols(&package, declaration, fuel, copy, drop, None)
 }
 
 fn prepare_declaration_with_protocols(
@@ -188,6 +197,7 @@ fn prepare_declaration_with_protocols(
     fuel: u64,
     copy: nir::DeclarationId,
     drop: nir::DeclarationId,
+    source_locator: Option<&elaboration::program::CallSourceLocator>,
 ) -> Result<Prepared, String> {
     let mut steps = host_budget(fuel)?;
     let budget = elaboration::ptc::Budget {
@@ -214,7 +224,7 @@ fn prepare_declaration_with_protocols(
             Some("cannot prepare resource-checked native compilation"),
             &e,
             &package.expansion_sources,
-            None,
+            source_locator,
             None,
             None,
         )
@@ -281,7 +291,16 @@ fn llvm_ir_selected(
     emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     if let Some((copy, drop)) = protocols {
-        let executable = prepare_with_protocols(package, entry, fuel, copy, drop)?;
+        let (package, declaration) =
+            crate::invocation::prepare_runtime_entry(package, entry, None, fuel)?;
+        let executable = prepare_declaration_with_protocols(
+            &package,
+            declaration,
+            fuel,
+            copy,
+            drop,
+            emit_options.source_locator.as_deref(),
+        )?;
         return llvm_ir_prepared_with_options(&executable, fuel, emit_options);
     }
     let (package, declaration) =
@@ -331,7 +350,14 @@ fn llvm_ir_declaration_with_entry_mode(
     emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
     if let Some((copy, drop)) = protocols {
-        let prepared = prepare_declaration_with_protocols(package, declaration, fuel, copy, drop)?;
+        let prepared = prepare_declaration_with_protocols(
+            package,
+            declaration,
+            fuel,
+            copy,
+            drop,
+            emit_options.source_locator.as_deref(),
+        )?;
         return llvm_ir_prepared_with_entry_mode(&prepared, fuel, mode, emit_options);
     }
     let steps = host_budget(fuel)?;

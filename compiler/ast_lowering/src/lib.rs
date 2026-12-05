@@ -331,6 +331,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let err = LoweringError::invalid_struct_field(msg, span);
         err.emit(self.diag_ctx, self.ast.file_byte_pos);
     }
+
+    pub(crate) fn emit_duplicate_binding(
+        &self,
+        what: &str,
+        name: &str,
+        first_span: Option<Span>,
+        span: Span,
+    ) {
+        let err = LoweringError::duplicate_binding(what, name, first_span, span);
+        err.emit(self.diag_ctx, self.ast.file_byte_pos);
+    }
 }
 
 pub(crate) enum SurroundingContext {

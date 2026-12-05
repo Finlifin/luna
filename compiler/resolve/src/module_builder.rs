@@ -190,9 +190,13 @@ impl<'a> ModuleBuilder<'a> {
         let mut remaining_count = self.unresolved_imports.len();
         let mut iteration = 0;
         let max_iterations = remaining_count + 1; // safety bound
+        let mut globs_dirty = true;
 
         while remaining_count > 0 && iteration < max_iterations {
-            self.rebuild_globs();
+            if globs_dirty {
+                self.rebuild_globs();
+                globs_dirty = false;
+            }
             let mut progress = false;
 
             for i in 0..self.unresolved_imports.len() {
@@ -200,10 +204,13 @@ impl<'a> ModuleBuilder<'a> {
                     continue;
                 }
 
-                if !matches!(self.unresolved_imports[i].kind, ImportKind::Glob { .. }) {
+                if !matches!(self.unresolved_imports[i].kind, ImportKind::Glob { .. })
+                    && globs_dirty
+                {
                     // Explicit imports must observe newly installed glob sources
                     // before deciding that they can fall back to an outer scope.
                     self.rebuild_globs();
+                    globs_dirty = false;
                 }
 
                 match self.try_resolve_import(i) {
@@ -239,6 +246,7 @@ impl<'a> ModuleBuilder<'a> {
                         }
 
                         progress = true;
+                        globs_dirty = true;
                         remaining_count -= 1;
                     }
                     Err(ResolveError::UnresolvedImportSegment { .. }) => {
@@ -270,6 +278,7 @@ impl<'a> ModuleBuilder<'a> {
                         self.errors.push(ResolveError::UnresolvedImportSegment {
                             segment: format!("{}{}", anchor_prefix, segs),
                             span: imp.span,
+                            suggestion: None,
                         });
                     }
                 }
@@ -279,7 +288,9 @@ impl<'a> ModuleBuilder<'a> {
             iteration += 1;
         }
 
-        self.rebuild_globs();
+        if globs_dirty {
+            self.rebuild_globs();
+        }
         // Public ambiguity belongs to the exporting module, even when unused.
         for scope in self.scope_tree.iter() {
             for import in scope.items.reexports() {
@@ -297,8 +308,10 @@ impl<'a> ModuleBuilder<'a> {
                                 .any(|b| b.entry_visibility() == crate::binding::Visibility::Public)
                             && scope.items.ambiguous_glob(name)
                         {
-                            self.errors.push(ResolveError::InvalidNodeType {
-                                message: format!("ambiguous public glob name `{name}`"),
+                            let conflicting = self.ambiguous_glob_candidates(scope.id, name);
+                            self.errors.push(ResolveError::AmbiguousImport {
+                                name: name.to_string(),
+                                candidates: conflicting,
                                 span: rustc_span::DUMMY_SP,
                             });
                         }
@@ -323,6 +336,26 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn rebuild_globs(&mut self) {
+        let mut pending_explicit = std::collections::HashSet::new();
+        for directive in &self.unresolved_imports {
+            if directive.resolved {
+                continue;
+            }
+            match &directive.kind {
+                ImportKind::Single { name, .. } => {
+                    pending_explicit.insert((directive.owner_scope, *name));
+                }
+                ImportKind::Alias { alias, .. } => {
+                    pending_explicit.insert((directive.owner_scope, *alias));
+                }
+                ImportKind::Multi { names, .. } => {
+                    for &name in names {
+                        pending_explicit.insert((directive.owner_scope, name));
+                    }
+                }
+                ImportKind::Glob { .. } => {}
+            }
+        }
         let ids: Vec<_> = self.scope_tree.iter().map(|s| s.id).collect();
         for id in &ids {
             self.scope_tree
@@ -344,7 +377,7 @@ impl<'a> ModuleBuilder<'a> {
                         .items
                         .selected_candidates()
                     {
-                        if self.pending_explicit(*source, name)
+                        if pending_explicit.contains(&(*source, name))
                             || scope.items.get_local(name).is_some()
                         {
                             continue;
@@ -426,25 +459,35 @@ impl<'a> ModuleBuilder<'a> {
         names.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
         for (name, alias) in names {
             let binding = self.lookup_in_scope(name, source).ok_or_else(|| {
+                let suggestion = self.suggest_import_segment(name.as_str(), source, owner, false);
                 ResolveError::UnresolvedImportSegment {
                     segment: name.to_string(),
                     span,
+                    suggestion,
                 }
             })?;
             if !binding.accessible(&self.scope_tree, owner) {
-                return Err(ResolveError::InvalidNodeType {
-                    message:
-                        "import entry or original declaration is not accessible from this module"
-                            .into(),
+                return Err(ResolveError::Inaccessible {
+                    message: format!(
+                        "import `{name}` is not accessible from this module"
+                    ),
                     span,
+                    help: Some(
+                        "consider marking the declaration `pub` if it should be imported from other modules"
+                            .into(),
+                    ),
                 });
             }
             if visibility == crate::binding::Visibility::Public
                 && binding.vis != crate::binding::Visibility::Public
             {
-                return Err(ResolveError::InvalidNodeType {
-                    message: "pub use cannot expose a non-public declaration".into(),
+                return Err(ResolveError::Inaccessible {
+                    message: format!("`pub use` cannot re-export non-public item `{name}`"),
                     span,
+                    help: Some(
+                        "change the import to private `use` or mark the original declaration `pub`"
+                            .into(),
+                    ),
                 });
             }
             let binding = binding.imported(owner, visibility);
@@ -456,15 +499,19 @@ impl<'a> ModuleBuilder<'a> {
                     scope.items.define_or_overwrites(alias, merged);
                     continue;
                 }
+                let first_span = scope
+                    .items
+                    .get_declaration_span(alias)
+                    .unwrap_or(rustc_span::DUMMY_SP);
                 return Err(ResolveError::DuplicateDefinition {
                     name: alias.to_string(),
-                    first_span: span,
+                    first_span,
                     second_span: span,
                 });
             }
             scope
                 .items
-                .define(alias, binding)
+                .define_with_span(alias, binding, span)
                 .map_err(|_| ResolveError::InternalError("import insertion conflict".into()))?;
         }
         Ok(())
@@ -584,14 +631,18 @@ impl<'a> ModuleBuilder<'a> {
 
     fn lexical_import_source(&self, import_idx: usize, name: Symbol) -> ResolveResult<ScopeId> {
         let directive = &self.unresolved_imports[import_idx];
+        let origin = directive.origin_scope.unwrap_or(directive.owner_scope);
         let missing = || ResolveError::UnresolvedImportSegment {
             segment: name.to_string(),
             span: directive.span,
+            suggestion: self.suggest_import_segment(
+                name.as_str(),
+                origin,
+                directive.owner_scope,
+                true,
+            ),
         };
-        for scope in self
-            .scope_tree
-            .ancestors(directive.origin_scope.unwrap_or(directive.owner_scope))
-        {
+        for scope in self.scope_tree.ancestors(origin) {
             if scope.items.get_local(name).is_some() {
                 return Ok(scope.id);
             }
@@ -599,8 +650,10 @@ impl<'a> ModuleBuilder<'a> {
                 return Err(missing());
             }
             if scope.items.ambiguous_glob(name) {
-                return Err(ResolveError::InvalidNodeType {
-                    message: format!("ambiguous import source `{name}`"),
+                let candidates = self.ambiguous_glob_candidates(scope.id, name);
+                return Err(ResolveError::AmbiguousImport {
+                    name: name.to_string(),
+                    candidates,
                     span: directive.span,
                 });
             }
@@ -634,6 +687,7 @@ impl<'a> ModuleBuilder<'a> {
                         .ok_or_else(|| ResolveError::UnresolvedImportSegment {
                             segment: ".".to_string(),
                             span,
+                            suggestion: None,
                         })?;
                 }
                 sid
@@ -651,7 +705,8 @@ impl<'a> ModuleBuilder<'a> {
 
         // Walk name segments.
         for (index, name) in segments.iter().enumerate() {
-            let binding = (if index == 0 && anchor == PathAnchor::Local {
+            let walk_ancestors = index == 0 && anchor == PathAnchor::Local;
+            let binding = (if walk_ancestors {
                 if matches!(
                     self.unresolved_imports[import_idx].kind,
                     ImportKind::Glob { .. }
@@ -661,8 +716,10 @@ impl<'a> ModuleBuilder<'a> {
                     let mut selected = None;
                     for scope in self.scope_tree.ancestors(scope_id) {
                         if scope.items.ambiguous_glob(*name) {
-                            return Err(ResolveError::InvalidNodeType {
-                                message: format!("ambiguous import source `{name}`"),
+                            let candidates = self.ambiguous_glob_candidates(scope.id, *name);
+                            return Err(ResolveError::AmbiguousImport {
+                                name: name.to_string(),
+                                candidates,
                                 span,
                             });
                         }
@@ -682,12 +739,24 @@ impl<'a> ModuleBuilder<'a> {
             .ok_or_else(|| ResolveError::UnresolvedImportSegment {
                 segment: name.to_string(),
                 span,
+                suggestion: self.suggest_import_segment(
+                    name.as_str(),
+                    scope_id,
+                    starting_requester,
+                    walk_ancestors,
+                ),
             })?;
 
             if !binding.accessible(&self.scope_tree, starting_requester) {
-                return Err(ResolveError::InvalidNodeType {
-                    message: "module path entry is not accessible from this scope".into(),
+                return Err(ResolveError::Inaccessible {
+                    message: format!(
+                        "module path entry `{name}` is not accessible from this scope"
+                    ),
                     span,
+                    help: Some(
+                        "consider marking the module or item `pub` if it should be accessible here"
+                            .into(),
+                    ),
                 });
             }
             match binding.kind {
@@ -697,6 +766,7 @@ impl<'a> ModuleBuilder<'a> {
                         ResolveError::UnresolvedImportSegment {
                             segment: name.as_str().to_owned(),
                             span,
+                            suggestion: None,
                         }
                     })?;
                 }
@@ -705,6 +775,67 @@ impl<'a> ModuleBuilder<'a> {
         }
 
         Ok(scope_id)
+    }
+
+    fn ambiguous_glob_candidates(&self, scope_id: ScopeId, name: Symbol) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .scope_tree
+            .get(scope_id)
+            .and_then(|s| s.items.glob_candidates.get(&name))
+            .into_iter()
+            .flatten()
+            .filter_map(|binding| match binding.kind {
+                BindingKind::Definition(id, owner_scope) => {
+                    let mut path: Vec<String> = self
+                        .scope_tree
+                        .ancestors(owner_scope)
+                        .filter_map(|s| s.name.map(|n| n.as_str().to_string()))
+                        .collect();
+                    path.reverse();
+                    let item_name = self
+                        .def_names
+                        .iter()
+                        .find_map(|(d, s)| (*d == id).then_some(s.as_str()))
+                        .unwrap_or(name.as_str());
+                    path.push(item_name.to_string());
+                    Some(path.join("."))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn suggest_import_segment(
+        &self,
+        target: &str,
+        scope_id: ScopeId,
+        requester: ScopeId,
+        walk_ancestors: bool,
+    ) -> Option<String> {
+        let mut names: Vec<Symbol> = Vec::new();
+        let collect = |scope: &crate::scope::Scope, out: &mut Vec<Symbol>| {
+            for (&sym, binding) in scope.items.declarations() {
+                if binding.accessible(&self.scope_tree, requester) {
+                    out.push(sym);
+                }
+            }
+            for (&sym, candidates) in &scope.items.glob_candidates {
+                if candidates.len() == 1 && candidates[0].accessible(&self.scope_tree, requester) {
+                    out.push(sym);
+                }
+            }
+        };
+        if walk_ancestors {
+            for scope in self.scope_tree.ancestors(scope_id) {
+                collect(scope, &mut names);
+            }
+        } else if let Some(scope) = self.scope_tree.get(scope_id) {
+            collect(scope, &mut names);
+        }
+        crate::error::find_best_suggestion(target, names.iter().map(|s| s.as_str()))
     }
 
     /// Look up a name in a scope (direct declarations + imports).
@@ -738,6 +869,7 @@ impl<'a> ModuleBuilder<'a> {
         Err(ResolveError::UnresolvedImportSegment {
             segment: name.to_string(),
             span,
+            suggestion: self.suggest_import_segment(name.as_str(), scope_id, scope_id, false),
         })
     }
 
@@ -866,6 +998,7 @@ pub struct DependencyEdge {
     pub alias: String,
     pub provider: u32,
 }
+
 /// Resolver output for explicitly supplied packages. File offsets identify AST
 /// references across independent VFS arrays; source paths remain package-local.
 pub struct PackageSetTree {
@@ -1133,6 +1266,7 @@ fn dump_binding(kind: BindingKind) -> String {
         BindingKind::LoopLabel(reference) => format!("(loop-label {})", node(reference)),
     }
 }
+
 fn dump_string(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::from("\"");

@@ -64,9 +64,12 @@ impl std::fmt::Display for EvaluatedAttribute {
 
 fn merge_error(failure: MergeFailure) -> Error {
     Error {
+        code: None,
         source: failure.source,
         message: failure.message,
+        primary_label: None,
         notes: Vec::new(),
+        helps: Vec::new(),
         needs_context: false,
         needs_tactic: false,
         retry_after_capability_progress: false,

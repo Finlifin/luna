@@ -75,7 +75,9 @@ fn contextual_callable_inputs_reach_required_invocation_and_reject_bad_values() 
     let invalid = program.replace("[1, 255]", "[1, 256]");
     let error = sysroot::compile(&invalid).unwrap_err();
     assert!(
-        error.contains("required comptime evaluation failed: interpretation Type"),
+        error.contains(
+            "required comptime evaluation failed: type mismatch during comptime evaluation"
+        ),
         "{error}"
     );
 }
@@ -203,7 +205,9 @@ fn a_dependent_result_still_checks_each_contextual_literal() {
     let failure =
         sysroot::compile(&format!("{program} fn run() -> bool {{ check() }}")).unwrap_err();
     assert!(
-        failure.contains("required comptime evaluation failed: interpretation Type"),
+        failure.contains(
+            "required comptime evaluation failed: type mismatch during comptime evaluation"
+        ),
         "{failure}"
     );
 }

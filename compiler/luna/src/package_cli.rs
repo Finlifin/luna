@@ -934,6 +934,7 @@ impl Action {
         let emit_options = crate::host::HostEmitOptions {
             optimization: optimization.unwrap_or_default(),
             build_modes: bindings.build_modes.clone(),
+            source_locator: bindings.source_locator.clone(),
         };
         if discard {
             crate::host::llvm_ir_discarding_result_with_options(
@@ -1054,7 +1055,8 @@ impl Action {
                 let emit_options = crate::host::HostEmitOptions::from_toolchain_and_modes(
                     &toolchain,
                     &bindings.build_modes,
-                );
+                )
+                .with_source_locator(bindings.source_locator.clone());
                 let report = crate::testing::run_native_report_filtered_with_options(
                     &package,
                     identity,
@@ -1091,8 +1093,18 @@ impl Action {
                 jobs,
             ),
             Action::Invoke { entry, fuel, .. } => {
-                elaboration::verification::flow::validate_machine_operations(&package)
-                    .map_err(|failure| failure.to_string())?;
+                elaboration::verification::flow::validate_machine_operations(&package).map_err(
+                    |failure| {
+                        crate::diagnostic_render::emit_and_format_flow_error(
+                            "flow verification failed",
+                            &failure,
+                            &package.expansion_sources,
+                            bindings.source_locator.as_deref(),
+                            None,
+                            None,
+                        )
+                    },
+                )?;
                 elaboration::verification::optimization::elide_proven_checks(
                     &mut package,
                     &mut elaboration::verification::Limits::default(),
@@ -1116,7 +1128,7 @@ impl Action {
                         || bindings.copy.is_some()
                         || bindings.drop.is_some() =>
                     {
-                        crate::execution::interpret_protocols_selected(
+                        crate::execution::interpret_protocols_selected_with_locator(
                             &package,
                             entry,
                             Some(identity),
@@ -1128,6 +1140,7 @@ impl Action {
                             ),
                             *fuel,
                             *inline,
+                            bindings.source_locator.clone(),
                         )
                     }
                     _ => crate::execution::interpret_in_package(&package, identity, entry, *fuel),

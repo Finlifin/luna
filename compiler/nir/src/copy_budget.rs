@@ -233,6 +233,7 @@ pub(crate) enum Node<'a> {
     FunctionDeclaration(&'a n::FunctionDeclaration),
     Formation(crate::callable_source::Formation<'a>),
     Predicate(&'a n::TypePredicate),
+    MatchPattern(&'a crate::MatchPattern),
     Requirement(&'a n::TraitRequirement),
     Expr(&'a n::Expr),
     Type(&'a Term),
@@ -804,14 +805,49 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                 use n::TypePredicate as P;
                 match predicate {
                     P::Bool(_) | P::IntLe(..) => {}
-                    P::Equal(a, b) => {
+                    P::Equal(a, b)
+                    | P::Compatible {
+                        left: a, right: b, ..
+                    }
+                    | P::Subtype { sub: a, sup: b }
+                    | P::BvUnsignedLe {
+                        left: a, right: b, ..
+                    }
+                    | P::BvSignedLe {
+                        left: a, right: b, ..
+                    } => {
                         work.push((Node::Type(a), depth + 1));
                         work.push((Node::Type(b), depth + 1));
                     }
-                    P::Kind(ty, _) | P::NotSized(ty) => work.push((Node::Type(ty), depth + 1)),
+                    P::Kind(ty, _)
+                    | P::NotSized(ty)
+                    | P::InUniverse(ty, _)
+                    | P::Qualified(ty, _) => work.push((Node::Type(ty), depth + 1)),
                     P::HasField { subject, field } => {
                         work.push((Node::Type(subject), depth + 1));
                         work.push((Node::Type(field), depth + 1));
+                    }
+                    P::HasSlot { subject, slot } => {
+                        work.push((Node::Type(subject), depth + 1));
+                        if walk != Walk::Inspect {
+                            match slot {
+                                crate::SlotSelector::Field(name)
+                                | crate::SlotSelector::Variant(name) => {
+                                    charge_width(steps, name.len())?;
+                                }
+                                crate::SlotSelector::Index(_) => {}
+                            }
+                        }
+                    }
+                    P::Matches {
+                        subject, pattern, ..
+                    } => {
+                        work.push((Node::Type(subject), depth + 1));
+                        work.push((Node::MatchPattern(pattern), depth + 1));
+                    }
+                    P::PredicateCall { arguments, .. } => {
+                        charge_width(steps, arguments.len().saturating_add(1))?;
+                        work.extend(arguments.iter().map(|ty| (Node::Type(ty), depth + 1)));
                     }
                     P::Trait(requirement) => work.push((Node::Requirement(requirement), depth + 1)),
                     P::Not(inner) => work.push((Node::Predicate(inner), depth + 1)),
@@ -821,6 +857,21 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     }
                 }
                 0
+            }
+            Node::MatchPattern(pattern) => {
+                use crate::MatchPattern as MP;
+                match pattern {
+                    MP::Wild | MP::Head(_) => 0,
+                    MP::Exact(term) => {
+                        work.push((Node::Type(term), depth + 1));
+                        0
+                    }
+                    MP::Tuple(items) | MP::Or(items) => {
+                        charge_width(steps, items.len())?;
+                        work.extend(items.iter().map(|p| (Node::MatchPattern(p), depth + 1)));
+                        0
+                    }
+                }
             }
             Node::Requirement(requirement) => {
                 charge_width(steps, requirement.interface_arguments.len())?;
@@ -1266,6 +1317,7 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     | K::TextQuery { subject: value, .. }
                     | K::IntegerRepresentation(value)
                     | K::TryIntegerConvert(value)
+                    | K::PrimitiveConvert(value)
                     | K::ComptimeIntegerConvert(value)
                     | K::SymbolName(value)
                     | K::EnumName(value)
@@ -1479,6 +1531,15 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                         0
                     }
                     K::StaticAddress(_) => 0,
+                    K::PublishLocalDef { captures, .. } => {
+                        charge_width(steps, captures.len().saturating_add(1))?;
+                        work.extend(
+                            captures
+                                .iter()
+                                .map(|(_, value)| (Node::Expr(value), depth + 1)),
+                        );
+                        1
+                    }
                 }
             }
             Node::Argument(argument) => {

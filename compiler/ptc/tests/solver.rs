@@ -482,11 +482,20 @@ fn supported_boolean_theory_results_agree_with_independent_ground_evaluation() {
             F::Equal(e) => replace(&e.0, env) == replace(&e.1, env),
             F::IntLe(_) | F::IntCongruent(_) => panic!("no integer atoms in this generator"),
             F::NotSized(_)
+            | F::InUniverse(_)
+            | F::Qualified(_)
+            | F::HasSlot(_)
             | F::HasHeadShape(_)
             | F::HasField(_)
+            | F::Matches(_)
+            | F::Compatible(_)
+            | F::Subtype(_)
+            | F::BvUnsignedLe(_)
+            | F::BvSignedLe(_)
             | F::RowContains(_)
             | F::RowSubset(_)
-            | F::RowDisjoint(_) => {
+            | F::RowDisjoint(_)
+            | F::PredicateCall(_) => {
                 panic!("no auxiliary theory atoms in this generator")
             }
             F::Not(f) => !eval(f, env),

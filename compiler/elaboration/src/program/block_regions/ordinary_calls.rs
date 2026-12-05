@@ -511,7 +511,14 @@ impl Completion<'_> {
         // Retain the interface-origin signature for phase validation. The
         // selected projection view above checks inputs/results; IIR closure
         // resolves all retained annotations together without losing origin.
-        checker.comptime_receiver_arguments(site.owner, &mut arguments);
+        let receiver_owner = site.owner.or_else(|| match &site.callee.kind {
+            K::Function(id)
+            | K::FunctionInstance {
+                declaration: id, ..
+            } => checker.published_local_method_templates.get(id).copied(),
+            _ => None,
+        });
+        checker.comptime_receiver_arguments(receiver_owner, &mut arguments);
         let mut callee = site.callee;
         callee.ty = retained_callable;
         let inputs = checker.call_environment_inputs(&callee, expr.span)?;

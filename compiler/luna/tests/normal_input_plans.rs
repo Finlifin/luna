@@ -1170,7 +1170,10 @@ fn signature_packets_preserve_residual_value_binders_without_local_captures() {
             (value,)
         }";
     let failure = sysroot::compile(observing).unwrap_err();
-    assert!(failure.contains("AbstractValueUnresolved"), "{failure}");
+    assert!(
+        failure.contains("abstract value could not be resolved"),
+        "{failure}"
+    );
 }
 
 #[test]

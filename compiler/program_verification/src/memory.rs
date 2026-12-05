@@ -6179,6 +6179,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             | K::TextQuery { subject: value, .. }
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)
@@ -8534,6 +8535,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             | K::TakeBits(value)
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)

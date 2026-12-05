@@ -235,6 +235,7 @@ pub(in crate::program) fn readonly_guard_operand(
             | K::TextQuery { subject: value, .. }
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }

@@ -30,7 +30,10 @@ pub use type_inputs::{TypeInputOutcome, TypeInputSolution};
 
 mod declaration_theory;
 
-pub use declaration_theory::{ConstructorContracts, DeclarationTheory, NominalConstructors};
+pub use declaration_theory::{
+    ConstructorContracts, DeclarationTheory, EnumVariantSummary, NominalConstructors,
+    PredicateRule, StructFieldSummary,
+};
 
 mod theory_state;
 
@@ -53,6 +56,24 @@ mod head_shape;
 
 pub use has_field::HasFieldQuery;
 pub use head_shape::HeadShapeQuery;
+
+mod bitvec;
+mod compatible;
+mod matches;
+mod predicate_call;
+mod qualifier;
+mod slot;
+mod subtype;
+mod universe;
+
+pub use bitvec::{BvSignedLeQuery, BvUnsignedLeQuery};
+pub use compatible::{CompatibilityDomain, CompatibleQuery};
+pub use matches::{MatchDomain, MatchPattern, MatchesQuery};
+pub use predicate_call::PredicateCallQuery;
+pub use qualifier::{QualifiedQuery, TypeQualifier};
+pub use slot::{SlotQuery, SlotSelector};
+pub use subtype::SubtypeQuery;
+pub use universe::{Universe, UniverseQuery};
 
 mod rows;
 
@@ -77,12 +98,21 @@ pub enum Atom {
     IntCongruent(IntCongruent),
     Kind(KindQuery),
     NotSized(NotSizedQuery),
+    InUniverse(UniverseQuery),
+    Qualified(QualifiedQuery),
+    HasSlot(SlotQuery),
     HasHeadShape(HeadShapeQuery),
     HasField(HasFieldQuery),
+    Matches(MatchesQuery),
+    Compatible(CompatibleQuery),
+    Subtype(SubtypeQuery),
+    BvUnsignedLe(BvUnsignedLeQuery),
+    BvSignedLe(BvSignedLeQuery),
     RowContains(RowContainsQuery),
     RowSubset(RowSubsetQuery),
     RowDisjoint(RowDisjointQuery),
     Trait(TraitQuery),
+    PredicateCall(PredicateCallQuery),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -94,12 +124,21 @@ pub enum Formula {
     IntCongruent(IntCongruent),
     Kind(KindQuery),
     NotSized(NotSizedQuery),
+    InUniverse(UniverseQuery),
+    Qualified(QualifiedQuery),
+    HasSlot(SlotQuery),
     HasHeadShape(HeadShapeQuery),
     HasField(HasFieldQuery),
+    Matches(MatchesQuery),
+    Compatible(CompatibleQuery),
+    Subtype(SubtypeQuery),
+    BvUnsignedLe(BvUnsignedLeQuery),
+    BvSignedLe(BvSignedLeQuery),
     RowContains(RowContainsQuery),
     RowSubset(RowSubsetQuery),
     RowDisjoint(RowDisjointQuery),
     Trait(TraitQuery),
+    PredicateCall(PredicateCallQuery),
     Not(Box<Formula>),
     And(Vec<Formula>),
     Or(Vec<Formula>),
@@ -116,6 +155,30 @@ impl Formula {
                 ty: subject.clone(),
                 field: field.clone(),
             }),
+            P::InUniverse(ty, universe) => Self::in_universe(ty.clone(), *universe),
+            P::Qualified(ty, qualifier) => Self::qualified(ty.clone(), *qualifier),
+            P::HasSlot { subject, slot } => Self::has_slot(subject.clone(), slot.clone()),
+            P::Matches {
+                domain,
+                subject,
+                pattern,
+            } => Self::matches(*domain, subject.clone(), pattern.clone()),
+            P::Compatible {
+                domain,
+                left,
+                right,
+            } => Self::compatible(*domain, left.clone(), right.clone()),
+            P::Subtype { sub, sup } => Self::subtype(sub.clone(), sup.clone()),
+            P::BvUnsignedLe { left, right, width } => {
+                Self::bv_unsigned_le(left.clone(), right.clone(), *width)
+            }
+            P::BvSignedLe { left, right, width } => {
+                Self::bv_signed_le(left.clone(), right.clone(), *width)
+            }
+            P::PredicateCall {
+                definition,
+                arguments,
+            } => Self::predicate_call(*definition, arguments.clone(), Vec::new()),
             P::Bool(true) => Self::True,
             P::Bool(false) => Self::False,
             P::Equal(a, b) => Self::equal(a.clone(), b.clone()),
@@ -150,8 +213,60 @@ impl Formula {
         Self::NotSized(NotSizedQuery { ty })
     }
 
+    pub fn in_universe(ty: Term, universe: Universe) -> Self {
+        Self::InUniverse(UniverseQuery { ty, universe })
+    }
+
+    pub fn qualified(ty: Term, qualifier: TypeQualifier) -> Self {
+        Self::Qualified(QualifiedQuery { ty, qualifier })
+    }
+
+    pub fn has_slot(ty: Term, slot: SlotSelector) -> Self {
+        Self::HasSlot(SlotQuery { ty, slot })
+    }
+
     pub fn has_head_shape(ty: Term, head: DeclarationId) -> Self {
         Self::HasHeadShape(HeadShapeQuery { ty, head })
+    }
+
+    pub fn matches(domain: MatchDomain, subject: Term, pattern: MatchPattern) -> Self {
+        Self::Matches(MatchesQuery {
+            domain,
+            subject,
+            pattern,
+        })
+    }
+
+    pub fn compatible(domain: CompatibilityDomain, left: Term, right: Term) -> Self {
+        Self::Compatible(CompatibleQuery {
+            domain,
+            left,
+            right,
+        })
+    }
+
+    pub fn subtype(sub: Term, sup: Term) -> Self {
+        Self::Subtype(SubtypeQuery { sub, sup })
+    }
+
+    pub fn bv_unsigned_le(left: Term, right: Term, width: u32) -> Self {
+        Self::BvUnsignedLe(BvUnsignedLeQuery { left, right, width })
+    }
+
+    pub fn bv_signed_le(left: Term, right: Term, width: u32) -> Self {
+        Self::BvSignedLe(BvSignedLeQuery { left, right, width })
+    }
+
+    pub fn predicate_call(
+        definition: DeclarationId,
+        arguments: Vec<Term>,
+        dependencies: Vec<DeclarationId>,
+    ) -> Self {
+        Self::PredicateCall(PredicateCallQuery {
+            definition,
+            arguments,
+            dependencies,
+        })
     }
 
     pub fn row_contains(kind: RowKind, row: Term, label: RowLabel) -> Self {
@@ -188,6 +303,9 @@ impl Formula {
                 }
                 Self::Kind(KindQuery { ty, .. })
                 | Self::NotSized(NotSizedQuery { ty })
+                | Self::InUniverse(UniverseQuery { ty, .. })
+                | Self::Qualified(QualifiedQuery { ty, .. })
+                | Self::HasSlot(SlotQuery { ty, .. })
                 | Self::HasHeadShape(HeadShapeQuery { ty, .. }) => {
                     if term_has_bound_or_hole(ty) {
                         return true;
@@ -195,6 +313,32 @@ impl Formula {
                 }
                 Self::HasField(HasFieldQuery { ty, field }) => {
                     if term_has_bound_or_hole(ty) || term_has_bound_or_hole(field) {
+                        return true;
+                    }
+                }
+                Self::Matches(MatchesQuery {
+                    subject, pattern, ..
+                }) => {
+                    if term_has_bound_or_hole(subject)
+                        || matches::pattern_has_bound_or_hole(pattern)
+                    {
+                        return true;
+                    }
+                }
+                Self::Compatible(CompatibleQuery { left, right, .. })
+                | Self::BvUnsignedLe(BvUnsignedLeQuery { left, right, .. })
+                | Self::BvSignedLe(BvSignedLeQuery { left, right, .. }) => {
+                    if term_has_bound_or_hole(left) || term_has_bound_or_hole(right) {
+                        return true;
+                    }
+                }
+                Self::Subtype(SubtypeQuery { sub, sup }) => {
+                    if term_has_bound_or_hole(sub) || term_has_bound_or_hole(sup) {
+                        return true;
+                    }
+                }
+                Self::PredicateCall(PredicateCallQuery { arguments, .. }) => {
+                    if arguments.iter().any(term_has_bound_or_hole) {
                         return true;
                     }
                 }
@@ -705,7 +849,10 @@ impl Context {
                 .verify(&proof.constructors, &mut steps)?;
             let mut formulas = (*self.assumptions).clone();
             formulas.push(proof.goal.clone().negate());
-            let formula = Formula::And(formulas);
+            let raw_formula = Formula::And(formulas);
+            let formula =
+                predicate_call::unfold_formula(&raw_formula, &self.theory, &self.scope, &mut steps)
+                    .map_err(|_| ProofError::BudgetExhausted)?;
             let mut atoms = Vec::new();
             let mut terms = Terms::default();
             collect_in_theory(
@@ -822,12 +969,21 @@ impl Context {
             .verify(&witness.constructors, fuel)?;
         let applications =
             model_applications::index(&witness.applications, self, fuel, limit, admit_nominal)?;
+        let mut unfolded_assumptions = Vec::with_capacity(self.assumptions.len());
+        for assumption in self.assumptions.iter() {
+            unfolded_assumptions.push(
+                predicate_call::unfold_formula(assumption, &self.theory, &self.scope, fuel)
+                    .map_err(|_| ProofError::BudgetExhausted)?,
+            );
+        }
+        let unfolded_goal =
+            predicate_call::unfold_formula(&witness.goal, &self.theory, &self.scope, fuel)
+                .map_err(|_| ProofError::BudgetExhausted)?;
         let mut atoms = Vec::new();
         let mut terms = Terms::default();
-        for formula in self
-            .assumptions
+        for formula in unfolded_assumptions
             .iter()
-            .chain(std::iter::once(&witness.goal))
+            .chain(std::iter::once(&unfolded_goal))
         {
             collect_in_theory(
                 formula,
@@ -843,7 +999,7 @@ impl Context {
         let evaluation_fuel = std::cell::Cell::new(*fuel);
         let result = (|| {
             if atoms.iter().any(|atom| {
-                !matches!(atom, Atom::Trait(_))
+                !matches!(atom, Atom::Trait(_) | Atom::PredicateCall(_))
                     && model_atom(
                         atom,
                         &witness.types,
@@ -874,11 +1030,10 @@ impl Context {
                     &self.theory,
                 )
             };
-            if self
-                .assumptions
+            if unfolded_assumptions
                 .iter()
                 .all(|fact| evaluate(fact) == Some(true))
-                && evaluate(&witness.goal) == Some(false)
+                && evaluate(&unfolded_goal) == Some(false)
             {
                 Ok(())
             } else {
@@ -948,12 +1103,43 @@ impl Context {
                     Input::Formula(Formula::NotSized(query)) => {
                         pending.push(Input::Term(&query.ty))
                     }
+                    Input::Formula(Formula::InUniverse(query)) => {
+                        pending.push(Input::Term(&query.ty))
+                    }
+                    Input::Formula(Formula::Qualified(query)) => {
+                        pending.push(Input::Term(&query.ty))
+                    }
+                    Input::Formula(Formula::HasSlot(query)) => pending.push(Input::Term(&query.ty)),
                     Input::Formula(Formula::HasHeadShape(query)) => {
                         pending.push(Input::Term(&query.ty))
                     }
                     Input::Formula(Formula::HasField(query)) => {
                         pending.push(Input::Term(&query.field));
                         pending.push(Input::Term(&query.ty));
+                    }
+                    Input::Formula(Formula::Matches(query)) => {
+                        let mut terms = Vec::new();
+                        query.collect_terms(&mut terms);
+                        pending.extend(terms.into_iter().rev().map(Input::Term));
+                    }
+                    Input::Formula(Formula::Compatible(query)) => {
+                        pending.push(Input::Term(&query.right));
+                        pending.push(Input::Term(&query.left));
+                    }
+                    Input::Formula(Formula::Subtype(query)) => {
+                        pending.push(Input::Term(&query.sup));
+                        pending.push(Input::Term(&query.sub));
+                    }
+                    Input::Formula(Formula::BvUnsignedLe(query)) => {
+                        pending.push(Input::Term(&query.right));
+                        pending.push(Input::Term(&query.left));
+                    }
+                    Input::Formula(Formula::BvSignedLe(query)) => {
+                        pending.push(Input::Term(&query.right));
+                        pending.push(Input::Term(&query.left));
+                    }
+                    Input::Formula(Formula::PredicateCall(query)) => {
+                        pending.extend(query.arguments.iter().rev().map(Input::Term));
                     }
                     Input::Formula(Formula::RowContains(query)) => {
                         pending.push(Input::Term(&query.row));
@@ -1150,7 +1336,21 @@ impl Context {
         let mut terms = Terms::default();
         let mut formulas = (*self.assumptions).clone();
         formulas.push(goal.clone().negate());
-        let residual = Formula::And(formulas);
+        let raw_residual = Formula::And(formulas);
+        let residual = match predicate_call::unfold_formula(
+            &raw_residual,
+            &self.theory,
+            &self.scope,
+            &mut budget.steps,
+        ) {
+            Ok(expanded) => expanded,
+            Err(reason) => {
+                return Outcome::Unknown {
+                    reason,
+                    residual: goal,
+                };
+            }
+        };
         if let Err(message) = collect_in_theory(
             &residual,
             &mut atoms,
@@ -1257,12 +1457,56 @@ fn visit_input_terms(
             Input::Formula(Formula::NotSized(query)) => {
                 pending.push((Input::Term(&query.ty), depth + 1))
             }
+            Input::Formula(Formula::InUniverse(query)) => {
+                pending.push((Input::Term(&query.ty), depth + 1))
+            }
+            Input::Formula(Formula::Qualified(query)) => {
+                pending.push((Input::Term(&query.ty), depth + 1))
+            }
+            Input::Formula(Formula::HasSlot(query)) => {
+                pending.push((Input::Term(&query.ty), depth + 1))
+            }
             Input::Formula(Formula::HasHeadShape(query)) => {
                 pending.push((Input::Term(&query.ty), depth + 1))
             }
             Input::Formula(Formula::HasField(query)) => {
                 pending.push((Input::Term(&query.ty), depth + 1));
                 pending.push((Input::Term(&query.field), depth + 1));
+            }
+            Input::Formula(Formula::Matches(query)) => {
+                let mut terms = Vec::new();
+                query.collect_terms(&mut terms);
+                if terms.len() > room {
+                    return Err(ProofError::BudgetExhausted);
+                }
+                pending.extend(terms.into_iter().map(|t| (Input::Term(t), depth + 1)));
+            }
+            Input::Formula(Formula::Compatible(query)) => {
+                pending.push((Input::Term(&query.left), depth + 1));
+                pending.push((Input::Term(&query.right), depth + 1));
+            }
+            Input::Formula(Formula::Subtype(query)) => {
+                pending.push((Input::Term(&query.sub), depth + 1));
+                pending.push((Input::Term(&query.sup), depth + 1));
+            }
+            Input::Formula(Formula::BvUnsignedLe(query)) => {
+                pending.push((Input::Term(&query.left), depth + 1));
+                pending.push((Input::Term(&query.right), depth + 1));
+            }
+            Input::Formula(Formula::BvSignedLe(query)) => {
+                pending.push((Input::Term(&query.left), depth + 1));
+                pending.push((Input::Term(&query.right), depth + 1));
+            }
+            Input::Formula(Formula::PredicateCall(query)) => {
+                if query.arguments.len() > room {
+                    return Err(ProofError::BudgetExhausted);
+                }
+                pending.extend(
+                    query
+                        .arguments
+                        .iter()
+                        .map(|arg| (Input::Term(arg), depth + 1)),
+                );
             }
             Input::Formula(Formula::RowContains(query)) => {
                 pending.push((Input::Term(&query.row), depth + 1));
@@ -1285,12 +1529,44 @@ fn visit_input_terms(
                 pending.push((Input::Term(&query.left), depth + 1));
                 pending.push((Input::Term(&query.right), depth + 1));
             }
-            Input::Predicate(P::Kind(ty, _) | P::NotSized(ty)) => {
-                pending.push((Input::Term(ty), depth + 1))
-            }
+            Input::Predicate(
+                P::Kind(ty, _)
+                | P::NotSized(ty)
+                | P::InUniverse(ty, _)
+                | P::Qualified(ty, _)
+                | P::HasSlot { subject: ty, .. },
+            ) => pending.push((Input::Term(ty), depth + 1)),
             Input::Predicate(P::HasField { subject, field }) => {
                 pending.push((Input::Term(subject), depth + 1));
                 pending.push((Input::Term(field), depth + 1));
+            }
+            Input::Predicate(P::Matches {
+                subject, pattern, ..
+            }) => {
+                let mut terms = vec![subject];
+                matches::collect_pattern_terms(pattern, &mut terms);
+                if terms.len() > room {
+                    return Err(ProofError::BudgetExhausted);
+                }
+                pending.extend(terms.into_iter().map(|t| (Input::Term(t), depth + 1)));
+            }
+            Input::Predicate(
+                P::Compatible { left, right, .. }
+                | P::BvUnsignedLe { left, right, .. }
+                | P::BvSignedLe { left, right, .. },
+            ) => {
+                pending.push((Input::Term(left), depth + 1));
+                pending.push((Input::Term(right), depth + 1));
+            }
+            Input::Predicate(P::Subtype { sub, sup }) => {
+                pending.push((Input::Term(sub), depth + 1));
+                pending.push((Input::Term(sup), depth + 1));
+            }
+            Input::Predicate(P::PredicateCall { arguments, .. }) => {
+                if arguments.len() > room {
+                    return Err(ProofError::BudgetExhausted);
+                }
+                pending.extend(arguments.iter().map(|arg| (Input::Term(arg), depth + 1)));
             }
             Input::Formula(Formula::Trait(query)) => {
                 if query.arguments.len().saturating_add(1) > room {
@@ -1632,6 +1908,33 @@ fn validate_atom_inputs(
                 .check_scope(scope)
                 .map_err(|e| format!("invalid HasHeadShape type: {e:?}"))?;
         }
+        Formula::InUniverse(query) => {
+            query.validate(scope)?;
+        }
+        Formula::Qualified(query) => {
+            query.validate(scope)?;
+        }
+        Formula::HasSlot(query) => {
+            query.validate(scope)?;
+        }
+        Formula::Matches(query) => {
+            query.validate(scope)?;
+        }
+        Formula::Compatible(query) => {
+            query.validate(scope)?;
+        }
+        Formula::Subtype(query) => {
+            query.validate(scope)?;
+        }
+        Formula::BvUnsignedLe(query) => {
+            query.validate(scope)?;
+        }
+        Formula::BvSignedLe(query) => {
+            query.validate(scope)?;
+        }
+        Formula::PredicateCall(query) => {
+            query.validate(scope, theory)?;
+        }
         Formula::HasField(query) => {
             if query.ty.sort() != Sort::Type {
                 return Err("HasField requires a Type subject".into());
@@ -1787,6 +2090,79 @@ fn collect_in_theory(
                 atoms.push(atom);
             }
         }
+        Formula::InUniverse(query) => {
+            terms.insert(&query.ty);
+            let atom = Atom::InUniverse(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::Qualified(query) => {
+            terms.insert(&query.ty);
+            let atom = Atom::Qualified(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::HasSlot(query) => {
+            terms.insert(&query.ty);
+            let atom = Atom::HasSlot(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::Matches(query) => {
+            let mut mentioned = Vec::new();
+            query.collect_terms(&mut mentioned);
+            for term in mentioned {
+                terms.insert(term);
+            }
+            let atom = Atom::Matches(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::Compatible(query) => {
+            terms.insert(&query.left);
+            terms.insert(&query.right);
+            let atom = Atom::Compatible(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::Subtype(query) => {
+            terms.insert(&query.sub);
+            terms.insert(&query.sup);
+            let atom = Atom::Subtype(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::BvUnsignedLe(query) => {
+            terms.insert(&query.left);
+            terms.insert(&query.right);
+            let atom = Atom::BvUnsignedLe(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::BvSignedLe(query) => {
+            terms.insert(&query.left);
+            terms.insert(&query.right);
+            let atom = Atom::BvSignedLe(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        Formula::PredicateCall(query) => {
+            for arg in &query.arguments {
+                terms.insert(arg);
+            }
+            let atom = Atom::PredicateCall(query.clone());
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
         Formula::HasField(query) => {
             terms.insert(&query.ty);
             terms.insert(&query.field);
@@ -1904,12 +2280,21 @@ fn evaluate(formula: &Formula, atom_value: &impl Fn(&Atom) -> Option<bool>) -> O
         Formula::Equal(atom) => atom_value(&Atom::TypeEqual(atom.clone())),
         Formula::Kind(query) => atom_value(&Atom::Kind(query.clone())),
         Formula::NotSized(query) => atom_value(&Atom::NotSized(query.clone())),
+        Formula::InUniverse(query) => atom_value(&Atom::InUniverse(query.clone())),
+        Formula::Qualified(query) => atom_value(&Atom::Qualified(query.clone())),
+        Formula::HasSlot(query) => atom_value(&Atom::HasSlot(query.clone())),
         Formula::HasHeadShape(query) => atom_value(&Atom::HasHeadShape(query.clone())),
         Formula::HasField(query) => atom_value(&Atom::HasField(query.clone())),
+        Formula::Matches(query) => atom_value(&Atom::Matches(query.clone())),
+        Formula::Compatible(query) => atom_value(&Atom::Compatible(query.clone())),
+        Formula::Subtype(query) => atom_value(&Atom::Subtype(query.clone())),
+        Formula::BvUnsignedLe(query) => atom_value(&Atom::BvUnsignedLe(query.clone())),
+        Formula::BvSignedLe(query) => atom_value(&Atom::BvSignedLe(query.clone())),
         Formula::RowContains(query) => atom_value(&Atom::RowContains(query.clone())),
         Formula::RowSubset(query) => atom_value(&Atom::RowSubset(query.clone())),
         Formula::RowDisjoint(query) => atom_value(&Atom::RowDisjoint(query.clone())),
         Formula::Trait(query) => atom_value(&Atom::Trait(query.clone())),
+        Formula::PredicateCall(query) => atom_value(&Atom::PredicateCall(query.clone())),
         Formula::IntLe(atom) => atom_value(&Atom::IntLe(atom.clone())),
         Formula::IntCongruent(atom) => atom_value(&Atom::IntCongruent(atom.clone())),
         Formula::Not(inner) => evaluate(inner, atom_value).map(|b| !b),
@@ -1950,12 +2335,21 @@ fn evaluate_metered(
         Formula::Equal(atom) => Some(atom_value(&Atom::TypeEqual(atom.clone()))),
         Formula::Kind(query) => Some(atom_value(&Atom::Kind(query.clone()))),
         Formula::NotSized(query) => Some(atom_value(&Atom::NotSized(query.clone()))),
+        Formula::InUniverse(query) => Some(atom_value(&Atom::InUniverse(query.clone()))),
+        Formula::Qualified(query) => Some(atom_value(&Atom::Qualified(query.clone()))),
+        Formula::HasSlot(query) => Some(atom_value(&Atom::HasSlot(query.clone()))),
         Formula::HasHeadShape(query) => Some(atom_value(&Atom::HasHeadShape(query.clone()))),
         Formula::HasField(query) => Some(atom_value(&Atom::HasField(query.clone()))),
+        Formula::Matches(query) => Some(atom_value(&Atom::Matches(query.clone()))),
+        Formula::Compatible(query) => Some(atom_value(&Atom::Compatible(query.clone()))),
+        Formula::Subtype(query) => Some(atom_value(&Atom::Subtype(query.clone()))),
+        Formula::BvUnsignedLe(query) => Some(atom_value(&Atom::BvUnsignedLe(query.clone()))),
+        Formula::BvSignedLe(query) => Some(atom_value(&Atom::BvSignedLe(query.clone()))),
         Formula::RowContains(query) => Some(atom_value(&Atom::RowContains(query.clone()))),
         Formula::RowSubset(query) => Some(atom_value(&Atom::RowSubset(query.clone()))),
         Formula::RowDisjoint(query) => Some(atom_value(&Atom::RowDisjoint(query.clone()))),
         Formula::Trait(query) => Some(atom_value(&Atom::Trait(query.clone()))),
+        Formula::PredicateCall(query) => Some(atom_value(&Atom::PredicateCall(query.clone()))),
         Formula::IntLe(atom) => Some(atom_value(&Atom::IntLe(atom.clone()))),
         Formula::IntCongruent(atom) => Some(atom_value(&Atom::IntCongruent(atom.clone()))),
         Formula::Not(inner) => Some(evaluate_metered(inner, atom_value, fuel)?.map(|b| !b)),
@@ -2366,10 +2760,20 @@ struct Model {
     synthetic_nominals: BTreeMap<DeclarationId, nir::NominalKind>,
 }
 
+#[derive(Clone)]
+pub(crate) struct TypeSummary {
+    pub(crate) kinds: Vec<(usize, TypeKind, bool)>,
+    pub(crate) not_sized: Vec<(usize, bool)>,
+    pub(crate) universes: Vec<(usize, Universe, bool)>,
+    pub(crate) qualifiers: Vec<(usize, TypeQualifier, bool)>,
+}
+
 struct TheoryModel {
     classes: Classes,
     kinds: Vec<(usize, TypeKind, bool)>,
     not_sized: Vec<(usize, bool)>,
+    universes: Vec<(usize, Universe, bool)>,
+    qualifiers: Vec<(usize, TypeQualifier, bool)>,
     integers: BTreeMap<DeclarationId, i128>,
 }
 
@@ -2508,16 +2912,16 @@ impl Search<'_> {
             .checked_sub(self.terms.nodes.len().saturating_mul(3))
             .ok_or(UnknownReason::BudgetExhausted)?;
         let mut classes = Classes::new(self.terms.nodes.len());
-        let Some((kinds, not_sized)) =
-            self.type_theory_with_classes(assignment, &mut classes, None)?
-        else {
+        let Some(summary) = self.type_theory_with_classes(assignment, &mut classes, None)? else {
             return Ok(None);
         };
         let integers = integer::solve_with_congruences(self.atoms, assignment, &mut self.steps)?;
         Ok(integers.map(|integers| TheoryModel {
             classes,
-            kinds,
-            not_sized,
+            kinds: summary.kinds,
+            not_sized: summary.not_sized,
+            universes: summary.universes,
+            qualifiers: summary.qualifiers,
             integers,
         }))
     }
@@ -2527,7 +2931,7 @@ impl Search<'_> {
         assignment: &[Option<bool>],
         classes: &mut Classes,
         baseline: Option<Vec<usize>>,
-    ) -> Result<Option<(Vec<(usize, TypeKind, bool)>, Vec<(usize, bool)>)>, UnknownReason> {
+    ) -> Result<Option<TypeSummary>, UnknownReason> {
         let mut agenda = if let Some(roots) = baseline {
             Some(congruence::Agenda::new(self.terms, roots, &mut self.steps)?)
         } else {
@@ -2843,11 +3247,122 @@ impl Search<'_> {
             }
             seen_fields.push((ty_root, field_root, *value));
         }
+        // A03 `InUniverse`: check across EUF classes and sound cross-universe implications.
+        let mut universes: Vec<(usize, Universe, bool)> = Vec::new();
+        for (atom, value) in self.atoms.iter().zip(assignment) {
+            let (Atom::InUniverse(query), Some(value)) = (atom, value) else {
+                continue;
+            };
+            let root = classes.root(self.terms.ids[&query.ty]);
+            for id in classes.ordered_members(root, &mut self.steps)? {
+                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                if universe::evaluate_term(
+                    &self.terms.nodes[id],
+                    query.universe,
+                    &self.context.theory,
+                )
+                .is_some_and(|actual| actual != *value)
+                {
+                    return Ok(None);
+                }
+            }
+            for &(other_root, other_u, other_val) in &universes {
+                if root == other_root
+                    && universe::consequence(other_u, other_val, query.universe)
+                        .is_some_and(|inferred| inferred != *value)
+                {
+                    return Ok(None);
+                }
+            }
+            universes.push((root, query.universe, *value));
+        }
+        // A04 `Qualified`: check outer qualification across EUF classes and mutual exclusion.
+        let mut qualifiers: Vec<(usize, TypeQualifier, bool)> = Vec::new();
+        for (atom, value) in self.atoms.iter().zip(assignment) {
+            let (Atom::Qualified(query), Some(value)) = (atom, value) else {
+                continue;
+            };
+            let root = classes.root(self.terms.ids[&query.ty]);
+            for id in classes.ordered_members(root, &mut self.steps)? {
+                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                if qualifier::evaluate_term(&self.terms.nodes[id], query.qualifier)
+                    .is_some_and(|actual| actual != *value)
+                {
+                    return Ok(None);
+                }
+            }
+            for &(other_root, other_q, other_val) in &qualifiers {
+                if root == other_root
+                    && qualifier::consequence(other_q, other_val, query.qualifier)
+                        .is_some_and(|inferred| inferred != *value)
+                {
+                    return Ok(None);
+                }
+            }
+            qualifiers.push((root, query.qualifier, *value));
+        }
+        // A05 `HasSlot`: check member slots across EUF classes and bridge `Field` with `HasField`.
+        let mut seen_slots: Vec<(usize, &SlotSelector, bool)> = Vec::new();
+        for (atom, value) in self.atoms.iter().zip(assignment) {
+            let (Atom::HasSlot(query), Some(value)) = (atom, value) else {
+                continue;
+            };
+            let ty_root = classes.root(self.terms.ids[&query.ty]);
+            for ty_id in classes.ordered_members(ty_root, &mut self.steps)? {
+                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                if slot::evaluate_term(&self.context.theory, &self.terms.nodes[ty_id], &query.slot)
+                    .is_some_and(|actual| actual != *value)
+                {
+                    return Ok(None);
+                }
+            }
+            for &(other_root, other_slot, other_val) in &seen_slots {
+                if other_root == ty_root && other_slot == &query.slot && other_val != *value {
+                    return Ok(None);
+                }
+            }
+            // Bridge `HasSlot(T, Field(name))` with `HasField(T, Symbol(name))`.
+            if let SlotSelector::Field(name) = &query.slot {
+                for &(other_ty, other_field, other_val) in &seen_fields {
+                    if other_ty == ty_root && other_val != *value {
+                        for f_id in classes.ordered_members(other_field, &mut self.steps)? {
+                            if let Term::Symbol(sym) = &self.terms.nodes[f_id]
+                                && sym.as_ref() == name.as_ref()
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            seen_slots.push((ty_root, &query.slot, *value));
+        }
+        // A07 `Matches`, A08 `Compatible`, A09 `Subtype`, A14–A15 bit-vector order, A19 `PredicateCall`.
+        if !self.check_matches_atoms(classes, assignment)? {
+            return Ok(None);
+        }
+        if !self.check_compatible_atoms(classes, assignment)? {
+            return Ok(None);
+        }
+        if !self.check_subtype_atoms(classes, assignment)? {
+            return Ok(None);
+        }
+        if !self.check_bitvec_atoms(classes, assignment)? {
+            return Ok(None);
+        }
+        if !self.check_predicate_call_atoms(classes, assignment)? {
+            return Ok(None);
+        }
         // A16–A18 row predicates (`RowContains`, `RowSubset`, `RowDisjoint`).
         if !self.check_row_atoms(classes, assignment)? {
             return Ok(None);
         }
-        Ok(Some((kinds, not_sized)))
+        Ok(Some(TypeSummary {
+            kinds,
+            not_sized,
+            universes,
+            qualifiers,
+        }))
     }
 
     /// Reject finite-tree occurs cycles (e.g. `R == *R` or `A == *B /\ B == *A`)
@@ -3035,10 +3550,94 @@ fn model_atom(
     let nominal = &theory.constructors.nominal_constructors;
     let tuple_heads = &theory.constructors.tuple_heads;
     match atom {
-        // An abstract SAT assignment is not implementation-world evidence.
-        Atom::Trait(_) => None,
+        // An abstract SAT assignment is not implementation-world or opaque-predicate evidence.
+        Atom::Trait(_) | Atom::PredicateCall(_) => None,
         Atom::IntLe(atom) => atom.evaluate(integers),
         Atom::IntCongruent(atom) => atom.evaluate(integers),
+        Atom::InUniverse(query) => {
+            if let Some(direct) = universe::evaluate_term(&query.ty, query.universe, theory) {
+                return Some(direct);
+            }
+            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            if let Term::Nominal {
+                declaration,
+                arguments,
+            } = &ty
+                && arguments.is_empty()
+                && synthetic_nominals.contains_key(declaration)
+            {
+                return Some(matches!(
+                    query.universe,
+                    Universe::Runtime | Universe::Comptime
+                ));
+            }
+            universe::evaluate_term(&ty, query.universe, theory)
+        }
+        Atom::Qualified(query) => {
+            if let Some(direct) = qualifier::evaluate_term(&query.ty, query.qualifier) {
+                return Some(direct);
+            }
+            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            qualifier::evaluate_term(&ty, query.qualifier)
+        }
+        Atom::HasSlot(query) => {
+            if let Some(direct) = slot::evaluate_term(theory, &query.ty, &query.slot) {
+                return Some(direct);
+            }
+            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            slot::evaluate_term(theory, &ty, &query.slot)
+        }
+        Atom::Matches(query) => {
+            if let Some(direct) =
+                matches::eval_model(query.domain, &query.subject, &query.pattern, theory, fuel)
+            {
+                return Some(direct);
+            }
+            let subject = if query.domain == MatchDomain::Type {
+                substitute_types(
+                    &query.subject,
+                    types,
+                    bound_types,
+                    applications,
+                    fuel,
+                    theory,
+                )?
+            } else {
+                model_applications::copy(&query.subject, fuel)?
+            };
+            let pattern = matches::substitute_pattern(
+                &query.pattern,
+                types,
+                bound_types,
+                applications,
+                fuel,
+                theory,
+            )?;
+            matches::eval_model(query.domain, &subject, &pattern, theory, fuel)
+        }
+        Atom::Compatible(query) => {
+            let (left, right) = if query.domain == CompatibilityDomain::Type {
+                (
+                    substitute_types(&query.left, types, bound_types, applications, fuel, theory)?,
+                    substitute_types(&query.right, types, bound_types, applications, fuel, theory)?,
+                )
+            } else {
+                (
+                    model_applications::copy(&query.left, fuel)?,
+                    model_applications::copy(&query.right, fuel)?,
+                )
+            };
+            compatible::eval_model(query.domain, &left, &right, theory, fuel)
+        }
+        Atom::Subtype(query) => {
+            let sub = substitute_types(&query.sub, types, bound_types, applications, fuel, theory)?;
+            let sup = substitute_types(&query.sup, types, bound_types, applications, fuel, theory)?;
+            subtype::eval_model(&sub, &sup, theory, fuel)
+        }
+        Atom::BvUnsignedLe(query) => {
+            bitvec::eval_model(&query.left, &query.right, query.width, false)
+        }
+        Atom::BvSignedLe(query) => bitvec::eval_model(&query.left, &query.right, query.width, true),
         Atom::HasHeadShape(query) => match &query.ty {
             Term::Rigid {
                 declaration,
@@ -3518,12 +4117,21 @@ impl fmt::Display for Atom {
             Self::IntCongruent(atom) => atom.fmt(f),
             Self::Kind(query) => query.fmt(f),
             Self::NotSized(query) => query.fmt(f),
+            Self::InUniverse(query) => query.fmt(f),
+            Self::Qualified(query) => query.fmt(f),
+            Self::HasSlot(query) => query.fmt(f),
             Self::HasHeadShape(query) => query.fmt(f),
             Self::HasField(query) => query.fmt(f),
+            Self::Matches(query) => query.fmt(f),
+            Self::Compatible(query) => query.fmt(f),
+            Self::Subtype(query) => query.fmt(f),
+            Self::BvUnsignedLe(query) => query.fmt(f),
+            Self::BvSignedLe(query) => query.fmt(f),
             Self::RowContains(query) => query.fmt(f),
             Self::RowSubset(query) => query.fmt(f),
             Self::RowDisjoint(query) => query.fmt(f),
             Self::Trait(query) => query.fmt(f),
+            Self::PredicateCall(query) => query.fmt(f),
         }
     }
 }
@@ -3544,12 +4152,21 @@ impl fmt::Display for Formula {
             Self::IntCongruent(atom) => atom.fmt(f),
             Self::Kind(query) => query.fmt(f),
             Self::NotSized(query) => query.fmt(f),
+            Self::InUniverse(query) => query.fmt(f),
+            Self::Qualified(query) => query.fmt(f),
+            Self::HasSlot(query) => query.fmt(f),
             Self::HasHeadShape(query) => query.fmt(f),
             Self::HasField(query) => query.fmt(f),
+            Self::Matches(query) => query.fmt(f),
+            Self::Compatible(query) => query.fmt(f),
+            Self::Subtype(query) => query.fmt(f),
+            Self::BvUnsignedLe(query) => query.fmt(f),
+            Self::BvSignedLe(query) => query.fmt(f),
             Self::RowContains(query) => query.fmt(f),
             Self::RowSubset(query) => query.fmt(f),
             Self::RowDisjoint(query) => query.fmt(f),
             Self::Trait(query) => query.fmt(f),
+            Self::PredicateCall(query) => query.fmt(f),
             Self::Not(inner) => write!(f, "(not {inner})"),
             Self::And(items) | Self::Or(items) => {
                 f.write_str(if matches!(self, Self::And(_)) {

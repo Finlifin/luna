@@ -1088,7 +1088,9 @@ impl Checker<'_, '_> {
                     .iter()
                     .map(|pos| arguments[*pos].pattern.clone())
                     .collect::<Vec<_>>();
-                self.list_pattern(pattern, &elements, None, &ty)?
+                self.with_staged_input(true, |this| {
+                    this.list_pattern(pattern, &elements, None, &ty)
+                })?
             } else {
                 let argument = &arguments[route.sources[0]].pattern;
                 let observed_type = if ty == p(P::Type) {

@@ -783,6 +783,11 @@ impl Checker<'_, '_> {
         member: DeclarationId,
         span: Span,
     ) -> Result<MethodCategory, Error> {
+        if self.source_declarations.owner(member).is_none()
+            && self.generated_functions.declaration(member).is_some()
+        {
+            return Ok(MethodCategory::Ordinary);
+        }
         let owner = self
             .source_declarations
             .owner(member)

@@ -72,6 +72,41 @@ impl Walker<'_> {
                 self.child(value, state, depth)?;
                 result = self.unknown_value(&expr.ty)?;
             }
+            K::PrimitiveConvert(value) => {
+                let inner = self.child(value, state, depth)?;
+                result = self.unknown_value(&expr.ty)?;
+                // Lossless value-preserving primitive conversions preserve exact
+                // integer bounds and relational scalar facts across integer/bool/char
+                // domains; float targets carry no exact integer/polynomial evidence.
+                let is_numeric_domain = |p: nir::Primitive| {
+                    matches!(
+                        p,
+                        nir::Primitive::Bool
+                            | nir::Primitive::Char
+                            | nir::Primitive::Integer
+                            | nir::Primitive::Usize
+                            | nir::Primitive::Isize
+                    ) || p.fixed_integer_layout().is_some()
+                };
+                if let (Term::Primitive(src), Term::Primitive(dst)) = (&value.ty, &expr.ty)
+                    && is_numeric_domain(*src)
+                    && is_numeric_domain(*dst)
+                    && nir::program::primitive_convert_valid(&value.ty, &expr.ty, self.target())
+                {
+                    if let Some(range) =
+                        inner
+                            .range
+                            .or(domain_in(&value.ty, self.target(), self.limits)?)
+                    {
+                        result.range = Some(range);
+                    }
+                    result.scalar = inner.scalar;
+                    result.polynomial = inner.polynomial;
+                    if src == dst {
+                        result.condition = inner.condition;
+                    }
+                }
+            }
             K::BitConvert(value) => {
                 self.child(value, state, depth)?;
                 result = self.unknown_value(&expr.ty)?;
@@ -143,6 +178,12 @@ impl Walker<'_> {
                 operand: subject, ..
             } => {
                 self.child(subject, state, depth)?;
+                result = self.unknown_value(&expr.ty)?;
+            }
+            K::PublishLocalDef { captures, .. } => {
+                for (_, capture) in captures {
+                    self.child(capture, state, depth)?;
+                }
                 result = self.unknown_value(&expr.ty)?;
             }
             _ => return Err(Reason::Unsupported),

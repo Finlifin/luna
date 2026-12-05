@@ -1,10 +1,15 @@
 use builtin.{
     ConversionErr,
     InfallibleErr,
+    Integer,
     Type,
+    bf16,
     bool,
     char,
     compiler,
+    f16,
+    f32,
+    f64,
     i128,
     i16,
     i32,
@@ -168,13 +173,97 @@ where
 
 comptime impl ComptimeFrom<bool> for u8 {
     pure comptime fn from(source: bool) -> Self {
-        if source { 1 } else { 0 }
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for u16 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for u32 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for u64 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for u128 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for usize {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for i8 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for i16 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for i32 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for i64 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for i128 {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bool> for isize {
+    pure comptime fn from(source: bool) -> Self {
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<char> for u32 {
     pure comptime fn from(source: char) -> Self {
-        source'bitvec.as(u32)
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<char> for u64 {
+    pure comptime fn from(source: char) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<char> for u128 {
+    pure comptime fn from(source: char) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<char> for usize {
+    pure comptime fn from(source: char) -> Self {
+        source.as(Self)
     }
 }
 
@@ -301,10 +390,7 @@ comptime impl ComptimeTryFrom<isize> for u8 {
 
 comptime impl ComptimeFrom<u8> for u16 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_u16(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -420,19 +506,13 @@ comptime impl ComptimeTryFrom<isize> for u16 {
 
 comptime impl ComptimeFrom<u8> for u32 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_u32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u16> for u32 {
     pure comptime fn from(source: u16) -> Self {
-        bindings.try_u16_to_u32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -537,28 +617,19 @@ comptime impl ComptimeTryFrom<isize> for u32 {
 
 comptime impl ComptimeFrom<u8> for u64 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_u64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u16> for u64 {
     pure comptime fn from(source: u16) -> Self {
-        bindings.try_u16_to_u64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u32> for u64 {
     pure comptime fn from(source: u32) -> Self {
-        bindings.try_u32_to_u64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -652,37 +723,25 @@ comptime impl ComptimeTryFrom<isize> for u64 {
 
 comptime impl ComptimeFrom<u8> for u128 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u16> for u128 {
     pure comptime fn from(source: u16) -> Self {
-        bindings.try_u16_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u32> for u128 {
     pure comptime fn from(source: u32) -> Self {
-        bindings.try_u32_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u64> for u128 {
     pure comptime fn from(source: u64) -> Self {
-        bindings.try_u64_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -763,36 +822,21 @@ comptime impl ComptimeTryFrom<isize> for u128 {
     }
 }
 
-comptime impl ComptimeTryFrom<u8> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u8) -> !ConversionErr Self {
-        bindings.try_u8_to_usize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+comptime impl ComptimeFrom<u8> for usize {
+    pure comptime fn from(source: u8) -> Self {
+        source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u16> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u16) -> !ConversionErr Self {
-        bindings.try_u16_to_usize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+comptime impl ComptimeFrom<u16> for usize {
+    pure comptime fn from(source: u16) -> Self {
+        source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u32> for usize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u32) -> !ConversionErr Self {
-        bindings.try_u32_to_usize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+comptime impl ComptimeFrom<u32> for usize {
+    pure comptime fn from(source: u32) -> Self {
+        source.as(Self)
     }
 }
 
@@ -1007,10 +1051,7 @@ comptime impl ComptimeTryFrom<isize> for i8 {
 
 comptime impl ComptimeFrom<u8> for i16 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_i16(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1071,10 +1112,7 @@ comptime impl ComptimeTryFrom<usize> for i16 {
 
 comptime impl ComptimeFrom<i8> for i16 {
     pure comptime fn from(source: i8) -> Self {
-        bindings.try_i8_to_i16(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1124,19 +1162,13 @@ comptime impl ComptimeTryFrom<isize> for i16 {
 
 comptime impl ComptimeFrom<u8> for i32 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u16> for i32 {
     pure comptime fn from(source: u16) -> Self {
-        bindings.try_u16_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1186,19 +1218,13 @@ comptime impl ComptimeTryFrom<usize> for i32 {
 
 comptime impl ComptimeFrom<i8> for i32 {
     pure comptime fn from(source: i8) -> Self {
-        bindings.try_i8_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<i16> for i32 {
     pure comptime fn from(source: i16) -> Self {
-        bindings.try_i16_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1237,28 +1263,19 @@ comptime impl ComptimeTryFrom<isize> for i32 {
 
 comptime impl ComptimeFrom<u8> for i64 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u16> for i64 {
     pure comptime fn from(source: u16) -> Self {
-        bindings.try_u16_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u32> for i64 {
     pure comptime fn from(source: u32) -> Self {
-        bindings.try_u32_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1297,28 +1314,19 @@ comptime impl ComptimeTryFrom<usize> for i64 {
 
 comptime impl ComptimeFrom<i8> for i64 {
     pure comptime fn from(source: i8) -> Self {
-        bindings.try_i8_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<i16> for i64 {
     pure comptime fn from(source: i16) -> Self {
-        bindings.try_i16_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<i32> for i64 {
     pure comptime fn from(source: i32) -> Self {
-        bindings.try_i32_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1346,37 +1354,25 @@ comptime impl ComptimeTryFrom<isize> for i64 {
 
 comptime impl ComptimeFrom<u8> for i128 {
     pure comptime fn from(source: u8) -> Self {
-        bindings.try_u8_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u16> for i128 {
     pure comptime fn from(source: u16) -> Self {
-        bindings.try_u16_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u32> for i128 {
     pure comptime fn from(source: u32) -> Self {
-        bindings.try_u32_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<u64> for i128 {
     pure comptime fn from(source: u64) -> Self {
-        bindings.try_u64_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1404,37 +1400,25 @@ comptime impl ComptimeTryFrom<usize> for i128 {
 
 comptime impl ComptimeFrom<i8> for i128 {
     pure comptime fn from(source: i8) -> Self {
-        bindings.try_i8_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<i16> for i128 {
     pure comptime fn from(source: i16) -> Self {
-        bindings.try_i16_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<i32> for i128 {
     pure comptime fn from(source: i32) -> Self {
-        bindings.try_i32_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 comptime impl ComptimeFrom<i64> for i128 {
     pure comptime fn from(source: i64) -> Self {
-        bindings.try_i64_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1449,25 +1433,15 @@ comptime impl ComptimeTryFrom<isize> for i128 {
     }
 }
 
-comptime impl ComptimeTryFrom<u8> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u8) -> !ConversionErr Self {
-        bindings.try_u8_to_isize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+comptime impl ComptimeFrom<u8> for isize {
+    pure comptime fn from(source: u8) -> Self {
+        source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<u16> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: u16) -> !ConversionErr Self {
-        bindings.try_u16_to_isize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+comptime impl ComptimeFrom<u16> for isize {
+    pure comptime fn from(source: u16) -> Self {
+        source.as(Self)
     }
 }
 
@@ -1515,36 +1489,21 @@ comptime impl ComptimeTryFrom<usize> for isize {
     }
 }
 
-comptime impl ComptimeTryFrom<i8> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i8) -> !ConversionErr Self {
-        bindings.try_i8_to_isize(source) match {
-            value? => value,
-            null => if source < 0 { return error ConversionErr.Underflow; } else { return error ConversionErr.Overflow; },
-        }
+comptime impl ComptimeFrom<i8> for isize {
+    pure comptime fn from(source: i8) -> Self {
+        source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<i16> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i16) -> !ConversionErr Self {
-        bindings.try_i16_to_isize(source) match {
-            value? => value,
-            null => if source < 0 { return error ConversionErr.Underflow; } else { return error ConversionErr.Overflow; },
-        }
+comptime impl ComptimeFrom<i16> for isize {
+    pure comptime fn from(source: i16) -> Self {
+        source.as(Self)
     }
 }
 
-comptime impl ComptimeTryFrom<i32> for isize {
-    assoc Err: Type = ConversionErr;
-
-    pure comptime fn try_from(source: i32) -> !ConversionErr Self {
-        bindings.try_i32_to_isize(source) match {
-            value? => value,
-            null => if source < 0 { return error ConversionErr.Underflow; } else { return error ConversionErr.Overflow; },
-        }
+comptime impl ComptimeFrom<i32> for isize {
+    pure comptime fn from(source: i32) -> Self {
+        source.as(Self)
     }
 }
 
@@ -1570,6 +1529,12 @@ comptime impl ComptimeTryFrom<i128> for isize {
     }
 }
 
+comptime impl ComptimeFrom<u8> for char {
+    pure comptime fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
 comptime impl ComptimeTryFrom<u32> for char {
     assoc Err: Type = ConversionErr;
 
@@ -1578,5 +1543,167 @@ comptime impl ComptimeTryFrom<u32> for char {
             value? => value,
             null => return error ConversionErr.OutOfRange,
         }
+    }
+}
+
+comptime impl ComptimeFrom<f16> for f32 {
+    pure comptime fn from(source: f16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bf16> for f32 {
+    pure comptime fn from(source: bf16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u8> for f32 {
+    pure comptime fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i8> for f32 {
+    pure comptime fn from(source: i8) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u16> for f32 {
+    pure comptime fn from(source: u16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i16> for f32 {
+    pure comptime fn from(source: i16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<f16> for f64 {
+    pure comptime fn from(source: f16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<bf16> for f64 {
+    pure comptime fn from(source: bf16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<f32> for f64 {
+    pure comptime fn from(source: f32) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u8> for f64 {
+    pure comptime fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i8> for f64 {
+    pure comptime fn from(source: i8) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u16> for f64 {
+    pure comptime fn from(source: u16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i16> for f64 {
+    pure comptime fn from(source: i16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u32> for f64 {
+    pure comptime fn from(source: u32) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i32> for f64 {
+    pure comptime fn from(source: i32) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u8> for Integer {
+    pure comptime fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u16> for Integer {
+    pure comptime fn from(source: u16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u32> for Integer {
+    pure comptime fn from(source: u32) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u64> for Integer {
+    pure comptime fn from(source: u64) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<u128> for Integer {
+    pure comptime fn from(source: u128) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<usize> for Integer {
+    pure comptime fn from(source: usize) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i8> for Integer {
+    pure comptime fn from(source: i8) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i16> for Integer {
+    pure comptime fn from(source: i16) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i32> for Integer {
+    pure comptime fn from(source: i32) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i64> for Integer {
+    pure comptime fn from(source: i64) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<i128> for Integer {
+    pure comptime fn from(source: i128) -> Self {
+        source.as(Self)
+    }
+}
+
+comptime impl ComptimeFrom<isize> for Integer {
+    pure comptime fn from(source: isize) -> Self {
+        source.as(Self)
     }
 }

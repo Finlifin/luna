@@ -556,7 +556,9 @@ fn comptime_key_adapter_failures_do_not_publish_cache_entries() {
         .err()
         .unwrap();
     assert!(
-        error.to_string().contains("ProgramContractRejected"),
+        error
+            .to_string()
+            .contains("program contract assertion failed"),
         "{error}"
     );
     assert!(context.remaining() < before);
@@ -2791,7 +2793,10 @@ fn negated_guard_alternatives_preserve_effect_order_and_control_exits() {
         fn run()->bool {true match {not (_ if checked(false))=>true,_=>false}}";
     let package = execution_support::compile_with_tuple(source);
     let error = luna::execution::interpret(&package, "run", 100_000).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3805,7 +3810,7 @@ fn conditional_type_callables_specialize_selected_targets() {
         .unwrap_err();
         assert!(
             rejected.contains("IIR function type requirement is not established")
-                || (comptime && rejected.contains("TypeContractRejected")),
+                || (comptime && rejected.contains("type contract was violated")),
             "{rejected}"
         );
     }
@@ -4504,7 +4509,7 @@ fn memoized_invocation_failures_and_phase_checks_do_not_publish_results() {
             .err()
             .unwrap()
             .to_string()
-            .contains("ProgramContractRejected")
+            .contains("program contract assertion failed")
     );
     assert_eq!(invocation.cached_results(), 0);
     assert!(
@@ -4600,7 +4605,7 @@ fn memoized_invocation_never_hides_result_formation_contract_failure() {
         .err()
         .unwrap();
     assert!(
-        error.to_string().contains("TypeContractRejected"),
+        error.to_string().contains("type contract was violated"),
         "{error}"
     );
     assert_eq!(invocation.cached_results(), 0);
@@ -5023,7 +5028,10 @@ fn automatic_splice_comptime_results_keep_runtime_cleanup_obligations() {
         let error =
             luna::execution::interpret_with_protocols(&package, "bad", "Copy", "Drop", 100_000)
                 .unwrap_err();
-        assert!(error.contains("ProgramContractRejected"), "{error}");
+        assert!(
+            error.contains("program contract assertion failed"),
+            "{error}"
+        );
     }
 }
 
@@ -6191,7 +6199,7 @@ fn direct_passing_usage_normal_boolean_results_preserve_prefix_effects() {
             100_000
         )
         .unwrap_err()
-        .contains("ProgramContractRejected")
+        .contains("program contract assertion failed")
     );
 }
 
@@ -7599,7 +7607,7 @@ fn direct_passing_usage_control_preserves_runtime_predicate_abort() {
             100_000
         )
         .unwrap_err()
-        .contains("ProgramContractRejected")
+        .contains("program contract assertion failed")
     );
 }
 
@@ -7932,7 +7940,7 @@ fn direct_passing_provider_failure_skips_subject_and_restores_environment() {
     assert!(
         luna::execution::interpret(&package, "bad", 100_000)
             .unwrap_err()
-            .contains("ProgramContractRejected")
+            .contains("program contract assertion failed")
     );
 }
 
@@ -17219,7 +17227,7 @@ fn comptime_type_equality_drives_factories_without_unfolding_normal_heads() {
     assert!(
         luna::invocation::invoke(&package, "unresolved", 100_000)
             .unwrap_err()
-            .contains("TypeContractUnresolved")
+            .contains("type contract could not be resolved")
     );
     assert_eq!(
         Interpreter::new(&package, Budget::default())
@@ -17249,7 +17257,7 @@ fn comptime_type_reference_patterns_select_factories_without_inverting_heads() {
     assert!(
         luna::invocation::invoke(&package, "unresolved", 100_000)
             .unwrap_err()
-            .contains("TypeContractUnresolved")
+            .contains("type contract could not be resolved")
     );
 }
 
@@ -17322,7 +17330,7 @@ fn tuple_type_patterns_bind_nested_elements_and_preserve_opaque_heads() {
     assert!(
         luna::invocation::invoke(&package, "unresolved", 100_000)
             .unwrap_err()
-            .contains("TypeContractUnresolved")
+            .contains("type contract could not be resolved")
     );
     assert_eq!(
         luna::invocation::invoke(&package, "specialized", 100_000).unwrap(),
@@ -27104,7 +27112,10 @@ fn explicit_invocation_bounds_reachable_growing_instances_and_recovers() {
         "struct Box where T {} comptime fn grow()->bool where T {grow<Box<T>>()} comptime fn divergent()->bool {grow<bool>()} comptime fn entry()->bool {true}",
     );
     let failure = luna::invocation::invoke(&package, "divergent", 100_000).unwrap_err();
-    assert!(failure.contains("DepthExhausted"), "{failure}");
+    assert!(
+        failure.contains("nesting depth limit exceeded"),
+        "{failure}"
+    );
     assert_eq!(
         luna::invocation::invoke(&package, "entry", 100_000).unwrap(),
         Value::Bool(true)
@@ -32914,7 +32925,10 @@ fn staged_trait_calls_preserve_interface_runtime_preconditions() {
     })
     .unwrap();
     let error = luna::execution::interpret(&package, "run", 100_000).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -33010,7 +33024,7 @@ fn staged_trait_postconditions_preserve_old_inputs_and_result_bindings() {
             method.body.kind = nir::program::ExprKind::Literal(nir::program::Literal::Bool(false));
             let error = luna::execution::interpret(&package, "run", 100_000).unwrap_err();
             assert!(
-                error.contains("ProgramContractRejected"),
+                error.contains("program contract assertion failed"),
                 "{staged} {implementation}: {error}"
             );
         }
@@ -35248,7 +35262,7 @@ fn bound_tuple_values_keep_normal_form_identity_through_nested_patterns() {
     assert!(
         luna::invocation::invoke(&package, "Unresolved", 100_000)
             .unwrap_err()
-            .contains("TypeContractUnresolved")
+            .contains("type contract could not be resolved")
     );
     let run = package
         .functions
@@ -35965,7 +35979,7 @@ fn ordinary_type_list_annotation_inputs_report_the_phase_boundary() {
         "{runtime_failure}"
     );
     assert!(
-        !runtime_failure.contains("MissingBinding"),
+        !runtime_failure.contains("missing local or parameter binding"),
         "{runtime_failure}"
     );
 
@@ -35980,7 +35994,10 @@ fn ordinary_type_list_annotation_inputs_report_the_phase_boundary() {
         sig_failure.contains("invocation-time type elaboration"),
         "{sig_failure}"
     );
-    assert!(!sig_failure.contains("MissingBinding"), "{sig_failure}");
+    assert!(
+        !sig_failure.contains("missing local or parameter binding"),
+        "{sig_failure}"
+    );
 
     let comptime_local = "typealias Type=.Type'builtin;
         pure comptime fn List<T>->Type {T}
@@ -37077,7 +37094,7 @@ fn comptime_type_list_indexing_prepared_calls_and_nonlocal_exit() {
     }
     for entry in ["Bad", "Empty", "Negative", "Huge"] {
         let error = luna::invocation::invoke(&package, entry, 100_000).unwrap_err();
-        assert!(error.contains("IndexOutOfBounds"), "{entry}: {error}");
+        assert!(error.contains("index out of bounds"), "{entry}: {error}");
     }
     for expression in [
         "Pick(elements(Tuple<bool>),-1)",
@@ -37087,7 +37104,10 @@ fn comptime_type_list_indexing_prepared_calls_and_nonlocal_exit() {
             format!("{source} typealias Invalid={expression};fn use_invalid(value:Invalid) {{}}");
         let error =
             compile_with_source_bindings(&invalid, &Default::default(), selectors).unwrap_err();
-        assert!(error.contains("IndexOutOfBounds"), "{expression}: {error}");
+        assert!(
+            error.contains("index out of bounds"),
+            "{expression}: {error}"
+        );
     }
 }
 
@@ -37209,7 +37229,7 @@ fn type_list_indexing_direct_type_annotations_preserve_opaque_identity() {
         let invalid = source.replace("[1]", &format!("[{index}]"));
         let error =
             compile_with_source_bindings(&invalid, &Default::default(), selectors).unwrap_err();
-        assert!(error.contains("IndexOutOfBounds"), "{error}");
+        assert!(error.contains("index out of bounds"), "{error}");
     }
     for annotation in ["es[0]", "First(es)"] {
         let pending = format!(
@@ -37222,7 +37242,10 @@ fn type_list_indexing_direct_type_annotations_preserve_opaque_identity() {
             error.contains("invocation-time type elaboration is not yet implemented"),
             "{error}"
         );
-        assert!(!error.contains("MissingBinding"), "{error}");
+        assert!(
+            !error.contains("missing local or parameter binding"),
+            "{error}"
+        );
     }
 }
 
@@ -37621,7 +37644,7 @@ fn explicit_defer_type_clause_defaults_check_contracts_and_skip_overrides() {
     let selected = format!("{source} typealias Must=Guarded<>;fn consume(value:Must) {{}}");
     let error = compile_with_protocols(&selected, &Default::default()).unwrap_err();
     assert!(
-        error.contains("DepthExhausted"),
+        error.contains("nesting depth limit exceeded"),
         "selected recursive default must run and fail within budget: {error}"
     );
     let error = compile_with_protocols(
@@ -38791,7 +38814,7 @@ fn executable_source_type_refinements_invoke_predicates_and_preserve_short_circu
     );
     let error = compile_with_protocols(&selected, &Default::default()).unwrap_err();
     assert!(
-        error.contains("DepthExhausted") || error.contains("BudgetExhausted"),
+        error.contains("nesting depth limit exceeded") || error.contains("budget exhausted"),
         "{error}"
     );
     let wrong = "typealias Type=.Type'builtin;comptime fn bad(T:Type)->Type {T}
@@ -38822,7 +38845,7 @@ fn mixed_source_refinements_execute_decidable_trait_atoms_with_boolean_control_f
         "{error}"
     );
     assert!(
-        !error.contains("DepthExhausted"),
+        !error.contains("nesting depth limit exceeded"),
         "short circuit must skip poison: {error}"
     );
     let unknown = "typealias Type=.Type'builtin;trait Missing {}
@@ -38889,7 +38912,7 @@ fn abstract_type_inputs_flow_through_comptime_refinement_predicates() {
         fn witness(value:T)->T where T {let checked:refines {is_bool(Itself)} T=value;checked}";
     let error = compile_with_protocols(unresolved, &Default::default()).unwrap_err();
     assert!(
-        error.contains("TypeContractUnresolved"),
+        error.contains("type contract could not be resolved"),
         "must not guess false: {error}"
     );
 }
@@ -40082,7 +40105,7 @@ fn explicit_comptime_type_signature_computations_do_not_guess_observations() {
         );
         let error = compile_with_protocols(&source, &Default::default()).unwrap_err();
         assert!(
-            error.contains("TypeContractUnresolved"),
+            error.contains("type contract could not be resolved"),
             "unknown Type observations must stay unresolved: {error}"
         );
     }
@@ -40154,7 +40177,7 @@ fn explicit_comptime_type_inputs_support_predicates_and_type_list_results() {
     let missing = source.replace("where requires T == bool", "");
     let error = compile_with_source_bindings(&missing, &Default::default(), selectors).unwrap_err();
     assert!(
-        error.contains("TypeContractUnresolved"),
+        error.contains("type contract could not be resolved"),
         "must not manufacture evidence for the refinement: {error}"
     );
 }
@@ -45605,7 +45628,7 @@ fn known_type_list_index_failures_remain_invocation_failures() {
             compile_with_source_bindings(&dynamic_source, &Default::default(), selectors.clone())
                 .unwrap();
         let error = luna::invocation::invoke(&package, "Run", 100_000).unwrap_err();
-        assert!(error.contains("IndexOutOfBounds"), "{index}: {error}");
+        assert!(error.contains("index out of bounds"), "{index}: {error}");
     }
 }
 

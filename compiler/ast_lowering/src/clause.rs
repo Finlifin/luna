@@ -99,7 +99,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::VarargDeclClause
                     | NodeKind::VarargParam
             ) {
-                self.emit_unsupported_clause(&format!("{kind:?}"), span);
+                self.emit_unsupported_clause(
+                    &format!(
+                        "{} is not a valid `where` clause form",
+                        crate::error::describe_node_kind(kind)
+                    ),
+                    span,
+                );
                 continue;
             }
             let name = self.node_to_ident(if kind == NodeKind::Id {

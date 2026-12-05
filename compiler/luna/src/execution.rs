@@ -277,6 +277,29 @@ pub(crate) fn interpret_protocols_selected(
     fuel: u64,
     inline_functions: bool,
 ) -> Result<Value, String> {
+    interpret_protocols_selected_with_locator(
+        package,
+        entry,
+        identity,
+        copy_protocol,
+        drop_protocol,
+        fuel,
+        inline_functions,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interpret_protocols_selected_with_locator(
+    package: &Package,
+    entry: &str,
+    identity: Option<u64>,
+    copy_protocol: crate::resources::Selection<'_>,
+    drop_protocol: crate::resources::Selection<'_>,
+    fuel: u64,
+    inline_functions: bool,
+    source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
+) -> Result<Value, String> {
     if fuel == 0 {
         return Err("execution fuel must be positive".into());
     }
@@ -289,6 +312,7 @@ pub(crate) fn interpret_protocols_selected(
         fuel,
         inline_functions,
     )?
+    .with_source_locator(source_locator)
     .invoke(declaration, entry)
 }
 
@@ -298,6 +322,7 @@ pub(crate) struct CheckedSession {
     protocols: crate::resources::ProtocolContext,
     fuel: u64,
     budget: elaboration::ptc::Budget,
+    source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
 }
 
 impl CheckedSession {
@@ -334,7 +359,16 @@ impl CheckedSession {
             protocols,
             fuel,
             budget,
+            source_locator: None,
         })
+    }
+
+    pub(crate) fn with_source_locator(
+        mut self,
+        source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
+    ) -> Self {
+        self.source_locator = source_locator;
+        self
     }
 
     pub(crate) fn invoke(
@@ -369,7 +403,7 @@ impl CheckedSession {
                 Some("cannot prepare resource-checked execution"),
                 &e,
                 &package.expansion_sources,
-                None,
+                self.source_locator.as_deref(),
                 None,
                 None,
             )

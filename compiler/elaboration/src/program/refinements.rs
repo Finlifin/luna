@@ -242,7 +242,9 @@ impl Checker<'_, '_> {
         let mut fuel = before;
         let predicate = requirement.instantiate(actual, frames, &mut fuel);
         self.required_steps -= (before - fuel) as u64;
-        predicate.map_err(|e| error(span, format!("refinement substitution failed: {e:?}")))
+        predicate.map_err(|e| {
+            error(span, format!("refinement substitution failed: {e}")).with_code(codes::REFINEMENT)
+        })
     }
 }
 
@@ -250,7 +252,9 @@ impl Checker<'_, '_> {
 /// boundary changes type facts, not runtime input facts or lexical bindings.
 pub(super) struct TypeConditionScope {
     parent: Option<crate::ptc::Context>,
-    restored_type: Option<(n::LocalId, Option<Term>)>,
+    restored_types: Vec<(n::LocalId, Option<Term>)>,
+    restored_values: Vec<(n::LocalId, Option<(Term, Term)>)>,
+    restored_unselected_negations: Option<usize>,
 }
 
 impl TypeConditionScope {
@@ -258,13 +262,26 @@ impl TypeConditionScope {
         if let Some(parent) = self.parent {
             checker.context = parent;
         }
-        if let Some((binding, previous)) = self.restored_type {
+        if let Some(len) = self.restored_unselected_negations {
+            checker.unselected_prior_negations.truncate(len);
+        }
+        for (binding, previous) in self.restored_types.into_iter().rev() {
             match previous {
                 Some(ty) => {
                     checker.input_facts.types.insert(binding, ty);
                 }
                 None => {
                     checker.input_facts.types.remove(&binding);
+                }
+            }
+        }
+        for (binding, previous) in self.restored_values.into_iter().rev() {
+            match previous {
+                Some(value) => {
+                    checker.input_facts.values.insert(binding, value);
+                }
+                None => {
+                    checker.input_facts.values.remove(&binding);
                 }
             }
         }
@@ -808,10 +825,498 @@ impl Checker<'_, '_> {
         }
     }
 
+    fn current_pattern_binder_package(&self) -> u64 {
+        self.active_body_declaration
+            .map(|id| id.package)
+            .or_else(|| {
+                self.signature_owner
+                    .map(|owner| declaration(self.package, &self.package_identities, owner).package)
+            })
+            .or_else(|| self.package_identities.get(&0).copied())
+            .unwrap_or(0)
+    }
+
+    fn mint_branch_rigid(
+        &mut self,
+        sort: Sort,
+        domain: Option<&Term>,
+        span: Span,
+    ) -> Result<Term, Error> {
+        self.required_steps = self
+            .required_steps
+            .checked_sub(1)
+            .ok_or_else(|| error(span, "pattern type-fact binder budget exhausted"))?;
+        let local = self
+            .definition_identities
+            .reserve()
+            .ok_or_else(|| error(span, "pattern type-fact binder identity space exhausted"))?;
+        let decl = DeclarationId {
+            package: self.current_pattern_binder_package(),
+            local,
+        };
+        if sort == Sort::ComptimeValue
+            && let Some(domain) = domain
+        {
+            self.implementation_index
+                .register_parameter_domain(decl, domain.clone())
+                .map_err(|message| error(span, message))?;
+            self.inherent_index
+                .register_parameter_domain(decl, domain.clone())
+                .map_err(|message| error(span, message))?;
+        }
+        Ok(Term::Rigid {
+            declaration: decl,
+            sort,
+        })
+    }
+
+    fn expected_application_argument_domains(&self, head: DeclarationId) -> Vec<Term> {
+        let Some(owner) = self.source_declarations.owner(head) else {
+            return Vec::new();
+        };
+        if let Some(params) = self.normal_parameters.get(&owner) {
+            return params.iter().map(|(_, _, ty)| ty.clone()).collect();
+        }
+        if let Some(domains) = self.trait_parameter_types.get(&owner) {
+            return domains.clone();
+        }
+        if let Some(type_params) = self.type_parameters.get(&owner) {
+            return vec![p(P::Type); type_params.len()];
+        }
+        Vec::new()
+    }
+
+    fn is_canonical_equality_guard(pattern: &n::Pattern, condition: &n::Expr) -> bool {
+        let n::Pattern::Binding { binding, inner } = pattern else {
+            return false;
+        };
+        if !matches!(inner.as_ref(), n::Pattern::Wild) {
+            return false;
+        }
+        match &condition.kind {
+            K::TypeEqual(left, _)
+            | K::ScalarEqual(left, _)
+            | K::IntegerBinary {
+                op: n::IntegerOp::Equal,
+                left,
+                ..
+            } => matches!(&left.kind, K::Local(id) if id == binding),
+            _ => false,
+        }
+    }
+
+    fn mint_branch_pattern_binders(
+        &mut self,
+        pattern: &n::Pattern,
+        expected_ty: Option<&Term>,
+        in_type_application: bool,
+        scope: &mut TypeConditionScope,
+        wild_rigids: &mut BTreeMap<usize, Term>,
+        span: Span,
+        depth: usize,
+    ) -> Result<(), Error> {
+        use n::Pattern as P;
+        if depth >= 128 {
+            return Err(error(span, "pattern type-fact depth exhausted"));
+        }
+        match pattern {
+            P::NormalForm { head, arguments } => {
+                let domains = self.expected_application_argument_domains(*head);
+                for (index, arg) in arguments.iter().enumerate() {
+                    let arg_ty = domains.get(index);
+                    self.mint_branch_pattern_binders(
+                        arg,
+                        arg_ty,
+                        true,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            P::NominalType {
+                declaration: head,
+                fields,
+            } => {
+                let domains = self.expected_application_argument_domains(*head);
+                for (index, field) in fields.iter().enumerate() {
+                    let field_ty = domains.get(index);
+                    self.mint_branch_pattern_binders(
+                        field,
+                        field_ty,
+                        true,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            P::TypeTuple(fields) => {
+                let type_ty = p(nir::Primitive::Type);
+                for field in fields {
+                    self.mint_branch_pattern_binders(
+                        field,
+                        Some(&type_ty),
+                        true,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            P::Observe { binding, inner } => {
+                if in_type_application
+                    && let Some(info) = self.list_pattern_infos.get(binding).cloned()
+                    && !info.endless
+                    && info.rest_pattern.is_none()
+                    && matches!(
+                        &info.container_type,
+                        Term::NormalForm { head, .. } if Some(*head) == self.protocols.meta_list
+                    )
+                {
+                    // Walk the list pattern's prefix elements. Note: prefix patterns
+                    // live inside `info.prefix_patterns`, which are cloned copies;
+                    // minting binds their `LocalId`s in `self.input_facts`.
+                    for elem in &info.prefix_patterns {
+                        self.mint_branch_pattern_binders(
+                            elem,
+                            Some(&info.element_type),
+                            true,
+                            scope,
+                            wild_rigids,
+                            span,
+                            depth + 1,
+                        )?;
+                    }
+                } else {
+                    self.mint_branch_pattern_binders(
+                        inner,
+                        expected_ty,
+                        in_type_application,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            P::Binding { binding, inner } => {
+                if in_type_application && matches!(inner.as_ref(), P::Wild) {
+                    if let Some(local_ty) = self.locals.get(binding).cloned() {
+                        let sort = Sort::of_comptime_domain(&local_ty);
+                        if sort == Sort::Type && !self.input_facts.types.contains_key(binding) {
+                            let rigid = self.mint_branch_rigid(Sort::Type, None, span)?;
+                            let prev = self.input_facts.types.insert(*binding, rigid);
+                            scope.restored_types.push((*binding, prev));
+                        } else if sort == Sort::ComptimeValue
+                            && !self.input_facts.values.contains_key(binding)
+                        {
+                            let rigid =
+                                self.mint_branch_rigid(Sort::ComptimeValue, Some(&local_ty), span)?;
+                            let prev = self.input_facts.values.insert(*binding, (rigid, local_ty));
+                            scope.restored_values.push((*binding, prev));
+                        }
+                    }
+                } else {
+                    self.mint_branch_pattern_binders(
+                        inner,
+                        expected_ty,
+                        in_type_application,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            P::Wild => {
+                if in_type_application && let Some(ty) = expected_ty {
+                    let sort = Sort::of_comptime_domain(ty);
+                    if sort != Sort::Runtime {
+                        let rigid = self.mint_branch_rigid(sort, Some(ty), span)?;
+                        wild_rigids.insert(pattern as *const n::Pattern as usize, rigid);
+                    }
+                }
+            }
+            P::Guard {
+                pattern: inner,
+                condition,
+            } => {
+                if !Self::is_canonical_equality_guard(inner, condition) {
+                    self.mint_branch_pattern_binders(
+                        inner,
+                        expected_ty,
+                        in_type_application,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            P::Remap { pattern: inner, .. } => {
+                self.mint_branch_pattern_binders(
+                    inner,
+                    expected_ty,
+                    in_type_application,
+                    scope,
+                    wild_rigids,
+                    span,
+                    depth + 1,
+                )?;
+            }
+            P::Then { first, next, .. } => {
+                self.mint_branch_pattern_binders(
+                    first,
+                    expected_ty,
+                    in_type_application,
+                    scope,
+                    wild_rigids,
+                    span,
+                    depth + 1,
+                )?;
+                self.mint_branch_pattern_binders(
+                    next,
+                    None,
+                    false,
+                    scope,
+                    wild_rigids,
+                    span,
+                    depth + 1,
+                )?;
+            }
+            P::Or(alternatives) => {
+                // Only mint binders when there's a single alternative; multi-arm
+                // or-patterns may disagree on binder types or wildcard witnesses.
+                if let [only] = alternatives.as_slice() {
+                    self.mint_branch_pattern_binders(
+                        only,
+                        expected_ty,
+                        in_type_application,
+                        scope,
+                        wild_rigids,
+                        span,
+                        depth + 1,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn reconstruct_pattern_term(
+        &self,
+        pattern: &n::Pattern,
+        wild_rigids: Option<&BTreeMap<usize, Term>>,
+        fuel: &mut usize,
+        depth: usize,
+    ) -> Result<Option<Term>, String> {
+        use n::Pattern as P;
+        if depth >= 128 {
+            return Err("pattern type-fact depth exhausted".into());
+        }
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or("pattern type-fact budget exhausted")?;
+        match pattern {
+            P::Guard {
+                pattern: inner,
+                condition,
+            } => {
+                if let P::Binding {
+                    binding,
+                    inner: bind_inner,
+                } = inner.as_ref()
+                    && matches!(bind_inner.as_ref(), P::Wild)
+                {
+                    match &condition.kind {
+                        K::TypeEqual(left, right) if matches!(&left.kind, K::Local(id) if id == binding) => {
+                            if let Some(expected) =
+                                self.observed_condition_type_value(right, fuel)?
+                            {
+                                return Ok(Some(expected));
+                            }
+                        }
+                        K::ScalarEqual(left, right)
+                        | K::IntegerBinary {
+                            op: n::IntegerOp::Equal,
+                            left,
+                            right,
+                        } if matches!(&left.kind, K::Local(id) if id == binding) => {
+                            if let Some(expected) =
+                                self.observed_condition_symbol_value(right, fuel)?
+                            {
+                                return Ok(Some(expected));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.reconstruct_pattern_term(inner, wild_rigids, fuel, depth + 1)
+            }
+            P::Binding { binding, inner } => {
+                if let Some(term) =
+                    self.reconstruct_pattern_term(inner, wild_rigids, fuel, depth + 1)?
+                {
+                    return Ok(Some(term));
+                }
+                // Only look up branch-scoped binder identities when in branch mode.
+                if wild_rigids.is_some() {
+                    if let Some(ty) = self.input_facts.types.get(binding) {
+                        nir::type_computations::charge_term(ty, fuel).map_err(|e| e.to_string())?;
+                        return Ok(Some(ty.clone()));
+                    }
+                    if let Some((val, _)) = self.input_facts.values.get(binding) {
+                        nir::type_computations::charge_term(val, fuel)
+                            .map_err(|e| e.to_string())?;
+                        return Ok(Some(val.clone()));
+                    }
+                }
+                Ok(None)
+            }
+            P::Remap { pattern: inner, .. } => {
+                self.reconstruct_pattern_term(inner, wild_rigids, fuel, depth + 1)
+            }
+            P::Wild => {
+                if let Some(rigids) = wild_rigids
+                    && let Some(rigid) = rigids.get(&(pattern as *const n::Pattern as usize))
+                {
+                    return Ok(Some(rigid.clone()));
+                }
+                Ok(None)
+            }
+            P::Literal(literal) => {
+                if matches!(
+                    literal,
+                    n::Literal::Float(_) | n::Literal::Float32(_) | n::Literal::Float64(_)
+                ) {
+                    return Ok(None);
+                }
+                let mut budget = comptime_runtime::Budget {
+                    steps: *fuel,
+                    max_limbs: 4096,
+                };
+                let before = budget.steps;
+                let value = normal::known_scalars::literal(literal, &mut budget).ok();
+                *fuel = fuel.saturating_sub(before - budget.steps);
+                Ok(value)
+            }
+            P::NormalForm { head, arguments } => {
+                let mut reconstructed = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    let Some(term) =
+                        self.reconstruct_pattern_term(arg, wild_rigids, fuel, depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    reconstructed.push(term);
+                }
+                Ok(Some(Term::NormalForm {
+                    head: *head,
+                    sort: Sort::Type,
+                    arguments: reconstructed,
+                }))
+            }
+            P::NominalType {
+                declaration: head,
+                fields,
+            } => {
+                let mut reconstructed = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let Some(term) =
+                        self.reconstruct_pattern_term(field, wild_rigids, fuel, depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    reconstructed.push(term);
+                }
+                Ok(Some(Term::Nominal {
+                    declaration: *head,
+                    arguments: reconstructed,
+                }))
+            }
+            P::Observe { binding, .. } => {
+                let Some(info) = self.list_pattern_infos.get(binding) else {
+                    return Ok(None);
+                };
+                if info.endless || info.rest_pattern.is_some() {
+                    return Ok(None);
+                }
+                if !matches!(
+                    &info.container_type,
+                    Term::NormalForm { head, .. } if Some(*head) == self.protocols.meta_list
+                ) {
+                    return Ok(None);
+                }
+                let mut fields = Vec::with_capacity(info.prefix_patterns.len());
+                for elem in &info.prefix_patterns {
+                    let Some(term) =
+                        self.reconstruct_pattern_term(elem, wild_rigids, fuel, depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    fields.push(term);
+                }
+                nir::type_computations::charge_term(&info.container_type, fuel)
+                    .map_err(|e| e.to_string())?;
+                Ok(Some(Term::NominalValue {
+                    ty: Box::new(info.container_type.clone()),
+                    variant: None,
+                    fields,
+                }))
+            }
+            P::Then { first, value, next } => {
+                if let Some(term) =
+                    self.reconstruct_pattern_term(first, wild_rigids, fuel, depth + 1)?
+                {
+                    return Ok(Some(term));
+                }
+                if let (P::Binding { binding, inner }, K::Local(id)) = (first.as_ref(), &value.kind)
+                    && binding == id
+                    && matches!(inner.as_ref(), P::Wild)
+                {
+                    return self.reconstruct_pattern_term(next, wild_rigids, fuel, depth + 1);
+                }
+                Ok(None)
+            }
+            P::Or(alternatives) => {
+                let mut common: Option<Term> = None;
+                for alt in alternatives {
+                    let Some(term) =
+                        self.reconstruct_pattern_term(alt, wild_rigids, fuel, depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    if common.as_ref().is_some_and(|prev| prev != &term) {
+                        return Ok(None);
+                    }
+                    common = Some(term);
+                }
+                Ok(common)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn pattern_type_fact(
         &self,
         pattern: &n::Pattern,
         observed: Option<&Term>,
+        fuel: &mut usize,
+        depth: usize,
+    ) -> Result<Option<crate::ptc::Formula>, String> {
+        self.pattern_type_fact_with_rigids(pattern, observed, None, fuel, depth)
+    }
+
+    fn pattern_type_fact_with_rigids(
+        &self,
+        pattern: &n::Pattern,
+        observed: Option<&Term>,
+        wild_rigids: Option<&BTreeMap<usize, Term>>,
         fuel: &mut usize,
         depth: usize,
     ) -> Result<Option<crate::ptc::Formula>, String> {
@@ -837,7 +1342,7 @@ impl Checker<'_, '_> {
                 let observed_fact = match (observed, pattern.as_ref(), &condition.kind) {
                     (Some(subject), P::Binding { binding, inner }, K::TypeEqual(left, right))
                         if matches!(inner.as_ref(), P::Wild)
-                            && matches!(&left.kind,K::Local(id) if id==binding) =>
+                            && matches!(&left.kind, K::Local(id) if id == binding) =>
                     {
                         if let Some(expected) = self.observed_condition_type_value(right, fuel)? {
                             nir::type_computations::charge_term(subject, fuel)
@@ -850,7 +1355,13 @@ impl Checker<'_, '_> {
                     _ => None,
                 };
                 combine(
-                    self.pattern_type_fact(pattern, observed, fuel, depth + 1)?,
+                    self.pattern_type_fact_with_rigids(
+                        pattern,
+                        observed,
+                        wild_rigids,
+                        fuel,
+                        depth + 1,
+                    )?,
                     combine(
                         observed_fact,
                         self.condition_type_fact(condition, true, fuel, depth + 1)?,
@@ -858,16 +1369,17 @@ impl Checker<'_, '_> {
                 )
             }
             P::Binding { inner, .. } | P::Remap { pattern: inner, .. } => {
-                self.pattern_type_fact(inner, observed, fuel, depth + 1)?
+                self.pattern_type_fact_with_rigids(inner, observed, wild_rigids, fuel, depth + 1)?
             }
             P::Then { first, value, next } => combine(
-                self.pattern_type_fact(first, observed, fuel, depth + 1)?,
-                self.pattern_type_fact(
+                self.pattern_type_fact_with_rigids(first, observed, wild_rigids, fuel, depth + 1)?,
+                self.pattern_type_fact_with_rigids(
                     next,
                     match &value.kind {
                         K::TypeValue(ty) => Some(ty),
                         _ => None,
                     },
+                    wild_rigids,
                     fuel,
                     depth + 1,
                 )?,
@@ -876,7 +1388,13 @@ impl Checker<'_, '_> {
                 let mut facts = Vec::new();
                 let mut unknown = false;
                 for alternative in alternatives {
-                    match self.pattern_type_fact(alternative, observed, fuel, depth + 1)? {
+                    match self.pattern_type_fact_with_rigids(
+                        alternative,
+                        observed,
+                        wild_rigids,
+                        fuel,
+                        depth + 1,
+                    )? {
                         Some(fact) => facts.push(fact),
                         None => unknown = true,
                     }
@@ -887,29 +1405,266 @@ impl Checker<'_, '_> {
                     Some(F::Or(facts))
                 }
             }
-            P::Tuple(fields)
-            | P::TypeTuple(fields)
-            | P::NominalType { fields, .. }
-            | P::Record { fields, .. }
-            | P::AnonymousRecord { fields, .. }
-            | P::Variant { fields, .. }
-            | P::NormalForm {
-                arguments: fields, ..
-            } => {
+            P::NormalForm { head, arguments } => {
                 let mut facts = Vec::new();
-                for field in fields {
-                    if let Some(fact) = self.pattern_type_fact(field, None, fuel, depth + 1)? {
+                if let Some(subject) = observed
+                    && subject.sort() == Sort::Type
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    facts.push(F::HasHeadShape(crate::ptc::HeadShapeQuery {
+                        ty: subject.clone(),
+                        head: *head,
+                    }));
+                    if let Some(reconstructed) =
+                        self.reconstruct_pattern_term(pattern, wild_rigids, fuel, depth + 1)?
+                        && reconstructed.sort() == Sort::Type
+                    {
+                        facts.push(F::equal(subject.clone(), reconstructed));
+                    }
+                }
+                for field in arguments {
+                    if let Some(fact) = self.pattern_type_fact_with_rigids(
+                        field,
+                        None,
+                        wild_rigids,
+                        fuel,
+                        depth + 1,
+                    )? {
                         facts.push(fact);
                     }
                 }
                 if facts.is_empty() {
                     None
+                } else if facts.len() == 1 {
+                    facts.pop()
+                } else {
+                    Some(F::And(facts))
+                }
+            }
+            P::NominalType {
+                declaration: head,
+                fields,
+            } => {
+                let mut facts = Vec::new();
+                if let Some(subject) = observed
+                    && subject.sort() == Sort::Type
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    facts.push(F::HasHeadShape(crate::ptc::HeadShapeQuery {
+                        ty: subject.clone(),
+                        head: *head,
+                    }));
+                    if let Some(reconstructed) =
+                        self.reconstruct_pattern_term(pattern, wild_rigids, fuel, depth + 1)?
+                        && reconstructed.sort() == Sort::Type
+                    {
+                        facts.push(F::equal(subject.clone(), reconstructed));
+                    }
+                }
+                for field in fields {
+                    if let Some(fact) = self.pattern_type_fact_with_rigids(
+                        field,
+                        None,
+                        wild_rigids,
+                        fuel,
+                        depth + 1,
+                    )? {
+                        facts.push(fact);
+                    }
+                }
+                if facts.is_empty() {
+                    None
+                } else if facts.len() == 1 {
+                    facts.pop()
+                } else {
+                    Some(F::And(facts))
+                }
+            }
+            P::Tuple(fields)
+            | P::TypeTuple(fields)
+            | P::Record { fields, .. }
+            | P::AnonymousRecord { fields, .. }
+            | P::Variant { fields, .. } => {
+                let mut facts = Vec::new();
+                for field in fields {
+                    if let Some(fact) = self.pattern_type_fact_with_rigids(
+                        field,
+                        None,
+                        wild_rigids,
+                        fuel,
+                        depth + 1,
+                    )? {
+                        facts.push(fact);
+                    }
+                }
+                if facts.is_empty() {
+                    None
+                } else if facts.len() == 1 {
+                    facts.pop()
                 } else {
                     Some(F::And(facts))
                 }
             }
             P::OptionalAbsent | P::Wild | P::Unit | P::Literal(_) => None,
         })
+    }
+
+    fn is_irrefutable_pattern(pattern: &n::Pattern, depth: usize) -> bool {
+        if depth >= 128 {
+            return false;
+        }
+        match pattern {
+            n::Pattern::Wild => true,
+            n::Pattern::Binding { inner, .. } | n::Pattern::Remap { pattern: inner, .. } => {
+                Self::is_irrefutable_pattern(inner, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Sound fallthrough negation when a prior match arm did not match `observed`.
+    /// Conservative on user guards and existential bindings so unsound negations
+    /// are never assumed in later arms.
+    pub(super) fn pattern_fallthrough_negation(
+        &self,
+        pattern: &n::Pattern,
+        value: &n::Expr,
+        span: Span,
+    ) -> Result<Option<crate::ptc::Formula>, Error> {
+        let observed = match &value.kind {
+            K::TypeValue(ty) => Some(ty),
+            _ => None,
+        };
+        let Some(subject) = observed else {
+            return Ok(None);
+        };
+        if subject.sort() != Sort::Type {
+            return Ok(None);
+        }
+        let mut budget = crate::ptc::Budget::default();
+        let fact = self
+            .pattern_fallthrough_negation_in(pattern, subject, &mut budget.steps, 0)
+            .map_err(|m| error(span, m))?;
+        let Some(fact) = fact else {
+            return Ok(None);
+        };
+        if self.context.validate_formula(&fact, &mut budget).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(fact))
+    }
+
+    fn pattern_fallthrough_negation_in(
+        &self,
+        pattern: &n::Pattern,
+        subject: &Term,
+        fuel: &mut usize,
+        depth: usize,
+    ) -> Result<Option<crate::ptc::Formula>, String> {
+        use crate::ptc::Formula as F;
+        use n::Pattern as P;
+        if depth >= 128 {
+            return Err("pattern fallthrough negation depth exhausted".into());
+        }
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or("pattern fallthrough negation budget exhausted")?;
+        match pattern {
+            P::Binding { inner, .. } | P::Remap { pattern: inner, .. } => {
+                self.pattern_fallthrough_negation_in(inner, subject, fuel, depth + 1)
+            }
+            P::Guard {
+                pattern: inner,
+                condition,
+            } => {
+                if Self::is_canonical_equality_guard(inner, condition)
+                    && let K::TypeEqual(_, right) = &condition.kind
+                    && let Some(expected) = self.observed_condition_type_value(right, fuel)?
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Some(F::Not(Box::new(F::equal(subject.clone(), expected)))));
+                }
+                Ok(None)
+            }
+            P::NormalForm { head, arguments } => {
+                if let Some(reconstructed) =
+                    self.reconstruct_pattern_term(pattern, None, fuel, depth + 1)?
+                    && reconstructed.sort() == Sort::Type
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Some(F::Not(Box::new(F::equal(
+                        subject.clone(),
+                        reconstructed,
+                    )))));
+                }
+                if arguments
+                    .iter()
+                    .all(|arg| Self::is_irrefutable_pattern(arg, depth + 1))
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Some(F::Not(Box::new(F::HasHeadShape(
+                        crate::ptc::HeadShapeQuery {
+                            ty: subject.clone(),
+                            head: *head,
+                        },
+                    )))));
+                }
+                Ok(None)
+            }
+            P::NominalType {
+                declaration: head,
+                fields,
+            } => {
+                if let Some(reconstructed) =
+                    self.reconstruct_pattern_term(pattern, None, fuel, depth + 1)?
+                    && reconstructed.sort() == Sort::Type
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Some(F::Not(Box::new(F::equal(
+                        subject.clone(),
+                        reconstructed,
+                    )))));
+                }
+                if fields
+                    .iter()
+                    .all(|field| Self::is_irrefutable_pattern(field, depth + 1))
+                {
+                    nir::type_computations::charge_term(subject, fuel)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Some(F::Not(Box::new(F::HasHeadShape(
+                        crate::ptc::HeadShapeQuery {
+                            ty: subject.clone(),
+                            head: *head,
+                        },
+                    )))));
+                }
+                Ok(None)
+            }
+            P::Or(alternatives) => {
+                let mut negations = Vec::new();
+                for alt in alternatives {
+                    if let Some(neg) =
+                        self.pattern_fallthrough_negation_in(alt, subject, fuel, depth + 1)?
+                    {
+                        negations.push(neg);
+                    }
+                }
+                if negations.is_empty() {
+                    Ok(None)
+                } else if negations.len() == 1 {
+                    Ok(negations.pop())
+                } else {
+                    Ok(Some(F::And(negations)))
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn under_matched_pattern_type_facts<R>(
@@ -919,7 +1674,23 @@ impl Checker<'_, '_> {
         span: Span,
         check: impl FnOnce(&mut Self) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        let scope = self.enter_matched_pattern_type_facts(pattern, value, span)?;
+        self.under_matched_pattern_type_facts_with_prior(pattern, value, &[], span, check)
+    }
+
+    pub(super) fn under_matched_pattern_type_facts_with_prior<R>(
+        &mut self,
+        pattern: &n::Pattern,
+        value: &n::Expr,
+        prior_negations: &[crate::ptc::Formula],
+        span: Span,
+        check: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let scope = self.enter_matched_pattern_type_facts_with_prior(
+            pattern,
+            value,
+            prior_negations,
+            span,
+        )?;
         let result = check(self);
         scope.leave(self);
         result
@@ -931,11 +1702,44 @@ impl Checker<'_, '_> {
         value: &n::Expr,
         span: Span,
     ) -> Result<TypeConditionScope, Error> {
+        self.enter_matched_pattern_type_facts_with_prior(pattern, value, &[], span)
+    }
+
+    pub(super) fn enter_matched_pattern_type_facts_with_prior(
+        &mut self,
+        pattern: &n::Pattern,
+        value: &n::Expr,
+        prior_negations: &[crate::ptc::Formula],
+        span: Span,
+    ) -> Result<TypeConditionScope, Error> {
         let observed = match &value.kind {
             K::TypeValue(ty) => Some(ty),
             _ => None,
         };
         let mut scope = self.enter_observed_pattern_type_facts(pattern, observed, span)?;
+        if !prior_negations.is_empty() {
+            if self.in_unselected_inline {
+                if scope.restored_unselected_negations.is_none() {
+                    scope.restored_unselected_negations =
+                        Some(self.unselected_prior_negations.len());
+                }
+                self.unselected_prior_negations
+                    .extend(prior_negations.iter().cloned());
+            } else {
+                for neg in prior_negations {
+                    if matches!(
+                        self.context
+                            .prove(neg.clone(), crate::ptc::Budget::default()),
+                        crate::ptc::Outcome::Unknown { .. }
+                    ) {
+                        if scope.parent.is_none() {
+                            scope.parent = Some(self.context.clone());
+                        }
+                        self.context.assume(neg.clone());
+                    }
+                }
+            }
+        }
         if let K::TypeFieldType { subject, field } = &value.kind {
             let mut inner_pat = pattern;
             while let n::Pattern::Binding { inner, .. }
@@ -989,7 +1793,7 @@ impl Checker<'_, '_> {
                     if let Some(binding) = binder {
                         let resolved_field_ty = Term::field_type(subject_ty, field_ty);
                         let prev = self.input_facts.types.insert(binding, resolved_field_ty);
-                        scope.restored_type = Some((binding, prev));
+                        scope.restored_types.push((binding, prev));
                     }
                 }
             }
@@ -1016,29 +1820,56 @@ impl Checker<'_, '_> {
         observed: Option<&Term>,
         span: Span,
     ) -> Result<TypeConditionScope, Error> {
-        let Some(fact) = self.checked_pattern_type_fact(pattern, observed, span)? else {
-            return Ok(TypeConditionScope {
-                parent: None,
-                restored_type: None,
-            });
+        let mut scope = TypeConditionScope {
+            parent: None,
+            restored_types: Vec::new(),
+            restored_values: Vec::new(),
+            restored_unselected_negations: None,
         };
-        let parent = self.context.clone();
-        self.context.assume(fact);
-        Ok(TypeConditionScope {
-            parent: Some(parent),
-            restored_type: None,
-        })
+        let mut wild_rigids = BTreeMap::new();
+        if observed.is_some_and(|ty| ty.sort() == Sort::Type) {
+            if let Err(err) = self.mint_branch_pattern_binders(
+                pattern,
+                None,
+                false,
+                &mut scope,
+                &mut wild_rigids,
+                span,
+                0,
+            ) {
+                scope.leave(self);
+                return Err(err);
+            }
+        }
+        let fact = match self.checked_pattern_type_fact_with_rigids(
+            pattern,
+            observed,
+            Some(&wild_rigids),
+            span,
+        ) {
+            Ok(fact) => fact,
+            Err(err) => {
+                scope.leave(self);
+                return Err(err);
+            }
+        };
+        if let Some(fact) = fact {
+            scope.parent = Some(self.context.clone());
+            self.context.assume(fact);
+        }
+        Ok(scope)
     }
 
-    fn checked_pattern_type_fact(
+    fn checked_pattern_type_fact_with_rigids(
         &self,
         pattern: &n::Pattern,
         observed: Option<&Term>,
+        wild_rigids: Option<&BTreeMap<usize, Term>>,
         span: Span,
     ) -> Result<Option<crate::ptc::Formula>, Error> {
         let mut budget = crate::ptc::Budget::default();
         let fact = self
-            .pattern_type_fact(pattern, observed, &mut budget.steps, 0)
+            .pattern_type_fact_with_rigids(pattern, observed, wild_rigids, &mut budget.steps, 0)
             .map_err(|message| error(span, message))?;
         let Some(fact) = fact else {
             return Ok(None);
@@ -1247,7 +2078,9 @@ impl Checker<'_, '_> {
         });
         TypeConditionScope {
             parent,
-            restored_type: None,
+            restored_types: Vec::new(),
+            restored_values: Vec::new(),
+            restored_unselected_negations: None,
         }
     }
 
@@ -1588,7 +2421,17 @@ impl Checker<'_, '_> {
         Err(error(
             expr.span,
             format!(
-                "refinement trait predicate has no established Boolean value: {predicate}; positive: {positive}; negative: {negative}"
+                "refinement trait predicate has no established Boolean value: `{}`",
+                self.fmt_predicate(&predicate)
+            ),
+        )
+        .with_code(codes::REFINEMENT)
+        .with_note(
+            source(expr.span),
+            format!(
+                "positive check: {}; negative check: {}",
+                self.fmt_outcome(&positive),
+                self.fmt_outcome(&negative)
             ),
         ))
     }
@@ -1810,8 +2653,17 @@ impl Checker<'_, '_> {
         if !matches!(outcome, crate::ptc::Outcome::Entailed(_)) {
             return Err(error(
                 span,
-                format!("type refinement requirement is not established: {predicate}: {outcome}"),
-            ));
+                format!(
+                    "type refinement requirement is not established: `{}` ({})",
+                    self.fmt_predicate(&predicate),
+                    self.fmt_outcome(&outcome)
+                ),
+            )
+            .with_code(codes::REFINEMENT)
+            .with_primary_label(format!(
+                "refinement `{}` is not established",
+                self.fmt_predicate(&predicate)
+            )));
         }
         Ok(())
     }
@@ -2286,8 +3138,12 @@ impl Checker<'_, '_> {
                 }
                 return Err(error(
                     span,
-                    format!("result guarantee contract is not established: {instantiated}"),
-                ));
+                    format!(
+                        "result guarantee contract is not established: `{}`",
+                        self.fmt_predicate(&instantiated)
+                    ),
+                )
+                .with_code(codes::REFINEMENT));
             }
             Ok(())
         })();

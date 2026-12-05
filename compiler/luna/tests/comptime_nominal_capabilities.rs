@@ -37,7 +37,8 @@ fn dynamic_nominal_formation_queries_unused_generic_capabilities() {
         let failure = luna::invocation::invoke(&package, "CapabilityPacketType", 1_000_000)
             .expect_err("forming a Type must not grant a missing capability");
         assert!(
-            failure.contains("TypeContractRejected") || failure.contains("TypeContractUnresolved"),
+            failure.contains("type contract was violated")
+                || failure.contains("type contract could not be resolved"),
             "{definition}: {failure}"
         );
     }

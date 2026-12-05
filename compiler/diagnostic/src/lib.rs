@@ -1,10 +1,32 @@
-use ariadne::{Color, ColorGenerator, Label, Report, ReportKind};
+use ariadne::{Color, Config, Label, Report, ReportKind};
 use rustc_span::{FileNameDisplayPreference, SourceMap, Span};
 use std::{
     cell::{Cell, Ref, RefCell},
     fmt,
     io::{self, Write},
 };
+
+/// Lexer diagnostic code range (`1000..=1999`).
+pub const LEX_BASE: u32 = 1000;
+/// Parser diagnostic code range (`2000..=2999`).
+pub const PARSE_BASE: u32 = 2000;
+/// Macro expansion diagnostic code range (`3000..=3999`).
+pub const MACRO_BASE: u32 = 3000;
+/// Name resolution diagnostic code range (`4000..=4999`).
+pub const RESOLVE_BASE: u32 = 4000;
+/// AST-to-HIR lowering diagnostic code range (`5000..=5999`).
+pub const LOWERING_BASE: u32 = 5000;
+/// Elaboration and type-checking diagnostic code range (`6000..=6999`).
+pub const ELAB_BASE: u32 = 6000;
+/// Verification and resource-checking diagnostic code range (`7000..=7999`).
+pub const VERIF_BASE: u32 = 7000;
+/// Code generation and backend diagnostic code range (`8000..=8999`).
+pub const BACKEND_BASE: u32 = 8000;
+
+/// Format a numeric diagnostic code with its severity prefix (`E0042` / `W0042`).
+pub fn format_code(level: Level, code: u32) -> String {
+    level.format_code(code)
+}
 
 // 罢了, warning也用这个trait吧
 pub trait FlurryError {
@@ -25,7 +47,7 @@ pub enum Level {
 }
 
 impl Level {
-    pub fn to_ariadne_kind(&self) -> ReportKind {
+    pub fn to_ariadne_kind(&self) -> ReportKind<'_> {
         match self {
             Level::Error => ReportKind::Error,
             Level::Warning => ReportKind::Warning,
@@ -50,6 +72,14 @@ impl Level {
             Level::Help => "help",
         }
     }
+
+    pub fn format_code(&self, code: u32) -> String {
+        let prefix = match self {
+            Level::Warning => 'W',
+            Level::Error | Level::Note | Level::Help => 'E',
+        };
+        format!("{prefix}{code:04}")
+    }
 }
 
 /// A diagnostic message with location information
@@ -58,6 +88,7 @@ pub struct DiagnosticMessage {
     pub span: Span,
     pub message: String,
     pub level: Level,
+    pub is_primary: bool,
 }
 
 impl DiagnosticMessage {
@@ -66,6 +97,16 @@ impl DiagnosticMessage {
             span,
             message,
             level,
+            is_primary: false,
+        }
+    }
+
+    pub fn primary(span: Span, message: String, level: Level) -> Self {
+        Self {
+            span,
+            message,
+            level,
+            is_primary: true,
         }
     }
 }
@@ -147,6 +188,15 @@ impl DiagnosticBuilder {
 
     pub fn with_primary_span(mut self, span: Span) -> Self {
         self.diagnostic.primary_span = Some(span);
+        self
+    }
+
+    pub fn with_primary_label(mut self, span: Span, message: String) -> Self {
+        self.diagnostic.primary_span = Some(span);
+        let level = self.diagnostic.level;
+        self.diagnostic
+            .labels
+            .push(DiagnosticMessage::primary(span, message, level));
         self
     }
 
@@ -278,9 +328,9 @@ impl<'a> DiagnosticContext<'a> {
             {
                 location(&mut output, span);
             }
-            output.push_str("error");
+            output.push_str(diagnostic.level.name());
             if let Some(code) = diagnostic.code {
-                let _ = write!(output, "[E{code:04}]");
+                let _ = write!(output, "[{}]", diagnostic.level.format_code(code));
             }
             let _ = write!(output, ": {}", diagnostic.message);
             for label in &diagnostic.labels {
@@ -332,7 +382,7 @@ impl<'a> DiagnosticContext<'a> {
     fn write_plain_diagnostic(&self, diagnostic: &Diagnostic, writer: &mut dyn Write) {
         let _ = write!(writer, "{}", diagnostic.level.name());
         if let Some(code) = diagnostic.code {
-            let _ = write!(writer, "[E{code:04}]");
+            let _ = write!(writer, "[{}]", diagnostic.level.format_code(code));
         }
         let _ = writeln!(writer, ": {}", diagnostic.message);
         for label in &diagnostic.labels {
@@ -360,9 +410,26 @@ impl<'a> DiagnosticContext<'a> {
     }
 
     fn render_diagnostic(&self, diagnostic: &Diagnostic, writer: &mut dyn Write) {
+        let use_color = std::env::var_os("NO_COLOR").is_none();
+        self.render_diagnostic_with_color(diagnostic, writer, use_color);
+    }
+
+    fn render_diagnostic_with_color(
+        &self,
+        diagnostic: &Diagnostic,
+        writer: &mut dyn Write,
+        use_color: bool,
+    ) {
         let primary_span = diagnostic
             .primary_span
             .filter(|&span| span != rustc_span::DUMMY_SP)
+            .or_else(|| {
+                diagnostic
+                    .labels
+                    .iter()
+                    .find(|label| label.is_primary && label.span != rustc_span::DUMMY_SP)
+                    .map(|label| label.span)
+            })
             .or_else(|| {
                 diagnostic
                     .labels
@@ -416,15 +483,15 @@ impl<'a> DiagnosticContext<'a> {
         let mut report = Report::build(
             diagnostic.level.to_ariadne_kind(),
             (primary_id.clone(), char_start..char_end),
-        );
+        )
+        .with_config(Config::default().with_color(use_color));
 
         if let Some(code) = diagnostic.code {
-            report = report.with_code(code);
+            report = report.with_code(diagnostic.level.format_code(code));
         }
 
         report = report.with_message(&diagnostic.message);
 
-        let mut colors = ColorGenerator::new();
         let mut owned_sources: Vec<(String, std::sync::Arc<rustc_span::SourceFile>)> =
             vec![(primary_id.clone(), source_file.clone())];
         let mut seen_files: Vec<(usize, String)> = vec![(
@@ -433,8 +500,9 @@ impl<'a> DiagnosticContext<'a> {
         )];
 
         let mut extra_notes: Vec<String> = Vec::new();
+        let mut has_rendered_label = false;
 
-        for label in &diagnostic.labels {
+        for (index, label) in diagnostic.labels.iter().enumerate() {
             if label.span == rustc_span::DUMMY_SP {
                 extra_notes.push(format!("{}: {}", label.level.name(), label.message));
                 continue;
@@ -482,11 +550,28 @@ impl<'a> DiagnosticContext<'a> {
             let label_char_end = byte_to_char(label_content, label_file.start_pos, label.span.hi())
                 .max(label_char_start);
 
-            let color = colors.next();
+            let (order, priority) = if label.is_primary {
+                (index as i32, 10)
+            } else {
+                (1000 + index as i32, 0)
+            };
+            let mut ariadne_label = Label::new((label_id, label_char_start..label_char_end))
+                .with_color(label.level.color())
+                .with_order(order)
+                .with_priority(priority);
+            if !label.message.is_empty() {
+                ariadne_label = ariadne_label.with_message(&label.message);
+            }
+            report = report.with_label(ariadne_label);
+            has_rendered_label = true;
+        }
+
+        if !has_rendered_label {
             report = report.with_label(
-                Label::new((label_id, label_char_start..label_char_end))
-                    .with_message(&label.message)
-                    .with_color(color),
+                Label::new((primary_id.clone(), char_start..char_end))
+                    .with_color(diagnostic.level.color())
+                    .with_order(0)
+                    .with_priority(10),
             );
         }
 
@@ -676,5 +761,121 @@ mod context_tests {
         assert!(rendered.contains("expected bool here"), "{rendered}");
         assert!(rendered.contains("defs.fl"), "{rendered}");
         assert!(rendered.contains("helper defined in defs.fl"), "{rendered}");
+    }
+
+    #[test]
+    fn error_code_constants_and_formatting() {
+        use rustc_span::{BytePos, FileName};
+
+        assert_eq!(LEX_BASE, 1000);
+        assert_eq!(PARSE_BASE, 2000);
+        assert_eq!(MACRO_BASE, 3000);
+        assert_eq!(RESOLVE_BASE, 4000);
+        assert_eq!(LOWERING_BASE, 5000);
+        assert_eq!(ELAB_BASE, 6000);
+        assert_eq!(VERIF_BASE, 7000);
+        assert_eq!(BACKEND_BASE, 8000);
+
+        assert_eq!(format_code(Level::Error, 42), "E0042");
+        assert_eq!(format_code(Level::Error, ELAB_BASE + 1), "E6001");
+        assert_eq!(format_code(Level::Warning, 7), "W0007");
+        assert_eq!(format_code(Level::Warning, VERIF_BASE + 12), "W7012");
+
+        let map = SourceMap::new(FilePathMapping::empty());
+        let sf = map.new_source_file(FileName::Custom("warn.fl".into()), "let unused = 1;".into());
+        let sp = Span::new(sf.start_pos + BytePos(4), sf.start_pos + BytePos(10));
+        let context = DiagnosticContext::new(&map);
+
+        let warn_diag = DiagnosticBuilder::warning("unused variable".into())
+            .with_code(ELAB_BASE + 3)
+            .with_primary_label(sp, "never read".into())
+            .build();
+        let mut buf = Vec::new();
+        context.render_diagnostic_with_color(&warn_diag, &mut buf, false);
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(rendered.contains("[W6003]"), "{rendered}");
+        assert!(rendered.contains("unused variable"), "{rendered}");
+        assert!(rendered.contains("never read"), "{rendered}");
+
+        let plain_warn = DiagnosticBuilder::warning("standalone".into())
+            .with_code(15)
+            .build();
+        let plain_rendered = context.render_to_string(&plain_warn);
+        assert!(
+            plain_rendered.contains("warning[W0015]: standalone"),
+            "{plain_rendered}"
+        );
+    }
+
+    #[test]
+    fn primary_span_without_labels_still_renders_source_snippet() {
+        use rustc_span::{BytePos, FileName};
+
+        let map = SourceMap::new(FilePathMapping::empty());
+        let sf = map.new_source_file(
+            FileName::Custom("snippet.fl".into()),
+            "let answer: u32 = true;".into(),
+        );
+        let sp = Span::new(sf.start_pos + BytePos(18), sf.start_pos + BytePos(22));
+        let context = DiagnosticContext::new(&map);
+
+        let diag = DiagnosticBuilder::error("type mismatch".into())
+            .with_code(ELAB_BASE + 2)
+            .with_primary_span(sp)
+            .build();
+        assert!(diag.labels.is_empty());
+
+        let mut buf = Vec::new();
+        context.render_diagnostic_with_color(&diag, &mut buf, false);
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(rendered.contains("[E6002]"), "{rendered}");
+        assert!(rendered.contains("snippet.fl"), "{rendered}");
+        assert!(rendered.contains("let answer: u32 = true;"), "{rendered}");
+        assert!(
+            !rendered.contains('\x1b'),
+            "expected no ANSI escapes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn with_primary_label_sets_primary_span_and_flag() {
+        use rustc_span::{BytePos, FileName};
+
+        let map = SourceMap::new(FilePathMapping::empty());
+        let sf = map.new_source_file(
+            FileName::Custom("order.fl".into()),
+            "let x: u32 = \"hi\";".into(),
+        );
+        let ty_span = Span::new(sf.start_pos + BytePos(7), sf.start_pos + BytePos(10));
+        let val_span = Span::new(sf.start_pos + BytePos(13), sf.start_pos + BytePos(17));
+        let context = DiagnosticContext::new(&map);
+
+        let diag = DiagnosticBuilder::error("mismatched types".into())
+            .with_code(ELAB_BASE + 5)
+            .with_note_label(ty_span, "expected due to this annotation".into())
+            .with_primary_label(val_span, "expected `u32`, found `str`".into())
+            .build();
+
+        assert_eq!(diag.primary_span, Some(val_span));
+        assert_eq!(diag.labels.len(), 2);
+        assert!(!diag.labels[0].is_primary);
+        assert!(diag.labels[1].is_primary);
+        assert_eq!(diag.labels[1].level, Level::Error);
+
+        let mut no_color = Vec::new();
+        context.render_diagnostic_with_color(&diag, &mut no_color, false);
+        let plain = String::from_utf8(no_color).unwrap();
+        assert!(plain.contains("[E6005]"), "{plain}");
+        let primary_pos = plain
+            .find("expected `u32`, found `str`")
+            .expect("primary label missing");
+        let secondary_pos = plain
+            .find("expected due to this annotation")
+            .expect("secondary label missing");
+        assert!(
+            primary_pos < secondary_pos,
+            "primary label should render before secondary label:\n{plain}"
+        );
+        assert!(!plain.contains('\x1b'), "{plain}");
     }
 }

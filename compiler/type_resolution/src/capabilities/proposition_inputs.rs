@@ -53,10 +53,41 @@ impl<'a> PropositionInputs<'a> {
                     }
                     Formula::Kind(query) => observe(&query.ty)?,
                     Formula::NotSized(query) => observe(&query.ty)?,
+                    Formula::InUniverse(query) => observe(&query.ty)?,
+                    Formula::Qualified(query) => observe(&query.ty)?,
+                    Formula::HasSlot(query) => observe(&query.ty)?,
                     Formula::HasHeadShape(query) => observe(&query.ty)?,
                     Formula::HasField(query) => {
                         observe(&query.ty)?;
                         observe(&query.field)?;
+                    }
+                    Formula::Matches(query) => {
+                        let mut terms = Vec::new();
+                        query.collect_terms(&mut terms);
+                        for term in terms {
+                            observe(term)?;
+                        }
+                    }
+                    Formula::Compatible(query) => {
+                        observe(&query.left)?;
+                        observe(&query.right)?;
+                    }
+                    Formula::Subtype(query) => {
+                        observe(&query.sub)?;
+                        observe(&query.sup)?;
+                    }
+                    Formula::BvUnsignedLe(query) => {
+                        observe(&query.left)?;
+                        observe(&query.right)?;
+                    }
+                    Formula::BvSignedLe(query) => {
+                        observe(&query.left)?;
+                        observe(&query.right)?;
+                    }
+                    Formula::PredicateCall(query) => {
+                        for arg in &query.arguments {
+                            observe(arg)?;
+                        }
                     }
                     Formula::RowContains(query) => {
                         observe(&query.row)?;

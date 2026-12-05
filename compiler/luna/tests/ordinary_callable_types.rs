@@ -374,7 +374,7 @@ fn computed_type_contracts_are_checked_before_unused_callable_values_escape() {
     };
     assert_eq!(sysroot::run(&source("u8")), Value::Bool(true));
     let failure = sysroot::compile(&source("u16")).unwrap_err();
-    assert!(failure.contains("TypeContractRejected"), "{failure}");
+    assert!(failure.contains("type contract was violated"), "{failure}");
 }
 
 #[test]
@@ -485,8 +485,8 @@ fn a_projected_u8_signature_cannot_be_published_as_a_bool_callable() {
     .unwrap_err();
     assert!(
         failure.contains("type mismatch")
-            && failure.contains("(primitive bool)")
-            && failure.contains("(primitive u8)"),
+            && failure.contains("comptime fn(bool) -> bool")
+            && failure.contains("comptime fn(u8) -> u8"),
         "{failure}"
     );
 }

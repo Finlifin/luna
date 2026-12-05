@@ -104,6 +104,53 @@ impl fmt::Display for DefinitionHostResponse<'_> {
                 p.result,
                 p.definitions.len()
             )?,
+            Ok(PreparedDefinitionBuild::LocalDef(p)) => match p {
+                PreparedLocalDefBuild::Struct(p) => write!(
+                    f,
+                    "(prepared-local-def-struct (result {}) (definitions {}))",
+                    p.result,
+                    p.definitions.len()
+                )?,
+                PreparedLocalDefBuild::Enum(p) => write!(
+                    f,
+                    "(prepared-local-def-enum (result {}) (definitions {}))",
+                    p.result,
+                    p.definitions.len()
+                )?,
+                PreparedLocalDefBuild::Newtype(p) => write!(
+                    f,
+                    "(prepared-local-def-newtype (result {}) (definitions {}))",
+                    p.result,
+                    p.definitions.len()
+                )?,
+                PreparedLocalDefBuild::Impl {
+                    functions,
+                    implementations,
+                    ..
+                } => write!(
+                    f,
+                    "(prepared-local-def-impl (functions {}) (implementations {}))",
+                    functions.len(),
+                    implementations.len()
+                )?,
+                PreparedLocalDefBuild::Published {
+                    value,
+                    functions,
+                    implementations,
+                    ..
+                } => {
+                    f.write_str("(prepared-local-def-published")?;
+                    if let Some(ty) = value {
+                        write!(f, " (value {ty})")?;
+                    }
+                    write!(
+                        f,
+                        " (functions {}) (implementations {}))",
+                        functions.len(),
+                        implementations.len()
+                    )?;
+                }
+            },
             Err(e) => write!(f, "(failed {})", nir::QuotedDisplay(&e.to_string()))?,
         }
         f.write_str(")")

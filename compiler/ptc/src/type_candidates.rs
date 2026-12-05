@@ -32,12 +32,39 @@ impl Context {
                 }
                 Input::Formula(Formula::Kind(query)) => pending.push(Input::Term(&query.ty)),
                 Input::Formula(Formula::NotSized(query)) => pending.push(Input::Term(&query.ty)),
+                Input::Formula(Formula::InUniverse(query)) => pending.push(Input::Term(&query.ty)),
+                Input::Formula(Formula::Qualified(query)) => pending.push(Input::Term(&query.ty)),
+                Input::Formula(Formula::HasSlot(query)) => pending.push(Input::Term(&query.ty)),
                 Input::Formula(Formula::HasHeadShape(query)) => {
                     pending.push(Input::Term(&query.ty))
                 }
                 Input::Formula(Formula::HasField(query)) => {
                     pending.push(Input::Term(&query.field));
                     pending.push(Input::Term(&query.ty));
+                }
+                Input::Formula(Formula::Matches(query)) => {
+                    let mut terms = Vec::new();
+                    query.collect_terms(&mut terms);
+                    pending.extend(terms.into_iter().rev().map(Input::Term));
+                }
+                Input::Formula(Formula::Compatible(query)) => {
+                    pending.push(Input::Term(&query.right));
+                    pending.push(Input::Term(&query.left));
+                }
+                Input::Formula(Formula::Subtype(query)) => {
+                    pending.push(Input::Term(&query.sup));
+                    pending.push(Input::Term(&query.sub));
+                }
+                Input::Formula(Formula::BvUnsignedLe(query)) => {
+                    pending.push(Input::Term(&query.right));
+                    pending.push(Input::Term(&query.left));
+                }
+                Input::Formula(Formula::BvSignedLe(query)) => {
+                    pending.push(Input::Term(&query.right));
+                    pending.push(Input::Term(&query.left));
+                }
+                Input::Formula(Formula::PredicateCall(query)) => {
+                    pending.extend(query.arguments.iter().rev().map(Input::Term));
                 }
                 Input::Formula(Formula::RowContains(query)) => {
                     pending.push(Input::Term(&query.row));

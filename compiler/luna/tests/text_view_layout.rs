@@ -96,7 +96,7 @@ fn text_descriptor_storage_operations_form_without_granting_resource_safety() {
         }
         for name in ["direct", "projected", "copied", "tupled", "written"] {
             let error = luna::execution::interpret(&package, name, 1_000_000).unwrap_err();
-            assert!(error.contains("Unsupported"), "{name}: {error}");
+            assert!(error.contains("unsupported operation"), "{name}: {error}");
             let declaration = package
                 .functions
                 .iter()

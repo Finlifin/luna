@@ -111,9 +111,11 @@ impl<'a> Resolver<'a> {
                 }
             }
 
+            let suggestion = self.suggest_in_lexical_scope(name.as_str(), scope_id);
             Err(ResolveError::UnresolvedIdentifier {
                 name: name.to_string(),
                 span,
+                suggestion,
             })
         })();
         crate::deferred::NameResolutionPlan {
@@ -218,9 +220,11 @@ impl<'a> Resolver<'a> {
             return Err(self.ambiguous_trait_glob(name, scope, span));
         }
         let binding = self.lookup_in_scope(name, scope).ok_or_else(|| {
+            let suggestion = self.suggest_in_single_scope(name.as_str(), scope, requester);
             ResolveError::UnresolvedIdentifier {
                 name: name.to_string(),
                 span,
+                suggestion,
             }
         })?;
         self.check_access(&binding, requester, span)?;
@@ -358,13 +362,68 @@ impl<'a> Resolver<'a> {
         span: rustc_span::Span,
     ) -> ResolveResult<()> {
         if !binding.accessible(self.scope_tree(), requester) {
-            return Err(ResolveError::InvalidNodeType {
+            return Err(ResolveError::Inaccessible {
                 message: "name entry or original declaration is not accessible from this module"
                     .into(),
                 span,
+                help: Some(
+                    "consider marking the declaration `pub` if it should be accessible outside its module"
+                        .into(),
+                ),
             });
         }
         Ok(())
+    }
+
+    fn suggest_in_lexical_scope(&self, target: &str, scope_id: ScopeId) -> Option<String> {
+        let mut names: Vec<Symbol> = Vec::new();
+        for rib in self.ribs.inner_to_outer() {
+            for &sym in rib.bindings.keys() {
+                names.push(sym);
+            }
+            if let Some(scope) = self.scope_tree().get(rib.scope_id) {
+                self.collect_accessible_scope_names(scope.id, scope_id, &mut names);
+            }
+        }
+        for scope in self.scope_tree().ancestors(scope_id) {
+            self.collect_accessible_scope_names(scope.id, scope_id, &mut names);
+        }
+        crate::error::find_best_suggestion(target, names.iter().map(|s| s.as_str()))
+    }
+
+    fn suggest_in_single_scope(
+        &self,
+        target: &str,
+        scope_id: ScopeId,
+        requester: ScopeId,
+    ) -> Option<String> {
+        let mut names: Vec<Symbol> = Vec::new();
+        self.collect_accessible_scope_names(scope_id, requester, &mut names);
+        crate::error::find_best_suggestion(target, names.iter().map(|s| s.as_str()))
+    }
+
+    fn collect_accessible_scope_names(
+        &self,
+        scope_id: ScopeId,
+        requester: ScopeId,
+        out: &mut Vec<Symbol>,
+    ) {
+        let Some(scope) = self.scope_tree().get(scope_id) else {
+            return;
+        };
+        for (&sym, binding) in scope.items.declarations() {
+            if binding.accessible(self.scope_tree(), requester) {
+                out.push(sym);
+            }
+        }
+        for clause in scope.items.clauses() {
+            out.push(clause.name);
+        }
+        for (&sym, candidates) in &scope.items.glob_candidates {
+            if candidates.len() == 1 && candidates[0].accessible(self.scope_tree(), requester) {
+                out.push(sym);
+            }
+        }
     }
 
     /// The underlying scope tree.
@@ -381,7 +440,7 @@ impl<'a> Resolver<'a> {
         span: rustc_span::Span,
     ) -> ResolveResult<Resolution> {
         let Some((&first, rest)) = segments.split_first() else {
-            return Err(ResolveError::InvalidNodeType {
+            return Err(ResolveError::InvalidPathSegment {
                 message: "empty root path".into(),
                 span,
             });
@@ -398,16 +457,18 @@ impl<'a> Resolver<'a> {
             return Err(self.ambiguous_trait_glob(first, root_scope.id, span));
         }
         let binding = self.lookup_in_scope(first, root_scope.id).ok_or_else(|| {
+            let suggestion = self.suggest_in_single_scope(first.as_str(), root_scope.id, requester);
             ResolveError::UnresolvedIdentifier {
                 name: first.to_string(),
                 span,
+                suggestion,
             }
         })?;
         self.check_access(&binding, requester, span)?;
         let mut resolution = Resolution::from_binding(&binding);
         for &segment in rest {
             let crate::binding::BindingKind::Definition(container, _) = resolution.kind else {
-                return Err(ResolveError::InvalidNodeType {
+                return Err(ResolveError::InvalidPathSegment {
                     message: format!("expected module or container before `{segment}`"),
                     span,
                 });

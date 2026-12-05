@@ -1,6 +1,6 @@
 //! Query-local reversible equality closure, validated type facts and integer
 //! potentials. Checkers and conflict minimization use fresh theory state.
-use super::{Atom, Search, TheoryModel, TypeKind, UnknownReason, integer};
+use super::{Atom, Search, TheoryModel, TypeSummary, UnknownReason, integer};
 
 mod members;
 mod propagation;
@@ -112,8 +112,7 @@ pub(super) struct State {
     // Successful type-theory synchronization for the retained facts/classes.
     // Integer additions do not change this closure. Retractions invalidate it;
     // a failed extension must never replace the last committed summary.
-    kinds: Option<Vec<(usize, TypeKind, bool)>>,
-    not_sized: Option<Vec<(usize, bool)>>,
+    summary: Option<TypeSummary>,
     // Each admitted atom has exactly one introduction layer, not one copy in
     // every later layer. Pending atoms have not yet earned retained evidence.
     facts: Vec<Option<(bool, usize)>>,
@@ -142,8 +141,7 @@ impl State {
         Ok(Self {
             classes: Classes::new(count),
             integers: integer::State::new(atoms, fuel)?,
-            kinds: None,
-            not_sized: None,
+            summary: None,
             facts: vec![None; assignment.len()],
             layers: Vec::new(),
             pending: assignment
@@ -205,8 +203,7 @@ impl State {
         }
         self.classes.rollback(checkpoint);
         self.integers.rollback(integers);
-        self.kinds = None;
-        self.not_sized = None;
+        self.summary = None;
         Ok(())
     }
 
@@ -244,11 +241,11 @@ impl fmt::Display for State {
             "(theory-state {} {} (type-summary",
             self.classes, self.integers
         )?;
-        match &self.kinds {
+        match &self.summary {
             None => write!(f, " pending")?,
-            Some(kinds) => {
+            Some(summary) => {
                 write!(f, " checked")?;
-                for (root, kind, truth) in kinds {
+                for (root, kind, truth) in &summary.kinds {
                     write!(f, " (kind {root} {kind:?} {truth})")?;
                 }
             }
@@ -316,7 +313,7 @@ impl Search<'_> {
         let checkpoint = state.classes.checkpoint();
         let integers = state.integers.checkpoint();
         let result = (|| {
-            let mut type_changed = state.kinds.is_none();
+            let mut type_changed = state.summary.is_none();
             for &index in &state.pending {
                 charge(&mut self.steps, 1)?;
                 if state.facts[index].is_none() && assignment[index].is_some() {
@@ -377,21 +374,25 @@ impl Search<'_> {
                 });
             charge(&mut self.steps, cost)?;
             let result = if capture_model {
-                let kinds = next_summary
+                let summary = next_summary
                     .as_ref()
-                    .map(|(kinds, _)| kinds)
-                    .or(state.kinds.as_ref())
+                    .or(state.summary.as_ref())
                     .expect("checked type closure");
-                let not_sized = next_summary
-                    .as_ref()
-                    .map(|(_, not_sized)| not_sized)
-                    .or(state.not_sized.as_ref())
-                    .expect("checked type closure");
-                charge(&mut self.steps, kinds.len().saturating_add(not_sized.len()))?;
+                charge(
+                    &mut self.steps,
+                    summary
+                        .kinds
+                        .len()
+                        .saturating_add(summary.not_sized.len())
+                        .saturating_add(summary.universes.len())
+                        .saturating_add(summary.qualifiers.len()),
+                )?;
                 Check::Model(TheoryModel {
                     classes: state.classes.snapshot(),
-                    kinds: kinds.clone(),
-                    not_sized: not_sized.clone(),
+                    kinds: summary.kinds.clone(),
+                    not_sized: summary.not_sized.clone(),
+                    universes: summary.universes.clone(),
+                    qualifiers: summary.qualifiers.clone(),
                     integers: state.integers.model_with_congruences(
                         self.atoms,
                         assignment,
@@ -402,9 +403,8 @@ impl Search<'_> {
                 Check::Consistent
             };
             state.commit(assignment);
-            if let Some((kinds, not_sized)) = next_summary {
-                state.kinds = Some(kinds);
-                state.not_sized = Some(not_sized);
+            if let Some(summary) = next_summary {
+                state.summary = Some(summary);
             }
             Ok(result)
         })();

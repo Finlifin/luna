@@ -1,7 +1,9 @@
 //! Deferred source signatures: ordinary checking, specialization and runtime contracts.
 use comptime_interpretor::{Budget, Interpreter, Value};
+
 #[path = "support/execution.rs"]
 mod execution_support;
+
 use execution_support::{calls, compile, compile_with_protocols, compile_with_source_bindings, id};
 
 #[test]
@@ -4674,7 +4676,10 @@ fn ordinary_comptime_dependencies_preserve_source_prefix_failures() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     assert!(!failure.contains("budget"), "{failure}");
     let package = compile(&format!(
         "{prefix} const GOOD=choose(checked(true),true);typealias Flag=GOOD'type;fn run()->Flag {{true}}"
@@ -4802,7 +4807,10 @@ fn ordinary_comptime_inputs_feed_staged_defaults_without_reordering_sources() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     assert!(!failure.contains("budget"), "{failure}");
 }
 
@@ -4818,7 +4826,10 @@ fn ordinary_comptime_default_preparation_preserves_declaration_order() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     assert!(!failure.contains("budget"), "{failure}");
     let package = compile(&format!(
         "{prefix} const GOOD=choose(.first=true,.second=true);typealias Flag=GOOD'type;fn run()->Flag {{true}}"
@@ -4837,7 +4848,10 @@ fn ordinary_comptime_trailing_defaults_execute_only_when_omitted() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let package = compile(&format!(
         "{prefix} const GOOD=choose(true,.tail=true);typealias Flag=GOOD'type;fn run()->Flag {{true}}"
     ));
@@ -4870,7 +4884,10 @@ fn ordinary_comptime_dependencies_prepare_interleaved_collections() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -4894,7 +4911,7 @@ fn ordinary_comptime_collected_values_can_form_signature_domains() {
         )
         .unwrap_err();
         assert!(
-            failure.contains("ProgramContractRejected"),
+            failure.contains("program contract assertion failed"),
             "{arguments}: {failure}"
         );
     }
@@ -5077,7 +5094,10 @@ fn ordinary_comptime_clause_inference_preserves_prefix_failures() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let package = compile(&format!(
         "{prefix} const GOOD=keep(checked(true),bool,identity);typealias Callback=GOOD'type;fn invoke(callback:Callback)->bool {{callback(true)}} fn run()->bool {{invoke(identity)}}"
     ));
@@ -5233,7 +5253,10 @@ fn ordinary_comptime_function_producers_fail_before_later_defaults() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let package = compile(&format!(
         "{prefix} const GOOD=keep(produce(true),.T=bool);typealias Callback=GOOD'type;fn invoke(callback:Callback)->bool {{callback(true)}} fn run()->bool {{invoke(identity)}}"
     ));
@@ -5278,7 +5301,10 @@ fn ordinary_comptime_collections_deliver_computed_function_values() {
         luna::instantiation::instantiate(&package, "run", 100_000).unwrap();
     }
     let failure=execution_support::compile_with_tuple_protocols(&format!("{prefix} comptime fn Spin()->Type {{while true {{}} bool}} const BAD=choose(produce(false),.T=Spin(),produce(true));"),&Default::default()).unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -5351,7 +5377,10 @@ fn ordinary_comptime_function_packets_precede_default_evaluation() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let package = execution_support::compile_with_tuple(&format!(
         "{prefix} const GOOD=keep(...packet(true),.T=bool);typealias Callback=GOOD'type;fn invoke(callback:Callback)->bool {{callback(true)}} fn run()->bool {{invoke(identity)}}"
     ));
@@ -5563,7 +5592,10 @@ fn comptime_method_collections_preserve_selection_across_default_chains() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -5609,7 +5641,10 @@ fn comptime_nominal_delivery_inputs_preserve_functions_and_failure_order() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -5952,7 +5987,10 @@ fn suspended_list_producers_preserve_phase_and_invocation_failures() {
     );
     let failure =
         compile_with_source_bindings(&failing, &Default::default(), selectors).unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -6129,7 +6167,10 @@ fn suspended_fixed_head_packets_check_shape_and_field_domains() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -6151,7 +6192,10 @@ fn suspended_fixed_heads_preserve_computed_empty_packets() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -6167,7 +6211,10 @@ fn suspended_empty_packets_precede_defaults_and_do_not_admit_void() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let failure = execution_support::compile_with_tuple_protocols(
         &prefix.replace(
             "comptime fn empty(T:Type,...items:Args)->Args where Args {assumes false;items}",
@@ -6176,10 +6223,7 @@ fn suspended_empty_packets_precede_defaults_and_do_not_admit_void() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(
-        failure.contains("found (primitive void)"),
-        "{failure}"
-    );
+    assert!(failure.contains("found `void`"), "{failure}");
 }
 
 #[test]
@@ -6218,7 +6262,10 @@ fn suspended_index_computations_keep_short_circuit_and_arithmetic_checks() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let arithmetic="typealias Type=.Type'builtin;typealias Int=.Integer'builtin;
         pure comptime fn Indexed<n:Int>->Type {bool}
         fn identity(value:Indexed<10>)->Indexed<10> {value}
@@ -6271,7 +6318,10 @@ fn suspended_conditional_indices_check_both_domains_and_run_selected_branch() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let failure = compile_with_protocols(
         &prefix.replace("else {fail(flag)}", "else {7}"),
         &Default::default(),
@@ -6494,7 +6544,10 @@ fn higher_order_comptime_domains_reject_wrong_values_and_execute_contracts() {
         let failure = compile_with_protocols(&source, &Default::default()).unwrap_err();
         assert!(failure.contains("elaboration failed"), "{failure}");
         if body.contains("assumes") {
-            assert!(failure.contains("ProgramContractRejected"), "{failure}");
+            assert!(
+                failure.contains("program contract assertion failed"),
+                "{failure}"
+            );
         }
     }
     let source = "typealias Type=.Type'builtin;typealias Byte=.u8'builtin;
@@ -7032,7 +7085,10 @@ fn live_default_selectors_preserve_state_and_explicit_override() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -7146,9 +7202,12 @@ fn live_variadic_producers_keep_interleaved_named_argument_order() {
         comptime fn First(selectors:Tuple<Selector,Selector>)->Type {let (first,second)=selectors;first()}
         comptime fn consume(...selectors:Tuple<Selector,Selector>,.marker:bool=true,.value:defer First(selectors)=true)->bool {true}
         const BAD=consume(make(),.marker=fail(),spin());",&Default::default()).unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
     assert!(
-        !failure.contains("StepsExhausted"),
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
+    assert!(
+        !failure.contains("step budget exhausted"),
         "later collection producer must not overtake named input: {failure}"
     );
 }
@@ -7374,7 +7433,10 @@ fn runtime_staged_callbacks_do_not_skip_unused_producer_failures() {
         &Default::default(),
     )
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
 }
 
 #[test]

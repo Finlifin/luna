@@ -79,11 +79,13 @@ impl Resolver<'_> {
         scope: ScopeId,
         span: Span,
     ) -> ResolveError {
-        let mut traits: Vec<_> = self
+        let glob_bindings = self
             .scope_tree()
             .get(scope)
+            .and_then(|scope| scope.items.glob_candidates.get(&name));
+        let mut traits: Vec<_> = glob_bindings
             .into_iter()
-            .flat_map(|scope| scope.items.glob_candidates.get(&name).into_iter().flatten())
+            .flatten()
             .filter_map(|binding| match binding.kind {
                 BindingKind::Definition(id, _) if self.trait_sources.declarations.contains(&id) => {
                     Some(id)
@@ -93,9 +95,35 @@ impl Resolver<'_> {
             .collect();
         traits.sort_by_key(|id| (id.pkg, id.index));
         traits.dedup();
+        let mut candidates: Vec<String> = glob_bindings
+            .into_iter()
+            .flatten()
+            .filter_map(|binding| match binding.kind {
+                BindingKind::Definition(id, owner_scope) => {
+                    let mut path: Vec<String> = self
+                        .scope_tree()
+                        .ancestors(owner_scope)
+                        .filter_map(|s| s.name.map(|n| n.as_str().to_string()))
+                        .collect();
+                    path.reverse();
+                    let item_name = self
+                        .tree
+                        .def_names
+                        .get(&id)
+                        .map(|s| s.as_str())
+                        .unwrap_or(name.as_str());
+                    path.push(item_name.to_string());
+                    Some(path.join("."))
+                }
+                _ => None,
+            })
+            .collect();
+        candidates.sort();
+        candidates.dedup();
         ResolveError::AmbiguousGlob {
             name: name.to_string(),
             traits,
+            candidates,
             span,
         }
     }

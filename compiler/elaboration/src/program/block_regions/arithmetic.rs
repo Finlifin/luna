@@ -242,8 +242,12 @@ impl<'h> Frame<'h> {
                         Err(reason) => {
                             return Err(error(
                                 self.inputs[0].span,
-                                format!("arithmetic operand view remains unresolved: {reason:?}"),
-                            ));
+                                format!(
+                                    "arithmetic operand view remains unresolved: {}",
+                                    Checker::fmt_unknown_reason(&reason)
+                                ),
+                            )
+                            .with_code(codes::OPERATOR));
                         }
                     }
                 } else {
@@ -307,9 +311,11 @@ impl<'h> Frame<'h> {
                                 return Err(error(
                                     self.source.span,
                                     format!(
-                                        "arithmetic operand equality remains unresolved: {outcome}"
+                                        "arithmetic operand equality remains unresolved: {}",
+                                        checker.fmt_outcome(&outcome)
                                     ),
-                                ));
+                                )
+                                .with_code(codes::OPERATOR));
                             }
                         }
                     }

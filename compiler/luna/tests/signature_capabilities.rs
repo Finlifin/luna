@@ -68,7 +68,7 @@ fn missing_and_self_supporting_premises_remain_errors_after_other_progress() {
         ] {
             let failure = sysroot::compile(&source(clause, bounds, "")).unwrap_err();
             assert!(
-                failure.contains("UnvalidatedModel")
+                failure.contains("type equality could not be proved")
                     || failure.contains("requires established trait evidence")
                     || failure.contains("given interface constraint"),
                 "clause={clause}, {bounds}: {failure}"
@@ -96,6 +96,9 @@ fn an_invalid_atom_is_not_hidden_by_pending_or_completed_siblings() {
             sysroot::compile(&source(false, &bounds, "trait Flag where enabled: bool {}"))
                 .unwrap_err();
         assert!(failure.contains("type mismatch"), "{failure}");
-        assert!(!failure.contains("UnvalidatedModel"), "{failure}");
+        assert!(
+            !failure.contains("type equality could not be proved"),
+            "{failure}"
+        );
     }
 }

@@ -109,18 +109,81 @@ pub enum Error {
     TypeView(nir::NominalAdmissionError),
 }
 
+fn fmt_inference_error(
+    error: &crate::InferenceError,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    use crate::InferenceError as E;
+    match error {
+        E::ForeignVariable(_) => {
+            f.write_str("internal type inference error: foreign type variable")
+        }
+        E::Unresolved(_) => {
+            f.write_str("cannot infer type parameter; add an explicit type annotation")
+        }
+        E::AlreadyAssigned(_) => {
+            f.write_str("conflicting type assignments for an inferred type parameter")
+        }
+        E::ReservedVariable(_) => f.write_str("cannot assign a reserved type parameter"),
+        E::ForeignAssignment => {
+            f.write_str("internal type inference error: assignment to a foreign inference context")
+        }
+        E::SpeculativeAssignment => f.write_str("cannot commit a speculative type assignment"),
+        E::Occurs(_) => f.write_str("infinite type detected during type inference"),
+        E::WrongSort { expected, actual } => {
+            write!(
+                f,
+                "sort mismatch during call inference: expected {expected}, got {actual}"
+            )
+        }
+        E::InvalidSubstitution(err) => {
+            write!(f, "invalid type substitution during call inference: {err}")
+        }
+        E::StaleCandidate => f.write_str("call inference candidate became stale"),
+        E::Budget => f.write_str("type inference budget exhausted"),
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NeedsContext => {
+                f.write_str("cannot infer type parameters for this call without more type context")
+            }
+            Self::InvalidSignature => {
+                f.write_str("callee does not have a valid callable signature")
+            }
+            Self::ArgumentCount => f.write_str("wrong number of arguments in call"),
+            Self::TypeArgumentCount => {
+                f.write_str("wrong number of type or comptime arguments in call")
+            }
+            Self::Shape(error) => write!(f, "call type mismatch: {error}"),
+            Self::Inference(error) => fmt_inference_error(error, f),
+            Self::Match(MatchError::Inference(error)) => fmt_inference_error(error, f),
+            Self::Match(MatchError::BudgetExhausted) => {
+                f.write_str("type matching budget exhausted")
+            }
+            Self::Obligations(ObligationError::Inference(error)) => fmt_inference_error(error, f),
+            Self::Obligations(ObligationError::StaleCandidate) => {
+                f.write_str("call obligation candidate became stale")
+            }
+            Self::Obligations(ObligationError::Unsettled(_)) => {
+                f.write_str("required type constraint could not be settled")
+            }
+            Self::Obligations(ObligationError::InvalidContext) => {
+                f.write_str("invalid type obligation context")
+            }
             Self::UnsettledRequirement {
                 requirement,
                 status,
                 ..
             } => write!(f, "required type constraint {requirement}: {status}"),
-            other => write!(f, "{other:?}"),
+            Self::TypeView(error) => write!(f, "type view admission failed: {error}"),
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 impl From<TypeError> for Error {
     fn from(e: TypeError) -> Self {
@@ -1645,5 +1708,48 @@ impl std::fmt::Display for Instance {
             ") (signature {}) (result {}))",
             self.signature, self.result
         )
+    }
+}
+
+#[cfg(test)]
+mod error_display_tests {
+    use super::*;
+
+    #[test]
+    fn call_errors_format_without_raw_debug_names() {
+        let cases = [
+            (
+                Error::NeedsContext,
+                "cannot infer type parameters for this call without more type context",
+            ),
+            (
+                Error::InvalidSignature,
+                "callee does not have a valid callable signature",
+            ),
+            (Error::ArgumentCount, "wrong number of arguments in call"),
+            (
+                Error::TypeArgumentCount,
+                "wrong number of type or comptime arguments in call",
+            ),
+            (
+                Error::Match(MatchError::BudgetExhausted),
+                "type matching budget exhausted",
+            ),
+            (
+                Error::Inference(crate::InferenceError::Budget),
+                "type inference budget exhausted",
+            ),
+            (
+                Error::Obligations(ObligationError::StaleCandidate),
+                "call obligation candidate became stale",
+            ),
+            (
+                Error::TypeView(nir::NominalAdmissionError::Budget),
+                "type view admission failed: value admission resource budget exhausted",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
     }
 }

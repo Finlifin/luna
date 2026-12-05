@@ -2467,7 +2467,7 @@ fn comptime_invocation_fuel_bounds_nontermination_and_does_not_execute_runtime_c
     let output = sandbox.run(&["input.fl", "--invoke-comptime", "run", "--fuel", "50"]);
     assert_eq!(output.status.code(), Some(1), "{}", details(&output));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("StepsExhausted"),
+        String::from_utf8_lossy(&output.stderr).contains("step budget exhausted"),
         "{}",
         details(&output)
     );
@@ -2499,7 +2499,7 @@ fn comptime_invocation_uses_type_solver_and_preserves_outputs_on_contract_failur
     ]);
     assert_eq!(output.status.code(), Some(1), "{}", details(&output));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("TypeContractRejected"),
+        String::from_utf8_lossy(&output.stderr).contains("type contract was violated"),
         "{}",
         details(&output)
     );
@@ -2538,7 +2538,7 @@ fn invocation_check_elision_preserves_success_and_contract_rejection() {
     let output = sandbox.run(&["input.fl", "--invoke-comptime", "run"]);
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("ProgramContractRejected"),
+        String::from_utf8_lossy(&output.stderr).contains("program contract assertion failed"),
         "{}",
         details(&output)
     );
@@ -3362,7 +3362,7 @@ fn owned_default_cli_runs_cleanup_only_for_the_supplied_value() {
         "{}",
         String::from_utf8_lossy(&bad.stderr)
     );
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("ProgramContractRejected"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("program contract assertion failed"));
     assert_eq!(fs::read(sandbox.path("result.lisp")).unwrap(), OLD_OUTPUT);
 }
 
@@ -3516,7 +3516,7 @@ fn callable_default_cli_propagates_failure_and_explicit_override() {
         "{}",
         String::from_utf8_lossy(&bad.stderr)
     );
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("ProgramContractRejected"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("program contract assertion failed"));
     assert_eq!(fs::read(sandbox.path("result.lisp")).unwrap(), OLD_OUTPUT);
 }
 
@@ -4597,7 +4597,11 @@ fn sysroot_language_items_bind_real_list_and_tuple_definitions_by_default() {
     sandbox.write_exact("input.fl","pure comptime fn Tuple<...Es:meta.List<Type>>->Type {Tuple<...Es>} fn run()->Tuple<bool> {(true,)}");
     let shadow = sandbox.run_with_sysroot(&["input.fl", "--interpret", "run"]);
     failure(&shadow, 1);
-    assert!(String::from_utf8_lossy(&shadow.stderr).contains("multi-package elaboration failed"));
+    let shadow_stderr = String::from_utf8_lossy(&shadow.stderr);
+    assert!(
+        shadow_stderr.contains("Error:") || shadow_stderr.contains("error:"),
+        "{shadow_stderr}"
+    );
 }
 
 #[test]
@@ -5681,11 +5685,11 @@ fn interface_bodies_preserve_nested_definitions() {
             assert!(dump.contains(name), "case {index} lost {name}: {dump}");
         }
         let checked = sandbox.run(&["input.fl", "--emit", "nir"]);
+        let checked_stderr = String::from_utf8_lossy(&checked.stderr);
         assert!(
             !checked.status.success()
-                && String::from_utf8_lossy(&checked.stderr)
-                    .contains("elaboration failed:")
-                && !String::from_utf8_lossy(&checked.stderr).contains("panicked"),
+                && (checked_stderr.contains("Error:") || checked_stderr.contains("error:"))
+                && !checked_stderr.contains("panicked"),
             "{}",
             details(&checked)
         );
@@ -5830,8 +5834,9 @@ fn interface_nested_modules_are_checked_as_lexical_namespaces() {
             !invalid.status.success(),
             "nested function body was not checked"
         );
+        let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains("elaboration failed:"),
+            invalid_stderr.contains("Error:") || invalid_stderr.contains("error:"),
             "{}",
             details(&invalid)
         );
@@ -6078,8 +6083,9 @@ fn interface_constants_remain_checked_lexical_definitions() {
             "input.Splice",
         ]);
         assert!(!invalid.status.success());
+        let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains("elaboration failed:"),
+            invalid_stderr.contains("Error:") || invalid_stderr.contains("error:"),
             "{}",
             details(&invalid)
         );
@@ -6119,8 +6125,9 @@ fn interface_aliases_preserve_generic_formation_requirements() {
             !invalid.status.success(),
             "alias lost its formation requirement"
         );
+        let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains("elaboration failed:"),
+            invalid_stderr.contains("Error:") || invalid_stderr.contains("error:"),
             "{}",
             details(&invalid)
         );
@@ -6158,8 +6165,9 @@ fn interface_aliases_inherit_trait_bounds_without_inventing_evidence() {
         );
         let invalid = sandbox.run(&["input.fl", "--emit", "nir"]);
         assert!(!invalid.status.success(), "alias fabricated trait evidence");
+        let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains("elaboration failed:"),
+            invalid_stderr.contains("Error:") || invalid_stderr.contains("error:"),
             "{}",
             details(&invalid)
         );
@@ -6186,8 +6194,9 @@ fn interface_newtypes_keep_nominal_identity_and_explicit_views() {
         );
         let invalid = sandbox.run(&["input.fl", "--emit", "nir"]);
         assert!(!invalid.status.success(), "distinct newtypes became equal");
+        let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
         assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains("elaboration failed:"),
+            invalid_stderr.contains("Error:") || invalid_stderr.contains("error:"),
             "{}",
             details(&invalid)
         );

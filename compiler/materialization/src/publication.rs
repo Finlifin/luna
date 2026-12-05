@@ -73,12 +73,24 @@ pub(super) fn copy_normal_forms(
                 .saturating_add(head.requirements.len()),
         )?;
         for parameter in &head.parameters {
-            nir::copy_budget::charge_type_substitution(&parameter.ty, &[], &[], fuel)
-                .map_err(|e| format!("IIR normal-form parameter copy limit: {e:?}"))?;
+            nir::copy_budget::charge_type_substitution(&parameter.ty, &[], &[], fuel).map_err(
+                |e| {
+                    format!(
+                        "IIR normal-form parameter copy limit: {}",
+                        crate::fmt_copy_budget(e)
+                    )
+                },
+            )?;
         }
         for requirement in &head.requirements {
-            nir::copy_budget::charge_predicate_substitution(requirement, &[], &[], fuel)
-                .map_err(|e| format!("IIR normal-form requirement copy limit: {e:?}"))?;
+            nir::copy_budget::charge_predicate_substitution(requirement, &[], &[], fuel).map_err(
+                |e| {
+                    format!(
+                        "IIR normal-form requirement copy limit: {}",
+                        crate::fmt_copy_budget(e)
+                    )
+                },
+            )?;
         }
     }
     Ok(heads.to_vec())

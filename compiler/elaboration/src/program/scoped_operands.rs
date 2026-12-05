@@ -70,8 +70,7 @@ impl Boundary {
                 failure.notes.push(DiagnosticNote {
                     source: input.producer,
                     message: format!(
-                        "dependent call input needs its original comptime invocation to supply the Type in slot {slot} ({})",
-                        input.binder
+                        "dependent call input needs its original comptime invocation to supply the Type in slot {slot}"
                     ),
                 });
             }

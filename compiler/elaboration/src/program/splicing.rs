@@ -204,7 +204,8 @@ impl Checker<'_, '_> {
                 failure.notes.push(DiagnosticNote {
                     source: source(expr.span),
                     message: format!(
-                        "while selecting cross-stage Splice conversion from {value_ty}"
+                        "while selecting cross-stage `Splice` conversion from comptime `{}` to runtime",
+                        self.fmt_term(&value_ty)
                     ),
                 });
                 return Err(failure);
@@ -257,8 +258,12 @@ impl Checker<'_, '_> {
         if visiting.contains(&shape) {
             return Err(error(
                 span,
-                format!("cannot auto-derive Splice for cyclic type `{ty}`"),
-            ));
+                format!(
+                    "cannot auto-derive `Splice` for cyclic type `{}`",
+                    self.fmt_term(ty)
+                ),
+            )
+            .with_code(codes::SPLICE));
         }
         visiting.push(shape.clone());
         let result = (|| -> Result<Option<Term>, Error> {
@@ -266,14 +271,22 @@ impl Checker<'_, '_> {
             if self.term_has_drop(&self.context.clone(), ty, &mut drop_visited, span, fuel)? {
                 return Err(error(
                     span,
-                    format!("cannot auto-derive Splice for Drop type `{ty}`"),
-                ));
+                    format!(
+                        "cannot auto-derive `Splice` for `Drop` type `{}`",
+                        self.fmt_term(ty)
+                    ),
+                )
+                .with_code(codes::SPLICE));
             }
             if matches!(shape, Term::Pointer(_) | Term::Lift(_)) {
                 return Err(error(
                     span,
-                    format!("cannot auto-derive Splice across shared reference or lift `{ty}`"),
-                ));
+                    format!(
+                        "cannot auto-derive `Splice` across shared reference or lift `{}`",
+                        self.fmt_term(ty)
+                    ),
+                )
+                .with_code(codes::SPLICE));
             }
             if depth > 0 {
                 let interface = n::InterfaceInstance {
@@ -328,14 +341,16 @@ impl Checker<'_, '_> {
             let require_child =
                 |this: &mut Self, child: &Term, visiting: &mut Vec<Term>, fuel: &mut usize| {
                     this.auto_splice_target(splice_id, child, span, depth + 1, visiting, fuel)?
-                    .ok_or_else(|| {
-                        error(
-                            span,
-                            format!(
-                                "cannot auto-derive Splice for non-spliceable component `{child}`"
-                            ),
-                        )
-                    })
+                        .ok_or_else(|| {
+                            error(
+                                span,
+                                format!(
+                                    "cannot auto-derive `Splice` for non-spliceable component `{}`",
+                                    this.fmt_term(child)
+                                ),
+                            )
+                            .with_code(codes::SPLICE)
+                        })
                 };
             if let Some((element_ty, _)) = self.array_element_and_len(&shape) {
                 let target = require_child(self, &element_ty, visiting, fuel)?;
@@ -345,9 +360,12 @@ impl Checker<'_, '_> {
                     return Err(error(
                         span,
                         format!(
-                            "auto-Splice on array element `{element_ty}` cannot change layout to `{target}`"
+                            "auto-`Splice` on array element `{}` cannot change layout to `{}`",
+                            self.fmt_term(&element_ty),
+                            self.fmt_term(&target)
                         ),
-                    ));
+                    )
+                    .with_code(codes::SPLICE));
                 }
                 return Ok(Some(ty.clone()));
             }
@@ -441,9 +459,12 @@ impl Checker<'_, '_> {
                                 return Err(error(
                                     span,
                                     format!(
-                                        "auto-Splice on struct field `{field_ty}` cannot change layout to `{target}`"
+                                        "auto-`Splice` on struct field `{}` cannot change layout to `{}`",
+                                        self.fmt_term(&field_ty),
+                                        self.fmt_term(&target)
                                     ),
-                                ));
+                                )
+                                .with_code(codes::SPLICE));
                             }
                         }
                         return Ok(Some(ty.clone()));
@@ -466,9 +487,12 @@ impl Checker<'_, '_> {
                                     return Err(error(
                                         span,
                                         format!(
-                                            "auto-Splice on enum variant field `{field_ty}` cannot change layout to `{target}`"
+                                            "auto-`Splice` on enum variant field `{}` cannot change layout to `{}`",
+                                            self.fmt_term(&field_ty),
+                                            self.fmt_term(&target)
                                         ),
-                                    ));
+                                    )
+                                    .with_code(codes::SPLICE));
                                 }
                             }
                         }
@@ -485,9 +509,12 @@ impl Checker<'_, '_> {
                         return Err(error(
                             span,
                             format!(
-                                "auto-Splice closure signature `{signature}` cannot change to `{target_sig}`"
+                                "auto-`Splice` closure signature `{}` cannot change to `{}`",
+                                self.fmt_term(signature),
+                                self.fmt_term(&target_sig)
                             ),
-                        ));
+                        )
+                        .with_code(codes::SPLICE));
                     }
                     for env_ty in environment {
                         let target = require_child(self, env_ty, visiting, fuel)?;
@@ -495,9 +522,12 @@ impl Checker<'_, '_> {
                             return Err(error(
                                 span,
                                 format!(
-                                    "auto-Splice closure capture `{env_ty}` cannot change layout to `{target}`"
+                                    "auto-`Splice` closure capture `{}` cannot change layout to `{}`",
+                                    self.fmt_term(env_ty),
+                                    self.fmt_term(&target)
                                 ),
-                            ));
+                            )
+                            .with_code(codes::SPLICE));
                         }
                     }
                     Ok(Some(ty.clone()))

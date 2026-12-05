@@ -891,7 +891,10 @@ fn generic_type_receivers_keep_negative_evidence_separate_from_reflection_admiss
         Value::Bool(true)
     );
     let failure = luna::invocation::invoke(&package, "bad", 1_000_000).unwrap_err();
-    assert!(failure.contains("interpretation Type at"), "{failure}");
+    assert!(
+        failure.contains("type mismatch during comptime evaluation at"),
+        "{failure}"
+    );
     let failure = sysroot::compile(&source.replace(", requires T != Type", ""))
         .err()
         .expect("unknown subject identity must not refute the Type implementation");

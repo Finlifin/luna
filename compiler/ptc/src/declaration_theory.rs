@@ -15,6 +15,19 @@ pub struct StructFieldSummary {
     pub fields: Vec<(String, nir::Term)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantSummary {
+    pub binders: Vec<nir::DeclarationParameter>,
+    pub variants: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredicateRule {
+    pub definition: DeclarationId,
+    pub parameters: Vec<nir::DeclarationParameter>,
+    pub body: super::Formula,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeclarationTheory {
     pub(super) constructors: ConstructorContracts,
@@ -23,8 +36,12 @@ pub struct DeclarationTheory {
     pub(super) list_inference_heads: Arc<BTreeSet<DeclarationId>>,
     /// Nullary nominal field summaries awaiting dependent sized-nominal promotion.
     pending_sized_nominals: Arc<Vec<(DeclarationId, Vec<nir::Term>)>>,
-    /// Checked struct field summaries for `has_field` and `FieldType`.
+    /// Checked struct field summaries for `has_field`, `HasSlot`, and `FieldType`.
     pub struct_fields: Arc<BTreeMap<DeclarationId, StructFieldSummary>>,
+    /// Checked enum variant summaries for `HasSlot(Variant)`.
+    pub enum_variants: Arc<BTreeMap<DeclarationId, EnumVariantSummary>>,
+    /// Admitted executable predicate definitions for A19 `PredicateCall` unfolding.
+    pub predicate_rules: Arc<BTreeMap<DeclarationId, PredicateRule>>,
 }
 
 /// Constructor rules used by proof search and replay. List inference hints
@@ -133,6 +150,17 @@ impl DeclarationTheory {
                     StructFieldSummary {
                         binders,
                         fields: s.fields.clone(),
+                    },
+                );
+            }
+            if let D::Enum(e) = definition
+                && let Ok(binders) = e.parameter_binders()
+            {
+                Arc::make_mut(&mut theory.enum_variants).insert(
+                    declaration,
+                    EnumVariantSummary {
+                        binders,
+                        variants: e.variants.iter().map(|v| v.name.clone()).collect(),
                     },
                 );
             }
@@ -268,6 +296,51 @@ impl DeclarationTheory {
         }
     }
 
+    /// Register an admitted executable predicate rule for bounded A19 `PredicateCall` unfolding.
+    pub fn register_predicate_rule(
+        &mut self,
+        definition: DeclarationId,
+        parameters: Vec<nir::DeclarationParameter>,
+        body: super::Formula,
+    ) {
+        Arc::make_mut(&mut self.predicate_rules).insert(
+            definition,
+            PredicateRule {
+                definition,
+                parameters,
+                body,
+            },
+        );
+    }
+
+    /// Admit a checked struct field descriptor directly into the declaration theory.
+    pub fn admit_struct_fields(
+        &mut self,
+        declaration: DeclarationId,
+        binders: Vec<nir::DeclarationParameter>,
+        fields: Vec<(String, nir::Term)>,
+    ) {
+        Arc::make_mut(&mut self.constructors.nominal_constructors)
+            .entry(declaration)
+            .or_insert(Some(nir::NominalKind::Struct));
+        Arc::make_mut(&mut self.struct_fields)
+            .insert(declaration, StructFieldSummary { binders, fields });
+    }
+
+    /// Admit a checked enum variant descriptor directly into the declaration theory.
+    pub fn admit_enum_variants(
+        &mut self,
+        declaration: DeclarationId,
+        binders: Vec<nir::DeclarationParameter>,
+        variants: Vec<String>,
+    ) {
+        Arc::make_mut(&mut self.constructors.nominal_constructors)
+            .entry(declaration)
+            .or_insert(Some(nir::NominalKind::Enum));
+        Arc::make_mut(&mut self.enum_variants)
+            .insert(declaration, EnumVariantSummary { binders, variants });
+    }
+
     pub fn into_context(self) -> Context {
         Context {
             theory: self,
@@ -294,6 +367,17 @@ impl Context {
                 StructFieldSummary {
                     binders,
                     fields: s.fields.clone(),
+                },
+            );
+        }
+        if let nir::normal_forms::NominalValueDeclaration::Enum(e) = definition
+            && let Ok(binders) = e.parameter_binders()
+        {
+            Arc::make_mut(&mut self.theory.enum_variants).insert(
+                id,
+                EnumVariantSummary {
+                    binders,
+                    variants: e.variants.iter().map(|v| v.name.clone()).collect(),
                 },
             );
         }
@@ -336,6 +420,39 @@ impl Context {
     /// tuple classification and list inference require their own layout roles.
     pub fn admit_normal_form_head(&mut self, head: DeclarationId, role: nir::normal_forms::Role) {
         self.theory.admit_normal_form_head(head, role);
+    }
+
+    /// Register an admitted executable predicate rule for bounded A19 `PredicateCall` unfolding.
+    pub fn register_predicate_rule(
+        &mut self,
+        definition: DeclarationId,
+        parameters: Vec<nir::DeclarationParameter>,
+        body: super::Formula,
+    ) {
+        self.theory
+            .register_predicate_rule(definition, parameters, body);
+    }
+
+    /// Admit a checked struct field descriptor into this context's declaration theory.
+    pub fn admit_struct_fields(
+        &mut self,
+        declaration: DeclarationId,
+        binders: Vec<nir::DeclarationParameter>,
+        fields: Vec<(String, nir::Term)>,
+    ) {
+        self.theory
+            .admit_struct_fields(declaration, binders, fields);
+    }
+
+    /// Admit a checked enum variant descriptor into this context's declaration theory.
+    pub fn admit_enum_variants(
+        &mut self,
+        declaration: DeclarationId,
+        binders: Vec<nir::DeclarationParameter>,
+        variants: Vec<String>,
+    ) {
+        self.theory
+            .admit_enum_variants(declaration, binders, variants);
     }
 }
 

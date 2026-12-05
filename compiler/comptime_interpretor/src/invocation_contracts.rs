@@ -148,11 +148,44 @@ impl Interpreter<'_> {
                 rebind(a)?;
                 rebind(b)
             }
-            P::Kind(ty, _) | P::NotSized(ty) => rebind(ty),
+            P::Kind(ty, _)
+            | P::NotSized(ty)
+            | P::InUniverse(ty, _)
+            | P::Qualified(ty, _)
+            | P::HasSlot { subject: ty, .. } => rebind(ty),
             P::HasField { subject, field } => {
                 rebind(subject)?;
                 rebind(field)
             }
+            P::Matches {
+                subject, pattern, ..
+            } => {
+                rebind(subject)?;
+                fn rebind_pattern(
+                    pattern: &mut nir::MatchPattern,
+                    rebind: &mut impl FnMut(&mut Term) -> Result<(), Error>,
+                ) -> Result<(), Error> {
+                    match pattern {
+                        nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => Ok(()),
+                        nir::MatchPattern::Exact(term) => rebind(term),
+                        nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => items
+                            .iter_mut()
+                            .try_for_each(|item| rebind_pattern(item, rebind)),
+                    }
+                }
+                rebind_pattern(pattern, &mut rebind)
+            }
+            P::Compatible { left, right, .. }
+            | P::Subtype {
+                sub: left,
+                sup: right,
+            }
+            | P::BvUnsignedLe { left, right, .. }
+            | P::BvSignedLe { left, right, .. } => {
+                rebind(left)?;
+                rebind(right)
+            }
+            P::PredicateCall { arguments, .. } => arguments.iter_mut().try_for_each(rebind),
             P::Trait(requirement) => {
                 rebind(&mut requirement.subject)?;
                 requirement
@@ -180,9 +213,39 @@ pub(super) fn formation_predicate_is_closed(predicate: &nir::program::TypePredic
         P::Bool(_) | P::IntLe(..) => true,
         P::Trait(requirement) => formation_capability_is_closed(requirement),
         P::Equal(left, right) => left.check_scope(&[]).is_ok() && right.check_scope(&[]).is_ok(),
-        P::Kind(ty, _) | P::NotSized(ty) => ty.check_scope(&[]).is_ok(),
+        P::Kind(ty, _)
+        | P::NotSized(ty)
+        | P::InUniverse(ty, _)
+        | P::Qualified(ty, _)
+        | P::HasSlot { subject: ty, .. } => ty.check_scope(&[]).is_ok(),
         P::HasField { subject, field } => {
             subject.check_scope(&[]).is_ok() && field.check_scope(&[]).is_ok()
+        }
+        P::Matches {
+            subject, pattern, ..
+        } => {
+            fn pattern_closed(pattern: &nir::MatchPattern) -> bool {
+                match pattern {
+                    nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => true,
+                    nir::MatchPattern::Exact(term) => term.check_scope(&[]).is_ok(),
+                    nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                        items.iter().all(pattern_closed)
+                    }
+                }
+            }
+            subject.check_scope(&[]).is_ok() && pattern_closed(pattern)
+        }
+        P::Compatible { left, right, .. }
+        | P::Subtype {
+            sub: left,
+            sup: right,
+        }
+        | P::BvUnsignedLe { left, right, .. }
+        | P::BvSignedLe { left, right, .. } => {
+            left.check_scope(&[]).is_ok() && right.check_scope(&[]).is_ok()
+        }
+        P::PredicateCall { arguments, .. } => {
+            arguments.iter().all(|term| term.check_scope(&[]).is_ok())
         }
         P::Not(inner) => formation_predicate_is_closed(inner),
         P::And(parts) | P::Or(parts) => parts.iter().all(formation_predicate_is_closed),

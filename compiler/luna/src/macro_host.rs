@@ -657,7 +657,10 @@ impl MacroHost {
                     Span::new(err_start_pos, err_start_pos),
                 );
                 err.emit(diag_ctx, err_start_pos);
-                return Err(diag_ctx.failure_summary("macro expansion"));
+                return Err(crate::diagnostic_render::failure_summary(
+                    diag_ctx,
+                    "macro expansion",
+                ));
             }
 
             let mut provider_aliases: Vec<(String, ProviderKey)> = Vec::new();
@@ -766,7 +769,10 @@ impl MacroHost {
                                             err.span,
                                         );
                                         cyc.emit(diag_ctx, source_file.start_pos);
-                                        return Err(diag_ctx.failure_summary("macro expansion"));
+                                        return Err(crate::diagnostic_render::failure_summary(
+                                            diag_ctx,
+                                            "macro expansion",
+                                        ));
                                     }
                                     let key = ProviderKey::Scripts(pkg_res_id);
                                     self.ensure_provider_prepared(
@@ -781,7 +787,10 @@ impl MacroHost {
                                 }
                             }
                             err.emit(diag_ctx, source_file.start_pos);
-                            return Err(diag_ctx.failure_summary("macro expansion"));
+                            return Err(crate::diagnostic_render::failure_summary(
+                                diag_ctx,
+                                "macro expansion",
+                            ));
                         }
                     }
                 };
@@ -799,7 +808,7 @@ impl MacroHost {
                 if lex_failed || !parsed {
                     return Err(format!(
                         "{}: source file contains lexical or syntax errors",
-                        diag_ctx.failure_summary("package resolution")
+                        crate::diagnostic_render::failure_summary(diag_ctx, "package resolution")
                     ));
                 }
                 let ast = parser.finalize();
@@ -838,7 +847,10 @@ impl MacroHost {
                 Span::new(call_site_pos, call_site_pos),
             );
             err.emit(diag_ctx, call_site_pos);
-            return Err(diag_ctx.failure_summary("macro expansion"));
+            return Err(crate::diagnostic_render::failure_summary(
+                diag_ctx,
+                "macro expansion",
+            ));
         }
 
         self.active_stack.push(key);

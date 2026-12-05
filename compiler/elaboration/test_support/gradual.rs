@@ -567,9 +567,57 @@ impl Refinement {
                 Formula::Equal(ptc::Equality(a, b)) => Formula::equal(term(a)?, term(b)?),
                 Formula::Kind(query) => Formula::kind(term(&query.ty)?, query.kind),
                 Formula::NotSized(query) => Formula::not_sized(term(&query.ty)?),
+                Formula::InUniverse(query) => {
+                    Formula::in_universe(term(&query.ty)?, query.universe)
+                }
+                Formula::Qualified(query) => Formula::qualified(term(&query.ty)?, query.qualifier),
+                Formula::HasSlot(query) => Formula::has_slot(term(&query.ty)?, query.slot.clone()),
                 Formula::HasHeadShape(query) => {
                     Formula::has_head_shape(term(&query.ty)?, query.head)
                 }
+                Formula::Matches(query) => {
+                    fn visit_pattern(
+                        pattern: &nir::MatchPattern,
+                        term: &impl Fn(&Term) -> Result<Term, Error>,
+                    ) -> Result<nir::MatchPattern, Error> {
+                        Ok(match pattern {
+                            nir::MatchPattern::Wild => nir::MatchPattern::Wild,
+                            nir::MatchPattern::Exact(t) => nir::MatchPattern::Exact(term(t)?),
+                            nir::MatchPattern::Head(decl) => nir::MatchPattern::Head(*decl),
+                            nir::MatchPattern::Tuple(elems) => nir::MatchPattern::Tuple(
+                                elems
+                                    .iter()
+                                    .map(|e| visit_pattern(e, term))
+                                    .collect::<Result<_, _>>()?,
+                            ),
+                            nir::MatchPattern::Or(alts) => nir::MatchPattern::Or(
+                                alts.iter()
+                                    .map(|a| visit_pattern(a, term))
+                                    .collect::<Result<_, _>>()?,
+                            ),
+                        })
+                    }
+                    Formula::matches(
+                        query.domain,
+                        term(&query.subject)?,
+                        visit_pattern(&query.pattern, term)?,
+                    )
+                }
+                Formula::Compatible(query) => {
+                    Formula::compatible(query.domain, term(&query.left)?, term(&query.right)?)
+                }
+                Formula::Subtype(query) => Formula::subtype(term(&query.sub)?, term(&query.sup)?),
+                Formula::BvUnsignedLe(query) => {
+                    Formula::bv_unsigned_le(term(&query.left)?, term(&query.right)?, query.width)
+                }
+                Formula::BvSignedLe(query) => {
+                    Formula::bv_signed_le(term(&query.left)?, term(&query.right)?, query.width)
+                }
+                Formula::PredicateCall(query) => Formula::predicate_call(
+                    query.definition,
+                    query.arguments.iter().map(term).collect::<Result<_, _>>()?,
+                    query.dependencies.clone(),
+                ),
                 Formula::RowContains(query) => {
                     let label = match &query.label {
                         ptc::RowLabel::Error(ty) => ptc::RowLabel::Error(term(ty)?),

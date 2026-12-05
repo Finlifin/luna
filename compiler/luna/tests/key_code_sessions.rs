@@ -174,7 +174,9 @@ fn key_code_reuse_preserves_fresh_inputs_contracts_and_receiver_storage() {
             .hash(&poison, &mut Context::new(1_000_000))
             .unwrap_err();
         assert!(
-            error.to_string().contains("ProgramContractRejected"),
+            error
+                .to_string()
+                .contains("program contract assertion failed"),
             "{error}"
         );
         assert_eq!(protocol.last_execution_stats().bytecode_compilations, 0);

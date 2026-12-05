@@ -311,7 +311,11 @@ impl Package {
             key(root, fuel)?;
             let (decl, args) = root.parts();
             if !functions.contains_key(&(decl, TermsRef(args))) {
-                return Err(format!("missing IIR root {root}"));
+                let names = crate::IirSurfaceNames(self);
+                return Err(format!(
+                    "missing IIR root {}",
+                    crate::fmt_instance_key(root, &names)
+                ));
             }
         }
         let mut nominals = BTreeSet::new();

@@ -290,6 +290,7 @@ pub fn run_report_filtered_with_jobs(
                 continue;
             };
             let failure = if let Some((copy, drop)) = selected {
+                let locator = protocols.and_then(|p| p.source_locator.clone());
                 let session = checked.get_or_insert_with(|| {
                     let input = pending_adapted
                         .take()
@@ -301,6 +302,7 @@ pub fn run_report_filtered_with_jobs(
                         fuel,
                         inline,
                     )
+                    .map(|session| session.with_source_locator(locator))
                 });
                 run_one_checked(session, function, kind)
             } else {
@@ -354,6 +356,7 @@ pub fn run_report_filtered_with_jobs(
                             continue;
                         };
                         let failure = if let Some((copy, drop)) = selected {
+                            let locator = protocols.and_then(|p| p.source_locator.clone());
                             let session = local_checked.get_or_insert_with(|| {
                                 crate::execution::CheckedSession::new(
                                     std::borrow::Cow::Borrowed(adapted_ref),
@@ -362,6 +365,7 @@ pub fn run_report_filtered_with_jobs(
                                     fuel,
                                     inline,
                                 )
+                                .map(|session| session.with_source_locator(locator))
                             });
                             run_one_checked_ref(session, function, kind)
                         } else {
@@ -550,6 +554,7 @@ pub fn run_native_report_filtered_with_inlining_and_jobs(
         build_modes: protocols
             .map(|protocols| protocols.build_modes.clone())
             .unwrap_or_default(),
+        source_locator: protocols.and_then(|protocols| protocols.source_locator.clone()),
     };
     run_native_report_filtered_with_options(
         package,

@@ -1959,7 +1959,7 @@ fn template_type_list_collection_preserves_normal_form_heads() {
     .err()
     .expect("opaque head comparison must not invent a negative type fact");
     assert!(
-        unresolved.contains("TypeContractUnresolved"),
+        unresolved.contains("type contract could not be resolved"),
         "{unresolved}"
     );
 }

@@ -74,6 +74,22 @@ impl Checker<'_, '_> {
                 }));
             }
         }
+        if let H::ResolvedDef { def_id, .. } = expr.kind {
+            if let Some(owner) = self.package.definition_owner(def_id) {
+                if let Some(&local_id) = self.local_type_bindings.get(&owner) {
+                    let ty = p(P::Type);
+                    if let Some(expected) = expected {
+                        self.require_expression(&ty, expected, expr.span)?;
+                    }
+                    self.capture_local(local_id, &ty);
+                    return Ok(Some(n::Expr {
+                        source: source(expr.span),
+                        ty,
+                        kind: K::Local(local_id),
+                    }));
+                }
+            }
+        }
         let (head, inputs) = match &expr.kind {
             H::NFApplication(head, args) => (*head, *args),
             H::ResolvedDef { .. } => (expr, &[][..]),

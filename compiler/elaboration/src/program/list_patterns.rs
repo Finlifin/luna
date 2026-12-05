@@ -361,6 +361,7 @@ impl Checker<'_, '_> {
             binding,
             crate::automata::ListPatternInfo {
                 protocol,
+                container_type: ty.clone(),
                 mode,
                 endless,
                 by_value: contract.by_value,

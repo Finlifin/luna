@@ -4,10 +4,12 @@
 //! Elaboration must discharge those before publishing these terms. Structural
 //! equality here is an interning/cache operation, not a complete type solver.
 
+pub mod ptc_types;
 pub mod target;
 mod type_children;
 pub mod types;
 
+pub use ptc_types::*;
 pub use types::*;
 
 pub mod enum_encoding;
@@ -35,6 +37,8 @@ pub mod normal_forms;
 mod display;
 
 pub use display::QuotedDisplay;
+
+pub mod surface_fmt;
 
 pub mod callable_source;
 pub mod contracts;

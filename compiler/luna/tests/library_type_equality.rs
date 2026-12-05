@@ -73,7 +73,10 @@ fn opaque_equality_unknown_is_not_false_or_a_cached_answer() {
         assert!(call.invoke(1).is_err());
         for _ in 0..2 {
             let error = call.invoke(2_000_000).unwrap_err();
-            assert!(error.contains("TypeContractUnresolved"), "{entry}: {error}");
+            assert!(
+                error.contains("type contract could not be resolved"),
+                "{entry}: {error}"
+            );
             assert!(call.last_stats().bytecode_invocations > 0);
         }
     }

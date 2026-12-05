@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+diagnostic = { path = "../diagnostic" }
 program_verification = { path = "../program_verification" }
 materialization = { path = "../materialization" }
 verification_core = { path = "../verification_core" }

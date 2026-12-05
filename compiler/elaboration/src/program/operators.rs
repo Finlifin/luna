@@ -406,8 +406,12 @@ impl Checker<'_, '_> {
                 Err(reason) => {
                     return Err(error(
                         expr.span,
-                        format!("unary operand view remains unresolved: {reason:?}"),
-                    ));
+                        format!(
+                            "unary operand view remains unresolved: {}",
+                            Self::fmt_unknown_reason(&reason)
+                        ),
+                    )
+                    .with_code(codes::OPERATOR));
                 }
             }
         } else {
@@ -579,7 +583,14 @@ impl Checker<'_, '_> {
                     .implementation_index
                     .candidates(Some(ct_proto), &wildcards, subject, Budget::default())
                     .map_err(|reason| {
-                        error(span, format!("{label} candidate query failed: {reason:?}"))
+                        error(
+                            span,
+                            format!(
+                                "{label} candidate query failed: {}",
+                                self.fmt_impl_error(&reason)
+                            ),
+                        )
+                        .with_code(codes::OPERATOR)
                     })?
                     .declarations()
                     .is_empty()
@@ -1118,8 +1129,12 @@ impl Checker<'_, '_> {
             .map_err(|reason| {
                 error(
                     span,
-                    format!("operator context candidate query failed: {reason:?}"),
+                    format!(
+                        "operator context candidate query failed: {}",
+                        self.fmt_impl_error(&reason)
+                    ),
                 )
+                .with_code(codes::OPERATOR)
             })?;
         if candidates.declarations().len() > 128 {
             return Err(error(
@@ -1174,8 +1189,9 @@ impl Checker<'_, '_> {
                 .map_err(|reason| {
                     error(
                         span,
-                        format!("operator argument context inference failed: {reason:?}"),
+                        format!("operator argument context inference failed: {reason}"),
                     )
+                    .with_code(codes::OPERATOR)
                 })?;
             if candidate.engine().has_refuted_obligation() {
                 continue;
@@ -1189,8 +1205,9 @@ impl Checker<'_, '_> {
                 Err(reason) => {
                     return Err(error(
                         span,
-                        format!("operator argument context inference failed: {reason:?}"),
-                    ));
+                        format!("operator argument context inference failed: {reason}"),
+                    )
+                    .with_code(codes::OPERATOR));
                 }
             };
             let instance = n::InterfaceInstance {

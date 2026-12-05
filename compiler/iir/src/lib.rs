@@ -67,6 +67,109 @@ impl InstanceKey {
     }
 }
 
+pub(crate) struct IirSurfaceNames<'a>(pub(crate) &'a Package);
+
+impl nir::surface_fmt::SurfaceNames for IirSurfaceNames<'_> {
+    fn declaration_name(&self, id: DeclarationId) -> Option<String> {
+        if let Some(instance) = self.0.functions.iter().find(|f| f.key.declaration == id)
+            && !instance.function.name.is_empty()
+        {
+            return Some(instance.function.name.clone());
+        }
+        if let Some(static_def) = self.0.statics.iter().find(|s| s.declaration == id)
+            && !static_def.name.is_empty()
+        {
+            return Some(static_def.name.clone());
+        }
+        for nominal in &self.0.nominals {
+            match &nominal.definition {
+                NominalDefinition::Struct(s) if s.declaration == id && !s.name.is_empty() => {
+                    return Some(s.name.clone());
+                }
+                NominalDefinition::Enum(e) if e.declaration == id && !e.name.is_empty() => {
+                    return Some(e.name.clone());
+                }
+                NominalDefinition::Newtype(n) if n.declaration == id && !n.name.is_empty() => {
+                    return Some(n.name.clone());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn is_variadic_param(&self, head: DeclarationId, arg_index: usize) -> bool {
+        self.0
+            .normal_forms
+            .iter()
+            .find(|nf| nf.declaration == head)
+            .and_then(|nf| nf.collector.as_ref())
+            .is_some_and(|collector| collector.slot == arg_index)
+    }
+
+    fn variant_name(&self, decl: DeclarationId, index: u32) -> Option<String> {
+        self.0
+            .nominals
+            .iter()
+            .find_map(|nominal| match &nominal.definition {
+                NominalDefinition::Enum(e) if e.declaration == decl => {
+                    e.variants.get(index as usize).map(|v| v.name.clone())
+                }
+                _ => None,
+            })
+    }
+}
+
+pub(crate) fn fmt_copy_budget(reason: nir::copy_budget::CopyBudgetExhausted) -> &'static str {
+    match reason {
+        nir::copy_budget::CopyBudgetExhausted::Steps => "step limit reached",
+        nir::copy_budget::CopyBudgetExhausted::Depth => "depth limit reached",
+    }
+}
+
+pub(crate) fn fmt_instance_key(
+    key: &InstanceKey,
+    names: &dyn nir::surface_fmt::SurfaceNames,
+) -> String {
+    let head = nir::surface_fmt::fmt_decl(key.declaration, names);
+    if key.arguments.is_empty() {
+        head
+    } else {
+        let args = key
+            .arguments
+            .iter()
+            .map(|arg| nir::surface_fmt::fmt_term(arg, names))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{head}<{args}>")
+    }
+}
+
+pub(crate) fn fmt_runtime_id(id: RuntimeId) -> String {
+    nir::surface_fmt::fmt_term(&Term::Runtime(id), &nir::surface_fmt::NoSurfaceNames)
+}
+
+pub(crate) fn fmt_operation(
+    operation: &nir::effects::Operation,
+    names: &dyn nir::surface_fmt::SurfaceNames,
+) -> String {
+    nir::surface_fmt::fmt_term(
+        &Term::Nominal {
+            declaration: operation.declaration,
+            arguments: operation.arguments.clone(),
+        },
+        names,
+    )
+}
+
+pub(crate) fn fmt_source_range(range: nir::program::SourceRange) -> String {
+    if let Some(index) = range.expansion_index() {
+        format!("expansion #{index}")
+    } else {
+        format!("{}..{}", range.start, range.end)
+    }
+}
+
 /// Dependency of a concrete clause operation, conditional on its operands
 /// returning. The executable packet still owns all lexical computations.
 pub fn observed_clause_arguments(
@@ -76,9 +179,12 @@ pub fn observed_clause_arguments(
 ) -> Result<Vec<Term>, String> {
     inputs
         .copy_observed_arguments(fuel)
-        .map_err(|e| format!("IIR clause dependency budget: {e:?}"))?
+        .map_err(|e| format!("IIR clause dependency budget: {}", fmt_copy_budget(e)))?
         .ok_or_else(|| {
-            format!("IIR clause dependency for {declaration} still requires invocation-time input")
+            format!(
+                "IIR clause dependency for {} still requires invocation-time input",
+                nir::surface_fmt::fmt_decl(declaration, &nir::surface_fmt::NoSurfaceNames),
+            )
         })
 }
 
@@ -575,6 +681,7 @@ impl Package {
         *fuel = fuel
             .checked_sub(self.statics.len())
             .ok_or("IIR static validation budget exhausted")?;
+        let names = IirSurfaceNames(self);
         let mut declared_statics = BTreeMap::new();
         for static_def in &self.statics {
             *fuel = fuel
@@ -586,7 +693,7 @@ impl Package {
             {
                 return Err(format!(
                     "IIR duplicate static declaration {}",
-                    static_def.declaration
+                    nir::surface_fmt::fmt_decl(static_def.declaration, &names)
                 ));
             }
         }
@@ -802,12 +909,14 @@ impl Package {
                 K::StaticAddress(declaration) => {
                     let Some(static_def) = declared_statics.get(declaration) else {
                         return Err(format!(
-                            "IIR static address references missing static {declaration}"
+                            "IIR static address references missing static {}",
+                            nir::surface_fmt::fmt_decl(*declaration, &names)
                         ));
                     };
                     if expr.ty != Term::Pointer(Box::new(static_def.ty.clone())) {
                         return Err(format!(
-                            "IIR static address type disagrees with static declaration {declaration}"
+                            "IIR static address type disagrees with static declaration {}",
+                            nir::surface_fmt::fmt_decl(*declaration, &names)
                         ));
                     }
                 }
@@ -830,7 +939,8 @@ impl Package {
         for (id, domain) in &self.runtime_domains {
             if !self.runtime_bindings.contains(id) {
                 return Err(format!(
-                    "IIR runtime domain references unknown runtime binding {id}"
+                    "IIR runtime domain references unknown runtime binding {}",
+                    fmt_runtime_id(*id)
                 ));
             }
             self.validate_type_cached(&links, &mut validated_types, domain, fuel)?;
@@ -838,7 +948,8 @@ impl Package {
         for (id, expr) in &self.global_runtime_deliveries {
             if !self.runtime_bindings.contains(id) {
                 return Err(format!(
-                    "IIR global runtime delivery references unknown runtime binding {id}"
+                    "IIR global runtime delivery references unknown runtime binding {}",
+                    fmt_runtime_id(*id)
                 ));
             }
             if !nir::free_bindings::collect(expr, fuel)?.is_empty() {
@@ -874,7 +985,7 @@ impl Package {
                 .map_err(|message| {
                     format!(
                         "IIR runtime storage for static {}: {message}",
-                        static_def.declaration
+                        nir::surface_fmt::fmt_decl(static_def.declaration, &names)
                     )
                 })?;
                 validated_closed_storage.insert(ordered_ty);
@@ -883,13 +994,13 @@ impl Package {
                 if init.ty != static_def.ty {
                     return Err(format!(
                         "IIR static {} initializer type mismatch",
-                        static_def.declaration
+                        nir::surface_fmt::fmt_decl(static_def.declaration, &names)
                     ));
                 }
                 if !nir::free_bindings::collect(init, fuel)?.is_empty() {
                     return Err(format!(
                         "IIR static {} initializer retains free local bindings",
-                        static_def.declaration
+                        nir::surface_fmt::fmt_decl(static_def.declaration, &names)
                     ));
                 }
                 storage::validate_expressions(
@@ -942,7 +1053,10 @@ impl Package {
                         fuel,
                     )
                     .map_err(|message| {
-                        format!("IIR runtime signature for {}: {message}", instance.key)
+                        format!(
+                            "IIR runtime signature for {}: {message}",
+                            fmt_instance_key(&instance.key, &names)
+                        )
                     })?;
                     validated_closed_storage.insert(ordered_signature);
                 }
@@ -961,8 +1075,9 @@ impl Package {
             for (id, expr) in &instance.function.runtime_deliveries {
                 if !self.runtime_bindings.contains(id) {
                     return Err(format!(
-                        "IIR function {} delivery references unknown runtime binding {id}",
-                        instance.key
+                        "IIR function {} delivery references unknown runtime binding {}",
+                        fmt_instance_key(&instance.key, &names),
+                        fmt_runtime_id(*id)
                     ));
                 }
                 self.validate_type_cached(&links, &mut validated_types, &expr.ty, fuel)?;
@@ -1411,8 +1526,8 @@ pub fn completed_dependencies(
             }
             Term::Runtime(id) if !available.contains(id) => {
                 return Err(format!(
-                    "IIR type has an unavailable runtime binding {}:{}",
-                    id.instance, id.local
+                    "IIR type has an unavailable runtime binding {}",
+                    fmt_runtime_id(*id)
                 ));
             }
             _ => {}

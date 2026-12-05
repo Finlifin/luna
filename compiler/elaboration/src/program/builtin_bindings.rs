@@ -134,9 +134,12 @@ impl Checker<'_, '_> {
                     return Err(error(
                         span,
                         format!(
-                            "builtin callable signature mismatch: expected {expected}, found {ty}"
+                            "builtin callable signature mismatch: expected `{}`, found `{}`",
+                            self.fmt_term(&expected),
+                            self.fmt_term(&ty)
                         ),
-                    ));
+                    )
+                    .with_code(codes::TYPE_MISMATCH));
                 }
                 let ids: Vec<_> = self.fresh_callable_inputs(inputs.len(), span)?.collect();
                 let opened = nominal_fields::metered(&mut self.required_steps, |fuel| {
@@ -327,9 +330,12 @@ impl Checker<'_, '_> {
                                 return Err(error(
                                     annotation.span,
                                     format!(
-                                        "compiler operation signature mismatch: expected {expected}, found {actual}"
+                                        "compiler operation signature mismatch: expected `{}`, found `{}`",
+                                        self.fmt_term(&expected),
+                                        self.fmt_term(&actual)
                                     ),
-                                ));
+                                )
+                                .with_code(codes::TYPE_MISMATCH));
                             }
                         }
                     }

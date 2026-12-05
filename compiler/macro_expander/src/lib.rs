@@ -133,24 +133,47 @@ impl MacroErrorKind {
 
     pub fn error_code(self) -> u32 {
         match self {
-            Self::InvalidTemplateDefinition => 4001,
-            Self::InvalidTemplateBody => 4002,
-            Self::InvalidTemplateCall => 4003,
-            Self::UndefinedTemplateMacro => 4004,
-            Self::DepthExceeded => 4005,
-            Self::BudgetExhausted => 4006,
-            Self::InvalidMacroImport => 4007,
-            Self::UndefinedMacro => 4008,
-            Self::AmbiguousMacro => 4009,
-            Self::MacroVisibilityError => 4010,
-            Self::DelimiterMismatch => 4011,
-            Self::AstInputParseError => 4012,
-            Self::PegGrammarError => 4013,
-            Self::PegInputParseError => 4014,
-            Self::HandlerExecutionError => 4015,
-            Self::InvalidMacroOutput => 4016,
-            Self::PreparationCycle => 4017,
-            Self::UnterminatedMacroInput => 4018,
+            Self::InvalidTemplateDefinition => 3001,
+            Self::InvalidTemplateBody => 3002,
+            Self::InvalidTemplateCall => 3003,
+            Self::UndefinedTemplateMacro => 3004,
+            Self::DepthExceeded => 3005,
+            Self::BudgetExhausted => 3006,
+            Self::InvalidMacroImport => 3007,
+            Self::UndefinedMacro => 3008,
+            Self::AmbiguousMacro => 3009,
+            Self::MacroVisibilityError => 3010,
+            Self::DelimiterMismatch => 3011,
+            Self::AstInputParseError => 3012,
+            Self::PegGrammarError => 3013,
+            Self::PegInputParseError => 3014,
+            Self::HandlerExecutionError => 3015,
+            Self::InvalidMacroOutput => 3016,
+            Self::PreparationCycle => 3017,
+            Self::UnterminatedMacroInput => 3018,
+        }
+    }
+
+    pub fn default_primary_label(self) -> &'static str {
+        match self {
+            Self::InvalidTemplateDefinition => "invalid template macro definition",
+            Self::InvalidTemplateBody => "invalid template macro body",
+            Self::InvalidTemplateCall => "invalid template macro call",
+            Self::UndefinedTemplateMacro => "unknown template macro",
+            Self::DepthExceeded => "macro expansion depth limit reached here",
+            Self::BudgetExhausted => "macro expansion budget exhausted here",
+            Self::InvalidMacroImport => "invalid macro import",
+            Self::UndefinedMacro => "unknown macro",
+            Self::AmbiguousMacro => "ambiguous macro name",
+            Self::MacroVisibilityError => "macro is not accessible here",
+            Self::DelimiterMismatch => "mismatched delimiter",
+            Self::AstInputParseError => "failed to parse macro argument",
+            Self::PegGrammarError => "invalid PEG macro grammar",
+            Self::PegInputParseError => "macro input did not match grammar",
+            Self::HandlerExecutionError => "macro handler failed",
+            Self::InvalidMacroOutput => "invalid macro output",
+            Self::PreparationCycle => "cyclic macro dependency",
+            Self::UnterminatedMacroInput => "unterminated macro input",
         }
     }
 }
@@ -161,9 +184,11 @@ pub struct MacroError {
     pub kind: MacroErrorKind,
     pub message: String,
     pub span: Span,
+    pub primary_label: Option<String>,
     pub secondary_labels: Vec<(Span, String)>,
     pub expansion_chain: Vec<ExpansionRecord>,
     pub notes: Vec<String>,
+    pub helps: Vec<String>,
     pub unresolved_root: Option<String>,
 }
 
@@ -173,17 +198,28 @@ impl MacroError {
             kind,
             message: message.into(),
             span,
+            primary_label: None,
             secondary_labels: Vec::new(),
             expansion_chain: Vec::new(),
             notes: Vec::new(),
+            helps: Vec::new(),
             unresolved_root: None,
         }
+    }
+
+    pub fn human_message(&self) -> String {
+        self.message.clone()
     }
 
     pub fn with_span(mut self, span: Span) -> Self {
         if self.span == rustc_span::DUMMY_SP {
             self.span = span;
         }
+        self
+    }
+
+    pub fn with_primary_label(mut self, label: impl Into<String>) -> Self {
+        self.primary_label = Some(label.into());
         self
     }
 
@@ -194,6 +230,11 @@ impl MacroError {
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.helps.push(help.into());
         self
     }
 
@@ -260,9 +301,14 @@ impl FlurryError for MacroError {
         } else {
             self.span
         };
+        let label = self
+            .primary_label
+            .clone()
+            .unwrap_or_else(|| self.kind.default_primary_label().to_string());
         let mut builder = DiagnosticBuilder::error(self.message.clone())
             .with_code(self.error_code())
-            .with_primary_span(primary);
+            .with_primary_span(primary)
+            .with_error_label(primary, label);
 
         for (span, label) in &self.secondary_labels {
             if *span != rustc_span::DUMMY_SP {
@@ -283,6 +329,9 @@ impl FlurryError for MacroError {
         }
         for note in &self.notes {
             builder = builder.with_note(note.clone());
+        }
+        for help in &self.helps {
+            builder = builder.with_help(help.clone());
         }
         builder.emit(diag_ctx);
     }
@@ -473,4 +522,52 @@ pub fn expand_source_file_with_context(
         materialize_expanded(source_map, source_file, &final_tokens, provenance),
         Vec::new(),
     ))
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use rustc_span::FileName;
+
+    #[test]
+    fn macro_error_codes_use_3xxx_range_and_emit_primary_label_and_help() {
+        let sm = SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
+        let sf = sm.new_source_file(
+            FileName::Custom("macro_diag.fl".into()),
+            "@unknown_macro(1)\n".into(),
+        );
+        let span = Span::new(sf.start_pos, sf.start_pos + BytePos(14));
+        let err = MacroError::new(
+            MacroErrorKind::UndefinedMacro,
+            "unknown macro `@unknown_macro`",
+            span,
+        )
+        .with_help("import the macro with `use` before calling it");
+
+        assert_eq!(err.error_code(), 3008);
+        assert_eq!(err.human_message(), "unknown macro `@unknown_macro`");
+        assert!(err.to_string().starts_with("(macro-error "));
+
+        let diag_ctx = DiagnosticContext::new(&sm);
+        err.emit(&diag_ctx, sf.start_pos);
+        let diags = diag_ctx.diagnostics();
+        assert_eq!(diags.len(), 1);
+        assert!(
+            !diags[0].labels.is_empty(),
+            "primary label must be attached"
+        );
+        let rendered = diag_ctx.render_to_string(&diags[0]);
+        assert!(
+            rendered.contains("unknown macro `@unknown_macro`"),
+            "missing headline:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("unknown macro"),
+            "missing primary label:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("import the macro with `use`"),
+            "missing help:\n{rendered}"
+        );
+    }
 }

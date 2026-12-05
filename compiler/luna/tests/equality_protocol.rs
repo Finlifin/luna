@@ -89,7 +89,10 @@ fn equality_binding_does_not_override_type_identity_or_scalar_equality() {
         fn run()->bool {let n:.u32'builtin=1;true==true and n==1 and \"a\"!=\"b\"}";
     let package = compile(source, Some("input.Compare")).unwrap();
     let error = luna::invocation::invoke(&package, "identity_is_opaque", 100000).unwrap_err();
-    assert!(error.contains("TypeContractUnresolved"), "{error}");
+    assert!(
+        error.contains("type contract could not be resolved"),
+        "{error}"
+    );
     assert_eq!(
         luna::invocation::invoke(&package, "reflexive", 100000).unwrap(),
         comptime_interpretor::Value::Bool(true)

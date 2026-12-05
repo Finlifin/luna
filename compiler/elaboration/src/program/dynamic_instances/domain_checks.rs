@@ -240,13 +240,15 @@ impl Declaration {
             let mut failure = error(
                 span,
                 "type mismatch: no common substitution satisfies the clause input domains",
-            );
+            )
+            .with_code(codes::DYNAMIC_INSTANCE);
             for (operand, template, _) in pending {
                 failure.notes.push(DiagnosticNote {
                     source: operand.source,
                     message: format!(
-                        "operand of type {} supplied for domain {template}",
-                        operand.ty
+                        "operand of type `{}` supplied for domain `{}`",
+                        checker.fmt_term(&operand.ty),
+                        checker.fmt_term(&template)
                     ),
                 });
             }
@@ -353,8 +355,12 @@ fn disproves_domains(
         } => Ok(false),
         Outcome::Unknown { reason, .. } => Err(error(
             span,
-            format!("pending input domain observation failed ({reason:?})"),
-        )),
+            format!(
+                "pending input domain observation failed: {}",
+                Checker::fmt_unknown_reason(&reason)
+            ),
+        )
+        .with_code(codes::DYNAMIC_INSTANCE)),
         Outcome::IllFormed(reason) => Err(error(
             span,
             format!("ill-formed pending input domain: {reason}"),

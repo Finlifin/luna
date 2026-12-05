@@ -270,21 +270,21 @@ fn define_macro1_rejects_malformed_definitions_and_misuse() {
         expand_builtins("const m = @define_macro1 { fn() -> TokenBuffer { {{ 1 }} } };")
             .unwrap_err();
     assert_eq!(err_no_import.kind, MacroErrorKind::UndefinedMacro);
-    assert_eq!(err_no_import.kind.error_code(), 4008);
+    assert_eq!(err_no_import.kind.error_code(), 3008);
 
     let err_bare = expand_builtins(
         "@use meta.macros.*; const X = 1; @define_macro1 { fn() -> TokenBuffer { {{ 1 }} } }",
     )
     .unwrap_err();
     assert_eq!(err_bare.kind, MacroErrorKind::AstInputParseError);
-    assert_eq!(err_bare.kind.error_code(), 4012);
+    assert_eq!(err_bare.kind.error_code(), 3012);
 
     let err_delim = expand_builtins(
         "@use meta.macros.*; const m = @define_macro1 ( fn() -> TokenBuffer { {{ 1 }} } );",
     )
     .unwrap_err();
     assert_eq!(err_delim.kind, MacroErrorKind::DelimiterMismatch);
-    assert_eq!(err_delim.kind.error_code(), 4011);
+    assert_eq!(err_delim.kind.error_code(), 3011);
 
     let err_non_trailing = expand_builtins(
         "@use meta.macros.*; const m = @define_macro1 { fn(...ps: Repetition<FlurryPattern>, e: FlurryExpr) -> TokenBuffer { {{ 1 }} } };",
@@ -507,23 +507,23 @@ fn mode1_reports_delimiters_arity_parse_errors_and_budgets() {
     let mut b = MacroBudget::default();
     let err_delim = expand_with_ctx("@scripts.pair { 1, 2 }", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_delim.kind, MacroErrorKind::DelimiterMismatch);
-    assert_eq!(err_delim.kind.error_code(), 4011);
+    assert_eq!(err_delim.kind.error_code(), 3011);
 
     let err_unterm = expand_with_ctx("@scripts.pair(1, 2", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_unterm.kind, MacroErrorKind::UnterminatedMacroInput);
-    assert_eq!(err_unterm.kind.error_code(), 4018);
+    assert_eq!(err_unterm.kind.error_code(), 3018);
 
     let err_missing = expand_with_ctx("@scripts.pair(1)", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_missing.kind, MacroErrorKind::AstInputParseError);
-    assert_eq!(err_missing.kind.error_code(), 4012);
+    assert_eq!(err_missing.kind.error_code(), 3012);
 
     let err_extra = expand_with_ctx("@scripts.pair(1, 2, 3)", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_extra.kind, MacroErrorKind::AstInputParseError);
-    assert_eq!(err_extra.kind.error_code(), 4012);
+    assert_eq!(err_extra.kind.error_code(), 3012);
 
     let err_bad_kind = expand_with_ctx("@scripts.only_id(1 + 2)", &mut ctx, &mut b).unwrap_err();
     assert_eq!(err_bad_kind.kind, MacroErrorKind::AstInputParseError);
-    assert_eq!(err_bad_kind.kind.error_code(), 4012);
+    assert_eq!(err_bad_kind.kind.error_code(), 3012);
 
     let mut depth_budget = MacroBudget {
         max_depth: 3,
@@ -532,7 +532,7 @@ fn mode1_reports_delimiters_arity_parse_errors_and_budgets() {
     let err_depth =
         expand_with_ctx("@scripts.infinite(1)", &mut ctx, &mut depth_budget).unwrap_err();
     assert_eq!(err_depth.kind, MacroErrorKind::DepthExceeded);
-    assert_eq!(err_depth.kind.error_code(), 4005);
+    assert_eq!(err_depth.kind.error_code(), 3005);
     assert!(!err_depth.expansion_chain.is_empty());
 
     let mut step_budget = MacroBudget {
@@ -542,5 +542,5 @@ fn mode1_reports_delimiters_arity_parse_errors_and_budgets() {
     let err_steps =
         expand_with_ctx("@scripts.only_id(foo)", &mut ctx, &mut step_budget).unwrap_err();
     assert_eq!(err_steps.kind, MacroErrorKind::BudgetExhausted);
-    assert_eq!(err_steps.kind.error_code(), 4006);
+    assert_eq!(err_steps.kind.error_code(), 3006);
 }

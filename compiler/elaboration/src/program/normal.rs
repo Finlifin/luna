@@ -2200,6 +2200,10 @@ impl Checker<'_, '_> {
                 };
                 self.observe_comptime_integer_convert(&int, &expr.ty)
             }
+            K::PrimitiveConvert(value) => {
+                let observed = self.observe_normal_input_in(value, depth + 1, budget, bindings)?;
+                self.observe_primitive_convert(observed, &expr.ty)
+            }
             K::Call {
                 callee,
                 arguments,
@@ -2845,6 +2849,65 @@ impl Checker<'_, '_> {
             ));
         }
         Ok(Term::Integer(value.clone()))
+    }
+
+    fn observe_primitive_convert(&self, observed: Term, target: &Term) -> Result<Term, Failure> {
+        let Term::Primitive(dst) = target else {
+            return Err(Failure::Unavailable);
+        };
+        let is_machine_int =
+            |prim: P| prim.fixed_integer_layout().is_some() || matches!(prim, P::Usize | P::Isize);
+        match (observed, *dst) {
+            (Term::Bool(b), P::Bool) => Ok(Term::Bool(b)),
+            (Term::Bool(b), d) if is_machine_int(d) => Ok(Term::Integer(
+                comptime_runtime::Integer::from_u128(u128::from(b)),
+            )),
+            (Term::Char(c), P::Char) => Ok(Term::Char(c)),
+            (Term::Char(c), P::U32 | P::U64 | P::U128 | P::Usize) => Ok(Term::Integer(
+                comptime_runtime::Integer::from_u128(u128::from(u32::from(c))),
+            )),
+            (Term::Integer(int), P::Char) => {
+                let byte = int
+                    .to_u128()
+                    .ok()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| Failure::Evaluation("char conversion out of range".into()))?;
+                Ok(Term::Char(char::from(byte)))
+            }
+            (Term::Integer(int), P::Integer) => Ok(Term::Integer(int)),
+            (Term::Integer(int), d) if is_machine_int(d) => Ok(Term::Integer(int)),
+            (Term::Integer(int), P::F32) => {
+                let n = int
+                    .to_i128()
+                    .map_err(|_| Failure::Evaluation("float conversion out of range".into()))?;
+                Ok(Term::Float32((n as f32).to_bits()))
+            }
+            (Term::Integer(int), P::F64) => {
+                let n = int
+                    .to_i128()
+                    .map_err(|_| Failure::Evaluation("float conversion out of range".into()))?;
+                Ok(Term::Float64((n as f64).to_bits()))
+            }
+            (Term::Float16(bits), P::F16) => Ok(Term::Float16(bits)),
+            (Term::Float16(bits), P::F32) => Ok(Term::Float32(f16_bits_to_f32_bits(bits))),
+            (Term::Float16(bits), P::F64) => {
+                let f32_val = f32::from_bits(f16_bits_to_f32_bits(bits));
+                Ok(Term::Float64((f32_val as f64).to_bits()))
+            }
+            (Term::BFloat16(bits), P::Bf16) => Ok(Term::BFloat16(bits)),
+            (Term::BFloat16(bits), P::F32) => Ok(Term::Float32(bf16_bits_to_f32_bits(bits))),
+            (Term::BFloat16(bits), P::F64) => {
+                let f32_val = f32::from_bits(bf16_bits_to_f32_bits(bits));
+                Ok(Term::Float64((f32_val as f64).to_bits()))
+            }
+            (Term::Float32(bits), P::F32) => Ok(Term::Float32(bits)),
+            (Term::Float32(bits), P::F64) => {
+                Ok(Term::Float64((f32::from_bits(bits) as f64).to_bits()))
+            }
+            (Term::Float64(bits), P::F64) => Ok(Term::Float64(bits)),
+            (Term::Float(val), P::Float) => Ok(Term::Float(val)),
+            _ => Err(Failure::Unavailable),
+        }
     }
 
     pub(super) fn pure_field_type_builtin_wrapper(
@@ -4306,5 +4369,30 @@ impl Checker<'_, '_> {
             Some(head) == self.protocols.array
         })
         .map(|(elem, len)| (elem.clone(), len))
+    }
+}
+
+fn f16_bits_to_f32_bits(bits: u16) -> u32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    match exp {
+        0 if frac == 0 => sign,
+        0 => {
+            let shift = frac.leading_zeros() - 21;
+            sign | ((113 - shift) << 23) | (((frac << shift) & 0x3ff) << 13)
+        }
+        0x1f if frac == 0 => sign | 0x7f80_0000,
+        0x1f => sign | 0x7fc0_0000 | (frac << 13),
+        _ => sign | ((exp + 112) << 23) | (frac << 13),
+    }
+}
+
+fn bf16_bits_to_f32_bits(bits: u16) -> u32 {
+    let f32_bits = u32::from(bits) << 16;
+    if (bits & 0x7f80) == 0x7f80 && (bits & 0x007f) != 0 {
+        f32_bits | 0x0040_0000
+    } else {
+        f32_bits
     }
 }

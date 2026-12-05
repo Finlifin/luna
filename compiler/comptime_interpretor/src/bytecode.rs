@@ -1352,6 +1352,15 @@ impl<'a> Interpreter<'a> {
                         instruction: frame.pc - 1,
                     });
                 }
+                Op::CheckPublishLocalDef(local_def) => {
+                    self.check_publish_local_def(&local_def.output, source)?
+                }
+                Op::PublishLocalDef { .. } => {
+                    return frame.request_preparation(preparation::Operation::Definition {
+                        code: code.clone(),
+                        instruction: frame.pc - 1,
+                    });
+                }
                 Op::CheckObservation(observation) => self.check_observation(observation, source)?,
                 Op::Observe {
                     destination,

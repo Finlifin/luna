@@ -236,10 +236,37 @@ impl ImplementationHead {
                 }
                 Visit::Formula(Formula::Kind(query)) => work.push(Visit::Term(&query.ty)),
                 Visit::Formula(Formula::NotSized(query)) => work.push(Visit::Term(&query.ty)),
+                Visit::Formula(Formula::InUniverse(query)) => work.push(Visit::Term(&query.ty)),
+                Visit::Formula(Formula::Qualified(query)) => work.push(Visit::Term(&query.ty)),
+                Visit::Formula(Formula::HasSlot(query)) => work.push(Visit::Term(&query.ty)),
                 Visit::Formula(Formula::HasHeadShape(query)) => work.push(Visit::Term(&query.ty)),
                 Visit::Formula(Formula::HasField(query)) => {
                     work.push(Visit::Term(&query.ty));
                     work.push(Visit::Term(&query.field));
+                }
+                Visit::Formula(Formula::Matches(query)) => {
+                    let mut terms = Vec::new();
+                    query.collect_terms(&mut terms);
+                    work.extend(terms.into_iter().map(Visit::Term));
+                }
+                Visit::Formula(Formula::Compatible(query)) => {
+                    work.push(Visit::Term(&query.left));
+                    work.push(Visit::Term(&query.right));
+                }
+                Visit::Formula(Formula::Subtype(query)) => {
+                    work.push(Visit::Term(&query.sub));
+                    work.push(Visit::Term(&query.sup));
+                }
+                Visit::Formula(Formula::BvUnsignedLe(query)) => {
+                    work.push(Visit::Term(&query.left));
+                    work.push(Visit::Term(&query.right));
+                }
+                Visit::Formula(Formula::BvSignedLe(query)) => {
+                    work.push(Visit::Term(&query.left));
+                    work.push(Visit::Term(&query.right));
+                }
+                Visit::Formula(Formula::PredicateCall(query)) => {
+                    work.extend(query.arguments.iter().map(Visit::Term));
                 }
                 Visit::Formula(Formula::RowContains(query)) => {
                     work.push(Visit::Term(&query.row));

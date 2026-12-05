@@ -36,6 +36,88 @@ use nir::program::{self as n, ExprKind as K, Pattern as P};
 use nir::{DeclarationId as Id, OrderedTerm, Term};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+pub(crate) struct PackageSurfaceNames<'a>(pub(crate) &'a n::Package);
+
+impl nir::surface_fmt::SurfaceNames for PackageSurfaceNames<'_> {
+    fn declaration_name(&self, id: Id) -> Option<String> {
+        if let Some(path) = self.0.declaration_paths.get(&id)
+            && !path.name.is_empty()
+        {
+            return Some(path.name.clone());
+        }
+        if let Some(f) = self.0.functions.iter().find(|f| f.declaration == id)
+            && !f.name.is_empty()
+        {
+            return Some(f.name.clone());
+        }
+        if let Some(s) = self.0.structs.iter().find(|s| s.declaration == id)
+            && !s.name.is_empty()
+        {
+            return Some(s.name.clone());
+        }
+        if let Some(e) = self.0.enums.iter().find(|e| e.declaration == id)
+            && !e.name.is_empty()
+        {
+            return Some(e.name.clone());
+        }
+        if let Some(nt) = self.0.newtypes.iter().find(|nt| nt.declaration == id)
+            && !nt.name.is_empty()
+        {
+            return Some(nt.name.clone());
+        }
+        for tr in &self.0.traits {
+            if tr.declaration == id && !tr.name.is_empty() {
+                return Some(tr.name.clone());
+            }
+            if let Some(m) = tr.methods.iter().find(|m| m.declaration == id)
+                && !m.name.is_empty()
+            {
+                return Some(m.name.clone());
+            }
+        }
+        if let Some(s) = self.0.statics.iter().find(|s| s.declaration == id)
+            && !s.name.is_empty()
+        {
+            return Some(s.name.clone());
+        }
+        if let Some(e) = self.0.effects.iter().find(|e| e.declaration == id)
+            && !e.name.is_empty()
+        {
+            return Some(e.name.clone());
+        }
+        None
+    }
+
+    fn is_variadic_param(&self, head: Id, arg_index: usize) -> bool {
+        self.0
+            .normal_forms
+            .iter()
+            .find(|nf| nf.declaration == head)
+            .and_then(|nf| nf.collector.as_ref())
+            .is_some_and(|collector| collector.slot == arg_index)
+    }
+
+    fn variant_name(&self, decl: Id, index: u32) -> Option<String> {
+        self.0
+            .enums
+            .iter()
+            .find(|e| e.declaration == decl)
+            .and_then(|e| e.variants.get(index as usize))
+            .map(|v| v.name.clone())
+    }
+}
+
+pub(crate) fn fmt_copy_budget(reason: nir::copy_budget::CopyBudgetExhausted) -> &'static str {
+    match reason {
+        nir::copy_budget::CopyBudgetExhausted::Steps => "step limit reached",
+        nir::copy_budget::CopyBudgetExhausted::Depth => "depth limit reached",
+    }
+}
+
+pub(crate) fn fmt_comptime_error_kind(kind: comptime_interpretor::ErrorKind) -> String {
+    comptime_interpretor::Error { kind, source: None }.to_string()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct OrderedFunctionKey(Id, Vec<OrderedTerm>);
 
@@ -981,7 +1063,10 @@ impl<'a> InstantiationSession<'a> {
                 builder.tick(0)?;
                 let mut remaining = u64::try_from(builder.fuel).unwrap_or(u64::MAX);
                 nir::copy_budget::charge_expression(expr, &mut remaining).map_err(|reason| {
-                    format!("global runtime delivery copy budget exhausted: {reason:?}")
+                    format!(
+                        "global runtime delivery copy budget exhausted: {}",
+                        fmt_copy_budget(reason)
+                    )
                 })?;
                 builder.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
                 let mut expr = expr.clone();
@@ -1046,11 +1131,19 @@ impl<'a> InstantiationSession<'a> {
                 &[],
                 &mut publication_fuel,
             )
-            .map_err(|reason| format!("IIR static type copy budget exhausted: {reason:?}"))?;
+            .map_err(|reason| {
+                format!(
+                    "IIR static type copy budget exhausted: {}",
+                    fmt_copy_budget(reason)
+                )
+            })?;
             if let Some(init) = &static_def.initializer {
                 let mut remaining = u64::try_from(publication_fuel).unwrap_or(u64::MAX);
                 nir::copy_budget::charge_expression(init, &mut remaining).map_err(|reason| {
-                    format!("IIR static initializer copy budget exhausted: {reason:?}")
+                    format!(
+                        "IIR static initializer copy budget exhausted: {}",
+                        fmt_copy_budget(reason)
+                    )
                 })?;
                 publication_fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
             }
@@ -1402,7 +1495,10 @@ fn build(
             builder.tick(0)?;
             let mut remaining = u64::try_from(builder.fuel).unwrap_or(u64::MAX);
             nir::copy_budget::charge_expression(expr, &mut remaining).map_err(|reason| {
-                format!("global runtime delivery copy budget exhausted: {reason:?}")
+                format!(
+                    "global runtime delivery copy budget exhausted: {}",
+                    fmt_copy_budget(reason)
+                )
             })?;
             builder.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
             let mut expr = expr.clone();
@@ -1492,11 +1588,11 @@ impl Builder<'_, '_> {
         }
         if let Some(identity) = self.world.runtime_function_identity(id) {
             if self.instances.is_some() {
+                let names = PackageSurfaceNames(self.package);
                 return Err(format!(
-                    "runtime function identity {id:?} ({}) staged={} has no executable definition for IIR",
-                    identity.signature,
-                    self.staged_functions
-                        .contains_key(&OrderedFunctionKey::new(id, &arguments)),
+                    "runtime function identity `{}` (signature `{}`) has no executable definition for IIR",
+                    nir::surface_fmt::fmt_decl(id, &names),
+                    nir::surface_fmt::fmt_term(&identity.signature, &names),
                 ));
             }
             let domains = self
@@ -1546,7 +1642,12 @@ impl Builder<'_, '_> {
         // own their complete expansion preflight inside declaration substitution.
         let mut function = if let Some(staged) = self.staged_functions.get(&function_key) {
             nir::copy_budget::charge_function_substitution(staged, &[], &[], &mut self.fuel)
-                .map_err(|reason| format!("dispatch template copy budget exhausted: {reason:?}"))?;
+                .map_err(|reason| {
+                    format!(
+                        "dispatch template copy budget exhausted: {}",
+                        fmt_copy_budget(reason)
+                    )
+                })?;
             staged.clone()
         } else {
             if f.phase == n::FunctionPhase::Runtime
@@ -1590,8 +1691,10 @@ impl Builder<'_, '_> {
                 self.prove_requirement(requirement)?,
                 crate::ptc::Outcome::Entailed(_)
             ) {
+                let names = PackageSurfaceNames(self.package);
                 return Err(format!(
-                    "IIR function type requirement is not established: {requirement}"
+                    "IIR function type requirement is not established: {}",
+                    nir::surface_fmt::fmt_predicate(requirement, &names)
                 ));
             }
         }
@@ -1747,7 +1850,13 @@ impl Builder<'_, '_> {
             .statics
             .iter()
             .find(|entry| entry.declaration == declaration)
-            .ok_or_else(|| format!("missing static declaration {declaration}"))?;
+            .ok_or_else(|| {
+                let names = PackageSurfaceNames(self.package);
+                format!(
+                    "missing static declaration {}",
+                    nir::surface_fmt::fmt_decl(declaration, &names)
+                )
+            })?;
         self.fuel = self
             .fuel
             .checked_sub(static_def.name.len().saturating_add(1))
@@ -1762,16 +1871,20 @@ impl Builder<'_, '_> {
         let initializer = if let Some(init) = &static_def.initializer {
             let mut remaining = u64::try_from(self.fuel).unwrap_or(u64::MAX);
             nir::copy_budget::charge_expression(init, &mut remaining).map_err(|reason| {
-                format!("static initializer copy budget exhausted: {reason:?}")
+                format!(
+                    "static initializer copy budget exhausted: {}",
+                    fmt_copy_budget(reason)
+                )
             })?;
             self.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
             let mut init = init.clone();
             self.normalize_owned_expression(declaration.package, &mut init)?;
             if self.instances.is_some() {
                 if !nir::free_bindings::collect(&init, &mut self.fuel)?.is_empty() {
+                    let names = PackageSurfaceNames(self.package);
                     return Err(format!(
                         "static initializer for {} cannot depend on local bindings",
-                        static_def.declaration
+                        nir::surface_fmt::fmt_decl(static_def.declaration, &names)
                     ));
                 }
                 nir::error_results::specialize::anchor_completed_projections(
@@ -2223,7 +2336,11 @@ impl Builder<'_, '_> {
                     self.queue.push_back(Task::Type(ty.clone()));
                 }
             }
-            n::TypePredicate::Kind(ty, _) | n::TypePredicate::NotSized(ty) => {
+            n::TypePredicate::Kind(ty, _)
+            | n::TypePredicate::NotSized(ty)
+            | n::TypePredicate::InUniverse(ty, _)
+            | n::TypePredicate::Qualified(ty, _)
+            | n::TypePredicate::HasSlot { subject: ty, .. } => {
                 crate::associated::charge_projection_copy(ty, &mut self.fuel)?;
                 self.queue.push_back(Task::Type(ty.clone()));
             }
@@ -2232,6 +2349,44 @@ impl Builder<'_, '_> {
                 crate::associated::charge_projection_copy(field, &mut self.fuel)?;
                 self.queue.push_back(Task::Type(subject.clone()));
                 self.queue.push_back(Task::Type(field.clone()));
+            }
+            n::TypePredicate::Matches {
+                subject, pattern, ..
+            } => {
+                crate::associated::charge_projection_copy(subject, &mut self.fuel)?;
+                self.queue.push_back(Task::Type(subject.clone()));
+                let mut stack = vec![pattern];
+                while let Some(pat) = stack.pop() {
+                    self.tick(depth + 1)?;
+                    match pat {
+                        nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => {}
+                        nir::MatchPattern::Exact(term) => {
+                            crate::associated::charge_projection_copy(term, &mut self.fuel)?;
+                            self.queue.push_back(Task::Type(term.clone()));
+                        }
+                        nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                            stack.extend(items);
+                        }
+                    }
+                }
+            }
+            n::TypePredicate::Compatible { left, right, .. }
+            | n::TypePredicate::Subtype {
+                sub: left,
+                sup: right,
+            }
+            | n::TypePredicate::BvUnsignedLe { left, right, .. }
+            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+                for ty in [left, right] {
+                    crate::associated::charge_projection_copy(ty, &mut self.fuel)?;
+                    self.queue.push_back(Task::Type(ty.clone()));
+                }
+            }
+            n::TypePredicate::PredicateCall { arguments, .. } => {
+                for arg in arguments {
+                    crate::associated::charge_projection_copy(arg, &mut self.fuel)?;
+                    self.queue.push_back(Task::Type(arg.clone()));
+                }
             }
             n::TypePredicate::Not(inner) => self.predicate_dependencies(inner, depth + 1)?,
             n::TypePredicate::And(items) | n::TypePredicate::Or(items) => {
@@ -2294,8 +2449,10 @@ impl Builder<'_, '_> {
             self.prove_requirement(&requirement)?,
             crate::ptc::Outcome::Entailed(_)
         ) {
+            let names = PackageSurfaceNames(self.package);
             return Err(format!(
-                "IIR type formation requirement is not established: {requirement}"
+                "IIR type formation requirement is not established: {}",
+                nir::surface_fmt::fmt_predicate(&requirement, &names)
             ));
         }
         Ok(())
@@ -3347,8 +3504,10 @@ impl Builder<'_, '_> {
                 self.prove_requirement(&requirement)?,
                 crate::ptc::Outcome::Entailed(_)
             ) {
+                let names = PackageSurfaceNames(self.package);
                 return Err(format!(
-                    "{category} function type requirement is not established: {requirement}"
+                    "{category} function type requirement is not established: {}",
+                    nir::surface_fmt::fmt_predicate(&requirement, &names)
                 ));
             }
         }
@@ -4094,6 +4253,77 @@ impl Builder<'_, '_> {
                     field.clone()
                 },
             },
+            P::InUniverse(ty, universe) => P::InUniverse(self.normalized_type(ty)?, *universe),
+            P::Qualified(ty, qualifier) => P::Qualified(self.normalized_type(ty)?, *qualifier),
+            P::HasSlot { subject, slot } => P::HasSlot {
+                subject: self.normalized_type(subject)?,
+                slot: slot.clone(),
+            },
+            P::Matches {
+                domain,
+                subject,
+                pattern,
+            } => P::Matches {
+                domain: *domain,
+                subject: if subject.sort() == nir::Sort::Type {
+                    self.normalized_type(subject)?
+                } else {
+                    subject.clone()
+                },
+                pattern: self.normalized_match_pattern(pattern, depth + 1)?,
+            },
+            P::Compatible {
+                domain,
+                left,
+                right,
+            } => P::Compatible {
+                domain: *domain,
+                left: if left.sort() == nir::Sort::Type {
+                    self.normalized_type(left)?
+                } else {
+                    left.clone()
+                },
+                right: if right.sort() == nir::Sort::Type {
+                    self.normalized_type(right)?
+                } else {
+                    right.clone()
+                },
+            },
+            P::Subtype { sub, sup } => P::Subtype {
+                sub: self.normalized_type(sub)?,
+                sup: self.normalized_type(sup)?,
+            },
+            P::BvUnsignedLe { left, right, width } => P::BvUnsignedLe {
+                left: left.clone(),
+                right: right.clone(),
+                width: *width,
+            },
+            P::BvSignedLe { left, right, width } => P::BvSignedLe {
+                left: left.clone(),
+                right: right.clone(),
+                width: *width,
+            },
+            P::PredicateCall {
+                definition,
+                arguments,
+            } => {
+                if arguments.len() > self.fuel {
+                    return Err("IIR predicate normalization budget exhausted".into());
+                }
+                P::PredicateCall {
+                    definition: *definition,
+                    arguments: arguments
+                        .iter()
+                        .map(|arg| {
+                            if arg.sort() == nir::Sort::Type {
+                                self.normalized_type(arg)
+                            } else {
+                                Ok(arg.clone())
+                            }
+                        })
+                        .collect::<Result<_, _>>()?,
+                }
+            }
             P::Not(inner) => P::Not(Box::new(self.normalized_predicate(inner, depth + 1)?)),
             P::And(items) | P::Or(items) => {
                 if items.len() > self.fuel {
@@ -4108,6 +4338,47 @@ impl Builder<'_, '_> {
                 } else {
                     P::Or(items)
                 }
+            }
+        })
+    }
+
+    fn normalized_match_pattern(
+        &mut self,
+        pattern: &nir::MatchPattern,
+        depth: usize,
+    ) -> Result<nir::MatchPattern, String> {
+        self.tick(depth)?;
+        Ok(match pattern {
+            nir::MatchPattern::Wild => nir::MatchPattern::Wild,
+            nir::MatchPattern::Head(head) => nir::MatchPattern::Head(*head),
+            nir::MatchPattern::Exact(term) => {
+                nir::MatchPattern::Exact(if term.sort() == nir::Sort::Type {
+                    self.normalized_type(term)?
+                } else {
+                    term.clone()
+                })
+            }
+            nir::MatchPattern::Tuple(items) => {
+                if items.len() > self.fuel {
+                    return Err("IIR predicate normalization budget exhausted".into());
+                }
+                nir::MatchPattern::Tuple(
+                    items
+                        .iter()
+                        .map(|item| self.normalized_match_pattern(item, depth + 1))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            nir::MatchPattern::Or(items) => {
+                if items.len() > self.fuel {
+                    return Err("IIR predicate normalization budget exhausted".into());
+                }
+                nir::MatchPattern::Or(
+                    items
+                        .iter()
+                        .map(|item| self.normalized_match_pattern(item, depth + 1))
+                        .collect::<Result<_, _>>()?,
+                )
             }
         })
     }
@@ -4155,8 +4426,10 @@ impl Builder<'_, '_> {
         if self.admit_nominal_index(input)? || input.is_structural_index_value() {
             return Ok(input.clone());
         }
+        let names = PackageSurfaceNames(self.package);
         Err(format!(
-            "interface value input normalization requires domain evidence: {input}"
+            "interface value input normalization requires domain evidence: {}",
+            nir::surface_fmt::fmt_term(input, &names)
         ))
     }
 
@@ -4566,8 +4839,12 @@ impl Builder<'_, '_> {
                             .fields
                             .iter()
                             .map(|(_, field)| {
-                                nir::copy_budget::clone_term(field, &mut self.fuel)
-                                    .map_err(|e| format!("nominal dependency copy budget: {e:?}"))
+                                nir::copy_budget::clone_term(field, &mut self.fuel).map_err(|e| {
+                                    format!(
+                                        "nominal dependency copy budget: {}",
+                                        fmt_copy_budget(e)
+                                    )
+                                })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         if definition.packed == nir::program::PackedMode::Bit {
@@ -4642,8 +4919,12 @@ impl Builder<'_, '_> {
                             .iter()
                             .flat_map(|variant| &variant.fields)
                             .map(|field| {
-                                nir::copy_budget::clone_term(field, &mut self.fuel)
-                                    .map_err(|e| format!("nominal dependency copy budget: {e:?}"))
+                                nir::copy_budget::clone_term(field, &mut self.fuel).map_err(|e| {
+                                    format!(
+                                        "nominal dependency copy budget: {}",
+                                        fmt_copy_budget(e)
+                                    )
+                                })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         self.nominals.push(iir::NominalInstance {
@@ -4702,7 +4983,9 @@ impl Builder<'_, '_> {
                             &definition.representation,
                             &mut self.fuel,
                         )
-                        .map_err(|e| format!("nominal dependency copy budget: {e:?}"))?;
+                        .map_err(|e| {
+                            format!("nominal dependency copy budget: {}", fmt_copy_budget(e))
+                        })?;
                         self.nominals.push(iir::NominalInstance {
                             ty: ty.clone(),
                             definition: iir::NominalDefinition::Newtype(definition),
@@ -4753,8 +5036,9 @@ impl Builder<'_, '_> {
                         .parameters
                         .iter()
                         .map(|p| {
-                            nir::copy_budget::clone_term(&p.ty, &mut self.fuel)
-                                .map_err(|e| format!("normal-form domain copy budget: {e:?}"))
+                            nir::copy_budget::clone_term(&p.ty, &mut self.fuel).map_err(|e| {
+                                format!("normal-form domain copy budget: {}", fmt_copy_budget(e))
+                            })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let substitution = nir::DeclarationSubstitution::bounded(
@@ -5019,6 +5303,7 @@ impl Builder<'_, '_> {
                 | K::TextQuery { subject: value, .. }
                 | K::IntegerRepresentation(value)
                 | K::TryIntegerConvert(value)
+                | K::PrimitiveConvert(value)
                 | K::ComptimeIntegerConvert(value)
                 | K::SymbolName(value)
                 | K::EnumName(value)
@@ -5037,6 +5322,11 @@ impl Builder<'_, '_> {
                 | K::ComptimeEnumVariantFieldValues(value)
                 | K::Not(value)
                 | K::Loop { body: value, .. } => pending.push((value, depth + 1)),
+                K::PublishLocalDef { captures, .. } => {
+                    for (_, value) in captures.iter().rev() {
+                        pending.push((value, depth + 1));
+                    }
+                }
                 K::WritePointer {
                     pointer: a,
                     value: b,
@@ -5273,8 +5563,9 @@ impl Builder<'_, '_> {
                         let identity = inputs.observed_argument(slot).ok_or(
                             "dynamic trait dispatch requires known Self and interface inputs",
                         )?;
-                        nir::copy_budget::clone_term(identity, &mut self.fuel)
-                            .map_err(|reason| format!("method input copy budget: {reason:?}"))
+                        nir::copy_budget::clone_term(identity, &mut self.fuel).map_err(|reason| {
+                            format!("method input copy budget: {}", fmt_copy_budget(reason))
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let interface_id = interface.declaration;
@@ -5653,6 +5944,7 @@ impl Builder<'_, '_> {
             | K::TextQuery { subject: value, .. }
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)
@@ -5671,6 +5963,11 @@ impl Builder<'_, '_> {
             | K::ComptimeEnumVariantFieldValues(value)
             | K::Not(value)
             | K::Loop { body: value, .. } => self.expr(value, depth + 1, comptime)?,
+            K::PublishLocalDef { captures, .. } => {
+                for (_, value) in captures {
+                    self.expr(value, depth + 1, comptime)?;
+                }
+            }
             K::BitWindow { value, start, end }
             | K::EnumVariantFieldPtr {
                 pointer: value,
@@ -6088,9 +6385,11 @@ fn validate_materialized_bit_packed_struct(
                             .get(field_index)
                             .map(|(n, _)| n.as_str())
                             .unwrap_or("<field>");
+                        let names = PackageSurfaceNames(package);
                         return Err(format!(
-                            "attrs.packed.bit struct `{}` field `{name}` of type `{ty}` is not allowed: {reason}",
-                            definition.name
+                            "attrs.packed.bit struct `{}` field `{name}` of type `{}` is not allowed: {reason}",
+                            definition.name,
+                            nir::surface_fmt::fmt_term(&ty, &names),
                         ));
                     }
                     Err(err) => {
@@ -6113,9 +6412,11 @@ fn validate_materialized_bit_packed_struct(
                 .get(field_index)
                 .map(|(n, _)| n.as_str())
                 .unwrap_or("<field>");
+            let names = PackageSurfaceNames(package);
             Err(format!(
-                "attrs.packed.bit struct `{}` field `{name}` of type `{ty}` is not allowed: {reason}",
-                definition.name
+                "attrs.packed.bit struct `{}` field `{name}` of type `{}` is not allowed: {reason}",
+                definition.name,
+                nir::surface_fmt::fmt_term(&ty, &names),
             ))
         }
         Err(err) => Err(format!(
@@ -6187,9 +6488,11 @@ fn validate_materialized_bit_convert_safety(
                             })?;
                         if inner.ty != Term::Primitive(nir::Primitive::BitVec(total_bits as usize))
                         {
+                            let names = PackageSurfaceNames(package);
                             return Err(format!(
                                 "BitVec conversion to attrs.packed.bit struct `{}` expects BitVec<{total_bits}>, found {}",
-                                def.name, inner.ty
+                                def.name,
+                                nir::surface_fmt::fmt_term(&inner.ty, &names),
                             ));
                         }
                         if restricted && !unsafe_permitted {

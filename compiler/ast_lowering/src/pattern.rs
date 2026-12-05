@@ -785,7 +785,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
 
             other => {
-                self.emit_invalid_pattern(&format!("{:?}", other), span);
+                self.emit_invalid_pattern(
+                    &format!(
+                        "{} is not valid in a pattern",
+                        crate::error::describe_node_kind(other)
+                    ),
+                    span,
+                );
                 self.make_error_pattern(span)
             }
         }

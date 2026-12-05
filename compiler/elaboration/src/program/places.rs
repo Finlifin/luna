@@ -905,12 +905,14 @@ impl Checker<'_, '_> {
             if self.query_single_trait_candidate(&subject, &index_iface, "Index", expr.span)? {
                 let (selected_iface, method_name) = if mutable {
                     let Some(index_mut_id) = self.protocols.index_mut else {
+                        let subj = self.fmt_term(&subject);
                         return Err(error(
                             expr.span,
                             format!(
-                                "`{subject}` implements `Index`, but mutable indexing requires a bound `IndexMut` protocol"
+                                "`{subj}` implements `Index`, but mutable indexing requires a bound `IndexMut` protocol"
                             ),
-                        ));
+                        )
+                        .with_code(codes::OPERATOR));
                     };
                     let index_mut_iface = n::InterfaceInstance {
                         declaration: index_mut_id,
@@ -922,12 +924,14 @@ impl Checker<'_, '_> {
                         "IndexMut",
                         expr.span,
                     )? {
+                        let subj = self.fmt_term(&subject);
                         return Err(error(
                             expr.span,
                             format!(
-                                "`{subject}` implements `Index` but not `IndexMut`; cannot mutably index"
+                                "`{subj}` implements `Index` but not `IndexMut`; cannot mutably index"
                             ),
-                        ));
+                        )
+                        .with_code(codes::TRAIT_BOUND_UNSATISFIED));
                     }
                     (index_mut_iface, "index_mut")
                 } else {
@@ -941,10 +945,12 @@ impl Checker<'_, '_> {
                         expr.span,
                     )?
                     .ok_or_else(|| {
+                        let subj = self.fmt_term(&subject);
                         error(
                             expr.span,
-                            format!("`{method_name}` method on `{subject}` did not resolve"),
+                            format!("`{method_name}` method on `{subj}` did not resolve"),
                         )
+                        .with_code(codes::METHOD_RESOLUTION)
                     })?;
                 let call = self.finish_call(
                     expr,
@@ -1032,10 +1038,12 @@ impl Checker<'_, '_> {
                 receiver_ptr = self.emit_deref_call(expr, receiver_ptr, &step)?;
                 continue;
             }
+            let cand = self.fmt_term(&candidate);
             return Err(error(
                 expr.span,
-                format!("type `{candidate}` does not implement `Index` or `SpaceApply`"),
-            ));
+                format!("type `{cand}` does not implement `Index` or `SpaceApply`"),
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED));
         };
         let collect_to_member = self
             .checked_traits
@@ -1047,10 +1055,12 @@ impl Checker<'_, '_> {
                     .find(|member| member.name == "CollectTo")
             })
             .ok_or_else(|| {
+                let subj = self.fmt_term(&subject);
                 error(
                     expr.span,
-                    format!("`{subject}` SpaceApply implementation lacks CollectTo"),
+                    format!("`{subj}` `SpaceApply` implementation lacks `CollectTo`"),
                 )
+                .with_code(codes::METHOD_RESOLUTION)
             })?
             .declaration;
         let collect_to_assoc = Term::AssociatedType {
@@ -1224,10 +1234,12 @@ impl Checker<'_, '_> {
                 expr.span,
             )?
             .ok_or_else(|| {
+                let subj = self.fmt_term(&subject);
                 error(
                     expr.span,
-                    format!("`space_apply` method on `{subject}` did not resolve"),
+                    format!("`space_apply` method on `{subj}` did not resolve"),
                 )
+                .with_code(codes::METHOD_RESOLUTION)
             })?;
         let call = self.finish_call(
             expr,
@@ -1676,13 +1688,15 @@ impl Checker<'_, '_> {
                         expression.span,
                     )?
                     .ok_or_else(|| {
+                        let ty = self.fmt_term(&pointee_ty);
                         error(
                             expression.span,
                             format!(
-                                "`{}` method on `{pointee_ty}` did not resolve",
+                                "`{}` method on `{ty}` did not resolve",
                                 compound_op.method()
                             ),
                         )
+                        .with_code(codes::METHOD_RESOLUTION)
                     })?;
                 return self.finish_call(
                     expression,
@@ -1700,23 +1714,27 @@ impl Checker<'_, '_> {
             self.type_copy_status(&pointee_ty, target.span)?,
             super::receiver_adaptation::CopyStatus::NotCopy
         ) {
+            let ty = self.fmt_term(&pointee_ty);
             return Err(error(
                 expression.span,
                 format!(
-                    "`{pointee_ty}` does not implement `{}` or `Copy` for compound assignment",
+                    "`{ty}` does not implement `{}` or `Copy` for compound assignment",
                     compound_op.method()
                 ),
-            ));
+            )
+            .with_code(codes::OPERATOR));
         }
         let bin_op = compound_op.binary_operator();
         let Some(bin_proto) = self.protocols.arithmetic[bin_op as usize] else {
+            let ty = self.fmt_term(&pointee_ty);
             return Err(error(
                 expression.span,
                 format!(
-                    "`{pointee_ty}` does not implement `{}` and no binary fallback protocol is bound",
+                    "`{ty}` does not implement `{}` and no binary fallback protocol is bound",
                     compound_op.method()
                 ),
-            ));
+            )
+            .with_code(codes::OPERATOR));
         };
         let bin_iface = n::InterfaceInstance {
             declaration: bin_proto,
@@ -1728,14 +1746,16 @@ impl Checker<'_, '_> {
             bin_op.method(),
             expression.span,
         )? {
+            let ty = self.fmt_term(&pointee_ty);
             return Err(error(
                 expression.span,
                 format!(
-                    "no `{}` or `{}` implementation applies for `{pointee_ty}`",
+                    "no `{}` or `{}` implementation applies for `{ty}`",
                     compound_op.method(),
                     bin_op.method()
                 ),
-            ));
+            )
+            .with_code(codes::OPERATOR));
         }
         if let K::AddressOf(inner) = &pointer.kind
             && let K::Local(binding) = inner.kind
@@ -1897,13 +1917,15 @@ impl Checker<'_, '_> {
                         expression.span,
                     )?
                     .ok_or_else(|| {
+                        let ty = self.fmt_term(&target_ty);
                         error(
                             expression.span,
                             format!(
-                                "`{}` method on `{target_ty}` did not resolve",
+                                "`{}` method on `{ty}` did not resolve",
                                 compound_op.method()
                             ),
                         )
+                        .with_code(codes::METHOD_RESOLUTION)
                     })?;
                 return self.finish_call(
                     expression,
@@ -1920,23 +1942,27 @@ impl Checker<'_, '_> {
             self.type_copy_status(&target_ty, target.span)?,
             super::receiver_adaptation::CopyStatus::NotCopy
         ) {
+            let ty = self.fmt_term(&target_ty);
             return Err(error(
                 expression.span,
                 format!(
-                    "`{target_ty}` does not implement comptime `{}` or `Copy` for compound assignment",
+                    "`{ty}` does not implement comptime `{}` or `Copy` for compound assignment",
                     compound_op.method()
                 ),
-            ));
+            )
+            .with_code(codes::OPERATOR));
         }
         let bin_op = compound_op.binary_operator();
         let Some(bin_proto) = self.protocols.arithmetic[bin_op as usize] else {
+            let ty = self.fmt_term(&target_ty);
             return Err(error(
                 expression.span,
                 format!(
-                    "`{target_ty}` does not implement comptime `{}` and no binary fallback protocol is bound",
+                    "`{ty}` does not implement comptime `{}` and no binary fallback protocol is bound",
                     compound_op.method()
                 ),
-            ));
+            )
+            .with_code(codes::OPERATOR));
         };
         let bin_iface = n::InterfaceInstance {
             declaration: bin_proto,
@@ -1948,14 +1974,16 @@ impl Checker<'_, '_> {
             bin_op.method(),
             expression.span,
         )? {
+            let ty = self.fmt_term(&target_ty);
             return Err(error(
                 expression.span,
                 format!(
-                    "no `{}` or `{}` implementation applies for `{target_ty}`",
+                    "no `{}` or `{}` implementation applies for `{ty}`",
                     compound_op.method(),
                     bin_op.method()
                 ),
-            ));
+            )
+            .with_code(codes::OPERATOR));
         }
         let binary = Expr {
             kind: H::Binary(

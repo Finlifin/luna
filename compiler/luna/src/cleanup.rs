@@ -283,7 +283,7 @@ fn trait_has_self_return(
         {
             let mut ids = std::collections::BTreeSet::new();
             nir::type_computations::rigid_declarations_bounded(result, fuel, &mut ids)
-                .map_err(|e| format!("dyn trait self-return inspection failed: {e:?}"))?;
+                .map_err(|e| format!("dyn trait self-return inspection failed: {e}"))?;
             if ids.contains(&contract.self_parameter) {
                 return Ok(true);
             }
@@ -1861,7 +1861,17 @@ fn prepare_source_impl(
                             {
                                 continue;
                             }
-                            return Err(format!("temporary/prepared ownership needs runtime cleanup storage mapping: {other:?}"));
+                            let kind_desc = match &other {
+                                CleanupAction::Temporary { temporary, .. } => format!(
+                                    "temporary at {}..{}",
+                                    temporary.source.start, temporary.source.end
+                                ),
+                                CleanupAction::Prepared { .. } => "prepared value".to_string(),
+                                _ => "nested cleanup wrapper".to_string(),
+                            };
+                            return Err(format!(
+                                "temporary/prepared ownership needs runtime cleanup storage mapping ({kind_desc})"
+                            ));
                         }
                     };
                         if hooks

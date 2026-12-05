@@ -278,6 +278,7 @@ pub(super) fn check(
             | K::TextQuery { subject: _, .. }
             | K::IntegerRepresentation(_)
             | K::TryIntegerConvert(_)
+            | K::PrimitiveConvert(_)
             | K::ComptimeIntegerConvert(_)
             | K::SymbolName(_)
             | K::EnumName(_)

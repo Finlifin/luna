@@ -26,17 +26,27 @@ impl OptimizationLevel {
 }
 
 /// Controls debug-only `assumes` emission during native LLVM lowering.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct HostEmitOptions {
     pub optimization: OptimizationLevel,
     pub build_modes: std::collections::BTreeMap<u64, String>,
+    pub source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
 }
+
+impl PartialEq for HostEmitOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.optimization == other.optimization && self.build_modes == other.build_modes
+    }
+}
+
+impl Eq for HostEmitOptions {}
 
 impl HostEmitOptions {
     pub fn from_optimization(optimization: OptimizationLevel) -> Self {
         Self {
             optimization,
             build_modes: Default::default(),
+            source_locator: None,
         }
     }
 
@@ -47,7 +57,16 @@ impl HostEmitOptions {
         Self {
             optimization: toolchain.optimization,
             build_modes: build_modes.clone(),
+            source_locator: None,
         }
+    }
+
+    pub fn with_source_locator(
+        mut self,
+        source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
+    ) -> Self {
+        self.source_locator = source_locator;
+        self
     }
 
     /// Resolve whether `assumes` runtime checks are emitted for `package_identity`:

@@ -809,6 +809,54 @@ impl<T: Borrow<Term>> AdmittedArguments<'_, T> {
                 subject: self.instantiate(subject, fuel)?,
                 field: self.instantiate(field, fuel)?,
             },
+            P::InUniverse(ty, universe) => P::InUniverse(self.instantiate(ty, fuel)?, *universe),
+            P::Qualified(ty, qualifier) => P::Qualified(self.instantiate(ty, fuel)?, *qualifier),
+            P::HasSlot { subject, slot } => P::HasSlot {
+                subject: self.instantiate(subject, fuel)?,
+                slot: slot.clone(),
+            },
+            P::Matches {
+                domain,
+                subject,
+                pattern,
+            } => P::Matches {
+                domain: *domain,
+                subject: self.instantiate(subject, fuel)?,
+                pattern: self.match_pattern(pattern, fuel, depth + 1)?,
+            },
+            P::Compatible {
+                domain,
+                left,
+                right,
+            } => P::Compatible {
+                domain: *domain,
+                left: self.instantiate(left, fuel)?,
+                right: self.instantiate(right, fuel)?,
+            },
+            P::Subtype { sub, sup } => P::Subtype {
+                sub: self.instantiate(sub, fuel)?,
+                sup: self.instantiate(sup, fuel)?,
+            },
+            P::BvUnsignedLe { left, right, width } => P::BvUnsignedLe {
+                left: self.instantiate(left, fuel)?,
+                right: self.instantiate(right, fuel)?,
+                width: *width,
+            },
+            P::BvSignedLe { left, right, width } => P::BvSignedLe {
+                left: self.instantiate(left, fuel)?,
+                right: self.instantiate(right, fuel)?,
+                width: *width,
+            },
+            P::PredicateCall {
+                definition,
+                arguments,
+            } => P::PredicateCall {
+                definition: *definition,
+                arguments: arguments
+                    .iter()
+                    .map(|arg| self.instantiate(arg, fuel))
+                    .collect::<Result<_, _>>()?,
+            },
             P::Not(inner) => P::Not(Box::new(self.predicate(inner, fuel, depth + 1)?)),
             P::And(parts) | P::Or(parts) => {
                 let parts = parts
@@ -821,6 +869,37 @@ impl<T: Borrow<Term>> AdmittedArguments<'_, T> {
                     P::Or(parts)
                 }
             }
+        })
+    }
+
+    fn match_pattern(
+        &self,
+        pattern: &crate::MatchPattern,
+        fuel: &mut usize,
+        depth: usize,
+    ) -> Result<crate::MatchPattern, crate::type_computations::Error> {
+        use crate::MatchPattern as MP;
+        use crate::type_computations::Error;
+        if depth >= 128 {
+            return Err(Error::Budget);
+        }
+        *fuel = fuel.checked_sub(1).ok_or(Error::Budget)?;
+        Ok(match pattern {
+            MP::Wild => MP::Wild,
+            MP::Exact(term) => MP::Exact(self.instantiate(term, fuel)?),
+            MP::Head(declaration) => MP::Head(*declaration),
+            MP::Tuple(elements) => MP::Tuple(
+                elements
+                    .iter()
+                    .map(|elem| self.match_pattern(elem, fuel, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            ),
+            MP::Or(alternatives) => MP::Or(
+                alternatives
+                    .iter()
+                    .map(|alt| self.match_pattern(alt, fuel, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            ),
         })
     }
 }

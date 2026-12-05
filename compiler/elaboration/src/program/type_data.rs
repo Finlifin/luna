@@ -369,6 +369,9 @@ impl Checker<'_, '_> {
         expr: &Expr<'_>,
         owner: OwnerId,
     ) -> Result<CompletedType, Error> {
+        if let Some(ty) = self.local_def_template_type(owner).cloned() {
+            return Ok(CompletedType::Identity(ty));
+        }
         match self.package.item(owner).map(|item| &item.kind) {
             Some(ItemKind::Associated(_)) => {
                 let value = self.lexical_associated_value(owner, expr.span)?;

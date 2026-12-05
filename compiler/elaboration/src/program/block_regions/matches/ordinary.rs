@@ -13,7 +13,7 @@ pub(super) struct Ordinary {
     pub(super) selector_exit: bool,
     subject: Option<Term>,
     pub(super) behavior_pattern: bool,
-    staged_match: bool,
+    pub(super) staged_match: bool,
     result: Term,
     selected: Option<usize>,
     bindings: Vec<n::Expr>,

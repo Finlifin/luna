@@ -25,6 +25,8 @@ fn main() -> ExitCode {
         return anar::cli::run(sub_args);
     }
 
+    luna::diagnostic_render::reset_emitted_diagnostic();
+
     let result = match command {
         Command::Fmt(_) | Command::Lsp(_) => unreachable!(),
         Command::PackageStream { capacity } => {
@@ -63,7 +65,8 @@ fn main() -> ExitCode {
             let emit_options = luna::host::HostEmitOptions::from_toolchain_and_modes(
                 &toolchain,
                 &bindings.build_modes,
-            );
+            )
+            .with_source_locator(bindings.source_locator.clone());
             let ir = if discard_result {
                 luna::host::llvm_ir_discarding_result_with_options(
                     &package,
@@ -357,7 +360,9 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            report_error(&message);
+            if !luna::diagnostic_render::has_emitted_diagnostic() {
+                report_error(&message);
+            }
             ExitCode::FAILURE
         }
     }

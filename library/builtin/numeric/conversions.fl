@@ -5,13 +5,97 @@ use protocols.conversion.{ConversionErr, From, TryFrom}
 -- Explicit infallible widening and checked machine-integer conversions.
 impl From<bool> for u8 {
     fn from(source: bool) -> Self {
-        if source { 1 } else { 0 }
+        source.as(Self)
+    }
+}
+
+impl From<bool> for u16 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for u32 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for u64 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for u128 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for usize {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for i8 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for i16 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for i32 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for i64 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for i128 {
+    fn from(source: bool) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bool> for isize {
+    fn from(source: bool) -> Self {
+        source.as(Self)
     }
 }
 
 impl From<char> for u32 {
     fn from(source: char) -> Self {
-        source'bitvec.as(u32)
+        source.as(Self)
+    }
+}
+
+impl From<char> for u64 {
+    fn from(source: char) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<char> for u128 {
+    fn from(source: char) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<char> for usize {
+    fn from(source: char) -> Self {
+        source.as(Self)
     }
 }
 
@@ -138,10 +222,7 @@ impl TryFrom<isize> for u8 {
 
 impl From<u8> for u16 {
     fn from(source: u8) -> Self {
-        try_u8_to_u16(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -257,19 +338,13 @@ impl TryFrom<isize> for u16 {
 
 impl From<u8> for u32 {
     fn from(source: u8) -> Self {
-        try_u8_to_u32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u16> for u32 {
     fn from(source: u16) -> Self {
-        try_u16_to_u32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -374,28 +449,19 @@ impl TryFrom<isize> for u32 {
 
 impl From<u8> for u64 {
     fn from(source: u8) -> Self {
-        try_u8_to_u64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u16> for u64 {
     fn from(source: u16) -> Self {
-        try_u16_to_u64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u32> for u64 {
     fn from(source: u32) -> Self {
-        try_u32_to_u64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -489,37 +555,25 @@ impl TryFrom<isize> for u64 {
 
 impl From<u8> for u128 {
     fn from(source: u8) -> Self {
-        try_u8_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u16> for u128 {
     fn from(source: u16) -> Self {
-        try_u16_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u32> for u128 {
     fn from(source: u32) -> Self {
-        try_u32_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u64> for u128 {
     fn from(source: u64) -> Self {
-        try_u64_to_u128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -600,36 +654,21 @@ impl TryFrom<isize> for u128 {
     }
 }
 
-impl TryFrom<u8> for usize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: u8) -> !ConversionErr Self {
-        try_u8_to_usize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+impl From<u8> for usize {
+    fn from(source: u8) -> Self {
+        source.as(Self)
     }
 }
 
-impl TryFrom<u16> for usize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: u16) -> !ConversionErr Self {
-        try_u16_to_usize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+impl From<u16> for usize {
+    fn from(source: u16) -> Self {
+        source.as(Self)
     }
 }
 
-impl TryFrom<u32> for usize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: u32) -> !ConversionErr Self {
-        try_u32_to_usize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+impl From<u32> for usize {
+    fn from(source: u32) -> Self {
+        source.as(Self)
     }
 }
 
@@ -844,10 +883,7 @@ impl TryFrom<isize> for i8 {
 
 impl From<u8> for i16 {
     fn from(source: u8) -> Self {
-        try_u8_to_i16(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -908,10 +944,7 @@ impl TryFrom<usize> for i16 {
 
 impl From<i8> for i16 {
     fn from(source: i8) -> Self {
-        try_i8_to_i16(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -961,19 +994,13 @@ impl TryFrom<isize> for i16 {
 
 impl From<u8> for i32 {
     fn from(source: u8) -> Self {
-        try_u8_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u16> for i32 {
     fn from(source: u16) -> Self {
-        try_u16_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1023,19 +1050,13 @@ impl TryFrom<usize> for i32 {
 
 impl From<i8> for i32 {
     fn from(source: i8) -> Self {
-        try_i8_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<i16> for i32 {
     fn from(source: i16) -> Self {
-        try_i16_to_i32(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1074,28 +1095,19 @@ impl TryFrom<isize> for i32 {
 
 impl From<u8> for i64 {
     fn from(source: u8) -> Self {
-        try_u8_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u16> for i64 {
     fn from(source: u16) -> Self {
-        try_u16_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u32> for i64 {
     fn from(source: u32) -> Self {
-        try_u32_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1134,28 +1146,19 @@ impl TryFrom<usize> for i64 {
 
 impl From<i8> for i64 {
     fn from(source: i8) -> Self {
-        try_i8_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<i16> for i64 {
     fn from(source: i16) -> Self {
-        try_i16_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<i32> for i64 {
     fn from(source: i32) -> Self {
-        try_i32_to_i64(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1183,37 +1186,25 @@ impl TryFrom<isize> for i64 {
 
 impl From<u8> for i128 {
     fn from(source: u8) -> Self {
-        try_u8_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u16> for i128 {
     fn from(source: u16) -> Self {
-        try_u16_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u32> for i128 {
     fn from(source: u32) -> Self {
-        try_u32_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<u64> for i128 {
     fn from(source: u64) -> Self {
-        try_u64_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1241,37 +1232,25 @@ impl TryFrom<usize> for i128 {
 
 impl From<i8> for i128 {
     fn from(source: i8) -> Self {
-        try_i8_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<i16> for i128 {
     fn from(source: i16) -> Self {
-        try_i16_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<i32> for i128 {
     fn from(source: i32) -> Self {
-        try_i32_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
 impl From<i64> for i128 {
     fn from(source: i64) -> Self {
-        try_i64_to_i128(source) match {
-            value? => value,
-            null => 0,
-        }
+        source.as(Self)
     }
 }
 
@@ -1286,25 +1265,15 @@ impl TryFrom<isize> for i128 {
     }
 }
 
-impl TryFrom<u8> for isize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: u8) -> !ConversionErr Self {
-        try_u8_to_isize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+impl From<u8> for isize {
+    fn from(source: u8) -> Self {
+        source.as(Self)
     }
 }
 
-impl TryFrom<u16> for isize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: u16) -> !ConversionErr Self {
-        try_u16_to_isize(source) match {
-            value? => value,
-            null => return error ConversionErr.Overflow,
-        }
+impl From<u16> for isize {
+    fn from(source: u16) -> Self {
+        source.as(Self)
     }
 }
 
@@ -1352,36 +1321,21 @@ impl TryFrom<usize> for isize {
     }
 }
 
-impl TryFrom<i8> for isize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: i8) -> !ConversionErr Self {
-        try_i8_to_isize(source) match {
-            value? => value,
-            null => if source < 0 { return error ConversionErr.Underflow; } else { return error ConversionErr.Overflow; },
-        }
+impl From<i8> for isize {
+    fn from(source: i8) -> Self {
+        source.as(Self)
     }
 }
 
-impl TryFrom<i16> for isize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: i16) -> !ConversionErr Self {
-        try_i16_to_isize(source) match {
-            value? => value,
-            null => if source < 0 { return error ConversionErr.Underflow; } else { return error ConversionErr.Overflow; },
-        }
+impl From<i16> for isize {
+    fn from(source: i16) -> Self {
+        source.as(Self)
     }
 }
 
-impl TryFrom<i32> for isize {
-    assoc Err: Type = ConversionErr;
-
-    fn try_from(source: i32) -> !ConversionErr Self {
-        try_i32_to_isize(source) match {
-            value? => value,
-            null => if source < 0 { return error ConversionErr.Underflow; } else { return error ConversionErr.Overflow; },
-        }
+impl From<i32> for isize {
+    fn from(source: i32) -> Self {
+        source.as(Self)
     }
 }
 
@@ -1407,6 +1361,12 @@ impl TryFrom<i128> for isize {
     }
 }
 
+impl From<u8> for char {
+    fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
 impl TryFrom<u32> for char {
     assoc Err: Type = ConversionErr;
 
@@ -1415,6 +1375,96 @@ impl TryFrom<u32> for char {
             value? => value,
             null => return error ConversionErr.OutOfRange,
         }
+    }
+}
+
+impl From<f16> for f32 {
+    fn from(source: f16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bf16> for f32 {
+    fn from(source: bf16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<u8> for f32 {
+    fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<i8> for f32 {
+    fn from(source: i8) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<u16> for f32 {
+    fn from(source: u16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<i16> for f32 {
+    fn from(source: i16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<f16> for f64 {
+    fn from(source: f16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<bf16> for f64 {
+    fn from(source: bf16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<f32> for f64 {
+    fn from(source: f32) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<u8> for f64 {
+    fn from(source: u8) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<i8> for f64 {
+    fn from(source: i8) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<u16> for f64 {
+    fn from(source: u16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<i16> for f64 {
+    fn from(source: i16) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<u32> for f64 {
+    fn from(source: u32) -> Self {
+        source.as(Self)
+    }
+}
+
+impl From<i32> for f64 {
+    fn from(source: i32) -> Self {
+        source.as(Self)
     }
 }
 impl char {

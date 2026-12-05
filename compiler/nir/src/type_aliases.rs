@@ -140,6 +140,7 @@ pub(crate) fn admit_in(
         enum Work<'a> {
             Term(&'a Term),
             Predicate(&'a TypePredicate),
+            MatchPattern(&'a crate::MatchPattern),
             Capability(&'a TraitRequirement),
         }
         charge(fuel, contract.capabilities.len())?;
@@ -190,13 +191,38 @@ pub(crate) fn admit_in(
                             }
                         }
                     }
-                    TypePredicate::Kind(ty, _) | TypePredicate::NotSized(ty) => {
+                    TypePredicate::Kind(ty, _)
+                    | TypePredicate::NotSized(ty)
+                    | TypePredicate::InUniverse(ty, _)
+                    | TypePredicate::Qualified(ty, _)
+                    | TypePredicate::HasSlot { subject: ty, .. } => {
                         charge(fuel, 1)?;
                         pending.push(Work::Term(ty));
                     }
                     TypePredicate::HasField { subject, field } => {
                         charge(fuel, 2)?;
                         pending.extend([Work::Term(subject), Work::Term(field)]);
+                    }
+                    TypePredicate::Matches {
+                        subject, pattern, ..
+                    } => {
+                        charge(fuel, 2)?;
+                        pending.push(Work::Term(subject));
+                        pending.push(Work::MatchPattern(pattern));
+                    }
+                    TypePredicate::Compatible { left, right, .. }
+                    | TypePredicate::Subtype {
+                        sub: left,
+                        sup: right,
+                    }
+                    | TypePredicate::BvUnsignedLe { left, right, .. }
+                    | TypePredicate::BvSignedLe { left, right, .. } => {
+                        charge(fuel, 2)?;
+                        pending.extend([Work::Term(left), Work::Term(right)]);
+                    }
+                    TypePredicate::PredicateCall { arguments, .. } => {
+                        charge(fuel, arguments.len().saturating_add(1))?;
+                        pending.extend(arguments.iter().map(Work::Term));
                     }
                     TypePredicate::Trait(capability) => {
                         charge(fuel, 1)?;
@@ -209,6 +235,17 @@ pub(crate) fn admit_in(
                     TypePredicate::And(parts) | TypePredicate::Or(parts) => {
                         charge(fuel, parts.len())?;
                         pending.extend(parts.iter().map(Work::Predicate));
+                    }
+                },
+                Work::MatchPattern(pattern) => match pattern {
+                    crate::MatchPattern::Wild | crate::MatchPattern::Head(_) => {}
+                    crate::MatchPattern::Exact(term) => {
+                        charge(fuel, 1)?;
+                        pending.push(Work::Term(term));
+                    }
+                    crate::MatchPattern::Tuple(items) | crate::MatchPattern::Or(items) => {
+                        charge(fuel, items.len())?;
+                        pending.extend(items.iter().map(Work::MatchPattern));
                     }
                 },
             }

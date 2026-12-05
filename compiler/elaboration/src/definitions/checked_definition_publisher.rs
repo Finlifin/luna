@@ -87,6 +87,14 @@ impl<'a> CheckedDefinitionPublisher<'a> {
     pub fn into_definitions(self) -> PublishedDefinitions {
         self.published.into_inner()
     }
+    pub(crate) fn snapshot_published(&self) -> PublishedDefinitions {
+        let published = self.published.borrow();
+        PublishedDefinitions {
+            structs: published.structs.clone(),
+            enums: published.enums.clone(),
+            newtypes: published.newtypes.clone(),
+        }
+    }
     pub(super) fn set_diagnostic(&self, diagnostic: Option<String>) {
         *self.diagnostic.borrow_mut() = diagnostic;
     }

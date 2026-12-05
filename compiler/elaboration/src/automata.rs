@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub(crate) struct ListPatternInfo {
     pub protocol: DeclarationId,
+    pub container_type: Term,
     pub mode: Option<ListObservationMode>,
     pub endless: bool,
     pub by_value: bool,

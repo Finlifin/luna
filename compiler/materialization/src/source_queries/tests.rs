@@ -805,7 +805,7 @@ fn selected_read_retains_its_row_and_premises_across_other_queries() {
     assert!(demand.arguments.is_empty());
     let error = absent.associated(&access, &mut 100_000).unwrap_err();
     assert_eq!(error.source, Some(access.source));
-    assert!(error.to_string().contains(&demand.to_string()));
+    assert!(error.to_string().contains(&demand.member.to_string()));
     assert_eq!(
         error.kind,
         ErrorKind::MissingAssociatedSource(Box::new(demand))

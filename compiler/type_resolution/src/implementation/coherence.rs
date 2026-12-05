@@ -313,10 +313,42 @@ fn separation_goal(
                     terms.push(a);
                     terms.push(b);
                 }
-                TypePredicate::Kind(ty, _) | TypePredicate::NotSized(ty) => terms.push(ty),
+                TypePredicate::Kind(ty, _)
+                | TypePredicate::NotSized(ty)
+                | TypePredicate::InUniverse(ty, _)
+                | TypePredicate::Qualified(ty, _)
+                | TypePredicate::HasSlot { subject: ty, .. } => terms.push(ty),
                 TypePredicate::HasField { subject, field } => {
                     terms.push(subject);
                     terms.push(field);
+                }
+                TypePredicate::Matches {
+                    subject, pattern, ..
+                } => {
+                    terms.push(subject);
+                    let mut stack = vec![pattern];
+                    while let Some(pat) = stack.pop() {
+                        match pat {
+                            nir::MatchPattern::Wild | nir::MatchPattern::Head(_) => {}
+                            nir::MatchPattern::Exact(t) => terms.push(t),
+                            nir::MatchPattern::Tuple(items) | nir::MatchPattern::Or(items) => {
+                                stack.extend(items);
+                            }
+                        }
+                    }
+                }
+                TypePredicate::Compatible { left, right, .. }
+                | TypePredicate::BvUnsignedLe { left, right, .. }
+                | TypePredicate::BvSignedLe { left, right, .. } => {
+                    terms.push(left);
+                    terms.push(right);
+                }
+                TypePredicate::Subtype { sub, sup } => {
+                    terms.push(sub);
+                    terms.push(sup);
+                }
+                TypePredicate::PredicateCall { arguments, .. } => {
+                    terms.extend(arguments);
                 }
                 TypePredicate::IntLe(a, b) => {
                     used.extend(a.variable);

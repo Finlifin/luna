@@ -125,7 +125,13 @@ pub fn llvm_ir_discarding_result_with_options(
         },
     };
     owned.functions.push(wrapper);
-    let prepared =
-        prepare_declaration_with_protocols(&owned, declaration, fuel, protocols.0, protocols.1)?;
+    let prepared = prepare_declaration_with_protocols(
+        &owned,
+        declaration,
+        fuel,
+        protocols.0,
+        protocols.1,
+        emit_options.source_locator.as_deref(),
+    )?;
     llvm_ir_prepared_with_entry_mode(&prepared, fuel, llvm::EntryMode::Silent, emit_options)
 }

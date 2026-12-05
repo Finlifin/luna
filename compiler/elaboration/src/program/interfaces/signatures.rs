@@ -291,11 +291,68 @@ fn lift(formula: &Formula, fuel: &mut usize, depth: usize) -> Option<Formula> {
         }),
         Formula::Kind(query) => Formula::kind(term(&query.ty)?, query.kind),
         Formula::NotSized(query) => Formula::not_sized(term(&query.ty)?),
+        Formula::InUniverse(query) => Formula::in_universe(term(&query.ty)?, query.universe),
+        Formula::Qualified(query) => Formula::qualified(term(&query.ty)?, query.qualifier),
+        Formula::HasSlot(query) => Formula::has_slot(term(&query.ty)?, query.slot.clone()),
         Formula::HasField(query) => Formula::HasField(crate::ptc::HasFieldQuery {
             ty: term(&query.ty)?,
             field: term(&query.field)?,
         }),
         Formula::HasHeadShape(query) => Formula::has_head_shape(term(&query.ty)?, query.head),
+        Formula::Matches(query) => {
+            fn lift_pattern(
+                pattern: &nir::MatchPattern,
+                fuel: &mut usize,
+                depth: usize,
+            ) -> Option<nir::MatchPattern> {
+                charge(fuel)?;
+                if depth > 64 {
+                    return None;
+                }
+                Some(match pattern {
+                    nir::MatchPattern::Wild => nir::MatchPattern::Wild,
+                    nir::MatchPattern::Head(decl) => nir::MatchPattern::Head(*decl),
+                    nir::MatchPattern::Exact(ty) => {
+                        crate::associated::charge_projection_copy(ty, fuel).ok()?;
+                        nir::MatchPattern::Exact(ty.abstract_parameters(&[]).ok()?)
+                    }
+                    nir::MatchPattern::Tuple(items) => nir::MatchPattern::Tuple(
+                        items
+                            .iter()
+                            .map(|item| lift_pattern(item, fuel, depth + 1))
+                            .collect::<Option<_>>()?,
+                    ),
+                    nir::MatchPattern::Or(items) => nir::MatchPattern::Or(
+                        items
+                            .iter()
+                            .map(|item| lift_pattern(item, fuel, depth + 1))
+                            .collect::<Option<_>>()?,
+                    ),
+                })
+            }
+            let subject = term(&query.subject)?;
+            let pattern = lift_pattern(&query.pattern, fuel, depth + 1)?;
+            Formula::matches(query.domain, subject, pattern)
+        }
+        Formula::Compatible(query) => {
+            Formula::compatible(query.domain, term(&query.left)?, term(&query.right)?)
+        }
+        Formula::Subtype(query) => Formula::subtype(term(&query.sub)?, term(&query.sup)?),
+        Formula::BvUnsignedLe(query) => {
+            Formula::bv_unsigned_le(term(&query.left)?, term(&query.right)?, query.width)
+        }
+        Formula::BvSignedLe(query) => {
+            Formula::bv_signed_le(term(&query.left)?, term(&query.right)?, query.width)
+        }
+        Formula::PredicateCall(query) => Formula::predicate_call(
+            query.definition,
+            query
+                .arguments
+                .iter()
+                .map(&mut term)
+                .collect::<Option<_>>()?,
+            query.dependencies.clone(),
+        ),
         Formula::RowContains(query) => {
             let label = match &query.label {
                 crate::ptc::RowLabel::Error(ty) => crate::ptc::RowLabel::Error(term(ty)?),

@@ -235,6 +235,7 @@ impl<'a> Interpreter<'a> {
             instances: Default::default(),
             iir_callables: Default::default(),
             functions: Default::default(),
+            published_functions: BTreeMap::new(),
             normal_forms: declaration_index::NormalForms::new(
                 &graph.normal_forms,
                 Some(indexes.normal_forms.clone()),

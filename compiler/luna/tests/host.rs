@@ -5143,7 +5143,7 @@ fn native_checked_empty_lambda_parameter_drop_is_executed() {
         .unwrap();
     assert!(!reference.status.success());
     assert!(
-        String::from_utf8_lossy(&reference.stderr).contains("ProgramContractRejected"),
+        String::from_utf8_lossy(&reference.stderr).contains("program contract assertion failed"),
         "{}",
         String::from_utf8_lossy(&reference.stderr)
     );
@@ -5494,7 +5494,7 @@ fn native_checked_closure_nested_named_parameter_cleanup_is_executed() {
         .unwrap();
     assert!(!reference.status.success());
     assert!(
-        String::from_utf8_lossy(&reference.stderr).contains("ProgramContractRejected"),
+        String::from_utf8_lossy(&reference.stderr).contains("program contract assertion failed"),
         "{}",
         String::from_utf8_lossy(&reference.stderr)
     );
@@ -14683,7 +14683,8 @@ fn checked_ordered_effect_cleanup_with_counter(
                 assert_eq!(reference.stdout, b"(bool true)\n");
             } else {
                 assert!(
-                    String::from_utf8_lossy(&reference.stderr).contains("ProgramContractRejected")
+                    String::from_utf8_lossy(&reference.stderr)
+                        .contains("program contract assertion failed")
                 );
             }
             for (level, mode_args) in [
@@ -18040,7 +18041,7 @@ fn conditional_const_exit_keeps_independent_continuations_checked() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "accepted {statement}");
         assert!(
-            diagnostic.contains("ProgramContractRejected"),
+            diagnostic.contains("program contract assertion failed"),
             "{statement}: {diagnostic}"
         );
     }
@@ -18315,7 +18316,7 @@ fn constant_type_evidence_preserves_normal_form_identity() {
         );
         if body.contains("T==bool") {
             assert!(
-                diagnostic.contains("TypeContractUnresolved"),
+                diagnostic.contains("type contract could not be resolved"),
                 "{diagnostic}"
             );
         }

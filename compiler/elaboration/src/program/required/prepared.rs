@@ -415,7 +415,7 @@ impl PreparedRequired {
         identities: crate::definitions::DefinitionIdentities,
         reader: Option<data::Reader<'_>>,
     ) -> Result<((Value, Term), crate::definitions::PublishedDefinitions), Error> {
-        self.invoke_publishing_collecting_diagnostics(
+        let (result, definitions, _local_defs) = self.invoke_publishing_collecting_diagnostics(
             values,
             steps,
             span,
@@ -423,7 +423,8 @@ impl PreparedRequired {
             identities,
             reader,
             None,
-        )
+        )?;
+        Ok((result, definitions))
     }
 
     pub(in crate::program) fn invoke_publishing_collecting_diagnostics(
@@ -435,7 +436,14 @@ impl PreparedRequired {
         identities: crate::definitions::DefinitionIdentities,
         reader: Option<data::Reader<'_>>,
         diagnostics: Option<&mut Vec<comptime_interpretor::EmittedDiagnostic>>,
-    ) -> Result<((Value, Term), crate::definitions::PublishedDefinitions), Error> {
+    ) -> Result<
+        (
+            (Value, Term),
+            crate::definitions::PublishedDefinitions,
+            local_defs::PublishedLocalDefs,
+        ),
+        Error,
+    > {
         let world = Arc::clone(&self.world);
         // The receiver installs concrete descriptors into the package. Only the
         // invocation itself may use its lexical premises and trait assumptions.
@@ -448,18 +456,28 @@ impl PreparedRequired {
         let solver = |predicate: &n::TypePredicate, fuel: &mut u64| {
             queries.check(predicate, Default::default(), fuel)
         };
-        let publisher = crate::definitions::AllocatedDefinitionPublisher::new_with_type_solver(
-            world.package(),
-            package_identity,
-            identities,
-            usize::MAX,
-            &solver,
-        );
+        let local_def_preparer = reader.and_then(|reader| reader.local_defs);
+        let publisher = SessionDefinitionPublisher {
+            allocated: crate::definitions::AllocatedDefinitionPublisher::new_with_type_solver(
+                world.package(),
+                package_identity,
+                identities,
+                usize::MAX,
+                &solver,
+            ),
+            local_defs: local_def_preparer,
+            published_locals: std::cell::RefCell::new(local_defs::PublishedLocalDefs::default()),
+            diagnostic: std::cell::RefCell::new(None),
+        };
         let source = reader.and_then(|reader| reader.attributes);
         let attributes = |id, known: &dyn Fn(DeclarationId) -> bool, remaining: &mut u64| {
             let delivery = source.expect("configured attribute source")(id, known, remaining)?;
             if let Some(delivery) = &delivery {
-                publisher.queue_imports(&delivery.definitions, super::source(span), remaining)?;
+                publisher.allocated.queue_imports(
+                    &delivery.definitions,
+                    super::source(span),
+                    remaining,
+                )?;
             }
             Ok(delivery)
         };
@@ -479,12 +497,13 @@ impl PreparedRequired {
             diagnostics,
         );
         let diagnostic = publisher.last_diagnostic();
-        let (definitions, _) = publisher.finish();
+        let (definitions, _) = publisher.allocated.finish();
+        let local_defs = publisher.published_locals.into_inner();
         let result = result.map_err(|failure| match diagnostic {
             Some(message) => error(span, format!("{failure}; {message}")),
             None => failure,
         })?;
-        Ok((result, definitions))
+        Ok((result, definitions, local_defs))
     }
 
     fn invoke_in_world(
@@ -659,6 +678,115 @@ impl PreparedRequired {
             0,
         )?;
         Ok((value, result_type))
+    }
+}
+
+struct SessionDefinitionPublisher<'a> {
+    allocated: crate::definitions::AllocatedDefinitionPublisher<'a>,
+    local_defs: Option<&'a data::LocalDefPreparer<'a>>,
+    published_locals: std::cell::RefCell<local_defs::PublishedLocalDefs>,
+    diagnostic: std::cell::RefCell<Option<String>>,
+}
+
+impl SessionDefinitionPublisher<'_> {
+    fn last_diagnostic(&self) -> Option<String> {
+        self.diagnostic
+            .borrow()
+            .clone()
+            .or_else(|| self.allocated.last_diagnostic())
+    }
+}
+
+impl crate::definitions::StructBuildService for SessionDefinitionPublisher<'_> {
+    fn prepare<'s>(
+        &'s self,
+        request: &comptime_interpretor::StructBuildRequest,
+        steps: &mut u64,
+    ) -> Result<comptime_interpretor::PreparedStructBuild<'s>, comptime_interpretor::Error> {
+        self.allocated.prepare_struct(request, steps)
+    }
+
+    fn prepare_newtype<'s>(
+        &'s self,
+        request: &comptime_interpretor::NewtypeBuildRequest,
+        steps: &mut u64,
+    ) -> Result<comptime_interpretor::PreparedNewtypeBuild<'s>, comptime_interpretor::Error> {
+        self.allocated.prepare_newtype(request, steps)
+    }
+
+    fn prepare_enum<'s>(
+        &'s self,
+        request: &comptime_interpretor::EnumBuildRequest,
+        steps: &mut u64,
+    ) -> Result<comptime_interpretor::PreparedEnumBuild<'s>, comptime_interpretor::Error> {
+        self.allocated.prepare_enum(request, steps)
+    }
+
+    fn prepare_local_def<'s>(
+        &'s self,
+        request: &comptime_interpretor::LocalDefBuildRequest,
+        steps: &mut u64,
+    ) -> Result<comptime_interpretor::PreparedLocalDefBuild<'s>, comptime_interpretor::Error> {
+        use comptime_interpretor::{Error as VmError, ErrorKind, PreparedLocalDefBuild};
+        *self.diagnostic.borrow_mut() = None;
+        let Some(preparer) = self.local_defs else {
+            *self.diagnostic.borrow_mut() = Some(
+                "local definition publication requires an active elaboration host".to_string(),
+            );
+            return Err(VmError {
+                kind: ErrorKind::Type,
+                source: Some(request.source),
+            });
+        };
+        let in_flight_nominals = self.allocated.snapshot_published();
+        let in_flight_locals = self.published_locals.borrow().clone();
+        let reserve = |src: n::SourceRange| self.allocated.reserve_identity(src);
+        let payload = preparer(
+            request,
+            &in_flight_nominals,
+            &in_flight_locals,
+            &reserve,
+            steps,
+        )?;
+        match payload {
+            local_defs::PreparedLocalDefPayload::Struct(def) => Ok(PreparedLocalDefBuild::Struct(
+                self.allocated
+                    .prepare_checked_struct(def, request.source, steps)?,
+            )),
+            local_defs::PreparedLocalDefPayload::Enum(def) => Ok(PreparedLocalDefBuild::Enum(
+                self.allocated
+                    .prepare_checked_enum(def, request.source, steps)?,
+            )),
+            local_defs::PreparedLocalDefPayload::Newtype(def) => {
+                Ok(PreparedLocalDefBuild::Newtype(
+                    self.allocated
+                        .prepare_checked_newtype(def, request.source, steps)?,
+                ))
+            }
+            local_defs::PreparedLocalDefPayload::Impl {
+                functions,
+                implementations,
+                method_templates,
+            } => {
+                let commit_fns = functions.clone();
+                let commit_impls = implementations.clone();
+                Ok(PreparedLocalDefBuild::Impl {
+                    functions,
+                    implementations,
+                    commit: Box::new(move || {
+                        let mut published = self.published_locals.borrow_mut();
+                        published.functions.extend(commit_fns);
+                        published.implementations.extend(commit_impls);
+                        published.method_templates.extend(method_templates);
+                        Ok(())
+                    }),
+                })
+            }
+        }
+    }
+
+    fn last_diagnostic(&self) -> Option<String> {
+        SessionDefinitionPublisher::last_diagnostic(self)
     }
 }
 
@@ -901,7 +1029,9 @@ mod tests {
         });
         let failure = rejected.invoke(&mut 100_000, Span::default()).unwrap_err();
         assert!(
-            failure.to_string().contains("ProgramContractRejected"),
+            failure
+                .to_string()
+                .contains("program contract assertion failed"),
             "{failure}"
         );
     }
@@ -1109,7 +1239,7 @@ mod tests {
             match (actual, result) {
                 (P::Bool, Ok((_, additions))) => assert_eq!(additions.newtypes.len(), 1),
                 (P::U8, Err(failure)) => assert!(
-                    failure.to_string().contains("TypeContractRejected"),
+                    failure.to_string().contains("type contract was violated"),
                     "{failure}"
                 ),
                 _ => panic!("unexpected publication result for {actual:?}"),
@@ -1301,7 +1431,7 @@ mod tests {
                 .clone()
                 .invoke(&mut 100_000, Span::default())
                 .unwrap_err();
-            assert!(failure.message.contains("TypeContract"), "{failure}");
+            assert!(failure.message.contains("type contract"), "{failure}");
             assert_eq!(
                 granted.invoke(&mut 100_000, Span::default()).unwrap().0,
                 expected
@@ -1941,7 +2071,12 @@ mod tests {
             let result = prepared.invoke(&mut steps, Span::default());
             assert!(steps < 10_000);
             if observe {
-                assert!(format!("{:?}", result.unwrap_err()).contains("AbstractValueUnresolved"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("abstract value could not be resolved")
+                );
             } else {
                 assert_eq!(result.unwrap(), (Value::Type(p(P::U8)), p(P::Type)));
             }

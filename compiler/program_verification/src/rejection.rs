@@ -565,6 +565,7 @@ fn scan<'a>(
                 | K::TextQuery { subject: value, .. }
                 | K::IntegerRepresentation(value)
                 | K::TryIntegerConvert(value)
+                | K::PrimitiveConvert(value)
                 | K::ComptimeIntegerConvert(value)
                 | K::SymbolName(value)
                 | K::EnumName(value)

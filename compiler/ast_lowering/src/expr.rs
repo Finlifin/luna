@@ -1245,7 +1245,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
 
             other => {
-                self.emit_unsupported_node(&format!("{:?}", other), span);
+                self.emit_unsupported_node(&crate::error::describe_node_kind(other), span);
                 self.make_invalid_expr(span)
             }
         }
@@ -3012,22 +3012,29 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     pub(crate) fn bind_arm_pattern(&mut self, node: NodeIndex, pat: &hir::pattern::Pattern<'hir>) {
-        self.bind_arm_pattern_inner(node, pat, &mut std::collections::HashSet::new());
+        self.bind_arm_pattern_inner(node, pat, &mut std::collections::HashMap::new());
     }
 
     fn bind_arm_pattern_inner(
         &mut self,
         node: NodeIndex,
         pat: &hir::pattern::Pattern<'hir>,
-        seen: &mut std::collections::HashSet<Symbol>,
+        seen: &mut std::collections::HashMap<Symbol, Span>,
     ) {
         use hir::pattern::PatternKind;
         let children = self.ast.get_children(node);
         match &pat.kind {
             PatternKind::CodeSplice(_, outputs) => {
                 for (index, output) in outputs.iter().enumerate() {
-                    if !seen.insert(output.name.name) {
-                        self.emit_malformed("duplicate pattern binding", output.name.span);
+                    if let Some(&first_span) = seen.get(&output.name.name) {
+                        self.emit_duplicate_binding(
+                            "pattern binding",
+                            output.name.name.as_str(),
+                            Some(first_span),
+                            output.name.span,
+                        );
+                    } else {
+                        seen.insert(output.name.name, output.name.span);
                     }
                     let site = self.ast_node_ref(node);
                     let index =
@@ -3066,8 +3073,15 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 if let Some(inner) = inner {
                     self.bind_arm_pattern_inner(children[0], inner, seen);
                 }
-                if !seen.insert(name.name) {
-                    self.emit_malformed("duplicate pattern binding", pat.span);
+                if let Some(&first_span) = seen.get(&name.name) {
+                    self.emit_duplicate_binding(
+                        "pattern binding",
+                        name.name.as_str(),
+                        Some(first_span),
+                        pat.span,
+                    );
+                } else {
+                    seen.insert(name.name, pat.span);
                 }
                 let binding_node = if inner.is_some() { children[1] } else { node };
                 self.define_local(*name, binding_node, pat.hir_id);

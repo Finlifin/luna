@@ -360,9 +360,11 @@ fn routing_error(failure: input_routing::Failure, args: &[Arg<'_>], span: Span) 
     if failure.kind == input_routing::FailureKind::UnknownName
         && let Some(Arg::Named(name, _)) = input
     {
-        error(span, format!("no named parameter entry {}", name.name))
+        error(span, format!("unknown named argument `{}`", name.name))
+            .with_code(codes::ARGUMENT_MISMATCH)
+            .with_primary_label(format!("no parameter named `{}`", name.name))
     } else {
-        error(span, failure.kind.to_string())
+        error(span, failure.kind.to_string()).with_code(codes::ARGUMENT_MISMATCH)
     }
 }
 

@@ -125,6 +125,123 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Stable diagnostic code in `7101..=7199` for ownership and move verification errors.
+    pub fn error_code(&self) -> u32 {
+        let r = self.reason.as_str();
+        if r.contains("NotPresent") || r.contains("double move") || r.contains("use of moved") {
+            7101
+        } else if r.contains("MaybePresent")
+            || r.contains("partially moved")
+            || r.contains("may have been moved")
+        {
+            7102
+        } else if r.contains("unavailable")
+            || r.contains("consumed a parameter")
+            || r.starts_with("move:")
+        {
+            7103
+        } else if r.contains("borrow") || r.contains("escape") || r.contains("pointer") {
+            7104
+        } else if r.contains("cleanup") || r.contains("ownership") || r.contains("temporary") {
+            7105
+        } else if r.contains("effect") || r.contains("handler") {
+            7106
+        } else if r.contains("exhausted") || r.contains("budget") || r.contains("depth") {
+            7107
+        } else {
+            7108
+        }
+    }
+
+    /// Concise human-readable diagnostic headline.
+    pub fn headline(&self) -> String {
+        match self.error_code() {
+            7101 => "use of moved or uninitialized value".to_string(),
+            7102 => "use of possibly moved value".to_string(),
+            7103 => "value is not available for this operation".to_string(),
+            7104 => "borrowed pointer or reference violation".to_string(),
+            7105 => "resource cleanup or ownership tracking error".to_string(),
+            7106 => "ownership error across algebraic effect boundary".to_string(),
+            7107 => "move analysis resource limit exceeded".to_string(),
+            _ => "ownership or move analysis error".to_string(),
+        }
+    }
+
+    /// Primary span label describing the ownership or move failure at `self.source`.
+    pub fn primary_label(&self) -> String {
+        let r = self.reason.as_str();
+        if r.contains("NotPresent") {
+            "this value has already been moved or is not initialized".to_string()
+        } else if r.contains("MaybePresent") {
+            "this value may have been moved on a preceding control-flow path".to_string()
+        } else {
+            self.reason.clone()
+        }
+    }
+
+    /// Actionable suggestions for resolving this ownership or move failure.
+    pub fn helps(&self) -> Vec<String> {
+        match self.error_code() {
+            7101 => vec![
+                "ensure the value is not used after being moved, or copy/clone it if its type supports copying"
+                    .to_string(),
+            ],
+            7102 => vec![
+                "ensure the value remains initialized along all control-flow paths before using it"
+                    .to_string(),
+            ],
+            7103 => vec![
+                "check that the value has not been moved or consumed earlier".to_string(),
+            ],
+            7104 => vec![
+                "ensure borrowed pointers do not escape their owner's scope or conflict with moves"
+                    .to_string(),
+            ],
+            7106 => vec![
+                "ensure resources captured or live across effect operations satisfy effect ownership rules"
+                    .to_string(),
+            ],
+            7107 => vec![
+                "simplify the function or split complex control flow into smaller helpers"
+                    .to_string(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn move_error_structured_diagnostics_cover_codes_and_labels() {
+        let moved = Error {
+            source: SourceRange { start: 4, end: 8 },
+            reason: "use of moved value (NotPresent)".into(),
+        };
+        assert_eq!(moved.error_code(), 7101);
+        assert_eq!(moved.headline(), "use of moved or uninitialized value");
+        assert!(!moved.primary_label().contains("NotPresent"));
+        assert!(!moved.helps().is_empty());
+
+        let maybe = Error {
+            source: SourceRange { start: 4, end: 8 },
+            reason: "move: MaybePresent".into(),
+        };
+        assert_eq!(maybe.error_code(), 7102);
+        assert!(!maybe.primary_label().contains("MaybePresent"));
+
+        let borrowed = Error {
+            source: SourceRange { start: 4, end: 8 },
+            reason: "borrowed pointer premise changed type".into(),
+        };
+        assert!((7101..=7199).contains(&borrowed.error_code()));
+        assert!(!borrowed.headline().is_empty());
+    }
+}
+
 #[derive(Debug)]
 pub struct Cleanup {
     pub source: SourceRange,
@@ -9871,6 +9988,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             | K::TextQuery { subject: value, .. }
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
+            | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }

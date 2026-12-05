@@ -158,8 +158,13 @@ impl Checker<'_, '_> {
         .map_err(|e| {
             error(
                 span,
-                format!("error result conversion: {e}; input {actual}; output {target}"),
+                format!(
+                    "error result conversion failed ({e}): expected `{}`, found `{}`",
+                    self.fmt_term(target),
+                    self.fmt_term(actual)
+                ),
             )
+            .with_code(codes::TYPE_MISMATCH)
         })
     }
 

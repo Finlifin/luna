@@ -193,6 +193,107 @@ impl<'h> Rebind<'_, 'h> {
                     ItemKind::Newtype(value, parameters, constraints)
                 }
             }
+            ItemKind::Struct(def) => {
+                let clause_params = self.clauses(def.clause_params)?;
+                let clause_constraints = self.constraints(def.clause_constraints)?;
+                for parameter in clause_params {
+                    nodes.insert(
+                        parameter.hir_id.local_id,
+                        hir::ItemLocalId::new(0),
+                        hir::Node::ClauseParam(parameter),
+                    );
+                }
+                let mut fields = Vec::with_capacity(def.fields.len());
+                for field in def.fields {
+                    self.charge(field.span, depth)?;
+                    fields.push(hir::item::FieldDef {
+                        hir_id: self.id(field.hir_id),
+                        ident: field.ident,
+                        ty: self.expr(field.ty, depth)?,
+                        default: field
+                            .default
+                            .map(|value| self.expr(value, depth))
+                            .transpose()?,
+                        span: field.span,
+                    });
+                }
+                let mut nested_items = Vec::with_capacity(def.nested_items.len());
+                for &nested in &def.nested_items {
+                    nested_items.push(self.local_definition(nested, item.span, depth)?);
+                }
+                ItemKind::Struct(hir::item::StructDef {
+                    fields: self.arena.alloc_field_def_slice(fields),
+                    clause_params,
+                    clause_constraints,
+                    nested_items,
+                })
+            }
+            ItemKind::Enum(def) => {
+                let clause_params = self.clauses(def.clause_params)?;
+                let clause_constraints = self.constraints(def.clause_constraints)?;
+                for parameter in clause_params {
+                    nodes.insert(
+                        parameter.hir_id.local_id,
+                        hir::ItemLocalId::new(0),
+                        hir::Node::ClauseParam(parameter),
+                    );
+                }
+                let mut configurations = Vec::with_capacity(def.configurations.len());
+                for cfg in &def.configurations {
+                    self.charge(cfg.span, depth)?;
+                    configurations.push(hir::item::Configuration {
+                        ident: cfg.ident,
+                        value: self.expr(cfg.value, depth)?,
+                        span: cfg.span,
+                    });
+                }
+                let variants = self.clone_variants(def.variants, depth)?;
+                let mut nested_items = Vec::with_capacity(def.nested_items.len());
+                for &nested in &def.nested_items {
+                    nested_items.push(self.local_definition(nested, item.span, depth)?);
+                }
+                ItemKind::Enum(hir::item::EnumDef {
+                    is_intrinsic: def.is_intrinsic,
+                    variants,
+                    configurations,
+                    clause_params,
+                    clause_constraints,
+                    nested_items,
+                })
+            }
+            ItemKind::Impl(def) => {
+                let clause_params = self.clauses(def.clause_params)?;
+                let clause_constraints = self.constraints(def.clause_constraints)?;
+                for parameter in clause_params {
+                    nodes.insert(
+                        parameter.hir_id.local_id,
+                        hir::ItemLocalId::new(0),
+                        hir::Node::ClauseParam(parameter),
+                    );
+                }
+                let self_ty = self.expr(def.self_ty, depth)?;
+                let trait_ref = def
+                    .trait_ref
+                    .map(|value| self.expr(value, depth))
+                    .transpose()?;
+                let generation_trait = def
+                    .generation_trait
+                    .map(|value| self.expr(value, depth))
+                    .transpose()?;
+                let mut items = Vec::with_capacity(def.items.len());
+                for &member in &def.items {
+                    items.push(self.local_definition(member, item.span, depth)?);
+                }
+                ItemKind::Impl(hir::item::ImplDef {
+                    generation_trait,
+                    phase: def.phase,
+                    self_ty,
+                    trait_ref,
+                    clause_params,
+                    clause_constraints,
+                    items,
+                })
+            }
             _ => {
                 return Err(error(
                     item.span,
@@ -268,6 +369,61 @@ impl<'h> Rebind<'_, 'h> {
             },
         ));
         Ok(())
+    }
+
+    fn clone_variants(
+        &mut self,
+        variants: &[hir::item::Variant<'h>],
+        depth: usize,
+    ) -> Result<&'h [hir::item::Variant<'h>], Error> {
+        let mut cloned = Vec::with_capacity(variants.len());
+        for variant in variants {
+            self.charge(variant.span, depth)?;
+            let kind = match &variant.kind {
+                hir::item::VariantKind::Unit => hir::item::VariantKind::Unit,
+                hir::item::VariantKind::Pattern(pat) => {
+                    let cloned_pat = self.pattern(pat, depth)?;
+                    hir::item::VariantKind::Pattern(cloned_pat)
+                }
+                hir::item::VariantKind::Const(expr) => {
+                    hir::item::VariantKind::Const(self.expr(expr, depth)?)
+                }
+                hir::item::VariantKind::Tuple(types) => {
+                    let mut out = Vec::with_capacity(types.len());
+                    for ty in *types {
+                        out.push(self.expr(ty, depth)?.clone());
+                    }
+                    hir::item::VariantKind::Tuple(self.arena.alloc_expr_slice(out))
+                }
+                hir::item::VariantKind::Struct(fields) => {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for field in *fields {
+                        self.charge(field.span, depth)?;
+                        out.push(hir::item::FieldDef {
+                            hir_id: self.id(field.hir_id),
+                            ident: field.ident,
+                            ty: self.expr(field.ty, depth)?,
+                            default: field
+                                .default
+                                .map(|value| self.expr(value, depth))
+                                .transpose()?,
+                            span: field.span,
+                        });
+                    }
+                    hir::item::VariantKind::Struct(self.arena.alloc_field_def_slice(out))
+                }
+                hir::item::VariantKind::SubEnum(sub) => {
+                    hir::item::VariantKind::SubEnum(self.clone_variants(sub, depth + 1)?)
+                }
+            };
+            cloned.push(hir::item::Variant {
+                hir_id: self.id(variant.hir_id),
+                ident: variant.ident,
+                kind,
+                span: variant.span,
+            });
+        }
+        Ok(self.arena.alloc_variant_slice(cloned))
     }
 
     pub(super) fn publish_local_definitions(&mut self, package: &mut Package<'h>) {

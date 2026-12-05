@@ -698,7 +698,10 @@ fn abstract_value_invocation_does_not_guess_a_branch_result() {
         struct Host {}
         impl Build<choose(flag)> for Host where flag:bool {comptime fn build()-><|-bool> {'(true)}}";
     let error = support::compile_with_protocols(source, &Default::default()).unwrap_err();
-    assert!(error.contains("AbstractValueUnresolved"), "{error}");
+    assert!(
+        error.contains("abstract value could not be resolved"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -720,7 +723,7 @@ fn abstract_boolean_transport_keeps_impl_input_identity() {
         let rejected = source.replace("true and (false or flag)", observation);
         let error = support::compile_with_protocols(&rejected, &Default::default()).unwrap_err();
         assert!(
-            error.contains("AbstractValueUnresolved"),
+            error.contains("abstract value could not be resolved"),
             "{observation}: {error}"
         );
     }
@@ -734,7 +737,10 @@ fn type_computations_accept_unobserved_abstract_value_inputs() {
     assert_eq!(support::run_iir(source, "run", vec![]), Value::Bool(true));
     let invalid = source.replace("{bool}", "{if flag {bool} else {bool}}");
     let error = support::compile_with_protocols(&invalid, &Default::default()).unwrap_err();
-    assert!(error.contains("AbstractValueUnresolved"), "{error}");
+    assert!(
+        error.contains("abstract value could not be resolved"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1287,7 +1293,7 @@ fn member_capture_can_supply_type_as_the_index_domain_across_invocations() {
     // checking the definition, even if nobody invokes Build.
     let invalid = source.replace("Holder<ty>.Entry<bool,true>", "Holder<ty>.Entry<bool,'x'>");
     let error = support::compile_with_protocols(&invalid, &Default::default()).unwrap_err();
-    assert!(error.contains("expected (primitive bool)"), "{error}");
+    assert!(error.contains("expected `bool`"), "{error}");
 }
 
 #[test]
@@ -1315,7 +1321,7 @@ fn computed_member_packet_uses_each_fields_selected_capture_domain() {
 
     let invalid = source.replace("(bool,flag)", "(bool,'x')");
     let error = support::compile_with_protocols(&invalid, &Default::default()).unwrap_err();
-    assert!(error.contains("expected (primitive bool)"), "{error}");
+    assert!(error.contains("expected `bool`"), "{error}");
 }
 
 #[test]
@@ -3167,7 +3173,10 @@ fn generic_associated_initializers_freeze_dependencies_and_check_contracts() {
     );
     let invalid = support::compile(&invalid);
     let error = luna::instantiation::instantiate(&invalid, "run", 100_000).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3265,7 +3274,10 @@ fn associated_bounds_preserve_polynomial_contracts() {
             Ok(package) => luna::instantiation::instantiate(&package, "run", 100_000).unwrap_err(),
             Err(error) => error,
         };
-        assert!(error.contains("ProgramContractRejected"), "{error}");
+        assert!(
+            error.contains("program contract assertion failed"),
+            "{error}"
+        );
     }
 }
 
@@ -3316,7 +3328,10 @@ fn associated_integer_bounds_transfer_into_comptime_call_contracts() {
     let rejected_producer = produced.replace("let value:Byte=8;", "let value:Byte=9;");
     let error =
         support::compile_with_protocols(&rejected_producer, &Default::default()).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
     for invalid in [
         source
             .replace("let value:Byte=8;", "var value:Byte=8;")
@@ -3381,7 +3396,10 @@ fn required_invocations_check_independent_associated_preconditions() {
         .replace("Holder<false>", "Holder<true>")
         .replace("Flags<false>", "Flags<true>");
     let error = support::compile_with_protocols(&rejected, &Default::default()).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3507,7 +3525,10 @@ fn required_invocations_collect_default_function_dependencies() {
     );
     let used_failure = failing_default.replace("checked(.value=true)", "checked()");
     let error = support::compile_with_protocols(&used_failure, &Default::default()).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3548,7 +3569,10 @@ fn required_associated_initializers_collect_transitive_function_dependencies() {
         .replace("Holder<false>", "Holder<true>")
         .replace("Flags<false>", "Flags<true>");
     let error = support::compile_with_protocols(&rejected, &Default::default()).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
     for source in [source.to_owned(), nested, closure, checked] {
         let package = support::compile_with_protocols(&source, &Default::default())
             .unwrap_or_else(|error| panic!("{error}\n{source}"));
@@ -4323,7 +4347,10 @@ fn staged_associated_closure_invocations_keep_contracts_and_failure_isolation() 
     let package = support::compile(source);
     for _ in 0..2 {
         let error = luna::instantiation::instantiate(&package, "bad", 100_000).unwrap_err();
-        assert!(error.contains("ProgramContractRejected"), "{error}");
+        assert!(
+            error.contains("program contract assertion failed"),
+            "{error}"
+        );
         let graph = luna::instantiation::instantiate(&package, "good", 100_000).unwrap();
         let mut vm =
             comptime_interpretor::Interpreter::from_iir(&graph, Default::default()).unwrap();
@@ -4404,7 +4431,10 @@ fn trait_default_program_contracts_can_depend_on_later_implementations() {
             )
         }
     };
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     let missing = source
         .split("fn run()")
         .next()
@@ -4488,7 +4518,10 @@ fn associated_scalar_equality_is_a_program_contract() {
         Ok(package) => luna::instantiation::instantiate(&package, "run", 100_000).unwrap_err(),
         Err(error) => error,
     };
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
     let not_equal = unequal.replace(" == ", " != ");
     assert_eq!(
         support::run_iir(&not_equal, "run", vec![]),
@@ -7322,10 +7355,7 @@ fn dependent_type_indices_specialize_inferred_calls_and_ordinary_defaults() {
     assert_eq!(support::run_iir(source, "run", vec![]), Value::Bool(true));
     let invalid = source.replace("pick<Type,bool>(true)", "pick<bool,bool>(true)");
     let error = support::compile_with_protocols(&invalid, &Default::default()).unwrap_err();
-    assert!(
-        error.contains("type mismatch: expected (primitive bool)"),
-        "{error}"
-    );
+    assert!(error.contains("type mismatch: expected `bool`"), "{error}");
 }
 
 #[test]

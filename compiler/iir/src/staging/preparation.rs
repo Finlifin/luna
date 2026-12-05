@@ -28,20 +28,30 @@ pub fn preparation_with_layouts<'layout>(
     let mut values = Vec::new();
     let mut types = Vec::new();
     for (_, binding, ty) in &bindings {
-        types.push(
-            nir::copy_budget::clone_term(ty, fuel)
-                .map_err(|error| format!("preparation type copy budget exhausted: {error:?}"))?,
-        );
+        types.push(nir::copy_budget::clone_term(ty, fuel).map_err(|error| {
+            format!(
+                "preparation type copy budget exhausted: {}",
+                crate::fmt_copy_budget(error)
+            )
+        })?);
         values.push(Expr {
             source: expr.source,
-            ty: nir::copy_budget::clone_term(ty, fuel)
-                .map_err(|error| format!("preparation type copy budget exhausted: {error:?}"))?,
+            ty: nir::copy_budget::clone_term(ty, fuel).map_err(|error| {
+                format!(
+                    "preparation type copy budget exhausted: {}",
+                    crate::fmt_copy_budget(error)
+                )
+            })?,
             kind: K::Local(*binding),
         });
     }
     let ty = Term::Tuple(types);
-    let result_ty = nir::copy_budget::clone_term(&ty, fuel)
-        .map_err(|error| format!("preparation type copy budget exhausted: {error:?}"))?;
+    let result_ty = nir::copy_budget::clone_term(&ty, fuel).map_err(|error| {
+        format!(
+            "preparation type copy budget exhausted: {}",
+            crate::fmt_copy_budget(error)
+        )
+    })?;
     let mut selected = Vec::new();
     for &index in &indices {
         selected.push(copy_expression(&statements[index], fuel)?);
@@ -165,7 +175,12 @@ fn copy_expression(expression: &Expr, fuel: &mut usize) -> Result<Expr, String> 
     let mut remaining = *fuel as u64;
     let copied = nir::copy_budget::charge_expression(expression, &mut remaining);
     *fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
-    copied.map_err(|error| format!("preparation expression copy budget exhausted: {error:?}"))?;
+    copied.map_err(|error| {
+        format!(
+            "preparation expression copy budget exhausted: {}",
+            crate::fmt_copy_budget(error)
+        )
+    })?;
     Ok(expression.clone())
 }
 

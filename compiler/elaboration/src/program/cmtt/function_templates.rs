@@ -477,15 +477,17 @@ impl Checker<'_, '_> {
                 .map_err(|e| {
                     error(
                         import_expr.span,
-                        format!("cannot infer match-arm template type arguments: {e:?}"),
+                        format!("cannot infer match-arm template type arguments: {e}"),
                     )
+                    .with_code(codes::CALL_INFERENCE)
                 })?
                 .finish()
                 .map_err(|e| {
                     error(
                         import_expr.span,
-                        format!("cannot finish match-arm template type arguments: {e:?}"),
+                        format!("cannot finish match-arm template type arguments: {e}"),
                     )
+                    .with_code(codes::CALL_INFERENCE)
                 })?;
             self.check_type_application(
                 template_owner,

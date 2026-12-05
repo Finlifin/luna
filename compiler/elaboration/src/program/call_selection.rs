@@ -645,7 +645,10 @@ impl<'pkg, 'arena> Checker<'pkg, 'arena> {
                 },
             ));
         };
-        let declarations = direct
+        let declaration_owner = direct.or_else(|| {
+            direct_id.and_then(|id| self.published_local_method_templates.get(&id).copied())
+        });
+        let declarations = declaration_owner
             .and_then(|owner| self.package.item(owner))
             .and_then(|item| match &item.kind {
                 ItemKind::Fn(signature, _)

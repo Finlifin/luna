@@ -118,6 +118,89 @@ impl<'a> AllocatedDefinitionPublisher<'a> {
         (self.checked.into_definitions(), self.identities.next())
     }
 
+    pub(crate) fn snapshot_published(&self) -> PublishedDefinitions {
+        self.checked.snapshot_published()
+    }
+
+    pub(crate) fn reserve_identity(&self, source: n::SourceRange) -> Result<DeclarationId, Error> {
+        self.reserve(source, |_| Ok(()))
+    }
+
+    pub(crate) fn prepare_checked_struct<'s>(
+        &'s self,
+        definition: n::Struct,
+        source: n::SourceRange,
+        steps: &mut u64,
+    ) -> Result<PreparedStructBuild<'s>, Error> {
+        self.admit_imports(steps)?;
+        let identity = definition.declaration;
+        let definitions: std::sync::Arc<[n::Struct]> = vec![definition].into();
+        let mut budget = comptime_interpretor::Budget {
+            steps: std::mem::take(steps),
+            depth: 128,
+        };
+        let prepared =
+            self.checked
+                .prepare_structs(std::sync::Arc::clone(&definitions), source, &mut budget);
+        *steps = budget.steps;
+        let prepared = prepared?;
+        Ok(PreparedStructBuild {
+            definitions,
+            result: identity,
+            commit: Box::new(move || prepared.commit()),
+        })
+    }
+
+    pub(crate) fn prepare_checked_enum<'s>(
+        &'s self,
+        definition: n::Enum,
+        source: n::SourceRange,
+        steps: &mut u64,
+    ) -> Result<PreparedEnumBuild<'s>, Error> {
+        self.admit_imports(steps)?;
+        let identity = definition.declaration;
+        let definitions: std::sync::Arc<[n::Enum]> = vec![definition].into();
+        let mut budget = comptime_interpretor::Budget {
+            steps: std::mem::take(steps),
+            depth: 128,
+        };
+        let prepared =
+            self.checked
+                .prepare_enums(std::sync::Arc::clone(&definitions), source, &mut budget);
+        *steps = budget.steps;
+        let prepared = prepared?;
+        Ok(PreparedEnumBuild {
+            definitions,
+            result: identity,
+            commit: Box::new(move || prepared.commit()),
+        })
+    }
+
+    pub(crate) fn prepare_checked_newtype<'s>(
+        &'s self,
+        definition: nir::newtypes::Newtype,
+        source: n::SourceRange,
+        steps: &mut u64,
+    ) -> Result<PreparedNewtypeBuild<'s>, Error> {
+        self.admit_imports(steps)?;
+        let identity = definition.declaration;
+        let definitions: std::sync::Arc<[nir::newtypes::Newtype]> = vec![definition].into();
+        let mut budget = comptime_interpretor::Budget {
+            steps: std::mem::take(steps),
+            depth: 128,
+        };
+        let prepared =
+            self.checked
+                .prepare_newtypes(std::sync::Arc::clone(&definitions), source, &mut budget);
+        *steps = budget.steps;
+        let prepared = prepared?;
+        Ok(PreparedNewtypeBuild {
+            definitions,
+            result: identity,
+            commit: Box::new(move || prepared.commit()),
+        })
+    }
+
     pub fn last_diagnostic(&self) -> Option<String> {
         self.diagnostic
             .borrow()

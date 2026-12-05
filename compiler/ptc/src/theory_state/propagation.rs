@@ -44,17 +44,25 @@ impl Search<'_> {
         if state.layers.is_empty() || !state.pending.is_empty() {
             return None;
         }
-        enum Query {
+        enum Query<'a> {
             Equality((usize, usize)),
             Trait((nir::DeclarationId, Vec<usize>)),
+            PredicateCall((nir::DeclarationId, Vec<usize>)),
             Kind(usize, TypeKind),
             NotSized(usize),
+            InUniverse(usize, crate::Universe),
+            Qualified(usize, crate::TypeQualifier),
+            HasSlot(usize, &'a crate::SlotSelector),
             HasField(usize, usize),
         }
         let mut unequal = BTreeSet::new();
         let mut traits = BTreeMap::new();
+        let mut pred_calls = BTreeMap::new();
         let mut kinds = Vec::new();
         let mut not_sized = BTreeMap::new();
+        let mut universes = Vec::new();
+        let mut qualifiers = Vec::new();
+        let mut slots = Vec::new();
         let mut has_fields = BTreeMap::new();
         let mut integers = Vec::new();
         let mut pending = Vec::new();
@@ -131,8 +139,56 @@ impl Search<'_> {
                     }
                     Query::HasField(ty_root, field_root)
                 }
+                Atom::InUniverse(query) => {
+                    let root = state
+                        .classes
+                        .metered_root(self.terms.ids[&query.ty], fuel)?;
+                    if let Some(value) = value {
+                        universes.push((root, query.universe, *value));
+                        continue;
+                    }
+                    Query::InUniverse(root, query.universe)
+                }
+                Atom::Qualified(query) => {
+                    let root = state
+                        .classes
+                        .metered_root(self.terms.ids[&query.ty], fuel)?;
+                    if let Some(value) = value {
+                        qualifiers.push((root, query.qualifier, *value));
+                        continue;
+                    }
+                    Query::Qualified(root, query.qualifier)
+                }
+                Atom::HasSlot(query) => {
+                    let root = state
+                        .classes
+                        .metered_root(self.terms.ids[&query.ty], fuel)?;
+                    if let Some(value) = value {
+                        slots.push((root, &query.slot, *value));
+                        continue;
+                    }
+                    Query::HasSlot(root, &query.slot)
+                }
+                Atom::PredicateCall(query) => {
+                    let mut inputs = Vec::with_capacity(query.arguments.len());
+                    for arg in &query.arguments {
+                        charge(fuel, 1)?;
+                        inputs.push(state.classes.metered_root(self.terms.ids[arg], fuel)?);
+                    }
+                    let key = (query.definition, inputs);
+                    if let Some(value) = value {
+                        pred_calls.insert(key, *value);
+                        continue;
+                    }
+                    Query::PredicateCall(key)
+                }
                 Atom::IntCongruent(_)
                 | Atom::HasHeadShape(_)
+                | Atom::Matches(_)
+                | Atom::Compatible(_)
+                | Atom::Subtype(_)
+                | Atom::BvUnsignedLe(_)
+                | Atom::BvSignedLe(_)
                 | Atom::RowContains(_)
                 | Atom::RowSubset(_)
                 | Atom::RowDisjoint(_) => continue,
@@ -152,6 +208,80 @@ impl Search<'_> {
                     }
                 }
                 Query::Trait(key) => traits.get(&key).copied(),
+                Query::PredicateCall(key) => pred_calls.get(&key).copied(),
+                Query::InUniverse(root, target) => {
+                    let mut inferred = None;
+                    for &(known_root, known, truth) in &universes {
+                        charge(fuel, 1)?;
+                        if root == known_root {
+                            inferred = crate::universe::consequence(known, truth, target);
+                            if inferred.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    if inferred.is_none() {
+                        for id in state.classes.ordered_members(root, fuel).ok()? {
+                            charge(fuel, 1)?;
+                            inferred = crate::universe::evaluate_term(
+                                &self.terms.nodes[id],
+                                target,
+                                &self.context.theory,
+                            );
+                            if inferred.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    inferred
+                }
+                Query::Qualified(root, target) => {
+                    let mut inferred = None;
+                    for &(known_root, known, truth) in &qualifiers {
+                        charge(fuel, 1)?;
+                        if root == known_root {
+                            inferred = crate::qualifier::consequence(known, truth, target);
+                            if inferred.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    if inferred.is_none() {
+                        for id in state.classes.ordered_members(root, fuel).ok()? {
+                            charge(fuel, 1)?;
+                            inferred =
+                                crate::qualifier::evaluate_term(&self.terms.nodes[id], target);
+                            if inferred.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    inferred
+                }
+                Query::HasSlot(root, slot) => {
+                    let mut inferred = None;
+                    for &(known_root, known_slot, truth) in &slots {
+                        charge(fuel, 1)?;
+                        if root == known_root && known_slot == slot {
+                            inferred = Some(truth);
+                            break;
+                        }
+                    }
+                    if inferred.is_none() {
+                        for id in state.classes.ordered_members(root, fuel).ok()? {
+                            charge(fuel, 1)?;
+                            inferred = crate::slot::evaluate_term(
+                                &self.context.theory,
+                                &self.terms.nodes[id],
+                                slot,
+                            );
+                            if inferred.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    inferred
+                }
                 Query::Kind(root, query) => {
                     let mut inferred = None;
                     for &(known_root, known, truth) in &kinds {

@@ -176,6 +176,7 @@ fn predicate_shape(
             | ExprKind::TextQuery { subject: value, .. }
             | ExprKind::IntegerRepresentation(value)
             | ExprKind::TryIntegerConvert(value)
+            | ExprKind::PrimitiveConvert(value)
             | ExprKind::ComptimeIntegerConvert(value)
             | ExprKind::SymbolName(value)
             | ExprKind::EnumName(value)
@@ -257,6 +258,7 @@ fn predicate_shape(
                 queue(&mut pending, statements, remaining)?;
                 queue(&mut pending, result.as_deref(), remaining)?;
             }
+            ExprKind::PublishLocalDef { .. } => return Ok(false),
             _ => return Ok(false),
         }
     }

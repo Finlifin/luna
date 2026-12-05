@@ -252,7 +252,7 @@ fn empty_tuple_type_patterns_observe_the_tuple_view() {
     assert!(
         luna::invocation::invoke(&package, "unresolved", 100_000)
             .unwrap_err()
-            .contains("TypeContractUnresolved")
+            .contains("type contract could not be resolved")
     );
 }
 

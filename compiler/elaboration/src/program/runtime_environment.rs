@@ -137,6 +137,9 @@ impl Checker<'_, '_> {
                         .map(|(_, body)| *body)
                         .ok_or_else(|| error(span, "unknown trait method implementation"))?;
                     let Some(impl_owner) = self.source_declarations.owner(body) else {
+                        if self.generated_functions.declaration(body).is_some() {
+                            return Ok(vec![]);
+                        }
                         return Err(error(span, "missing trait method owner"));
                     };
                     let args = if self.self_containers.contains_key(&impl_owner) {

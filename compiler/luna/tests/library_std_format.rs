@@ -134,7 +134,10 @@ fn format_domains_preserve_the_field_count_and_each_display_requirement() {
 fn invalid_format_cannot_supply_a_variadic_domain() {
     let error =
         support::compile("typealias Invalid = std.fmt.Parse(\"{} }\"); fn run() {}").unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]

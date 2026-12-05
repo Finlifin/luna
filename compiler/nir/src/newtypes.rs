@@ -344,12 +344,51 @@ pub fn validate_in(
                         )?;
                     }
                 }
-                TypePredicate::Kind(ty, _) | TypePredicate::NotSized(ty) => {
+                TypePredicate::Kind(ty, _)
+                | TypePredicate::NotSized(ty)
+                | TypePredicate::InUniverse(ty, _)
+                | TypePredicate::Qualified(ty, _)
+                | TypePredicate::HasSlot { subject: ty, .. } => {
                     validate_contract_capture(ty, &parameters, fuel)?;
                 }
                 TypePredicate::HasField { subject, field } => {
                     validate_contract_capture(subject, &parameters, fuel)?;
                     validate_contract_capture(field, &parameters, fuel)?;
+                }
+                TypePredicate::Matches {
+                    subject, pattern, ..
+                } => {
+                    validate_contract_capture(subject, &parameters, fuel)?;
+                    let mut patterns = vec![pattern];
+                    while let Some(pat) = patterns.pop() {
+                        metadata_spend(fuel, 1)?;
+                        match pat {
+                            crate::MatchPattern::Wild | crate::MatchPattern::Head(_) => {}
+                            crate::MatchPattern::Exact(term) => {
+                                validate_contract_capture(term, &parameters, fuel)?;
+                            }
+                            crate::MatchPattern::Tuple(items) | crate::MatchPattern::Or(items) => {
+                                metadata_spend(fuel, items.len())?;
+                                patterns.extend(items);
+                            }
+                        }
+                    }
+                }
+                TypePredicate::Compatible { left, right, .. }
+                | TypePredicate::Subtype {
+                    sub: left,
+                    sup: right,
+                }
+                | TypePredicate::BvUnsignedLe { left, right, .. }
+                | TypePredicate::BvSignedLe { left, right, .. } => {
+                    validate_contract_capture(left, &parameters, fuel)?;
+                    validate_contract_capture(right, &parameters, fuel)?;
+                }
+                TypePredicate::PredicateCall { arguments, .. } => {
+                    metadata_spend(fuel, arguments.len())?;
+                    for argument in arguments {
+                        validate_contract_capture(argument, &parameters, fuel)?;
+                    }
                 }
                 TypePredicate::Trait(capability) => {
                     validate_contract_capture(&capability.subject, &parameters, fuel)?;

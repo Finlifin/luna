@@ -891,7 +891,8 @@ fn invocation_checks_unused_generic_capabilities_in_the_source_world() {
     // An incomplete countermodel may remain unresolved; neither outcome
     // authorizes the call in a world that has lost its capability evidence.
     assert!(
-        failure.contains("TypeContractRejected") || failure.contains("TypeContractUnresolved"),
+        failure.contains("type contract was violated")
+            || failure.contains("type contract could not be resolved"),
         "{failure}"
     );
     let dynamic = source.replace(

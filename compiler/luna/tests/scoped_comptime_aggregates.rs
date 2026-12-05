@@ -80,7 +80,10 @@ fn required_aggregate_observation_does_not_guess_unknown_types() {
         }
         fn generic(comptime T:Type,value:Carrier<describe(T)>)->bool {true}";
     let error = support::compile_with_protocols(source, &Default::default()).unwrap_err();
-    assert!(error.contains("TypeContractUnresolved"), "{error}");
+    assert!(
+        error.contains("type contract could not be resolved"),
+        "{error}"
+    );
     let runtime = source.replace("comptime T:Type,value", "T:Type,value");
     assert!(support::compile_with_protocols(&runtime, &Default::default()).is_err());
 }
@@ -224,7 +227,10 @@ fn descriptor_contracts_do_not_assume_the_condition_being_computed() {
         where requires Carrier<describe(T)> == Carrier<describe(bool)>
         {value}";
     let error = support::compile_with_protocols(source, &Default::default()).unwrap_err();
-    assert!(error.contains("TypeContractUnresolved"), "{error}");
+    assert!(
+        error.contains("type contract could not be resolved"),
+        "{error}"
+    );
     let runtime = source.replace("comptime T:Type,value", "T:Type,value");
     assert!(support::compile_with_protocols(&runtime, &Default::default()).is_err());
 }

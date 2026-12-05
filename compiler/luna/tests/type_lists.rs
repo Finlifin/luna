@@ -219,7 +219,10 @@ fn explicit_list_clause_function_values_skip_failing_default_suppliers() {
         "{prefix} fn run()->bool {{let callback=defaulted;callback(true)}}"
     ))
     .unwrap_err();
-    assert!(failure.contains("ProgramContractRejected"), "{failure}");
+    assert!(
+        failure.contains("program contract assertion failed"),
+        "{failure}"
+    );
     assert!(compile(&explicit).is_ok());
 }
 

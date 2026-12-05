@@ -239,6 +239,7 @@ dependencies = [
  "comptime_executor",
  "comptime_interpretor",
  "comptime_runtime",
+ "diagnostic",
  "hir",
  "iir",
  "materialization",

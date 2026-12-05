@@ -906,7 +906,7 @@ fn error_result_tests_run_drop_cleanup_on_returned_error_payloads() {
         let invalid_drop = report.results[2].failure.as_ref().unwrap();
         assert!(
             !invalid_drop.contains("(branch (error 0))")
-                && invalid_drop.contains("ProgramContractRejected"),
+                && invalid_drop.contains("program contract assertion failed"),
             "{invalid_drop}"
         );
     }

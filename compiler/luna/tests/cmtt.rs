@@ -2463,7 +2463,7 @@ fn generator_dynamic_bit_places_check_bounds_and_recover() {
         }";
     let failure =
         sysroot::compile(&format!("{prefix} fn run()->bool {{~<build(8)>}}")).unwrap_err();
-    assert!(failure.contains("IndexOutOfBounds"), "{failure}");
+    assert!(failure.contains("index out of bounds"), "{failure}");
     assert_eq!(
         sysroot::run_with_inputs(
             &format!("{prefix} fn run()->bool {{~<build(1)>}}"),
@@ -5343,7 +5343,7 @@ fn generator_bit_compound_writeback_checks_bounds_and_phase() {
         }";
     let failure =
         compile_bit_generator(&format!("{prefix} fn run()->bool {{~<build(8)>}}")).unwrap_err();
-    assert!(failure.contains("IndexOutOfBounds"), "{failure}");
+    assert!(failure.contains("index out of bounds"), "{failure}");
     assert_eq!(
         run_bit_generator(&format!("{prefix} fn run()->bool {{~<build(1)>}}")),
         Value::Bool(true)
@@ -5770,7 +5770,10 @@ fn generator_local_type_evidence_keeps_normal_form_identity() {
     assert_eq!(run(source, "run", vec![]), Value::Bool(true));
     let opaque = source.replace("Nominal == Identity<Word>", "Nominal == Word");
     let failure = support::compile_with_protocols(&opaque, &Default::default()).unwrap_err();
-    assert!(failure.contains("TypeContractUnresolved"), "{failure}");
+    assert!(
+        failure.contains("type contract could not be resolved"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -6101,7 +6104,7 @@ fn generator_type_list_evidence_does_not_run_unknown_element_functions() {
     .unwrap_err();
     assert!(failure.contains("elaboration failed"), "{failure}");
     assert!(
-        !failure.contains("BudgetExhausted"),
+        !failure.contains("budget exhausted"),
         "definition checking invoked unknown input: {failure}"
     );
 }
@@ -7130,7 +7133,7 @@ fn generator_field_bit_writes_preserve_siblings_and_check_bounds() {
         }";
     let failure =
         sysroot::compile(&format!("{prefix} fn run()->bool {{~<build(8)>}}")).unwrap_err();
-    assert!(failure.contains("IndexOutOfBounds"), "{failure}");
+    assert!(failure.contains("index out of bounds"), "{failure}");
     assert_eq!(
         sysroot::run_with_inputs(
             &format!("{prefix} fn run()->bool {{~<build(1)>}}"),

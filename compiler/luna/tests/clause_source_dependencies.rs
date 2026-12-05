@@ -217,10 +217,7 @@ fn computed_clause_operands_keep_their_value_until_delivery() {
     "#;
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let error = sysroot::compile(&source.replace("make() -> u8", "make() -> u16")).unwrap_err();
-    assert!(
-        error.contains("expected (primitive u8), found (primitive u16)"),
-        "{error}"
-    );
+    assert!(error.contains("expected `u8`, found `u16`"), "{error}");
 }
 
 #[test]
@@ -818,7 +815,10 @@ fn selected_type_defaults_contextualize_inputs_before_default_evaluation() {
         "assumes name != .DefaultGuard; let generated =",
     );
     let error = sysroot::compile(&failing).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -861,7 +861,10 @@ fn computed_type_suppliers_select_context_without_replaying_call_operands() {
         "assumes name != .CallSupplier; let generated =",
     );
     let error = sysroot::compile(&invalid).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -893,7 +896,10 @@ fn type_producer_defaults_observe_only_the_selected_declaration_prefix() {
     assert_eq!(sysroot::run(source), Value::Bool(true));
     let invalid = source.replace("Override(.picked = Packet)", "Override()");
     let error = sysroot::compile(&invalid).unwrap_err();
-    assert!(error.contains("ProgramContractRejected"), "{error}");
+    assert!(
+        error.contains("program contract assertion failed"),
+        "{error}"
+    );
 }
 
 #[test]

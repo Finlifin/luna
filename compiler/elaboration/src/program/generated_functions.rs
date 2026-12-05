@@ -99,6 +99,10 @@ impl GeneratedFunctions {
         debug_assert!(previous.is_none());
     }
 
+    pub(super) fn remove_checking(&mut self, id: DeclarationId) {
+        self.checking.remove(&id);
+    }
+
     pub(super) fn finish_body(
         &mut self,
         id: DeclarationId,

@@ -28,6 +28,7 @@ mod input_routing;
 mod input_selection;
 mod intrinsics;
 mod lexical_domains;
+mod local_defs;
 mod nominal_fields;
 mod scoped_operands;
 mod spreads;
@@ -131,17 +132,69 @@ pub struct DiagnosticNote {
     pub message: String,
 }
 
+pub mod codes {
+    use diagnostic::ELAB_BASE;
+
+    pub const TYPE_MISMATCH: u32 = ELAB_BASE + 1;
+    pub const UNRESOLVED_TYPE_EQUALITY: u32 = ELAB_BASE + 2;
+    pub const TYPE_REQUIREMENT_UNSATISFIED: u32 = ELAB_BASE + 3;
+    pub const TYPE_REQUIREMENT_UNRESOLVED: u32 = ELAB_BASE + 4;
+    pub const TRAIT_BOUND_UNSATISFIED: u32 = ELAB_BASE + 5;
+    pub const COHERENCE_OVERLAP: u32 = ELAB_BASE + 6;
+    pub const CALL_INFERENCE: u32 = ELAB_BASE + 7;
+    pub const ARGUMENT_MISMATCH: u32 = ELAB_BASE + 8;
+    pub const METHOD_RESOLUTION: u32 = ELAB_BASE + 9;
+    pub const FIELD_ACCESS: u32 = ELAB_BASE + 10;
+    pub const OPERATOR: u32 = ELAB_BASE + 11;
+    pub const LITERAL: u32 = ELAB_BASE + 12;
+    pub const REFINEMENT: u32 = ELAB_BASE + 13;
+    pub const EFFECT: u32 = ELAB_BASE + 14;
+    pub const SPLICE: u32 = ELAB_BASE + 15;
+    pub const ITERATION: u32 = ELAB_BASE + 16;
+    pub const DERIVATION: u32 = ELAB_BASE + 17;
+    pub const DYNAMIC_INSTANCE: u32 = ELAB_BASE + 18;
+    pub const ILL_FORMED_TYPE: u32 = ELAB_BASE + 19;
+}
+
 #[derive(Debug)]
 pub struct Error {
+    pub code: Option<u32>,
     pub source: n::SourceRange,
     pub message: String,
+    pub primary_label: Option<String>,
     pub notes: Vec<DiagnosticNote>,
+    pub helps: Vec<String>,
     needs_context: bool,
     needs_tactic: bool,
     // Signature preparation may retry this error only after other atoms add
     // evidence or another call supplies inputs. It does not identify a waiter.
     retry_after_capability_progress: bool,
     incompatible_context: bool,
+}
+
+impl Error {
+    pub fn with_code(mut self, code: u32) -> Self {
+        self.code = Some(code);
+        self
+    }
+
+    pub fn with_primary_label(mut self, label: impl Into<String>) -> Self {
+        self.primary_label = Some(label.into());
+        self
+    }
+
+    pub fn with_note(mut self, source: n::SourceRange, message: impl Into<String>) -> Self {
+        self.notes.push(DiagnosticNote {
+            source,
+            message: message.into(),
+        });
+        self
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.helps.push(help.into());
+        self
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -158,6 +211,9 @@ impl std::fmt::Display for Error {
                 note.source.start, note.source.end, note.message
             )?;
         }
+        for help in &self.helps {
+            write!(f, "\n  help: {help}")?;
+        }
         Ok(())
     }
 }
@@ -173,9 +229,12 @@ fn source(span: Span) -> n::SourceRange {
 
 fn error(span: Span, message: impl Into<String>) -> Error {
     Error {
+        code: None,
         source: source(span),
         message: message.into(),
+        primary_label: None,
         notes: Vec::new(),
+        helps: Vec::new(),
         needs_context: false,
         needs_tactic: false,
         retry_after_capability_progress: false,
@@ -219,6 +278,8 @@ fn call_inference_error(span: Span, cause: crate::calls::Error) -> Error {
     Error {
         needs_context: pending,
         ..error(span, format!("generic call inference failed: {cause}"))
+            .with_code(codes::CALL_INFERENCE)
+            .with_primary_label(format!("{cause}"))
     }
 }
 
@@ -836,11 +897,15 @@ fn elaborate_in_mode(
         attributes::index_suppliers(package, package_identities, invocation_steps)?;
     let package_metadata = build_package_metadata(package, package_identities, protocols)?;
     let declaration_paths = build_declaration_paths(package, package_identities);
+    let short_name_counts = build_short_name_counts(&declaration_paths);
+    let clause_param_names = build_clause_param_names(package, package_identities);
     let mut checker = Box::new(Checker {
         declared_theory: source_declarations.nominal_context.clone(),
         source_declarations,
         package_metadata,
         declaration_paths,
+        short_name_counts,
+        clause_param_names,
         definition_identities: package
             .next_definition_index()
             .max(u32::try_from(package.num_defs()).unwrap_or(u32::MAX))
@@ -873,6 +938,15 @@ fn elaborate_in_mode(
         open_instance: None,
         open_instance_capabilities: None,
         generated_functions: Default::default(),
+        comptime_fn_local_owners: local_defs::collect_comptime_fn_local_owners(package),
+        local_type_bindings: BTreeMap::new(),
+        local_def_template_bindings: BTreeMap::new(),
+        local_def_clause_captures: BTreeMap::new(),
+        local_def_clause_capture_locals: BTreeMap::new(),
+        local_def_capture_types: BTreeMap::new(),
+        local_def_instantiations: Vec::new(),
+        published_local_implementations: Vec::new(),
+        published_local_method_templates: BTreeMap::new(),
         ordinary_behavior_functions: Vec::new(),
         checking_open_behavior: false,
         in_unreachable_open_code: false,
@@ -1020,6 +1094,7 @@ fn elaborate_in_mode(
         inline_selection: None,
         inline_match_input: None,
         in_unselected_inline: false,
+        unselected_prior_negations: Vec::new(),
         in_unresolved_inline_branch: false,
         dependent_result_instantiation: false,
         dependent_signature_instantiation: false,
@@ -1128,6 +1203,9 @@ fn elaborate_candidate<'a, 'h>(
 > {
     // Register all declaration telescopes before interpreting interface arguments.
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test_template)
             || matches!(
                 info.node.expect_item().kind,
@@ -1201,6 +1279,9 @@ fn elaborate_candidate<'a, 'h>(
     // Register generic nominal telescopes before reading any signature or field,
     // so forward references use the same rigid declaration identities.
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         checker.signature_owner = Some(owner);
         let clauses = match &info.node.expect_item().kind {
             ItemKind::TypeAlias(_, parameters, _) | ItemKind::Newtype(_, parameters, _) => {
@@ -1418,6 +1499,9 @@ fn elaborate_candidate<'a, 'h>(
     // declarations and their method contracts; their nominal/head dependencies
     // are demanded through the existing ensure_* queries.
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if checker.self_types.contains_key(&owner) || checker.self_containers.contains_key(&owner) {
             if matches!(
                 info.node.expect_item().kind,
@@ -1432,6 +1516,9 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if matches!(
             info.node.expect_item().kind,
             ItemKind::Trait(_) | ItemKind::Impl(_)
@@ -1715,6 +1802,9 @@ fn elaborate_candidate<'a, 'h>(
     checker.complete_associated_values()?;
     checker.finish_pending_const_addresses()?;
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if matches!(
             info.node.expect_item().kind,
             ItemKind::Trait(_)
@@ -1729,6 +1819,9 @@ fn elaborate_candidate<'a, 'h>(
     let implementations = checker.checked_implementations.clone();
     let mut functions = Vec::new();
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         let item = info.node.expect_item();
         checker.signature_owner = Some(owner);
         match &item.kind {
@@ -1827,6 +1920,9 @@ fn elaborate_candidate<'a, 'h>(
     checker.signature_owner = None;
     checker.checking_contract = true;
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         checker.signature_owner = Some(owner);
         if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test_template)
             || package.is_pattern_fn_arm(owner)
@@ -1976,6 +2072,9 @@ fn elaborate_candidate<'a, 'h>(
     // Definition-scope default checking precedes body checking. Only earlier
     // parameters are available; no caller-local lookup or evaluation occurs.
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test_template)
             || package.is_pattern_fn_arm(owner)
             || checker.is_code_generator(owner)
@@ -1993,6 +2092,9 @@ fn elaborate_candidate<'a, 'h>(
         checker.ensure_defaults(owner, info.node.expect_item().span)?;
     }
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if let ItemKind::Struct(def) = &info.node.expect_item().kind {
             for (index, field) in def.fields.iter().enumerate() {
                 if field.default.is_some() {
@@ -2002,6 +2104,9 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if let ItemKind::Enum(def) = &info.node.expect_item().kind {
             let (leaves, _) = nominal::enum_leaves(def.variants)?;
             for (v, (variant, _)) in leaves.iter().enumerate() {
@@ -2022,6 +2127,9 @@ fn elaborate_candidate<'a, 'h>(
     output.package_metadata = checker.package_metadata.clone();
     output.declaration_paths = checker.declaration_paths.clone();
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test) {
             output
                 .tests
@@ -2033,6 +2141,9 @@ fn elaborate_candidate<'a, 'h>(
     output.normal_form_results = checker.normal_form_results();
     output.function_parameters = checker.function_parameter_metadata();
     for (owner, info) in package.owners() {
+        if checker.comptime_fn_local_owners.contains(&owner) {
+            continue;
+        }
         let item = info.node.expect_item();
         if let ItemKind::Effect(sig, modifiers) = &item.kind {
             output.effects.push(nir::effects::Declaration {
@@ -2322,6 +2433,11 @@ fn elaborate_candidate<'a, 'h>(
     append_descriptions(&mut output.newtypes, checker.newtypes.values(), |item| {
         item.declaration
     });
+    append_descriptions(
+        &mut output.implementations,
+        &checker.published_local_implementations,
+        |item| item.declaration,
+    );
     // Internal scalar packets use the same description publication boundary;
     // their return-transport role is metadata, not a separate enum emission path.
     output
@@ -2431,9 +2547,12 @@ fn elaborate_candidate<'a, 'h>(
             .original(&output.expansion_sources)
             .unwrap_or(failure.source);
         Error {
+            code: None,
             source: failure.source,
             message: failure.to_string(),
+            primary_label: None,
             notes: Vec::new(),
+            helps: Vec::new(),
             needs_context: false,
             needs_tactic: false,
             retry_after_capability_progress: false,
@@ -2548,9 +2667,12 @@ fn elaborate_candidate<'a, 'h>(
             .original(&output.expansion_sources)
             .unwrap_or(failure.source);
         Error {
+            code: None,
             source: failure.source,
             message: failure.to_string(),
+            primary_label: None,
             notes: Vec::new(),
+            helps: Vec::new(),
             needs_context: false,
             needs_tactic: false,
             retry_after_capability_progress: false,
@@ -2614,9 +2736,12 @@ impl Checker<'_, '_> {
                 .required_steps
                 .saturating_sub((before - budget.steps) as u64);
             result.map_err(|failure: attributes::MergeFailure| Error {
+                code: None,
                 source: failure.source,
                 message: failure.message,
+                primary_label: None,
                 notes: Vec::new(),
+                helps: Vec::new(),
                 needs_context: false,
                 needs_tactic: false,
                 retry_after_capability_progress: false,
@@ -2749,9 +2874,11 @@ impl Checker<'_, '_> {
                     let mut diagnostic = error(
                         item.span,
                         format!(
-                            "default derivation strategy coherence admission failed: {failure:?}"
+                            "default derivation strategy coherence admission failed: {}",
+                            self.fmt_impl_error(&failure)
                         ),
-                    );
+                    )
+                    .with_code(codes::DERIVATION);
                     if marker.source.start < marker.source.end {
                         diagnostic.source = marker.source;
                     }
@@ -2812,10 +2939,16 @@ impl Checker<'_, '_> {
                     "ambiguous default derivation strategies for trait: registration overlap is not provably disjoint{}",
                     pair.map_or_else(
                         || " (coherence budget or proof replay incomplete)".into(),
-                        |(left, right, reason)| format!(" between {left} and {right}: {reason}")
+                        |(left, right, reason)| format!(
+                            " between `{}` and `{}`: {reason}",
+                            self.fmt_decl(*left),
+                            self.fmt_decl(*right)
+                        )
                     )
                 ),
-            );
+            )
+            .with_code(codes::COHERENCE_OVERLAP)
+            .with_primary_label("overlapping default derivation strategy");
             diagnostic.notes.extend(notes);
             return Err(diagnostic);
         }
@@ -2987,7 +3120,16 @@ fn default_strategy_predicate_has_trait(predicate: &n::TypePredicate) -> bool {
             | n::TypePredicate::IntLe(..)
             | n::TypePredicate::Kind(..)
             | n::TypePredicate::NotSized(..)
-            | n::TypePredicate::HasField { .. } => {}
+            | n::TypePredicate::HasField { .. }
+            | n::TypePredicate::InUniverse(..)
+            | n::TypePredicate::Qualified(..)
+            | n::TypePredicate::HasSlot { .. }
+            | n::TypePredicate::Matches { .. }
+            | n::TypePredicate::Compatible { .. }
+            | n::TypePredicate::Subtype { .. }
+            | n::TypePredicate::BvUnsignedLe { .. }
+            | n::TypePredicate::BvSignedLe { .. }
+            | n::TypePredicate::PredicateCall { .. } => {}
         }
     }
     false
@@ -4016,6 +4158,15 @@ struct Checker<'a, 'h> {
     open_instance: Option<std::sync::Arc<generated_functions::InstanceKey>>,
     open_instance_capabilities: Option<Vec<n::TraitRequirement>>,
     generated_functions: generated_functions::GeneratedFunctions,
+    comptime_fn_local_owners: BTreeSet<OwnerId>,
+    local_type_bindings: BTreeMap<OwnerId, n::LocalId>,
+    local_def_template_bindings: BTreeMap<n::LocalId, OwnerId>,
+    local_def_clause_captures: BTreeMap<n::LocalId, DeclarationId>,
+    local_def_clause_capture_locals: BTreeMap<DeclarationId, n::LocalId>,
+    local_def_capture_types: BTreeMap<n::LocalId, Term>,
+    local_def_instantiations: Vec<local_defs::LocalDefInstantiation>,
+    published_local_implementations: Vec<n::Implementation>,
+    published_local_method_templates: BTreeMap<DeclarationId, OwnerId>,
     ordinary_behavior_functions: Vec<n::Function>,
     checking_open_behavior: bool,
     in_unreachable_open_code: bool,
@@ -4168,6 +4319,7 @@ struct Checker<'a, 'h> {
     inline_selection: Option<(hir::HirId, usize)>,
     inline_match_input: Option<(hir::HirId, n::Expr, Term)>,
     in_unselected_inline: bool,
+    unselected_prior_negations: Vec<crate::ptc::Formula>,
     in_unresolved_inline_branch: bool,
     dependent_result_instantiation: bool,
     dependent_signature_instantiation: bool,
@@ -4241,9 +4393,239 @@ struct Checker<'a, 'h> {
     active_env_parameters: BTreeMap<DeclarationId, (n::LocalId, Term)>,
     package_metadata: BTreeMap<u64, n::PackageMetadata>,
     declaration_paths: BTreeMap<DeclarationId, n::CanonicalDeclarationPath>,
+    short_name_counts: BTreeMap<String, usize>,
+    clause_param_names: BTreeMap<DeclarationId, (String, Span)>,
     local_type_views: LocalBindings<Vec<Term>>,
     alias_type_views: BTreeMap<OwnerId, Vec<Term>>,
     reflection_spans: n::ReflectionSpans,
+}
+
+fn build_short_name_counts(
+    declaration_paths: &BTreeMap<DeclarationId, n::CanonicalDeclarationPath>,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for path in declaration_paths.values() {
+        if !path.name.starts_with("impl#") {
+            *counts.entry(path.name.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn build_clause_param_names(
+    package: &hir::Package<'_>,
+    package_identities: &BTreeMap<u32, u64>,
+) -> BTreeMap<DeclarationId, (String, Span)> {
+    let mut names = BTreeMap::new();
+    for (_owner, info) in package.owners() {
+        let item = info.node.expect_item();
+        for param in hir::definitions::declared_clause_parameters(item) {
+            if let Some(def_id) = param.definition {
+                let decl_id = DeclarationId {
+                    package: semantic_package(package_identities, def_id.pkg),
+                    local: def_id.index,
+                };
+                names.insert(decl_id, (param.name.name.as_str().to_string(), param.span));
+            }
+        }
+    }
+    names
+}
+
+fn unwrap_normal_form_variadic_index(mut ty: &Term) -> Option<usize> {
+    loop {
+        match ty {
+            Term::PureFunction(inner)
+            | Term::UnsafeFunction(inner)
+            | Term::ComptimeFunction(inner) => ty = inner,
+            Term::NormalFormFunction(_, variadic_idx) => return *variadic_idx,
+            _ => return None,
+        }
+    }
+}
+
+impl nir::surface_fmt::SurfaceNames for Checker<'_, '_> {
+    fn declaration_name(&self, id: DeclarationId) -> Option<String> {
+        if let Some((name, _)) = self.clause_param_names.get(&id) {
+            return Some(name.clone());
+        }
+        let path = self.declaration_paths.get(&id)?;
+        if path.name.starts_with("impl#") {
+            return Some(path.name.clone());
+        }
+        if self.short_name_counts.get(&path.name).copied().unwrap_or(0) <= 1 {
+            return Some(path.name.clone());
+        }
+        if !path.modules.is_empty() {
+            return Some(format!("{}.{}", path.modules.join("."), path.name));
+        }
+        if let Some(meta) = self.package_metadata.get(&path.package)
+            && !meta.name.is_empty()
+        {
+            return Some(format!("{}.{}", meta.name, path.name));
+        }
+        Some(path.name.clone())
+    }
+
+    fn is_variadic_param(&self, head: DeclarationId, arg_index: usize) -> bool {
+        if let Some(owner) = self.source_declarations.owner(head) {
+            if let Some(item) = self.package.item(owner) {
+                let clauses = hir::definitions::declared_clause_parameters(item);
+                if let Some(param) = clauses.get(arg_index)
+                    && matches!(
+                        param.kind.unquoted(),
+                        hir::clause::ClauseParamKind::Varadic(..)
+                    )
+                {
+                    return true;
+                }
+            }
+            if let Some(constant) = self.constants.get(&owner)
+                && unwrap_normal_form_variadic_index(&constant.ty) == Some(arg_index)
+            {
+                return true;
+            }
+            if let Some(sig) = self.signatures.get(&owner)
+                && unwrap_normal_form_variadic_index(sig) == Some(arg_index)
+            {
+                return true;
+            }
+        }
+        self.constants.values().any(|constant| {
+            matches!(constant.kind, n::ExprKind::Function(id) if id == head)
+                && unwrap_normal_form_variadic_index(&constant.ty) == Some(arg_index)
+        })
+    }
+
+    fn variant_name(&self, decl: DeclarationId, index: u32) -> Option<String> {
+        if let Some(variants) = self.enum_sources.get(&decl)
+            && let Some(variant) = variants.get(index as usize)
+        {
+            return Some(variant.ident.name.as_str().to_string());
+        }
+        let owner = self.source_declarations.owner(decl)?;
+        let item = self.package.item(owner)?;
+        let ItemKind::Enum(def) = &item.kind else {
+            return None;
+        };
+        def.variants
+            .get(index as usize)
+            .map(|variant| variant.ident.name.as_str().to_string())
+    }
+}
+
+impl Checker<'_, '_> {
+    pub(crate) fn fmt_term(&self, term: &Term) -> String {
+        nir::surface_fmt::fmt_term(term, self)
+    }
+
+    pub(crate) fn fmt_decl(&self, id: DeclarationId) -> String {
+        nir::surface_fmt::fmt_decl(id, self)
+    }
+
+    pub(crate) fn fmt_predicate(&self, pred: &n::TypePredicate) -> String {
+        nir::surface_fmt::fmt_predicate(pred, self)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn fmt_pattern(&self, pat: &n::Pattern) -> String {
+        nir::surface_fmt::fmt_pattern(pat, self)
+    }
+
+    pub(crate) fn fmt_unknown_reason(reason: &crate::ptc::UnknownReason) -> String {
+        match reason {
+            crate::ptc::UnknownReason::BudgetExhausted => {
+                "type constraint solver reached its reasoning budget".to_string()
+            }
+            crate::ptc::UnknownReason::UnvalidatedModel => {
+                "type equality could not be proved from the current type constraints".to_string()
+            }
+            crate::ptc::UnknownReason::ArithmeticRange => {
+                "integer arithmetic constraint is outside the solver's supported range".to_string()
+            }
+            crate::ptc::UnknownReason::UnresolvedPrerequisite(msg) => {
+                if msg.is_empty() {
+                    "a required type prerequisite could not be resolved".to_string()
+                } else {
+                    format!("a required type prerequisite could not be resolved: {msg}")
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fmt_outcome(&self, outcome: &crate::ptc::Outcome) -> String {
+        match outcome {
+            crate::ptc::Outcome::Entailed(_) => "entailed".to_string(),
+            crate::ptc::Outcome::NotEntailed(_) => "not satisfied".to_string(),
+            crate::ptc::Outcome::Unknown { reason, .. } => Self::fmt_unknown_reason(reason),
+            crate::ptc::Outcome::IllFormed(reason) => format!("ill-formed constraint: {reason}"),
+        }
+    }
+
+    pub(crate) fn fmt_selection(&self, selection: &crate::implementation::Selection) -> String {
+        use crate::implementation::Selection as S;
+        match selection {
+            S::StaleIndex => "implementation index is stale".to_string(),
+            S::UnresolvedInterface => "trait interface is unresolved".to_string(),
+            S::Selected(id) => format!("selected `{}`", self.fmt_decl(*id)),
+            S::Conflict(ids) => {
+                let names = ids
+                    .iter()
+                    .map(|id| format!("`{}`", self.fmt_decl(*id)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("conflicting implementations: {names}")
+            }
+            S::Deferred {
+                applicable,
+                pending,
+            } => format!(
+                "deferred ({} applicable, {} pending)",
+                applicable.len(),
+                pending.len()
+            ),
+            S::NoApplicableCandidate => "no applicable implementation found".to_string(),
+            S::InvalidCandidate(id) => format!("invalid candidate `{}`", self.fmt_decl(*id)),
+        }
+    }
+
+    pub(crate) fn fmt_impl_error(&self, err: &crate::implementation::Error) -> String {
+        use crate::implementation::Error as E;
+        match err {
+            E::BudgetExhausted => "implementation resolution budget exhausted".to_string(),
+            E::DuplicateDeclaration(id) => {
+                format!(
+                    "duplicate implementation declaration `{}`",
+                    self.fmt_decl(*id)
+                )
+            }
+            E::Ownership(ownership) => format!("orphan/ownership check failed: {ownership:?}"),
+            E::InvalidPhaseHead(msg) => format!("invalid trait phase head: {msg}"),
+            E::AmbiguousPhaseRelationship => "ambiguous trait phase relationship".to_string(),
+            E::UndeterminedPhaseRelationship(msg) => {
+                format!("undetermined trait phase relationship: {msg}")
+            }
+        }
+    }
+
+    pub(crate) fn rigid_param_note(&self, term: &Term) -> Option<DiagnosticNote> {
+        let Term::Rigid { declaration, sort } = term else {
+            return None;
+        };
+        let (name, span) = self.clause_param_names.get(declaration)?;
+        if span.is_dummy() {
+            return None;
+        }
+        let kind = if *sort == Sort::Type {
+            "type parameter"
+        } else {
+            "parameter"
+        };
+        Some(DiagnosticNote {
+            source: source(*span),
+            message: format!("{kind} `{name}` declared here"),
+        })
+    }
 }
 
 fn build_package_metadata(
@@ -6013,8 +6395,13 @@ impl Checker<'_, '_> {
             .map_err(|reason| {
                 error(
                     span,
-                    format!("structural type view remains unresolved: {reason:?}; type {ty}"),
+                    format!(
+                        "structural type view remains unresolved for `{}`: {}",
+                        self.fmt_term(ty),
+                        Self::fmt_unknown_reason(&reason)
+                    ),
                 )
+                .with_code(codes::UNRESOLVED_TYPE_EQUALITY)
             })
     }
 
@@ -6060,7 +6447,10 @@ impl Checker<'_, '_> {
             );
             *fuel = fuel.saturating_sub(used);
             let Some((view, _)) = view.map_err(|reason| {
-                format!("negated pattern type view remains unresolved: {reason:?}")
+                format!(
+                    "negated pattern type view remains unresolved: {}",
+                    Self::fmt_unknown_reason(&reason)
+                )
             })?
             else {
                 return Ok(false);
@@ -6391,6 +6781,9 @@ impl Checker<'_, '_> {
         );
         let mut fuel = 100_000;
         for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
             if matches!(
                 &info.node.expect_item().kind,
                 ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Newtype(..)
@@ -6533,24 +6926,36 @@ impl Checker<'_, '_> {
                         })
                 }
             }
-            H::ResolvedDef { def_id, .. } => self
-                .package
-                .definition_owner(*def_id)
-                .and_then(|owner| self.package.item(owner))
-                .is_some_and(|item| {
-                    matches!(
-                        item.kind,
-                        ItemKind::Struct(_)
-                            | ItemKind::Enum(_)
-                            | ItemKind::Newtype(..)
-                            | ItemKind::TypeAlias(..)
-                    )
-                }),
+            H::ResolvedLocal(_, id) | H::ResolvedFnParam(_, id) => self
+                .local_def_capture(local(*id))
+                .is_some_and(|(_, domain)| *domain == p(P::Type)),
+            H::ResolvedDef { def_id, .. } => {
+                self.package.definition_owner(*def_id).is_some_and(|owner| {
+                    self.local_def_template_type(owner).is_some()
+                        || self.package.item(owner).is_some_and(|item| {
+                            matches!(
+                                item.kind,
+                                ItemKind::Struct(_)
+                                    | ItemKind::Enum(_)
+                                    | ItemKind::Newtype(..)
+                                    | ItemKind::TypeAlias(..)
+                            )
+                        })
+                })
+            }
             _ => false,
         }
     }
 
     fn form_type_identity(&mut self, expr: &Expr<'_>) -> Result<Term, Error> {
+        if let H::ResolvedLocal(_, id) | H::ResolvedFnParam(_, id) = &expr.kind
+            && let Some((term, domain)) = self.local_def_capture(local(*id)).cloned()
+        {
+            if domain != p(P::Type) && term.sort() != Sort::Type {
+                return Err(error(expr.span, "captured comptime value is not a Type"));
+            }
+            return Ok(term);
+        }
         match &expr.kind {
             H::ResolvedLocal(_, id) if self.callable_type_inputs.contains_key(&local(*id)) => {
                 let value = self
@@ -7433,9 +7838,96 @@ impl Checker<'_, '_> {
             Q::IntLe(a, b) => Q::IntLe(a.clone(), b.clone()),
             Q::Kind(ty, kind) => Q::Kind(self.callable_input_view(ty, span)?, *kind),
             Q::NotSized(ty) => Q::NotSized(self.callable_input_view(ty, span)?),
+            Q::InUniverse(ty, universe) => {
+                Q::InUniverse(self.callable_input_view(ty, span)?, *universe)
+            }
+            Q::Qualified(ty, qualifier) => {
+                Q::Qualified(self.callable_input_view(ty, span)?, *qualifier)
+            }
+            Q::HasSlot { subject, slot } => Q::HasSlot {
+                subject: self.callable_input_view(subject, span)?,
+                slot: slot.clone(),
+            },
             Q::HasField { subject, field } => Q::HasField {
                 subject: self.callable_input_view(subject, span)?,
                 field: self.callable_input_view(field, span)?,
+            },
+            Q::Matches {
+                domain,
+                subject,
+                pattern,
+            } => {
+                fn view_pattern(
+                    checker: &Checker<'_, '_>,
+                    pattern: &nir::MatchPattern,
+                    span: Span,
+                    fuel: &mut usize,
+                    depth: usize,
+                ) -> Result<nir::MatchPattern, Error> {
+                    if depth >= 64 {
+                        return Err(error(span, "associated requirement view depth exhausted"));
+                    }
+                    *fuel = fuel.checked_sub(1).ok_or_else(|| {
+                        error(span, "associated requirement view budget exhausted")
+                    })?;
+                    Ok(match pattern {
+                        nir::MatchPattern::Wild => nir::MatchPattern::Wild,
+                        nir::MatchPattern::Head(decl) => nir::MatchPattern::Head(*decl),
+                        nir::MatchPattern::Exact(term) => {
+                            nir::MatchPattern::Exact(checker.capability_argument_view(term, span)?)
+                        }
+                        nir::MatchPattern::Tuple(items) => nir::MatchPattern::Tuple(
+                            items
+                                .iter()
+                                .map(|item| view_pattern(checker, item, span, fuel, depth + 1))
+                                .collect::<Result<_, _>>()?,
+                        ),
+                        nir::MatchPattern::Or(items) => nir::MatchPattern::Or(
+                            items
+                                .iter()
+                                .map(|item| view_pattern(checker, item, span, fuel, depth + 1))
+                                .collect::<Result<_, _>>()?,
+                        ),
+                    })
+                }
+                Q::Matches {
+                    domain: *domain,
+                    subject: self.capability_argument_view(subject, span)?,
+                    pattern: view_pattern(self, pattern, span, fuel, depth + 1)?,
+                }
+            }
+            Q::Compatible {
+                domain,
+                left,
+                right,
+            } => Q::Compatible {
+                domain: *domain,
+                left: self.capability_argument_view(left, span)?,
+                right: self.capability_argument_view(right, span)?,
+            },
+            Q::Subtype { sub, sup } => Q::Subtype {
+                sub: self.callable_input_view(sub, span)?,
+                sup: self.callable_input_view(sup, span)?,
+            },
+            Q::BvUnsignedLe { left, right, width } => Q::BvUnsignedLe {
+                left: self.capability_argument_view(left, span)?,
+                right: self.capability_argument_view(right, span)?,
+                width: *width,
+            },
+            Q::BvSignedLe { left, right, width } => Q::BvSignedLe {
+                left: self.capability_argument_view(left, span)?,
+                right: self.capability_argument_view(right, span)?,
+                width: *width,
+            },
+            Q::PredicateCall {
+                definition,
+                arguments,
+            } => Q::PredicateCall {
+                definition: *definition,
+                arguments: arguments
+                    .iter()
+                    .map(|term| self.capability_argument_view(term, span))
+                    .collect::<Result<_, _>>()?,
             },
             Q::Not(inner) => Q::Not(Box::new(self.requirement_type_view(
                 inner,
@@ -7606,6 +8098,22 @@ impl Checker<'_, '_> {
             crate::ptc::Formula::from_predicate(instantiated),
             crate::ptc::Budget::default(),
         );
+        if self.in_unselected_inline
+            && !self.unselected_prior_negations.is_empty()
+            && !matches!(outcome, crate::ptc::Outcome::Entailed(_))
+        {
+            let mut dead_ctx = self.context.clone();
+            for neg in &self.unselected_prior_negations {
+                dead_ctx.assume(neg.clone());
+            }
+            let dead_outcome = dead_ctx.prove(
+                crate::ptc::Formula::from_predicate(instantiated),
+                crate::ptc::Budget::default(),
+            );
+            if matches!(dead_outcome, crate::ptc::Outcome::Entailed(_)) {
+                outcome = dead_outcome;
+            }
+        }
         if self.interfaces_ready
             && matches!(
                 outcome,
@@ -7627,33 +8135,46 @@ impl Checker<'_, '_> {
         match outcome {
             crate::ptc::Outcome::Entailed(_) => {}
             crate::ptc::Outcome::NotEntailed(_) => {
+                let pred = self.fmt_predicate(instantiated);
+                let is_trait = matches!(instantiated, n::TypePredicate::Trait(_));
                 return Err(error(
                     span,
                     format!(
-                        "type requirement is not satisfied{}: {instantiated}",
-                        if matches!(instantiated, n::TypePredicate::Trait(_)) {
-                            " (trait bound)"
-                        } else {
-                            ""
-                        }
+                        "type requirement is not satisfied{}: `{pred}`",
+                        if is_trait { " (trait bound)" } else { "" }
                     ),
-                ));
+                )
+                .with_code(if is_trait {
+                    codes::TRAIT_BOUND_UNSATISFIED
+                } else {
+                    codes::TYPE_REQUIREMENT_UNSATISFIED
+                })
+                .with_primary_label(format!(
+                    "{} `{pred}` is not satisfied",
+                    if is_trait {
+                        "trait bound"
+                    } else {
+                        "type requirement"
+                    }
+                )));
             }
-            crate::ptc::Outcome::Unknown { .. } => {
+            crate::ptc::Outcome::Unknown { reason, .. } => {
+                let pred = self.fmt_predicate(instantiated);
+                let is_trait = matches!(instantiated, n::TypePredicate::Trait(_));
                 return Err(error(
                     span,
                     format!(
-                        "type requirement remains unresolved{}: {instantiated}",
-                        if matches!(instantiated, n::TypePredicate::Trait(_)) {
-                            " (trait bound)"
-                        } else {
-                            ""
-                        }
+                        "type requirement remains unresolved{}: `{pred}`",
+                        if is_trait { " (trait bound)" } else { "" }
                     ),
-                ));
+                )
+                .with_code(codes::TYPE_REQUIREMENT_UNRESOLVED)
+                .with_primary_label(format!("could not prove `{pred}`"))
+                .with_note(source(span), Self::fmt_unknown_reason(&reason)));
             }
             crate::ptc::Outcome::IllFormed(reason) => {
-                return Err(error(span, format!("invalid type requirement: {reason}")));
+                return Err(error(span, format!("invalid type requirement: {reason}"))
+                    .with_code(codes::ILL_FORMED_TYPE));
             }
         }
         Ok(())
@@ -7735,6 +8256,22 @@ impl Checker<'_, '_> {
             Formula::equal(left.clone(), right.clone()),
             Budget::default(),
         );
+        if self.in_unselected_inline
+            && !self.unselected_prior_negations.is_empty()
+            && !matches!(outcome, Outcome::Entailed(_))
+        {
+            let mut dead_ctx = self.context.clone();
+            for fact in &self.unselected_prior_negations {
+                dead_ctx.assume(fact.clone());
+            }
+            let dead_outcome = dead_ctx.prove(
+                Formula::equal(left.clone(), right.clone()),
+                Budget::default(),
+            );
+            if matches!(dead_outcome, Outcome::Entailed(_)) {
+                outcome = dead_outcome;
+            }
+        }
         if self.interfaces_ready
             && matches!(outcome, Outcome::Unknown { .. } | Outcome::NotEntailed(_))
         {
@@ -7750,18 +8287,50 @@ impl Checker<'_, '_> {
         }
         match outcome {
             Outcome::Entailed(_) => Ok(()),
-            Outcome::NotEntailed(_) => Err(error(
-                span,
-                format!("type mismatch: expected {expected}, found {actual}"),
-            )),
-            Outcome::Unknown { reason, .. } => Err(error(
-                span,
-                format!(
-                    "unresolved type equality ({reason:?}): expected {expected}, found {actual}"
-                ),
-            )),
+            Outcome::NotEntailed(_) => {
+                let expected_fmt = self.fmt_term(expected);
+                let actual_fmt = self.fmt_term(actual);
+                let mut err = error(
+                    span,
+                    format!("type mismatch: expected `{expected_fmt}`, found `{actual_fmt}`"),
+                )
+                .with_code(codes::TYPE_MISMATCH)
+                .with_primary_label(format!("expected `{expected_fmt}`, found `{actual_fmt}`"));
+                if let Some(note) = self.rigid_param_note(actual) {
+                    err.notes.push(note);
+                }
+                if actual != expected
+                    && let Some(note) = self.rigid_param_note(expected)
+                {
+                    err.notes.push(note);
+                }
+                Err(err)
+            }
+            Outcome::Unknown { reason, .. } => {
+                let expected_fmt = self.fmt_term(expected);
+                let actual_fmt = self.fmt_term(actual);
+                let mut err = error(
+                    span,
+                    format!(
+                        "unresolved type equality: expected `{expected_fmt}`, found `{actual_fmt}`"
+                    ),
+                )
+                .with_code(codes::UNRESOLVED_TYPE_EQUALITY)
+                .with_primary_label(format!("expected `{expected_fmt}`, found `{actual_fmt}`"))
+                .with_note(source(span), Self::fmt_unknown_reason(&reason));
+                if let Some(note) = self.rigid_param_note(actual) {
+                    err.notes.push(note);
+                }
+                if actual != expected
+                    && let Some(note) = self.rigid_param_note(expected)
+                {
+                    err.notes.push(note);
+                }
+                Err(err)
+            }
             Outcome::IllFormed(reason) => {
-                Err(error(span, format!("ill-formed type equality: {reason}")))
+                Err(error(span, format!("ill-formed type equality: {reason}"))
+                    .with_code(codes::ILL_FORMED_TYPE))
             }
         }
     }
@@ -8089,7 +8658,7 @@ impl Checker<'_, '_> {
             ));
         }
         let instance = candidate.finish().map_err(|e| {
-            let message = format!("generic function context inference failed: {e:?}");
+            let message = format!("generic function context inference failed: {e}");
             Error {
                 message,
                 ..call_inference_error(expr.span, e)
@@ -8678,10 +9247,15 @@ impl Checker<'_, '_> {
                     return Err(error(
                         expr.span,
                         format!(
-                            "missing required argument for parameter {}",
+                            "missing required argument for parameter `{}`",
                             declarations[index].name.name.as_str()
                         ),
-                    ));
+                    )
+                    .with_code(codes::ARGUMENT_MISMATCH)
+                    .with_primary_label(format!(
+                        "missing argument `{}`",
+                        declarations[index].name.name.as_str()
+                    )));
                 }
             }
         }
@@ -8816,9 +9390,9 @@ impl Checker<'_, '_> {
                     continue;
                 }
                 let input = route.expression(expr);
-                let context = candidate.parameter_type(index).map_err(|e| {
-                    error(input.span, format!("generic call inference failed: {e:?}"))
-                })?;
+                let context = candidate
+                    .parameter_type(index)
+                    .map_err(|e| call_inference_error(input.span, e))?;
                 let partial = if context.is_none() {
                     candidate
                         .parameter_callable_context(index)

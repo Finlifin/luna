@@ -47,8 +47,9 @@ impl Checker<'_, '_> {
             .map_err(|reason| {
                 error(
                     span,
-                    format!("variadic collector capability query failed: {reason:?}"),
+                    format!("variadic collector capability query failed: {reason}"),
                 )
+                .with_code(codes::TRAIT_BOUND_UNSATISFIED)
             })?;
         match resolution.selection {
             crate::implementation::Selection::Selected(impl_id) => {
@@ -72,7 +73,8 @@ impl Checker<'_, '_> {
                     return Ok(Some(Err(given_error.to_string())));
                 }
                 Ok(Some(Err(format!(
-                    "variadic collector capability is not established: {other}"
+                    "variadic collector capability is not established: {}",
+                    self.fmt_selection(&other)
                 ))))
             }
         }
@@ -131,9 +133,12 @@ impl Checker<'_, '_> {
             (Some((inf_id, Some(Ok(())))), Some((_, Some(Ok(()))))) => Err(error(
                 span,
                 format!(
-                    "ambiguous variadic collector for `{ty}`: implements both VariadicCollector and TryVariadicCollector (matched {inf_id})"
+                    "ambiguous variadic collector for `{}`: implements both `VariadicCollector` and `TryVariadicCollector` (matched `{}`)",
+                    self.fmt_term(ty),
+                    self.fmt_decl(inf_id)
                 ),
-            )),
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED)),
             (Some((_, Some(Err(msg)))), _) | (_, Some((_, Some(Err(msg))))) => {
                 Err(error(span, msg))
             }

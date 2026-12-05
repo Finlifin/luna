@@ -327,36 +327,56 @@ pub fn parse_ast_arguments(
     let mut parsed_args = Vec::with_capacity(params.len());
     let mut cursor_pos = 0usize;
 
+    let map_sub_span = |raw_span: Span, fallback: Span| -> Span {
+        let rel_lo = raw_span
+            .lo()
+            .0
+            .saturating_sub(base_pos.0)
+            .min(src_text.len() as u32) as usize;
+        let rel_hi = raw_span
+            .hi()
+            .0
+            .saturating_sub(base_pos.0)
+            .min(src_text.len() as u32) as usize;
+        map_byte_range_to_caller_span(
+            rel_lo,
+            rel_hi,
+            arg_tokens,
+            0,
+            arg_tokens.len(),
+            &token_byte_ranges,
+            fallback,
+        )
+    };
     let map_parse_err =
         |err: parse::error::ParseError, fallback: Span, expected_desc: &str| -> MacroError {
-            let raw_span = err.to_span();
-            let rel_lo = raw_span
-                .lo()
-                .0
-                .saturating_sub(base_pos.0)
-                .min(src_text.len() as u32) as usize;
-            let rel_hi = raw_span
-                .hi()
-                .0
-                .saturating_sub(base_pos.0)
-                .min(src_text.len() as u32) as usize;
-            let caller_span = map_byte_range_to_caller_span(
-                rel_lo,
-                rel_hi,
-                arg_tokens,
-                0,
-                arg_tokens.len(),
-                &token_byte_ranges,
-                fallback,
-            );
-            MacroError::new(
+            let caller_span = map_sub_span(err.to_span(), fallback);
+            let mut macro_err = MacroError::new(
                 MacroErrorKind::AstInputParseError,
                 format!(
                     "invalid `{expected_desc}` argument in call to `@{macro_name}`: {}",
                     err.message()
                 ),
                 caller_span,
-            )
+            );
+            if let parse::error::ParseError::Diagnostic(diag) = &err {
+                if let Some(label) = &diag.primary_label {
+                    macro_err = macro_err.with_primary_label(label.clone());
+                }
+                for (sec_span, sec_label) in &diag.secondary_labels {
+                    if *sec_span != rustc_span::DUMMY_SP {
+                        let mapped = map_sub_span(*sec_span, fallback);
+                        macro_err = macro_err.with_label(mapped, sec_label.clone());
+                    }
+                }
+                for note in &diag.notes {
+                    macro_err = macro_err.with_note(note.clone());
+                }
+                for help in &diag.helps {
+                    macro_err = macro_err.with_help(help.clone());
+                }
+            }
+            macro_err
         };
 
     for (param_idx, shape) in params.iter().enumerate() {

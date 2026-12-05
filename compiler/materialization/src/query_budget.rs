@@ -281,7 +281,7 @@ mod tests {
                 builder
                     .invoke_staged_input(&unbound)
                     .unwrap_err()
-                    .contains("MissingBinding")
+                    .contains("missing local or parameter binding")
             );
             assert!(builder.invocation_snapshot.is_some());
         }

@@ -19,6 +19,8 @@ use crate::import::ResolvedImport;
 pub struct ItemScope {
     /// Locally defined names (direct definitions in this scope).
     declarations: HashMap<Symbol, Binding>,
+    /// Source spans for locally defined names (used for duplicate-definition notes).
+    declaration_spans: HashMap<Symbol, rustc_span::Span>,
     pub(crate) glob_entries: Vec<(crate::ids::ScopeId, crate::binding::Visibility)>,
     pub(crate) glob_candidates: HashMap<Symbol, Vec<Binding>>,
     /// Private imports (`use …`): bring names into this scope but are not
@@ -42,6 +44,7 @@ impl ItemScope {
     pub fn new() -> Self {
         Self {
             declarations: HashMap::new(),
+            declaration_spans: HashMap::new(),
             glob_candidates: HashMap::new(),
             glob_entries: Vec::new(),
             imports: Vec::new(),
@@ -74,11 +77,29 @@ impl ItemScope {
     /// Define a name in this scope. Returns `Err` with the old binding if the
     /// name already exists.
     pub fn define(&mut self, name: Symbol, binding: Binding) -> Result<(), Binding> {
+        self.define_with_span(name, binding, rustc_span::DUMMY_SP)
+    }
+
+    /// Define a name in this scope and record its source span for diagnostics.
+    pub fn define_with_span(
+        &mut self,
+        name: Symbol,
+        binding: Binding,
+        span: rustc_span::Span,
+    ) -> Result<(), Binding> {
         if self.declarations.contains_key(&name) {
             return Err(self.declarations[&name].clone());
         }
         self.declarations.insert(name, binding);
+        if span != rustc_span::DUMMY_SP {
+            self.declaration_spans.insert(name, span);
+        }
         Ok(())
+    }
+
+    /// Return the recorded declaration span for a direct definition, if known.
+    pub fn get_declaration_span(&self, name: Symbol) -> Option<rustc_span::Span> {
+        self.declaration_spans.get(&name).copied()
     }
 
     /// Define a name, allowing shadowing (overwrites previous binding).
