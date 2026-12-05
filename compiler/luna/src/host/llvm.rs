@@ -1230,6 +1230,8 @@ struct Emitter<'a> {
     resource_unwinds: Vec<frames::UnwindFrame<'a>>,
     checked: bool,
     function: Option<&'a Function>,
+    function_instance: Option<&'a iir::FunctionInstance>,
+    symbol_prefix: &'a str,
     closure_body: Option<nir::program::SourceRange>,
     failure_result: Option<Ty>,
     effects: Vec<std::sync::Arc<effects::DirectHandler>>,
@@ -1307,6 +1309,9 @@ impl<'a> Emitter<'a> {
         )
     }
     pub(super) fn current_instance(&self) -> Option<&'a iir::FunctionInstance> {
+        if let Some(instance) = self.function_instance {
+            return Some(instance);
+        }
         let function = self.function?;
         self.graph
             .functions
@@ -1325,8 +1330,29 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    fn direct_instance_index(symbol: &str) -> Option<usize> {
+    pub(super) fn fn_symbol(&self, index: usize) -> String {
+        format!("@flurry_{}{index}", self.symbol_prefix)
+    }
+
+    pub(super) fn fn_scope_symbol(&self, index: usize, scope: usize) -> String {
+        format!("@flurry_{}{index}_scope_{scope}", self.symbol_prefix)
+    }
+
+    pub(super) fn lambda_symbol(&self, index: usize) -> String {
+        format!("@flurry_{}lambda_{index}", self.symbol_prefix)
+    }
+
+    pub(super) fn lambda_scope_symbol(&self, index: usize, scope: usize) -> String {
+        format!("@flurry_{}lambda_{index}_scope_{scope}", self.symbol_prefix)
+    }
+
+    pub(super) fn dyn_vtable_symbol(&self, index: usize) -> String {
+        format!("@flurry_{}dyn_vtable_{index}", self.symbol_prefix)
+    }
+
+    fn direct_instance_index(&self, symbol: &str) -> Option<usize> {
         let rest = symbol.strip_prefix("@flurry_")?;
+        let rest = rest.strip_prefix(self.symbol_prefix)?;
         let head = rest.split("_scope_").next()?;
         head.parse::<usize>().ok()
     }
@@ -1357,29 +1383,37 @@ impl Emitter<'_> {
     }
 
     fn instruction(&mut self, ty: Ty, rhs: String) -> Value {
-        let name = self.fresh();
-        self.line(format!("%{name} = {rhs}"));
+        use std::fmt::Write;
+        self.serial += 1;
+        let serial = self.serial;
+        let _ = writeln!(&mut self.body, "  %v{serial} = {rhs}");
         Value {
             ty,
-            text: format!("%{name}"),
+            text: format!("%v{serial}"),
         }
     }
 
     fn slot(&mut self, ty: Ty) -> Slot {
-        let name = self.fresh();
+        use std::fmt::Write;
+        self.serial += 1;
+        let serial = self.serial;
         let align = ty.explicit_align();
-        let align_suffix = align.map_or(String::new(), |a| format!(", align {a}"));
-        self.prologue.push_str(&format!(
-            "  %{name} = alloca {}{align_suffix}\n",
-            if ty == Ty::Unit {
-                "{}".into()
-            } else {
-                ty.llvm()
-            }
-        ));
+        let llvm_ty = if ty == Ty::Unit {
+            std::borrow::Cow::Borrowed("{}")
+        } else {
+            std::borrow::Cow::Owned(ty.llvm())
+        };
+        if let Some(a) = align {
+            let _ = writeln!(
+                &mut self.prologue,
+                "  %v{serial} = alloca {llvm_ty}, align {a}"
+            );
+        } else {
+            let _ = writeln!(&mut self.prologue, "  %v{serial} = alloca {llvm_ty}");
+        }
         Slot {
             ty,
-            pointer: format!("%{name}"),
+            pointer: format!("%v{serial}"),
             align,
             volatile: false,
         }
@@ -1576,12 +1610,15 @@ impl Emitter<'_> {
     }
 
     fn branch(&mut self, label: &str) {
-        self.line(format!("br label %{label}"));
+        self.body.push_str("  br label %");
+        self.body.push_str(label);
+        self.body.push('\n');
         self.terminated = true;
     }
 
     fn label(&mut self, label: &str) {
-        self.body.push_str(&format!("{label}:\n"));
+        self.body.push_str(label);
+        self.body.push_str(":\n");
         self.terminated = false;
     }
 
@@ -1670,7 +1707,11 @@ impl Emitter<'_> {
             .collect::<String>();
         self.declarations
             .insert("declare i32 @dprintf(i32, ptr, ...)".into());
-        let name = format!("flurry_predicate_message{}", self.declarations.len());
+        let name = format!(
+            "flurry_{}predicate_message{}",
+            self.symbol_prefix,
+            self.declarations.len()
+        );
         self.declarations.insert(format!(
             "@{name} = private constant [{} x i8] c\"{encoded}\\00\"",
             bytes.len() + 1
@@ -4103,43 +4144,49 @@ pub(super) fn emit_with_entry_mode_for_target(
     )
 }
 
+struct EmittedGraphUnit {
+    root: usize,
+    functions: String,
+    declarations: BTreeSet<String>,
+    result: Ty,
+    logical_result: Term,
+    never_returns: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_with_entry_mode_for_target_and_contracts(
+fn emit_graph_unit(
     graph: &iir::Package,
-    mut fuel: usize,
+    fuel: &mut usize,
     checked: bool,
     schedule: Option<&iir::cleanup::Schedule>,
     entry: Option<&iir::InstanceKey>,
     dyn_cleanups: &[crate::cleanup::DynCleanup],
-    mode: EntryMode,
-    attributes: &nir::program::DefinitionAttributes,
-    target_triple: Option<&str>,
+    symbol_prefix: &str,
+    resolved_target_triple: &mut Option<Option<String>>,
+    attr_table: &mut attributes::AttributeTable,
+    bitvec_cache: &mut bitvec_opt::SynthesisCache,
     safety_contracts: Option<&nir::program::SafetyContracts>,
     emit_options: &crate::host::HostEmitOptions,
-) -> Result<String, String> {
+) -> Result<EmittedGraphUnit, String> {
+    use std::fmt::Write;
     if graph.roots.is_empty() {
         return Err("host pipeline requires one entry".into());
     }
-    let resolved_target_triple = target_triple
-        .map(str::to_owned)
-        .or_else(|| crate::host::Toolchain::default().host_target_triple().ok());
     let root = graph
         .functions
         .iter()
         .position(|f| &f.key == entry.unwrap_or(&graph.roots[0]))
         .ok_or("host entry missing")?;
-    let contracts = iir::effects::Contracts::acquire(graph, &mut fuel)?;
+    let contracts = iir::effects::Contracts::acquire(graph, fuel)?;
     let mut declarations = BTreeSet::new();
-    let mut text_constants = strings::TextConstants::default();
-    let mut attr_table = attributes::AttributeTable::default();
-    let mut bitvec_cache = bitvec_opt::SynthesisCache::new();
-    let mut functions = String::new();
+    let mut text_constants = strings::TextConstants::with_prefix(symbol_prefix);
+    let mut functions = String::with_capacity(graph.functions.len().saturating_mul(512));
     let mut lambdas = BTreeMap::new();
     let mut closure_nodes = Vec::new();
     let mut template_identities = callables::TemplateIdentities::new(graph.templates.len());
     for instance in &graph.functions {
         let owner_package = instance.function.declaration.package;
-        nir::visit::expressions(&instance.function, &mut fuel, |expr, fuel| {
+        nir::visit::expressions(&instance.function, fuel, |expr, fuel| {
             template_identities.observe(graph, expr, fuel)?;
             if let K::Closure { .. } = &expr.kind {
                 let address = expr as *const Expr as usize;
@@ -4153,33 +4200,33 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
     }
     // Addresses are only lookup keys during this invocation. Symbol numbers follow
     // deterministic traversal order, never pointer ordering or allocation addresses.
-    let mut bodies = Vec::new();
+    let mut bodies = Vec::with_capacity(graph.functions.len() + closure_nodes.len());
     for (index, instance) in graph.functions.iter().enumerate() {
         let f = &instance.function;
         let owner_package = f.declaration.package;
         bodies.push((
-            format!("flurry_{index}"),
+            format!("flurry_{symbol_prefix}{index}"),
             &f.signature,
             f.parameters.as_slice(),
             &f.body,
-            Some(f),
+            Some(instance),
             None,
             None,
             owner_package,
         ));
         if let Some(schedule) = schedule {
-            let scopes = cleanup::schedules_for(schedule, &instance.key, &mut fuel)?;
+            let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
             let canonical = cleanup::canonical_scope(&scopes).map(|(index, _)| index);
             for (scope_index, scope) in scopes {
                 if Some(scope_index) == canonical {
                     continue;
                 }
                 bodies.push((
-                    format!("flurry_{index}_scope_{scope_index}"),
+                    format!("flurry_{symbol_prefix}{index}_scope_{scope_index}"),
                     &f.signature,
                     f.parameters.as_slice(),
                     &f.body,
-                    Some(f),
+                    Some(instance),
                     None,
                     Some(scope),
                     owner_package,
@@ -4195,7 +4242,7 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
             unreachable!()
         };
         bodies.push((
-            format!("flurry_lambda_{index}"),
+            format!("flurry_{symbol_prefix}lambda_{index}"),
             node.ty.callable_signature(),
             parameters.as_slice(),
             body.as_ref(),
@@ -4205,9 +4252,9 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
             owner_package,
         ));
         if let Some(schedule) = schedule {
-            for (scope_index, scope) in closures::schedules_for(graph, schedule, node, &mut fuel)? {
+            for (scope_index, scope) in closures::schedules_for(graph, schedule, node, fuel)? {
                 bodies.push((
-                    format!("flurry_lambda_{index}_scope_{scope_index}"),
+                    format!("flurry_{symbol_prefix}lambda_{index}_scope_{scope_index}"),
                     node.ty.callable_signature(),
                     parameters.as_slice(),
                     body.as_ref(),
@@ -4229,9 +4276,10 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
         effects: attributes::EmittedBodyEffects,
     }
     let mut emitted_bodies = Vec::with_capacity(bodies.len());
-    for (symbol, signature, bindings, body, metadata, closure, closure_scope, owner_package) in
+    for (symbol, signature, bindings, body, instance_opt, closure, closure_scope, owner_package) in
         bodies
     {
+        let metadata = instance_opt.map(|inst| &inst.function);
         let Term::Function { parameters, result } = signature else {
             return Err("host function signature is not concrete".into());
         };
@@ -4241,33 +4289,21 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
         if bindings.len() != parameters.len() {
             return Err("host parameter frame mismatch".into());
         }
-        let fast = checked
-            && metadata.is_some_and(|f| {
-                graph
-                    .functions
-                    .iter()
-                    .find(|instance| std::ptr::eq(&instance.function, f))
-                    .is_some_and(control::scalar)
-            });
+        let fast = checked && instance_opt.is_some_and(control::scalar);
         let mut e = Emitter {
             graph,
-            cleanup: if let (Some(f), Some(schedule)) = (metadata, schedule) {
-                let instance = graph
-                    .functions
-                    .iter()
-                    .find(|instance| std::ptr::eq(&instance.function, f))
-                    .ok_or("host cleanup function identity missing")?;
+            cleanup: if let (Some(instance), Some(schedule)) = (instance_opt, schedule) {
                 if let Some(scope) = closure_scope {
                     Some(scope)
                 } else {
-                    let scopes = cleanup::schedules_for(schedule, &instance.key, &mut fuel)?;
+                    let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
                     cleanup::canonical_scope(&scopes).map(|(_, scope)| scope)
                 }
             } else if let (Some(node), Some(schedule)) = (closure, schedule) {
                 if let Some(scope) = closure_scope {
                     Some(scope)
                 } else {
-                    closures::schedules_for(graph, schedule, node, &mut fuel)?
+                    closures::schedules_for(graph, schedule, node, fuel)?
                         .first()
                         .map(|(_, scope)| *scope)
                 }
@@ -4278,6 +4314,8 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
             resource_unwinds: vec![],
             checked,
             function: metadata,
+            function_instance: instance_opt,
+            symbol_prefix,
             closure_body: closure.map(|_| body.source),
             failure_result: (checked && !fast).then(|| result.clone()),
             effects: vec![],
@@ -4299,19 +4337,19 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
             pattern_orders: BTreeMap::new(),
             temporary_fields: BTreeMap::new(),
             loops: BTreeMap::new(),
-            prologue: String::new(),
-            body: String::new(),
+            prologue: String::with_capacity(128),
+            body: String::with_capacity(512),
             emitted_effects: attributes::EmittedBodyEffects::default(),
-            target_triple: Some(resolved_target_triple.clone()),
+            target_triple: resolved_target_triple.clone(),
             declarations: &mut declarations,
             text_constants: &mut text_constants,
-            attr_table: Some(&mut attr_table),
-            bitvec_cache: Some(&mut bitvec_cache),
+            attr_table: Some(attr_table),
+            bitvec_cache: Some(bitvec_cache),
             safety_contracts,
             emit_assumes: emit_options.emit_assumes_for_package(owner_package),
             serial: 0,
             terminated: false,
-            fuel: &mut fuel,
+            fuel,
         };
         // Every emitted checked named body needs its acquired resource frame.
         // Context-dependent functions may be materialized by taking their
@@ -4450,7 +4488,10 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
                 e.ret(&value, None)?;
             }
         }
-        let base_behavior = e.current_instance().and_then(|inst| inst.behavior.clone());
+        let base_behavior = instance_opt.and_then(|inst| inst.behavior.clone());
+        if resolved_target_triple.is_none() && e.target_triple.is_some() {
+            *resolved_target_triple = e.target_triple;
+        }
         if checked {
             raw_inputs.push(("ptr %task".into(), None));
         }
@@ -4459,17 +4500,18 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
             let inputs: Vec<_> = raw_inputs.iter().map(|(input, _)| input.as_str()).collect();
             let arguments = inputs.join(", ");
             let wrapper_result = control::packet(&result).llvm();
-            let ret = if result == Ty::Unit {
-                format!(
-                    "call void @{symbol}_scalar({arguments})\n  ret {wrapper_result} zeroinitializer"
-                )
+            if result == Ty::Unit {
+                let _ = write!(
+                    &mut functions,
+                    "define internal {wrapper_result} @{symbol}({arguments}) {{\nentry:\n  call void @{symbol}_scalar({arguments})\n  ret {wrapper_result} zeroinitializer\n}}\n\n"
+                );
             } else {
-                format!(
-                    "%value = call {ty} @{symbol}_scalar({arguments})\n  %result = insertvalue {wrapper_result} zeroinitializer, {ty} %value, 0\n  ret {wrapper_result} %result",
-                    ty = result.llvm()
-                )
-            };
-            functions.push_str(&format!("define internal {wrapper_result} @{symbol}({arguments}) {{\nentry:\n  {ret}\n}}\n\n"));
+                let ty = result.llvm();
+                let _ = write!(
+                    &mut functions,
+                    "define internal {wrapper_result} @{symbol}({arguments}) {{\nentry:\n  %value = call {ty} @{symbol}_scalar({arguments})\n  %result = insertvalue {wrapper_result} zeroinitializer, {ty} %value, 0\n  ret {wrapper_result} %result\n}}\n\n"
+                );
+            }
         }
         emitted_bodies.push(EmittedBody {
             symbol: if fast {
@@ -4582,45 +4624,34 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
             .as_ref()
             .and_then(|attrs| attr_table.intern(attrs))
             .map_or(String::new(), |id| format!(" #{id}"));
-        functions.push_str(&format!(
+        let _ = write!(
+            &mut functions,
             "define internal {} @{}({}){attr_suffix} {{\nentry:\n{}{}}}\n\n",
             b.result_llvm,
             b.symbol,
             rendered_inputs.join(", "),
             b.prologue,
             b.body
-        ));
+        );
     }
     dyn_interfaces::emit_dyn_vtables(
         graph,
         dyn_cleanups,
         checked,
+        symbol_prefix,
         &mut functions,
         &mut declarations,
         &lambdas,
         &template_identities,
         &mut text_constants,
-        &mut attr_table,
-        &mut bitvec_cache,
+        attr_table,
+        bitvec_cache,
         schedule,
-        resolved_target_triple.as_deref(),
+        resolved_target_triple,
         safety_contracts,
         emit_options,
-        &mut fuel,
+        fuel,
     )?;
-    let attr_defs = attr_table.render_declarations();
-    let finish_module = |mut module: String, fuel: &mut usize| -> Result<String, String> {
-        control::export_c_entries(
-            graph,
-            attributes,
-            &mut module,
-            checked,
-            resolved_target_triple.as_deref(),
-            fuel,
-        )?;
-        module.push_str(&attr_defs);
-        Ok(module)
-    };
     let Term::Function { parameters, result } = &graph.functions[root].function.signature else {
         unreachable!()
     };
@@ -4631,37 +4662,384 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
         return Err("host entry requires a no-argument, effect-free wrapper".into());
     }
     let never_returns = **result == Term::Primitive(P::Never);
-    let logical_result = result;
+    let logical_result = (**result).clone();
     let result = return_repr(graph, result, checked)?;
     // A transparent machine layout does not erase a nominal result's
     // ownership. In particular, newtypes can lower to scalar, string or unit
     // storage and otherwise bypass the structural printer's admission check.
-    if matches!(logical_result.as_ref(), Term::Nominal { .. }) {
+    if matches!(logical_result, Term::Nominal { .. }) {
         return Err("owned nominal values need an entry cleanup adapter; use --discard-result with Copy/Drop protocols".into());
     }
+    Ok(EmittedGraphUnit {
+        root,
+        functions,
+        declarations,
+        result,
+        logical_result,
+        never_returns,
+    })
+}
+
+pub(super) struct BatchedTestInput<'a> {
+    pub(super) index: usize,
+    pub(super) graph: &'a iir::Package,
+    pub(super) schedule: Option<&'a iir::cleanup::Schedule>,
+    pub(super) entry: Option<&'a iir::InstanceKey>,
+    pub(super) dyn_cleanups: &'a [crate::cleanup::DynCleanup],
+    pub(super) error_descriptions: Option<&'a [String]>,
+}
+
+pub(super) struct BatchedTestEmission {
+    pub(super) ir: Option<String>,
+    pub(super) included: Vec<(usize, usize)>,
+    pub(super) errors: Vec<(usize, String)>,
+    pub(super) standalone: Vec<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_batched_tests(
+    inputs: &[BatchedTestInput<'_>],
+    fuel: u64,
+    checked: bool,
+    attributes: &nir::program::DefinitionAttributes,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    emit_options: &crate::host::HostEmitOptions,
+) -> Result<BatchedTestEmission, String> {
+    let mut resolved_target_triple: Option<Option<String>> = None;
+    let mut attr_table = attributes::AttributeTable::default();
+    let mut bitvec_cache = bitvec_opt::SynthesisCache::new();
+    let mut errors = Vec::new();
+    let mut standalone = Vec::new();
+
+    struct PendingUnit<'a> {
+        slot: usize,
+        input: &'a BatchedTestInput<'a>,
+        prefix: String,
+        unit: EmittedGraphUnit,
+        runner: String,
+        fuel: usize,
+    }
+
+    let mut pending: Vec<PendingUnit<'_>> = Vec::with_capacity(inputs.len());
+    let mut expected_target: Option<Option<nir::target::TargetData>> = None;
+
+    for input in inputs {
+        let mut unit_fuel = crate::host::host_budget(fuel)?;
+        let slot = pending.len();
+        let prefix = format!("t{slot}_");
+        let mut unit = match emit_graph_unit(
+            input.graph,
+            &mut unit_fuel,
+            checked,
+            input.schedule,
+            input.entry,
+            input.dyn_cleanups,
+            &prefix,
+            &mut resolved_target_triple,
+            &mut attr_table,
+            &mut bitvec_cache,
+            safety_contracts,
+            emit_options,
+        ) {
+            Ok(unit) => unit,
+            Err(err) => {
+                errors.push((input.index, err));
+                continue;
+            }
+        };
+        if unit.never_returns {
+            errors.push((input.index, "host test entry cannot return Never".into()));
+            continue;
+        }
+        let runner = match entry::batched_test_unit(
+            slot,
+            unit.root,
+            &prefix,
+            &unit.result,
+            checked,
+            input.error_descriptions,
+            &mut unit_fuel,
+        ) {
+            Ok(runner) => runner,
+            Err(err) => {
+                errors.push((input.index, err));
+                continue;
+            }
+        };
+        if checked || input.error_descriptions.is_some() {
+            unit.declarations
+                .insert("declare i32 @dprintf(i32, ptr, ...)".into());
+        }
+        if let Some(target) = expected_target {
+            if target != input.graph.target {
+                standalone.push(input.index);
+                continue;
+            }
+        } else {
+            expected_target = Some(input.graph.target);
+        }
+        pending.push(PendingUnit {
+            slot,
+            input,
+            prefix,
+            unit,
+            runner,
+            fuel: unit_fuel,
+        });
+    }
+
+    if pending.is_empty() {
+        return Ok(BatchedTestEmission {
+            ir: None,
+            included: Vec::new(),
+            errors,
+            standalone,
+        });
+    }
+
+    // Filter out any units that fail foreign C ABI admission before assembling
+    // the shared module, isolating cross-test symbol conflicts to standalone runs.
+    let mut active_indices: Vec<usize> = (0..pending.len()).collect();
+    let mut c_exports = String::new();
+    if !attributes.is_empty() {
+        let has_c_frame_depth = pending.iter().any(|p| {
+            p.unit
+                .declarations
+                .iter()
+                .any(|d| d.contains("@flurry_c_frame_depth"))
+        });
+        let mut base_published = BTreeSet::new();
+        for p in &pending {
+            for decl in &p.unit.declarations {
+                for line in decl.lines() {
+                    if (line.starts_with("define ")
+                        || line.starts_with("declare ")
+                        || line.starts_with('@'))
+                        && let Some((_, tail)) = line.split_once('@')
+                    {
+                        base_published
+                            .insert(tail.split(['(', ' ', '=']).next().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        for sym in [
+            "llvm.trap",
+            "printf",
+            "putchar",
+            "fflush",
+            "main",
+            "flurry_output_failed",
+            "flurry_output_record",
+            "flurry_output_char",
+            "flurry_output_prefix",
+            "flurry_output_finish",
+            "flurry_task_init",
+            "flurry_task_cancel",
+            "flurry_task_poll",
+            "flurry_task_pool",
+        ] {
+            base_published.insert(sym.to_owned());
+        }
+        let mut exported_decls = BTreeSet::new();
+        let mut published_names = base_published;
+        let mut kept = Vec::with_capacity(pending.len());
+        for (idx, p) in pending.iter_mut().enumerate() {
+            let mut trial_exported = exported_decls.clone();
+            let mut trial_names = published_names.clone();
+            let mut trial_buf = if has_c_frame_depth {
+                String::from("; @flurry_c_frame_depth\n")
+            } else {
+                String::new()
+            };
+            match control::export_c_entries_prefixed(
+                p.input.graph,
+                attributes,
+                &mut trial_buf,
+                checked,
+                &p.prefix,
+                &mut resolved_target_triple,
+                Some(&mut trial_exported),
+                Some(&mut trial_names),
+                &mut p.fuel,
+            ) {
+                Ok(()) => {
+                    if has_c_frame_depth {
+                        if let Some(rest) = trial_buf.strip_prefix("; @flurry_c_frame_depth\n") {
+                            c_exports.push_str(rest);
+                        }
+                    } else {
+                        c_exports.push_str(&trial_buf);
+                    }
+                    exported_decls = trial_exported;
+                    published_names = trial_names;
+                    kept.push(idx);
+                }
+                Err(err) if err.starts_with("conflicting host foreign ABI symbol ") => {
+                    standalone.push(p.input.index);
+                }
+                Err(err) => {
+                    errors.push((p.input.index, err));
+                }
+            }
+        }
+        active_indices = kept;
+    }
+
+    if active_indices.is_empty() {
+        return Ok(BatchedTestEmission {
+            ir: None,
+            included: Vec::new(),
+            errors,
+            standalone,
+        });
+    }
+
+    let mut shared_declarations = BTreeSet::new();
+    let mut est_functions_len = 0usize;
+    let mut active_slots = Vec::with_capacity(active_indices.len());
+    let mut included = Vec::with_capacity(active_indices.len());
+    for (arg_idx, &p_idx) in active_indices.iter().enumerate() {
+        let p = &pending[p_idx];
+        shared_declarations.extend(p.unit.declarations.iter().cloned());
+        est_functions_len += p.unit.functions.len() + p.runner.len();
+        active_slots.push(p.slot);
+        included.push((arg_idx, p.input.index));
+    }
+
+    let mut shared_fuel = crate::host::host_budget(fuel)?;
+    let shared_test_consts = entry::batched_test_shared_constants(checked, &mut shared_fuel)?;
+    let dispatch_main = entry::batched_test_dispatch_main(&active_slots);
+    let attr_defs = attr_table.render_declarations();
+    let est_decl_len: usize = shared_declarations.iter().map(|d| d.len() + 1).sum();
+
+    let mut module = String::with_capacity(
+        est_functions_len
+            + est_decl_len
+            + shared_test_consts.len()
+            + dispatch_main.len()
+            + c_exports.len()
+            + attr_defs.len()
+            + 4096,
+    );
+    module.push_str(
+        "; Flurry native host module\nsource_filename = \"flurry-host\"\ndeclare void @llvm.trap()\ndeclare i32 @printf(ptr, ...)\n",
+    );
+    module.push_str(include_str!("output.ll"));
+    if let Some(Some(target)) = expected_target {
+        use std::fmt::Write;
+        let _ = writeln!(
+            &mut module,
+            "!flurry.target = !{{!0}}\n!0 = !{{i32 {}}}",
+            target.pointer_bits()
+        );
+    }
+    if checked {
+        module.push_str(include_str!("llvm/task_context.ll"));
+    }
+    for declaration in shared_declarations {
+        module.push_str(&declaration);
+        module.push('\n');
+    }
+    module.push_str(&shared_test_consts);
+    for &p_idx in &active_indices {
+        let p = &pending[p_idx];
+        module.push_str(&p.unit.functions);
+        module.push_str(&p.runner);
+    }
+    module.push_str(&dispatch_main);
+    module.push_str(&c_exports);
+    module.push_str(&attr_defs);
+
+    Ok(BatchedTestEmission {
+        ir: Some(module),
+        included,
+        errors,
+        standalone,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_with_entry_mode_for_target_and_contracts(
+    graph: &iir::Package,
+    mut fuel: usize,
+    checked: bool,
+    schedule: Option<&iir::cleanup::Schedule>,
+    entry: Option<&iir::InstanceKey>,
+    dyn_cleanups: &[crate::cleanup::DynCleanup],
+    mode: EntryMode,
+    attributes: &nir::program::DefinitionAttributes,
+    target_triple: Option<&str>,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    emit_options: &crate::host::HostEmitOptions,
+) -> Result<String, String> {
+    let mut resolved_target_triple = target_triple.map(|t| Some(t.to_owned()));
+    let mut attr_table = attributes::AttributeTable::default();
+    let mut bitvec_cache = bitvec_opt::SynthesisCache::new();
+    let EmittedGraphUnit {
+        root,
+        functions,
+        mut declarations,
+        result,
+        logical_result,
+        never_returns,
+    } = emit_graph_unit(
+        graph,
+        &mut fuel,
+        checked,
+        schedule,
+        entry,
+        dyn_cleanups,
+        "",
+        &mut resolved_target_triple,
+        &mut attr_table,
+        &mut bitvec_cache,
+        safety_contracts,
+        emit_options,
+    )?;
+    let logical_result = &logical_result;
+    let attr_defs = attr_table.render_declarations();
+    let mut finish_module = |mut module: String, fuel: &mut usize| -> Result<String, String> {
+        control::export_c_entries(
+            graph,
+            attributes,
+            &mut module,
+            checked,
+            &mut resolved_target_triple,
+            fuel,
+        )?;
+        module.push_str(&attr_defs);
+        Ok(module)
+    };
     if matches!(mode, EntryMode::TestErrorTag { .. })
         || (checked && matches!(mode, EntryMode::TestVoid))
     {
         declarations.insert("declare i32 @dprintf(i32, ptr, ...)".into());
     }
-    let mut module = String::from(
+    let decl_len: usize = declarations.iter().map(|d| d.len() + 1).sum();
+    let mut module = String::with_capacity(functions.len() + decl_len + attr_defs.len() + 4096);
+    module.push_str(
         "; Flurry native host module\nsource_filename = \"flurry-host\"\ndeclare void @llvm.trap()\ndeclare i32 @printf(ptr, ...)\n",
     );
     module.push_str(include_str!("output.ll"));
     if let Some(target) = graph.target {
-        module.push_str(&format!(
-            "!flurry.target = !{{!0}}\n!0 = !{{i32 {}}}\n",
+        use std::fmt::Write;
+        let _ = writeln!(
+            &mut module,
+            "!flurry.target = !{{!0}}\n!0 = !{{i32 {}}}",
             target.pointer_bits()
-        ));
+        );
     }
     if checked {
         module.push_str(include_str!("llvm/task_context.ll"));
         let packet = control::packet(&result).llvm();
         // Scheduling is a cancellation point before the root owns arguments or locals.
-        module.push_str(&format!(
+        use std::fmt::Write;
+        let _ = write!(
+            &mut module,
             "define {packet} @flurry_task_entry(ptr nonnull %task) {{\nentry:\n  %ctrl = call ptr @flurry_task_poll(ptr %task)\n  %ready = icmp eq ptr %ctrl, null\n  br i1 %ready, label %start, label %cancel, {}\ncancel:\n  %stopped = insertvalue {packet} zeroinitializer, ptr %ctrl, 1\n  ret {packet} %stopped\nstart:\n  %result = call {packet} @flurry_{root}(ptr %task)\n  ret {packet} %result\n}}\n\n",
             control::LIKELY
-        ));
+        );
         if matches!(mode, EntryMode::Display | EntryMode::Silent) {
             let ret = if never_returns {
                 "unreachable".into()
@@ -4673,7 +5051,12 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
                     result.llvm()
                 )
             };
-            module.push_str(&format!("define internal {} @flurry_entry() {{\nentry:\n  %task = alloca %flurry.task\n  call void @flurry_task_init(ptr %task, ptr null)\n  %result = call {packet} @flurry_task_entry(ptr %task)\n  %ctrl = extractvalue {packet} %result, 1\n  %ok = icmp eq ptr %ctrl, null\n  br i1 %ok, label %complete, label %unhandled, {}\nunhandled:\n  call void @llvm.trap()\n  unreachable\ncomplete:\n  {ret}\n}}\n\n", result.llvm(), control::LIKELY));
+            let _ = write!(
+                &mut module,
+                "define internal {} @flurry_entry() {{\nentry:\n  %task = alloca %flurry.task\n  call void @flurry_task_init(ptr %task, ptr null)\n  %result = call {packet} @flurry_task_entry(ptr %task)\n  %ctrl = extractvalue {packet} %result, 1\n  %ok = icmp eq ptr %ctrl, null\n  br i1 %ok, label %complete, label %unhandled, {}\nunhandled:\n  call void @llvm.trap()\n  unreachable\ncomplete:\n  {ret}\n}}\n\n",
+                result.llvm(),
+                control::LIKELY
+            );
         }
     }
     for declaration in declarations {
@@ -4727,7 +5110,7 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
     if matches!(
         result,
         Ty::Record(_) | Ty::PackedRecord(_) | Ty::ErrorResult(_)
-    ) || matches!(logical_result.as_ref(), Term::Tuple(_))
+    ) || matches!(logical_result, Term::Tuple(_))
         || graph
             .normal_forms
             .iter()
@@ -4815,7 +5198,7 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
                 ),
             )
         }
-        Ty::Int(32, false) if **logical_result == Term::Primitive(P::Char) => (
+        Ty::Int(32, false) if *logical_result == Term::Primitive(P::Char) => (
             "(char %u)\n",
             format!(
                 "  %value = call i32 @flurry_{root}()\n  %output_write = call i32 (ptr, ...) @printf(ptr @result_format, i32 %value)\n"
@@ -5422,6 +5805,8 @@ mod layout_budget_tests {
                 resource_unwinds: vec![],
                 checked: true,
                 function: None,
+                function_instance: None,
+                symbol_prefix: "",
                 closure_body: None,
                 failure_result: Some(Ty::Unit),
                 effects: vec![],

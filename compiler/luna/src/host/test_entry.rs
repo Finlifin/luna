@@ -204,6 +204,7 @@ pub(crate) fn synthesize_error_test_adapter(
 }
 
 /// Emit standalone LLVM IR for a `void` or `!E void` source test declaration.
+#[allow(dead_code)]
 pub(crate) fn llvm_ir_test_declaration_with_options(
     package: &Package,
     declaration: DeclarationId,
@@ -246,4 +247,183 @@ pub(crate) fn llvm_ir_test_declaration_with_options(
         }
         _ => Err("test must return void or !E void".into()),
     }
+}
+
+pub(crate) enum PreparedTestUnit {
+    Checked(crate::cleanup::Executable),
+    Unchecked(iir::Package),
+}
+
+pub(crate) struct PreparedNativeTest {
+    pub(crate) index: usize,
+    pub(crate) unit: PreparedTestUnit,
+    pub(crate) error_descriptions: Option<Vec<String>>,
+}
+
+pub(crate) struct BatchedTestModule {
+    pub(crate) ir: Option<String>,
+    pub(crate) included: Vec<(usize, usize)>,
+    pub(crate) errors: Vec<(usize, String)>,
+    pub(crate) standalone: Vec<usize>,
+}
+
+/// Prepare and validate one checked native test unit against a shared
+/// [`ProtocolContext`] and reusable [`InstantiationSession`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_checked_test_in_context<'a>(
+    context: &'a crate::resources::ProtocolContext,
+    declaration: DeclarationId,
+    fuel: u64,
+    source_locator: Option<&elaboration::program::CallSourceLocator>,
+    scratch_package: &mut Option<Package>,
+    instantiation: &mut elaboration::materialization::InstantiationSession<'a>,
+) -> Result<crate::cleanup::Executable, String> {
+    let mut steps = host_budget(fuel)?;
+    let budget = elaboration::ptc::Budget {
+        steps,
+        ..Default::default()
+    };
+    let executable = crate::cleanup::prepare_checked_source_with_scratch(
+        context,
+        iir::InstanceKey {
+            declaration,
+            arguments: vec![].into(),
+        },
+        &mut steps,
+        budget,
+        scratch_package,
+        instantiation,
+    )
+    .map_err(|e| {
+        crate::diagnostic_render::emit_and_format_verification_error(
+            Some("cannot prepare resource-checked native compilation"),
+            &e,
+            &context.package().expansion_sources,
+            source_locator,
+            None,
+            None,
+        )
+    })?;
+    executable.graph.validate(&mut steps)?;
+    let mut validate_steps = host_budget(fuel)?;
+    llvm::validate_cleanup(&executable.graph, &executable.schedule, &mut validate_steps)?;
+    Ok(executable)
+}
+
+/// Prepare and validate one unchecked native test unit against a reusable
+/// [`InstantiationSession`].
+pub(crate) fn prepare_unchecked_test_in_session<'a>(
+    declaration: DeclarationId,
+    fuel: u64,
+    instantiation: &mut elaboration::materialization::InstantiationSession<'a>,
+) -> Result<iir::Package, String> {
+    let steps = host_budget(fuel)?;
+    let mut budget = elaboration::ptc::Budget {
+        steps,
+        ..Default::default()
+    };
+    let mut graph = elaboration::materialization::instantiate_with_types_in_session(
+        instantiation,
+        &[iir::InstanceKey {
+            declaration,
+            arguments: vec![].into(),
+        }],
+        &[],
+        Default::default(),
+        &mut budget,
+    )?;
+    let mut validation_steps = steps;
+    graph.validate(&mut validation_steps)?;
+    let mut cert_fuel = steps.max(250_000).min(2_000_000);
+    elaboration::verification::behavior::certify_iir_package(&mut graph, None, &mut cert_fuel);
+    Ok(graph)
+}
+
+/// Emit standalone LLVM IR for one already-prepared native test unit.
+pub(crate) fn emit_prepared_native_test(
+    test: &PreparedNativeTest,
+    attributes: &nir::program::DefinitionAttributes,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    fuel: u64,
+    emit_options: &HostEmitOptions,
+) -> Result<String, String> {
+    let steps = host_budget(fuel)?;
+    let mode = match &test.error_descriptions {
+        Some(descriptions) => llvm::EntryMode::TestErrorTag {
+            error_descriptions: descriptions.clone(),
+        },
+        None => llvm::EntryMode::TestVoid,
+    };
+    match &test.unit {
+        PreparedTestUnit::Checked(executable) => llvm::emit_with_entry_mode_and_contracts(
+            &executable.graph,
+            steps,
+            true,
+            Some(&executable.schedule),
+            Some(&executable.entry),
+            &executable.dyn_cleanups,
+            mode,
+            attributes,
+            safety_contracts,
+            emit_options,
+        ),
+        PreparedTestUnit::Unchecked(graph) => llvm::emit_with_entry_mode_and_contracts(
+            graph,
+            steps,
+            false,
+            None,
+            None,
+            &[],
+            mode,
+            attributes,
+            safety_contracts,
+            emit_options,
+        ),
+    }
+}
+
+/// Emit one combined multi-test LLVM module for multiple prepared native tests.
+pub(crate) fn emit_batched_native_tests(
+    tests: &[PreparedNativeTest],
+    checked: bool,
+    attributes: &nir::program::DefinitionAttributes,
+    safety_contracts: Option<&nir::program::SafetyContracts>,
+    fuel: u64,
+    emit_options: &HostEmitOptions,
+) -> Result<BatchedTestModule, String> {
+    let inputs: Vec<llvm::BatchedTestInput<'_>> = tests
+        .iter()
+        .map(|test| match &test.unit {
+            PreparedTestUnit::Checked(executable) => llvm::BatchedTestInput {
+                index: test.index,
+                graph: &executable.graph,
+                schedule: Some(&executable.schedule),
+                entry: Some(&executable.entry),
+                dyn_cleanups: &executable.dyn_cleanups,
+                error_descriptions: test.error_descriptions.as_deref(),
+            },
+            PreparedTestUnit::Unchecked(graph) => llvm::BatchedTestInput {
+                index: test.index,
+                graph,
+                schedule: None,
+                entry: None,
+                dyn_cleanups: &[],
+                error_descriptions: test.error_descriptions.as_deref(),
+            },
+        })
+        .collect();
+    let emitted = llvm::emit_batched_tests(
+        &inputs,
+        fuel,
+        checked,
+        attributes,
+        safety_contracts,
+        emit_options,
+    )?;
+    Ok(BatchedTestModule {
+        ir: emitted.ir,
+        included: emitted.included,
+        errors: emitted.errors,
+        standalone: emitted.standalone,
+    })
 }

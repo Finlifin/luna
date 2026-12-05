@@ -82,11 +82,11 @@ impl Emitter<'_> {
                 cleanup::schedules_for(schedule, &self.graph.functions[function].key, self.fuel)?;
             let target =
                 if cleanup::canonical_scope(&scopes).is_some_and(|(index, _)| index == context) {
-                    format!("@flurry_{function}")
+                    self.fn_symbol(function)
                 } else {
-                    format!("@flurry_{function}_scope_{context}")
+                    self.fn_scope_symbol(function, context)
                 };
-            if let Some(known) = Self::direct_instance_index(&code.text) {
+            if let Some(known) = self.direct_instance_index(&code.text) {
                 if known == function {
                     return Ok(Value {
                         ty: Ty::FunctionPointer,
@@ -95,10 +95,9 @@ impl Emitter<'_> {
                 }
                 continue;
             }
-            let matches = self.instruction(
-                Ty::Bool,
-                format!("icmp eq ptr {}, @flurry_{function}", code.text),
-            );
+            let fn_sym = self.fn_symbol(function);
+            let matches =
+                self.instruction(Ty::Bool, format!("icmp eq ptr {}, {fn_sym}", code.text));
             selected = self.instruction(
                 Ty::FunctionPointer,
                 format!(

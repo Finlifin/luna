@@ -106,7 +106,8 @@ impl Emitter<'_> {
         suffix: &str,
     ) -> (Value, Option<Value>) {
         let fast = self.checked
-            && Self::direct_instance_index(target)
+            && self
+                .direct_instance_index(target)
                 .and_then(|index| self.graph.functions.get(index))
                 .is_some_and(scalar);
         let controlled = self.checked && !fast;
@@ -201,7 +202,32 @@ pub(super) fn export_c_entries(
     attributes: &nir::program::DefinitionAttributes,
     module: &mut String,
     checked: bool,
-    target_triple: Option<&str>,
+    target_triple: &mut Option<Option<String>>,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    export_c_entries_prefixed(
+        graph,
+        attributes,
+        module,
+        checked,
+        "",
+        target_triple,
+        None,
+        None,
+        fuel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn export_c_entries_prefixed(
+    graph: &iir::Package,
+    attributes: &nir::program::DefinitionAttributes,
+    module: &mut String,
+    checked: bool,
+    symbol_prefix: &str,
+    target_triple: &mut Option<Option<String>>,
+    mut exported_declarations: Option<&mut BTreeSet<nir::DeclarationId>>,
+    mut published_names: Option<&mut BTreeSet<String>>,
     fuel: &mut usize,
 ) -> Result<(), String> {
     if attributes.is_empty() {
@@ -209,7 +235,7 @@ pub(super) fn export_c_entries(
     }
     // Only published entries need a symbol check. Backend symbols here are bare
     // LLVM names; foreign export names (which may be Unicode) are emitted quoted.
-    let mut names = None;
+    let mut local_names = None;
     for (index, instance) in graph.functions.iter().enumerate() {
         let function = &instance.function;
         *fuel = fuel
@@ -257,22 +283,6 @@ pub(super) fn export_c_entries(
             return Err("unsupported foreign ABI result representation".into());
         }
         let result = return_repr(graph, result, true)?;
-        let name = &function.name;
-        let published = names.get_or_insert_with(|| {
-            module
-                .lines()
-                .filter(|line| {
-                    line.starts_with("define ")
-                        || line.starts_with("declare ")
-                        || line.starts_with('@')
-                })
-                .filter_map(|line| line.split_once('@'))
-                .map(|(_, tail)| tail.split(['(', ' ', '=']).next().unwrap().to_owned())
-                .collect::<BTreeSet<_>>()
-        });
-        if !published.insert(name.clone()) {
-            return Err(format!("conflicting host foreign ABI symbol {name}"));
-        }
         let extension = |ty: &Ty| match ty {
             Ty::Bool | Ty::Int(8 | 16, false) => "zeroext ",
             Ty::Int(8 | 16, true) => "signext ",
@@ -287,6 +297,31 @@ pub(super) fn export_c_entries(
             let ty = repr(graph, &parameter.ty, true)?;
             inputs.push(format!("{} %arg{i}", ty.llvm()));
             parameters_c.push(format!("{} {}%arg{i}", ty.llvm(), extension(&ty)));
+        }
+        if let Some(exported) = exported_declarations.as_deref_mut()
+            && !exported.insert(function.declaration)
+        {
+            continue;
+        }
+        let name = &function.name;
+        let published = if let Some(shared) = published_names.as_deref_mut() {
+            shared
+        } else {
+            local_names.get_or_insert_with(|| {
+                module
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("define ")
+                            || line.starts_with("declare ")
+                            || line.starts_with('@')
+                    })
+                    .filter_map(|line| line.split_once('@'))
+                    .map(|(_, tail)| tail.split(['(', ' ', '=']).next().unwrap().to_owned())
+                    .collect::<BTreeSet<_>>()
+            })
+        };
+        if !published.insert(name.clone()) {
+            return Err(format!("conflicting host foreign ABI symbol {name}"));
         }
         let decl = parameters_c.join(", ");
         inputs.push("ptr %task".into());
@@ -303,7 +338,14 @@ pub(super) fn export_c_entries(
             )
         };
         let track_c_frame = module.contains("@flurry_c_frame_depth");
-        let cc = super::abi_calling_convention_for_triple(convention, graph.target, target_triple);
+        if convention == nir::program::CallingConvention::System && target_triple.is_none() {
+            *target_triple = Some(crate::host::Toolchain::default().host_target_triple().ok());
+        }
+        let cc = super::abi_calling_convention_for_triple(
+            convention,
+            graph.target,
+            target_triple.as_ref().and_then(|t| t.as_deref()),
+        );
         let symbol: String = name.bytes().map(|b| format!("\\{b:02X}")).collect();
         let c_depth_enter = if track_c_frame {
             "  %c_depth_0 = load i64, ptr @flurry_c_frame_depth, align 8\n  %c_depth_1 = add i64 %c_depth_0, 1\n  store i64 %c_depth_1, ptr @flurry_c_frame_depth, align 8\n"
@@ -315,7 +357,7 @@ pub(super) fn export_c_entries(
         } else {
             ""
         };
-        module.push_str(&format!("define {cc}{}{} @\"{symbol}\"({decl}) {{\nentry:\n  %task = alloca %flurry.task\n  call void @flurry_task_init(ptr %task, ptr null)\n{c_depth_enter}  %r = call {packet} @flurry_{index}({args})\n{c_depth_exit}  %ctrl = extractvalue {packet} %r, 1\n  %normal = icmp eq ptr %ctrl, null\n  br i1 %normal, label %done, label %escape, {LIKELY}\nescape:\n  call void @llvm.trap()\n  unreachable\ndone:\n  {completed}\n}}\n", extension(&result), result.llvm()));
+        module.push_str(&format!("define {cc}{}{} @\"{symbol}\"({decl}) {{\nentry:\n  %task = alloca %flurry.task\n  call void @flurry_task_init(ptr %task, ptr null)\n{c_depth_enter}  %r = call {packet} @flurry_{symbol_prefix}{index}({args})\n{c_depth_exit}  %ctrl = extractvalue {packet} %r, 1\n  %normal = icmp eq ptr %ctrl, null\n  br i1 %normal, label %done, label %escape, {LIKELY}\nescape:\n  call void @llvm.trap()\n  unreachable\ndone:\n  {completed}\n}}\n", extension(&result), result.llvm()));
     }
     Ok(())
 }

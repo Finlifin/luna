@@ -867,7 +867,11 @@ impl Emitter<'_> {
             self.store(&Slot::new(value.ty.clone(), address.text, None), value)?;
         }
         // Reserve a module-unique symbol before recursively emitting calls.
-        let symbol = format!("flurry_handler_{}", self.declarations.len());
+        let symbol = format!(
+            "flurry_{}handler_{}",
+            self.symbol_prefix,
+            self.declarations.len()
+        );
         self.declarations.insert(format!("; reserved {symbol}"));
         let mut child = Emitter {
             graph: self.graph,
@@ -876,6 +880,8 @@ impl Emitter<'_> {
             resource_unwinds: vec![],
             checked: self.checked,
             function: None,
+            function_instance: None,
+            symbol_prefix: self.symbol_prefix,
             closure_body: None,
             failure_result: self.checked.then(|| result_ty.clone()),
             effects: vec![],
@@ -1094,7 +1100,11 @@ impl Emitter<'_> {
             child.body
         );
         let child_effects = child.emitted_effects;
+        let child_triple = child.target_triple;
         child.declarations.insert(definition);
+        if self.target_triple.is_none() && child_triple.is_some() {
+            self.target_triple = child_triple;
+        }
         self.emitted_effects.merge(child_effects);
         Ok((format!("@{symbol}"), env.pointer))
     }
@@ -1468,7 +1478,11 @@ impl Emitter<'_> {
                 &remote_loops,
                 depth,
             )?;
-        let symbol = format!("flurry_cap_handler_{}", self.declarations.len());
+        let symbol = format!(
+            "flurry_{}cap_handler_{}",
+            self.symbol_prefix,
+            self.declarations.len()
+        );
         self.declarations.insert(format!("; reserved {symbol}"));
 
         let mut child = Emitter {
@@ -1478,6 +1492,8 @@ impl Emitter<'_> {
             resource_unwinds: vec![],
             checked: self.checked,
             function: None,
+            function_instance: None,
+            symbol_prefix: self.symbol_prefix,
             closure_body: None,
             failure_result: Some(Ty::Unit),
             effects: vec![],
@@ -1644,7 +1660,11 @@ impl Emitter<'_> {
             child.body
         );
         let child_effects = child.emitted_effects;
+        let child_triple = child.target_triple;
         child.declarations.insert(definition);
+        if self.target_triple.is_none() && child_triple.is_some() {
+            self.target_triple = child_triple;
+        }
         self.emitted_effects.merge(child_effects);
         Ok((format!("@{symbol}"), env.pointer))
     }
@@ -1710,7 +1730,11 @@ impl Emitter<'_> {
             )?;
 
         let out_b_ty = return_repr(self.graph, overall_result_term, self.checked)?;
-        let body_sym = format!("flurry_cap_body_{}", self.declarations.len());
+        let body_sym = format!(
+            "flurry_{}cap_body_{}",
+            self.symbol_prefix,
+            self.declarations.len()
+        );
         self.declarations.insert(format!("; reserved {body_sym}"));
 
         let mut child = Emitter {
@@ -1720,6 +1744,8 @@ impl Emitter<'_> {
             resource_unwinds: vec![],
             checked: self.checked,
             function: self.function,
+            function_instance: self.function_instance,
+            symbol_prefix: self.symbol_prefix,
             closure_body: self.closure_body,
             failure_result: Some(Ty::Unit),
             effects: vec![],
@@ -1788,7 +1814,11 @@ impl Emitter<'_> {
             child.body
         );
         let child_effects = child.emitted_effects;
+        let child_triple = child.target_triple;
         child.declarations.insert(body_def);
+        if self.target_triple.is_none() && child_triple.is_some() {
+            self.target_triple = child_triple;
+        }
         self.emitted_effects.merge(child_effects);
 
         let (out_b_ptr, b_bytes) = if out_b_ty == Ty::Unit {

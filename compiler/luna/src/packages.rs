@@ -676,11 +676,52 @@ pub(crate) fn compile_observed_for_target_with_incremental(
     invocation: Option<&mut BuilderInvocation<'_>>,
     incremental: &IncrementalConfig,
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    compile_observed_for_target_with_incremental_and_catalog(
+        packages,
+        dependencies,
+        primary,
+        builtin,
+        emit,
+        output,
+        protocols,
+        selectors,
+        observed,
+        target,
+        invocation,
+        incremental,
+        false,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_observed_for_target_with_incremental_and_catalog(
+    packages: &[SourcePackage],
+    dependencies: &[resolve::DependencyEdge],
+    primary: u32,
+    builtin: Option<u32>,
+    emit: Emit,
+    output: Option<&std::path::Path>,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    observed: Option<&mut CompilationInputs>,
+    target: Option<nir::target::TargetData>,
+    invocation: Option<&mut BuilderInvocation<'_>>,
+    incremental: &IncrementalConfig,
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
     if emit == Emit::Ast {
         return Err("package sets support HIR or NIR, not AST output".into());
     }
     let preludes = default_preludes_for_builtin(packages, builtin);
-    compile_observed_with_preludes_and_macro_selectors_and_incremental(
+    compile_observed_with_preludes_and_macro_selectors_and_incremental_with_catalog(
         packages,
         dependencies,
         primary,
@@ -696,6 +737,7 @@ pub(crate) fn compile_observed_for_target_with_incremental(
         invocation,
         incremental,
         &[],
+        reachable_upstream_only,
     )
 }
 
@@ -786,7 +828,54 @@ pub(crate) fn compile_observed_with_preludes_and_macro_selectors_and_incremental
     incremental: &IncrementalConfig,
     extra_config_files: &[PathBuf],
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
-    compile_with_expansion(
+    compile_observed_with_preludes_and_macro_selectors_and_incremental_with_catalog(
+        packages,
+        dependencies,
+        primary,
+        builtin,
+        emit,
+        output,
+        protocols,
+        selectors,
+        macro_selectors,
+        observed,
+        target,
+        preludes,
+        invocation,
+        incremental,
+        extra_config_files,
+        false,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_observed_with_preludes_and_macro_selectors_and_incremental_with_catalog(
+    packages: &[SourcePackage],
+    dependencies: &[resolve::DependencyEdge],
+    primary: u32,
+    builtin: Option<u32>,
+    emit: Emit,
+    output: Option<&std::path::Path>,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    macro_selectors: Option<crate::protocols::type_constructors::Selectors<'_>>,
+    observed: Option<&mut CompilationInputs>,
+    target: Option<nir::target::TargetData>,
+    preludes: &[u32],
+    invocation: Option<&mut BuilderInvocation<'_>>,
+    incremental: &IncrementalConfig,
+    extra_config_files: &[PathBuf],
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
+    compile_with_expansion_and_catalog(
         packages,
         dependencies,
         primary,
@@ -803,6 +892,7 @@ pub(crate) fn compile_observed_with_preludes_and_macro_selectors_and_incremental
         invocation,
         incremental,
         extra_config_files,
+        reachable_upstream_only,
     )
 }
 
@@ -989,7 +1079,10 @@ pub(crate) struct ProviderCompileOutput {
 }
 
 enum CoreArtifact {
-    Driver(Artifact),
+    Driver(
+        Artifact,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
     Provider(ProviderCompileOutput),
     Checked,
 }
@@ -1037,10 +1130,11 @@ pub(crate) fn check_packages_with_incremental(
         incremental,
         extra_config_files,
         Some(primary_identity),
+        true,
     )?;
     match artifact {
         CoreArtifact::Checked => Ok(()),
-        CoreArtifact::Driver(_) | CoreArtifact::Provider(_) => unreachable!(),
+        CoreArtifact::Driver(..) | CoreArtifact::Provider(_) => unreachable!(),
     }
 }
 
@@ -1082,10 +1176,11 @@ pub(crate) fn compile_for_macro_provider(
         incremental,
         &[],
         None,
+        false,
     )?;
     match artifact {
         CoreArtifact::Provider(out) => Ok(out),
-        CoreArtifact::Driver(_) | CoreArtifact::Checked => unreachable!(),
+        CoreArtifact::Driver(..) | CoreArtifact::Checked => unreachable!(),
     }
 }
 
@@ -1108,6 +1203,55 @@ fn compile_with_expansion(
     incremental: &IncrementalConfig,
     extra_config_files: &[PathBuf],
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    compile_with_expansion_and_catalog(
+        packages,
+        dependencies,
+        primary,
+        builtin,
+        emit,
+        output,
+        protocols,
+        selectors,
+        macro_selectors,
+        observed,
+        target,
+        preludes,
+        expansion,
+        builder_invocation,
+        incremental,
+        extra_config_files,
+        false,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_with_expansion_and_catalog(
+    packages: &[SourcePackage],
+    dependencies: &[resolve::DependencyEdge],
+    primary: u32,
+    builtin: Option<u32>,
+    emit: Emit,
+    output: Option<&std::path::Path>,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    macro_selectors: Option<crate::protocols::type_constructors::Selectors<'_>>,
+    observed: Option<&mut CompilationInputs>,
+    target: Option<nir::target::TargetData>,
+    preludes: &[u32],
+    expansion: Option<(&mut usize, &mut DefinitionExpander<'_>)>,
+    builder_invocation: Option<&mut BuilderInvocation<'_>>,
+    incremental: &IncrementalConfig,
+    extra_config_files: &[PathBuf],
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
     let empty_virtual = BTreeMap::new();
     let (artifact, protocols) = compile_packages_core(
         packages,
@@ -1131,9 +1275,10 @@ fn compile_with_expansion(
         incremental,
         extra_config_files,
         None,
+        reachable_upstream_only,
     )?;
     match artifact {
-        CoreArtifact::Driver(out) => Ok((out, protocols)),
+        CoreArtifact::Driver(out, catalog) => Ok((out, protocols, catalog)),
         CoreArtifact::Provider(_) | CoreArtifact::Checked => unreachable!(),
     }
 }
@@ -1267,6 +1412,7 @@ fn compile_packages_core(
     incremental: &IncrementalConfig,
     extra_config_files: &[PathBuf],
     check_primary_identity: Option<u64>,
+    reachable_upstream_only: bool,
 ) -> Result<(CoreArtifact, elaboration::program::Protocols), String> {
     selectors.validate_stage(emit)?;
     if packages.is_empty() {
@@ -1757,7 +1903,8 @@ fn compile_packages_core(
                 }));
 
                 if emit == Emit::Nir && expansion.is_none() {
-                    let prefetch_check_only = check_primary_identity.is_some()
+                    let prefetch_reachable_only = (check_primary_identity.is_some()
+                        || reachable_upstream_only)
                         && expansion.is_none()
                         && builder_invocation.is_none()
                         && observed.is_none()
@@ -1805,7 +1952,7 @@ fn compile_packages_core(
                             global_elaborated_cache()
                                 .get(key, ArtifactKind::ElaboratedBase)
                                 .and_then(|cached| {
-                                    if !prefetch_check_only
+                                    if !prefetch_reachable_only
                                         && !cached.has_all_functions_materialized()
                                     {
                                         let materialized =
@@ -1829,7 +1976,7 @@ fn compile_packages_core(
                                 |bytes| {
                                     elaboration::program::decode_cached_upstream_bodies_lazy_with_options(
                                         Arc::from(bytes),
-                                        !prefetch_check_only,
+                                        !prefetch_reachable_only,
                                         jobs,
                                         true,
                                         single_shot,
@@ -2567,10 +2714,14 @@ fn compile_packages_core(
                 ast
             }
         };
+        let dump = ast.dump_to_s_expression(ast.root, &session.source_map);
+        if single_shot {
+            std::mem::forget(ast);
+            std::mem::forget(instance);
+            std::mem::forget((session, inputs, preloaded_for_key, loader));
+        }
         return Ok((
-            CoreArtifact::Driver(Artifact::Ast(
-                ast.dump_to_s_expression(ast.root, &session.source_map),
-            )),
+            CoreArtifact::Driver(Artifact::Ast(dump), None),
             protocols.clone(),
         ));
     }
@@ -2802,8 +2953,14 @@ fn compile_packages_core(
         hir.package()
     };
     if emit == Emit::Hir {
+        let dump = package.dump_to_lisp();
+        if single_shot {
+            std::mem::forget(hir);
+            std::mem::forget(instance);
+            std::mem::forget((session, inputs, module_tree_arc, preloaded_for_key, loader));
+        }
         return Ok((
-            CoreArtifact::Driver(Artifact::Hir(package.dump_to_lisp())),
+            CoreArtifact::Driver(Artifact::Hir(dump), None),
             protocols.clone(),
         ));
     }
@@ -2926,12 +3083,13 @@ fn compile_packages_core(
         let attributes =
             elaboration::program::attributes::inspect(package, &identities, &protocols, target)
                 .map_err(|error| format!("multi-package attribute inspection failed: {error}"))?;
-        return Ok((
-            CoreArtifact::Driver(crate::frontend::attribute_artifact(
-                package, attributes, emit,
-            )?),
-            protocols,
-        ));
+        let artifact = crate::frontend::attribute_artifact(package, attributes, emit)?;
+        if single_shot {
+            std::mem::forget(hir);
+            std::mem::forget(instance);
+            std::mem::forget((session, inputs, module_tree_arc, preloaded_for_key, loader));
+        }
+        return Ok((CoreArtifact::Driver(artifact, None), protocols));
     }
 
     let upstream_verification_eligible = emit == Emit::Nir
@@ -2947,7 +3105,9 @@ fn compile_packages_core(
         BTreeSet::new()
     };
 
-    let check_only_reachable_upstream = check_primary_identity.is_some()
+    let check_only_reachable_upstream = (check_primary_identity.is_some()
+        || reachable_upstream_only)
+        && emit == Emit::Nir
         && !has_expansion
         && builder_invocation.is_none()
         && observed.is_none()
@@ -3203,15 +3363,18 @@ fn compile_packages_core(
             }
         }
     }
-    let nir = if let Some(invocation) = builder_invocation {
-        invocation.execute(
-            nir,
-            identities[&primary],
-            package.next_definition_index(),
-            &protocols,
-        )?
+    let (nir, driver_catalog) = if let Some(invocation) = builder_invocation {
+        (
+            invocation.execute(
+                nir,
+                identities[&primary],
+                package.next_definition_index(),
+                &protocols,
+            )?,
+            None,
+        )
     } else {
-        nir
+        (nir, Some(prepared_catalog))
     };
     if return_provider_output {
         return Ok((
@@ -3230,7 +3393,7 @@ fn compile_packages_core(
             &protocols,
             primary_identity,
             jobs,
-            Some(prepared_catalog),
+            driver_catalog,
             single_shot,
         )?;
         if let Some((check_key, cert)) = verified_check_publish
@@ -3259,7 +3422,15 @@ fn compile_packages_core(
         }
         return Ok((CoreArtifact::Checked, protocols));
     }
-    Ok((CoreArtifact::Driver(Artifact::Nir(nir)), protocols))
+    if single_shot {
+        std::mem::forget(hir);
+        std::mem::forget(instance);
+        std::mem::forget((session, inputs, module_tree_arc, preloaded_for_key, loader));
+    }
+    Ok((
+        CoreArtifact::Driver(Artifact::Nir(nir), driver_catalog),
+        protocols,
+    ))
 }
 
 /// Restores caller-specified package order across NIR item vectors after

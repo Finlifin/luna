@@ -68,7 +68,7 @@ fn main() -> ExitCode {
             inline_functions,
             optimization,
             protocols,
-        } => frontend::compile_bound_for_native_host(
+        } => frontend::compile_bound_for_native_host_with_catalog(
             &options,
             protocols.as_ref().map(|(copy, _)| copy.as_str()),
             protocols.as_ref().map(|(_, drop)| drop.as_str()),
@@ -77,7 +77,8 @@ fn main() -> ExitCode {
             host_copysign.as_deref(),
             &host_intrinsics,
         )
-        .and_then(|(artifact, bindings)| {
+        .and_then(|(artifact, bindings, prepared_catalog)| {
+            let single_shot = options.incremental.single_shot;
             let frontend::Artifact::Nir(package) = artifact else {
                 return Err("host pipeline requires NIR".into());
             };
@@ -91,9 +92,9 @@ fn main() -> ExitCode {
             )
             .with_source_locator(bindings.source_locator.clone());
             let ir = if discard_result {
-                luna::host::llvm_ir_discarding_result_with_options(
+                luna::host::llvm_ir_discarding_result_with_options_and_catalog(
                     &package,
-                    None,
+                    Some(0),
                     &entry,
                     fuel,
                     (
@@ -102,61 +103,89 @@ fn main() -> ExitCode {
                     ),
                     inline_functions,
                     &emit_options,
-                )?
-            } else if inline_functions
-                || protocols.is_some()
-                || bindings.copy.is_some()
-                || bindings.drop.is_some()
-            {
-                let lower = if inline_functions {
-                    luna::host::llvm_ir_inlined_with_protocols_and_options
-                } else {
-                    luna::host::llvm_ir_with_protocols_and_options
-                };
-                lower(
-                    &package,
-                    &entry,
-                    fuel,
-                    bindings.copy.ok_or("host Copy binding is missing")?,
-                    bindings.drop.ok_or("host Drop binding is missing")?,
-                    &emit_options,
+                    prepared_catalog,
                 )?
             } else {
-                luna::host::llvm_ir_with_options(&package, &entry, fuel, &emit_options)?
+                let selected = if inline_functions
+                    || protocols.is_some()
+                    || bindings.copy.is_some()
+                    || bindings.drop.is_some()
+                {
+                    Some((
+                        bindings.copy.ok_or("host Copy binding is missing")?,
+                        bindings.drop.ok_or("host Drop binding is missing")?,
+                    ))
+                } else {
+                    None
+                };
+                luna::host::llvm_ir_in_package_with_options_and_catalog(
+                    &package,
+                    0,
+                    &entry,
+                    fuel,
+                    selected,
+                    inline_functions,
+                    &emit_options,
+                    prepared_catalog,
+                )?
             };
+            if single_shot {
+                std::mem::forget((package, bindings, emit_options));
+            }
             if matches!(
                 output_kind,
                 cli::HostOutput::Llvm | cli::HostOutput::Assembly
             ) {
-                let ir = if output_kind == cli::HostOutput::Assembly {
-                    toolchain.assembly(&ir)?
+                let out_ir = if output_kind == cli::HostOutput::Assembly {
+                    let asm = toolchain.assembly(&ir)?;
+                    if single_shot {
+                        std::mem::forget(ir);
+                    }
+                    asm
                 } else if optimization.is_some() {
-                    toolchain.optimized_ir(&ir)?
+                    let opt = toolchain.optimized_ir(&ir)?;
+                    if single_shot {
+                        std::mem::forget(ir);
+                    }
+                    opt
                 } else {
                     ir
                 };
-                if let Some(path) = &options.output {
-                    output::write_file(&options.input, path, &ir)
+                let write_res = if let Some(path) = &options.output {
+                    output::write_file(&options.input, path, &out_ir)
                 } else {
-                    output::write_stdout(&ir)
+                    output::write_stdout(&out_ir)
+                };
+                if single_shot {
+                    std::mem::forget(out_ir);
                 }
+                write_res
             } else {
                 let kind = match output_kind {
                     cli::HostOutput::Object => luna::host::BinaryOutput::Object,
                     cli::HostOutput::Bitcode => luna::host::BinaryOutput::Bitcode,
                     _ => luna::host::BinaryOutput::Executable,
                 };
-                let bytes = luna::host::binary(&ir, &toolchain, kind)?;
+                let bytes = luna::package_cli::cached_host_binary(
+                    &ir,
+                    &toolchain,
+                    kind,
+                    &options.incremental,
+                )?;
                 let publish = if kind == luna::host::BinaryOutput::Executable {
                     output::write_executable
                 } else {
                     output::write_object
                 };
-                publish(
+                let write_res = publish(
                     &options.input,
                     options.output.as_ref().ok_or("host output missing")?,
                     &bytes,
-                )
+                );
+                if single_shot {
+                    std::mem::forget((ir, bytes));
+                }
+                write_res
             }
         }),
         Command::Help => output::write_stdout(cli::HELP),
@@ -168,6 +197,7 @@ fn main() -> ExitCode {
         Command::Packages(request)
             if matches!(request.action, luna::package_cli::Action::Build { .. }) =>
         {
+            let single_shot = request.options.incremental.single_shot;
             request.build().and_then(|bytes| {
                 let publish = if matches!(
                     request.action,
@@ -180,7 +210,7 @@ fn main() -> ExitCode {
                 } else {
                     output::write_object
                 };
-                publish(
+                let write_res = publish(
                     &request.options.input,
                     request
                         .options
@@ -188,16 +218,27 @@ fn main() -> ExitCode {
                         .as_ref()
                         .ok_or("host output missing")?,
                     &bytes,
-                )
+                );
+                if single_shot {
+                    std::mem::forget(bytes);
+                }
+                write_res
             })
         }
-        Command::Packages(request) => request.run().and_then(|dump| {
-            if let Some(path) = &request.options.output {
-                output::write_file(&request.options.input, path, &dump)
-            } else {
-                output::write_stdout(&dump)
-            }
-        }),
+        Command::Packages(request) => {
+            let single_shot = request.options.incremental.single_shot;
+            request.run().and_then(|dump| {
+                let write_res = if let Some(path) = &request.options.output {
+                    output::write_file(&request.options.input, path, &dump)
+                } else {
+                    output::write_stdout(&dump)
+                };
+                if single_shot {
+                    std::mem::forget(dump);
+                }
+                write_res
+            })
+        }
         Command::Invoke {
             definition_fuel,
             options,
@@ -235,21 +276,31 @@ fn main() -> ExitCode {
             protocols,
             fuel,
         } => (if native {
-            frontend::compile_bound_for_native_tests
+            frontend::compile_bound_for_native_tests_with_catalog(
+                &options,
+                protocols.as_ref().map(|(copy, _)| copy.as_str()),
+                protocols.as_ref().map(|(_, drop)| drop.as_str()),
+                host_fma.as_deref(),
+                host_sqrt.as_deref(),
+                host_copysign.as_deref(),
+                &host_intrinsics,
+            )
         } else {
-            frontend::compile_bound_with_host_protocols
-        })(
-            &options,
-            protocols.as_ref().map(|(copy, _)| copy.as_str()),
-            protocols.as_ref().map(|(_, drop)| drop.as_str()),
-            host_fma.as_deref(),
-            host_sqrt.as_deref(),
-            host_copysign.as_deref(),
-            &host_intrinsics,
-        )
-        .and_then(|(artifact, bindings)| {
+            frontend::compile_bound_with_host_protocols_and_catalog(
+                &options,
+                protocols.as_ref().map(|(copy, _)| copy.as_str()),
+                protocols.as_ref().map(|(_, drop)| drop.as_str()),
+                host_fma.as_deref(),
+                host_sqrt.as_deref(),
+                host_copysign.as_deref(),
+                &host_intrinsics,
+                list_only,
+            )
+        })
+        .and_then(|(artifact, bindings, prepared_catalog)| {
             let jobs = options.incremental.effective_jobs();
-            luna::package_cli::Action::Tests {
+            let single_shot = options.incremental.single_shot;
+            let dump = luna::package_cli::Action::Tests {
                 host_fma,
                 host_sqrt,
                 host_copysign,
@@ -263,14 +314,29 @@ fn main() -> ExitCode {
                 inline: inline_functions,
                 protocols,
             }
-            .run_with_jobs(artifact, &bindings, 0, jobs)
+            .run_with_jobs_and_catalog(
+                artifact,
+                &bindings,
+                0,
+                jobs,
+                prepared_catalog,
+                single_shot,
+            )?;
+            if single_shot {
+                std::mem::forget(bindings);
+            }
+            Ok(dump)
         })
         .and_then(|dump| {
-            if let Some(path) = &options.output {
+            let write_res = if let Some(path) = &options.output {
                 output::write_file(&options.input, path, &dump)
             } else {
                 output::write_stdout(&dump)
+            };
+            if options.incremental.single_shot {
+                std::mem::forget(dump);
             }
+            write_res
         }),
         Command::Interpret {
             options,
@@ -284,13 +350,25 @@ fn main() -> ExitCode {
             protocols.as_ref().map(|(_, drop)| drop.as_str()),
         )
         .and_then(|(artifact, bindings)| {
-            luna::package_cli::Action::Interpret {
+            let single_shot = options.incremental.single_shot;
+            let out = luna::package_cli::Action::Interpret {
                 entry,
                 fuel,
                 inline: inline_functions,
                 protocols,
             }
-            .run(artifact, &bindings, 0)
+            .run_with_jobs_and_catalog(
+                artifact,
+                &bindings,
+                0,
+                options.incremental.effective_jobs(),
+                None,
+                single_shot,
+            )?;
+            if single_shot {
+                std::mem::forget(bindings);
+            }
+            Ok(out)
         })
         .and_then(|value| {
             if let Some(path) = &options.output {
@@ -303,20 +381,35 @@ fn main() -> ExitCode {
             options,
             entry,
             fuel,
-        } => frontend::compile(&options)
-            .and_then(|artifact| {
+        } => frontend::compile_for_instantiation_with_catalog(&options)
+            .and_then(|(artifact, prepared_catalog)| {
+                let single_shot = options.incremental.single_shot;
                 let frontend::Artifact::Nir(package) = artifact else {
                     return Err("instantiation requires NIR".into());
                 };
-                luna::instantiation::instantiate_in_package(&package, 0, &entry, fuel)
-                    .map(|package| package.to_string())
+                let instantiated = luna::package_cli::instantiate_in_package_with_catalog(
+                    &package,
+                    0,
+                    &entry,
+                    fuel,
+                    prepared_catalog,
+                )?;
+                let dump = instantiated.to_string();
+                if single_shot {
+                    std::mem::forget((instantiated, package));
+                }
+                Ok(dump)
             })
             .and_then(|dump| {
-                if let Some(path) = &options.output {
+                let write_res = if let Some(path) = &options.output {
                     output::write_file(&options.input, path, &dump)
                 } else {
                     output::write_stdout(&dump)
+                };
+                if options.incremental.single_shot {
+                    std::mem::forget(dump);
                 }
+                write_res
             }),
         Command::AnalyzeTextRegions {
             options,
@@ -328,12 +421,18 @@ fn main() -> ExitCode {
                 let frontend::Artifact::Nir(package) = artifact else {
                     return Err("text region analysis requires NIR".into());
                 };
-                (if inline_functions {
+                let single_shot = options.incremental.single_shot;
+                if inline_functions {
                     luna::text_regions::analyze_inlined_in_package(package, 0, &entry, fuel)
+                        .map(|summary| summary.to_string())
                 } else {
-                    luna::text_regions::analyze_in_package(&package, 0, &entry, fuel)
-                })
-                .map(|summary| summary.to_string())
+                    let out = luna::text_regions::analyze_in_package(&package, 0, &entry, fuel)
+                        .map(|summary| summary.to_string());
+                    if single_shot {
+                        std::mem::forget(package);
+                    }
+                    out
+                }
             })
             .and_then(|dump| {
                 if let Some(path) = &options.output {
@@ -354,13 +453,25 @@ fn main() -> ExitCode {
             drop_protocol.as_deref(),
         )
         .and_then(|(artifact, bindings)| {
-            luna::package_cli::Action::Analyze {
+            let single_shot = options.incremental.single_shot;
+            let out = luna::package_cli::Action::Analyze {
                 entry,
                 fuel,
                 copy: copy_protocol,
                 drop: drop_protocol,
             }
-            .run(artifact, &bindings, 0)
+            .run_with_jobs_and_catalog(
+                artifact,
+                &bindings,
+                0,
+                options.incremental.effective_jobs(),
+                None,
+                single_shot,
+            )?;
+            if single_shot {
+                std::mem::forget(bindings);
+            }
+            Ok(out)
         })
         .and_then(|dump| {
             if let Some(path) = &options.output {
@@ -370,13 +481,23 @@ fn main() -> ExitCode {
             }
         }),
         Command::Compile(options) => frontend::compile(&options)
-            .map(|artifact| artifact.to_string())
+            .map(|artifact| {
+                let dump = artifact.to_string();
+                if options.incremental.single_shot {
+                    std::mem::forget(artifact);
+                }
+                dump
+            })
             .and_then(|dump| {
-                if let Some(path) = &options.output {
+                let write_res = if let Some(path) = &options.output {
                     output::write_file(&options.input, path, &dump)
                 } else {
                     output::write_stdout(&dump)
+                };
+                if options.incremental.single_shot {
+                    std::mem::forget(dump);
                 }
+                write_res
             }),
     };
 

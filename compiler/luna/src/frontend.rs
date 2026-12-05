@@ -144,12 +144,30 @@ pub fn check_with_resource_protocols(
         }
         return check_sysroot_internal(options, 0, path, &Default::default(), selectors, target);
     }
-    let (artifact, protocols) = compile_bound_with_resource_protocols(options, copy, drop)?;
+    let mut selectors = source_protocols(options);
+    selectors.copy = copy;
+    selectors.drop = drop;
+    let (artifact, protocols, prepared_catalog) = compile_bound_for_target_with_options(
+        options,
+        0,
+        &Default::default(),
+        selectors,
+        None,
+        None,
+        false,
+    )?;
     let Artifact::Nir(package) = artifact else {
         return Ok(());
     };
     let jobs = crate::package_cache::resolve_jobs(options.incremental.jobs);
-    check_nir_package_owned(package, &protocols, 0, jobs)
+    check_nir_package_owned_with_catalog(
+        package,
+        &protocols,
+        0,
+        jobs,
+        prepared_catalog,
+        options.incremental.single_shot,
+    )
 }
 
 pub(crate) fn check_nir_package_owned(
@@ -1020,6 +1038,37 @@ pub fn compile_bound_with_host_protocols(
     host_copysign: Option<&str>,
     host_intrinsics: &[(nir::intrinsics::Operation, String)],
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    compile_bound_with_host_protocols_and_catalog(
+        options,
+        copy,
+        drop,
+        host_fma,
+        host_sqrt,
+        host_copysign,
+        host_intrinsics,
+        false,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_bound_with_host_protocols_and_catalog(
+    options: &Options,
+    copy: Option<&str>,
+    drop: Option<&str>,
+    host_fma: Option<&str>,
+    host_sqrt: Option<&str>,
+    host_copysign: Option<&str>,
+    host_intrinsics: &[(nir::intrinsics::Operation, String)],
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
     let mut selectors = source_protocols(options);
     selectors.host_fma = host_fma;
     selectors.host_sqrt = host_sqrt;
@@ -1027,7 +1076,25 @@ pub fn compile_bound_with_host_protocols(
     selectors.host_intrinsics = host_intrinsics;
     selectors.copy = copy;
     selectors.drop = drop;
-    compile_bound(options, 0, &Default::default(), selectors)
+    compile_bound_for_target_with_options(
+        options,
+        0,
+        &Default::default(),
+        selectors,
+        None,
+        None,
+        reachable_upstream_only,
+    )
+}
+
+fn resolve_native_host_target(options: &Options) -> Result<nir::target::TargetData, String> {
+    options.build_targets.validate_stage(options.emit)?;
+    if let Some(configured) = options.build_targets.resolve_layout(0, None)? {
+        return Ok(configured);
+    }
+    crate::host::Toolchain::default()
+        .target_layout()?
+        .semantic_target()
 }
 
 pub fn compile_bound_for_native_host(
@@ -1039,9 +1106,35 @@ pub fn compile_bound_for_native_host(
     host_copysign: Option<&str>,
     host_intrinsics: &[(nir::intrinsics::Operation, String)],
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
-    let target = crate::host::Toolchain::default()
-        .target_layout()?
-        .semantic_target()?;
+    compile_bound_for_native_host_with_catalog(
+        options,
+        copy,
+        drop,
+        host_fma,
+        host_sqrt,
+        host_copysign,
+        host_intrinsics,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+pub fn compile_bound_for_native_host_with_catalog(
+    options: &Options,
+    copy: Option<&str>,
+    drop: Option<&str>,
+    host_fma: Option<&str>,
+    host_sqrt: Option<&str>,
+    host_copysign: Option<&str>,
+    host_intrinsics: &[(nir::intrinsics::Operation, String)],
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
+    let target = resolve_native_host_target(options)?;
     let mut selectors = source_protocols(options);
     selectors.host_fma = host_fma;
     selectors.host_sqrt = host_sqrt;
@@ -1049,7 +1142,15 @@ pub fn compile_bound_for_native_host(
     selectors.host_intrinsics = host_intrinsics;
     selectors.copy = copy;
     selectors.drop = drop;
-    compile_bound_for_target(options, 0, &Default::default(), selectors, Some(target))
+    compile_bound_for_target_with_options(
+        options,
+        0,
+        &Default::default(),
+        selectors,
+        Some(target),
+        None,
+        true,
+    )
 }
 
 /// Discovery can succeed without a backend for target-independent sources.
@@ -1063,6 +1164,16 @@ pub fn native_test_target() -> Option<nir::target::TargetData> {
         .ok()
 }
 
+fn resolve_native_test_target(
+    options: &Options,
+) -> Result<Option<nir::target::TargetData>, String> {
+    options.build_targets.validate_stage(options.emit)?;
+    if let Some(configured) = options.build_targets.resolve_layout(0, None)? {
+        return Ok(Some(configured));
+    }
+    Ok(native_test_target())
+}
+
 pub fn compile_bound_for_native_tests(
     options: &Options,
     copy: Option<&str>,
@@ -1072,6 +1183,35 @@ pub fn compile_bound_for_native_tests(
     host_copysign: Option<&str>,
     host_intrinsics: &[(nir::intrinsics::Operation, String)],
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    compile_bound_for_native_tests_with_catalog(
+        options,
+        copy,
+        drop,
+        host_fma,
+        host_sqrt,
+        host_copysign,
+        host_intrinsics,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+pub fn compile_bound_for_native_tests_with_catalog(
+    options: &Options,
+    copy: Option<&str>,
+    drop: Option<&str>,
+    host_fma: Option<&str>,
+    host_sqrt: Option<&str>,
+    host_copysign: Option<&str>,
+    host_intrinsics: &[(nir::intrinsics::Operation, String)],
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
+    let target = resolve_native_test_target(options)?;
     let mut selectors = source_protocols(options);
     selectors.host_fma = host_fma;
     selectors.host_sqrt = host_sqrt;
@@ -1079,13 +1219,38 @@ pub fn compile_bound_for_native_tests(
     selectors.host_intrinsics = host_intrinsics;
     selectors.copy = copy;
     selectors.drop = drop;
-    compile_bound_for_target(
+    compile_bound_for_target_with_options(
         options,
         0,
         &Default::default(),
         selectors,
-        native_test_target(),
+        target,
+        None,
+        true,
     )
+}
+
+/// Compile for concrete IIR instantiation (`dump --emit iir`), hydrating only
+/// reachable upstream declarations and retaining the elaboration catalog.
+pub fn compile_for_instantiation_with_catalog(
+    options: &Options,
+) -> Result<
+    (
+        Artifact,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
+    compile_bound_for_target_with_options(
+        options,
+        0,
+        &Default::default(),
+        source_protocols(options),
+        None,
+        None,
+        true,
+    )
+    .map(|(artifact, _, catalog)| (artifact, catalog))
 }
 
 /// Compile one selected source package under a driver-assigned semantic identity.
@@ -1169,6 +1334,34 @@ fn compile_bound_for_target_with_invocation(
     target: Option<nir::target::TargetData>,
     invocation: Option<&mut crate::packages::BuilderInvocation<'_>>,
 ) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    compile_bound_for_target_with_options(
+        options,
+        package_identity,
+        protocols,
+        selectors,
+        target,
+        invocation,
+        false,
+    )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
+}
+
+fn compile_bound_for_target_with_options(
+    options: &Options,
+    package_identity: u64,
+    protocols: &elaboration::program::Protocols,
+    selectors: crate::protocols::type_constructors::Selectors<'_>,
+    target: Option<nir::target::TargetData>,
+    invocation: Option<&mut crate::packages::BuilderInvocation<'_>>,
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
     options.build_modes.validate_stage(options.emit)?;
     options.build_targets.validate_stage(options.emit)?;
     let target = options
@@ -1201,6 +1394,7 @@ fn compile_bound_for_target_with_invocation(
                 selectors,
                 target,
                 invocation,
+                reachable_upstream_only,
             );
         }
     }
@@ -1269,10 +1463,14 @@ fn compile_bound_for_target_with_invocation(
     ast.validate_structure()
         .map_err(|error| error.to_string())?;
     if options.emit == Emit::Ast {
-        return Ok((
-            Artifact::Ast(ast.dump_to_s_expression(ast.root, &sess.source_map)),
-            protocols.clone(),
-        ));
+        let dump = ast.dump_to_s_expression(ast.root, &sess.source_map);
+        let protocols = protocols.clone();
+        if options.incremental.single_shot {
+            std::mem::forget(ast);
+            std::mem::forget(instance);
+            std::mem::forget(sess);
+        }
+        return Ok((Artifact::Ast(dump), protocols, None));
     }
     instance.vfs_mut().set_ast(file_id, ast);
 
@@ -1407,13 +1605,16 @@ fn compile_bound_for_target_with_invocation(
                 target,
             )
             .map_err(|error| format!("attribute inspection failed: {error}"))?;
-            return Ok((
-                attribute_artifact(package.package(), attributes, options.emit)?,
-                protocols,
-            ));
+            let artifact = attribute_artifact(package.package(), attributes, options.emit)?;
+            if options.incremental.single_shot {
+                std::mem::forget(package);
+                std::mem::forget(instance);
+                std::mem::forget(sess);
+            }
+            return Ok((artifact, protocols, None));
         }
-        let (program, _, warnings) =
-            elaboration::program::elaborate_packages_incremental_with_cache_and_warnings(
+        let (program, _, warnings, prepared_catalog) =
+            elaboration::program::elaborate_packages_incremental_with_catalog(
                 package.package(),
                 &std::collections::BTreeMap::from([(0, package_identity)]),
                 &protocols,
@@ -1435,22 +1636,34 @@ fn compile_bound_for_target_with_invocation(
             })?;
         emit_elaboration_warnings(&instance.diag_ctx, &warnings);
         crate::protocols::type_constructors::validate(&program, &protocols)?;
-        let program = if let Some(invocation) = invocation {
-            invocation.execute(
-                program,
-                package_identity,
-                package.package().next_definition_index(),
-                &protocols,
-            )?
+        let (program, driver_catalog) = if let Some(invocation) = invocation {
+            (
+                invocation.execute(
+                    program,
+                    package_identity,
+                    package.package().next_definition_index(),
+                    &protocols,
+                )?,
+                None,
+            )
         } else {
-            program
+            (program, Some(prepared_catalog))
         };
-        return Ok((Artifact::Nir(program), protocols));
+        if options.incremental.single_shot {
+            std::mem::forget(package);
+            std::mem::forget(instance);
+            std::mem::forget(sess);
+        }
+        return Ok((Artifact::Nir(program), protocols, driver_catalog));
     }
-    Ok((
-        Artifact::Hir(package.package().dump_to_lisp()),
-        protocols.clone(),
-    ))
+    let dump = package.package().dump_to_lisp();
+    let protocols = protocols.clone();
+    if options.incremental.single_shot {
+        std::mem::forget(package);
+        std::mem::forget(instance);
+        std::mem::forget(sess);
+    }
+    Ok((Artifact::Hir(dump), protocols, None))
 }
 
 pub(crate) fn source_locator_from_map(
@@ -1583,6 +1796,7 @@ pub(crate) fn source_protocols(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_sysroot(
     options: &Options,
     identity: u64,
@@ -1591,7 +1805,15 @@ fn compile_sysroot(
     selectors: crate::protocols::type_constructors::Selectors<'_>,
     target: Option<nir::target::TargetData>,
     invocation: Option<&mut crate::packages::BuilderInvocation<'_>>,
-) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
     compile_sysroot_internal(
         options,
         identity,
@@ -1601,6 +1823,7 @@ fn compile_sysroot(
         selectors,
         target,
         invocation,
+        reachable_upstream_only,
     )
 }
 
@@ -1623,7 +1846,9 @@ pub fn compile_sysroot_with_extra_packages(
         selectors,
         target,
         None,
+        false,
     )
+    .map(|(artifact, protocols, _)| (artifact, protocols))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1741,7 +1966,15 @@ fn compile_sysroot_internal(
     selectors: crate::protocols::type_constructors::Selectors<'_>,
     target: Option<nir::target::TargetData>,
     invocation: Option<&mut crate::packages::BuilderInvocation<'_>>,
-) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    reachable_upstream_only: bool,
+) -> Result<
+    (
+        Artifact,
+        elaboration::program::Protocols,
+        Option<elaboration::materialization::PreparedCatalog>,
+    ),
+    String,
+> {
     use crate::packages::SourcePackage;
     let mut packages = vec![SourcePackage {
         resolution_id: 0,
@@ -1850,7 +2083,7 @@ fn compile_sysroot_internal(
         .map(|package| package.resolution_id)
         .collect();
     let config_files = [config_path];
-    crate::packages::compile_observed_with_preludes_and_macro_selectors_and_incremental(
+    crate::packages::compile_observed_with_preludes_and_macro_selectors_and_incremental_with_catalog(
         &packages,
         &dependencies,
         0,
@@ -1866,6 +2099,7 @@ fn compile_sysroot_internal(
         invocation,
         &options.incremental,
         &config_files,
+        reachable_upstream_only,
     )
 }
 

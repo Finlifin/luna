@@ -144,7 +144,7 @@ impl Emitter<'_> {
         }
         Ok(Value {
             ty: Ty::FunctionPointer,
-            text: format!("@flurry_{index}"),
+            text: self.fn_symbol(index),
         })
     }
 }

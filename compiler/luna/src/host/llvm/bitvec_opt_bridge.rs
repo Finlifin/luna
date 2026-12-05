@@ -1743,6 +1743,8 @@ mod tests {
             resource_unwinds: vec![],
             checked: false,
             function: None,
+            function_instance: None,
+            symbol_prefix: "",
             closure_body: None,
             failure_result: None,
             effects: vec![],

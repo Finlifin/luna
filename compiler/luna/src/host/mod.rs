@@ -5,9 +5,14 @@ pub mod intrinsic;
 mod llvm;
 mod test_entry;
 
-pub use discard::{llvm_ir_discarding_result, llvm_ir_discarding_result_with_options};
+pub use discard::{
+    llvm_ir_discarding_result, llvm_ir_discarding_result_with_options,
+    llvm_ir_discarding_result_with_options_and_catalog,
+};
 pub(crate) use test_entry::{
-    describe_error_branch, llvm_ir_test_declaration_with_options, synthesize_error_test_adapter,
+    PreparedNativeTest, PreparedTestUnit, describe_error_branch, emit_batched_native_tests,
+    emit_prepared_native_test, prepare_checked_test_in_context, prepare_unchecked_test_in_session,
+    synthesize_error_test_adapter,
 };
 
 mod tools;
@@ -136,19 +141,50 @@ pub fn llvm_ir_in_package_with_options(
     inline: bool,
     emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
+    llvm_ir_in_package_with_options_and_catalog(
+        package,
+        identity,
+        entry,
+        fuel,
+        protocols,
+        inline,
+        emit_options,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn llvm_ir_in_package_with_options_and_catalog(
+    package: &Package,
+    identity: u64,
+    entry: &str,
+    fuel: u64,
+    protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
+    inline: bool,
+    emit_options: &HostEmitOptions,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+) -> Result<String, String> {
     if inline && protocols.is_none() {
         return Err("host inlining requires Copy and Drop bindings".into());
     }
     let expanded;
-    let package = if inline {
+    let (package, prepared_catalog) = if inline {
         expanded = inline_package(package, fuel)?;
-        &expanded
+        (&expanded, None)
     } else {
-        package
+        (package, prepared_catalog)
     };
     let (package, declaration) =
         crate::invocation::prepare_runtime_entry(package, entry, Some(identity), fuel)?;
-    llvm_ir_declaration_with_options(&package, declaration, fuel, protocols, emit_options)
+    llvm_ir_declaration_with_entry_mode_and_catalog(
+        package,
+        declaration,
+        fuel,
+        protocols,
+        llvm::EntryMode::Display,
+        emit_options,
+        prepared_catalog,
+    )
 }
 
 /// Immutable checked handoff between source preparation and host lowering.
@@ -199,13 +235,43 @@ fn prepare_declaration_with_protocols(
     drop: nir::DeclarationId,
     source_locator: Option<&elaboration::program::CallSourceLocator>,
 ) -> Result<Prepared, String> {
+    prepare_declaration_with_protocols_and_catalog(
+        std::borrow::Cow::Borrowed(package),
+        declaration,
+        fuel,
+        copy,
+        drop,
+        source_locator,
+        None,
+    )
+}
+
+pub(super) fn prepare_declaration_with_protocols_and_catalog(
+    package: std::borrow::Cow<'_, Package>,
+    declaration: nir::DeclarationId,
+    fuel: u64,
+    copy: nir::DeclarationId,
+    drop: nir::DeclarationId,
+    source_locator: Option<&elaboration::program::CallSourceLocator>,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+) -> Result<Prepared, String> {
     let mut steps = host_budget(fuel)?;
     let budget = elaboration::ptc::Budget {
         steps,
         ..Default::default()
     };
-    let context = crate::resources::ProtocolContext::selected(
-        &package,
+    let arc_package = std::sync::Arc::new(package.into_owned());
+    let snapshot = match prepared_catalog {
+        Some(catalog) => elaboration::materialization::DeclarationSnapshot::from_prepared(
+            std::sync::Arc::clone(&arc_package),
+            catalog,
+        ),
+        None => elaboration::materialization::DeclarationSnapshot::new(std::sync::Arc::clone(
+            &arc_package,
+        )),
+    };
+    let context = crate::resources::ProtocolContext::selected_in_source(
+        snapshot,
         crate::resources::Selection::Identity(copy),
         Some(crate::resources::Selection::Identity(drop)),
         budget,
@@ -223,7 +289,7 @@ fn prepare_declaration_with_protocols(
         crate::diagnostic_render::emit_and_format_verification_error(
             Some("cannot prepare resource-checked native compilation"),
             &e,
-            &package.expansion_sources,
+            &arc_package.expansion_sources,
             source_locator,
             None,
             None,
@@ -232,8 +298,8 @@ fn prepare_declaration_with_protocols(
     executable.graph.validate(&mut steps)?;
     Ok(Prepared {
         executable,
-        attributes: package.definition_attributes.clone(),
-        safety_contracts: package.safety_contracts.clone(),
+        attributes: arc_package.definition_attributes.clone(),
+        safety_contracts: arc_package.safety_contracts.clone(),
     })
 }
 
@@ -349,30 +415,59 @@ fn llvm_ir_declaration_with_entry_mode(
     mode: llvm::EntryMode,
     emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
+    llvm_ir_declaration_with_entry_mode_and_catalog(
+        std::borrow::Cow::Borrowed(package),
+        declaration,
+        fuel,
+        protocols,
+        mode,
+        emit_options,
+        None,
+    )
+}
+
+fn llvm_ir_declaration_with_entry_mode_and_catalog(
+    package: std::borrow::Cow<'_, Package>,
+    declaration: nir::DeclarationId,
+    fuel: u64,
+    protocols: Option<(nir::DeclarationId, nir::DeclarationId)>,
+    mode: llvm::EntryMode,
+    emit_options: &HostEmitOptions,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+) -> Result<String, String> {
     if let Some((copy, drop)) = protocols {
-        let prepared = prepare_declaration_with_protocols(
+        let prepared = prepare_declaration_with_protocols_and_catalog(
             package,
             declaration,
             fuel,
             copy,
             drop,
             emit_options.source_locator.as_deref(),
+            prepared_catalog,
         )?;
         return llvm_ir_prepared_with_entry_mode(&prepared, fuel, mode, emit_options);
     }
     let steps = host_budget(fuel)?;
-    let mut graph = elaboration::materialization::instantiate(
-        &package,
-        &[iir::InstanceKey {
-            declaration,
-            arguments: vec![].into(),
-        }],
-        Default::default(),
-        elaboration::ptc::Budget {
-            steps,
-            ..Default::default()
-        },
-    )?;
+    let budget = elaboration::ptc::Budget {
+        steps,
+        ..Default::default()
+    };
+    let roots = [iir::InstanceKey {
+        declaration,
+        arguments: vec![].into(),
+    }];
+    let mut graph = if let Some(catalog) = prepared_catalog {
+        let borrowed =
+            elaboration::materialization::BorrowedCatalog::from_prepared(&package, catalog);
+        elaboration::materialization::instantiate_in_source(
+            elaboration::materialization::DeclarationSource::Prepared(&borrowed),
+            &roots,
+            Default::default(),
+            budget,
+        )?
+    } else {
+        elaboration::materialization::instantiate(&package, &roots, Default::default(), budget)?
+    };
     let mut validation_steps = steps;
     graph.validate(&mut validation_steps)?;
     let mut cert_fuel = steps.max(250_000).min(2_000_000);

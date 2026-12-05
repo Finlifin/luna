@@ -262,6 +262,8 @@ fn handler_arm_cleanup_restores_suspended_storage_on_value_and_resume() {
             resource_unwinds: vec![],
             checked: true,
             function: lexical_return.then_some(&returning),
+            function_instance: None,
+            symbol_prefix: "",
             closure_body: None,
             failure_result: None,
             effects: vec![],

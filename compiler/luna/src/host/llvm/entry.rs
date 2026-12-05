@@ -92,25 +92,11 @@ fn append_dprintf_constant(
     Ok(())
 }
 
-/// Emit `@main` for native `void` or `!E void` source tests, surfacing
-/// structured diagnostics on stderr before exiting non-zero on failure.
-pub(super) fn test_main(
-    root: usize,
-    result: &Ty,
+/// Emit shared diagnostic format strings used by checked native tests.
+pub(super) fn batched_test_shared_constants(
     checked: bool,
-    error_descriptions: Option<&[String]>,
     fuel: &mut usize,
 ) -> Result<String, String> {
-    match error_descriptions {
-        None if *result != Ty::Unit => {
-            return Err("host void test entry requires a unit result".into());
-        }
-        Some(_) if *result != Ty::Int(32, false) => {
-            return Err("host error test entry requires a u32 tag result".into());
-        }
-        _ => {}
-    }
-
     let mut module = String::new();
     if checked {
         append_dprintf_constant(
@@ -132,35 +118,41 @@ pub(super) fn test_main(
             fuel,
         )?;
     }
-    if let Some(descriptions) = error_descriptions {
-        for (index, desc) in descriptions.iter().enumerate() {
-            append_dprintf_constant(
-                &mut module,
-                &format!("flurry_test_err_{index}"),
-                &format!("(test-failure (reason error-result) (branch (error {index})) {desc})\n"),
-                fuel,
-            )?;
-        }
-    }
+    Ok(module)
+}
 
-    module.push_str("define i32 @main() {\nentry:\n");
+#[allow(clippy::too_many_arguments)]
+fn emit_test_runner_body(
+    module: &mut String,
+    fn_header: &str,
+    entry_symbol: &str,
+    err_prefix: &str,
+    result: &Ty,
+    checked: bool,
+    error_descriptions: Option<&[String]>,
+) {
+    use std::fmt::Write;
+    let _ = writeln!(module, "{fn_header} {{\nentry:");
     if checked {
         let packet = control::packet(result).llvm();
         module.push_str("  %task = alloca %flurry.task\n");
         module.push_str("  call void @flurry_task_init(ptr %task, ptr null)\n");
-        module.push_str(&format!(
-            "  %result = call {packet} @flurry_task_entry(ptr %task)\n"
-        ));
-        module.push_str(&format!("  %ctrl = extractvalue {packet} %result, 1\n"));
+        let _ = writeln!(
+            module,
+            "  %result = call {packet} @{entry_symbol}(ptr %task)"
+        );
+        let _ = writeln!(module, "  %ctrl = extractvalue {packet} %result, 1");
         module.push_str("  %ok = icmp eq ptr %ctrl, null\n");
-        module.push_str(&format!(
-            "  br i1 %ok, label %complete, label %abnormal, {}\n",
+        let _ = writeln!(
+            module,
+            "  br i1 %ok, label %complete, label %abnormal, {}",
             control::LIKELY
-        ));
-        module.push_str(&format!(
-            "abnormal:\n  %failed = icmp eq ptr %ctrl, {}\n  br i1 %failed, label %runtime_failure, label %check_cancel\n",
+        );
+        let _ = writeln!(
+            module,
+            "abnormal:\n  %failed = icmp eq ptr %ctrl, {}\n  br i1 %failed, label %runtime_failure, label %check_cancel",
             control::FAILURE
-        ));
+        );
         module.push_str(
             "check_cancel:\n  %cancelled = icmp eq ptr %ctrl, %task\n  br i1 %cancelled, label %task_cancelled, label %unhandled_effect\n",
         );
@@ -175,42 +167,211 @@ pub(super) fn test_main(
         );
         module.push_str("complete:\n");
         if error_descriptions.is_some() {
-            module.push_str(&format!(
-                "  %tag = extractvalue {packet} %result, 0\n  br label %check_tag\n"
-            ));
+            let _ = writeln!(
+                module,
+                "  %tag = extractvalue {packet} %result, 0\n  br label %check_tag"
+            );
         } else {
             module.push_str("  %status = call i32 @flurry_output_finish()\n  ret i32 %status\n");
         }
     } else if error_descriptions.is_some() {
-        module.push_str(&format!(
-            "  %tag = call i32 @flurry_{root}()\n  br label %check_tag\n"
-        ));
+        let _ = writeln!(
+            module,
+            "  %tag = call i32 @{entry_symbol}()\n  br label %check_tag"
+        );
     } else {
-        module.push_str(&format!(
-            "  call void @flurry_{root}()\n  %status = call i32 @flurry_output_finish()\n  ret i32 %status\n"
-        ));
+        let _ = writeln!(
+            module,
+            "  call void @{entry_symbol}()\n  %status = call i32 @flurry_output_finish()\n  ret i32 %status"
+        );
     }
 
     if let Some(descriptions) = error_descriptions {
         module.push_str("check_tag:\n  switch i32 %tag, label %bad_tag [ i32 0, label %passed");
         for index in 0..descriptions.len() {
             let tag = index + 1;
-            module.push_str(&format!(" i32 {tag}, label %err_{index}"));
+            let _ = write!(module, " i32 {tag}, label %err_{index}");
         }
         module.push_str(" ]\n");
         module.push_str(
             "passed:\n  %pass_status = call i32 @flurry_output_finish()\n  ret i32 %pass_status\n",
         );
         for index in 0..descriptions.len() {
-            module.push_str(&format!(
-                "err_{index}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @flurry_test_err_{index})\n  call i32 @fflush(ptr null)\n  ret i32 104\n"
-            ));
+            let _ = writeln!(
+                module,
+                "err_{index}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @{err_prefix}{index})\n  call i32 @fflush(ptr null)\n  ret i32 104"
+            );
         }
         module.push_str("bad_tag:\n  call void @llvm.trap()\n  unreachable\n");
     }
 
     module.push_str("}\n");
+}
+
+/// Emit `@main` for native `void` or `!E void` source tests, surfacing
+/// structured diagnostics on stderr before exiting non-zero on failure.
+pub(super) fn test_main(
+    root: usize,
+    result: &Ty,
+    checked: bool,
+    error_descriptions: Option<&[String]>,
+    fuel: &mut usize,
+) -> Result<String, String> {
+    match error_descriptions {
+        None if *result != Ty::Unit => {
+            return Err("host void test entry requires a unit result".into());
+        }
+        Some(_) if *result != Ty::Int(32, false) => {
+            return Err("host error test entry requires a u32 tag result".into());
+        }
+        _ => {}
+    }
+
+    let mut module = batched_test_shared_constants(checked, fuel)?;
+    if let Some(descriptions) = error_descriptions {
+        for (index, desc) in descriptions.iter().enumerate() {
+            append_dprintf_constant(
+                &mut module,
+                &format!("flurry_test_err_{index}"),
+                &format!("(test-failure (reason error-result) (branch (error {index})) {desc})\n"),
+                fuel,
+            )?;
+        }
+    }
+
+    let entry_symbol = if checked {
+        "flurry_task_entry".to_owned()
+    } else {
+        format!("flurry_{root}")
+    };
+    emit_test_runner_body(
+        &mut module,
+        "define i32 @main()",
+        &entry_symbol,
+        "flurry_test_err_",
+        result,
+        checked,
+        error_descriptions,
+    );
     Ok(module)
+}
+
+/// Emit one isolated internal test entrypoint `@__flurry_test_{slot}()` (and its
+/// checked `@flurry_{symbol_prefix}task_entry` wrapper when `checked`) for use
+/// inside a batched multi-test harness module.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn batched_test_unit(
+    slot: usize,
+    root: usize,
+    symbol_prefix: &str,
+    result: &Ty,
+    checked: bool,
+    error_descriptions: Option<&[String]>,
+    fuel: &mut usize,
+) -> Result<String, String> {
+    use std::fmt::Write;
+    match error_descriptions {
+        None if *result != Ty::Unit => {
+            return Err("host void test entry requires a unit result".into());
+        }
+        Some(_) if *result != Ty::Int(32, false) => {
+            return Err("host error test entry requires a u32 tag result".into());
+        }
+        _ => {}
+    }
+
+    let mut out = String::with_capacity(512);
+    let err_prefix = format!("flurry_test_{slot}_err_");
+    if let Some(descriptions) = error_descriptions {
+        for (index, desc) in descriptions.iter().enumerate() {
+            append_dprintf_constant(
+                &mut out,
+                &format!("{err_prefix}{index}"),
+                &format!("(test-failure (reason error-result) (branch (error {index})) {desc})\n"),
+                fuel,
+            )?;
+        }
+    }
+
+    let entry_symbol = if checked {
+        let packet = control::packet(result).llvm();
+        let task_entry = format!("flurry_{symbol_prefix}task_entry");
+        let _ = writeln!(
+            out,
+            "define internal {packet} @{task_entry}(ptr nonnull %task) {{\nentry:\n  %ctrl = call ptr @flurry_task_poll(ptr %task)\n  %ready = icmp eq ptr %ctrl, null\n  br i1 %ready, label %start, label %cancel, {}\ncancel:\n  %stopped = insertvalue {packet} zeroinitializer, ptr %ctrl, 1\n  ret {packet} %stopped\nstart:\n  %result = call {packet} @flurry_{symbol_prefix}{root}(ptr %task)\n  ret {packet} %result\n}}\n",
+            control::LIKELY
+        );
+        task_entry
+    } else {
+        format!("flurry_{symbol_prefix}{root}")
+    };
+
+    emit_test_runner_body(
+        &mut out,
+        &format!("define internal i32 @__flurry_test_{slot}()"),
+        &entry_symbol,
+        &err_prefix,
+        result,
+        checked,
+        error_descriptions,
+    );
+    out.push('\n');
+    Ok(out)
+}
+
+/// Emit a C-ABI `main(i32 %argc, ptr %argv)` dispatcher that parses `argv[1]`
+/// as an unsigned decimal index in `0..slots.len()` and invokes `@__flurry_test_{slot}()`.
+pub(super) fn batched_test_dispatch_main(slots: &[usize]) -> String {
+    use std::fmt::Write;
+    let count = slots.len();
+    let mut out = String::with_capacity(1024 + count * 64);
+    let _ = writeln!(
+        out,
+        "define i32 @main(i32 %argc, ptr %argv) {{\n\
+entry:\n\
+  %has_arg = icmp sge i32 %argc, 2\n\
+  br i1 %has_arg, label %load_arg, label %bad_index\n\
+load_arg:\n\
+  %arg_slot = getelementptr ptr, ptr %argv, i64 1\n\
+  %arg_ptr = load ptr, ptr %arg_slot\n\
+  %not_null = icmp ne ptr %arg_ptr, null\n\
+  br i1 %not_null, label %check_nonempty, label %bad_index\n\
+check_nonempty:\n\
+  %first = load i8, ptr %arg_ptr\n\
+  %nonempty = icmp ne i8 %first, 0\n\
+  br i1 %nonempty, label %parse_loop, label %bad_index\n\
+parse_loop:\n\
+  %p = phi ptr [ %arg_ptr, %check_nonempty ], [ %p_next, %parse_step ]\n\
+  %acc = phi i64 [ 0, %check_nonempty ], [ %acc_next, %parse_step ]\n\
+  %ch = load i8, ptr %p\n\
+  %is_nul = icmp eq i8 %ch, 0\n\
+  br i1 %is_nul, label %dispatch, label %parse_digit\n\
+parse_digit:\n\
+  %d8 = sub i8 %ch, 48\n\
+  %is_digit = icmp ule i8 %d8, 9\n\
+  br i1 %is_digit, label %parse_step, label %bad_index\n\
+parse_step:\n\
+  %d64 = zext i8 %d8 to i64\n\
+  %mul = mul i64 %acc, 10\n\
+  %acc_next = add i64 %mul, %d64\n\
+  %in_range = icmp ult i64 %acc_next, {count}\n\
+  %p_next = getelementptr i8, ptr %p, i64 1\n\
+  br i1 %in_range, label %parse_loop, label %bad_index\n\
+dispatch:\n\
+  switch i64 %acc, label %bad_index ["
+    );
+    for arg_idx in 0..count {
+        let _ = writeln!(out, "    i64 {arg_idx}, label %run_{arg_idx}");
+    }
+    out.push_str("  ]\n");
+    for (arg_idx, &slot) in slots.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "run_{arg_idx}:\n  %r{arg_idx} = call i32 @__flurry_test_{slot}()\n  ret i32 %r{arg_idx}"
+        );
+    }
+    out.push_str("bad_index:\n  ret i32 105\n}\n");
+    out
 }
 
 impl Printer<'_> {
@@ -617,5 +778,51 @@ mod tests {
         assert!(checked_void.contains("call { {}, ptr } @flurry_task_entry(ptr %task)"));
         assert!(checked_void.contains("@flurry_test_msg_failure"));
         assert!(!checked_void.contains("ret i32 104"));
+    }
+
+    #[test]
+    fn batched_test_unit_and_dispatch_main_emit_isolated_entries_and_argv_switch() {
+        let shared = batched_test_shared_constants(true, &mut 10_000).unwrap();
+        assert!(shared.contains("@flurry_test_msg_failure"));
+        assert!(shared.contains("@flurry_test_msg_cancelled"));
+        assert!(shared.contains("@flurry_test_msg_effect"));
+        assert!(
+            batched_test_shared_constants(false, &mut 10_000)
+                .unwrap()
+                .is_empty()
+        );
+
+        let descriptions = vec!["(error-type \"Pct%sErr\")".to_owned()];
+        let unit0 = batched_test_unit(0, 4, "t0_", &Ty::Unit, true, None, &mut 10_000).unwrap();
+        assert!(
+            unit0.contains("define internal { {}, ptr } @flurry_t0_task_entry(ptr nonnull %task)")
+        );
+        assert!(unit0.contains("call { {}, ptr } @flurry_t0_4(ptr %task)"));
+        assert!(unit0.contains("define internal i32 @__flurry_test_0()"));
+        assert!(unit0.contains("call { {}, ptr } @flurry_t0_task_entry(ptr %task)"));
+
+        let unit2 = batched_test_unit(
+            2,
+            1,
+            "t2_",
+            &Ty::Int(32, false),
+            true,
+            Some(&descriptions),
+            &mut 10_000,
+        )
+        .unwrap();
+        assert!(unit2.contains("@flurry_test_2_err_0"));
+        assert!(unit2.contains("\\25\\25\\73"));
+        assert!(unit2.contains("define internal i32 @__flurry_test_2()"));
+        assert!(unit2.contains("ret i32 104"));
+
+        let dispatch = batched_test_dispatch_main(&[0, 2]);
+        assert!(dispatch.contains("define i32 @main(i32 %argc, ptr %argv)"));
+        assert!(dispatch.contains("icmp ult i64 %acc_next, 2"));
+        assert!(dispatch.contains("i64 0, label %run_0"));
+        assert!(dispatch.contains("i64 1, label %run_1"));
+        assert!(dispatch.contains("call i32 @__flurry_test_0()"));
+        assert!(dispatch.contains("call i32 @__flurry_test_2()"));
+        assert!(dispatch.contains("ret i32 105"));
     }
 }

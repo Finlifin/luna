@@ -541,6 +541,8 @@ mod tests {
             resource_unwinds: vec![],
             checked: true,
             function: None,
+            function_instance: None,
+            symbol_prefix: "",
             closure_body: None,
             failure_result: Some(Ty::Unit),
             effects: vec![],

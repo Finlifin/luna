@@ -515,33 +515,44 @@ impl Request {
             }),
             _ => None,
         };
-        let (artifact, bindings) = self.compile_observed_with_invocation(
-            if self.with_inputs {
-                Some(&mut inputs)
-            } else {
-                None
-            },
-            invocation.as_mut(),
-        )?;
+        let (artifact, bindings, prepared_catalog) = self
+            .compile_observed_with_invocation_and_catalog(
+                if self.with_inputs {
+                    Some(&mut inputs)
+                } else {
+                    None
+                },
+                invocation.as_mut(),
+            )?;
         let identity = self
             .packages
             .iter()
             .find(|p| p.resolution_id == self.primary)
             .ok_or("primary source package is absent")?
             .identity;
+        let single_shot = self.options.incremental.single_shot;
         let result = if let Some(invocation) = invocation {
-            invocation
+            let value = invocation
                 .value
                 .ok_or("comptime invocation requires NIR")?
-                .to_string()
+                .to_string();
+            if single_shot {
+                std::mem::forget((artifact, prepared_catalog));
+            }
+            value
         } else {
-            self.action.run_with_jobs(
+            self.action.run_with_jobs_and_catalog(
                 artifact,
                 &bindings,
                 identity,
                 self.options.incremental.effective_jobs(),
+                prepared_catalog,
+                single_shot,
             )?
         };
+        if single_shot {
+            std::mem::forget(bindings);
+        }
         let result = if self.with_inputs && matches!(self.action, Action::EmitHost { .. }) {
             let kind = if matches!(self.action, Action::EmitHost { assembly: true, .. }) {
                 "host-assembly"
@@ -564,10 +575,10 @@ impl Request {
     pub fn build(&self) -> Result<Vec<u8>, String> {
         let Action::Build {
             output,
-            host_fma,
-            host_sqrt,
-            host_copysign,
-            host_intrinsics,
+            host_fma: _,
+            host_sqrt: _,
+            host_copysign: _,
+            host_intrinsics: _,
             discard,
             entry,
             fuel,
@@ -581,7 +592,7 @@ impl Request {
         if self.with_inputs {
             return Err("--with-inputs cannot wrap a native binary artifact".into());
         }
-        let (artifact, bindings) = self.compile_bound()?;
+        let (artifact, bindings, prepared_catalog) = self.compile_bound_with_catalog()?;
         let Artifact::Nir(package) = artifact else {
             return Err("action requires NIR".into());
         };
@@ -591,7 +602,7 @@ impl Request {
             .find(|p| p.resolution_id == self.primary)
             .ok_or("primary source package is absent")?
             .identity;
-        let ir = Action::emit_raw_host_llvm(
+        let ir = Action::emit_raw_host_llvm_with_catalog(
             &package,
             identity,
             &bindings,
@@ -601,15 +612,21 @@ impl Request {
             *inline,
             protocols,
             *optimization,
+            prepared_catalog,
         )?;
-        crate::host::binary(
-            &ir,
-            &crate::host::Toolchain {
-                optimization: optimization.unwrap_or_default(),
-                ..Default::default()
-            },
-            *output,
-        )
+        let single_shot = self.options.incremental.single_shot;
+        if single_shot {
+            std::mem::forget((package, bindings));
+        }
+        let toolchain = crate::host::Toolchain {
+            optimization: optimization.unwrap_or_default(),
+            ..Default::default()
+        };
+        let bytes = cached_host_binary(&ir, &toolchain, *output, &self.options.incremental);
+        if single_shot {
+            std::mem::forget(ir);
+        }
+        bytes
     }
 
     pub fn compile(&self) -> Result<Artifact, String> {
@@ -817,7 +834,29 @@ impl Request {
         self.compile_observed(None)
     }
 
+    fn compile_bound_with_catalog(
+        &self,
+    ) -> Result<
+        (
+            Artifact,
+            elaboration::program::Protocols,
+            Option<elaboration::materialization::PreparedCatalog>,
+        ),
+        String,
+    > {
+        self.compile_observed_with_invocation_and_catalog(None, None)
+    }
+
     pub(crate) fn semantic_target(&self) -> Result<Option<nir::target::TargetData>, String> {
+        let primary = self
+            .packages
+            .iter()
+            .find(|package| package.resolution_id == self.primary)
+            .ok_or("primary source package is absent")?
+            .identity;
+        if let Some(configured) = self.options.build_targets.resolve_layout(primary, None)? {
+            return Ok(Some(configured));
+        }
         let target = if matches!(&self.action, Action::Build { .. } | Action::EmitHost { .. }) {
             Some(
                 crate::host::Toolchain::default()
@@ -829,27 +868,29 @@ impl Request {
         } else {
             None
         };
-        let primary = self
-            .packages
-            .iter()
-            .find(|package| package.resolution_id == self.primary)
-            .ok_or("primary source package is absent")?
-            .identity;
-        self.options.build_targets.resolve_layout(primary, target)
+        Ok(target)
     }
 
     pub(crate) fn compile_observed(
         &self,
         inputs: Option<&mut crate::packages::CompilationInputs>,
     ) -> Result<(Artifact, elaboration::program::Protocols), String> {
-        self.compile_observed_with_invocation(inputs, None)
+        self.compile_observed_with_invocation_and_catalog(inputs, None)
+            .map(|(artifact, bindings, _)| (artifact, bindings))
     }
 
-    fn compile_observed_with_invocation(
+    fn compile_observed_with_invocation_and_catalog(
         &self,
         inputs: Option<&mut crate::packages::CompilationInputs>,
         invocation: Option<&mut crate::packages::BuilderInvocation<'_>>,
-    ) -> Result<(Artifact, elaboration::program::Protocols), String> {
+    ) -> Result<
+        (
+            Artifact,
+            elaboration::program::Protocols,
+            Option<elaboration::materialization::PreparedCatalog>,
+        ),
+        String,
+    > {
         let dependencies = self
             .dependencies
             .iter()
@@ -947,7 +988,21 @@ impl Request {
             .map_err(|error| error.to_string())?
             .configure(&mut configured);
         }
-        crate::packages::compile_observed_for_target_with_incremental(
+        let reachable_upstream_only = inputs.is_none()
+            && invocation.is_none()
+            && options.emit == Emit::Nir
+            && matches!(
+                &self.action,
+                Action::Build { .. }
+                    | Action::EmitHost { .. }
+                    | Action::Instantiate { .. }
+                    | Action::Tests { native: true, .. }
+                    | Action::Tests {
+                        list_only: true,
+                        ..
+                    }
+            );
+        crate::packages::compile_observed_for_target_with_incremental_and_catalog(
             &self.packages,
             &dependencies,
             self.primary,
@@ -1062,6 +1117,7 @@ impl Request {
             target,
             invocation,
             &self.options.incremental,
+            reachable_upstream_only,
         )
     }
 }
@@ -1088,11 +1144,103 @@ mod tests {
         assert_eq!(request.packages[0].entry.as_os_str(), entry.as_os_str());
         assert_eq!(request.options.input.as_os_str(), entry.as_os_str());
     }
+
+    #[test]
+    fn explicit_build_target_skips_redundant_toolchain_probe_in_semantic_target() {
+        let args = [
+            "--package",
+            "1",
+            "100",
+            "app",
+            "app.fl",
+            "--primary",
+            "1",
+            "--build",
+            "main",
+            "--output",
+            "app.bin",
+            "--build-target",
+            "x86_64",
+            "linux",
+            "32",
+        ]
+        .into_iter()
+        .map(OsString::from);
+        let request = parse(args).unwrap();
+        assert_eq!(
+            request.semantic_target().unwrap(),
+            Some(nir::target::TargetData::new(32).unwrap())
+        );
+    }
+
+    #[test]
+    fn native_binary_cache_round_trip_key_sensitivity_and_clean() {
+        let base_tc = crate::host::Toolchain {
+            optimization: crate::host::OptimizationLevel::O0,
+            llvm_config: "llvm-config-21".into(),
+            linker: "cc".into(),
+            target_triple: None,
+            target_cpu: None,
+            target_attrs: None,
+        };
+        let k_exe_o0 = compute_native_binary_cache_key(
+            "ir-a",
+            &base_tc,
+            crate::host::BinaryOutput::Executable,
+        );
+        let k_ir_b = compute_native_binary_cache_key(
+            "ir-b",
+            &base_tc,
+            crate::host::BinaryOutput::Executable,
+        );
+        let k_obj =
+            compute_native_binary_cache_key("ir-a", &base_tc, crate::host::BinaryOutput::Object);
+        let k_bc =
+            compute_native_binary_cache_key("ir-a", &base_tc, crate::host::BinaryOutput::Bitcode);
+        let mut o2_tc = base_tc.clone();
+        o2_tc.optimization = crate::host::OptimizationLevel::O2;
+        let k_o2 =
+            compute_native_binary_cache_key("ir-a", &o2_tc, crate::host::BinaryOutput::Executable);
+        let mut triple_tc = base_tc.clone();
+        triple_tc.target_triple = Some("aarch64-unknown-linux-gnu".into());
+        let k_triple = compute_native_binary_cache_key(
+            "ir-a",
+            &triple_tc,
+            crate::host::BinaryOutput::Executable,
+        );
+        for other in [k_ir_b, k_obj, k_bc, k_o2, k_triple] {
+            assert_ne!(k_exe_o0, other);
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("luna-native-bin-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let payload = b"\x7fELFfake-native-binary-payload";
+        assert!(load_native_binary_cache(&dir, &k_exe_o0).is_none());
+        store_native_binary_cache(&dir, &k_exe_o0, payload).unwrap();
+        assert_eq!(
+            load_native_binary_cache(&dir, &k_exe_o0).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(load_native_binary_cache(&dir, &k_ir_b).is_none());
+
+        // Corrupt a payload byte and confirm checksum validation rejects it.
+        let path = native_binary_cache_path(&dir, &k_exe_o0);
+        let mut raw = std::fs::read(&path).unwrap();
+        *raw.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&path, &raw).unwrap();
+        assert!(load_native_binary_cache(&dir, &k_exe_o0).is_none());
+
+        // Confirm `luna clean` removes the cached native binary artifact cleanly.
+        let report = crate::package_cache::clean_cache(Some(&dir)).unwrap();
+        assert_eq!(report.removed_files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 impl Action {
     #[allow(clippy::too_many_arguments)]
-    fn emit_raw_host_llvm(
+    fn emit_raw_host_llvm_with_catalog(
         package: &nir::program::Package,
         identity: u64,
         bindings: &elaboration::program::Protocols,
@@ -1102,6 +1250,7 @@ impl Action {
         inline: bool,
         protocols: &Option<(String, String)>,
         optimization: Option<crate::host::OptimizationLevel>,
+        prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
     ) -> Result<String, String> {
         let selected = if protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some()
         {
@@ -1118,7 +1267,7 @@ impl Action {
             source_locator: bindings.source_locator.clone(),
         };
         if discard {
-            crate::host::llvm_ir_discarding_result_with_options(
+            crate::host::llvm_ir_discarding_result_with_options_and_catalog(
                 package,
                 Some(identity),
                 entry,
@@ -1126,9 +1275,10 @@ impl Action {
                 selected.ok_or("discard result requires Copy/Drop bindings")?,
                 inline,
                 &emit_options,
+                prepared_catalog,
             )
         } else {
-            crate::host::llvm_ir_in_package_with_options(
+            crate::host::llvm_ir_in_package_with_options_and_catalog(
                 package,
                 identity,
                 entry,
@@ -1136,6 +1286,7 @@ impl Action {
                 selected,
                 inline,
                 &emit_options,
+                prepared_catalog,
             )
         }
     }
@@ -1163,8 +1314,24 @@ impl Action {
         identity: u64,
         jobs: usize,
     ) -> Result<String, String> {
+        self.run_with_jobs_and_catalog(artifact, bindings, identity, jobs, None, false)
+    }
+
+    pub fn run_with_jobs_and_catalog(
+        &self,
+        artifact: Artifact,
+        bindings: &elaboration::program::Protocols,
+        identity: u64,
+        jobs: usize,
+        prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+        single_shot: bool,
+    ) -> Result<String, String> {
         if *self == Action::Compile {
-            return Ok(artifact.to_string());
+            let out = artifact.to_string();
+            if single_shot {
+                std::mem::forget((artifact, prepared_catalog));
+            }
+            return Ok(out);
         }
         let Artifact::Nir(mut package) = artifact else {
             return Err("action requires NIR".into());
@@ -1185,7 +1352,7 @@ impl Action {
                 optimization,
                 protocols,
             } => {
-                let ir = Self::emit_raw_host_llvm(
+                let ir = Self::emit_raw_host_llvm_with_catalog(
                     &package,
                     identity,
                     bindings,
@@ -1195,19 +1362,31 @@ impl Action {
                     *inline,
                     protocols,
                     *optimization,
+                    prepared_catalog,
                 )?;
+                if single_shot {
+                    std::mem::forget(package);
+                }
                 if *assembly {
-                    crate::host::Toolchain {
+                    let result = crate::host::Toolchain {
                         optimization: optimization.unwrap_or_default(),
                         ..Default::default()
                     }
-                    .assembly(&ir)
+                    .assembly(&ir);
+                    if single_shot {
+                        std::mem::forget(ir);
+                    }
+                    result
                 } else if let Some(optimization) = optimization {
-                    crate::host::Toolchain {
+                    let result = crate::host::Toolchain {
                         optimization: *optimization,
                         ..Default::default()
                     }
-                    .optimized_ir(&ir)
+                    .optimized_ir(&ir);
+                    if single_shot {
+                        std::mem::forget(ir);
+                    }
+                    result
                 } else {
                     Ok(ir)
                 }
@@ -1217,8 +1396,14 @@ impl Action {
                 list_only: true,
                 filter,
                 ..
-            } => crate::testing::discover(&package, identity, filter.as_deref())
-                .map(|tests| tests.to_string()),
+            } => {
+                let result = crate::testing::discover(&package, identity, filter.as_deref())
+                    .map(|tests| tests.to_string());
+                if single_shot {
+                    std::mem::forget((package, prepared_catalog));
+                }
+                result
+            }
             Action::Tests {
                 native: true,
                 timeout,
@@ -1238,24 +1423,31 @@ impl Action {
                     &bindings.build_modes,
                 )
                 .with_source_locator(bindings.source_locator.clone());
-                let report = crate::testing::run_native_report_filtered_with_options(
-                    &package,
-                    identity,
-                    *fuel,
-                    (protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some())
-                        .then_some(bindings),
-                    &emit_options,
-                    filter.as_deref(),
-                    &toolchain,
-                    *timeout,
-                    *inline,
-                    jobs,
-                )?;
-                if report.is_success() {
+                let report =
+                    crate::testing::run_native_report_filtered_owned_with_options_and_catalog(
+                        package,
+                        identity,
+                        *fuel,
+                        (protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some())
+                            .then_some(bindings),
+                        &emit_options,
+                        filter.as_deref(),
+                        &toolchain,
+                        *timeout,
+                        *inline,
+                        jobs,
+                        prepared_catalog,
+                        single_shot,
+                    )?;
+                let result = if report.is_success() {
                     Ok(report.to_string())
                 } else {
                     Err(format!("source tests failed: {report}"))
+                };
+                if single_shot {
+                    std::mem::forget((emit_options, report));
                 }
+                result
             }
             Action::Tests {
                 filter,
@@ -1263,16 +1455,22 @@ impl Action {
                 inline,
                 protocols,
                 ..
-            } => crate::testing::run_filtered_with_jobs(
-                &package,
-                identity,
-                *fuel,
-                *inline,
-                (protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some())
-                    .then_some(bindings),
-                filter.as_deref(),
-                jobs,
-            ),
+            } => {
+                let result = crate::testing::run_filtered_with_jobs(
+                    &package,
+                    identity,
+                    *fuel,
+                    *inline,
+                    (protocols.is_some() || bindings.copy.is_some() || bindings.drop.is_some())
+                        .then_some(bindings),
+                    filter.as_deref(),
+                    jobs,
+                );
+                if single_shot {
+                    std::mem::forget((package, prepared_catalog));
+                }
+                result
+            }
             Action::Invoke { entry, fuel, .. } => {
                 elaboration::verification::flow::validate_machine_operations(&package).map_err(
                     |failure| {
@@ -1290,12 +1488,26 @@ impl Action {
                     &mut package,
                     &mut elaboration::verification::Limits::default(),
                 );
-                crate::invocation::invoke_in_package(&package, identity, entry, *fuel)
-                    .map(|v| v.to_string())
+                let result = crate::invocation::invoke_in_package(&package, identity, entry, *fuel)
+                    .map(|v| v.to_string());
+                if single_shot {
+                    std::mem::forget((package, prepared_catalog));
+                }
+                result
             }
             Action::Instantiate { entry, fuel } => {
-                crate::instantiation::instantiate_in_package(&package, identity, entry, *fuel)
-                    .map(|v| v.to_string())
+                let instantiated = instantiate_in_package_with_catalog(
+                    &package,
+                    identity,
+                    entry,
+                    *fuel,
+                    prepared_catalog,
+                )?;
+                let out = instantiated.to_string();
+                if single_shot {
+                    std::mem::forget((instantiated, package));
+                }
+                Ok(out)
             }
             Action::Interpret {
                 entry,
@@ -1326,37 +1538,291 @@ impl Action {
                     }
                     _ => crate::execution::interpret_in_package(&package, identity, entry, *fuel),
                 };
-                value.map(|v| v.to_string())
+                let result = value.map(|v| v.to_string());
+                if single_shot {
+                    std::mem::forget((package, prepared_catalog));
+                }
+                result
             }
             Action::AnalyzeTextRegions {
                 entry,
                 fuel,
                 inline,
-            } => (if *inline {
-                crate::text_regions::analyze_inlined_in_package(package, identity, entry, *fuel)
-            } else {
-                crate::text_regions::analyze_in_package(&package, identity, entry, *fuel)
-            })
-            .map(|summary| summary.to_string()),
+            } => {
+                let result = if *inline {
+                    crate::text_regions::analyze_inlined_in_package(package, identity, entry, *fuel)
+                        .map(|summary| summary.to_string())
+                } else {
+                    let res =
+                        crate::text_regions::analyze_in_package(&package, identity, entry, *fuel)
+                            .map(|summary| summary.to_string());
+                    if single_shot {
+                        std::mem::forget(package);
+                    }
+                    res
+                };
+                if single_shot {
+                    std::mem::forget(prepared_catalog);
+                }
+                result
+            }
             Action::Analyze {
                 entry, fuel, drop, ..
-            } => crate::resources::analyze_selected(
-                &package,
-                entry,
-                Some(identity),
-                crate::resources::Selection::Identity(bindings.copy.ok_or("missing Copy binding")?),
-                if drop.is_some() {
-                    Some(crate::resources::Selection::Identity(
-                        bindings.drop.ok_or("missing Drop binding")?,
-                    ))
-                } else {
-                    None
-                },
-                *fuel,
-            )
-            .map(|v| v.to_string()),
+            } => {
+                let result = crate::resources::analyze_selected(
+                    &package,
+                    entry,
+                    Some(identity),
+                    crate::resources::Selection::Identity(
+                        bindings.copy.ok_or("missing Copy binding")?,
+                    ),
+                    if drop.is_some() {
+                        Some(crate::resources::Selection::Identity(
+                            bindings.drop.ok_or("missing Drop binding")?,
+                        ))
+                    } else {
+                        None
+                    },
+                    *fuel,
+                )
+                .map(|v| v.to_string());
+                if single_shot {
+                    std::mem::forget((package, prepared_catalog));
+                }
+                result
+            }
         }
     }
+}
+
+/// Concrete IIR entry instantiation reusing an elaboration [`PreparedCatalog`]
+/// when available to avoid rebuilding the declaration theory and impl index.
+pub fn instantiate_in_package_with_catalog(
+    package: &nir::program::Package,
+    identity: u64,
+    entry: &str,
+    fuel: u64,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+) -> Result<iir::Package, String> {
+    let Some(catalog) = prepared_catalog else {
+        return crate::instantiation::instantiate_in_package(package, identity, entry, fuel);
+    };
+    let mut candidates = package
+        .functions
+        .iter()
+        .filter(|f| f.name == entry && f.declaration.package == identity);
+    let function = candidates
+        .next()
+        .ok_or_else(|| format!("IIR entry `{entry}` was not found"))?;
+    if candidates.next().is_some() {
+        return Err(format!("IIR entry `{entry}` is ambiguous"));
+    }
+    if function.phase != nir::program::FunctionPhase::Runtime {
+        return Err("IIR CLI entry must be an ordinary runtime function".into());
+    }
+    if !function.type_parameters.is_empty() {
+        return Err(
+            "IIR CLI entry needs concrete type arguments; provide a nongeneric wrapper".into(),
+        );
+    }
+    let steps = usize::try_from(fuel).map_err(|_| "IIR fuel does not fit the host work counter")?;
+    let borrowed = elaboration::materialization::BorrowedCatalog::from_prepared(package, catalog);
+    elaboration::materialization::instantiate_in_source(
+        elaboration::materialization::DeclarationSource::Prepared(&borrowed),
+        &[iir::InstanceKey {
+            declaration: function.declaration,
+            arguments: vec![].into(),
+        }],
+        Default::default(),
+        elaboration::ptc::Budget {
+            steps,
+            ..Default::default()
+        },
+    )
+}
+
+const NATIVE_BIN_MAGIC: [u8; 4] = *b"FLBN";
+const NATIVE_BIN_FORMAT_VERSION: u32 = 1;
+const NATIVE_BIN_MAX_BYTES: usize = 256 * 1024 * 1024;
+static NATIVE_BIN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Emit native host binary bytes (`executable`, `object`, or `bitcode`) with
+/// content-addressed on-disk caching keyed by `(SHA-256(ir), target, opt, kind,
+/// toolchain, compiler)` when caching is enabled and no custom toolchain env
+/// override is active.
+pub fn cached_host_binary(
+    ir: &str,
+    toolchain: &crate::host::Toolchain,
+    output: crate::host::BinaryOutput,
+    incremental: &crate::package_cache::IncrementalConfig,
+) -> Result<Vec<u8>, String> {
+    if !incremental.cache_enabled()
+        || std::env::var_os("LUNA_LLVM_CONFIG").is_some()
+        || std::env::var_os("LUNA_CC").is_some()
+        || std::env::var_os("LUNA_LLVM_CLI_ONLY").is_some()
+    {
+        return crate::host::binary(ir, toolchain, output);
+    }
+    let disk_cache = incremental.disk_cache();
+    if !disk_cache.is_enabled() {
+        return crate::host::binary(ir, toolchain, output);
+    }
+    let key = compute_native_binary_cache_key(ir, toolchain, output);
+    if let Some(bytes) = load_native_binary_cache(disk_cache.root(), &key) {
+        return Ok(bytes);
+    }
+    let bytes = crate::host::binary(ir, toolchain, output)?;
+    if let Err(err) = store_native_binary_cache(disk_cache.root(), &key, &bytes)
+        && incremental.cache_dir.is_some()
+    {
+        return Err(err);
+    }
+    Ok(bytes)
+}
+
+fn compute_native_binary_cache_key(
+    ir: &str,
+    toolchain: &crate::host::Toolchain,
+    output: crate::host::BinaryOutput,
+) -> crate::package_cache::PackageSnapshotKey {
+    let mut hasher = crate::package_cache::Sha256::new();
+    hasher.update_len_prefixed(b"flurry-native-binary-cache-v1");
+    hasher.update_u8(match output {
+        crate::host::BinaryOutput::Executable => 0,
+        crate::host::BinaryOutput::Object => 1,
+        crate::host::BinaryOutput::Bitcode => 2,
+    });
+    hasher.update_u8(match toolchain.optimization {
+        crate::host::OptimizationLevel::O0 => 0,
+        crate::host::OptimizationLevel::O1 => 1,
+        crate::host::OptimizationLevel::O2 => 2,
+        crate::host::OptimizationLevel::O3 => 3,
+    });
+    hasher.update_os_str(toolchain.llvm_config.as_os_str());
+    hasher.update_os_str(toolchain.linker.as_os_str());
+    for opt_str in [
+        toolchain.target_triple.as_deref(),
+        toolchain.target_cpu.as_deref(),
+        toolchain.target_attrs.as_deref(),
+    ] {
+        hasher.update_bool(opt_str.is_some());
+        if let Some(value) = opt_str {
+            hasher.update_str(value);
+        }
+    }
+    let path_env = std::env::var_os("PATH");
+    hasher.update_bool(path_env.is_some());
+    if let Some(path) = path_env.as_deref() {
+        hasher.update_os_str(path);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(meta) = std::fs::metadata(&exe)
+    {
+        hasher.update_bool(true);
+        hasher.update_u64(meta.len());
+        let nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        hasher.update_u64(nanos);
+    } else {
+        hasher.update_bool(false);
+    }
+    hasher.update_len_prefixed(ir.as_bytes());
+    crate::package_cache::PackageSnapshotKey(hasher.finalize())
+}
+
+fn native_binary_cache_path(
+    root: &std::path::Path,
+    key: &crate::package_cache::PackageSnapshotKey,
+) -> std::path::PathBuf {
+    root.join("v2")
+        .join("native-bin")
+        .join(key.prefix_dir())
+        .join(format!("{}.flpkg", key.to_hex()))
+}
+
+fn load_native_binary_cache(
+    root: &std::path::Path,
+    key: &crate::package_cache::PackageSnapshotKey,
+) -> Option<Vec<u8>> {
+    const HEADER_LEN: usize = 4 + 4 + 32 + 8 + 32;
+    let path = native_binary_cache_path(root, key);
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < HEADER_LEN || bytes.len() > HEADER_LEN + NATIVE_BIN_MAX_BYTES {
+        return None;
+    }
+    if bytes[0..4] != NATIVE_BIN_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != NATIVE_BIN_FORMAT_VERSION {
+        return None;
+    }
+    if bytes[8..40] != key.0 {
+        return None;
+    }
+    let payload_len = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().ok()?)).ok()?;
+    if payload_len > NATIVE_BIN_MAX_BYTES || bytes.len() != HEADER_LEN + payload_len {
+        return None;
+    }
+    let expected_hash: [u8; 32] = bytes[48..80].try_into().ok()?;
+    let payload = &bytes[80..];
+    if crate::package_cache::Sha256::hash(payload) != expected_hash {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn store_native_binary_cache(
+    root: &std::path::Path,
+    key: &crate::package_cache::PackageSnapshotKey,
+    payload: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+    if payload.len() > NATIVE_BIN_MAX_BYTES {
+        return Err("native binary cache payload exceeds maximum size".into());
+    }
+    let target = native_binary_cache_path(root, key);
+    let parent = target
+        .parent()
+        .ok_or_else(|| "native binary cache path has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create cache dir '{}': {e}", parent.display()))?;
+    let seq = NATIVE_BIN_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        key.to_hex(),
+        std::process::id(),
+        seq
+    ));
+    let payload_hash = crate::package_cache::Sha256::hash(payload);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&NATIVE_BIN_MAGIC)?;
+        file.write_all(&NATIVE_BIN_FORMAT_VERSION.to_le_bytes())?;
+        file.write_all(&key.0)?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(&payload_hash)?;
+        file.write_all(payload)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "cannot write native binary cache '{}': {err}",
+            tmp.display()
+        ));
+    }
+    std::fs::rename(&tmp, &target).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!(
+            "cannot publish native binary cache '{}': {err}",
+            target.display()
+        )
+    })
 }
 
 // Keep observed-input envelopes valid S-expressions while raw dumps remain LLVM.

@@ -33,12 +33,35 @@ pub fn llvm_ir_discarding_result_with_options(
     inline: bool,
     emit_options: &HostEmitOptions,
 ) -> Result<String, String> {
+    llvm_ir_discarding_result_with_options_and_catalog(
+        package,
+        identity,
+        entry,
+        fuel,
+        protocols,
+        inline,
+        emit_options,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn llvm_ir_discarding_result_with_options_and_catalog(
+    package: &Package,
+    identity: Option<u64>,
+    entry: &str,
+    fuel: u64,
+    protocols: (DeclarationId, DeclarationId),
+    inline: bool,
+    emit_options: &HostEmitOptions,
+    prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+) -> Result<String, String> {
     let expanded;
-    let package = if inline {
+    let (package, prepared_catalog) = if inline {
         expanded = inline_package(package, fuel)?;
-        &expanded
+        (&expanded, None)
     } else {
-        package
+        (package, prepared_catalog)
     };
     let (prepared, selected) =
         crate::invocation::prepare_runtime_entry(package, entry, identity, fuel)?;
@@ -125,13 +148,14 @@ pub fn llvm_ir_discarding_result_with_options(
         },
     };
     owned.functions.push(wrapper);
-    let prepared = prepare_declaration_with_protocols(
-        &owned,
+    let prepared = prepare_declaration_with_protocols_and_catalog(
+        std::borrow::Cow::Owned(owned),
         declaration,
         fuel,
         protocols.0,
         protocols.1,
         emit_options.source_locator.as_deref(),
+        prepared_catalog,
     )?;
     llvm_ir_prepared_with_entry_mode(&prepared, fuel, llvm::EntryMode::Silent, emit_options)
 }

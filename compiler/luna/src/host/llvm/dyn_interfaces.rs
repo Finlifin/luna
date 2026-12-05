@@ -1,16 +1,16 @@
 use super::*;
 use std::collections::BTreeMap;
 
-fn vtable_symbol(index: usize) -> String {
-    format!("@flurry_dyn_vtable_{index}")
+fn vtable_symbol(prefix: &str, index: usize) -> String {
+    format!("@flurry_{prefix}dyn_vtable_{index}")
 }
 
-fn drop_symbol(index: usize) -> String {
-    format!("@flurry_dyn_drop_{index}")
+fn drop_symbol(prefix: &str, index: usize) -> String {
+    format!("@flurry_{prefix}dyn_drop_{index}")
 }
 
-fn thunk_symbol(vt_idx: usize, slot: usize) -> String {
-    format!("@flurry_dyn_thunk_{vt_idx}_{slot}")
+fn thunk_symbol(prefix: &str, vt_idx: usize, slot: usize) -> String {
+    format!("@flurry_{prefix}dyn_thunk_{vt_idx}_{slot}")
 }
 
 fn dyn_allocator_helpers_needed(graph: &iir::Package) -> bool {
@@ -79,13 +79,14 @@ fn make_emitter<'a>(
     schedules: Option<&'a iir::cleanup::Schedule>,
     checked: bool,
     failure_result: Option<Ty>,
+    symbol_prefix: &'a str,
     lambdas: &'a BTreeMap<usize, usize>,
     template_identities: &'a callables::TemplateIdentities<'a>,
     declarations: &'a mut BTreeSet<String>,
     text_constants: &'a mut strings::TextConstants,
     attr_table: &'a mut attributes::AttributeTable,
     bitvec_cache: &'a mut bitvec_opt::SynthesisCache,
-    target_triple: Option<&str>,
+    target_triple: Option<Option<String>>,
     safety_contracts: Option<&'a nir::program::SafetyContracts>,
     emit_assumes: bool,
     fuel: &'a mut usize,
@@ -97,6 +98,8 @@ fn make_emitter<'a>(
         resource_unwinds: vec![],
         checked,
         function: None,
+        function_instance: None,
+        symbol_prefix,
         closure_body: None,
         failure_result,
         effects: vec![],
@@ -121,7 +124,7 @@ fn make_emitter<'a>(
         prologue: String::new(),
         body: String::new(),
         emitted_effects: attributes::EmittedBodyEffects::default(),
-        target_triple: Some(target_triple.map(str::to_owned)),
+        target_triple,
         declarations,
         text_constants,
         attr_table: Some(attr_table),
@@ -139,6 +142,7 @@ pub(super) fn emit_dyn_vtables(
     graph: &iir::Package,
     dyn_cleanups: &[crate::cleanup::DynCleanup],
     checked: bool,
+    symbol_prefix: &str,
     functions: &mut String,
     declarations: &mut BTreeSet<String>,
     lambdas: &BTreeMap<usize, usize>,
@@ -147,7 +151,7 @@ pub(super) fn emit_dyn_vtables(
     attr_table: &mut attributes::AttributeTable,
     bitvec_cache: &mut bitvec_opt::SynthesisCache,
     schedules: Option<&iir::cleanup::Schedule>,
-    target_triple: Option<&str>,
+    target_triple: &mut Option<Option<String>>,
     safety_contracts: Option<&nir::program::SafetyContracts>,
     emit_options: &crate::host::HostEmitOptions,
     fuel: &mut usize,
@@ -183,13 +187,14 @@ pub(super) fn emit_dyn_vtables(
             schedules,
             checked,
             checked.then_some(Ty::Unit),
+            symbol_prefix,
             lambdas,
             template_identities,
             declarations,
             text_constants,
             attr_table,
             bitvec_cache,
-            target_triple,
+            target_triple.clone(),
             safety_contracts,
             emit_options.emit_assumes_for_package(0),
             fuel,
@@ -216,9 +221,12 @@ pub(super) fn emit_dyn_vtables(
         if !e.terminated {
             e.ret(&Value::unit(), None)?;
         }
+        if target_triple.is_none() && e.target_triple.is_some() {
+            *target_triple = e.target_triple.clone();
+        }
         emit_synthetic_function(
             functions,
-            &drop_symbol(drop_idx),
+            &drop_symbol(symbol_prefix, drop_idx),
             &Ty::Unit,
             checked,
             vec!["ptr %data_ptr".into()],
@@ -236,7 +244,7 @@ pub(super) fn emit_dyn_vtables(
                 .iter()
                 .position(|s| s == &vtable.subject)
                 .ok_or("host missing drop helper for owned dyn trait object")?;
-            vtable_entries.push(format!("ptr {}", drop_symbol(drop_idx)));
+            vtable_entries.push(format!("ptr {}", drop_symbol(symbol_prefix, drop_idx)));
         }
 
         let owned_vtable_idx = if vtable.methods.iter().any(|m| m.returns_self) {
@@ -306,13 +314,14 @@ pub(super) fn emit_dyn_vtables(
                 schedules,
                 checked,
                 checked.then(|| thunk_ret_ty.clone()),
+                symbol_prefix,
                 lambdas,
                 template_identities,
                 declarations,
                 text_constants,
                 attr_table,
                 bitvec_cache,
-                target_triple,
+                target_triple.clone(),
                 safety_contracts,
                 emit_options.emit_assumes_for_package(f.declaration.package),
                 fuel,
@@ -377,7 +386,7 @@ pub(super) fn emit_dyn_vtables(
                 }
             }
 
-            let target_sym = format!("@flurry_{callee_idx}");
+            let target_sym = e.fn_symbol(callee_idx);
             let (call_val, ctrl) = e.machine_call(&target_sym, &call_args, callee_ret_ty, "");
             if let Some(ctrl) = ctrl {
                 e.accept_control(&ctrl, nir::program::SourceRange { start: 0, end: 0 }, false)?;
@@ -385,10 +394,12 @@ pub(super) fn emit_dyn_vtables(
             if !e.terminated {
                 if method.returns_self {
                     let box_ptr = e.dyn_box_value(&call_val)?;
-                    let owned_vt =
-                        vtable_symbol(owned_vtable_idx.ok_or(
+                    let owned_vt = vtable_symbol(
+                        symbol_prefix,
+                        owned_vtable_idx.ok_or(
                             "host missing owned vtable for Self-returning dyn trait method",
-                        )?);
+                        )?,
+                    );
                     let p0 = e.instruction(
                         Ty::TraitObject,
                         format!("insertvalue {{ ptr, ptr }} undef, ptr {box_ptr}, 0"),
@@ -406,7 +417,10 @@ pub(super) fn emit_dyn_vtables(
                 }
             }
 
-            let thunk_sym = thunk_symbol(vt_idx, slot);
+            if target_triple.is_none() && e.target_triple.is_some() {
+                *target_triple = e.target_triple.clone();
+            }
+            let thunk_sym = thunk_symbol(symbol_prefix, vt_idx, slot);
             emit_synthetic_function(
                 functions,
                 &thunk_sym,
@@ -421,7 +435,7 @@ pub(super) fn emit_dyn_vtables(
         let entries_text = vtable_entries.join(", ");
         functions.push_str(&format!(
             "{} = internal constant [{} x ptr] [{}]\n\n",
-            vtable_symbol(vt_idx),
+            vtable_symbol(symbol_prefix, vt_idx),
             vtable_entries.len(),
             entries_text
         ));
@@ -525,7 +539,7 @@ impl Emitter<'_> {
                     && v.env_identities == cast.env_identities
             })
             .ok_or("host dyn cast missing materialized vtable")?;
-        let vt_sym = vtable_symbol(vt_idx);
+        let vt_sym = self.dyn_vtable_symbol(vt_idx);
 
         let value = self.expr(&cast.value, depth)?;
         if self.terminated {

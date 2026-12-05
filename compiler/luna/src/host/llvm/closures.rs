@@ -647,14 +647,14 @@ impl Emitter<'_> {
         }
         let mut selected = code.clone();
         for (lambda, (context, _)) in routes {
-            let matches = self.instruction(
-                Ty::Bool,
-                format!("icmp eq ptr {}, @flurry_lambda_{lambda}", code.text),
-            );
+            let lambda_sym = self.lambda_symbol(lambda);
+            let scope_sym = self.lambda_scope_symbol(lambda, context);
+            let matches =
+                self.instruction(Ty::Bool, format!("icmp eq ptr {}, {lambda_sym}", code.text));
             selected = self.instruction(
                 Ty::FunctionPointer,
                 format!(
-                    "select i1 {}, ptr @flurry_lambda_{lambda}_scope_{context}, ptr {}",
+                    "select i1 {}, ptr {scope_sym}, ptr {}",
                     matches.text, selected.text
                 ),
             );
@@ -753,7 +753,7 @@ impl Emitter<'_> {
                 .get(&(original as *const Expr as usize))
                 .ok_or("host lambda body is not registered")?
         };
-        let symbol = format!("@flurry_lambda_{index}");
+        let symbol = self.lambda_symbol(*index);
         let ty = repr(self.graph, &expr.ty, self.checked)?;
         if captures.is_empty() && ty == Ty::FunctionPointer {
             return Ok(Value { ty, text: symbol });

@@ -1577,8 +1577,8 @@ impl Emitter<'_> {
                 // destructor call (standalone emitter fixtures may supply stubs).
                 select_schedule(schedule, method, self.fuel)?;
             }
-            let (_, control) =
-                self.machine_call(&format!("@flurry_{index}"), &call_args, Ty::Unit, "");
+            let target_sym = self.fn_symbol(index);
+            let (_, control) = self.machine_call(&target_sym, &call_args, Ty::Unit, "");
             if let Some(control) = control {
                 // A second transfer from Drop cannot resume the interrupted cleanup.
                 let normal =
@@ -2859,6 +2859,8 @@ mod tests {
                 resource_unwinds: vec![],
                 checked: true,
                 function: None,
+                function_instance: None,
+                symbol_prefix: "",
                 closure_body: None,
                 failure_result: None,
                 effects: vec![],

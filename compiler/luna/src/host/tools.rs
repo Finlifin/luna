@@ -1,8 +1,15 @@
+#[path = "llvm_capi.rs"]
+mod llvm_capi;
+
 use std::{
+    collections::HashMap,
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -258,6 +265,7 @@ fn run_with_limits(
         &program.display().to_string(),
     )?;
     let start = std::time::Instant::now();
+    let mut poll_us: u64 = 100;
     let outcome = loop {
         if let Err(error) = stdout.drain().and_then(|()| stderr.drain()) {
             break Err(error);
@@ -287,8 +295,9 @@ fn run_with_limits(
             break Err(format!("{} timed out after {timeout:?}", program.display()));
         }
         std::thread::sleep(
-            std::time::Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())),
+            std::time::Duration::from_micros(poll_us).min(timeout.saturating_sub(start.elapsed())),
         );
+        poll_us = (poll_us * 2).min(5_000);
     };
     if outcome.is_err() {
         stop_child_group(&mut child);
@@ -322,6 +331,7 @@ fn collect_output_tail(
     timeout: std::time::Duration,
     reject_stdout_overflow: bool,
 ) -> Result<(), String> {
+    let mut poll_us: u64 = 100;
     loop {
         if start.elapsed() >= timeout {
             return Err(format!(
@@ -334,8 +344,9 @@ fn collect_output_tail(
             return Ok(());
         }
         std::thread::sleep(
-            std::time::Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())),
+            std::time::Duration::from_micros(poll_us).min(timeout.saturating_sub(start.elapsed())),
         );
+        poll_us = (poll_us * 2).min(5_000);
     }
 }
 
@@ -492,12 +503,26 @@ impl NativeOutput {
     }
 }
 
-impl Toolchain {
-    /// Execute a fresh native test process. The deadline bounds execution,
-    /// not compilation; each compiler tool has its own 120-second deadline.
-    /// Callers may impose a shorter overall build deadline with the wrappers.
-    pub fn execute_test(&self, ir: &str, timeout: std::time::Duration) -> Result<(), String> {
-        let result = self.run_test_ir(ir, timeout)?;
+/// A linked native test executable backed by a temporary workspace directory.
+///
+/// Safe to share across worker threads (`Send + Sync`): each invocation of
+/// [`Self::run_test_with_args`] spawns an isolated child process.
+pub(crate) struct CompiledExecutable {
+    _workspace: Workspace,
+    path: PathBuf,
+}
+
+impl CompiledExecutable {
+    /// Execute this compiled native binary with `args` in an isolated child
+    /// process, applying the same bounded stdout/stderr capture, `ETXTBSY`
+    /// launch retry, and process-group timeout enforcement as
+    /// [`Toolchain::execute_test`].
+    pub(crate) fn run_test_with_args(
+        &self,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let result = self.run_native(args, timeout)?;
         if result.status.success() {
             Ok(())
         } else {
@@ -505,26 +530,25 @@ impl Toolchain {
         }
     }
 
-    fn run_test_ir(&self, ir: &str, timeout: std::time::Duration) -> Result<NativeOutput, String> {
-        use std::os::unix::fs::PermissionsExt;
+    fn run_native(
+        &self,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Result<NativeOutput, String> {
         if timeout.is_zero() {
             return Err("native test timeout must be positive".into());
         }
-        let bytes = self.compile(ir)?;
-        let work = Workspace::new()?;
-        let path = work.0.join("test-program");
-        std::fs::write(&path, bytes).map_err(|e| format!("cannot write native test: {e}"))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot prepare native test: {e}"))?;
         let (mut stdout, out) = Capture::new()?;
         let (mut stderr, err) = Capture::new()?;
         let mut child = spawn_native(
-            Command::new(path)
+            Command::new(&self.path)
+                .args(args)
                 .stdin(Stdio::null())
                 .stdout(out)
                 .stderr(err),
         )?;
         let start = std::time::Instant::now();
+        let mut poll_us: u64 = 100;
         let outcome = loop {
             if let Err(error) = stdout.drain().and_then(|()| stderr.drain()) {
                 break Err(error);
@@ -545,8 +569,10 @@ impl Toolchain {
                 break Err(format!("native test timed out after {timeout:?}"));
             }
             std::thread::sleep(
-                std::time::Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())),
+                std::time::Duration::from_micros(poll_us)
+                    .min(timeout.saturating_sub(start.elapsed())),
             );
+            poll_us = (poll_us * 2).min(5_000);
         };
         if outcome.is_err() {
             stop_child_group(&mut child);
@@ -564,6 +590,135 @@ impl Toolchain {
             stdout,
             stderr,
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    small_contents: Option<Vec<u8>>,
+}
+
+impl FileStamp {
+    const SMALL_FILE_LIMIT: u64 = 4096;
+
+    fn for_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let len = meta.len();
+            let small_contents = if len <= Self::SMALL_FILE_LIMIT {
+                Some(std::fs::read(path).ok()?)
+            } else {
+                None
+            };
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len,
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                small_contents,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+}
+
+fn resolve_executable_path(program: &Path) -> Option<PathBuf> {
+    if program.is_absolute() || program.components().count() > 1 {
+        return std::fs::canonicalize(program).ok();
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return std::fs::canonicalize(candidate).ok();
+        }
+    }
+    None
+}
+
+type ConfigCacheKey = (PathBuf, FileStamp);
+
+#[derive(Default, Clone)]
+struct CachedConfigEntry {
+    bindir: Option<(String, PathBuf)>,
+    libdir: Option<Option<PathBuf>>,
+    major_version: Option<Option<String>>,
+    host_target: Option<String>,
+}
+
+fn config_cache() -> &'static RwLock<HashMap<ConfigCacheKey, CachedConfigEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<ConfigCacheKey, CachedConfigEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+type CliLayoutKey = (PathBuf, FileStamp, String);
+
+fn cli_layout_cache() -> &'static RwLock<HashMap<CliLayoutKey, TargetLayout>> {
+    static CACHE: OnceLock<RwLock<HashMap<CliLayoutKey, TargetLayout>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+static LLD_ACCEPTED: AtomicBool = AtomicBool::new(true);
+
+fn cc_supports_lld() -> bool {
+    if std::env::var_os("LUNA_DISABLE_LLD").is_some() || !LLD_ACCEPTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    static HAS_LD_LLD: OnceLock<bool> = OnceLock::new();
+    *HAS_LD_LLD.get_or_init(|| resolve_executable_path(Path::new("ld.lld")).is_some())
+}
+
+impl Toolchain {
+    /// Execute a fresh native test process. The deadline bounds execution,
+    /// not compilation; each compiler tool has its own 120-second deadline.
+    /// Callers may impose a shorter overall build deadline with the wrappers.
+    pub fn execute_test(&self, ir: &str, timeout: std::time::Duration) -> Result<(), String> {
+        let result = self.run_test_ir(ir, timeout)?;
+        if result.status.success() {
+            Ok(())
+        } else {
+            Err(result.diagnostic(format!("native test failed ({})", result.status)))
+        }
+    }
+
+    pub(crate) fn compile_executable_file(&self, ir: &str) -> Result<CompiledExecutable, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let work = Workspace::new()?;
+        let path = self.compile_executable_in(ir, &work)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot prepare native test: {e}"))?;
+        let _ = std::fs::remove_file(work.0.join("module.o"));
+        Ok(CompiledExecutable {
+            _workspace: work,
+            path,
+        })
+    }
+
+    fn run_test_ir(&self, ir: &str, timeout: std::time::Duration) -> Result<NativeOutput, String> {
+        if timeout.is_zero() {
+            return Err("native test timeout must be positive".into());
+        }
+        let executable = self.compile_executable_file(ir)?;
+        executable.run_native(&[], timeout)
     }
 
     #[cfg(test)]
@@ -590,7 +745,75 @@ impl Toolchain {
         })
     }
 
+    fn config_cache_key(&self) -> Option<ConfigCacheKey> {
+        let resolved = resolve_executable_path(&self.llvm_config)?;
+        let stamp = FileStamp::for_path(&resolved)?;
+        Some((resolved, stamp))
+    }
+
     fn directory(&self) -> Result<PathBuf, String> {
+        let key = self.config_cache_key();
+        if let Some(ref key) = key {
+            if let Ok(guard) = config_cache().read() {
+                if let Some(entry) = guard.get(key) {
+                    if let Some((ref raw, ref canonical)) = entry.bindir {
+                        let still_valid = if key.1.small_contents.is_some() {
+                            std::fs::canonicalize(raw)
+                                .map(|resolved| resolved == *canonical && resolved.is_dir())
+                                .unwrap_or(false)
+                        } else {
+                            canonical.is_dir()
+                        };
+                        if still_valid {
+                            return Ok(canonical.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Try fetching bindir, libdir, and version in a single `llvm-config`
+        // invocation to avoid spawning three separate subprocesses per CLI run.
+        // Mock wrapper scripts that only inspect `$1` fall back cleanly below.
+        if let Ok(combined) = run(
+            &self.llvm_config,
+            &["--bindir".into(), "--libdir".into(), "--version".into()],
+        ) {
+            if let Ok(text) = std::str::from_utf8(&combined) {
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.len() == 3 {
+                    let raw_bin = lines[0];
+                    let raw_lib = lines[1];
+                    let raw_ver = lines[2];
+                    if let Ok(bin_dir) = std::fs::canonicalize(raw_bin)
+                        && bin_dir.is_dir()
+                    {
+                        let lib_dir = std::fs::canonicalize(raw_lib).ok().filter(|p| p.is_dir());
+                        let major = raw_ver
+                            .split('.')
+                            .next()
+                            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                            .map(str::to_owned);
+                        if let Some(key) = key {
+                            if let Ok(mut guard) = config_cache().write() {
+                                let entry = guard.entry(key).or_default();
+                                entry.bindir = Some((raw_bin.to_owned(), bin_dir.clone()));
+                                if lib_dir.is_some() {
+                                    entry.libdir = Some(lib_dir);
+                                }
+                                if major.is_some() {
+                                    entry.major_version = Some(major);
+                                }
+                            }
+                        }
+                        return Ok(bin_dir);
+                    }
+                }
+            }
+        }
         let output = run(&self.llvm_config, &["--bindir".into()])?;
         let path = std::str::from_utf8(&output)
             .map_err(|_| "LLVM bindir is not UTF-8")?
@@ -605,18 +828,118 @@ impl Toolchain {
         if !directory.is_dir() {
             return Err(format!("LLVM bindir {path:?} is not a directory"));
         }
+        if let Some(key) = key {
+            if let Ok(mut guard) = config_cache().write() {
+                guard.entry(key).or_default().bindir = Some((path.to_owned(), directory.clone()));
+            }
+        }
         Ok(directory)
+    }
+
+    fn query_libdir(&self) -> Option<PathBuf> {
+        let key = self.config_cache_key();
+        if let Some(ref key) = key {
+            if let Ok(guard) = config_cache().read() {
+                if let Some(entry) = guard.get(key) {
+                    if let Some(ref cached) = entry.libdir {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+        let libdir = run(&self.llvm_config, &["--libdir".into()])
+            .ok()
+            .and_then(|output| {
+                let raw = std::str::from_utf8(&output).ok()?.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let canonical = std::fs::canonicalize(raw).ok()?;
+                canonical.is_dir().then_some(canonical)
+            });
+        if let Some(key) = key {
+            if let Ok(mut guard) = config_cache().write() {
+                guard.entry(key).or_default().libdir = Some(libdir.clone());
+            }
+        }
+        libdir
+    }
+
+    fn query_major_version(&self) -> Option<String> {
+        let key = self.config_cache_key();
+        if let Some(ref key) = key {
+            if let Ok(guard) = config_cache().read() {
+                if let Some(entry) = guard.get(key) {
+                    if let Some(ref cached) = entry.major_version {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+        let major = run(&self.llvm_config, &["--version".into()])
+            .ok()
+            .and_then(|output| {
+                let raw = std::str::from_utf8(&output).ok()?.trim();
+                let first = raw.split('.').next()?;
+                (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| first.to_owned())
+            });
+        if let Some(key) = key {
+            if let Ok(mut guard) = config_cache().write() {
+                guard.entry(key).or_default().major_version = Some(major.clone());
+            }
+        }
+        major
+    }
+
+    fn in_process_engine(&self, directory: &Path) -> Option<&'static llvm_capi::LlvmCapi> {
+        if std::env::var_os("LUNA_LLVM_CLI_ONLY").is_some() {
+            return None;
+        }
+        let libdir = self.query_libdir()?;
+        if directory.parent() != libdir.parent() {
+            return None;
+        }
+        let major = self.query_major_version();
+        llvm_capi::load_from_libdir(directory, &libdir, major.as_deref())
+    }
+
+    fn cli_host_target_triple(&self) -> Result<String, String> {
+        let key = self.config_cache_key();
+        if let Some(ref key) = key {
+            if let Ok(guard) = config_cache().read() {
+                if let Some(entry) = guard.get(key) {
+                    if let Some(ref cached) = entry.host_target {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+        }
+        let triple = run(&self.llvm_config, &["--host-target".into()])?;
+        let trimmed = std::str::from_utf8(&triple)
+            .map_err(|_| "LLVM host target is not UTF-8")?
+            .trim()
+            .to_owned();
+        if let Some(key) = key {
+            if let Ok(mut guard) = config_cache().write() {
+                guard.entry(key).or_default().host_target = Some(trimmed.clone());
+            }
+        }
+        Ok(trimmed)
     }
 
     pub fn host_target_triple(&self) -> Result<String, String> {
         if let Some(triple) = &self.target_triple {
             return Ok(triple.clone());
         }
-        let triple = run(&self.llvm_config, &["--host-target".into()])?;
-        Ok(std::str::from_utf8(&triple)
-            .map_err(|_| "LLVM host target is not UTF-8")?
-            .trim()
-            .to_owned())
+        if std::env::var_os("LUNA_LLVM_CLI_ONLY").is_none() {
+            if let Ok(directory) = self.directory() {
+                if let Some(capi) = self.in_process_engine(&directory) {
+                    return capi.default_target_triple();
+                }
+            }
+        }
+        self.cli_host_target_triple()
     }
 
     pub fn target_layout(&self) -> Result<TargetLayout, String> {
@@ -624,9 +947,24 @@ impl Toolchain {
         self.target_layout_in(&directory)
     }
 
-    fn target_layout_in(&self, directory: &std::path::Path) -> Result<TargetLayout, String> {
+    fn target_layout_in(&self, directory: &Path) -> Result<TargetLayout, String> {
         let triple = self.host_target_triple()?;
-        Self::probe_layout(directory, &triple)
+        Self::validate_target_triple(&triple)?;
+        if let Some(capi) = self.in_process_engine(directory) {
+            return capi.probe_layout(&triple);
+        }
+        Self::probe_layout_cli(directory, &triple)
+    }
+
+    fn validate_target_triple(triple: &str) -> Result<(), String> {
+        if triple.is_empty()
+            || !triple
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        {
+            return Err("LLVM host target is empty or malformed".into());
+        }
+        Ok(())
     }
 
     fn validate_tool_flag_value(value: &str, name: &str) -> Result<(), String> {
@@ -636,6 +974,16 @@ impl Toolchain {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.,+=".contains(&byte))
         {
             return Err(format!("LLVM target {name} is empty or malformed"));
+        }
+        Ok(())
+    }
+
+    fn validate_target_options(&self) -> Result<(), String> {
+        if let Some(cpu) = &self.target_cpu {
+            Self::validate_tool_flag_value(cpu, "CPU")?;
+        }
+        if let Some(attrs) = &self.target_attrs {
+            Self::validate_tool_flag_value(attrs, "attributes")?;
         }
         Ok(())
     }
@@ -653,13 +1001,28 @@ impl Toolchain {
         Ok(())
     }
 
-    fn probe_layout(directory: &std::path::Path, triple: &str) -> Result<TargetLayout, String> {
-        if triple.is_empty()
-            || !triple
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        {
-            return Err("LLVM host target is empty or malformed".into());
+    #[cfg(test)]
+    fn probe_layout(directory: &Path, triple: &str) -> Result<TargetLayout, String> {
+        Self::validate_target_triple(triple)?;
+        if std::env::var_os("LUNA_LLVM_CLI_ONLY").is_none() {
+            if let Some(capi) = llvm_capi::engine_for_bindir(directory) {
+                return capi.probe_layout(triple);
+            }
+        }
+        Self::probe_layout_cli(directory, triple)
+    }
+
+    fn probe_layout_cli(directory: &Path, triple: &str) -> Result<TargetLayout, String> {
+        Self::validate_target_triple(triple)?;
+        let opt_path = directory.join("opt");
+        let cache_key = FileStamp::for_path(&opt_path)
+            .map(|stamp| (directory.to_path_buf(), stamp, triple.to_owned()));
+        if let Some(ref key) = cache_key {
+            if let Ok(guard) = cli_layout_cache().read() {
+                if let Some(cached) = guard.get(key) {
+                    return Ok(cached.clone());
+                }
+            }
         }
         let work = Workspace::new()?;
         let source = work.0.join("target.ll");
@@ -669,7 +1032,7 @@ impl Toolchain {
             "define i64 @flurry_pointer_bits() {\n %p = getelementptr ptr, ptr null, i64 1\n %n = ptrtoint ptr %p to i64\n %bits = mul i64 %n, 8\n ret i64 %bits\n}\n")
             .map_err(|e| format!("cannot write target probe: {e}"))?;
         let printed = run(
-            &directory.join("opt"),
+            &opt_path,
             &[
                 "-S".into(),
                 "-passes=instcombine".into(),
@@ -687,7 +1050,7 @@ impl Toolchain {
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|width| *width > 0 && *width % 8 == 0)
             .ok_or("LLVM did not resolve target pointer width")?;
-        Ok(TargetLayout {
+        let layout = TargetLayout {
             pointer_bits,
             triple: module_header(printed, "target triple")
                 .ok_or("LLVM target triple missing")?
@@ -696,14 +1059,20 @@ impl Toolchain {
                 .filter(|s| !s.is_empty())
                 .ok_or("LLVM target data layout missing")?
                 .into(),
-        })
+        };
+        if let Some(key) = cache_key {
+            if let Ok(mut guard) = cli_layout_cache().write() {
+                guard.insert(key, layout.clone());
+            }
+        }
+        Ok(layout)
     }
 
     fn optimize(
         &self,
-        directory: &std::path::Path,
-        source: &std::path::Path,
-        output: &std::path::Path,
+        directory: &Path,
+        source: &Path,
+        output: &Path,
         text: bool,
     ) -> Result<(), String> {
         let target = self.target_layout_in(directory)?;
@@ -767,6 +1136,17 @@ impl Toolchain {
 
     pub fn optimized_ir(&self, ir: &str) -> Result<String, String> {
         let directory = self.directory()?;
+        if let Some(capi) = self.in_process_engine(&directory) {
+            self.validate_target_options()?;
+            let target = self.target_layout_in(&directory)?;
+            return capi.optimized_ir(
+                ir,
+                &target,
+                self.target_cpu.as_deref(),
+                self.target_attrs.as_deref(),
+                self.optimization,
+            );
+        }
         let work = Workspace::new()?;
         let source = work.0.join("module.ll");
         let output = work.0.join("optimized.ll");
@@ -785,7 +1165,7 @@ impl Toolchain {
 
     fn compile_bitcode_in(
         &self,
-        directory: &std::path::Path,
+        directory: &Path,
         ir: &str,
         work: &Workspace,
     ) -> Result<PathBuf, String> {
@@ -807,21 +1187,32 @@ impl Toolchain {
     }
 
     pub(super) fn bitcode(&self, ir: &str) -> Result<Vec<u8>, String> {
-        let work = Workspace::new()?;
         let directory = self.directory()?;
+        if let Some(capi) = self.in_process_engine(&directory) {
+            self.validate_target_options()?;
+            let target = self.target_layout_in(&directory)?;
+            return capi.bitcode(
+                ir,
+                &target,
+                self.target_cpu.as_deref(),
+                self.target_attrs.as_deref(),
+                self.optimization,
+            );
+        }
+        let work = Workspace::new()?;
         let path = self.compile_bitcode_in(&directory, ir, &work)?;
         std::fs::read(path).map_err(|e| format!("cannot read LLVM bitcode: {e}"))
     }
 
-    fn compile_native_in(
+    fn compile_native_in_dir(
         &self,
+        directory: &Path,
         ir: &str,
         work: &Workspace,
         assembly: bool,
     ) -> Result<PathBuf, String> {
-        let directory = self.directory()?;
-        let target = self.target_layout_in(&directory)?;
-        let optimized = self.compile_bitcode_in(&directory, ir, work)?;
+        let target = self.target_layout_in(directory)?;
+        let optimized = self.compile_bitcode_in(directory, ir, work)?;
         let object = work.0.join(if assembly { "module.s" } else { "module.o" });
         let mut args: Vec<OsString> = vec![
             if assembly {
@@ -862,38 +1253,98 @@ impl Toolchain {
     /// Verified host assembly using the same target and optimization as objects.
     /// No linker is launched; assembly retains the supplied IR's entry ABI.
     pub fn assembly(&self, ir: &str) -> Result<String, String> {
+        let directory = self.directory()?;
+        if let Some(capi) = self.in_process_engine(&directory) {
+            self.validate_target_options()?;
+            let target = self.target_layout_in(&directory)?;
+            return capi.assembly(
+                ir,
+                &target,
+                self.target_cpu.as_deref(),
+                self.target_attrs.as_deref(),
+                self.optimization,
+            );
+        }
         let work = Workspace::new()?;
-        let path = self.compile_native_in(ir, &work, true)?;
+        let path = self.compile_native_in_dir(&directory, ir, &work, true)?;
         std::fs::read_to_string(path).map_err(|e| format!("cannot read native assembly: {e}"))
     }
 
     pub(super) fn object(&self, ir: &str) -> Result<Vec<u8>, String> {
+        let directory = self.directory()?;
+        if let Some(capi) = self.in_process_engine(&directory) {
+            self.validate_target_options()?;
+            let target = self.target_layout_in(&directory)?;
+            return capi.object(
+                ir,
+                &target,
+                self.target_cpu.as_deref(),
+                self.target_attrs.as_deref(),
+                self.optimization,
+            );
+        }
         let work = Workspace::new()?;
-        let object = self.compile_native_in(ir, &work, false)?;
+        let object = self.compile_native_in_dir(&directory, ir, &work, false)?;
         std::fs::read(object).map_err(|e| format!("cannot read native object: {e}"))
     }
 
-    pub(super) fn compile(&self, ir: &str) -> Result<Vec<u8>, String> {
-        let work = Workspace::new()?;
-        let object = self.compile_native_in(ir, &work, false)?;
+    fn compile_executable_in(&self, ir: &str, work: &Workspace) -> Result<PathBuf, String> {
+        let directory = self.directory()?;
+        let object = if let Some(capi) = self.in_process_engine(&directory) {
+            self.validate_target_options()?;
+            let target = self.target_layout_in(&directory)?;
+            let obj_bytes = capi.object(
+                ir,
+                &target,
+                self.target_cpu.as_deref(),
+                self.target_attrs.as_deref(),
+                self.optimization,
+            )?;
+            let obj_path = work.0.join("module.o");
+            std::fs::write(&obj_path, obj_bytes)
+                .map_err(|e| format!("cannot write native object: {e}"))?;
+            obj_path
+        } else {
+            self.compile_native_in_dir(&directory, ir, work, false)?
+        };
         let executable = work.0.join("program");
-        run(
-            &self.linker,
-            &[
-                object.into_os_string(),
+        let use_lld = self.linker == Path::new("cc") && cc_supports_lld();
+        let build_args = |with_lld: bool| -> Vec<OsString> {
+            let mut args: Vec<OsString> = Vec::with_capacity(5);
+            if with_lld {
+                args.push("-fuse-ld=lld".into());
+            }
+            args.extend([
+                object.clone().into_os_string(),
                 // LLVM may lower scalar math intrinsics to the host libm ABI.
                 "-lm".into(),
                 "-o".into(),
                 executable.clone().into_os_string(),
-            ],
-        )?;
+            ]);
+            args
+        };
+        let args = build_args(use_lld);
+        if let Err(err) = run(&self.linker, &args) {
+            if use_lld && (err.contains("fuse-ld") || err.contains("lld")) {
+                LLD_ACCEPTED.store(false, Ordering::Relaxed);
+                run(&self.linker, &build_args(false))?;
+            } else {
+                return Err(err);
+            }
+        }
         validate_artifact(&executable, "linked executable", ArtifactKind::Executable)?;
+        Ok(executable)
+    }
+
+    pub(super) fn compile(&self, ir: &str) -> Result<Vec<u8>, String> {
+        let work = Workspace::new()?;
+        let executable = self.compile_executable_in(ir, &work)?;
         std::fs::read(executable).map_err(|e| format!("cannot read linked executable: {e}"))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArtifactKind {
+pub(super) enum ArtifactKind {
     LlvmIrText,
     LlvmBitcode,
     NativeAssembly,
@@ -1023,26 +1474,17 @@ fn validate_binary_format(
     ))
 }
 
-/// Verify artifact delivery and format header integrity before a downstream consumer
-/// or caller reads the output.
-fn validate_artifact(
-    path: &std::path::Path,
+pub(super) fn validate_artifact_bytes(
+    bytes: &[u8],
     description: &str,
     kind: ArtifactKind,
 ) -> Result<(), String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| format!("cannot inspect {description} artifact: {e}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{description} artifact is not a regular file"));
-    }
-    if metadata.len() == 0 {
+    if bytes.is_empty() {
         return Err(format!("{description} artifact is empty"));
     }
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("cannot read {description} artifact: {e}"))?;
     match kind {
         ArtifactKind::LlvmIrText | ArtifactKind::NativeAssembly => {
-            let text = std::str::from_utf8(&bytes)
+            let text = std::str::from_utf8(bytes)
                 .map_err(|_| format!("{description} artifact is not valid UTF-8"))?;
             if text.trim().is_empty() {
                 return Err(format!("{description} artifact contains only whitespace"));
@@ -1060,9 +1502,29 @@ fn validate_artifact(
             }
             Ok(())
         }
-        ArtifactKind::NativeObject => validate_binary_format(&bytes, true, description),
-        ArtifactKind::Executable => validate_binary_format(&bytes, false, description),
+        ArtifactKind::NativeObject => validate_binary_format(bytes, true, description),
+        ArtifactKind::Executable => validate_binary_format(bytes, false, description),
     }
+}
+
+/// Verify artifact delivery and format header integrity before a downstream consumer
+/// or caller reads the output.
+fn validate_artifact(
+    path: &std::path::Path,
+    description: &str,
+    kind: ArtifactKind,
+) -> Result<(), String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("cannot inspect {description} artifact: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{description} artifact is not a regular file"));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("{description} artifact is empty"));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read {description} artifact: {e}"))?;
+    validate_artifact_bytes(&bytes, description, kind)
 }
 
 struct Workspace(PathBuf);
@@ -1804,5 +2266,216 @@ entry:
         assert_eq!(obj32[4], 1, "expected ELFCLASS32 for i386");
         // EM_386 = 3
         assert_eq!(u16::from_le_bytes([obj32[18], obj32[19]]), 3);
+    }
+
+    #[test]
+    fn in_process_llvm_capi_matches_cli_layout_and_respects_cli_only_flag() {
+        let tools = Toolchain::default();
+        let dir = tools.directory().unwrap();
+        if std::env::var_os("LUNA_LLVM_CLI_ONLY").is_some() {
+            assert!(tools.in_process_engine(&dir).is_none());
+            return;
+        }
+        let capi = tools
+            .in_process_engine(&dir)
+            .expect("expected in-process libLLVM to load on default toolchain");
+        assert!(
+            capi.library_path().is_file(),
+            "expected canonical libLLVM file path"
+        );
+        assert_eq!(
+            capi.default_target_triple().unwrap(),
+            tools.cli_host_target_triple().unwrap()
+        );
+        for triple in [
+            "x86_64-pc-linux-gnu",
+            "i386-pc-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let capi_layout = capi.probe_layout(triple).unwrap();
+            let cli_layout = Toolchain::probe_layout_cli(&dir, triple).unwrap();
+            assert_eq!(capi_layout, cli_layout, "layout mismatch for {triple}");
+        }
+    }
+
+    #[test]
+    fn semantic_target_metadata_and_invalid_ir_validation() {
+        let tools = Toolchain::default();
+        let layout = tools.target_layout().unwrap();
+        let matching = format!(
+            "define i32 @main() {{ ret i32 0 }}\n!flurry.target = !{{!0}}\n!0 = !{{i32 {}}}\n",
+            layout.pointer_bits
+        );
+        let opt = tools.optimized_ir(&matching).unwrap();
+        assert!(opt.contains("!flurry.target"), "{opt}");
+
+        let wrong_bits = if layout.pointer_bits == 64 { 32 } else { 64 };
+        let mismatched = format!(
+            "define i32 @main() {{ ret i32 0 }}\n!flurry.target = !{{!0}}\n!0 = !{{i32 {wrong_bits}}}\n"
+        );
+        for res in [
+            tools.optimized_ir(&mismatched).map(|_| ()),
+            tools.bitcode(&mismatched).map(|_| ()),
+            tools.object(&mismatched).map(|_| ()),
+            tools.assembly(&mismatched).map(|_| ()),
+        ] {
+            let err = res.unwrap_err();
+            assert!(err.contains("pointer width mismatch"), "{err}");
+        }
+
+        for malformed in [
+            "define i32 @main() { ret i32 0 }\n!flurry.target = !{}\n",
+            "define i32 @main() { ret i32 0 }\n!flurry.target = !{!0, !0}\n!0 = !{i32 64}\n",
+            "define i32 @main() { ret i32 0 }\n!flurry.target = !{!0}\n!0 = !{i64 64}\n",
+            "define i32 @main() { ret i32 0 }\n!flurry.target = !{!0}\n!0 = !{!\"bad\"}\n",
+            "define i32 @main() { ret i32 0 }\n!flurry.target = !{!0}\n!0 = !{i32 -1}\n",
+        ] {
+            let err = tools.optimized_ir(malformed).unwrap_err();
+            assert!(
+                err.contains("malformed Flurry semantic target metadata"),
+                "{malformed}: {err}"
+            );
+        }
+
+        assert!(tools.optimized_ir("not valid llvm ir").is_err());
+        assert!(
+            tools
+                .optimized_ir("define i32 @bad() { %x = add i32 %x, 1\n ret i32 %x }")
+                .is_err()
+        );
+        let bad_cpu = Toolchain {
+            target_cpu: Some("bad cpu".into()),
+            ..Toolchain::default()
+        };
+        assert!(
+            bad_cpu
+                .object("define i32 @main() { ret i32 0 }")
+                .unwrap_err()
+                .contains("CPU")
+        );
+    }
+
+    #[test]
+    fn compiled_executable_runs_in_parallel_with_args_and_isolates_failures() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CompiledExecutable>();
+
+        // Dispatch on first byte of argv[1]: '0' -> exit 0, '1' -> exit 5, '2' -> spin forever.
+        let ir = r#"
+@msg = private constant [5 x i8] c"fail\0A"
+declare i64 @write(i32, ptr, i64)
+define i32 @main(i32 %argc, ptr %argv) {
+entry:
+  %has_arg = icmp sgt i32 %argc, 1
+  br i1 %has_arg, label %read_arg, label %bad
+read_arg:
+  %arg1_slot = getelementptr ptr, ptr %argv, i64 1
+  %arg1 = load ptr, ptr %arg1_slot
+  %ch = load i8, ptr %arg1
+  switch i8 %ch, label %bad [
+    i8 48, label %ok
+    i8 49, label %fail
+    i8 50, label %spin
+  ]
+ok:
+  ret i32 0
+fail:
+  %w = call i64 @write(i32 2, ptr @msg, i64 5)
+  ret i32 5
+spin:
+  br label %spin
+bad:
+  ret i32 9
+}
+"#;
+        let exe = std::sync::Arc::new(Toolchain::default().compile_executable_file(ir).unwrap());
+        assert!(
+            exe.run_test_with_args(&["0"], Duration::ZERO)
+                .unwrap_err()
+                .contains("timeout must be positive")
+        );
+
+        let handles: Vec<_> = (0..6)
+            .map(|idx| {
+                let exe = std::sync::Arc::clone(&exe);
+                std::thread::spawn(move || {
+                    if idx % 2 == 0 {
+                        exe.run_test_with_args(&["0"], Duration::from_secs(5))
+                            .unwrap();
+                    } else {
+                        let err = exe
+                            .run_test_with_args(&["1"], Duration::from_secs(5))
+                            .unwrap_err();
+                        assert!(err.contains("native test failed"), "{err}");
+                        assert!(err.contains(r#"stderr: "fail\n""#), "{err}");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let err = exe
+            .run_test_with_args(&["2"], Duration::from_millis(80))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn o0_preserves_non_willreturn_void_loop_and_concurrent_codegen_is_safe() {
+        // Non-willreturn memory(none) loop must not be dropped by FastISel at O0.
+        let non_terminating = r#"
+define void @spin() #0 {
+entry:
+  br label %loop
+loop:
+  br label %loop
+}
+define i32 @main() {
+  call void @spin()
+  ret i32 0
+}
+attributes #0 = { nounwind nosync nofree memory(none) }
+"#;
+        let o0 = Toolchain {
+            optimization: OptimizationLevel::O0,
+            ..Toolchain::default()
+        };
+        let err = o0
+            .execute_test(non_terminating, Duration::from_millis(80))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+
+        // Concurrent compilation across opt levels and artifact kinds.
+        let ir = "define i32 @main() { %a = add i32 20, 22\n %r = sub i32 %a, 42\n ret i32 %r }";
+        let handles: Vec<_> = [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+            OptimizationLevel::O3,
+        ]
+        .into_iter()
+        .flat_map(|opt| [opt, opt])
+        .map(|optimization| {
+            std::thread::spawn(move || {
+                let tc = Toolchain {
+                    optimization,
+                    ..Toolchain::default()
+                };
+                let opt_ir = tc.optimized_ir(ir).unwrap();
+                assert!(opt_ir.contains("target triple ="));
+                let bc = tc.bitcode(ir).unwrap();
+                assert!(bc.starts_with(b"BC\xc0\xde"));
+                let asm = tc.assembly(ir).unwrap();
+                assert!(!asm.trim().is_empty());
+                let obj = tc.object(ir).unwrap();
+                assert!(obj.starts_with(b"\x7fELF"));
+            })
+        })
+        .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 }

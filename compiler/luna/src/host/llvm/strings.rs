@@ -7,8 +7,16 @@ use super::*;
 #[derive(Default)]
 pub(super) struct TextConstants {
     entries: std::collections::HashMap<String, usize>,
+    prefix: String,
 }
 impl TextConstants {
+    pub(super) fn with_prefix(prefix: impl Into<String>) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            prefix: prefix.into(),
+        }
+    }
+
     fn intern(
         &mut self,
         text: &str,
@@ -22,12 +30,12 @@ impl TextConstants {
             .checked_sub(work)
             .ok_or("host text lookup budget exhausted")?;
         if let Some(index) = self.entries.get(text) {
-            return Ok(format!("flurry_string_{index}"));
+            return Ok(format!("flurry_{}string_{index}", self.prefix));
         }
         // Assign by first use, never HashMap iteration order. Publish only
         // after encoding succeeds, leaving failed requests retryable.
         let index = self.entries.len();
-        let symbol = format!("flurry_string_{index}");
+        let symbol = format!("flurry_{}string_{index}", self.prefix);
         let declaration = text_constant(text, &symbol, fuel)?;
         declarations.insert(declaration);
         self.entries.insert(text.to_owned(), index);
