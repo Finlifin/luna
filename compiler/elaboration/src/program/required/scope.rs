@@ -148,7 +148,7 @@ mod tests {
 
     fn world(entry: n::Function) -> std::sync::Arc<prepared::RequiredWorld> {
         prepared::RequiredWorld::new(n::Package {
-            functions: vec![entry],
+            functions: vec![entry].into(),
             ..Default::default()
         })
     }
@@ -179,7 +179,7 @@ mod tests {
         // The residual constant itself has no local capture, yet still needs
         // its known lexical binder to cross the VM admission boundary.
         let package = n::Package {
-            functions: vec![entry],
+            functions: vec![entry].into(),
             ..Default::default()
         };
         let mut vm = Interpreter::for_comptime(&package, Budget::default())
@@ -211,7 +211,7 @@ mod tests {
             parameter_bindings: vec![],
         };
         let package = n::Package {
-            functions: vec![root, helper],
+            functions: vec![root, helper].into(),
             ..Default::default()
         };
         let world = prepared::RequiredWorld::new(package.clone());

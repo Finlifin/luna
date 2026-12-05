@@ -748,7 +748,7 @@ mod call_tests {
         let target = setter();
         let id = target.declaration;
         let package = Package {
-            functions: vec![target],
+            functions: vec![target].into(),
             ..Package::default()
         };
         let owner = Storage::new(Value::AnonymousRecord(vec![
@@ -799,7 +799,7 @@ mod call_tests {
     fn explicit_reference_call_updates_the_callers_slot_but_value_call_does_not() {
         let target = setter();
         let package = Package {
-            functions: vec![target.clone()],
+            functions: vec![target.clone()].into(),
             ..Default::default()
         };
         let binding = LocalId { owner: 1, index: 0 };
@@ -839,7 +839,7 @@ mod call_tests {
             expr(K::Local(forwarding.parameters[0])),
         );
         let package = Package {
-            functions: vec![target.clone(), forwarding.clone()],
+            functions: vec![target.clone(), forwarding.clone()].into(),
             ..Default::default()
         };
         nir::phases::validate(&package).unwrap();
@@ -921,7 +921,7 @@ mod call_tests {
             result: Some(Box::new(field)),
         });
         let package = Package {
-            functions: vec![target.clone(), forwarding.clone()],
+            functions: vec![target.clone(), forwarding.clone()].into(),
             ..Default::default()
         };
         nir::phases::validate(&package).unwrap();
@@ -1011,7 +1011,7 @@ mod call_tests {
     fn reference_call_rejects_runtime_and_default_transport() {
         let target = setter();
         let package = Package {
-            functions: vec![target.clone()],
+            functions: vec![target.clone()].into(),
             ..Default::default()
         };
         let mut call = call(

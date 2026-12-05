@@ -1081,6 +1081,7 @@ fn elaborate_in_mode(
         interface_signatures: BTreeMap::new(),
         self_types: BTreeMap::new(),
         self_containers: BTreeMap::new(),
+        trait_memberships: std::collections::HashMap::new(),
         interfaces_ready: false,
         member_phases: BTreeMap::new(),
         packed_structs: BTreeMap::new(),
@@ -2675,7 +2676,7 @@ fn elaborate_candidate<'a, 'h>(
         .extend(std::mem::take(&mut checker.generated_functions).into_bodies());
     output.alias_contracts = checker.alias_contracts.values().cloned().collect();
     output.refinements = std::mem::take(&mut checker.refinements);
-    output.expansion_sources = std::mem::take(&mut checker.expansion_sources);
+    output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
     output.definition_attributes = checker.definition_attributes.clone();
     output.volatile_storage = checker.volatile_storage.clone();
     output.layout_alignments = checker.layout_alignments.clone();
@@ -2867,7 +2868,7 @@ fn elaborate_candidate<'a, 'h>(
                 &incremental.record_upstream_packages,
             )
             .map_err(|message| error(Span::default(), message))?;
-        output.dispatch_instances = dispatched;
+        output.dispatch_instances = dispatched.into();
         if let (Some(bodies), Some(dispatch)) = (recorded_bodies.as_mut(), recorded_dispatch) {
             bodies.upstream_dispatch = Some(dispatch);
         }
@@ -4540,6 +4541,7 @@ struct Checker<'a, 'h> {
     interface_signatures: BTreeMap<OwnerId, Term>,
     self_types: BTreeMap<OwnerId, Term>,
     self_containers: BTreeMap<OwnerId, OwnerId>,
+    trait_memberships: std::collections::HashMap<OwnerId, Vec<OwnerId>>,
     interfaces_ready: bool,
     member_phases: BTreeMap<OwnerId, n::TraitPhase>,
     packed_structs: BTreeMap<OwnerId, n::PackedMode>,

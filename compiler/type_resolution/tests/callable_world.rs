@@ -72,7 +72,7 @@ fn package(noise: u32) -> Package {
     let mut functions = vec![generic];
     functions.extend((1000..1000 + noise).map(function));
     Package {
-        functions,
+        functions: functions.into(),
         runtime_function_identities: vec![nir::program::RuntimeFunctionIdentity {
             source: nir::program::SourceRange { start: 0, end: 0 },
             requirements: vec![],

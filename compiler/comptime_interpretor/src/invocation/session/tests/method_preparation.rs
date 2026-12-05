@@ -217,7 +217,8 @@ fn fixture(direct: bool) -> (Package, Expr) {
                 ty(Primitive::Bool),
                 expr(ty(Primitive::Bool), K::Literal(Literal::Bool(true))),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let outer = expr(

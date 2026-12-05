@@ -118,7 +118,8 @@ fn evaluated_arguments_are_checked_against_the_nominal_contract_before_escape() 
             function(0, nominal(call(1))),
             function(1, value(p(P::Char))),
             function(2, nominal(value(p(P::Bool)))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut interpreter = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -175,7 +176,7 @@ fn missing_descriptors_arity_and_non_type_inputs_do_not_construct_nominals() {
     ] {
         let package = Package {
             structs: vec![record(vec![])].into(),
-            functions: vec![function(0, body), function(1, nominal(value(p(P::Bool))))],
+            functions: vec![function(0, body), function(1, nominal(value(p(P::Bool))))].into(),
             ..Default::default()
         };
         let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
@@ -197,7 +198,7 @@ fn specialization_preserves_the_template_and_bounded_construction_recovers() {
     assert_ne!(body, specialized);
     let package = Package {
         structs: vec![record(vec![])].into(),
-        functions: vec![function(0, specialized)],
+        functions: vec![function(0, specialized)].into(),
         ..Default::default()
     };
     let mut bounded = Interpreter::new(&package, Budget::default()).unwrap();
@@ -259,7 +260,8 @@ fn transparent_alias_guards_check_before_body_and_do_not_produce_nominal_values(
                 ),
                 function(2, value(p(P::Bool))),
                 function(3, value(p(P::Char))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -322,7 +324,8 @@ fn alias_guards_reject_runtime_placement_and_malformed_inputs() {
                     result: Some(Box::new(value(p(P::Bool)))),
                 },
             ),
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     assert!(nir::phases::validate(&package).is_ok());
@@ -364,7 +367,7 @@ fn nominal_constructor_checks_value_domains_before_export_and_recovers() {
     };
     let package = Package {
         structs: vec![descriptor].into(),
-        functions: vec![function(0, integer(256)), function(1, integer(255))],
+        functions: vec![function(0, integer(256)), function(1, integer(255))].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -401,7 +404,8 @@ fn nominal_constructor_value_indices_keep_contract_substitution_sorts() {
         functions: vec![
             function(0, nominal(argument(false))),
             function(1, nominal(argument(true))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -436,7 +440,7 @@ fn nominal_record_index_budget_boundaries_do_not_report_type_errors() {
     );
     let package = Package {
         structs: vec![descriptor].into(),
-        functions: vec![function(0, nominal(argument))],
+        functions: vec![function(0, nominal(argument))].into(),
         ..Default::default()
     };
     // Measure this invocation's actual work before testing every interruption
@@ -509,7 +513,8 @@ fn contextual_nominal_input_waits_for_capture_without_replaying_effects() {
             function(0, body),
             function(1, value(p(P::U8))),
             function(2, value(p(P::Bool))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -555,7 +560,8 @@ fn nominal_input_order_is_checked_before_the_world_can_execute_producers() {
                 ),
                 function(1, nominal(value(p(P::Bool)))),
                 function(2, value(p(P::Bool))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let failure = Interpreter::for_comptime(&package, Budget::default())
@@ -615,7 +621,8 @@ fn nominal_input_bindings_allow_repeated_construction_and_invocation() {
                         arguments: vec![argument],
                     },
                 ),
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
         let mut package = package;
@@ -724,7 +731,8 @@ fn alias_value_guards_instantiate_dependent_domains_and_preserve_transparency() 
                         ),
                     ),
                     function(3, value(p(P::Char))),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             };
             let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -816,7 +824,8 @@ fn alias_argument_specialization_charges_shared_closure_bodies() {
                     result: Some(Box::new(value(p(P::Bool)))),
                 },
             ),
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     let mut low = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -893,7 +902,7 @@ fn alias_body_specialization_happens_after_admission_and_obeys_budget() {
                 capabilities: vec![],
             }]
             .into(),
-            functions: vec![function(1, guard)],
+            functions: vec![function(1, guard)].into(),
             ..Default::default()
         };
         let mut low = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -946,7 +955,7 @@ fn captured_value_reads_validate_domain_and_recover_after_failure() {
         };
         if matches!(index, 71 | 72) {
             let malformed = Package {
-                functions: vec![f],
+                functions: vec![f].into(),
                 ..Default::default()
             };
             assert!(Interpreter::for_comptime(&malformed, Budget::default()).is_err());
@@ -986,7 +995,7 @@ fn captured_values_check_specialized_domains_without_poisoning_later_calls() {
     unused.body.kind = K::Literal(nir::program::Literal::Bool(true));
     let package = Package {
         structs: vec![holder].into(),
-        functions: vec![read, unused],
+        functions: vec![read, unused].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -1025,7 +1034,7 @@ fn captured_value_payload_budget_is_not_a_type_error() {
         result: Box::new(p(P::Str)),
     };
     let package = Package {
-        functions: vec![read],
+        functions: vec![read].into(),
         ..Default::default()
     };
     for make in [Interpreter::for_comptime, Interpreter::for_comptime_tree] {
@@ -1104,7 +1113,7 @@ fn unused_dependent_and_record_function_inputs_are_admitted_before_instantiation
         };
         let package = Package {
             structs: vec![holder].into(),
-            functions: vec![body],
+            functions: vec![body].into(),
             ..Default::default()
         };
         let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -1153,7 +1162,7 @@ fn newtype_only_metadata_admits_value_indexed_function_instances() {
             capabilities: vec![],
         }]
         .into(),
-        functions: vec![body],
+        functions: vec![body].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -1420,7 +1429,8 @@ fn shared_alias_catalog_rechecks_proofs_before_executing_the_body() {
                 ),
             ),
             function(3, value(p(P::Char))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     });
     let mut session = CodeSession::new(package.clone());

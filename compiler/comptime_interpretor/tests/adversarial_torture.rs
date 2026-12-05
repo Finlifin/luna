@@ -333,7 +333,8 @@ fn logical_and_or_rejects_bad_rhs_when_not_short_circuited_and_handles_never_lhs
             make_logic_fn(2, false),
             never_fn,
             failing_rhs_fn,
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
 
@@ -454,7 +455,8 @@ fn pattern_remap_preserves_shadowed_outer_binding_in_bytecode_and_tree() {
             vec![],
             Term::Tuple(vec![p(P::Bool), p(P::Char), p(P::Bool)]),
             body,
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     let expected = Value::Tuple(vec![Value::Bool(true), Value::Char('z'), Value::Bool(true)]);
@@ -493,7 +495,7 @@ fn bit_write_pointer_rejected_at_comptime_and_object_query_releases_lock_before_
         ),
     );
     let pkg = Package {
-        functions: vec![bit_write_fn],
+        functions: vec![bit_write_fn].into(),
         ..Default::default()
     };
     for make in [Interpreter::for_comptime, Interpreter::for_comptime_tree] {
@@ -611,7 +613,7 @@ fn bit_write_pointer_rejected_at_comptime_and_object_query_releases_lock_before_
             }],
         }]
         .into(),
-        functions: vec![obj_query_fn, make_closure_fn, list_index_fn],
+        functions: vec![obj_query_fn, make_closure_fn, list_index_fn].into(),
         ..Default::default()
     };
     let mut make_vm = Interpreter::for_comptime(&pkg2, Budget::default()).unwrap();
@@ -732,7 +734,7 @@ fn object_literal_and_edit_enforce_phase_size_limit_and_abstract_keys() {
         ),
     );
     let pkg = Package {
-        functions: vec![append_bad, concat_fn],
+        functions: vec![append_bad, concat_fn].into(),
         ..Default::default()
     };
     let big_budget = Budget {
@@ -981,7 +983,7 @@ fn scalar_math_single_rounds_ldexp_validates_inputs_and_supports_half_pending_fl
     );
     let pkg = Package {
         enums: vec![intrinsic_enum.clone()].into(),
-        functions: vec![ldexp_fn, ldexp_f64_fn, f16_pending_fn, bf16_pending_fn],
+        functions: vec![ldexp_fn, ldexp_f64_fn, f16_pending_fn, bf16_pending_fn].into(),
         ..Default::default()
     };
 
@@ -1105,7 +1107,7 @@ fn scalar_math_single_rounds_ldexp_validates_inputs_and_supports_half_pending_fl
     );
     let mut bad_fma_pkg = Package {
         enums: vec![intrinsic_enum.clone()].into(),
-        functions: vec![iabs_fn],
+        functions: vec![iabs_fn].into(),
         ..Default::default()
     };
     let mut vm_i8 = Interpreter::for_comptime_tree(&bad_fma_pkg, Budget::default()).unwrap();
@@ -1327,7 +1329,7 @@ fn scoped_restore_observations_type_constructors_and_depth_exhausted() {
         ),
     );
     let pkg = Package {
-        functions: vec![def_attrs_fn, ptr_ctor_fn, bad_ptr_rigid_fn],
+        functions: vec![def_attrs_fn, ptr_ctor_fn, bad_ptr_rigid_fn].into(),
         ..Default::default()
     };
     assert_eq!(
@@ -1395,7 +1397,8 @@ fn scoped_restore_observations_type_constructors_and_depth_exhausted() {
             )],
             p(P::Bool),
             expr(p(P::Bool), K::Literal(Literal::Bool(true))),
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     assert_eq!(

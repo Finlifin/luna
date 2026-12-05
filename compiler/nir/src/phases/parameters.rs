@@ -386,8 +386,8 @@ mod tests {
     #[test]
     fn production_pass_keeps_one_parameter_allowance_across_callables_and_aliases() {
         let package = Package {
-            functions: vec![function(20), function(30)],
-            quote_templates: vec![function(40)],
+            functions: vec![function(20), function(30)].into(),
+            quote_templates: vec![function(40)].into(),
             alias_contracts: vec![crate::type_aliases::Contract {
                 declaration: DeclarationId {
                     package: 1,

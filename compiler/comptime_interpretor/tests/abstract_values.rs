@@ -65,7 +65,8 @@ fn package(body: Expr) -> Package {
             },
             body,
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

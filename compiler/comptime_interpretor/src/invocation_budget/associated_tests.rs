@@ -97,7 +97,7 @@ fn package(initializer: bool, width: usize, members: usize) -> Package {
     Package {
         traits: vec![contract].into(),
         implementations: vec![implementation].into(),
-        dispatch_instances: vec![dispatch],
+        dispatch_instances: vec![dispatch].into(),
         ..Default::default()
     }
 }

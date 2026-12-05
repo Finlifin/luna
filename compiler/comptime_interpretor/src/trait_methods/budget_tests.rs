@@ -226,7 +226,8 @@ fn first_class_trait_method_preserves_open_ordinary_contract_bounds_and_rejects_
                     kind: nir::program::ExprKind::Literal(nir::program::Literal::Bool(true)),
                 },
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         package

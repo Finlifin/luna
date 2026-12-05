@@ -71,7 +71,8 @@ fn package() -> Package {
                 kind: K::Local(binding),
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

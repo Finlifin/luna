@@ -261,7 +261,8 @@ fn associated_values_are_selected_without_forcing_function_tree_fallback() {
         &roots,
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let graph = elaboration::materialization::instantiate(
         &package,
         &roots,
@@ -334,7 +335,8 @@ fn associated_code_keeps_generic_interfaces_subjects_and_dependent_domains_disti
         &roots,
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let graph = elaboration::materialization::instantiate(
         &package,
         &roots,
@@ -416,7 +418,8 @@ fn cached_associated_code_creates_independent_stateful_closure_values() {
         &roots,
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let graph = elaboration::materialization::instantiate(
         &package,
         &roots,
@@ -510,7 +513,8 @@ fn source_sessions_share_dispatch_world_but_recheck_each_invocation() {
         }],
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     assert!(!package.dispatch_instances.is_empty());
     let source = Arc::new(package);
     let mut probe = CodeSession::new(source.clone());

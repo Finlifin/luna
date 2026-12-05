@@ -215,7 +215,7 @@ fn nir_phase_and_contract_types_render_balanced_sexprs() {
         runtime_deliveries: BTreeMap::new(),
     };
     let package = Package {
-        functions: vec![function],
+        functions: vec![function].into(),
         ..Default::default()
     };
 

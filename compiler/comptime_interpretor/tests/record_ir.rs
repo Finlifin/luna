@@ -89,7 +89,8 @@ fn record_ir_constructs_named_fields_once_in_order() {
                 expr(p(P::Bool), K::Literal(Literal::Bool(false))),
                 p(P::Bool),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -135,7 +136,8 @@ fn record_ir_field_control_transfer_skips_later_fields_and_construction() {
                 expr(p(P::Bool), K::Literal(Literal::Bool(false))),
                 p(P::Bool),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -161,7 +163,8 @@ fn malformed_record_ir_rejects_shape_and_runtime_field_types() {
                 0,
                 expr(ty.clone(), K::AnonymousRecord { fields: vec![] }),
                 ty,
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(
@@ -184,7 +187,8 @@ fn malformed_record_ir_rejects_shape_and_runtime_field_types() {
                 },
             ),
             record(),
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
@@ -244,7 +248,7 @@ fn record_field_ir_validates_labels_and_visits_the_record_producer() {
             },
         );
         let package = Package {
-            functions: vec![function(0, body, p(P::Bool))],
+            functions: vec![function(0, body, p(P::Bool))].into(),
             ..Default::default()
         };
         let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
@@ -311,7 +315,7 @@ fn record_pointer_ir_checks_layout_and_preserves_escaped_dump() {
             },
         );
         let package = Package {
-            functions: vec![function(0, body, field_type)],
+            functions: vec![function(0, body, field_type)].into(),
             ..Default::default()
         };
         let mut vm = Interpreter::new(&package, Budget::default()).unwrap();

@@ -265,10 +265,10 @@ impl CompletedInvocation {
                 implementation_index: &mut checker.implementation_index,
             }
             .register(&self.definitions, &mut checker.required_steps, self.span)?;
-            checker.inherent_index.sync_nominal_layouts(
-                checker.structs.values(),
-                checker.enums.values(),
-                checker.newtypes.values(),
+            checker.inherent_index.set_nominal_layouts(
+                checker.structs.values_snapshot(),
+                checker.enums.values_snapshot(),
+                checker.newtypes.values_snapshot(),
             );
         }
         if !self.local_defs.is_empty() {
@@ -2018,7 +2018,7 @@ impl Checker<'_, '_> {
                 implementations,
                 normal_forms,
                 function_parameters: function_parameters.into(),
-                functions,
+                functions: functions.into(),
                 structs: self.structs.values_snapshot(),
                 newtypes: self.newtypes.values_snapshot(),
                 alias_contracts: self.alias_contracts.values_snapshot(),
@@ -4085,7 +4085,8 @@ mod memoization_tests {
                     ty: Term::Primitive(P::Bool),
                     kind: K::Literal(Literal::Bool(helper_val)),
                 },
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
 
@@ -4255,7 +4256,8 @@ mod memoization_tests {
                         kind: K::TypeValue(Term::Primitive(P::U32)),
                     })),
                 },
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(

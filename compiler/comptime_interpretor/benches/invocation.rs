@@ -93,7 +93,8 @@ fn main() {
                     },
                     body,
                     runtime_deliveries: Default::default(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             };
             let mut vm = Interpreter::for_comptime(

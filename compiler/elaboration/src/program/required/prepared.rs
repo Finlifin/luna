@@ -916,7 +916,8 @@ mod tests {
                 },
                 body,
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         PreparedRequired {
@@ -1299,7 +1300,10 @@ mod tests {
     #[test]
     fn invalid_source_metadata_is_rejected_by_queries_and_execution() {
         let mut prepared = literal_preparation(false);
-        prepared.edit_package(|package| package.functions.push(package.functions[0].clone()));
+        prepared.edit_package(|package| {
+            let dup = package.functions[0].clone();
+            package.functions.push(dup);
+        });
         let mut budget = crate::ptc::Budget::default();
         let before = budget.steps;
         let failure = prepared.world.source.prepare(&mut budget).err().unwrap();

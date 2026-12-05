@@ -66,7 +66,7 @@ fn function() -> Function {
 
 fn package() -> Package {
     Package {
-        functions: vec![function()],
+        functions: vec![function()].into(),
         ..Default::default()
     }
 }
@@ -117,7 +117,7 @@ fn quote_metadata_uses_the_same_frame_validation_without_becoming_executable() {
     let mut quote = function();
     quote.interface.phase = FunctionPhase::Runtime;
     let mut package = Package {
-        quote_templates: vec![quote],
+        quote_templates: vec![quote].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();

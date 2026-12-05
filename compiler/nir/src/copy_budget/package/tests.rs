@@ -548,7 +548,7 @@ fn shared_closure_bodies_are_retained_but_owned_depth_still_has_a_limit() {
         body: shared.clone(),
     };
     let mut package = n::Package {
-        functions: vec![body],
+        functions: vec![body].into(),
         ..Default::default()
     };
     let count = Arc::strong_count(&shared);
@@ -742,7 +742,7 @@ fn clone_reachable_declaration_source_excludes_unrelated_sysroot_declarations() 
     }
     let package = n::Package {
         declaration_paths: std::sync::Arc::new(paths),
-        functions,
+        functions: functions.into(),
         ..Default::default()
     };
 

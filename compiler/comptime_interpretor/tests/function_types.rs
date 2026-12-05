@@ -88,7 +88,8 @@ fn constructing_callable_types_preserves_phase_order_and_parameter_types() {
                 function(0, body),
                 function(1, value(p(P::Bool))),
                 function(2, value(p(P::Char))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut interpreter = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -144,7 +145,7 @@ fn malformed_signatures_fail_before_result_evaluation_and_recover() {
         ),
     ] {
         let package = Package {
-            functions: vec![function(0, bad), function(1, value(p(P::Char)))],
+            functions: vec![function(0, bad), function(1, value(p(P::Char)))].into(),
             ..Default::default()
         };
         let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
@@ -184,7 +185,7 @@ fn computed_signature_specialization_is_budgeted_and_preserves_its_template() {
     let copy = body.instantiate_types(&[parameter], &[p(P::Bool)]).unwrap();
     assert_ne!(body, copy);
     let package = Package {
-        functions: vec![function(0, copy)],
+        functions: vec![function(0, copy)].into(),
         ..Default::default()
     };
     let mut limited = Interpreter::new(
@@ -242,7 +243,8 @@ fn result_replacement_preserves_captured_environment_and_callable_phase() {
                         result: Box::new(value(p(P::Char))),
                     },
                 ),
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
         assert_eq!(
@@ -286,7 +288,8 @@ fn parameter_stages_are_independent_of_callable_phase_and_survive_rewriting() {
                 function(0, copy),
                 function(1, value(p(P::Bool))),
                 function(2, value(p(P::Type))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         nir::phases::validate(&package).unwrap();
@@ -343,7 +346,8 @@ fn malformed_parameter_stage_vectors_fail_before_domain_calls() {
                     ),
                 ),
                 function(1, value(p(P::Bool))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         assert_eq!(

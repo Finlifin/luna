@@ -92,7 +92,8 @@ fn environment_fields_execute_once_before_the_signature_and_keep_phase() {
                 function(1, value(p(P::Bool))),
                 function(2, value(p(P::Char))),
                 function(3, value(signature(comptime))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut interpreter = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -153,7 +154,7 @@ fn invalid_environments_and_pointer_operands_reject_and_recover() {
         expr(p(P::Bool), K::PointerType(Box::new(value(p(P::Char))))),
     ] {
         let package = Package {
-            functions: vec![function(0, body), function(1, value(signature(false)))],
+            functions: vec![function(0, body), function(1, value(signature(false)))].into(),
             ..Default::default()
         };
         let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
@@ -188,7 +189,7 @@ fn empty_contexts_eliminate_and_pointer_specialization_preserves_the_template() 
     let specialized = body.instantiate_types(&[parameter], &[p(P::Bool)]).unwrap();
     assert_ne!(body, specialized);
     let package = Package {
-        functions: vec![function(0, specialized)],
+        functions: vec![function(0, specialized)].into(),
         ..Default::default()
     };
     assert_eq!(
@@ -218,7 +219,7 @@ fn environment_construction_is_budgeted() {
     );
     let specialized = body.instantiate_types(&[parameter], &[p(P::Bool)]).unwrap();
     let package = Package {
-        functions: vec![function(0, specialized)],
+        functions: vec![function(0, specialized)].into(),
         ..Default::default()
     };
     assert_eq!(

@@ -14841,7 +14841,7 @@ mod effect_cache_tests {
         };
 
         let package = Package {
-            functions: vec![local_only_fn.clone(), with_ptr_param_fn.clone()],
+            functions: vec![local_only_fn.clone(), with_ptr_param_fn.clone()].into(),
             ..Package::default()
         };
         let summary = infer_in_package(
@@ -15003,7 +15003,7 @@ mod effect_cache_tests {
         let ptr_env_fn = make_zero_arg_closure_fn(4, "ptr_env_closure", ptr_capture_closure_ty);
         let closure_pkg = Package {
             enums: vec![family].into(),
-            functions: vec![zero_env_fn.clone(), ptr_env_fn.clone()],
+            functions: vec![zero_env_fn.clone(), ptr_env_fn.clone()].into(),
             ..Package::default()
         };
         infer_in_package(

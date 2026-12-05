@@ -207,10 +207,10 @@ impl Checker<'_, '_> {
                 .register_parameter_domain(*id, domain.clone())
                 .map_err(|message| error(span, message))?;
         }
-        index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
+        index.set_nominal_layouts(
+            self.structs.values_snapshot(),
+            self.enums.values_snapshot(),
+            self.newtypes.values_snapshot(),
         );
         index.set_normal_form_metadata(self.normal_form_metadata());
         index.set_normal_form_results(self.normal_form_results());

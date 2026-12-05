@@ -213,7 +213,7 @@ pub fn prune_package(package: &Package, closure: &Closure) -> Package {
             .filter(|(id, _)| keep.contains(id))
             .map(|(id, term)| (*id, term.clone()))
             .collect(),
-        dispatch_instances: vec![],
+        dispatch_instances: Default::default(),
         observed_associated_types: package.observed_associated_types.clone(),
         traits: package
             .traits

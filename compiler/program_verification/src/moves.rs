@@ -20143,7 +20143,8 @@ mod record_shape_tests {
                         },
                     },
                     runtime_deliveries: Default::default(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             };
             let evidence = EffectResultInput {
@@ -20369,7 +20370,8 @@ mod record_shape_tests {
                         },
                     },
                     runtime_deliveries: Default::default(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             }
         };
@@ -21368,7 +21370,7 @@ mod return_result_cache_tests {
                 methods: vec![("drop".into(), drop_body)],
             }]
             .into(),
-            functions: vec![drop_fn, helper_fn, callee_fn, caller_fn],
+            functions: vec![drop_fn, helper_fn, callee_fn, caller_fn].into(),
             ..Default::default()
         };
         pkg.runtime_instances = pkg
@@ -22283,7 +22285,7 @@ mod env_parameter_frame_tests {
         };
 
         let package = Package {
-            functions: vec![f1, f2, g1, runner.clone()],
+            functions: vec![f1, f2, g1, runner.clone()].into(),
             ..Package::default()
         };
         let report = analyze_in_package(&package, &runner, |_| Ok(Delivery::Copy), 200_000)
@@ -22673,7 +22675,8 @@ mod env_parameter_frame_tests {
                 second_call.clone(),
                 double_indirection.clone(),
                 return_pointer.clone(),
-            ],
+            ]
+            .into(),
             ..Package::default()
         };
         let mut policy = TrivialCleanup;

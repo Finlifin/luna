@@ -58,7 +58,8 @@ fn package(returned: bool) -> Package {
             },
             body,
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Package::default()
     }
 }

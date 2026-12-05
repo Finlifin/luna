@@ -129,13 +129,29 @@ pub fn check_with_resource_protocols(
     let Artifact::Nir(package) = artifact else {
         return Ok(());
     };
-    check_nir_package(&package, &protocols, 0)
+    let jobs = crate::package_cache::resolve_jobs(options.incremental.jobs);
+    check_nir_package_owned(package, &protocols, 0, jobs)
 }
 
-pub(crate) fn check_nir_package(
-    package: &nir::program::Package,
+pub(crate) fn check_nir_package_owned(
+    package: nir::program::Package,
     protocols: &elaboration::program::Protocols,
     primary_identity: u64,
+    jobs: usize,
+) -> Result<(), String> {
+    check_nir_package_arc(
+        std::sync::Arc::new(package),
+        protocols,
+        primary_identity,
+        jobs,
+    )
+}
+
+fn check_nir_package_arc(
+    package: std::sync::Arc<nir::program::Package>,
+    protocols: &elaboration::program::Protocols,
+    primary_identity: u64,
+    jobs: usize,
 ) -> Result<(), String> {
     let locator = protocols.source_locator.as_deref();
     // Machine arithmetic and flow verification already ran during elaboration
@@ -152,8 +168,8 @@ pub(crate) fn check_nir_package(
         steps,
         ..Default::default()
     };
-    let context = crate::resources::ProtocolContext::selected(
-        package,
+    let context = crate::resources::ProtocolContext::selected_arc(
+        std::sync::Arc::clone(&package),
         crate::resources::Selection::Identity(copy),
         Some(crate::resources::Selection::Identity(drop)),
         budget,
@@ -231,8 +247,6 @@ pub(crate) fn check_nir_package(
         classified.push((function, has_callables, has_effects, is_unconditional));
     }
 
-    let mut checked_unconditional = std::collections::BTreeSet::new();
-    let mut cleanup_scratch_package = None;
     let mut instantiation_session =
         elaboration::materialization::InstantiationSession::new(context.source());
     if precheck_roots.len() > 1 {
@@ -243,79 +257,147 @@ pub(crate) fn check_nir_package(
         let _ = instantiation_session.precheck_reachable_roots(&precheck_roots, &mut precheck_fuel);
     }
 
-    for (function, has_callables, has_effects, is_unconditional) in classified {
-        if function.is_unsafe {
-            check_nir_function_directly(
+    let worker_count = jobs.max(1).min(classified.len());
+    if worker_count > 1 {
+        let chunk_size = classified.len().div_ceil(worker_count);
+        let chunks: Vec<&[(&nir::program::Function, bool, bool, bool)]> =
+            classified.chunks(chunk_size).collect();
+        let package_ref: &nir::program::Package = &package;
+        let base_session = &instantiation_session;
+        let context_ref = &context;
+        crate::package_cache::parallel_map_ordered(&chunks, worker_count, |chunk| {
+            let mut checked_unconditional = std::collections::BTreeSet::new();
+            let mut cleanup_scratch_package = None;
+            let mut local_session = base_session.clone_phase_state();
+            for &(function, has_callables, has_effects, is_unconditional) in *chunk {
+                check_classified_primary_function(
+                    context_ref,
+                    package_ref,
+                    locator,
+                    drop,
+                    function,
+                    has_callables,
+                    has_effects,
+                    is_unconditional,
+                    steps,
+                    budget,
+                    &mut checked_unconditional,
+                    &mut cleanup_scratch_package,
+                    &mut local_session,
+                )?;
+            }
+            Ok::<(), String>(())
+        })?;
+    } else {
+        let mut checked_unconditional = std::collections::BTreeSet::new();
+        let mut cleanup_scratch_package = None;
+        for (function, has_callables, has_effects, is_unconditional) in classified {
+            check_classified_primary_function(
                 &context,
-                package,
+                &package,
                 locator,
                 drop,
                 function,
-                has_callables || has_effects,
+                has_callables,
+                has_effects,
+                is_unconditional,
+                steps,
                 budget,
-            )?;
-            continue;
-        }
-
-        if is_unconditional {
-            if checked_unconditional.contains(&function.declaration) {
-                continue;
-            }
-            let mut fn_steps = steps;
-            match crate::cleanup::prepare_checked_source_with_scratch(
-                &context,
-                iir::InstanceKey {
-                    declaration: function.declaration,
-                    arguments: vec![].into(),
-                },
-                &mut fn_steps,
-                budget,
+                &mut checked_unconditional,
                 &mut cleanup_scratch_package,
                 &mut instantiation_session,
-            ) {
-                Ok(executable) => {
-                    executable.graph.validate(&mut fn_steps)?;
-                    for sched in &executable.schedule.functions {
-                        if sched.context.is_empty() && sched.instance.arguments.is_empty() {
-                            checked_unconditional.insert(sched.instance.declaration);
-                        }
-                    }
-                }
-                Err(err) if err.contains("IIR non-direct effects require control ABI lowering") => {
-                    check_nir_function_directly(
-                        &context,
-                        package,
-                        locator,
-                        drop,
-                        function,
-                        has_callables || has_effects,
-                        budget,
-                    )?;
-                }
-                Err(err) => {
-                    return Err(
-                        crate::diagnostic_render::emit_and_format_verification_error(
-                            Some("resource verification failed"),
-                            &err,
-                            &package.expansion_sources,
-                            locator,
-                            None,
-                            None,
-                        ),
-                    );
-                }
-            }
-        } else {
-            check_borrowed_or_higher_order_function(
-                &context,
-                package,
-                locator,
-                drop,
-                function,
-                has_callables || has_effects,
-                budget,
             )?;
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_classified_primary_function<'a>(
+    context: &'a crate::resources::ProtocolContext,
+    package: &nir::program::Package,
+    locator: Option<&elaboration::program::CallSourceLocator>,
+    drop: nir::DeclarationId,
+    function: &nir::program::Function,
+    has_callables: bool,
+    has_effects: bool,
+    is_unconditional: bool,
+    steps: usize,
+    budget: elaboration::ptc::Budget,
+    checked_unconditional: &mut std::collections::BTreeSet<nir::DeclarationId>,
+    cleanup_scratch_package: &mut Option<nir::program::Package>,
+    instantiation_session: &mut elaboration::materialization::InstantiationSession<'a>,
+) -> Result<(), String> {
+    if function.is_unsafe {
+        return check_nir_function_directly(
+            context,
+            package,
+            locator,
+            drop,
+            function,
+            has_callables || has_effects,
+            budget,
+        );
+    }
+
+    if is_unconditional {
+        if checked_unconditional.contains(&function.declaration) {
+            return Ok(());
+        }
+        let mut fn_steps = steps;
+        match crate::cleanup::prepare_checked_source_with_scratch(
+            context,
+            iir::InstanceKey {
+                declaration: function.declaration,
+                arguments: vec![].into(),
+            },
+            &mut fn_steps,
+            budget,
+            cleanup_scratch_package,
+            instantiation_session,
+        ) {
+            Ok(executable) => {
+                executable.graph.validate(&mut fn_steps)?;
+                for sched in &executable.schedule.functions {
+                    if sched.context.is_empty() && sched.instance.arguments.is_empty() {
+                        checked_unconditional.insert(sched.instance.declaration);
+                    }
+                }
+            }
+            Err(err) if err.contains("IIR non-direct effects require control ABI lowering") => {
+                check_nir_function_directly(
+                    context,
+                    package,
+                    locator,
+                    drop,
+                    function,
+                    has_callables || has_effects,
+                    budget,
+                )?;
+            }
+            Err(err) => {
+                return Err(
+                    crate::diagnostic_render::emit_and_format_verification_error(
+                        Some("resource verification failed"),
+                        &err,
+                        &package.expansion_sources,
+                        locator,
+                        None,
+                        None,
+                    ),
+                );
+            }
+        }
+    } else {
+        check_borrowed_or_higher_order_function(
+            context,
+            package,
+            locator,
+            drop,
+            function,
+            has_callables || has_effects,
+            budget,
+        )?;
     }
     Ok(())
 }

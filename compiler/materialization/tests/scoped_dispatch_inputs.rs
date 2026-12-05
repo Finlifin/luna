@@ -95,7 +95,8 @@ fn fixture(domain: Term, argument: Term) -> n::Package {
                 kind: n::ExprKind::Literal(n::Literal::Bool(true)),
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }
@@ -235,7 +236,9 @@ fn private_vm_installs_scope_before_dispatch_admission() {
     use comptime_interpretor::{Budget as VmBudget, ErrorKind, Interpreter, Value};
     let scope = [(id(80), boolean())];
     let mut package = fixture(boolean(), value(80));
-    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default()).unwrap();
+    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default())
+        .unwrap()
+        .into();
     for closed in [
         Interpreter::new(&package, VmBudget::default()),
         Interpreter::for_comptime(&package, VmBudget::default()),
@@ -273,7 +276,9 @@ fn private_vm_rejects_foreign_scope_and_recovers_after_failure() {
     use comptime_interpretor::{Budget as VmBudget, ErrorKind, Interpreter};
     let scope = [(id(80), boolean())];
     let mut package = fixture(boolean(), value(80));
-    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default()).unwrap();
+    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default())
+        .unwrap()
+        .into();
     for scope in [
         vec![],
         vec![(id(81), boolean())],
@@ -319,7 +324,9 @@ fn sharing_private_code_does_not_publish_scoped_source_indexes() {
     use comptime_interpretor::{Budget as VmBudget, CodeSession, ErrorKind, Interpreter, Value};
     let scope = [(id(80), boolean())];
     let mut package = fixture(boolean(), value(80));
-    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default()).unwrap();
+    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default())
+        .unwrap()
+        .into();
     let package = std::sync::Arc::new(package);
     let mut session = CodeSession::new(package.clone());
     let mut vm = Interpreter::for_comptime_in_scope_in_budget(
@@ -365,7 +372,9 @@ fn constructor_scope_does_not_make_malformed_dispatch_payloads_valid() {
     use comptime_interpretor::{Budget as VmBudget, ErrorKind, Interpreter};
     let scope = [(id(80), boolean())];
     let mut package = fixture(boolean(), value(80));
-    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default()).unwrap();
+    package.dispatch_instances = prepare(&package, &scope, &mut Budget::default())
+        .unwrap()
+        .into();
     let instance = &mut package.dispatch_instances[0];
     // Preserve the selected implementation's substitution relationship while
     // supplying the wrong ordinary value domain. Structural agreement alone
@@ -575,7 +584,8 @@ fn staged_associated_fixture(second_associated_on_body: bool) -> n::Package {
                 ),
                 runtime_deliveries: Default::default(),
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     if second_associated_on_body {
@@ -629,7 +639,9 @@ fn staged_associated_fixture(second_associated_on_body: bool) -> n::Package {
 fn staged_trait_method_retains_associated_type_in_contract_signature() {
     use comptime_interpretor::{Budget as VmBudget, Interpreter};
     let mut package = staged_associated_fixture(false);
-    package.dispatch_instances = dispatch_instances(&package, Budget::default()).unwrap();
+    package.dispatch_instances = dispatch_instances(&package, Budget::default())
+        .unwrap()
+        .into();
     let project = package
         .dispatch_instances
         .iter()
@@ -651,7 +663,9 @@ fn staged_trait_method_retains_associated_type_in_contract_signature() {
 fn staged_trait_method_retains_associated_type_from_implementation_body_signature() {
     use comptime_interpretor::{Budget as VmBudget, Interpreter};
     let mut package = staged_associated_fixture(true);
-    package.dispatch_instances = dispatch_instances(&package, Budget::default()).unwrap();
+    package.dispatch_instances = dispatch_instances(&package, Budget::default())
+        .unwrap()
+        .into();
     let project = package
         .dispatch_instances
         .iter()
@@ -781,7 +795,8 @@ fn staged_callable_with_dependent_and_closed_associated_types_retains_only_close
             },
             body: expr(n::ExprKind::Literal(n::Literal::Bool(true)), boolean()),
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let dispatch = dispatch_instances(&package, Budget::default()).unwrap();

@@ -1064,8 +1064,9 @@ fn root_dispatch_preserves_generic_parents_of_concrete_implementations() {
             .is_err()
         );
         let mut prepared = package.clone();
-        prepared.dispatch_instances =
-            materialize(&package, &[root.clone()], Default::default()).unwrap();
+        prepared.dispatch_instances = materialize(&package, &[root.clone()], Default::default())
+            .unwrap()
+            .into();
         let parent = package
             .traits
             .iter()

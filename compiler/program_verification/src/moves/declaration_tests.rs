@@ -100,7 +100,7 @@ fn fixture() -> Package {
         })
         .collect();
     Package {
-        functions: vec![answer, factory],
+        functions: vec![answer, factory].into(),
         function_parameters,
         ..Default::default()
     }
@@ -205,7 +205,7 @@ fn callable_input_charges_expanded_signature_before_copying() {
         },
     );
     let package = Package {
-        functions: vec![definition],
+        functions: vec![definition].into(),
         ..Default::default()
     };
     let error = validate_callable_input(Some(&package), &callee, &mut 1000, 0)

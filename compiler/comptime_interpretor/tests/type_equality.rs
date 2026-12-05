@@ -84,7 +84,8 @@ fn absence_of_equality_proof_is_not_a_false_boolean() {
                     K::TypeEqual(Box::new(value(p(P::Bool))), Box::new(value(p(P::Bool)))),
                 ),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     for outcome in [
@@ -119,7 +120,8 @@ fn disequality_requires_its_own_proof_and_operands_execute_once_in_order() {
             ),
             function(1, value(p(P::Bool))),
             function(2, value(p(P::Char))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let calls = std::cell::Cell::new(0);
@@ -172,7 +174,8 @@ fn malformed_operands_and_comparison_budgets_fail_without_fabricating_results() 
                     K::TypeEqual(Box::new(value(p(P::Bool))), Box::new(value(p(P::Bool)))),
                 ),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
@@ -229,7 +232,8 @@ fn runtime_direct_calls_prove_residual_clauses_and_recover_after_rejection() {
             runtime(3, TypePredicate::Equal(p(P::Bool), p(P::U8))),
             missing_trait,
             generic,
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();

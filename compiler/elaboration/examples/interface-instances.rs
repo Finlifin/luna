@@ -39,7 +39,8 @@ fn main() {
         &package,
         elaboration::ptc::Budget::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     assert_eq!(package.dispatch_instances.len(), 2);
     assert_ne!(
         package.dispatch_instances[0].interface_instance(),

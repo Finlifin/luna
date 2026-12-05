@@ -764,7 +764,8 @@ mod tests {
                 methods: vec![],
                 associated: vec![],
                 associated_initializers: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let original = package.clone();

@@ -160,7 +160,7 @@ mod tests {
             },
         };
         let package = n::Package {
-            functions: vec![function],
+            functions: vec![function].into(),
             ..Default::default()
         };
         let mut builder = builder(&package);

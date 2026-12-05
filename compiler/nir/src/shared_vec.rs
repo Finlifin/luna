@@ -133,6 +133,13 @@ impl<T: PartialEq> PartialEq<Vec<T>> for SharedVec<T> {
     }
 }
 
+impl<T: PartialEq> PartialEq<SharedVec<T>> for Vec<T> {
+    #[inline]
+    fn eq(&self, other: &SharedVec<T>) -> bool {
+        *self == other.0.items
+    }
+}
+
 impl<T: PartialEq> PartialEq<[T]> for SharedVec<T> {
     #[inline]
     fn eq(&self, other: &[T]) -> bool {

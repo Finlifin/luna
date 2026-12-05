@@ -39,7 +39,8 @@ fn source() -> n::Package {
                 kind: K::Literal(n::Literal::Bool(true)),
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

@@ -1450,7 +1450,7 @@ impl Index {
                 }
             }
             if compatible {
-                candidates.push(id);
+                candidates.push((std::cmp::Reverse(entry.precision), id));
             }
             Ok(())
         };
@@ -1582,10 +1582,11 @@ impl Index {
                 })?;
             }
         }
-        candidates.sort_by_key(|id| (std::cmp::Reverse(self.entries[id].precision), *id));
+        candidates.sort_unstable();
+        let declarations = candidates.into_iter().map(|(_, id)| id).collect();
         Ok(Candidates {
             identity: self.identity,
-            declarations: candidates,
+            declarations,
             revision: self.revision,
             fixed_interface,
         })

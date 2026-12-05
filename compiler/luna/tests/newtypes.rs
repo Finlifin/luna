@@ -6519,7 +6519,7 @@ fn closed_dispatch_checks_dependent_inputs_on_the_selected_default_method() {
         })
         .collect();
     assert_eq!(instances.len(), 2);
-    package.dispatch_instances = instances;
+    package.dispatch_instances = instances.into();
     comptime_interpretor::Interpreter::new(&package, Default::default()).unwrap();
     let type_input = package
         .dispatch_instances
@@ -6675,7 +6675,8 @@ fn interpreter_admission_rejects_forged_nominal_completed_dispatch_payloads() {
             methods: vec![],
             associated: vec![(member, completed)],
             associated_initializers: vec![],
-        }];
+        }]
+        .into();
         comptime_interpretor::Interpreter::new(&package, Default::default()).unwrap();
         for mutation in 0..4 {
             let mut forged = package.clone();

@@ -61,7 +61,8 @@ fn base_package(element: Primitive) -> Package {
                 kind: Kind::Type,
                 ty: primitive(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         functions: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },
@@ -97,7 +98,8 @@ fn base_package(element: Primitive) -> Package {
                 },
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

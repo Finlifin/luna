@@ -773,6 +773,21 @@ impl<'a> InstantiationSession<'a> {
         }
     }
 
+    /// Clone only the already-verified reachable-phase sets into a fresh session
+    /// without incremental IIR state, enabling lock-free parallel checking of
+    /// independent roots against the same immutable `DeclarationSource`.
+    pub fn clone_phase_state(&self) -> Self {
+        Self {
+            source: self.source,
+            phase_checked: self.phase_checked,
+            checked_declarations: self.checked_declarations.clone(),
+            checked_implementations: self.checked_implementations.clone(),
+            checked_runtime_ids: self.checked_runtime_ids.clone(),
+            checked_global_deliveries: self.checked_global_deliveries,
+            incremental: None,
+        }
+    }
+
     fn check_reachable_phase(
         &mut self,
         package: &nir::program::Package,
@@ -1084,7 +1099,7 @@ impl<'a> InstantiationSession<'a> {
                     quote_cursor: package.quote_identity_cursor,
                     inline_effects,
                     active_staged_inlines: BTreeSet::new(),
-                    quote_sources: package.expansion_sources.clone(),
+                    quote_sources: package.expansion_sources.as_slice().to_vec(),
                     retain_templates: false,
                     package,
                     world,
@@ -1415,7 +1430,7 @@ fn build(
         active_staged_inlines: BTreeSet::new(),
         quote_cursor: package.quote_identity_cursor,
         quote_sources: if matches!(roots, Roots::Iir(_)) {
-            package.expansion_sources.clone()
+            package.expansion_sources.as_slice().to_vec()
         } else {
             Vec::new()
         },
@@ -6998,7 +7013,7 @@ mod higher_order_nf_tests {
             runtime_deliveries: Default::default(),
         };
         let package = n::Package {
-            functions: vec![helper_fn, nf_fn, root_fn],
+            functions: vec![helper_fn, nf_fn, root_fn].into(),
             normal_forms: vec![nf_head].into(),
             ..Default::default()
         };
@@ -7150,7 +7165,7 @@ mod higher_order_nf_tests {
         };
         let package = n::Package {
             structs: vec![struct_def].into(),
-            functions: vec![helper_fn, root_fn],
+            functions: vec![helper_fn, root_fn].into(),
             statics: vec![static_def].into(),
             ..Default::default()
         };

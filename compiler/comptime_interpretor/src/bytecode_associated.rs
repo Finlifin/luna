@@ -745,7 +745,7 @@ fn selected_associated_body_observes_its_domain_once_before_execution() {
     };
     let callable = function.callable_type();
     let package = Package {
-        functions: vec![function],
+        functions: vec![function].into(),
         ..Default::default()
     };
     let projection = Term::AssociatedType {

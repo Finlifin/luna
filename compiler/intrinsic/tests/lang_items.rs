@@ -393,7 +393,7 @@ fn a_function_named_tuple_does_not_supply_a_pure_normal_form_head() {
         runtime_deliveries: Default::default(),
     };
     let mut package = Package {
-        functions: vec![function],
+        functions: vec![function].into(),
         ..Default::default()
     };
     let mut items = LangItems::new();
@@ -428,7 +428,8 @@ fn a_function_named_tuple_does_not_supply_a_pure_normal_form_head() {
         .bind_source_normal_form_heads(&package, &[(LangItem::Tuple, id)])
         .unwrap();
     let before = items.to_string();
-    package.functions.push(package.functions[0].clone());
+    let dup = package.functions[0].clone();
+    package.functions.push(dup);
     assert!(
         items
             .bind_source_normal_form_heads(&package, &[(LangItem::Tuple, id)])

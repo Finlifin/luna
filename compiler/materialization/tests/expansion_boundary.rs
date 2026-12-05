@@ -223,7 +223,7 @@ fn fixture() -> (n::Package, iir::InstanceKey) {
     };
     (
         n::Package {
-            functions: vec![function],
+            functions: vec![function].into(),
             ..Default::default()
         },
         iir::InstanceKey {

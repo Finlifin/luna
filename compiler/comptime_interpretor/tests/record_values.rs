@@ -61,7 +61,8 @@ fn identity(ty: Term) -> Package {
                 source: SourceRange { start: 1, end: 2 },
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

@@ -138,7 +138,8 @@ fn package(reads: usize, mode: &str, query: Option<ObjectQueryKind>, reference: 
                 },
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     if reference {

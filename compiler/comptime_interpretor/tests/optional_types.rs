@@ -57,7 +57,8 @@ fn optional_types_are_comptime_values_without_an_enum_world() {
         functions: vec![
             function(0, value(nested.clone())),
             function(1, value(malformed)),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     assert!(package.enums.is_empty());
@@ -80,7 +81,7 @@ fn optional_types_are_comptime_values_without_an_enum_world() {
 fn optional_type_admission_meters_payloads_and_recovers_with_sufficient_budget() {
     let nested = (0..20).fold(p(P::Bool), |inner, _| Term::Optional(Box::new(inner)));
     let package = Package {
-        functions: vec![function(0, value(nested.clone()))],
+        functions: vec![function(0, value(nested.clone()))].into(),
         ..Default::default()
     };
     let mut low = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -124,7 +125,8 @@ fn optional_construction_evaluates_operand_once_and_preserves_nested_opaque_iden
         functions: vec![
             function(0, optional_type(optional_type(call))),
             function(1, value(opaque.clone())),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut interpreter = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -157,7 +159,8 @@ fn optional_construction_rejects_invalid_operands_and_recovers() {
             functions: vec![
                 function(0, invalid),
                 function(1, optional_type(value(p(P::Char)))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut interpreter = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -187,7 +190,7 @@ fn optional_constructor_specializes_without_mutating_template_and_is_metered() {
     assert_ne!(template, body);
     assert!(body.to_string().contains("(optional-type-value"));
     let package = Package {
-        functions: vec![function(0, body)],
+        functions: vec![function(0, body)].into(),
         ..Default::default()
     };
     let mut low = Interpreter::for_comptime(&package, Budget::default()).unwrap();

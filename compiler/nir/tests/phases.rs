@@ -78,7 +78,7 @@ fn normal_form_values_require_matching_metadata_and_comptime_storage() {
     f.body.ty = ty;
     f.body.kind = K::Function(head.declaration);
     let package = Package {
-        functions: vec![f],
+        functions: vec![f].into(),
         normal_forms: vec![head].into(),
         ..Default::default()
     };
@@ -157,7 +157,7 @@ fn comptime_integer_conversion_checks_phase_and_both_domains() {
         })),
     };
     let package = Package {
-        functions: vec![f],
+        functions: vec![f].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -230,7 +230,7 @@ fn text_queries_validate_packet_domains_in_both_phases() {
                 },
             };
             let package = Package {
-                functions: vec![f],
+                functions: vec![f].into(),
                 ..Default::default()
             };
             nir::phases::validate(&package).unwrap();
@@ -307,7 +307,7 @@ fn generic_integer_operations_defer_only_owned_matching_domains() {
             })),
         };
         Package {
-            functions: vec![target],
+            functions: vec![target].into(),
             ..Default::default()
         }
     };
@@ -361,12 +361,12 @@ fn default_expressions_only_read_available_parameter_bindings() {
         let package = |target: Function| {
             if quote {
                 Package {
-                    quote_templates: vec![target],
+                    quote_templates: vec![target].into(),
                     ..Default::default()
                 }
             } else {
                 Package {
-                    functions: vec![target],
+                    functions: vec![target].into(),
                     ..Default::default()
                 }
             }
@@ -439,7 +439,7 @@ fn default_closure_captures_require_explicit_available_bindings() {
         },
     )];
     let mut package = Package {
-        functions: vec![target],
+        functions: vec![target].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -471,7 +471,7 @@ fn call_plans_reject_duplicate_missing_and_misordered_slots() {
     let mut root = function(93, Phase::Runtime, &[]);
     root.body = valid.clone();
     let mut package = Package {
-        functions: vec![target, root],
+        functions: vec![target, root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -579,7 +579,7 @@ fn closure_frames_reject_ambiguous_bindings_and_environment_arity() {
         *result = Box::new(body.ty.clone());
         root.body = body.clone();
         let mut package = Package {
-            functions: vec![root],
+            functions: vec![root].into(),
             ..Default::default()
         };
         nir::phases::validate(&package).unwrap();
@@ -629,7 +629,7 @@ fn staged_argument_phase_follows_parameter_slot_not_source_order() {
         vec![(1, call(&compute, vec![])), (0, call(&runtime, vec![]))],
     );
     let mut package = Package {
-        functions: vec![compute.clone(), runtime.clone(), target.clone(), root],
+        functions: vec![compute.clone(), runtime.clone(), target.clone(), root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -671,7 +671,7 @@ fn staged_context_propagates_through_blocks_and_nested_calls() {
     });
     root.body = call(&target, vec![(0, nested)]);
     let mut package = Package {
-        functions: vec![compute, combine, target.clone(), root],
+        functions: vec![compute, combine, target.clone(), root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -691,7 +691,7 @@ fn defaults_are_checked_in_their_parameter_phase_without_a_call_site() {
     let mut target = function(3, Phase::Runtime, &[Sort::ComptimeValue, Sort::Runtime]);
     target.defaults = vec![(0, call(&compute, vec![])), (1, call(&runtime, vec![]))];
     let mut package = Package {
-        functions: vec![compute.clone(), runtime.clone(), target],
+        functions: vec![compute.clone(), runtime.clone(), target].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -759,7 +759,7 @@ fn nominal_callback_storage_preserves_ordinary_input_frames() {
     };
     let mut package = Package {
         structs: vec![definition].into(),
-        functions: vec![root],
+        functions: vec![root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -821,7 +821,7 @@ fn recursive_runtime_callback_storage_terminates_across_function_frames() {
     parameters[0].ty = node;
     let mut package = Package {
         structs: vec![definition].into(),
-        functions: vec![root],
+        functions: vec![root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -875,7 +875,7 @@ fn immutable_type_observations_do_not_authorize_runtime_type_storage() {
         Box::new(type_value.clone()),
     ));
     let mut package = Package {
-        functions: vec![root],
+        functions: vec![root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -898,7 +898,7 @@ fn retained_quote_templates_are_checked_without_becoming_runtime_entries() {
     let mut outer = function(71, Phase::Runtime, &[]);
     outer.body = call(&inner, vec![]);
     let mut package = Package {
-        quote_templates: vec![inner.clone(), outer.clone()],
+        quote_templates: vec![inner.clone(), outer.clone()].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -935,7 +935,7 @@ fn ordinary_function_frames_reject_inconsistent_bindings_and_defaults() {
             .defaults
             .push((1, flag(K::Literal(Literal::Bool(true)))));
         let mut package = Package {
-            functions: vec![original.clone()],
+            functions: vec![original.clone()].into(),
             ..Default::default()
         };
         nir::phases::validate(&package).unwrap();
@@ -970,7 +970,7 @@ fn retained_quote_templates_validate_parameter_frame_identity() {
         .defaults
         .push((1, flag(K::Literal(Literal::Bool(true)))));
     let mut package = Package {
-        quote_templates: vec![template.clone()],
+        quote_templates: vec![template.clone()].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1020,7 +1020,7 @@ fn retained_quote_contract_bindings_cannot_alias_inputs_or_each_other() {
             binding: frozen,
         });
     let mut package = Package {
-        quote_templates: vec![template.clone()],
+        quote_templates: vec![template.clone()].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1056,7 +1056,7 @@ fn retained_quote_contract_bindings_cannot_alias_inputs_or_each_other() {
 fn retained_quote_templates_reject_identity_collisions_and_wrong_phase() {
     let template = function(73, Phase::Runtime, &[]);
     let mut package = Package {
-        quote_templates: vec![template.clone()],
+        quote_templates: vec![template.clone()].into(),
         ..Default::default()
     };
     package.functions.push(template.clone());
@@ -1110,7 +1110,7 @@ fn retained_quote_templates_do_not_hide_invalid_runtime_storage() {
         kind: K::TypeValue(Term::Primitive(Primitive::Bool)),
     };
     let package = Package {
-        quote_templates: vec![template],
+        quote_templates: vec![template].into(),
         ..Default::default()
     };
     assert!(nir::phases::validate(&package).is_err());
@@ -1176,7 +1176,7 @@ fn nested_preparation_stages_the_whole_producer_but_not_runtime_siblings() {
         ))),
     });
     let mut package = Package {
-        functions: vec![compute, runtime.clone(), target, root],
+        functions: vec![compute, runtime.clone(), target, root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1236,7 +1236,7 @@ fn diverging_preparation_checks_patterns_without_requiring_tuple_layouts() {
         },
     };
     let mut package = Package {
-        functions: vec![target, root],
+        functions: vec![target, root].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1288,7 +1288,7 @@ fn nominal_contextual_match_patterns_cannot_hide_invalid_function_references() {
         },
     };
     let package = Package {
-        functions: vec![root],
+        functions: vec![root].into(),
         ..Default::default()
     };
     assert!(
@@ -1333,7 +1333,7 @@ fn alias_body_cannot_hide_missing_function_references_or_runtime_execution() {
             capabilities: vec![],
         }]
         .into(),
-        functions: vec![entry],
+        functions: vec![entry].into(),
         ..Default::default()
     };
     assert!(nir::phases::validate(&package).is_ok());
@@ -1389,7 +1389,7 @@ fn captured_comptime_value_nodes_cannot_encode_types_or_runtime_slots() {
             parameters: vec![],
             result: Box::new(domain),
         };
-        package.functions = vec![owner.clone()];
+        package.functions = vec![owner.clone()].into();
         assert!(nir::phases::validate(&package).is_err(), "{}", owner.body);
     }
     owner.body = flag(K::ComptimeValue(Term::Bool(true)));
@@ -1397,7 +1397,7 @@ fn captured_comptime_value_nodes_cannot_encode_types_or_runtime_slots() {
         parameters: vec![],
         result: Box::new(owner.body.ty.clone()),
     };
-    package.functions = vec![owner];
+    package.functions = vec![owner].into();
     nir::phases::validate(&package).unwrap();
 }
 
@@ -1414,7 +1414,7 @@ fn unresolved_pattern_code_evidence_never_enters_executable_packages() {
             }],
         });
         let package = Package {
-            functions: vec![root],
+            functions: vec![root].into(),
             ..Default::default()
         };
         let error = nir::phases::validate(&package).unwrap_err();
@@ -1438,7 +1438,7 @@ fn computation_result_storage_retains_its_execution_phase() {
             result: Box::new(Term::Primitive(result)),
         };
         let package = Package {
-            functions: vec![root],
+            functions: vec![root].into(),
             ..Default::default()
         };
         let checked = nir::phases::validate(&package);
@@ -1532,7 +1532,7 @@ fn unsafe_callable_calls_are_checked_against_lexical_scope_and_target_identity()
     let mut caller = function(902, Phase::Runtime, &[]);
     caller.body = call(&target, vec![]);
     let package = |caller| Package {
-        functions: vec![caller, target.clone()],
+        functions: vec![caller, target.clone()].into(),
         ..Default::default()
     };
     let error = nir::phases::validate(&package(caller.clone())).unwrap_err();
@@ -1581,7 +1581,7 @@ fn an_unsafe_sibling_cannot_authorize_a_pattern_guard() {
         });
         let separate = nir::call_safety::validate(&caller, &mut 1000);
         let package = Package {
-            functions: vec![caller, target.clone()],
+            functions: vec![caller, target.clone()].into(),
             ..Default::default()
         };
         let checked = nir::phases::validate(&package);
@@ -1619,7 +1619,7 @@ fn declaration_responsibility_survives_specialization_without_wrapping_its_teles
         assert_eq!(value_type.callable_signature(), &original.signature);
         assert!(specialized.to_string().contains("(unsafe true)"));
         nir::phases::validate(&Package {
-            functions: vec![specialized],
+            functions: vec![specialized].into(),
             ..Default::default()
         })
         .unwrap();
@@ -1675,7 +1675,7 @@ fn struct_reflection_is_not_a_runtime_operation_even_with_a_runtime_result_annot
             },
         };
         let mut package = Package {
-            functions: vec![f],
+            functions: vec![f].into(),
             ..Default::default()
         };
         let error = nir::phases::validate(&package).unwrap_err();
@@ -1703,7 +1703,7 @@ fn dynamic_comptime_instances_preserve_phase_and_responsibility() {
     };
     caller.body = expression;
     let mut package = Package {
-        functions: vec![caller, target],
+        functions: vec![caller, target].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1742,7 +1742,7 @@ fn integer_representation_checks_domains_without_resolving_target_width() {
                 })),
             };
             let package = Package {
-                functions: vec![f],
+                functions: vec![f].into(),
                 ..Default::default()
             };
             nir::phases::validate(&package).unwrap();
@@ -1783,7 +1783,7 @@ fn value_reference_transport_preserves_phase_and_receiver_identity() {
     };
     arguments[0].passing = ArgumentPassing::ComptimeReference;
     let package = Package {
-        functions: vec![caller.clone(), target.clone()],
+        functions: vec![caller.clone(), target.clone()].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1841,7 +1841,7 @@ fn optional_storage_checks_payload_phase_at_every_layer() {
             };
             parameters[0].ty = ty.clone();
             let package = Package {
-                functions: vec![f],
+                functions: vec![f].into(),
                 ..Default::default()
             };
             assert!(nir::phases::validate(&package).is_err());
@@ -1867,7 +1867,7 @@ fn staged_value_phase_validation_keeps_frozen_and_invocation_scopes_distinct() {
     let mut f = function(100, Phase::Runtime, &[Sort::ComptimeValue]);
     f.body = flag(K::StagedValue(slot.clone()));
     let mut package = Package {
-        functions: vec![f],
+        functions: vec![f].into(),
         ..Package::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -1952,7 +1952,7 @@ fn storage_queries_preserve_errors_independently_of_remaining_budget() {
 #[test]
 fn phase_storage_rejects_undeclared_expression_frames_and_recovers() {
     let mut package = Package {
-        functions: vec![function(1, Phase::Runtime, &[])],
+        functions: vec![function(1, Phase::Runtime, &[])].into(),
         ..Default::default()
     };
     package.functions[0].body.ty = Term::Bound {
@@ -1992,7 +1992,7 @@ fn runtime_default_analysis_distinguishes_resource_limits_and_invalid_scope() {
     };
     arguments[0].is_default = true;
     let mut package = Package {
-        functions: vec![target, caller],
+        functions: vec![target, caller].into(),
         ..Default::default()
     };
     let inspection = nir::phases::Inspection::new(&package);
@@ -2083,7 +2083,7 @@ fn associated_contract_inputs_are_bounded_before_copying_even_when_unused() {
         subject: Term::Primitive(Primitive::Bool),
     });
     let mut package = Package {
-        functions: vec![root],
+        functions: vec![root].into(),
         traits: vec![nir::program::Trait {
             declaration,
             self_parameter: DeclarationId {
@@ -2358,7 +2358,7 @@ fn alias_guard_uses_admitted_dependencies_inside_callable_instances() {
         },
     };
     let mut package = Package {
-        functions: vec![entry],
+        functions: vec![entry].into(),
         alias_contracts: vec![nir::type_aliases::Contract {
             declaration: id(20),
             parameters: vec![id(21), id(22)],
@@ -2461,7 +2461,7 @@ fn const_address_and_runtime_deliveries_validate_phase_and_captures() {
     };
     rt_fn.runtime_deliveries.insert(rt_id, const_expr.clone());
     let mut package = Package {
-        functions: vec![rt_fn],
+        functions: vec![rt_fn].into(),
         ..Default::default()
     };
     package
@@ -2536,7 +2536,7 @@ fn lexical_type_input_scopes_enforce_phase_distinctness_and_result_scope() {
     };
     entry.body = scope(vec![binder], Term::Primitive(Primitive::Bool));
     let mut package = Package {
-        functions: vec![entry],
+        functions: vec![entry].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();

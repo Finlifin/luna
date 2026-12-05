@@ -76,7 +76,8 @@ fn main() {
                         kind: K::Literal(nir::program::Literal::Bool(true)),
                     },
                     runtime_deliveries: Default::default(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             };
             let mut caller = package.functions[0].clone();

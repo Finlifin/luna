@@ -2236,7 +2236,8 @@ mod verified_drop_cache_tests {
                     kind: ExprKind::Unit,
                 },
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         package.structs[0]
@@ -2460,7 +2461,8 @@ mod verified_drop_cache_tests {
                     },
                 },
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut index = crate::implementation::Index::default();

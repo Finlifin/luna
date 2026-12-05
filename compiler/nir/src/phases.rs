@@ -2868,7 +2868,7 @@ mod higher_order_nf_tests {
             runtime_deliveries: Default::default(),
         };
         let package = Package {
-            functions: vec![helper_fn, nf_function, caller],
+            functions: vec![helper_fn, nf_function, caller].into(),
             normal_forms: vec![nf_head.clone()].into(),
             ..Default::default()
         };
@@ -2965,7 +2965,8 @@ mod higher_order_nf_tests {
                         },
                     },
                     runtime_deliveries: Default::default(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             }
         };

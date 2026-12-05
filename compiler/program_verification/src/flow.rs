@@ -8761,7 +8761,8 @@ mod memory_summary_cache_tests {
                     ..unit()
                 },
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let callee = Expr {
@@ -8876,7 +8877,8 @@ mod memory_summary_cache_tests {
                     ..unit()
                 },
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let callee = Expr {
@@ -9021,7 +9023,8 @@ mod memory_summary_cache_tests {
                     },
                     runtime_deliveries: Default::default(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut limits = Limits::default();
@@ -10340,7 +10343,7 @@ mod incremental_and_parallel_tests {
             nir::program::SafetyLevel::Verified,
         );
         let pkg = Package {
-            functions: vec![upstream, downstream_ok],
+            functions: vec![upstream, downstream_ok].into(),
             safety_contracts,
             ..Default::default()
         };
@@ -10485,7 +10488,7 @@ mod incremental_and_parallel_tests {
             local: 1,
         };
         let safe_pkg = Package {
-            functions: vec![u8_add_fn(1, 1, 255, 10)],
+            functions: vec![u8_add_fn(1, 1, 255, 10)].into(),
             ..Default::default()
         };
         validate_machine_operations(&safe_pkg).unwrap();
@@ -10607,7 +10610,7 @@ mod incremental_and_parallel_tests {
         assert_eq!(sites_a, sites_b);
 
         let mut pkg = Package {
-            functions: vec![cloned_function],
+            functions: vec![cloned_function].into(),
             ..Default::default()
         };
         let elision = crate::optimization::elide_proven_checks(&mut pkg, &mut Limits::default());
@@ -10720,7 +10723,7 @@ mod incremental_and_parallel_tests {
         safety_contracts.levels.insert(decl, SafetyLevel::Verified);
         safety_contracts.decreases.insert(decl, vec![n_expr()]);
         let pkg = Package {
-            functions: vec![func],
+            functions: vec![func].into(),
             safety_contracts,
             ..Default::default()
         };

@@ -55,7 +55,7 @@ fn residual_keys_preserve_identity_but_do_not_reapply_substitutions() {
         cleanup_accesses: vec![],
     };
     let package = Package {
-        functions: vec![source],
+        functions: vec![source].into(),
         runtime_instances: vec![residual],
         ..Default::default()
     };
@@ -80,7 +80,7 @@ fn malformed_residual_never_falls_back_to_a_valid_source_body() {
     };
     for mutation in 0..7 {
         let mut package = Package {
-            functions: vec![function()],
+            functions: vec![function()].into(),
             runtime_instances: vec![instance.clone()],
             ..Default::default()
         };
@@ -111,7 +111,7 @@ fn malformed_residual_never_falls_back_to_a_valid_source_body() {
 #[test]
 fn source_fallback_rejects_ambiguous_declarations_and_wrong_argument_counts() {
     let mut package = Package {
-        functions: vec![function()],
+        functions: vec![function()].into(),
         ..Default::default()
     };
     assert!(package.runtime_body(id(1), &[Term::Bool(true)]).is_none());

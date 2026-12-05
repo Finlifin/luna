@@ -310,7 +310,8 @@ mod tests {
             functions: vec![
                 function(0, FunctionPhase::Runtime, false),
                 function(1, FunctionPhase::Comptime, true),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         for compiled in [false, true] {

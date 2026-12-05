@@ -229,7 +229,8 @@ fn identity_package() -> Package {
                 kind: K::Local(local),
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

@@ -50,7 +50,7 @@ fn run(package: &Package, fuel: &mut usize) -> Result<BTreeSet<crate::Declaratio
 #[test]
 fn package_and_detached_checks_share_only_declarations_and_one_allowance() {
     let package = Package {
-        functions: vec![function(1, Phase::Comptime), function(2, Phase::Runtime)],
+        functions: vec![function(1, Phase::Comptime), function(2, Phase::Runtime)].into(),
         ..Default::default()
     };
     let mut fuel = 10_000;
@@ -110,7 +110,7 @@ fn package_and_detached_checks_share_only_declarations_and_one_allowance() {
 #[test]
 fn detached_inspection_shares_fuel_and_preserves_failure_categories() {
     let package = Package {
-        functions: vec![function(1, Phase::Comptime)],
+        functions: vec![function(1, Phase::Comptime)].into(),
         ..Default::default()
     };
     let body = Expr {
@@ -184,7 +184,7 @@ fn opaque_metadata_consumes_the_phase_declaration_allowance() {
 #[test]
 fn callable_preparation_cannot_allocate_a_frame_without_inspection_fuel() {
     let package = Package {
-        functions: vec![function(1, Phase::Comptime)],
+        functions: vec![function(1, Phase::Comptime)].into(),
         ..Default::default()
     };
     let error = run(&package, &mut 1).unwrap_err();
@@ -197,7 +197,7 @@ fn callable_preparation_cannot_allocate_a_frame_without_inspection_fuel() {
 fn storage_and_call_safety_consume_the_same_inspection_allowance() {
     for phase in [Phase::Runtime, Phase::Comptime] {
         let package = Package {
-            functions: vec![function(1, phase)],
+            functions: vec![function(1, phase)].into(),
             ..Default::default()
         };
         let mut fuel = 1000;
@@ -241,7 +241,7 @@ fn captured_values_do_not_receive_a_fresh_allowance_per_expression() {
         result: Some(Box::new(flag())),
     };
     let mut package = Package {
-        functions: vec![callable],
+        functions: vec![callable].into(),
         ..Default::default()
     };
     let error = validate(&package).unwrap_err();
@@ -273,7 +273,7 @@ fn contract_shape_uses_phase_fuel_instead_of_reporting_an_invalid_predicate() {
         ..flag()
     }];
     let package = Package {
-        functions: vec![callable],
+        functions: vec![callable].into(),
         ..Default::default()
     };
     let error = run(&package, &mut 20).unwrap_err();
@@ -310,7 +310,7 @@ fn broad_expression_and_pattern_work_share_phase_inspection_fuel() {
     for function in [tuple, matching] {
         let source = function.body.source;
         let package = Package {
-            functions: vec![function],
+            functions: vec![function].into(),
             ..Default::default()
         };
         let original = package.to_string();
@@ -336,7 +336,7 @@ fn narrow_expression_chains_cannot_bypass_worklist_charges() {
     }
     callable.body.source = SourceRange { start: 1, end: 2 };
     let package = Package {
-        functions: vec![callable],
+        functions: vec![callable].into(),
         ..Default::default()
     };
     let mut fuel = 10;
@@ -386,7 +386,7 @@ fn a_definition_region_borrows_its_frame_without_publishing_the_owner() {
             .is_none()
     );
     let package = Package {
-        functions: vec![owner],
+        functions: vec![owner].into(),
         ..Default::default()
     };
     let duplicate =
@@ -414,7 +414,7 @@ fn package_phase_errors_report_declaration_sources_and_sexpr_display() {
     };
     let delivery_source = SourceRange { start: 42, end: 58 };
     let mut package = Package {
-        functions: vec![f],
+        functions: vec![f].into(),
         runtime_domains: BTreeMap::from([(runtime_id, Term::Primitive(Primitive::Bool))]),
         global_runtime_deliveries: BTreeMap::from([(
             runtime_id,
@@ -519,7 +519,7 @@ fn reachable_phase_check_skips_unrelated_and_already_checked_declarations() {
         functions.push(function(local, Phase::Comptime));
     }
     let package = Package {
-        functions,
+        functions: functions.into(),
         ..Default::default()
     };
 

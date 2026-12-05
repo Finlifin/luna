@@ -182,7 +182,8 @@ fn infer_in_package_validates_specialized_pending_and_payload_intrinsics() {
                 },
                 runtime_deliveries: Default::default(),
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
 

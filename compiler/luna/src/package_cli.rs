@@ -629,7 +629,8 @@ impl Request {
             .find(|package| package.resolution_id == self.primary)
             .ok_or("primary source package is absent")?
             .identity;
-        crate::frontend::check_nir_package(&package, &protocols, primary_identity)
+        let jobs = crate::package_cache::resolve_jobs(self.options.incremental.jobs);
+        crate::frontend::check_nir_package_owned(package, &protocols, primary_identity, jobs)
     }
 
     fn compile_bound(&self) -> Result<(Artifact, elaboration::program::Protocols), String> {

@@ -93,7 +93,8 @@ fn package() -> Package {
                     })],
                 },
             },
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

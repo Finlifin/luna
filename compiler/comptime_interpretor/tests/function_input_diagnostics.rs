@@ -56,7 +56,8 @@ fn world() -> Package {
                 kind: ExprKind::Literal(Literal::Bool(true)),
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

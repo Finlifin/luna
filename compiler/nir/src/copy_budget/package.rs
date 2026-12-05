@@ -311,7 +311,7 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
         open_function_identities: open_function_identities.clone(),
         normal_forms: normal_forms.clone(),
         normal_form_results: normal_form_results.clone(),
-        dispatch_instances: vec![],
+        dispatch_instances: Default::default(),
         observed_associated_types: observed_associated_types.clone(),
         traits: traits.clone(),
         implementations: implementations.clone(),

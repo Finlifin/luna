@@ -71,7 +71,8 @@ fn nested_optional_values_preserve_three_distinct_states_without_enum_declaratio
                 2,
                 present(present(expr(boolean(), K::Literal(Literal::Bool(true))))),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     assert!(package.enums.is_empty());
@@ -128,7 +129,8 @@ fn optional_injection_invokes_payload_once_and_host_admission_rejects_forged_val
         functions: vec![
             function(0, present(call)),
             function(1, expr(boolean(), K::Literal(Literal::Bool(true)))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -192,7 +194,8 @@ fn invalid_optional_construction_rejects_before_evaluating_payload() {
             ),
             function(1, expr(boolean(), K::Literal(Literal::Bool(true)))),
             function(2, expr(boolean(), K::OptionalAbsent)),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -305,7 +308,8 @@ fn frozen_optional_decode_rejects_wrong_layer_and_payload_then_recovers() {
                 expr(optional(ty.clone()), K::ComptimeValue(valid.clone())),
             ),
             function(2, expr(ty.clone(), K::ComptimeValue(valid))),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -446,7 +450,8 @@ fn optional_pattern_guard_failure_rolls_back_bindings_before_next_alternative() 
                     ],
                 },
             ),
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();

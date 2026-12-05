@@ -109,7 +109,7 @@ fn world(mut functions: Vec<Function>, arity: usize) -> Package {
         runtime_deliveries: Default::default(),
     });
     Package {
-        functions,
+        functions: functions.into(),
         normal_forms: vec![Head {
             declaration: id(100),
             role: Role::Opaque,

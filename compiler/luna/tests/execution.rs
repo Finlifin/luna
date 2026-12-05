@@ -12076,7 +12076,8 @@ fn parameterized_interface_package() -> Package {
         &package,
         elaboration::ptc::Budget::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     package
 }
 
@@ -12268,7 +12269,8 @@ fn parameterized_interface_nir_parent_requirements_keep_their_arguments() {
         &package,
         elaboration::ptc::Budget::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let mut interpreter = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         interpreter
@@ -24705,7 +24707,8 @@ fn associated_function_values_call_defaults_overrides_and_inherited_origins() {
             ));
             package.dispatch_instances =
                 elaboration::materialization::dispatch_instances(&package, Default::default())
-                    .unwrap();
+                    .unwrap()
+                    .into();
             let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
             assert_eq!(
                 vm.invoke(id(&package, "run"), vec![]).unwrap(),
@@ -26147,7 +26150,9 @@ fn abstract_associated_values_execute_from_selected_reference_dispatch() {
         "../../../development/examples/associated-values.fl"
     ));
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     assert!(
         package
             .dispatch_instances
@@ -26232,7 +26237,9 @@ fn abstract_associated_values_reject_duplicate_and_executable_dispatch_payloads(
         .is_err()
     );
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     for mutation in 0..3 {
         let mut damaged = package.clone();
         let instance = damaged
@@ -26658,7 +26665,9 @@ fn associated_type_predicate_reference_rejection_uses_selected_operands_and_reco
             nir::Primitive::Bool
         }));
         package.dispatch_instances =
-            elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+            elaboration::materialization::dispatch_instances(&package, Default::default())
+                .unwrap()
+                .into();
         let calls = std::cell::Cell::new(0);
         let solver = |predicate: &nir::program::TypePredicate| {
             calls.set(calls.get() + 1);
@@ -26739,7 +26748,9 @@ fn associated_nominal_reference_construction_evaluates_inputs_once() {
         "struct Box where X {value:X} trait Source {assoc Item:.Type'builtin=bool;} impl Source for bool {} fn mark()->bool {true} fn wrap(value:T.as(Source).Item)->Box<T.as(Source).Item> where T :- Source {Box<T.as(Source).Item> {value:value}} fn run()->bool {wrap<bool>(mark()).value}",
     );
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         vm.invoke(id(&package, "run"), vec![]).unwrap(),
@@ -26824,7 +26835,9 @@ fn projected_trait_subjects_execute_runtime_and_reference_methods() {
         Value::Bool(true)
     );
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         vm.invoke(id(&package, "run"), vec![]).unwrap(),
@@ -27024,7 +27037,9 @@ fn projected_associated_values_use_selected_subjects_in_reference_execution() {
         "trait Source {assoc Item:.Type'builtin=bool;} impl Source for bool {} trait Flag {assoc value:bool;} impl Flag for bool {assoc value:bool=true;} fn forward()->bool where T :- Source, U :- Flag, requires U == T.as(Source).Item {T.as(Source).Item.as(Flag).value} fn run()->bool {forward<bool,bool>()}",
     );
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         vm.invoke(id(&package, "run"), vec![]).unwrap(),
@@ -27059,7 +27074,9 @@ fn projected_associated_values_follow_multiple_type_projections() {
             "trait Source {{assoc Item:.Type'builtin;}} impl Source for bool {{assoc Item:.Type'builtin='x''type;}} impl Source for 'x''type {{assoc Item:.Type'builtin=bool;}} trait Flag {{assoc value:bool;}} impl Flag for bool {{assoc value:bool=true;}} impl Flag for 'x''type {{assoc value:bool=false;}} {phase}fn forward()->bool where T :- Source, U :- Source, V :- Flag, requires U == T.as(Source).Item, requires V == U.as(Source).Item {{T.as(Source).Item.as(Source).Item.as(Flag).value}} {finish}"
         ));
         package.dispatch_instances =
-            elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+            elaboration::materialization::dispatch_instances(&package, Default::default())
+                .unwrap()
+                .into();
         let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
         assert_eq!(
             vm.invoke(id(&package, "run"), vec![]).unwrap(),
@@ -27078,7 +27095,9 @@ fn projected_associated_values_keep_complete_interface_instance_identity() {
         "trait Source {assoc Item:.Type'builtin;} impl Source for bool {assoc Item:.Type'builtin=bool;} impl Source for 'x''type {assoc Item:.Type'builtin='x''type;} trait Flag where A {assoc value:bool;} impl Flag<bool> for bool {assoc value:bool=true;} impl Flag<'x''type> for bool {assoc value:bool=false;} fn forward()->bool where T :- Source, U :- Flag<T.as(Source).Item> {U.as(Flag<T.as(Source).Item>).value} fn run()->bool {forward<bool,bool>() and not forward<'x''type,bool>()}",
     );
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         vm.invoke(id(&package, "run"), vec![]).unwrap(),
@@ -27180,7 +27199,8 @@ fn partial_dispatch_cannot_fall_back_to_an_undemanded_concrete_method() {
         &[root],
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     assert_eq!(
         package
             .dispatch_instances
@@ -27250,7 +27270,9 @@ fn associated_callable_values_retain_interface_and_method_type_arguments() {
         "trait Source where A {fn keep(value:T)->T where T {value}} impl Source<bool> for bool {} trait Stored {assoc callback:fn(bool)->bool;} impl Stored for bool {assoc callback:fn(bool)->bool=bool.as(Source<bool>).keep<bool>;} fn call(value:bool)->bool where T :- Stored {T.as(Stored).callback(value)} fn entry()->bool {call<bool>(true)}",
     );
     package.dispatch_instances =
-        elaboration::materialization::dispatch_instances(&package, Default::default()).unwrap();
+        elaboration::materialization::dispatch_instances(&package, Default::default())
+            .unwrap()
+            .into();
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(
         vm.invoke(id(&package, "entry"), vec![]).unwrap(),
@@ -27349,7 +27371,8 @@ fn associated_closure_dispatch_missing_payload_is_rejected_and_recoverable() {
         &[root],
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let complete = package.dispatch_instances.clone();
     for instance in &mut package.dispatch_instances {
         instance.associated.clear();

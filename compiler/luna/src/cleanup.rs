@@ -881,9 +881,13 @@ fn prepare_source_impl<'a>(
             }
         }
         let package: &Package = &*view;
-        let dispatch_catalog = elaboration::materialization::BorrowedCatalog::new(package);
-        let dispatch_source =
-            elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog);
+        let dispatch_catalog;
+        let dispatch_source = if generated_layouts.is_empty() {
+            source
+        } else {
+            dispatch_catalog = elaboration::materialization::BorrowedCatalog::new(package);
+            elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog)
+        };
         let mut verification_session = elaboration::verification::PackageSession::new(package)
             .with_source(dispatch_source)
             .with_dispatch(&graph.dispatch)

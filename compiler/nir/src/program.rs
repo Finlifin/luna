@@ -2578,7 +2578,7 @@ pub struct Package {
     pub runtime_instances: Vec<RuntimeInstance>,
     /// Checked runtime code templates retained for deterministic expansion.
     /// These are not executable functions or runtime function identities.
-    pub quote_templates: Vec<Function>,
+    pub quote_templates: crate::SharedVec<Function>,
     /// Next identity in the shared hygienic-expansion namespace.
     pub quote_identity_cursor: u32,
     /// Next resolver identity after source scanning and committed generation.
@@ -2592,7 +2592,7 @@ pub struct Package {
     pub internal_return_empty_replacements: std::collections::BTreeMap<(u32, u32), DeclarationId>,
     /// Index corresponds to SourceRange::generated(index). Entries retain
     /// both the definition location and the site of each hygienic connection.
-    pub expansion_sources: Vec<ExpansionSource>,
+    pub expansion_sources: crate::SharedVec<ExpansionSource>,
     pub effects: crate::SharedVec<crate::effects::Declaration>,
     /// Body-free identities carried by required comptime evaluation. These do
     /// not authorize execution and must not substitute for runtime definitions.
@@ -2607,11 +2607,11 @@ pub struct Package {
     /// function parameters so Type/value interleaving is never reconstructed.
     pub normal_forms: crate::SharedVec<crate::normal_forms::Head>,
     pub normal_form_results: std::collections::BTreeMap<DeclarationId, Term>,
-    pub dispatch_instances: Vec<DispatchInstance>,
+    pub dispatch_instances: crate::SharedVec<DispatchInstance>,
     pub observed_associated_types: std::sync::Arc<ObservedAssociatedTypes>,
     pub traits: crate::SharedVec<Trait>,
     pub implementations: crate::SharedVec<Implementation>,
-    pub functions: Vec<Function>,
+    pub functions: crate::SharedVec<Function>,
     /// Positive formation evidence published after contract checking. Invocation
     /// snapshots may contain additional, still provisional layout descriptors.
     pub formed_nullary_nominals: FormedNullaryNominals,

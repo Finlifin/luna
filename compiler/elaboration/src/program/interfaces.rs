@@ -1657,10 +1657,10 @@ impl Checker<'_, '_> {
                 .register_parameter_domain(*id, domain.clone())
                 .map_err(|message| error(Span::default(), message))?;
         }
-        index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
+        index.set_nominal_layouts(
+            self.structs.values_snapshot(),
+            self.enums.values_snapshot(),
+            self.newtypes.values_snapshot(),
         );
         for (requirements, assumptions, context, span, name) in method_capability_checks {
             let world = crate::capabilities::World {
@@ -2400,10 +2400,10 @@ impl Checker<'_, '_> {
             .ok_or_else(|| {
                 error(span, "unknown named implementation view").with_code(codes::METHOD_RESOLUTION)
             })?;
-        self.implementation_index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
+        self.implementation_index.set_nominal_layouts(
+            self.structs.values_snapshot(),
+            self.enums.values_snapshot(),
+            self.newtypes.values_snapshot(),
         );
         let assessment = self
             .implementation_index
@@ -2720,10 +2720,10 @@ impl Checker<'_, '_> {
         name: &str,
         span: Span,
     ) -> Result<Option<(DeclarationId, Vec<Term>)>, Error> {
-        self.inherent_index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
+        self.inherent_index.set_nominal_layouts(
+            self.structs.values_snapshot(),
+            self.enums.values_snapshot(),
+            self.newtypes.values_snapshot(),
         );
         let resolution = self
             .resolve_inherent_capability(name, subject, Budget::default())
@@ -3404,10 +3404,21 @@ impl Checker<'_, '_> {
 
     pub(super) fn prepare_self_types(&mut self) -> Result<(), Error> {
         for (owner, info) in self.package.owners() {
+            let item = info.node.expect_item();
+            if let ItemKind::Trait(def) = &item.kind {
+                self.trait_memberships.entry(owner).or_default().push(owner);
+                for &member in &def.items {
+                    if member != owner {
+                        self.trait_memberships
+                            .entry(member)
+                            .or_default()
+                            .push(owner);
+                    }
+                }
+            }
             if self.comptime_fn_local_owners.contains(&owner) {
                 continue;
             }
-            let item = info.node.expect_item();
             match &item.kind {
                 ItemKind::Trait(def) => {
                     let ty = Term::Rigid {

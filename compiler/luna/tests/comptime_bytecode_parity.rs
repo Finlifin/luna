@@ -43,7 +43,8 @@ fn assert_sysroot_all_paths_bool(source: &str, entry: &str, expected: bool) {
     };
     package.dispatch_instances =
         elaboration::materialization::dispatch_instances_for_invocation(&package, &roots, budget)
-            .unwrap();
+            .unwrap()
+            .into();
     let graph =
         elaboration::materialization::instantiate(&package, &roots, Default::default(), budget)
             .unwrap();
@@ -357,7 +358,7 @@ fn higher_order_non_type_normal_form_head_executes_identically_in_tree_and_bytec
         runtime_deliveries: Default::default(),
     };
     let package = Package {
-        functions: vec![helper_fn, nf_fn, entry_fn],
+        functions: vec![helper_fn, nf_fn, entry_fn].into(),
         normal_forms: vec![nf_head].into(),
         ..Default::default()
     };

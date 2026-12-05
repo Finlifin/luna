@@ -585,7 +585,8 @@ mod tests {
                         sort: nir::Sort::ComptimeValue,
                     }),
                 },
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }

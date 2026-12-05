@@ -193,26 +193,24 @@ impl Checker<'_, '_> {
             .unwrap_or_default();
         if let Some(scope) = self.signature_owner {
             // Trait Self is a declaration assumption, including required methods.
-            for (owner, info) in self.package.owners() {
-                if let ItemKind::Trait(def) = &info.node.expect_item().kind {
-                    if owner == scope || def.items.contains(&scope) {
-                        let interface = declaration(self.package, &self.package_identities, owner);
-                        givens.push(n::TraitRequirement {
-                            subject: Term::Rigid {
-                                declaration: interface,
-                                sort: Sort::Type,
-                            },
-                            interface,
-                            interface_arguments: self
-                                .declaration_binders(owner)
-                                .iter()
-                                .map(|binder| Term::Rigid {
-                                    declaration: binder.declaration,
-                                    sort: binder.sort,
-                                })
-                                .collect(),
-                        });
-                    }
+            if let Some(trait_owners) = self.trait_memberships.get(&scope).cloned() {
+                for owner in trait_owners {
+                    let interface = declaration(self.package, &self.package_identities, owner);
+                    givens.push(n::TraitRequirement {
+                        subject: Term::Rigid {
+                            declaration: interface,
+                            sort: Sort::Type,
+                        },
+                        interface,
+                        interface_arguments: self
+                            .declaration_binders(owner)
+                            .iter()
+                            .map(|binder| Term::Rigid {
+                                declaration: binder.declaration,
+                                sort: binder.sort,
+                            })
+                            .collect(),
+                    });
                 }
             }
             // Within an implementation signature this permits naming its own

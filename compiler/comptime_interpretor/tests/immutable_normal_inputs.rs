@@ -90,7 +90,8 @@ fn world() -> Package {
                     kind: K::Literal(Literal::Bool(true)),
                 },
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -339,7 +340,8 @@ fn metadata_ir_checks_phase_aliases_and_escaped_dump() {
                     entries: vec![("a\\b".into(), 9, Some(Term::Bool(true)))],
                 },
             },
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();

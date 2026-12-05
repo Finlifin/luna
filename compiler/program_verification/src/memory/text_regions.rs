@@ -3493,7 +3493,8 @@ mod tests {
                     ),
                     runtime_deliveries: Default::default(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -3657,7 +3658,8 @@ mod tests {
                     ),
                     runtime_deliveries: Default::default(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -3728,7 +3730,8 @@ mod tests {
                     },
                 ),
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let metadata = crate::declarations::Metadata::new(Some(&package));
@@ -3906,7 +3909,7 @@ mod tests {
                     ),
                     runtime_deliveries: Default::default(),
                 },
-            ],
+            ].into(),
             ..Default::default()
         };
 
@@ -3979,7 +3982,8 @@ mod tests {
                     ),
                     runtime_deliveries: Default::default(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -4061,7 +4065,8 @@ mod tests {
                     body: expr(str_ty, K::Tuple(vec![])),
                     runtime_deliveries: Default::default(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -4251,7 +4256,7 @@ mod tests {
                 packed: nir::program::PackedMode::None,
             }]
             .into(),
-            functions,
+            functions: functions.into(),
             ..Default::default()
         };
 
@@ -4420,7 +4425,8 @@ mod tests {
                     K::ReadPointer(Box::new(expr(ptr_u64_ty, K::StaticAddress(decl(10))))),
                 ),
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let metadata = crate::declarations::Metadata::new(Some(&u64_pkg));
@@ -4443,7 +4449,8 @@ mod tests {
                     K::ReadPointer(Box::new(expr(ptr_str_ty, K::StaticAddress(decl(11))))),
                 ),
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let metadata = crate::declarations::Metadata::new(Some(&str_pkg));

@@ -203,8 +203,22 @@ impl ProtocolContext {
         drop_protocol: Option<Selection<'_>>,
         budget: Budget,
     ) -> Result<Self, String> {
+        Self::selected_arc(
+            Arc::new(package.clone()),
+            copy_protocol,
+            drop_protocol,
+            budget,
+        )
+    }
+
+    pub(crate) fn selected_arc(
+        package: Arc<Package>,
+        copy_protocol: Selection<'_>,
+        drop_protocol: Option<Selection<'_>>,
+        budget: Budget,
+    ) -> Result<Self, String> {
         Self::selected_in_source(
-            DeclarationSnapshot::new(Arc::new(package.clone())),
+            DeclarationSnapshot::new(package),
             copy_protocol,
             drop_protocol,
             budget,

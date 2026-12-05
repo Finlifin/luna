@@ -83,7 +83,8 @@ fn package(element: Primitive, reads: usize, mode: &str) -> Package {
                 kind: Kind::Type,
                 ty: primitive(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         functions: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },
@@ -119,7 +120,8 @@ fn package(element: Primitive, reads: usize, mode: &str) -> Package {
                 },
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

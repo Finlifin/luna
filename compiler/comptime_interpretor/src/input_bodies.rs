@@ -345,7 +345,8 @@ mod tests {
                         result: Some(Box::new(result)),
                     },
                 },
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }

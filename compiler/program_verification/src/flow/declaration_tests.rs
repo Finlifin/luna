@@ -78,7 +78,8 @@ fn package(calls: usize, padding: u32) -> Package {
                     P::Void,
                 ),
             ),
-        ],
+        ]
+        .into(),
         alias_contracts: (0..padding)
             .map(|offset| nir::type_aliases::Contract {
                 declaration: id(1000 + offset),

@@ -15,7 +15,8 @@ fn compare_paths(source: &str) {
         &roots,
         Default::default(),
     )
-    .unwrap();
+    .unwrap()
+    .into();
     let graph = elaboration::materialization::instantiate(
         &package,
         &roots,

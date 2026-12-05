@@ -61,7 +61,8 @@ fn package() -> Package {
                 },
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }
@@ -1007,9 +1008,8 @@ fn indexed_world_lookup_preserves_late_function_collisions_and_duplicate_bodies(
         matches!(Interpreter::new(&world, Budget::default()), Err(error) if error.kind == ErrorKind::InvalidCallPlan)
     );
     world.runtime_function_identities[0].declaration = id(2);
-    world
-        .functions
-        .push(world.functions.last().unwrap().clone());
+    let last_fn = world.functions.last().unwrap().clone();
+    world.functions.push(last_fn);
     assert!(
         matches!(Interpreter::new(&world, Budget::default()), Err(error) if error.kind == ErrorKind::InvalidCallPlan)
     );
@@ -1079,7 +1079,8 @@ fn world_construction_reservation_retains_failure_and_reports_success_balance() 
     invalid_phase.runtime_function_identities[0].signature =
         Term::ComptimeFunction(Box::new(signature(Term::Primitive(Primitive::Bool))));
     let mut duplicate = package();
-    duplicate.functions.push(duplicate.functions[0].clone());
+    let dup = duplicate.functions[0].clone();
+    duplicate.functions.push(dup);
     for invalid in [invalid_phase, duplicate] {
         let mut budget = Budget {
             steps: 321,
@@ -1941,7 +1942,8 @@ fn source_session_constructor_rejects_duplicate_ids_in_another_snapshot() {
     let mut session = CodeSession::new(source.clone());
     Interpreter::for_comptime_in_session(&source, &mut session, &mut Budget::default()).unwrap();
     let mut invalid = source.as_ref().clone();
-    invalid.functions.push(invalid.functions[0].clone());
+    let dup = invalid.functions[0].clone();
+    invalid.functions.push(dup);
     let invalid = Arc::new(invalid);
     let mut rejected_session = CodeSession::new(invalid.clone());
     // Neither a different snapshot's valid index nor a failed attempt in this

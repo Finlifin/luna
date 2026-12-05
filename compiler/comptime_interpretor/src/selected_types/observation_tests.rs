@@ -116,7 +116,8 @@ fn package() -> Package {
                     result: Some(Box::new(expression(K::TypeValue(ty(Primitive::Char))))),
                 }),
             ),
-        ],
+        ]
+        .into(),
         ..Default::default()
     }
 }

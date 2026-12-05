@@ -346,7 +346,7 @@ mod tests {
 
     fn source() -> Arc<Package> {
         Arc::new(Package {
-            functions: vec![identity()],
+            functions: vec![identity()].into(),
             normal_forms: vec![crate::normal_forms::Head {
                 declaration: DeclarationId {
                     package: 1,
@@ -391,7 +391,7 @@ mod tests {
         assert!(weak.upgrade().is_none());
 
         let mut invalid = Package {
-            functions: vec![identity()],
+            functions: vec![identity()].into(),
             ..Default::default()
         };
         invalid.functions[0].body = Expr {

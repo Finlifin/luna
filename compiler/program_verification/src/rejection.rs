@@ -854,7 +854,7 @@ mod tests {
         };
         assert_eq!(known_pattern(&arms[0].pattern, value, 0), Some(false));
         let package = Package {
-            functions: vec![function(0, body)],
+            functions: vec![function(0, body)].into(),
             ..Default::default()
         };
         assert!(
@@ -878,7 +878,7 @@ mod tests {
             })
         };
         let package = Package {
-            functions: vec![function(0, body)],
+            functions: vec![function(0, body)].into(),
             ..Default::default()
         };
         let mut cache = Cache::new(Some(&package));
@@ -962,7 +962,7 @@ mod tests {
             ty: context,
         });
         let package = Package {
-            functions: vec![f],
+            functions: vec![f].into(),
             function_parameters: vec![nir::function_parameters::Declaration {
                 declaration: id(0),
                 parameters: vec![id(10)],
@@ -1022,7 +1022,7 @@ mod tests {
             })
         };
         let package = Package {
-            functions: vec![generic_function(0, 10, body)],
+            functions: vec![generic_function(0, 10, body)].into(),
             ..Default::default()
         };
         for order in [
@@ -1060,7 +1060,7 @@ mod tests {
             ty: variable(10),
         });
         let package = Package {
-            functions: vec![f],
+            functions: vec![f].into(),
             ..Default::default()
         };
         let mut cache = Cache::new(Some(&package));
@@ -1115,7 +1115,8 @@ mod tests {
             functions: vec![
                 generic_function(0, 10, generic_call(1, wrapped)),
                 generic_function(1, 11, body),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut seen = vec![];
@@ -1159,7 +1160,7 @@ mod tests {
                 cleanup_accesses: vec![],
             };
             let mut package = Package {
-                functions: vec![source],
+                functions: vec![source].into(),
                 runtime_instances: vec![selected.clone()],
                 ..Default::default()
             };
@@ -1202,7 +1203,8 @@ mod tests {
                     11,
                     generic_call(1, Term::Tuple(vec![variable(11), variable(11)])),
                 ),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut cache = Cache::new(Some(&package));
@@ -1253,7 +1255,7 @@ mod tests {
     #[test]
     fn closed_recursive_component_is_reused_with_constant_query_work() {
         let package = Package {
-            functions: vec![function(0, call(1)), function(1, call(0))],
+            functions: vec![function(0, call(1)), function(1, call(0))].into(),
             ..Default::default()
         };
         let mut cache = Cache::new(Some(&package));
@@ -1287,7 +1289,8 @@ mod tests {
                 function(0, block(vec![call(1), call(2)])),
                 function(1, rejected()),
                 function(2, expr(K::Unit)),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut cache = Cache::new(Some(&package));
@@ -1299,7 +1302,7 @@ mod tests {
     #[test]
     fn new_package_analysis_does_not_reuse_old_definition_results() {
         let mut package = Package {
-            functions: vec![function(0, expr(K::Unit))],
+            functions: vec![function(0, expr(K::Unit))].into(),
             ..Default::default()
         };
         assert!(
@@ -1313,7 +1316,8 @@ mod tests {
                 .may_reject(&callee(0), &mut 100)
                 .unwrap()
         );
-        package.functions.push(package.functions[0].clone());
+        let dup = package.functions[0].clone();
+        package.functions.push(dup);
         assert!(
             Cache::new(Some(&package))
                 .may_reject(&callee(0), &mut 100)
@@ -1327,7 +1331,7 @@ mod tests {
         let mut function = generic_function(0, 900, expr(K::Unit));
         function.type_parameters.push(id(901));
         let package = Package {
-            functions: vec![function],
+            functions: vec![function].into(),
             function_parameters: vec![nir::function_parameters::Declaration {
                 declaration: id(0),
                 parameters: vec![id(900), id(901)],
@@ -1373,7 +1377,8 @@ mod tests {
             functions: vec![
                 generic_function(0, 900, expr(K::Unit)),
                 generic_function(1, 901, expr(K::Unit)),
-            ],
+            ]
+            .into(),
             alias_contracts: (100..356)
                 .map(|local| nir::type_aliases::Contract {
                     declaration: id(local),
@@ -1428,7 +1433,8 @@ mod tests {
                 function(0, expr(K::Unit)),
                 function(1, generic_call(2, Term::Primitive(Primitive::Bool))),
                 generic_function(2, 900, expr(K::Unit)),
-            ],
+            ]
+            .into(),
             alias_contracts: (100..356)
                 .map(|local| nir::type_aliases::Contract {
                     declaration: id(local),

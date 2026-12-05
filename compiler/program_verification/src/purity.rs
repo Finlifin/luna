@@ -387,7 +387,8 @@ mod behavior_code_snapshot_tests {
                 },
             ),
             producer_function,
-        ];
+        ]
+        .into();
         let alias = n::LocalId { owner: 4, index: 0 };
         let spare = n::LocalId { owner: 4, index: 1 };
         let local = n::Expr {

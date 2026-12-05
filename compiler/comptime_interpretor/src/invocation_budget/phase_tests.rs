@@ -50,7 +50,8 @@ fn package(width: usize) -> Package {
                 },
                 ..flag()
             },
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

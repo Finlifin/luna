@@ -283,7 +283,7 @@ mod frame_tests {
         };
         let output = function.callable_type();
         let package = Package {
-            functions: vec![function],
+            functions: vec![function].into(),
             ..Default::default()
         };
         let mode = Cell::new(0);
@@ -463,7 +463,7 @@ mod frame_tests {
         };
         let output = function.callable_type();
         let package = Package {
-            functions: vec![function],
+            functions: vec![function].into(),
             ..Default::default()
         };
         let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
@@ -645,7 +645,7 @@ mod frame_tests {
             };
             let signature = function.callable_type();
             let package = Package {
-                functions: vec![function],
+                functions: vec![function].into(),
                 ..Default::default()
             };
             for tree in [false, true] {

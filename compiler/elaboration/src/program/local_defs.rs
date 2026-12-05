@@ -1188,16 +1188,16 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        self.implementation_index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
+        let structs = self.structs.values_snapshot();
+        let enums = self.enums.values_snapshot();
+        let newtypes = self.newtypes.values_snapshot();
+        self.implementation_index.set_nominal_layouts(
+            structs.clone(),
+            enums.clone(),
+            newtypes.clone(),
         );
-        self.inherent_index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
-        );
+        self.inherent_index
+            .set_nominal_layouts(structs, enums, newtypes);
         for function in &in_flight_locals.functions {
             if self
                 .generated_functions
@@ -1277,16 +1277,11 @@ impl Checker<'_, '_> {
             impl_index.set_normal_form_results(normal_form_results.clone());
             inh_index.set_normal_form_metadata(normal_forms);
             inh_index.set_normal_form_results(normal_form_results);
-            impl_index.sync_nominal_layouts(
-                self.structs.values(),
-                self.enums.values(),
-                self.newtypes.values(),
-            );
-            inh_index.sync_nominal_layouts(
-                self.structs.values(),
-                self.enums.values(),
-                self.newtypes.values(),
-            );
+            let structs = self.structs.values_snapshot();
+            let enums = self.enums.values_snapshot();
+            let newtypes = self.newtypes.values_snapshot();
+            impl_index.set_nominal_layouts(structs.clone(), enums.clone(), newtypes.clone());
+            inh_index.set_nominal_layouts(structs, enums, newtypes);
             for implementation in &self.checked_implementations {
                 if let Some(named) = self.named_implementations.get(&implementation.declaration) {
                     let head = crate::implementation::ImplementationHead {
@@ -1344,16 +1339,16 @@ impl Checker<'_, '_> {
             self.implementation_index = impl_index;
             self.inherent_index = inh_index;
         } else if had_added_nominals {
-            self.implementation_index.sync_nominal_layouts(
-                self.structs.values(),
-                self.enums.values(),
-                self.newtypes.values(),
+            let structs = self.structs.values_snapshot();
+            let enums = self.enums.values_snapshot();
+            let newtypes = self.newtypes.values_snapshot();
+            self.implementation_index.set_nominal_layouts(
+                structs.clone(),
+                enums.clone(),
+                newtypes.clone(),
             );
-            self.inherent_index.sync_nominal_layouts(
-                self.structs.values(),
-                self.enums.values(),
-                self.newtypes.values(),
-            );
+            self.inherent_index
+                .set_nominal_layouts(structs, enums, newtypes);
         }
     }
 
@@ -1380,16 +1375,16 @@ impl Checker<'_, '_> {
         self.inherent_index.set_normal_form_metadata(normal_forms);
         self.inherent_index
             .set_normal_form_results(normal_form_results);
-        self.implementation_index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
+        let structs = self.structs.values_snapshot();
+        let enums = self.enums.values_snapshot();
+        let newtypes = self.newtypes.values_snapshot();
+        self.implementation_index.set_nominal_layouts(
+            structs.clone(),
+            enums.clone(),
+            newtypes.clone(),
         );
-        self.inherent_index.sync_nominal_layouts(
-            self.structs.values(),
-            self.enums.values(),
-            self.newtypes.values(),
-        );
+        self.inherent_index
+            .set_nominal_layouts(structs, enums, newtypes);
         if let Some(interface) = implementation.interface {
             let head = crate::implementation::ImplementationHead {
                 parameter_types: implementation.parameter_types.clone(),

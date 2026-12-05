@@ -43,7 +43,8 @@ fn package(body: Expr) -> Package {
             },
             body,
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }
@@ -286,7 +287,8 @@ fn scoped_invocation_errors_and_unwinding_keep_spent_fuel() {
         depth: 42,
     };
     let mut invalid = world.clone();
-    invalid.functions.push(invalid.functions[0].clone());
+    let dup = invalid.functions[0].clone();
+    invalid.functions.push(dup);
     let mut called = false;
     assert!(
         Interpreter::with_comptime_in_budget::<()>(&invalid, &[], &mut exhausted, |_| {

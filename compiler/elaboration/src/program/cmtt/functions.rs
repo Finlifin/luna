@@ -1374,7 +1374,7 @@ pub(in crate::program) fn expand_quote_functions(
             }
         }
     }
-    output.functions = functions;
+    output.functions = functions.into();
     adapt_ordinary_quote_methods(output, next, fuel)?;
     expand_retained_quote_functions(output, &contextual_slots, next, fuel)
 }

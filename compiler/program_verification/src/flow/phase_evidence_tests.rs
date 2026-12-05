@@ -62,7 +62,8 @@ fn package(left: u128, in_default: bool) -> Package {
                 capabilities: vec![],
             },
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         safety_contracts,
         ..Default::default()
     }

@@ -543,7 +543,8 @@ mod tests {
                 },
                 body: body.clone(),
                 runtime_deliveries: Default::default(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         });
         let mut session = CodeSession::new(source.clone());

@@ -71,7 +71,8 @@ fn source() -> Arc<Package> {
             },
             body: flag(),
             runtime_deliveries: Default::default(),
-        }],
+        }]
+        .into(),
         normal_forms: vec![nir::normal_forms::Head {
             declaration: id(4),
             role: Default::default(),

@@ -598,7 +598,8 @@ fn check_associated_publication(comptime: bool) {
                 }],
                 Default::default(),
             )
-            .unwrap();
+            .unwrap()
+            .into();
         let mut vm = if comptime {
             comptime_interpretor::Interpreter::for_comptime(&checked, Default::default())
         } else {
