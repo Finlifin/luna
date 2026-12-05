@@ -1,5 +1,6 @@
-use builtin.{Integer, Symbol, Type, bool}
 use List;
+use ast_impl.span.SourceSpan;
+use builtin.{Integer, Symbol, Type, bool, void}
 
 {- Failure categories for comptime code interface inspection and assembly. -}
 pub enum CodeErr {
@@ -11,12 +12,51 @@ pub enum CodeErr {
     UnresolvedContext,
     DuplicatePort,
     ControlEscape,
+    MissingBinding,
+    DuplicateBinding,
+    TypeMismatch,
+    MultipleSplicesInQuote,
+    ControlFlowEscape,
+    EvidenceUnavailable,
+    UnsatisfiedLinearResource,
+    InvalidPatternArm,
 }
 
 {- Category of a quoted CMTT program fragment. -}
 pub enum CodeKind {
     expression,
     pattern,
+}
+
+{- Typed variable binding handle for CMTT context construction. -}
+pub struct CodeBinding where T: Type {
+    raw_name: Symbol,
+    raw_is_mutable: bool,
+}
+
+impl CodeBinding<T> where T: Type {
+    pub pure comptime fn new(name: Symbol, .is_mutable: bool = false) -> Self {
+        Self {
+            raw_name: name,
+            raw_is_mutable: is_mutable,
+        }
+    }
+
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn is_mutable(self) -> bool {
+        self.raw_is_mutable
+    }
+
+    pub pure comptime fn BindingType(self) -> Type {
+        T
+    }
+
+    pub pure comptime fn into_entry(self, .has_default: bool = false) -> ContextEntry {
+        ContextEntry.new(self.raw_name, T, .has_default = has_default)
+    }
 }
 
 {- Named runtime context entry or pattern output slot in a code interface. -}
@@ -57,6 +97,9 @@ pub struct CodeContext {
     raw_entries: List<ContextEntry>,
 }
 
+{- Preferred short alias for CMTT runtime contexts (`meta.Context`). -}
+pub typealias Context = CodeContext;
+
 impl CodeContext {
     pub pure comptime fn empty() -> Self {
         Self { raw_entries: [] }
@@ -74,6 +117,10 @@ impl CodeContext {
     }
 
     pub pure comptime fn len(self) -> Integer {
+        self.raw_entries.length()
+    }
+
+    pub pure comptime fn length(self) -> Integer {
         self.raw_entries.length()
     }
 
@@ -105,6 +152,34 @@ impl CodeContext {
         }
     }
 
+    pub pure comptime fn contains(self, name: Symbol) -> bool {
+        self.has_port(name)
+    }
+
+    pub pure comptime fn EntryType(self, name: Symbol) -> ?Type {
+        self.find(name) match {
+            entry? => entry.ValueType(),
+            null => null,
+        }
+    }
+
+    pub pure comptime fn is_subcontext_of(self, sup: CodeContext) -> bool {
+        var index = 0;
+        let count = self.raw_entries.length();
+        while index < count {
+            let entry = self.raw_entries[index];
+            let matched = sup.find(entry.name()) match {
+                sup_entry? => sup_entry.ValueType() == entry.ValueType(),
+                null => false,
+            };
+            if not matched {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
     pub pure comptime fn add(self, entry: ContextEntry) -> !CodeErr Self {
         if self.has_port(entry.name()) {
             return error CodeErr.DuplicatePort;
@@ -112,6 +187,72 @@ impl CodeContext {
         var next = self.raw_entries;
         next.append(entry);
         Self { raw_entries: next }
+    }
+
+    pub comptime fn push(self, entry: ContextEntry) -> !CodeErr void {
+        if self.has_port(entry.name()) {
+            return error CodeErr.DuplicatePort;
+        }
+        self.raw_entries.append(entry);
+    }
+
+    pub pure comptime fn with_binding(
+        self,
+        name: Symbol,
+        ty: Type,
+        .has_default: bool = false,
+    ) -> !CodeErr Self {
+        self.add(ContextEntry.new(name, ty, .has_default = has_default))
+    }
+
+    pub pure comptime fn weaken(self, name: Symbol) -> !CodeErr Self {
+        if not self.has_port(name) {
+            return error CodeErr.MissingBinding;
+        }
+        var next: List<ContextEntry> = [];
+        var index = 0;
+        let count = self.raw_entries.length();
+        while index < count {
+            let entry = self.raw_entries[index];
+            if entry.name() != name {
+                next.append(entry);
+            }
+            index += 1;
+        }
+        Self { raw_entries: next }
+    }
+
+    pub pure comptime fn concat(self, other: CodeContext) -> !CodeErr Self {
+        var acc = self;
+        var index = 0;
+        let count = other.raw_entries.length();
+        while index < count {
+            acc = acc.add(other.raw_entries[index])!;
+            index += 1;
+        }
+        acc
+    }
+
+    {- Unify two contexts: identical ports must agree on type; distinct ports are unioned. -}
+    pub pure comptime fn unify(self, other: CodeContext) -> !CodeErr Self {
+        var acc = self;
+        var index = 0;
+        let count = other.raw_entries.length();
+        while index < count {
+            let entry = other.raw_entries[index];
+            acc.find(entry.name()) match {
+                existing? => {
+                    if existing.ValueType() != entry.ValueType() {
+                        return error CodeErr.TypeMismatch;
+                    }
+                },
+                null => {
+                    acc = acc.add(entry)!;
+                },
+            }
+            index += 1;
+        }
+        acc
     }
 }
 
@@ -143,6 +284,297 @@ impl Substitution {
     pub pure comptime fn target(self) -> Symbol {
         self.raw_target
     }
+}
+
+{- Ordered simultaneous port substitution map (`SubstitutionMap`) for CMTT rebinding. -}
+pub struct SubstitutionMap {
+    raw_entries: List<Substitution>,
+}
+
+impl SubstitutionMap {
+    pub pure comptime fn empty() -> Self {
+        Self { raw_entries: [] }
+    }
+
+    pub pure comptime fn from_pairs(pairs: List<Substitution>) -> !CodeErr Self {
+        var acc = Self.empty();
+        var i = 0;
+        let count = pairs.length();
+        while i < count {
+            let pair = pairs[i];
+            acc = acc.bind(pair.port(), pair.target())!;
+            i += 1;
+        }
+        acc
+    }
+
+    pub pure comptime fn length(self) -> Integer {
+        self.raw_entries.length()
+    }
+
+    pub pure comptime fn is_empty(self) -> bool {
+        self.raw_entries.length() == 0
+    }
+
+    pub pure comptime fn entries(self) -> List<Substitution> {
+        self.raw_entries
+    }
+
+    pub pure comptime fn has_source(self, source: Symbol) -> bool {
+        var i = 0;
+        let count = self.raw_entries.length();
+        while i < count {
+            if self.raw_entries[i].port() == source {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub pure comptime fn bind(self, source: Symbol, target: Symbol) -> !CodeErr Self {
+        if self.has_source(source) {
+            return error CodeErr.DuplicateBinding;
+        }
+        var next = self.raw_entries;
+        next.append(Substitution.new(source, target));
+        Self { raw_entries: next }
+    }
+
+    pub pure comptime fn resolve(self, source: Symbol) -> Symbol {
+        var i = 0;
+        let count = self.raw_entries.length();
+        while i < count {
+            let entry = self.raw_entries[i];
+            if entry.port() == source {
+                return entry.target();
+            }
+            i += 1;
+        }
+        source
+    }
+
+    pub pure comptime fn apply_context(self, ctx: CodeContext) -> !CodeErr CodeContext {
+        var out = CodeContext.empty();
+        var i = 0;
+        let count = ctx.entries().length();
+        while i < count {
+            let entry = ctx.entries()[i];
+            let renamed = self.resolve(entry.name());
+            if out.has_port(renamed) {
+                return error CodeErr.DuplicateBinding;
+            }
+            out = out.add(
+                ContextEntry.new(renamed, entry.ValueType(), .has_default = entry.has_default()),
+            )!;
+            i += 1;
+        }
+        out
+    }
+}
+
+{- First-class contextual expression code descriptor carrying checked context and result type. -}
+pub struct ExprCode {
+    raw_ctx: CodeContext,
+    raw_result_type: Type,
+    raw_span: SourceSpan,
+}
+
+impl ExprCode {
+    pub pure comptime fn from_interface(
+        ctx: CodeContext,
+        result_type: Type,
+        .span: SourceSpan = SourceSpan.synthetic(),
+    ) -> ExprCode {
+        ExprCode {
+            raw_ctx: ctx,
+            raw_result_type: result_type,
+            raw_span: span,
+        }
+    }
+
+    pub pure comptime fn from_closed(
+        result_type: Type,
+        .span: SourceSpan = SourceSpan.synthetic(),
+    ) -> ExprCode {
+        ExprCode {
+            raw_ctx: CodeContext.empty(),
+            raw_result_type: result_type,
+            raw_span: span,
+        }
+    }
+
+    pub pure comptime fn context(self) -> CodeContext {
+        self.raw_ctx
+    }
+
+    pub pure comptime fn ResultType(self) -> Type {
+        self.raw_result_type
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn is_closed(self) -> bool {
+        self.raw_ctx.is_empty()
+    }
+
+    pub pure comptime fn weaken(self, extra: CodeContext) -> !CodeErr ExprCode {
+        let extended = self.raw_ctx.concat(extra)!;
+        ExprCode {
+            raw_ctx: extended,
+            raw_result_type: self.raw_result_type,
+            raw_span: self.raw_span,
+        }
+    }
+
+    pub pure comptime fn rebind(self, subst: SubstitutionMap) -> !CodeErr ExprCode {
+        let rebound = subst.apply_context(self.raw_ctx)!;
+        ExprCode {
+            raw_ctx: rebound,
+            raw_result_type: self.raw_result_type,
+            raw_span: self.raw_span,
+        }
+    }
+}
+
+{- First-class contextual pattern code descriptor carrying subject type and exported bindings. -}
+pub struct PatternCode {
+    raw_subject_type: Type,
+    raw_exports: CodeContext,
+    raw_span: SourceSpan,
+}
+
+impl PatternCode {
+    pub pure comptime fn from_interface(
+        subject_type: Type,
+        exports: CodeContext,
+        .span: SourceSpan = SourceSpan.synthetic(),
+    ) -> PatternCode {
+        PatternCode {
+            raw_subject_type: subject_type,
+            raw_exports: exports,
+            raw_span: span,
+        }
+    }
+
+    pub pure comptime fn SubjectType(self) -> Type {
+        self.raw_subject_type
+    }
+
+    pub pure comptime fn exports(self) -> CodeContext {
+        self.raw_exports
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn rename_exports(self, subst: SubstitutionMap) -> !CodeErr PatternCode {
+        let renamed = subst.apply_context(self.raw_exports)!;
+        PatternCode {
+            raw_subject_type: self.raw_subject_type,
+            raw_exports: renamed,
+            raw_span: self.raw_span,
+        }
+    }
+}
+
+{- Checked match arm combining a `PatternCode`, optional boolean guard, and body expression.
+   Bindings exported by `pattern` are discharged from `guard` and `body` to compute `outer_context`. -}
+pub struct ArmCode {
+    raw_pattern: PatternCode,
+    raw_guard: ?ExprCode,
+    raw_body: ExprCode,
+    raw_outer_ctx: CodeContext,
+    raw_span: SourceSpan,
+}
+
+pure comptime fn discharge_exports(
+    body_ctx: CodeContext,
+    exports: CodeContext,
+) -> !CodeErr CodeContext {
+    var outer = CodeContext.empty();
+    var i = 0;
+    let count = body_ctx.entries().length();
+    while i < count {
+        let entry = body_ctx.entries()[i];
+        exports.find(entry.name()) match {
+            exported? => {
+                if exported.ValueType() != entry.ValueType() {
+                    return error CodeErr.TypeMismatch;
+                }
+            },
+            null => {
+                outer = outer.add(entry)!;
+            },
+        }
+        i += 1;
+    }
+    outer
+}
+
+impl ArmCode {
+    pub pure comptime fn new(
+        pattern: PatternCode,
+        guard: ?ExprCode,
+        body: ExprCode,
+    ) -> !CodeErr ArmCode {
+        var outer = discharge_exports(body.context(), pattern.exports())!;
+        guard match {
+            guard_expr? => {
+                if guard_expr.ResultType() != bool {
+                    return error CodeErr.TypeMismatch;
+                }
+                let guard_outer = discharge_exports(guard_expr.context(), pattern.exports())!;
+                outer = outer.unify(guard_outer)!;
+            },
+            null => {},
+        }
+        ArmCode {
+            raw_pattern: pattern,
+            raw_guard: guard,
+            raw_body: body,
+            raw_outer_ctx: outer,
+            raw_span: pattern.span().merge(body.span()),
+        }
+    }
+
+    pub pure comptime fn pattern(self) -> PatternCode {
+        self.raw_pattern
+    }
+
+    pub pure comptime fn guard(self) -> ?ExprCode {
+        self.raw_guard
+    }
+
+    pub pure comptime fn body(self) -> ExprCode {
+        self.raw_body
+    }
+
+    pub pure comptime fn SubjectType(self) -> Type {
+        self.raw_pattern.SubjectType()
+    }
+
+    pub pure comptime fn ResultType(self) -> Type {
+        self.raw_body.ResultType()
+    }
+
+    pub pure comptime fn outer_context(self) -> CodeContext {
+        self.raw_outer_ctx
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Recovered CMTT witness category for expression, pattern, or match-arm code descriptors. -}
+pub enum CodeWitness {
+    expr_witness(ExprCode),
+    pattern_witness(PatternCode),
+    arm_witness(ArmCode),
 }
 
 {- Comptime summary describing a quoted expression or pattern interface. -}

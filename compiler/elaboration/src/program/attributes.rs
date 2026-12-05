@@ -37,6 +37,175 @@ pub use quote_fn_template::{QuoteFnTemplateFlags, quote_fn_template_flags};
 pub use stability::{StableSinceEntry, is_valid_semver, stable_since_versions};
 pub use volatile::{VolatileTarget, volatile_targets};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineCallback {
+    pub owner: OwnerId,
+    pub enabled: bool,
+    pub source: n::SourceRange,
+}
+
+impl std::fmt::Display for PipelineCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(pipeline-callback (owner {}) (enabled {}) (source {} {}))",
+            self.owner, self.enabled, self.source.start, self.source.end
+        )
+    }
+}
+
+/// Validate `__flurry_pipeline` markers (`^attrs.compilation.pipeline`) on `comptime fn` items.
+pub fn pipeline_callbacks(
+    package: &hir::Package<'_>,
+    merged: &[MergedTarget<'_>],
+    budget: &mut comptime_runtime::Budget,
+) -> Result<Vec<PipelineCallback>, MergeFailure> {
+    let mut output = Vec::new();
+    for target in merged {
+        let location = target.source();
+        budget.consume(1).map_err(|e| MergeFailure {
+            source: location,
+            message: e.to_string(),
+        })?;
+        let Some(selected) = target.get("__flurry_pipeline") else {
+            continue;
+        };
+        let location = selected.origin.source;
+        let failure = |message: &str| MergeFailure {
+            source: location,
+            message: message.into(),
+        };
+        if selected.entry.is_none() || selected.origin.configuration_key.is_some() {
+            return Err(failure(
+                "__flurry_pipeline cannot be attached via definition configuration; use ^attrs.compilation.pipeline",
+            ));
+        }
+        let hir::AttributeTarget::Definition(owner) = target.target else {
+            return Err(failure(
+                "__flurry_pipeline requires a `comptime fn` pipeline callback definition",
+            ));
+        };
+        let is_comptime_fn = package.item(owner).is_some_and(|item| {
+            matches!(
+                &item.kind,
+                ItemKind::Fn(sig, _)
+                    if sig.modifiers.is_comptime
+                        && !sig.modifiers.is_quote
+                        && !sig.modifiers.is_normal_form_head
+            )
+        });
+        if !is_comptime_fn {
+            return Err(failure(
+                "__flurry_pipeline requires a `comptime fn` pipeline callback definition",
+            ));
+        }
+        if selected.value.ty != p(P::Bool) {
+            return Err(failure("__flurry_pipeline requires the Bool domain"));
+        }
+        let enabled = match selected.value.kind {
+            K::Literal(n::Literal::Bool(enabled)) | K::ComptimeValue(Term::Bool(enabled)) => {
+                enabled
+            }
+            _ => {
+                return Err(failure("__flurry_pipeline requires a completed Bool value"));
+            }
+        };
+        output.push(PipelineCallback {
+            owner,
+            enabled,
+            source: location,
+        });
+    }
+    Ok(output)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectStackStrategy {
+    pub owner: OwnerId,
+    pub mode: String,
+    pub source: n::SourceRange,
+}
+
+impl std::fmt::Display for EffectStackStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(effect-stack-strategy (owner {}) (mode {:?}) (source {} {}))",
+            self.owner, self.mode, self.source.start, self.source.end
+        )
+    }
+}
+
+/// Validate `__flurry_effect_strategy` (`^attrs.effects.stack_strategy(...)`) on functions and effects.
+pub fn effect_stack_strategies(
+    package: &hir::Package<'_>,
+    merged: &[MergedTarget<'_>],
+    budget: &mut comptime_runtime::Budget,
+) -> Result<Vec<EffectStackStrategy>, MergeFailure> {
+    let mut output = Vec::new();
+    for target in merged {
+        let location = target.source();
+        budget.consume(1).map_err(|e| MergeFailure {
+            source: location,
+            message: e.to_string(),
+        })?;
+        let Some(selected) = target.get("__flurry_effect_strategy") else {
+            continue;
+        };
+        let location = selected.origin.source;
+        let failure = |message: &str| MergeFailure {
+            source: location,
+            message: message.into(),
+        };
+        if selected.entry.is_none() || selected.origin.configuration_key.is_some() {
+            return Err(failure(
+                "__flurry_effect_strategy cannot be attached via definition configuration; use ^attrs.effects.stack_strategy",
+            ));
+        }
+        let hir::AttributeTarget::Definition(owner) = target.target else {
+            return Err(failure(
+                "__flurry_effect_strategy requires a function or effect declaration",
+            ));
+        };
+        let valid_target = package.item(owner).is_some_and(|item| {
+            matches!(
+                &item.kind,
+                ItemKind::Fn(..) | ItemKind::FnDeclaration(..) | ItemKind::Effect(..)
+            )
+        });
+        if !valid_target {
+            return Err(failure(
+                "__flurry_effect_strategy requires a function or effect declaration",
+            ));
+        }
+        if selected.value.ty != p(P::Symbol) {
+            return Err(failure(
+                "__flurry_effect_strategy requires the Symbol domain",
+            ));
+        }
+        let mode = match &selected.value.kind {
+            K::Literal(n::Literal::Symbol(name)) => name.as_str(),
+            K::ComptimeValue(Term::Symbol(name)) => name.as_ref(),
+            _ => {
+                return Err(failure(
+                    "__flurry_effect_strategy requires a completed Symbol value",
+                ));
+            }
+        };
+        if !matches!(mode, "bounded_pool" | "guarded_pool" | "inline_frame") {
+            return Err(failure(
+                "unsupported __flurry_effect_strategy; expected .bounded_pool, .guarded_pool, or .inline_frame",
+            ));
+        }
+        output.push(EffectStackStrategy {
+            owner,
+            mode: mode.to_string(),
+            source: location,
+        });
+    }
+    Ok(output)
+}
+
 /// An independently materialized attribute in HIR application order. Configuration
 /// entries retain their key; prefixes produce an Object. No merge has happened.
 #[derive(Clone, Debug)]
@@ -123,6 +292,39 @@ impl Checker<'_, '_> {
         if !has_matching_attrs && !has_comptime_only_trait {
             return Ok(Vec::new());
         }
+        let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
+        let prefix_frozen = if is_suffix {
+            match &self.definition_attributes {
+                n::DefinitionAttributes::Frozen(existing) => Some(existing.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if is_suffix && self.attribute_demands.tracks_publications() {
+            if let Some(existing) = &prefix_frozen {
+                for (id, value) in existing.iter() {
+                    self.attribute_demands
+                        .merged
+                        .entry(*id)
+                        .or_insert_with(|| Some(value.clone()));
+                }
+            }
+            let mut pending_targets = BTreeSet::new();
+            for attribute in &self.package.definition_attributes {
+                if let hir::AttributeTarget::Definition(owner) = attribute.target {
+                    pending_targets.insert(declaration(
+                        self.package,
+                        &self.package_identities,
+                        owner,
+                    ));
+                }
+            }
+            if !pending_targets.is_empty() {
+                self.definition_attributes =
+                    n::DefinitionAttributes::Pending(Arc::new(pending_targets));
+            }
+        }
         let retain_demands = matches!(range, world_cache::OwnerRange::Prefix(_));
         let (attributes, demanded) = self.evaluate_attributes_filtered(retain_demands, |attr| {
             range.contains(attr_owner(attr))
@@ -144,38 +346,56 @@ impl Checker<'_, '_> {
             let aligned = aligned_layouts(self.package, &selected, &packed_owners, &mut budget)?;
             let volatile = volatile_targets(self.package, &selected, &packed_owners, &mut budget)?;
             let direct_passing = direct_passing_effects(self.package, &selected, &mut budget)?;
+            let _effect_strategies = effect_stack_strategies(self.package, &selected, &mut budget)?;
             let _metadata = metadata_entries(self.package, &selected, &mut budget)?;
             let _defaults = default_strategy_markers(self.package, &selected, &mut budget)?;
             let _abi = calling_conventions(self.package, &selected, &mut budget)?;
             let _purity = purity_annotations(self.package, &selected, &mut budget)?;
             let _stability = stable_since_versions(self.package, &selected, &mut budget)?;
             let _macros = macro_handlers(self.package, &selected, &mut budget)?;
+            let _pipelines = pipeline_callbacks(self.package, &selected, &mut budget)?;
             let quote_templates = quote_fn_template_flags(self.package, &selected, &mut budget)?;
             let stable_cases = stable_case_patterns(self.package, &selected, &mut budget)?;
             let intrinsic_enums = intrinsic_enum_markers(self.package, &selected, &mut budget)?;
             for target in &selected {
                 for (key, value) in target.iter() {
-                    if !inspect_only
-                        && !matches!(
-                            key,
-                            "__flurry_comptime_phase"
-                                | "__flurry_direct_passing"
-                                | "__flurry_metadata"
-                                | "__flurry_packed_mode"
-                                | "__flurry_align"
-                                | "__flurry_volatile"
-                                | "__flurry_abi"
-                                | "__flurry_purity"
-                                | "__flurry_stable_since"
-                                | "__flurry_macro_kind"
-                                | "__flurry_macro_variadic"
-                                | "__flurry_macro_grammar"
-                                | "__flurry_quote_fn_template_for_match_arms"
-                                | "__flurry_quote_fn_template_allow_non_exhaustive_instance"
-                                | "__flurry_pattern_stable"
-                                | "__flurry_intrinsic_enum"
-                        )
-                    {
+                    if inspect_only {
+                        continue;
+                    }
+                    let is_official_flurry_key = matches!(
+                        key,
+                        "__flurry_comptime_phase"
+                            | "__flurry_direct_passing"
+                            | "__flurry_effect_strategy"
+                            | "__flurry_metadata"
+                            | "__flurry_derivation_default"
+                            | "__flurry_packed_mode"
+                            | "__flurry_align"
+                            | "__flurry_volatile"
+                            | "__flurry_abi"
+                            | "__flurry_purity"
+                            | "__flurry_stable_since"
+                            | "__flurry_macro_kind"
+                            | "__flurry_macro_variadic"
+                            | "__flurry_macro_grammar"
+                            | "__flurry_quote_fn_template_for_match_arms"
+                            | "__flurry_quote_fn_template_allow_non_exhaustive_instance"
+                            | "__flurry_pattern_stable"
+                            | "__flurry_intrinsic_enum"
+                            | "__flurry_pipeline"
+                    );
+                    if is_official_flurry_key {
+                        continue;
+                    }
+                    // The `__flurry_*` namespace is strictly reserved for official compiler
+                    // attributes; unknown keys in this namespace, unsupported definition
+                    // configuration modifiers (`.key value`), and retired bare official keys
+                    // (`packed`) are rejected. Open non-`__flurry_*` prefix domain attributes
+                    // (Tier 2 / user metadata) merge freely by key on definitions and members.
+                    let reject_unknown = key.starts_with("__flurry_")
+                        || value.origin.configuration_key.is_some()
+                        || key == "packed";
+                    if reject_unknown {
                         return Err(MergeFailure {
                             source: value.origin.source,
                             message: format!(
@@ -225,7 +445,6 @@ impl Checker<'_, '_> {
             intrinsic_enums,
             frozen,
         ) = result.map_err(merge_error)?;
-        let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
         if !is_suffix {
             self.member_phases.clear();
             self.packed_structs.clear();
@@ -321,14 +540,15 @@ impl Checker<'_, '_> {
         );
         if let Some(frozen) = frozen {
             if is_suffix {
-                if !frozen.is_empty() {
-                    let mut merged = match &self.definition_attributes {
-                        n::DefinitionAttributes::Frozen(existing) => (**existing).clone(),
-                        _ => BTreeMap::new(),
-                    };
-                    merged.extend(frozen);
-                    self.definition_attributes = n::DefinitionAttributes::Frozen(merged.into());
-                }
+                let mut merged = prefix_frozen
+                    .map(|existing| (*existing).clone())
+                    .unwrap_or_default();
+                merged.extend(frozen);
+                self.definition_attributes = if merged.is_empty() {
+                    Default::default()
+                } else {
+                    n::DefinitionAttributes::Frozen(merged.into())
+                };
             } else {
                 self.definition_attributes = if frozen.is_empty() {
                     Default::default()
@@ -336,6 +556,8 @@ impl Checker<'_, '_> {
                     n::DefinitionAttributes::Frozen(frozen.into())
                 };
             }
+        } else if let Some(existing) = prefix_frozen {
+            self.definition_attributes = n::DefinitionAttributes::Frozen(existing);
         }
         Ok(attributes)
     }

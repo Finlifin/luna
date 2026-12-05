@@ -48,6 +48,98 @@ pub fn expand_template_macros(
     expand_tokens_with_host(&input, None, provenance, budget)
 }
 
+/// Expand at most one step of each top-level `$name` template macro call in `input` without
+/// recursively re-expanding the substituted body (useful for macro debugging and inspection).
+pub fn expand_template_macro_once(
+    input: &[MacroToken],
+    provenance: &mut ExpansionMap,
+    budget: &mut MacroBudget,
+) -> Result<(Vec<MacroToken>, bool), MacroError> {
+    let mut env = HashMap::new();
+    let mut out = Vec::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut expanded_any = false;
+    while cursor < input.len() {
+        budget
+            .consume_step()
+            .map_err(|err| err.with_span(input[cursor].span))?;
+        let tok = &input[cursor];
+        if is_token_buffer_open(input, cursor, out.last()) {
+            if let Some(end) = find_token_buffer_end(input, cursor) {
+                budget
+                    .consume_tokens(end - cursor)
+                    .map_err(|err| err.with_span(tok.span))?;
+                out.extend_from_slice(&input[cursor..end]);
+                cursor = end;
+                continue;
+            }
+        }
+        if tok.kind == TokenKind::Define {
+            let (def, next_cursor) = parse_template_definition(input, cursor, &env, budget)?;
+            env.insert(def.name.clone(), def);
+            expanded_any = true;
+            cursor = next_cursor;
+            continue;
+        }
+        if tok.kind == TokenKind::Dollar {
+            let Some(name_tok) = input.get(cursor + 1) else {
+                return Err(MacroError::new(
+                    MacroErrorKind::InvalidTemplateCall,
+                    "unexpected `$` at end of input; expected template macro name",
+                    tok.span,
+                ));
+            };
+            if name_tok.kind != TokenKind::Id {
+                return Err(MacroError::new(
+                    MacroErrorKind::InvalidTemplateCall,
+                    format!(
+                        "expected template macro identifier after `$`, found `{}`",
+                        name_tok.text
+                    ),
+                    name_tok.span,
+                ));
+            }
+            let Some(def) = env.get(&name_tok.text).cloned() else {
+                return Err(MacroError::new(
+                    MacroErrorKind::UndefinedTemplateMacro,
+                    format!(
+                        "undefined template macro `${}` (template macros must be defined before use in the same file)",
+                        name_tok.text
+                    ),
+                    Span::new(tok.span.lo(), name_tok.span.hi()),
+                ));
+            };
+            let (mut substituted, exp_id, trailing_spacing, next_cursor) =
+                instantiate_call(&def, input, cursor, provenance, None, budget)?;
+            for t in &mut substituted {
+                if t.expansion_id.is_none() {
+                    t.expansion_id = Some(exp_id);
+                }
+            }
+            let propagated_spacing = if trailing_spacing == TokenSpacing::Separated {
+                TokenSpacing::Alone
+            } else {
+                trailing_spacing
+            };
+            if let Some(last) = substituted.last_mut()
+                && last.spacing != TokenSpacing::Separated
+            {
+                last.spacing = propagated_spacing;
+            }
+            out.extend(substituted);
+            expanded_any = true;
+            cursor = next_cursor;
+            continue;
+        }
+        budget
+            .consume_tokens(1)
+            .map_err(|err| err.with_span(tok.span))?;
+        out.push(tok.clone());
+        cursor += 1;
+    }
+    Ok((out, expanded_any))
+}
+
 pub(crate) fn expand_tokens_with_host(
     input: &[MacroToken],
     construction: Option<&mut crate::construction::ConstructionHost<'_, '_>>,
@@ -92,9 +184,12 @@ fn finish_expanded_replacement(
         }
     }
 
+    // Isolate any `define` templates emitted inside a macro expansion so they cannot
+    // leak into or shadow definitions in the caller's enclosing file scope.
+    let mut nested_env = env.clone();
     let mut recursively_expanded = expand_slice_with_construction(
         &substituted,
-        env,
+        &mut nested_env,
         construction,
         provenance,
         budget,

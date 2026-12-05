@@ -1,5 +1,12 @@
 use List;
 use ast_impl.nodes.{
+    AstAttr,
+    AstFieldDef,
+    AstIdent,
+    AstLiteral,
+    AstParamDecl,
+    AstPath,
+    AstVariantDef,
     FlurryBlock,
     FlurryExpr,
     FlurryExtendedStatement,
@@ -137,6 +144,48 @@ comptime impl ToTokens for FlurryPath {
 }
 
 comptime impl ToTokens for PegNode {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstIdent {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstPath {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstLiteral {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstAttr {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstFieldDef {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstVariantDef {
+    pure comptime fn to_tokens(self) -> TokenBuffer {
+        self.to_tokens()
+    }
+}
+
+comptime impl ToTokens for AstParamDecl {
     pure comptime fn to_tokens(self) -> TokenBuffer {
         self.to_tokens()
     }

@@ -5,15 +5,17 @@
 ## 已导出 API（`meta.*`）
 
 - `types.fl`:
-  - `CodeErr`：代码组装与证据恢复错误枚举（`InvalidCodeKind`、`MissingProgramBody`、`InterfaceMismatch`、`EmptySequence`、`IndexOutOfBounds`、`UnresolvedContext`、`DuplicatePort`、`ControlEscape`）。
+  - `CodeErr`：代码组装与证据恢复错误枚举（`InvalidCodeKind`、`MissingProgramBody`、`InterfaceMismatch`、`EmptySequence`、`IndexOutOfBounds`、`UnresolvedContext`、`DuplicatePort`、`ControlEscape`、`MissingBinding`、`DuplicateBinding`、`TypeMismatch`、`MultipleSplicesInQuote`、`ControlFlowEscape`、`EvidenceUnavailable`、`UnsatisfiedLinearResource`、`InvalidPatternArm`）。
   - `CodeKind`：区分 `expression` 与 `pattern` 两类 code 证据。
-  - `ContextEntry`、`CodeContext`、`Substitution`、`CodeInterfaceSummary`：描述 rank-1 runtime 上下文条目、端口映射与上下文接口摘要，方法均使用 comptime 值引用 `self`。
+  - `CodeBinding<T>`、`ContextEntry`、`CodeContext`（别名 `Context`）、`Substitution`、`SubstitutionMap`、`CodeInterfaceSummary`：描述 rank-1 runtime 上下文条目、上下文扩展/弱化/统一、端口同时替换与接口摘要，方法均使用 comptime 值引用 `self`（严禁 comptime 指针）。
+  - `ExprCode`、`PatternCode`、`ArmCode`、`CodeWitness`：一等 CMTT 表达式/模式/分支代码描述符，内置上下文弱化、端口重绑定、模式导出变量消除与布尔守卫类型检查。
 - `combinators.fl`:
-  - `Any` 证据转发与分支选择：`keep(value: Any) -> Any`、`select_any(flag: bool, when_true: Any, when_false: Any) -> Any`（待 open-function 补齐 `Any` 域上的 `pure` 行为证据后升格为 `pure comptime fn`）。
-  - 表达式代码组合：`keep_expr`、`select_expr`、`first_expr`、`last_expr`、`count_exprs`（基于 `Any` 证据恢复与 variadic 代码集合 `'tuple_enumerate`）。
+  - `Any` 证据转发与分支选择：`keep(value: Any) -> Any`、`select_any(flag: bool, when_true: Any, when_false: Any) -> Any`。
+  - 表达式代码组合：`keep_expr`、`select_expr`、`first_expr`、`last_expr`、`count_exprs`。
+  - `Type.FromCode(witness: CodeWitness) -> Type`、`assert_expr_code`、`assert_closed_expr`。
+  - 多步骤受检组合子：`code_sequence`、`code_let`、`code_if`、`code_match`、`code_loop`。
 
 ## 阶段与边界说明
 
-- 编译器 `elaboration` 内部已提供通用的卫生多表达式块序列组装引擎（`assemble_code_sequence`）与 `Any`/变长代码集合支持。
-- `meta.code` 命名空间级 `pub mod code` 需目录命名拆分为 `code_impl/` 或编译器目录模块可见性支持（当前 `code/` 目录由 `vfs_scanner` 保留为包内私有模块，因此统一从 `meta.*` 导出）。
-- 用户侧一等 `List<Code>` / `.code_sequence'builtin` 组合原语仍等待 `Term::ExprCode` 与跨 crate `nir`/`comptime_interpretor`/`bindings.fl` 接线完成后再纳入公开签名，不在库层用 `Option`/`Result` 枚举或特判绕过单孔约束。
+- 编译器 `parse` 已支持 `!Err < ctx |- T >` 等限定前缀后接 CMTT 上下文代码类型。
+- `typealias` 与 `!Err < ctx |- T >` 的完整 elaboration 仍依赖 `compiler/nir/src/types.rs` 新增 `Term::CodeExpr`/`Term::CodePattern` 变体及 `compiler/elaboration` 对应接线；`ExprCode`/`PatternCode` 从原生 `Any` 直接恢复底层程序体同样待该跨 crate 接线补齐后进一步扩展。

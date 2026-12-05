@@ -1,4 +1,15 @@
-use builtin.{Any, Integer, Type, bool}
+use List;
+use ast_impl.span.SourceSpan;
+use builtin.{Any, Integer, Symbol, Type, bool, void}
+use code.types.{
+    ArmCode,
+    CodeContext,
+    CodeErr,
+    CodeWitness,
+    ContextEntry,
+    ExprCode,
+    PatternCode,
+}
 
 {- Forward any code or comptime witness while preserving its recovered evidence. -}
 pub comptime fn keep(value: Any) -> Any {
@@ -41,4 +52,183 @@ pub pure comptime fn count_exprs(...items: <|- T>) -> Integer where T {
         count += 1;
     }
     count
+}
+
+{- Extract the result or subject type carried by a CMTT `CodeWitness`. -}
+impl Type {
+    pub pure comptime fn FromCode(witness: CodeWitness) -> Type {
+        witness match {
+            CodeWitness.expr_witness(expr) => expr.ResultType(),
+            CodeWitness.pattern_witness(pat) => pat.SubjectType(),
+            CodeWitness.arm_witness(arm) => arm.ResultType(),
+        }
+    }
+}
+
+{- Verify that an `ExprCode` satisfies the expected context and result type. -}
+pub pure comptime fn assert_expr_code(
+    expr: ExprCode,
+    expected_ctx: CodeContext,
+    expected_type: Type,
+) -> !CodeErr ExprCode {
+    if expr.ResultType() != expected_type {
+        return error CodeErr.TypeMismatch;
+    }
+    if not expr.context().is_subcontext_of(expected_ctx) {
+        return error CodeErr.InterfaceMismatch;
+    }
+    expr
+}
+
+{- Verify that an `ExprCode` is closed (empty runtime context) and has the expected result type. -}
+pub pure comptime fn assert_closed_expr(
+    expr: ExprCode,
+    expected_type: Type,
+) -> !CodeErr ExprCode {
+    if not expr.is_closed() {
+        return error CodeErr.UnresolvedContext;
+    }
+    if expr.ResultType() != expected_type {
+        return error CodeErr.TypeMismatch;
+    }
+    expr
+}
+
+{- Compose a checked multi-statement sequence with an optional tail expression. -}
+pub pure comptime fn code_sequence(
+    stmts: List<ExprCode>,
+    .tail: ?ExprCode = null,
+) -> !CodeErr ExprCode {
+    let stmt_count = stmts.length();
+    if stmt_count == 0 {
+        return tail match {
+            tail_expr? => tail_expr,
+            null => error CodeErr.EmptySequence,
+        };
+    }
+    var ctx = CodeContext.empty();
+    var span = SourceSpan.synthetic();
+    var i = 0;
+    while i < stmt_count {
+        let stmt = stmts[i];
+        ctx = ctx.unify(stmt.context())!;
+        span = span.merge(stmt.span());
+        i += 1;
+    }
+    tail match {
+        tail_expr? => {
+            ctx = ctx.unify(tail_expr.context())!;
+            span = span.merge(tail_expr.span());
+            ExprCode.from_interface(ctx, tail_expr.ResultType(), .span = span)
+        },
+        null => ExprCode.from_interface(ctx, void, .span = span),
+    }
+}
+
+{- Bind `binding_name` to `value_expr` in `body_expr`, discharging `binding_name` from `body_expr`'s
+   required context and verifying type agreement. -}
+pub pure comptime fn code_let(
+    binding_name: Symbol,
+    value_expr: ExprCode,
+    body_expr: ExprCode,
+    .is_var: bool = false,
+) -> !CodeErr ExprCode {
+    let _ = is_var;
+    var body_outer = CodeContext.empty();
+    var i = 0;
+    let count = body_expr.context().entries().length();
+    while i < count {
+        let entry = body_expr.context().entries()[i];
+        if entry.name() == binding_name {
+            if entry.ValueType() != value_expr.ResultType() {
+                return error CodeErr.TypeMismatch;
+            }
+        } else {
+            body_outer = body_outer.add(entry)!;
+        }
+        i += 1;
+    }
+    let combined = value_expr.context().unify(body_outer)!;
+    ExprCode.from_interface(
+        combined,
+        body_expr.ResultType(),
+        .span = value_expr.span().merge(body_expr.span()),
+    )
+}
+
+{- Compose a checked conditional `if` expression code descriptor. -}
+pub pure comptime fn code_if(
+    cond: ExprCode,
+    then_branch: ExprCode,
+    .else_branch: ?ExprCode = null,
+) -> !CodeErr ExprCode {
+    if cond.ResultType() != bool {
+        return error CodeErr.TypeMismatch;
+    }
+    var ctx = cond.context().unify(then_branch.context())!;
+    var span = cond.span().merge(then_branch.span());
+    else_branch match {
+        else_expr? => {
+            if then_branch.ResultType() != else_expr.ResultType() {
+                return error CodeErr.TypeMismatch;
+            }
+            ctx = ctx.unify(else_expr.context())!;
+            span = span.merge(else_expr.span());
+            ExprCode.from_interface(ctx, then_branch.ResultType(), .span = span)
+        },
+        null => {
+            if then_branch.ResultType() != void {
+                return error CodeErr.TypeMismatch;
+            }
+            ExprCode.from_interface(ctx, void, .span = span)
+        },
+    }
+}
+
+{- Compose a checked multi-arm `match` expression code descriptor, validating subject and arm types. -}
+pub pure comptime fn code_match(
+    subject: ExprCode,
+    arms: List<ArmCode>,
+) -> !CodeErr ExprCode {
+    let arm_count = arms.length();
+    if arm_count == 0 {
+        return error CodeErr.EmptySequence;
+    }
+    var ctx = subject.context();
+    var span = subject.span();
+    let expected_subject = subject.ResultType();
+    let expected_result = arms[0].ResultType();
+    var i = 0;
+    while i < arm_count {
+        let arm = arms[i];
+        if arm.SubjectType() != expected_subject {
+            return error CodeErr.TypeMismatch;
+        }
+        if arm.ResultType() != expected_result {
+            return error CodeErr.TypeMismatch;
+        }
+        ctx = ctx.unify(arm.outer_context())!;
+        span = span.merge(arm.span());
+        i += 1;
+    }
+    ExprCode.from_interface(ctx, expected_result, .span = span)
+}
+
+{- Compose a checked loop (`while` or iterator loop) expression code descriptor. -}
+pub pure comptime fn code_loop(
+    init_ctx: CodeContext,
+    cond_or_iter: ExprCode,
+    body: ExprCode,
+    .is_while: bool = true,
+) -> !CodeErr ExprCode {
+    if is_while and cond_or_iter.ResultType() != bool {
+        return error CodeErr.TypeMismatch;
+    }
+    var ctx = init_ctx.unify(cond_or_iter.context())!;
+    ctx = ctx.unify(body.context())!;
+    ExprCode.from_interface(
+        ctx,
+        void,
+        .span = cond_or_iter.span().merge(body.span()),
+    )
 }

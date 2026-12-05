@@ -1,12 +1,24 @@
+use List;
 use bindings;
-use builtin.{Any, isize, str, usize}
+use builtin.{Any, Integer, Type, bool, i32, isize, str, usize}
+use compilation_impl.IIR;
+use diagnostics_impl.Diagnostic;
+use numeric.equality.ComptimeEq;
 
-{- Errors returned by capability-gated host execution bridges. -}
+{- Errors returned by capability-gated host execution and pipeline bridges.
+   Diagnostic payload uses PascalCase `Diagnostic` per error-enum conventions. -}
 pub enum HostInvokeErr {
     PermissionDenied,
+    CapabilityDenied,
     CommandFailed,
+    NonZeroExit(i32),
+    ProcessSpawnFailed,
     IoError,
+    InvalidArtifact,
+    OutputTooLarge,
+    TimeoutExceeded,
     Unavailable,
+    Diagnostic(Diagnostic),
 }
 
 {- Explicit capability token kinds for comptime host invocation contracts. -}
@@ -18,32 +30,105 @@ pub enum HostCapability {
     clock,
 }
 
+comptime impl ComptimeEq for HostCapability {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            HostCapability.filesystem => other matches HostCapability.filesystem,
+            HostCapability.network => other matches HostCapability.network,
+            HostCapability.process => other matches HostCapability.process,
+            HostCapability.environment => other matches HostCapability.environment,
+            HostCapability.clock => other matches HostCapability.clock,
+        }
+    }
+}
+
+{- Explicit default-deny capability policy governing host invocations at comptime. -}
+pub struct HostInvocationPolicy {
+    raw_allowed: List<HostCapability>,
+    raw_max_output_bytes: Integer,
+    raw_timeout_ms: Integer,
+}
+
+impl HostInvocationPolicy {
+    pub pure comptime fn deny_all() -> HostInvocationPolicy {
+        HostInvocationPolicy {
+            raw_allowed: [],
+            raw_max_output_bytes: 1048576,
+            raw_timeout_ms: 30000,
+        }
+    }
+
+    pub pure comptime fn allow(self, capability: HostCapability) -> HostInvocationPolicy {
+        var next = self.raw_allowed;
+        if not self.permits(capability) {
+            next.append(capability);
+        }
+        HostInvocationPolicy {
+            raw_allowed: next,
+            raw_max_output_bytes: self.raw_max_output_bytes,
+            raw_timeout_ms: self.raw_timeout_ms,
+        }
+    }
+
+    pub pure comptime fn with_limits(
+        self,
+        max_output_bytes: Integer,
+        timeout_ms: Integer,
+    ) -> HostInvocationPolicy {
+        HostInvocationPolicy {
+            raw_allowed: self.raw_allowed,
+            raw_max_output_bytes: max_output_bytes,
+            raw_timeout_ms: timeout_ms,
+        }
+    }
+
+    pub pure comptime fn permits(self, capability: HostCapability) -> bool {
+        var i = 0;
+        let count = self.raw_allowed.length();
+        while i < count {
+            if self.raw_allowed[i].as(ComptimeEq).eq(capability) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    pub pure comptime fn max_output_bytes(self) -> Integer {
+        self.raw_max_output_bytes
+    }
+
+    pub pure comptime fn timeout_ms(self) -> Integer {
+        self.raw_timeout_ms
+    }
+}
+
 {- Captured process output returned by host command invocations. -}
 pub struct HostOutput {
-    exit_code: isize,
-    stdout: str,
-    stderr: str,
+    raw_exit_code: isize,
+    raw_stdout: str,
+    raw_stderr: str,
 }
 
 impl HostOutput {
     pub pure comptime fn new(exit_code: isize, stdout: str, stderr: str) -> HostOutput {
         HostOutput {
-            exit_code: exit_code,
-            stdout: stdout,
-            stderr: stderr,
+            raw_exit_code: exit_code,
+            raw_stdout: stdout,
+            raw_stderr: stderr,
         }
     }
 
     pub pure comptime fn exit_code(self) -> isize {
-        self.exit_code
+        self.raw_exit_code
     }
 
     pub pure comptime fn stdout(self) -> str {
-        self.stdout
+        self.raw_stdout
     }
 
     pub pure comptime fn stderr(self) -> str {
-        self.stderr
+        self.raw_stderr
     }
 }
 
@@ -52,4 +137,38 @@ impl HostOutput {
    Note: reflects NIR/declared-alignment frame sizes; post-isel LLVM machine spills/stack protectors are not modeled. -}
 pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     bindings.bounded_stack_bytes(entry_fn)
+}
+
+{- Validate a frozen IIR function handle and its verified `IIR.AccessToken` before handing off
+   to the host pipeline execution bridge. Rejects unfrozen IR or mismatched tokens with a
+   structured `HostInvokeErr`, and reports `Unavailable` while the host JIT bridge is unwired. -}
+pub comptime fn invoke(ir: IIR.Func, access: IIR.AccessToken) -> !HostInvokeErr HostOutput {
+    if not ir.is_frozen() {
+        return error HostInvokeErr.InvalidArtifact;
+    }
+    if not access.is_verified() or access.func_id() != ir.id() or access.func_name() != ir.name() {
+        return error HostInvokeErr.Diagnostic(
+            Diagnostic.err("meta.runtime.invoke requires a verified IIR.AccessToken matching the target IIR.Func"),
+        );
+    }
+    error HostInvokeErr.Unavailable
+}
+
+{- Invoke an external host command under an explicit default-deny `HostInvocationPolicy`.
+   Denies missing capabilities before attempting execution and reports `Unavailable` while
+   sandboxed comptime subprocess execution is not enabled by the host compiler. -}
+pub comptime fn invoke_host_command(
+    program: str,
+    args: List<str>,
+    policy: HostInvocationPolicy,
+    required: HostCapability,
+) -> !HostInvokeErr HostOutput {
+    if not policy.permits(required) {
+        return error HostInvokeErr.CapabilityDenied;
+    }
+    if program == "" {
+        return error HostInvokeErr.InvalidArtifact;
+    }
+    let _ = args;
+    error HostInvokeErr.Unavailable
 }

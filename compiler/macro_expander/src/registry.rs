@@ -38,6 +38,48 @@ impl MacroId {
         package: u32::MAX,
         local: 4,
     };
+
+    /// Synthetic identity reserved for built-in `@builtin.include_str`.
+    pub const BUILTIN_INCLUDE_STR: Self = Self {
+        package: u32::MAX,
+        local: 5,
+    };
+
+    /// Synthetic identity reserved for built-in `@builtin.include_bytes`.
+    pub const BUILTIN_INCLUDE_BYTES: Self = Self {
+        package: u32::MAX,
+        local: 6,
+    };
+
+    /// Synthetic identity reserved for built-in `@builtin.env`.
+    pub const BUILTIN_ENV: Self = Self {
+        package: u32::MAX,
+        local: 7,
+    };
+
+    /// Synthetic identity reserved for built-in `@builtin.line`.
+    pub const BUILTIN_LINE: Self = Self {
+        package: u32::MAX,
+        local: 8,
+    };
+
+    /// Synthetic identity reserved for built-in `@builtin.file`.
+    pub const BUILTIN_FILE: Self = Self {
+        package: u32::MAX,
+        local: 9,
+    };
+
+    /// Synthetic identity reserved for built-in `@builtin.stringify`.
+    pub const BUILTIN_STRINGIFY: Self = Self {
+        package: u32::MAX,
+        local: 10,
+    };
+
+    /// Synthetic identity reserved for built-in `@builtin.concat_idents`.
+    pub const BUILTIN_CONCAT_IDENTS: Self = Self {
+        package: u32::MAX,
+        local: 11,
+    };
 }
 
 impl fmt::Display for MacroId {
@@ -135,6 +177,20 @@ pub enum MacroInputMode {
     BuiltinRawStr,
     /// Built-in `@builtin.str.raw_aligned { raw_source }` dedented and encoded into a `str` literal token.
     BuiltinRawStrAligned,
+    /// Built-in `@builtin.include_str("rel_path")` reading a sandboxed UTF-8 file into a `str` literal.
+    BuiltinIncludeStr,
+    /// Built-in `@builtin.include_bytes("rel_path")` reading a sandboxed file into an `Array<u8, N>` literal.
+    BuiltinIncludeBytes,
+    /// Built-in `@builtin.env("NAME" [, .default = ...])` reading a compile-time environment variable.
+    BuiltinEnv,
+    /// Built-in `@builtin.line()` expanding to the 1-based `usize` line number of the call site.
+    BuiltinLine,
+    /// Built-in `@builtin.file()` expanding to the logical relative file path `str` literal.
+    BuiltinFile,
+    /// Built-in `@builtin.stringify(...)` rendering a token stream into a `str` literal.
+    BuiltinStringify,
+    /// Built-in `@builtin.concat_idents(...)` concatenating valid identifier pieces into an identifier.
+    BuiltinConcatIdents,
     /// Built-in `@meta.macros.define_macro1 { mapping_definition }`.
     BuiltinDefineMacro1,
     /// Built-in `@meta.macros.define_macro2 { peg_rule* mapping_definition }`.
@@ -157,6 +213,13 @@ impl MacroInputMode {
         match self {
             Self::BuiltinRawStr => "builtin-raw-str",
             Self::BuiltinRawStrAligned => "builtin-raw-str-aligned",
+            Self::BuiltinIncludeStr => "builtin-include-str",
+            Self::BuiltinIncludeBytes => "builtin-include-bytes",
+            Self::BuiltinEnv => "builtin-env",
+            Self::BuiltinLine => "builtin-line",
+            Self::BuiltinFile => "builtin-file",
+            Self::BuiltinStringify => "builtin-stringify",
+            Self::BuiltinConcatIdents => "builtin-concat-idents",
             Self::BuiltinDefineMacro1 => "builtin-define-macro1",
             Self::BuiltinDefineMacro2 => "builtin-define-macro2",
             Self::Ast { .. } => "ast",
@@ -263,6 +326,41 @@ impl MacroRegistry {
             def_site: None,
             mode: MacroInputMode::BuiltinRawStrAligned,
         });
+        for (id, name, mode) in [
+            (
+                MacroId::BUILTIN_INCLUDE_STR,
+                "include_str",
+                MacroInputMode::BuiltinIncludeStr,
+            ),
+            (
+                MacroId::BUILTIN_INCLUDE_BYTES,
+                "include_bytes",
+                MacroInputMode::BuiltinIncludeBytes,
+            ),
+            (MacroId::BUILTIN_ENV, "env", MacroInputMode::BuiltinEnv),
+            (MacroId::BUILTIN_LINE, "line", MacroInputMode::BuiltinLine),
+            (MacroId::BUILTIN_FILE, "file", MacroInputMode::BuiltinFile),
+            (
+                MacroId::BUILTIN_STRINGIFY,
+                "stringify",
+                MacroInputMode::BuiltinStringify,
+            ),
+            (
+                MacroId::BUILTIN_CONCAT_IDENTS,
+                "concat_idents",
+                MacroInputMode::BuiltinConcatIdents,
+            ),
+        ] {
+            reg.register(MacroDescriptor {
+                id,
+                canonical_path: vec!["builtin".into(), name.into()],
+                package: u32::MAX,
+                module_path: vec!["builtin".into()],
+                vis: MacroVisibility::Public,
+                def_site: None,
+                mode,
+            });
+        }
         reg.register(MacroDescriptor {
             id: MacroId::BUILTIN_DEFINE_MACRO1,
             canonical_path: vec!["meta".into(), "macros".into(), "define_macro1".into()],

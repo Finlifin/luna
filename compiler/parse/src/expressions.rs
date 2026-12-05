@@ -95,7 +95,7 @@ impl Parser<'_> {
                     break;
                 }
                 if option.stop_at_type_qualifier
-                    && matches!(
+                    && (matches!(
                         token.kind,
                         TokenKind::Hash
                             | TokenKind::Bang
@@ -103,7 +103,8 @@ impl Parser<'_> {
                             | TokenKind::Ampersand
                             | TokenKind::Percent
                             | TokenKind::SeparatedPercent
-                    )
+                            | TokenKind::SeparatedLt
+                    ) || (token.kind == TokenKind::Lt && p.starts_contextual_code_type()))
                 {
                     break;
                 }
@@ -237,6 +238,87 @@ impl Parser<'_> {
             // 返回最终构建的表达式
             Ok(current_left)
         })
+    }
+
+    /// Look ahead from a `<` token to determine whether it begins a CMTT contextual
+    /// expression (`< ctx |- T >`) or pattern (`< T -| ctx >`) code type rather than
+    /// a postfix normal-form head application (`Err<T>`).
+    fn starts_contextual_code_type(&self) -> bool {
+        self.starts_contextual_code_type_at(self.cursor + 1, 0)
+    }
+
+    fn starts_contextual_code_type_at(&self, start_lt_idx: usize, depth: usize) -> bool {
+        if depth >= 16 {
+            return false;
+        }
+        let mut idx = start_lt_idx + 1;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut angle_depth = 0usize;
+
+        while idx < self.tokens.len() {
+            let tk = self.tokens[idx].kind;
+            let at_top =
+                paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && angle_depth == 0;
+            if at_top {
+                match tk {
+                    TokenKind::Pipe => {
+                        if matches!(
+                            self.tokens.get(idx + 1).map(|t| t.kind),
+                            Some(TokenKind::Minus | TokenKind::SeparatedMinus)
+                        ) {
+                            return true;
+                        }
+                    }
+                    TokenKind::Minus | TokenKind::SeparatedMinus => {
+                        if matches!(
+                            self.tokens.get(idx + 1).map(|t| t.kind),
+                            Some(TokenKind::Pipe | TokenKind::PipeGt)
+                        ) {
+                            return true;
+                        }
+                    }
+                    TokenKind::Gt | TokenKind::SeparatedGt | TokenKind::PipeGt => return false,
+                    TokenKind::Semi | TokenKind::Eof => return false,
+                    _ => {}
+                }
+            }
+            match tk {
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => {
+                    if paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth -= 1;
+                }
+                TokenKind::LBracket => bracket_depth += 1,
+                TokenKind::RBracket => {
+                    if bracket_depth == 0 {
+                        return false;
+                    }
+                    bracket_depth -= 1;
+                }
+                TokenKind::LBrace => brace_depth += 1,
+                TokenKind::RBrace => {
+                    if brace_depth == 0 {
+                        return false;
+                    }
+                    brace_depth -= 1;
+                }
+                TokenKind::Lt => angle_depth += 1,
+                TokenKind::SeparatedLt if self.starts_contextual_code_type_at(idx, depth + 1) => {
+                    angle_depth += 1;
+                }
+                TokenKind::Gt | TokenKind::SeparatedGt | TokenKind::PipeGt => {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
     }
 
     fn try_compact_take_views(&mut self, left: NodeIndex) -> ParseResult {
@@ -2021,5 +2103,115 @@ impl Parser<'_> {
                 .add_single_child(id)
                 .build(&mut p.ast))
         })
+    }
+}
+
+#[cfg(test)]
+mod cmtt_qualifier_tests {
+    use crate::parser::Parser;
+    use ast::{Ast, NodeIndex, NodeKind};
+    use diagnostic::DiagnosticContext;
+    use rustc_span::{FileName, SourceMap};
+
+    fn parse_ok(source: &str) -> Ast {
+        let sm = SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
+        let sf = sm.new_source_file(FileName::Custom("cmtt_qualifier.fl".into()), source.into());
+        let (tokens, symbols, lex_errors) = lex::lex(source, sf.start_pos);
+        assert!(
+            lex_errors.is_empty(),
+            "unexpected lex errors: {lex_errors:?}"
+        );
+        let mut parser = Parser::new(&sm, tokens, symbols, sf.start_pos);
+        let diag = DiagnosticContext::new(&sm);
+        let ok = parser.parse(&diag);
+        assert!(ok, "parse failed for `{source}`: {:?}", parser.errors());
+        parser.ast
+    }
+
+    fn find_last(ast: &Ast, kind: NodeKind) -> Option<NodeIndex> {
+        (0..ast.nodes.len() as NodeIndex)
+            .rev()
+            .find(|&idx| ast.get_node_kind(idx) == Some(kind))
+    }
+
+    #[test]
+    fn error_qualified_contextual_expr_and_pattern_types_parse() {
+        let cases = [
+            "typealias A = !ParseErr < input: str |- !ParseErr Any >;",
+            "typealias B = !ParseErr< input: str |- !ParseErr Any >;",
+            "typealias C = !ParseErr <|- i32>;",
+            "typealias D = !ParseErr<|- i32>;",
+            "typealias E = !ParseErr < i32 -| x: i32 >;",
+            "typealias F = !ParseErr < i32 -|>;",
+            "typealias G = ![E1, E2] < input: str |- ?i32 >;",
+            "typealias H = !Err1 < x: i32 |- !Err2 < y: i32 |- bool > >;",
+            "pub comptime fn compile_parser(grammar: str) -> !ParseErr < input: str |- !ParseErr Any > { undefined }",
+        ];
+        for src in cases {
+            let ast = parse_ok(src);
+            let err_q = find_last(&ast, NodeKind::ErrorQualifiedType)
+                .unwrap_or_else(|| panic!("expected ErrorQualifiedType in `{src}`"));
+            let children = ast.get_children(err_q);
+            assert_eq!(children.len(), 2, "expected 2 children in `{src}`");
+            let body_kind = ast.get_node_kind(children[1]);
+            assert!(
+                matches!(
+                    body_kind,
+                    Some(NodeKind::ContextualExprType | NodeKind::ContextualPatternType)
+                ),
+                "expected contextual code type as error-qualified body in `{src}`, got {body_kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_error_qualifiers_keep_nf_application_separate_from_cmtt_body() {
+        let cases = [
+            "typealias A = !MyErr<u32> < input: str |- i32 >;",
+            "typealias B = !MyErr<1 < 2> <|- i32>;",
+            "typealias C = !MyErr<u32, <|- i32>> < input: str |- i32 >;",
+            "typealias D = !MyErr<< i32 -|>> < input: str |- i32 >;",
+        ];
+        for src in cases {
+            let ast = parse_ok(src);
+            let err_q = find_last(&ast, NodeKind::ErrorQualifiedType)
+                .unwrap_or_else(|| panic!("expected ErrorQualifiedType in `{src}`"));
+            let children = ast.get_children(err_q);
+            assert_eq!(children.len(), 2);
+            assert_eq!(
+                ast.get_node_kind(children[0]),
+                Some(NodeKind::NormalFormHeadApplication),
+                "generic error type must stay a NormalFormHeadApplication in `{src}`"
+            );
+            assert_eq!(
+                ast.get_node_kind(children[1]),
+                Some(NodeKind::ContextualExprType),
+                "qualified body must be ContextualExprType in `{src}`"
+            );
+        }
+    }
+
+    #[test]
+    fn effect_reachability_and_closure_qualifiers_before_cmtt_types_parse() {
+        let effect_ast = parse_ok("typealias A = #Eff < input: str |- void >;");
+        let eff_q = find_last(&effect_ast, NodeKind::EffectQualifiedType).unwrap();
+        assert_eq!(
+            effect_ast.get_node_kind(effect_ast.get_children(eff_q)[1]),
+            Some(NodeKind::ContextualExprType)
+        );
+
+        let reach_ast = parse_ok("typealias B = &s <|- i32>;");
+        let reach_q = find_last(&reach_ast, NodeKind::ReachabilityQualifiedType).unwrap();
+        assert_eq!(
+            reach_ast.get_node_kind(reach_ast.get_children(reach_q)[1]),
+            Some(NodeKind::ContextualExprType)
+        );
+
+        let env_ast = parse_ok("typealias C = %c <|- i32>;");
+        let env_q = find_last(&env_ast, NodeKind::ClosureQualifiedType).unwrap();
+        assert_eq!(
+            env_ast.get_node_kind(env_ast.get_children(env_q)[1]),
+            Some(NodeKind::ContextualExprType)
+        );
     }
 }

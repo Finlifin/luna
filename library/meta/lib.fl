@@ -38,6 +38,14 @@ use structs_impl;
 use types.equality as type_equality;
 
 pub use ast_impl.{
+    AstAttr,
+    AstFieldDef,
+    AstIdent,
+    AstLiteral,
+    AstParamDecl,
+    AstPath,
+    AstVariantDef,
+    AstVariantShape,
     ComptimeSourceSpanOps,
     FlurryBlock,
     FlurryExpr,
@@ -49,6 +57,11 @@ pub use ast_impl.{
     FlurryPattern,
     FlurryStatement,
     FlurryType,
+    LiteralKind,
+    Optional,
+    Parse,
+    ParseErr,
+    ParseStep,
     PegNode,
     PegTreeNode,
     Repetition,
@@ -59,6 +72,8 @@ pub use ast_impl.{
     ToTokens,
     Token,
     TokenBuffer,
+    TokenKind,
+    TokenSpacing,
     buffer_from_tokens,
     concat_buffers,
     empty_buffer,
@@ -67,6 +82,13 @@ pub use ast_impl.{
     token_literal,
 };
 pub use code_combinators.{
+    assert_closed_expr,
+    assert_expr_code,
+    code_if,
+    code_let,
+    code_loop,
+    code_match,
+    code_sequence,
     count_exprs,
     first_expr,
     keep,
@@ -76,12 +98,19 @@ pub use code_combinators.{
     select_expr,
 }
 pub use code_types.{
+    ArmCode,
+    CodeBinding,
     CodeContext,
     CodeErr,
     CodeInterfaceSummary,
     CodeKind,
+    CodeWitness,
+    Context,
     ContextEntry,
+    ExprCode,
+    PatternCode,
     Substitution,
+    SubstitutionMap,
 }
 pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
 pub use enum_builders.EnumBuilder;
@@ -256,6 +285,14 @@ pub mod ops {
 
 pub mod ast {
     pub use ast_impl.{
+        AstAttr,
+        AstFieldDef,
+        AstIdent,
+        AstLiteral,
+        AstParamDecl,
+        AstPath,
+        AstVariantDef,
+        AstVariantShape,
         ComptimeSourceSpanOps,
         FlurryBlock,
         FlurryExpr,
@@ -267,6 +304,11 @@ pub mod ast {
         FlurryPattern,
         FlurryStatement,
         FlurryType,
+        LiteralKind,
+        Optional,
+        Parse,
+        ParseErr,
+        ParseStep,
         PegNode,
         PegTreeNode,
         Repetition,
@@ -277,6 +319,8 @@ pub mod ast {
         ToTokens,
         Token,
         TokenBuffer,
+        TokenKind,
+        TokenSpacing,
         buffer_from_tokens,
         concat_buffers,
         empty_buffer,
@@ -288,6 +332,16 @@ pub mod ast {
 
 pub mod macros {
     pub use macros_impl.{
+        MacroErr,
+        Optional,
+        Parse,
+        ParseErr,
+        ParseStep,
+        PegExpr,
+        PegGrammar,
+        PegNode,
+        PegRule,
+        PegTreeNode,
         Repetition,
         ToTokens,
         Token,
@@ -331,6 +385,7 @@ pub mod diagnostics {
         Diagnostic,
         DiagnosticBuilder,
         DiagnosticLevel,
+        FixIt,
         LabelStyle,
         SpanLabel,
         Suggestion,
@@ -340,16 +395,19 @@ pub mod diagnostics {
 pub mod compilation {
     pub use compilation_impl.{
         CompileErr,
+        FuelCounter,
         IIR,
         SourceLocationInfo,
         TargetCfg,
         cfg,
+        cfg_flag,
         emit_at,
         emit_diagnostic,
         err,
         err_at,
         note,
         note_at,
+        source_info,
         warn,
         warn_at,
     };
@@ -358,9 +416,12 @@ pub mod compilation {
 pub mod runtime {
     pub use runtime_impl.{
         HostCapability,
+        HostInvocationPolicy,
         HostInvokeErr,
         HostOutput,
         bounded_stack_bytes,
+        invoke,
+        invoke_host_command,
     };
 }
 

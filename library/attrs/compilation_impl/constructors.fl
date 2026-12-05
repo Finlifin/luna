@@ -1,1 +1,2 @@
 pub const intrinsic_enum = { __flurry_intrinsic_enum: true }
+pub const pipeline = { __flurry_pipeline: true }

@@ -456,10 +456,11 @@ pub fn expand_source_file_with_context(
                 )
             });
         let final_tokens = if needs_token_pass {
-            let (after_tokens, _) = construction::expand_all_tokens(
+            let (after_tokens, _) = construction::expand_all_tokens_with_source(
                 macro_tokens,
                 &macro_scope,
                 ctx,
+                Some((source_map, source_file)),
                 &mut provenance,
                 budget,
             )?;
@@ -510,8 +511,14 @@ pub fn expand_source_file_with_context(
     }
 
     let macro_tokens = tokens_to_macro_tokens(&tokens, src, source_file.start_pos);
-    let (final_tokens, token_expanded) =
-        construction::expand_all_tokens(macro_tokens, &macro_scope, ctx, &mut provenance, budget)?;
+    let (final_tokens, token_expanded) = construction::expand_all_tokens_with_source(
+        macro_tokens,
+        &macro_scope,
+        ctx,
+        Some((source_map, source_file)),
+        &mut provenance,
+        budget,
+    )?;
     if !raw_modified && !token_expanded {
         return Ok((
             ExpandedFile {

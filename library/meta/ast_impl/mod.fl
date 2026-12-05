@@ -1,4 +1,12 @@
 pub use nodes.{
+    AstAttr,
+    AstFieldDef,
+    AstIdent,
+    AstLiteral,
+    AstParamDecl,
+    AstPath,
+    AstVariantDef,
+    AstVariantShape,
     FlurryBlock,
     FlurryExpr,
     FlurryExtendedStatement,
@@ -9,6 +17,8 @@ pub use nodes.{
     FlurryPattern,
     FlurryStatement,
     FlurryType,
+    LiteralKind,
+    Optional,
     PegNode,
     PegTreeNode,
     Repetition,
@@ -17,8 +27,11 @@ pub use nodes.{
 }
 pub use span.{ComptimeSourceSpanOps, SourceSpan, SourceSpanOps}
 pub use to_tokens.{ToTokens, into_tokens, into_tokens_with_spacing}
-pub use token.Token;
+pub use token.{Token, TokenKind, TokenSpacing}
 pub use token_buffer.{
+    Parse,
+    ParseErr,
+    ParseStep,
     TokenBuffer,
     buffer_from_tokens,
     concat_buffers,

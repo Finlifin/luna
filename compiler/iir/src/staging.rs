@@ -698,6 +698,96 @@ pub fn structural_boolean_dependencies_in(
             | K::Variant { .. }
             | K::AnonymousField { .. }
             | K::Field { .. } => {}
+            K::Function(_) => {
+                if crate::completed_type(&expr.ty, &BTreeSet::new(), fuel).is_err() {
+                    supported = false;
+                }
+                return Ok(false);
+            }
+            K::FunctionInstance { arguments, .. } => {
+                if crate::completed_type(&expr.ty, &BTreeSet::new(), fuel).is_err()
+                    || arguments
+                        .iter()
+                        .any(|arg| crate::completed_type(arg, &BTreeSet::new(), fuel).is_err())
+                {
+                    supported = false;
+                }
+                return Ok(false);
+            }
+            K::TraitMethod {
+                interface_arguments,
+                subject,
+                method_arguments,
+                ..
+            } => {
+                if crate::completed_type(&expr.ty, &BTreeSet::new(), fuel).is_err()
+                    || crate::completed_type(subject, &BTreeSet::new(), fuel).is_err()
+                    || interface_arguments
+                        .iter()
+                        .chain(method_arguments)
+                        .any(|arg| crate::completed_type(arg, &BTreeSet::new(), fuel).is_err())
+                {
+                    supported = false;
+                }
+                return Ok(false);
+            }
+            K::ComptimeValue(value @ Term::ClosureValue { ty, .. }) => {
+                if ty.as_ref() != &expr.ty
+                    || crate::completed_type(value, &BTreeSet::new(), fuel).is_err()
+                {
+                    supported = false;
+                }
+                return Ok(false);
+            }
+            K::Closure {
+                parameters,
+                captures,
+                body,
+            } => {
+                let callable_ty = matches!(
+                    expr.ty,
+                    Term::Closure { .. }
+                        | Term::Function { .. }
+                        | Term::ComptimeFunction(_)
+                        | Term::NormalFormFunction(..)
+                        | Term::UnsafeFunction(_)
+                        | Term::PureFunction(_)
+                );
+                if !callable_ty || crate::completed_type(&expr.ty, &BTreeSet::new(), fuel).is_err()
+                {
+                    supported = false;
+                    return Ok(false);
+                }
+                charge(fuel, parameters.len() + captures.len())?;
+                let mut allowed: BTreeSet<LocalId> = parameters.iter().copied().collect();
+                for capture in captures {
+                    if crate::completed_type(&capture.ty, &BTreeSet::new(), fuel).is_err() {
+                        supported = false;
+                        return Ok(false);
+                    }
+                    if let Some(val) = &capture.value {
+                        if val.ty != capture.ty {
+                            supported = false;
+                            return Ok(false);
+                        }
+                        match structural_boolean_dependencies_in(val, target, fuel)? {
+                            Some(deps) => inputs.extend(deps),
+                            None => {
+                                supported = false;
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        inputs.insert(capture.binding);
+                    }
+                    allowed.insert(capture.binding);
+                }
+                match nir::free_bindings::collect(body, fuel) {
+                    Ok(free) if free.iter().all(|id| allowed.contains(id)) => {}
+                    _ => supported = false,
+                }
+                return Ok(false);
+            }
             K::Not(_) | K::And(..) | K::Or(..) if expr.ty == Term::Primitive(Primitive::Bool) => {}
             K::IntegerBinary { op, left, right }
                 if op.is_comparison()
@@ -1403,7 +1493,7 @@ fn match_arms_use_staged_bindings(
         if bindings.is_empty() {
             continue;
         }
-        let mut check_body = |expr: &Expr, fuel: &mut usize| -> Result<bool, String> {
+        let check_body = |expr: &Expr, fuel: &mut usize| -> Result<bool, String> {
             let mut inner_found = false;
             crate::visit::expression_pruned(expr, fuel, |node, fuel| {
                 if inner_found {
@@ -2662,7 +2752,22 @@ fn fold_input<'layout>(
 ) -> Result<Expr, String> {
     let heads = heads.into();
     if let K::ComptimeValue(value) = &expr.kind {
+        if let Term::ClosureValue { ty, .. } = value {
+            return fold_closure_value(expr, value, ty, fuel);
+        }
         return frozen::fold(heads, expr, value, fuel, depth);
+    }
+
+    if matches!(expr.kind, K::Closure { .. }) {
+        return fold_closure_input(heads, expr, fuel, depth);
+    }
+
+    if let Some(body) = closures::unwrap_initializer_closure_call(expr) {
+        return fold_initializer_closure_call(heads, expr, body, fuel, depth);
+    }
+
+    if matches!(expr.kind, K::CallPreparation { .. }) {
+        return fold_call_preparation(heads, expr, fuel, depth);
     }
 
     if matches!(
@@ -2763,6 +2868,138 @@ fn fold_input<'layout>(
     } else {
         fold_general_input(heads, expr, fuel, depth)
     }
+}
+
+#[inline(never)]
+fn fold_closure_value(
+    expr: &Expr,
+    value: &Term,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<Expr, String> {
+    nir::type_computations::charge_term(value, fuel).map_err(|e| e.to_string())?;
+    crate::completed_type(value, &BTreeSet::new(), fuel)?;
+    nir::type_computations::charge_term(&expr.ty, fuel).map_err(|e| e.to_string())?;
+    if ty != &expr.ty {
+        return Err("staged closure value type mismatch".into());
+    }
+    Ok(expr.clone())
+}
+
+#[inline(never)]
+fn fold_closure_input<'layout>(
+    heads: Layouts<'layout>,
+    expr: &Expr,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Expr, String> {
+    let K::Closure {
+        parameters,
+        captures,
+        body,
+    } = &expr.kind
+    else {
+        unreachable!("closure folding dispatcher")
+    };
+    if depth >= 128 {
+        return Err("staged expression depth exceeded".into());
+    }
+    charge(fuel, 1 + captures.len())?;
+    let mut folded_captures = Vec::with_capacity(captures.len());
+    for capture in captures {
+        let value = capture
+            .value
+            .as_deref()
+            .map(|val| fold_input(heads, val, fuel, depth + 1).map(Box::new))
+            .transpose()?;
+        folded_captures.push(nir::program::Capture {
+            binding: capture.binding,
+            ty: capture.ty.clone(),
+            value,
+        });
+    }
+    let folded = Expr {
+        source: expr.source,
+        ty: expr.ty.clone(),
+        kind: K::Closure {
+            parameters: parameters.clone(),
+            captures: folded_captures,
+            body: body.clone(),
+        },
+    };
+    constant(heads, &folded, fuel, depth)?;
+    Ok(folded)
+}
+
+#[inline(never)]
+fn fold_initializer_closure_call<'layout>(
+    heads: Layouts<'layout>,
+    expr: &Expr,
+    body: &Expr,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Expr, String> {
+    if depth >= 128 {
+        return Err("staged expression depth exceeded".into());
+    }
+    charge(fuel, 1)?;
+    let mut folded = fold_input(heads, body, fuel, depth + 1)?;
+    if folded.ty != expr.ty {
+        return Err("staged initializer closure call type mismatch".into());
+    }
+    constant(heads, &folded, fuel, depth)?;
+    folded.source = expr.source;
+    Ok(folded)
+}
+
+#[inline(never)]
+fn fold_call_preparation<'layout>(
+    heads: Layouts<'layout>,
+    expr: &Expr,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Expr, String> {
+    let K::CallPreparation { statements, result } = &expr.kind else {
+        unreachable!("call preparation folding dispatcher")
+    };
+    if depth >= 128 {
+        return Err("staged expression depth exceeded".into());
+    }
+    charge(fuel, 1)?;
+    let mut locals = std::collections::BTreeMap::new();
+    for statement in statements {
+        if let K::Let { binding, value } = &statement.kind {
+            let value = fold_local_input(heads, value, &locals, fuel, depth + 1)?;
+            if locals.insert(*binding, value).is_some() {
+                return Err("duplicate staged call preparation binding".into());
+            }
+        } else if let K::LetPattern {
+            pattern,
+            value,
+            guard: None,
+            otherwise: None,
+        } = &statement.kind
+        {
+            let value = fold_local_input(heads, value, &locals, fuel, depth + 1)?;
+            bind_staged_pattern(heads, pattern, &value, &mut locals, fuel, depth + 1)?;
+        } else {
+            fold_local_input(heads, statement, &locals, fuel, depth + 1)?;
+        }
+    }
+    let mut folded = match result {
+        Some(result) => fold_local_input(heads, result, &locals, fuel, depth + 1)?,
+        None => Expr {
+            kind: K::Unit,
+            ty: Term::Primitive(Primitive::Void),
+            source: expr.source,
+        },
+    };
+    if folded.ty != expr.ty {
+        return Err("staged call preparation type differs from expression type".into());
+    }
+    constant(heads, &folded, fuel, depth)?;
+    folded.source = expr.source;
+    Ok(folded)
 }
 
 #[inline(never)]
@@ -6676,6 +6913,316 @@ mod newtype_staging_tests {
         )
         .unwrap();
         assert!(matches!(expr.kind, K::Match { .. }));
+    }
+
+    #[test]
+    fn fold_value_folds_closure_capture_initializers_and_canonicalizes() {
+        let source = nir::program::SourceRange { start: 0, end: 1 };
+        let i32_ty = Term::Primitive(Primitive::I32);
+        let bool_ty = Term::Primitive(Primitive::Bool);
+        let closure_ty = Term::ComptimeFunction(Box::new(Term::Function {
+            parameters: vec![nir::Parameter {
+                sort: Sort::Runtime,
+                ty: i32_ty.clone(),
+            }],
+            result: Box::new(i32_ty.clone()),
+        }));
+        let param = LocalId { owner: 9, index: 0 };
+        let cap_int = LocalId { owner: 9, index: 1 };
+        let cap_flag = LocalId { owner: 9, index: 2 };
+
+        let foldable_int = Expr {
+            kind: K::IntegerBinary {
+                op: nir::program::IntegerOp::Add,
+                left: Box::new(Expr {
+                    kind: K::Literal(Literal::SignedInteger(1)),
+                    ty: i32_ty.clone(),
+                    source,
+                }),
+                right: Box::new(Expr {
+                    kind: K::Literal(Literal::SignedInteger(2)),
+                    ty: i32_ty.clone(),
+                    source,
+                }),
+            },
+            ty: i32_ty.clone(),
+            source,
+        };
+        let foldable_flag = Expr {
+            kind: K::If {
+                condition: Box::new(Expr {
+                    kind: K::Literal(Literal::Bool(true)),
+                    ty: bool_ty.clone(),
+                    source,
+                }),
+                then_branch: Box::new(Expr {
+                    kind: K::Literal(Literal::Bool(true)),
+                    ty: bool_ty.clone(),
+                    source,
+                }),
+                else_branch: Some(Box::new(Expr {
+                    kind: K::Literal(Literal::Bool(false)),
+                    ty: bool_ty.clone(),
+                    source,
+                })),
+            },
+            ty: bool_ty.clone(),
+            source,
+        };
+        let body = Expr {
+            kind: K::If {
+                condition: Box::new(Expr {
+                    kind: K::Local(cap_flag),
+                    ty: bool_ty.clone(),
+                    source,
+                }),
+                then_branch: Box::new(Expr {
+                    kind: K::IntegerBinary {
+                        op: nir::program::IntegerOp::Add,
+                        left: Box::new(Expr {
+                            kind: K::Local(param),
+                            ty: i32_ty.clone(),
+                            source,
+                        }),
+                        right: Box::new(Expr {
+                            kind: K::Local(cap_int),
+                            ty: i32_ty.clone(),
+                            source,
+                        }),
+                    },
+                    ty: i32_ty.clone(),
+                    source,
+                }),
+                else_branch: Some(Box::new(Expr {
+                    kind: K::Local(param),
+                    ty: i32_ty.clone(),
+                    source,
+                })),
+            },
+            ty: i32_ty.clone(),
+            source,
+        };
+        let closure_expr = Expr {
+            kind: K::Closure {
+                parameters: vec![param],
+                captures: vec![
+                    nir::program::Capture {
+                        binding: cap_int,
+                        ty: i32_ty.clone(),
+                        value: Some(Box::new(foldable_int)),
+                    },
+                    nir::program::Capture {
+                        binding: cap_flag,
+                        ty: bool_ty.clone(),
+                        value: Some(Box::new(foldable_flag)),
+                    },
+                ],
+                body: std::sync::Arc::new(body),
+            },
+            ty: closure_ty.clone(),
+            source,
+        };
+
+        let mut fuel = 10_000;
+        let folded = fold_value(&closure_expr, &mut fuel).expect("closure fold succeeds");
+        let K::Closure { captures, .. } = &folded.kind else {
+            panic!("expected folded closure");
+        };
+        assert_eq!(
+            captures[0].value.as_ref().map(|e| &e.kind),
+            Some(&K::Literal(Literal::SignedInteger(3)))
+        );
+        assert_eq!(
+            captures[1].value.as_ref().map(|e| &e.kind),
+            Some(&K::Literal(Literal::Bool(true)))
+        );
+
+        let term = constant(&[], &folded, &mut fuel, 0).expect("canonical closure value");
+        let Term::ClosureValue {
+            ty,
+            captures: cap_terms,
+            ..
+        } = &term
+        else {
+            panic!("expected ClosureValue");
+        };
+        assert_eq!(ty.as_ref(), &closure_ty);
+        assert_eq!(cap_terms.len(), 2);
+
+        // Frozen Term::ClosureValue also round-trips through fold_value.
+        let frozen_expr = Expr {
+            kind: K::ComptimeValue(term),
+            ty: closure_ty,
+            source,
+        };
+        let folded_frozen = fold_value(&frozen_expr, &mut fuel).expect("frozen closure folds");
+        assert_eq!(folded_frozen.kind, frozen_expr.kind);
+    }
+
+    #[test]
+    fn fold_value_unwraps_initializer_closure_call_and_forwards_closure_locals() {
+        let source = nir::program::SourceRange { start: 0, end: 1 };
+        let i32_ty = Term::Primitive(Primitive::I32);
+        let bool_ty = Term::Primitive(Primitive::Bool);
+        let thunk_ty = Term::ComptimeFunction(Box::new(Term::Function {
+            parameters: vec![],
+            result: Box::new(i32_ty.clone()),
+        }));
+        let init_call = Expr {
+            kind: K::Call {
+                callee: Box::new(Expr {
+                    kind: K::Closure {
+                        parameters: vec![],
+                        captures: vec![],
+                        body: std::sync::Arc::new(Expr {
+                            kind: K::IntegerBinary {
+                                op: nir::program::IntegerOp::Add,
+                                left: Box::new(Expr {
+                                    kind: K::Literal(Literal::SignedInteger(10)),
+                                    ty: i32_ty.clone(),
+                                    source,
+                                }),
+                                right: Box::new(Expr {
+                                    kind: K::Literal(Literal::SignedInteger(32)),
+                                    ty: i32_ty.clone(),
+                                    source,
+                                }),
+                            },
+                            ty: i32_ty.clone(),
+                            source,
+                        }),
+                    },
+                    ty: thunk_ty,
+                    source,
+                }),
+                arguments: vec![],
+                env_arguments: vec![],
+                parameter_bindings: vec![],
+            },
+            ty: i32_ty.clone(),
+            source,
+        };
+        let mut fuel = 10_000;
+        let folded = fold_value(&init_call, &mut fuel).expect("initializer thunk folds");
+        assert_eq!(folded.kind, K::Literal(Literal::SignedInteger(42)));
+
+        // Forwarding a local closure whose capture is an immutable forwarded local.
+        let k = LocalId {
+            owner: 11,
+            index: 0,
+        };
+        let f = LocalId {
+            owner: 11,
+            index: 1,
+        };
+        let p = LocalId {
+            owner: 11,
+            index: 2,
+        };
+        let escaping = LocalId {
+            owner: 11,
+            index: 3,
+        };
+        let fn_ty = Term::ComptimeFunction(Box::new(Term::Function {
+            parameters: vec![nir::Parameter {
+                sort: Sort::Runtime,
+                ty: bool_ty.clone(),
+            }],
+            result: Box::new(bool_ty.clone()),
+        }));
+        let block = Expr {
+            kind: K::Block {
+                statements: vec![
+                    Expr {
+                        kind: K::Let {
+                            binding: k,
+                            value: Box::new(Expr {
+                                kind: K::Literal(Literal::Bool(true)),
+                                ty: bool_ty.clone(),
+                                source,
+                            }),
+                        },
+                        ty: Term::Primitive(Primitive::Void),
+                        source,
+                    },
+                    Expr {
+                        kind: K::Let {
+                            binding: f,
+                            value: Box::new(Expr {
+                                kind: K::Closure {
+                                    parameters: vec![p],
+                                    captures: vec![nir::program::Capture {
+                                        binding: k,
+                                        ty: bool_ty.clone(),
+                                        value: None,
+                                    }],
+                                    body: std::sync::Arc::new(Expr {
+                                        kind: K::And(
+                                            Box::new(Expr {
+                                                kind: K::Local(k),
+                                                ty: bool_ty.clone(),
+                                                source,
+                                            }),
+                                            Box::new(Expr {
+                                                kind: K::Local(p),
+                                                ty: bool_ty.clone(),
+                                                source,
+                                            }),
+                                        ),
+                                        ty: bool_ty.clone(),
+                                        source,
+                                    }),
+                                },
+                                ty: fn_ty.clone(),
+                                source,
+                            }),
+                        },
+                        ty: Term::Primitive(Primitive::Void),
+                        source,
+                    },
+                ],
+                result: Some(Box::new(Expr {
+                    kind: K::Local(f),
+                    ty: fn_ty.clone(),
+                    source,
+                })),
+            },
+            ty: fn_ty.clone(),
+            source,
+        };
+        let mut completed = BTreeMap::new();
+        let unavailable = BTreeSet::new();
+        collect_forwarded_locals(&[], &block, &mut completed, &unavailable, &mut fuel)
+            .expect("collect forwarded closure succeeds");
+        let forwarded_f = completed
+            .get(&f)
+            .expect("closed local closure should be forwarded");
+        let K::Closure { captures, .. } = &forwarded_f.kind else {
+            panic!("expected forwarded closure");
+        };
+        assert_eq!(
+            captures[0].value.as_ref().map(|e| &e.kind),
+            Some(&K::Literal(Literal::Bool(true)))
+        );
+
+        // Closure referencing an uncaptured local is rejected by structural_boolean_dependencies.
+        let open_closure = Expr {
+            kind: K::Closure {
+                parameters: vec![p],
+                captures: vec![],
+                body: std::sync::Arc::new(Expr {
+                    kind: K::Local(escaping),
+                    ty: bool_ty,
+                    source,
+                }),
+            },
+            ty: fn_ty,
+            source,
+        };
+        assert_eq!(
+            structural_boolean_dependencies(&open_closure, &mut fuel).unwrap(),
+            None
+        );
     }
 }
 

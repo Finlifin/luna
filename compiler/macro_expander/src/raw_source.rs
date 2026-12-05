@@ -1211,7 +1211,18 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
         let is_builtin_imported_leaf = seg_count == 1
             && (builtin_leaves.contains(seg0)
                 || (has_builtin_glob
-                    && matches!(seg0, "raw" | "raw_aligned")
+                    && matches!(
+                        seg0,
+                        "raw"
+                            | "raw_aligned"
+                            | "include_str"
+                            | "include_bytes"
+                            | "env"
+                            | "line"
+                            | "file"
+                            | "stringify"
+                            | "concat_idents"
+                    )
                     && !non_builtin_leaves.contains(seg0)
                     && !has_non_builtin_glob)
                 || (has_meta_macros_glob
@@ -1369,6 +1380,13 @@ pub fn process_raw_source_and_imports(
                         out
                     }
                     MacroInputMode::Tokens
+                    | MacroInputMode::BuiltinIncludeStr
+                    | MacroInputMode::BuiltinIncludeBytes
+                    | MacroInputMode::BuiltinEnv
+                    | MacroInputMode::BuiltinLine
+                    | MacroInputMode::BuiltinFile
+                    | MacroInputMode::BuiltinStringify
+                    | MacroInputMode::BuiltinConcatIdents
                     | MacroInputMode::BuiltinDefineMacro1
                     | MacroInputMode::BuiltinDefineMacro2
                     | MacroInputMode::Ast { .. }
@@ -1393,6 +1411,13 @@ pub fn process_raw_source_and_imports(
                 cursor.jump(call_end, true, false, None);
             }
             MacroInputMode::Tokens
+            | MacroInputMode::BuiltinIncludeStr
+            | MacroInputMode::BuiltinIncludeBytes
+            | MacroInputMode::BuiltinEnv
+            | MacroInputMode::BuiltinLine
+            | MacroInputMode::BuiltinFile
+            | MacroInputMode::BuiltinStringify
+            | MacroInputMode::BuiltinConcatIdents
             | MacroInputMode::BuiltinDefineMacro1
             | MacroInputMode::BuiltinDefineMacro2
             | MacroInputMode::Ast { .. }

@@ -129,6 +129,52 @@ pub pure comptime fn nonneg_integer_decimal(value: Integer) -> str {
     out
 }
 
+{- Classified lexical token category for pattern matching in AST/token macros. -}
+pub enum TokenKind {
+    ident,
+    keyword,
+    literal,
+    punct,
+    delimiter,
+    comment,
+    eof,
+    error_token,
+}
+
+{- Trailing lexical spacing classification between adjacent tokens. -}
+pub enum TokenSpacing {
+    alone,
+    joint,
+    separated,
+    newline,
+}
+
+comptime impl ComptimeEq for TokenKind {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            TokenKind.ident => other matches TokenKind.ident,
+            TokenKind.keyword => other matches TokenKind.keyword,
+            TokenKind.literal => other matches TokenKind.literal,
+            TokenKind.punct => other matches TokenKind.punct,
+            TokenKind.delimiter => other matches TokenKind.delimiter,
+            TokenKind.comment => other matches TokenKind.comment,
+            TokenKind.eof => other matches TokenKind.eof,
+            TokenKind.error_token => other matches TokenKind.error_token,
+        }
+    }
+}
+
+comptime impl ComptimeEq for TokenSpacing {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            TokenSpacing.alone => other matches TokenSpacing.alone,
+            TokenSpacing.joint => other matches TokenSpacing.joint,
+            TokenSpacing.separated => other matches TokenSpacing.separated,
+            TokenSpacing.newline => other matches TokenSpacing.newline,
+        }
+    }
+}
+
 {-
     Single lexical token carrying kind tag, source text, trailing spacing (the
     relationship between this token and its successor), and provenance span.
@@ -219,21 +265,127 @@ impl Token {
         }
     }
 
+    pub pure comptime fn with_span(self, span: SourceSpan) -> Token {
+        Token {
+            kind: self.kind,
+            text: self.text,
+            spacing: self.spacing,
+            span: span,
+        }
+    }
+
+    pub pure comptime fn kind_symbol(self) -> Symbol {
+        self.kind
+    }
+
+    pub pure comptime fn text(self) -> str {
+        self.text
+    }
+
+    pub pure comptime fn spacing_symbol(self) -> Symbol {
+        self.spacing
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.span
+    }
+
     pub pure comptime fn is_ident(self) -> bool {
         self.kind == .id
     }
 
     pub pure comptime fn is_literal(self) -> bool {
-        self.kind == .int
-            or self.kind == .int_bin
-            or self.kind == .int_oct
-            or self.kind == .int_hex
-            or self.kind == .real
-            or self.kind == .real_sci
-            or self.kind == .str
-            or self.kind == .char
-            or self.kind == .kw_true
-            or self.kind == .kw_false
+        self.kind match {
+            .int => true,
+            .int_bin => true,
+            .int_oct => true,
+            .int_hex => true,
+            .real => true,
+            .real_sci => true,
+            .str => true,
+            .char => true,
+            .kw_true => true,
+            .kw_false => true,
+            _ => false,
+        }
+    }
+
+    pub pure comptime fn is_delimiter(self) -> bool {
+        self.kind match {
+            .l_paren => true,
+            .r_paren => true,
+            .l_bracket => true,
+            .r_bracket => true,
+            .l_brace => true,
+            .r_brace => true,
+            _ => false,
+        }
+    }
+
+    pub pure comptime fn is_keyword(self) -> bool {
+        self.kind match {
+            .kw_fn => true,
+            .kw_let => true,
+            .kw_var => true,
+            .kw_const => true,
+            .kw_struct => true,
+            .kw_enum => true,
+            .kw_union => true,
+            .kw_trait => true,
+            .kw_impl => true,
+            .kw_mod => true,
+            .kw_use => true,
+            .kw_pub => true,
+            .kw_private => true,
+            .kw_comptime => true,
+            .kw_pure => true,
+            .kw_inline => true,
+            .kw_if => true,
+            .kw_else => true,
+            .kw_match => true,
+            .kw_while => true,
+            .kw_for => true,
+            .kw_return => true,
+            .kw_where => true,
+            .kw_typealias => true,
+            .kw_newtype => true,
+            .kw_effect => true,
+            .kw_derive => true,
+            .kw_null => true,
+            .kw_and => true,
+            .kw_or => true,
+            .kw_not => true,
+            _ => false,
+        }
+    }
+
+    pub pure comptime fn kind_enum(self) -> TokenKind {
+        if self.is_ident() {
+            TokenKind.ident
+        } else if self.is_literal() {
+            TokenKind.literal
+        } else if self.is_delimiter() {
+            TokenKind.delimiter
+        } else if self.is_keyword() {
+            TokenKind.keyword
+        } else if self.kind == .comment {
+            TokenKind.comment
+        } else if self.kind == .eof {
+            TokenKind.eof
+        } else if self.kind == .invalid {
+            TokenKind.error_token
+        } else {
+            TokenKind.punct
+        }
+    }
+
+    pub pure comptime fn spacing_enum(self) -> TokenSpacing {
+        self.spacing match {
+            .joint => TokenSpacing.joint,
+            .separated => TokenSpacing.separated,
+            .newline => TokenSpacing.newline,
+            _ => TokenSpacing.alone,
+        }
     }
 }
 
