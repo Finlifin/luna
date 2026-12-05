@@ -544,6 +544,7 @@ pub fn prepare_source(
     fuel: &mut usize,
     budget: Budget,
 ) -> Result<Executable, String> {
+    let mut scratch_package = None;
     prepare_source_impl(
         DeclarationSource::Borrowed(package),
         world,
@@ -552,6 +553,7 @@ pub fn prepare_source(
         fuel,
         budget,
         false,
+        &mut scratch_package,
     )
 }
 
@@ -564,6 +566,20 @@ pub(crate) fn prepare_checked_source(
     fuel: &mut usize,
     budget: Budget,
 ) -> Result<Executable, String> {
+    let mut scratch_package = None;
+    prepare_checked_source_with_scratch(protocols, entry, fuel, budget, &mut scratch_package)
+}
+
+/// Variant of [`prepare_checked_source`] that reuses a single cloned `Package`
+/// scratch overlay across multiple roots from the same immutable base package,
+/// avoiding repeated full-package clones when checking many primary functions.
+pub(crate) fn prepare_checked_source_with_scratch(
+    protocols: &crate::resources::ProtocolContext,
+    entry: iir::InstanceKey,
+    fuel: &mut usize,
+    budget: Budget,
+    scratch_package: &mut Option<Package>,
+) -> Result<Executable, String> {
     prepare_source_impl(
         protocols.source(),
         &protocols.world(),
@@ -572,9 +588,11 @@ pub(crate) fn prepare_checked_source(
         fuel,
         budget,
         true,
+        scratch_package,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_source_impl(
     source: DeclarationSource<'_>,
     world: &World<'_>,
@@ -583,8 +601,13 @@ fn prepare_source_impl(
     fuel: &mut usize,
     budget: Budget,
     validate_contracts: bool,
+    owned_layouts: &mut Option<Package>,
 ) -> Result<Executable, String> {
     let package = source.package();
+    if let Some(scratch) = owned_layouts.as_mut() {
+        scratch.enums.truncate(package.enums.len());
+        scratch.runtime_instances.clear();
+    }
     use elaboration::verification::moves::{CleanupAction, CleanupReason};
     use iir::cleanup::{
         Action, Boundary, ContextKey, DiscardCleanup, FunctionSchedule, Schedule, Site, Target,
@@ -617,7 +640,6 @@ fn prepare_source_impl(
     > = std::collections::BTreeSet::new();
     let mut graph_has_text = false;
     let mut retained_caches = elaboration::verification::SessionCaches::default();
-    let mut owned_layouts: Option<Package> = None;
     let mut copy_cache = std::collections::BTreeMap::new();
     let mut cached_graph: Option<(Vec<iir::InstanceKey>, Vec<nir::Term>, iir::Package)> = None;
 

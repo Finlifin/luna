@@ -55,33 +55,58 @@ impl TraitSourceIndex {
             .filter(|scope| scope.kind == ScopeKind::TraitBody)
             .map(|scope| scope.owner_def)
             .collect();
-        let names =
-            tree.scope_tree
+        // Pre-intern exported trait symbols once per exporting module and pair
+        // them with their `ExportSlot` references so we do not re-intern strings
+        // or probe `BTreeMap` slots repeatedly for every glob-importing scope.
+        let mut module_exported_traits: FxHashMap<
+            ScopeId,
+            Vec<(Symbol, Option<&crate::export_slot::ExportSlot>)>,
+        > = FxHashMap::default();
+        for (&module, names) in &export_slots.exported_traits {
+            if names.is_empty() {
+                continue;
+            }
+            let entries = names
                 .iter()
-                .filter_map(|scope| {
-                    let mut names: FxHashSet<Symbol> = export_slots
-                        .exported_trait_symbols(scope.id)
-                        .into_iter()
-                        .collect();
-                    // Glob-imported trait dot-method discovery reads strictly from
-                    // the isolated `ExportedTraits(source_module)` table, never
-                    // scanning non-trait items in `source_module`.
-                    for &(source_module, _) in &scope.items.glob_entries {
-                        for sym in export_slots.exported_trait_symbols(source_module) {
-                            if export_slots.slot(source_module, sym).is_some_and(|slot| {
-                                slot.binding.accessible(&tree.scope_tree, scope.id)
-                            }) {
-                                names.insert(sym);
-                            }
-                        }
-                    }
-                    if names.is_empty() {
-                        None
-                    } else {
-                        Some((scope.id, names.into_iter().collect()))
-                    }
+                .map(|name| {
+                    let sym = Symbol::intern(name);
+                    let slot = export_slots.slot(module, sym);
+                    (sym, slot)
                 })
                 .collect();
+            module_exported_traits.insert(module, entries);
+        }
+        let mut names = FxHashMap::default();
+        let mut scope_names: FxHashSet<Symbol> = FxHashSet::default();
+        for scope in tree.scope_tree.iter() {
+            let direct = module_exported_traits.get(&scope.id);
+            if direct.is_none() && scope.items.glob_entries.is_empty() {
+                continue;
+            }
+            scope_names.clear();
+            if let Some(direct) = direct {
+                for &(sym, _) in direct {
+                    scope_names.insert(sym);
+                }
+            }
+            // Glob-imported trait dot-method discovery reads strictly from
+            // the isolated `ExportedTraits(source_module)` table, never
+            // scanning non-trait items in `source_module`.
+            for &(source_module, _) in &scope.items.glob_entries {
+                if let Some(exported) = module_exported_traits.get(&source_module) {
+                    for &(sym, slot) in exported {
+                        if slot
+                            .is_some_and(|slot| slot.binding.accessible(&tree.scope_tree, scope.id))
+                        {
+                            scope_names.insert(sym);
+                        }
+                    }
+                }
+            }
+            if !scope_names.is_empty() {
+                names.insert(scope.id, scope_names.iter().copied().collect());
+            }
+        }
         Self {
             declarations,
             names,
@@ -186,10 +211,15 @@ impl Resolver<'_> {
         }
 
         if !rib_affects_traits {
+            // Walk up past transparent scopes (blocks/fn bodies/impls that introduce
+            // no local static items, globs, clauses, or trait spellings and do not
+            // cross a module/package visibility boundary) so every expression inside
+            // the same module shares one cached `TraitSourcePlan`.
+            let canonical = self.canonical_trait_source_scope(requester);
             let mut cache = self.scope_trait_sources.borrow_mut();
-            let entry = cache.entry(requester).or_insert_with(|| {
+            let entry = cache.entry(canonical).or_insert_with(|| {
                 let mut name_set = FxHashSet::default();
-                for scope in self.scope_tree().ancestors(requester) {
+                for scope in self.scope_tree().ancestors(canonical) {
                     if let Some(spellings) = self.trait_sources.names.get(&scope.id) {
                         name_set.extend(spellings.iter().copied());
                     }
@@ -201,7 +231,7 @@ impl Resolver<'_> {
                     .into_iter()
                     .filter_map(|name| {
                         // Resolve against module/ancestor scopes without ribs.
-                        let plan = self.resolve_name_deferred_in_scope_only(name, requester, span);
+                        let plan = self.resolve_name_deferred_in_scope_only(name, canonical, span);
                         if plan.fallback.is_err() {
                             has_errors = true;
                         }
@@ -252,6 +282,27 @@ impl Resolver<'_> {
         }
 
         Arc::new(self.compute_visible_trait_sources_with_ribs(requester, span))
+    }
+
+    fn canonical_trait_source_scope(&self, mut scope_id: ScopeId) -> ScopeId {
+        let tree = self.scope_tree();
+        while let Some(scope) = tree.get(scope_id) {
+            if scope.is_module()
+                || matches!(scope.kind, ScopeKind::Package | ScopeKind::Root)
+                || !scope.items.declarations().is_empty()
+                || !scope.items.glob_entries.is_empty()
+                || !scope.items.clauses().is_empty()
+                || !scope.items.glob_candidates.is_empty()
+                || self.trait_sources.names.contains_key(&scope.id)
+            {
+                break;
+            }
+            let Some(parent) = scope.parent else {
+                break;
+            };
+            scope_id = parent;
+        }
+        scope_id
     }
 
     fn compute_visible_trait_sources_with_ribs(

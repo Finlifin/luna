@@ -199,6 +199,7 @@ pub(crate) fn check_nir_package(
     let mut scan_session = elaboration::verification::PackageSession::new(context.package());
     let mut scan_fuel = steps;
     let mut checked_unconditional = std::collections::BTreeSet::new();
+    let mut cleanup_scratch_package = None;
 
     for function in primary_functions {
         let env_types: Vec<nir::Term> = function
@@ -257,7 +258,7 @@ pub(crate) fn check_nir_package(
                 continue;
             }
             let mut fn_steps = steps;
-            match crate::cleanup::prepare_checked_source(
+            match crate::cleanup::prepare_checked_source_with_scratch(
                 &context,
                 iir::InstanceKey {
                     declaration: function.declaration,
@@ -265,6 +266,7 @@ pub(crate) fn check_nir_package(
                 },
                 &mut fn_steps,
                 budget,
+                &mut cleanup_scratch_package,
             ) {
                 Ok(executable) => {
                     executable.graph.validate(&mut fn_steps)?;

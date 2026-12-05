@@ -517,7 +517,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             .is_some_and(|scope| scope.kind == resolve::scope::ScopeKind::AdtBody)
                         {
                             let field = self.node_to_ident(children[1]);
-                            match self.resolver.resolve_member(
+                            match self.resolver.resolve_member_without_suggestion(
                                 def_id,
                                 field.name,
                                 self.file_scope,
@@ -552,21 +552,28 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     }
                 }
                 if let ExprKind::ResolvedDef { def_id, .. } = base_expr.kind {
-                    if self
+                    if let Some(target_scope) = self
                         .resolver
                         .find_scope_for_def(def_id)
                         .and_then(|id| self.resolver.scope_tree().get(id))
-                        .is_some_and(|scope| {
+                        .filter(|scope| {
                             scope.is_module() || scope.kind == resolve::scope::ScopeKind::AdtBody
                         })
                     {
+                        let is_adt_body = target_scope.kind == resolve::scope::ScopeKind::AdtBody;
                         let field = self.node_to_ident(children[1]);
-                        return match self.resolver.resolve_member(
-                            def_id,
-                            field.name,
-                            self.file_scope,
-                            span,
-                        ) {
+                        let member_res = if is_adt_body {
+                            self.resolver.resolve_member_without_suggestion(
+                                def_id,
+                                field.name,
+                                self.file_scope,
+                                span,
+                            )
+                        } else {
+                            self.resolver
+                                .resolve_member(def_id, field.name, self.file_scope, span)
+                        };
+                        return match member_res {
                             Ok(resolve::Resolution {
                                 kind: BindingKind::Definition(def_id, _),
                             }) => Expr {
@@ -583,16 +590,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 self.make_invalid_expr(span)
                             }
                             Err(error) => {
-                                if matches!(
-                                    &error,
-                                    resolve::ResolveError::UnresolvedIdentifier { .. }
-                                ) && self
-                                    .resolver
-                                    .find_scope_for_def(def_id)
-                                    .and_then(|id| self.resolver.scope_tree().get(id))
-                                    .is_some_and(|scope| {
-                                        scope.kind == resolve::scope::ScopeKind::AdtBody
-                                    })
+                                if is_adt_body
+                                    && matches!(
+                                        &error,
+                                        resolve::ResolveError::UnresolvedIdentifier { .. }
+                                    )
                                 {
                                     // Variants are selected from the completed nominal
                                     // descriptor during elaboration, including forward defs.

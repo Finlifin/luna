@@ -614,7 +614,7 @@ fn word_can_end_expr(word: &str) -> bool {
     matches!(
         word,
         "true" | "false" | "null" | "undefined" | "self" | "Self" | "Itself" | "_"
-    ) || !lex::Token::keywords().contains_key(word)
+    ) || lex::Token::keyword(word).is_none()
 }
 
 fn spacing_for_gap(gap: &str) -> TokenSpacing {
@@ -658,7 +658,6 @@ struct OutputBuilder<'a> {
     pending_replacement_tail: Option<usize>,
     pending_stripped_cut: bool,
     seen_tokens: bool,
-    keywords_set: HashSet<&'static str>,
 }
 
 impl<'a> OutputBuilder<'a> {
@@ -671,7 +670,6 @@ impl<'a> OutputBuilder<'a> {
             pending_replacement_tail: None,
             pending_stripped_cut: false,
             seen_tokens: false,
-            keywords_set: lex::Token::keywords().keys().copied().collect(),
         }
     }
 
@@ -793,7 +791,7 @@ impl<'a> OutputBuilder<'a> {
 
     #[allow(dead_code)]
     fn is_keyword(&self, word: &str) -> bool {
-        self.keywords_set.contains(word)
+        lex::Token::keyword(word).is_some()
     }
 }
 

@@ -53,9 +53,10 @@ pub struct Resolver<'a> {
     /// Scope-sensitive results over the immutable module tree. Shared with HIR
     /// so repeated projections do not duplicate complete candidate lists.
     type_members: FxHashMap<(ScopeId, Symbol), Arc<[(DefId, DefId)]>>,
-    /// Per-consumer-module negative export dependencies accumulated during both
-    /// module import resolution and query-time name resolution.
-    negative_export_deps: RefCell<BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>>,
+    /// Query-time per-consumer negative export dependencies accumulated during
+    /// name resolution. Stored in an `FxHashMap`/`FxHashSet` for O(1) recording
+    /// and merged with `tree.scope_tree.negative_export_deps` on export.
+    negative_export_deps: RefCell<FxHashMap<ScopeId, FxHashSet<NegativeExportDep>>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -83,7 +84,7 @@ impl<'a> Resolver<'a> {
             .as_ref()
             .unwrap_or(&tree.scope_tree.export_slots);
         let trait_sources = TraitSourceIndex::new(tree, slots_ref);
-        let negative_export_deps = RefCell::new(tree.scope_tree.negative_export_deps.clone());
+        let negative_export_deps = RefCell::new(FxHashMap::default());
         let mut adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>> = FxHashMap::default();
         let mut def_scopes: FxHashMap<DefId, ScopeId> = FxHashMap::default();
         let mut block_scopes: FxHashMap<AstNodeRef, ScopeId> = FxHashMap::default();
@@ -138,7 +139,14 @@ impl<'a> Resolver<'a> {
 
     /// Return a snapshot of all recorded per-consumer negative export dependencies.
     pub fn negative_export_deps(&self) -> BTreeMap<ScopeId, BTreeSet<NegativeExportDep>> {
-        self.negative_export_deps.borrow().clone()
+        let mut combined = self.tree.scope_tree.negative_export_deps.clone();
+        for (&consumer, entries) in self.negative_export_deps.borrow().iter() {
+            combined
+                .entry(consumer)
+                .or_default()
+                .extend(entries.iter().copied());
+        }
+        combined
     }
 
     /// Returns `true` iff `consumer` subscribed to a negative dependency on
@@ -149,8 +157,18 @@ impl<'a> Resolver<'a> {
         consumer: ScopeId,
         changed_slot: ExportSlotKey,
     ) -> bool {
-        let deps = self.negative_export_deps.borrow();
-        is_invalidated_by_export_change(&deps, consumer, changed_slot)
+        if is_invalidated_by_export_change(
+            &self.tree.scope_tree.negative_export_deps,
+            consumer,
+            changed_slot,
+        ) {
+            return true;
+        }
+        let target = NegativeExportDep::new(changed_slot.module, changed_slot.name);
+        self.negative_export_deps
+            .borrow()
+            .get(&consumer)
+            .is_some_and(|entries| entries.contains(&target))
     }
 
     fn source_exports_accessible(
@@ -405,6 +423,30 @@ impl<'a> Resolver<'a> {
         requester: ScopeId,
         span: rustc_span::Span,
     ) -> ResolveResult<Resolution> {
+        self.resolve_member_inner(container, name, requester, span, true)
+    }
+
+    /// Probe a static member without computing Levenshtein typo suggestions when
+    /// the caller treats `UnresolvedIdentifier` as a non-error fallback (such as
+    /// ADT enum-variant projections).
+    pub fn resolve_member_without_suggestion(
+        &self,
+        container: DefId,
+        name: Symbol,
+        requester: ScopeId,
+        span: rustc_span::Span,
+    ) -> ResolveResult<Resolution> {
+        self.resolve_member_inner(container, name, requester, span, false)
+    }
+
+    fn resolve_member_inner(
+        &self,
+        container: DefId,
+        name: Symbol,
+        requester: ScopeId,
+        span: rustc_span::Span,
+        include_suggestion: bool,
+    ) -> ResolveResult<Resolution> {
         let scope =
             self.find_scope_for_def(container)
                 .ok_or_else(|| ResolveError::ModuleNotFound {
@@ -421,7 +463,11 @@ impl<'a> Resolver<'a> {
             return Err(self.ambiguous_trait_glob(name, scope, span));
         }
         let binding = self.lookup_in_scope(name, scope).ok_or_else(|| {
-            let suggestion = self.suggest_in_single_scope(name.as_str(), scope, requester);
+            let suggestion = if include_suggestion {
+                self.suggest_in_single_scope(name.as_str(), scope, requester)
+            } else {
+                None
+            };
             ResolveError::UnresolvedIdentifier {
                 name: name.to_string(),
                 span,
