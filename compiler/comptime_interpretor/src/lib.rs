@@ -3282,6 +3282,7 @@ impl<'a> Interpreter<'a> {
             K::TextQuery { .. } => self.eval_observation(expr, environment),
             K::Snapshot(_) => self.eval_snapshot(expr, environment),
             K::ComptimeIntegerConvert(_) => self.eval_scalar_operation(expr, environment),
+            K::ComptimeFloatConvert(_) => self.eval_scalar_operation(expr, environment),
             K::IntegerRepresentation(_) => self.eval_scalar_operation(expr, environment),
             K::TryIntegerConvert(_) => self.eval_scalar_operation(expr, environment),
             K::PrimitiveConvert(_) => self.eval_scalar_operation(expr, environment),

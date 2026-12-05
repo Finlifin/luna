@@ -9,10 +9,19 @@ use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{IntoIterator, Iterator, emit_item}
 use protocols.ops.{Index, IndexMut, VariadicCollector}
+use protocols.patterns.{ListPatternView, StableListPatternView}
 use protocols.resources.{Clone, Copy, Drop}
 use protocols.traits.Default;
+use types.tuple.Tuple;
 
 pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;
+
+pub comptime fn check_array_split_lengths(total: usize, left: usize, right: usize) -> bool {
+    if left > total or (total - left) != right {
+        bindings.compile_error("Array.split_at requires Left + Right == N");
+    }
+    true
+}
 
 pub pure comptime fn tuple_len_or_zero(tuple_ty: Type) -> usize {
     tuple_len(tuple_ty) match {
@@ -210,7 +219,205 @@ impl Array<T, N> where T, N: usize {
         }
         buf.into_array()
     }
+
+    pub fn try_from_fn(f: %c fn(usize) -> !E T) -> !E Array<T, N>
+    where
+        E,
+        c: Type.vars.Closure,
+    {
+        var buf = VariadicArrayBuffer<T, N>.uninit();
+        var i: usize = 0;
+        while i < N {
+            let item = f(i)!;
+            buf.write_slot(i, item);
+            i = i + 1;
+        }
+        buf.into_array()
+    }
+
+    pub fn swap(*self, i: usize, j: usize) -> ?void {
+        if i >= N or j >= N {
+            return null;
+        }
+        if i != j {
+            let base = unsafe { self.as_mut_ptr() };
+            unsafe { raw.swap<T>(raw.ptr_add<T>(base, i), raw.ptr_add<T>(base, j)); }
+        }
+        ()
+    }
+
+    pub fn reverse(*self) {
+        var lo: usize = 0;
+        var hi: usize = N;
+        let base = unsafe { self.as_mut_ptr() };
+        while lo < hi {
+            hi = hi - 1;
+            if lo < hi {
+                unsafe { raw.swap<T>(raw.ptr_add<T>(base, lo), raw.ptr_add<T>(base, hi)); }
+            }
+            lo = lo + 1;
+        }
+    }
+
+    pub fn fill(*self, value: T) where requires T :- Clone {
+        let base = unsafe { self.as_mut_ptr() };
+        var i: usize = 0;
+        while i < N {
+            let slot = unsafe { raw.ptr_add<T>(base, i) };
+            let cloned = value.as(Clone).clone();
+            unsafe {
+                raw.drop_in_place<T>(slot);
+                raw.write<T>(slot, cloned);
+            }
+            i = i + 1;
+        }
+    }
+
+    pub fn fill_with(*self, f: %c fn() -> T) where c: Type.vars.Closure {
+        let base = unsafe { self.as_mut_ptr() };
+        var i: usize = 0;
+        while i < N {
+            let slot = unsafe { raw.ptr_add<T>(base, i) };
+            let next = f();
+            unsafe {
+                raw.drop_in_place<T>(slot);
+                raw.write<T>(slot, next);
+            }
+            i = i + 1;
+        }
+    }
+
+    pub fn map(self, f: %c fn(T) -> U) -> Array<U, N>
+    where
+        U,
+        c: Type.vars.Closure,
+    {
+        var src = ArrayIter<T, N> {
+            index: 0,
+            storage: MaybeUninit<Array<T, N>>.new(self),
+        };
+        var out = VariadicArrayBuffer<U, N>.uninit();
+        while src.index < N {
+            let idx = src.index;
+            src.index = idx + 1;
+            let base = unsafe { raw.ptr_cast<Array<T, N>, T>(src.storage.as_ptr()) };
+            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            out.write_slot(idx, f(elem));
+        }
+        out.into_array()
+    }
+
+    pub fn try_map(self, f: %c fn(T) -> !E U) -> !E Array<U, N>
+    where
+        U,
+        E,
+        c: Type.vars.Closure,
+    {
+        var src = ArrayIter<T, N> {
+            index: 0,
+            storage: MaybeUninit<Array<T, N>>.new(self),
+        };
+        var out = VariadicArrayBuffer<U, N>.uninit();
+        while src.index < N {
+            let idx = src.index;
+            src.index = idx + 1;
+            let base = unsafe { raw.ptr_cast<Array<T, N>, T>(src.storage.as_ptr()) };
+            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            let mapped = f(elem)!;
+            out.write_slot(idx, mapped);
+        }
+        out.into_array()
+    }
+
+    pub fn zip(self, other: Array<U, N>) -> Array<Tuple<T, U>, N> where U {
+        var left = ArrayIter<T, N> {
+            index: 0,
+            storage: MaybeUninit<Array<T, N>>.new(self),
+        };
+        var right = ArrayIter<U, N> {
+            index: 0,
+            storage: MaybeUninit<Array<U, N>>.new(other),
+        };
+        var out = VariadicArrayBuffer<Tuple<T, U>, N>.uninit();
+        while left.index < N {
+            let idx = left.index;
+            left.index = idx + 1;
+            right.index = idx + 1;
+            let lbase = unsafe { raw.ptr_cast<Array<T, N>, T>(left.storage.as_ptr()) };
+            let rbase = unsafe { raw.ptr_cast<Array<U, N>, U>(right.storage.as_ptr()) };
+            let a = unsafe { raw.read<T>(raw.ptr_add<T>(lbase, idx)) };
+            let b = unsafe { raw.read<U>(raw.ptr_add<U>(rbase, idx)) };
+            out.write_slot(idx, (a, b));
+        }
+        out.into_array()
+    }
+
+    pub fn each_ref(*self) -> Array<*T, N> {
+        let base = unsafe { self.as_ptr() };
+        var out = VariadicArrayBuffer<*T, N>.uninit();
+        var i: usize = 0;
+        while i < N {
+            out.write_slot(i, unsafe { raw.ptr_add<T>(base, i) });
+            i = i + 1;
+        }
+        out.into_array()
+    }
+
+    pub fn split_at(
+        self,
+    ) -> Tuple<Array<T, Left>, Array<T, Right>>
+    where
+        Left: usize,
+        Right: usize,
+    {
+        let _ok = check_array_split_lengths(N, Left, Right);
+        var src = ArrayIter<T, N> {
+            index: 0,
+            storage: MaybeUninit<Array<T, N>>.new(self),
+        };
+        var left = VariadicArrayBuffer<T, Left>.uninit();
+        var right = VariadicArrayBuffer<T, Right>.uninit();
+        let base = unsafe { raw.ptr_cast<Array<T, N>, T>(src.storage.as_ptr()) };
+        while src.index < Left {
+            let idx = src.index;
+            src.index = idx + 1;
+            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            left.write_slot(idx, elem);
+        }
+        var r_idx: usize = 0;
+        while src.index < N {
+            let idx = src.index;
+            src.index = idx + 1;
+            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            right.write_slot(r_idx, elem);
+            r_idx = r_idx + 1;
+        }
+        (left.into_array(), right.into_array())
+    }
 }
+
+impl ListPatternView for Array<T, N> where T :- Copy, N: usize {
+    assoc Element: Type = T;
+    assoc Rest: Type = Slice<T>;
+
+    fn list_pattern_view_get_len(*self) -> usize {
+        N
+    }
+
+    fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+        unsafe { raw.read<T>(raw.ptr_add<T>(self.as_ptr(), index)) }
+    }
+
+    fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
+        let s = self.as_slice();
+        s.subslice_from(start) match {
+            rest? => rest,
+            null => Slice<T>.empty(),
+        }
+    }
+}
+
+impl StableListPatternView for Array<T, N> where T :- Copy, N: usize {}
 
 impl Index<usize> for Array<T, N> where T, N: usize {
     assoc Output: Type = T;

@@ -159,6 +159,15 @@ const integer_to_i32_operation: comptime fn(Integer) -> i32 = .comptime_integer_
 const integer_to_i64_operation: comptime fn(Integer) -> i64 = .comptime_integer_convert'builtin;
 const integer_to_i128_operation: comptime fn(Integer) -> i128 = .comptime_integer_convert'builtin;
 const integer_to_isize_operation: comptime fn(Integer) -> isize = .comptime_integer_convert'builtin;
+const float_to_f16_operation: comptime fn(Float) -> f16 = .comptime_float_convert'builtin;
+const float_to_bf16_operation: comptime fn(Float) -> bf16 = .comptime_float_convert'builtin;
+const float_to_f32_operation: comptime fn(Float) -> f32 = .comptime_float_convert'builtin;
+const float_to_f64_operation: comptime fn(Float) -> f64 = .comptime_float_convert'builtin;
+const integer_to_f16_operation: comptime fn(Integer) -> f16 = .comptime_float_convert'builtin;
+const integer_to_bf16_operation: comptime fn(Integer) -> bf16 = .comptime_float_convert'builtin;
+const integer_to_f32_operation: comptime fn(Integer) -> f32 = .comptime_float_convert'builtin;
+const integer_to_f64_operation: comptime fn(Integer) -> f64 = .comptime_float_convert'builtin;
+const integer_to_float_operation: comptime fn(Integer) -> Float = .comptime_float_convert'builtin;
 
 {-
     Select compiler operation identities as explicit comptime inputs. The public
@@ -767,6 +776,42 @@ pub pure comptime fn integer_to_i128(value: Integer) -> i128 {
 
 pub pure comptime fn integer_to_isize(value: Integer) -> isize {
     integer_to_isize_operation(value)
+}
+
+pub pure comptime fn float_to_f16(value: Float) -> f16 {
+    float_to_f16_operation(value)
+}
+
+pub pure comptime fn float_to_bf16(value: Float) -> bf16 {
+    float_to_bf16_operation(value)
+}
+
+pub pure comptime fn float_to_f32(value: Float) -> f32 {
+    float_to_f32_operation(value)
+}
+
+pub pure comptime fn float_to_f64(value: Float) -> f64 {
+    float_to_f64_operation(value)
+}
+
+pub pure comptime fn integer_to_f16(value: Integer) -> f16 {
+    integer_to_f16_operation(value)
+}
+
+pub pure comptime fn integer_to_bf16(value: Integer) -> bf16 {
+    integer_to_bf16_operation(value)
+}
+
+pub pure comptime fn integer_to_f32(value: Integer) -> f32 {
+    integer_to_f32_operation(value)
+}
+
+pub pure comptime fn integer_to_f64(value: Integer) -> f64 {
+    integer_to_f64_operation(value)
+}
+
+pub pure comptime fn integer_to_float(value: Integer) -> Float {
+    integer_to_float_operation(value)
 }
 
 pub const tuple_len: pure comptime fn(Type) -> ?usize = .tuple_len'builtin;

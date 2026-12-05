@@ -281,6 +281,7 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }

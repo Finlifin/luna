@@ -8593,6 +8593,7 @@ fn exportable_postcondition(
             | K::TryIntegerConvert(a)
             | K::PrimitiveConvert(a)
             | K::ComptimeIntegerConvert(a)
+            | K::ComptimeFloatConvert(a)
             | K::SymbolName(a)
             | K::EnumName(a)
             | K::TypeKind { operand: a, .. }

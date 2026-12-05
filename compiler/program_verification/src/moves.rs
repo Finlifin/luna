@@ -9995,6 +9995,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }
             | K::TypeNotSized { operand: value }
@@ -15981,6 +15982,8 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             nir::intrinsics::checked(expr).map(|checked| checked.operation()),
             Ok(nir::intrinsics::Operation::MemRawPtr
                 | nir::intrinsics::Operation::MemRawRead
+                | nir::intrinsics::Operation::MemVolatileRead
+                | nir::intrinsics::Operation::MemReadUnaligned
                 | nir::intrinsics::Operation::MemManuallyDropUnwrap
                 | nir::intrinsics::Operation::AtomicLoad
                 | nir::intrinsics::Operation::AtomicSwap)

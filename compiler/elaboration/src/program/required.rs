@@ -3401,6 +3401,7 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::ListLength(value)
             | K::TupleLen(value)
             | K::TupleElem(value)

@@ -1,7 +1,8 @@
+use mem_impl.array.{Array, VariadicArrayBuffer}
 use mem_impl.raw.{
-    drop_in_place, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage,
+    drop_in_place, ptr_add, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage,
 }
-use primitives.Type;
+use primitives.{Type, usize}
 use protocols.resources.{Clone, Copy}
 
 pub const MaybeUninitStorage: pure comptime fn<T: Type> -> Type = .MaybeUninitStorage'builtin;
@@ -62,6 +63,30 @@ impl MaybeUninit<T> where T {
 
     pub unsafe fn assume_init_drop(*self) {
         drop_in_place<T>(self.as_mut_ptr());
+    }
+
+    pub unsafe fn uninit_array() -> Array<MaybeUninit<T>, N> where N: usize {
+        var buf = VariadicArrayBuffer<MaybeUninit<T>, N>.uninit();
+        var i: usize = 0;
+        while i < N {
+            buf.write_slot(i, MaybeUninit<T>.uninit());
+            i = i + 1;
+        }
+        buf.into_array()
+    }
+
+    pub unsafe fn array_assume_init(arr: Array<MaybeUninit<T>, N>) -> Array<T, N> where N: usize {
+        let holder = MaybeUninit<Array<MaybeUninit<T>, N>>.new(arr);
+        let src_base = ptr_cast<Array<MaybeUninit<T>, N>, MaybeUninit<T>>(holder.as_ptr());
+        var out = VariadicArrayBuffer<T, N>.uninit();
+        var i: usize = 0;
+        while i < N {
+            let slot = ptr_add<MaybeUninit<T>>(src_base, i);
+            let val = slot.assume_init_read();
+            out.write_slot(i, val);
+            i = i + 1;
+        }
+        out.into_array()
     }
 }
 

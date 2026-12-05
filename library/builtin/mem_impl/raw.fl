@@ -1,8 +1,10 @@
-use bindings.{try_u128_to_usize, usize_representation}
+use bindings.{compile_error, try_u128_to_usize, usize_representation}
 use mem_impl.manually_drop.ManuallyDropStorage;
 use mem_impl.maybe_uninit.MaybeUninitStorage;
+use numeric.math_ext;
 use numeric.math_intrinsics;
-use primitives.{Type, bool, i32, str, u128, u8, usize}
+use primitives.{Type, bool, i32, isize, str, u128, u32, u8, usize, void}
+use types.tuple.Tuple;
 
 {-
     Low-level raw host memory intrinsics and target-portable checked usize
@@ -14,6 +16,10 @@ pub mod target {
     pub enum Memory {
         raw_read,
         raw_write,
+        volatile_read,
+        volatile_write,
+        read_unaligned,
+        write_unaligned,
         raw_ptr,
         copy,
         copy_nonoverlapping,
@@ -38,6 +44,22 @@ pub unsafe fn raw_ptr(addr: usize) -> *T where T {
 
 pub unsafe fn raw_write(addr: usize, value: T) where T {
     target.Memory.raw_write'intrinsic(addr, value)
+}
+
+pub unsafe fn raw_volatile_read(addr: usize) -> T where T {
+    target.Memory.volatile_read'intrinsic(addr).as(T)
+}
+
+pub unsafe fn raw_volatile_write(addr: usize, value: T) where T {
+    target.Memory.volatile_write'intrinsic(addr, value)
+}
+
+pub unsafe fn raw_read_unaligned(addr: usize) -> T where T {
+    target.Memory.read_unaligned'intrinsic(addr).as(T)
+}
+
+pub unsafe fn raw_write_unaligned(addr: usize, value: T) where T {
+    target.Memory.write_unaligned'intrinsic(addr, value)
 }
 
 pub unsafe fn copy_bytes(dst: usize, src: usize, count: usize) {
@@ -244,9 +266,11 @@ pub unsafe fn write_bytes(dst: *T, byte: u8, count: usize) where T {
 }
 
 pub unsafe fn swap(a: *T, b: *T) where T {
-    let tmp = read<T>(a);
-    write<T>(a, read<T>(b));
-    write<T>(b, tmp);
+    if ptr_addr<T>(a) != ptr_addr<T>(b) {
+        let tmp = read<T>(a);
+        write<T>(a, read<T>(b));
+        write<T>(b, tmp);
+    }
 }
 
 pub unsafe fn replace(dst: *T, value: T) -> T where T {
@@ -261,4 +285,213 @@ pub unsafe fn drop_in_place(ptr: *T) where T {
 
 pub fn forget(value: T) where T {
     let _kept = wrap_manually_drop<T>(value);
+}
+
+pub pure fn size_of() -> usize where T {
+    Type.size_of(T)
+}
+
+pub pure fn align_of() -> usize where T {
+    Type.align_of(T)
+}
+
+pub pure fn size_of_val(_val: *T) -> usize where T {
+    Type.size_of(T)
+}
+
+pub pure fn align_of_val(_val: *T) -> usize where T {
+    Type.align_of(T)
+}
+
+pub unsafe fn volatile_read(ptr: *T) -> T where T {
+    raw_volatile_read<T>(ptr_addr<T>(ptr))
+}
+
+pub unsafe fn volatile_write(ptr: *T, value: T) where T {
+    raw_volatile_write<T>(ptr_addr<T>(ptr), value);
+}
+
+pub unsafe fn read_unaligned(ptr: *T) -> T where T {
+    raw_read_unaligned<T>(ptr_addr<T>(ptr))
+}
+
+pub unsafe fn write_unaligned(ptr: *T, value: T) where T {
+    raw_write_unaligned<T>(ptr_addr<T>(ptr), value);
+}
+
+comptime fn check_transmute_size(src: Type, dst: Type) -> bool {
+    if Type.size_of(src) != Type.size_of(dst) {
+        compile_error("transmute requires Src and Dst to have identical byte sizes");
+    }
+    true
+}
+
+pub unsafe fn transmute(src: Src) -> Dst
+where
+    Src,
+    Dst,
+{
+    let _ok = check_transmute_size(Src, Dst);
+    let wrapped = wrap_manually_drop<Src>(src);
+    var dst = uninit_storage<Dst>();
+    let bytes = Type.size_of(Src);
+    copy_bytes_nonoverlapping(
+        ptr_addr<MaybeUninitStorage<Dst>>(dst.ref),
+        ptr_addr<ManuallyDropStorage<Src>>(wrapped.ref),
+        bytes,
+    );
+    raw_read<Dst>(ptr_addr<MaybeUninitStorage<Dst>>(dst.ref))
+}
+
+pub unsafe fn ptr_with_addr(_ptr: *T, addr: usize) -> *T where T {
+    raw_ptr<T>(addr)
+}
+
+pub unsafe fn ptr_map_addr(ptr: *T, f: %c fn(usize) -> usize) -> *T
+where
+    T,
+    c: Type.vars.Closure,
+{
+    raw_ptr<T>(f(ptr_addr<T>(ptr)))
+}
+
+pub unsafe fn ptr_without_provenance(addr: usize) -> *T where T {
+    raw_ptr<T>(addr)
+}
+
+pub unsafe fn ptr_is_aligned(ptr: *T) -> bool where T {
+    let align = Type.align_of(T);
+    if align == 0 {
+        return true;
+    }
+    (ptr_addr<T>(ptr) % align) == 0
+}
+
+pub unsafe fn ptr_wrapping_add(ptr: *T, count: usize) -> *T where T {
+    let byte_off = math_ext.wrapping_mul<usize>(count, Type.size_of(T));
+    raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_off))
+}
+
+pub unsafe fn ptr_wrapping_sub(ptr: *T, count: usize) -> *T where T {
+    let byte_off = math_ext.wrapping_mul<usize>(count, Type.size_of(T));
+    raw_ptr<T>(math_ext.wrapping_sub<usize>(ptr_addr<T>(ptr), byte_off))
+}
+
+pub unsafe fn ptr_wrapping_offset(ptr: *T, count: isize) -> *T where T {
+    let count_u = count'bitvec.as(usize);
+    let byte_off = math_ext.wrapping_mul<usize>(count_u, Type.size_of(T));
+    raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_off))
+}
+
+pub unsafe fn ptr_offset(ptr: *T, count: isize) -> *T where T {
+    ptr_wrapping_offset<T>(ptr, count)
+}
+
+pub unsafe fn ptr_byte_add(ptr: *T, count: usize) -> *T where T {
+    ptr_cast<u8, T>(ptr_add<u8>(ptr_cast<T, u8>(ptr), count))
+}
+
+pub unsafe fn ptr_byte_sub(ptr: *T, count: usize) -> *T where T {
+    ptr_cast<u8, T>(ptr_sub<u8>(ptr_cast<T, u8>(ptr), count))
+}
+
+pub unsafe fn ptr_byte_offset(ptr: *T, count: isize) -> *T where T {
+    ptr_cast<u8, T>(ptr_offset<u8>(ptr_cast<T, u8>(ptr), count))
+}
+
+pub unsafe fn ptr_wrapping_byte_offset(ptr: *T, count: isize) -> *T where T {
+    ptr_cast<u8, T>(ptr_wrapping_offset<u8>(ptr_cast<T, u8>(ptr), count))
+}
+
+pub unsafe fn ptr_byte_offset_from(ptr: *T, origin: *U) -> isize where T, U {
+    math_ext.wrapping_sub<usize>(ptr_addr<T>(ptr), ptr_addr<U>(origin))'bitvec.as(isize)
+}
+
+pub unsafe fn ptr_offset_from(ptr: *T, origin: *T) -> isize where T {
+    let elem = Type.size_of(T);
+    let step = elem'bitvec.as(isize);
+    if step <= 0 {
+        return 0;
+    }
+    let diff = ptr_byte_offset_from<T, T>(ptr, origin);
+    diff / step
+}
+
+pure fn odd_mod_inverse_step(odd: usize, inv: usize) -> usize {
+    let two: usize = 2;
+    let prod = math_ext.wrapping_mul<usize>(odd, inv);
+    let factor = math_ext.wrapping_sub<usize>(two, prod);
+    math_ext.wrapping_mul<usize>(inv, factor)
+}
+
+pure fn odd_mod_inverse_usize(odd: usize) -> usize {
+    let x1 = odd_mod_inverse_step(odd, 1);
+    let x2 = odd_mod_inverse_step(odd, x1);
+    let x3 = odd_mod_inverse_step(odd, x2);
+    let x4 = odd_mod_inverse_step(odd, x3);
+    let x5 = odd_mod_inverse_step(odd, x4);
+    let x6 = odd_mod_inverse_step(odd, x5);
+    odd_mod_inverse_step(odd, x6)
+}
+
+pub unsafe fn ptr_align_offset(ptr: *T, align: usize) -> usize where T {
+    if align == 0 or math_intrinsics.bit_and(align, align - 1) != 0 {
+        return usize_max();
+    }
+    let addr = ptr_addr<T>(ptr);
+    let mask = align - 1;
+    let rem = math_intrinsics.bit_and(addr, mask);
+    if rem == 0 {
+        return 0;
+    }
+    let elem = Type.size_of(T);
+    if elem == 0 {
+        return usize_max();
+    }
+    let needed = align - rem;
+    let tz_elem = math_intrinsics.trailing_zeros(elem);
+    let tz_align = math_intrinsics.trailing_zeros(align);
+    let shift = if tz_elem < tz_align { tz_elem } else { tz_align };
+    let shift_u32 = usize_representation(shift)'bitvec[0..32].as(u32);
+    let g = math_ext.wrapping_shl<usize>(1, shift_u32);
+    if math_intrinsics.bit_and(needed, g - 1) != 0 {
+        return usize_max();
+    }
+    let elem_odd = math_ext.wrapping_shr<usize>(elem, shift_u32);
+    let needed_div = math_ext.wrapping_shr<usize>(needed, shift_u32);
+    let align_div = math_ext.wrapping_shr<usize>(align, shift_u32);
+    let inv = odd_mod_inverse_usize(elem_odd);
+    math_intrinsics.bit_and(math_ext.wrapping_mul<usize>(needed_div, inv), align_div - 1)
+}
+
+pub pure fn addresses_disjoint(
+    a_addr: usize,
+    a_bytes: usize,
+    b_addr: usize,
+    b_bytes: usize,
+) -> bool {
+    if a_bytes == 0 or b_bytes == 0 {
+        return true;
+    }
+    if a_addr <= b_addr {
+        (b_addr - a_addr) >= a_bytes
+    } else {
+        (a_addr - b_addr) >= b_bytes
+    }
+}
+
+pub trait MemoryView {
+    assoc Element: Type;
+
+    fn view_range(*self) -> Tuple<usize, usize>;
+
+    fn is_disjoint_from(*self, other: *Other) -> bool
+    where
+        Other,
+        requires Other :- MemoryView,
+    {
+        let (a_addr, a_bytes) = self.view_range();
+        let (b_addr, b_bytes) = other.as(MemoryView).view_range();
+        addresses_disjoint(a_addr, a_bytes, b_addr, b_bytes)
+    }
 }

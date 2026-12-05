@@ -22,6 +22,14 @@ impl Align {
         }
     }
 
+    pub unsafe fn new_unchecked(bytes: usize) -> Align {
+        Align { bytes: bytes }
+    }
+
+    pub pure fn of() -> Align where T {
+        Align { bytes: Type.align_of(T) }
+    }
+
     pub pure fn of_type() -> Align where T {
         Align { bytes: Type.align_of(T) }
     }

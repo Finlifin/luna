@@ -5,6 +5,7 @@ use primitives.{Type, bool, u64, usize}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.display.Display;
 use protocols.formatting.writer.ByteWriter;
+use protocols.hash.{Hash, Hasher}
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -161,6 +162,19 @@ impl Layout {
 
 fn usize_to_u64(value: usize) -> ?u64 {
     try_usize_to_u64(value)
+}
+
+impl Eq for Layout {
+    fn eq(*self, other: *Self) -> bool {
+        self.size.* == other.size.* and self.alignment.* == other.alignment.*
+    }
+}
+
+impl Hash for Layout {
+    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+        self.size.*.as(Hash).hash(state);
+        self.alignment.*.as(Hash).hash(state);
+    }
 }
 
 impl Debug for Layout {

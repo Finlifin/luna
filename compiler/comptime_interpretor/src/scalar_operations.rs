@@ -13,6 +13,7 @@ use nir::program::IntegerOp;
 #[derive(Clone, Copy)]
 pub(super) enum Plan {
     ComptimeIntegerConvert,
+    ComptimeFloatConvert,
     IntegerRepresentation,
     TryIntegerConvert,
     PrimitiveConvert,
@@ -55,6 +56,17 @@ impl Interpreter<'_> {
                     return Err(invalid());
                 }
                 Ok(Plan::ComptimeIntegerConvert)
+            }
+            ScalarKind::ComptimeFloatConvert => {
+                if !self.comptime_only {
+                    return Err(self.failure(ErrorKind::PhaseMismatch, Some(source)));
+                }
+                if scalar.right.is_some()
+                    || !nir::program::comptime_float_conversion_valid(scalar.left, scalar.result)
+                {
+                    return Err(invalid());
+                }
+                Ok(Plan::ComptimeFloatConvert)
             }
             ScalarKind::IntegerRepresentation => {
                 if scalar.right.is_some()
@@ -198,6 +210,7 @@ impl Interpreter<'_> {
             plan,
             Plan::Compare(_)
                 | Plan::ComptimeIntegerConvert
+                | Plan::ComptimeFloatConvert
                 | Plan::IntegerRepresentation
                 | Plan::TryIntegerConvert
                 | Plan::PrimitiveConvert
@@ -213,6 +226,7 @@ impl Interpreter<'_> {
             Plan::Machine { signed, width, .. } => machine(value, signed, width).is_ok(),
             Plan::Compare(_)
             | Plan::ComptimeIntegerConvert
+            | Plan::ComptimeFloatConvert
             | Plan::IntegerRepresentation
             | Plan::TryIntegerConvert
             | Plan::PrimitiveConvert => {
@@ -236,6 +250,7 @@ impl Interpreter<'_> {
     ) -> Result<Value, Error> {
         match plan {
             Plan::ComptimeIntegerConvert => self.convert_comptime_integer(scalar, a, source),
+            Plan::ComptimeFloatConvert => self.convert_comptime_float(scalar, a, source),
             Plan::IntegerRepresentation => self.read_integer_representation(scalar, a, source),
             Plan::TryIntegerConvert => self.try_convert_integer(scalar, a, source),
             Plan::PrimitiveConvert => self.convert_primitive(scalar, a, source),

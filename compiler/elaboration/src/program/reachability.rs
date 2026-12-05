@@ -1060,6 +1060,7 @@ impl ReachabilityState {
             | K::TryIntegerConvert(_)
             | K::PrimitiveConvert(_)
             | K::ComptimeIntegerConvert(_)
+            | K::ComptimeFloatConvert(_)
             | K::TextQuery { .. }
             | K::EnumName(_)
             | K::Not(_)
@@ -1422,13 +1423,21 @@ impl ReachabilityState {
                 hydrated_now = true;
                 self.fn_indices.insert(decl_id, fn_idx);
                 self.fn_index_queue.push_back(fn_idx);
-                for extra_idx in extra_indices {
-                    let extra_id = output.functions[extra_idx].declaration;
-                    if verified {
-                        verified_upstream.functions.insert(extra_id);
+                if !extra_indices.is_empty() {
+                    let extras = output.functions.split_off(fn_idx + 1);
+                    for extra_fn in extras {
+                        let extra_id = extra_fn.declaration;
+                        if self.fn_indices.contains_key(&extra_id) {
+                            continue;
+                        }
+                        let extra_idx = output.functions.len();
+                        output.functions.push(extra_fn);
+                        if verified {
+                            verified_upstream.functions.insert(extra_id);
+                        }
+                        self.fn_indices.insert(extra_id, extra_idx);
+                        self.fn_index_queue.push_back(extra_idx);
                     }
-                    self.fn_indices.insert(extra_id, extra_idx);
-                    self.fn_index_queue.push_back(extra_idx);
                 }
             }
             if !hydrated_now

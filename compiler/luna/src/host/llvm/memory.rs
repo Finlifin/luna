@@ -30,7 +30,7 @@ impl Emitter<'_> {
                     format!("inttoptr {} {} to ptr", addr.ty.llvm(), addr.text),
                 ))
             }
-            Operation::MemRawRead => {
+            Operation::MemRawRead | Operation::MemVolatileRead | Operation::MemReadUnaligned => {
                 let [addr] = values else {
                     return Err("host mem_raw_read requires 1 argument".into());
                 };
@@ -42,15 +42,28 @@ impl Emitter<'_> {
                     Ty::Pointer,
                     format!("inttoptr {} {} to ptr", addr.ty.llvm(), addr.text),
                 );
-                let align_suffix = result_ty
-                    .explicit_align()
-                    .map_or(String::new(), |a| format!(", align {a}"));
+                let volatile = if matches!(operation, Operation::MemVolatileRead) {
+                    "volatile "
+                } else {
+                    ""
+                };
+                let align_suffix = if matches!(operation, Operation::MemReadUnaligned) {
+                    ", align 1".to_owned()
+                } else {
+                    result_ty
+                        .explicit_align()
+                        .map_or(String::new(), |a| format!(", align {a}"))
+                };
                 Ok(self.instruction(
                     result_ty.clone(),
-                    format!("load {}, ptr {}{align_suffix}", result_ty.llvm(), ptr.text),
+                    format!(
+                        "load {volatile}{}, ptr {}{align_suffix}",
+                        result_ty.llvm(),
+                        ptr.text
+                    ),
                 ))
             }
-            Operation::MemRawWrite => {
+            Operation::MemRawWrite | Operation::MemVolatileWrite | Operation::MemWriteUnaligned => {
                 let [addr, val] = values else {
                     return Err("host mem_raw_write requires 2 arguments".into());
                 };
@@ -65,12 +78,20 @@ impl Emitter<'_> {
                     Ty::Pointer,
                     format!("inttoptr {} {} to ptr", addr.ty.llvm(), addr.text),
                 );
-                let align_suffix = val
-                    .ty
-                    .explicit_align()
-                    .map_or(String::new(), |a| format!(", align {a}"));
+                let volatile = if matches!(operation, Operation::MemVolatileWrite) {
+                    "volatile "
+                } else {
+                    ""
+                };
+                let align_suffix = if matches!(operation, Operation::MemWriteUnaligned) {
+                    ", align 1".to_owned()
+                } else {
+                    val.ty
+                        .explicit_align()
+                        .map_or(String::new(), |a| format!(", align {a}"))
+                };
                 self.line(format!(
-                    "store {} {}, ptr {}{align_suffix}",
+                    "store {volatile}{} {}, ptr {}{align_suffix}",
                     val.ty.llvm(),
                     val.text,
                     ptr.text

@@ -1760,6 +1760,7 @@ fn compile_root<'a>(
                 let emit = |work: &mut Vec<_>, op| work.push(Work::Emit(source, op));
                 match &expr.kind {
                     K::ComptimeIntegerConvert(_)
+                    | K::ComptimeFloatConvert(_)
                     | K::IntegerRepresentation(_)
                     | K::TryIntegerConvert(_)
                     | K::PrimitiveConvert(_)

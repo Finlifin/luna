@@ -280,6 +280,7 @@ pub(super) fn check(
             | K::TryIntegerConvert(_)
             | K::PrimitiveConvert(_)
             | K::ComptimeIntegerConvert(_)
+            | K::ComptimeFloatConvert(_)
             | K::SymbolName(_)
             | K::EnumName(_)
             | K::TypeKind { .. }

@@ -1308,6 +1308,7 @@ impl<'a> Emitter<'a> {
                 )
         )
     }
+
     pub(super) fn current_instance(&self) -> Option<&'a iir::FunctionInstance> {
         if let Some(instance) = self.function_instance {
             return Some(instance);
@@ -2140,6 +2141,7 @@ impl Emitter<'_> {
             | K::BitUpdate { .. }
             | K::BitWritePointer { .. }
             | K::ComptimeIntegerConvert(_)
+            | K::ComptimeFloatConvert(_)
             | K::TypeLayout { .. }
             | K::TypeKind { .. }
             | K::TypeNotSized { .. }
@@ -2615,18 +2617,120 @@ impl Emitter<'_> {
                 ),
             ));
         }
-        if checked.operation().has_integer_exponent() {
+        let op = checked.operation();
+        if matches!(
+            op,
+            nir::intrinsics::Operation::AddOverflow
+                | nir::intrinsics::Operation::SubOverflow
+                | nir::intrinsics::Operation::MulOverflow
+        ) {
+            let a = &values[0];
+            let b = &values[1];
+            let Ty::Int(bits, signed) = a.ty else {
+                return Err("host overflow predicate requires integer operands".into());
+            };
+            if ty != Ty::Bool || b.ty != a.ty || bits != width {
+                return Err("host overflow predicate representation mismatch".into());
+            }
+            let prefix = if signed { "s" } else { "u" };
+            let stem = match op {
+                nir::intrinsics::Operation::AddOverflow => "add",
+                nir::intrinsics::Operation::SubOverflow => "sub",
+                nir::intrinsics::Operation::MulOverflow => "mul",
+                _ => unreachable!(),
+            };
+            let symbol = format!("llvm.{prefix}{stem}.with.overflow.i{width}");
+            self.declarations.insert(format!(
+                "declare {{ i{width}, i1 }} @{symbol}(i{width}, i{width})"
+            ));
+            let pair_name = self.fresh();
+            self.line(format!(
+                "%{pair_name} = call {{ i{width}, i1 }} @{symbol}(i{width} {}, i{width} {})",
+                a.text, b.text
+            ));
+            return Ok(self.instruction(
+                Ty::Bool,
+                format!("extractvalue {{ i{width}, i1 }} %{pair_name}, 1"),
+            ));
+        }
+        if op.has_u32_shift() {
+            let a = &values[0];
+            let rhs = &values[1];
+            let Ty::Int(bits, signed) = ty else {
+                return Err("host wrapping shift requires integer type".into());
+            };
+            if a.ty != ty || rhs.ty != Ty::Int(32, false) || bits != width {
+                return Err("host wrapping shift representation mismatch".into());
+            }
+            let mask = width - 1;
+            let masked =
+                self.instruction(Ty::Int(32, false), format!("and i32 {}, {mask}", rhs.text));
+            let amt = if width == 32 {
+                masked.text
+            } else if width < 32 {
+                self.instruction(
+                    Ty::Int(width, false),
+                    format!("trunc i32 {} to i{width}", masked.text),
+                )
+                .text
+            } else {
+                self.instruction(
+                    Ty::Int(width, false),
+                    format!("zext i32 {} to i{width}", masked.text),
+                )
+                .text
+            };
+            let inst = match op {
+                nir::intrinsics::Operation::WrappingShl => "shl",
+                nir::intrinsics::Operation::WrappingShr => {
+                    if signed {
+                        "ashr"
+                    } else {
+                        "lshr"
+                    }
+                }
+                _ => unreachable!(),
+            };
+            return Ok(self.instruction(ty, format!("{inst} i{width} {}, {amt}", a.text)));
+        }
+        if op.has_integer_exponent() {
             if !matches!(ty, Ty::Float16 | Ty::BFloat16 | Ty::Float32 | Ty::Float64)
                 || values[0].ty != ty
                 || values[1].ty != Ty::Int(32, true)
             {
                 return Err("host integer-exponent operand representation mismatch".into());
             }
+            if op == nir::intrinsics::Operation::IntegerPower
+                && matches!(ty, Ty::Float16 | Ty::BFloat16)
+            {
+                let wide = if ty == Ty::BFloat16 {
+                    self.widen_bfloat(&values[0])
+                } else {
+                    self.instruction(
+                        Ty::Float32,
+                        format!("fpext half {} to float", values[0].text),
+                    )
+                };
+                self.declarations
+                    .insert("declare float @llvm.powi.f32.i32(float, i32)".into());
+                let res = self.instruction(
+                    Ty::Float32,
+                    format!(
+                        "call float @llvm.powi.f32.i32(float {}, i32 {})",
+                        wide.text, values[1].text
+                    ),
+                );
+                return Ok(if ty == Ty::BFloat16 {
+                    self.round_bfloat(&res)
+                } else {
+                    self.instruction(Ty::Float16, format!("fptrunc float {} to half", res.text))
+                });
+            }
             if ty == Ty::BFloat16 {
-                return self.bfloat_intrinsic(checked.operation(), &values);
+                return self.bfloat_intrinsic(op, &values);
             }
             let scalar = ty.llvm();
-            let symbol = format!("llvm.{}.f{width}.i32", checked.operation().name());
+            let symbol = format!("llvm.{}.f{width}.i32", op.name());
             self.declarations
                 .insert(format!("declare {scalar} @{symbol}({scalar}, i32)"));
             return Ok(self.instruction(
@@ -2637,8 +2741,94 @@ impl Emitter<'_> {
                 ),
             ));
         }
+        if op.returns_i32()
+            || matches!(
+                op,
+                nir::intrinsics::Operation::Tan
+                    | nir::intrinsics::Operation::Asin
+                    | nir::intrinsics::Operation::Acos
+                    | nir::intrinsics::Operation::Atan
+                    | nir::intrinsics::Operation::Atan2
+                    | nir::intrinsics::Operation::Sinh
+                    | nir::intrinsics::Operation::Cosh
+                    | nir::intrinsics::Operation::Tanh
+                    | nir::intrinsics::Operation::Asinh
+                    | nir::intrinsics::Operation::Acosh
+                    | nir::intrinsics::Operation::Atanh
+                    | nir::intrinsics::Operation::Cbrt
+                    | nir::intrinsics::Operation::Hypot
+                    | nir::intrinsics::Operation::Expm1
+                    | nir::intrinsics::Operation::Log1p
+                    | nir::intrinsics::Operation::Fdim
+                    | nir::intrinsics::Operation::NextAfter
+                    | nir::intrinsics::Operation::Erf
+                    | nir::intrinsics::Operation::Erfc
+                    | nir::intrinsics::Operation::Tgamma
+                    | nir::intrinsics::Operation::Lgamma
+                    | nir::intrinsics::Operation::RemQuoRem
+            )
+            || (matches!(
+                op,
+                nir::intrinsics::Operation::Sine
+                    | nir::intrinsics::Operation::Cosine
+                    | nir::intrinsics::Operation::Exponential
+                    | nir::intrinsics::Operation::Exponential2
+                    | nir::intrinsics::Operation::NaturalLog
+                    | nir::intrinsics::Operation::Log2
+                    | nir::intrinsics::Operation::Log10
+                    | nir::intrinsics::Operation::Power
+            ) && matches!(values[0].ty, Ty::Float16 | Ty::BFloat16))
+        {
+            return self.float_libm_or_half_intrinsic(op, &values, ty);
+        }
         if values.iter().any(|value| value.ty != ty) {
             return Err("host intrinsic operand representation mismatch".into());
+        }
+        if matches!(
+            op,
+            nir::intrinsics::Operation::WrappingAdd
+                | nir::intrinsics::Operation::WrappingSub
+                | nir::intrinsics::Operation::WrappingMul
+        ) {
+            let inst = match op {
+                nir::intrinsics::Operation::WrappingAdd => "add",
+                nir::intrinsics::Operation::WrappingSub => "sub",
+                nir::intrinsics::Operation::WrappingMul => "mul",
+                _ => unreachable!(),
+            };
+            return Ok(self.instruction(
+                ty.clone(),
+                format!(
+                    "{inst} {} {}, {}",
+                    ty.llvm(),
+                    values[0].text,
+                    values[1].text
+                ),
+            ));
+        }
+        if op == nir::intrinsics::Operation::MulHigh {
+            let Ty::Int(bits, signed) = ty else {
+                return Err("host mul_high requires integer operands".into());
+            };
+            let wide = bits * 2;
+            let ext = if signed { "sext" } else { "zext" };
+            let ea = self.instruction(
+                Ty::Int(wide, signed),
+                format!("{ext} i{bits} {} to i{wide}", values[0].text),
+            );
+            let eb = self.instruction(
+                Ty::Int(wide, signed),
+                format!("{ext} i{bits} {} to i{wide}", values[1].text),
+            );
+            let prod = self.instruction(
+                Ty::Int(wide, signed),
+                format!("mul i{wide} {}, {}", ea.text, eb.text),
+            );
+            let shifted = self.instruction(
+                Ty::Int(wide, false),
+                format!("lshr i{wide} {}, {bits}", prod.text),
+            );
+            return Ok(self.instruction(ty, format!("trunc i{wide} {} to i{bits}", shifted.text)));
         }
         if checked.operation() == nir::intrinsics::Operation::FusedMultiplyAdd
             && matches!(ty, Ty::Float16 | Ty::BFloat16)
@@ -2779,6 +2969,148 @@ impl Emitter<'_> {
         } else {
             Ok(reduced)
         }
+    }
+
+    fn float_libm_or_half_intrinsic(
+        &mut self,
+        op: nir::intrinsics::Operation,
+        values: &[Value],
+        result_ty: Ty,
+    ) -> Result<Value, String> {
+        use nir::intrinsics::Operation as Op;
+        let input_ty = values
+            .first()
+            .ok_or("host float intrinsic requires operand")?
+            .ty
+            .clone();
+        if !matches!(
+            input_ty,
+            Ty::Float16 | Ty::BFloat16 | Ty::Float32 | Ty::Float64
+        ) || values.iter().any(|v| v.ty != input_ty)
+        {
+            return Err("host float intrinsic operand representation mismatch".into());
+        }
+        if op == Op::NextAfter && matches!(input_ty, Ty::Float16 | Ty::BFloat16) {
+            return self.half_nextafter(input_ty, &values[0], &values[1]);
+        }
+        if matches!(input_ty, Ty::Float16 | Ty::BFloat16) {
+            let mut wide = Vec::with_capacity(values.len());
+            for v in values {
+                wide.push(if input_ty == Ty::BFloat16 {
+                    self.widen_bfloat(v)
+                } else {
+                    self.instruction(Ty::Float32, format!("fpext half {} to float", v.text))
+                });
+            }
+            let wide_res_ty = if op.returns_i32() {
+                Ty::Int(32, true)
+            } else {
+                Ty::Float32
+            };
+            let res = self.float_libm_or_half_intrinsic(op, &wide, wide_res_ty)?;
+            return Ok(if op.returns_i32() {
+                res
+            } else if input_ty == Ty::BFloat16 {
+                self.round_bfloat(&res)
+            } else {
+                self.instruction(Ty::Float16, format!("fptrunc float {} to half", res.text))
+            });
+        }
+        let is_f32 = input_ty == Ty::Float32;
+        let scalar = input_ty.llvm();
+        let f_suffix = if is_f32 { "f" } else { "" };
+        if matches!(
+            op,
+            Op::Sine
+                | Op::Cosine
+                | Op::Exponential
+                | Op::Exponential2
+                | Op::NaturalLog
+                | Op::Log2
+                | Op::Log10
+                | Op::Power
+        ) {
+            let bits = if is_f32 { 32 } else { 64 };
+            let symbol = format!("llvm.{}.f{bits}", op.name());
+            let params = vec![scalar.as_str(); values.len()].join(", ");
+            self.declarations
+                .insert(format!("declare {scalar} @{symbol}({params})"));
+            let args = values
+                .iter()
+                .map(|v| format!("{scalar} {}", v.text))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Ok(self.instruction(result_ty, format!("call {scalar} @{symbol}({args})")));
+        }
+        if matches!(op, Op::Lgamma | Op::LgammaSign) {
+            let sym = if is_f32 { "lgammaf_r" } else { "lgamma_r" };
+            self.declarations
+                .insert(format!("declare {scalar} @{sym}({scalar}, ptr)"));
+            let sign_slot = self.slot(Ty::Int(32, true));
+            let val = self.instruction(
+                input_ty,
+                format!(
+                    "call {scalar} @{sym}({scalar} {}, ptr {})",
+                    values[0].text, sign_slot.pointer
+                ),
+            );
+            return Ok(if op == Op::Lgamma {
+                val
+            } else {
+                self.load(&sign_slot)
+            });
+        }
+        if matches!(op, Op::RemQuoRem | Op::RemQuoQuo) {
+            let sym = if is_f32 { "remquof" } else { "remquo" };
+            self.declarations
+                .insert(format!("declare {scalar} @{sym}({scalar}, {scalar}, ptr)"));
+            let quo_slot = self.slot(Ty::Int(32, true));
+            let rem = self.instruction(
+                input_ty,
+                format!(
+                    "call {scalar} @{sym}({scalar} {}, {scalar} {}, ptr {})",
+                    values[0].text, values[1].text, quo_slot.pointer
+                ),
+            );
+            return Ok(if op == Op::RemQuoRem {
+                rem
+            } else {
+                self.load(&quo_slot)
+            });
+        }
+        let stem = match op {
+            Op::Tan => "tan",
+            Op::Asin => "asin",
+            Op::Acos => "acos",
+            Op::Atan => "atan",
+            Op::Atan2 => "atan2",
+            Op::Sinh => "sinh",
+            Op::Cosh => "cosh",
+            Op::Tanh => "tanh",
+            Op::Asinh => "asinh",
+            Op::Acosh => "acosh",
+            Op::Atanh => "atanh",
+            Op::Cbrt => "cbrt",
+            Op::Hypot => "hypot",
+            Op::Expm1 => "expm1",
+            Op::Log1p => "log1p",
+            Op::Fdim => "fdim",
+            Op::NextAfter => "nextafter",
+            Op::Erf => "erf",
+            Op::Erfc => "erfc",
+            Op::Tgamma => "tgamma",
+            _ => return Err(format!("unsupported host float intrinsic `{}`", op.name())),
+        };
+        let sym = format!("{stem}{f_suffix}");
+        let params = vec![scalar.as_str(); values.len()].join(", ");
+        self.declarations
+            .insert(format!("declare {scalar} @{sym}({params})"));
+        let args = values
+            .iter()
+            .map(|v| format!("{scalar} {}", v.text))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(self.instruction(result_ty, format!("call {scalar} @{sym}({args})")))
     }
 
     #[inline(never)]
@@ -3494,6 +3826,9 @@ impl Emitter<'_> {
             }
             K::ComptimeIntegerConvert(_) => {
                 Err("comptime integer conversion must complete before LLVM lowering".into())
+            }
+            K::ComptimeFloatConvert(_) => {
+                Err("comptime float conversion must complete before LLVM lowering".into())
             }
             K::TypeLayout { query, operand } => {
                 let (ty, field_name) = if *query == nir::TypeLayoutQuery::FieldOffset {

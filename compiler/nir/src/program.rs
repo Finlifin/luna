@@ -1189,6 +1189,31 @@ pub fn comptime_integer_conversion_valid(input: &Term, result: &Term) -> bool {
         || *input == Term::Primitive(Primitive::Never) && *result == *input
 }
 
+/// Type formation only; IEEE rounding and overflow bounds are checked at invocation.
+pub fn comptime_float_conversion_valid(input: &Term, result: &Term) -> bool {
+    use crate::Primitive;
+    let target = |ty: &Term| {
+        matches!(
+            ty,
+            Term::Primitive(
+                Primitive::Float
+                    | Primitive::F16
+                    | Primitive::Bf16
+                    | Primitive::F32
+                    | Primitive::F64
+            )
+        )
+    };
+    let source = |ty: &Term| {
+        matches!(
+            ty,
+            Term::Primitive(Primitive::Float | Primitive::Integer | Primitive::Never)
+        )
+    };
+    target(result) && source(input)
+        || *input == Term::Primitive(Primitive::Never) && *result == *input
+}
+
 /// The result width is fixed even when the input representation needs a target.
 pub fn integer_representation_valid(input: &Term, result: &Term) -> bool {
     use crate::Primitive as P;
@@ -1971,6 +1996,8 @@ pub enum ExprKind {
     PrimitiveConvert(Box<Expr>),
     /// Exact comptime Integer/machine-integer conversion; never truncates.
     ComptimeIntegerConvert(Box<Expr>),
+    /// Exact comptime Float-to-IEEE conversion; rounds nearest-even, rejects finite overflow.
+    ComptimeFloatConvert(Box<Expr>),
     /// UTF-8 observations; packet is (str) or (str, u64), in evaluation order.
     TextQuery {
         subject: Box<Expr>,
@@ -4479,6 +4506,7 @@ impl fmt::Display for ExprKind {
             Self::TryIntegerConvert(x) => write!(f, "(try-integer-convert {x})"),
             Self::PrimitiveConvert(x) => write!(f, "(primitive-convert {x})"),
             Self::ComptimeIntegerConvert(x) => write!(f, "(comptime-integer-convert {x})"),
+            Self::ComptimeFloatConvert(x) => write!(f, "(comptime-float-convert {x})"),
             Self::SymbolName(x) => write!(f, "(symbol-name {x})"),
             Self::TextQuery { subject, query } => write!(f, "(text-query {query} {subject})"),
             Self::Snapshot(x) => write!(f, "(snapshot {x})"),
@@ -4913,6 +4941,7 @@ impl Expr {
                     | ExprKind::TryIntegerConvert(_)
                     | ExprKind::PrimitiveConvert(_)
                     | ExprKind::ComptimeIntegerConvert(_)
+                    | ExprKind::ComptimeFloatConvert(_)
                     | ExprKind::SymbolName(_)
                     | ExprKind::EnumName(_)
                     | ExprKind::TypeKind { .. }
@@ -5052,6 +5081,7 @@ impl Expr {
                 | ExprKind::TryIntegerConvert(value)
                 | ExprKind::PrimitiveConvert(value)
                 | ExprKind::ComptimeIntegerConvert(value)
+                | ExprKind::ComptimeFloatConvert(value)
                 | ExprKind::SymbolName(value)
                 | ExprKind::EnumName(value)
                 | ExprKind::TypeKind { operand: value, .. }
@@ -5629,6 +5659,7 @@ impl Expr {
             | ExprKind::TryIntegerConvert(value)
             | ExprKind::PrimitiveConvert(value)
             | ExprKind::ComptimeIntegerConvert(value)
+            | ExprKind::ComptimeFloatConvert(value)
             | ExprKind::SymbolName(value)
             | ExprKind::EnumName(value)
             | ExprKind::TypeKind { operand: value, .. }

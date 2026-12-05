@@ -54,6 +54,39 @@ pub mod target {
         bit_and,
         bit_or,
         bit_xor,
+        tan,
+        asin,
+        acos,
+        atan,
+        atan2,
+        sinh,
+        cosh,
+        tanh,
+        asinh,
+        acosh,
+        atanh,
+        cbrt,
+        hypot,
+        expm1,
+        log1p,
+        fdim,
+        nextafter,
+        erf,
+        erfc,
+        tgamma,
+        lgamma,
+        lgamma_sign,
+        remquo_rem,
+        remquo_quo,
+        wrapping_add,
+        wrapping_sub,
+        wrapping_mul,
+        add_overflow,
+        sub_overflow,
+        mul_overflow,
+        wrapping_shl,
+        wrapping_shr,
+        mul_high,
     }
 }
 
@@ -124,7 +157,7 @@ where
 pub pure comptime fn sin(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.sin'intrinsic(value).as(T) }
 }
@@ -133,7 +166,7 @@ where
 pub pure comptime fn cos(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.cos'intrinsic(value).as(T) }
 }
@@ -142,7 +175,7 @@ where
 pub pure comptime fn exp(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.exp'intrinsic(value).as(T) }
 }
@@ -151,7 +184,7 @@ where
 pub pure comptime fn exp2(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.exp2'intrinsic(value).as(T) }
 }
@@ -160,7 +193,7 @@ where
 pub pure comptime fn log(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.log'intrinsic(value).as(T) }
 }
@@ -169,7 +202,7 @@ where
 pub pure comptime fn log2(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.log2'intrinsic(value).as(T) }
 }
@@ -178,7 +211,7 @@ where
 pub pure comptime fn log10(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.log10'intrinsic(value).as(T) }
 }
@@ -187,7 +220,7 @@ where
 pub pure comptime fn pow(base: T, exponent: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.pow'intrinsic(base, exponent).as(T) }
 }
@@ -570,7 +603,7 @@ where
 pub pure comptime fn powi(base: T, exponent: i32) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.powi'intrinsic(base, exponent).as(T) }
 }
@@ -585,4 +618,376 @@ where
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.ldexp'intrinsic(value, exponent).as(T) }
+}
+
+pub pure comptime fn tan(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.tan'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn asin(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.asin'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn acos(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.acos'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn atan(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.atan'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn atan2(y: T, x: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.atan2'intrinsic(y, x).as(T) }
+}
+
+pub pure comptime fn sinh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.sinh'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn cosh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.cosh'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn tanh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.tanh'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn asinh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.asinh'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn acosh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.acosh'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn atanh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.atanh'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn cbrt(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.cbrt'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn hypot(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.hypot'intrinsic(x, y).as(T) }
+}
+
+pub pure comptime fn expm1(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.expm1'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn log1p(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.log1p'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn fdim(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.fdim'intrinsic(x, y).as(T) }
+}
+
+pub pure comptime fn nextafter(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.nextafter'intrinsic(x, y).as(T) }
+}
+
+pub pure comptime fn erf(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.erf'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn erfc(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.erfc'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn tgamma(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.tgamma'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn lgamma_val(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.lgamma'intrinsic(value).as(T) }
+}
+
+pub pure comptime fn lgamma_sign(value: T) -> i32
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.lgamma_sign'intrinsic(value).as(i32) }
+}
+
+pub pure comptime fn remquo_rem(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.remquo_rem'intrinsic(x, y).as(T) }
+}
+
+pub pure comptime fn remquo_quo(x: T, y: T) -> i32
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { target.Scalar.remquo_quo'intrinsic(x, y).as(i32) }
+}
+
+pub pure comptime fn wrapping_add(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.wrapping_add'intrinsic(a, b).as(T) }
+}
+
+pub pure comptime fn wrapping_sub(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.wrapping_sub'intrinsic(a, b).as(T) }
+}
+
+pub pure comptime fn wrapping_mul(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.wrapping_mul'intrinsic(a, b).as(T) }
+}
+
+pub pure comptime fn add_overflow(a: T, b: T) -> bool
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.add_overflow'intrinsic(a, b).as(bool) }
+}
+
+pub pure comptime fn sub_overflow(a: T, b: T) -> bool
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.sub_overflow'intrinsic(a, b).as(bool) }
+}
+
+pub pure comptime fn mul_overflow(a: T, b: T) -> bool
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.mul_overflow'intrinsic(a, b).as(bool) }
+}
+
+pub pure comptime fn wrapping_shl(a: T, rhs: u32) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.wrapping_shl'intrinsic(a, rhs).as(T) }
+}
+
+pub pure comptime fn wrapping_shr(a: T, rhs: u32) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.wrapping_shr'intrinsic(a, rhs).as(T) }
+}
+
+pub pure comptime fn mul_high(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { target.Scalar.mul_high'intrinsic(a, b).as(T) }
 }

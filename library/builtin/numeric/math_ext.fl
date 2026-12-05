@@ -1,0 +1,673 @@
+use numeric.math_intrinsics;
+use primitives.*;
+use types.tuple.Tuple;
+
+{-
+  Extended scalar math and integer intrinsics for builtin.math.
+  Provides trigonometric, hyperbolic, special functions, float bitcast helpers,
+  and wrapping/overflowing/widening/carrying/saturating integer operations.
+-}
+
+pub pure fn tan(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.tan'intrinsic(value).as(T) }
+}
+
+pub pure fn asin(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.asin'intrinsic(value).as(T) }
+}
+
+pub pure fn acos(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.acos'intrinsic(value).as(T) }
+}
+
+pub pure fn atan(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.atan'intrinsic(value).as(T) }
+}
+
+pub pure fn atan2(y: T, x: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.atan2'intrinsic(y, x).as(T) }
+}
+
+pub pure fn sincos(value: T) -> Tuple<T, T>
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    (math_intrinsics.sin<T>(value), math_intrinsics.cos<T>(value))
+}
+
+pub pure fn sinh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.sinh'intrinsic(value).as(T) }
+}
+
+pub pure fn cosh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.cosh'intrinsic(value).as(T) }
+}
+
+pub pure fn tanh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.tanh'intrinsic(value).as(T) }
+}
+
+pub pure fn asinh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.asinh'intrinsic(value).as(T) }
+}
+
+pub pure fn acosh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.acosh'intrinsic(value).as(T) }
+}
+
+pub pure fn atanh(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.atanh'intrinsic(value).as(T) }
+}
+
+pub pure fn cbrt(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.cbrt'intrinsic(value).as(T) }
+}
+
+pub pure fn hypot(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.hypot'intrinsic(x, y).as(T) }
+}
+
+pub pure fn expm1(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.expm1'intrinsic(value).as(T) }
+}
+
+pub pure fn log1p(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.log1p'intrinsic(value).as(T) }
+}
+
+pub pure fn fdim(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.fdim'intrinsic(x, y).as(T) }
+}
+
+pub pure fn nextafter(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.nextafter'intrinsic(x, y).as(T) }
+}
+
+pub pure fn erf(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.erf'intrinsic(value).as(T) }
+}
+
+pub pure fn erfc(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.erfc'intrinsic(value).as(T) }
+}
+
+pub pure fn tgamma(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.tgamma'intrinsic(value).as(T) }
+}
+
+pub pure fn lgamma_val(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.lgamma'intrinsic(value).as(T) }
+}
+
+pub pure fn lgamma_sign(value: T) -> i32
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.lgamma_sign'intrinsic(value).as(i32) }
+}
+
+pub pure fn lgamma(value: T) -> Tuple<T, i32>
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    (lgamma_val<T>(value), lgamma_sign<T>(value))
+}
+
+pub pure fn remquo_rem(x: T, y: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.remquo_rem'intrinsic(x, y).as(T) }
+}
+
+pub pure fn remquo_quo(x: T, y: T) -> i32
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    unsafe { math_intrinsics.target.Scalar.remquo_quo'intrinsic(x, y).as(i32) }
+}
+
+pub pure fn remquo(x: T, y: T) -> Tuple<T, i32>
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    (remquo_rem<T>(x, y), remquo_quo<T>(x, y))
+}
+
+-- Bit-preserving IEEE floating-point bitcast helpers.
+pub pure fn f16_to_bits(value: f16) -> u16 {
+    value'bitvec.as(u16)
+}
+
+pub pure fn f16_from_bits(bits: u16) -> f16 {
+    bits'bitvec.as(f16)
+}
+
+pub pure fn bf16_to_bits(value: bf16) -> u16 {
+    value'bitvec.as(u16)
+}
+
+pub pure fn bf16_from_bits(bits: u16) -> bf16 {
+    bits'bitvec.as(bf16)
+}
+
+pub pure fn f32_to_bits(value: f32) -> u32 {
+    value'bitvec.as(u32)
+}
+
+pub pure fn f32_from_bits(bits: u32) -> f32 {
+    bits'bitvec.as(f32)
+}
+
+pub pure fn f64_to_bits(value: f64) -> u64 {
+    value'bitvec.as(u64)
+}
+
+pub pure fn f64_from_bits(bits: u64) -> f64 {
+    bits'bitvec.as(f64)
+}
+
+-- Wrapping, overflow-detecting, shift, and widening integer operations.
+pub pure fn wrapping_add(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.wrapping_add'intrinsic(a, b).as(T) }
+}
+
+pub pure fn wrapping_sub(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.wrapping_sub'intrinsic(a, b).as(T) }
+}
+
+pub pure fn wrapping_mul(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.wrapping_mul'intrinsic(a, b).as(T) }
+}
+
+pub pure fn add_overflow(a: T, b: T) -> bool
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.add_overflow'intrinsic(a, b).as(bool) }
+}
+
+pub pure fn sub_overflow(a: T, b: T) -> bool
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.sub_overflow'intrinsic(a, b).as(bool) }
+}
+
+pub pure fn mul_overflow(a: T, b: T) -> bool
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.mul_overflow'intrinsic(a, b).as(bool) }
+}
+
+pub pure fn wrapping_shl(a: T, rhs: u32) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.wrapping_shl'intrinsic(a, rhs).as(T) }
+}
+
+pub pure fn wrapping_shr(a: T, rhs: u32) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.wrapping_shr'intrinsic(a, rhs).as(T) }
+}
+
+pub pure fn wrapping_lshr(a: T, rhs: u32) -> T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    wrapping_shr<T>(a, rhs)
+}
+
+pub pure fn wrapping_ashr(a: T, rhs: u32) -> T
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    wrapping_shr<T>(a, rhs)
+}
+
+pub pure fn mul_high(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    unsafe { math_intrinsics.target.Scalar.mul_high'intrinsic(a, b).as(T) }
+}
+
+pub pure fn overflowing_add(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    (wrapping_add<T>(a, b), add_overflow<T>(a, b))
+}
+
+pub pure fn overflowing_sub(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    (wrapping_sub<T>(a, b), sub_overflow<T>(a, b))
+}
+
+pub pure fn overflowing_mul(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == usize
+            or T == isize,
+{
+    (wrapping_mul<T>(a, b), mul_overflow<T>(a, b))
+}
+
+pub pure fn uadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    overflowing_add<T>(a, b)
+}
+
+pub pure fn sadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    overflowing_add<T>(a, b)
+}
+
+pub pure fn usub_with_overflow(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    overflowing_sub<T>(a, b)
+}
+
+pub pure fn ssub_with_overflow(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    overflowing_sub<T>(a, b)
+}
+
+pub pure fn umul_with_overflow(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    overflowing_mul<T>(a, b)
+}
+
+pub pure fn smul_with_overflow(a: T, b: T) -> Tuple<T, bool>
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    overflowing_mul<T>(a, b)
+}
+
+pub pure fn uadd_sat(a: T, b: T) -> T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    math_intrinsics.saturating_add<T>(a, b)
+}
+
+pub pure fn sadd_sat(a: T, b: T) -> T
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    math_intrinsics.saturating_add<T>(a, b)
+}
+
+pub pure fn usub_sat(a: T, b: T) -> T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    math_intrinsics.saturating_sub<T>(a, b)
+}
+
+pub pure fn ssub_sat(a: T, b: T) -> T
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    math_intrinsics.saturating_sub<T>(a, b)
+}
+
+pub pure fn umin(a: T, b: T) -> T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    math_intrinsics.min<T>(a, b)
+}
+
+pub pure fn umax(a: T, b: T) -> T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    math_intrinsics.max<T>(a, b)
+}
+
+pub pure fn smin(a: T, b: T) -> T
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    math_intrinsics.min<T>(a, b)
+}
+
+pub pure fn smax(a: T, b: T) -> T
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    math_intrinsics.max<T>(a, b)
+}
+
+pub pure fn uint_widening_mul(a: T, b: T) -> Tuple<T, T>
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    (wrapping_mul<T>(a, b), mul_high<T>(a, b))
+}
+
+pub pure fn sint_widening_mul(a: T, b: T) -> Tuple<T, T>
+where
+    T,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
+{
+    (wrapping_mul<T>(a, b), mul_high<T>(a, b))
+}
+
+pub pure fn uint_carrying_add(a: T, b: T, carry: bool) -> Tuple<T, bool>
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    let one: T = 1;
+    let zero: T = 0;
+    let c: T = if carry { one } else { zero };
+    let ab = wrapping_add<T>(a, b);
+    let o1 = add_overflow<T>(a, b);
+    let sum = wrapping_add<T>(ab, c);
+    let o2 = add_overflow<T>(ab, c);
+    (sum, o1 or o2)
+}
+
+pub pure fn uint_borrowing_sub(a: T, b: T, borrow: bool) -> Tuple<T, bool>
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    let one: T = 1;
+    let zero: T = 0;
+    let c: T = if borrow { one } else { zero };
+    let ab = wrapping_sub<T>(a, b);
+    let o1 = sub_overflow<T>(a, b);
+    let diff = wrapping_sub<T>(ab, c);
+    let o2 = sub_overflow<T>(ab, c);
+    (diff, o1 or o2)
+}

@@ -3520,6 +3520,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::TypeKind { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }

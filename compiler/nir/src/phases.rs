@@ -2177,6 +2177,19 @@ impl<'a> PhaseContext<'a> {
                             }
                             work.push(Work::Expr(value, false, true), inspection_fuel)?;
                         }
+                        K::ComptimeFloatConvert(value) => {
+                            if !ct
+                                || !crate::program::comptime_float_conversion_valid(
+                                    &value.ty, &expr.ty,
+                                )
+                            {
+                                return Err(fail(
+                                    expr.source,
+                                    "float conversion requires comptime float domains",
+                                ));
+                            }
+                            work.push(Work::Expr(value, false, true), inspection_fuel)?;
+                        }
                         K::IntegerRepresentation(value) => {
                             if !crate::program::integer_representation_valid(&value.ty, &expr.ty) {
                                 return Err(fail(

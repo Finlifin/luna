@@ -237,6 +237,7 @@ pub(in crate::program) fn readonly_guard_operand(
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }
             | K::TypeNotSized { operand: value }

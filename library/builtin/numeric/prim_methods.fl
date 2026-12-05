@@ -1,0 +1,84 @@
+use bindings;
+use primitives.{NoReturn, Symbol, Type, bool, u8, usize, void}
+use runtime_impl.control.runtime_abort;
+
+{-
+  Inherent methods for core non-numeric scalar primitives:
+  bool, Symbol, and NoReturn.
+
+  Note: Raw pointer `*T` operations live in `builtin.mem` (`mem_impl.raw`)
+  rather than `impl *T`, because Flurry uses `*T` uniformly for `*self`
+  receivers and shallowest-deref-first resolution would shadow pointee methods.
+-}
+
+impl bool {
+    pub fn then_some(self, value: T) -> ?T where T {
+        if self {
+            return value;
+        }
+        null
+    }
+
+    pub fn then(self, f: %c fn() -> T) -> ?T
+    where
+        T,
+        c: Type.vars.Closure,
+    {
+        if self {
+            return f();
+        }
+        null
+    }
+
+    pub fn ok_or(self, err: E) -> !E void where E {
+        if self {
+            return ();
+        }
+        error err
+    }
+
+    pub fn ok_or_else(self, f: %c fn() -> E) -> !E void
+    where
+        E,
+        c: Type.vars.Closure,
+    {
+        if self {
+            return ();
+        }
+        error f()
+    }
+
+    pub fn select(self, on_true: T, on_false: T) -> T where T {
+        if self {
+            return on_true;
+        }
+        on_false
+    }
+
+    pub pure fn to_u8(self) -> u8 {
+        if self {
+            return 1;
+        }
+        0
+    }
+}
+
+impl Symbol {
+    pub fn len(self) -> usize {
+        bindings.try_u64_to_usize(bindings.symbol_byte_length(self)) match {
+            n? => n,
+            null => 0usize,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        bindings.symbol_byte_length(self) == 0u64
+    }
+}
+
+impl NoReturn {
+    pub unsafe fn unreachable_unchecked() -> NoReturn {
+        assumes false;
+        runtime_abort()
+    }
+}

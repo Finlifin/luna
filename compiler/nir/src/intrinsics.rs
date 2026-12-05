@@ -142,6 +142,43 @@ pub enum Operation {
     ContinuationAbortRaw,
     ContinuationCrossesCFrame,
     ContinuationOriginThreadId,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
+    Cbrt,
+    Hypot,
+    Expm1,
+    Log1p,
+    Fdim,
+    NextAfter,
+    Erf,
+    Erfc,
+    Tgamma,
+    Lgamma,
+    LgammaSign,
+    RemQuoRem,
+    RemQuoQuo,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    AddOverflow,
+    SubOverflow,
+    MulOverflow,
+    WrappingShl,
+    WrappingShr,
+    MulHigh,
+    MemVolatileRead,
+    MemVolatileWrite,
+    MemReadUnaligned,
+    MemWriteUnaligned,
 }
 
 impl Operation {
@@ -235,6 +272,43 @@ impl Operation {
         Self::ContinuationAbortRaw,
         Self::ContinuationCrossesCFrame,
         Self::ContinuationOriginThreadId,
+        Self::Tan,
+        Self::Asin,
+        Self::Acos,
+        Self::Atan,
+        Self::Atan2,
+        Self::Sinh,
+        Self::Cosh,
+        Self::Tanh,
+        Self::Asinh,
+        Self::Acosh,
+        Self::Atanh,
+        Self::Cbrt,
+        Self::Hypot,
+        Self::Expm1,
+        Self::Log1p,
+        Self::Fdim,
+        Self::NextAfter,
+        Self::Erf,
+        Self::Erfc,
+        Self::Tgamma,
+        Self::Lgamma,
+        Self::LgammaSign,
+        Self::RemQuoRem,
+        Self::RemQuoQuo,
+        Self::WrappingAdd,
+        Self::WrappingSub,
+        Self::WrappingMul,
+        Self::AddOverflow,
+        Self::SubOverflow,
+        Self::MulOverflow,
+        Self::WrappingShl,
+        Self::WrappingShr,
+        Self::MulHigh,
+        Self::MemVolatileRead,
+        Self::MemVolatileWrite,
+        Self::MemReadUnaligned,
+        Self::MemWriteUnaligned,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -327,6 +401,43 @@ impl Operation {
             Self::ContinuationAbortRaw => "continuation_abort_raw",
             Self::ContinuationCrossesCFrame => "continuation_crosses_c_frame",
             Self::ContinuationOriginThreadId => "continuation_origin_thread_id",
+            Self::Tan => "tan",
+            Self::Asin => "asin",
+            Self::Acos => "acos",
+            Self::Atan => "atan",
+            Self::Atan2 => "atan2",
+            Self::Sinh => "sinh",
+            Self::Cosh => "cosh",
+            Self::Tanh => "tanh",
+            Self::Asinh => "asinh",
+            Self::Acosh => "acosh",
+            Self::Atanh => "atanh",
+            Self::Cbrt => "cbrt",
+            Self::Hypot => "hypot",
+            Self::Expm1 => "expm1",
+            Self::Log1p => "log1p",
+            Self::Fdim => "fdim",
+            Self::NextAfter => "nextafter",
+            Self::Erf => "erf",
+            Self::Erfc => "erfc",
+            Self::Tgamma => "tgamma",
+            Self::Lgamma => "lgamma",
+            Self::LgammaSign => "lgamma_sign",
+            Self::RemQuoRem => "remquo_rem",
+            Self::RemQuoQuo => "remquo_quo",
+            Self::WrappingAdd => "wrapping_add",
+            Self::WrappingSub => "wrapping_sub",
+            Self::WrappingMul => "wrapping_mul",
+            Self::AddOverflow => "add_overflow",
+            Self::SubOverflow => "sub_overflow",
+            Self::MulOverflow => "mul_overflow",
+            Self::WrappingShl => "wrapping_shl",
+            Self::WrappingShr => "wrapping_shr",
+            Self::MulHigh => "mul_high",
+            Self::MemVolatileRead => "mem_volatile_read",
+            Self::MemVolatileWrite => "mem_volatile_write",
+            Self::MemReadUnaligned => "mem_read_unaligned",
+            Self::MemWriteUnaligned => "mem_write_unaligned",
         }
     }
 
@@ -355,6 +466,10 @@ impl Operation {
             self,
             Self::MemRawRead
                 | Self::MemRawWrite
+                | Self::MemVolatileRead
+                | Self::MemVolatileWrite
+                | Self::MemReadUnaligned
+                | Self::MemWriteUnaligned
                 | Self::MemRawPtr
                 | Self::MemCopy
                 | Self::MemCopyNonOverlapping
@@ -416,6 +531,10 @@ impl Operation {
             self,
             Self::MemRawRead
                 | Self::MemRawWrite
+                | Self::MemVolatileRead
+                | Self::MemVolatileWrite
+                | Self::MemReadUnaligned
+                | Self::MemWriteUnaligned
                 | Self::MemRawPtr
                 | Self::MemBorrowStr
                 | Self::MemPtrAddr
@@ -490,12 +609,28 @@ impl Operation {
         )
     }
 
+    pub fn returns_bool(self) -> bool {
+        self.is_float_predicate()
+            || matches!(
+                self,
+                Self::AddOverflow | Self::SubOverflow | Self::MulOverflow
+            )
+    }
+
+    pub fn returns_i32(self) -> bool {
+        matches!(self, Self::LgammaSign | Self::RemQuoQuo)
+    }
+
     pub fn has_integer_exponent(self) -> bool {
         matches!(self, Self::IntegerPower | Self::ScaleByPowerOfTwo)
     }
 
+    pub fn has_u32_shift(self) -> bool {
+        matches!(self, Self::WrappingShl | Self::WrappingShr)
+    }
+
     pub fn payload_or_scalar<'a>(self, inputs: &'a [Term], output: &'a Term) -> &'a Term {
-        if self.is_float_predicate() {
+        if self.returns_bool() || self.returns_i32() {
             inputs.first().unwrap_or(output)
         } else if self.is_polymorphic_atomic()
             || matches!(
@@ -513,7 +648,10 @@ impl Operation {
                 Term::Pointer(inner) => inner.as_ref(),
                 _ => output,
             }
-        } else if matches!(self, Self::MemRawWrite) {
+        } else if matches!(
+            self,
+            Self::MemRawWrite | Self::MemVolatileWrite | Self::MemWriteUnaligned
+        ) {
             inputs.get(1).unwrap_or(output)
         } else {
             output
@@ -551,7 +689,9 @@ impl Operation {
         } else if self.is_memory() {
             use Primitive::*;
             match (self, index) {
-                (Self::MemRawWrite, 1) => scalar.clone(),
+                (Self::MemRawWrite | Self::MemVolatileWrite | Self::MemWriteUnaligned, 1) => {
+                    scalar.clone()
+                }
                 (Self::MemManuallyDropWrap, 0) => match scalar {
                     Term::NormalForm { arguments, .. } => {
                         arguments.first().cloned().unwrap_or_else(|| scalar.clone())
@@ -564,6 +704,10 @@ impl Operation {
                 }
                 (Self::MemRawRead, 0)
                 | (Self::MemRawWrite, 0)
+                | (Self::MemVolatileRead, 0)
+                | (Self::MemVolatileWrite, 0)
+                | (Self::MemReadUnaligned, 0)
+                | (Self::MemWriteUnaligned, 0)
                 | (Self::MemRawPtr, 0)
                 | (Self::MemCopy, 0 | 1 | 2)
                 | (Self::MemCopyNonOverlapping, 0 | 1 | 2)
@@ -645,6 +789,8 @@ impl Operation {
             }
         } else if self.has_integer_exponent() && index == 1 {
             Term::Primitive(Primitive::I32)
+        } else if self.has_u32_shift() && index == 1 {
+            Term::Primitive(Primitive::U32)
         } else {
             scalar.clone()
         }
@@ -655,12 +801,17 @@ impl Operation {
             Self::LinuxAlloc => Term::Primitive(Primitive::Usize),
             Self::LinuxDealloc
             | Self::MemRawWrite
+            | Self::MemVolatileWrite
+            | Self::MemWriteUnaligned
             | Self::MemCopy
             | Self::MemCopyNonOverlapping
             | Self::MemSetBytes => Term::Primitive(Primitive::Void),
-            Self::MemRawRead | Self::MemUninit | Self::MemZeroed | Self::MemManuallyDropWrap => {
-                scalar.clone()
-            }
+            Self::MemRawRead
+            | Self::MemVolatileRead
+            | Self::MemReadUnaligned
+            | Self::MemUninit
+            | Self::MemZeroed
+            | Self::MemManuallyDropWrap => scalar.clone(),
             Self::MemManuallyDropUnwrap => match scalar {
                 Term::NormalForm { arguments, .. } => {
                     arguments.first().cloned().unwrap_or_else(|| scalar.clone())
@@ -692,7 +843,8 @@ impl Operation {
             Self::ContinuationCrossesCFrame => Term::Primitive(Primitive::Bool),
             Self::ContinuationOriginThreadId => Term::Primitive(Primitive::U64),
             _ if self.is_platform() => Term::Primitive(Primitive::I64),
-            _ if self.is_float_predicate() => Term::Primitive(Primitive::Bool),
+            _ if self.returns_bool() => Term::Primitive(Primitive::Bool),
+            _ if self.returns_i32() => Term::Primitive(Primitive::I32),
             _ => scalar.clone(),
         }
     }
@@ -716,6 +868,8 @@ impl Operation {
             | Self::LinuxReadRaw => &[I64],
             Self::LinuxAlloc
             | Self::MemRawRead
+            | Self::MemVolatileRead
+            | Self::MemReadUnaligned
             | Self::MemRawPtr
             | Self::MemPtrAddr
             | Self::MemUninit
@@ -727,6 +881,8 @@ impl Operation {
             Self::MemBorrowStr => &[Str],
             Self::LinuxDealloc
             | Self::MemRawWrite
+            | Self::MemVolatileWrite
+            | Self::MemWriteUnaligned
             | Self::MemCopy
             | Self::MemCopyNonOverlapping
             | Self::MemSetBytes
@@ -757,7 +913,16 @@ impl Operation {
             Self::SaturatingAdd
             | Self::SaturatingSubtract
             | Self::IntegerMinimum
-            | Self::IntegerMaximum => &[
+            | Self::IntegerMaximum
+            | Self::WrappingAdd
+            | Self::WrappingSub
+            | Self::WrappingMul
+            | Self::AddOverflow
+            | Self::SubOverflow
+            | Self::MulOverflow
+            | Self::WrappingShl
+            | Self::WrappingShr
+            | Self::MulHigh => &[
                 U8, U16, U32, U64, U128, I8, I16, I32, I64, I128, Usize, Isize,
             ],
             Self::ByteSwap => &[U16, U32, U64, U128, Usize],
@@ -775,8 +940,32 @@ impl Operation {
             | Self::Log2
             | Self::Log10
             | Self::Power
-            | Self::IntegerPower => &[F32, F64],
-            Self::FusedMultiplyAdd
+            | Self::IntegerPower
+            | Self::Tan
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Atan2
+            | Self::Sinh
+            | Self::Cosh
+            | Self::Tanh
+            | Self::Asinh
+            | Self::Acosh
+            | Self::Atanh
+            | Self::Cbrt
+            | Self::Hypot
+            | Self::Expm1
+            | Self::Log1p
+            | Self::Fdim
+            | Self::NextAfter
+            | Self::Erf
+            | Self::Erfc
+            | Self::Tgamma
+            | Self::Lgamma
+            | Self::LgammaSign
+            | Self::RemQuoRem
+            | Self::RemQuoQuo
+            | Self::FusedMultiplyAdd
             | Self::SquareRoot
             | Self::ScaleByPowerOfTwo
             | Self::Floor
@@ -822,11 +1011,18 @@ impl Operation {
             | Self::AtomicFetchMax
             | Self::AtomicFetchMin
             | Self::ContinuationResumeRaw => 3,
-            Self::LinuxWriteByte | Self::LinuxAlloc | Self::MemRawWrite | Self::AtomicLoad => 2,
+            Self::LinuxWriteByte
+            | Self::LinuxAlloc
+            | Self::MemRawWrite
+            | Self::MemVolatileWrite
+            | Self::MemWriteUnaligned
+            | Self::AtomicLoad => 2,
             Self::LinuxReadByte
             | Self::LinuxClose
             | Self::LinuxUnlink
             | Self::MemRawRead
+            | Self::MemVolatileRead
+            | Self::MemReadUnaligned
             | Self::MemRawPtr
             | Self::MemPtrAddr
             | Self::MemManuallyDropWrap
@@ -849,6 +1045,24 @@ impl Operation {
             | Self::AbsoluteValue
             | Self::Sine
             | Self::Cosine
+            | Self::Tan
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Sinh
+            | Self::Cosh
+            | Self::Tanh
+            | Self::Asinh
+            | Self::Acosh
+            | Self::Atanh
+            | Self::Cbrt
+            | Self::Expm1
+            | Self::Log1p
+            | Self::Erf
+            | Self::Erfc
+            | Self::Tgamma
+            | Self::Lgamma
+            | Self::LgammaSign
             | Self::Exponential
             | Self::Exponential2
             | Self::NaturalLog
@@ -872,10 +1086,25 @@ impl Operation {
             | Self::SaturatingSubtract
             | Self::IntegerMinimum
             | Self::IntegerMaximum
+            | Self::WrappingAdd
+            | Self::WrappingSub
+            | Self::WrappingMul
+            | Self::AddOverflow
+            | Self::SubOverflow
+            | Self::MulOverflow
+            | Self::WrappingShl
+            | Self::WrappingShr
+            | Self::MulHigh
             | Self::CopySign
             | Self::Power
             | Self::IntegerPower
             | Self::ScaleByPowerOfTwo
+            | Self::Atan2
+            | Self::Hypot
+            | Self::Fdim
+            | Self::NextAfter
+            | Self::RemQuoRem
+            | Self::RemQuoQuo
             | Self::Minimum
             | Self::Maximum
             | Self::MinimumNumber

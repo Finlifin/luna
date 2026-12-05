@@ -335,6 +335,7 @@ pub fn remap_predicate_metered(
             | K::TryIntegerConvert(v)
             | K::PrimitiveConvert(v)
             | K::ComptimeIntegerConvert(v)
+            | K::ComptimeFloatConvert(v)
             | K::SymbolName(v)
             | K::EnumName(v)
             | K::TypeKind { operand: v, .. }

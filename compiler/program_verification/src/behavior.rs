@@ -1668,8 +1668,45 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             | Op::SaturatingSubtract
             | Op::IntegerMinimum
             | Op::IntegerMaximum
-            | Op::WrappingAbsoluteValue => {}
-            Op::MemRawRead | Op::MemRawPtr | Op::MemCompareBytes | Op::MemBorrowStr => {
+            | Op::WrappingAbsoluteValue
+            | Op::Tan
+            | Op::Asin
+            | Op::Acos
+            | Op::Atan
+            | Op::Atan2
+            | Op::Sinh
+            | Op::Cosh
+            | Op::Tanh
+            | Op::Asinh
+            | Op::Acosh
+            | Op::Atanh
+            | Op::Cbrt
+            | Op::Hypot
+            | Op::Expm1
+            | Op::Log1p
+            | Op::Fdim
+            | Op::NextAfter
+            | Op::Erf
+            | Op::Erfc
+            | Op::Tgamma
+            | Op::Lgamma
+            | Op::LgammaSign
+            | Op::RemQuoRem
+            | Op::RemQuoQuo
+            | Op::WrappingAdd
+            | Op::WrappingSub
+            | Op::WrappingMul
+            | Op::AddOverflow
+            | Op::SubOverflow
+            | Op::MulOverflow
+            | Op::WrappingShl
+            | Op::WrappingShr
+            | Op::MulHigh => {}
+            Op::MemRawRead
+            | Op::MemReadUnaligned
+            | Op::MemRawPtr
+            | Op::MemCompareBytes
+            | Op::MemBorrowStr => {
                 self.memory = self.memory.join(MemoryEffect::ReadOnly);
             }
             Op::MemPtrAddr
@@ -1677,9 +1714,24 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             | Op::MemZeroed
             | Op::MemManuallyDropWrap
             | Op::MemManuallyDropUnwrap => {}
-            Op::MemRawWrite | Op::MemCopy | Op::MemCopyNonOverlapping | Op::MemSetBytes => {
+            Op::MemRawWrite
+            | Op::MemWriteUnaligned
+            | Op::MemCopy
+            | Op::MemCopyNonOverlapping
+            | Op::MemSetBytes => {
                 self.memory = MemoryEffect::Unknown;
                 self.written.fill(true);
+            }
+            Op::MemVolatileRead => {
+                self.memory = MemoryEffect::Unknown;
+                self.no_sync = false;
+                self.no_trap_or_unwind = false;
+            }
+            Op::MemVolatileWrite => {
+                self.memory = MemoryEffect::Unknown;
+                self.written.fill(true);
+                self.no_sync = false;
+                self.no_trap_or_unwind = false;
             }
             Op::LinuxDealloc => {
                 self.memory = MemoryEffect::Unknown;

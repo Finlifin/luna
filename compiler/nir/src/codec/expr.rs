@@ -109,6 +109,43 @@ fn intrinsic_op_tag(op: IntrinsicOp) -> u16 {
         O::ContinuationAbortRaw => 85,
         O::ContinuationCrossesCFrame => 86,
         O::ContinuationOriginThreadId => 87,
+        O::Tan => 88,
+        O::Asin => 89,
+        O::Acos => 90,
+        O::Atan => 91,
+        O::Atan2 => 92,
+        O::Sinh => 93,
+        O::Cosh => 94,
+        O::Tanh => 95,
+        O::Asinh => 96,
+        O::Acosh => 97,
+        O::Atanh => 98,
+        O::Cbrt => 99,
+        O::Hypot => 100,
+        O::Expm1 => 101,
+        O::Log1p => 102,
+        O::Fdim => 103,
+        O::NextAfter => 104,
+        O::Erf => 105,
+        O::Erfc => 106,
+        O::Tgamma => 107,
+        O::Lgamma => 108,
+        O::LgammaSign => 109,
+        O::RemQuoRem => 110,
+        O::RemQuoQuo => 111,
+        O::WrappingAdd => 112,
+        O::WrappingSub => 113,
+        O::WrappingMul => 114,
+        O::AddOverflow => 115,
+        O::SubOverflow => 116,
+        O::MulOverflow => 117,
+        O::WrappingShl => 118,
+        O::WrappingShr => 119,
+        O::MulHigh => 120,
+        O::MemVolatileRead => 121,
+        O::MemVolatileWrite => 122,
+        O::MemReadUnaligned => 123,
+        O::MemWriteUnaligned => 124,
     }
 }
 
@@ -1654,6 +1691,10 @@ impl Encoder {
                     enc.write_expr(e)
                 })
             }
+            ExprKind::ComptimeFloatConvert(e) => {
+                self.write_u8(149);
+                self.write_expr(e)
+            }
         }
     }
 }
@@ -2561,6 +2602,7 @@ impl<'a> Decoder<'a> {
                 template: self.read_declaration_id()?,
                 captures: self.read_vec(3, |dec| Ok((dec.read_local_id()?, dec.read_expr()?)))?,
             },
+            149 => ExprKind::ComptimeFloatConvert(Box::new(self.read_expr()?)),
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         })
     }

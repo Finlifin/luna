@@ -35,6 +35,10 @@ impl ManuallyDrop<T> where T {
         drop_in_place<T>(slot.get_mut());
     }
 
+    pub unsafe fn as_ptr(*self) -> *T {
+        ptr_cast<ManuallyDropStorage<T>, T>(self.raw)
+    }
+
     pub unsafe fn get(*self) -> *T {
         ptr_cast<ManuallyDropStorage<T>, T>(self.raw)
     }

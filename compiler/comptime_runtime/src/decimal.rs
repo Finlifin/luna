@@ -65,12 +65,15 @@ impl DecimalLiteral {
             spelling,
         })
     }
+
     pub fn coefficient(&self) -> &Integer {
         &self.coefficient
     }
+
     pub fn exponent(&self) -> &Integer {
         &self.exponent
     }
+
     pub fn negated(mut self) -> Self {
         self.negative = !self.negative;
         self
@@ -117,6 +120,7 @@ impl DecimalLiteral {
     pub fn to_f16_bits(&self, budget: &mut Budget) -> Result<u16, Error> {
         self.exact_value(budget)?.to_f16_bits(budget)
     }
+
     pub fn to_bf16_bits(&self, budget: &mut Budget) -> Result<u16, Error> {
         self.exact_value(budget)?.to_bf16_bits(budget)
     }
@@ -125,10 +129,12 @@ impl DecimalLiteral {
     pub fn to_f32_bits(&self, budget: &mut Budget) -> Result<u32, Error> {
         self.exact_value(budget)?.to_f32_bits(budget)
     }
+
     pub fn to_f64_bits(&self, budget: &mut Budget) -> Result<u64, Error> {
         self.exact_value(budget)?.to_f64_bits(budget)
     }
 }
+
 impl fmt::Display for DecimalLiteral {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -152,6 +158,7 @@ pub struct DecimalValue {
     // caller limits. Failed checks never cache an outcome.
     coefficient_limbs: OnceLock<usize>,
 }
+
 impl fmt::Debug for DecimalValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecimalValue")
@@ -161,6 +168,7 @@ impl fmt::Debug for DecimalValue {
             .finish()
     }
 }
+
 impl PartialEq for DecimalValue {
     fn eq(&self, other: &Self) -> bool {
         self.negative == other.negative
@@ -168,7 +176,9 @@ impl PartialEq for DecimalValue {
             && self.exponent == other.exponent
     }
 }
+
 impl Eq for DecimalValue {}
+
 impl Hash for DecimalValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.digits.hash(state);
@@ -176,6 +186,7 @@ impl Hash for DecimalValue {
         self.negative.hash(state);
     }
 }
+
 impl DecimalValue {
     /// Read an internal literal spelling. Source lexing still represents minus
     /// as an operator; materialized constants may carry their sign here.
@@ -183,6 +194,12 @@ impl DecimalValue {
         let (negative, magnitude) = text.strip_prefix('-').map_or((false, text), |s| (true, s));
         let literal = DecimalLiteral::parse(magnitude, budget)?;
         if negative { literal.negated() } else { literal }.exact_value(budget)
+    }
+
+    pub fn from_integer(value: &Integer, budget: &mut Budget) -> Result<Self, Error> {
+        let mut text = value.to_decimal_literal(budget)?;
+        text.push_str(".0");
+        Self::parse_literal(&text, budget)
     }
 
     /// Lossless scientific spelling; never expand a power of ten or round
@@ -231,12 +248,15 @@ impl DecimalValue {
     pub fn digits(&self) -> &str {
         &self.digits
     }
+
     pub fn exponent(&self) -> &Integer {
         &self.exponent
     }
+
     pub fn is_negative(&self) -> bool {
         self.negative
     }
+
     pub fn is_zero(&self) -> bool {
         self.digits.as_ref() == "0"
     }
@@ -244,6 +264,7 @@ impl DecimalValue {
     pub fn to_f16_bits(&self, budget: &mut Budget) -> Result<u16, Error> {
         crate::float16::Float16Format::Binary16.round(self, budget)
     }
+
     pub fn to_bf16_bits(&self, budget: &mut Budget) -> Result<u16, Error> {
         crate::float16::Float16Format::BFloat16.round(self, budget)
     }
@@ -478,6 +499,7 @@ impl DecimalValue {
         })
     }
 }
+
 impl fmt::Display for DecimalValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

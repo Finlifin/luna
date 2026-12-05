@@ -796,6 +796,7 @@ impl Checker<'_, '_> {
                     | K::IntegerBinary { .. }
                     | K::PrimitiveConvert(_)
                     | K::ComptimeIntegerConvert(_)
+                    | K::ComptimeFloatConvert(_)
                     | K::And(..)
                     | K::Or(..)
                     | K::Not(_)
@@ -2413,6 +2414,7 @@ impl Checker<'_, '_> {
                 | K::TryIntegerConvert(value)
                 | K::PrimitiveConvert(value)
                 | K::ComptimeIntegerConvert(value)
+                | K::ComptimeFloatConvert(value)
                 | K::SymbolName(value)
                 | K::EnumName(value)
                 | K::TypeKind { operand: value, .. }
@@ -2814,6 +2816,7 @@ pub(super) fn structural_staged_dependencies_in(
                 | K::IntegerBinary { .. }
                 | K::PrimitiveConvert(_)
                 | K::ComptimeIntegerConvert(_)
+                | K::ComptimeFloatConvert(_)
                 | K::And(..)
                 | K::Or(..)
                 | K::Not(_)

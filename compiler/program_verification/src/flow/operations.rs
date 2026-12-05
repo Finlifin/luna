@@ -67,6 +67,7 @@ impl Walker<'_> {
             | K::IntegerRepresentation(value)
             | K::TryIntegerConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value) => {
                 self.child(value, state, depth)?;

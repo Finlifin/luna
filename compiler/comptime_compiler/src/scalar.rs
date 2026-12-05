@@ -6,6 +6,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug)]
 pub enum ScalarKind {
     ComptimeIntegerConvert,
+    ComptimeFloatConvert,
     IntegerRepresentation,
     TryIntegerConvert,
     PrimitiveConvert,
@@ -13,6 +14,7 @@ pub enum ScalarKind {
     Compare(IntegerOp),
     Float(Option<FloatOp>),
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Scalar<'a> {
     pub kind: ScalarKind,
@@ -20,11 +22,15 @@ pub struct Scalar<'a> {
     pub right: Option<&'a Term>,
     pub result: &'a Term,
 }
+
 impl<'a> Scalar<'a> {
     pub fn expression(expr: &'a Expr) -> Option<(Self, &'a Expr, Option<&'a Expr>)> {
         let (kind, left, right) = match &expr.kind {
             K::ComptimeIntegerConvert(value) => {
                 (ScalarKind::ComptimeIntegerConvert, value.as_ref(), None)
+            }
+            K::ComptimeFloatConvert(value) => {
+                (ScalarKind::ComptimeFloatConvert, value.as_ref(), None)
             }
             K::IntegerRepresentation(value) => {
                 (ScalarKind::IntegerRepresentation, value.as_ref(), None)
@@ -82,10 +88,12 @@ impl<'a> Scalar<'a> {
         ))
     }
 }
+
 impl fmt::Display for Scalar<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             ScalarKind::ComptimeIntegerConvert => write!(f, "(comptime-integer-convert")?,
+            ScalarKind::ComptimeFloatConvert => write!(f, "(comptime-float-convert")?,
             ScalarKind::IntegerRepresentation => write!(f, "(integer-representation")?,
             ScalarKind::TryIntegerConvert => write!(f, "(try-integer-convert")?,
             ScalarKind::PrimitiveConvert => write!(f, "(primitive-convert")?,
@@ -111,6 +119,7 @@ pub struct OwnedScalar {
     right: Option<Term>,
     result: Term,
 }
+
 impl OwnedScalar {
     pub(crate) fn copy(
         scalar: Scalar<'_>,
@@ -127,6 +136,7 @@ impl OwnedScalar {
             result: crate::copy_term(scalar.result, fuel, source)?,
         })
     }
+
     pub fn descriptor(&self) -> Scalar<'_> {
         Scalar {
             kind: self.kind,
@@ -136,6 +146,7 @@ impl OwnedScalar {
         }
     }
 }
+
 impl fmt::Display for OwnedScalar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.descriptor().fmt(f)

@@ -146,3 +146,100 @@ comptime impl LiteralInto<.isize, isize> for Integer {
         integer_to_isize(value)
     }
 }
+
+-- Built-in suffixed machine-float literal conversions across runtime and comptime phases.
+impl LiteralInto<.f16, f16> for Float {
+    fn literal_into(comptime value: Float) -> f16 {
+        float_to_f16(value)
+    }
+}
+
+comptime impl LiteralInto<.f16, f16> for Float {
+    comptime fn comptime_literal_into(comptime value: Float) -> f16 {
+        float_to_f16(value)
+    }
+}
+
+impl LiteralInto<.bf16, bf16> for Float {
+    fn literal_into(comptime value: Float) -> bf16 {
+        float_to_bf16(value)
+    }
+}
+
+comptime impl LiteralInto<.bf16, bf16> for Float {
+    comptime fn comptime_literal_into(comptime value: Float) -> bf16 {
+        float_to_bf16(value)
+    }
+}
+
+impl LiteralInto<.f32, f32> for Float {
+    fn literal_into(comptime value: Float) -> f32 {
+        float_to_f32(value)
+    }
+}
+
+comptime impl LiteralInto<.f32, f32> for Float {
+    comptime fn comptime_literal_into(comptime value: Float) -> f32 {
+        float_to_f32(value)
+    }
+}
+
+impl LiteralInto<.f64, f64> for Float {
+    fn literal_into(comptime value: Float) -> f64 {
+        float_to_f64(value)
+    }
+}
+
+comptime impl LiteralInto<.f64, f64> for Float {
+    comptime fn comptime_literal_into(comptime value: Float) -> f64 {
+        float_to_f64(value)
+    }
+}
+
+impl LiteralInto<.f16, f16> for Integer {
+    fn literal_into(comptime value: Integer) -> f16 {
+        integer_to_f16(value)
+    }
+}
+
+comptime impl LiteralInto<.f16, f16> for Integer {
+    comptime fn comptime_literal_into(comptime value: Integer) -> f16 {
+        integer_to_f16(value)
+    }
+}
+
+impl LiteralInto<.bf16, bf16> for Integer {
+    fn literal_into(comptime value: Integer) -> bf16 {
+        integer_to_bf16(value)
+    }
+}
+
+comptime impl LiteralInto<.bf16, bf16> for Integer {
+    comptime fn comptime_literal_into(comptime value: Integer) -> bf16 {
+        integer_to_bf16(value)
+    }
+}
+
+impl LiteralInto<.f32, f32> for Integer {
+    fn literal_into(comptime value: Integer) -> f32 {
+        integer_to_f32(value)
+    }
+}
+
+comptime impl LiteralInto<.f32, f32> for Integer {
+    comptime fn comptime_literal_into(comptime value: Integer) -> f32 {
+        integer_to_f32(value)
+    }
+}
+
+impl LiteralInto<.f64, f64> for Integer {
+    fn literal_into(comptime value: Integer) -> f64 {
+        integer_to_f64(value)
+    }
+}
+
+comptime impl LiteralInto<.f64, f64> for Integer {
+    comptime fn comptime_literal_into(comptime value: Integer) -> f64 {
+        integer_to_f64(value)
+    }
+}

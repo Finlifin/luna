@@ -54,6 +54,39 @@ pub mod target {
         bit_and,
         bit_or,
         bit_xor,
+        tan,
+        asin,
+        acos,
+        atan,
+        atan2,
+        sinh,
+        cosh,
+        tanh,
+        asinh,
+        acosh,
+        atanh,
+        cbrt,
+        hypot,
+        expm1,
+        log1p,
+        fdim,
+        nextafter,
+        erf,
+        erfc,
+        tgamma,
+        lgamma,
+        lgamma_sign,
+        remquo_rem,
+        remquo_quo,
+        wrapping_add,
+        wrapping_sub,
+        wrapping_mul,
+        add_overflow,
+        sub_overflow,
+        mul_overflow,
+        wrapping_shl,
+        wrapping_shr,
+        mul_high,
     }
 }
 
@@ -124,7 +157,7 @@ where
 pub pure fn sin(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.sin'intrinsic(value).as(T) }
 }
@@ -133,7 +166,7 @@ where
 pub pure fn cos(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.cos'intrinsic(value).as(T) }
 }
@@ -142,7 +175,7 @@ where
 pub pure fn exp(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.exp'intrinsic(value).as(T) }
 }
@@ -151,7 +184,7 @@ where
 pub pure fn exp2(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.exp2'intrinsic(value).as(T) }
 }
@@ -160,7 +193,7 @@ where
 pub pure fn log(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.log'intrinsic(value).as(T) }
 }
@@ -169,7 +202,7 @@ where
 pub pure fn log2(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.log2'intrinsic(value).as(T) }
 }
@@ -178,7 +211,7 @@ where
 pub pure fn log10(value: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.log10'intrinsic(value).as(T) }
 }
@@ -187,7 +220,7 @@ where
 pub pure fn pow(base: T, exponent: T) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.pow'intrinsic(base, exponent).as(T) }
 }
@@ -570,7 +603,7 @@ where
 pub pure fn powi(base: T, exponent: i32) -> T
 where
     T,
-    requires T == f32 or T == f64,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
     unsafe { target.Scalar.powi'intrinsic(base, exponent).as(T) }
 }

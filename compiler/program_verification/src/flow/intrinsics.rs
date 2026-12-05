@@ -38,7 +38,13 @@ impl Walker<'_> {
         use Operation::*;
         if matches!(
             checked.operation(),
-            MemRawWrite | MemCopy | MemCopyNonOverlapping | MemSetBytes | LinuxReadRaw
+            MemRawWrite
+                | MemVolatileWrite
+                | MemWriteUnaligned
+                | MemCopy
+                | MemCopyNonOverlapping
+                | MemSetBytes
+                | LinuxReadRaw
         ) {
             state.havoc_with_retained_reads(
                 Some(&self.addressed_locals),

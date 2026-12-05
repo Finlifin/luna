@@ -178,6 +178,7 @@ fn predicate_shape(
             | ExprKind::TryIntegerConvert(value)
             | ExprKind::PrimitiveConvert(value)
             | ExprKind::ComptimeIntegerConvert(value)
+            | ExprKind::ComptimeFloatConvert(value)
             | ExprKind::SymbolName(value)
             | ExprKind::EnumName(value)
             | ExprKind::TypeKind { operand: value, .. }

@@ -138,23 +138,41 @@ pub mod codes {
     use diagnostic::ELAB_BASE;
 
     pub const TYPE_MISMATCH: u32 = ELAB_BASE + 1;
+
     pub const UNRESOLVED_TYPE_EQUALITY: u32 = ELAB_BASE + 2;
+
     pub const TYPE_REQUIREMENT_UNSATISFIED: u32 = ELAB_BASE + 3;
+
     pub const TYPE_REQUIREMENT_UNRESOLVED: u32 = ELAB_BASE + 4;
+
     pub const TRAIT_BOUND_UNSATISFIED: u32 = ELAB_BASE + 5;
+
     pub const COHERENCE_OVERLAP: u32 = ELAB_BASE + 6;
+
     pub const CALL_INFERENCE: u32 = ELAB_BASE + 7;
+
     pub const ARGUMENT_MISMATCH: u32 = ELAB_BASE + 8;
+
     pub const METHOD_RESOLUTION: u32 = ELAB_BASE + 9;
+
     pub const FIELD_ACCESS: u32 = ELAB_BASE + 10;
+
     pub const OPERATOR: u32 = ELAB_BASE + 11;
+
     pub const LITERAL: u32 = ELAB_BASE + 12;
+
     pub const REFINEMENT: u32 = ELAB_BASE + 13;
+
     pub const EFFECT: u32 = ELAB_BASE + 14;
+
     pub const SPLICE: u32 = ELAB_BASE + 15;
+
     pub const ITERATION: u32 = ELAB_BASE + 16;
+
     pub const DERIVATION: u32 = ELAB_BASE + 17;
+
     pub const DYNAMIC_INSTANCE: u32 = ELAB_BASE + 18;
+
     pub const ILL_FORMED_TYPE: u32 = ELAB_BASE + 19;
 }
 
@@ -3090,9 +3108,19 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
     output.function_parameters = checker.function_parameter_metadata().into();
-    output
-        .functions
-        .extend(std::mem::take(&mut checker.generated_functions).into_bodies());
+    if deferred_upstream.is_empty() {
+        output
+            .functions
+            .extend(std::mem::take(&mut checker.generated_functions).into_bodies());
+    } else {
+        let mut existing: BTreeSet<DeclarationId> =
+            output.functions.iter().map(|f| f.declaration).collect();
+        for gen_fn in checker.generated_functions.bodies_since(0) {
+            if existing.insert(gen_fn.declaration) {
+                output.functions.push(gen_fn.clone());
+            }
+        }
+    }
     // Move finalized declaration tables out of `checker` without deep cloning.
     // Code methods belong to the elaboration world; ordinary execution keeps
     // the same trait/implementation identities without code-only member slots.
@@ -5513,6 +5541,7 @@ impl std::ops::DerefMut for TrackedImplementations {
 
 impl<'a> IntoIterator for &'a TrackedImplementations {
     type Item = &'a n::Implementation;
+
     type IntoIter = std::slice::Iter<'a, n::Implementation>;
 
     #[inline]
@@ -5523,6 +5552,7 @@ impl<'a> IntoIterator for &'a TrackedImplementations {
 
 impl<'a> IntoIterator for &'a mut TrackedImplementations {
     type Item = &'a mut n::Implementation;
+
     type IntoIter = std::slice::IterMut<'a, n::Implementation>;
 
     #[inline]
@@ -12137,6 +12167,41 @@ impl Checker<'_, '_> {
                         source: source(expr.span),
                         ty,
                         kind: K::ComptimeIntegerConvert(Box::new(value)),
+                    }));
+                }
+                "comptime_float_convert" => {
+                    if self.runtime_value_context() || self.in_code_body {
+                        return Err(error(
+                            expr.span,
+                            "float conversion requires comptime invocation",
+                        ));
+                    }
+                    let [Arg::Positional(target), Arg::Positional(value)] = args else {
+                        return Err(error(
+                            expr.span,
+                            "float conversion requires a Type and a Float",
+                        ));
+                    };
+                    let target = self.type_expr(target)?;
+                    let value = self.expr(value, None)?;
+                    let ty = if is_never(&value.ty) {
+                        p(P::Never)
+                    } else {
+                        target
+                    };
+                    if !n::comptime_float_conversion_valid(&value.ty, &ty) {
+                        return Err(error(
+                            expr.span,
+                            "float conversion requires concrete float domains",
+                        ));
+                    }
+                    if let Some(expected) = expected {
+                        self.require_expression(&ty, expected, expr.span)?;
+                    }
+                    return Ok(Some(n::Expr {
+                        source: source(expr.span),
+                        ty,
+                        kind: K::ComptimeFloatConvert(Box::new(value)),
                     }));
                 }
                 "integer_representation" => {

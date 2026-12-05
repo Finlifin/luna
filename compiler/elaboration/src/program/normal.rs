@@ -2313,6 +2313,19 @@ impl Checker<'_, '_> {
                 };
                 self.observe_comptime_integer_convert(&int, &expr.ty)
             }
+            K::ComptimeFloatConvert(value) => {
+                match self.observe_normal_input_in(value, depth + 1, budget, bindings)? {
+                    Term::Float(float) => {
+                        self.observe_comptime_float_convert(&float, &expr.ty, budget)
+                    }
+                    Term::Integer(int) => {
+                        let float =
+                            comptime_runtime::decimal::DecimalValue::from_integer(&int, budget)?;
+                        self.observe_comptime_float_convert(&float, &expr.ty, budget)
+                    }
+                    _ => Err(Failure::Unavailable),
+                }
+            }
             K::PrimitiveConvert(value) => {
                 let observed = self.observe_normal_input_in(value, depth + 1, budget, bindings)?;
                 self.observe_primitive_convert(observed, &expr.ty)
@@ -2480,6 +2493,14 @@ impl Checker<'_, '_> {
                     ("comptime_integer_convert", [Term::Integer(int)]) => {
                         self.observe_comptime_integer_convert(int, &expr.ty)
                     }
+                    ("comptime_float_convert", [Term::Float(float)]) => {
+                        self.observe_comptime_float_convert(float, &expr.ty, budget)
+                    }
+                    ("comptime_float_convert", [Term::Integer(int)]) => {
+                        let float =
+                            comptime_runtime::decimal::DecimalValue::from_integer(int, budget)?;
+                        self.observe_comptime_float_convert(&float, &expr.ty, budget)
+                    }
                     _ => Err(Failure::Unavailable),
                 }
             }
@@ -2547,6 +2568,8 @@ impl Checker<'_, '_> {
             K::FloatNegate(value) => Ok(
                 match self.observe_normal_input_in(value, depth + 1, budget, bindings)? {
                     Term::Float(value) => Term::Float(value.negate(budget)?),
+                    Term::Float16(bits) => Term::Float16(bits ^ (1 << 15)),
+                    Term::BFloat16(bits) => Term::BFloat16(bits ^ (1 << 15)),
                     Term::Float32(bits) => Term::Float32(bits ^ (1 << 31)),
                     Term::Float64(bits) => Term::Float64(bits ^ (1 << 63)),
                     _ => return Err(Failure::Unavailable),
@@ -2964,6 +2987,31 @@ impl Checker<'_, '_> {
         Ok(Term::Integer(value.clone()))
     }
 
+    fn observe_comptime_float_convert(
+        &self,
+        value: &comptime_runtime::decimal::DecimalValue,
+        target: &Term,
+        budget: &mut comptime_runtime::Budget,
+    ) -> Result<Term, Failure> {
+        let Term::Primitive(prim) = target else {
+            return Err(Failure::Unavailable);
+        };
+        let converted = match prim {
+            P::Float => Ok(Term::Float(value.clone())),
+            P::F16 => value.to_f16_bits(budget).map(Term::Float16),
+            P::Bf16 => value.to_bf16_bits(budget).map(Term::BFloat16),
+            P::F32 => value.to_f32_bits(budget).map(Term::Float32),
+            P::F64 => value.to_f64_bits(budget).map(Term::Float64),
+            _ => return Err(Failure::Unavailable),
+        };
+        converted.map_err(|err| match err {
+            comptime_runtime::Error::OutOfRange => {
+                Failure::Evaluation("float conversion out of range".into())
+            }
+            other => Failure::from(other),
+        })
+    }
+
     fn observe_primitive_convert(&self, observed: Term, target: &Term) -> Result<Term, Failure> {
         let Term::Primitive(dst) = target else {
             return Err(Failure::Unavailable);
@@ -3103,6 +3151,7 @@ impl Checker<'_, '_> {
                 Some("enum_variant_field_names") => Some("enum_variant_field_names"),
                 Some("enum_variant_field_types") => Some("enum_variant_field_types"),
                 Some("comptime_integer_convert") => Some("comptime_integer_convert"),
+                Some("comptime_float_convert") => Some("comptime_float_convert"),
                 _ => None,
             };
             if result.is_some() {

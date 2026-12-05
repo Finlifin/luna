@@ -215,6 +215,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::TryIntegerConvert(value)
         | K::PrimitiveConvert(value)
         | K::ComptimeIntegerConvert(value)
+        | K::ComptimeFloatConvert(value)
         | K::SymbolName(value)
         | K::EnumName(value)
         | K::FloatNegate(value)

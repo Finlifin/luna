@@ -1314,6 +1314,7 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     | K::TryIntegerConvert(value)
                     | K::PrimitiveConvert(value)
                     | K::ComptimeIntegerConvert(value)
+                    | K::ComptimeFloatConvert(value)
                     | K::SymbolName(value)
                     | K::EnumName(value)
                     | K::TypeKind { operand: value, .. }

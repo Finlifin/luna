@@ -1850,7 +1850,7 @@ fn scalar_intrinsic_predicates_revalidate_evidence_and_all_operands() {
                     inputs.pop();
                 }
                 _ => {
-                    forged.ty = if operation.is_float_predicate() {
+                    forged.ty = if operation.returns_bool() {
                         ty.clone()
                     } else {
                         Term::Primitive(P::Bool)
@@ -2222,8 +2222,16 @@ fn half_math_bindings_preserve_format_identity() {
             let inputs = (0..op.operand_count())
                 .map(|i| op.operand_type(&ty, i))
                 .collect::<Vec<_>>();
-            assert!(registry.check(tag, &inputs, &ty).is_err());
+            let checked = registry.check(tag, &inputs, &ty).unwrap();
+            assert_eq!(checked.width(), Some(16));
+            let other = Term::Primitive(if primitive == P::F16 { P::Bf16 } else { P::F16 });
+            assert!(registry.check(tag, &inputs, &other).is_err());
         }
+        let int_ty = Term::Primitive(P::I32);
+        let bad_inputs = (0..op.operand_count())
+            .map(|i| op.operand_type(&int_ty, i))
+            .collect::<Vec<_>>();
+        assert!(registry.check(tag, &bad_inputs, &int_ty).is_err());
     }
 }
 

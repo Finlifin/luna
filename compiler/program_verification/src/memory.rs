@@ -6181,6 +6181,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }
@@ -7080,6 +7081,8 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                         );
                     }
                     nir::intrinsics::Operation::MemRawRead
+                    | nir::intrinsics::Operation::MemVolatileRead
+                    | nir::intrinsics::Operation::MemReadUnaligned
                     | nir::intrinsics::Operation::MemManuallyDropUnwrap
                     | nir::intrinsics::Operation::AtomicLoad
                     | nir::intrinsics::Operation::AtomicSwap => {
@@ -8541,6 +8544,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             | K::TryIntegerConvert(value)
             | K::PrimitiveConvert(value)
             | K::ComptimeIntegerConvert(value)
+            | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }

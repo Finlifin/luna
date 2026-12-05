@@ -10,6 +10,7 @@ fn operation(name: &str) -> bool {
         "list_length"
             | "list_concat"
             | "comptime_integer_convert"
+            | "comptime_float_convert"
             | "comptime_integer_div_trunc"
             | "comptime_integer_rem_trunc"
             | "integer_representation"
@@ -242,6 +243,7 @@ impl Checker<'_, '_> {
                             "integer_representation"
                                 | "try_integer_convert"
                                 | "comptime_integer_convert"
+                                | "comptime_float_convert"
                         ))
                         && !annotations.iter().any(|(annotated, _)| *annotated == owner)
                     {
@@ -290,6 +292,7 @@ impl Checker<'_, '_> {
                                     "integer_representation"
                                         | "try_integer_convert"
                                         | "comptime_integer_convert"
+                                        | "comptime_float_convert"
                                 )
                             {
                                 let valid = match name.as_str() {
@@ -298,6 +301,9 @@ impl Checker<'_, '_> {
                                     }
                                     "try_integer_convert" => {
                                         signatures::try_integer_convert(&actual)
+                                    }
+                                    "comptime_float_convert" => {
+                                        signatures::float_conversion(&actual)
                                     }
                                     _ => signatures::integer_conversion(&actual),
                                 };

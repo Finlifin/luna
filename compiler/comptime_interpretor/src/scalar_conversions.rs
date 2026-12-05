@@ -1,5 +1,6 @@
 //! Exact integer conversion and representation reads after operand evaluation.
 use super::*;
+
 impl Interpreter<'_> {
     pub(super) fn convert_comptime_integer(
         &mut self,
@@ -31,6 +32,37 @@ impl Interpreter<'_> {
         }
         .map_err(|_| self.failure(ErrorKind::MachineOverflow, Some(source)))
     }
+
+    pub(super) fn convert_comptime_float(
+        &mut self,
+        scalar: Scalar<'_>,
+        value: Value,
+        source: SourceRange,
+    ) -> Result<Value, Error> {
+        self.check_retained_value(&value, scalar.left, Some(source))?;
+        let Term::Primitive(target) = *scalar.result else {
+            return Err(self.failure(ErrorKind::Type, Some(source)));
+        };
+        let decimal = match value {
+            Value::Float(decimal) => decimal,
+            Value::Integer(int) => self.integer_operation(Some(source), |budget| {
+                comptime_runtime::decimal::DecimalValue::from_integer(&int, budget)
+            })?,
+            _ => return Err(self.failure(ErrorKind::Type, Some(source))),
+        };
+        if target == Primitive::Float {
+            return Ok(Value::Float(decimal));
+        }
+        self.tick(Some(source))?;
+        self.integer_operation(Some(source), |budget| match target {
+            Primitive::F16 => decimal.to_f16_bits(budget).map(Value::Float16),
+            Primitive::Bf16 => decimal.to_bf16_bits(budget).map(Value::BFloat16),
+            Primitive::F32 => decimal.to_f32_bits(budget).map(Value::Float32),
+            Primitive::F64 => decimal.to_f64_bits(budget).map(Value::Float64),
+            _ => Err(comptime_runtime::Error::InvalidLiteral),
+        })
+    }
+
     pub(super) fn read_integer_representation(
         &mut self,
         scalar: Scalar<'_>,
@@ -51,6 +83,7 @@ impl Interpreter<'_> {
         };
         Ok(Value::UnsignedInteger(bits & (u128::MAX >> (128 - width))))
     }
+
     pub(super) fn try_convert_integer(
         &mut self,
         scalar: Scalar<'_>,
@@ -298,9 +331,13 @@ fn f16_to_f32_bits(bits: u16) -> u32 {
 mod tests {
     use super::*;
     use nir::program::Place;
+
     const SOURCE: SourceRange = SourceRange { start: 7, end: 11 };
+
     const INPUT: LocalId = LocalId { owner: 1, index: 0 };
+
     const TRACE: LocalId = LocalId { owner: 1, index: 1 };
+
     fn expr(ty: Primitive, kind: K) -> Expr {
         Expr {
             source: SOURCE,
@@ -308,6 +345,7 @@ mod tests {
             kind,
         }
     }
+
     fn body(representation: bool, input: Primitive, output: Primitive) -> Expr {
         let operand = Box::new(expr(
             input,
@@ -337,6 +375,7 @@ mod tests {
             },
         )
     }
+
     fn execute(
         vm: &mut Interpreter<'_>,
         body: &Expr,
@@ -350,6 +389,7 @@ mod tests {
             vm.eval(body, env)
         }
     }
+
     #[test]
     fn scalar_conversion_admission_and_value_errors_keep_operand_effect_order() {
         let package = Package::default();
