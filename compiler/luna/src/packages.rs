@@ -7,11 +7,11 @@ use crate::package_cache::{
     PackageSnapshotKey, ResolvedExportSnapshot, Sha256, Stage4AstCacheSnapshot, UpstreamKeyInputs,
     VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
     compute_upstream_key_with_jobs, decode_parsed_package, decode_resolved_export_snapshot,
-    decode_verified_upstream, derive_resolved_export_key, derive_stage4_ast_key,
-    encode_parsed_package, encode_resolved_export_snapshot, encode_selectors_tag,
-    encode_stage4_ast_cache, encode_verified_upstream, global_elaborated_cache,
-    global_parsed_cache, global_resolved_export_cache, global_stage4_cache, global_verified_cache,
-    parallel_map_ordered, partition_closed_upstream,
+    decode_verified_upstream, derive_elaborated_base_key, derive_resolved_export_key,
+    derive_stage4_ast_key, encode_parsed_package, encode_resolved_export_snapshot,
+    encode_selectors_tag, encode_stage4_ast_cache, encode_verified_upstream,
+    global_elaborated_cache, global_parsed_cache, global_resolved_export_cache,
+    global_stage4_cache, global_verified_cache, parallel_map_ordered, partition_closed_upstream,
 };
 use diagnostic::FlurryError;
 use interface::{CompilerConfig, CompilerInstance, Session};
@@ -2196,8 +2196,20 @@ fn compile_packages_core(
             .as_ref()
             .is_some_and(|cert| cert.upstream_identities == expected_sorted)
         {
-            cached_upstream_bodies =
-                global_elaborated_cache().get(upstream_key, ArtifactKind::ElaboratedBase);
+            cached_upstream_bodies = global_elaborated_cache()
+                .get(upstream_key, ArtifactKind::ElaboratedBase)
+                .or_else(|| {
+                    let elaborated_key = derive_elaborated_base_key(upstream_key);
+                    let bytes = disk_cache.load(&elaborated_key, ArtifactKind::ElaboratedBase)?;
+                    let decoded =
+                        Arc::new(elaboration::program::decode_cached_upstream_bodies(&bytes).ok()?);
+                    global_elaborated_cache().insert(
+                        upstream_key,
+                        ArtifactKind::ElaboratedBase,
+                        Arc::clone(&decoded),
+                    );
+                    Some(decoded)
+                });
             if cached_upstream_bodies.is_none() {
                 record_upstream_packages = upstream_identities.clone();
             }
@@ -2305,6 +2317,14 @@ fn compile_packages_core(
             }
         }
         if !bodies.is_empty() {
+            let elaborated_key = derive_elaborated_base_key(upstream_key);
+            if let Ok(encoded) = elaboration::program::encode_cached_upstream_bodies(&bodies)
+                && let Err(err) =
+                    disk_cache.store(&elaborated_key, ArtifactKind::ElaboratedBase, &encoded)
+                && incremental.cache_dir.is_some()
+            {
+                return Err(err);
+            }
             global_elaborated_cache().insert(
                 upstream_key,
                 ArtifactKind::ElaboratedBase,

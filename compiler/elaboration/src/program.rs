@@ -637,7 +637,8 @@ pub struct NamedImplInfo {
 
 pub use incremental::{
     CachedUpstreamBodies, CachedUpstreamFunction, HirChangeKind, HirChangeSet, IncrementalOptions,
-    compute_package_item_hashes, diff_hir_changes,
+    compute_package_item_hashes, decode_cached_upstream_bodies, diff_hir_changes,
+    encode_cached_upstream_bodies,
 };
 
 pub fn elaborate_packages_with_protocols(

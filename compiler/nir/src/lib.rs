@@ -119,6 +119,7 @@ mod method_identity;
 
 pub use method_identity::{CallableValueRef, TraitMethodIdentity};
 
+pub mod codec;
 pub mod declaration_fields;
 pub mod impl_slots;
 pub mod match_plan;

@@ -1064,3 +1064,163 @@ pub fn upstream_inc(x: u8) -> u8 { x + 1 }
     };
     assert!(err.contains("flow-error"), "{err}");
 }
+
+#[test]
+fn elaborated_base_disk_persistence_cross_process_round_trip() {
+    let ws = TempWorkspace::new("elaborated-disk-persist");
+    let cache_dir = ws.path("cache");
+    let lib = ws.path("library");
+
+    setup_minimal_sysroot(
+        &ws,
+        "\
+pub typealias u8 = .u8'builtin;
+pub typealias bool = .bool'builtin;
+pub mod prelude {
+    pub use .bool;
+    pub use .u8;
+    pub use .upstream_val;
+    pub use .upstream_inc;
+}
+pub pure fn upstream_val() -> u8 { 19 }
+pub fn upstream_inc(x: u8) -> u8 where requires x < 200 { x + 1 }
+",
+    );
+
+    let input = ws.write(
+        "input.fl",
+        "fn main() -> u8 { let _ = upstream_inc(4); upstream_val() }",
+    );
+
+    // Cold child process populates VerifiedUpstream, ResolvedExportSnapshot, and ElaboratedBase.
+    let cold = run_luna(&[
+        "check",
+        input.to_str().unwrap(),
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        cold.status.success(),
+        "cold child check failed: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+
+    // Locate the persisted ArtifactKind::ElaboratedBase .flpkg artifact on disk and
+    // verify its payload decodes cleanly with our upstream functions.
+    let flpkg_after_cold = collect_flpkg_files(&cache_dir);
+    let mut elaborated_artifact: Option<(PathBuf, elaboration::program::CachedUpstreamBodies)> =
+        None;
+    for path in &flpkg_after_cold {
+        let raw = std::fs::read(path).expect("read .flpkg");
+        if raw.len() >= 84 {
+            let kind = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            if kind == ArtifactKind::ElaboratedBase as u32 {
+                let decoded = elaboration::program::decode_cached_upstream_bodies(&raw[84..])
+                    .expect("decode ElaboratedBase payload from disk");
+                elaborated_artifact = Some((path.clone(), decoded));
+            }
+        }
+    }
+    let (elaborated_path, decoded_bodies) = elaborated_artifact
+        .expect("expected an ArtifactKind::ElaboratedBase .flpkg file written by cold child run");
+    assert!(
+        decoded_bodies.functions.len() >= 2,
+        "expected persisted upstream functions, got {}",
+        decoded_bodies.functions.len()
+    );
+    assert!(
+        !decoded_bodies.item_hashes.is_empty(),
+        "expected persisted Stage 5 item hashes"
+    );
+
+    // Edit downstream source (shifting DefId indices) and run a second fresh child
+    // process with the same --cache-dir: it must reload ElaboratedBase from disk,
+    // leave the cache entry set unchanged, and match --no-cache NIR identically.
+    let updated = ws.write(
+        "input.fl",
+        "fn extra() -> bool { true } fn main() -> u8 { let _ = upstream_inc(5); upstream_val() }",
+    );
+    let warm_dump = run_luna(&[
+        "dump",
+        updated.to_str().unwrap(),
+        "--emit",
+        "nir",
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        warm_dump.status.success(),
+        "warm child dump failed: {}",
+        String::from_utf8_lossy(&warm_dump.stderr)
+    );
+    assert_eq!(
+        collect_flpkg_files(&cache_dir),
+        flpkg_after_cold,
+        "warm disk-hit run must reuse the exact same upstream .flpkg cache entries"
+    );
+
+    let cold_dump = run_luna(&[
+        "dump",
+        updated.to_str().unwrap(),
+        "--emit",
+        "nir",
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--no-cache",
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(cold_dump.status.success());
+    assert_eq!(
+        warm_dump.stdout, cold_dump.stdout,
+        "disk-cached ElaboratedBase NIR must match --no-cache NIR identically"
+    );
+
+    // Corrupting the ElaboratedBase .flpkg on disk must gracefully fall back,
+    // produce identical NIR, and self-heal the persisted artifact.
+    let mut corrupted = std::fs::read(&elaborated_path).unwrap();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xff;
+    std::fs::write(&elaborated_path, corrupted).unwrap();
+    let healed_dump = run_luna(&[
+        "dump",
+        updated.to_str().unwrap(),
+        "--emit",
+        "nir",
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        healed_dump.status.success(),
+        "corrupted ElaboratedBase must fall back cleanly: {}",
+        String::from_utf8_lossy(&healed_dump.stderr)
+    );
+    assert_eq!(healed_dump.stdout, cold_dump.stdout);
+    let healed_raw = std::fs::read(&elaborated_path).unwrap();
+    let healed_decoded = elaboration::program::decode_cached_upstream_bodies(&healed_raw[84..])
+        .expect("healed ElaboratedBase artifact should decode cleanly");
+    assert_eq!(
+        healed_decoded.functions.len(),
+        decoded_bodies.functions.len()
+    );
+}

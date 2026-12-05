@@ -48,6 +48,8 @@ const STAGE4_KEY_DOMAIN_V1: &[u8] = b"flurry-stage4-ast-cache-v1";
 
 const RESOLVED_EXPORT_KEY_DOMAIN_V1: &[u8] = b"flurry-resolved-export-snapshot-v1";
 
+const ELABORATED_BASE_KEY_DOMAIN_V1: &[u8] = b"flurry-elaborated-base-v1";
+
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -2646,6 +2648,15 @@ pub fn derive_resolved_export_key(base: PackageSnapshotKey) -> PackageSnapshotKe
     let mut hasher = Sha256::new();
     hasher
         .update_str(std::str::from_utf8(RESOLVED_EXPORT_KEY_DOMAIN_V1).expect("ASCII domain tag"));
+    hasher.update(&base.0);
+    PackageSnapshotKey(hasher.finalize())
+}
+
+/// Derive a domain-separated `.flpkg` key for [`ArtifactKind::ElaboratedBase`].
+pub fn derive_elaborated_base_key(base: PackageSnapshotKey) -> PackageSnapshotKey {
+    let mut hasher = Sha256::new();
+    hasher
+        .update_str(std::str::from_utf8(ELABORATED_BASE_KEY_DOMAIN_V1).expect("ASCII domain tag"));
     hasher.update(&base.0);
     PackageSnapshotKey(hasher.finalize())
 }

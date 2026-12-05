@@ -1115,7 +1115,7 @@ pub struct Checked {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Signature {
+pub(crate) enum Signature {
     Concrete(Primitive),
     Pending(Term),
     Payload(Term),
@@ -1153,6 +1153,24 @@ pub fn concrete_payload(ty: &Term) -> bool {
 }
 
 impl Checked {
+    pub(crate) fn codec_parts(&self) -> (bool, Tag, Operation, &Signature) {
+        (self.comptime, self.tag, self.operation, &self.signature)
+    }
+
+    pub(crate) fn from_codec_parts(
+        comptime: bool,
+        tag: Tag,
+        operation: Operation,
+        signature: Signature,
+    ) -> Self {
+        Self {
+            comptime,
+            tag,
+            operation,
+            signature,
+        }
+    }
+
     /// Bound ownership transfer of checked evidence, including pending and payload types.
     pub fn charge_copy(
         &self,

@@ -8,7 +8,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Pre-elaborated NIR function body and deterministic per-body side outputs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CachedUpstreamFunction {
     pub function: n::Function,
     pub is_template_behavior: bool,
@@ -965,4 +965,336 @@ pub(super) fn try_reuse_function(
         cached_fn.temp_binding_delta,
     );
     true
+}
+
+const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 1;
+
+fn encode_cached_function_entry(
+    enc: &mut nir::codec::Encoder,
+    decl_id: DeclarationId,
+    cached: &CachedUpstreamFunction,
+) -> nir::codec::CodecResult {
+    enc.write_declaration_id(decl_id);
+    enc.write_function(&cached.function)?;
+    let flags = u8::from(cached.is_template_behavior) | (u8::from(cached.is_spec) << 1);
+    enc.write_u8(flags);
+    enc.write_slice(&cached.match_plans, |enc, (key, plan)| {
+        enc.write_match_plan_key(*key);
+        enc.write_match_plan(plan)
+    })?;
+    enc.write_option(cached.safety_level.as_ref(), |enc, level| {
+        enc.write_safety_level(*level);
+        Ok(())
+    })?;
+    enc.write_option(cached.decreases.as_ref(), |enc, exprs| {
+        enc.write_slice(exprs, |enc, expr| enc.write_expr(expr))
+    })?;
+    enc.write_slice(&cached.predicate_roles, |enc, (range, role)| {
+        enc.write_source_range(*range);
+        enc.write_predicate_role(*role);
+        Ok(())
+    })?;
+    enc.write_usize(cached.expansion_sources_base);
+    enc.write_slice(&cached.added_expansion_sources, |enc, source| {
+        enc.write_expansion_source(source);
+        Ok(())
+    })?;
+    enc.write_var_u32(cached.temp_binding_base);
+    enc.write_var_u32(cached.temp_binding_delta);
+    Ok(())
+}
+
+fn decode_cached_function_entry(
+    dec: &mut nir::codec::Decoder<'_>,
+) -> nir::codec::CodecResult<(DeclarationId, CachedUpstreamFunction)> {
+    let decl_id = dec.read_declaration_id()?;
+    let function = dec.read_function()?;
+    let flags = dec.read_u8()?;
+    if (flags & !0x03) != 0 {
+        return Err(nir::codec::CodecError::InvalidValue(
+            "CachedUpstreamFunction flags",
+        ));
+    }
+    let is_template_behavior = (flags & 0x01) != 0;
+    let is_spec = (flags & 0x02) != 0;
+    let match_plans = dec.read_vec(2, |dec| {
+        let key = dec.read_match_plan_key()?;
+        let plan = dec.read_match_plan()?;
+        Ok((key, plan))
+    })?;
+    let safety_level = dec.read_option(|dec| dec.read_safety_level())?;
+    let decreases = dec.read_option(|dec| dec.read_vec(1, |dec| dec.read_expr()))?;
+    let predicate_roles = dec.read_vec(3, |dec| {
+        let range = dec.read_source_range()?;
+        let role = dec.read_predicate_role()?;
+        Ok((range, role))
+    })?;
+    let expansion_sources_base = dec.read_usize()?;
+    let added_expansion_sources = dec.read_vec(4, |dec| dec.read_expansion_source())?;
+    let temp_binding_base = dec.read_var_u32()?;
+    let temp_binding_delta = dec.read_var_u32()?;
+    Ok((
+        decl_id,
+        CachedUpstreamFunction {
+            function,
+            is_template_behavior,
+            is_spec,
+            match_plans,
+            safety_level,
+            decreases,
+            predicate_roles,
+            expansion_sources_base,
+            added_expansion_sources,
+            temp_binding_base,
+            temp_binding_delta,
+        },
+    ))
+}
+
+/// Serialize [`CachedUpstreamBodies`] into a deterministic binary payload for
+/// cross-process `.flpkg` persistence (`ArtifactKind::ElaboratedBase`).
+///
+/// Individual functions containing session-local handles (`Term::Value`,
+/// `DescriptionLiteral::Refined` / `Application`) are skipped cleanly so the
+/// remaining upstream functions can still be persisted and reused on disk.
+/// Session-local open-definition handles are omitted and re-checked on demand.
+pub fn encode_cached_upstream_bodies(
+    bodies: &CachedUpstreamBodies,
+) -> nir::codec::CodecResult<Vec<u8>> {
+    let mut entries_buf = Vec::new();
+    let mut entry_enc = nir::codec::Encoder::new();
+    let mut encoded_functions = 0usize;
+    for (&decl_id, cached) in &bodies.functions {
+        entry_enc.clear();
+        match encode_cached_function_entry(&mut entry_enc, decl_id, cached) {
+            Ok(()) => {
+                entries_buf.extend_from_slice(entry_enc.as_slice());
+                encoded_functions += 1;
+            }
+            Err(nir::codec::CodecError::Unserializable(_)) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut enc = nir::codec::Encoder::with_capacity(entries_buf.len() + 64);
+    enc.write_raw_bytes(&CACHED_UPSTREAM_BODIES_MAGIC);
+    enc.write_u32(CACHED_UPSTREAM_BODIES_CODEC_VERSION);
+    enc.write_u32(nir::codec::NIR_CODEC_VERSION);
+    enc.write_usize(encoded_functions);
+    enc.write_raw_bytes(&entries_buf);
+
+    enc.write_usize(bodies.item_hashes.len());
+    for (&decl_id, hash) in &bodies.item_hashes {
+        enc.write_declaration_id(decl_id);
+        enc.write_raw_bytes(&hash.header_hash);
+        enc.write_raw_bytes(&hash.body_hash);
+        enc.write_u8(match hash.transparency {
+            hir::BodyTransparency::Opaque => 0,
+            hir::BodyTransparency::Transparent => 1,
+        });
+    }
+
+    enc.write_usize(bodies.tracked_build_keys.len());
+    for key in &bodies.tracked_build_keys {
+        enc.write_str(key);
+    }
+    Ok(enc.into_bytes())
+}
+
+/// Deserialize a [`CachedUpstreamBodies`] payload previously encoded by
+/// [`encode_cached_upstream_bodies`].
+pub fn decode_cached_upstream_bodies(
+    bytes: &[u8],
+) -> nir::codec::CodecResult<CachedUpstreamBodies> {
+    let mut dec = nir::codec::Decoder::new(bytes);
+    let magic = dec.read_raw_bytes(4)?;
+    if magic != CACHED_UPSTREAM_BODIES_MAGIC {
+        return Err(nir::codec::CodecError::InvalidValue(
+            "CachedUpstreamBodies magic",
+        ));
+    }
+    let version = dec.read_u32()?;
+    if version != CACHED_UPSTREAM_BODIES_CODEC_VERSION {
+        return Err(nir::codec::CodecError::InvalidValue(
+            "CachedUpstreamBodies version",
+        ));
+    }
+    let nir_version = dec.read_u32()?;
+    if nir_version != nir::codec::NIR_CODEC_VERSION {
+        return Err(nir::codec::CodecError::InvalidValue(
+            "NIR codec version mismatch",
+        ));
+    }
+
+    let fn_count = dec.read_bounded_len(16)?;
+    let mut functions = BTreeMap::new();
+    for _ in 0..fn_count {
+        let (decl_id, cached) = decode_cached_function_entry(&mut dec)?;
+        functions.insert(decl_id, cached);
+    }
+
+    let hash_count = dec.read_bounded_len(74)?;
+    let mut item_hashes = BTreeMap::new();
+    for _ in 0..hash_count {
+        let decl_id = dec.read_declaration_id()?;
+        let mut header_hash = [0u8; 32];
+        header_hash.copy_from_slice(dec.read_raw_bytes(32)?);
+        let mut body_hash = [0u8; 32];
+        body_hash.copy_from_slice(dec.read_raw_bytes(32)?);
+        let transparency = match dec.read_u8()? {
+            0 => hir::BodyTransparency::Opaque,
+            1 => hir::BodyTransparency::Transparent,
+            tag => {
+                return Err(nir::codec::CodecError::InvalidTag(
+                    "BodyTransparency",
+                    u32::from(tag),
+                ));
+            }
+        };
+        item_hashes.insert(
+            decl_id,
+            hir::HirItemHash {
+                header_hash,
+                body_hash,
+                transparency,
+            },
+        );
+    }
+
+    let key_count = dec.read_bounded_len(1)?;
+    let mut tracked_build_keys = BTreeSet::new();
+    for _ in 0..key_count {
+        tracked_build_keys.insert(dec.read_string()?);
+    }
+
+    dec.finish()?;
+    Ok(CachedUpstreamBodies {
+        functions,
+        open_definitions: BTreeMap::new(),
+        item_hashes,
+        tracked_build_keys,
+    })
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+
+    #[test]
+    fn cached_upstream_bodies_round_trip_and_skip_unserializable() {
+        let good_id = DeclarationId {
+            package: 100,
+            local: 1,
+        };
+        let bad_id = DeclarationId {
+            package: 100,
+            local: 2,
+        };
+        let range = n::SourceRange { start: 0, end: 12 };
+        let good_fn = n::Function {
+            interface: n::FunctionDeclaration {
+                source: range,
+                phase: n::FunctionPhase::Runtime,
+                inline: false,
+                pure: true,
+                is_unsafe: false,
+                preconditions: vec![],
+                postconditions: vec![],
+                result_binding: None,
+                result_type_binder: None,
+                result_guarantees: vec![],
+                entry_snapshots: vec![],
+                capabilities: vec![],
+                requirements: vec![],
+                type_parameters: vec![],
+                declaration: good_id,
+                name: "good".to_owned(),
+                signature: Term::Function {
+                    parameters: vec![],
+                    result: Box::new(Term::Primitive(P::U32)),
+                },
+                parameters: vec![],
+                env_parameters: vec![],
+                defaults: vec![],
+            },
+            body: n::Expr {
+                ty: Term::Primitive(P::U32),
+                source: range,
+                kind: K::Literal(n::Literal::UnsignedInteger(42)),
+            },
+            runtime_deliveries: BTreeMap::new(),
+        };
+        let mut bad_fn = good_fn.clone();
+        bad_fn.interface.declaration = bad_id;
+        bad_fn.interface.name = "bad".to_owned();
+        bad_fn.body = n::Expr {
+            ty: Term::Primitive(P::U32),
+            source: range,
+            kind: K::ComptimeValue(Term::Value { store: 1, index: 9 }),
+        };
+
+        let mut bodies = CachedUpstreamBodies::default();
+        bodies.functions.insert(
+            good_id,
+            CachedUpstreamFunction {
+                function: good_fn,
+                is_template_behavior: false,
+                is_spec: true,
+                match_plans: vec![],
+                safety_level: Some(n::SafetyLevel::Verified),
+                decreases: Some(vec![n::Expr {
+                    ty: Term::Primitive(P::U32),
+                    source: range,
+                    kind: K::Literal(n::Literal::UnsignedInteger(1)),
+                }]),
+                predicate_roles: vec![(range, n::PredicateRole::Assert)],
+                expansion_sources_base: 3,
+                added_expansion_sources: vec![n::ExpansionSource {
+                    original: range,
+                    site: range,
+                }],
+                temp_binding_base: 10,
+                temp_binding_delta: 2,
+            },
+        );
+        bodies.functions.insert(
+            bad_id,
+            CachedUpstreamFunction {
+                function: bad_fn,
+                is_template_behavior: false,
+                is_spec: false,
+                match_plans: vec![],
+                safety_level: None,
+                decreases: None,
+                predicate_roles: vec![],
+                expansion_sources_base: 0,
+                added_expansion_sources: vec![],
+                temp_binding_base: 0,
+                temp_binding_delta: 0,
+            },
+        );
+        bodies.item_hashes.insert(
+            good_id,
+            hir::HirItemHash {
+                header_hash: [0x11; 32],
+                body_hash: [0x22; 32],
+                transparency: hir::BodyTransparency::Opaque,
+            },
+        );
+        bodies
+            .tracked_build_keys
+            .insert("build.target.os".to_owned());
+
+        let bytes = encode_cached_upstream_bodies(&bodies).expect("encode");
+        let decoded = decode_cached_upstream_bodies(&bytes).expect("decode");
+        assert_eq!(decoded.functions.len(), 1);
+        assert_eq!(
+            decoded.functions.get(&good_id),
+            bodies.functions.get(&good_id)
+        );
+        assert!(!decoded.functions.contains_key(&bad_id));
+        assert_eq!(decoded.item_hashes, bodies.item_hashes);
+        assert_eq!(decoded.tracked_build_keys, bodies.tracked_build_keys);
+    }
 }

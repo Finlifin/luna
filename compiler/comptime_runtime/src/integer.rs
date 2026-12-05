@@ -148,6 +148,12 @@ impl Integer {
     pub fn is_negative(&self) -> bool {
         self.negative
     }
+    pub fn limbs(&self) -> &[u32] {
+        &self.limbs
+    }
+    pub fn from_sign_and_limbs(negative: bool, limbs: Vec<u32>) -> Self {
+        Self::canonical(negative, limbs)
+    }
     pub fn bit_len(&self) -> usize {
         self.limbs.last().map_or(0, |last| {
             (self.limbs.len() - 1) * 32 + (32 - last.leading_zeros()) as usize
