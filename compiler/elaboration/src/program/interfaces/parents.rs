@@ -463,31 +463,26 @@ impl Checker<'_, '_> {
     }
 
     pub(super) fn default_interface(&self) -> Option<n::InterfaceInstance> {
-        self.signature_owner
-            .and_then(|owner| {
-                self.checked_traits.iter().find(|t| {
-                    t.methods.iter().any(|m| {
-                        m.default
-                            == Some(declaration(self.package, &self.package_identities, owner))
-                    }) || t.associated.iter().any(|a| {
-                        a.declaration == declaration(self.package, &self.package_identities, owner)
-                    })
+        let owner = self.signature_owner?;
+        if self.checked_traits.is_empty() {
+            return None;
+        }
+        let decl_id = declaration(self.package, &self.package_identities, owner);
+        let t = self.checked_traits.default_member_interface(decl_id)?;
+        Some(n::InterfaceInstance {
+            declaration: t.declaration,
+            arguments: t
+                .type_parameters
+                .iter()
+                .map(|id| Term::Rigid {
+                    declaration: *id,
+                    sort: self
+                        .trait_input_domain(*id)
+                        .as_ref()
+                        .map_or(Sort::Type, Sort::of_comptime_domain),
                 })
-            })
-            .map(|t| n::InterfaceInstance {
-                declaration: t.declaration,
-                arguments: t
-                    .type_parameters
-                    .iter()
-                    .map(|id| Term::Rigid {
-                        declaration: *id,
-                        sort: self
-                            .trait_input_domain(*id)
-                            .as_ref()
-                            .map_or(Sort::Type, Sort::of_comptime_domain),
-                    })
-                    .collect(),
-            })
+                .collect(),
+        })
     }
 
     pub(in crate::program) fn symbolic_interface_evidence(

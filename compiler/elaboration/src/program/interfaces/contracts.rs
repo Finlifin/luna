@@ -13,6 +13,8 @@ pub(in crate::program) struct CheckedTraits {
     // The input map orders contracts by semantic declaration identity.
     contracts: Vec<n::Trait>,
     members: BTreeMap<DeclarationId, (usize, Member)>,
+    /// Index from default method / associated declaration identity -> trait index.
+    default_members: BTreeMap<DeclarationId, usize>,
 }
 
 impl CheckedTraits {
@@ -31,9 +33,18 @@ impl CheckedTraits {
         };
         spend(fuel, contracts.len())?;
         let mut members = BTreeMap::new();
+        let mut default_members = BTreeMap::new();
         for (index, contract) in contracts.values().enumerate() {
             spend(fuel, contract.methods.len())?;
             spend(fuel, contract.associated.len())?;
+            for m in &contract.methods {
+                if let Some(default_id) = m.default {
+                    default_members.entry(default_id).or_insert(index);
+                }
+            }
+            for a in &contract.associated {
+                default_members.entry(a.declaration).or_insert(index);
+            }
             let methods = contract
                 .methods
                 .iter()
@@ -56,7 +67,16 @@ impl CheckedTraits {
         Ok(Self {
             contracts: contracts.into_values().collect(),
             members,
+            default_members,
         })
+    }
+
+    pub(in crate::program) fn default_member_interface(
+        &self,
+        id: DeclarationId,
+    ) -> Option<&n::Trait> {
+        let &index = self.default_members.get(&id)?;
+        Some(&self.contracts[index])
     }
 
     pub(in crate::program) fn member_interface(&self, id: DeclarationId) -> Option<&n::Trait> {

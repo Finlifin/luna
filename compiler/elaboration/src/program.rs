@@ -1582,6 +1582,24 @@ fn elaborate_candidate<'a, 'h>(
             }
         }
     }
+    if let ElaborationMode::ResolveDerivationDefaults {
+        resolved_defaults,
+        validated_deriver_attrs,
+    } = mode
+    {
+        checker.signature_owner = None;
+        checker.context = checker.nominal_context();
+        checker.resolve_derivation_defaults(resolved_defaults, validated_deriver_attrs)?;
+        return Ok((
+            n::Package {
+                target,
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            Vec::new(),
+        ));
+    }
     // Interface selection must not wait for unrelated aliases or ordinary
     // signatures that themselves invoke an interface. Prepare just the world
     // declarations and their method contracts; their nominal/head dependencies
@@ -1621,21 +1639,7 @@ fn elaborate_candidate<'a, 'h>(
     let inspect_attributes = match mode {
         ElaborationMode::InspectAttributes => true,
         ElaborationMode::Full => false,
-        ElaborationMode::ResolveDerivationDefaults {
-            resolved_defaults,
-            validated_deriver_attrs,
-        } => {
-            checker.resolve_derivation_defaults(resolved_defaults, validated_deriver_attrs)?;
-            return Ok((
-                n::Package {
-                    target,
-                    ..Default::default()
-                },
-                Vec::new(),
-                None,
-                Vec::new(),
-            ));
-        }
+        ElaborationMode::ResolveDerivationDefaults { .. } => unreachable!(),
     };
     let prepared_attributes = checker.prepare_phase_attributes(inspect_attributes)?;
     if inspect_attributes

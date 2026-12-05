@@ -1933,6 +1933,59 @@ impl Checker<'_, '_> {
                 implementations,
                 method_links,
             } = self.required_trait_world(&retained, expr.span)?;
+            let normal_forms = self.normal_form_metadata();
+            let mut keep_param_decls = BTreeSet::new();
+            let mut extra_param_owners = BTreeSet::new();
+            for f in &functions {
+                keep_param_decls.insert(f.declaration);
+                for &tp in &f.interface.type_parameters {
+                    if let Some(&owner) = self.parameter_domain_owners.get(&tp) {
+                        extra_param_owners.insert(owner);
+                    }
+                }
+            }
+            for id in &runtime_function_identities {
+                keep_param_decls.insert(id.declaration);
+            }
+            for link in &method_links {
+                keep_param_decls.insert(link.declaration);
+            }
+            for nf in &normal_forms {
+                keep_param_decls.insert(nf.declaration);
+            }
+            for t in &traits {
+                for m in &t.methods {
+                    keep_param_decls.insert(m.declaration);
+                    if let Some(default_id) = m.default {
+                        keep_param_decls.insert(default_id);
+                    }
+                }
+            }
+            for imp in &implementations {
+                for &(_, body) in &imp.methods {
+                    keep_param_decls.insert(body);
+                }
+            }
+            for dep in &retained {
+                match dep {
+                    Dependency::Definition(id)
+                    | Dependency::Callable(id)
+                    | Dependency::InterfaceMember(Member::Method(id) | Member::Associated(id))
+                    | Dependency::ImplementationMember {
+                        member: Member::Method(id) | Member::Associated(id),
+                        ..
+                    } => {
+                        keep_param_decls.insert(*id);
+                    }
+                }
+            }
+            if let Some(owner) = self.signature_owner
+                && let Some(&parent) = self.self_containers.get(&owner)
+            {
+                extra_param_owners.insert(parent);
+            }
+            let function_parameters =
+                self.function_parameter_metadata_for(&keep_param_decls, &extra_param_owners);
             let mut package = n::Package {
                 formed_nullary_nominals: self.declared_theory.formed_nullary_nominals().clone(),
                 builtin_implementation_packages: self
@@ -1948,8 +2001,8 @@ impl Checker<'_, '_> {
                 runtime_function_identities,
                 traits,
                 implementations,
-                normal_forms: self.normal_form_metadata(),
-                function_parameters: self.function_parameter_metadata(),
+                normal_forms,
+                function_parameters,
                 functions,
                 structs: self.structs.values().cloned().collect(),
                 newtypes: self.newtypes.values().cloned().collect(),
@@ -3518,6 +3571,34 @@ fn canonical_required_body(expr: &n::Expr) -> Option<String> {
     Some(out)
 }
 
+fn cached_declaration_paths_hash(
+    paths: &std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>,
+) -> u64 {
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            Option<(
+                std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>,
+                u64,
+            )>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some((cached_arc, cached_hash)) = guard.as_ref()
+            && std::sync::Arc::ptr_eq(cached_arc, paths)
+        {
+            return *cached_hash;
+        }
+        let mut h = RequiredHashWriter::new();
+        h.hash_value(paths);
+        let digest = h.0;
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some((std::sync::Arc::clone(paths), digest));
+        }
+        digest
+    })
+}
+
 fn scope_for_required(
     package: &n::Package,
     entry: DeclarationId,
@@ -3546,7 +3627,7 @@ fn scope_for_required(
     defs.hash_value(&package.volatile_storage);
     defs.hash_value(&package.layout_alignments);
     defs.hash_value(&package.package_metadata);
-    defs.hash_value(&package.declaration_paths);
+    defs.u64(cached_declaration_paths_hash(&package.declaration_paths));
 
     let mut protos = RequiredHashWriter::new();
     for pkg in &protocols_cfg.builtin_implementation_packages {

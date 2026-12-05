@@ -1,7 +1,6 @@
 use super::error::{LexError, LexResult};
 use super::token::{Index, Token, TokenKind};
 use rustc_span::BytePos;
-use std::collections::HashMap;
 
 /// Check if a character can be the start of an identifier
 fn is_identifier_start(c: char) -> bool {
@@ -22,7 +21,6 @@ fn is_identifier_continue(c: char) -> bool {
 pub struct Lexer<'a> {
     src: &'a str,
     cursor: Index,
-    keywords: HashMap<&'static str, TokenKind>,
     base_pos: BytePos,
     remaining: &'a str,
     previous_token: Option<TokenKind>,
@@ -35,7 +33,6 @@ impl<'a> Lexer<'a> {
         Self {
             src,
             cursor: 0,
-            keywords: Token::keywords(),
             base_pos,
             remaining: src,
             previous_token: None,
@@ -851,7 +848,7 @@ impl<'a> Lexer<'a> {
 
         let text = &self.src[start..self.cursor];
 
-        let token_kind = self.keywords.get(text).copied().unwrap_or(TokenKind::Id);
+        let token_kind = Token::keyword(text).unwrap_or(TokenKind::Id);
 
         Ok(Token::new(token_kind, start, self.cursor))
     }

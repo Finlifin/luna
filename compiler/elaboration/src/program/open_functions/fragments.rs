@@ -245,7 +245,30 @@ impl Checker<'_, '_> {
             capabilities,
             body: value,
         };
-        let mut function_parameters = self.function_parameter_metadata();
+        let normal_forms = self.normal_form_metadata();
+        let traits = self.checked_traits.to_vec();
+        let mut keep_param_decls = BTreeSet::new();
+        let mut extra_param_owners = BTreeSet::new();
+        keep_param_decls.insert(region.owner);
+        keep_param_decls.extend(imports.keys().copied());
+        for nf in &normal_forms {
+            keep_param_decls.insert(nf.declaration);
+        }
+        for t in &traits {
+            for m in &t.methods {
+                keep_param_decls.insert(m.declaration);
+                if let Some(default_id) = m.default {
+                    keep_param_decls.insert(default_id);
+                }
+            }
+        }
+        for &tp in &region.type_parameters {
+            if let Some(&owner) = self.parameter_domain_owners.get(&tp) {
+                extra_param_owners.insert(owner);
+            }
+        }
+        let mut function_parameters =
+            self.function_parameter_metadata_for(&keep_param_decls, &extra_param_owners);
         if !self.definition_refinements.staged_values.is_empty() {
             let entry = if let Some(entry) = function_parameters
                 .iter_mut()
@@ -269,13 +292,13 @@ impl Checker<'_, '_> {
         }
         let package = n::Package {
             target: self.target,
-            normal_forms: self.normal_form_metadata(),
+            normal_forms,
             function_parameters,
             structs: self.structs.values().cloned().collect(),
             newtypes: self.newtypes.values().cloned().collect(),
             alias_contracts: self.alias_contracts.values().cloned().collect(),
             enums: self.enums.values().cloned().collect(),
-            traits: self.checked_traits.to_vec(),
+            traits,
             ..Default::default()
         };
         if arithmetic {
