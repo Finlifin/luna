@@ -102,18 +102,29 @@ pub fn inspect(
 }
 
 impl Checker<'_, '_> {
-    pub(super) fn prepare_phase_attributes(
+    pub(super) fn prepare_phase_attributes_in_range(
         &mut self,
         inspect_only: bool,
+        range: world_cache::OwnerRange,
     ) -> Result<Vec<EvaluatedAttribute>, Error> {
-        if self.package.definition_attributes.is_empty()
-            && !self.package.owners().any(|(_, info)| {
-                matches!(&info.node.expect_item().kind, ItemKind::Trait(def) if def.comptime_only)
-            })
-        {
+        let attr_owner = |attribute: &hir::DeferredDefinitionAttribute<'_>| match attribute.target {
+            hir::AttributeTarget::Definition(owner) => owner,
+            hir::AttributeTarget::Member(id) => id.owner,
+        };
+        let has_matching_attrs = self
+            .package
+            .definition_attributes
+            .iter()
+            .any(|attr| range.contains(attr_owner(attr)));
+        let has_comptime_only_trait = self.package.owners().any(|(owner, info)| {
+            range.contains(owner)
+                && matches!(&info.node.expect_item().kind, ItemKind::Trait(def) if def.comptime_only)
+        });
+        if !has_matching_attrs && !has_comptime_only_trait {
             return Ok(Vec::new());
         }
-        let (attributes, demanded) = self.evaluate_attributes_filtered(|_| true)?;
+        let (attributes, demanded) =
+            self.evaluate_attributes_filtered(|attr| range.contains(attr_owner(attr)))?;
         let mut budget = comptime_runtime::Budget {
             steps: usize::try_from(self.required_steps).unwrap_or(usize::MAX),
             ..Default::default()
@@ -212,29 +223,33 @@ impl Checker<'_, '_> {
             intrinsic_enums,
             frozen,
         ) = result.map_err(merge_error)?;
-        self.member_phases = phases
-            .into_iter()
-            .map(|entry| {
-                (
-                    entry.owner,
-                    match entry.phase {
-                        hir::ImplementationPhase::Runtime => n::TraitPhase::Runtime,
-                        hir::ImplementationPhase::Comptime => n::TraitPhase::Comptime,
-                    },
-                )
-            })
-            .collect();
-        self.packed_structs = packed
-            .iter()
-            .filter(|entry| entry.mode.is_packed())
-            .map(|entry| (entry.owner, entry.mode))
-            .collect();
-        self.packed_struct_sources = packed
-            .into_iter()
-            .filter(|entry| entry.mode.is_packed())
-            .map(|entry| (entry.owner, entry.source))
-            .collect();
-        self.volatile_storage = Default::default();
+        let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
+        if !is_suffix {
+            self.member_phases.clear();
+            self.packed_structs.clear();
+            self.packed_struct_sources.clear();
+            self.volatile_storage = Default::default();
+            self.layout_alignments = Default::default();
+            self.direct_passing_effects.clear();
+            self.quote_fn_template_flags.clear();
+            self.pattern_stable_cases.clear();
+            self.intrinsic_enums.clear();
+        }
+        self.member_phases.extend(phases.into_iter().map(|entry| {
+            (
+                entry.owner,
+                match entry.phase {
+                    hir::ImplementationPhase::Runtime => n::TraitPhase::Runtime,
+                    hir::ImplementationPhase::Comptime => n::TraitPhase::Comptime,
+                },
+            )
+        }));
+        for entry in packed {
+            if entry.mode.is_packed() {
+                self.packed_structs.insert(entry.owner, entry.mode);
+                self.packed_struct_sources.insert(entry.owner, entry.source);
+            }
+        }
         for entry in volatile {
             match entry {
                 VolatileTarget::Definition {
@@ -261,7 +276,6 @@ impl Checker<'_, '_> {
                 _ => {}
             }
         }
-        self.layout_alignments = Default::default();
         for entry in aligned {
             match entry {
                 AlignTarget::Definition { owner, align, .. } => {
@@ -281,30 +295,45 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        self.direct_passing_effects = direct_passing
-            .into_iter()
-            .map(|entry| (entry.owner, entry.enabled))
-            .collect();
-        self.quote_fn_template_flags = quote_templates
-            .into_iter()
-            .map(|entry| (entry.owner, entry))
-            .collect();
-        self.pattern_stable_cases = stable_cases
-            .into_iter()
-            .filter(|entry| entry.stable)
-            .map(|entry| entry.owner)
-            .collect();
-        self.intrinsic_enums = intrinsic_enums
-            .into_iter()
-            .filter(|entry| entry.enabled)
-            .map(|entry| entry.owner)
-            .collect();
+        self.direct_passing_effects.extend(
+            direct_passing
+                .into_iter()
+                .map(|entry| (entry.owner, entry.enabled)),
+        );
+        self.quote_fn_template_flags.extend(
+            quote_templates
+                .into_iter()
+                .map(|entry| (entry.owner, entry)),
+        );
+        self.pattern_stable_cases.extend(
+            stable_cases
+                .into_iter()
+                .filter(|entry| entry.stable)
+                .map(|entry| entry.owner),
+        );
+        self.intrinsic_enums.extend(
+            intrinsic_enums
+                .into_iter()
+                .filter(|entry| entry.enabled)
+                .map(|entry| entry.owner),
+        );
         if let Some(frozen) = frozen {
-            self.definition_attributes = if frozen.is_empty() {
-                Default::default()
+            if is_suffix {
+                if !frozen.is_empty() {
+                    let mut merged = match &self.definition_attributes {
+                        n::DefinitionAttributes::Frozen(existing) => (**existing).clone(),
+                        _ => BTreeMap::new(),
+                    };
+                    merged.extend(frozen);
+                    self.definition_attributes = n::DefinitionAttributes::Frozen(merged.into());
+                }
             } else {
-                n::DefinitionAttributes::Frozen(frozen.into())
-            };
+                self.definition_attributes = if frozen.is_empty() {
+                    Default::default()
+                } else {
+                    n::DefinitionAttributes::Frozen(frozen.into())
+                };
+            }
         }
         Ok(attributes)
     }

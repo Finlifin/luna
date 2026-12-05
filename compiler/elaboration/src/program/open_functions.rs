@@ -259,6 +259,48 @@ impl Definition {
             .collect()
     }
 
+    pub(super) fn raw_parts(
+        &self,
+    ) -> (
+        &[(Sort, Annotation)],
+        &Annotation,
+        &BTreeMap<usize, Term>,
+        &BTreeMap<usize, BTreeSet<usize>>,
+        &CheckedRegions,
+        bool,
+        bool,
+    ) {
+        (
+            &self.parameters,
+            &self.result,
+            &self.default_types,
+            &self.default_dependencies,
+            &self.regions,
+            self.checked,
+            self.requires_open_instance,
+        )
+    }
+
+    pub(super) fn from_raw_parts(
+        parameters: Vec<(Sort, Annotation)>,
+        result: Annotation,
+        default_types: BTreeMap<usize, Term>,
+        default_dependencies: BTreeMap<usize, BTreeSet<usize>>,
+        regions: CheckedRegions,
+        checked: bool,
+        requires_open_instance: bool,
+    ) -> Self {
+        Self {
+            parameters,
+            result,
+            default_types,
+            default_dependencies,
+            regions,
+            checked,
+            requires_open_instance,
+        }
+    }
+
     pub(super) fn input_sorts(&self) -> Vec<Sort> {
         self.parameters.iter().map(|(sort, _)| *sort).collect()
     }

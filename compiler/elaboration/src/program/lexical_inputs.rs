@@ -60,6 +60,35 @@ impl LexicalInputPlan {
     pub(super) fn declarations(&self) -> impl Iterator<Item = DeclarationId> + '_ {
         self.inputs.iter().map(|input| input.declaration)
     }
+
+    pub(super) fn raw_parts(&self) -> Vec<(DeclarationId, Sort, Option<hir::HirId>)> {
+        self.inputs
+            .iter()
+            .map(|input| {
+                let staged = match input.supply {
+                    LexicalSupply::Declaration => None,
+                    LexicalSupply::Staged(hir_id) => Some(hir_id),
+                };
+                (input.declaration, input.sort, staged)
+            })
+            .collect()
+    }
+
+    pub(super) fn from_raw_parts(entries: Vec<(DeclarationId, Sort, Option<hir::HirId>)>) -> Self {
+        Self {
+            inputs: entries
+                .into_iter()
+                .map(|(declaration, sort, staged)| LexicalInput {
+                    declaration,
+                    sort,
+                    supply: match staged {
+                        None => LexicalSupply::Declaration,
+                        Some(hir_id) => LexicalSupply::Staged(hir_id),
+                    },
+                })
+                .collect(),
+        }
+    }
 }
 
 impl std::fmt::Display for LexicalInputPlan {

@@ -238,11 +238,14 @@ impl Checker<'_, '_> {
 
     /// Validate all `attrs.packed.bit` struct declarations once nominal metadata
     /// and trait implementations have finished loading.
-    pub(super) fn validate_bit_packed_structs(&mut self) -> Result<(), Error> {
+    pub(super) fn validate_bit_packed_structs_in_range(
+        &mut self,
+        range: super::world_cache::OwnerRange,
+    ) -> Result<(), Error> {
         let entries: Vec<(OwnerId, PackedMode)> = self
             .packed_structs
             .iter()
-            .filter(|(_, mode)| **mode == PackedMode::Bit)
+            .filter(|(owner, mode)| range.contains(**owner) && **mode == PackedMode::Bit)
             .map(|(&owner, &mode)| (owner, mode))
             .collect();
         for (owner, _) in entries {

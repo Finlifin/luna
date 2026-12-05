@@ -4,7 +4,7 @@ use comptime_interpretor::Value;
 
 /// A completed Type-valued computation at the elaboration boundary.
 /// An identity consumer must explicitly request the identity.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum CompletedType {
     Identity(Term),
     Description(n::DescriptionLiteral),

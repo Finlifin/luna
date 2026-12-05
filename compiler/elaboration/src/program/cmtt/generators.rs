@@ -23,7 +23,7 @@ use statements::Control;
 
 use nir::code_interfaces::{CodeFunctionSignature, CodeInput as Input};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(in crate::program) struct Generator<O = Interface> {
     pub(in crate::program) captures: Vec<(DeclarationId, Term)>,
     pub(super) types: Vec<(DeclarationId, Term)>,
@@ -37,6 +37,113 @@ pub(in crate::program) struct Generator<O = Interface> {
 }
 
 impl<O> Generator<O> {
+    pub(in crate::program) fn encode_with(
+        &self,
+        enc: &mut nir::codec::Encoder,
+        write_output: impl FnOnce(&mut nir::codec::Encoder, &O) -> nir::codec::CodecResult,
+    ) -> nir::codec::CodecResult {
+        enc.write_slice(&self.captures, |enc, (id, ty)| {
+            enc.write_declaration_id(*id);
+            enc.write_term(ty)
+        })?;
+        enc.write_slice(&self.types, |enc, (id, ty)| {
+            enc.write_declaration_id(*id);
+            enc.write_term(ty)
+        })?;
+        enc.write_code_function_signature(&self.signature, write_output)?;
+        enc.write_usize(self.input_values.len());
+        for (&slot, ty) in &self.input_values {
+            enc.write_usize(slot);
+            enc.write_term(ty)?;
+        }
+        enc.write_usize(self.prepared_defaults.len());
+        for &slot in &self.prepared_defaults {
+            enc.write_usize(slot);
+        }
+        enc.write_slice(&self.defaults, |enc, (slot, hid)| {
+            enc.write_usize(*slot);
+            enc.write_var_u32(hid.owner.def_id.raw());
+            enc.write_var_u32(hid.local_id.raw());
+            Ok(())
+        })?;
+        enc.write_slice(&self.variadics, |enc, slot| {
+            enc.write_usize(*slot);
+            Ok(())
+        })?;
+        enc.write_option(self.body.as_ref(), |enc, bid| {
+            enc.write_var_u32(bid.hir_id.owner.def_id.raw());
+            enc.write_var_u32(bid.hir_id.local_id.raw());
+            Ok(())
+        })?;
+        enc.write_option(self.checked_operands.as_ref(), |enc, ops| {
+            let mut ids: Vec<hir::HirId> = ops.iter().map(|(&id, _)| id).collect();
+            ids.sort_unstable();
+            enc.write_slice(&ids, |enc, hid| {
+                enc.write_var_u32(hid.owner.def_id.raw());
+                enc.write_var_u32(hid.local_id.raw());
+                Ok(())
+            })
+        })
+    }
+
+    pub(in crate::program) fn decode_with(
+        dec: &mut nir::codec::Decoder<'_>,
+        read_output: impl FnOnce(&mut nir::codec::Decoder<'_>) -> nir::codec::CodecResult<O>,
+    ) -> nir::codec::CodecResult<Self> {
+        let captures = dec.read_vec(3, |dec| Ok((dec.read_declaration_id()?, dec.read_term()?)))?;
+        let types = dec.read_vec(3, |dec| Ok((dec.read_declaration_id()?, dec.read_term()?)))?;
+        let signature = dec.read_code_function_signature(read_output)?;
+        let iv_len = dec.read_bounded_len(2)?;
+        let mut input_values = BTreeMap::new();
+        for _ in 0..iv_len {
+            let slot = dec.read_usize()?;
+            let ty = dec.read_term()?;
+            input_values.insert(slot, ty);
+        }
+        let pd_len = dec.read_bounded_len(1)?;
+        let mut prepared_defaults = BTreeSet::new();
+        for _ in 0..pd_len {
+            prepared_defaults.insert(dec.read_usize()?);
+        }
+        let defaults = dec.read_vec(3, |dec| {
+            let slot = dec.read_usize()?;
+            let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+            let local_id = hir::ItemLocalId::new(dec.read_var_u32()?);
+            Ok((slot, hir::HirId::new(owner, local_id)))
+        })?;
+        let variadics = dec.read_vec(1, |dec| dec.read_usize())?;
+        let body = dec.read_option(|dec| {
+            let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+            let local_id = hir::ItemLocalId::new(dec.read_var_u32()?);
+            Ok(hir::BodyId {
+                hir_id: hir::HirId::new(owner, local_id),
+            })
+        })?;
+        let checked_operands = dec.read_option(|dec| {
+            let ids = dec.read_vec(2, |dec| {
+                let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+                let local_id = hir::ItemLocalId::new(dec.read_var_u32()?);
+                Ok(hir::HirId::new(owner, local_id))
+            })?;
+            let mut bindings = SourceBindings::default();
+            for hid in ids {
+                bindings.insert(hid, ());
+            }
+            Ok(bindings)
+        })?;
+        Ok(Self {
+            captures,
+            types,
+            signature,
+            input_values,
+            prepared_defaults,
+            defaults,
+            variadics,
+            body,
+            checked_operands,
+        })
+    }
+
     pub(super) fn input_value(&self, slot: usize) -> Option<Term> {
         self.input_values.get(&slot).cloned().or_else(|| {
             self.input_binders.get(&slot).map(|binder| Term::Rigid {

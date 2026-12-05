@@ -121,18 +121,78 @@ fn intrinsic_op_from_tag(tag: u16) -> CodecResult<IntrinsicOp> {
 }
 
 impl Encoder {
-    fn write_description_literal(&mut self, lit: &DescriptionLiteral) -> CodecResult {
+    fn write_described_application(
+        &mut self,
+        app: &crate::described_applications::DescribedApplication,
+    ) -> CodecResult {
+        self.with_depth(|enc| {
+            let (prefix, head, inputs, depth) = app.raw_parts();
+            enc.write_option(prefix.as_ref(), |enc, slot| {
+                enc.write_usize(*slot);
+                Ok(())
+            })?;
+            enc.write_declaration_id(head);
+            enc.write_usize(depth);
+            enc.write_slice(inputs, |enc, arg| {
+                let (template, fields) = arg.raw_parts();
+                enc.write_term(template)?;
+                enc.write_slice(fields, |enc, field| enc.write_description_literal(field))
+            })
+        })
+    }
+
+    pub fn write_refinements(
+        &mut self,
+        refinements: &crate::refinements::Refinements,
+    ) -> CodecResult {
+        self.set_refinements(Some(refinements.clone()));
+        self.write_usize(refinements.len());
+        for (_, binder, requirement, origin, parent, application) in refinements.raw_entries() {
+            self.write_declaration_parameter(binder);
+            self.write_type_predicate(requirement)?;
+            self.write_source_range(origin);
+            self.write_option(parent.as_ref(), |enc, p| {
+                enc.write_usize(*p);
+                Ok(())
+            })?;
+            self.write_option(application, |enc, app| enc.write_described_application(app))?;
+        }
+        Ok(())
+    }
+
+    pub fn write_description_literal(&mut self, lit: &DescriptionLiteral) -> CodecResult {
         match lit {
             DescriptionLiteral::Any => {
                 self.write_u8(0);
                 Ok(())
             }
-            DescriptionLiteral::Refined(_) => {
-                Err(CodecError::Unserializable("DescriptionLiteral::Refined"))
+            DescriptionLiteral::Refined(r) => {
+                if self
+                    .refinement_world
+                    .as_ref()
+                    .is_some_and(|w| w.contains_refinement(r))
+                {
+                    self.write_u8(1);
+                    self.write_usize(r.slot());
+                    Ok(())
+                } else {
+                    Err(CodecError::Unserializable("DescriptionLiteral::Refined"))
+                }
             }
-            DescriptionLiteral::Application(_) => Err(CodecError::Unserializable(
-                "DescriptionLiteral::Application",
-            )),
+            DescriptionLiteral::Application(app) => {
+                if self
+                    .refinement_world
+                    .as_ref()
+                    .is_some_and(|w| w.contains(lit))
+                {
+                    self.write_u8(2);
+                    self.write_described_application(app)
+                } else {
+                    Err(CodecError::Unserializable(
+                        "DescriptionLiteral::Application",
+                    ))
+                }
+            }
         }
     }
 
@@ -1599,9 +1659,77 @@ impl Encoder {
 }
 
 impl<'a> Decoder<'a> {
-    fn read_description_literal(&mut self) -> CodecResult<DescriptionLiteral> {
+    fn read_described_application(
+        &mut self,
+    ) -> CodecResult<crate::described_applications::DescribedApplication> {
+        self.with_depth(|dec| {
+            let prefix_slot = dec.read_option(|dec| dec.read_usize())?;
+            let head = dec.read_declaration_id()?;
+            let depth = dec.read_usize()?;
+            let inputs = dec.read_vec(2, |dec| {
+                let template = dec.read_term()?;
+                let fields = dec.read_vec(1, |dec| dec.read_description_literal())?;
+                Ok(crate::described_applications::DataArgument::new(
+                    template, fields,
+                ))
+            })?;
+            let world = dec
+                .refinements
+                .as_ref()
+                .ok_or(CodecError::InvalidValue("missing refinement world"))?;
+            let prefix = match prefix_slot {
+                Some(slot) => Some(
+                    world
+                        .handle(slot)
+                        .ok_or(CodecError::InvalidValue("invalid refinement prefix slot"))?,
+                ),
+                None => None,
+            };
+            Ok(
+                crate::described_applications::DescribedApplication::from_raw_parts(
+                    world.world_token(),
+                    prefix,
+                    head,
+                    inputs,
+                    depth,
+                ),
+            )
+        })
+    }
+
+    pub fn read_refinements(&mut self) -> CodecResult<crate::refinements::Refinements> {
+        let len = self.read_bounded_len(4)?;
+        let mut refinements = crate::refinements::Refinements::default();
+        self.set_refinements(Some(refinements.clone()));
+        for _ in 0..len {
+            let binder = self.read_declaration_parameter()?;
+            let requirement = self.read_type_predicate()?;
+            let origin = self.read_source_range()?;
+            let parent = self.read_option(|dec| dec.read_usize())?;
+            let application = self.read_option(|dec| dec.read_described_application())?;
+            refinements
+                .push_decoded(binder, requirement, origin, parent, application)
+                .map_err(CodecError::InvalidValue)?;
+            self.set_refinements(Some(refinements.clone()));
+        }
+        Ok(refinements)
+    }
+
+    pub fn read_description_literal(&mut self) -> CodecResult<DescriptionLiteral> {
         match self.read_u8()? {
             0 => Ok(DescriptionLiteral::Any),
+            1 => {
+                let slot = self.read_usize()?;
+                let handle = self
+                    .refinements
+                    .as_ref()
+                    .and_then(|w| w.handle(slot))
+                    .ok_or(CodecError::InvalidValue("invalid refinement handle slot"))?;
+                Ok(DescriptionLiteral::Refined(handle))
+            }
+            2 => self
+                .read_described_application()
+                .map(DescriptionLiteral::Application),
             tag => Err(CodecError::InvalidTag("DescriptionLiteral", u32::from(tag))),
         }
     }

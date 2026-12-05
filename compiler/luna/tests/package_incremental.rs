@@ -1443,3 +1443,166 @@ fn verified_check_certificate_hits_invalidates_and_recovers() {
         "multi-package edit must invalidate VerifiedCheck"
     );
 }
+
+#[test]
+fn hydrated_declaration_world_supports_downstream_traits_impls_defaults_and_coherence_rejection() {
+    let ws = TempWorkspace::new("hydrated-world-downstream");
+    let cache_dir = ws.path("cache");
+    let lib = ws.path("library");
+    setup_minimal_sysroot(
+        &ws,
+        concat!(
+            "pub typealias bool = .bool'builtin;\n",
+            "pub typealias u8 = .u8'builtin;\n",
+            "pub trait Show {\n",
+            "    fn score(self) -> u8;\n",
+            "}\n",
+            "impl Show for u8 {\n",
+            "    fn score(self) -> u8 { self }\n",
+            "}\n",
+            "pub fn upstream_score(x: T) -> u8 where T :- Show { x.score() }\n",
+            "pub mod prelude {\n",
+            "    pub use .bool;\n",
+            "    pub use .u8;\n",
+            "    pub use .Show;\n",
+            "    pub use .upstream_score;\n",
+            "}\n",
+        ),
+    );
+    let input = ws.write(
+        "input.fl",
+        "fn seed() -> u8 { let n: u8 = 1; upstream_score(n) }\n",
+    );
+
+    // 1. Cold check populates ElaboratedBase containing `declaration_world`.
+    let cold = run_luna(&[
+        "check",
+        input.to_str().unwrap(),
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        cold.status.success(),
+        "cold seed check failed: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let elab_files = collect_flpkg_files_of_kind(&cache_dir, ArtifactKind::ElaboratedBase);
+    assert_eq!(elab_files.len(), 1);
+    let raw = std::fs::read(&elab_files[0]).unwrap();
+    let decoded = elaboration::program::decode_cached_upstream_bodies(&raw[84..])
+        .expect("ElaboratedBase must decode cleanly");
+    assert!(
+        decoded.declaration_world.is_some(),
+        "ElaboratedBase must persist UpstreamDeclarationWorld"
+    );
+
+    // 2. Downstream edit adding struct with field default, downstream trait +
+    //    impl, impl of upstream trait on downstream struct, comptime fn, and
+    //    new runtime functions (shifting num_defs) must pass check and produce
+    //    byte-for-byte identical NIR to --no-cache.
+    ws.write(
+        "input.fl",
+        concat!(
+            "struct Boxed { value: u8 = 42 }\n",
+            "trait Extra { fn bump(self) -> u8; }\n",
+            "impl Extra for Boxed { fn bump(self) -> u8 { self.value } }\n",
+            "impl Show for Boxed { fn score(self) -> u8 { self.bump() } }\n",
+            "pure comptime fn pick() -> u8 { 7 }\n",
+            "const PICKED: u8 = pick();\n",
+            "fn use_all() -> u8 {\n",
+            "    let b = Boxed {};\n",
+            "    let _ = upstream_score(b);\n",
+            "    let n: u8 = 7;\n",
+            "    let _ = upstream_score(n);\n",
+            "    b.score()\n",
+            "}\n",
+        ),
+    );
+    let warm_check = run_luna(&[
+        "check",
+        input.to_str().unwrap(),
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        warm_check.status.success(),
+        "warm check with downstream traits/impls/defaults failed: {}",
+        String::from_utf8_lossy(&warm_check.stderr)
+    );
+    let warm_nir = run_luna(&[
+        "dump",
+        input.to_str().unwrap(),
+        "--emit",
+        "nir",
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        warm_nir.status.success(),
+        "warm NIR dump failed: {}",
+        String::from_utf8_lossy(&warm_nir.stderr)
+    );
+    let cold_nir = run_luna(&[
+        "dump",
+        input.to_str().unwrap(),
+        "--emit",
+        "nir",
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--no-cache",
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(cold_nir.status.success());
+    assert_eq!(
+        warm_nir.stdout, cold_nir.stdout,
+        "hydrated UpstreamDeclarationWorld NIR must match --no-cache byte-for-byte"
+    );
+
+    // 3. Downstream coherence violation (duplicate/overlapping impl of upstream
+    //    trait) MUST still be rejected under hydrated UpstreamDeclarationWorld.
+    ws.write(
+        "input.fl",
+        concat!(
+            "struct Boxed { value: u8 }\n",
+            "impl Show for Boxed { fn score(self) -> u8 { self.value } }\n",
+            "impl Show for Boxed { fn score(self) -> u8 { 0 } }\n",
+        ),
+    );
+    let overlap = run_luna(&[
+        "check",
+        input.to_str().unwrap(),
+        "--sysroot",
+        lib.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--build-target",
+        "x86_64",
+        "linux",
+        "64",
+    ]);
+    assert!(
+        !overlap.status.success(),
+        "overlapping downstream impls must still fail coherence under hydrated world"
+    );
+}

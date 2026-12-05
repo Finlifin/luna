@@ -141,6 +141,9 @@ pub struct Package<'hir> {
     pub package_root_modules: std::collections::HashSet<u32>,
     /// Module ID where each `open fn` candidate arm is declared.
     pub pattern_fn_arm_modules: std::collections::HashMap<HirId, u32>,
+    /// Exclusive upper bound (`OwnerId.def_id.raw()`) of the closed upstream
+    /// package prefix when lowered from a stratified upstream base.
+    pub upstream_owner_end: Option<u32>,
 }
 
 impl<'hir> Package<'hir> {
@@ -178,6 +181,7 @@ impl<'hir> Package<'hir> {
             module_parents: std::collections::HashMap::new(),
             package_root_modules: std::collections::HashSet::new(),
             pattern_fn_arm_modules: std::collections::HashMap::new(),
+            upstream_owner_end: None,
         }
     }
 
@@ -474,6 +478,7 @@ impl<'hir> Package<'hir> {
             module_parents,
             package_root_modules,
             pattern_fn_arm_modules,
+            upstream_owner_end: None,
         }
     }
 

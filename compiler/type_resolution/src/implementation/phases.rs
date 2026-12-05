@@ -343,6 +343,62 @@ impl Index {
         Ok(declaration)
     }
 
+    /// Re-insert an already-verified implementation entry during incremental
+    /// upstream world hydration, preserving exact phase slots and contribution
+    /// identities without re-running phase-complement search.
+    pub fn insert_hydrated_entry(
+        &mut self,
+        head: ImplementationHead,
+        phases: nir::program::ImplementationPhases,
+        complementary_decl: Option<DeclarationId>,
+        budget: Budget,
+    ) -> Result<(), Error> {
+        let declaration = head.declaration;
+        let interface = head.interface;
+        self.insert(head, budget)?;
+        let Some(entry) = self.entries.get_mut(&declaration) else {
+            return Err(Error::InvalidPhaseHead(
+                "hydrated implementation missing from index".to_string(),
+            ));
+        };
+        match (phases.runtime, phases.comptime) {
+            (true, false) => {
+                entry.phases = [Some(declaration), None];
+            }
+            (false, true) => {
+                entry.phases = [None, Some(declaration)];
+                if let Some(interface) = interface {
+                    if let Some(list) = self.single_phase_by_interface[0].get_mut(&interface) {
+                        list.retain(|&existing| existing != declaration);
+                    }
+                    self.single_phase_by_interface[1]
+                        .entry(interface)
+                        .or_default()
+                        .push(declaration);
+                }
+            }
+            (true, true) => {
+                let comp = complementary_decl.unwrap_or(declaration);
+                entry.phases = [Some(declaration), Some(comp)];
+                self.contributions.insert(comp);
+                if let Some(interface) = interface
+                    && let Some(list) = self.single_phase_by_interface[0].get_mut(&interface)
+                {
+                    list.retain(|&existing| existing != declaration);
+                }
+            }
+            (false, false) => {
+                entry.phases = [None, None];
+                if let Some(interface) = interface
+                    && let Some(list) = self.single_phase_by_interface[0].get_mut(&interface)
+                {
+                    list.retain(|&existing| existing != declaration);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The type resolver selects across both phases. Never filter candidates
     /// by phase: a missing contribution on that winner is a terminal result.
     /// Returned type arguments belong positionally to either alpha-bound head;

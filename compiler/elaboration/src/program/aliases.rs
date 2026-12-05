@@ -12,6 +12,24 @@ pub(super) struct Application {
     captures: Vec<Term>,
 }
 
+impl Application {
+    pub(super) fn raw_parts(&self) -> (OwnerId, &[Term], &[Term]) {
+        (self.owner, &self.arguments, &self.captures)
+    }
+
+    pub(super) fn from_raw_parts(
+        owner: OwnerId,
+        arguments: Vec<Term>,
+        captures: Vec<Term>,
+    ) -> Self {
+        Self {
+            owner,
+            arguments,
+            captures,
+        }
+    }
+}
+
 impl Checker<'_, '_> {
     pub(super) fn copy_alias_type(&mut self, ty: &Term, span: Span) -> Result<Term, Error> {
         let start = usize::try_from(self.required_steps).unwrap_or(usize::MAX);

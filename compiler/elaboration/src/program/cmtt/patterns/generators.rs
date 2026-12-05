@@ -4,7 +4,7 @@ use super::*;
 
 type PatternTypePlan = super::super::generators::GeneratorTypePlan;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum PatternInput {
     Data(Term),
     Expression(Interface),
@@ -23,7 +23,7 @@ impl fmt::Display for PatternInput {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(in crate::program) struct PatternGenerator {
     inputs: Vec<(n::LocalId, PatternInput)>,
     captures: Vec<(DeclarationId, Term)>,
@@ -47,6 +47,131 @@ impl std::ops::Deref for PatternGenerator {
 }
 
 impl PatternGenerator {
+    pub(in crate::program) fn encode(
+        &self,
+        enc: &mut nir::codec::Encoder,
+    ) -> nir::codec::CodecResult {
+        enc.write_slice(&self.inputs, |enc, (id, input)| {
+            enc.write_local_id(*id);
+            match input {
+                PatternInput::Data(ty) => {
+                    enc.write_u8(0);
+                    enc.write_term(ty)
+                }
+                PatternInput::Expression(iface) => {
+                    enc.write_u8(1);
+                    enc.write_expression_code_interface(iface)
+                }
+                PatternInput::Code(code) => {
+                    enc.write_u8(2);
+                    enc.write_pattern_code(code)
+                }
+            }
+        })?;
+        enc.write_slice(&self.captures, |enc, (id, ty)| {
+            enc.write_declaration_id(*id);
+            enc.write_term(ty)
+        })?;
+        enc.write_slice(&self.types, |enc, (id, ty)| {
+            enc.write_declaration_id(*id);
+            enc.write_term(ty)
+        })?;
+        enc.write_slice(&self.clause_domains, |enc, ty| enc.write_term(ty))?;
+        enc.write_usize(self.input_binders.len());
+        for (&slot, param) in &self.input_binders {
+            enc.write_usize(slot);
+            enc.write_declaration_parameter(param);
+        }
+        enc.write_usize(self.input_values.len());
+        for (&slot, ty) in &self.input_values {
+            enc.write_usize(slot);
+            enc.write_term(ty)?;
+        }
+        enc.write_pattern_code_interface(&self.interface)?;
+        enc.write_option(self.body.as_ref(), |enc, bid| {
+            enc.write_var_u32(bid.hir_id.owner.def_id.raw());
+            enc.write_var_u32(bid.hir_id.local_id.raw());
+            Ok(())
+        })?;
+        enc.write_option(self.checked_operands.as_ref(), |enc, ops| {
+            let mut ids: Vec<hir::HirId> = ops.iter().map(|(&id, _)| id).collect();
+            ids.sort_unstable();
+            enc.write_slice(&ids, |enc, hid| {
+                enc.write_var_u32(hid.owner.def_id.raw());
+                enc.write_var_u32(hid.local_id.raw());
+                Ok(())
+            })
+        })
+    }
+
+    pub(in crate::program) fn decode(
+        dec: &mut nir::codec::Decoder<'_>,
+    ) -> nir::codec::CodecResult<Self> {
+        let inputs = dec.read_vec(3, |dec| {
+            let id = dec.read_local_id()?;
+            let input = match dec.read_u8()? {
+                0 => PatternInput::Data(dec.read_term()?),
+                1 => PatternInput::Expression(dec.read_expression_code_interface()?),
+                2 => PatternInput::Code(Arc::new(dec.read_pattern_code()?)),
+                tag => {
+                    return Err(nir::codec::CodecError::InvalidTag(
+                        "PatternInput",
+                        u32::from(tag),
+                    ));
+                }
+            };
+            Ok((id, input))
+        })?;
+        let captures = dec.read_vec(3, |dec| Ok((dec.read_declaration_id()?, dec.read_term()?)))?;
+        let types = dec.read_vec(3, |dec| Ok((dec.read_declaration_id()?, dec.read_term()?)))?;
+        let clause_domains = dec.read_vec(1, |dec| dec.read_term())?;
+        let ib_len = dec.read_bounded_len(3)?;
+        let mut input_binders = BTreeMap::new();
+        for _ in 0..ib_len {
+            let slot = dec.read_usize()?;
+            let param = dec.read_declaration_parameter()?;
+            input_binders.insert(slot, param);
+        }
+        let iv_len = dec.read_bounded_len(2)?;
+        let mut input_values = BTreeMap::new();
+        for _ in 0..iv_len {
+            let slot = dec.read_usize()?;
+            let ty = dec.read_term()?;
+            input_values.insert(slot, ty);
+        }
+        let interface = dec.read_pattern_code_interface()?;
+        let body = dec.read_option(|dec| {
+            let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+            let local_id = hir::ItemLocalId::new(dec.read_var_u32()?);
+            Ok(hir::BodyId {
+                hir_id: hir::HirId::new(owner, local_id),
+            })
+        })?;
+        let checked_operands = dec.read_option(|dec| {
+            let ids = dec.read_vec(2, |dec| {
+                let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+                let local_id = hir::ItemLocalId::new(dec.read_var_u32()?);
+                Ok(hir::HirId::new(owner, local_id))
+            })?;
+            let mut bindings = SourceBindings::default();
+            for hid in ids {
+                bindings.insert(hid, ());
+            }
+            Ok(bindings)
+        })?;
+        Ok(Self {
+            inputs,
+            captures,
+            types,
+            clause_domains,
+            input_binders,
+            input_values,
+            interface,
+            body,
+            checked_operands,
+        })
+    }
+
     pub(in crate::program::cmtt) fn code_input_at(
         &self,
         slot: usize,

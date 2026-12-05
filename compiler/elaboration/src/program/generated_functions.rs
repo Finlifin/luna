@@ -68,6 +68,13 @@ impl GeneratedFunctions {
         &self.bodies[start..]
     }
 
+    pub(super) fn restore_hydrated(&mut self, next: u32, bodies: Vec<n::Function>) {
+        self.next = next;
+        for body in bodies {
+            self.publish(body);
+        }
+    }
+
     pub(super) fn fresh_identity(&mut self, span: Span) -> Result<DeclarationId, Error> {
         let local = self.next;
         self.next = local

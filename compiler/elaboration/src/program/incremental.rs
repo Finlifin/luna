@@ -125,6 +125,7 @@ pub struct LazyUpstreamFunctions {
     bytes: std::sync::Arc<[u8]>,
     payload_offset: usize,
     index: std::sync::Arc<BTreeMap<DeclarationId, ColdFnEntry>>,
+    refinements: Option<nir::refinements::Refinements>,
     decoded: std::sync::Arc<
         std::sync::RwLock<
             std::collections::HashMap<DeclarationId, std::sync::Arc<CachedUpstreamFunction>>,
@@ -169,6 +170,7 @@ impl LazyUpstreamFunctions {
         let entry = self.entry(decl_id)?;
         let slice = self.raw_slice(entry)?;
         let mut dec = nir::codec::Decoder::new(slice);
+        dec.set_refinements(self.refinements.clone());
         let (decoded_id, cached) = decode_cached_function_entry(&mut dec).ok()?;
         if decoded_id != decl_id || dec.finish().is_err() {
             return None;
@@ -196,12 +198,14 @@ impl LazyUpstreamFunctions {
         let worker_count = jobs.max(1).min(entries.len());
         let bytes = &self.bytes[..];
         let payload_offset = self.payload_offset;
+        let refinements = &self.refinements;
         if worker_count <= 1 || entries.len() < 32 {
             let mut out = BTreeMap::new();
             for (decl_id, entry) in entries {
                 let start = payload_offset + entry.rel_offset as usize;
                 let end = start + entry.byte_len as usize;
                 let mut dec = nir::codec::Decoder::new(&bytes[start..end]);
+                dec.set_refinements(refinements.clone());
                 let (decoded_id, cached) = decode_cached_function_entry(&mut dec)?;
                 dec.finish()?;
                 if decoded_id != decl_id {
@@ -220,12 +224,14 @@ impl LazyUpstreamFunctions {
             let handles: Vec<_> = entries
                 .chunks(chunk_size)
                 .map(|chunk| {
+                    let worker_refinements = refinements.clone();
                     scope.spawn(move || {
                         let mut local = Vec::with_capacity(chunk.len());
                         for &(decl_id, entry) in chunk {
                             let start = payload_offset + entry.rel_offset as usize;
                             let end = start + entry.byte_len as usize;
                             let mut dec = nir::codec::Decoder::new(&bytes[start..end]);
+                            dec.set_refinements(worker_refinements.clone());
                             let (decoded_id, cached) = decode_cached_function_entry(&mut dec)?;
                             dec.finish()?;
                             if decoded_id != decl_id {
@@ -275,6 +281,9 @@ pub struct CachedUpstreamBodies {
     /// package prefix, avoiding re-draining upstream functions and impls on
     /// downstream-only edits.
     pub upstream_dispatch: Option<crate::materialization::CachedUpstreamDispatch>,
+    /// Pre-elaborated post-Phase-A declaration world for the closed upstream
+    /// package prefix, enabling direct `Checker` hydration on downstream edits.
+    pub declaration_world: Option<std::sync::Arc<world_cache::UpstreamDeclarationWorld>>,
 }
 
 impl CachedUpstreamBodies {
@@ -286,6 +295,7 @@ impl CachedUpstreamBodies {
                 .is_none_or(LazyUpstreamFunctions::is_empty)
             && self.open_definitions.is_empty()
             && self.upstream_dispatch.is_none()
+            && self.declaration_world.is_none()
     }
 
     pub fn function_count(&self) -> usize {
@@ -379,6 +389,11 @@ pub struct IncrementalOptions {
     /// decoding/materializing plain verified upstream runtime function bodies
     /// unless transitively reachable from downstream declarations.
     pub check_only_reachable_upstream: bool,
+    /// Closed upstream package prefix identities used to stratify declaration
+    /// elaboration into Phase A (upstream prefix) followed by Phase B
+    /// (downstream suffix), ensuring identical cold and warm NIR output even
+    /// when `declaration_world` is hydrated from cache.
+    pub upstream_packages: BTreeSet<u64>,
 }
 
 /// Stage 5 classification of how a single top-level declaration changed between
@@ -2200,10 +2215,15 @@ pub fn encode_cached_upstream_bodies(
 
     let mut cold_payload = Vec::new();
     let mut cold_index: Vec<(DeclarationId, ColdFnEntry)> = Vec::new();
+    let world_refinements = bodies
+        .declaration_world
+        .as_ref()
+        .map(|w| w.refinements.clone());
     if !bodies.functions.is_empty() {
         cold_index.reserve(bodies.functions.len());
         for (&decl_id, cached) in &bodies.functions {
             entry_enc.clear();
+            entry_enc.set_refinements(world_refinements.clone());
             match encode_cached_function_entry(&mut entry_enc, decl_id, cached) {
                 Ok(()) => {
                     let slice = entry_enc.as_slice();
@@ -2295,8 +2315,23 @@ pub fn encode_cached_upstream_bodies(
         None => enc.write_u8(0),
     }
 
-    // Reserved declaration-world section tag (0 = absent).
-    enc.write_u8(0);
+    let mut world_buf = None;
+    if let Some(world) = &bodies.declaration_world {
+        entry_enc.clear();
+        match world.encode(&mut entry_enc) {
+            Ok(()) => world_buf = Some(entry_enc.as_slice().to_vec()),
+            Err(nir::codec::CodecError::Unserializable(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    match world_buf {
+        Some(bytes) => {
+            enc.write_u8(1);
+            enc.write_usize(bytes.len());
+            enc.write_raw_bytes(&bytes);
+        }
+        None => enc.write_u8(0),
+    }
 
     // Section 2: Cold function index.
     enc.write_usize(cold_index.len());
@@ -2420,15 +2455,23 @@ pub fn decode_cached_upstream_bodies_lazy(
         }
     };
 
-    match dec.read_u8()? {
-        0 => {}
+    let declaration_world = match dec.read_u8()? {
+        0 => None,
+        1 => {
+            let world_len = dec.read_usize()?;
+            let world_bytes = dec.read_raw_bytes(world_len)?;
+            let mut world_dec = nir::codec::Decoder::new(world_bytes);
+            let world = world_cache::UpstreamDeclarationWorld::decode(&mut world_dec)?;
+            world_dec.finish()?;
+            Some(std::sync::Arc::new(world))
+        }
         tag => {
             return Err(nir::codec::CodecError::InvalidTag(
                 "DeclarationWorld tag",
                 u32::from(tag),
             ));
         }
-    }
+    };
 
     // Section 2: Cold function index.
     let fn_count = dec.read_bounded_len(16)?;
@@ -2490,6 +2533,7 @@ pub fn decode_cached_upstream_bodies_lazy(
         bytes,
         payload_offset,
         index: std::sync::Arc::new(index),
+        refinements: declaration_world.as_ref().map(|w| w.refinements.clone()),
         decoded: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
     let (functions, lazy_functions) = if eager_all {
@@ -2505,6 +2549,7 @@ pub fn decode_cached_upstream_bodies_lazy(
         item_hashes,
         tracked_build_keys,
         upstream_dispatch,
+        declaration_world,
     })
 }
 

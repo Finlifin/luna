@@ -27,6 +27,9 @@ impl DataArgument {
     pub fn into_concrete(self) -> Option<Term> {
         self.fields.is_empty().then_some(self.template)
     }
+    pub(crate) fn raw_parts(&self) -> (&Term, &[DescriptionLiteral]) {
+        (&self.template, &self.fields)
+    }
 
     /// Rebase this argument's private slots into a shared validation telescope.
     pub fn in_telescope(
@@ -199,6 +202,31 @@ impl DescribedApplication {
 
     pub fn head(&self) -> DeclarationId {
         self.0.head
+    }
+
+    pub(crate) fn raw_parts(&self) -> (Option<usize>, DeclarationId, &[DataArgument], usize) {
+        (
+            self.0.prefix.as_ref().map(|r| r.slot()),
+            self.0.head,
+            &self.0.inputs,
+            self.0.depth,
+        )
+    }
+
+    pub(crate) fn from_raw_parts(
+        world: &Arc<()>,
+        prefix: Option<crate::refinements::Refinement>,
+        head: DeclarationId,
+        inputs: Vec<DataArgument>,
+        depth: usize,
+    ) -> Self {
+        Self(Arc::new(Application {
+            world: world.clone(),
+            prefix,
+            head,
+            inputs,
+            depth,
+        }))
     }
 
     pub(crate) fn belongs_to(

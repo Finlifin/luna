@@ -66,7 +66,7 @@ impl SelectedMethod {
 
 /// The result domain is known when the implementation is admitted. Closed
 /// data can be formed by this owner without linking code into its consumer.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct AssociatedRecipe {
     pub(super) owner: OwnerId,
     pub(super) parameters: Vec<DeclarationId>,
@@ -319,20 +319,45 @@ impl Checker<'_, '_> {
         })
     }
 
-    pub(super) fn check_interfaces(
+    pub(super) fn check_interfaces_in_range(
         &mut self,
         verified_upstream: &BTreeSet<u64>,
+        range: world_cache::OwnerRange,
     ) -> Result<Vec<n::Implementation>, Error> {
-        let mut traits = BTreeMap::new();
+        let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
+        let mut traits: BTreeMap<DeclarationId, n::Trait> = if is_suffix {
+            self.checked_traits
+                .iter()
+                .map(|tr| (tr.declaration, tr.clone()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut required_members = BTreeSet::new();
+        if is_suffix {
+            for tr in traits.values() {
+                for method in &tr.methods {
+                    if let Some(owner) = self.source_declarations.owner(method.declaration) {
+                        required_members.insert(owner);
+                    }
+                }
+                for assoc in &tr.associated {
+                    if let Some(owner) = self.source_declarations.owner(assoc.declaration) {
+                        required_members.insert(owner);
+                    }
+                }
+            }
+        }
+        let mut added_any_trait = !is_suffix;
         for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
+            if !range.contains(owner) || self.comptime_fn_local_owners.contains(&owner) {
                 continue;
             }
             let item = info.node.expect_item();
             let ItemKind::Trait(def) = &item.kind else {
                 continue;
             };
+            added_any_trait = true;
             self.signature_owner = Some(owner);
             let mut names = BTreeSet::new();
             let mut associated = Vec::new();
@@ -384,51 +409,53 @@ impl Checker<'_, '_> {
                 },
             );
         }
-        self.validate_parent_graph(&traits)?;
-        // Build the complete declaration premise graph before checking method
-        // program contracts. These method-free headers are only an input to
-        // bounded implication; never publish callable contracts with missing
-        // preconditions, nor make ordering in the source determine guarantees.
-        let premise_traits = traits.values().cloned().collect::<Vec<_>>();
-        for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
-                continue;
-            }
-            let ItemKind::Trait(def) = &info.node.expect_item().kind else {
-                continue;
-            };
-            let trait_decl = declaration(self.package, &self.package_identities, owner);
-            let is_list_pattern_proto = Some(trait_decl) == self.protocols.list_pattern
-                || Some(trait_decl) == self.protocols.comptime_list_pattern
-                || Some(trait_decl) == self.protocols.list_pattern_endless;
-            let mut methods = Vec::new();
-            for member in &def.items {
-                if !matches!(
-                    self.package.item(*member).unwrap().kind,
-                    ItemKind::Associated(_)
-                        | ItemKind::Use(_)
-                        | ItemKind::Mod(_)
-                        | ItemKind::TypeAlias(..)
-                        | ItemKind::Newtype(..)
-                        | ItemKind::Const(..)
-                ) {
-                    let mut contract =
-                        self.method_contract(*member, owner, Some(&premise_traits))?;
-                    if is_list_pattern_proto
-                        && matches!(
-                            contract.name.as_str(),
-                            "list_pattern_view_rest" | "list_pattern_view_rest_comptime"
-                        )
-                    {
-                        contract.is_optional = true;
-                    }
-                    methods.push(contract);
+        if added_any_trait {
+            self.validate_parent_graph(&traits)?;
+            // Build the complete declaration premise graph before checking method
+            // program contracts. These method-free headers are only an input to
+            // bounded implication; never publish callable contracts with missing
+            // preconditions, nor make ordering in the source determine guarantees.
+            let premise_traits = traits.values().cloned().collect::<Vec<_>>();
+            for (owner, info) in self.package.owners() {
+                if !range.contains(owner) || self.comptime_fn_local_owners.contains(&owner) {
+                    continue;
                 }
+                let ItemKind::Trait(def) = &info.node.expect_item().kind else {
+                    continue;
+                };
+                let trait_decl = declaration(self.package, &self.package_identities, owner);
+                let is_list_pattern_proto = Some(trait_decl) == self.protocols.list_pattern
+                    || Some(trait_decl) == self.protocols.comptime_list_pattern
+                    || Some(trait_decl) == self.protocols.list_pattern_endless;
+                let mut methods = Vec::new();
+                for member in &def.items {
+                    if !matches!(
+                        self.package.item(*member).unwrap().kind,
+                        ItemKind::Associated(_)
+                            | ItemKind::Use(_)
+                            | ItemKind::Mod(_)
+                            | ItemKind::TypeAlias(..)
+                            | ItemKind::Newtype(..)
+                            | ItemKind::Const(..)
+                    ) {
+                        let mut contract =
+                            self.method_contract(*member, owner, Some(&premise_traits))?;
+                        if is_list_pattern_proto
+                            && matches!(
+                                contract.name.as_str(),
+                                "list_pattern_view_rest" | "list_pattern_view_rest_comptime"
+                            )
+                        {
+                            contract.is_optional = true;
+                        }
+                        methods.push(contract);
+                    }
+                }
+                traits.get_mut(&trait_decl).unwrap().methods = methods;
             }
-            traits.get_mut(&trait_decl).unwrap().methods = methods;
         }
         for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
+            if !range.contains(owner) || self.comptime_fn_local_owners.contains(&owner) {
                 continue;
             }
             let item = info.node.expect_item();
@@ -450,39 +477,74 @@ impl Checker<'_, '_> {
                 ));
             }
         }
-        let mut implementations: Vec<n::Implementation> = Vec::new();
+        let upstream_impl_len = if is_suffix {
+            self.checked_implementations.len()
+        } else {
+            0
+        };
+        let upstream_published_local_len = if is_suffix {
+            self.published_local_implementations.len()
+        } else {
+            0
+        };
+        let mut implementations: Vec<n::Implementation> = if is_suffix {
+            self.checked_implementations.to_vec()
+        } else {
+            Vec::new()
+        };
         let mut method_capability_checks = Vec::new();
         let mut method_signature_checks = Vec::new();
         // Declaration guarantees are available when checking implementation
         // binders, but the implementation being checked is never an assumption.
-        let traits = std::sync::Arc::new(CheckedTraits::new(traits, &mut self.required_steps)?);
-        self.checked_traits = traits.clone();
-        let mut index = crate::implementation::Index::for_builtin_packages(
-            self.target,
-            self.protocols
-                .builtin_implementation_packages
-                .iter()
-                .copied(),
-        );
-        for (id, domain) in self.implementation_index.parameter_domains() {
-            index
-                .register_parameter_domain(*id, domain.clone())
-                .map_err(|message| error(Span::default(), message))?;
-        }
-        let mut inherent_index = crate::implementation::InherentIndex::for_builtin_packages(
-            self.target,
-            self.protocols
-                .builtin_implementation_packages
-                .iter()
-                .copied(),
-        );
+        let traits = if added_any_trait {
+            let checked =
+                std::sync::Arc::new(CheckedTraits::new(traits, &mut self.required_steps)?);
+            self.checked_traits = checked.clone();
+            checked
+        } else {
+            self.checked_traits.clone()
+        };
+        let (mut index, mut inherent_index) = if is_suffix {
+            (
+                std::mem::take(&mut self.implementation_index),
+                std::mem::take(&mut self.inherent_index),
+            )
+        } else {
+            let mut idx = crate::implementation::Index::for_builtin_packages(
+                self.target,
+                self.protocols
+                    .builtin_implementation_packages
+                    .iter()
+                    .copied(),
+            );
+            for (id, domain) in self.implementation_index.parameter_domains() {
+                idx.register_parameter_domain(*id, domain.clone())
+                    .map_err(|message| error(Span::default(), message))?;
+            }
+            let inh = crate::implementation::InherentIndex::for_builtin_packages(
+                self.target,
+                self.protocols
+                    .builtin_implementation_packages
+                    .iter()
+                    .copied(),
+            );
+            (idx, inh)
+        };
         // Collect and admit every head before elaborating any implementation
         // member. A head is candidate data, not evidence of a complete trait
         // implementation; keep this index private until all checks succeed.
         let mut headers = Vec::new();
-        let mut relationships = BTreeMap::new();
+        let mut relationships = if is_suffix {
+            self.implementation_relationships.clone()
+        } else {
+            BTreeMap::new()
+        };
         let mut non_verified_relationships = BTreeSet::new();
-        let mut named_implementations: BTreeMap<DeclarationId, NamedImplInfo> = BTreeMap::new();
+        let mut named_implementations: BTreeMap<DeclarationId, NamedImplInfo> = if is_suffix {
+            self.named_implementations.clone()
+        } else {
+            BTreeMap::new()
+        };
         let saved_associated_initializers = self.associated_initializers.clone();
         let outcome = (|| -> Result<
             (
@@ -494,7 +556,7 @@ impl Checker<'_, '_> {
             Error,
         > {
         for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
+            if !range.contains(owner) || self.comptime_fn_local_owners.contains(&owner) {
                 continue;
             }
             let item = info.node.expect_item();
@@ -1647,15 +1709,23 @@ impl Checker<'_, '_> {
         inherent_index
             .check_coherence_skipping(&coherence_context, verified_upstream, Budget::default())
             .map_err(|message| error(Span::default(), message))?;
-        for (id, domain) in self.implementation_index.parameter_domains() {
-            index
-                .register_parameter_domain(*id, domain.clone())
-                .map_err(|message| error(Span::default(), message))?;
-        }
-        for (id, domain) in self.implementation_index.parameter_domains() {
-            inherent_index
-                .register_parameter_domain(*id, domain.clone())
-                .map_err(|message| error(Span::default(), message))?;
+        if is_suffix {
+            for (id, domain) in index.parameter_domains() {
+                inherent_index
+                    .register_parameter_domain(*id, domain.clone())
+                    .map_err(|message| error(Span::default(), message))?;
+            }
+        } else {
+            for (id, domain) in self.implementation_index.parameter_domains() {
+                index
+                    .register_parameter_domain(*id, domain.clone())
+                    .map_err(|message| error(Span::default(), message))?;
+            }
+            for (id, domain) in self.implementation_index.parameter_domains() {
+                inherent_index
+                    .register_parameter_domain(*id, domain.clone())
+                    .map_err(|message| error(Span::default(), message))?;
+            }
         }
         index.set_nominal_layouts(
             self.structs.values_snapshot(),
@@ -1686,9 +1756,11 @@ impl Checker<'_, '_> {
             }
         }
 
-        for implementation in &implementations {
-            if verified_upstream.contains(&implementation.declaration.package)
-                && !non_verified_relationships.contains(&implementation.declaration)
+        for (idx, implementation) in implementations.iter().enumerate() {
+            if (is_suffix && idx < upstream_impl_len
+                && !non_verified_relationships.contains(&implementation.declaration))
+                || (verified_upstream.contains(&implementation.declaration.package)
+                    && !non_verified_relationships.contains(&implementation.declaration))
             {
                 continue;
             }
@@ -1934,6 +2006,17 @@ impl Checker<'_, '_> {
                     if member.ty != p(P::Type) {
                         continue;
                     }
+                    if implementation
+                        .associated
+                        .iter()
+                        .any(|(id, _)| *id == member.declaration)
+                        || implementation
+                            .associated_initializers
+                            .iter()
+                            .any(|(id, _)| *id == member.declaration)
+                    {
+                        continue;
+                    }
                     let Some(AssociatedRecipe {
                         owner,
                         parameters,
@@ -2107,7 +2190,8 @@ impl Checker<'_, '_> {
                 self.implementation_index = index;
                 self.inherent_index = inherent_index;
                 self.named_implementations = named_implementations;
-                let previously_published = self.published_local_implementations.clone();
+                let previously_published =
+                    self.published_local_implementations[upstream_published_local_len..].to_vec();
                 if !previously_published.is_empty() {
                     *self.checked_implementations = implementations;
                     self.implementation_positions = self
@@ -3402,8 +3486,14 @@ impl Checker<'_, '_> {
         }
     }
 
-    pub(super) fn prepare_self_types(&mut self) -> Result<(), Error> {
+    pub(super) fn prepare_self_types_in_range(
+        &mut self,
+        range: world_cache::OwnerRange,
+    ) -> Result<(), Error> {
         for (owner, info) in self.package.owners() {
+            if !range.contains(owner) {
+                continue;
+            }
             let item = info.node.expect_item();
             if let ItemKind::Trait(def) = &item.kind {
                 self.trait_memberships.entry(owner).or_default().push(owner);

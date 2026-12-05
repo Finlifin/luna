@@ -21,6 +21,12 @@ struct Entry {
 #[derive(Clone, Debug)]
 pub struct Refinement(Arc<Entry>);
 
+impl Refinement {
+    pub(crate) fn slot(&self) -> usize {
+        self.0.slot
+    }
+}
+
 impl PartialEq for Refinement {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -124,6 +130,66 @@ impl Refinements {
 
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(crate) fn world_token(&self) -> &Arc<()> {
+        &self.1
+    }
+
+    pub(crate) fn handle(&self, slot: usize) -> Option<Refinement> {
+        self.0.get(slot).map(|entry| entry.requirement.clone())
+    }
+
+    pub(crate) fn raw_entries(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            &DeclarationParameter,
+            &TypePredicate,
+            SourceRange,
+            Option<usize>,
+            Option<&DescribedApplication>,
+        ),
+    > {
+        self.0.iter().map(|entry| {
+            (
+                entry.requirement.0.slot,
+                &entry.requirement.0.binder,
+                &entry.requirement.0.requirement,
+                entry.requirement.0.origin,
+                entry.parent,
+                entry.application.as_ref(),
+            )
+        })
+    }
+
+    pub(crate) fn push_decoded(
+        &mut self,
+        binder: DeclarationParameter,
+        requirement: TypePredicate,
+        origin: SourceRange,
+        parent: Option<usize>,
+        application: Option<DescribedApplication>,
+    ) -> Result<Refinement, &'static str> {
+        let slot = self.0.len();
+        if let Some(p) = parent
+            && p >= slot
+        {
+            return Err("decoded refinement parent out of range");
+        }
+        let handle = Refinement(Arc::new(Entry {
+            slot,
+            binder,
+            requirement,
+            origin,
+        }));
+        Arc::make_mut(&mut self.0).push(Published {
+            requirement: handle.clone(),
+            parent,
+            application,
+        });
+        Ok(handle)
     }
 
     pub(crate) fn contains_refinement(&self, r: &Refinement) -> bool {

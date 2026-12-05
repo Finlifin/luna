@@ -109,6 +109,7 @@ mod trait_inputs;
 mod type_acquisition;
 mod type_data;
 mod type_defaults;
+mod world_cache;
 
 use crate::verification::purity::{copy_scalar, stable_default};
 pub(crate) use cmtt::{expand_bound_quote, expand_materialized_quotes};
@@ -916,6 +917,11 @@ fn elaborate_in_mode(
     {
         let mut resolved_defaults = BTreeMap::new();
         let mut validated_deriver_attrs = BTreeSet::new();
+        let upstream_end = world_cache::compute_upstream_owner_end(
+            package,
+            package_identities,
+            &incremental.upstream_packages,
+        );
         let has_unselected_derive = package.owners().any(|(_, info)| {
             matches!(
                 &info.node.expect_item().kind,
@@ -932,7 +938,44 @@ fn elaborate_in_mode(
                 Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
             )
         });
-        if has_unselected_derive || has_derivation_attrs {
+        let reused_upstream_derivations = if let Some(end) = upstream_end
+            && let Some(world) = incremental
+                .cached_upstream_bodies
+                .as_ref()
+                .and_then(|c| c.declaration_world.as_ref())
+            && world.upstream_owner_end == end
+            && world.upstream_packages == incremental.verified_upstream_packages
+        {
+            let has_downstream_unselected_derive = package.owners().any(|(owner, info)| {
+                owner.def_id.raw() >= end
+                    && matches!(
+                        &info.node.expect_item().kind,
+                        ItemKind::Derive(request) if request.strategy.is_none()
+                    )
+            });
+            let has_downstream_derivation_attrs =
+                package.definition_attributes.iter().any(|attribute| {
+                    let target_owner = match attribute.target {
+                        hir::AttributeTarget::Definition(owner) => owner,
+                        hir::AttributeTarget::Member(id) => id.owner,
+                    };
+                    target_owner.def_id.raw() >= end
+                        && matches!(
+                            package.item(target_owner).map(|item| &item.kind),
+                            Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
+                        )
+                });
+            if !has_downstream_unselected_derive && !has_downstream_derivation_attrs {
+                resolved_defaults = world.derivation_defaults.clone();
+                validated_deriver_attrs = world.validated_deriver_attrs.clone();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !reused_upstream_derivations && (has_unselected_derive || has_derivation_attrs) {
             elaborate_in_mode(
                 package,
                 package_identities,
@@ -958,7 +1001,7 @@ fn elaborate_in_mode(
             &mut expand_fuel,
         )
         .map_err(|failure| derivation::with_context(package, failure))?;
-        return elaborate_in_mode(
+        let mut full_result = elaborate_in_mode(
             &expanded,
             package_identities,
             protocols,
@@ -967,7 +1010,22 @@ fn elaborate_in_mode(
             invocation_steps,
             incremental,
         )
-        .map_err(|failure| derivation::with_context(package, failure));
+        .map_err(|failure| derivation::with_context(package, failure))?;
+        if let Some(end) = upstream_end
+            && let Some(bodies) = full_result.2.as_mut()
+            && let Some(world_arc) = bodies.declaration_world.as_mut()
+        {
+            let world = std::sync::Arc::make_mut(world_arc);
+            world.derivation_defaults = resolved_defaults
+                .into_iter()
+                .filter(|(k, _)| k.def_id.raw() < end)
+                .collect();
+            world.validated_deriver_attrs = validated_deriver_attrs
+                .into_iter()
+                .filter(|k| k.def_id.raw() < end)
+                .collect();
+        }
+        return Ok(full_result);
     }
     let allow_derivation_pending = !matches!(mode, ElaborationMode::Full);
     if let Some((span, feature)) = package.pending_semantics.iter().find(|(_, feature)| {
@@ -1310,25 +1368,28 @@ fn elaborate_in_mode(
     }
 }
 
-fn elaborate_candidate<'a, 'h>(
+struct DeclarationPhaseResult<'h> {
+    functions: Vec<(OwnerId, &'h hir::item::Item<'h>, &'h hir::item::FnSig<'h>)>,
+    prepared_attributes: Vec<attributes::EvaluatedAttribute>,
+    early_return: Option<n::Package>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_declaration_phase<'a, 'h>(
     checker: &mut Checker<'a, 'h>,
     package: &'a hir::Package<'h>,
     package_identities: &BTreeMap<u32, u64>,
     target: Option<nir::target::TargetData>,
     mode: ElaborationMode<'_>,
     incremental: &IncrementalOptions,
-) -> Result<
-    (
-        n::Package,
-        Vec<attributes::EvaluatedAttribute>,
-        Option<CachedUpstreamBodies>,
-        Vec<Warning>,
-    ),
-    Error,
-> {
+    range: world_cache::OwnerRange,
+    skip_upstream_protocol_validations: bool,
+) -> Result<DeclarationPhaseResult<'h>, Error> {
+    let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
+    let is_prefix = matches!(range, world_cache::OwnerRange::Prefix(_));
     // Register all declaration telescopes before interpreting interface arguments.
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test_template)
@@ -1398,13 +1459,13 @@ fn elaborate_candidate<'a, 'h>(
             .collect();
         checker.type_parameters.insert(owner, parameters);
     }
-    checker.prepare_self_types()?;
+    checker.prepare_self_types_in_range(range)?;
     // Collect every signature before bodies: ordinary recursion does not wait
     // for a body result and declaration order does not change lookup.
     // Register generic nominal telescopes before reading any signature or field,
     // so forward references use the same rigid declaration identities.
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         checker.signature_owner = Some(owner);
@@ -1627,22 +1688,21 @@ fn elaborate_candidate<'a, 'h>(
         checker.signature_owner = None;
         checker.context = checker.nominal_context();
         checker.resolve_derivation_defaults(resolved_defaults, validated_deriver_attrs)?;
-        return Ok((
-            n::Package {
+        return Ok(DeclarationPhaseResult {
+            functions: Vec::new(),
+            prepared_attributes: Vec::new(),
+            early_return: Some(n::Package {
                 target,
                 ..Default::default()
-            },
-            Vec::new(),
-            None,
-            Vec::new(),
-        ));
+            }),
+        });
     }
     // Interface selection must not wait for unrelated aliases or ordinary
     // signatures that themselves invoke an interface. Prepare just the world
     // declarations and their method contracts; their nominal/head dependencies
     // are demanded through the existing ensure_* queries.
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if checker.self_types.contains_key(&owner) || checker.self_containers.contains_key(&owner) {
@@ -1659,7 +1719,7 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if matches!(
@@ -1678,7 +1738,8 @@ fn elaborate_candidate<'a, 'h>(
         ElaborationMode::Full => false,
         ElaborationMode::ResolveDerivationDefaults { .. } => unreachable!(),
     };
-    let prepared_attributes = checker.prepare_phase_attributes(inspect_attributes)?;
+    let prepared_attributes =
+        checker.prepare_phase_attributes_in_range(inspect_attributes, range)?;
     if inspect_attributes
         && package
             .pending_semantics
@@ -1688,251 +1749,298 @@ fn elaborate_candidate<'a, 'h>(
         // Registration must observe the original strategy targets before any
         // strategy is selected. This inspection path publishes no executable
         // package or evidence that generated implementations are valid.
-        return Ok((
-            n::Package {
+        return Ok(DeclarationPhaseResult {
+            functions: Vec::new(),
+            prepared_attributes,
+            early_return: Some(n::Package {
                 target,
                 ..Default::default()
-            },
-            prepared_attributes,
-            None,
-            Vec::new(),
-        ));
+            }),
+        });
     }
-    *checker.checked_implementations =
-        checker.check_interfaces(&incremental.verified_upstream_packages)?;
-    checker.implementation_positions = checker
-        .checked_implementations
-        .iter()
-        .enumerate()
-        .map(|(index, implementation)| (implementation.declaration, index))
-        .collect();
-    for (&member, &parent) in &checker.self_containers {
-        let inherited = checker.requirements[&parent].clone();
-        checker
-            .requirements
-            .entry(member)
-            .or_default()
-            .extend(inherited);
-        let inherited = checker
-            .capabilities
-            .get(&parent)
-            .cloned()
-            .unwrap_or_default();
-        let capabilities = checker.capabilities.entry(member).or_default();
-        for capability in inherited {
-            if !capabilities.contains(&capability) {
-                capabilities.push(capability);
+    let need_interfaces = !is_suffix
+        || package.owners().any(|(owner, info)| {
+            range.contains(owner)
+                && !checker.comptime_fn_local_owners.contains(&owner)
+                && match &info.node.expect_item().kind {
+                    ItemKind::Trait(_)
+                    | ItemKind::Impl(_)
+                    | ItemKind::Associated(_)
+                    | ItemKind::FnDeclaration(_)
+                    | ItemKind::Deriver(_)
+                    | ItemKind::Derive(_) => true,
+                    ItemKind::Struct(def) => !def.nested_items.is_empty(),
+                    ItemKind::Enum(def) => !def.nested_items.is_empty(),
+                    _ => false,
+                }
+        });
+    if need_interfaces {
+        *checker.checked_implementations =
+            checker.check_interfaces_in_range(&incremental.verified_upstream_packages, range)?;
+        checker.implementation_positions = checker
+            .checked_implementations
+            .iter()
+            .enumerate()
+            .map(|(index, implementation)| (implementation.declaration, index))
+            .collect();
+        for (&member, &parent) in &checker.self_containers {
+            if !range.contains(member) {
+                continue;
+            }
+            let inherited = checker.requirements[&parent].clone();
+            checker
+                .requirements
+                .entry(member)
+                .or_default()
+                .extend(inherited);
+            let inherited = checker
+                .capabilities
+                .get(&parent)
+                .cloned()
+                .unwrap_or_default();
+            let capabilities = checker.capabilities.entry(member).or_default();
+            for capability in inherited {
+                if !capabilities.contains(&capability) {
+                    capabilities.push(capability);
+                }
             }
         }
-    }
-    for interface in checker.checked_traits.iter() {
-        for method in &interface.methods {
-            if let Some(member) = checker.source_declarations.owner(method.declaration) {
-                checker
-                    .requirements
-                    .entry(member)
-                    .or_default()
-                    .extend(interface.requirements.clone());
+        for interface in checker.checked_traits.iter() {
+            if let Some(tr_owner) = checker.source_declarations.owner(interface.declaration)
+                && !range.contains(tr_owner)
+            {
+                continue;
+            }
+            for method in &interface.methods {
+                if let Some(member) = checker.source_declarations.owner(method.declaration) {
+                    checker
+                        .requirements
+                        .entry(member)
+                        .or_default()
+                        .extend(interface.requirements.clone());
+                }
             }
         }
+        checker.member_sources = required::MemberSources::capture(checker)?;
+        checker.interfaces_ready = true;
     }
-    if let Some(id) = checker.protocols.splice {
-        let span = checker
-            .source_declarations
-            .item(id)
-            .map(|item| item.span)
-            .unwrap_or(rustc_span::DUMMY_SP);
-        crate::splice::protocol(&checker.checked_traits, id)
-            .map_err(|reason| error(span, reason))?;
-    }
-    checker.member_sources = required::MemberSources::capture(checker)?;
-    checker.interfaces_ready = true;
-    for operator in crate::arithmetic::Operator::ALL {
-        if let Some(id) = checker.protocols.arithmetic[operator as usize] {
-            crate::arithmetic::protocol(&checker.checked_traits, id, operator)
+    if !skip_upstream_protocol_validations {
+        if let Some(id) = checker.protocols.splice {
+            let span = checker
+                .source_declarations
+                .item(id)
+                .map(|item| item.span)
+                .unwrap_or(rustc_span::DUMMY_SP);
+            crate::splice::protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(span, reason))?;
+        }
+        for operator in crate::arithmetic::Operator::ALL {
+            if let Some(id) = checker.protocols.arithmetic[operator as usize] {
+                crate::arithmetic::protocol(&checker.checked_traits, id, operator)
+                    .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+            }
+            if let Some(id) = checker.protocols.comptime_arithmetic[operator as usize] {
+                crate::arithmetic::comptime_protocol(&checker.checked_traits, id, operator)
+                    .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+            }
+        }
+        for operator in crate::arithmetic::CompoundOperator::ALL {
+            if let Some(id) = checker.protocols.compound_arithmetic[operator as usize] {
+                crate::arithmetic::compound_protocol(&checker.checked_traits, id, operator, false)
+                    .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+            }
+            if let Some(id) = checker.protocols.comptime_compound_arithmetic[operator as usize] {
+                crate::arithmetic::compound_protocol(&checker.checked_traits, id, operator, true)
+                    .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+            }
+        }
+        if let Some(id) = checker.protocols.index {
+            crate::indexing::protocol(&checker.checked_traits, id)
                 .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
         }
-        if let Some(id) = checker.protocols.comptime_arithmetic[operator as usize] {
-            crate::arithmetic::comptime_protocol(&checker.checked_traits, id, operator)
+        if let Some(id) = checker.protocols.index_mut {
+            crate::indexing::index_mut_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.index,
+            )
+            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.space_apply {
+            crate::indexing::space_apply_protocol(&checker.checked_traits, id)
                 .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
         }
-    }
-    for operator in crate::arithmetic::CompoundOperator::ALL {
-        if let Some(id) = checker.protocols.compound_arithmetic[operator as usize] {
-            crate::arithmetic::compound_protocol(&checker.checked_traits, id, operator, false)
+        if let Some(id) = checker.protocols.comptime_index {
+            crate::indexing::comptime_protocol(&checker.checked_traits, id)
                 .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
         }
-        if let Some(id) = checker.protocols.comptime_compound_arithmetic[operator as usize] {
-            crate::arithmetic::compound_protocol(&checker.checked_traits, id, operator, true)
+        if let Some(id) = checker.protocols.list_pattern {
+            crate::list_patterns::protocol(&checker.checked_traits, id)
                 .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
         }
-    }
-    if let Some(id) = checker.protocols.index {
-        crate::indexing::protocol(&checker.checked_traits, id)
-            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.index_mut {
-        crate::indexing::index_mut_protocol(&checker.checked_traits, id, checker.protocols.index)
-            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.space_apply {
-        crate::indexing::space_apply_protocol(&checker.checked_traits, id)
-            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.comptime_index {
-        crate::indexing::comptime_protocol(&checker.checked_traits, id)
-            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.list_pattern {
-        crate::list_patterns::protocol(&checker.checked_traits, id)
-            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.comptime_list_pattern {
-        let contract = crate::list_patterns::protocol(&checker.checked_traits, id)
-            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-        if !contract.comptime {
-            return Err(error(
-                rustc_span::DUMMY_SP,
-                "comptime list pattern protocol requires comptime methods",
-            ));
+        if let Some(id) = checker.protocols.comptime_list_pattern {
+            let contract = crate::list_patterns::protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+            if !contract.comptime {
+                return Err(error(
+                    rustc_span::DUMMY_SP,
+                    "comptime list pattern protocol requires comptime methods",
+                ));
+            }
         }
-    }
-    if let Some(id) = checker.protocols.stable_list_pattern {
-        crate::list_patterns::stable_protocol(
-            &checker.checked_traits,
-            id,
-            checker.protocols.list_pattern,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.list_pattern_endless {
-        crate::list_patterns::endless_protocol(&checker.checked_traits, id)
+        if let Some(id) = checker.protocols.stable_list_pattern {
+            crate::list_patterns::stable_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.list_pattern,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.stable_list_pattern_endless {
-        crate::list_patterns::stable_endless_protocol(
-            &checker.checked_traits,
-            id,
-            checker.protocols.list_pattern_endless,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.range_end {
-        let span = checker
-            .source_declarations
-            .item(id)
-            .map(|item| item.span)
-            .unwrap_or(rustc_span::DUMMY_SP);
-        checker.ensure_nominal_type(
-            &Term::Nominal {
-                declaration: id,
-                arguments: vec![],
-            },
-            span,
-        )?;
-        crate::range_patterns::validate_range_end(&checker.enums, id)
-            .map_err(|reason| error(span, reason))?;
-    }
-    if let Some(id) = checker.protocols.range_pattern {
-        crate::range_patterns::protocol(&checker.checked_traits, id, checker.protocols.range_end)
+        }
+        if let Some(id) = checker.protocols.list_pattern_endless {
+            crate::list_patterns::endless_protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.stable_list_pattern_endless {
+            crate::list_patterns::stable_endless_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.list_pattern_endless,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.stable_range_pattern {
-        crate::range_patterns::stable_protocol(
-            &checker.checked_traits,
-            id,
-            checker.protocols.range_pattern,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.concat_pattern {
-        crate::concat_patterns::protocol(&checker.checked_traits, id)
+        }
+        if let Some(id) = checker.protocols.range_end {
+            let span = checker
+                .source_declarations
+                .item(id)
+                .map(|item| item.span)
+                .unwrap_or(rustc_span::DUMMY_SP);
+            checker.ensure_nominal_type(
+                &Term::Nominal {
+                    declaration: id,
+                    arguments: vec![],
+                },
+                span,
+            )?;
+            crate::range_patterns::validate_range_end(&checker.enums, id)
+                .map_err(|reason| error(span, reason))?;
+        }
+        if let Some(id) = checker.protocols.range_pattern {
+            crate::range_patterns::protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.range_end,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.stable_concat_pattern {
-        crate::concat_patterns::stable_protocol(
-            &checker.checked_traits,
-            id,
-            checker.protocols.concat_pattern,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.map_pattern {
-        crate::record_patterns::map_protocol(&checker.checked_traits, id)
+        }
+        if let Some(id) = checker.protocols.stable_range_pattern {
+            crate::range_patterns::stable_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.range_pattern,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.stable_map_pattern {
-        crate::record_patterns::stable_map_protocol(
-            &checker.checked_traits,
-            id,
-            checker.protocols.map_pattern,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.struct_pattern {
-        crate::record_patterns::struct_protocol(&checker.checked_traits, id)
+        }
+        if let Some(id) = checker.protocols.concat_pattern {
+            crate::concat_patterns::protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.stable_concat_pattern {
+            crate::concat_patterns::stable_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.concat_pattern,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.stable_struct_pattern {
-        crate::record_patterns::stable_struct_protocol(
-            &checker.checked_traits,
-            id,
-            checker.protocols.struct_pattern,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.type_pattern {
-        crate::type_patterns::protocol(&checker.checked_traits, id)
+        }
+        if let Some(id) = checker.protocols.map_pattern {
+            crate::record_patterns::map_protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.stable_map_pattern {
+            crate::record_patterns::stable_map_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.map_pattern,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.literal_into {
-        crate::literal_conversion::protocol(&checker.checked_traits, id)
+        }
+        if let Some(id) = checker.protocols.struct_pattern {
+            crate::record_patterns::struct_protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.stable_struct_pattern {
+            crate::record_patterns::stable_struct_protocol(
+                &checker.checked_traits,
+                id,
+                checker.protocols.struct_pattern,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.implies {
-        crate::arithmetic::binary_operator_protocol(&checker.checked_traits, id, "implies", false)
+        }
+        if let Some(id) = checker.protocols.type_pattern {
+            crate::type_patterns::protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.literal_into {
+            crate::literal_conversion::protocol(&checker.checked_traits, id)
+                .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.implies {
+            crate::arithmetic::binary_operator_protocol(
+                &checker.checked_traits,
+                id,
+                "implies",
+                false,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.comptime_implies {
-        crate::arithmetic::binary_operator_protocol(&checker.checked_traits, id, "implies", true)
+        }
+        if let Some(id) = checker.protocols.comptime_implies {
+            crate::arithmetic::binary_operator_protocol(
+                &checker.checked_traits,
+                id,
+                "implies",
+                true,
+            )
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.iterator {
-        checker.validate_iterator_protocol(id)?;
-    }
-    if let Some(id) = checker.protocols.into_iterator {
-        checker.validate_into_iterator_protocol(id)?;
-    }
-    if let Some(id) = checker.protocols.variadic_collector {
-        crate::variadic_collectors::protocol(
-            &checker.checked_traits,
-            id,
-            crate::variadic_collectors::CollectorKind::Positional,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.try_variadic_collector {
-        crate::variadic_collectors::protocol(
-            &checker.checked_traits,
-            id,
-            crate::variadic_collectors::CollectorKind::TryPositional,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
-    }
-    if let Some(id) = checker.protocols.extended_variadic_collector {
-        crate::variadic_collectors::protocol(
-            &checker.checked_traits,
-            id,
-            crate::variadic_collectors::CollectorKind::Extended,
-        )
-        .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.iterator {
+            checker.validate_iterator_protocol(id)?;
+        }
+        if let Some(id) = checker.protocols.into_iterator {
+            checker.validate_into_iterator_protocol(id)?;
+        }
+        if let Some(id) = checker.protocols.variadic_collector {
+            crate::variadic_collectors::protocol(
+                &checker.checked_traits,
+                id,
+                crate::variadic_collectors::CollectorKind::Positional,
+            )
+            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.try_variadic_collector {
+            crate::variadic_collectors::protocol(
+                &checker.checked_traits,
+                id,
+                crate::variadic_collectors::CollectorKind::TryPositional,
+            )
+            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
+        if let Some(id) = checker.protocols.extended_variadic_collector {
+            crate::variadic_collectors::protocol(
+                &checker.checked_traits,
+                id,
+                crate::variadic_collectors::CollectorKind::Extended,
+            )
+            .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
+        }
     }
     checker.finish_signature_refinements()?;
     checker.associated_signature_values.clear();
-    checker.complete_associated_values()?;
+    if need_interfaces {
+        checker.complete_associated_values_in_range(range)?;
+    }
     checker.finish_pending_const_addresses()?;
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if matches!(
@@ -1946,10 +2054,12 @@ fn elaborate_candidate<'a, 'h>(
             checker.check_type_defaults(owner)?;
         }
     }
-    let implementations = checker.checked_implementations.clone();
     let mut functions = Vec::new();
+    let mut phase_added_structs = false;
+    let mut phase_added_enums = false;
+    let mut phase_added_nominals_or_nf = false;
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         let item = info.node.expect_item();
@@ -1994,6 +2104,9 @@ fn elaborate_candidate<'a, 'h>(
                         "runtime pure declaration outside a trait requires an external behavior contract",
                     ));
                 }
+                if sig.modifiers.is_normal_form_head {
+                    phase_added_nominals_or_nf = true;
+                }
                 checker.ensure_signature(owner, item.span)?;
                 checker.check_type_defaults(owner)?;
                 if matches!(item.kind, ItemKind::Fn(..) | ItemKind::Case(..)) {
@@ -2005,8 +2118,19 @@ fn elaborate_candidate<'a, 'h>(
                 checker.check_type_defaults(owner)?;
             }
             ItemKind::EffectGroup(_) => checker.check_type_defaults(owner)?,
-            ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Newtype(..) => {
-                checker.ensure_nominal(owner, item.span)?
+            ItemKind::Struct(_) => {
+                phase_added_structs = true;
+                phase_added_nominals_or_nf = true;
+                checker.ensure_nominal(owner, item.span)?;
+            }
+            ItemKind::Enum(_) => {
+                phase_added_enums = true;
+                phase_added_nominals_or_nf = true;
+                checker.ensure_nominal(owner, item.span)?;
+            }
+            ItemKind::Newtype(..) => {
+                phase_added_nominals_or_nf = true;
+                checker.ensure_nominal(owner, item.span)?;
             }
             ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Trait(_) | ItemKind::Impl(_) => {}
             ItemKind::TypeAlias(value, ..) => {
@@ -2042,6 +2166,32 @@ fn elaborate_candidate<'a, 'h>(
             }
         }
     }
+    if is_suffix && phase_added_nominals_or_nf {
+        checker.implementation_index.set_nominal_layouts(
+            checker.structs.values_snapshot(),
+            checker.enums.values_snapshot(),
+            checker.newtypes.values_snapshot(),
+        );
+        checker.inherent_index.set_nominal_layouts(
+            checker.structs.values_snapshot(),
+            checker.enums.values_snapshot(),
+            checker.newtypes.values_snapshot(),
+        );
+        let normal_forms = checker.normal_form_metadata();
+        let normal_form_results = checker.normal_form_results();
+        checker
+            .implementation_index
+            .set_normal_form_metadata(normal_forms.clone());
+        checker
+            .implementation_index
+            .set_normal_form_results(normal_form_results.clone());
+        checker
+            .inherent_index
+            .set_normal_form_metadata(normal_forms);
+        checker
+            .inherent_index
+            .set_normal_form_results(normal_form_results);
+    }
     checker.prepare_staged_forwarders(functions.iter().map(|(owner, _, _)| *owner))?;
     // Finish contracts not already requested by required comptime computations.
     // Formation obligations are delayed, not assumed: declarations may refer
@@ -2050,7 +2200,7 @@ fn elaborate_candidate<'a, 'h>(
     checker.signature_owner = None;
     checker.checking_contract = true;
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         checker.signature_owner = Some(owner);
@@ -2109,34 +2259,42 @@ fn elaborate_candidate<'a, 'h>(
     checker.checking_contract = false;
     checker.signature_owner = None;
     checker.context = checker.nominal_context();
-    checker.check_struct_cycles()?;
-    checker.validate_bit_packed_structs()?;
-    for ((id, _), _) in checker.protocols.host_bindings().chain(
-        checker
-            .protocols
-            .comptime_intrinsics
-            .iter()
-            .map(|(tag, op)| (tag, *op)),
-    ) {
-        if let Some(family) = checker.enums.get(id)
-            && !family.is_intrinsic
-        {
-            let span = checker
-                .source_declarations
-                .owner(*id)
-                .and_then(|owner| package.item(owner))
-                .map(|item| item.span)
-                .unwrap_or_default();
-            return Err(error(span, "host intrinsic enum requires intrinsic_enum"));
+    if !is_suffix || phase_added_nominals_or_nf {
+        checker.check_struct_cycles(range)?;
+    }
+    if !is_suffix || phase_added_structs {
+        checker.validate_bit_packed_structs_in_range(range)?;
+    }
+    if !is_suffix || phase_added_enums {
+        for ((id, _), _) in checker.protocols.host_bindings().chain(
+            checker
+                .protocols
+                .comptime_intrinsics
+                .iter()
+                .map(|(tag, op)| (tag, *op)),
+        ) {
+            if let Some(family) = checker.enums.get(id)
+                && !family.is_intrinsic
+            {
+                let span = checker
+                    .source_declarations
+                    .owner(*id)
+                    .and_then(|owner| package.item(owner))
+                    .map(|item| item.span)
+                    .unwrap_or_default();
+                return Err(error(span, "host intrinsic enum requires intrinsic_enum"));
+            }
         }
     }
     // Resolve formation only after the complete concrete implementation world
     // exists. Contract operands may use binder capabilities, not their own
     // unproved requires predicates.
-    for (scope, assume_requirements, target, arguments, span) in checker
-        .pending_type_uses
-        .take()
-        .unwrap()
+    let drained_pending = if is_prefix {
+        std::mem::take(checker.pending_type_uses.as_mut().unwrap())
+    } else {
+        checker.pending_type_uses.take().unwrap()
+    };
+    for (scope, assume_requirements, target, arguments, span) in drained_pending
         .into_iter()
         .chain(std::mem::take(&mut checker.signature_type_uses))
     {
@@ -2168,33 +2326,40 @@ fn elaborate_candidate<'a, 'h>(
     }
     // Early required invocations can see provisional layouts. Only now have
     // source contracts, including the formation of their operands, settled.
-    use nir::normal_forms::NominalValueDeclaration as Nominal;
-    for def in checker
-        .structs
-        .values()
-        .map(Nominal::Struct)
-        .chain(checker.enums.values().map(Nominal::Enum))
-        .chain(checker.newtypes.values().map(Nominal::Newtype))
-    {
-        checker.required_steps = checker.required_steps.checked_sub(1).ok_or_else(|| {
-            error(
-                Span::default(),
-                "nominal formation catalog budget exhausted",
-            )
-        })?;
-        let (_, id) = def.identity();
-        if let Some(owner) = checker.source_declarations.owner(id)
-            // A member or block-local declaration can require an enclosing
-            // instance. Its own telescope alone cannot establish global formation.
-            && !checker.self_containers.contains_key(&owner)
-            && !checker.package.lexical_parents.contains_key(&owner)
-            && checker.requirements.contains_key(&owner)
-            && checker
-                .program_requirements
-                .get(&owner)
-                .is_none_or(Vec::is_empty)
+    if !is_suffix || phase_added_nominals_or_nf {
+        use nir::normal_forms::NominalValueDeclaration as Nominal;
+        for def in checker
+            .structs
+            .values()
+            .map(Nominal::Struct)
+            .chain(checker.enums.values().map(Nominal::Enum))
+            .chain(checker.newtypes.values().map(Nominal::Newtype))
         {
-            checker.declared_theory.admit_checked_nominal(def);
+            let (_, id) = def.identity();
+            if let Some(owner) = checker.source_declarations.owner(id) {
+                if !range.contains(owner) {
+                    continue;
+                }
+                checker.required_steps =
+                    checker.required_steps.checked_sub(1).ok_or_else(|| {
+                        error(
+                            Span::default(),
+                            "nominal formation catalog budget exhausted",
+                        )
+                    })?;
+                // A member or block-local declaration can require an enclosing
+                // instance. Its own telescope alone cannot establish global formation.
+                if !checker.self_containers.contains_key(&owner)
+                    && !checker.package.lexical_parents.contains_key(&owner)
+                    && checker.requirements.contains_key(&owner)
+                    && checker
+                        .program_requirements
+                        .get(&owner)
+                        .is_none_or(Vec::is_empty)
+                {
+                    checker.declared_theory.admit_checked_nominal(def);
+                }
+            }
         }
     }
     checker.context = checker.nominal_context();
@@ -2202,7 +2367,7 @@ fn elaborate_candidate<'a, 'h>(
     // Definition-scope default checking precedes body checking. Only earlier
     // parameters are available; no caller-local lookup or evaluation occurs.
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if matches!(&info.node.expect_item().kind, ItemKind::Fn(sig, _) if sig.modifiers.is_test_template)
@@ -2222,7 +2387,7 @@ fn elaborate_candidate<'a, 'h>(
         checker.ensure_defaults(owner, info.node.expect_item().span)?;
     }
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if let ItemKind::Struct(def) = &info.node.expect_item().kind {
@@ -2234,7 +2399,7 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
     for (owner, info) in package.owners() {
-        if checker.comptime_fn_local_owners.contains(&owner) {
+        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
         }
         if let ItemKind::Enum(def) = &info.node.expect_item().kind {
@@ -2250,6 +2415,132 @@ fn elaborate_candidate<'a, 'h>(
             }
         }
     }
+    Ok(DeclarationPhaseResult {
+        functions,
+        prepared_attributes,
+        early_return: None,
+    })
+}
+
+fn elaborate_candidate<'a, 'h>(
+    checker: &mut Checker<'a, 'h>,
+    package: &'a hir::Package<'h>,
+    package_identities: &BTreeMap<u32, u64>,
+    target: Option<nir::target::TargetData>,
+    mode: ElaborationMode<'_>,
+    incremental: &IncrementalOptions,
+) -> Result<
+    (
+        n::Package,
+        Vec<attributes::EvaluatedAttribute>,
+        Option<CachedUpstreamBodies>,
+        Vec<Warning>,
+    ),
+    Error,
+> {
+    let inspect_attributes = matches!(mode, ElaborationMode::InspectAttributes);
+    let upstream_owner_end = if matches!(mode, ElaborationMode::Full) {
+        world_cache::compute_upstream_owner_end(
+            package,
+            package_identities,
+            &incremental.upstream_packages,
+        )
+    } else {
+        None
+    };
+
+    let mut recorded_world: Option<std::sync::Arc<world_cache::UpstreamDeclarationWorld>> = None;
+    let (functions, prepared_attributes) = if let Some(end) = upstream_owner_end {
+        // Anchor synthetic Phase A/B definition identities at a deterministic
+        // high watermark strictly above all source definitions so downstream
+        // item additions never shift upstream synthetic binder identities.
+        const STRATIFIED_DEF_ID_BASE: u32 = 0x4000_0000;
+        if checker.definition_identities.next() < STRATIFIED_DEF_ID_BASE {
+            checker.definition_identities = STRATIFIED_DEF_ID_BASE.into();
+        }
+        let hydrated_world = incremental
+            .cached_upstream_bodies
+            .as_ref()
+            .and_then(|c| c.declaration_world.as_ref())
+            .filter(|w| w.matches(checker, end, &incremental.verified_upstream_packages));
+
+        let upstream_functions = if let Some(world) = hydrated_world {
+            world.hydrate(checker)?;
+            let mut up_fns = Vec::with_capacity(world.upstream_function_owners.len());
+            for &owner in &world.upstream_function_owners {
+                let item = package
+                    .item(owner)
+                    .ok_or_else(|| error(Span::default(), "hydrated function owner missing"))?;
+                let sig = match &item.kind {
+                    ItemKind::Fn(sig, _) | ItemKind::Case(sig, _) => sig,
+                    _ => {
+                        return Err(error(
+                            item.span,
+                            "hydrated function owner is not a function item",
+                        ));
+                    }
+                };
+                up_fns.push((owner, item, sig));
+            }
+            up_fns
+        } else {
+            let before_phase_a_def_id = checker.definition_identities.next();
+            let phase_a = elaborate_declaration_phase(
+                checker,
+                package,
+                package_identities,
+                target.clone(),
+                ElaborationMode::Full,
+                incremental,
+                world_cache::OwnerRange::Prefix(end),
+                false,
+            )?;
+            if !incremental.record_upstream_packages.is_empty()
+                && incremental.record_upstream_packages == incremental.upstream_packages
+            {
+                let up_fn_owners = phase_a.functions.iter().map(|(o, _, _)| *o).collect();
+                recorded_world = world_cache::UpstreamDeclarationWorld::capture(
+                    checker,
+                    end,
+                    incremental.upstream_packages.clone(),
+                    up_fn_owners,
+                    before_phase_a_def_id,
+                )
+                .map(std::sync::Arc::new);
+            }
+            phase_a.functions
+        };
+
+        let phase_b = elaborate_declaration_phase(
+            checker,
+            package,
+            package_identities,
+            target.clone(),
+            ElaborationMode::Full,
+            incremental,
+            world_cache::OwnerRange::Suffix(end),
+            true,
+        )?;
+        let mut all_functions = upstream_functions;
+        all_functions.extend(phase_b.functions);
+        (all_functions, phase_b.prepared_attributes)
+    } else {
+        let phase_all = elaborate_declaration_phase(
+            checker,
+            package,
+            package_identities,
+            target.clone(),
+            mode,
+            incremental,
+            world_cache::OwnerRange::All,
+            false,
+        )?;
+        if let Some(early_pkg) = phase_all.early_return {
+            return Ok((early_pkg, phase_all.prepared_attributes, None, Vec::new()));
+        }
+        (phase_all.functions, phase_all.prepared_attributes)
+    };
+    let implementations = checker.checked_implementations.clone();
     let mut output = n::Package::default();
     output.target = target;
     output.builtin_implementation_packages =
@@ -2607,6 +2898,7 @@ fn elaborate_candidate<'a, 'h>(
         let mut bodies = recorder.bodies;
         bodies.item_hashes = incremental::compute_package_item_hashes(package, package_identities);
         bodies.tracked_build_keys = checker.tracked_build_keys.clone();
+        bodies.declaration_world = recorded_world;
         bodies
     });
     let attributes = prepared_attributes;
@@ -7500,7 +7792,7 @@ impl Checker<'_, '_> {
         })
     }
 
-    fn check_struct_cycles(&self) -> Result<(), Error> {
+    fn check_struct_cycles(&self, range: world_cache::OwnerRange) -> Result<(), Error> {
         let tuple = self.bound_tuple_metadata();
         let mut representations = crate::representations::Checker::new(
             tuple.as_ref(),
@@ -7510,7 +7802,7 @@ impl Checker<'_, '_> {
         );
         let mut fuel = 100_000;
         for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
+            if !range.contains(owner) || self.comptime_fn_local_owners.contains(&owner) {
                 continue;
             }
             if matches!(

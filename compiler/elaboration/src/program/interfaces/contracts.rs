@@ -18,7 +18,7 @@ pub(in crate::program) struct CheckedTraits {
 }
 
 impl CheckedTraits {
-    pub(super) fn new(
+    pub(in crate::program) fn new(
         contracts: BTreeMap<DeclarationId, n::Trait>,
         fuel: &mut u64,
     ) -> Result<Self, Error> {

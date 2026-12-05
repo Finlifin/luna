@@ -2633,6 +2633,11 @@ fn compile_packages_core(
         && !any_upstream_used_macros
         && downstream_identities.is_disjoint(&protocols.builtin_implementation_packages)
         && all_resolved_protocols_in(&protocols, &upstream_identities);
+    let stratified_upstream_packages = if reordered_packages && upstream_verification_eligible {
+        upstream_identities.clone()
+    } else {
+        BTreeSet::new()
+    };
 
     let check_only_reachable_upstream = check_primary_identity.is_some()
         && !has_expansion
@@ -2784,6 +2789,7 @@ fn compile_packages_core(
             target,
             &elaboration::program::IncrementalOptions {
                 verified_upstream_packages,
+                upstream_packages: stratified_upstream_packages,
                 cached_upstream_bodies,
                 record_upstream_packages,
                 jobs: Some(jobs),

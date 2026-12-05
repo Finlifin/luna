@@ -81,6 +81,28 @@ impl ObservedAssociatedTypes {
         self.0.values().map(Vec::len).sum()
     }
 
+    pub fn raw_entries(
+        &self,
+    ) -> impl Iterator<Item = (&Term, &ObservedAssociatedType, Option<SourceRange>)> {
+        self.0.iter().flat_map(|(term, deliveries)| {
+            deliveries
+                .iter()
+                .map(move |delivery| (term, delivery.fact.as_ref(), delivery.conflict))
+        })
+    }
+
+    pub fn insert_decoded(
+        &mut self,
+        projection: Term,
+        fact: ObservedAssociatedType,
+        conflict: Option<SourceRange>,
+    ) {
+        self.0.entry(projection).or_default().push(Delivery {
+            fact: Arc::new(fact),
+            conflict,
+        });
+    }
+
     /// Stage only the affected buckets. No delivery becomes visible if
     /// retaining the last result in a traversal runs out of fuel.
     pub fn publish(

@@ -185,6 +185,9 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
                 }
             }
         }
+        if !upstream_pkgs.is_empty() {
+            package.upstream_owner_end = Some(package.num_defs() as u32);
+        }
 
         crate::lower_to_hir(
             input.ast(),

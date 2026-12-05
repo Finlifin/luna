@@ -7,6 +7,7 @@
 //! [`CodecError::Unserializable`] so callers can skip individual entries cleanly
 //! without corrupting or weakening the surrounding cache.
 
+mod decls;
 mod expr;
 mod match_plan;
 mod term;
@@ -64,6 +65,7 @@ pub struct Encoder {
     depth: usize,
     watched_decl_local_range: Option<(u32, u32)>,
     watched_decl_local_hit: bool,
+    pub(crate) refinement_world: Option<crate::refinements::Refinements>,
 }
 
 impl Encoder {
@@ -77,7 +79,12 @@ impl Encoder {
             depth: 0,
             watched_decl_local_range: None,
             watched_decl_local_hit: false,
+            refinement_world: None,
         }
+    }
+
+    pub fn set_refinements(&mut self, refinements: Option<crate::refinements::Refinements>) {
+        self.refinement_world = refinements;
     }
 
     pub fn set_watched_declaration_local_range(&mut self, start: u32, end: u32) {
@@ -100,6 +107,7 @@ impl Encoder {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.depth = 0;
+        self.refinement_world = None;
     }
 
     pub(crate) fn with_depth<T>(
@@ -378,6 +386,7 @@ pub struct Decoder<'a> {
     data: &'a [u8],
     offset: usize,
     depth: usize,
+    pub(crate) refinements: Option<crate::refinements::Refinements>,
 }
 
 impl<'a> Decoder<'a> {
@@ -386,7 +395,12 @@ impl<'a> Decoder<'a> {
             data,
             offset: 0,
             depth: 0,
+            refinements: None,
         }
+    }
+
+    pub fn set_refinements(&mut self, refinements: Option<crate::refinements::Refinements>) {
+        self.refinements = refinements;
     }
 
     pub fn position(&self) -> usize {

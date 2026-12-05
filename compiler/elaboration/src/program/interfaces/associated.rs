@@ -759,7 +759,10 @@ impl Checker<'_, '_> {
         Ok(slot)
     }
 
-    pub(in crate::program) fn complete_associated_values(&mut self) -> Result<(), Error> {
+    pub(in crate::program) fn complete_associated_values_in_range(
+        &mut self,
+        range: world_cache::OwnerRange,
+    ) -> Result<(), Error> {
         // Admission already checked every member's existence and declared type.
         // Value dependencies can now query the coherent implementation world.
         // Selected Type templates supply the immutable world used while
@@ -774,7 +777,12 @@ impl Checker<'_, '_> {
             .filter(|member| member.ty == p(P::Type))
             .map(|member| member.declaration)
             .collect();
-        let mut pending: Vec<_> = self.associated_initializers.keys().copied().collect();
+        let mut pending: Vec<_> = self
+            .associated_initializers
+            .iter()
+            .filter(|(_, recipe)| range.contains(recipe.owner))
+            .map(|(&key, _)| key)
+            .collect();
         pending.sort_by_key(|(_, member)| !type_members.contains(member));
         for (implementation, member) in pending {
             let owner = self.associated_initializers[&(implementation, member)].owner;
@@ -784,7 +792,14 @@ impl Checker<'_, '_> {
                 self.package.item(owner).unwrap().span,
             )?;
         }
-        self.check_complementary_associated()?;
+        if !matches!(range, world_cache::OwnerRange::Suffix(_))
+            || self
+                .complementary_associated
+                .iter()
+                .any(|(_, recipe)| range.contains(recipe.owner))
+        {
+            self.check_complementary_associated()?;
+        }
         let members: Vec<_> = self
             .checked_traits
             .iter()
@@ -796,6 +811,9 @@ impl Checker<'_, '_> {
             .collect();
         for (interface, member) in members {
             let owner = self.associated_owner(member).unwrap();
+            if !range.contains(owner) {
+                continue;
+            }
             let mut contract = self.associated_contract(owner, false)?;
             if self.associated_has_initializer(member) {
                 let template = self.associated_default_template(owner, &contract.ty)?;
