@@ -64,7 +64,7 @@ impl BoundRequirement<'_> {
 
 /// The registry owns the base edge. A literal handle never owns earlier
 /// registry entries, even when a field refers to another refined application.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Published {
     requirement: Refinement,
     parent: Option<usize>,
@@ -114,7 +114,7 @@ impl<'a> Subject<'a> {
 
 /// Immutable snapshots share the published prefix. An independent compilation
 /// or a sibling snapshot cannot claim a requirement by reproducing its index.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Refinements(Arc<Vec<Published>>, Arc<()>);
 
 impl Refinements {

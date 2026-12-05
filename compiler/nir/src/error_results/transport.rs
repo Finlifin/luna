@@ -2,7 +2,7 @@
 //! whole owner; it is not a source-language destructuring operation.
 use super::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RepresentationTransport {
     Identity,
     Error {

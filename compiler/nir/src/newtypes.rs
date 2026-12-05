@@ -4,7 +4,7 @@ use crate::program::{TraitRequirement, TypePredicate};
 use crate::{DeclarationId, Sort, Term, TypeError};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Newtype {
     pub declaration: DeclarationId,
     pub name: String,

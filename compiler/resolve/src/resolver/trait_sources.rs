@@ -3,8 +3,9 @@ use super::*;
 use crate::{
     binding::BindingKind, deferred::NameResolutionPlan, ids::AstNodeRef, scope::ScopeKind,
 };
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_span::Span;
-use std::{collections::HashSet, fmt};
+use std::fmt;
 
 /// Potential trait spellings retain ordinary lexical resolution and its errors.
 /// Pending generated exports can add new names as well as shadow known ones:
@@ -31,15 +32,24 @@ impl fmt::Display for TraitSourcePlan {
 /// The module tree is immutable during query resolution. Index only its static
 /// spelling universe; never cache decisions involving the mutable rib stack.
 pub(super) struct TraitSourceIndex {
-    declarations: HashSet<DefId>,
-    names: HashMap<ScopeId, Vec<Symbol>>,
+    declarations: FxHashSet<DefId>,
+    names: FxHashMap<ScopeId, Vec<Symbol>>,
 }
+
+/// Cached trait-source resolution for a static module/file scope (no lexical
+/// ribs shadowing any trait name and no pending generated exports).
+pub(super) struct CachedScopeTraitSources {
+    name_set: FxHashSet<Symbol>,
+    has_errors: bool,
+    plan: Arc<TraitSourcePlan>,
+}
+
 impl TraitSourceIndex {
     pub(super) fn new(
         tree: &ModuleTree,
         export_slots: &crate::export_slot::ExportSlotTable,
     ) -> Self {
-        let declarations: HashSet<_> = tree
+        let declarations: FxHashSet<_> = tree
             .scope_tree
             .iter()
             .filter(|scope| scope.kind == ScopeKind::TraitBody)
@@ -48,8 +58,8 @@ impl TraitSourceIndex {
         let names =
             tree.scope_tree
                 .iter()
-                .map(|scope| {
-                    let mut names: HashSet<Symbol> = export_slots
+                .filter_map(|scope| {
+                    let mut names: FxHashSet<Symbol> = export_slots
                         .exported_trait_symbols(scope.id)
                         .into_iter()
                         .collect();
@@ -65,7 +75,11 @@ impl TraitSourceIndex {
                             }
                         }
                     }
-                    (scope.id, names.into_iter().collect())
+                    if names.is_empty() {
+                        None
+                    } else {
+                        Some((scope.id, names.into_iter().collect()))
+                    }
                 })
                 .collect();
         Self {
@@ -137,8 +151,116 @@ impl Resolver<'_> {
     /// makes it visible here. Aliases retain one declaration identity, but their
     /// spelling plans stay separate because generated exports can shadow one.
     pub fn visible_trait_sources(&self, requester: ScopeId, span: Span) -> TraitSourcePlan {
-        let mut names = HashSet::new();
-        let mut scopes = HashSet::new();
+        (*self.visible_trait_sources_shared(requester, span)).clone()
+    }
+
+    /// Shared version of [`Self::visible_trait_sources`] that caches the static
+    /// module-scope plan per `requester` when the lexical rib stack neither
+    /// shadows any visible trait spelling nor introduces local trait sources or
+    /// pending generated exports.
+    pub fn visible_trait_sources_shared(
+        &self,
+        requester: ScopeId,
+        span: Span,
+    ) -> Arc<TraitSourcePlan> {
+        let mut rib_affects_traits = false;
+        for rib in self.ribs.inner_to_outer() {
+            if rib.pending_outputs.is_some() || self.trait_sources.names.contains_key(&rib.scope_id)
+            {
+                rib_affects_traits = true;
+                break;
+            }
+            for binding in rib.bindings.values() {
+                if matches!(
+                    binding.kind,
+                    BindingKind::Definition(id, _)
+                        if self.trait_sources.declarations.contains(&id)
+                ) {
+                    rib_affects_traits = true;
+                    break;
+                }
+            }
+            if rib_affects_traits {
+                break;
+            }
+        }
+
+        if !rib_affects_traits {
+            let mut cache = self.scope_trait_sources.borrow_mut();
+            let entry = cache.entry(requester).or_insert_with(|| {
+                let mut name_set = FxHashSet::default();
+                for scope in self.scope_tree().ancestors(requester) {
+                    if let Some(spellings) = self.trait_sources.names.get(&scope.id) {
+                        name_set.extend(spellings.iter().copied());
+                    }
+                }
+                let mut sorted_names: Vec<_> = name_set.iter().copied().collect();
+                sorted_names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                let mut has_errors = false;
+                let names = sorted_names
+                    .into_iter()
+                    .filter_map(|name| {
+                        // Resolve against module/ancestor scopes without ribs.
+                        let plan = self.resolve_name_deferred_in_scope_only(name, requester, span);
+                        if plan.fallback.is_err() {
+                            has_errors = true;
+                        }
+                        if plan.pending_outputs.is_empty() {
+                            if let Ok(resolution) = &plan.fallback {
+                                if !matches!(
+                                    resolution.kind,
+                                    BindingKind::Definition(id, _)
+                                        if self.trait_sources.declarations.contains(&id)
+                                ) {
+                                    return None;
+                                }
+                            }
+                        }
+                        Some(plan)
+                    })
+                    .collect();
+                CachedScopeTraitSources {
+                    name_set,
+                    has_errors,
+                    plan: Arc::new(TraitSourcePlan {
+                        names,
+                        pending_exports: Vec::new(),
+                    }),
+                }
+            });
+            let shadowed_by_rib = self.ribs.inner_to_outer().any(|rib| {
+                rib.bindings
+                    .keys()
+                    .any(|name| entry.name_set.contains(name))
+                    || self.scope_tree().get(rib.scope_id).is_some_and(|scope| {
+                        !scope.items.glob_entries.is_empty()
+                            || scope
+                                .items
+                                .declarations()
+                                .keys()
+                                .any(|name| entry.name_set.contains(name))
+                            || scope
+                                .items
+                                .clauses()
+                                .iter()
+                                .any(|cb| entry.name_set.contains(&cb.name))
+                    })
+            });
+            if !shadowed_by_rib && !entry.has_errors {
+                return Arc::clone(&entry.plan);
+            }
+        }
+
+        Arc::new(self.compute_visible_trait_sources_with_ribs(requester, span))
+    }
+
+    fn compute_visible_trait_sources_with_ribs(
+        &self,
+        requester: ScopeId,
+        span: Span,
+    ) -> TraitSourcePlan {
+        let mut names = FxHashSet::default();
+        let mut scopes = FxHashSet::default();
         let mut pending_exports = Vec::new();
         for rib in self.ribs.inner_to_outer() {
             scopes.insert(rib.scope_id);

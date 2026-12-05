@@ -238,7 +238,7 @@ fn literal_payload(literal: &Literal, fuel: &mut usize) -> Result<(), Error> {
 
 /// Closed reconstruction code validated against the selected declaration layouts.
 /// Its expression can be consumed, but cannot be edited while retaining this evidence.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct CompletedValue(Expr);
 
 impl CompletedValue {

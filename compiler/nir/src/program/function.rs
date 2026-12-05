@@ -67,7 +67,7 @@ pub fn implicit_runtime_env_parameters(
 
 /// Runtime parameter carrying the concrete address/handle of a `quote`
 /// dependency bound into a runtime function's caller environment.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct RuntimeEnvParameter {
     pub declaration: DeclarationId,
     pub runtime_id: Option<crate::RuntimeId>,
@@ -88,7 +88,7 @@ impl fmt::Display for RuntimeEnvParameter {
 /// Checked declaration metadata, independent of the executable body.
 /// The signature is a telescope, not the complete public supply protocol.
 /// Owning this interface grants neither invocation nor phase authority.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct FunctionDeclaration {
     /// Location of the declaration or the expression that generated it.
     pub source: SourceRange,
@@ -269,7 +269,7 @@ impl fmt::Display for DefinitionRegion {
 
 /// A fully checked function. Incomplete source bodies belong to the source
 /// checker and cannot be represented by an empty or placeholder expression.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Function {
     pub interface: FunctionDeclaration,
     pub body: Expr,

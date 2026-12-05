@@ -32,7 +32,7 @@ pub fn programs_for<'a>(
 }
 
 /// A concrete selection whose declaration source has yet to supply the member.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AssociatedSourceDemand {
     pub implementation: crate::DeclarationId,
     pub arguments: Vec<Term>,
@@ -97,7 +97,7 @@ impl crate::program::Implementation {
 }
 
 /// What selecting an associated member supplies after substitution.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum AssociatedSelection {
     Completed(crate::completed_values::CompletedValue),
     Initializer(AssociatedInitializer),
@@ -125,7 +125,7 @@ impl fmt::Display for AssociatedSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct AssociatedInitializer {
     expression: Arc<Expr>,
 }
@@ -136,6 +136,12 @@ pub struct ProgramIdentity(std::sync::Weak<Expr>);
 impl PartialEq for ProgramIdentity {
     fn eq(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0)
+    }
+}
+
+impl std::hash::Hash for ProgramIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
     }
 }
 

@@ -7,7 +7,7 @@
 //! Ribs are only relevant for *ordered* scopes (function bodies, blocks).
 //! Module-level resolution does not use the rib stack.
 
-use std::collections::HashMap;
+use rustc_data_structures::fx::FxHashMap;
 
 use symbol::Symbol;
 
@@ -32,7 +32,7 @@ pub enum RibKind {
 pub struct Rib {
     pub kind: RibKind,
     /// Bindings introduced by this rib, keyed by name.
-    pub bindings: HashMap<Symbol, Binding>,
+    pub bindings: FxHashMap<Symbol, Binding>,
     /// The scope this rib is associated with.
     pub scope_id: ScopeId,
     /// A generated output scope at this lexical position. Known bindings in
@@ -44,7 +44,7 @@ impl Rib {
     pub fn new(kind: RibKind, scope_id: ScopeId) -> Self {
         Rib {
             kind,
-            bindings: HashMap::new(),
+            bindings: FxHashMap::default(),
             scope_id,
             pending_outputs: None,
         }

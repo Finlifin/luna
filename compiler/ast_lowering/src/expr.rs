@@ -160,18 +160,26 @@ fn binary_operator(kind: NodeKind) -> Option<BinOp> {
 
 impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     fn record_trait_sources(&mut self, hir_id: hir::HirId, span: Span) {
-        let source_plan = self.resolver.visible_trait_sources(self.file_scope, span);
-        let sites = |values: Vec<resolve::ids::AstNodeRef>| {
+        let source_plan = self
+            .resolver
+            .visible_trait_sources_shared(self.file_scope, span);
+        if let Some((prev_src, prev_hir)) = &self.last_trait_sources
+            && std::sync::Arc::ptr_eq(prev_src, &source_plan)
+        {
+            self.package.trait_sources.insert(hir_id, prev_hir.clone());
+            return;
+        }
+        let sites = |values: &[resolve::ids::AstNodeRef]| {
             values
-                .into_iter()
+                .iter()
                 .map(|site| (site.file.raw(), site.node))
                 .collect()
         };
         let plan = hir::trait_sources::TraitSourcePlan {
-            pending_exports: sites(source_plan.pending_exports),
+            pending_exports: sites(&source_plan.pending_exports),
             names: source_plan
                 .names
-                .into_iter()
+                .iter()
                 .map(|name| hir::trait_sources::TraitSourceName {
                     name: name.name,
                     ambiguous_traits: match &name.fallback {
@@ -180,9 +188,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         }
                         _ => None,
                     },
-                    pending_exports: sites(name.pending_outputs),
+                    pending_exports: sites(&name.pending_outputs),
                     fallback: name
                         .fallback
+                        .as_ref()
                         .map(|resolution| match resolution.kind {
                             BindingKind::Definition(id, _) => Some(id),
                             _ => None,
@@ -192,10 +201,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 .collect(),
         };
         let shared = match &self.last_trait_sources {
-            Some(previous) if **previous == plan => previous.clone(),
+            Some((_, previous)) if **previous == plan => previous.clone(),
             _ => std::sync::Arc::new(plan),
         };
-        self.last_trait_sources = Some(shared.clone());
+        self.last_trait_sources = Some((source_plan, shared.clone()));
         self.package.trait_sources.insert(hir_id, shared);
     }
 

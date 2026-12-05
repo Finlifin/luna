@@ -223,17 +223,6 @@ fn prepare(
                 .map(|m| m.source)
         })
         .unwrap_or(SourceRange { start: 0, end: 0 });
-    let domains = metadata
-        .domains(&mut limits.arithmetic.steps)
-        .map_err(|error| preparation(fallback_source, error))?;
-    // These describe abstract definition inputs. Completed domain substitution
-    // below, not this initial classification, admits concrete Type values.
-    let rigid = |id: &nir::DeclarationId| Term::Rigid {
-        declaration: *id,
-        sort: domains
-            .get(id)
-            .map_or(nir::Sort::Type, nir::Sort::of_comptime_domain),
-    };
     limits
         .step(
             package
@@ -386,6 +375,17 @@ fn prepare(
             limits
                 .step(actual.type_parameters.len())
                 .map_err(|_| budget(source))?;
+            let domains = metadata
+                .domains(&mut limits.arithmetic.steps)
+                .map_err(|error| preparation(fallback_source, error))?;
+            // These describe abstract definition inputs. Completed domain substitution
+            // below, not this initial classification, admits concrete Type values.
+            let rigid = |id: &nir::DeclarationId| Term::Rigid {
+                declaration: *id,
+                sort: domains
+                    .get(id)
+                    .map_or(nir::Sort::Type, nir::Sort::of_comptime_domain),
+            };
             let prefix_inputs = prefix.iter().map(&rigid).collect::<Vec<_>>();
             let owner_domains = metadata
                 .parameter_domains(

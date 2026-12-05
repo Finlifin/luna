@@ -10,7 +10,7 @@ use std::{
     fmt,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExpressionCodeInterface {
     /// Call-site expected result without rebinding a quote's lexical inputs.
     pub infer_context: bool,
@@ -95,7 +95,7 @@ impl ExpressionCodeInterface {
 }
 
 /// Pattern-code subject and named success outputs, independent of local binder IDs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PatternCodeInterface {
     pub subject: Term,
     pub outputs: BTreeMap<String, Term>,
@@ -138,7 +138,7 @@ impl PatternCodeInterface {
 /// A generator argument is either completed comptime data or contextual code.
 /// In particular, code arguments must not be represented by their runtime
 /// result types when comparing method contracts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CodeInput {
     Data(Term),
     Code(ExpressionCodeInterface),
@@ -177,7 +177,7 @@ impl<'a> CodeDomain<'a> {
 /// The default output is expression code for compatibility with its producers;
 /// pattern producers and data consumers use the same argument telescope.
 /// Clause binders and invocation routing remain on the enclosing declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CodeFunctionSignature<O = ExpressionCodeInterface> {
     /// Method-local clause domains in declaration order; Type domains bind
     /// types, all other domains bind comptime values.
@@ -531,7 +531,7 @@ pub type DataFunctionSignature = CodeFunctionSignature<Term>;
 
 /// Interface members with code inputs or results retain their contextual signature;
 /// ordinary callable consumers must request an ordinary type explicitly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MethodSignature {
     Callable(Term),
     Generator(CodeFunctionSignature),

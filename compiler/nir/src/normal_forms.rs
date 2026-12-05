@@ -91,7 +91,7 @@ pub fn open_signature(
 /// Compiler-provided callable identities and their ordinary signatures.
 /// This registry describes builtin exports; it does not change NF application,
 /// argument representation, or matching for any declaration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinCallable {
     List,
     Tuple,
@@ -156,13 +156,13 @@ impl BuiltinCallable {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Type,
     Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Parameter {
     pub declaration: DeclarationId,
     pub binding: LocalId,
@@ -170,7 +170,7 @@ pub struct Parameter {
     pub ty: Term,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Role {
     #[default]
     Opaque,
@@ -200,7 +200,7 @@ impl fmt::Display for Role {
 
 /// The slot accepts positional collection; a published name also admits a
 /// complete value at that slot. Anonymous interfaces promise only collection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Collector {
     pub slot: usize,
     pub name: Option<std::sync::Arc<str>>,
@@ -229,7 +229,7 @@ impl fmt::Display for Collector {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Head {
     /// Position collected at the source call boundary, independent of domain.
     pub collector: Option<Collector>,

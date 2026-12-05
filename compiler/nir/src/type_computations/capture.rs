@@ -4,7 +4,7 @@ use super::*;
 
 /// A compact entry plus its input positions in the original declaration frame.
 /// This stable mapping is used to supply each instance, not a mutable waiter.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct CapturedEntry {
     pub function: crate::program::Function,
     pub slots: Vec<usize>,

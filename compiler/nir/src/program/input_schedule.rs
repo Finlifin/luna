@@ -9,7 +9,7 @@ use std::fmt;
 
 /// A position in a contextual operand. Branches, match arms, and container
 /// fields use their source index. A block result is its only contextual child.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InputPath(std::sync::Arc<[usize]>);
 
 impl InputPath {
@@ -205,7 +205,7 @@ impl ExprKind {
 }
 
 /// A lexical Type input may select a component of its formed operand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypeComponent {
     OptionalPayload,
     Pointee,
@@ -237,7 +237,7 @@ impl fmt::Display for TypeComponent {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TypeProjections(pub std::collections::BTreeMap<usize, Vec<TypeComponent>>);
 
 impl fmt::Display for TypeProjections {

@@ -981,7 +981,8 @@ fn elaborate_in_mode(
     let (definition_attributes, attribute_demands) =
         attributes::index_suppliers(package, package_identities, invocation_steps)?;
     let package_metadata = build_package_metadata(package, package_identities, protocols)?;
-    let declaration_paths = build_declaration_paths(package, package_identities);
+    let declaration_paths =
+        std::sync::Arc::new(build_declaration_paths(package, package_identities));
     let short_name_counts = build_short_name_counts(&declaration_paths);
     let clause_param_names = build_clause_param_names(package, package_identities);
     let mut checker = Box::new(Checker {
@@ -1114,7 +1115,7 @@ fn elaborate_in_mode(
             target,
             protocols.builtin_implementation_packages.iter().copied(),
         ),
-        type_parameters: BTreeMap::new(),
+        type_parameters: TypeParametersMap::default(),
         normal_parameters: BTreeMap::new(),
         normal_input_prefixes: BTreeMap::new(),
         lexical_input_domains: BTreeMap::new(),
@@ -4270,6 +4271,85 @@ struct PendingConstAddress {
     const_expr: n::Expr,
 }
 
+/// Owner -> type-parameter list paired with an O(log N) reverse membership
+/// multiset so `contains_declaration` never linearly scans all owners.
+#[derive(Clone, Default)]
+pub(super) struct TypeParametersMap {
+    by_owner: BTreeMap<OwnerId, Vec<DeclarationId>>,
+    counts: BTreeMap<DeclarationId, usize>,
+}
+
+impl TypeParametersMap {
+    pub(super) fn insert(
+        &mut self,
+        owner: OwnerId,
+        parameters: Vec<DeclarationId>,
+    ) -> Option<Vec<DeclarationId>> {
+        for &id in &parameters {
+            *self.counts.entry(id).or_insert(0) += 1;
+        }
+        let previous = self.by_owner.insert(owner, parameters);
+        if let Some(prev) = &previous {
+            for &id in prev {
+                Self::decrement_count(&mut self.counts, id);
+            }
+        }
+        previous
+    }
+
+    pub(super) fn remove(&mut self, owner: &OwnerId) -> Option<Vec<DeclarationId>> {
+        let previous = self.by_owner.remove(owner);
+        if let Some(prev) = &previous {
+            for &id in prev {
+                Self::decrement_count(&mut self.counts, id);
+            }
+        }
+        previous
+    }
+
+    pub(super) fn push(&mut self, owner: OwnerId, id: DeclarationId) {
+        self.by_owner.entry(owner).or_default().push(id);
+        *self.counts.entry(id).or_insert(0) += 1;
+    }
+
+    pub(super) fn push_unique(&mut self, owner: OwnerId, id: DeclarationId) {
+        let entry = self.by_owner.entry(owner).or_default();
+        if !entry.contains(&id) {
+            entry.push(id);
+            *self.counts.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    pub(super) fn ensure_owner(&mut self, owner: OwnerId) {
+        self.by_owner.entry(owner).or_default();
+    }
+
+    #[inline]
+    pub(super) fn contains_declaration(&self, id: &DeclarationId) -> bool {
+        self.counts.contains_key(id)
+    }
+
+    #[inline]
+    fn decrement_count(counts: &mut BTreeMap<DeclarationId, usize>, id: DeclarationId) {
+        if let Some(count) = counts.get_mut(&id) {
+            if *count <= 1 {
+                counts.remove(&id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for TypeParametersMap {
+    type Target = BTreeMap<OwnerId, Vec<DeclarationId>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.by_owner
+    }
+}
+
 struct Checker<'a, 'h> {
     // Declaration authority only. Lexical premises never enter this shared root.
     declared_theory: crate::ptc::Context,
@@ -4381,7 +4461,7 @@ struct Checker<'a, 'h> {
     parameter_domain_owners: std::collections::HashMap<DeclarationId, OwnerId>,
     nominal_input_prefixes: BTreeMap<DeclarationId, Term>,
     inherent_index: crate::implementation::InherentIndex,
-    type_parameters: BTreeMap<OwnerId, Vec<DeclarationId>>,
+    type_parameters: TypeParametersMap,
     normal_parameters: BTreeMap<OwnerId, Vec<(DeclarationId, n::LocalId, Term)>>,
     // Active signature prefixes are not completed head metadata and must never
     // be copied into required-invocation packages.
@@ -4532,7 +4612,7 @@ struct Checker<'a, 'h> {
     local_write_versions: BTreeMap<n::LocalId, u64>,
     active_env_parameters: BTreeMap<DeclarationId, (n::LocalId, Term)>,
     package_metadata: BTreeMap<u64, n::PackageMetadata>,
-    declaration_paths: BTreeMap<DeclarationId, n::CanonicalDeclarationPath>,
+    declaration_paths: std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>,
     short_name_counts: BTreeMap<String, usize>,
     clause_param_names: BTreeMap<DeclarationId, (String, Span)>,
     local_type_views: LocalBindings<Vec<Term>>,
@@ -5608,12 +5688,9 @@ impl Checker<'_, '_> {
                         if type_parameters.len() == inherited {
                             self.type_parameters.insert(owner, type_parameters.clone());
                         }
-                        self.type_parameters.get_mut(&owner).unwrap().push(id);
+                        self.type_parameters.push(owner, id);
                     } else if sort == Sort::Type {
-                        let entry = self.type_parameters.entry(owner).or_default();
-                        if !entry.contains(&id) {
-                            entry.push(id);
-                        }
+                        self.type_parameters.push_unique(owner, id);
                     }
                     type_parameters.push(id);
                 }
@@ -7524,11 +7601,7 @@ impl Checker<'_, '_> {
                 if let Some(value) = self.alias_substitution.shared(&declaration).cloned() {
                     return self.copy_alias_type(&value, expr.span);
                 }
-                if self
-                    .type_parameters
-                    .values()
-                    .any(|parameters| parameters.contains(&declaration))
-                {
+                if self.type_parameters.contains_declaration(&declaration) {
                     Ok(Term::Rigid {
                         declaration,
                         sort: Sort::Type,

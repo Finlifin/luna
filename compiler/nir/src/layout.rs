@@ -122,7 +122,7 @@ impl fmt::Display for LayoutError {
 
 impl std::error::Error for LayoutError {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NominalLayout {
     Struct(Vec<Term>),
     PackedStruct(Vec<Term>),

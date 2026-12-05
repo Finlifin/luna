@@ -87,7 +87,7 @@ impl fmt::Display for PackedMode {
 }
 
 /// Relative selections of a writable bit view, in source order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum BitSelection {
     Static {
         start: usize,
@@ -194,13 +194,13 @@ impl fmt::Display for BitSelection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId {
     pub owner: u32,
     pub index: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceRange {
     pub start: u32,
     pub end: u32,
@@ -234,7 +234,7 @@ impl SourceRange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExpansionSource {
     pub original: SourceRange,
     pub site: SourceRange,
@@ -353,7 +353,7 @@ impl Literal {
 
 /// A lexical preparation in source evaluation order followed by the checked
 /// operand for each declaration slot. Temporaries are private to this scope.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct ClauseOperands {
     /// Source evidence conditional on reaching a slot's result. Executable
     /// consumers always read the operand; this map cannot supply a VM value.
@@ -416,7 +416,7 @@ impl fmt::Display for ClauseOperands {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Expr {
     pub ty: Term,
     pub source: SourceRange,
@@ -424,7 +424,7 @@ pub struct Expr {
 }
 
 /// Invocation-local evaluation order and bindings for head inputs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct NormalFormInputPlan {
     pub order: Vec<usize>,
     pub bindings: Vec<LocalId>,
@@ -433,7 +433,7 @@ pub struct NormalFormInputPlan {
     pub preparations: Vec<NormalFormPreparation>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct NormalFormPreparation {
     pub before: usize,
     pub expression: Expr,
@@ -486,7 +486,7 @@ impl fmt::Display for NormalFormInputPlan {
 }
 
 /// Source evidence whose value is formed only after the input domain is available.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ContextualLiteral {
     Null,
     Unit,
@@ -550,7 +550,7 @@ impl fmt::Display for ContextualLiteral {
 }
 
 /// A head input may need its earlier Type inputs before literal conversion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum NormalFormArgument {
     /// Collect expressions into one contextual comptime list in source order.
     List {
@@ -586,7 +586,7 @@ pub enum NormalFormArgument {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct NormalMatchArm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
@@ -970,7 +970,7 @@ impl fmt::Display for NormalFormArgument {
 }
 
 /// Exact comptime Integer operations; fixed-width operators use their protocols.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntegerOp {
     Add,
     Subtract,
@@ -1048,7 +1048,7 @@ impl fmt::Display for IntegerOp {
 }
 
 /// IEEE binary arithmetic; each node rounds at its operand precision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatOp {
     Add,
     Subtract,
@@ -1128,7 +1128,7 @@ impl fmt::Display for FloatOp {
 
 /// A checked operation branch group with its delivery ABI. `fallback` indexes the outer
 /// allowed row when coverage is partial; it is not a continuation value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct EffectHandler {
     pub operation: crate::effects::Operation,
     pub abi: crate::effects::Abi,
@@ -1156,7 +1156,7 @@ impl fmt::Display for EffectHandler {
 }
 
 /// Functional editing of ordered heterogeneous Objects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectEditKind {
     Slice,
     Concat,
@@ -1291,7 +1291,7 @@ pub fn primitive_convert_valid(
 }
 
 /// UTF-8 byte observations, independent of target pointer width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextQueryKind {
     ByteLength,
     Byte,
@@ -1365,7 +1365,7 @@ impl TextQueryKind {
 }
 
 /// Ordered Object observations. Indexed queries use a checked argument packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectQueryKind {
     Length,
     Key,
@@ -1386,7 +1386,7 @@ impl fmt::Display for ObjectQueryKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EnumBitQuery {
     Width,
     BaseType,
@@ -1408,7 +1408,7 @@ impl fmt::Display for EnumBitQuery {
 }
 
 /// Enum structure and explicit encoding; order never synthesizes a discriminant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EnumStructureQuery {
     GroupPaths,
     VariantPaths,
@@ -1459,7 +1459,7 @@ impl fmt::Display for ImplicitQueryKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct DynCast {
     pub interface: InterfaceInstance,
     pub subject: Term,
@@ -1469,7 +1469,7 @@ pub struct DynCast {
     pub env_identities: Vec<Term>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct DynCall {
     pub interface: InterfaceInstance,
     pub member: DeclarationId,
@@ -1479,7 +1479,7 @@ pub struct DynCall {
     pub parameter_bindings: Vec<LocalId>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum ExprKind {
     /// Preserve the entire operand as the payload of one new optional layer.
     OptionalPresent(Box<Expr>),
@@ -1992,7 +1992,7 @@ pub enum ExprKind {
 
 /// Layout family for a field in a program place. Anonymous records have no
 /// declaration identity; their slot is interpreted in the root's checked type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FieldOwner {
     Nominal(DeclarationId),
     Anonymous,
@@ -2007,7 +2007,7 @@ impl fmt::Display for FieldOwner {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Place {
     pub root: LocalId,
     pub fields: Vec<(FieldOwner, usize)>,
@@ -2032,7 +2032,7 @@ impl Place {
 
 /// Argument transport is distinct from the source type. Comptime references
 /// carry invocation-local storage; they never introduce a pointer type.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ArgumentPassing {
     #[default]
     Value,
@@ -2051,7 +2051,7 @@ impl fmt::Display for ArgumentPassing {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct CallArgument {
     pub passing: ArgumentPassing,
     pub parameter: usize,
@@ -2069,7 +2069,7 @@ impl fmt::Display for CallArgument {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Capture {
     pub binding: LocalId,
     pub ty: Term,
@@ -2078,7 +2078,7 @@ pub struct Capture {
     pub value: Option<Box<Expr>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Pattern {
     /// Match one existing optional layer and expose its whole payload.
     OptionalPresent(Box<Pattern>),
@@ -2147,7 +2147,7 @@ pub enum Pattern {
     Or(Vec<Pattern>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
@@ -2293,7 +2293,7 @@ impl fmt::Display for Capture {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FunctionPhase {
     #[default]
     Runtime,
@@ -2312,7 +2312,7 @@ impl fmt::Display for FunctionPhase {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EntrySnapshot {
     pub parameter: LocalId,
     pub binding: LocalId,
@@ -2403,7 +2403,7 @@ impl fmt::Display for InterfaceInstance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TraitRequirement {
     pub interface_arguments: Vec<Term>,
     pub subject: Term,
@@ -2488,7 +2488,7 @@ impl fmt::Display for TraitRequirement {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Static {
     pub declaration: DeclarationId,
     pub name: String,
@@ -2509,7 +2509,7 @@ impl fmt::Display for Static {
 }
 
 /// Canonical package-level naming and semantic version metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PackageMetadata {
     pub name: String,
     pub version: String,
@@ -2535,7 +2535,7 @@ impl fmt::Display for PackageMetadata {
 }
 
 /// Canonical package/module/declaration path for a nominal or constructor item.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CanonicalDeclarationPath {
     pub package: u64,
     pub modules: Vec<String>,
@@ -2563,7 +2563,8 @@ pub struct Package {
     /// Canonical package name and SemVer version keyed by semantic package identity.
     pub package_metadata: std::collections::BTreeMap<u64, PackageMetadata>,
     /// Canonical module/item path keyed by declaration identity.
-    pub declaration_paths: std::collections::BTreeMap<DeclarationId, CanonicalDeclarationPath>,
+    pub declaration_paths:
+        std::sync::Arc<std::collections::BTreeMap<DeclarationId, CanonicalDeclarationPath>>,
     /// Explicit compilation target facts. None is target-independent; it must
     /// never be filled from the process host during semantic queries.
     pub target: Option<crate::target::TargetData>,
@@ -2638,7 +2639,7 @@ pub struct Package {
     pub impl_slot_keys: std::collections::BTreeMap<DeclarationId, crate::ImplSlotKey>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ReflectionSpans {
     pub structs: std::collections::BTreeMap<DeclarationId, SourceRange>,
     pub struct_fields: std::collections::BTreeMap<DeclarationId, Vec<SourceRange>>,
@@ -2650,7 +2651,7 @@ pub struct ReflectionSpans {
 
 /// Acquired cleanup accesses, expressed relative to one residual invocation's inputs.
 /// This supplements the body footprint; it is not a standalone safety certificate.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct RuntimeCleanupAccess {
     pub parameter: usize,
     pub input_fields: Vec<usize>,
@@ -2704,7 +2705,7 @@ impl fmt::Display for RuntimeCleanupAccess {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct RuntimeInstance {
     pub declaration: DeclarationId,
     pub arguments: Vec<Term>,
@@ -2868,7 +2869,7 @@ impl Package {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MethodLink {
     pub source: SourceRange,
     pub declaration: DeclarationId,
@@ -2891,7 +2892,7 @@ impl fmt::Display for MethodLink {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct RuntimeFunctionIdentity {
     pub source: SourceRange,
     /// Type obligations for forming this identity in the receiving world.
@@ -2927,7 +2928,7 @@ impl fmt::Display for RuntimeFunctionIdentity {
 
 /// A compiler-selected concrete interface instance. Execution only looks up
 /// this table; implementation templates are never searched at runtime.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct DispatchInstance {
     pub interface_arguments: Vec<Term>,
     pub interface: DeclarationId,
@@ -2944,7 +2945,7 @@ pub struct DispatchInstance {
     )>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MethodInstance {
     pub method_arguments: Vec<Term>,
     pub member: DeclarationId,
@@ -3028,7 +3029,7 @@ impl fmt::Display for MethodInstance {
 }
 
 /// Interface membership, independent of a function's execution phase.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TraitPhase {
     #[default]
     Runtime,
@@ -3045,7 +3046,7 @@ impl fmt::Display for TraitPhase {
 }
 
 /// The contributions admitted for one selected implementation relationship.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImplementationPhases {
     pub runtime: bool,
     pub comptime: bool,
@@ -3080,7 +3081,7 @@ impl fmt::Display for ImplementationPhases {
 }
 
 /// A declared associated value. Type is one possible value type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct AssociatedContract {
     pub phase: TraitPhase,
     pub declaration: DeclarationId,
@@ -3103,7 +3104,7 @@ impl fmt::Display for AssociatedContract {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Trait {
     /// All interface members belong to the comptime phase; not function purity.
     pub comptime_only: bool,
@@ -3122,7 +3123,7 @@ pub struct Trait {
     pub methods: Vec<MethodContract>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MethodContract {
     pub source: SourceRange,
     pub phase: TraitPhase,
@@ -3152,7 +3153,7 @@ pub struct MethodContract {
     pub default: Option<DeclarationId>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Implementation {
     pub phases: ImplementationPhases,
     /// Ordered declaration domains; empty denotes all Type parameters.
@@ -3319,7 +3320,7 @@ impl fmt::Display for Implementation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Enum {
     /// Source-declared operation-label family. Target support needs a separate binding.
     pub is_intrinsic: bool,
@@ -3337,21 +3338,21 @@ pub struct Enum {
     pub symbol_encoding: Option<crate::enum_encoding::SymbolRepresentation>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Variant {
     pub name: String,
     pub shape: VariantShape,
     pub fields: Vec<Term>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum VariantShape {
     Unit,
     Tuple,
     Named(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum UnitVariantError {
     Budget,
     Unknown(String),
@@ -3580,7 +3581,7 @@ impl fmt::Display for Enum {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Struct {
     /// Ordered declaration input domains; empty is the compact all-Type form.
     pub parameter_types: Vec<Term>,
@@ -4627,7 +4628,7 @@ impl fmt::Display for Package {
         }
         if !self.declaration_paths.is_empty() {
             f.write_str("\n (declaration-paths")?;
-            for (declaration, path) in &self.declaration_paths {
+            for (declaration, path) in self.declaration_paths.iter() {
                 write!(f, " (entry {declaration} {path})")?;
             }
             f.write_str(")")?;
@@ -5850,7 +5851,7 @@ impl Expr {
 
 /// Type-only requirements retained with a normalized definition. Runtime
 /// contracts belong to program verification and are not represented here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TypePredicate {
     Bool(bool),
     Trait(TraitRequirement),

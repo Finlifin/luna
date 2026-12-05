@@ -12,7 +12,7 @@ pub use input_frame::{InputFrameError, InputFrameErrorKind};
 pub use program_view::{CallableProgram, ProgramParts};
 use std::{collections::BTreeMap, fmt};
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct ProgramContract {
     pub preconditions: Vec<Expr>,
     pub postconditions: Vec<Expr>,

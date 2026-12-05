@@ -4,23 +4,23 @@ use crate::type_computations::Invocation;
 use crate::{Parameter, Primitive, Sort, Term, TypeError};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Annotation {
     Known(Term),
     Computed(usize),
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Input {
     pub sort: Sort,
     pub annotation: Annotation,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Signature {
     inputs: Vec<Input>,
     result: Annotation,
     computations: Vec<Invocation>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Error {
     Budget,
     Scope(TypeError),

@@ -134,12 +134,14 @@ pub fn prune_package(package: &Package, closure: &Closure) -> Package {
         refinements: package.refinements.clone(),
         builtin_implementation_packages: package.builtin_implementation_packages.clone(),
         package_metadata: package.package_metadata.clone(),
-        declaration_paths: package
-            .declaration_paths
-            .iter()
-            .filter(|(id, _)| keep.contains(id))
-            .map(|(id, path)| (*id, path.clone()))
-            .collect(),
+        declaration_paths: std::sync::Arc::new(
+            package
+                .declaration_paths
+                .iter()
+                .filter(|(id, _)| keep.contains(id))
+                .map(|(id, path)| (*id, path.clone()))
+                .collect(),
+        ),
         target: package.target,
         tests: package
             .tests

@@ -935,41 +935,80 @@ impl Checker<'_, '_> {
 
 impl Checker<'_, '_> {
     pub(super) fn function_parameter_metadata(&self) -> Vec<nir::function_parameters::Declaration> {
-        self.signatures
-            .keys()
-            .chain(self.interface_signatures.keys())
-            .chain(self.open_functions.keys())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|owner| {
-                let parameters = self.type_parameters.get(owner)?;
-                let (parameters, domains): (Vec<DeclarationId>, Vec<Term>) = if let Some(inputs) =
-                    self.normal_parameters.get(owner)
-                {
-                    (
-                        inputs.iter().map(|(id, _, _)| *id).collect(),
-                        inputs.iter().map(|(_, _, domain)| domain.clone()).collect(),
-                    )
-                } else {
-                    (
-                        parameters.clone(),
-                        parameters
-                            .iter()
-                            .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
-                            .collect(),
-                    )
-                };
-                if parameters.is_empty() {
-                    return None;
-                }
-                Some(nir::function_parameters::Declaration {
-                    declaration: declaration(self.package, &self.package_identities, *owner),
-                    parameters,
-                    domains,
-                })
-            })
-            .chain(self.generated_functions.parameter_declarations().cloned())
-            .collect()
+        let mut result = Vec::with_capacity(
+            self.type_parameters
+                .len()
+                .min(
+                    self.signatures
+                        .len()
+                        .saturating_add(self.interface_signatures.len())
+                        .saturating_add(self.open_functions.len()),
+                )
+                .saturating_add(self.generated_functions.parameter_declarations().count()),
+        );
+        let has_lexical = !self.lexical_input_domains.is_empty();
+        let has_nominal = !self.nominal_input_prefixes.is_empty();
+        for (owner, parameters) in self.type_parameters.iter() {
+            if parameters.is_empty()
+                || !(self.signatures.contains_key(owner)
+                    || self.interface_signatures.contains_key(owner)
+                    || self.open_functions.contains_key(owner))
+            {
+                continue;
+            }
+            let (parameters, domains): (Vec<DeclarationId>, Vec<Term>) = if let Some(inputs) =
+                self.normal_parameters.get(owner)
+            {
+                (
+                    inputs.iter().map(|(id, _, _)| *id).collect(),
+                    inputs.iter().map(|(_, _, domain)| domain.clone()).collect(),
+                )
+            } else {
+                let owner_trait_domains = self.trait_parameter_types.get(owner);
+                let owner_normal_prefix = self.normal_input_prefixes.get(owner);
+                let domains = parameters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &id)| {
+                        if has_lexical && let Some(domain) = self.lexical_input_domains.get(&id) {
+                            return domain.clone();
+                        }
+                        if has_nominal && let Some(domain) = self.nominal_input_prefixes.get(&id) {
+                            return domain.clone();
+                        }
+                        if let Some(domains) = owner_trait_domains
+                            && let Some(domain) = domains.get(index)
+                        {
+                            return domain.clone();
+                        }
+                        if let Some(prefix) = owner_normal_prefix
+                            && let Some((_, _, domain)) =
+                                prefix.iter().find(|(param, _, _)| *param == id)
+                        {
+                            return domain.clone();
+                        }
+                        if let Some(&domain_owner) = self.parameter_domain_owners.get(&id)
+                            && domain_owner != *owner
+                            && let Some(domain) = self.trait_input_domain(id)
+                        {
+                            return domain;
+                        }
+                        p(P::Type)
+                    })
+                    .collect();
+                (parameters.clone(), domains)
+            };
+            if parameters.is_empty() {
+                continue;
+            }
+            result.push(nir::function_parameters::Declaration {
+                declaration: declaration(self.package, &self.package_identities, *owner),
+                parameters,
+                domains,
+            });
+        }
+        result.extend(self.generated_functions.parameter_declarations().cloned());
+        result
     }
 
     pub(super) fn normal_form_head_metadata(

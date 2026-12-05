@@ -10,6 +10,7 @@
 //! The resulting [`ModuleTree`] is then consumed by [`Resolver`](crate::resolver::Resolver)
 //! during AST lowering for name resolution queries.
 
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -209,6 +210,70 @@ impl<'a> ModuleBuilder<'a> {
             }
         }
 
+        // Incrementally track pending explicit import counts per `(owner, name)`
+        // and reverse `source_scope -> glob consumer scopes` edges so each
+        // resolved import only rebuilds the affected scopes rather than scanning
+        // and clearing the entire scope tree on every single `use` directive.
+        let mut pending_explicit: FxHashMap<(ScopeId, Symbol), usize> = FxHashMap::default();
+        for directive in &self.unresolved_imports {
+            if directive.resolved {
+                continue;
+            }
+            match &directive.kind {
+                ImportKind::Single { name, .. } => {
+                    *pending_explicit
+                        .entry((directive.owner_scope, *name))
+                        .or_insert(0) += 1;
+                }
+                ImportKind::Alias { alias, .. } => {
+                    *pending_explicit
+                        .entry((directive.owner_scope, *alias))
+                        .or_insert(0) += 1;
+                }
+                ImportKind::Multi { names, .. } => {
+                    for &name in names {
+                        *pending_explicit
+                            .entry((directive.owner_scope, name))
+                            .or_insert(0) += 1;
+                    }
+                }
+                ImportKind::Glob { .. } => {}
+            }
+        }
+        let decrement_pending = |pending: &mut FxHashMap<(ScopeId, Symbol), usize>,
+                                 directive: &ImportDirective| {
+            let mut dec = |owner: ScopeId, name: Symbol| {
+                if let Some(count) = pending.get_mut(&(owner, name)) {
+                    if *count <= 1 {
+                        pending.remove(&(owner, name));
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            };
+            match &directive.kind {
+                ImportKind::Single { name, .. } => dec(directive.owner_scope, *name),
+                ImportKind::Alias { alias, .. } => dec(directive.owner_scope, *alias),
+                ImportKind::Multi { names, .. } => {
+                    for &name in names {
+                        dec(directive.owner_scope, name);
+                    }
+                }
+                ImportKind::Glob { .. } => {}
+            }
+        };
+
+        let mut glob_consumers_of: FxHashMap<ScopeId, Vec<ScopeId>> = FxHashMap::default();
+        let mut dirty_glob_scopes: FxHashSet<ScopeId> = FxHashSet::default();
+        for scope in self.scope_tree.iter() {
+            if !scope.items.glob_entries.is_empty() {
+                dirty_glob_scopes.insert(scope.id);
+                for &(source, _) in &scope.items.glob_entries {
+                    glob_consumers_of.entry(source).or_default().push(scope.id);
+                }
+            }
+        }
+
         let mut remaining_count = self
             .unresolved_imports
             .iter()
@@ -216,12 +281,10 @@ impl<'a> ModuleBuilder<'a> {
             .count();
         let mut iteration = 0;
         let max_iterations = remaining_count + 1; // safety bound
-        let mut globs_dirty = true;
 
         while remaining_count > 0 && iteration < max_iterations {
-            if globs_dirty {
-                self.rebuild_globs();
-                globs_dirty = false;
+            if !dirty_glob_scopes.is_empty() {
+                self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_explicit);
             }
             let mut progress = false;
 
@@ -231,17 +294,17 @@ impl<'a> ModuleBuilder<'a> {
                 }
 
                 if !matches!(self.unresolved_imports[i].kind, ImportKind::Glob { .. })
-                    && globs_dirty
+                    && !dirty_glob_scopes.is_empty()
                 {
                     // Explicit imports must observe newly installed glob sources
                     // before deciding that they can fall back to an outer scope.
-                    self.rebuild_globs();
-                    globs_dirty = false;
+                    self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_explicit);
                 }
 
                 match self.try_resolve_import(i) {
                     Ok(resolved) => {
                         self.unresolved_imports[i].resolved = true;
+                        decrement_pending(&mut pending_explicit, &self.unresolved_imports[i]);
                         let owner_scope = self.unresolved_imports[i].owner_scope;
                         let is_reexport = self.unresolved_imports[i].is_reexport;
 
@@ -254,13 +317,20 @@ impl<'a> ModuleBuilder<'a> {
                             self.errors.push(error);
                         }
 
+                        let mut is_glob = false;
                         if let ResolvedImport::Glob(source) = &resolved {
+                            is_glob = true;
                             self.scope_tree
                                 .get_mut(owner_scope)
                                 .unwrap()
                                 .items
                                 .glob_entries
                                 .push((*source, self.unresolved_imports[i].visibility));
+                            glob_consumers_of
+                                .entry(*source)
+                                .or_default()
+                                .push(owner_scope);
+                            dirty_glob_scopes.insert(owner_scope);
                         }
                         // Apply the resolved import to the scope.
                         if let Some(scope) = self.scope_tree.get_mut(owner_scope) {
@@ -269,10 +339,15 @@ impl<'a> ModuleBuilder<'a> {
                             } else {
                                 scope.items.add_import(resolved);
                             }
+                            if !is_glob && !scope.items.glob_entries.is_empty() {
+                                dirty_glob_scopes.insert(owner_scope);
+                            }
+                        }
+                        if !is_glob && let Some(consumers) = glob_consumers_of.get(&owner_scope) {
+                            dirty_glob_scopes.extend(consumers.iter().copied());
                         }
 
                         progress = true;
-                        globs_dirty = true;
                         remaining_count -= 1;
                     }
                     Err(ResolveError::UnresolvedImportSegment { .. }) => {
@@ -281,6 +356,11 @@ impl<'a> ModuleBuilder<'a> {
                     Err(e) => {
                         self.errors.push(e);
                         self.unresolved_imports[i].resolved = true;
+                        decrement_pending(&mut pending_explicit, &self.unresolved_imports[i]);
+                        let owner_scope = self.unresolved_imports[i].owner_scope;
+                        if let Some(consumers) = glob_consumers_of.get(&owner_scope) {
+                            dirty_glob_scopes.extend(consumers.iter().copied());
+                        }
                         remaining_count -= 1;
                     }
                 }
@@ -314,8 +394,8 @@ impl<'a> ModuleBuilder<'a> {
             iteration += 1;
         }
 
-        if globs_dirty {
-            self.rebuild_globs();
+        if !dirty_glob_scopes.is_empty() {
+            self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_explicit);
         }
         Ok(())
     }
@@ -333,42 +413,25 @@ impl<'a> ModuleBuilder<'a> {
         })
     }
 
-    fn rebuild_globs(&mut self) {
-        let mut pending_explicit = std::collections::HashSet::new();
-        for directive in &self.unresolved_imports {
-            if directive.resolved {
-                continue;
-            }
-            match &directive.kind {
-                ImportKind::Single { name, .. } => {
-                    pending_explicit.insert((directive.owner_scope, *name));
-                }
-                ImportKind::Alias { alias, .. } => {
-                    pending_explicit.insert((directive.owner_scope, *alias));
-                }
-                ImportKind::Multi { names, .. } => {
-                    for &name in names {
-                        pending_explicit.insert((directive.owner_scope, name));
-                    }
-                }
-                ImportKind::Glob { .. } => {}
-            }
+    fn rebuild_dirty_globs(
+        &mut self,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
+        pending_explicit: &FxHashMap<(ScopeId, Symbol), usize>,
+    ) {
+        if dirty_scopes.is_empty() {
+            return;
         }
-        let ids: Vec<_> = self.scope_tree.iter().map(|s| s.id).collect();
-        for id in &ids {
-            self.scope_tree
-                .get_mut(*id)
-                .unwrap()
-                .items
-                .glob_candidates
-                .clear();
-        }
+        let mut scope_ids: Vec<ScopeId> = dirty_scopes.drain().collect();
+        scope_ids.sort_unstable();
         // Public glob re-exports (`pub use ...*;`) are forbidden, so glob
         // imports are strictly module-local and never chain across modules.
-        // A single pass over each source module's direct declarations & explicit
-        // re-exports closes every module's local glob candidate table.
+        // Only scopes in `dirty_scopes` need their local glob candidate tables
+        // rebuilt from their direct glob sources.
         let mut additions = Vec::new();
-        for scope in self.scope_tree.iter() {
+        for &scope_id in &scope_ids {
+            let Some(scope) = self.scope_tree.get(scope_id) else {
+                continue;
+            };
             for &(source, visibility) in &scope.items.glob_entries {
                 debug_assert_ne!(
                     visibility,
@@ -379,7 +442,7 @@ impl<'a> ModuleBuilder<'a> {
                     continue;
                 };
                 for (&name, binding) in source_scope.items.declarations() {
-                    if pending_explicit.contains(&(source, name))
+                    if pending_explicit.contains_key(&(source, name))
                         || scope.items.get_local(name).is_some()
                     {
                         continue;
@@ -390,6 +453,11 @@ impl<'a> ModuleBuilder<'a> {
                     let imported = binding.imported(scope.id, visibility);
                     additions.push((scope.id, name, imported));
                 }
+            }
+        }
+        for &scope_id in &scope_ids {
+            if let Some(scope) = self.scope_tree.get_mut(scope_id) {
+                scope.items.glob_candidates.clear();
             }
         }
         for (owner, name, binding) in additions {

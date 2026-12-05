@@ -2298,9 +2298,7 @@ impl Checker<'_, '_> {
                     package: semantic_package(&self.package_identities, id.pkg),
                     local: id.index,
                 };
-                self.type_parameters
-                    .values()
-                    .any(|parameters| parameters.contains(&declaration))
+                self.type_parameters.contains_declaration(&declaration)
             }
             H::Application(callee, args) => {
                 if Self::syntactic_type_predicate_pair_with(expr, "FieldType", &|base| {

@@ -43,7 +43,7 @@ impl fmt::Display for CallingConvention {
 
 /// A required invocation retains the attribute state of its own source world.
 /// Before publication only annotated declarations have an outstanding dependency.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub enum DefinitionAttributes {
     #[default]
     Empty,

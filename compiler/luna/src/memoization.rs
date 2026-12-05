@@ -640,7 +640,7 @@ pub fn scope_for(package: &Package, items: &LangItems) -> Scope {
         defs.u64(*pkg_id);
         defs.display(meta);
     }
-    for (decl_id, path) in &package.declaration_paths {
+    for (decl_id, path) in package.declaration_paths.iter() {
         defs.display(decl_id);
         defs.display(path);
     }
@@ -765,7 +765,7 @@ mod tests {
         let with_meta_v2 = scope_for(&pkg, &items);
         assert_ne!(with_meta_v1.definitions, with_meta_v2.definitions);
 
-        pkg.declaration_paths.insert(
+        std::sync::Arc::make_mut(&mut pkg.declaration_paths).insert(
             DeclarationId {
                 package: 1,
                 local: 7,

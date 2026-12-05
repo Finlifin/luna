@@ -2111,7 +2111,7 @@ mod tests {
             ],
             packed: PackedMode::None,
         });
-        pkg_v1.declaration_paths.insert(
+        std::sync::Arc::make_mut(&mut pkg_v1.declaration_paths).insert(
             id_v1,
             CanonicalDeclarationPath {
                 package: 1,
@@ -2146,7 +2146,7 @@ mod tests {
             ],
             packed: PackedMode::None,
         });
-        pkg_v2.declaration_paths.insert(
+        std::sync::Arc::make_mut(&mut pkg_v2.declaration_paths).insert(
             id_v2,
             CanonicalDeclarationPath {
                 package: 1,
@@ -2205,7 +2205,7 @@ mod tests {
             ],
             packed: PackedMode::None,
         });
-        pkg.declaration_paths.insert(
+        std::sync::Arc::make_mut(&mut pkg.declaration_paths).insert(
             node_id,
             CanonicalDeclarationPath {
                 package: 1,
@@ -2284,7 +2284,7 @@ mod tests {
             capabilities: vec![],
             representation: Term::Primitive(Primitive::U64),
         });
-        pkg.declaration_paths.insert(
+        std::sync::Arc::make_mut(&mut pkg.declaration_paths).insert(
             newtype_id,
             CanonicalDeclarationPath {
                 package: 1,
@@ -2317,7 +2317,7 @@ mod tests {
             encoding: None,
             symbol_encoding: None,
         });
-        pkg.declaration_paths.insert(
+        std::sync::Arc::make_mut(&mut pkg.declaration_paths).insert(
             enum_id,
             CanonicalDeclarationPath {
                 package: 1,
@@ -2390,7 +2390,7 @@ mod tests {
                 instance: 1,
                 local: 77,
             };
-            pkg.declaration_paths.insert(
+            std::sync::Arc::make_mut(&mut pkg.declaration_paths).insert(
                 static_id,
                 CanonicalDeclarationPath {
                     package: 1,
@@ -2398,7 +2398,7 @@ mod tests {
                     name: static_name.into(),
                 },
             );
-            pkg.declaration_paths.insert(
+            std::sync::Arc::make_mut(&mut pkg.declaration_paths).insert(
                 holder_id,
                 CanonicalDeclarationPath {
                     package: 1,

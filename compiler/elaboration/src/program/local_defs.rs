@@ -1964,7 +1964,7 @@ impl Checker<'_, '_> {
                     }
                     ItemKind::TypeAlias(value, ..) => {
                         self.signature_owner = Some(member);
-                        self.type_parameters.entry(member).or_default();
+                        self.type_parameters.ensure_owner(member);
                         self.completed_alias(member, value, &[], member_item.span)?;
                         self.signature_owner = Some(owner);
                     }

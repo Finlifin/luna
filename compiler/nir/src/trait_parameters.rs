@@ -1013,6 +1013,47 @@ impl crate::program::Package {
         std::collections::BTreeMap<crate::DeclarationId, Term>,
         crate::type_computations::Error,
     > {
+        #[inline]
+        fn validate_declaration_parameters(
+            ids: &[crate::DeclarationId],
+            domains: &[Term],
+        ) -> Result<(), crate::TypeError> {
+            if !domains.is_empty() && domains.len() != ids.len() {
+                return Err(crate::TypeError::ArgumentCount {
+                    expected: ids.len(),
+                    actual: domains.len(),
+                });
+            }
+            if ids.len() <= 16 {
+                for (i, &id) in ids.iter().enumerate() {
+                    if ids[..i].contains(&id) {
+                        return Err(crate::TypeError::DuplicateDeclarationParameter(id));
+                    }
+                }
+            } else {
+                let mut seen = BTreeSet::new();
+                for &id in ids {
+                    if !seen.insert(id) {
+                        return Err(crate::TypeError::DuplicateDeclarationParameter(id));
+                    }
+                }
+            }
+            for domain in domains {
+                if matches!(domain, Term::Primitive(Primitive::Type)) {
+                    continue;
+                }
+                let sort = domain.sort();
+                if sort != Sort::Type {
+                    return Err(crate::TypeError::WrongSort {
+                        expected: Sort::Type,
+                        actual: sort,
+                    });
+                }
+                domain.check_scope(&[])?;
+            }
+            Ok(())
+        }
+
         let mut result = std::collections::BTreeMap::new();
         for declaration in &self.traits {
             for (index, binder) in declaration
@@ -1045,11 +1086,10 @@ impl crate::program::Package {
             for domain in &declaration.domains {
                 crate::type_computations::charge_term(domain, fuel)?;
             }
-            declaration
-                .binders()
+            validate_declaration_parameters(&declaration.parameters, &declaration.domains)
                 .map_err(crate::type_computations::Error::Scope)?;
         }
-        let mut inherited_domains = std::collections::BTreeMap::new();
+        let mut inherited_ids = BTreeSet::new();
         for (ids, domains) in self
             .structs
             .iter()
@@ -1068,77 +1108,79 @@ impl crate::program::Package {
             *fuel = fuel
                 .checked_sub(ids.len().saturating_add(1))
                 .ok_or(crate::type_computations::Error::Budget)?;
+            if ids.is_empty() && domains.is_empty() {
+                continue;
+            }
             for domain in domains {
                 crate::type_computations::charge_term(domain, fuel)?;
             }
-            for (index, binder) in crate::declaration_parameters(ids, domains)
-                .map_err(crate::type_computations::Error::Scope)?
-                .into_iter()
-                .enumerate()
-            {
+            validate_declaration_parameters(ids, domains)
+                .map_err(crate::type_computations::Error::Scope)?;
+            for (index, &id) in ids.iter().enumerate() {
                 let domain = domains
                     .get(index)
-                    .cloned()
-                    .unwrap_or(Term::Primitive(Primitive::Type));
+                    .unwrap_or(&Term::Primitive(Primitive::Type));
                 // Synthetic inherent implementations inherit the container's
                 // binder identities. Reuse is valid only with the same domain.
-                if let Some(previous) = inherited_domains.get(&binder.declaration) {
-                    if previous != &domain {
+                if inherited_ids.contains(&id) {
+                    if result.get(&id) != Some(domain) {
                         return Err(crate::type_computations::Error::Structure(
                             "conflicting inherited declaration parameter domain".into(),
                         ));
                     }
                     continue;
                 }
-                if result.insert(binder.declaration, domain.clone()).is_some() {
+                if result.insert(id, domain.clone()).is_some() {
                     return Err(crate::type_computations::Error::Structure(
                         "duplicate declaration parameter identity".into(),
                     ));
                 }
-                inherited_domains.insert(binder.declaration, domain);
+                inherited_ids.insert(id);
             }
         }
         // Newtypes and transparent alias guards can repeat lexical captures
         // from traits or nominal containers. Reuse requires the same domain;
         // their own inputs also provide declaration evidence to generated code.
-        for (ids, domains) in self
+        for (ids, domains, already_validated) in self
             .newtypes
             .iter()
-            .map(|d| (&d.type_parameters, &d.parameter_types))
+            .map(|d| (&d.type_parameters, &d.parameter_types, false))
             .chain(
                 self.alias_contracts
                     .iter()
-                    .map(|d| (&d.parameters, &d.parameter_types)),
+                    .map(|d| (&d.parameters, &d.parameter_types, false)),
             )
             .chain(
                 self.function_parameters
                     .iter()
-                    .map(|d| (&d.parameters, &d.domains)),
+                    .map(|d| (&d.parameters, &d.domains, true)),
             )
         {
             *fuel = fuel
                 .checked_sub(ids.len().saturating_add(1))
                 .ok_or(crate::type_computations::Error::Budget)?;
+            if ids.is_empty() && domains.is_empty() {
+                continue;
+            }
             for domain in domains {
                 crate::type_computations::charge_term(domain, fuel)?;
             }
-            for (index, binder) in crate::declaration_parameters(ids, domains)
-                .map_err(crate::type_computations::Error::Scope)?
-                .into_iter()
-                .enumerate()
-            {
+            if !already_validated {
+                validate_declaration_parameters(ids, domains)
+                    .map_err(crate::type_computations::Error::Scope)?;
+            }
+            for (index, &id) in ids.iter().enumerate() {
                 let domain = domains
                     .get(index)
-                    .cloned()
-                    .unwrap_or(Term::Primitive(Primitive::Type));
-                if let Some(previous) = result.get(&binder.declaration) {
-                    if previous != &domain {
+                    .unwrap_or(&Term::Primitive(Primitive::Type));
+                if let Some(previous) = result.get(&id) {
+                    if previous != domain {
                         return Err(crate::type_computations::Error::Structure(
                             "conflicting captured declaration parameter domain".into(),
                         ));
                     }
                 } else {
-                    result.insert(binder.declaration, domain);
+                    result.insert(id, domain.clone());
                 }
             }
         }

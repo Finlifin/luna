@@ -12,13 +12,13 @@ use std::{
 };
 
 /// A Symbol domain has no implied integer width or auxiliary discriminant.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymbolVariant {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymbolRepresentation {
     variants: Vec<SymbolVariant>,
 }
@@ -89,7 +89,7 @@ impl fmt::Display for SymbolRepresentation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Field {
     pub name: String,
     /// Least-significant-bit offset in the whole representation.
@@ -154,7 +154,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Variant {
     name: String,
     mask: BitVec,
@@ -277,7 +277,7 @@ impl Variant {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DiscriminantIntervals {
     pub ranges: Vec<(u128, u128)>,
     pub residual_variants: Vec<usize>,
@@ -300,7 +300,7 @@ pub fn merge_contiguous_ranges(mut intervals: Vec<(u128, u128)>) -> Vec<(u128, u
     merged
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     width: usize,
     variants: Vec<Variant>,
@@ -308,7 +308,7 @@ pub struct Layout {
 
 /// The source representation domain, retained separately from its bit plan.
 /// A width-only declaration has no implied scalar alignment or base identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Representation {
     pub base_type: Option<crate::Primitive>,
     pub layout: Layout,

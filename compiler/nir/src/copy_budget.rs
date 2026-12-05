@@ -15,7 +15,7 @@ pub use package::{
 // Keep a finite pre-clone bound without conflating this with type term depth.
 pub const MAX_COPY_DEPTH: usize = 160;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CopyBudgetExhausted {
     Steps,
     Depth,

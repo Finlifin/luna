@@ -162,7 +162,7 @@ mod owned_substitution_tests {
 
 pub use crate::value_admission::Error as AdmissionError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputAdmissionStage {
     Domain,
     Value,
@@ -323,7 +323,7 @@ pub fn validate_with_collections_in(
 
 /// Failure of a copied expression specialization. Copy limits retain their
 /// reason for execution consumers; scope failures never become budget failures.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExpressionInstantiationError {
     Copy(crate::copy_budget::CopyBudgetExhausted),
     Scope(TypeError),

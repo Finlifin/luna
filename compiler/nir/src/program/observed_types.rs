@@ -12,13 +12,58 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ObservedAssociatedTypes(HashMap<Term, Vec<Delivery>>);
 
-#[derive(Clone, Debug, PartialEq)]
+impl std::hash::Hash for ObservedAssociatedTypes {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hasher;
+        self.0.len().hash(state);
+        // Order-independent combine over map entries using deterministic Fx-style mixing.
+        let mut xor_acc = 0u64;
+        let mut sum_acc = 0u64;
+        for (term, deliveries) in &self.0 {
+            let mut h = EntryHasher(0);
+            term.hash(&mut h);
+            deliveries.hash(&mut h);
+            let v = h.finish();
+            xor_acc ^= v;
+            sum_acc = sum_acc.wrapping_add(v);
+        }
+        xor_acc.hash(state);
+        sum_acc.hash(state);
+    }
+}
+
+struct EntryHasher(u64);
+
+impl std::hash::Hasher for EntryHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Hash)]
 struct Delivery {
     fact: Arc<ObservedAssociatedType>,
     conflict: Option<SourceRange>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Hash)]
 pub struct ObservedAssociatedType {
     pub implementation: DeclarationId,
     pub arguments: Vec<Term>,

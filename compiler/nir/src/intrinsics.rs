@@ -2,7 +2,7 @@
 use crate::{DeclarationId, Primitive, Term, program::Package};
 use std::{collections::BTreeMap, fmt};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tag {
     pub family: DeclarationId,
     pub variant: usize,
@@ -52,7 +52,7 @@ pub fn validate_family(family: &crate::program::Enum, tag: Tag) -> Result<(), &'
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Operation {
     FusedMultiplyAdd,
     SquareRoot,
@@ -1106,7 +1106,7 @@ impl Registry {
 /// explicit target, never cached here or substituted into type identity.
 /// Only `validate`/`checked` grant concrete scalar admission; `validate_template`
 /// checks a template's shape. Neither grants source unsafe permission.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Checked {
     comptime: bool,
     tag: Tag,
@@ -1114,7 +1114,7 @@ pub struct Checked {
     signature: Signature,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Signature {
     Concrete(Primitive),
     Pending(Term),

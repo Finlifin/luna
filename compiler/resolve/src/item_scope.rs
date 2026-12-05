@@ -4,7 +4,7 @@
 //!  It also records the resolved imports that feed names
 //! into the scope.
 
-use std::collections::HashMap;
+use rustc_data_structures::fx::FxHashMap;
 
 use symbol::Symbol;
 
@@ -18,11 +18,11 @@ use crate::import::ResolvedImport;
 #[derive(Debug, Clone)]
 pub struct ItemScope {
     /// Locally defined names (direct definitions in this scope).
-    declarations: HashMap<Symbol, Binding>,
+    declarations: FxHashMap<Symbol, Binding>,
     /// Source spans for locally defined names (used for duplicate-definition notes).
-    declaration_spans: HashMap<Symbol, rustc_span::Span>,
+    declaration_spans: FxHashMap<Symbol, rustc_span::Span>,
     pub(crate) glob_entries: Vec<(crate::ids::ScopeId, crate::binding::Visibility)>,
-    pub(crate) glob_candidates: HashMap<Symbol, Vec<Binding>>,
+    pub(crate) glob_candidates: FxHashMap<Symbol, Vec<Binding>>,
     /// Private imports (`use …`): bring names into this scope but are not
     /// visible to the outside world.
     imports: Vec<ResolvedImport>,
@@ -43,9 +43,9 @@ pub struct ClauseBinding {
 impl ItemScope {
     pub fn new() -> Self {
         Self {
-            declarations: HashMap::new(),
-            declaration_spans: HashMap::new(),
-            glob_candidates: HashMap::new(),
+            declarations: FxHashMap::default(),
+            declaration_spans: FxHashMap::default(),
+            glob_candidates: FxHashMap::default(),
             glob_entries: Vec::new(),
             imports: Vec::new(),
             reexports: Vec::new(),
@@ -122,7 +122,7 @@ impl ItemScope {
     }
 
     /// All direct declarations.
-    pub fn declarations(&self) -> &HashMap<Symbol, Binding> {
+    pub fn declarations(&self) -> &FxHashMap<Symbol, Binding> {
         &self.declarations
     }
 

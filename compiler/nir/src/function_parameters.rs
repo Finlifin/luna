@@ -3,7 +3,7 @@
 use crate::{DeclarationId, DeclarationParameter, Term, TypeError};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Declaration {
     pub declaration: DeclarationId,
     pub parameters: Vec<DeclarationId>,

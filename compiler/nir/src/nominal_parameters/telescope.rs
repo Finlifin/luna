@@ -68,6 +68,12 @@ impl Binders {
                 actual: domains.len(),
             });
         }
+        if ids.is_empty() {
+            return Ok(Self {
+                ordered: Vec::new(),
+                positions: BTreeMap::new(),
+            });
+        }
         let mut ordered = Vec::with_capacity(ids.len());
         let mut positions = BTreeMap::new();
         for (slot, &id) in ids.iter().enumerate() {
@@ -75,17 +81,27 @@ impl Binders {
                 .get(slot)
                 .map(Borrow::borrow)
                 .unwrap_or(&Term::Primitive(Primitive::Type));
-            let binder = DeclarationParameter::comptime(id, domain);
+            let is_primitive_type = matches!(domain, Term::Primitive(Primitive::Type));
+            let binder = if is_primitive_type {
+                DeclarationParameter {
+                    declaration: id,
+                    sort: Sort::Type,
+                }
+            } else {
+                DeclarationParameter::comptime(id, domain)
+            };
             if positions.insert(id, (slot, binder.sort)).is_some() {
                 return Err(TypeError::DuplicateDeclarationParameter(id));
             }
-            if domain.sort() != Sort::Type {
-                return Err(TypeError::WrongSort {
-                    expected: Sort::Type,
-                    actual: domain.sort(),
-                });
+            if !is_primitive_type {
+                if domain.sort() != Sort::Type {
+                    return Err(TypeError::WrongSort {
+                        expected: Sort::Type,
+                        actual: domain.sort(),
+                    });
+                }
+                domain.check_scope(&[])?;
             }
-            domain.check_scope(&[])?;
             ordered.push(binder);
         }
         Ok(Self { ordered, positions })

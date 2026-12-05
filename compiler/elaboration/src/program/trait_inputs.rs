@@ -174,11 +174,15 @@ impl Checker<'_, '_> {
         mut charge: impl FnMut() -> Result<(), nir::type_computations::Error>,
     ) -> Result<Option<&Term>, nir::type_computations::Error> {
         charge()?;
-        if let Some(domain) = self.lexical_input_domains.get(&id) {
+        if !self.lexical_input_domains.is_empty()
+            && let Some(domain) = self.lexical_input_domains.get(&id)
+        {
             return Ok(Some(domain));
         }
         charge()?;
-        if let Some(domain) = self.nominal_input_prefixes.get(&id) {
+        if !self.nominal_input_prefixes.is_empty()
+            && let Some(domain) = self.nominal_input_prefixes.get(&id)
+        {
             return Ok(Some(domain));
         }
         if let Some(&owner) = self.parameter_domain_owners.get(&id) {

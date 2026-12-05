@@ -13,7 +13,7 @@ pub use capture::{
     CaptureBody, CapturedEntry, capture_entry, capture_entry_domains, capture_sparse_entry,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Input {
     pub ty: Term,
     pub value: Term,
@@ -22,7 +22,7 @@ pub struct Input {
 /// An ordinary comptime call producing Type, not an opaque type constructor.
 /// Target admission and execution are checked against the owning package when
 /// instantiating. Private fields prevent bypassing binder/dependency validation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Invocation {
     target: DeclarationId,
     scope: Vec<Sort>,

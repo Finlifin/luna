@@ -12,14 +12,14 @@ pub use transport::{
 use crate::{Sort, Term};
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Identity {
     Same,
     Distinct,
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Error {
     Budget,
     InvalidType,
@@ -78,7 +78,7 @@ fn same(
 
 /// Unique labels in deterministic first-occurrence order. Order is layout,
 /// not row identity; consumers must use checked remapping between layouts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Row {
     labels: Vec<Term>,
 }
@@ -179,7 +179,7 @@ impl fmt::Display for Row {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Embedding {
     tags: Vec<usize>,
 }
@@ -198,7 +198,7 @@ impl fmt::Display for Embedding {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Residual {
     row: Row,
     tags: Vec<Option<usize>>,
@@ -227,7 +227,7 @@ impl fmt::Display for Residual {
 
 /// Closed result representation. Empty qualification retains the plain success representation; nested
 /// qualifications merge rows without inspecting or unfolding the success head.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResultType {
     errors: Row,
     success: Term,
@@ -356,7 +356,7 @@ impl fmt::Display for ResultType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Transport {
     Plain,
     InjectSuccess,
@@ -374,7 +374,7 @@ impl fmt::Display for Transport {
 
 /// A declaration-side row is not a layout: labels may become identical after
 /// mixed-sort substitution. No error tags are assigned until instantiation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResultTemplate {
     parameters: Vec<crate::DeclarationParameter>,
     labels: Vec<Term>,
@@ -497,7 +497,7 @@ impl fmt::Display for ResultTemplate {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InstantiatedResult {
     result: ResultType,
     occurrences: Embedding,
@@ -523,7 +523,7 @@ impl fmt::Display for InstantiatedResult {
 }
 
 /// Keep success injection, error construction and row transport distinguishable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Conversion {
     Success,
     Failure,

@@ -1,11 +1,12 @@
 mod trait_sources;
 
-use trait_sources::TraitSourceIndex;
 pub use trait_sources::TraitSourcePlan;
+use trait_sources::{CachedScopeTraitSources, TraitSourceIndex};
 
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 use symbol::{DefId, Symbol};
@@ -15,10 +16,10 @@ use crate::error::{ResolveError, ResolveResult};
 use crate::export_slot::{
     ExportSlotKey, ExportSlotTable, NegativeExportDep, is_invalidated_by_export_change,
 };
-use crate::ids::ScopeId;
+use crate::ids::{AstNodeRef, ScopeId};
 use crate::module_builder::ModuleTree;
 use crate::rib::RibStack;
-use crate::scope::ScopeTree;
+use crate::scope::{ScopeKind, ScopeTree};
 
 /// Early name resolver for AST lowering.
 ///
@@ -38,11 +39,20 @@ pub struct Resolver<'a> {
     /// running `ModuleBuilder::finish()`.
     fallback_export_slots: Option<ExportSlotTable>,
     trait_sources: TraitSourceIndex,
+    /// Cached base trait-source plan per module/file scope (before lexical ribs).
+    scope_trait_sources: RefCell<FxHashMap<ScopeId, CachedScopeTraitSources>>,
     /// Rib stack for ordered (lexical) scopes.
     ribs: RibStack,
+    /// Inverted index from member symbol -> `ScopeKind::AdtBody` scopes that
+    /// declare, clause-bind, or glob-import that symbol.
+    adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>>,
+    /// First scope owned by each `DefId` (matches linear `find_scope_for_def`).
+    def_scopes: FxHashMap<DefId, ScopeId>,
+    /// Block scope indexed by AST site (matches linear `block_scope`).
+    block_scopes: FxHashMap<AstNodeRef, ScopeId>,
     /// Scope-sensitive results over the immutable module tree. Shared with HIR
     /// so repeated projections do not duplicate complete candidate lists.
-    type_members: HashMap<(ScopeId, Symbol), Arc<[(DefId, DefId)]>>,
+    type_members: FxHashMap<(ScopeId, Symbol), Arc<[(DefId, DefId)]>>,
     /// Per-consumer-module negative export dependencies accumulated during both
     /// module import resolution and query-time name resolution.
     negative_export_deps: RefCell<BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>>,
@@ -74,12 +84,47 @@ impl<'a> Resolver<'a> {
             .unwrap_or(&tree.scope_tree.export_slots);
         let trait_sources = TraitSourceIndex::new(tree, slots_ref);
         let negative_export_deps = RefCell::new(tree.scope_tree.negative_export_deps.clone());
+        let mut adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>> = FxHashMap::default();
+        let mut def_scopes: FxHashMap<DefId, ScopeId> = FxHashMap::default();
+        let mut block_scopes: FxHashMap<AstNodeRef, ScopeId> = FxHashMap::default();
+        let mut seen_adt_names: FxHashSet<Symbol> = FxHashSet::default();
+        for scope in tree.scope_tree.iter() {
+            def_scopes.entry(scope.owner_def).or_insert(scope.id);
+            if let Some(site) = scope.block_site {
+                block_scopes.entry(site).or_insert(scope.id);
+            }
+            if scope.kind == ScopeKind::AdtBody {
+                seen_adt_names.clear();
+                for &sym in scope.items.declarations().keys() {
+                    if seen_adt_names.insert(sym) {
+                        adt_member_scopes.entry(sym).or_default().push(scope.id);
+                    }
+                }
+                for clause in scope.items.clauses() {
+                    if seen_adt_names.insert(clause.name) {
+                        adt_member_scopes
+                            .entry(clause.name)
+                            .or_default()
+                            .push(scope.id);
+                    }
+                }
+                for &sym in scope.items.glob_candidates.keys() {
+                    if seen_adt_names.insert(sym) {
+                        adt_member_scopes.entry(sym).or_default().push(scope.id);
+                    }
+                }
+            }
+        }
         Self {
             tree,
             fallback_export_slots,
             trait_sources,
+            scope_trait_sources: RefCell::new(FxHashMap::default()),
             ribs: RibStack::new(),
-            type_members: HashMap::new(),
+            adt_member_scopes,
+            def_scopes,
+            block_scopes,
+            type_members: FxHashMap::default(),
             negative_export_deps,
         }
     }
@@ -239,6 +284,56 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Resolve a name against module/ancestor scopes only (ignoring lexical ribs).
+    /// Used by cached base trait-source discovery per module scope.
+    pub(super) fn resolve_name_deferred_in_scope_only(
+        &self,
+        name: Symbol,
+        scope_id: ScopeId,
+        span: rustc_span::Span,
+    ) -> crate::deferred::NameResolutionPlan {
+        let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
+        let fallback = (|| {
+            for scope in self.scope_tree().ancestors(scope_id) {
+                if scope.items.ambiguous_glob(name) {
+                    return Err(self.ambiguous_trait_glob(name, scope.id, span));
+                }
+                if let Some(binding) = scope.items.get_local(name) {
+                    for &(source, _) in &scope.items.glob_entries {
+                        if !self.source_exports_accessible(source, name, scope.id) {
+                            missed_globs.push((scope.id, source));
+                        }
+                    }
+                    self.check_access(binding, scope_id, span)?;
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(Resolution::from_binding(binding));
+                }
+                if let Some(binding) = scope.items.unique_glob(name) {
+                    self.check_access(binding, scope_id, span)?;
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(Resolution::from_binding(binding));
+                }
+                for &(source, _) in &scope.items.glob_entries {
+                    if !self.source_exports_accessible(source, name, scope.id) {
+                        missed_globs.push((scope.id, source));
+                    }
+                }
+            }
+
+            let suggestion = self.suggest_in_lexical_scope(name.as_str(), scope_id);
+            Err(ResolveError::UnresolvedIdentifier {
+                name: name.to_string(),
+                span,
+                suggestion,
+            })
+        })();
+        crate::deferred::NameResolutionPlan {
+            name,
+            pending_outputs: Vec::new(),
+            fallback,
+        }
+    }
+
     /// Access the rib stack (e.g. to push / pop ribs during lowering).
     pub fn ribs(&self) -> &RibStack {
         &self.ribs
@@ -281,19 +376,11 @@ impl<'a> Resolver<'a> {
 
     /// Find the scope that a DefId owns (module, ADT, etc.).
     pub fn find_scope_for_def(&self, def_id: DefId) -> Option<ScopeId> {
-        // Linear scan – fine for now; could be indexed on ModuleTree later.
-        for scope in self.scope_tree().iter() {
-            if scope.owner_def == def_id {
-                return Some(scope.id);
-            }
-        }
-        None
+        self.def_scopes.get(&def_id).copied()
     }
 
     pub fn block_scope(&self, site: crate::ids::AstNodeRef) -> Option<ScopeId> {
-        self.scope_tree()
-            .iter()
-            .find_map(|scope| (scope.block_site == Some(site)).then_some(scope.id))
+        self.block_scopes.get(&site).copied()
     }
 
     /// Anonymous implementations cannot be looked up by a spelling. Their
@@ -446,24 +533,29 @@ impl<'a> Resolver<'a> {
             return Arc::clone(candidates);
         }
         let candidates: Arc<[(DefId, DefId)]> = self
-            .scope_tree()
-            .iter()
-            .filter_map(|scope| {
-                if scope.kind != crate::scope::ScopeKind::AdtBody
-                    || scope.items.ambiguous_glob(name)
-                {
-                    return None;
-                }
-                let binding = self.lookup_in_scope(name, scope.id)?;
-                if !binding.accessible(self.scope_tree(), requester) {
-                    return None;
-                }
-                let crate::binding::BindingKind::Definition(member, _) = binding.kind else {
-                    return None;
-                };
-                Some((scope.owner_def, member))
+            .adt_member_scopes
+            .get(&name)
+            .map(|scopes| {
+                scopes
+                    .iter()
+                    .filter_map(|&scope_id| {
+                        let scope = self.scope_tree().get(scope_id)?;
+                        if scope.items.ambiguous_glob(name) {
+                            return None;
+                        }
+                        let binding = self.lookup_in_scope(name, scope_id)?;
+                        if !binding.accessible(self.scope_tree(), requester) {
+                            return None;
+                        }
+                        let crate::binding::BindingKind::Definition(member, _) = binding.kind
+                        else {
+                            return None;
+                        };
+                        Some((scope.owner_def, member))
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_else(|| Arc::from([]));
         self.type_members
             .insert((requester, name), Arc::clone(&candidates));
         candidates

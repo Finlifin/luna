@@ -3,7 +3,7 @@ use crate::NominalKind;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Share immutable formation evidence across forks and invocation snapshots.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FormedNullaryNominals(Arc<BTreeMap<NominalKind, BTreeSet<DeclarationId>>>);
 
 impl FormedNullaryNominals {

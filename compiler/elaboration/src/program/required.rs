@@ -2846,40 +2846,85 @@ pub(super) fn map_requirement(
 struct RequiredHashWriter(u64);
 
 impl RequiredHashWriter {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
     fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
 
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+
+    #[inline]
     fn byte(&mut self, byte: u8) {
-        self.0 ^= u64::from(byte);
-        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        self.mix_word(u64::from(byte));
     }
 
+    #[inline]
     fn u64(&mut self, value: u64) {
-        for byte in value.to_le_bytes() {
-            self.byte(byte);
-        }
+        self.mix_word(value);
     }
 
+    #[inline]
     fn str(&mut self, text: &str) {
         self.u64(text.len() as u64);
-        for &byte in text.as_bytes() {
-            self.byte(byte);
-        }
+        std::hash::Hasher::write(self, text.as_bytes());
     }
 
-    fn display(&mut self, value: &impl std::fmt::Display) {
-        let _ = std::fmt::Write::write_fmt(self, format_args!("{value}"));
+    #[inline]
+    fn hash_value(&mut self, value: &impl std::hash::Hash) {
+        value.hash(self);
         self.byte(0xff);
     }
 }
 
-impl std::fmt::Write for RequiredHashWriter {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        for &byte in s.as_bytes() {
-            self.byte(byte);
+impl std::hash::Hasher for RequiredHashWriter {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix_word(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        Ok(())
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix_word(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_word(i as u64);
     }
 }
 
@@ -2913,10 +2958,10 @@ impl KeyProtocol<RequiredMemoKey> for RequiredMemoProtocol {
         for (local, domain, val) in &value.inputs {
             writer.u64(u64::from(local.owner));
             writer.u64(u64::from(local.index));
-            writer.display(domain);
-            writer.display(val);
+            writer.hash_value(domain);
+            writer.hash_value(val);
         }
-        writer.display(&value.result_type);
+        writer.hash_value(&value.result_type);
         Ok(writer.0)
     }
 
@@ -3480,53 +3525,28 @@ fn scope_for_required(
 ) -> Scope {
     let mut defs = RequiredHashWriter::new();
     defs.u64(u64::from(package.definition_identity_cursor));
-    defs.display(&package.observed_associated_types);
-    defs.display(&package.formed_nullary_nominals);
-    defs.display(&package.refinements);
-    for effect in &package.effects {
-        defs.display(effect);
-    }
-    for identity in &package.runtime_function_identities {
-        defs.display(identity);
-    }
-    for decl in &package.function_parameters {
-        defs.display(decl);
-    }
-    for head in &package.normal_forms {
-        defs.display(head);
-    }
-    for enum_def in &package.enums {
-        defs.display(enum_def);
-    }
-    for contract in &package.alias_contracts {
-        defs.display(contract);
-    }
-    for newtype in &package.newtypes {
-        defs.display(newtype);
-    }
-    for struct_def in &package.structs {
-        defs.display(struct_def);
-    }
+    defs.hash_value(&package.observed_associated_types);
+    defs.hash_value(&package.formed_nullary_nominals);
+    defs.hash_value(&package.refinements);
+    defs.hash_value(&package.effects);
+    defs.hash_value(&package.runtime_function_identities);
+    defs.hash_value(&package.function_parameters);
+    defs.hash_value(&package.normal_forms);
+    defs.hash_value(&package.enums);
+    defs.hash_value(&package.alias_contracts);
+    defs.hash_value(&package.newtypes);
+    defs.hash_value(&package.structs);
     for function in &package.functions {
         if function.declaration != entry {
-            defs.display(function);
+            defs.hash_value(function);
         }
     }
-    for static_def in &package.statics {
-        let _ = std::fmt::Write::write_fmt(&mut defs, format_args!("{static_def:?}"));
-        defs.byte(0xff);
-    }
-    defs.display(&package.definition_attributes);
-    defs.display(&package.volatile_storage);
-    defs.display(&package.layout_alignments);
-    for (pkg_id, meta) in &package.package_metadata {
-        defs.u64(*pkg_id);
-        defs.display(meta);
-    }
-    for (decl_id, path) in &package.declaration_paths {
-        defs.display(decl_id);
-        defs.display(path);
-    }
+    defs.hash_value(&package.statics);
+    defs.hash_value(&package.definition_attributes);
+    defs.hash_value(&package.volatile_storage);
+    defs.hash_value(&package.layout_alignments);
+    defs.hash_value(&package.package_metadata);
+    defs.hash_value(&package.declaration_paths);
 
     let mut protos = RequiredHashWriter::new();
     for pkg in &protocols_cfg.builtin_implementation_packages {
@@ -3626,27 +3646,13 @@ fn scope_for_required(
             }
         }
     }
-    for trait_def in &package.traits {
-        protos.display(trait_def);
-    }
-    for implementation in &package.implementations {
-        protos.display(implementation);
-    }
-    for link in &package.method_links {
-        protos.display(link);
-    }
-    for instance in &package.dispatch_instances {
-        protos.display(instance);
-    }
+    protos.hash_value(&package.traits);
+    protos.hash_value(&package.implementations);
+    protos.hash_value(&package.method_links);
+    protos.hash_value(&package.dispatch_instances);
 
     let mut target = RequiredHashWriter::new();
-    match &package.target {
-        None => target.byte(0),
-        Some(data) => {
-            target.byte(1);
-            target.display(data);
-        }
-    }
+    target.hash_value(&package.target);
 
     Scope {
         definitions: defs.0,

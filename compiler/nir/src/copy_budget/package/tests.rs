@@ -740,7 +740,7 @@ fn clone_reachable_declaration_source_excludes_unrelated_sysroot_declarations() 
         );
     }
     let package = n::Package {
-        declaration_paths: paths,
+        declaration_paths: std::sync::Arc::new(paths),
         functions,
         ..Default::default()
     };

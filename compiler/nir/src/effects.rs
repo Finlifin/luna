@@ -56,7 +56,7 @@ impl fmt::Display for Operation {
 /// One installed dispatch entry for an operation. Its pattern arms/guards are
 /// checked separately. `total` requires a coverage proof from that checker.
 /// A partial entry must retain a route to a matching outer entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
     pub operation: Operation,
     pub abi: Abi,
@@ -74,7 +74,7 @@ impl fmt::Display for Entry {
 
 /// A lexical installation, outermost first in the routing input. Runtime
 /// activations of the same installation still have distinct environments.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Frame {
     pub entries: Vec<Entry>,
 }
@@ -90,7 +90,7 @@ impl fmt::Display for Frame {
 
 /// Checked declaration metadata. `signature` describes request arguments and
 /// the delivered result, not permission to call the operation as a function.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Declaration {
     pub declaration: DeclarationId,
     pub group: Option<DeclarationId>,

@@ -7,7 +7,7 @@ use std::{
     fmt,
 };
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Contract {
     pub declaration: DeclarationId,
     pub parameters: Vec<DeclarationId>,

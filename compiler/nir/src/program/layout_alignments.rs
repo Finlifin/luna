@@ -4,7 +4,7 @@ use std::fmt;
 
 /// Explicit alignment overrides (in bytes, positive powers of two) derived from
 /// checked `__flurry_align` attributes (`^attrs.layout.align(bytes)`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LayoutAlignments {
     pub declarations: BTreeMap<DeclarationId, u64>,
     pub fields: BTreeMap<(DeclarationId, usize), u64>,

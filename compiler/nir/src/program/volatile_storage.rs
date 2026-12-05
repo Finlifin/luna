@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 /// Volatile memory / MMIO storage markers derived from checked `__flurry_volatile` attributes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VolatileStorage {
     pub declarations: BTreeSet<DeclarationId>,
     pub fields: BTreeMap<DeclarationId, BTreeSet<usize>>,
