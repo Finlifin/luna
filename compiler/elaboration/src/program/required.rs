@@ -2504,9 +2504,8 @@ impl Checker<'_, '_> {
             if !is_plain_runtime {
                 continue;
             }
-            let function = if let Some(cached) = self.checked_runtime_functions.get(&owner).cloned()
-            {
-                cached
+            let function = if let Some(cached) = self.checked_runtime_functions.get(&owner) {
+                (**cached).clone()
             } else {
                 self.ensure_signature(owner, span)?;
                 self.ensure_contract(owner, span)?;
@@ -2521,7 +2520,7 @@ impl Checker<'_, '_> {
                     item.span,
                 )?;
                 self.checked_runtime_functions
-                    .insert(owner, checked.clone());
+                    .insert(owner, std::sync::Arc::new(checked.clone()));
                 checked
             };
             present.insert(decl_id);

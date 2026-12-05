@@ -41,6 +41,33 @@ impl GeneratedFunctions {
         (self.next, self.bodies.len(), self.reservations.len())
     }
 
+    pub(super) fn next_identity(&self) -> u32 {
+        self.next
+    }
+
+    pub(super) fn advance_next(&mut self, delta: u32) {
+        self.next = self
+            .next
+            .checked_add(delta)
+            .expect("generated function identity overflow");
+    }
+
+    pub(super) fn bodies_len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub(super) fn reservations_len(&self) -> usize {
+        self.reservations.len()
+    }
+
+    pub(super) fn checking_len(&self) -> usize {
+        self.checking.len()
+    }
+
+    pub(super) fn bodies_since(&self, start: usize) -> &[n::Function] {
+        &self.bodies[start..]
+    }
+
     pub(super) fn fresh_identity(&mut self, span: Span) -> Result<DeclarationId, Error> {
         let local = self.next;
         self.next = local

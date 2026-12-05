@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Pre-elaborated NIR function body and deterministic per-body side outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CachedUpstreamFunction {
-    pub function: n::Function,
+    pub function: std::sync::Arc<n::Function>,
     pub is_template_behavior: bool,
     pub is_spec: bool,
     pub match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
@@ -21,6 +21,12 @@ pub struct CachedUpstreamFunction {
     pub added_expansion_sources: Vec<n::ExpansionSource>,
     pub temp_binding_base: u32,
     pub temp_binding_delta: u32,
+    pub added_generated_functions: Vec<n::Function>,
+    pub generated_next_base: u32,
+    pub generated_next_delta: u32,
+    pub def_identity_base: u32,
+    pub def_identity_delta: u32,
+    pub def_identity_escapes: bool,
 }
 
 /// Pre-checked open definition state and its deterministic side outputs.
@@ -45,6 +51,12 @@ pub(super) struct CachedOpenDefinition {
     added_expansion_sources: Vec<n::ExpansionSource>,
     temp_binding_base: u32,
     temp_binding_delta: u32,
+    added_generated_functions: Vec<n::Function>,
+    generated_next_base: u32,
+    generated_next_delta: u32,
+    def_identity_base: u32,
+    def_identity_delta: u32,
+    def_identity_escapes: bool,
 }
 
 impl std::fmt::Debug for CachedOpenDefinition {
@@ -279,8 +291,8 @@ pub fn diff_hir_changes(
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BodySideState {
     next_runtime_id: u32,
-    definition_identity_next: u32,
-    generated_functions: (u32, usize, usize),
+    generated_functions_reservations: usize,
+    generated_functions_checking: usize,
     structs: usize,
     enums: usize,
     newtypes: usize,
@@ -359,8 +371,8 @@ fn checker_body_side_state(
         .count();
     BodySideState {
         next_runtime_id: checker.next_runtime_id,
-        definition_identity_next: checker.definition_identities.next(),
-        generated_functions: checker.generated_functions.snapshot_counts(),
+        generated_functions_reservations: checker.generated_functions.reservations_len(),
+        generated_functions_checking: checker.generated_functions.checking_len(),
         structs: checker.structs.len(),
         enums: checker.enums.len(),
         newtypes: checker.newtypes.len(),
@@ -430,6 +442,114 @@ fn predicate_roles_compatible(
     })
 }
 
+fn generated_and_def_id_compatible(
+    checker: &Checker<'_, '_>,
+    added_generated_functions: &[n::Function],
+    generated_next_base: u32,
+    generated_next_delta: u32,
+    def_identity_base: u32,
+    def_identity_delta: u32,
+    def_identity_escapes: bool,
+) -> bool {
+    if generated_next_delta != 0
+        && checker.generated_functions.next_identity() != generated_next_base
+    {
+        return false;
+    }
+    if added_generated_functions
+        .iter()
+        .any(|func| checker.generated_functions.body(func.declaration).is_some())
+    {
+        return false;
+    }
+    if def_identity_delta != 0
+        && def_identity_escapes
+        && checker.definition_identities.next() != def_identity_base
+    {
+        return false;
+    }
+    true
+}
+
+fn def_identities_escape_open(
+    before_def_id: u32,
+    after_def_id: u32,
+    default_types: &BTreeMap<usize, Term>,
+    ordinary_behavior_function: Option<&n::Function>,
+    match_plans: &[(n::MatchPlanKey, n::MatchPlan)],
+    decreases: Option<&Vec<n::Expr>>,
+    added_generated_functions: &[n::Function],
+) -> bool {
+    if before_def_id >= after_def_id {
+        return false;
+    }
+    if default_types.is_empty()
+        && ordinary_behavior_function.is_none()
+        && match_plans.is_empty()
+        && decreases.is_none()
+        && added_generated_functions.is_empty()
+    {
+        return false;
+    }
+    let mut enc = nir::codec::Encoder::new();
+    enc.set_watched_declaration_local_range(before_def_id, after_def_id);
+    let check = (|| -> nir::codec::CodecResult {
+        for ty in default_types.values() {
+            enc.write_term(ty)?;
+        }
+        if let Some(func) = ordinary_behavior_function {
+            enc.write_function(func)?;
+        }
+        for (key, plan) in match_plans {
+            enc.write_match_plan_key(*key);
+            enc.write_match_plan(plan)?;
+        }
+        if let Some(exprs) = decreases {
+            for expr in exprs {
+                enc.write_expr(expr)?;
+            }
+        }
+        for func in added_generated_functions {
+            enc.write_function(func)?;
+        }
+        Ok(())
+    })();
+    check.is_err() || enc.watched_declaration_local_hit()
+}
+
+fn def_identities_escape_function(
+    before_def_id: u32,
+    after_def_id: u32,
+    function: &n::Function,
+    match_plans: &[(n::MatchPlanKey, n::MatchPlan)],
+    decreases: Option<&Vec<n::Expr>>,
+    added_generated_functions: &[n::Function],
+) -> bool {
+    if before_def_id >= after_def_id {
+        return false;
+    }
+    let mut enc = nir::codec::Encoder::new();
+    enc.set_watched_declaration_local_range(before_def_id, after_def_id);
+    let check = (|| -> nir::codec::CodecResult {
+        enc.write_function(function)?;
+        for (key, plan) in match_plans {
+            enc.write_match_plan_key(*key);
+            enc.write_match_plan(plan)?;
+        }
+        if let Some(exprs) = decreases {
+            for expr in exprs {
+                enc.write_expr(expr)?;
+            }
+        }
+        for func in added_generated_functions {
+            enc.write_function(func)?;
+        }
+        Ok(())
+    })();
+    check.is_err() || enc.watched_declaration_local_hit()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn replay_side_outputs(
     checker: &mut Checker<'_, '_>,
     decl_id: DeclarationId,
@@ -439,6 +559,9 @@ fn replay_side_outputs(
     predicate_roles: &[(n::SourceRange, n::PredicateRole)],
     added_expansion_sources: &[n::ExpansionSource],
     temp_binding_delta: u32,
+    added_generated_functions: &[n::Function],
+    generated_next_delta: u32,
+    def_identity_delta: u32,
 ) {
     for (key, plan) in match_plans {
         checker.match_plans.insert(*key, plan.clone());
@@ -462,6 +585,20 @@ fn replay_side_outputs(
         .expansion_sources
         .extend_from_slice(added_expansion_sources);
     checker.next_temporary_binding += temp_binding_delta;
+    if generated_next_delta != 0 {
+        checker
+            .generated_functions
+            .advance_next(generated_next_delta);
+    }
+    for func in added_generated_functions {
+        checker.generated_functions.publish(func.clone());
+    }
+    if def_identity_delta != 0 {
+        checker
+            .definition_identities
+            .advance(def_identity_delta)
+            .expect("definition identity cursor overflow");
+    }
 }
 
 fn collect_body_match_plans(
@@ -498,6 +635,7 @@ pub(super) struct UpstreamBodyRecorder {
     pub(super) bodies: CachedUpstreamBodies,
     known_predicate_roles: BTreeSet<n::SourceRange>,
     known_unchecked_open: BTreeSet<OwnerId>,
+    attempted_functions: BTreeSet<DeclarationId>,
 }
 
 pub(super) struct PendingOpenRecord {
@@ -516,6 +654,9 @@ pub(super) struct PendingOpenRecord {
     before_temp: u32,
     before_roles_len: usize,
     before_ordinary_len: usize,
+    before_gen_next: u32,
+    before_gen_bodies: usize,
+    before_def_id: u32,
 }
 
 pub(super) struct PendingFunctionRecord {
@@ -527,6 +668,9 @@ pub(super) struct PendingFunctionRecord {
     before_expansion_len: usize,
     before_temp: u32,
     before_roles_len: usize,
+    before_gen_next: u32,
+    before_gen_bodies: usize,
+    before_def_id: u32,
 }
 
 impl UpstreamBodyRecorder {
@@ -547,7 +691,12 @@ impl UpstreamBodyRecorder {
             bodies: CachedUpstreamBodies::default(),
             known_predicate_roles,
             known_unchecked_open,
+            attempted_functions: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn has_attempted_function(&self, decl_id: DeclarationId) -> bool {
+        self.attempted_functions.contains(&decl_id)
     }
 
     fn take_new_predicate_roles(
@@ -604,6 +753,9 @@ impl UpstreamBodyRecorder {
             before_temp: checker.next_temporary_binding,
             before_roles_len: checker.safety_contracts.predicate_roles.len(),
             before_ordinary_len: checker.ordinary_behavior_functions.len(),
+            before_gen_next: checker.generated_functions.next_identity(),
+            before_gen_bodies: checker.generated_functions.bodies_len(),
+            before_def_id: checker.definition_identities.next(),
         })
     }
 
@@ -665,8 +817,26 @@ impl UpstreamBodyRecorder {
         if checker.expansion_sources.len() < pending.before_expansion_len {
             return;
         }
+        let Some(generated_next_delta) = checker
+            .generated_functions
+            .next_identity()
+            .checked_sub(pending.before_gen_next)
+        else {
+            return;
+        };
+        if checker.generated_functions.bodies_len() < pending.before_gen_bodies {
+            return;
+        }
+        let after_def_id = checker.definition_identities.next();
+        let Some(def_identity_delta) = after_def_id.checked_sub(pending.before_def_id) else {
+            return;
+        };
         let added_expansion_sources =
             checker.expansion_sources[pending.before_expansion_len..].to_vec();
+        let added_generated_functions = checker
+            .generated_functions
+            .bodies_since(pending.before_gen_bodies)
+            .to_vec();
         let Some(checked_outcome) = checker
             .open_functions
             .get(&pending.owner)
@@ -674,6 +844,21 @@ impl UpstreamBodyRecorder {
         else {
             return;
         };
+        let match_plans = collect_body_match_plans(checker, pending.decl_id);
+        let decreases = checker
+            .safety_contracts
+            .decreases
+            .get(&pending.decl_id)
+            .cloned();
+        let def_identity_escapes = def_identities_escape_open(
+            pending.before_def_id,
+            after_def_id,
+            &checked_outcome.default_types,
+            ordinary_behavior_function.as_ref(),
+            &match_plans,
+            decreases.as_ref(),
+            &added_generated_functions,
+        );
         self.bodies.open_definitions.insert(
             pending.decl_id,
             CachedOpenDefinition {
@@ -688,22 +873,24 @@ impl UpstreamBodyRecorder {
                 initial_defaults: pending.initial_defaults,
                 checked_outcome,
                 ordinary_behavior_function,
-                match_plans: collect_body_match_plans(checker, pending.decl_id),
+                match_plans,
                 safety_level: checker
                     .safety_contracts
                     .levels
                     .get(&pending.decl_id)
                     .copied(),
-                decreases: checker
-                    .safety_contracts
-                    .decreases
-                    .get(&pending.decl_id)
-                    .cloned(),
+                decreases,
                 predicate_roles,
                 expansion_sources_base: pending.before_expansion_len,
                 added_expansion_sources,
                 temp_binding_base: pending.before_temp,
                 temp_binding_delta,
+                added_generated_functions,
+                generated_next_base: pending.before_gen_next,
+                generated_next_delta,
+                def_identity_base: pending.before_def_id,
+                def_identity_delta,
+                def_identity_escapes,
             },
         );
     }
@@ -725,6 +912,9 @@ impl UpstreamBodyRecorder {
             before_expansion_len: checker.expansion_sources.len(),
             before_temp: checker.next_temporary_binding,
             before_roles_len: checker.safety_contracts.predicate_roles.len(),
+            before_gen_next: checker.generated_functions.next_identity(),
+            before_gen_bodies: checker.generated_functions.bodies_len(),
+            before_def_id: checker.definition_identities.next(),
         }
     }
 
@@ -732,8 +922,9 @@ impl UpstreamBodyRecorder {
         &mut self,
         checker: &Checker<'_, '_>,
         pending: PendingFunctionRecord,
-        function: &n::Function,
+        function: std::sync::Arc<n::Function>,
     ) {
+        self.attempted_functions.insert(pending.decl_id);
         let Some(predicate_roles) =
             self.take_new_predicate_roles(checker, pending.before_roles_len)
         else {
@@ -752,30 +943,64 @@ impl UpstreamBodyRecorder {
         if checker.expansion_sources.len() < pending.before_expansion_len {
             return;
         }
+        let Some(generated_next_delta) = checker
+            .generated_functions
+            .next_identity()
+            .checked_sub(pending.before_gen_next)
+        else {
+            return;
+        };
+        if checker.generated_functions.bodies_len() < pending.before_gen_bodies {
+            return;
+        }
+        let after_def_id = checker.definition_identities.next();
+        let Some(def_identity_delta) = after_def_id.checked_sub(pending.before_def_id) else {
+            return;
+        };
         let added_expansion_sources =
             checker.expansion_sources[pending.before_expansion_len..].to_vec();
+        let added_generated_functions = checker
+            .generated_functions
+            .bodies_since(pending.before_gen_bodies)
+            .to_vec();
+        let match_plans = collect_body_match_plans(checker, pending.decl_id);
+        let decreases = checker
+            .safety_contracts
+            .decreases
+            .get(&pending.decl_id)
+            .cloned();
+        let def_identity_escapes = def_identities_escape_function(
+            pending.before_def_id,
+            after_def_id,
+            &function,
+            &match_plans,
+            decreases.as_ref(),
+            &added_generated_functions,
+        );
         self.bodies.functions.insert(
             pending.decl_id,
             CachedUpstreamFunction {
-                function: function.clone(),
+                function,
                 is_template_behavior: pending.template_behavior,
                 is_spec: pending.is_spec,
-                match_plans: collect_body_match_plans(checker, pending.decl_id),
+                match_plans,
                 safety_level: checker
                     .safety_contracts
                     .levels
                     .get(&pending.decl_id)
                     .copied(),
-                decreases: checker
-                    .safety_contracts
-                    .decreases
-                    .get(&pending.decl_id)
-                    .cloned(),
+                decreases,
                 predicate_roles,
                 expansion_sources_base: pending.before_expansion_len,
                 added_expansion_sources,
                 temp_binding_base: pending.before_temp,
                 temp_binding_delta,
+                added_generated_functions,
+                generated_next_base: pending.before_gen_next,
+                generated_next_delta,
+                def_identity_base: pending.before_def_id,
+                def_identity_delta,
+                def_identity_escapes,
             },
         );
     }
@@ -820,7 +1045,7 @@ pub(super) fn try_reuse_open_definition(
         || checker.declared_signature(owner).as_deref()
             != cached.initial_declared_signature.as_ref()
         || checker.type_parameters[&owner] != cached.initial_type_parameters
-        || checker.definition_requirements(owner) != cached.initial_requirements
+        || !checker.definition_requirements_eq(owner, &cached.initial_requirements)
         || checker
             .capabilities
             .get(&owner)
@@ -840,12 +1065,23 @@ pub(super) fn try_reuse_open_definition(
     {
         return false;
     }
+    if !generated_and_def_id_compatible(
+        checker,
+        &cached.added_generated_functions,
+        cached.generated_next_base,
+        cached.generated_next_delta,
+        cached.def_identity_base,
+        cached.def_identity_delta,
+        cached.def_identity_escapes,
+    ) {
+        return false;
+    }
     if !predicate_roles_compatible(checker, &cached.predicate_roles) {
         return false;
     }
     if let Some(behavior) = &cached.ordinary_behavior_function {
         if behavior.interface.type_parameters != checker.type_parameters[&owner]
-            || behavior.interface.requirements != checker.definition_requirements(owner)
+            || !checker.definition_requirements_eq(owner, &behavior.interface.requirements)
             || behavior.interface.capabilities
                 != checker
                     .capabilities
@@ -872,6 +1108,120 @@ pub(super) fn try_reuse_open_definition(
         &cached.predicate_roles,
         &cached.added_expansion_sources,
         cached.temp_binding_delta,
+        &cached.added_generated_functions,
+        cached.generated_next_delta,
+        cached.def_identity_delta,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_reusable_function<'a>(
+    checker: &Checker<'_, '_>,
+    incremental: &'a IncrementalOptions,
+    owner: OwnerId,
+    decl_id: DeclarationId,
+    signature: &Term,
+    template_behavior: bool,
+    is_spec: bool,
+    eligible_upstream_decl: bool,
+) -> Option<&'a CachedUpstreamFunction> {
+    if !eligible_upstream_decl
+        || !incremental
+            .verified_upstream_packages
+            .contains(&decl_id.package)
+    {
+        return None;
+    }
+    let cache = incremental.cached_upstream_bodies.as_ref()?;
+    let cached_fn = cache.functions.get(&decl_id)?;
+    let (expected_result_binder, expected_result_guarantees) = checker
+        .result_guarantees
+        .get(&owner)
+        .map_or((None, &[][..]), |(binder, guarantees)| {
+            (Some(*binder), guarantees.as_slice())
+        });
+    if cached_fn.is_template_behavior != template_behavior
+        || cached_fn.is_spec != is_spec
+        || cached_fn.function.declaration != decl_id
+        || cached_fn.function.interface.signature != *signature
+        || cached_fn.function.interface.result_type_binder != expected_result_binder
+        || cached_fn.function.interface.result_guarantees.as_slice() != expected_result_guarantees
+        || cached_fn.function.interface.type_parameters != checker.type_parameters[&owner]
+        || !checker.definition_requirements_eq(owner, &cached_fn.function.interface.requirements)
+        || cached_fn.function.interface.capabilities
+            != checker
+                .capabilities
+                .get(&owner)
+                .map_or(&[][..], Vec::as_slice)
+        || cached_fn.function.interface.defaults
+            != expected_package_defaults(checker, owner, template_behavior)
+    {
+        return None;
+    }
+    if !cached_fn.added_expansion_sources.is_empty()
+        && checker.expansion_sources.len() != cached_fn.expansion_sources_base
+    {
+        return None;
+    }
+    if cached_fn.temp_binding_delta != 0
+        && checker.next_temporary_binding != cached_fn.temp_binding_base
+    {
+        return None;
+    }
+    if !generated_and_def_id_compatible(
+        checker,
+        &cached_fn.added_generated_functions,
+        cached_fn.generated_next_base,
+        cached_fn.generated_next_delta,
+        cached_fn.def_identity_base,
+        cached_fn.def_identity_delta,
+        cached_fn.def_identity_escapes,
+    ) {
+        return None;
+    }
+    if !predicate_roles_compatible(checker, &cached_fn.predicate_roles) {
+        return None;
+    }
+    Some(cached_fn)
+}
+
+pub(super) fn try_reuse_splice_runtime_function(
+    checker: &mut Checker<'_, '_>,
+    incremental: &IncrementalOptions,
+    owner: OwnerId,
+    decl_id: DeclarationId,
+    signature: &Term,
+    eligible_upstream_decl: bool,
+) -> bool {
+    let Some(cached_fn) = lookup_reusable_function(
+        checker,
+        incremental,
+        owner,
+        decl_id,
+        signature,
+        false,
+        false,
+        eligible_upstream_decl,
+    ) else {
+        return false;
+    };
+    checker
+        .checked_runtime_functions
+        .entry(owner)
+        .or_insert_with(|| std::sync::Arc::clone(&cached_fn.function));
+    replay_side_outputs(
+        checker,
+        decl_id,
+        &cached_fn.match_plans,
+        cached_fn.safety_level,
+        cached_fn.decreases.as_ref(),
+        &cached_fn.predicate_roles,
+        &cached_fn.added_expansion_sources,
+        cached_fn.temp_binding_delta,
+        &cached_fn.added_generated_functions,
+        cached_fn.generated_next_delta,
+        cached_fn.def_identity_delta,
     );
     true
 }
@@ -889,73 +1239,35 @@ pub(super) fn try_reuse_function(
     is_plain_runtime: bool,
     eligible_upstream_decl: bool,
 ) -> bool {
-    if !eligible_upstream_decl
-        || !incremental
-            .verified_upstream_packages
-            .contains(&decl_id.package)
-    {
-        return false;
-    }
-    let Some(cache) = incremental.cached_upstream_bodies.as_ref() else {
+    let Some(cached_fn) = lookup_reusable_function(
+        checker,
+        incremental,
+        owner,
+        decl_id,
+        signature,
+        template_behavior,
+        is_spec,
+        eligible_upstream_decl,
+    ) else {
         return false;
     };
-    let Some(cached_fn) = cache.functions.get(&decl_id) else {
-        return false;
-    };
-    let (expected_result_binder, expected_result_guarantees) = checker
-        .result_guarantees
-        .get(&owner)
-        .map_or((None, &[][..]), |(binder, guarantees)| {
-            (Some(*binder), guarantees.as_slice())
-        });
-    if cached_fn.is_template_behavior != template_behavior
-        || cached_fn.is_spec != is_spec
-        || cached_fn.function.declaration != decl_id
-        || cached_fn.function.interface.signature != *signature
-        || cached_fn.function.interface.result_type_binder != expected_result_binder
-        || cached_fn.function.interface.result_guarantees.as_slice() != expected_result_guarantees
-        || cached_fn.function.interface.type_parameters != checker.type_parameters[&owner]
-        || cached_fn.function.interface.requirements != checker.definition_requirements(owner)
-        || cached_fn.function.interface.capabilities
-            != checker
-                .capabilities
-                .get(&owner)
-                .map_or(&[][..], Vec::as_slice)
-        || cached_fn.function.interface.defaults
-            != expected_package_defaults(checker, owner, template_behavior)
-    {
-        return false;
-    }
-    if !cached_fn.added_expansion_sources.is_empty()
-        && checker.expansion_sources.len() != cached_fn.expansion_sources_base
-    {
-        return false;
-    }
-    if cached_fn.temp_binding_delta != 0
-        && checker.next_temporary_binding != cached_fn.temp_binding_base
-    {
-        return false;
-    }
-    if !predicate_roles_compatible(checker, &cached_fn.predicate_roles) {
-        return false;
-    }
     if is_spec {
         checker
             .spec_functions
             .entry(owner)
-            .or_insert_with(|| cached_fn.function.clone());
+            .or_insert_with(|| (*cached_fn.function).clone());
     } else if is_plain_runtime {
         checker
             .checked_runtime_functions
             .entry(owner)
-            .or_insert_with(|| cached_fn.function.clone());
+            .or_insert_with(|| std::sync::Arc::clone(&cached_fn.function));
     }
     if template_behavior {
         checker
             .ordinary_behavior_functions
-            .push(cached_fn.function.clone());
+            .push((*cached_fn.function).clone());
     } else {
-        output.functions.push(cached_fn.function.clone());
+        output.functions.push((*cached_fn.function).clone());
     }
     replay_side_outputs(
         checker,
@@ -966,12 +1278,15 @@ pub(super) fn try_reuse_function(
         &cached_fn.predicate_roles,
         &cached_fn.added_expansion_sources,
         cached_fn.temp_binding_delta,
+        &cached_fn.added_generated_functions,
+        cached_fn.generated_next_delta,
+        cached_fn.def_identity_delta,
     );
     true
 }
 
 const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
-const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 2;
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 3;
 
 fn encode_cached_function_entry(
     enc: &mut nir::codec::Encoder,
@@ -980,7 +1295,9 @@ fn encode_cached_function_entry(
 ) -> nir::codec::CodecResult {
     enc.write_declaration_id(decl_id);
     enc.write_function(&cached.function)?;
-    let flags = u8::from(cached.is_template_behavior) | (u8::from(cached.is_spec) << 1);
+    let flags = u8::from(cached.is_template_behavior)
+        | (u8::from(cached.is_spec) << 1)
+        | (u8::from(cached.def_identity_escapes) << 2);
     enc.write_u8(flags);
     enc.write_slice(&cached.match_plans, |enc, (key, plan)| {
         enc.write_match_plan_key(*key);
@@ -1005,6 +1322,13 @@ fn encode_cached_function_entry(
     })?;
     enc.write_var_u32(cached.temp_binding_base);
     enc.write_var_u32(cached.temp_binding_delta);
+    enc.write_slice(&cached.added_generated_functions, |enc, func| {
+        enc.write_function(func)
+    })?;
+    enc.write_var_u32(cached.generated_next_base);
+    enc.write_var_u32(cached.generated_next_delta);
+    enc.write_var_u32(cached.def_identity_base);
+    enc.write_var_u32(cached.def_identity_delta);
     Ok(())
 }
 
@@ -1012,15 +1336,16 @@ fn decode_cached_function_entry(
     dec: &mut nir::codec::Decoder<'_>,
 ) -> nir::codec::CodecResult<(DeclarationId, CachedUpstreamFunction)> {
     let decl_id = dec.read_declaration_id()?;
-    let function = dec.read_function()?;
+    let function = std::sync::Arc::new(dec.read_function()?);
     let flags = dec.read_u8()?;
-    if (flags & !0x03) != 0 {
+    if (flags & !0x07) != 0 {
         return Err(nir::codec::CodecError::InvalidValue(
             "CachedUpstreamFunction flags",
         ));
     }
     let is_template_behavior = (flags & 0x01) != 0;
     let is_spec = (flags & 0x02) != 0;
+    let def_identity_escapes = (flags & 0x04) != 0;
     let match_plans = dec.read_vec(2, |dec| {
         let key = dec.read_match_plan_key()?;
         let plan = dec.read_match_plan()?;
@@ -1037,6 +1362,11 @@ fn decode_cached_function_entry(
     let added_expansion_sources = dec.read_vec(4, |dec| dec.read_expansion_source())?;
     let temp_binding_base = dec.read_var_u32()?;
     let temp_binding_delta = dec.read_var_u32()?;
+    let added_generated_functions = dec.read_vec(8, |dec| dec.read_function())?;
+    let generated_next_base = dec.read_var_u32()?;
+    let generated_next_delta = dec.read_var_u32()?;
+    let def_identity_base = dec.read_var_u32()?;
+    let def_identity_delta = dec.read_var_u32()?;
     Ok((
         decl_id,
         CachedUpstreamFunction {
@@ -1051,6 +1381,12 @@ fn decode_cached_function_entry(
             added_expansion_sources,
             temp_binding_base,
             temp_binding_delta,
+            added_generated_functions,
+            generated_next_base,
+            generated_next_delta,
+            def_identity_base,
+            def_identity_delta,
+            def_identity_escapes,
         },
     ))
 }
@@ -1063,7 +1399,8 @@ fn encode_cached_open_definition_entry(
     enc.write_declaration_id(decl_id);
     enc.write_var_u32(cached.initial_owner.def_id.raw());
     let flags = u8::from(cached.initial_requires_open)
-        | (u8::from(cached.checked_outcome.requires_open_instance) << 1);
+        | (u8::from(cached.checked_outcome.requires_open_instance) << 1)
+        | (u8::from(cached.def_identity_escapes) << 2);
     enc.write_u8(flags);
     enc.write_slice(&cached.initial_input_domains, |enc, (sort, domain)| {
         enc.write_sort(*sort);
@@ -1146,6 +1483,13 @@ fn encode_cached_open_definition_entry(
     })?;
     enc.write_var_u32(cached.temp_binding_base);
     enc.write_var_u32(cached.temp_binding_delta);
+    enc.write_slice(&cached.added_generated_functions, |enc, func| {
+        enc.write_function(func)
+    })?;
+    enc.write_var_u32(cached.generated_next_base);
+    enc.write_var_u32(cached.generated_next_delta);
+    enc.write_var_u32(cached.def_identity_base);
+    enc.write_var_u32(cached.def_identity_delta);
     Ok(())
 }
 
@@ -1155,13 +1499,14 @@ fn decode_cached_open_definition_entry(
     let decl_id = dec.read_declaration_id()?;
     let initial_owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
     let flags = dec.read_u8()?;
-    if (flags & !0x03) != 0 {
+    if (flags & !0x07) != 0 {
         return Err(nir::codec::CodecError::InvalidValue(
             "CachedOpenDefinition flags",
         ));
     }
     let initial_requires_open = (flags & 0x01) != 0;
     let requires_open_instance = (flags & 0x02) != 0;
+    let def_identity_escapes = (flags & 0x04) != 0;
     let initial_input_domains = dec.read_vec(2, |dec| {
         let sort = dec.read_sort()?;
         let domain = dec.read_option(|dec| dec.read_term())?;
@@ -1226,6 +1571,11 @@ fn decode_cached_open_definition_entry(
     let added_expansion_sources = dec.read_vec(4, |dec| dec.read_expansion_source())?;
     let temp_binding_base = dec.read_var_u32()?;
     let temp_binding_delta = dec.read_var_u32()?;
+    let added_generated_functions = dec.read_vec(8, |dec| dec.read_function())?;
+    let generated_next_base = dec.read_var_u32()?;
+    let generated_next_delta = dec.read_var_u32()?;
+    let def_identity_base = dec.read_var_u32()?;
+    let def_identity_delta = dec.read_var_u32()?;
     Ok((
         decl_id,
         CachedOpenDefinition {
@@ -1256,6 +1606,12 @@ fn decode_cached_open_definition_entry(
             added_expansion_sources,
             temp_binding_base,
             temp_binding_delta,
+            added_generated_functions,
+            generated_next_base,
+            generated_next_delta,
+            def_identity_base,
+            def_identity_delta,
+            def_identity_escapes,
         },
     ))
 }
@@ -1465,11 +1821,18 @@ mod codec_tests {
             kind: K::ComptimeValue(Term::Value { store: 1, index: 9 }),
         };
 
+        let mut gen_fn = good_fn.clone();
+        gen_fn.interface.declaration = DeclarationId {
+            package: u64::MAX - 1,
+            local: 0,
+        };
+        gen_fn.interface.name = "gen_op".to_owned();
+
         let mut bodies = CachedUpstreamBodies::default();
         bodies.functions.insert(
             good_id,
             CachedUpstreamFunction {
-                function: good_fn,
+                function: std::sync::Arc::new(good_fn),
                 is_template_behavior: false,
                 is_spec: true,
                 match_plans: vec![],
@@ -1487,12 +1850,18 @@ mod codec_tests {
                 }],
                 temp_binding_base: 10,
                 temp_binding_delta: 2,
+                added_generated_functions: vec![gen_fn],
+                generated_next_base: 0,
+                generated_next_delta: 1,
+                def_identity_base: 50,
+                def_identity_delta: 1,
+                def_identity_escapes: false,
             },
         );
         bodies.functions.insert(
             bad_id,
             CachedUpstreamFunction {
-                function: bad_fn,
+                function: std::sync::Arc::new(bad_fn),
                 is_template_behavior: false,
                 is_spec: false,
                 match_plans: vec![],
@@ -1503,6 +1872,12 @@ mod codec_tests {
                 added_expansion_sources: vec![],
                 temp_binding_base: 0,
                 temp_binding_delta: 0,
+                added_generated_functions: vec![],
+                generated_next_base: 0,
+                generated_next_delta: 0,
+                def_identity_base: 0,
+                def_identity_delta: 0,
+                def_identity_escapes: false,
             },
         );
         let open_good_id = DeclarationId {
@@ -1548,6 +1923,12 @@ mod codec_tests {
             added_expansion_sources: vec![],
             temp_binding_base: 4,
             temp_binding_delta: 3,
+            added_generated_functions: vec![],
+            generated_next_base: 0,
+            generated_next_delta: 0,
+            def_identity_base: 40,
+            def_identity_delta: 2,
+            def_identity_escapes: false,
         };
         let mut bad_open = good_open.clone();
         bad_open

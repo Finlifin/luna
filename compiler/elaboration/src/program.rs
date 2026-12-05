@@ -2434,14 +2434,41 @@ fn elaborate_candidate<'a, 'h>(
             {
                 continue;
             }
+            let decl_id = declaration(package, package_identities, owner);
             let signature = checker.signatures[&owner].clone();
+            let eligible_upstream_decl = checker.source_declarations.owner(decl_id) == Some(owner);
+            if incremental::try_reuse_splice_runtime_function(
+                checker,
+                incremental,
+                owner,
+                decl_id,
+                &signature,
+                eligible_upstream_decl,
+            ) {
+                continue;
+            }
+            let should_record = body_recorder.is_some()
+                && eligible_upstream_decl
+                && incremental
+                    .record_upstream_packages
+                    .contains(&decl_id.package);
+            let pending = body_recorder
+                .as_ref()
+                .filter(|_| should_record)
+                .map(|r| r.begin_function(checker, owner, decl_id, false, false));
             let function = checker.check_source_function(
                 owner,
                 signature,
                 function_bodies::SourceBody::Package,
                 item.span,
             )?;
-            checker.checked_runtime_functions.insert(owner, function);
+            let function = std::sync::Arc::new(function);
+            checker
+                .checked_runtime_functions
+                .insert(owner, std::sync::Arc::clone(&function));
+            if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
+                recorder.finish_function(checker, pending, function);
+            }
         }
     }
     for owner in checker
@@ -2483,11 +2510,14 @@ fn elaborate_candidate<'a, 'h>(
             output.functions.push(cached);
             continue;
         }
-        if !should_record
-            && is_plain_runtime
-            && let Some(cached) = checker.checked_runtime_functions.get(&owner).cloned()
+        if is_plain_runtime
+            && let Some(cached) = checker.checked_runtime_functions.get(&owner)
+            && (!should_record
+                || body_recorder
+                    .as_ref()
+                    .is_some_and(|r| r.has_attempted_function(decl_id)))
         {
-            output.functions.push(cached);
+            output.functions.push((**cached).clone());
             continue;
         }
         if incremental::try_reuse_function(
@@ -2519,19 +2549,26 @@ fn elaborate_candidate<'a, 'h>(
             function_bodies::SourceBody::Package,
             item.span,
         )?;
+        let shared_function = if is_plain_runtime || pending.is_some() {
+            let shared = std::sync::Arc::new(function.clone());
+            if !sig.modifiers.is_spec && is_plain_runtime {
+                checker
+                    .checked_runtime_functions
+                    .entry(owner)
+                    .or_insert_with(|| std::sync::Arc::clone(&shared));
+            }
+            Some(shared)
+        } else {
+            None
+        };
         if sig.modifiers.is_spec {
             checker
                 .spec_functions
                 .entry(owner)
                 .or_insert_with(|| function.clone());
-        } else if is_plain_runtime {
-            checker
-                .checked_runtime_functions
-                .entry(owner)
-                .or_insert_with(|| function.clone());
         }
         if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
-            recorder.finish_function(checker, pending, &function);
+            recorder.finish_function(checker, pending, shared_function.unwrap());
         }
         if skip_non_pure_template {
             continue;
@@ -4585,7 +4622,7 @@ struct Checker<'a, 'h> {
     in_program_predicate: usize,
     spec_functions: BTreeMap<OwnerId, n::Function>,
     active_spec_functions: BTreeSet<OwnerId>,
-    checked_runtime_functions: BTreeMap<OwnerId, n::Function>,
+    checked_runtime_functions: BTreeMap<OwnerId, std::sync::Arc<n::Function>>,
     active_source_bodies: BTreeSet<OwnerId>,
     old_scope: Option<OldScope>,
     tactic_frame: Option<(n::SourceRange, Vec<hir::HirId>, bool)>,
@@ -8273,11 +8310,50 @@ impl Checker<'_, '_> {
         assumptions
     }
 
+    fn has_binder_assumptions(&self, owner: OwnerId) -> bool {
+        if self
+            .capabilities
+            .get(&owner)
+            .is_some_and(|caps| !caps.is_empty())
+        {
+            return true;
+        }
+        if let Some(&parent) = self.self_containers.get(&owner) {
+            if self
+                .capabilities
+                .get(&parent)
+                .is_some_and(|caps| !caps.is_empty())
+            {
+                return true;
+            }
+            if self
+                .checked_traits
+                .by_id(declaration(self.package, &self.package_identities, parent))
+                .is_some()
+            {
+                return true;
+            }
+        }
+        self.checked_traits
+            .member_interface(declaration(self.package, &self.package_identities, owner))
+            .is_some()
+    }
+
+    fn definition_requirements_eq(&self, owner: OwnerId, expected: &[n::TypePredicate]) -> bool {
+        if !self.has_binder_assumptions(owner) {
+            return self.requirements.get(&owner).map_or(&[][..], Vec::as_slice) == expected;
+        }
+        self.definition_requirements(owner).as_slice() == expected
+    }
+
     // Carry the same type premises used to check the body into owned NIR.
     // Program verification must recover scalar domains without guessing from
     // the body's chosen operations or relying on the transient checker state.
     fn definition_requirements(&self, owner: OwnerId) -> Vec<n::TypePredicate> {
         let mut requirements = self.requirements.get(&owner).cloned().unwrap_or_default();
+        if !self.has_binder_assumptions(owner) {
+            return requirements;
+        }
         for requirement in crate::capabilities::subject_requirements_with_layouts(
             &self.checked_traits,
             &self.binder_assumptions(owner),
@@ -8294,6 +8370,9 @@ impl Checker<'_, '_> {
 
     fn binder_context(&self, owner: OwnerId) -> crate::ptc::Context {
         let mut context = self.nominal_context();
+        if !self.has_binder_assumptions(owner) {
+            return context;
+        }
         for requirement in crate::capabilities::subject_requirements_with_layouts(
             &self.checked_traits,
             &self.binder_assumptions(owner),

@@ -62,6 +62,8 @@ pub type CodecResult<T = ()> = Result<T, CodecError>;
 pub struct Encoder {
     buf: Vec<u8>,
     depth: usize,
+    watched_decl_local_range: Option<(u32, u32)>,
+    watched_decl_local_hit: bool,
 }
 
 impl Encoder {
@@ -73,7 +75,18 @@ impl Encoder {
         Self {
             buf: Vec::with_capacity(capacity),
             depth: 0,
+            watched_decl_local_range: None,
+            watched_decl_local_hit: false,
         }
+    }
+
+    pub fn set_watched_declaration_local_range(&mut self, start: u32, end: u32) {
+        self.watched_decl_local_range = Some((start, end));
+        self.watched_decl_local_hit = false;
+    }
+
+    pub fn watched_declaration_local_hit(&self) -> bool {
+        self.watched_decl_local_hit
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -203,6 +216,12 @@ impl Encoder {
     }
 
     pub fn write_declaration_id(&mut self, id: DeclarationId) {
+        if let Some((start, end)) = self.watched_decl_local_range
+            && id.local >= start
+            && id.local < end
+        {
+            self.watched_decl_local_hit = true;
+        }
         self.write_u64(id.package);
         self.write_var_u32(id.local);
     }

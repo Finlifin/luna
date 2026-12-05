@@ -30,6 +30,12 @@ impl DefinitionIdentities {
         self.0.set(local.checked_add(1)?);
         Some(local)
     }
+
+    pub(crate) fn advance(&self, delta: u32) -> Option<u32> {
+        let local = self.next();
+        self.0.set(local.checked_add(delta)?);
+        Some(local)
+    }
 }
 
 pub struct AllocatedDefinitionPublisher<'a> {
