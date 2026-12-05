@@ -500,8 +500,9 @@ fn list_slots_for(nt: NodeType) -> &'static [usize] {
         DoubleWithMultiChildren
         | TraitDefChildren
         | ImplTraitDefChildren
+        | NamedImplDefChildren
         | ExtendTraitDefChildren => &[2],
-        TripleWithMultiChildren => &[3],
+        TripleWithMultiChildren | NamedImplTraitDefChildren => &[3],
         FunctionDefChildren | NormalFormHeadDefChildren | AlgebraicEffectChildren => &[1, 3],
         AssocDeclChildren => &[1, 4],
         _ => &[],

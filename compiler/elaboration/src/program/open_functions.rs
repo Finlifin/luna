@@ -2196,6 +2196,10 @@ impl Checker<'_, '_> {
     }
 
     pub(super) fn check_open_definition(&mut self, owner: OwnerId) -> Result<(), Error> {
+        let _arena_scope = query::WorkArenaScope::enter(format!(
+            "elab:open-fn-body:{}",
+            declaration(self.package, &self.package_identities, owner)
+        ));
         let definition = &self.open_functions[&owner];
         let needs_default_behavior = self.default_behavior_functions.contains(&owner)
             && !self.ordinary_behavior_functions.iter().any(|function| {

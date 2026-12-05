@@ -80,6 +80,13 @@ pub(super) fn charge_package(package: &Package<'_>, fuel: &mut usize) -> Result<
         quote_fn_arms,
         pattern_fn_arms,
         lexical_call_locals,
+        named_impls,
+        named_derives,
+        public_owners,
+        owner_modules,
+        module_parents,
+        package_root_modules,
+        pattern_fn_arm_modules,
     } = package;
     charge(fuel, pattern_fn_arms.len())?;
     for strategies in derive_visible_strategies.values() {
@@ -121,6 +128,13 @@ pub(super) fn charge_package(package: &Package<'_>, fuel: &mut usize) -> Result<
         match_arm_imports.len(),
         quote_fn_arms.len(),
         lexical_call_locals.len(),
+        named_impls.capacity(),
+        named_derives.capacity(),
+        public_owners.capacity(),
+        owner_modules.capacity(),
+        module_parents.capacity(),
+        package_root_modules.capacity(),
+        pattern_fn_arm_modules.capacity(),
     ] {
         charge(fuel, count)?;
     }

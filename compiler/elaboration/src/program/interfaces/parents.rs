@@ -18,6 +18,32 @@ impl Checker<'_, '_> {
             .is_some_and(|item| matches!(item.kind, ItemKind::Trait(_)))
     }
 
+    /// Resolve an explicit `.as(named_impl)` view target to its named
+    /// implementation owner and canonical [`DeclarationId`].
+    pub(in crate::program) fn named_impl_view_target(
+        &self,
+        expr: &Expr<'_>,
+    ) -> Option<(OwnerId, DeclarationId)> {
+        let head = match expr.kind {
+            H::NFApplication(head, _) => head,
+            _ => expr,
+        };
+        let H::ResolvedDef { def_id, .. } = head.kind else {
+            return None;
+        };
+        let owner = self.package.definition_owner(def_id)?;
+        if self.package.impl_name(owner).is_some()
+            && matches!(
+                self.package.item(owner).map(|item| &item.kind),
+                Some(ItemKind::Impl(_))
+            )
+        {
+            let decl = declaration(self.package, &self.package_identities, owner);
+            return Some((owner, decl));
+        }
+        None
+    }
+
     pub(in crate::program) fn interface_expr_for(
         &mut self,
         expr: &Expr<'_>,

@@ -553,7 +553,92 @@ impl Protocols {
     }
 }
 
-pub use incremental::{CachedUpstreamBodies, CachedUpstreamFunction, IncrementalOptions};
+fn hir_type_contains_placeholder(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        H::TyPlaceholder => true,
+        H::TyPtr(inner)
+        | H::TyOptional(inner)
+        | H::TyTraitObject(inner)
+        | H::LiftType(inner)
+        | H::TakeOld(inner)
+        | H::TakeBitVec(inner)
+        | H::TakeTagName(inner)
+        | H::TakeAttribute(inner)
+        | H::TakeIntrinsic(inner)
+        | H::TakeTupleEnumerate(inner)
+        | H::TakeTupleIndexed(inner)
+        | H::TypeOf(inner)
+        | H::MultiDeref(inner)
+        | H::Defer(inner) => hir_type_contains_placeholder(inner),
+        H::TyClosure(a, b)
+        | H::TyFnArrow(a, b)
+        | H::ErrorQualifiedType(a, b)
+        | H::EffectQualifiedType(a, b)
+        | H::TraitBound(a, b)
+        | H::Cast(a, b) => hir_type_contains_placeholder(a) || hir_type_contains_placeholder(b),
+        H::RefinedType { requirement, base } => {
+            hir_type_contains_placeholder(requirement) || hir_type_contains_placeholder(base)
+        }
+        H::TyFn(params)
+        | H::TyComptimeFn(params)
+        | H::TyModifiedFn(_, params)
+        | H::TyNFFn(params) => params.iter().any(|p| match p.kind {
+            TyParamKind::Positional(ty)
+            | TyParamKind::PositionalDependencyCatched(_, ty)
+            | TyParamKind::Optional(_, ty, _)
+            | TyParamKind::Varadic(_, ty) => hir_type_contains_placeholder(ty),
+            TyParamKind::Itself { .. } | TyParamKind::Case(_) => false,
+        }),
+        H::Tuple(elems) | H::List(elems) => elems.iter().any(hir_type_contains_placeholder),
+        H::Path(path) => path.segments.iter().any(|seg| {
+            seg.args.iter().any(|arg| match arg {
+                hir::common::Arg::Positional(e)
+                | hir::common::Arg::Named(_, e)
+                | hir::common::Arg::Expand(e)
+                | hir::common::Arg::Implicit(e)
+                | hir::common::Arg::PostLambda(e) => hir_type_contains_placeholder(e),
+            })
+        }),
+        H::Application(callee, args)
+        | H::ExtendedApplication(callee, args)
+        | H::NFApplication(callee, args)
+        | H::Index(callee, args) => {
+            hir_type_contains_placeholder(callee)
+                || args.iter().any(|arg| match arg {
+                    hir::common::Arg::Positional(e)
+                    | hir::common::Arg::Named(_, e)
+                    | hir::common::Arg::Expand(e)
+                    | hir::common::Arg::Implicit(e)
+                    | hir::common::Arg::PostLambda(e) => hir_type_contains_placeholder(e),
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Metadata for a named implementation (`impl:name` / `derive:name`), stored
+/// separately from the global implicit `ImplSlot` / `BlanketList` indices and
+/// dispatched explicitly via `.as(name)`.
+#[derive(Clone, Debug)]
+pub struct NamedImplInfo {
+    pub name: String,
+    pub owner: OwnerId,
+    pub declaration: DeclarationId,
+    pub interface: Option<DeclarationId>,
+    pub interface_arguments: Vec<Term>,
+    pub subject: Term,
+    pub type_parameters: Vec<DeclarationId>,
+    pub parameter_types: Vec<Term>,
+    pub requirements: Vec<n::TypePredicate>,
+    pub capabilities: Vec<n::TraitRequirement>,
+    pub phase: hir::ImplementationPhase,
+    pub methods: Vec<(String, DeclarationId)>,
+}
+
+pub use incremental::{
+    CachedUpstreamBodies, CachedUpstreamFunction, HirChangeKind, HirChangeSet, IncrementalOptions,
+    compute_package_item_hashes, diff_hir_changes,
+};
 
 pub fn elaborate_packages_with_protocols(
     package: &hir::Package<'_>,
@@ -1020,6 +1105,8 @@ fn elaborate_in_mode(
             target,
             protocols.builtin_implementation_packages.iter().copied(),
         ),
+        named_implementations: BTreeMap::new(),
+        tracked_build_keys: BTreeSet::new(),
         trait_parameter_types: BTreeMap::new(),
         parameter_domain_owners: std::collections::HashMap::new(),
         nominal_input_prefixes: BTreeMap::new(),
@@ -2188,6 +2275,19 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
     output.traits = checker.checked_traits.to_vec();
+    for (&decl_id, info) in &checker.named_implementations {
+        output.set_named_implementation(decl_id, info.name.clone());
+    }
+    for implementation in &implementations {
+        if !output.is_named_implementation(implementation.declaration)
+            && let Some(trait_id) = implementation.interface
+        {
+            output.set_impl_slot_key(
+                implementation.declaration,
+                nir::ImplSlotKey::from_subject(trait_id, &implementation.subject),
+            );
+        }
+    }
     output.implementations = implementations;
     output.statics = checker.statics.values().cloned().collect();
     // Code methods belong to the elaboration world. Ordinary execution keeps
@@ -2402,7 +2502,12 @@ fn elaborate_candidate<'a, 'h>(
             output.functions.push(function);
         }
     }
-    let recorded_bodies = body_recorder.map(|recorder| recorder.bodies);
+    let recorded_bodies = body_recorder.map(|recorder| {
+        let mut bodies = recorder.bodies;
+        bodies.item_hashes = incremental::compute_package_item_hashes(package, package_identities);
+        bodies.tracked_build_keys = checker.tracked_build_keys.clone();
+        bodies
+    });
     let attributes = prepared_attributes;
     for function in checker.checked_pattern_functions.values().cloned() {
         output.functions.push(function);
@@ -2793,6 +2898,39 @@ impl Checker<'_, '_> {
             let instance =
                 self.interface_expr_optional_subject(generator.trait_ref, Some(&subject_self))?;
             let decl = declaration(self.package, &self.package_identities, marker.owner);
+            // Two-tier orphan ladder: `^attrs.derivation.default` default derivers
+            // are locked to the trait's declaring module or its non-package-root
+            // submodules (preserving Wave 0 built-in package exemption).
+            let deriver_mod = self.package.owner_module(marker.owner);
+            if deriver_mod != 0
+                && !self
+                    .protocols
+                    .builtin_implementation_packages
+                    .contains(&decl.package)
+            {
+                let in_trait_subtree = instance.declaration.package == decl.package
+                    && self
+                        .source_declarations
+                        .owner(instance.declaration)
+                        .is_some_and(|trait_owner| {
+                            let trait_mod = self.package.owner_module(trait_owner);
+                            trait_mod == 0
+                                || self
+                                    .package
+                                    .is_in_non_root_module_subtree(deriver_mod, trait_mod)
+                        });
+                if !in_trait_subtree {
+                    let mut diagnostic = error(
+                        item.span,
+                        "orphan default derivation strategy: `^attrs.derivation.default` deriver must be defined in the trait's declaring module or a non-package-root submodule",
+                    )
+                    .with_code(codes::DERIVATION);
+                    if marker.source.start < marker.source.end {
+                        diagnostic.source = marker.source;
+                    }
+                    return Err(diagnostic);
+                }
+            }
             registry
                 .register(
                     crate::derivation::DefaultStrategy {
@@ -4237,6 +4375,8 @@ struct Checker<'a, 'h> {
     associated_definition_equations: BTreeMap<DeclarationId, Vec<(Term, Term)>>,
     associated_signature_values: BTreeMap<OwnerId, n::Expr>,
     implementation_index: crate::implementation::Index,
+    named_implementations: BTreeMap<DeclarationId, NamedImplInfo>,
+    tracked_build_keys: BTreeSet<String>,
     trait_parameter_types: BTreeMap<OwnerId, Vec<Term>>,
     parameter_domain_owners: std::collections::HashMap<DeclarationId, OwnerId>,
     nominal_input_prefixes: BTreeMap<DeclarationId, Term>,
@@ -5059,6 +5199,82 @@ impl Checker<'_, '_> {
         Ok(())
     }
 
+    /// Constraint 1 (Public Interface Self-Containment):
+    /// `pub fn`, `open fn` base declarations, and `trait` method declarations
+    /// must declare complete explicit parameter and return types without `_`
+    /// placeholders or body-driven signature inference. Private functions and
+    /// closures retain module-local inference.
+    fn check_public_interface_self_containment(
+        &self,
+        owner: OwnerId,
+        item: &hir::Item<'_>,
+        sig: &hir::FnSig<'_>,
+    ) -> Result<(), Error> {
+        if sig.modifiers.is_function_template
+            || sig.modifiers.is_test_template
+            || self.pattern_fn_arm_targets.contains_key(&owner)
+            || self.package.is_pattern_fn_arm(owner)
+        {
+            return Ok(());
+        }
+        let is_trait_member = self
+            .self_containers
+            .get(&owner)
+            .and_then(|parent| self.package.item(*parent))
+            .is_some_and(|parent| matches!(parent.kind, ItemKind::Trait(_)));
+        let is_open_fn_base = matches!(item.kind, ItemKind::FnDeclaration(_))
+            && self
+                .package
+                .owner_definition(owner)
+                .is_some_and(|def| self.package.has_pattern_fn_arms(def));
+        let is_public_boundary = self.package.is_public(owner)
+            || is_trait_member
+            || is_open_fn_base
+            || matches!(item.kind, ItemKind::FnDeclaration(_));
+        if !is_public_boundary {
+            return Ok(());
+        }
+        let boundary_kind = if is_trait_member {
+            "trait method"
+        } else if is_open_fn_base {
+            "open fn"
+        } else if self.package.is_public(owner) {
+            "pub fn"
+        } else {
+            "function declaration"
+        };
+        for param in sig.params {
+            let ty_expr = match param.ty.kind {
+                TyParamKind::Positional(ty)
+                | TyParamKind::PositionalDependencyCatched(_, ty)
+                | TyParamKind::Optional(_, ty, _)
+                | TyParamKind::Varadic(_, ty) => Some(ty),
+                TyParamKind::Itself { .. } | TyParamKind::Case(_) => None,
+            };
+            if ty_expr.is_some_and(hir_type_contains_placeholder) {
+                return Err(error(
+                    param.span,
+                    format!(
+                        "{boundary_kind} `{}` must have an explicit parameter type: public interfaces do not allow body-driven signature inference",
+                        item.ident.name
+                    ),
+                ));
+            }
+        }
+        if let Some(ret_ty) = sig.return_ty
+            && hir_type_contains_placeholder(ret_ty)
+        {
+            return Err(error(
+                ret_ty.span,
+                format!(
+                    "{boundary_kind} `{}` must have an explicit return type: public interfaces do not allow body-driven signature inference",
+                    item.ident.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_signature(&mut self, owner: OwnerId, span: Span) -> Result<(), Error> {
         self.validate_comptime_receiver(owner)?;
         if self.builtin_normal_form_constant(owner, span)?.is_some() {
@@ -5131,6 +5347,7 @@ impl Checker<'_, '_> {
             else {
                 return Err(error(span, "declaration is not a supported callable"));
             };
+            self.check_public_interface_self_containment(owner, item, sig)?;
             if let Some(parent) = self.effect_parents.get(&owner).copied() {
                 self.ensure_contract(parent, span)?;
             }

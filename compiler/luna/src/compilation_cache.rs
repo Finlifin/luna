@@ -7,6 +7,21 @@ pub struct CachedCompilation {
     pub artifact: Artifact,
     pub bindings: elaboration::program::Protocols,
     pub inputs: CompilationInputs,
+    /// Stage 5 HIR semantic diff against the previous compilation of this request
+    /// (empty on cold compile or exact reuse).
+    pub hir_changes: Option<elaboration::program::HirChangeSet>,
+}
+
+impl CachedCompilation {
+    /// Stage 5 HIR semantic hashes collected during this compilation.
+    pub fn item_hashes(&self) -> &std::collections::BTreeMap<nir::DeclarationId, hir::HirItemHash> {
+        &self.inputs.item_hashes
+    }
+
+    /// Fine-grained `build.*` configuration keys observed during this compilation.
+    pub fn tracked_build_keys(&self) -> &std::collections::BTreeSet<String> {
+        &self.inputs.tracked_build_keys
+    }
 }
 
 pub struct CompilationOutcome {
@@ -59,6 +74,10 @@ impl CompilationCache {
             .iter()
             .position(|entry| entry.root == cwd && entry.request == *request)
             .map(|index| self.entries.remove(index).unwrap());
+        let previous_item_hashes = previous
+            .as_ref()
+            .filter(|entry| !entry.compilation.inputs.item_hashes.is_empty())
+            .map(|entry| entry.compilation.inputs.item_hashes.clone());
         let canonical_entries = entry_identities(request)?;
         if let Some(entry) = previous {
             if entry.canonical_entries == canonical_entries
@@ -89,10 +108,15 @@ impl CompilationCache {
             );
         }
         protect_output(request, &inputs)?;
+        let hir_changes = previous_item_hashes
+            .as_ref()
+            .filter(|_| !inputs.item_hashes.is_empty())
+            .map(|prev| elaboration::program::diff_hir_changes(prev, &inputs.item_hashes));
         let compilation = Arc::new(CachedCompilation {
             artifact,
             bindings,
             inputs,
+            hir_changes,
         });
         if self.capacity != 0 {
             if self.entries.len() == self.capacity {

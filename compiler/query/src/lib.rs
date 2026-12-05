@@ -36,16 +36,24 @@
 
 #![deny(rustdoc::broken_intra_doc_links)]
 
+mod arena_scope;
 mod cache;
 mod cycle;
 mod dep;
 mod dependencies;
+mod fingerprint;
 mod howto;
+mod push_pull;
 mod stack;
 
+pub use arena_scope::{ScopedArenaGuard, WorkArena, WorkArenaScope, WorkArenaStats};
 pub use cache::{CacheState, QueryCache, QueryResult};
 pub use cycle::CycleError;
 pub use dep::{DepNode, QueryHooks};
+pub use fingerprint::{
+    Fingerprint, Sha256, fingerprint_bytes, fingerprint_str, format_fingerprint_hex,
+};
+pub use push_pull::{IncrementalGraph, IncrementalStats, NodeState, PushPullEngine, SlotKey};
 pub use stack::{ActiveQuery, QueryDesc, QueryStack};
 
 use std::hash::Hash;

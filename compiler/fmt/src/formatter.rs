@@ -1102,7 +1102,9 @@ fn is_multiline_item_def(ast: &ast::Ast, node: NodeIndex) -> bool {
             | NodeKind::UnionDef
             | NodeKind::TraitDef
             | NodeKind::ImplDef
+            | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
+            | NodeKind::NamedImplTraitDef
             | NodeKind::ExtendDef
             | NodeKind::ExtendTraitDef
             | NodeKind::DeriverDef
@@ -1137,6 +1139,7 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::UseStatement
                 | NodeKind::ModStatement
                 | NodeKind::DeriveDef
+                | NodeKind::NamedDeriveDef
                 | NodeKind::AssocDecl
                 | NodeKind::AlgebraicEffect
                 | NodeKind::ReturnStatement

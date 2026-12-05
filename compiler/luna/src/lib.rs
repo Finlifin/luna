@@ -23,6 +23,8 @@ pub mod testing;
 
 pub mod compilation_cache;
 
+pub mod incremental_funnel;
+
 pub mod package_cache;
 
 pub mod package_stream;

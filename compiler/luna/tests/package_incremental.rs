@@ -394,7 +394,7 @@ pub fn safe_inc(x: u8) -> u8 { x + 1 }
     ]);
     assert!(!flow_err.status.success(), "upstream overflow must fail");
     let flow_stderr = String::from_utf8_lossy(&flow_err.stderr);
-    assert!(flow_stderr.contains("flow-error"), "{flow_stderr}");
+    assert!(flow_stderr.contains("[E7001]"), "{flow_stderr}");
 
     // 3. Upstream P4 purity violation invalidates cache & fails.
     ws.write(
@@ -560,7 +560,7 @@ fn downstream_failures_still_rejected_under_warm_upstream_cache() {
     ]);
     assert!(!res.status.success(), "downstream overflow must still fail");
     let stderr = String::from_utf8_lossy(&res.stderr);
-    assert!(stderr.contains("flow-error"), "{stderr}");
+    assert!(stderr.contains("[E7001]"), "{stderr}");
 
     // 2. Downstream P4 pure fn violation under warm upstream cache.
     let impure = ws.write(

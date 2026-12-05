@@ -61,6 +61,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         // Allocate the root module owner.
         let root_owner_id = self.package.alloc_owner_id();
         self.package.root_mod = root_owner_id;
+        self.record_owner_module(root_owner_id, self.file_scope);
         if let Some(scope) = self.resolver.scope_tree().get(self.file_scope) {
             self.package.bind_definition(scope.owner_def, root_owner_id);
         }
@@ -111,9 +112,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     /// Lower a single top-level AST node (definition or statement) into an
     /// HIR item and return its [`OwnerId`].
     fn lower_top_level_node(&mut self, node: NodeIndex) -> OwnerId {
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        let entry_scope = self.file_scope;
+        let owner = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.lower_top_level_node_inner(node)
-        })
+        });
+        self.record_owner_module(owner, entry_scope);
+        owner
     }
 
     fn lower_top_level_node_inner(&mut self, node: NodeIndex) -> OwnerId {
@@ -187,9 +191,15 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::EnumDef => self.lower_enum_def(node),
             NodeKind::TraitDef => self.lower_trait_def(node, false),
             NodeKind::DeriverDef => self.lower_callable(node, FnModifiers::default(), None),
-            NodeKind::DeriveDef => self.lower_derive_request(node, ImplementationPhase::Runtime),
-            NodeKind::ImplDef => self.lower_impl_def(node, ImplementationPhase::Runtime),
-            NodeKind::ImplTraitDef => self.lower_impl_trait_def(node, ImplementationPhase::Runtime),
+            NodeKind::DeriveDef | NodeKind::NamedDeriveDef => {
+                self.lower_derive_request(node, ImplementationPhase::Runtime)
+            }
+            NodeKind::ImplDef | NodeKind::NamedImplDef => {
+                self.lower_impl_def(node, ImplementationPhase::Runtime)
+            }
+            NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef => {
+                self.lower_impl_trait_def(node, ImplementationPhase::Runtime)
+            }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
             NodeKind::ModuleDef => self.lower_module_def(node),
             NodeKind::UseStatement => self.lower_use_statement(node),
@@ -237,14 +247,14 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     && !effect_modifiers.is_inline
                 {
                     match self.ast.get_node_kind(cursor) {
-                        Some(NodeKind::DeriveDef) => {
+                        Some(NodeKind::DeriveDef | NodeKind::NamedDeriveDef) => {
                             return self
                                 .lower_derive_request(cursor, ImplementationPhase::Comptime);
                         }
-                        Some(NodeKind::ImplDef) => {
+                        Some(NodeKind::ImplDef | NodeKind::NamedImplDef) => {
                             return self.lower_impl_def(cursor, ImplementationPhase::Comptime);
                         }
-                        Some(NodeKind::ImplTraitDef) => {
+                        Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
                             return self
                                 .lower_impl_trait_def(cursor, ImplementationPhase::Comptime);
                         }
@@ -382,8 +392,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::ConstDecl => self.lower_const_def(node),
             NodeKind::StaticDef => self.lower_static_def(node),
 
-            // Visibility modified definitions, TODO: handle the visibility modifier properly instead of just skipping it
-            NodeKind::Pub | NodeKind::Private => self.lower_top_level_node(children[0]),
+            NodeKind::Pub => {
+                let owner = self.lower_top_level_node(children[0]);
+                self.package.mark_public(owner);
+                owner
+            }
+            NodeKind::Private => self.lower_top_level_node(children[0]),
 
             other => {
                 self.emit_unsupported_node(
@@ -706,7 +720,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 .any(|&param_node| ast_node_has_case_param(self.ast, param_node));
         let mut pattern_fn_target: Option<hir::common::DefId> = None;
         if has_case_param {
-            match self.resolve_declared(ident) {
+            match self
+                .resolve_declared(ident)
+                .or_else(|_| self.resolve(ident))
+            {
                 Ok(binding) => {
                     if let resolve::BindingKind::Definition(target_def, _) = binding.kind {
                         pattern_fn_target = Some(target_def);
@@ -1018,6 +1035,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 arm: owner_id,
                 span,
             });
+            if let Some(mod_id) = self.enclosing_module_id(previous_scope) {
+                self.package
+                    .pattern_fn_arm_modules
+                    .insert(HirId::make_owner(owner_id), mod_id);
+            }
         }
 
         self.local_exit(rib_index);
@@ -1334,7 +1356,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
                     | NodeKind::ImplDef
-                    | NodeKind::ImplTraitDef,
+                    | NodeKind::NamedImplDef
+                    | NodeKind::ImplTraitDef
+                    | NodeKind::NamedImplTraitDef
+                    | NodeKind::DeriveDef
+                    | NodeKind::NamedDeriveDef,
                 ) => {
                     let owner = self.lower_top_level_node(elem);
                     nested_items.push(owner);
@@ -1354,6 +1380,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                                    | NodeKind::NamedImplDef
+                                    | NodeKind::NamedImplTraitDef
+                                    | NodeKind::NamedDeriveDef
                             )
                         )
                     }) =>
@@ -1376,7 +1405,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
                                     | NodeKind::ImplDef
+                                    | NodeKind::NamedImplDef
                                     | NodeKind::ImplTraitDef
+                                    | NodeKind::NamedImplTraitDef
+                                    | NodeKind::DeriveDef
+                                    | NodeKind::NamedDeriveDef
                             )
                         )
                     }) =>
@@ -2023,7 +2056,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::TraitDef
                     | NodeKind::ModuleDef
                     | NodeKind::ImplDef
+                    | NodeKind::NamedImplDef
                     | NodeKind::ImplTraitDef
+                    | NodeKind::NamedImplTraitDef
+                    | NodeKind::DeriveDef
+                    | NodeKind::NamedDeriveDef
                     | NodeKind::AlgebraicEffect
                     | NodeKind::EffectEnumDef
                     | NodeKind::UseStatement,
@@ -2068,20 +2105,39 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_impl_def(&mut self, node: NodeIndex, phase: ImplementationPhase) -> OwnerId {
-        let Some((NodeKind::ImplDef, span, children)) = self.ast.get_node(node) else {
+        let Some((kind @ (NodeKind::ImplDef | NodeKind::NamedImplDef), span, children)) =
+            self.ast.get_node(node)
+        else {
             unreachable!("invalid impl def node or no such node index {:?}", node);
         };
 
-        let type_node = children[0];
-        let clauses_multi = children[1];
-        let body_node = children[2];
+        let (explicit_name, type_node, clauses_multi, body_node) = if kind == NodeKind::NamedImplDef
+        {
+            let name_node = children[0];
+            let name_span = self.ast.get_span(name_node).unwrap_or(span);
+            let name_sym = self
+                .ast
+                .decode_id_symbol(name_node)
+                .unwrap_or_else(|| self.node_to_symbol(name_node));
+            (
+                Some(Ident::new(name_sym, name_span)),
+                children[1],
+                children[2],
+                children[3],
+            )
+        } else {
+            (None, children[0], children[1], children[2])
+        };
 
         let owner_id = self.package.alloc_owner_id();
         let prev_owner = self.current_owner;
         self.current_owner = owner_id;
         self.ensure_owner_counter();
 
-        let ident = Ident::new(Symbol::intern("<impl>"), span);
+        let ident = explicit_name.unwrap_or_else(|| Ident::new(Symbol::intern("<impl>"), span));
+        if let Some(name_ident) = explicit_name {
+            self.package.set_impl_name(owner_id, name_ident.name);
+        }
 
         let previous_scope = self.file_scope;
         self.enter_implementation_scope(node, owner_id);
@@ -2126,26 +2182,46 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         owner_id
     }
 
-    /// Lower `ImplTraitDef`: a, b, N, c  (trait, type, clauses, body)
+    /// Lower `ImplTraitDef` (`[trait, type, clauses, body]`) or
+    /// `NamedImplTraitDef` (`[name, trait, type, clauses, body]`).
     fn lower_impl_trait_def(&mut self, node: NodeIndex, phase: ImplementationPhase) -> OwnerId {
-        let Some((NodeKind::ImplTraitDef, span, children)) = self.ast.get_node(node) else {
+        let Some((kind @ (NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef), span, children)) =
+            self.ast.get_node(node)
+        else {
             unreachable!(
                 "invalid impl trait def node or no such node index {:?}",
                 node
             );
         };
 
-        let trait_node = children[0];
-        let type_node = children[1];
-        let clauses_multi = children[2];
-        let body_node = children[3];
+        let (explicit_name, trait_node, type_node, clauses_multi, body_node) =
+            if kind == NodeKind::NamedImplTraitDef {
+                let name_node = children[0];
+                let name_span = self.ast.get_span(name_node).unwrap_or(span);
+                let name_sym = self
+                    .ast
+                    .decode_id_symbol(name_node)
+                    .unwrap_or_else(|| self.node_to_symbol(name_node));
+                (
+                    Some(Ident::new(name_sym, name_span)),
+                    children[1],
+                    children[2],
+                    children[3],
+                    children[4],
+                )
+            } else {
+                (None, children[0], children[1], children[2], children[3])
+            };
 
         let owner_id = self.package.alloc_owner_id();
         let prev_owner = self.current_owner;
         self.current_owner = owner_id;
         self.ensure_owner_counter();
 
-        let ident = Ident::new(Symbol::intern("<impl>"), span);
+        let ident = explicit_name.unwrap_or_else(|| Ident::new(Symbol::intern("<impl>"), span));
+        if let Some(name_ident) = explicit_name {
+            self.package.set_impl_name(owner_id, name_ident.name);
+        }
 
         let previous_scope = self.file_scope;
         self.enter_implementation_scope(node, owner_id);
@@ -2212,31 +2288,51 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         node: NodeIndex,
         phase: ImplementationPhase,
     ) -> OwnerId {
-        let (_, span, children) = self.ast.get_node(node).expect("derive node");
+        let (kind, span, children) = self.ast.get_node(node).expect("derive node");
+        let (explicit_name, trait_arg, type_node, clauses_node) =
+            if kind == NodeKind::NamedDeriveDef {
+                let name_node = children[0];
+                let name_span = self.ast.get_span(name_node).unwrap_or(span);
+                let name_sym = self
+                    .ast
+                    .decode_id_symbol(name_node)
+                    .unwrap_or_else(|| self.node_to_symbol(name_node));
+                (
+                    Some(Ident::new(name_sym, name_span)),
+                    children[1],
+                    children[2],
+                    children[3],
+                )
+            } else {
+                (None, children[0], children[1], children[2])
+            };
         let owner_id = self.package.alloc_owner_id();
         let previous_owner = self.current_owner;
         let previous_scope = self.file_scope;
         self.current_owner = owner_id;
         self.ensure_owner_counter();
+        if let Some(name_ident) = explicit_name {
+            self.package.set_derive_name(owner_id, name_ident.name);
+        }
         self.enter_implementation_scope(node, owner_id);
         self.package
             .pending_semantics
             .push((span, "derivation expansion".into()));
         let (trait_node, strategy) =
-            if self.ast.get_node_kind(children[0]) == Some(NodeKind::HandlerApplication) {
-                let selection = self.ast.get_children(children[0]);
+            if self.ast.get_node_kind(trait_arg) == Some(NodeKind::HandlerApplication) {
+                let selection = self.ast.get_children(trait_arg);
                 let strategy = self.lower_expr(ExprContext::ComptimeArgument, selection[1]);
                 (selection[0], Some(self.arena.alloc_expr(strategy) as &_))
             } else {
-                (children[0], None)
+                (trait_arg, None)
             };
         let trait_ref = self.lower_expr(ExprContext::Trait, trait_node);
-        let self_ty = self.lower_expr(ExprContext::Type, children[1]);
-        let clauses = self.ast.get_multi_child_slice(children[2]).unwrap_or(&[]);
+        let self_ty = self.lower_expr(ExprContext::Type, type_node);
+        let clauses = self.ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
         let lowered = self.lower_clauses(clauses);
         let item = self.arena.alloc_item(Item {
             owner_id,
-            ident: Ident::new(Symbol::intern("<derive>"), span),
+            ident: explicit_name.unwrap_or_else(|| Ident::new(Symbol::intern("<derive>"), span)),
             span,
             kind: ItemKind::Derive(hir::item::DeriveRequest {
                 phase,

@@ -4,10 +4,13 @@ use crate::cli::Emit;
 use crate::frontend::{Artifact, discover_sources_excluding};
 use crate::package_cache::{
     ArtifactKind, CachedParsedFile, CachedParsedPackage, DiskPackageCache, IncrementalConfig,
-    PackageSnapshotKey, Sha256, UpstreamKeyInputs, VerifiedUpstreamCertificate,
-    compute_parsed_package_key_from_hashes, compute_upstream_key_with_jobs, decode_parsed_package,
-    decode_verified_upstream, encode_parsed_package, encode_selectors_tag,
-    encode_verified_upstream, global_elaborated_cache, global_parsed_cache, global_verified_cache,
+    PackageSnapshotKey, ResolvedExportSnapshot, Sha256, Stage4AstCacheSnapshot, UpstreamKeyInputs,
+    VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
+    compute_upstream_key_with_jobs, decode_parsed_package, decode_resolved_export_snapshot,
+    decode_verified_upstream, derive_resolved_export_key, derive_stage4_ast_key,
+    encode_parsed_package, encode_resolved_export_snapshot, encode_selectors_tag,
+    encode_stage4_ast_cache, encode_verified_upstream, global_elaborated_cache,
+    global_parsed_cache, global_resolved_export_cache, global_stage4_cache, global_verified_cache,
     parallel_map_ordered, partition_closed_upstream,
 };
 use diagnostic::FlurryError;
@@ -159,6 +162,10 @@ pub struct CompilationInputs {
     pub directories: Vec<(u32, PathBuf)>,
     pub discovery: Vec<SourceDiscovery>,
     pub config_files: Vec<ConfigFileInput>,
+    /// Stage 5 HIR semantic hashes observed during compilation.
+    pub item_hashes: BTreeMap<nir::DeclarationId, hir::HirItemHash>,
+    /// Fine-grained `build.*` configuration keys actually read during compilation.
+    pub tracked_build_keys: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -1708,7 +1715,7 @@ fn compile_packages_core(
         packages,
         dependencies,
         &mut inputs,
-        observed,
+        observed.as_deref_mut(),
     )?;
 
     let any_upstream_used_macros = pre_scanned_upstream_macros
@@ -1837,6 +1844,48 @@ fn compile_packages_core(
                 }
                 if !complete {
                     continue;
+                }
+                let mut stage4_entries = Vec::with_capacity(files.len());
+                for (raw_idx, cf) in files.iter().enumerate() {
+                    let fid = vfs::FileId::from_raw(raw_idx as u32);
+                    if let (Some(ast), Some(src)) = (
+                        cf.ast.as_ref(),
+                        inputs[pending.pkg_idx]
+                            .1
+                            .file(fid)
+                            .source_file
+                            .src
+                            .as_deref(),
+                    ) {
+                        let hashes = parse::hash_file_ast(ast, src);
+                        let span_table = parse::TopLevelSpanTable::from_ast(ast, src);
+                        stage4_entries.push((
+                            cf.rel_path.clone(),
+                            cf.content_hash,
+                            hashes,
+                            span_table,
+                        ));
+                    }
+                }
+                let stage4_snapshot = Stage4AstCacheSnapshot::from_file_hashes(
+                    stage4_entries
+                        .iter()
+                        .map(|(p, h, ast_h, tbl)| (p.clone(), *h, ast_h, tbl)),
+                );
+                let stage4_key = derive_stage4_ast_key(pending.key);
+                if let Ok(stage4_encoded) = encode_stage4_ast_cache(&stage4_snapshot) {
+                    global_stage4_cache().insert(
+                        stage4_key,
+                        ArtifactKind::Stage4AstCache,
+                        Arc::new(stage4_snapshot),
+                    );
+                    if let Err(err) =
+                        disk_cache.store(&stage4_key, ArtifactKind::Stage4AstCache, &stage4_encoded)
+                    {
+                        if incremental.cache_dir.is_some() {
+                            return Err(err);
+                        }
+                    }
                 }
                 let cached_pkg = CachedParsedPackage { files };
                 let Ok(encoded) = encode_parsed_package(&cached_pkg) else {
@@ -2162,6 +2211,38 @@ fn compile_packages_core(
         BTreeSet::new()
     };
 
+    let (prev_item_hashes, prev_tracked_build_keys) = if let Some(ref bodies) =
+        cached_upstream_bodies
+    {
+        (
+            bodies.item_hashes.clone(),
+            bodies.tracked_build_keys.clone(),
+        )
+    } else if let Some(upstream_key) = upstream_cache_key {
+        let export_key = derive_resolved_export_key(upstream_key);
+        let cached_snapshot = global_resolved_export_cache()
+            .get(export_key, ArtifactKind::ResolvedExportSnapshot)
+            .or_else(|| {
+                let bytes = disk_cache.load(&export_key, ArtifactKind::ResolvedExportSnapshot)?;
+                let decoded = Arc::new(decode_resolved_export_snapshot(&bytes).ok()?);
+                global_resolved_export_cache().insert(
+                    export_key,
+                    ArtifactKind::ResolvedExportSnapshot,
+                    Arc::clone(&decoded),
+                );
+                Some(decoded)
+            });
+        match cached_snapshot {
+            Some(snapshot) => (
+                snapshot.to_hir_item_hashes(),
+                snapshot.tracked_build_keys.clone(),
+            ),
+            None => (BTreeMap::new(), BTreeSet::new()),
+        }
+    } else {
+        (BTreeMap::new(), BTreeSet::new())
+    };
+
     let (mut nir, recorded_bodies, warnings) =
         elaboration::program::elaborate_packages_incremental_with_cache_and_warnings(
             package,
@@ -2173,6 +2254,8 @@ fn compile_packages_core(
                 cached_upstream_bodies,
                 record_upstream_packages,
                 jobs: Some(jobs),
+                item_hashes: prev_item_hashes,
+                tracked_build_keys: prev_tracked_build_keys,
             },
         )
         .map_err(|e| {
@@ -2188,15 +2271,46 @@ fn compile_packages_core(
         reorder_nir_by_package_rank(&mut nir, caller_packages);
     }
     crate::protocols::type_constructors::validate(&nir, &protocols)?;
+    if let Some(obs) = observed.as_deref_mut() {
+        if let Some(ref bodies) = recorded_bodies {
+            obs.item_hashes = bodies.item_hashes.clone();
+            obs.tracked_build_keys = bodies.tracked_build_keys.clone();
+        } else {
+            obs.item_hashes =
+                elaboration::program::compute_package_item_hashes(package, &identities);
+        }
+    }
     if let Some(upstream_key) = upstream_cache_key
         && let Some(bodies) = recorded_bodies
-        && !bodies.is_empty()
     {
-        global_elaborated_cache().insert(
-            upstream_key,
-            ArtifactKind::ElaboratedBase,
-            Arc::new(bodies),
+        let export_snapshot = ResolvedExportSnapshot::from_compile_artifacts(
+            module_tree_arc.export_slots(),
+            module_tree_arc.negative_export_deps(),
+            &bodies.item_hashes,
+            &bodies.tracked_build_keys,
         );
+        let export_key = derive_resolved_export_key(upstream_key);
+        if let Ok(encoded) = encode_resolved_export_snapshot(&export_snapshot) {
+            global_resolved_export_cache().insert(
+                export_key,
+                ArtifactKind::ResolvedExportSnapshot,
+                Arc::new(export_snapshot),
+            );
+            if let Err(err) =
+                disk_cache.store(&export_key, ArtifactKind::ResolvedExportSnapshot, &encoded)
+            {
+                if incremental.cache_dir.is_some() {
+                    return Err(err);
+                }
+            }
+        }
+        if !bodies.is_empty() {
+            global_elaborated_cache().insert(
+                upstream_key,
+                ArtifactKind::ElaboratedBase,
+                Arc::new(bodies),
+            );
+        }
     }
     if let Some((upstream_key, upstream_sorted)) = verified_publish_target {
         let cert = VerifiedUpstreamCertificate {

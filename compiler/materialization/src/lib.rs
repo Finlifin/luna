@@ -1470,6 +1470,9 @@ fn build(
     if retain_concrete_world {
         for implementation in &package.implementations {
             builder.tick(0)?;
+            if package.is_named_implementation(implementation.declaration) {
+                continue;
+            }
             if let Some(interface) = implementation.interface {
                 if implementation.type_parameters.is_empty()
                     && implementation.requirements.is_empty()

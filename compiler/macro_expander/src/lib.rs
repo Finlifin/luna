@@ -3,6 +3,7 @@ pub mod ast_input;
 pub mod construction;
 pub mod define_macros;
 pub mod imports;
+pub mod locality;
 pub mod materialize;
 pub mod peg;
 pub mod provenance;
@@ -11,6 +12,10 @@ pub mod registry;
 pub mod template;
 
 pub use ast_input::{AstArgValue, AstParamShape, ParsedSyntaxNode, ParsedSyntaxTree};
+pub use locality::{
+    DefineSite, DefineUsageIndex, DefineUsageSite, MacroContainerKind, MacroFingerprint,
+    MacroFingerprintSet, check_tokens_delimiter_balanced, validate_macro_expansion_locality,
+};
 pub use peg::{
     ParsedPegNode, ParsedPegTree, PegArgValue, PegExpr, PegGrammar, PegParamShape, PegRule,
 };
@@ -22,7 +27,10 @@ pub use provenance::{
     ExpansionId, ExpansionKind, ExpansionMap, ExpansionRecord, MacroToken, TokenSpacing,
     escape_sexp_str, is_separated_kind,
 };
-pub use raw_source::{ReferencedMacros, scan_referenced_macro_roots};
+pub use raw_source::{
+    RawDelimiterKind, RawDelimiterSpan, ReferencedMacros, scan_referenced_macro_roots,
+    scan_static_raw_macro_delimiter,
+};
 pub use registry::{
     AstNodeKind, ExpansionContext, MacroDescriptor, MacroExecutor, MacroId, MacroInputMode,
     MacroRegistry, MacroVisibility,

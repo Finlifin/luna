@@ -67,6 +67,8 @@ pub enum ResolveError {
     },
     /// A path segment did not refer to a module or container.
     InvalidPathSegment { message: String, span: Span },
+    /// Public wildcard re-export (`pub use Path.*;`) is forbidden for incremental locality.
+    PublicGlobImport { span: Span },
 }
 
 impl ResolveError {
@@ -90,6 +92,9 @@ impl ResolveError {
             }
             Self::Inaccessible { message, .. } => message.clone(),
             Self::InvalidPathSegment { message, .. } => message.clone(),
+            Self::PublicGlobImport { .. } => {
+                "public glob re-exports (`pub use ...*`) are not allowed".to_string()
+            }
             Self::InternalError(msg) | Self::InvalidPackageGraph(msg) => msg.clone(),
         }
     }
@@ -110,6 +115,7 @@ impl ResolveError {
             Self::AmbiguousImport { .. } => "ambiguous import candidate".to_string(),
             Self::Inaccessible { .. } => "not accessible from here".to_string(),
             Self::InvalidPathSegment { .. } => "expected a module or container".to_string(),
+            Self::PublicGlobImport { .. } => "wildcard re-export is not permitted".to_string(),
             Self::InternalError(_) | Self::InvalidPackageGraph(_) => String::new(),
         }
     }
@@ -126,7 +132,8 @@ impl ResolveError {
             | Self::CyclicImport { span, .. }
             | Self::UnresolvedImportSegment { span, .. }
             | Self::Inaccessible { span, .. }
-            | Self::InvalidPathSegment { span, .. } => *span,
+            | Self::InvalidPathSegment { span, .. }
+            | Self::PublicGlobImport { span } => *span,
             Self::DuplicateDefinition { second_span, .. } => *second_span,
             Self::InternalError(_) | Self::InvalidPackageGraph(_) => DUMMY_SP,
         }
@@ -158,6 +165,7 @@ impl FlurryError for ResolveError {
             Self::Inaccessible { .. } => RESOLVE_ERROR_BASE + 12,
             Self::AmbiguousImport { .. } => RESOLVE_ERROR_BASE + 13,
             Self::InvalidPathSegment { .. } => RESOLVE_ERROR_BASE + 14,
+            Self::PublicGlobImport { .. } => RESOLVE_ERROR_BASE + 15,
         }
     }
 
@@ -177,6 +185,7 @@ impl FlurryError for ResolveError {
             Self::Inaccessible { .. } => "inaccessible_item",
             Self::AmbiguousImport { .. } => "ambiguous_import",
             Self::InvalidPathSegment { .. } => "invalid_path_segment",
+            Self::PublicGlobImport { .. } => "public_glob_import",
         }
     }
 
@@ -248,6 +257,12 @@ impl FlurryError for ResolveError {
                 help: Some(help), ..
             } => {
                 builder = builder.with_help(help.clone());
+            }
+            Self::PublicGlobImport { .. } => {
+                builder = builder.with_help(
+                    "list re-exported items explicitly, e.g. `pub use Path.{Item1, Item2};`"
+                        .to_string(),
+                );
             }
             _ => {}
         }

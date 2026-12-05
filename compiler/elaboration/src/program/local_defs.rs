@@ -1288,6 +1288,19 @@ impl Checker<'_, '_> {
                 self.newtypes.values(),
             );
             for implementation in &self.checked_implementations {
+                if let Some(named) = self.named_implementations.get(&implementation.declaration) {
+                    let head = crate::implementation::ImplementationHead {
+                        parameter_types: implementation.parameter_types.clone(),
+                        declaration: implementation.declaration,
+                        interface: implementation.interface,
+                        subject: implementation.subject.clone(),
+                        type_parameters: implementation.type_parameters.clone(),
+                        interface_arguments: implementation.interface_arguments.clone(),
+                        requirements: implementation.requirements.clone(),
+                    };
+                    let _ = impl_index.insert_named(named.name.clone(), head, Budget::default());
+                    continue;
+                }
                 if let Some(interface) = implementation.interface {
                     let head = crate::implementation::ImplementationHead {
                         parameter_types: implementation.parameter_types.clone(),

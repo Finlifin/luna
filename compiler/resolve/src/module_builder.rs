@@ -10,7 +10,8 @@
 //! The resulting [`ModuleTree`] is then consumed by [`Resolver`](crate::resolver::Resolver)
 //! during AST lowering for name resolution queries.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use diagnostic::DiagnosticContext;
 use rustc_span::SourceMap;
@@ -19,6 +20,7 @@ use symbol::{PathAnchor, Symbol};
 use crate::BindingKind;
 use crate::binding::Binding;
 use crate::error::{ResolveError, ResolveResult};
+use crate::export_slot::{ExportSlotTable, NegativeExportDep};
 use crate::ids::{DefId, DefIdGen, ScopeId, ScopeIdGen};
 use crate::impl_directive::ImplDirective;
 use crate::import::{ImportDirective, ImportKind, ResolvedImport};
@@ -87,6 +89,8 @@ struct ModuleBuilder<'a> {
     def_to_scope: HashMap<DefId, ScopeId>,
     /// VFS FileId → the scope that owns the file's top-level definitions.
     file_scopes: HashMap<vfs::FileId, ScopeId>,
+    /// Negative export dependencies recorded during lexical import resolution.
+    negative_export_deps: RefCell<BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>>,
 }
 
 impl<'a> ModuleBuilder<'a> {
@@ -121,6 +125,7 @@ impl<'a> ModuleBuilder<'a> {
             def_names: vec![(root_def, Symbol::intern("<root>"))],
             def_to_scope: HashMap::new(),
             file_scopes: HashMap::new(),
+            negative_export_deps: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -149,9 +154,13 @@ impl<'a> ModuleBuilder<'a> {
 
         // Produce the final artifact.
         let def_count = self.def_gen.count();
-        let def_names = std::mem::take(&mut self.def_names).into_iter().collect();
+        let def_names: HashMap<DefId, Symbol> =
+            std::mem::take(&mut self.def_names).into_iter().collect();
         let impls = std::mem::take(&mut self.impls);
         let errors = std::mem::take(&mut self.errors);
+        self.scope_tree.export_slots =
+            ExportSlotTable::from_scope_tree(&self.scope_tree, &def_names);
+        self.scope_tree.negative_export_deps = self.negative_export_deps.take();
         let scope_tree = std::mem::replace(&mut self.scope_tree, ScopeTree::new());
         let file_scopes = std::mem::take(&mut self.file_scopes);
 
@@ -187,7 +196,24 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn import_resolution_phase(&mut self) -> ResolveResult<()> {
-        let mut remaining_count = self.unresolved_imports.len();
+        // Reject public wildcard re-exports (`pub use ...*;`) upfront so they
+        // never enter glob tables or trigger cross-module glob re-export loops.
+        for directive in &mut self.unresolved_imports {
+            if directive.visibility == crate::binding::Visibility::Public
+                && matches!(directive.kind, ImportKind::Glob { .. })
+            {
+                self.errors.push(ResolveError::PublicGlobImport {
+                    span: directive.span,
+                });
+                directive.resolved = true;
+            }
+        }
+
+        let mut remaining_count = self
+            .unresolved_imports
+            .iter()
+            .filter(|directive| !directive.resolved)
+            .count();
         let mut iteration = 0;
         let max_iterations = remaining_count + 1; // safety bound
         let mut globs_dirty = true;
@@ -291,34 +317,6 @@ impl<'a> ModuleBuilder<'a> {
         if globs_dirty {
             self.rebuild_globs();
         }
-        // Public ambiguity belongs to the exporting module, even when unused.
-        for scope in self.scope_tree.iter() {
-            for import in scope.items.reexports() {
-                if let ResolvedImport::Glob(source) = import {
-                    for (name, candidates) in self
-                        .scope_tree
-                        .get(*source)
-                        .unwrap()
-                        .items
-                        .selected_candidates()
-                    {
-                        if scope.items.get_local(name).is_none()
-                            && candidates
-                                .iter()
-                                .any(|b| b.entry_visibility() == crate::binding::Visibility::Public)
-                            && scope.items.ambiguous_glob(name)
-                        {
-                            let conflicting = self.ambiguous_glob_candidates(scope.id, name);
-                            self.errors.push(ResolveError::AmbiguousImport {
-                                name: name.to_string(),
-                                candidates: conflicting,
-                                span: rustc_span::DUMMY_SP,
-                            });
-                        }
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -365,60 +363,51 @@ impl<'a> ModuleBuilder<'a> {
                 .glob_candidates
                 .clear();
         }
-        loop {
-            let mut additions = Vec::new();
-            for scope in self.scope_tree.iter() {
-                for (source, visibility) in &scope.items.glob_entries {
-                    let public = *visibility == crate::binding::Visibility::Public;
-                    for (name, candidates) in self
-                        .scope_tree
-                        .get(*source)
-                        .unwrap()
-                        .items
-                        .selected_candidates()
+        // Public glob re-exports (`pub use ...*;`) are forbidden, so glob
+        // imports are strictly module-local and never chain across modules.
+        // A single pass over each source module's direct declarations & explicit
+        // re-exports closes every module's local glob candidate table.
+        let mut additions = Vec::new();
+        for scope in self.scope_tree.iter() {
+            for &(source, visibility) in &scope.items.glob_entries {
+                debug_assert_ne!(
+                    visibility,
+                    crate::binding::Visibility::Public,
+                    "public glob re-exports must be rejected before installation"
+                );
+                let Some(source_scope) = self.scope_tree.get(source) else {
+                    continue;
+                };
+                for (&name, binding) in source_scope.items.declarations() {
+                    if pending_explicit.contains(&(source, name))
+                        || scope.items.get_local(name).is_some()
                     {
-                        if pending_explicit.contains(&(*source, name))
-                            || scope.items.get_local(name).is_some()
-                        {
-                            continue;
-                        }
-                        for binding in candidates {
-                            if public
-                                && binding.entry_visibility() != crate::binding::Visibility::Public
-                            {
-                                continue;
-                            }
-                            if !binding.accessible(&self.scope_tree, scope.id) {
-                                continue;
-                            }
-                            let binding = binding.imported(scope.id, *visibility);
-                            additions.push((scope.id, name, binding));
-                        }
+                        continue;
                     }
+                    if !binding.accessible(&self.scope_tree, scope.id) {
+                        continue;
+                    }
+                    let imported = binding.imported(scope.id, visibility);
+                    additions.push((scope.id, name, imported));
                 }
             }
-            let mut changed = false;
-            for (owner, name, binding) in additions {
-                let candidates = self
-                    .scope_tree
-                    .get_mut(owner)
-                    .unwrap()
-                    .items
-                    .glob_candidates
-                    .entry(name)
-                    .or_default();
-                if let Some(existing) = candidates
-                    .iter_mut()
-                    .find(|existing| existing.kind == binding.kind)
-                {
-                    changed |= existing.merge_entry(&binding);
-                } else {
-                    candidates.push(binding);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
+        }
+        for (owner, name, binding) in additions {
+            let candidates = self
+                .scope_tree
+                .get_mut(owner)
+                .unwrap()
+                .items
+                .glob_candidates
+                .entry(name)
+                .or_default();
+            if let Some(existing) = candidates
+                .iter_mut()
+                .find(|existing| existing.kind == binding.kind)
+            {
+                existing.merge_entry(&binding);
+            } else {
+                candidates.push(binding);
             }
         }
     }
@@ -579,24 +568,20 @@ impl<'a> ModuleBuilder<'a> {
         }
     }
 
-    /// Follow installed glob edges as well as unresolved imports. A source
-    /// container may be known before the names exported through it are known.
+    /// Check whether `start` itself or any direct local glob source of `start`
+    /// still has an unresolved import that could supply `name`. Because public
+    /// glob re-exports are banned, glob sources only contribute their own
+    /// direct declarations and explicit imports (single hop, no glob chaining).
     fn import_sources_pending(&self, import_idx: usize, name: Symbol, start: ScopeId) -> bool {
         let directive = &self.unresolved_imports[import_idx];
-        let mut work = vec![start];
-        let mut visited = std::collections::HashSet::new();
-        while let Some(scope_id) = work.pop() {
-            if !visited.insert(scope_id) {
-                continue;
-            }
-            let Some(scope) = self.scope_tree.get(scope_id) else {
-                continue;
-            };
-            if scope.items.get_local(name).is_some() {
-                continue;
-            }
-            let pending = self
-                .unresolved_imports
+        let Some(start_scope) = self.scope_tree.get(start) else {
+            return false;
+        };
+        if start_scope.items.get_local(name).is_some() {
+            return false;
+        }
+        let has_pending_in = |scope_id: ScopeId, allow_glob: bool| {
+            self.unresolved_imports
                 .iter()
                 .enumerate()
                 .any(|(index, other)| {
@@ -618,15 +603,18 @@ impl<'a> ModuleBuilder<'a> {
                             ImportKind::Single { name: n, .. } => *n == name,
                             ImportKind::Alias { alias, .. } => *alias == name,
                             ImportKind::Multi { names, .. } => names.contains(&name),
-                            ImportKind::Glob { .. } => true,
+                            ImportKind::Glob { .. } => allow_glob,
                         }
-                });
-            if pending {
-                return true;
-            }
-            work.extend(scope.items.glob_entries.iter().map(|(source, _)| *source));
+                })
+        };
+        if has_pending_in(start, true) {
+            return true;
         }
-        false
+        start_scope
+            .items
+            .glob_entries
+            .iter()
+            .any(|&(source, _)| has_pending_in(source, false))
     }
 
     fn lexical_import_source(&self, import_idx: usize, name: Symbol) -> ResolveResult<ScopeId> {
@@ -642,8 +630,15 @@ impl<'a> ModuleBuilder<'a> {
                 true,
             ),
         };
+        let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
         for scope in self.scope_tree.ancestors(origin) {
             if scope.items.get_local(name).is_some() {
+                for &(source, _) in &scope.items.glob_entries {
+                    if !self.source_exports_name(source, name, scope.id) {
+                        missed_globs.push((scope.id, source));
+                    }
+                }
+                self.record_negative_export_deps(&missed_globs, name);
                 return Ok(scope.id);
             }
             if self.import_sources_pending(import_idx, name, scope.id) {
@@ -658,10 +653,35 @@ impl<'a> ModuleBuilder<'a> {
                 });
             }
             if scope.items.unique_glob(name).is_some() {
+                self.record_negative_export_deps(&missed_globs, name);
                 return Ok(scope.id);
+            }
+            for &(source, _) in &scope.items.glob_entries {
+                if !self.source_exports_name(source, name, scope.id) {
+                    missed_globs.push((scope.id, source));
+                }
             }
         }
         Err(missing())
+    }
+
+    fn source_exports_name(&self, source: ScopeId, name: Symbol, requester: ScopeId) -> bool {
+        self.scope_tree
+            .get(source)
+            .and_then(|s| s.items.get_direct(name))
+            .is_some_and(|b| b.accessible(&self.scope_tree, requester))
+    }
+
+    fn record_negative_export_deps(&self, missed: &[(ScopeId, ScopeId)], name: Symbol) {
+        if missed.is_empty() {
+            return;
+        }
+        let mut deps = self.negative_export_deps.borrow_mut();
+        for &(consumer, source_module) in missed {
+            deps.entry(consumer)
+                .or_default()
+                .insert(NegativeExportDep::new(source_module, name));
+        }
     }
 
     /// Walk a path anchor + name segments to find the target scope.
@@ -884,6 +904,16 @@ impl<'a> ModuleBuilder<'a> {
 }
 
 impl ModuleTree {
+    /// Sharded per-`(ScopeId, Symbol)` export slots and isolated `ExportedTraits(Module)`.
+    pub fn export_slots(&self) -> &ExportSlotTable {
+        &self.scope_tree.export_slots
+    }
+
+    /// Negative export dependencies recorded during module import resolution.
+    pub fn negative_export_deps(&self) -> &BTreeMap<ScopeId, BTreeSet<NegativeExportDep>> {
+        &self.scope_tree.negative_export_deps
+    }
+
     /// Dump the scope tree as an S-expression string (for debugging).
     pub fn dump_scope_tree(&self) -> String {
         let roots: Vec<_> = self

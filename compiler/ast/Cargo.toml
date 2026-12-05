@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 rustc_span = { workspace = true }
+symbol = { workspace = true }

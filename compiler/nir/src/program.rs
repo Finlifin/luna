@@ -2628,6 +2628,14 @@ pub struct Package {
     pub global_runtime_deliveries: std::collections::BTreeMap<crate::RuntimeId, Expr>,
     /// Source declaration and field spans retained for checked comptime reflection.
     pub reflection_spans: ReflectionSpans,
+    /// DOD side table of named implementations (`impl:name`), keyed by the
+    /// implementation's [`DeclarationId`]. Named implementations do NOT enter
+    /// global `ImplSlot`s and are selected explicitly via `ExportSlot` / `.as(name)`.
+    pub named_implementations: std::collections::BTreeMap<DeclarationId, String>,
+    /// DOD side table mapping anonymous trait implementation declarations to
+    /// their canonical sharded [`crate::ImplSlotKey`] (`ImplSlot(TraitID, TypeHeadID)`
+    /// or `BlanketList(TraitID)`).
+    pub impl_slot_keys: std::collections::BTreeMap<DeclarationId, crate::ImplSlotKey>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2719,6 +2727,85 @@ impl fmt::Display for RuntimeInstance {
 }
 
 impl Package {
+    /// Return the explicit `impl:name` label for `declaration`, if it is a named implementation.
+    pub fn named_implementation(&self, declaration: DeclarationId) -> Option<&str> {
+        self.named_implementations
+            .get(&declaration)
+            .map(String::as_str)
+    }
+
+    /// Returns `true` if `declaration` is a named `impl:name` (excluded from global `ImplSlot`s).
+    pub fn is_named_implementation(&self, declaration: DeclarationId) -> bool {
+        self.named_implementations.contains_key(&declaration)
+    }
+
+    /// Register `declaration` as a named `impl:name` implementation.
+    pub fn set_named_implementation(
+        &mut self,
+        declaration: DeclarationId,
+        name: impl Into<String>,
+    ) {
+        self.named_implementations.insert(declaration, name.into());
+        self.impl_slot_keys.remove(&declaration);
+    }
+
+    /// Return the explicitly recorded sharded [`crate::ImplSlotKey`] for `declaration`.
+    pub fn impl_slot_key(&self, declaration: DeclarationId) -> Option<crate::ImplSlotKey> {
+        self.impl_slot_keys.get(&declaration).copied()
+    }
+
+    /// Record the sharded [`crate::ImplSlotKey`] for an anonymous trait implementation.
+    pub fn set_impl_slot_key(&mut self, declaration: DeclarationId, key: crate::ImplSlotKey) {
+        self.impl_slot_keys.insert(declaration, key);
+    }
+
+    /// Resolve the canonical [`crate::ImplSlotKey`] for `implementation`.
+    ///
+    /// Returns `None` for named implementations (`impl:name`) and inherent
+    /// implementations (`interface == None`). For anonymous trait implementations,
+    /// returns the cached entry in `impl_slot_keys` or derives it directly from
+    /// `(trait_id, crate::type_head(&implementation.subject))`.
+    pub fn implementation_slot_key(
+        &self,
+        implementation: &Implementation,
+    ) -> Option<crate::ImplSlotKey> {
+        if self.is_named_implementation(implementation.declaration) {
+            return None;
+        }
+        let trait_id = implementation.interface?;
+        if let Some(&key) = self.impl_slot_keys.get(&implementation.declaration) {
+            return Some(key);
+        }
+        Some(crate::ImplSlotKey::from_subject(
+            trait_id,
+            &implementation.subject,
+        ))
+    }
+
+    /// Collect all anonymous trait implementations belonging to `slot`, excluding
+    /// named `impl:name` declarations.
+    pub fn anonymous_implementations_for_slot(
+        &self,
+        slot: crate::ImplSlotKey,
+    ) -> Vec<&Implementation> {
+        self.implementations
+            .iter()
+            .filter(|imp| self.implementation_slot_key(imp) == Some(slot))
+            .collect()
+    }
+
+    /// Collect all anonymous blanket implementations (`BlanketList(trait_id)`)
+    /// for `trait_id`, excluding named `impl:name` declarations.
+    pub fn blanket_implementations_for_trait(
+        &self,
+        trait_id: DeclarationId,
+    ) -> Vec<&Implementation> {
+        self.anonymous_implementations_for_slot(crate::ImplSlotKey::new(
+            trait_id,
+            crate::ImplTypeHead::Blanket,
+        ))
+    }
+
     /// Return the exact residual body when present. Completed bodies have no
     /// remaining clause substitutions; their invocation identity stays in the key.
     pub fn runtime_body<'a, 'b>(
@@ -4556,6 +4643,22 @@ impl fmt::Display for Package {
             f.write_str("\n (statics")?;
             for entry in &self.statics {
                 write!(f, " {entry}")?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.named_implementations.is_empty() {
+            f.write_str("\n (named-implementations")?;
+            for (declaration, name) in &self.named_implementations {
+                write!(f, " (named-impl {declaration} ")?;
+                string(f, name)?;
+                f.write_str(")")?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.impl_slot_keys.is_empty() {
+            f.write_str("\n (impl-slot-keys")?;
+            for (declaration, slot) in &self.impl_slot_keys {
+                write!(f, " (entry {declaration} {slot})")?;
             }
             f.write_str(")")?;
         }

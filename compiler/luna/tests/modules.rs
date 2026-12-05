@@ -408,7 +408,7 @@ fn directory_without_mod_body_and_glob_import_chains_work() {
             "main.fl",
             "use api.*; fn run() -> bool { value() and deep.leaf.other() }",
         ),
-        ("api.fl", "pub use bridge.*;"),
+        ("api.fl", "pub use bridge.value;"),
         ("bridge.fl", "pub use origin.value;"),
         ("origin.fl", "pub fn value() -> bool { true }"),
         ("deep/leaf.fl", "fn other() -> bool { true }"),
@@ -545,14 +545,30 @@ fn glob_ambiguity_is_lazy_and_explicit_names_take_precedence() {
 }
 
 #[test]
-fn public_globs_filter_internal_names_and_reject_public_ambiguity() {
-    assert_eq!(
+fn public_globs_are_rejected_while_local_globs_filter_internal_names() {
+    // Public wildcard re-exports (`pub use A.*;`) are rejected ([E4015]).
+    assert!(
         Project::new(&[
             ("main.fl", "use facade.value; fn run() -> bool { value() }"),
             ("facade.fl", "pub use implementation.*;"),
             (
                 "implementation.fl",
                 "fn hidden() {} pub fn value() -> bool { true }"
+            ),
+        ])
+        .compile()
+        .is_err()
+    );
+    // Local wildcard imports (`use A.*;`) remain supported and ignore private items.
+    assert_eq!(
+        Project::new(&[
+            (
+                "main.fl",
+                "use implementation.*; fn run() -> bool { value() }"
+            ),
+            (
+                "implementation.fl",
+                "private fn hidden() {} pub fn value() -> bool { true }"
             ),
         ])
         .run(),

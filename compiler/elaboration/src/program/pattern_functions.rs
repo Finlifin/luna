@@ -8,6 +8,40 @@ struct CheckedPatternFnArm {
     body: n::Expr,
 }
 
+fn pattern_fn_arm_module(package: &hir::Package<'_>, arm_owner: OwnerId) -> u32 {
+    let root_hir_id = hir::HirId::new(arm_owner, hir::ItemLocalId::new(0));
+    if let Some(&mod_id) = package.pattern_fn_arm_modules.get(&root_hir_id)
+        && mod_id != 0
+    {
+        return mod_id;
+    }
+    if let Some((_, &mod_id)) = package
+        .pattern_fn_arm_modules
+        .iter()
+        .find(|&(hir_id, &mod_id)| hir_id.owner == arm_owner && mod_id != 0)
+    {
+        return mod_id;
+    }
+    package.owner_module(arm_owner)
+}
+
+fn check_pattern_fn_arm_module_locality(
+    package: &hir::Package<'_>,
+    base_owner: OwnerId,
+    arm_owner: OwnerId,
+    arm_span: Span,
+) -> Result<(), Error> {
+    let base_mod = package.owner_module(base_owner);
+    let arm_mod = pattern_fn_arm_module(package, arm_owner);
+    if base_mod != 0 && arm_mod != 0 && !package.is_in_non_root_module_subtree(arm_mod, base_mod) {
+        return Err(error(
+            arm_span,
+            "open fn candidate arm must be declared in the base function's declaring module or a non-package-root submodule (package root modules do not diffuse downward)",
+        ));
+    }
+    Ok(())
+}
+
 fn collect_all_pattern_fn_bases(checker: &Checker<'_, '_>) -> Result<Vec<(OwnerId, Span)>, Error> {
     let mut bases: BTreeMap<OwnerId, Span> = BTreeMap::new();
     for arm in &checker.package.pattern_fn_arms {
@@ -25,6 +59,12 @@ fn collect_all_pattern_fn_bases(checker: &Checker<'_, '_>) -> Result<Vec<(OwnerI
         };
         match &base_item.kind {
             ItemKind::FnDeclaration(_) => {
+                check_pattern_fn_arm_module_locality(
+                    checker.package,
+                    base_owner,
+                    arm.arm,
+                    arm.span,
+                )?;
                 bases.entry(base_owner).or_insert(base_item.span);
             }
             ItemKind::Fn(..) => {
@@ -187,6 +227,10 @@ impl Checker<'_, '_> {
         base_owner: OwnerId,
         span: Span,
     ) -> Result<n::Function, Error> {
+        let _arena_scope = query::WorkArenaScope::enter(format!(
+            "elab:pattern-fn-body:{}",
+            declaration(self.package, &self.package_identities, base_owner)
+        ));
         let base_item = self
             .package
             .item(base_owner)
@@ -281,6 +325,7 @@ impl Checker<'_, '_> {
         let mut collected_range_infos = BTreeMap::new();
         let mut collected_bitvec_infos = BTreeMap::new();
         for (arm_owner, arm_span) in arms {
+            check_pattern_fn_arm_module_locality(self.package, base_owner, arm_owner, arm_span)?;
             let arm_item = self
                 .package
                 .item(arm_owner)

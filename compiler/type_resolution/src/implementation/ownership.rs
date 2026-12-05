@@ -91,6 +91,13 @@ pub fn inherent(subject: &Term, package: u64) -> Result<Ownership, Error> {
     }
 }
 
+/// Return the first local nominal / trait-object identity owned by `package`
+/// encountered in preorder traversal of `root` before any open parameter.
+pub fn local_subject_identity(root: &Term, package: u64) -> Option<DeclarationId> {
+    let mut fuel = 10_000;
+    local_identity(root, package, &mut fuel, 128).ok().flatten()
+}
+
 fn local_identity(
     root: &Term,
     package: u64,

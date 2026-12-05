@@ -3846,7 +3846,7 @@ fn shipped_optional_module_resolves_without_enum_substitute() {
     }
     sandbox.write(
         "lib.fl",
-        "pub use primitives.*;pub use option.OptionalOps;
+        "pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void};pub use option.OptionalOps;
         fn run()->bool {let value:?bool=true;value.as(OptionalOps<bool>).unwrap_or(false)}",
     );
     let output = sandbox.run(&["lib.fl", "--emit", "hir"]);
@@ -3872,7 +3872,7 @@ fn draft_result_unwrap_composes_with_shipped_result_callbacks() {
     }
     sandbox.write(
         "lib.fl",
-        "pub use primitives.*;pub use result.ErrorResultOps;pub use result_unwrap.ErrorResultUnwrap;
+        "pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void};pub use result.ErrorResultOps;pub use result_unwrap.ErrorResultUnwrap;
         fn panic(message:str)->NoReturn {panic(message)}
         fn good()->!u8 bool {true}
         fn bad()->!u8 bool {error 7}
@@ -3932,7 +3932,7 @@ fn draft_result_unwrap_executes_from_an_importing_package() {
     .unwrap();
     sandbox.write(
         "library/builtin/lib.fl",
-        "pub use primitives.*;pub mod prelude {pub use primitives.*;}",
+        "pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void};pub mod prelude {pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void};}",
     );
     // A test-only diverging panic implementation makes the native error-result module
     // checkable. No assertion below invokes panic or claims its API is shipped.
@@ -3971,7 +3971,7 @@ fn draft_optional_unwrap_composes_with_shipped_operations() {
     // Test-only diverging panic; exercised success branches do not invoke it.
     sandbox.write(
         "lib.fl",
-        "pub use primitives.*;pub use option.OptionalOps;pub use option_unwrap.OptionalUnwrap;
+        "pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void};pub use option.OptionalOps;pub use option_unwrap.OptionalUnwrap;
         fn panic(message:str)->NoReturn {panic(message)}
         fn some()->?bool {true}
         fn none()->?bool {null}
@@ -4927,7 +4927,7 @@ fn index_protocol_sysroot_defaults_preserve_explicit_pointer_access() {
     }
     sandbox.write(
         "library/builtin/lib.fl",
-        "pub typealias Type=.Type'builtin;pub use ops.*;pub mod prelude {}",
+        "pub typealias Type=.Type'builtin;pub use ops.{Add, AddAssign, Concat, Deref, DerefMut, Div, DivAssign, ExtendedVariadicCollector, Implies, Index, IndexMut, Mul, MulAssign, Neg, Not, Reference, Rem, RemAssign, SpaceApply, Sub, SubAssign, TryVariadicCollector, VariadicCollector};pub mod prelude {}",
     );
     sandbox.write(
         "library/builtin/ops.fl",

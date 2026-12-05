@@ -225,15 +225,15 @@ fn deferred_type_members_respect_import_precedence_and_ambiguity() {
     let inputs = Inputs::new();
     let source = "use support.Alias;fn entry(value:Alias<bool>.Payload)->bool {value}";
     let app = inputs.package(1, "app", source);
-    let provider = inputs.package(2, "provider", "pub mod a {pub typealias Payload=bool;}pub mod b {pub typealias Payload=.char'builtin;}pub struct Holder where T {pub use a.*;}pub typealias Alias<T> = Holder<T>;");
+    let provider = inputs.package(2, "provider", "pub mod a {pub typealias Payload=bool;}pub mod b {pub typealias Payload=.char'builtin;}pub struct Holder where T {pub use a.Payload;}pub typealias Alias<T> = Holder<T>;");
     let packages = [app, provider];
     let edges = [dependency(1, "support", 2)];
     let variants = [
-        ("pub use a.*;", true),
-        ("pub use a.*;pub use b.*;", false),
-        ("pub use a.Payload;pub use b.*;", true),
-        ("pub use a.*;private typealias Payload=bool;", false),
-        ("pub use a.*;pub const Payload=true;", false),
+        ("pub use a.Payload;", true),
+        ("pub use a.*;", false),
+        ("pub use a.Payload;pub use b.Payload;", false),
+        ("pub use a.Payload;private typealias Payload=bool;", false),
+        ("pub use a.Payload;pub const Payload=true;", false),
     ];
     for (members, valid) in variants {
         write_fixture(&packages[1].entry, format!("pub mod a {{pub typealias Payload=bool;}}pub mod b {{pub typealias Payload=.char'builtin;}}pub struct Holder where T {{{members}}}pub typealias Alias<T> = Holder<T>;")).unwrap();
@@ -1863,6 +1863,8 @@ fn compilation_input_dump_escapes_text_and_preserves_native_path_bytes() {
         directories: vec![],
         discovery: vec![],
         config_files: vec![],
+        item_hashes: std::collections::BTreeMap::new(),
+        tracked_build_keys: std::collections::BTreeSet::new(),
     };
     let encoded: String = path
         .as_os_str()

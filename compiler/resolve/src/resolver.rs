@@ -3,11 +3,18 @@ mod trait_sources;
 use trait_sources::TraitSourceIndex;
 pub use trait_sources::TraitSourcePlan;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+};
 use symbol::{DefId, Symbol};
 
 use crate::binding::{Binding, Resolution};
 use crate::error::{ResolveError, ResolveResult};
+use crate::export_slot::{
+    ExportSlotKey, ExportSlotTable, NegativeExportDep, is_invalidated_by_export_change,
+};
 use crate::ids::ScopeId;
 use crate::module_builder::ModuleTree;
 use crate::rib::RibStack;
@@ -27,12 +34,18 @@ use crate::scope::ScopeTree;
 pub struct Resolver<'a> {
     /// The pre-built module tree (scope tree + def names).
     tree: &'a ModuleTree,
+    /// Fallback export slot table when `ModuleTree` was hand-built without
+    /// running `ModuleBuilder::finish()`.
+    fallback_export_slots: Option<ExportSlotTable>,
     trait_sources: TraitSourceIndex,
     /// Rib stack for ordered (lexical) scopes.
     ribs: RibStack,
     /// Scope-sensitive results over the immutable module tree. Shared with HIR
     /// so repeated projections do not duplicate complete candidate lists.
     type_members: HashMap<(ScopeId, Symbol), Arc<[(DefId, DefId)]>>,
+    /// Per-consumer-module negative export dependencies accumulated during both
+    /// module import resolution and query-time name resolution.
+    negative_export_deps: RefCell<BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -43,11 +56,78 @@ impl<'a> Resolver<'a> {
 
     /// Create a resolver that queries against `tree`.
     pub fn new(tree: &'a ModuleTree) -> Self {
+        let fallback_export_slots = if tree.scope_tree.export_slots.slots.is_empty()
+            && tree
+                .scope_tree
+                .iter()
+                .any(|scope| !scope.items.declarations().is_empty())
+        {
+            Some(ExportSlotTable::from_scope_tree(
+                &tree.scope_tree,
+                &tree.def_names,
+            ))
+        } else {
+            None
+        };
+        let slots_ref = fallback_export_slots
+            .as_ref()
+            .unwrap_or(&tree.scope_tree.export_slots);
+        let trait_sources = TraitSourceIndex::new(tree, slots_ref);
+        let negative_export_deps = RefCell::new(tree.scope_tree.negative_export_deps.clone());
         Self {
             tree,
-            trait_sources: TraitSourceIndex::new(tree),
+            fallback_export_slots,
+            trait_sources,
             ribs: RibStack::new(),
             type_members: HashMap::new(),
+            negative_export_deps,
+        }
+    }
+
+    /// Return the sharded export slot table and isolated `ExportedTraits(Module)`.
+    pub fn export_slots(&self) -> &ExportSlotTable {
+        self.fallback_export_slots
+            .as_ref()
+            .unwrap_or(&self.tree.scope_tree.export_slots)
+    }
+
+    /// Return a snapshot of all recorded per-consumer negative export dependencies.
+    pub fn negative_export_deps(&self) -> BTreeMap<ScopeId, BTreeSet<NegativeExportDep>> {
+        self.negative_export_deps.borrow().clone()
+    }
+
+    /// Returns `true` iff `consumer` subscribed to a negative dependency on
+    /// `changed_slot` (i.e. adding/changing `changed_slot` could shadow a name
+    /// previously resolved outside `changed_slot.module`).
+    pub fn is_invalidated_by_export_change(
+        &self,
+        consumer: ScopeId,
+        changed_slot: ExportSlotKey,
+    ) -> bool {
+        let deps = self.negative_export_deps.borrow();
+        is_invalidated_by_export_change(&deps, consumer, changed_slot)
+    }
+
+    fn source_exports_accessible(
+        &self,
+        source_module: ScopeId,
+        name: Symbol,
+        requester: ScopeId,
+    ) -> bool {
+        self.export_slots()
+            .slot(source_module, name)
+            .is_some_and(|slot| slot.binding.accessible(self.scope_tree(), requester))
+    }
+
+    fn record_negative_export_deps(&self, missed: &[(ScopeId, ScopeId)], name: Symbol) {
+        if missed.is_empty() {
+            return;
+        }
+        let mut deps = self.negative_export_deps.borrow_mut();
+        for &(consumer, source_module) in missed {
+            deps.entry(consumer)
+                .or_default()
+                .insert(NegativeExportDep::new(source_module, name));
         }
     }
 
@@ -79,11 +159,13 @@ impl<'a> Resolver<'a> {
         span: rustc_span::Span,
     ) -> crate::deferred::NameResolutionPlan {
         let mut pending_outputs = Vec::new();
+        let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
         let fallback = (|| {
             // Ordered locals and block declarations share lexical precedence:
             // an inner block's declaration must beat an outer parameter/local.
             for rib in self.ribs.inner_to_outer() {
                 if let Some(binding) = rib.get(name) {
+                    self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
                 }
                 if let Some(site) = rib.pending_outputs {
@@ -93,9 +175,25 @@ impl<'a> Resolver<'a> {
                     if scope.items.ambiguous_glob(name) {
                         return Err(self.ambiguous_trait_glob(name, scope.id, span));
                     }
-                    if let Some(binding) = self.lookup_in_scope(name, scope.id) {
-                        self.check_access(&binding, scope_id, span)?;
-                        return Ok(Resolution::from_binding(&binding));
+                    if let Some(binding) = scope.items.get_local(name) {
+                        for &(source, _) in &scope.items.glob_entries {
+                            if !self.source_exports_accessible(source, name, scope.id) {
+                                missed_globs.push((scope.id, source));
+                            }
+                        }
+                        self.check_access(binding, scope_id, span)?;
+                        self.record_negative_export_deps(&missed_globs, name);
+                        return Ok(Resolution::from_binding(binding));
+                    }
+                    if let Some(binding) = scope.items.unique_glob(name) {
+                        self.check_access(binding, scope_id, span)?;
+                        self.record_negative_export_deps(&missed_globs, name);
+                        return Ok(Resolution::from_binding(binding));
+                    }
+                    for &(source, _) in &scope.items.glob_entries {
+                        if !self.source_exports_accessible(source, name, scope.id) {
+                            missed_globs.push((scope.id, source));
+                        }
                     }
                 }
             }
@@ -105,9 +203,25 @@ impl<'a> Resolver<'a> {
                 if scope.items.ambiguous_glob(name) {
                     return Err(self.ambiguous_trait_glob(name, scope.id, span));
                 }
-                if let Some(binding) = self.lookup_in_scope(name, scope.id) {
-                    self.check_access(&binding, scope_id, span)?;
-                    return Ok(Resolution::from_binding(&binding));
+                if let Some(binding) = scope.items.get_local(name) {
+                    for &(source, _) in &scope.items.glob_entries {
+                        if !self.source_exports_accessible(source, name, scope.id) {
+                            missed_globs.push((scope.id, source));
+                        }
+                    }
+                    self.check_access(binding, scope_id, span)?;
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(Resolution::from_binding(binding));
+                }
+                if let Some(binding) = scope.items.unique_glob(name) {
+                    self.check_access(binding, scope_id, span)?;
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(Resolution::from_binding(binding));
+                }
+                for &(source, _) in &scope.items.glob_entries {
+                    if !self.source_exports_accessible(source, name, scope.id) {
+                        missed_globs.push((scope.id, source));
+                    }
                 }
             }
 

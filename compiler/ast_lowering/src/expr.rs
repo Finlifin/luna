@@ -1472,9 +1472,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 | NodeKind::TraitDef
                 | NodeKind::DeriverDef
                 | NodeKind::DeriveDef
+                | NodeKind::NamedDeriveDef
                 | NodeKind::AssocDecl
                 | NodeKind::ImplDef
+                | NodeKind::NamedImplDef
                 | NodeKind::ImplTraitDef
+                | NodeKind::NamedImplTraitDef
                 | NodeKind::TypealiasDef
                 | NodeKind::ModuleDef
                 | NodeKind::NormalFormHeadDef
@@ -1558,9 +1561,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 | NodeKind::TraitDef
                                 | NodeKind::DeriverDef
                                 | NodeKind::DeriveDef
+                                | NodeKind::NamedDeriveDef
                                 | NodeKind::AssocDecl
                                 | NodeKind::ImplDef
+                                | NodeKind::NamedImplDef
                                 | NodeKind::ImplTraitDef
+                                | NodeKind::NamedImplTraitDef
                                 | NodeKind::TypealiasDef
                                 | NodeKind::ModuleDef
                                 | NodeKind::NormalFormHeadDef

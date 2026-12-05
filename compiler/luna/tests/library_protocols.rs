@@ -436,7 +436,7 @@ fn optional_combinators_preserve_affine_payloads_and_conditional_callbacks() {
     let source = format!(
         "mod resources {{ {RESOURCES} }} mod optional {{ {} }}\n{}",
         format!(
-            "mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;",
+            "mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.OptionalOps;",
             include_str!("../../../library/builtin/primitives.fl"),
             include_str!("../../../library/builtin/types/option.fl")
         ),
@@ -863,7 +863,7 @@ fn tuple_implementation_infers_one_complete_type_list_input() {
 #[test]
 fn repository_conversion_protocols_select_full_interfaces_and_transfer_ownership() {
     let source = format!(
-        "mod primitives {{ {} }}\nmod builtin {{ pub use primitives.*; }}\nmod numeric {{ pub mod comparison {{ {} }} }}\npub mod resources {{ {} }}\nmod protocols {{\n    pub use resources;\n    pub mod formatting {{\n        pub mod writer {{\n            use primitives.{{Type, str, u8, void}};\n            pub trait ByteWriter {{ assoc Err: Type; fn write_byte(*self, byte: u8) -> !Err void; fn write_str(*self, text: str) -> !Err void; }}\n        }}\n        pub mod debug {{\n            use primitives.{{Type, void}};\n            use protocols.formatting.writer.ByteWriter;\n            pub trait Debug {{ fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter; }}\n        }}\n    }}\n}}\nmod conversion {{ {} }}\n{}",
+        "mod primitives {{ {} }}\nmod builtin {{ pub use primitives.{{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}}; }}\nmod numeric {{ pub mod comparison {{ {} }} }}\npub mod resources {{ {} }}\nmod protocols {{\n    pub use resources;\n    pub mod formatting {{\n        pub mod writer {{\n            use primitives.{{Type, str, u8, void}};\n            pub trait ByteWriter {{ assoc Err: Type; fn write_byte(*self, byte: u8) -> !Err void; fn write_str(*self, text: str) -> !Err void; }}\n        }}\n        pub mod debug {{\n            use primitives.{{Type, void}};\n            use protocols.formatting.writer.ByteWriter;\n            pub trait Debug {{ fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter; }}\n        }}\n    }}\n}}\nmod conversion {{ {} }}\n{}",
         include_str!("../../../library/builtin/primitives.fl"),
         support::with_attrs(include_str!(
             "../../../library/builtin/numeric/comparison.fl"
@@ -1622,7 +1622,7 @@ fn repository_option_operations_preserve_affine_payloads_and_cleanup() {
             assumes a and b and c and d and e;
         }}",
         format!(
-            "mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;",
+            "mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.OptionalOps;",
             include_str!("../../../library/builtin/primitives.fl"),
             include_str!("../../../library/builtin/types/option.fl")
         ),
@@ -1721,7 +1721,7 @@ fn repository_result_operations_preserve_both_affine_branches() {
             let e=observed_case(true);let f=observed_case(false);
             assumes a and b and c and d and e and f;
         }}",
-        format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/result.fl")),
+        format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.ErrorResultOps;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/result.fl")),
         include_str!("../../../library/builtin/protocols/resources.fl"),
     );
     let package = compile_with_source_bindings(
@@ -1883,8 +1883,8 @@ fn repository_value_combinators_own_callback_environments_on_both_branches() {
                         let observed={observe};
                         assumes observed and called == {invoked} and retired;
                     }}",
-                    format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/option.fl")),
-                    format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/result.fl")),
+                    format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.OptionalOps;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/option.fl")),
+                    format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.ErrorResultOps;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/result.fl")),
                     include!("support/resources_source.rs"));
                 let package = compile_with_source_bindings(
                     &source,
@@ -1955,7 +1955,7 @@ fn repository_error_operations_preserve_rows_when_callbacks_add_errors() {
             (retried() match {{error ComputeErr.Rejected=>true,error InputErr.Missing=>false,_! =>false}})
         }}
         fn verify() {{let passed=run();assumes passed;}}",
-        format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/result.fl")),
+        format!("mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.ErrorResultOps;", include_str!("../../../library/builtin/primitives.fl"), include_str!("../../../library/builtin/types/result.fl")),
         include_str!("../../../library/builtin/protocols/resources.fl"),
     );
     let package = compile_with_source_bindings(

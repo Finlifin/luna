@@ -306,15 +306,17 @@ impl<'a> Formatter<'a> {
             }
             NodeKind::TraitDef => (self.format_trait_def(inner_node, inner_slot), true),
             NodeKind::AssocDecl => self.format_assoc_decl(inner_node, inner_slot),
-            NodeKind::ImplDef | NodeKind::ExtendDef => (
+            NodeKind::ImplDef | NodeKind::NamedImplDef | NodeKind::ExtendDef => (
                 self.format_impl_or_extend_inherent(inner_node, kind, inner_slot),
                 true,
             ),
-            NodeKind::ImplTraitDef | NodeKind::ExtendTraitDef => (
+            NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef | NodeKind::ExtendTraitDef => (
                 self.format_impl_or_extend_trait(inner_node, kind, inner_slot),
                 true,
             ),
-            NodeKind::DeriveDef => (self.format_derive_def(inner_node, inner_slot), false),
+            NodeKind::DeriveDef | NodeKind::NamedDeriveDef => {
+                (self.format_derive_def(inner_node, kind, inner_slot), false)
+            }
             NodeKind::DeriverDef => (self.format_deriver_def(inner_node, inner_slot), true),
             NodeKind::CaseDef => (self.format_case_def(inner_node, inner_slot), true),
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => {
@@ -1184,17 +1186,32 @@ impl<'a> Formatter<'a> {
         kind: NodeKind,
         slot: TokenSlot,
     ) -> Doc {
-        let kw = if kind == NodeKind::ImplDef {
-            "impl "
-        } else {
-            "extend "
-        };
         let ch = self.parsed.ast.get_children(node);
-        let ty = ch[0];
-        let clauses = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
-        let block = ch[2];
+        let (prefix_doc, ty, clauses, block, ty_start) = if kind == NodeKind::NamedImplDef {
+            let name_str = self.decode_id(ch[0], slot.first + 2);
+            (
+                Doc::concat([Doc::str("impl:"), Doc::text(name_str), Doc::space()]),
+                ch[1],
+                self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]),
+                ch[3],
+                slot.first + 3,
+            )
+        } else {
+            let kw = if kind == NodeKind::ImplDef {
+                "impl "
+            } else {
+                "extend "
+            };
+            (
+                Doc::str(kw),
+                ch[0],
+                self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]),
+                ch[2],
+                slot.first + 1,
+            )
+        };
 
-        let ty_slot = slot.child_slot_from(self.parsed, slot.first + 1, ty);
+        let ty_slot = slot.child_slot_from(self.parsed, ty_start, ty);
         let ty_doc = self.format_expr(ty, ty_slot);
         let open_brace = self
             .parsed
@@ -1217,7 +1234,7 @@ impl<'a> Formatter<'a> {
             None,
             ContainerKind::TraitOrImplBody,
         );
-        Doc::concat([Doc::str(kw), ty_doc, where_doc, b_doc])
+        Doc::concat([prefix_doc, ty_doc, where_doc, b_doc])
     }
 
     fn format_impl_or_extend_trait(
@@ -1226,18 +1243,35 @@ impl<'a> Formatter<'a> {
         kind: NodeKind,
         slot: TokenSlot,
     ) -> Doc {
-        let kw = if kind == NodeKind::ImplTraitDef {
-            "impl "
-        } else {
-            "extend "
-        };
         let ch = self.parsed.ast.get_children(node);
-        let trait_expr = ch[0];
-        let ty = ch[1];
-        let clauses = self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]);
-        let block = ch[3];
+        let (prefix_doc, trait_expr, ty, clauses, block, tr_start) =
+            if kind == NodeKind::NamedImplTraitDef {
+                let name_str = self.decode_id(ch[0], slot.first + 2);
+                (
+                    Doc::concat([Doc::str("impl:"), Doc::text(name_str), Doc::space()]),
+                    ch[1],
+                    ch[2],
+                    self.parsed.ast.get_multi_child_slice(ch[3]).unwrap_or(&[]),
+                    ch[4],
+                    slot.first + 3,
+                )
+            } else {
+                let kw = if kind == NodeKind::ImplTraitDef {
+                    "impl "
+                } else {
+                    "extend "
+                };
+                (
+                    Doc::str(kw),
+                    ch[0],
+                    ch[1],
+                    self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]),
+                    ch[3],
+                    slot.first + 1,
+                )
+            };
 
-        let tr_slot = slot.child_slot_from(self.parsed, slot.first + 1, trait_expr);
+        let tr_slot = slot.child_slot_from(self.parsed, tr_start, trait_expr);
         let for_tok = self
             .parsed
             .find_depth_zero_token(tr_slot.last + 1, slot.last, |k| k == TokenKind::For, false)
@@ -1269,20 +1303,36 @@ impl<'a> Formatter<'a> {
         );
         let tab = self.tab_spaces();
         let header = Doc::group(Doc::concat([
-            Doc::str(kw),
+            prefix_doc,
             tr_doc,
             Doc::indent(tab, Doc::concat([Doc::Line, Doc::str("for "), ty_doc])),
         ]));
         Doc::concat([header, where_doc, b_doc])
     }
 
-    fn format_derive_def(&mut self, node: NodeIndex, slot: TokenSlot) -> Doc {
+    fn format_derive_def(&mut self, node: NodeIndex, kind: NodeKind, slot: TokenSlot) -> Doc {
         let ch = self.parsed.ast.get_children(node);
-        let trait_expr = ch[0];
-        let target_ty = ch[1];
-        let clauses = self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]);
+        let (prefix_doc, trait_expr, target_ty, clauses, tr_start) =
+            if kind == NodeKind::NamedDeriveDef {
+                let name_str = self.decode_id(ch[0], slot.first + 2);
+                (
+                    Doc::concat([Doc::str("derive:"), Doc::text(name_str), Doc::space()]),
+                    ch[1],
+                    ch[2],
+                    self.parsed.ast.get_multi_child_slice(ch[3]).unwrap_or(&[]),
+                    slot.first + 3,
+                )
+            } else {
+                (
+                    Doc::str("derive "),
+                    ch[0],
+                    ch[1],
+                    self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]),
+                    slot.first + 1,
+                )
+            };
 
-        let tr_slot = slot.child_slot_from(self.parsed, slot.first + 1, trait_expr);
+        let tr_slot = slot.child_slot_from(self.parsed, tr_start, trait_expr);
         let for_tok = self
             .parsed
             .find_depth_zero_token(tr_slot.last + 1, slot.last, |k| k == TokenKind::For, false)
@@ -1291,13 +1341,7 @@ impl<'a> Formatter<'a> {
         let tr_doc = self.format_expr(trait_expr, tr_slot);
         let ty_doc = self.format_expr(target_ty, ty_slot);
         let where_doc = self.format_where_clauses(clauses, ty_slot.last + 1, slot.last, false);
-        Doc::concat([
-            Doc::str("derive "),
-            tr_doc,
-            Doc::str(" for "),
-            ty_doc,
-            where_doc,
-        ])
+        Doc::concat([prefix_doc, tr_doc, Doc::str(" for "), ty_doc, where_doc])
     }
 
     fn format_deriver_def(&mut self, node: NodeIndex, slot: TokenSlot) -> Doc {

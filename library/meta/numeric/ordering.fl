@@ -439,17 +439,6 @@ where
     }
 }
 
-comptime impl ComptimeEq for TotalFloat<F>
-where
-    F: builtin.Type,
-    requires F :- ComptimeTotalOrd,
-    requires F == f16 or F == bf16 or F == f32 or F == f64,
-{
-    pure comptime fn eq(self, other: Self) -> bool {
-        self.comptime_into_inner().as(ComptimeTotalOrd).total_cmp(other.comptime_into_inner()) matches .equal
-    }
-}
-
 comptime impl ComptimeOrd for TotalFloat<F>
 where
     F: builtin.Type,

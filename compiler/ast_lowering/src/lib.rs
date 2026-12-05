@@ -74,6 +74,43 @@ use rustc_span::{SourceMap, Span};
 /// - `resolver`     – the early name resolver built from the module tree.
 /// - `file_scope`   – the scope that owns the top-level definitions of this
 ///                    file (used as the starting point for name resolution).
+/// Stable non-zero module provenance ID for a resolver [`ScopeId`].
+///
+/// `0` is reserved for unknown/unset provenance on `hir::Package`.
+#[inline]
+pub fn module_id_for_scope(scope: ScopeId) -> u32 {
+    scope.raw().saturating_add(1)
+}
+
+/// Populate `package.module_parents` and `package.package_root_modules` from
+/// the resolver's [`ScopeTree`](resolve::scope::ScopeTree).
+fn populate_module_provenance(package: &mut Package<'_>, scope_tree: &resolve::scope::ScopeTree) {
+    use resolve::scope::ScopeKind;
+    for scope in scope_tree.iter() {
+        match scope.kind {
+            ScopeKind::Package => {
+                package
+                    .package_root_modules
+                    .insert(module_id_for_scope(scope.id));
+            }
+            ScopeKind::Module => {
+                let mod_id = module_id_for_scope(scope.id);
+                if let Some(parent_scope) = scope.parent {
+                    if let Some(parent_mod) = scope_tree
+                        .ancestors(parent_scope)
+                        .find(|s| matches!(s.kind, ScopeKind::Module | ScopeKind::Package))
+                    {
+                        package
+                            .module_parents
+                            .insert(mod_id, module_id_for_scope(parent_mod.id));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn lower_to_hir<'hir, 'ast, 'resolver: 'ast>(
     ast: &'ast Ast,
     file_id: vfs::FileId,
@@ -85,6 +122,7 @@ pub fn lower_to_hir<'hir, 'ast, 'resolver: 'ast>(
     file_scope: ScopeId,
 ) {
     package.reserve_definition_prefix(resolver.next_definition_index());
+    populate_module_provenance(package, resolver.scope_tree());
     let mut ctx = LoweringContext::new(
         ast, file_id, arena, source_map, diag_ctx, package, resolver, file_scope,
     );
@@ -157,6 +195,24 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             refinement_depth: 0,
             pending_function_template: false,
             template_body_ports: HashMap::new(),
+        }
+    }
+
+    /// Return the non-zero module provenance ID of the nearest enclosing module
+    /// or package scope for `scope`, if any.
+    pub(crate) fn enclosing_module_id(&self, scope: ScopeId) -> Option<u32> {
+        use resolve::scope::ScopeKind;
+        self.resolver
+            .scope_tree()
+            .ancestors(scope)
+            .find(|s| matches!(s.kind, ScopeKind::Module | ScopeKind::Package))
+            .map(|s| module_id_for_scope(s.id))
+    }
+
+    /// Record the owning module ID for `owner` if not already set.
+    pub(crate) fn record_owner_module(&mut self, owner: OwnerId, scope: ScopeId) {
+        if let Some(mod_id) = self.enclosing_module_id(scope) {
+            self.package.owner_modules.entry(owner).or_insert(mod_id);
         }
     }
 

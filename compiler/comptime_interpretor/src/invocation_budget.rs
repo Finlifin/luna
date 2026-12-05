@@ -78,6 +78,8 @@ pub(super) fn charge_world_tables(
         dispatch_instances: _,
         traits,
         implementations,
+        named_implementations: _,
+        impl_slot_keys: _,
         functions,
         structs,
         newtypes,

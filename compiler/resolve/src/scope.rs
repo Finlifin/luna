@@ -4,10 +4,12 @@
 //! Scopes form a tree rooted at the package scope. Each scope owns an
 //! [`ItemScope`] that stores the names visible in that scope.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use symbol::Symbol;
 
+use crate::export_slot::{ExportSlotTable, NegativeExportDep};
 use crate::ids::{DefId, ScopeId};
 use crate::item_scope::ItemScope;
 
@@ -142,11 +144,32 @@ impl fmt::Debug for Scope {
 /// just an index).
 pub struct ScopeTree {
     scopes: Vec<Scope>,
+    /// Sharded per-`(ScopeId, Symbol)` export table and isolated `ExportedTraits(Module)`.
+    pub export_slots: ExportSlotTable,
+    /// Per-consumer-module negative export dependencies recorded for local `use M.*;`.
+    pub negative_export_deps: BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>,
 }
 
 impl ScopeTree {
     pub fn new() -> Self {
-        Self { scopes: Vec::new() }
+        Self {
+            scopes: Vec::new(),
+            export_slots: ExportSlotTable::new(),
+            negative_export_deps: BTreeMap::new(),
+        }
+    }
+
+    /// Record a negative export dependency for `consumer` on `(source_module, name)`.
+    pub fn record_negative_export_dep(
+        &mut self,
+        consumer: ScopeId,
+        source_module: ScopeId,
+        name: Symbol,
+    ) {
+        self.negative_export_deps
+            .entry(consumer)
+            .or_default()
+            .insert(NegativeExportDep::new(source_module, name));
     }
 
     /// Allocate a new scope and return its id.

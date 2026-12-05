@@ -1,4 +1,8 @@
 //! File-local sequential template macro definition and expansion (`docs/macro/template-macro.md`).
+use crate::locality::{
+    MacroContainerKind, check_tokens_delimiter_balanced, net_delimiter_counts,
+    validate_macro_expansion_locality,
+};
 use crate::provenance::{ExpansionId, ExpansionKind, ExpansionMap, MacroToken, TokenSpacing};
 use crate::{MacroBudget, MacroError, MacroErrorKind};
 use lex::TokenKind;
@@ -69,6 +73,10 @@ pub(crate) fn expand_tokens_with_host(
 fn finish_expanded_replacement(
     mut substituted: Vec<MacroToken>,
     exp_id: ExpansionId,
+    macro_name: &str,
+    call_span: Span,
+    container: MacroContainerKind,
+    expected_net_delimiters: Option<(i32, i32, i32)>,
     trailing_spacing: TokenSpacing,
     env: &mut HashMap<String, TemplateMacroDef>,
     construction: Option<&mut crate::construction::ConstructionHost<'_, '_>>,
@@ -94,6 +102,38 @@ fn finish_expanded_replacement(
         Some(exp_id),
         expanded_any,
     )?;
+
+    let effective_container = if depth == 0 {
+        container
+    } else {
+        MacroContainerKind::BodyOrInline
+    };
+    if let Some(expected_net) = expected_net_delimiters
+        && effective_container == MacroContainerKind::BodyOrInline
+    {
+        let actual_net = net_delimiter_counts(&recursively_expanded);
+        if actual_net != expected_net {
+            return Err(MacroError::new(
+                MacroErrorKind::DelimiterMismatch,
+                format!(
+                    "template macro `{macro_name}` altered delimiter balance across its boundary (expected net {:?}, produced {:?})",
+                    expected_net, actual_net
+                ),
+                call_span,
+            )
+            .with_chain(provenance, Some(exp_id)));
+        }
+    } else {
+        validate_macro_expansion_locality(
+            &recursively_expanded,
+            effective_container,
+            macro_name,
+            call_span,
+            provenance,
+            Some(exp_id),
+        )?;
+    }
+
     let propagated_spacing = if trailing_spacing == TokenSpacing::Separated {
         TokenSpacing::Alone
     } else {
@@ -112,6 +152,16 @@ fn finish_expanded_replacement(
     Ok(())
 }
 
+fn current_container_kind(delim_depth: usize, out: &[MacroToken]) -> MacroContainerKind {
+    if delim_depth > 0 {
+        return MacroContainerKind::BodyOrInline;
+    }
+    match out.last().map(|t| t.kind) {
+        None | Some(TokenKind::Semi | TokenKind::RBrace) => MacroContainerKind::TopLevelItem,
+        _ => MacroContainerKind::BodyOrInline,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_slice_with_construction(
     tokens: &[MacroToken],
@@ -125,6 +175,7 @@ fn expand_slice_with_construction(
 ) -> Result<Vec<MacroToken>, MacroError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut cursor = 0usize;
+    let mut delim_depth = 0usize;
     let mut in_use_stmt = false;
     let mut use_brace_depth = 0usize;
     let mut use_can_end = false;
@@ -168,10 +219,23 @@ fn expand_slice_with_construction(
                         tokens, cursor, host, provenance, budget, parent_exp,
                     )?
                 {
+                    let container = current_container_kind(delim_depth, &out);
+                    let macro_name = provenance
+                        .get(exp_id)
+                        .map(|r| r.macro_name.clone())
+                        .unwrap_or_else(|| "define_macro".to_string());
+                    let call_span = provenance
+                        .get(exp_id)
+                        .map(|r| r.call_site)
+                        .unwrap_or(tok.span);
                     *expanded_any = true;
                     finish_expanded_replacement(
                         produced,
                         exp_id,
+                        &macro_name,
+                        call_span,
+                        container,
+                        None,
                         trailing_spacing,
                         env,
                         Some(host),
@@ -189,14 +253,27 @@ fn expand_slice_with_construction(
 
         if tok.kind == TokenKind::At && !in_use_stmt {
             if let Some(host) = construction.as_deref_mut() {
+                let container = current_container_kind(delim_depth, &out);
                 *expanded_any = true;
                 let (produced, exp_id, trailing_spacing, next_cursor) =
                     crate::construction::expand_at_call(
                         tokens, cursor, host, provenance, budget, depth, parent_exp,
                     )?;
+                let macro_name = provenance
+                    .get(exp_id)
+                    .map(|r| r.macro_name.clone())
+                    .unwrap_or_else(|| "macro".to_string());
+                let call_span = provenance
+                    .get(exp_id)
+                    .map(|r| r.call_site)
+                    .unwrap_or(tok.span);
                 finish_expanded_replacement(
                     produced,
                     exp_id,
+                    &macro_name,
+                    call_span,
+                    container,
+                    None,
                     trailing_spacing,
                     env,
                     Some(host),
@@ -256,13 +333,62 @@ fn expand_slice_with_construction(
                 .with_chain(provenance, parent_exp));
             }
 
+            let container = current_container_kind(delim_depth, &out);
             *expanded_any = true;
+            // Enforce delimiter balance on the template macro's own literal tokens.
+            let literal_tokens: Vec<MacroToken> = def
+                .body
+                .iter()
+                .filter_map(|part| match part {
+                    TemplatePart::Literal(lit) => Some(lit.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Err((bad_span, reason)) = check_tokens_delimiter_balanced(&literal_tokens) {
+                return Err(MacroError::new(
+                    MacroErrorKind::DelimiterMismatch,
+                    format!(
+                        "template macro `{}` body has unbalanced delimiters: {reason}",
+                        def.name
+                    ),
+                    if bad_span == rustc_span::DUMMY_SP {
+                        def.def_site
+                    } else {
+                        bad_span
+                    },
+                )
+                .with_label(
+                    Span::new(tok.span.lo(), name_tok.span.hi()),
+                    "macro invoked here",
+                )
+                .with_chain(provenance, parent_exp));
+            }
             let (substituted, exp_id, trailing_spacing, next_cursor) =
                 instantiate_call(&def, tokens, cursor, provenance, parent_exp, budget)?;
+            let call_span = provenance
+                .get(exp_id)
+                .map(|r| r.call_site)
+                .unwrap_or_else(|| Span::new(tok.span.lo(), name_tok.span.hi()));
+            let consumed_args = tokens.get(cursor + 2..next_cursor).unwrap_or(&[]);
+            let expected_net = match def.kind {
+                TemplateKind::Fixed { count } if count > 0 => {
+                    let net = net_delimiter_counts(consumed_args);
+                    (net != (0, 0, 0)).then_some(net)
+                }
+                TemplateKind::Repeated { .. } => {
+                    let net = net_delimiter_counts(consumed_args);
+                    (net != (0, 0, 0)).then_some(net)
+                }
+                _ => None,
+            };
 
             finish_expanded_replacement(
                 substituted,
                 exp_id,
+                &def.name,
+                call_span,
+                container,
+                expected_net,
                 trailing_spacing,
                 env,
                 construction.as_deref_mut(),
@@ -272,8 +398,22 @@ fn expand_slice_with_construction(
                 expanded_any,
                 &mut out,
             )?;
+            if let Some((np, nb, nc)) = expected_net {
+                let delta = np + nb + nc;
+                delim_depth = (delim_depth as i32 + delta).max(0) as usize;
+            }
             cursor = next_cursor;
             continue;
+        }
+
+        match tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                delim_depth += 1;
+            }
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                delim_depth = delim_depth.saturating_sub(1);
+            }
+            _ => {}
         }
 
         if !in_use_stmt && tok.kind == TokenKind::Use {

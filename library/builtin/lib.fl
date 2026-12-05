@@ -37,7 +37,31 @@ pub use iterator.{
     TakeWhileIterator,
     emit_item,
 }
-pub use ops.*;
+pub use ops.{
+    Add,
+    AddAssign,
+    Concat,
+    Deref,
+    DerefMut,
+    Div,
+    DivAssign,
+    ExtendedVariadicCollector,
+    Implies,
+    Index,
+    IndexMut,
+    Mul,
+    MulAssign,
+    Neg,
+    Not,
+    Reference,
+    Rem,
+    RemAssign,
+    SpaceApply,
+    Sub,
+    SubAssign,
+    TryVariadicCollector,
+    VariadicCollector,
+};
 pub use option.OptionalOps;
 pub use range.{
     Bound,
@@ -64,42 +88,256 @@ pub use patterns.{
     StableStructPatternView,
     StructPatternView,
 }
-pub use primitives.*;
+pub use primitives.{
+    Any,
+    BitVec,
+    Continuation,
+    Float,
+    Integer,
+    NoReturn,
+    Symbol,
+    Type,
+    bf16,
+    bool,
+    char,
+    f16,
+    f32,
+    f64,
+    i128,
+    i16,
+    i32,
+    i64,
+    i8,
+    isize,
+    str,
+    u128,
+    u16,
+    u32,
+    u64,
+    u8,
+    usize,
+    void,
+};
 pub use protocols.staging.{Splice, splice_auto};
 
 pub mod deriving {
     pub mod clone {
-        pub use ..deriving_impl.clone.*;
+        pub use ..deriving_impl.clone.by_fields;
     }
     pub mod copy {
-        pub use ..deriving_impl.copy.*;
+        pub use ..deriving_impl.copy.by_fields;
     }
     pub mod debug {
-        pub use ..deriving_impl.debug.*;
+        pub use ..deriving_impl.debug.by_fields;
     }
     pub mod defaults {
-        pub use ..deriving_impl.defaults.*;
+        pub use ..deriving_impl.defaults.by_fields;
     }
     pub mod eq {
-        pub use ..deriving_impl.eq.*;
+        pub use ..deriving_impl.eq.by_fields;
     }
     pub mod hash {
-        pub use ..deriving_impl.hash.*;
+        pub use ..deriving_impl.hash.by_fields;
     }
     pub mod ord {
-        pub use ..deriving_impl.ord.*;
+        pub use ..deriving_impl.ord.by_fields;
     }
 }
 pub use result.ErrorResultOps;
 pub use slice.Slice;
 pub use array.{Array, ArrayIter, VariadicArrayBuffer};
 pub use text_impl.bytes.TextBytes;
-pub use traits.*;
+pub use traits.{
+    AsMut,
+    AsRef,
+    BuildHasher,
+    Clone,
+    ConversionErr,
+    Copy,
+    Default,
+    Drop,
+    Eq,
+    From,
+    Hash,
+    Hasher,
+    InfallibleErr,
+    Into,
+    LiteralInto,
+    Once,
+    Ord,
+    Order,
+    TotalFloat,
+    TotalOrd,
+    TryFrom,
+    TryInto,
+};
 pub use tuple.Tuple;
 
 {- Shared operation identities for the other builtin packages; not a prelude. -}
 pub mod compiler {
-    pub use bindings.*;
+    pub use bindings.{
+        bounded_stack_bytes,
+        compile_error,
+        emit_diagnostic,
+        integer_to_i128,
+        integer_to_i16,
+        integer_to_i32,
+        integer_to_i64,
+        integer_to_i8,
+        integer_to_isize,
+        integer_to_u128,
+        integer_to_u16,
+        integer_to_u32,
+        integer_to_u64,
+        integer_to_u8,
+        integer_to_usize,
+        isize_representation,
+        str_byte,
+        str_byte_comptime,
+        str_byte_length,
+        str_byte_length_comptime,
+        str_slice,
+        str_slice_comptime,
+        symbol_byte,
+        symbol_byte_length,
+        try_i128_to_i16,
+        try_i128_to_i32,
+        try_i128_to_i64,
+        try_i128_to_i8,
+        try_i128_to_isize,
+        try_i128_to_u128,
+        try_i128_to_u16,
+        try_i128_to_u32,
+        try_i128_to_u64,
+        try_i128_to_u8,
+        try_i128_to_usize,
+        try_i16_to_i128,
+        try_i16_to_i32,
+        try_i16_to_i64,
+        try_i16_to_i8,
+        try_i16_to_isize,
+        try_i16_to_u128,
+        try_i16_to_u16,
+        try_i16_to_u32,
+        try_i16_to_u64,
+        try_i16_to_u8,
+        try_i16_to_usize,
+        try_i32_to_i128,
+        try_i32_to_i16,
+        try_i32_to_i64,
+        try_i32_to_i8,
+        try_i32_to_isize,
+        try_i32_to_u128,
+        try_i32_to_u16,
+        try_i32_to_u32,
+        try_i32_to_u64,
+        try_i32_to_u8,
+        try_i32_to_usize,
+        try_i64_to_i128,
+        try_i64_to_i16,
+        try_i64_to_i32,
+        try_i64_to_i8,
+        try_i64_to_isize,
+        try_i64_to_u128,
+        try_i64_to_u16,
+        try_i64_to_u32,
+        try_i64_to_u64,
+        try_i64_to_u8,
+        try_i64_to_usize,
+        try_i8_to_i128,
+        try_i8_to_i16,
+        try_i8_to_i32,
+        try_i8_to_i64,
+        try_i8_to_isize,
+        try_i8_to_u128,
+        try_i8_to_u16,
+        try_i8_to_u32,
+        try_i8_to_u64,
+        try_i8_to_u8,
+        try_i8_to_usize,
+        try_isize_to_i128,
+        try_isize_to_i16,
+        try_isize_to_i32,
+        try_isize_to_i64,
+        try_isize_to_i8,
+        try_isize_to_u128,
+        try_isize_to_u16,
+        try_isize_to_u32,
+        try_isize_to_u64,
+        try_isize_to_u8,
+        try_isize_to_usize,
+        try_u128_to_i128,
+        try_u128_to_i16,
+        try_u128_to_i32,
+        try_u128_to_i64,
+        try_u128_to_i8,
+        try_u128_to_isize,
+        try_u128_to_u16,
+        try_u128_to_u32,
+        try_u128_to_u64,
+        try_u128_to_u8,
+        try_u128_to_usize,
+        try_u16_to_i128,
+        try_u16_to_i16,
+        try_u16_to_i32,
+        try_u16_to_i64,
+        try_u16_to_i8,
+        try_u16_to_isize,
+        try_u16_to_u128,
+        try_u16_to_u32,
+        try_u16_to_u64,
+        try_u16_to_u8,
+        try_u16_to_usize,
+        try_u32_to_char,
+        try_u32_to_char_comptime,
+        try_u32_to_i128,
+        try_u32_to_i16,
+        try_u32_to_i32,
+        try_u32_to_i64,
+        try_u32_to_i8,
+        try_u32_to_isize,
+        try_u32_to_u128,
+        try_u32_to_u16,
+        try_u32_to_u64,
+        try_u32_to_u8,
+        try_u32_to_usize,
+        try_u64_to_i128,
+        try_u64_to_i16,
+        try_u64_to_i32,
+        try_u64_to_i64,
+        try_u64_to_i8,
+        try_u64_to_isize,
+        try_u64_to_u128,
+        try_u64_to_u16,
+        try_u64_to_u32,
+        try_u64_to_u8,
+        try_u64_to_usize,
+        try_u8_to_i128,
+        try_u8_to_i16,
+        try_u8_to_i32,
+        try_u8_to_i64,
+        try_u8_to_i8,
+        try_u8_to_isize,
+        try_u8_to_u128,
+        try_u8_to_u16,
+        try_u8_to_u32,
+        try_u8_to_u64,
+        try_u8_to_usize,
+        try_usize_to_i128,
+        try_usize_to_i16,
+        try_usize_to_i32,
+        try_usize_to_i64,
+        try_usize_to_i8,
+        try_usize_to_isize,
+        try_usize_to_u128,
+        try_usize_to_u16,
+        try_usize_to_u32,
+        try_usize_to_u64,
+        try_usize_to_u8,
+        tuple_elem,
+        tuple_len,
+        usize_representation,
+    };
 }
 
 pub mod hash {
@@ -118,9 +356,44 @@ pub mod mem {
     pub use mem_impl.marker.{TypeMarker, make_type_marker};
     pub use mem_impl.maybe_uninit.MaybeUninit;
     pub use mem_impl.non_null.NonNull;
-    pub use mem_impl.raw.*;
+    pub use mem_impl.raw.{
+        align_up_usize,
+        borrow_str,
+        checked_add_usize,
+        checked_mul_usize,
+        checked_sub_usize,
+        compare_bytes,
+        copy,
+        copy_bytes,
+        copy_bytes_nonoverlapping,
+        copy_nonoverlapping,
+        drop_in_place,
+        forget,
+        null_ptr,
+        ptr_add,
+        ptr_addr,
+        ptr_cast,
+        ptr_is_null,
+        ptr_sub,
+        raw_ptr,
+        raw_read,
+        raw_write,
+        read,
+        replace,
+        set_bytes,
+        swap,
+        target,
+        uninit_storage,
+        unwrap_manually_drop,
+        usize_max,
+        wrap_manually_drop,
+        write,
+        write_bytes,
+        zeroed,
+        zeroed_storage,
+    };
     pub use slice.Slice;
-    pub use slice_ops.SliceBounds;
+    pub use slice.SliceBounds;
     pub use array.{Array, ArrayIter, VariadicArrayBuffer};
 }
 
@@ -131,21 +404,91 @@ pub mod fmt {
     pub use writer.ByteWriter;
 
     pub mod options {
-        pub use formatting_options.*;
+        pub use formatting_options.{
+            FormatOptions,
+            PadCounts,
+            compute_pad_counts,
+            count_str_chars,
+            default_format_options,
+            is_ascii_ws,
+            parse_comptime_int_options,
+            parse_debug_options,
+            parse_float_options,
+            parse_int_options,
+            parse_plain_options,
+            parse_text_options,
+            scan_braced_field,
+            validate_property_list,
+            write_char_repeat,
+            write_char_utf8,
+            write_padded_str,
+            write_padded_str_truncated,
+        };
     }
 }
 
 pub mod text {
-    pub use text_impl.bytes.*;
+    pub use text_impl.bytes.TextBytes;
 }
 
 pub mod math {
     pub use comparison.{Eq, Ord, Order, TotalFloat, TotalOrd}
-    pub use math_intrinsics.*;
+    pub use math_intrinsics.{
+        abs,
+        bit_and,
+        bit_or,
+        bit_reverse,
+        bit_xor,
+        byte_swap,
+        ceil,
+        copysign,
+        cos,
+        count_ones,
+        exp,
+        exp2,
+        floor,
+        fma,
+        funnel_shift_left,
+        funnel_shift_right,
+        isfinite,
+        isinf,
+        isnan,
+        isnormal,
+        issubnormal,
+        ldexp,
+        leading_zeros,
+        log,
+        log10,
+        log2,
+        max,
+        maximum,
+        maximumnum,
+        min,
+        minimum,
+        minimumnum,
+        pow,
+        powi,
+        rotate_left,
+        rotate_right,
+        round,
+        roundeven,
+        saturating_add,
+        saturating_sub,
+        signbit,
+        sin,
+        sqrt,
+        target,
+        trailing_zeros,
+        trunc,
+        wrapping_abs,
+    };
 }
 
 pub mod staging {
-    pub use protocols.staging.*;
+    pub use protocols.staging.{
+        Splice,
+        splice_auto,
+    };
 }
 
 pub mod capabilities {
@@ -184,7 +527,31 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
     pub use debug.Debug;
     pub use display.Display;
     pub use iterator.{FromIterator, IntoIterator, Iterator}
-    pub use ops.*;
+    pub use ops.{
+        Add,
+        AddAssign,
+        Concat,
+        Deref,
+        DerefMut,
+        Div,
+        DivAssign,
+        ExtendedVariadicCollector,
+        Implies,
+        Index,
+        IndexMut,
+        Mul,
+        MulAssign,
+        Neg,
+        Not,
+        Reference,
+        Rem,
+        RemAssign,
+        SpaceApply,
+        Sub,
+        SubAssign,
+        TryVariadicCollector,
+        VariadicCollector,
+    };
     pub use option.OptionalOps;
     pub use range.{
         Bound,
@@ -211,12 +578,64 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         StableStructPatternView,
         StructPatternView,
     }
-    pub use primitives.*;
+    pub use primitives.{
+        Any,
+        BitVec,
+        Continuation,
+        Float,
+        Integer,
+        NoReturn,
+        Symbol,
+        Type,
+        bf16,
+        bool,
+        char,
+        f16,
+        f32,
+        f64,
+        i128,
+        i16,
+        i32,
+        i64,
+        i8,
+        isize,
+        str,
+        u128,
+        u16,
+        u32,
+        u64,
+        u8,
+        usize,
+        void,
+    };
     pub use protocols.staging.{Splice, splice_auto};
     pub use result.ErrorResultOps;
     pub use slice.Slice;
     pub use array.Array;
     pub use text_impl.bytes.TextBytes;
-    pub use traits.*;
+    pub use traits.{
+        AsMut,
+        AsRef,
+        BuildHasher,
+        Clone,
+        ConversionErr,
+        Copy,
+        Default,
+        Drop,
+        Eq,
+        From,
+        Hash,
+        Hasher,
+        InfallibleErr,
+        Into,
+        LiteralInto,
+        Once,
+        Ord,
+        Order,
+        TotalFloat,
+        TotalOrd,
+        TryFrom,
+        TryInto,
+    };
     pub use tuple.Tuple;
 }

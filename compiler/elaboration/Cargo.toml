@@ -19,3 +19,4 @@ comptime_executor = { path = "../comptime_executor" }
 comptime_interpretor = { path = "../comptime_interpretor" }
 iir = { path = "../iir" }
 pattern_automata = { path = "../pattern_automata" }
+query = { path = "../query" }

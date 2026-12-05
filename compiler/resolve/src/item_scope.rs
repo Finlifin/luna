@@ -66,13 +66,6 @@ impl ItemScope {
             .filter(|xs| xs.len() == 1)
             .map(|xs| &xs[0])
     }
-    pub(crate) fn selected_candidates(&self) -> HashMap<Symbol, Vec<Binding>> {
-        let mut names = self.glob_candidates.clone();
-        for (name, binding) in &self.declarations {
-            names.insert(*name, vec![binding.clone()]);
-        }
-        names
-    }
 
     /// Define a name in this scope. Returns `Err` with the old binding if the
     /// name already exists.

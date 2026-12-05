@@ -177,7 +177,7 @@ mod numeric {{
     pub mod literals {{ {literals} }}
     pub mod math_intrinsics {{ {math_intrinsics} }}
 }}
-mod comparison {{ pub use numeric.comparison.*; }}
+mod comparison {{ pub use numeric.comparison.{{Eq, Ord, Order, TotalFloat, TotalOrd}}; }}
 mod text_impl {{
     pub mod bytes {{ {text_bytes} }}
 }}
@@ -205,18 +205,18 @@ mod protocols {{
     pub mod hash {{ {hash} }}
     pub mod conversion {{ {conversion} }}
 }}
-mod resources {{ pub use protocols.resources.*; }}
-mod hash {{ pub use protocols.hash.*; }}
-mod conversion {{ pub use protocols.conversion.*; }}
+mod resources {{ pub use protocols.resources.{{Clone, Copy, Drop, Once}}; }}
+mod hash {{ pub use protocols.hash.{{BuildHasher, Hash, Hasher}}; }}
+mod conversion {{ pub use protocols.conversion.{{AsMut, AsRef, ConversionErr, From, InfallibleErr, Into, LiteralInto, TryFrom, TryInto}}; }}
 mod traits {{ {traits} }}
 mod types {{
     pub mod tuple {{ {tuple} }}
     pub mod hashing {{ {types_hashing} }}
 }}
-pub use traits.*;
+pub use traits.{{AsMut, AsRef, BuildHasher, Clone, ConversionErr, Copy, Default, Drop, Eq, From, Hash, Hasher, InfallibleErr, Into, LiteralInto, Once, Ord, Order, TotalFloat, TotalOrd, TryFrom, TryInto}};
 pub use mem_impl.slice.Slice;
 pub mod builtin {{
-    pub use primitives.*;
+    pub use primitives.{{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}};
     pub use comparison.{{Order, TotalFloat, TotalOrd}};
     pub use protocols.ops.VariadicCollector;
     pub use traits.{{ConversionErr, InfallibleErr}};
@@ -226,7 +226,7 @@ pub mod builtin {{
         callable_name_val: str,
     }}
     pub struct CallDescription {{}}
-    pub mod compiler {{ pub use bindings.*; }}
+    pub mod compiler {{ pub use bindings.{{bounded_stack_bytes, compile_error, emit_diagnostic, integer_to_i128, integer_to_i16, integer_to_i32, integer_to_i64, integer_to_i8, integer_to_isize, integer_to_u128, integer_to_u16, integer_to_u32, integer_to_u64, integer_to_u8, integer_to_usize, isize_representation, str_byte, str_byte_comptime, str_byte_length, str_byte_length_comptime, str_slice, str_slice_comptime, symbol_byte, symbol_byte_length, try_i128_to_i16, try_i128_to_i32, try_i128_to_i64, try_i128_to_i8, try_i128_to_isize, try_i128_to_u128, try_i128_to_u16, try_i128_to_u32, try_i128_to_u64, try_i128_to_u8, try_i128_to_usize, try_i16_to_i128, try_i16_to_i32, try_i16_to_i64, try_i16_to_i8, try_i16_to_isize, try_i16_to_u128, try_i16_to_u16, try_i16_to_u32, try_i16_to_u64, try_i16_to_u8, try_i16_to_usize, try_i32_to_i128, try_i32_to_i16, try_i32_to_i64, try_i32_to_i8, try_i32_to_isize, try_i32_to_u128, try_i32_to_u16, try_i32_to_u32, try_i32_to_u64, try_i32_to_u8, try_i32_to_usize, try_i64_to_i128, try_i64_to_i16, try_i64_to_i32, try_i64_to_i8, try_i64_to_isize, try_i64_to_u128, try_i64_to_u16, try_i64_to_u32, try_i64_to_u64, try_i64_to_u8, try_i64_to_usize, try_i8_to_i128, try_i8_to_i16, try_i8_to_i32, try_i8_to_i64, try_i8_to_isize, try_i8_to_u128, try_i8_to_u16, try_i8_to_u32, try_i8_to_u64, try_i8_to_u8, try_i8_to_usize, try_isize_to_i128, try_isize_to_i16, try_isize_to_i32, try_isize_to_i64, try_isize_to_i8, try_isize_to_u128, try_isize_to_u16, try_isize_to_u32, try_isize_to_u64, try_isize_to_u8, try_isize_to_usize, try_u128_to_i128, try_u128_to_i16, try_u128_to_i32, try_u128_to_i64, try_u128_to_i8, try_u128_to_isize, try_u128_to_u16, try_u128_to_u32, try_u128_to_u64, try_u128_to_u8, try_u128_to_usize, try_u16_to_i128, try_u16_to_i16, try_u16_to_i32, try_u16_to_i64, try_u16_to_i8, try_u16_to_isize, try_u16_to_u128, try_u16_to_u32, try_u16_to_u64, try_u16_to_u8, try_u16_to_usize, try_u32_to_char, try_u32_to_char_comptime, try_u32_to_i128, try_u32_to_i16, try_u32_to_i32, try_u32_to_i64, try_u32_to_i8, try_u32_to_isize, try_u32_to_u128, try_u32_to_u16, try_u32_to_u64, try_u32_to_u8, try_u32_to_usize, try_u64_to_i128, try_u64_to_i16, try_u64_to_i32, try_u64_to_i64, try_u64_to_i8, try_u64_to_isize, try_u64_to_u128, try_u64_to_u16, try_u64_to_u32, try_u64_to_u8, try_u64_to_usize, try_u8_to_i128, try_u8_to_i16, try_u8_to_i32, try_u8_to_i64, try_u8_to_i8, try_u8_to_isize, try_u8_to_u128, try_u8_to_u16, try_u8_to_u32, try_u8_to_u64, try_u8_to_usize, try_usize_to_i128, try_usize_to_i16, try_usize_to_i32, try_usize_to_i64, try_usize_to_i8, try_usize_to_isize, try_usize_to_u128, try_usize_to_u16, try_usize_to_u32, try_usize_to_u64, try_usize_to_u8, tuple_elem, tuple_len, usize_representation}}; }}
 }}
 mod meta {{
     use builtin;
@@ -261,7 +261,7 @@ mod meta {{
         pub mod hashing {{ {meta_hash} }}
         pub mod text {{ {meta_text} }}
     }}
-    mod integer {{ pub use data.integer.*; }}
+    mod integer {{ pub use data.integer.{{div_trunc, from_usize, isize_representation, rem_trunc, to_usize, usize_representation}}; }}
     pub use data.hashing.{{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher}};
     pub use numeric.equality.ComptimeEq;
 }}
@@ -366,7 +366,7 @@ mod bindings {{ {bindings} }}
 mod numeric {{
     pub mod comparison {{ {comparison} }}
 }}
-mod comparison {{ pub use numeric.comparison.*; }}
+mod comparison {{ pub use numeric.comparison.{{Eq, Ord, Order, TotalFloat, TotalOrd}}; }}
 mod protocols {{
     pub mod resources {{ {resources} }}
     pub mod formatting {{
@@ -389,7 +389,7 @@ mod protocols {{
     pub mod conversion {{ {conversion} }}
 }}
 pub mod builtin {{
-    pub use primitives.*;
+    pub use primitives.{{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}};
     pub use comparison.{{Order, TotalFloat, TotalOrd}};
     pub use protocols.ops.VariadicCollector;
     pub use protocols.conversion.{{ConversionErr, InfallibleErr}};
@@ -399,7 +399,7 @@ pub mod builtin {{
         callable_name_val: str,
     }}
     pub struct CallDescription {{}}
-    pub mod compiler {{ pub use bindings.*; }}
+    pub mod compiler {{ pub use bindings.{{bounded_stack_bytes, compile_error, emit_diagnostic, integer_to_i128, integer_to_i16, integer_to_i32, integer_to_i64, integer_to_i8, integer_to_isize, integer_to_u128, integer_to_u16, integer_to_u32, integer_to_u64, integer_to_u8, integer_to_usize, isize_representation, str_byte, str_byte_comptime, str_byte_length, str_byte_length_comptime, str_slice, str_slice_comptime, symbol_byte, symbol_byte_length, try_i128_to_i16, try_i128_to_i32, try_i128_to_i64, try_i128_to_i8, try_i128_to_isize, try_i128_to_u128, try_i128_to_u16, try_i128_to_u32, try_i128_to_u64, try_i128_to_u8, try_i128_to_usize, try_i16_to_i128, try_i16_to_i32, try_i16_to_i64, try_i16_to_i8, try_i16_to_isize, try_i16_to_u128, try_i16_to_u16, try_i16_to_u32, try_i16_to_u64, try_i16_to_u8, try_i16_to_usize, try_i32_to_i128, try_i32_to_i16, try_i32_to_i64, try_i32_to_i8, try_i32_to_isize, try_i32_to_u128, try_i32_to_u16, try_i32_to_u32, try_i32_to_u64, try_i32_to_u8, try_i32_to_usize, try_i64_to_i128, try_i64_to_i16, try_i64_to_i32, try_i64_to_i8, try_i64_to_isize, try_i64_to_u128, try_i64_to_u16, try_i64_to_u32, try_i64_to_u64, try_i64_to_u8, try_i64_to_usize, try_i8_to_i128, try_i8_to_i16, try_i8_to_i32, try_i8_to_i64, try_i8_to_isize, try_i8_to_u128, try_i8_to_u16, try_i8_to_u32, try_i8_to_u64, try_i8_to_u8, try_i8_to_usize, try_isize_to_i128, try_isize_to_i16, try_isize_to_i32, try_isize_to_i64, try_isize_to_i8, try_isize_to_u128, try_isize_to_u16, try_isize_to_u32, try_isize_to_u64, try_isize_to_u8, try_isize_to_usize, try_u128_to_i128, try_u128_to_i16, try_u128_to_i32, try_u128_to_i64, try_u128_to_i8, try_u128_to_isize, try_u128_to_u16, try_u128_to_u32, try_u128_to_u64, try_u128_to_u8, try_u128_to_usize, try_u16_to_i128, try_u16_to_i16, try_u16_to_i32, try_u16_to_i64, try_u16_to_i8, try_u16_to_isize, try_u16_to_u128, try_u16_to_u32, try_u16_to_u64, try_u16_to_u8, try_u16_to_usize, try_u32_to_char, try_u32_to_char_comptime, try_u32_to_i128, try_u32_to_i16, try_u32_to_i32, try_u32_to_i64, try_u32_to_i8, try_u32_to_isize, try_u32_to_u128, try_u32_to_u16, try_u32_to_u64, try_u32_to_u8, try_u32_to_usize, try_u64_to_i128, try_u64_to_i16, try_u64_to_i32, try_u64_to_i64, try_u64_to_i8, try_u64_to_isize, try_u64_to_u128, try_u64_to_u16, try_u64_to_u32, try_u64_to_u8, try_u64_to_usize, try_u8_to_i128, try_u8_to_i16, try_u8_to_i32, try_u8_to_i64, try_u8_to_i8, try_u8_to_isize, try_u8_to_u128, try_u8_to_u16, try_u8_to_u32, try_u8_to_u64, try_u8_to_usize, try_usize_to_i128, try_usize_to_i16, try_usize_to_i32, try_usize_to_i64, try_usize_to_i8, try_usize_to_isize, try_usize_to_u128, try_usize_to_u16, try_usize_to_u32, try_usize_to_u64, try_usize_to_u8, tuple_elem, tuple_len, usize_representation}}; }}
 }}
 mod meta {{
     use builtin;
@@ -434,7 +434,7 @@ mod meta {{
         pub mod hashing {{ {meta_hash} }}
         pub mod text {{ {meta_text} }}
     }}
-    mod integer {{ pub use data.integer.*; }}
+    mod integer {{ pub use data.integer.{{div_trunc, from_usize, isize_representation, rem_trunc, to_usize, usize_representation}}; }}
     pub use data.hashing.{{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher}};
     pub use numeric.equality.ComptimeEq;
 }}

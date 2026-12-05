@@ -514,9 +514,16 @@ fn token_can_start_node(node_kind: Option<NodeKind>, tok: TokenKind) -> bool {
         Some(NodeKind::EnumDef) => tok == TokenKind::Enum,
         Some(NodeKind::UnionDef) => tok == TokenKind::Union,
         Some(NodeKind::TraitDef) => tok == TokenKind::Trait,
-        Some(NodeKind::ImplDef | NodeKind::ImplTraitDef) => tok == TokenKind::Impl,
+        Some(
+            NodeKind::ImplDef
+            | NodeKind::NamedImplDef
+            | NodeKind::ImplTraitDef
+            | NodeKind::NamedImplTraitDef,
+        ) => tok == TokenKind::Impl,
         Some(NodeKind::ExtendDef | NodeKind::ExtendTraitDef) => tok == TokenKind::Extend,
-        Some(NodeKind::DeriveDef | NodeKind::DeriverDef) => tok == TokenKind::Derive,
+        Some(NodeKind::DeriveDef | NodeKind::NamedDeriveDef | NodeKind::DeriverDef) => {
+            tok == TokenKind::Derive
+        }
         Some(NodeKind::LetDecl) => tok == TokenKind::Let,
         Some(NodeKind::VarDecl) => tok == TokenKind::Var,
         Some(NodeKind::ConstDecl | NodeKind::ConstDef) => tok == TokenKind::Const,

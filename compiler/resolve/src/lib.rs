@@ -36,6 +36,7 @@
 pub mod binding;
 pub mod deferred;
 pub mod error;
+pub mod export_slot;
 pub mod ids;
 pub mod impl_directive;
 pub mod import;
@@ -48,6 +49,10 @@ pub mod scope;
 
 pub use binding::{Binding, BindingKind, Resolution};
 pub use error::{ResolveError, ResolveResult};
+pub use export_slot::{
+    ExportSlot, ExportSlotKey, ExportSlotTable, NegativeExportDep, format_negative_export_deps,
+    is_invalidated_by_export_change,
+};
 pub use ids::{DefId, ScopeId};
 pub use impl_directive::{ImplDirective, ImplKind};
 pub use import::{ImportDirective, ImportKind};

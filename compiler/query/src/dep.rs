@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 /// Human-readable query invocation label for tracing.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DepNode {
     pub query: &'static str,
     pub key: String,

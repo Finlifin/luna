@@ -284,13 +284,21 @@ pub(super) fn expand<'h>(
             block_parent_owners.insert(parent);
             impl_lexical_parents.insert(impl_owner, parent);
         }
-        let pkg = source
+        let request_def = source
             .owner_definition(request_owner)
-            .ok_or_else(|| error(span, "derive request has no definition identity"))?
-            .pkg;
-        let impl_identity = batch
-            .reserve_identity(pkg, fuel)
-            .map_err(|e| error(span, e.to_string()))?;
+            .ok_or_else(|| error(span, "derive request has no definition identity"))?;
+        let pkg = request_def.pkg;
+        // For named `derive:name Trait for Type;`, preserve the original
+        // request DefId on the generated `impl` so explicit `.as(name)` and
+        // `pub use some_mod.name;` references resolve directly to the generated
+        // named implementation.
+        let impl_identity = if source.derive_name(request_owner).is_some() {
+            request_def
+        } else {
+            batch
+                .reserve_identity(pkg, fuel)
+                .map_err(|e| error(span, e.to_string()))?
+        };
         let mut mapping = BTreeMap::<DefId, DefId>::new();
         mapping.insert(source.owner_definition(strategy).unwrap(), impl_identity);
         for parameter in request.clause_params {
@@ -952,6 +960,20 @@ pub(super) fn expand<'h>(
         .map_err(|e| error(fallback_span, e.to_string()))?;
     for (impl_owner, parent) in impl_lexical_parents {
         candidate.lexical_parents.insert(impl_owner, parent);
+    }
+    // Preserve module provenance, visibility, and explicit `derive:name`
+    // naming on generated implementations so two-tier orphan rules and
+    // `.as(name)` dispatch see the original request's provenance.
+    for (&request_owner, &impl_owner) in &replacements {
+        if let Some(&mod_id) = source.owner_modules.get(&request_owner) {
+            candidate.owner_modules.insert(impl_owner, mod_id);
+        }
+        if source.is_public(request_owner) {
+            candidate.mark_public(impl_owner);
+        }
+        if let Some(name) = source.derive_name(request_owner) {
+            candidate.set_impl_name(impl_owner, name);
+        }
     }
     clauses::rewrite_body_item_owners(
         source,

@@ -12,6 +12,7 @@ fmt = { path = "../fmt" }
 interface = { path = "../interface" }
 intrinsic = { path = "../intrinsic" }
 middle = { path = "../middle" }
+query = { path = "../query" }
 lex = { path = "../lex" }
 macro_expander = { path = "../macro_expander" }
 parse = { path = "../parse" }

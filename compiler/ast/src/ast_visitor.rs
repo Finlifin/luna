@@ -186,6 +186,42 @@ pub trait AstVisitor {
         source_map: &SourceMap,
     ) -> Self::Output;
 
+    /// 访问具名 inherent impl 定义节点 (name, type_expr, clauses, body)
+    fn visit_named_impl_def(
+        &mut self,
+        ast: &Ast,
+        node_index: NodeIndex,
+        kind: NodeKind,
+        name: NodeIndex,
+        type_expr: NodeIndex,
+        clauses: &[NodeIndex],
+        body: NodeIndex,
+        source_map: &SourceMap,
+    ) -> Self::Output {
+        self.visit_impl_trait_def(
+            ast, node_index, kind, name, type_expr, clauses, body, source_map,
+        )
+    }
+
+    /// 访问具名 trait impl 定义节点 (name, trait_expr, type_expr, clauses, body)
+    fn visit_named_impl_trait_def(
+        &mut self,
+        ast: &Ast,
+        node_index: NodeIndex,
+        kind: NodeKind,
+        name: NodeIndex,
+        trait_expr: NodeIndex,
+        type_expr: NodeIndex,
+        clauses: &[NodeIndex],
+        body: NodeIndex,
+        source_map: &SourceMap,
+    ) -> Self::Output {
+        let _ = self.visit_node(ast, name, source_map);
+        self.visit_impl_trait_def(
+            ast, node_index, kind, trait_expr, type_expr, clauses, body, source_map,
+        )
+    }
+
     /// 访问类型别名节点 (id, type_params, type_expr) - 用于 typealias/newtype
     fn visit_type_alias(
         &mut self,
@@ -440,6 +476,36 @@ pub trait AstVisitor {
 
                     self.visit_impl_trait_def(
                         ast, node_index, kind, trait_expr, type_expr, clauses, body, source_map,
+                    )
+                }
+
+                NodeType::NamedImplDefChildren => {
+                    let children = ast.get_children(node_index);
+                    let name = children[0];
+                    let type_expr = children[1];
+                    let clauses_node = children[2];
+                    let body = children[3];
+
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+
+                    self.visit_named_impl_def(
+                        ast, node_index, kind, name, type_expr, clauses, body, source_map,
+                    )
+                }
+
+                NodeType::NamedImplTraitDefChildren => {
+                    let children = ast.get_children(node_index);
+                    let name = children[0];
+                    let trait_expr = children[1];
+                    let type_expr = children[2];
+                    let clauses_node = children[3];
+                    let body = children[4];
+
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+
+                    self.visit_named_impl_trait_def(
+                        ast, node_index, kind, name, trait_expr, type_expr, clauses, body,
+                        source_map,
                     )
                 }
 
@@ -876,6 +942,35 @@ impl AstVisitor for SExpressionVisitor {
         format!(
             "({} {} {} [{}] {})",
             kind,
+            self.visit_node(ast, trait_expr, source_map),
+            self.visit_node(ast, type_expr, source_map),
+            clauses_str,
+            self.visit_node(ast, body, source_map)
+        )
+    }
+
+    fn visit_named_impl_trait_def(
+        &mut self,
+        ast: &Ast,
+        _node_index: NodeIndex,
+        kind: NodeKind,
+        name: NodeIndex,
+        trait_expr: NodeIndex,
+        type_expr: NodeIndex,
+        clauses: &[NodeIndex],
+        body: NodeIndex,
+        source_map: &SourceMap,
+    ) -> Self::Output {
+        let clauses_str = clauses
+            .iter()
+            .map(|&child_index| self.visit_node(ast, child_index, source_map))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        format!(
+            "({} {} {} {} [{}] {})",
+            kind,
+            self.visit_node(ast, name, source_map),
             self.visit_node(ast, trait_expr, source_map),
             self.visit_node(ast, type_expr, source_map),
             clauses_str,

@@ -24,6 +24,7 @@ pub mod decl;
 pub mod definitions;
 mod display;
 pub mod expr;
+pub mod hash;
 pub mod hir_id;
 pub mod idx;
 pub mod item;
@@ -38,6 +39,7 @@ pub use clause::{ClauseConstraint, ClauseConstraintKind, ClauseParam, ClausePara
 pub use common::{BinOp, BindingMode, Ident, Lit, LitKind, Path, Symbol, UnOp};
 pub use decl::LetDecl;
 pub use expr::{Block, CondictionArm, Expr, ExprKind, FieldExpr};
+pub use hash::{BodyTransparency, HirItemHash, hash_item, hash_package_items};
 pub use hir_id::{BodyId, HirId, ItemLocalId, LocalDefId, OwnerId};
 pub use idx::{Idx, IndexVec};
 pub use item::{
@@ -121,6 +123,22 @@ pub struct Package<'hir> {
     /// for contextual `implicit quote` parameter resolution.
     pub lexical_call_locals:
         std::collections::BTreeMap<HirId, std::collections::BTreeMap<String, HirId>>,
+    /// DOD side table for named implementations (`impl:name Trait for Type`).
+    pub named_impls: std::collections::HashMap<OwnerId, Symbol>,
+    /// DOD side table for named derivations (`derive:name Trait for Type`).
+    pub named_derives: std::collections::HashMap<OwnerId, Symbol>,
+    /// DOD side table recording owners declared with public visibility (`pub`).
+    pub public_owners: std::collections::HashSet<OwnerId>,
+    /// DOD provenance table mapping each HIR item owner to its owning module ID
+    /// (`0` denotes unknown/default).
+    pub owner_modules: std::collections::HashMap<OwnerId, u32>,
+    /// Parent module ID for each non-root module in the module tree.
+    pub module_parents: std::collections::HashMap<u32, u32>,
+    /// Package root modules (`lib.fl` / `main.fl`) which MUST NOT diffuse
+    /// downward for anonymous `impl` / `derive` / `open fn` locality checks.
+    pub package_root_modules: std::collections::HashSet<u32>,
+    /// Module ID where each `open fn` candidate arm is declared.
+    pub pattern_fn_arm_modules: std::collections::HashMap<HirId, u32>,
 }
 
 impl<'hir> Package<'hir> {
@@ -150,7 +168,91 @@ impl<'hir> Package<'hir> {
             quote_fn_arms: std::collections::BTreeMap::new(),
             pattern_fn_arms: Vec::new(),
             lexical_call_locals: std::collections::BTreeMap::new(),
+            named_impls: std::collections::HashMap::new(),
+            named_derives: std::collections::HashMap::new(),
+            public_owners: std::collections::HashSet::new(),
+            owner_modules: std::collections::HashMap::new(),
+            module_parents: std::collections::HashMap::new(),
+            package_root_modules: std::collections::HashSet::new(),
+            pattern_fn_arm_modules: std::collections::HashMap::new(),
         }
+    }
+
+    /// Return the explicit `impl:name` symbol attached to an implementation owner, if any.
+    pub fn impl_name(&self, owner: OwnerId) -> Option<Symbol> {
+        self.named_impls.get(&owner).copied()
+    }
+
+    /// Attach a named `impl:name` symbol to an implementation owner.
+    pub fn set_impl_name(&mut self, owner: OwnerId, name: Symbol) {
+        self.named_impls.insert(owner, name);
+    }
+
+    /// Return the explicit `derive:name` symbol attached to a derive request owner, if any.
+    pub fn derive_name(&self, owner: OwnerId) -> Option<Symbol> {
+        self.named_derives.get(&owner).copied()
+    }
+
+    /// Attach a named `derive:name` symbol to a derive request owner.
+    pub fn set_derive_name(&mut self, owner: OwnerId, name: Symbol) {
+        self.named_derives.insert(owner, name);
+    }
+
+    /// Returns `true` if `owner` is recorded as having public visibility (`pub`).
+    pub fn is_public(&self, owner: OwnerId) -> bool {
+        self.public_owners.contains(&owner)
+    }
+
+    /// Mark `owner` as publicly exported (`pub`).
+    pub fn mark_public(&mut self, owner: OwnerId) {
+        self.public_owners.insert(owner);
+    }
+
+    /// Return the owning module ID for `owner`, or `0` if unset/default.
+    pub fn owner_module(&self, owner: OwnerId) -> u32 {
+        self.owner_modules.get(&owner).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` iff `candidate_mod == target_mod`, OR (`target_mod` is NOT a
+    /// package root module in `package_root_modules` AND walking `module_parents`
+    /// upward from `candidate_mod` reaches `target_mod`).
+    ///
+    /// Enforces Flurry's module-subtree locality rule: package roots (`lib.fl` /
+    /// `main.fl`) never diffuse downward for anonymous `impl` / `derive` / `open fn`.
+    pub fn is_in_non_root_module_subtree(&self, candidate_mod: u32, target_mod: u32) -> bool {
+        if candidate_mod == target_mod {
+            return true;
+        }
+        if target_mod == 0 || self.package_root_modules.contains(&target_mod) {
+            return false;
+        }
+        let mut current = candidate_mod;
+        let limit = self.module_parents.len();
+        for _ in 0..limit {
+            let Some(&parent) = self.module_parents.get(&current) else {
+                return false;
+            };
+            if parent == target_mod {
+                return true;
+            }
+            if parent == current {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Returns `true` iff `candidate_owner` lives in the same module as
+    /// `target_owner` or in a strict submodule of `target_owner`'s non-root module.
+    pub fn is_same_or_non_root_submodule(
+        &self,
+        candidate_owner: OwnerId,
+        target_owner: OwnerId,
+    ) -> bool {
+        let candidate_mod = self.owner_module(candidate_owner);
+        let target_mod = self.owner_module(target_owner);
+        self.is_in_non_root_module_subtree(candidate_mod, target_mod)
     }
 
     /// Reserve the resolver's full scan prefix, including declarations not yet

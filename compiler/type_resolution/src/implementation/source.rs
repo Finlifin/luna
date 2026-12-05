@@ -29,23 +29,25 @@ impl Index {
                 continue;
             }
             construction::implementation(implementation, &mut budget.steps)?;
-            index
-                .insert_metered(
-                    ImplementationHead {
-                        parameter_types: implementation.parameter_types.clone(),
-                        declaration: implementation.declaration,
-                        interface: implementation.interface,
-                        interface_arguments: implementation.interface_arguments.clone(),
-                        subject: implementation.subject.clone(),
-                        type_parameters: implementation.type_parameters.clone(),
-                        requirements: implementation.requirements.clone(),
-                    },
-                    budget,
-                )
-                .map_err(|error| match error {
-                    super::Error::BudgetExhausted => Failure::Budget,
-                    error => Failure::Invalid(format!("source implementation index: {error:?}")),
-                })?;
+            let head = ImplementationHead {
+                parameter_types: implementation.parameter_types.clone(),
+                declaration: implementation.declaration,
+                interface: implementation.interface,
+                interface_arguments: implementation.interface_arguments.clone(),
+                subject: implementation.subject.clone(),
+                type_parameters: implementation.type_parameters.clone(),
+                requirements: implementation.requirements.clone(),
+            };
+            let inserted =
+                if let Some(name) = package.named_implementation(implementation.declaration) {
+                    index.insert_named_metered(name, head, budget)
+                } else {
+                    index.insert_metered(head, budget)
+                };
+            inserted.map_err(|error| match error {
+                super::Error::BudgetExhausted => Failure::Budget,
+                error => Failure::Invalid(format!("source implementation index: {error:?}")),
+            })?;
         }
         let domains = package.declaration_parameter_domains_checked(&mut budget.steps)?;
         for (id, domain) in domains {

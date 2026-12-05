@@ -1,7 +1,16 @@
 use std::fmt::Display;
 
 pub mod ast_visitor;
+pub mod hash;
 pub mod layout;
+pub mod sha256;
+pub mod span_map;
+
+pub use hash::{AstFileHashes, AstItemHash, hash_file_ast, hash_item_ast};
+pub use span_map::{
+    RelativeSpan, SpanMap, TopLevelItemSpan, TopLevelSpanTable, is_delimiter_balanced,
+};
+pub use symbol::Symbol;
 
 use rustc_span::{BytePos, SourceMap, Span};
 
@@ -115,6 +124,23 @@ impl Ast {
         self.spans.get(node_index as usize).copied()
     }
 
+    /// Decode the pre-interned [`Symbol`] stored inside a `NodeKind::Id` leaf.
+    ///
+    /// Returns `None` if `node_index` is not a `NodeKind::Id` or carries synthetic `(0, 0)` raw parts.
+    pub fn decode_id_symbol(&self, node_index: NodeIndex) -> Option<Symbol> {
+        let (kind, _, children) = self.get_node(node_index)?;
+        if kind != NodeKind::Id || children.len() != 2 {
+            return None;
+        }
+        let (hi, lo) = (children[0], children[1]);
+        if hi == 0 && lo == 0 {
+            return None;
+        }
+        // SAFETY: `NodeKind::Id` stores `(hi, lo)` produced by `Symbol::to_raw_parts`
+        // during lexing/parsing in this process.
+        Some(unsafe { Symbol::from_raw_parts(hi, lo) })
+    }
+
     /// Shift every non-dummy span in this AST so that it sits at `new_file_byte_pos`.
     pub fn rebase(&mut self, new_file_byte_pos: BytePos) {
         let old_base = i64::from(self.file_byte_pos.0);
@@ -134,6 +160,64 @@ impl Ast {
                 .expect("rebased span hi out of u32 BytePos range");
             *span = Span::new(BytePos(lo), BytePos(hi));
         }
+    }
+
+    /// Deep-clone the AST subtree rooted at `src_node` from `self` into `dst`,
+    /// shifting all non-dummy spans by `span_delta` bytes.
+    pub fn clone_subtree_into(
+        &self,
+        src_node: NodeIndex,
+        dst: &mut Ast,
+        span_delta: i64,
+    ) -> NodeIndex {
+        if src_node == 0 {
+            return 0;
+        }
+        let Some((kind, span, children)) = self.get_node(src_node) else {
+            return 0;
+        };
+        let shifted_span = if span == rustc_span::DUMMY_SP || span_delta == 0 {
+            span
+        } else {
+            let lo = u32::try_from(i64::from(span.lo().0) + span_delta)
+                .expect("shifted span lo out of u32 BytePos range");
+            let hi = u32::try_from(i64::from(span.hi().0) + span_delta)
+                .expect("shifted span hi out of u32 BytePos range");
+            Span::new(BytePos(lo), BytePos(hi))
+        };
+
+        if kind == NodeKind::Id {
+            let mut builder = NodeBuilder::new(kind, shifted_span);
+            for &word in children {
+                builder = builder.add_single_child(word);
+            }
+            return builder.build(dst);
+        }
+
+        let list_slots = kind.node_type().list_slots();
+        let mut cloned_children = Vec::with_capacity(children.len());
+        for (slot, &target) in children.iter().enumerate() {
+            if kind == NodeKind::FnType && slot == 0 {
+                cloned_children.push(Child::Single(target));
+            } else if list_slots.contains(&slot) {
+                let slice = self.get_multi_child_slice(target).unwrap_or(&[]);
+                let elems = slice
+                    .iter()
+                    .map(|&elem| self.clone_subtree_into(elem, dst, span_delta))
+                    .collect();
+                cloned_children.push(Child::Multiple(elems));
+            } else if target == 0 {
+                cloned_children.push(Child::Single(0));
+            } else {
+                cloned_children.push(Child::Single(
+                    self.clone_subtree_into(target, dst, span_delta),
+                ));
+            }
+        }
+
+        NodeBuilder::new(kind, shifted_span)
+            .with_children(cloned_children)
+            .build(dst)
     }
 }
 
@@ -454,14 +538,20 @@ pub enum NodeKind {
     AssocDecl, // a, N, b, c, N (id, params, type, default, clauses)
     // impl expr clauses? { (definition | statement)* }
     ImplDef, // a, N, b
+    // impl:id expr clauses? { (definition | statement)* }
+    NamedImplDef, // a, b, N, c (name, type, clauses, body)
     // impl expr for expr clauses? { (assoc_decl | definition | statement)* }
     ImplTraitDef, // a, b, N, c
+    // impl:id expr for expr clauses? { (assoc_decl | definition | statement)* }
+    NamedImplTraitDef, // a, b, c, N, d (name, trait, type, clauses, body)
     // extend expr clauses? { (definition | statement)* }
     ExtendDef, // a, N, b
     // extend expr for expr clauses? { (assoc_decl | definition | statement)* }
     ExtendTraitDef, // a, b, N, c
     // derive expr for expr clauses?
     DeriveDef, // a, b, N
+    // derive:id expr for expr clauses?
+    NamedDeriveDef, // a, b, c, N (name, trait, type, clauses)
     // derive fn id (parameter*)? for expr clauses? block
     DeriverDef, // a, N, b, N, c (name, inputs, trait, clauses, body)
 
@@ -694,6 +784,10 @@ pub enum NodeType {
     TraitDefChildren,
     // Impl trait definitions: a, b, N, c (trait, type, clauses, body)
     ImplTraitDefChildren,
+    // Named inherent impl definitions: a, b, N, c (name, type, clauses, body)
+    NamedImplDefChildren,
+    // Named trait impl definitions: a, b, c, N, d (name, trait, type, clauses, body)
+    NamedImplTraitDefChildren,
     // Extend trait definitions: a, b, N, c (trait, type, clauses, body)
     ExtendTraitDefChildren,
     // Type alias/newtype/const_def: a, N, b (id, type_params, type) or (id, type, init)
@@ -898,10 +992,13 @@ impl NodeKind {
             TraitDef,
             AssocDecl,
             ImplDef,
+            NamedImplDef,
             ImplTraitDef,
+            NamedImplTraitDef,
             ExtendDef,
             ExtendTraitDef,
             DeriveDef,
+            NamedDeriveDef,
             DeriverDef,
             CaseDef,
             TypealiasDef,
@@ -1188,8 +1285,11 @@ impl NodeKind {
             | TestTemplateDef => NodeType::TypeDefChildren, // a, N, b
             TraitDef => NodeType::TraitDefChildren,                             // a, b, N, c
             ImplTraitDef => NodeType::ImplTraitDefChildren,                     // a, b, N, c
+            NamedImplDef => NodeType::NamedImplDefChildren,                     // a, b, N, c
+            NamedImplTraitDef => NodeType::NamedImplTraitDefChildren,           // a, b, c, N, d
             ExtendTraitDef => NodeType::ExtendTraitDefChildren,                 // a, b, N, c
             DeriveDef => NodeType::DoubleWithMultiChildren,                     // a, b, N
+            NamedDeriveDef => NodeType::TripleWithMultiChildren,                // a, b, c, N
             TypealiasDef | NewtypeDef => NodeType::TypeAliasChildren,           // a, N, b
             AssocDecl => NodeType::AssocDeclChildren,                           // a, N, b, c, N
             FnType => NodeType::FnTypeChildren,                                 // flags_u32, N
@@ -1556,11 +1656,13 @@ impl Ast {
                     )
                 }
 
-                NodeType::ImplTraitDefChildren | NodeType::ExtendTraitDefChildren => {
-                    // a, b, N, c (trait, type, clauses, body)
+                NodeType::ImplTraitDefChildren
+                | NodeType::NamedImplDefChildren
+                | NodeType::ExtendTraitDefChildren => {
+                    // a, b, N, c (trait/name, type, clauses, body)
                     let children = self.get_children(node_index);
-                    let trait_expr = children[0];
-                    let type_expr = children[1];
+                    let first = children[0];
+                    let second = children[1];
                     let clauses_node = children[2];
                     let body = children[3];
 
@@ -1574,6 +1676,33 @@ impl Ast {
                     format!(
                         "({} {} {} [{}] {})",
                         kind,
+                        self.dump_to_s_expression(first, source_map),
+                        self.dump_to_s_expression(second, source_map),
+                        clauses_str,
+                        self.dump_to_s_expression(body, source_map)
+                    )
+                }
+
+                NodeType::NamedImplTraitDefChildren => {
+                    // a, b, c, N, d (name, trait, type, clauses, body)
+                    let children = self.get_children(node_index);
+                    let name = children[0];
+                    let trait_expr = children[1];
+                    let type_expr = children[2];
+                    let clauses_node = children[3];
+                    let body = children[4];
+
+                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses_str = clauses
+                        .iter()
+                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+
+                    format!(
+                        "({} {} {} {} [{}] {})",
+                        kind,
+                        self.dump_to_s_expression(name, source_map),
                         self.dump_to_s_expression(trait_expr, source_map),
                         self.dump_to_s_expression(type_expr, source_map),
                         clauses_str,

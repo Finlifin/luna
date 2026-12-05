@@ -35,36 +35,39 @@ pub(super) struct TraitSourceIndex {
     names: HashMap<ScopeId, Vec<Symbol>>,
 }
 impl TraitSourceIndex {
-    pub(super) fn new(tree: &ModuleTree) -> Self {
+    pub(super) fn new(
+        tree: &ModuleTree,
+        export_slots: &crate::export_slot::ExportSlotTable,
+    ) -> Self {
         let declarations: HashSet<_> = tree
             .scope_tree
             .iter()
             .filter(|scope| scope.kind == ScopeKind::TraitBody)
             .map(|scope| scope.owner_def)
             .collect();
-        let is_trait = |binding: &Binding| {
-            matches!(binding.kind,
-            BindingKind::Definition(id, _) if declarations.contains(&id))
-        };
-        let names = tree
-            .scope_tree
-            .iter()
-            .map(|scope| {
-                let mut names: HashSet<_> = scope
-                    .items
-                    .declarations()
-                    .iter()
-                    .filter(|(_, binding)| is_trait(binding))
-                    .map(|(name, _)| *name)
-                    .collect();
-                for (name, candidates) in &scope.items.glob_candidates {
-                    if candidates.iter().any(is_trait) {
-                        names.insert(*name);
+        let names =
+            tree.scope_tree
+                .iter()
+                .map(|scope| {
+                    let mut names: HashSet<Symbol> = export_slots
+                        .exported_trait_symbols(scope.id)
+                        .into_iter()
+                        .collect();
+                    // Glob-imported trait dot-method discovery reads strictly from
+                    // the isolated `ExportedTraits(source_module)` table, never
+                    // scanning non-trait items in `source_module`.
+                    for &(source_module, _) in &scope.items.glob_entries {
+                        for sym in export_slots.exported_trait_symbols(source_module) {
+                            if export_slots.slot(source_module, sym).is_some_and(|slot| {
+                                slot.binding.accessible(&tree.scope_tree, scope.id)
+                            }) {
+                                names.insert(sym);
+                            }
+                        }
                     }
-                }
-                (scope.id, names.into_iter().collect())
-            })
-            .collect();
+                    (scope.id, names.into_iter().collect())
+                })
+                .collect();
         Self {
             declarations,
             names,

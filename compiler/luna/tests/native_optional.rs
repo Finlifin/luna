@@ -462,7 +462,7 @@ fn repository_optional_methods_preserve_nested_absence_and_lazy_callbacks() {
         }}
         fn verify() {{let passed=run();assumes passed;}}",
         format!(
-            "mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.*;",
+            "mod primitives {{\n{}\n}}\nmod qualified {{\n{}\n}} pub use qualified.OptionalOps;",
             include_str!("../../../library/builtin/primitives.fl"),
             include_str!("../../../library/builtin/types/option.fl")
         )

@@ -103,13 +103,25 @@ impl<'a> AstScanner<'a> {
                     self.scan_function_def(parent_scope, inner, vis)?;
                 }
                 NodeKind::ImplDef => {
-                    self.scan_impl_def(parent_scope, inner, ImplKind::Inherent)?;
+                    self.scan_impl_def(parent_scope, inner, ImplKind::Inherent, None, vis)?;
+                }
+                NodeKind::NamedImplDef => {
+                    let name = self.extract_named_impl_symbol(inner)?;
+                    self.scan_impl_def(parent_scope, inner, ImplKind::Inherent, Some(name), vis)?;
                 }
                 NodeKind::ImplTraitDef => {
-                    self.scan_impl_def(parent_scope, inner, ImplKind::TraitImpl)?;
+                    self.scan_impl_def(parent_scope, inner, ImplKind::TraitImpl, None, vis)?;
+                }
+                NodeKind::NamedImplTraitDef => {
+                    let name = self.extract_named_impl_symbol(inner)?;
+                    self.scan_impl_def(parent_scope, inner, ImplKind::TraitImpl, Some(name), vis)?;
                 }
                 NodeKind::DeriveDef => {
-                    self.scan_impl_def(parent_scope, inner, ImplKind::Derivation)?;
+                    self.scan_impl_def(parent_scope, inner, ImplKind::Derivation, None, vis)?;
+                }
+                NodeKind::NamedDeriveDef => {
+                    let name = self.extract_named_impl_symbol(inner)?;
+                    self.scan_impl_def(parent_scope, inner, ImplKind::Derivation, Some(name), vis)?;
                 }
                 NodeKind::UseStatement => {
                     self.collect_import(parent_scope, inner, vis)?;
@@ -653,41 +665,74 @@ impl<'a> AstScanner<'a> {
         Ok(())
     }
 
-    /// Scan an `impl` or `impl Trait for Type` block.
+    fn extract_named_impl_symbol(&self, item: NodeIndex) -> ResolveResult<Symbol> {
+        let name_node = self.ast.get_children(item).first().copied().unwrap_or(0);
+        self.ast
+            .decode_id_symbol(name_node)
+            .ok_or_else(|| ResolveError::InvalidNodeType {
+                message: "expected identifier for named impl/derive".into(),
+                span: self
+                    .ast
+                    .get_span(name_node)
+                    .or_else(|| self.ast.get_span(item))
+                    .unwrap_or_default(),
+            })
+    }
+
+    /// Scan an anonymous or named `impl`, `impl Trait for Type`, or `derive` block.
     ///
     /// Layout:
-    /// - `ImplDef`      (`TypeDefChildren`):      `[type_expr, clauses_N, body]`
-    /// - `ImplTraitDef` (`ImplTraitDefChildren`):  `[trait_expr, type_expr, clauses_N, body]`
+    /// - `ImplDef`:           `[type_expr, clauses_N, body]`
+    /// - `NamedImplDef`:      `[name_id, type_expr, clauses_N, body]`
+    /// - `ImplTraitDef`:      `[trait_expr, type_expr, clauses_N, body]`
+    /// - `NamedImplTraitDef`: `[name_id, trait_expr, type_expr, clauses_N, body]`
+    /// - `DeriveDef`:         `[trait_expr, type_expr, clauses_N]`
+    /// - `NamedDeriveDef`:    `[name_id, trait_expr, type_expr, clauses_N]`
     ///
-    /// Creates a body scope, scans the body items into it, and pushes an
-    /// [`ImplDirective`] for later phases.
+    /// Creates a body scope, scans clauses and body items into it, registers
+    /// `name` as an ordinary named definition in `owner_scope` when present,
+    /// and pushes an [`ImplDirective`] for later phases.
     fn scan_impl_def(
         &mut self,
         owner_scope: ScopeId,
         item: NodeIndex,
         kind: ImplKind,
+        name: Option<Symbol>,
+        vis: Visibility,
     ) -> ResolveResult<()> {
         let span = self.ast.get_span(item).unwrap_or_default();
         let def_id = self.def_gen.next();
         let impl_scope_id = self.scope_gen.next();
 
-        // Body index and clauses index differ by kind.
+        let slot_offset = usize::from(name.is_some());
+        // Body index and clauses index differ by kind and whether a leading name_id is present.
         let (clauses_child, body_child) = match kind {
-            ImplKind::Inherent => (1, Some(2)),  // a, N, b
-            ImplKind::TraitImpl => (2, Some(3)), // a, b, N, c
-            ImplKind::Derivation => (2, None),   // trait, subject, clauses
+            ImplKind::Inherent => (1 + slot_offset, Some(2 + slot_offset)),
+            ImplKind::TraitImpl => (2 + slot_offset, Some(3 + slot_offset)),
+            ImplKind::Derivation => (2 + slot_offset, None),
         };
 
         let scope = Scope::new(
             impl_scope_id,
             ScopeKind::ImplBlock,
             Some(owner_scope),
-            None,
+            name,
             def_id,
             false,
         );
         self.scope_tree.add_scope(scope);
         self.scope_tree.add_child(owner_scope, impl_scope_id);
+
+        if let Some(name) = name {
+            self.define_in_scope(
+                name,
+                BindingKind::Definition(def_id, owner_scope),
+                Some(item),
+                owner_scope,
+                vis,
+            )?;
+            self.def_names.push((def_id, name));
+        }
 
         // Scan clauses into the impl scope.
         self.scan_clauses(impl_scope_id, def_id, item, clauses_child)?;
@@ -707,6 +752,8 @@ impl<'a> AstScanner<'a> {
             owner_scope,
             impl_scope: impl_scope_id,
             kind,
+            name,
+            visibility: vis,
             ast_node: item,
             file_id: self.file_id,
             span,

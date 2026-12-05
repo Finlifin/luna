@@ -47,6 +47,12 @@ impl InherentIndex {
         }
     }
 
+    /// Returns `true` iff `subject` is a compiler built-in type constructor
+    /// eligible for the Wave 0 built-in package exemption.
+    pub fn is_builtin_subject_term(&self, subject: &Term) -> bool {
+        self.index.is_builtin_subject(subject)
+    }
+
     pub fn check_ownership(&self, subject: &Term, package: u64) -> Result<Ownership, Error> {
         if self.index.builtin_packages.contains(&package) && self.index.is_builtin_subject(subject)
         {

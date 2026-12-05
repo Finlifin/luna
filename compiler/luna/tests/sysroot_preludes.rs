@@ -59,7 +59,7 @@ fn source_configured_iterator_runs_ordinary_for_from_prelude() {
     let input = Inputs::new();
     input.write(
         "library/builtin/lib.fl",
-        "pub use primitives.*; pub use protocols.iterator.*; pub use protocols.resources.*; pub mod prelude {pub use primitives.*; pub use protocols.iterator.Iterator;}",
+        "pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}; pub use protocols.iterator.{ChainIterator, EnumerateIterator, FilterIterator, FilterMapIterator, FlatMapIterator, FlattenIterator, FromIterator, InspectIterator, IntersperseWithIterator, IntoIterator, Iterator, MapIterator, MapWhileIterator, ScanIterator, SkipIterator, SkipWhileIterator, StepByIterator, TakeIterator, TakeWhileIterator, emit_item}; pub use protocols.resources.{Clone, Copy, Drop, Once}; pub mod prelude {pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}; pub use protocols.iterator.Iterator;}",
     );
     input.write(
         "library/builtin/primitives.fl",
@@ -224,7 +224,7 @@ fn shipped_text_module_exposes_checked_utf8_byte_reads() {
     let input = Inputs::new();
     input.write(
         "library/builtin/lib.fl",
-        "pub use primitives.*; pub use resources.*; pub mod text {pub use text_bytes.*;} pub mod prelude {pub use primitives.*;pub use text_bytes.TextBytes;}",
+        "pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}; pub use resources.{Clone, Copy, Drop, Once}; pub mod text {pub use text_bytes.TextBytes;} pub mod prelude {pub use primitives.{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void};pub use text_bytes.TextBytes;}",
     );
     input.write(
         "library/builtin/primitives.fl",

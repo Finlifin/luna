@@ -1,5 +1,6 @@
 //! Pre-lexing UTF-8 scanner for `@use` macro imports and Mode 4 (`^macro4` / `@builtin.str.raw`) raw-source calls.
 use crate::imports::{MacroScope, parse_at_use, scan_ident_at, skip_ws_and_comments};
+use crate::locality::{MacroContainerKind, validate_macro_expansion_locality};
 use crate::materialize::tokens_to_macro_tokens;
 use crate::provenance::{ExpansionKind, ExpansionMap, MacroToken, TokenSpacing, is_separated_kind};
 use crate::registry::{ExpansionContext, MacroInputMode};
@@ -7,7 +8,51 @@ use crate::{MacroBudget, MacroError, MacroErrorKind};
 use lex::{LexError, TokenKind};
 use rustc_span::{BytePos, Span};
 use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 use std::fmt::Write as _;
+
+/// Static delimiter kind for `^macro4` / raw-source macros, resolvable purely by the
+/// lexer without executing the macro body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawDelimiterKind {
+    /// Matched `{ ... }` with nested brace balance.
+    BalancedBraces,
+    /// Explicit raw delimiter `#{ ... }#`, `##{ ... }##`, etc. (`hashes >= 1`).
+    HashBraces(usize),
+}
+
+impl fmt::Display for RawDelimiterKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BalancedBraces => f.write_str("balanced-braces"),
+            Self::HashBraces(n) => write!(f, "(hash-braces {n})"),
+        }
+    }
+}
+
+/// Byte offsets of a statically delimited raw-source macro body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawDelimiterSpan {
+    pub kind: RawDelimiterKind,
+    /// File-relative start of the opening delimiter (`{` or leading `#`).
+    pub open_start: usize,
+    /// File-relative start of the raw text payload inside the delimiter.
+    pub content_start: usize,
+    /// File-relative exclusive end of the raw text payload.
+    pub content_end: usize,
+    /// File-relative exclusive end of the closing delimiter.
+    pub close_end: usize,
+}
+
+impl fmt::Display for RawDelimiterSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(raw-delimiter-span (kind {}) (open {}) (content {} {}) (close {}))",
+            self.kind, self.open_start, self.content_start, self.content_end, self.close_end
+        )
+    }
+}
 
 /// Result of running the Mode 4 & `@use` pre-lexing scanner on a source string.
 pub struct RawSourcePassResult {
@@ -126,6 +171,85 @@ pub fn align_raw_string(raw: &str) -> String {
         out.push_str(ending);
     }
     out
+}
+
+/// Statically slice a `^macro4` raw-source body starting at `delim_pos` without executing
+/// the macro. Supports both matched `{ ... }` and explicit raw delimiters `#{ ... }#`,
+/// `##{ ... }##`, etc.
+pub fn scan_static_raw_macro_delimiter(
+    src: &str,
+    delim_pos: usize,
+    base_pos: BytePos,
+) -> Result<RawDelimiterSpan, MacroError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    match bytes.get(delim_pos).copied() {
+        Some(b'{') => {
+            let (content_start, close_brace) = scan_raw_balanced_braces(src, delim_pos, base_pos)?;
+            Ok(RawDelimiterSpan {
+                kind: RawDelimiterKind::BalancedBraces,
+                open_start: delim_pos,
+                content_start,
+                content_end: close_brace,
+                close_end: close_brace + 1,
+            })
+        }
+        Some(b'#') => {
+            let mut hashes = 0usize;
+            while delim_pos + hashes < len && bytes[delim_pos + hashes] == b'#' {
+                hashes += 1;
+            }
+            let brace_pos = delim_pos + hashes;
+            if bytes.get(brace_pos) != Some(&b'{') {
+                let found_end = (brace_pos + 1).min(len);
+                return Err(MacroError::new(
+                    MacroErrorKind::DelimiterMismatch,
+                    "expected `{` immediately after `#` in explicit raw macro delimiter `#{ ... }#`",
+                    Span::new(
+                        base_pos + BytePos(delim_pos as u32),
+                        base_pos + BytePos(found_end as u32),
+                    ),
+                ));
+            }
+            let content_start = brace_pos + 1;
+            let mut pos = content_start;
+            while pos < len {
+                if bytes[pos] == b'}'
+                    && pos + 1 + hashes <= len
+                    && bytes[pos + 1..pos + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    return Ok(RawDelimiterSpan {
+                        kind: RawDelimiterKind::HashBraces(hashes),
+                        open_start: delim_pos,
+                        content_start,
+                        content_end: pos,
+                        close_end: pos + 1 + hashes,
+                    });
+                }
+                pos += 1;
+            }
+            let closing_desc = format!("}}{}", "#".repeat(hashes));
+            Err(MacroError::new(
+                MacroErrorKind::UnterminatedMacroInput,
+                format!("unterminated explicit raw macro input; expected closing `{closing_desc}`"),
+                Span::new(
+                    base_pos + BytePos(delim_pos as u32),
+                    base_pos + BytePos((brace_pos + 1).min(len) as u32),
+                ),
+            ))
+        }
+        _ => {
+            let found_end = (delim_pos + 1).min(len);
+            Err(MacroError::new(
+                MacroErrorKind::DelimiterMismatch,
+                "raw-source macro requires `{ ... }` or explicit `#{ ... }#` raw delimiters",
+                Span::new(
+                    base_pos + BytePos(delim_pos as u32),
+                    base_pos + BytePos(found_end as u32),
+                ),
+            ))
+        }
+    }
 }
 
 fn scan_raw_balanced_braces(
@@ -1081,7 +1205,8 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                 ["meta", "macros", "define_macro1" | "define_macro2"]
             );
         if is_builtin_qualified || matches!(seg0, "define_macro1" | "define_macro2") {
-            cursor.jump(scan_end, true, false, None);
+            let next_pos = skip_optional_static_raw_delim(src, scan_end);
+            cursor.jump(next_pos, true, false, None);
             continue;
         }
 
@@ -1096,7 +1221,8 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                     && !non_builtin_leaves.contains(seg0)
                     && !has_non_builtin_glob));
         if is_builtin_imported_leaf {
-            cursor.jump(scan_end, true, false, None);
+            let next_pos = skip_optional_static_raw_delim(src, scan_end);
+            cursor.jump(next_pos, true, false, None);
             continue;
         }
 
@@ -1104,10 +1230,21 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
         if !(seg_count == 1 && non_builtin_leaves.contains(seg0)) {
             out.roots.insert(segments[0].clone());
         }
-        cursor.jump(scan_end, true, false, None);
+        let next_pos = skip_optional_static_raw_delim(src, scan_end);
+        cursor.jump(next_pos, true, false, None);
     }
 
     out
+}
+
+fn skip_optional_static_raw_delim(src: &str, scan_end: usize) -> usize {
+    let delim_pos = skip_ws_and_comments_lossy(src, scan_end);
+    if src.as_bytes().get(delim_pos) == Some(&b'#') {
+        if let Ok(span) = scan_static_raw_macro_delimiter(src, delim_pos, BytePos(0)) {
+            return span.close_end;
+        }
+    }
+    scan_end
 }
 
 /// Process `@use` macro imports and Mode 4 (`@builtin.str.raw` / `^macro4`) calls before Flurry lexing.
@@ -1164,25 +1301,11 @@ pub fn process_raw_source_and_imports(
             | MacroInputMode::BuiltinRawStrAligned
             | MacroInputMode::RawSource => {
                 let delim_pos = skip_ws_and_comments(src, path_end, base_pos)?;
-                if bytes.get(delim_pos) != Some(&b'{') {
-                    let found_end = (delim_pos + 1).min(len);
-                    return Err(MacroError::new(
-                        MacroErrorKind::DelimiterMismatch,
-                        format!(
-                            "raw-source macro `@{}` requires `{{ ... }}` brace delimiters",
-                            desc.full_path()
-                        ),
-                        Span::new(
-                            base_pos + BytePos(delim_pos as u32),
-                            base_pos + BytePos(found_end as u32),
-                        ),
-                    )
-                    .with_label(path_span, "macro called here"));
-                }
-
-                let (content_start, close_brace) =
-                    scan_raw_balanced_braces(src, delim_pos, base_pos)?;
-                let call_end = close_brace + 1;
+                let delim_span = scan_static_raw_macro_delimiter(src, delim_pos, base_pos)
+                    .map_err(|err| err.with_label(path_span, "macro called here"))?;
+                let content_start = delim_span.content_start;
+                let close_brace = delim_span.content_end;
+                let call_end = delim_span.close_end;
                 let call_span = Span::new(
                     base_pos + BytePos(pos as u32),
                     base_pos + BytePos(call_end as u32),
@@ -1197,6 +1320,8 @@ pub fn process_raw_source_and_imports(
                     None,
                 );
                 let raw_body = &src[content_start..close_brace];
+                let macro_full_path = desc.full_path();
+                let is_user_raw_source = matches!(desc.mode, MacroInputMode::RawSource);
                 let replacement = match desc.mode {
                     MacroInputMode::BuiltinRawStr | MacroInputMode::BuiltinRawStrAligned => {
                         budget
@@ -1224,8 +1349,7 @@ pub fn process_raw_source_and_imports(
                             return Err(MacroError::new(
                                 MacroErrorKind::HandlerExecutionError,
                                 format!(
-                                    "cannot evaluate `^macro4` construction macro `@{}` without a comptime macro executor",
-                                    desc.full_path()
+                                    "cannot evaluate `^macro4` construction macro `@{macro_full_path}` without a comptime macro executor",
                                 ),
                                 call_span,
                             )
@@ -1254,6 +1378,17 @@ pub fn process_raw_source_and_imports(
                 };
 
                 builder.flush_slice(slice_start, pos, Some(pos), false);
+                if is_user_raw_source {
+                    let container = container_for_emitted_tokens(&builder.out_tokens);
+                    validate_macro_expansion_locality(
+                        &replacement,
+                        container,
+                        &macro_full_path,
+                        call_span,
+                        provenance,
+                        Some(exp_id),
+                    )?;
+                }
                 builder.push_replacement(replacement, pos, call_end);
                 modified = true;
                 slice_start = call_end;
@@ -1285,4 +1420,24 @@ pub fn process_raw_source_and_imports(
         modified: true,
         scope,
     })
+}
+
+fn container_for_emitted_tokens(tokens: &[MacroToken]) -> MacroContainerKind {
+    let mut depth = 0usize;
+    for tok in tokens {
+        match tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        return MacroContainerKind::BodyOrInline;
+    }
+    match tokens.last().map(|t| t.kind) {
+        None | Some(TokenKind::Semi | TokenKind::RBrace) => MacroContainerKind::TopLevelItem,
+        _ => MacroContainerKind::BodyOrInline,
+    }
 }

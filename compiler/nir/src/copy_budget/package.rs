@@ -128,6 +128,8 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
         runtime_domains,
         global_runtime_deliveries,
         reflection_spans,
+        named_implementations,
+        impl_slot_keys,
     } = package;
     let mut meter = Meter {
         fuel,
@@ -276,6 +278,11 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
     meter.width(volatile_storage.entry_count())?;
     meter.width(match_plans.entry_count())?;
     meter.width(safety_contracts.entry_count())?;
+    meter.width(named_implementations.len())?;
+    for name in named_implementations.values() {
+        meter.width(name.len())?;
+    }
+    meter.width(impl_slot_keys.len())?;
     for exprs in safety_contracts.decreases.values() {
         for expr in exprs {
             meter.node(Node::Expr(expr))?;
@@ -323,6 +330,8 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
         runtime_domains: runtime_domains.clone(),
         global_runtime_deliveries: global_runtime_deliveries.clone(),
         reflection_spans: reflection_spans.clone(),
+        named_implementations: named_implementations.clone(),
+        impl_slot_keys: impl_slot_keys.clone(),
     })
 }
 

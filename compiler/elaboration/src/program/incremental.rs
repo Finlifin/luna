@@ -68,6 +68,12 @@ impl std::fmt::Debug for CachedOpenDefinition {
 pub struct CachedUpstreamBodies {
     pub functions: BTreeMap<DeclarationId, CachedUpstreamFunction>,
     pub(super) open_definitions: BTreeMap<DeclarationId, CachedOpenDefinition>,
+    /// Stage 5 HIR semantic hashes (`header_hash`, `body_hash`, `transparency`)
+    /// keyed by canonical [`DeclarationId`].
+    pub item_hashes: BTreeMap<DeclarationId, hir::HirItemHash>,
+    /// Fine-grained `build.*` configuration keys actually read during
+    /// elaboration/comptime evaluation of this compilation.
+    pub tracked_build_keys: BTreeSet<String>,
 }
 
 impl CachedUpstreamBodies {
@@ -91,6 +97,183 @@ pub struct IncrementalOptions {
     pub record_upstream_packages: BTreeSet<u64>,
     /// Worker count for parallel verification passes (`None` uses default).
     pub jobs: Option<usize>,
+    /// Stage 5 HIR semantic hashes from the previous compilation for Early Cutoff diffing.
+    pub item_hashes: BTreeMap<DeclarationId, hir::HirItemHash>,
+    /// Fine-grained `build.*` configuration keys tracked from prior compilation.
+    pub tracked_build_keys: BTreeSet<String>,
+}
+
+/// Stage 5 classification of how a single top-level declaration changed between
+/// two HIR snapshots (`docs/compilation/incremental-architecture.md` §二.2 Stage 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HirChangeKind {
+    /// Header hash or transparency changed (or item added/removed): invalidates
+    /// downstream `ExportSlot` / `ImplSlot` / signature consumers.
+    HeaderChanged,
+    /// Header hash unchanged, body hash changed on a `Transparent` item
+    /// (`comptime fn`, `quote fn`, `inline fn`, generic fn, private fn,
+    /// `const`, `typealias`): pushes `MaybeDirty` downstream while permitting
+    /// secondary result-level Early Cutoff when evaluated outputs match.
+    TransparentBodyChanged,
+    /// Header hash unchanged, body hash changed on an `Opaque` item (ordinary
+    /// non-generic `pub fn` or non-generic runtime `impl` method): triggers
+    /// strong Early Cutoff so downstream stays `Clean`.
+    OpaqueBodyChanged,
+}
+
+impl std::fmt::Display for HirChangeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HeaderChanged => "header-changed",
+            Self::TransparentBodyChanged => "transparent-body-changed",
+            Self::OpaqueBodyChanged => "opaque-body-changed",
+        })
+    }
+}
+
+/// Result of Stage 5 HIR semantic diffing across two package snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HirChangeSet {
+    /// Items whose header changed, transparency changed, or that were added/removed.
+    pub header_changed: BTreeSet<DeclarationId>,
+    /// Transparent items whose body changed with an unchanged header
+    /// (push `MaybeDirty`, allow secondary result-level Early Cutoff).
+    pub transparent_body_changed: BTreeSet<DeclarationId>,
+    /// Opaque items whose body changed with an unchanged header
+    /// (strong Early Cutoff: downstream stays `Clean`).
+    pub opaque_body_changed: BTreeSet<DeclarationId>,
+    /// Items whose header, body, and transparency are all identical.
+    pub unchanged: BTreeSet<DeclarationId>,
+}
+
+impl HirChangeSet {
+    /// Returns `true` if no declaration changed in header or body.
+    pub fn is_empty(&self) -> bool {
+        self.header_changed.is_empty()
+            && self.transparent_body_changed.is_empty()
+            && self.opaque_body_changed.is_empty()
+    }
+
+    /// Return the Stage 5 change classification for `id`, or `None` if unchanged/absent.
+    pub fn classify(&self, id: DeclarationId) -> Option<HirChangeKind> {
+        if self.header_changed.contains(&id) {
+            Some(HirChangeKind::HeaderChanged)
+        } else if self.transparent_body_changed.contains(&id) {
+            Some(HirChangeKind::TransparentBodyChanged)
+        } else if self.opaque_body_changed.contains(&id) {
+            Some(HirChangeKind::OpaqueBodyChanged)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff `id` triggers strong Early Cutoff (downstream stays `Clean`).
+    pub fn triggers_strong_cutoff(&self, id: DeclarationId) -> bool {
+        self.opaque_body_changed.contains(&id)
+    }
+
+    /// Returns `true` iff `id` must push `MaybeDirty` to downstream consumers.
+    pub fn pushes_maybe_dirty(&self, id: DeclarationId) -> bool {
+        self.header_changed.contains(&id) || self.transparent_body_changed.contains(&id)
+    }
+
+    /// Returns `true` when secondary result-level Early Cutoff succeeds for a
+    /// `TransparentBodyChanged` item (its evaluated/inferred result fingerprint matches).
+    pub fn secondary_cutoff_matches(old_result_fp: [u8; 32], new_result_fp: [u8; 32]) -> bool {
+        old_result_fp == new_result_fp
+    }
+
+    /// Push Stage 5 dirty propagation into a [`query::PushPullEngine`]:
+    /// - `header_changed` and `transparent_body_changed` push `MaybeDirty` to dependents.
+    /// - `opaque_body_changed` triggers strong Early Cutoff and does NOT push `MaybeDirty`
+    ///   to downstream consumers (they remain `Clean`).
+    pub fn apply_to_push_pull(
+        &self,
+        engine: &query::PushPullEngine,
+        mut slot_for: impl FnMut(DeclarationId) -> query::SlotKey,
+    ) {
+        for &id in self
+            .header_changed
+            .iter()
+            .chain(self.transparent_body_changed.iter())
+        {
+            engine.push_dirty(&slot_for(id));
+        }
+    }
+}
+
+impl std::fmt::Display for HirChangeSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(hir-change-set (header-changed")?;
+        for id in &self.header_changed {
+            write!(f, " {id}")?;
+        }
+        f.write_str(") (transparent-body-changed")?;
+        for id in &self.transparent_body_changed {
+            write!(f, " {id}")?;
+        }
+        f.write_str(") (opaque-body-changed")?;
+        for id in &self.opaque_body_changed {
+            write!(f, " {id}")?;
+        }
+        f.write_str(") (unchanged")?;
+        for id in &self.unchanged {
+            write!(f, " {id}")?;
+        }
+        f.write_str("))")
+    }
+}
+
+/// Compute Stage 5 HIR semantic hashes for every owner in `package`, keyed by
+/// canonical [`DeclarationId`].
+pub fn compute_package_item_hashes(
+    package: &hir::Package<'_>,
+    package_identities: &BTreeMap<u32, u64>,
+) -> BTreeMap<DeclarationId, hir::HirItemHash> {
+    hir::hash::hash_package_items(package)
+        .into_iter()
+        .map(|(owner, item_hash)| (declaration(package, package_identities, owner), item_hash))
+        .collect()
+}
+
+/// Diff two Stage 5 HIR hash maps into [`HirChangeSet`], classifying every item
+/// into `HeaderChanged`, `TransparentBodyChanged`, `OpaqueBodyChanged`, or unchanged.
+pub fn diff_hir_changes(
+    old: &BTreeMap<DeclarationId, hir::HirItemHash>,
+    new: &BTreeMap<DeclarationId, hir::HirItemHash>,
+) -> HirChangeSet {
+    let mut changes = HirChangeSet::default();
+    for (&id, old_hash) in old {
+        match new.get(&id) {
+            None => {
+                changes.header_changed.insert(id);
+            }
+            Some(new_hash) => {
+                if old_hash.header_hash != new_hash.header_hash
+                    || old_hash.transparency != new_hash.transparency
+                {
+                    changes.header_changed.insert(id);
+                } else if old_hash.body_hash != new_hash.body_hash {
+                    match new_hash.transparency {
+                        hir::BodyTransparency::Opaque => {
+                            changes.opaque_body_changed.insert(id);
+                        }
+                        hir::BodyTransparency::Transparent => {
+                            changes.transparent_body_changed.insert(id);
+                        }
+                    }
+                } else {
+                    changes.unchanged.insert(id);
+                }
+            }
+        }
+    }
+    for &id in new.keys() {
+        if !old.contains_key(&id) {
+            changes.header_changed.insert(id);
+        }
+    }
+    changes
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -5,6 +5,9 @@
 //! gathered by the scanner and stored in [`ModuleTree`](crate::module_builder::ModuleTree)
 //! for consumption by later phases (trait solving, method resolution).
 
+use symbol::Symbol;
+
+use crate::binding::Visibility;
 use crate::ids::{DefId, ScopeId};
 
 /// The kind of an implementation declaration or generation request.
@@ -34,6 +37,10 @@ pub struct ImplDirective {
     pub impl_scope: ScopeId,
     /// Whether this is an inherent impl or a trait impl.
     pub kind: ImplKind,
+    /// Explicit name for `impl:name` / `derive:name`, or `None` for anonymous impls/derives.
+    pub name: Option<Symbol>,
+    /// Declared visibility (used by named `impl:name` / `derive:name`).
+    pub visibility: Visibility,
     /// The AST node index of the `impl` statement.
     pub ast_node: ast::NodeIndex,
     /// The VFS file that contains this impl.

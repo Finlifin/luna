@@ -246,7 +246,9 @@ impl Index {
         mut budget: Budget,
     ) -> Result<DeclarationId, Error> {
         spend(&mut budget.steps)?;
-        if self.contributions.contains(&head.declaration) {
+        if self.contributions.contains(&head.declaration)
+            || self.named_contributions.contains(&head.declaration)
+        {
             return Err(Error::DuplicateDeclaration(head.declaration));
         }
         self.check_ownership(&head, &mut budget.steps, budget.max_depth)?;
@@ -288,6 +290,31 @@ impl Index {
         };
         entry.phases = [None, None];
         entry.phases[wanted] = Some(declaration);
+        Ok(declaration)
+    }
+
+    /// Admit a named implementation (`impl:name` / `derive:name`) with its phase,
+    /// excluded from global `ImplSlot` / `BlanketList` lookup and global coherence.
+    pub fn insert_named_phase(
+        &mut self,
+        name: impl Into<String>,
+        head: ImplementationHead,
+        phase: ImplementationPhase,
+        mut budget: Budget,
+    ) -> Result<DeclarationId, Error> {
+        spend(&mut budget.steps)?;
+        if self.contributions.contains(&head.declaration)
+            || self.named_contributions.contains(&head.declaration)
+        {
+            return Err(Error::DuplicateDeclaration(head.declaration));
+        }
+        let declaration = head.declaration;
+        self.insert_named_metered(name, head, &mut budget)?;
+        let wanted = slot(phase);
+        if let Some(entry) = self.named_entries.get_mut(&declaration) {
+            entry.phases = [None, None];
+            entry.phases[wanted] = Some(declaration);
+        }
         Ok(declaration)
     }
 

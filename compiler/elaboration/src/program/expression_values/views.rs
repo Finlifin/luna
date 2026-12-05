@@ -319,6 +319,14 @@ impl Checker<'_, '_> {
                 return self.dyn_cast_expression(expr, value, trait_expr, expected);
             }
             H::Cast(value, target) => {
+                if let Some((_, named_decl)) = self.named_impl_view_target(target) {
+                    let value = self.expr(value, None)?;
+                    self.verify_named_impl_view(&value.ty, named_decl, expr.span)?;
+                    if let Some(expected) = expected {
+                        self.require_expression(&value.ty, expected, expr.span)?;
+                    }
+                    return Ok(value);
+                }
                 let target = self.type_expr(target)?;
                 let value = self.expr(value, None)?;
                 self.ensure_nominal_type(&target, expr.span)?;

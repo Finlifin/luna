@@ -2779,7 +2779,9 @@ fn can_single_line_block_elem(
                 | NodeKind::UnionDef
                 | NodeKind::TraitDef
                 | NodeKind::ImplDef
+                | NodeKind::NamedImplDef
                 | NodeKind::ImplTraitDef
+                | NodeKind::NamedImplTraitDef
                 | NodeKind::ExtendDef
                 | NodeKind::ExtendTraitDef
                 | NodeKind::ModuleDef
@@ -2796,6 +2798,7 @@ fn can_single_line_block_elem(
                 | NodeKind::UseStatement
                 | NodeKind::ModStatement
                 | NodeKind::DeriveDef
+                | NodeKind::NamedDeriveDef
         )
     )
 }

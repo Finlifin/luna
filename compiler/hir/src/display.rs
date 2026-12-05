@@ -335,6 +335,62 @@ impl Display for Package<'_> {
         for (span, feature) in &self.pending_semantics {
             write!(f, " (pending {} {})", Location(*span), Quoted(feature))?;
         }
+        if !self.named_impls.is_empty() {
+            f.write_str(") (named-impls")?;
+            let mut items: Vec<_> = self.named_impls.iter().collect();
+            items.sort_unstable_by_key(|(owner, _)| owner.def_id.raw());
+            for (owner, name) in items {
+                write!(f, " (named-impl {} {})", Owner(*owner), Quoted(name))?;
+            }
+        }
+        if !self.named_derives.is_empty() {
+            f.write_str(") (named-derives")?;
+            let mut items: Vec<_> = self.named_derives.iter().collect();
+            items.sort_unstable_by_key(|(owner, _)| owner.def_id.raw());
+            for (owner, name) in items {
+                write!(f, " (named-derive {} {})", Owner(*owner), Quoted(name))?;
+            }
+        }
+        if !self.public_owners.is_empty() {
+            f.write_str(") (public-owners")?;
+            let mut items: Vec<_> = self.public_owners.iter().copied().collect();
+            items.sort_unstable_by_key(|owner| owner.def_id.raw());
+            for owner in items {
+                write!(f, " {}", Owner(owner))?;
+            }
+        }
+        if !self.owner_modules.is_empty() {
+            f.write_str(") (owner-modules")?;
+            let mut items: Vec<_> = self.owner_modules.iter().collect();
+            items.sort_unstable_by_key(|(owner, _)| owner.def_id.raw());
+            for (owner, module) in items {
+                write!(f, " (owner-module {} {module})", Owner(*owner))?;
+            }
+        }
+        if !self.module_parents.is_empty() {
+            f.write_str(") (module-parents")?;
+            let mut items: Vec<_> = self.module_parents.iter().collect();
+            items.sort_unstable_by_key(|(module, _)| **module);
+            for (module, parent) in items {
+                write!(f, " (module-parent {module} {parent})")?;
+            }
+        }
+        if !self.package_root_modules.is_empty() {
+            f.write_str(") (package-root-modules")?;
+            let mut items: Vec<_> = self.package_root_modules.iter().copied().collect();
+            items.sort_unstable();
+            for module in items {
+                write!(f, " {module}")?;
+            }
+        }
+        if !self.pattern_fn_arm_modules.is_empty() {
+            f.write_str(") (pattern-fn-arm-modules")?;
+            let mut items: Vec<_> = self.pattern_fn_arm_modules.iter().collect();
+            items.sort_unstable_by_key(|(id, _)| (id.owner.def_id.raw(), id.local_id.raw()));
+            for (id, module) in items {
+                write!(f, " (arm-module {} {module})", Id(*id))?;
+            }
+        }
         f.write_str("))")
     }
 }

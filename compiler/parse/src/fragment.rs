@@ -73,10 +73,13 @@ fn is_definition_only_node_kind(kind: NodeKind) -> bool {
             | NodeKind::UnionDef
             | NodeKind::TraitDef
             | NodeKind::ImplDef
+            | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
+            | NodeKind::NamedImplTraitDef
             | NodeKind::ExtendDef
             | NodeKind::ExtendTraitDef
             | NodeKind::DeriveDef
+            | NodeKind::NamedDeriveDef
             | NodeKind::DeriverDef
             | NodeKind::CaseDef
             | NodeKind::TypealiasDef

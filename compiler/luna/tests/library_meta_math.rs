@@ -12,7 +12,7 @@ fn compile(body: &str, width: u32) -> Result<nir::program::Package, String> {
         .collect();
     support::compile_with_source_bindings_for_target(
         &format!(
-            "mod builtin {{pub mod primitives {{ {} }} pub use primitives.*; }} use builtin.primitives.*; mod math {{ mod attrs {{ {} }} {} }} {body}",
+            "mod builtin {{pub mod primitives {{ {} }} pub use primitives.{{Any, BitVec, Continuation, Float, Integer, NoReturn, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}}; }} use builtin.primitives.*; mod math {{ mod attrs {{ {} }} {} }} {body}",
             include_str!("../../../library/builtin/primitives.fl"),
             include!("support/attrs_source.rs"),
             include_str!("../../../library/meta/numeric/scalar_math.fl")

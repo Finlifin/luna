@@ -37,7 +37,35 @@ use runtime_impl;
 use structs_impl;
 use types.equality as type_equality;
 
-pub use ast_impl.*;
+pub use ast_impl.{
+    ComptimeSourceSpanOps,
+    FlurryBlock,
+    FlurryExpr,
+    FlurryExtendedStatement,
+    FlurryIdent,
+    FlurryItem,
+    FlurryLiteral,
+    FlurryPath,
+    FlurryPattern,
+    FlurryStatement,
+    FlurryType,
+    PegNode,
+    PegTreeNode,
+    Repetition,
+    SourceSpan,
+    SourceSpanOps,
+    SyntaxNode,
+    SyntaxTree,
+    ToTokens,
+    Token,
+    TokenBuffer,
+    buffer_from_tokens,
+    concat_buffers,
+    empty_buffer,
+    into_tokens,
+    into_tokens_with_spacing,
+    token_literal,
+};
 pub use code_combinators.{
     count_exprs,
     first_expr,
@@ -56,16 +84,23 @@ pub use code_types.{
     Substitution,
 }
 pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
-pub use enum_builders.*;
+pub use enum_builders.EnumBuilder;
 pub use equality.ComptimeEq;
 pub use errors.ComptimeErrorResultOps;
 pub use formatting.debug.ComptimeDebug;
 pub use formatting.display.ComptimeDisplay;
 pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher};
-pub use integer.*;
+pub use integer.{
+    div_trunc,
+    from_usize,
+    isize_representation,
+    rem_trunc,
+    to_usize,
+    usize_representation,
+};
 pub use map.{Map, MapEntry}
-pub use newtypes.*;
-pub use object.*;
+pub use newtypes.NewtypeBuilder;
+pub use object.Object;
 pub use ops_impl.{
     ComptimeAdd,
     ComptimeAddAssign,
@@ -89,75 +124,296 @@ pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
 pub use range.ComptimeRangeBounds;
 pub use resources.ComptimeClone;
 pub use set.Set;
-pub use struct_builders.*;
-pub use structure.*;
+pub use struct_builders.StructBuilder;
+pub use structure.{
+    CallableReflection,
+    EnumEncoding,
+    EnumInfo,
+    FieldInfo,
+    RecordInfo,
+    ReflectErr,
+    StructInfo,
+    VariantInfo,
+    VariantKind,
+    declaration_span,
+    enum_bit_base_type,
+    enum_bit_masks,
+    enum_bit_offsets,
+    enum_bit_values,
+    enum_bit_width,
+    enum_group_paths,
+    enum_symbol_values,
+    enum_variant_field_names,
+    enum_variant_field_spans,
+    enum_variant_field_types,
+    enum_variant_field_values,
+    enum_variant_index,
+    enum_variant_paths,
+    enum_variant_shapes,
+    enum_variant_spans,
+    record_field_names,
+    record_field_spans,
+    record_field_types,
+    reflect_callable,
+    reflect_enum,
+    reflect_record,
+    reflect_struct,
+    struct_field_names,
+    struct_field_spans,
+    struct_field_types,
+    type_id,
+};
 pub use text.{ComptimeTextBytes, str_from_char}
 
 pub mod structs {
-    pub use structs_impl.*;
+    pub use structs_impl.{
+        FieldType,
+        StructBuilder,
+        TupleAppend,
+        comptime_construct_struct,
+        comptime_tuple_append,
+        construct_struct,
+        field_ptr,
+        field_value,
+        tuple_append,
+    };
 }
 
 pub mod enums {
-    pub use enums_impl.*;
+    pub use enums_impl.{
+        EnumBuilder,
+        VariantFieldType,
+        comptime_construct_enum,
+        comptime_enum_variant_field_values,
+        comptime_enum_variant_index,
+        construct_enum,
+        enum_variant_field_ptr,
+        enum_variant_index,
+        to_usize,
+    };
 }
 
 pub mod reflection {
-    pub use structure.*;
+    pub use structure.{
+        CallableReflection,
+        EnumEncoding,
+        EnumInfo,
+        FieldInfo,
+        RecordInfo,
+        ReflectErr,
+        StructInfo,
+        VariantInfo,
+        VariantKind,
+        declaration_span,
+        enum_bit_base_type,
+        enum_bit_masks,
+        enum_bit_offsets,
+        enum_bit_values,
+        enum_bit_width,
+        enum_group_paths,
+        enum_symbol_values,
+        enum_variant_field_names,
+        enum_variant_field_spans,
+        enum_variant_field_types,
+        enum_variant_field_values,
+        enum_variant_index,
+        enum_variant_paths,
+        enum_variant_shapes,
+        enum_variant_spans,
+        record_field_names,
+        record_field_spans,
+        record_field_types,
+        reflect_callable,
+        reflect_enum,
+        reflect_record,
+        reflect_struct,
+        struct_field_names,
+        struct_field_spans,
+        struct_field_types,
+        type_id,
+    };
 }
 
 pub mod ops {
-    pub use ops_impl.*;
+    pub use ops_impl.{
+        ComptimeAdd,
+        ComptimeAddAssign,
+        ComptimeConcat,
+        ComptimeDiv,
+        ComptimeDivAssign,
+        ComptimeImplies,
+        ComptimeIndex,
+        ComptimeMul,
+        ComptimeMulAssign,
+        ComptimeNeg,
+        ComptimeNot,
+        ComptimeRem,
+        ComptimeRemAssign,
+        ComptimeSub,
+        ComptimeSubAssign,
+    };
 }
 
 pub mod ast {
-    pub use ast_impl.*;
+    pub use ast_impl.{
+        ComptimeSourceSpanOps,
+        FlurryBlock,
+        FlurryExpr,
+        FlurryExtendedStatement,
+        FlurryIdent,
+        FlurryItem,
+        FlurryLiteral,
+        FlurryPath,
+        FlurryPattern,
+        FlurryStatement,
+        FlurryType,
+        PegNode,
+        PegTreeNode,
+        Repetition,
+        SourceSpan,
+        SourceSpanOps,
+        SyntaxNode,
+        SyntaxTree,
+        ToTokens,
+        Token,
+        TokenBuffer,
+        buffer_from_tokens,
+        concat_buffers,
+        empty_buffer,
+        into_tokens,
+        into_tokens_with_spacing,
+        token_literal,
+    };
 }
 
 pub mod macros {
-    pub use macros_impl.*;
+    pub use macros_impl.{
+        Repetition,
+        ToTokens,
+        Token,
+        TokenBuffer,
+        ast,
+        macro3,
+        macro4,
+        peg,
+    };
 }
 
 pub mod deriving {
     pub mod clone {
-        pub use ..deriving_impl.clone.*;
+        pub use ..deriving_impl.clone.by_fields;
     }
     pub mod debug {
-        pub use ..deriving_impl.debug.*;
+        pub use ..formatting.debug.deriving.by_fields;
     }
     pub mod defaults {
-        pub use ..deriving_impl.defaults.*;
+        pub use ..deriving_impl.defaults.by_fields;
     }
     pub mod display {
-        pub use ..deriving_impl.display.*;
+        pub use ..formatting.display.deriving.by_fields;
     }
     pub mod eq {
-        pub use ..deriving_impl.eq.*;
+        pub use ..deriving_impl.eq.by_fields;
     }
     pub mod hash {
-        pub use ..deriving_impl.hash.*;
+        pub use ..deriving_impl.hash.by_fields;
     }
     pub mod ord {
-        pub use ..deriving_impl.ord.*;
+        pub use ..deriving_impl.ord.by_fields;
     }
     pub mod to_tokens {
-        pub use ..deriving_impl.to_tokens.*;
+        pub use ..deriving_impl.to_tokens.by_fields;
     }
 }
 
 pub mod diagnostics {
-    pub use diagnostics_impl.*;
+    pub use diagnostics_impl.{
+        Diagnostic,
+        DiagnosticBuilder,
+        DiagnosticLevel,
+        LabelStyle,
+        SpanLabel,
+        Suggestion,
+    };
 }
 
 pub mod compilation {
-    pub use compilation_impl.*;
+    pub use compilation_impl.{
+        CompileErr,
+        IIR,
+        SourceLocationInfo,
+        TargetCfg,
+        cfg,
+        emit_at,
+        emit_diagnostic,
+        err,
+        err_at,
+        note,
+        note_at,
+        warn,
+        warn_at,
+    };
 }
 
 pub mod runtime {
-    pub use runtime_impl.*;
+    pub use runtime_impl.{
+        HostCapability,
+        HostInvokeErr,
+        HostOutput,
+        bounded_stack_bytes,
+    };
 }
 
 pub mod math {
-    pub use scalar_math.*;
+    pub use scalar_math.{
+        abs,
+        bit_and,
+        bit_or,
+        bit_reverse,
+        bit_xor,
+        byte_swap,
+        ceil,
+        copysign,
+        cos,
+        count_ones,
+        exp,
+        exp2,
+        floor,
+        fma,
+        funnel_shift_left,
+        funnel_shift_right,
+        isfinite,
+        isinf,
+        isnan,
+        isnormal,
+        issubnormal,
+        ldexp,
+        leading_zeros,
+        log,
+        log10,
+        log2,
+        max,
+        maximum,
+        maximumnum,
+        min,
+        minimum,
+        minimumnum,
+        pow,
+        powi,
+        rotate_left,
+        rotate_right,
+        round,
+        roundeven,
+        saturating_add,
+        saturating_sub,
+        signbit,
+        sin,
+        sqrt,
+        target,
+        trailing_zeros,
+        trunc,
+        wrapping_abs,
+    };
 }
 
 pub mod patterns {
@@ -212,7 +468,16 @@ pub mod convert {
 pub mod fmt {
     pub use formatting.debug.ComptimeDebug;
     pub use formatting.display.ComptimeDisplay;
-    pub use formatting.helpers.*;
+    pub use formatting.helpers.{
+        compute_comptime_pad_counts,
+        count_comptime_str_chars,
+        format_integer_comptime,
+        format_signed_comptime,
+        format_unsigned_comptime,
+        pad_comptime_str,
+        repeat_comptime_char,
+        truncate_comptime_str,
+    };
 }
 
 pub mod prelude {

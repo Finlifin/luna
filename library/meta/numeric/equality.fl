@@ -1,8 +1,20 @@
 use builtin.{
+    Bound,
     Integer,
+    Range,
+    RangeFrom,
+    RangeFull,
+    RangeInclusive,
+    RangeTo,
+    RangeToInclusive,
     Symbol,
+    TotalFloat,
+    bf16,
     bool,
     char,
+    f16,
+    f32,
+    f64,
     i128,
     i16,
     i32,
@@ -17,6 +29,7 @@ use builtin.{
     u8,
     usize,
 }
+use numeric.ordering.ComptimeTotalOrd;
 
 {-
     Comptime equality has its own protocol identity. Ordinary method discovery
@@ -130,5 +143,75 @@ comptime impl ComptimeEq for str {
 comptime impl ComptimeEq for Integer {
     comptime fn eq(self, other: Self) -> bool {
         self == other
+    }
+}
+
+comptime impl ComptimeEq for TotalFloat<F>
+where
+    F: builtin.Type,
+    requires F :- ComptimeTotalOrd,
+    requires F == f16 or F == bf16 or F == f32 or F == f64,
+{
+    pure comptime fn eq(self, other: Self) -> bool {
+        self.comptime_into_inner().as(ComptimeTotalOrd).total_cmp(other.comptime_into_inner()) matches .equal
+    }
+}
+
+comptime impl ComptimeEq for Bound<T> where T :- ComptimeEq {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            .included(a) =>
+                other match {
+                    .included(b) => a.as(ComptimeEq).eq(b),
+                    _ => false,
+                },
+            .excluded(a) =>
+                other match {
+                    .excluded(b) => a.as(ComptimeEq).eq(b),
+                    _ => false,
+                },
+            .unbounded => other matches .unbounded,
+        }
+    }
+}
+
+comptime impl ComptimeEq for RangeFull {
+    comptime fn eq(self, other: Self) -> bool {
+        true
+    }
+}
+
+comptime impl ComptimeEq for RangeFrom<T> where T :- ComptimeEq {
+    comptime fn eq(self, other: Self) -> bool {
+        self.start.as(ComptimeEq).eq(other.start)
+    }
+}
+
+comptime impl ComptimeEq for RangeTo<T> where T :- ComptimeEq {
+    comptime fn eq(self, other: Self) -> bool {
+        self.end.as(ComptimeEq).eq(other.end)
+    }
+}
+
+comptime impl ComptimeEq for RangeToInclusive<T> where T :- ComptimeEq {
+    comptime fn eq(self, other: Self) -> bool {
+        self.end.as(ComptimeEq).eq(other.end)
+    }
+}
+
+comptime impl ComptimeEq for Range<T> where T :- ComptimeEq {
+    comptime fn eq(self, other: Self) -> bool {
+        self.start.as(ComptimeEq).eq(other.start) and self.end.as(ComptimeEq).eq(other.end)
+    }
+}
+
+comptime impl ComptimeEq for RangeInclusive<T> where T :- ComptimeEq {
+    comptime fn eq(self, other: Self) -> bool {
+        let (a_start, a_end, a_exhausted) = self.deconstruct();
+        let (b_start, b_end, b_exhausted) = other.deconstruct();
+        if a_exhausted != b_exhausted {
+            return false;
+        }
+        a_start.as(ComptimeEq).eq(b_start) and a_end.as(ComptimeEq).eq(b_end)
     }
 }

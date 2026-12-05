@@ -72,6 +72,10 @@ impl Checker<'_, '_> {
         request: SourceBody,
         span: Span,
     ) -> Result<n::Function, Error> {
+        let _arena_scope = query::WorkArenaScope::enter(format!(
+            "elab:fn-body:{}",
+            declaration(self.package, &self.package_identities, owner)
+        ));
         let required = matches!(request, SourceBody::Required) && self.in_required_comptime;
         let track_package_body = !matches!(request, SourceBody::Required);
         if track_package_body {

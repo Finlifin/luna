@@ -91,14 +91,14 @@ fn glob_shadowing_is_independent_of_import_order() {
 }
 
 #[test]
-fn transitive_globs_wait_for_later_module_imports() {
+fn local_globs_wait_for_later_explicit_reexports() {
     for imports in [
         "use bridge.*; use math as alias;",
         "use math as alias; use bridge.*;",
     ] {
         check(
             &format!(
-                "mod math {{}} mod inner {{{imports} use source.math as expected;}} mod bridge {{pub use source.*;}} mod source {{pub mod math {{}}}}"
+                "mod math {{}} mod inner {{{imports} use source.math as expected;}} mod bridge {{pub use source.math;}} mod source {{pub mod math {{}}}}"
             ),
             true,
             Some(("inner", "alias", "expected")),

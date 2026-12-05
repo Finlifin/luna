@@ -478,12 +478,14 @@ impl Checker<'_, '_> {
         // implementation; keep this index private until all checks succeed.
         let mut headers = Vec::new();
         let mut relationships = BTreeMap::new();
+        let mut named_implementations: BTreeMap<DeclarationId, NamedImplInfo> = BTreeMap::new();
         let saved_associated_initializers = self.associated_initializers.clone();
         let outcome = (|| -> Result<
             (
                 crate::implementation::Index,
                 crate::implementation::InherentIndex,
                 Vec<n::Implementation>,
+                BTreeMap<DeclarationId, NamedImplInfo>,
             ),
             Error,
         > {
@@ -667,8 +669,29 @@ impl Checker<'_, '_> {
                     _ => hir::ImplementationPhase::Runtime,
                 };
                 let own = head.declaration;
-                let relationship =
+                let named_impl_name = self.package.impl_name(owner).map(|s| s.as_str().to_string());
+                if let Some(impl_name) = named_impl_name {
+                    // Named `impl:name` / `derive:name`: package-level orphan
+                    // rule only (module restriction relaxed); excluded from
+                    // global `ImplSlot` / `BlanketList` and global coherence.
                     index
+                        .insert_named_phase(impl_name, head, phase, Budget::default())
+                        .map_err(|e| {
+                            error(
+                                item.span,
+                                format!(
+                                    "named implementation admission failed: {}",
+                                    self.fmt_impl_error(&e)
+                                ),
+                            )
+                            .with_code(codes::TRAIT_BOUND_UNSATISFIED)
+                        })?;
+                } else {
+                    // Anonymous `impl Trait for T` / `derive Trait for T`:
+                    // module-subtree orphan rule (non-package-root submodules only),
+                    // preserving Wave 0 built-in package exemption on builtin types.
+                    let is_builtin_subject = index.is_builtin_subject_term(&subject);
+                    let relationship = index
                         .insert_phase(head, phase, Budget::default())
                         .map_err(|e| {
                             error(
@@ -680,7 +703,17 @@ impl Checker<'_, '_> {
                             )
                             .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                         })?;
-                relationships.insert(own, relationship);
+                    self.check_anonymous_trait_impl_module_locality(
+                        owner,
+                        own,
+                        interface,
+                        &subject,
+                        &interface_arguments,
+                        is_builtin_subject,
+                        item.span,
+                    )?;
+                    relationships.insert(own, relationship);
+                }
             } else {
                 if matches!(subject, Term::NormalForm { .. }) {
                     let normal_forms = self.normal_form_metadata();
@@ -690,11 +723,9 @@ impl Checker<'_, '_> {
                     inherent_index.set_normal_form_metadata(normal_forms);
                     inherent_index.set_normal_form_results(normal_form_results);
                 }
+                let own = declaration(self.package, &self.package_identities, owner);
                 inherent_index
-                    .check_ownership(
-                        &subject,
-                        declaration(self.package, &self.package_identities, owner).package,
-                    )
+                    .check_ownership(&subject, own.package)
                     .map_err(|e| {
                         error(
                             item.span,
@@ -705,6 +736,43 @@ impl Checker<'_, '_> {
                         )
                         .with_code(codes::TRAIT_BOUND_UNSATISFIED)
                     })?;
+                if let Some(impl_name) = self.package.impl_name(owner).map(|s| s.as_str().to_string())
+                {
+                    let head = crate::implementation::ImplementationHead {
+                        parameter_types: self
+                            .trait_parameter_types
+                            .get(&owner)
+                            .cloned()
+                            .unwrap_or_default(),
+                        declaration: own,
+                        interface: None,
+                        subject: subject.clone(),
+                        type_parameters: parameters.clone(),
+                        interface_arguments: vec![],
+                        requirements: requirements.clone(),
+                    };
+                    index
+                        .insert_named(impl_name, head, Budget::default())
+                        .map_err(|e| {
+                            error(
+                                item.span,
+                                format!(
+                                    "named inherent implementation admission failed: {}",
+                                    self.fmt_impl_error(&e)
+                                ),
+                            )
+                            .with_code(codes::TRAIT_BOUND_UNSATISFIED)
+                        })?;
+                } else if matches!(item.kind, ItemKind::Impl(_)) {
+                    let is_builtin_subject = inherent_index.is_builtin_subject_term(&subject);
+                    self.check_anonymous_inherent_impl_module_locality(
+                        owner,
+                        own,
+                        &subject,
+                        is_builtin_subject,
+                        item.span,
+                    )?;
+                }
             }
             headers.push((
                 owner,
@@ -1226,7 +1294,8 @@ impl Checker<'_, '_> {
             } else {
                 methods.extend(supplied.values().map(|m| (m.name.clone(), m.declaration)));
             }
-            if interface.is_none() {
+            let is_named_impl = self.package.impl_name(owner).is_some();
+            if interface.is_none() && !is_named_impl {
                 inherent_index
                     .insert(
                         crate::implementation::InherentHead {
@@ -1395,22 +1464,48 @@ impl Checker<'_, '_> {
                     "unknown associated value in implementation",
                 ));
             }
+            let impl_decl = declaration(self.package, &self.package_identities, owner);
+            let parameter_types: Vec<Term> = parameters
+                .iter()
+                .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
+                .collect();
+            let capabilities = self.capabilities[&owner].clone();
+            if let Some(impl_name) = self.package.impl_name(owner) {
+                let hir_phase = match &item.kind {
+                    ItemKind::Impl(def) => def.phase,
+                    _ => hir::ImplementationPhase::Runtime,
+                };
+                named_implementations.insert(
+                    impl_decl,
+                    NamedImplInfo {
+                        name: impl_name.as_str().to_string(),
+                        owner,
+                        declaration: impl_decl,
+                        interface,
+                        interface_arguments: interface_arguments.clone(),
+                        subject: subject.clone(),
+                        type_parameters: parameters.clone(),
+                        parameter_types: parameter_types.clone(),
+                        requirements: requirements.clone(),
+                        capabilities: capabilities.clone(),
+                        phase: hir_phase,
+                        methods: methods.clone(),
+                    },
+                );
+            }
             implementations.push(n::Implementation {
                 phases: n::ImplementationPhases {
                     runtime: phase == n::TraitPhase::Runtime,
                     comptime: phase == n::TraitPhase::Comptime,
                 },
                 associated_initializers: vec![],
-                parameter_types: parameters
-                    .iter()
-                    .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
-                    .collect(),
+                parameter_types,
                 associated,
                 interface_arguments: interface_arguments.clone(),
-                capabilities: self.capabilities[&owner].clone(),
+                capabilities,
                 type_parameters: parameters,
                 requirements,
-                declaration: declaration(self.package, &self.package_identities, owner),
+                declaration: impl_decl,
                 subject,
                 interface,
                 methods,
@@ -1837,12 +1932,13 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        Ok((index, inherent_index, implementations))
+        Ok((index, inherent_index, implementations, named_implementations))
         })();
         match outcome {
-            Ok((index, inherent_index, implementations)) => {
+            Ok((index, inherent_index, implementations, named_implementations)) => {
                 self.implementation_index = index;
                 self.inherent_index = inherent_index;
+                self.named_implementations = named_implementations;
                 let previously_published = self.published_local_implementations.clone();
                 if !previously_published.is_empty() {
                     self.checked_implementations = implementations;
@@ -1985,6 +2081,342 @@ impl Checker<'_, '_> {
         )
     }
 
+    /// Enforce module-subtree locality for anonymous inherent implementations:
+    /// `impl T` must live in `T`'s declaring module or a non-package-root submodule
+    /// (preserving the Wave 0 exemption for built-in packages on compiler builtin types).
+    fn check_anonymous_inherent_impl_module_locality(
+        &self,
+        impl_owner: OwnerId,
+        impl_decl: DeclarationId,
+        subject: &Term,
+        is_builtin_subject: bool,
+        span: Span,
+    ) -> Result<(), Error> {
+        let impl_mod = self.package.owner_module(impl_owner);
+        if impl_mod == 0 {
+            return Ok(());
+        }
+        if self
+            .protocols
+            .builtin_implementation_packages
+            .contains(&impl_decl.package)
+            && is_builtin_subject
+        {
+            return Ok(());
+        }
+        let type_decl = match subject {
+            Term::Nominal { declaration, .. } => Some(*declaration),
+            Term::NormalForm {
+                head,
+                sort: Sort::Type,
+                ..
+            } => Some(*head),
+            _ => None,
+        };
+        if let Some(type_decl) = type_decl
+            && type_decl.package == impl_decl.package
+            && let Some(type_owner) = self.source_declarations.owner(type_decl)
+        {
+            let type_mod = self.package.owner_module(type_owner);
+            if type_mod != 0
+                && !self
+                    .package
+                    .is_in_non_root_module_subtree(impl_mod, type_mod)
+            {
+                return Err(error(
+                    span,
+                    "orphan inherent implementation: anonymous inherent `impl` must be defined in the type's declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
+                )
+                .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce module-subtree locality for anonymous trait implementations and
+    /// anonymous expanded derives:
+    /// - Blanket anonymous impls (`impl Trait for T where ...`) are locked to
+    ///   `Trait`'s declaring module or its non-package-root submodules.
+    /// - Concrete anonymous impls (`impl Trait for Type`) must live in `Type`'s
+    ///   or `Trait`'s declaring module or a non-package-root submodule.
+    /// - Package roots (`lib.fl` / `main.fl`) never diffuse downward.
+    /// - Preserves the Wave 0 built-in package exemption on compiler builtin types.
+    #[allow(clippy::too_many_arguments)]
+    fn check_anonymous_trait_impl_module_locality(
+        &self,
+        impl_owner: OwnerId,
+        impl_decl: DeclarationId,
+        trait_id: DeclarationId,
+        subject: &Term,
+        interface_arguments: &[Term],
+        is_builtin_subject: bool,
+        span: Span,
+    ) -> Result<(), Error> {
+        let impl_mod = self.package.owner_module(impl_owner);
+        if impl_mod == 0 {
+            return Ok(());
+        }
+        if self
+            .protocols
+            .builtin_implementation_packages
+            .contains(&impl_decl.package)
+            && is_builtin_subject
+        {
+            return Ok(());
+        }
+        let in_decl_subtree = |target_decl: DeclarationId| -> bool {
+            if target_decl.package != impl_decl.package {
+                return false;
+            }
+            let Some(target_owner) = self.source_declarations.owner(target_decl) else {
+                return false;
+            };
+            let target_mod = self.package.owner_module(target_owner);
+            target_mod == 0
+                || self
+                    .package
+                    .is_in_non_root_module_subtree(impl_mod, target_mod)
+        };
+        let local_subject =
+            crate::implementation::local_subject_identity(subject, impl_decl.package);
+        let is_blanket = matches!(
+            subject,
+            Term::Rigid { .. } | Term::Bound { .. } | Term::Hole { .. }
+        ) || (nir::type_head(subject).is_blanket() && local_subject.is_none());
+
+        if is_blanket {
+            if in_decl_subtree(trait_id) {
+                return Ok(());
+            }
+            return Err(error(
+                span,
+                "orphan blanket implementation: anonymous blanket `impl` must be defined in the trait's declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
+            )
+            .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+        }
+
+        if in_decl_subtree(trait_id) {
+            return Ok(());
+        }
+        if let Some(local_subject) = local_subject
+            && in_decl_subtree(local_subject)
+        {
+            return Ok(());
+        }
+        for arg in interface_arguments {
+            if let Some(local_arg) =
+                crate::implementation::local_subject_identity(arg, impl_decl.package)
+                && in_decl_subtree(local_arg)
+            {
+                return Ok(());
+            }
+        }
+        Err(error(
+            span,
+            "orphan implementation: anonymous `impl Trait for Type` must be defined in `Type`'s or `Trait`'s declaring module or a non-package-root submodule (package root modules do not diffuse downward; use `impl:name` for package-wide named implementations)",
+        )
+        .with_code(codes::TRAIT_BOUND_UNSATISFIED))
+    }
+
+    /// Verify that a standalone `expr.as(named_impl)` view applies to `subject`.
+    pub(super) fn verify_named_impl_view(
+        &mut self,
+        subject: &Term,
+        named_decl: DeclarationId,
+        span: Span,
+    ) -> Result<Vec<Term>, Error> {
+        let info = self
+            .named_implementations
+            .get(&named_decl)
+            .cloned()
+            .ok_or_else(|| {
+                error(span, "unknown named implementation view").with_code(codes::METHOD_RESOLUTION)
+            })?;
+        self.implementation_index.sync_nominal_layouts(
+            self.structs.values(),
+            self.enums.values(),
+            self.newtypes.values(),
+        );
+        let assessment = self
+            .implementation_index
+            .match_named_subject(named_decl, subject, &self.context, Budget::default())
+            .map_err(|e| {
+                error(
+                    span,
+                    format!(
+                        "named implementation `{}` matching failed: {}",
+                        info.name,
+                        self.fmt_impl_error(&e)
+                    ),
+                )
+                .with_code(codes::METHOD_RESOLUTION)
+            })?;
+        let Some(crate::implementation::TypeAssessment::Applicable(evidence)) = assessment else {
+            let subj = self.fmt_term(subject);
+            return Err(error(
+                span,
+                format!(
+                    "named implementation `{}` does not apply to `{subj}`",
+                    info.name
+                ),
+            )
+            .with_code(codes::METHOD_RESOLUTION));
+        };
+        if !info.capabilities.is_empty() {
+            let assumptions = self.capability_assumptions();
+            let world = crate::capabilities::World {
+                index: &self.implementation_index,
+                implementations: &self.checked_implementations,
+                traits: &self.checked_traits,
+                assumptions: &assumptions,
+                context: &self.context,
+            };
+            let binders = nir::declaration_parameters(&info.type_parameters, &info.parameter_types)
+                .map_err(|e| error(span, e.to_string()))?;
+            for req in &info.capabilities {
+                let instantiated = n::TraitRequirement {
+                    subject: req
+                        .subject
+                        .instantiate_parameters(&binders, &evidence.type_arguments)
+                        .map_err(|e| error(span, e.to_string()))?,
+                    interface: req.interface,
+                    interface_arguments: req
+                        .interface_arguments
+                        .iter()
+                        .map(|arg| {
+                            arg.instantiate_parameters(&binders, &evidence.type_arguments)
+                                .map_err(|e| error(span, e.to_string()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let decision = world
+                    .decide_trait(
+                        &crate::ptc::TraitQuery::from(&instantiated),
+                        Budget::default(),
+                    )
+                    .map_err(|msg| error(span, msg))?;
+                if decision.truth() != crate::capabilities::TraitTruth::Established {
+                    return Err(error(
+                        span,
+                        format!(
+                            "named implementation `{}` has unsatisfied capability requirement",
+                            info.name
+                        ),
+                    )
+                    .with_code(codes::TRAIT_BOUND_UNSATISFIED));
+                }
+            }
+        }
+        Ok(evidence.type_arguments)
+    }
+
+    /// Resolve a method directly from an explicitly selected named implementation
+    /// (`expr.as(named_impl).method(...)` or `Type.as(named_impl).method(...)`).
+    ///
+    /// Returns `Ok(None)` only when `allow_miss` is true and the subject does not
+    /// match at the current deref level (allowing pointer auto-deref to retry).
+    pub(super) fn selected_named_impl_method(
+        &mut self,
+        named_decl: DeclarationId,
+        subject: Term,
+        name: &str,
+        allow_miss: bool,
+        span: Span,
+    ) -> Result<Option<n::Expr>, Error> {
+        let info = self
+            .named_implementations
+            .get(&named_decl)
+            .cloned()
+            .ok_or_else(|| {
+                error(span, "unknown named implementation view").with_code(codes::METHOD_RESOLUTION)
+            })?;
+        let type_args = match self.verify_named_impl_view(&subject, named_decl, span) {
+            Ok(args) => args,
+            Err(_) if allow_miss => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let body = info
+            .methods
+            .iter()
+            .find(|(method_name, _)| method_name == name)
+            .map(|(_, body)| *body)
+            .ok_or_else(|| {
+                error(
+                    span,
+                    format!(
+                        "method `{name}` is not defined on named implementation `{}`",
+                        info.name
+                    ),
+                )
+                .with_code(codes::METHOD_RESOLUTION)
+            })?;
+        if info.phase == hir::ImplementationPhase::Comptime && !self.comptime_member_context() {
+            return Err(error(
+                span,
+                format!(
+                    "comptime named implementation `{}` requires comptime context",
+                    info.name
+                ),
+            ));
+        }
+        if self.source_declarations.owner(body).is_none()
+            && let Some(published) = self.generated_functions.declaration(body).cloned()
+        {
+            let ty = if published.type_parameters.is_empty() {
+                published.signature
+            } else {
+                self.instantiate_input_types(
+                    &published.signature,
+                    &published.type_parameters,
+                    &type_args,
+                    span,
+                )?
+            };
+            let kind = if type_args.is_empty() && published.requirements.is_empty() {
+                K::Function(body)
+            } else {
+                K::FunctionInstance {
+                    declaration: body,
+                    arguments: type_args,
+                }
+            };
+            return Ok(Some(n::Expr {
+                ty,
+                source: source(span),
+                kind,
+            }));
+        }
+        let body_owner = self.source_declarations.owner(body).ok_or_else(|| {
+            error(
+                span,
+                format!(
+                    "missing body declaration for method `{name}` in named implementation `{}`",
+                    info.name
+                ),
+            )
+        })?;
+        let arguments = if self.type_parameters[&body_owner].is_empty() {
+            Vec::new()
+        } else if self.self_containers.contains_key(&body_owner) {
+            type_args
+        } else if info.interface.is_some() {
+            let binders = nir::declaration_parameters(&info.type_parameters, &info.parameter_types)
+                .map_err(|e| error(span, e.to_string()))?;
+            let inst_iface_args: Vec<Term> = info
+                .interface_arguments
+                .iter()
+                .map(|arg| {
+                    arg.instantiate_parameters(&binders, &type_args)
+                        .map_err(|e| error(span, e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            std::iter::once(subject).chain(inst_iface_args).collect()
+        } else {
+            type_args
+        };
+        self.inherent_method_value(body_owner, arguments, false, span)
+    }
+
     pub(super) fn static_method(
         &mut self,
         value: &Expr<'_>,
@@ -2022,6 +2454,15 @@ impl Checker<'_, '_> {
         } else {
             return Ok(None);
         };
+        if let Some(target) = interface_expr
+            && let Some((_, named_decl)) = self.named_impl_view_target(target)
+        {
+            let subject = self.method_subject_view(&subject, span)?;
+            let selected =
+                self.selected_named_impl_method(named_decl, subject, name, false, span)?;
+            self.check_selected_method_access(selected.as_ref(), projection, span)?;
+            return Ok(selected);
+        }
         let interface = interface_expr
             .map(|expr| self.interface_expr_for(expr, &subject))
             .transpose()?;
@@ -3031,14 +3472,23 @@ impl Checker<'_, '_> {
         {
             return Ok(None);
         }
-        let (base, interface) = match view.kind {
+        let (base, interface, named_impl_target) = match view.kind {
+            // Explicit `.as(my_named_impl)` view selects a named `impl:name` / `derive:name`.
+            H::Cast(base, target)
+                if !self.is_static_method_subject(base)
+                    && !cast_type_subject
+                    && self.named_impl_view_target(target).is_some() =>
+            {
+                let (_, named_decl) = self.named_impl_view_target(target).unwrap();
+                (base, None, Some(named_decl))
+            }
             // A conversion to a Type produces the receiver; only a trait
             // target selects a method interface on the original receiver.
-            H::Cast(_, target) if !self.is_trait_view_target(target) => (view, None),
+            H::Cast(_, target) if !self.is_trait_view_target(target) => (view, None, None),
             H::Cast(base, interface)
                 if !self.is_static_method_subject(base) && !cast_type_subject =>
             {
-                (base, Some(interface))
+                (base, Some(interface), None)
             }
             _ if self
                 .package
@@ -3056,12 +3506,13 @@ impl Checker<'_, '_> {
                 || !self.receiver_type_views(view).is_empty()
                 || self.checked_implementations.iter().any(|i| {
                     i.interface.is_none()
+                        && !self.named_implementations.contains_key(&i.declaration)
                         && i.methods
                             .iter()
                             .any(|(method, _)| method == name.name.as_str())
                 }) =>
             {
-                (view, None)
+                (view, None, None)
             }
             _ => return Ok(None),
         };
@@ -3084,6 +3535,7 @@ impl Checker<'_, '_> {
         // callee is a stored field. Explicit interfaces keep their priority.
         if let splicing::Operand::Source(receiver) = &operand
             && interface.is_none()
+            && named_impl_target.is_none()
             && domain_method.is_none()
         {
             let subject = self.method_subject_view(&receiver.ty, base.span)?;
@@ -3103,7 +3555,7 @@ impl Checker<'_, '_> {
         // Layer 1: Type-annotation `.as(View)` chain evaluated in reverse order
         // (`D, C, B` for `A.as(B).as(C).as(D)`), with no automatic `*`, `Deref`,
         // `.ref`, or `Reference` fallback.
-        if interface.is_none() {
+        if interface.is_none() && named_impl_target.is_none() {
             let view_candidates = self.receiver_type_views(base);
             for view_ty in view_candidates {
                 let candidate_interface =
@@ -3196,6 +3648,27 @@ impl Checker<'_, '_> {
         let method = loop {
             if let Some(method) = domain_method.take() {
                 break method;
+            }
+            if let Some(named_decl) = named_impl_target {
+                let can_deref = matches!(subject, Term::Pointer(_));
+                if let Some(method) = self.selected_named_impl_method(
+                    named_decl,
+                    subject.clone(),
+                    name.name.as_str(),
+                    can_deref,
+                    expr.span,
+                )? {
+                    break method;
+                }
+                if let Term::Pointer(inner) = subject {
+                    let next = self.method_subject_view(&inner, base.span)?;
+                    self.check_deref_cycle(&mut visited_subjects, &next, depth, expr.span)?;
+                    depth += 1;
+                    deref_steps.push(receiver_adaptation::Layer2Step::BuiltinPtr(next.clone()));
+                    subject = next;
+                    continue;
+                }
+                return Ok(None);
             }
             let candidate_interface = match &interface {
                 Some(interface) if subject == receiver.ty => Some(interface.clone()),

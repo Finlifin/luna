@@ -101,6 +101,9 @@ impl Checker<'_, '_> {
             return self.build_target(expr, owner);
         }
         let origin = self.build_context_origin(expr)?;
+        self.tracked_build_keys.insert("build.mode".into());
+        self.tracked_build_keys
+            .insert(format!("build.mode:{origin}"));
         let mode = self
             .protocols
             .build_modes
@@ -178,6 +181,13 @@ impl Checker<'_, '_> {
 
     fn build_target(&mut self, expr: &Expr<'_>, owner: OwnerId) -> Result<n::Expr, Error> {
         let origin = self.build_context_origin(expr)?;
+        self.tracked_build_keys.insert("build.target".into());
+        self.tracked_build_keys
+            .insert(format!("build.target:{origin}"));
+        self.tracked_build_keys.insert("build.target.arch".into());
+        self.tracked_build_keys.insert("build.target.os".into());
+        self.tracked_build_keys
+            .insert("build.target.pointer_bits".into());
         let target = self
             .protocols
             .build_targets
@@ -189,6 +199,10 @@ impl Checker<'_, '_> {
                     format!("build target is unavailable for source package {}", origin),
                 )
             })?;
+        for feature_name in target.features.keys() {
+            self.tracked_build_keys
+                .insert(format!("build.target.features.{feature_name}"));
+        }
         if target.arch.is_empty() || target.os.is_empty() || target.features.contains_key("") {
             return Err(error(
                 expr.span,
@@ -310,6 +324,9 @@ impl Checker<'_, '_> {
         owner: OwnerId,
     ) -> Result<n::Expr, Error> {
         let origin = self.build_context_origin(expr)?;
+        self.tracked_build_keys.insert("build.metadata".into());
+        self.tracked_build_keys
+            .insert(format!("build.metadata:{origin}"));
         let metadata = self
             .protocols
             .build_metadata
@@ -319,6 +336,16 @@ impl Checker<'_, '_> {
             .aliases
             .get(&origin)
             .ok_or_else(|| error(expr.span, "package metadata source owner is unavailable"))?;
+        for (alias, provider) in aliases {
+            self.tracked_build_keys
+                .insert(format!("build.metadata.{alias}"));
+            if let Some(fields) = metadata.inputs.get(provider) {
+                for name in fields.keys() {
+                    self.tracked_build_keys
+                        .insert(format!("build.metadata.{alias}.{name}"));
+                }
+            }
+        }
         let Some(ItemKind::Const(annotation, _)) = self.package.item(owner).map(|item| &item.kind)
         else {
             unreachable!()

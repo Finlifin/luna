@@ -363,6 +363,18 @@ pub fn prune_package(package: &Package, closure: &Closure) -> Package {
                 .map(|(id, v)| (*id, v.clone()))
                 .collect(),
         },
+        named_implementations: package
+            .named_implementations
+            .iter()
+            .filter(|(id, _)| keep_impls.contains(id))
+            .map(|(id, name)| (*id, name.clone()))
+            .collect(),
+        impl_slot_keys: package
+            .impl_slot_keys
+            .iter()
+            .filter(|(id, _)| keep_impls.contains(id))
+            .map(|(id, key)| (*id, *key))
+            .collect(),
     }
 }
 

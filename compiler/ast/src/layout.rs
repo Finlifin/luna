@@ -39,10 +39,12 @@ impl NodeType {
             | TripleWithMultiChildren
             | TraitDefChildren
             | ImplTraitDefChildren
+            | NamedImplDefChildren
             | ExtendTraitDefChildren => 4,
             FunctionDefChildren
             | NormalFormHeadDefChildren
             | AlgebraicEffectChildren
+            | NamedImplTraitDefChildren
             | AssocDeclChildren => 5,
         }
     }
@@ -140,8 +142,9 @@ impl NodeType {
             DoubleWithMultiChildren
             | TraitDefChildren
             | ImplTraitDefChildren
+            | NamedImplDefChildren
             | ExtendTraitDefChildren => &[2],
-            TripleWithMultiChildren => &[3],
+            TripleWithMultiChildren | NamedImplTraitDefChildren => &[3],
             FunctionDefChildren | NormalFormHeadDefChildren | AlgebraicEffectChildren => &[1, 3],
             AssocDeclChildren => &[1, 4],
             _ => &[],

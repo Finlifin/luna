@@ -40,6 +40,14 @@ const PARSED_PKG_CODEC_VERSION: u32 = 1;
 
 const VERIFIED_UPSTREAM_CODEC_VERSION: u32 = 1;
 
+const STAGE4_AST_CACHE_CODEC_VERSION: u32 = 1;
+
+const RESOLVED_EXPORT_SNAPSHOT_CODEC_VERSION: u32 = 1;
+
+const STAGE4_KEY_DOMAIN_V1: &[u8] = b"flurry-stage4-ast-cache-v1";
+
+const RESOLVED_EXPORT_KEY_DOMAIN_V1: &[u8] = b"flurry-resolved-export-snapshot-v1";
+
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -1679,6 +1687,8 @@ pub enum ArtifactKind {
     ElaboratedBase = 2,
     ParsedPackage = 3,
     VerifiedUpstream = 4,
+    Stage4AstCache = 5,
+    ResolvedExportSnapshot = 6,
 }
 
 impl ArtifactKind {
@@ -1688,6 +1698,8 @@ impl ArtifactKind {
             2 => Some(Self::ElaboratedBase),
             3 => Some(Self::ParsedPackage),
             4 => Some(Self::VerifiedUpstream),
+            5 => Some(Self::Stage4AstCache),
+            6 => Some(Self::ResolvedExportSnapshot),
             _ => None,
         }
     }
@@ -1943,6 +1955,8 @@ pub fn clean_cache(cache_dir: Option<&Path>) -> Result<CleanReport, String> {
     global_parsed_cache().clear();
     global_verified_cache().clear();
     global_elaborated_cache().clear();
+    global_stage4_cache().clear();
+    global_resolved_export_cache().clear();
     let root = cache_dir
         .map(PathBuf::from)
         .unwrap_or_else(DiskPackageCache::default_location);
@@ -2611,6 +2625,488 @@ pub fn global_elaborated_cache()
     static CACHE: OnceLock<MemoryPackageCache<elaboration::program::CachedUpstreamBodies>> =
         OnceLock::new();
     CACHE.get_or_init(|| MemoryPackageCache::new(32))
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4 AST Hash Cache & Stage 5 Resolved Export Snapshot Codecs
+// ---------------------------------------------------------------------------
+
+/// Derive a domain-separated `.flpkg` key for [`ArtifactKind::Stage4AstCache`]
+/// so it never collides on disk with [`ArtifactKind::ParsedPackage`] or
+/// [`ArtifactKind::VerifiedUpstream`] stored under the same base key.
+pub fn derive_stage4_ast_key(base: PackageSnapshotKey) -> PackageSnapshotKey {
+    let mut hasher = Sha256::new();
+    hasher.update_str(std::str::from_utf8(STAGE4_KEY_DOMAIN_V1).expect("ASCII domain tag"));
+    hasher.update(&base.0);
+    PackageSnapshotKey(hasher.finalize())
+}
+
+/// Derive a domain-separated `.flpkg` key for [`ArtifactKind::ResolvedExportSnapshot`].
+pub fn derive_resolved_export_key(base: PackageSnapshotKey) -> PackageSnapshotKey {
+    let mut hasher = Sha256::new();
+    hasher
+        .update_str(std::str::from_utf8(RESOLVED_EXPORT_KEY_DOMAIN_V1).expect("ASCII domain tag"));
+    hasher.update(&base.0);
+    PackageSnapshotKey(hasher.finalize())
+}
+
+/// Persisted Stage 4 semantic hash for one top-level AST item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedStage4ItemHash {
+    pub item_index: usize,
+    pub header_hash: [u8; 32],
+    pub body_hash: [u8; 32],
+    pub item_kind: u32,
+    pub name: Option<String>,
+}
+
+/// Persisted Stage 3 top-level byte span for one top-level item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedTopLevelSpan {
+    pub item_index: usize,
+    pub start: u32,
+    pub end: u32,
+    pub balanced: bool,
+}
+
+/// Persisted Stage 3/4 per-file summary (top-level spans + Stage 4 header/body hashes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedStage4File {
+    pub rel_path: String,
+    pub content_hash: [u8; 32],
+    pub file_header_hash: [u8; 32],
+    pub file_body_hash: [u8; 32],
+    pub items: Vec<CachedStage4ItemHash>,
+    pub top_level_spans: Vec<CachedTopLevelSpan>,
+}
+
+/// Persisted Stage 4 AST hash cache for a package (`ArtifactKind::Stage4AstCache`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stage4AstCacheSnapshot {
+    pub files: Vec<CachedStage4File>,
+}
+
+impl Stage4AstCacheSnapshot {
+    pub fn from_file_hashes<'a>(
+        entries: impl IntoIterator<
+            Item = (
+                String,
+                [u8; 32],
+                &'a parse::AstFileHashes,
+                &'a parse::TopLevelSpanTable,
+            ),
+        >,
+    ) -> Self {
+        let files = entries
+            .into_iter()
+            .map(|(rel_path, content_hash, hashes, table)| CachedStage4File {
+                rel_path,
+                content_hash,
+                file_header_hash: hashes.file_header_hash,
+                file_body_hash: hashes.file_body_hash,
+                items: hashes
+                    .items
+                    .iter()
+                    .map(|item| CachedStage4ItemHash {
+                        item_index: item.item_index,
+                        header_hash: item.header_hash,
+                        body_hash: item.body_hash,
+                        item_kind: item.item_kind as u32,
+                        name: item.name.map(|s| s.as_str().to_owned()),
+                    })
+                    .collect(),
+                top_level_spans: table
+                    .items
+                    .iter()
+                    .map(|span| CachedTopLevelSpan {
+                        item_index: span.item_index,
+                        start: span.start,
+                        end: span.end,
+                        balanced: span.balanced,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self { files }
+    }
+}
+
+pub fn encode_stage4_ast_cache(snapshot: &Stage4AstCacheSnapshot) -> Result<Vec<u8>, CodecError> {
+    let mut writer = BinaryWriter::new();
+    writer.write_u32(STAGE4_AST_CACHE_CODEC_VERSION);
+    writer.write_u64(snapshot.files.len() as u64);
+    for file in &snapshot.files {
+        writer.write_str(&file.rel_path);
+        writer.write_array32(&file.content_hash);
+        writer.write_array32(&file.file_header_hash);
+        writer.write_array32(&file.file_body_hash);
+
+        writer.write_u64(file.items.len() as u64);
+        for item in &file.items {
+            writer.write_u64(item.item_index as u64);
+            writer.write_array32(&item.header_hash);
+            writer.write_array32(&item.body_hash);
+            writer.write_u32(item.item_kind);
+            match &item.name {
+                Some(name) => {
+                    writer.write_bool(true);
+                    writer.write_str(name);
+                }
+                None => writer.write_bool(false),
+            }
+        }
+
+        writer.write_u64(file.top_level_spans.len() as u64);
+        for span in &file.top_level_spans {
+            writer.write_u64(span.item_index as u64);
+            writer.write_u32(span.start);
+            writer.write_u32(span.end);
+            writer.write_bool(span.balanced);
+        }
+
+        if writer.as_slice().len() > MAX_CODEC_BYTES {
+            return Err(CodecError::LengthLimitExceeded);
+        }
+    }
+    Ok(writer.into_vec())
+}
+
+pub fn decode_stage4_ast_cache(data: &[u8]) -> Result<Stage4AstCacheSnapshot, CodecError> {
+    if data.len() > MAX_CODEC_BYTES {
+        return Err(CodecError::LengthLimitExceeded);
+    }
+    let mut reader = BinaryReader::new(data);
+    let version = reader.read_u32()?;
+    if version != STAGE4_AST_CACHE_CODEC_VERSION {
+        return Err(CodecError::InvalidStructure(
+            "unsupported stage4 ast cache codec version",
+        ));
+    }
+    // Minimum per file: 8 (path len) + 32*3 (hashes) + 8 (items len) + 8 (spans len) = 120 bytes.
+    let file_count = bounded_count(&mut reader, 120)?;
+    let mut files = Vec::with_capacity(file_count);
+    for _ in 0..file_count {
+        let rel_path = reader.read_str()?.to_owned();
+        let content_hash = reader.read_array32()?;
+        let file_header_hash = reader.read_array32()?;
+        let file_body_hash = reader.read_array32()?;
+
+        // Minimum per item: 8 + 32 + 32 + 4 + 1 = 77 bytes.
+        let item_count = bounded_count(&mut reader, 77)?;
+        let mut items = Vec::with_capacity(item_count);
+        for _ in 0..item_count {
+            let item_index =
+                usize::try_from(reader.read_u64()?).map_err(|_| CodecError::LengthLimitExceeded)?;
+            let header_hash = reader.read_array32()?;
+            let body_hash = reader.read_array32()?;
+            let item_kind = reader.read_u32()?;
+            if NodeKind::from_u32(item_kind).is_none() {
+                return Err(CodecError::InvalidStructure(
+                    "unknown NodeKind in stage4 ast cache",
+                ));
+            }
+            let name = if reader.read_bool()? {
+                Some(reader.read_str()?.to_owned())
+            } else {
+                None
+            };
+            items.push(CachedStage4ItemHash {
+                item_index,
+                header_hash,
+                body_hash,
+                item_kind,
+                name,
+            });
+        }
+
+        // Minimum per span: 8 + 4 + 4 + 1 = 17 bytes.
+        let span_count = bounded_count(&mut reader, 17)?;
+        let mut top_level_spans = Vec::with_capacity(span_count);
+        for _ in 0..span_count {
+            let item_index =
+                usize::try_from(reader.read_u64()?).map_err(|_| CodecError::LengthLimitExceeded)?;
+            let start = reader.read_u32()?;
+            let end = reader.read_u32()?;
+            if start > end {
+                return Err(CodecError::InvalidStructure(
+                    "inverted top-level span bounds in stage4 ast cache",
+                ));
+            }
+            let balanced = reader.read_bool()?;
+            top_level_spans.push(CachedTopLevelSpan {
+                item_index,
+                start,
+                end,
+                balanced,
+            });
+        }
+
+        files.push(CachedStage4File {
+            rel_path,
+            content_hash,
+            file_header_hash,
+            file_body_hash,
+            items,
+            top_level_spans,
+        });
+    }
+    if reader.remaining() != 0 {
+        return Err(CodecError::InvalidStructure(
+            "trailing bytes in stage4 ast cache snapshot",
+        ));
+    }
+    Ok(Stage4AstCacheSnapshot { files })
+}
+
+/// Persisted Stage 5 resolved export slot & HIR semantic hash snapshot
+/// (`ArtifactKind::ResolvedExportSnapshot`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedExportSnapshot {
+    /// `(scope_raw, name) -> (slot_fingerprint, is_trait)`
+    pub export_slots: BTreeMap<(u32, String), ([u8; 32], bool)>,
+    /// `scope_raw -> (exported_traits_fingerprint, sorted trait names)`
+    pub exported_traits: BTreeMap<u32, ([u8; 32], BTreeSet<String>)>,
+    /// `consumer_scope_raw -> {(source_module_raw, name)}`
+    pub negative_export_deps: BTreeMap<u32, BTreeSet<(u32, String)>>,
+    /// Stage 5 HIR semantic hashes keyed by `(decl.package, decl.local)`
+    pub hir_item_hashes: BTreeMap<(u64, u32), ([u8; 32], [u8; 32], bool)>,
+    /// Fine-grained `build.*` configuration keys actually read during compilation.
+    pub tracked_build_keys: BTreeSet<String>,
+}
+
+impl ResolvedExportSnapshot {
+    pub fn from_compile_artifacts(
+        export_table: &resolve::ExportSlotTable,
+        negative_deps: &BTreeMap<resolve::ScopeId, BTreeSet<resolve::NegativeExportDep>>,
+        item_hashes: &BTreeMap<nir::DeclarationId, hir::HirItemHash>,
+        tracked_build_keys: &BTreeSet<String>,
+    ) -> Self {
+        let export_slots = export_table
+            .slots
+            .iter()
+            .map(|(k, v)| {
+                (
+                    (k.module.raw(), k.name.as_str().to_owned()),
+                    (v.fingerprint, v.is_trait),
+                )
+            })
+            .collect();
+        let exported_traits = export_table
+            .exported_traits
+            .iter()
+            .map(|(&scope, traits)| {
+                (
+                    scope.raw(),
+                    (
+                        export_table.exported_traits_fingerprint(scope),
+                        traits.clone(),
+                    ),
+                )
+            })
+            .collect();
+        let negative_export_deps = negative_deps
+            .iter()
+            .map(|(&consumer, deps)| {
+                (
+                    consumer.raw(),
+                    deps.iter()
+                        .map(|d| (d.source_module.raw(), d.name.as_str().to_owned()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let hir_item_hashes = item_hashes
+            .iter()
+            .map(|(decl, h)| {
+                (
+                    (decl.package, decl.local),
+                    (
+                        h.header_hash,
+                        h.body_hash,
+                        h.transparency == hir::BodyTransparency::Transparent,
+                    ),
+                )
+            })
+            .collect();
+        Self {
+            export_slots,
+            exported_traits,
+            negative_export_deps,
+            hir_item_hashes,
+            tracked_build_keys: tracked_build_keys.clone(),
+        }
+    }
+
+    pub fn to_hir_item_hashes(&self) -> BTreeMap<nir::DeclarationId, hir::HirItemHash> {
+        self.hir_item_hashes
+            .iter()
+            .map(
+                |(&(package, local), &(header_hash, body_hash, is_transparent))| {
+                    (
+                        nir::DeclarationId { package, local },
+                        hir::HirItemHash {
+                            header_hash,
+                            body_hash,
+                            transparency: if is_transparent {
+                                hir::BodyTransparency::Transparent
+                            } else {
+                                hir::BodyTransparency::Opaque
+                            },
+                        },
+                    )
+                },
+            )
+            .collect()
+    }
+}
+
+pub fn encode_resolved_export_snapshot(
+    snapshot: &ResolvedExportSnapshot,
+) -> Result<Vec<u8>, CodecError> {
+    let mut writer = BinaryWriter::new();
+    writer.write_u32(RESOLVED_EXPORT_SNAPSHOT_CODEC_VERSION);
+
+    writer.write_u64(snapshot.export_slots.len() as u64);
+    for ((scope_raw, name), (fp, is_trait)) in &snapshot.export_slots {
+        writer.write_u32(*scope_raw);
+        writer.write_str(name);
+        writer.write_array32(fp);
+        writer.write_bool(*is_trait);
+    }
+
+    writer.write_u64(snapshot.exported_traits.len() as u64);
+    for (&scope_raw, (fp, names)) in &snapshot.exported_traits {
+        writer.write_u32(scope_raw);
+        writer.write_array32(fp);
+        writer.write_u64(names.len() as u64);
+        for name in names {
+            writer.write_str(name);
+        }
+    }
+
+    writer.write_u64(snapshot.negative_export_deps.len() as u64);
+    for (&consumer_raw, deps) in &snapshot.negative_export_deps {
+        writer.write_u32(consumer_raw);
+        writer.write_u64(deps.len() as u64);
+        for (src_raw, name) in deps {
+            writer.write_u32(*src_raw);
+            writer.write_str(name);
+        }
+    }
+
+    writer.write_u64(snapshot.hir_item_hashes.len() as u64);
+    for (&(pkg, local), &(header_hash, body_hash, is_transparent)) in &snapshot.hir_item_hashes {
+        writer.write_u64(pkg);
+        writer.write_u32(local);
+        writer.write_array32(&header_hash);
+        writer.write_array32(&body_hash);
+        writer.write_bool(is_transparent);
+    }
+
+    writer.write_u64(snapshot.tracked_build_keys.len() as u64);
+    for key in &snapshot.tracked_build_keys {
+        writer.write_str(key);
+    }
+
+    if writer.as_slice().len() > MAX_CODEC_BYTES {
+        return Err(CodecError::LengthLimitExceeded);
+    }
+    Ok(writer.into_vec())
+}
+
+pub fn decode_resolved_export_snapshot(data: &[u8]) -> Result<ResolvedExportSnapshot, CodecError> {
+    if data.len() > MAX_CODEC_BYTES {
+        return Err(CodecError::LengthLimitExceeded);
+    }
+    let mut reader = BinaryReader::new(data);
+    let version = reader.read_u32()?;
+    if version != RESOLVED_EXPORT_SNAPSHOT_CODEC_VERSION {
+        return Err(CodecError::InvalidStructure(
+            "unsupported resolved export snapshot codec version",
+        ));
+    }
+
+    // Export slots: min 4 (scope) + 8 (str len) + 32 (fp) + 1 (bool) = 45 bytes.
+    let slot_count = bounded_count(&mut reader, 45)?;
+    let mut export_slots = BTreeMap::new();
+    for _ in 0..slot_count {
+        let scope_raw = reader.read_u32()?;
+        let name = reader.read_str()?.to_owned();
+        let fp = reader.read_array32()?;
+        let is_trait = reader.read_bool()?;
+        export_slots.insert((scope_raw, name), (fp, is_trait));
+    }
+
+    // Exported traits: min 4 + 32 + 8 = 44 bytes.
+    let trait_scope_count = bounded_count(&mut reader, 44)?;
+    let mut exported_traits = BTreeMap::new();
+    for _ in 0..trait_scope_count {
+        let scope_raw = reader.read_u32()?;
+        let fp = reader.read_array32()?;
+        let name_count = bounded_count(&mut reader, 8)?;
+        let mut names = BTreeSet::new();
+        for _ in 0..name_count {
+            names.insert(reader.read_str()?.to_owned());
+        }
+        exported_traits.insert(scope_raw, (fp, names));
+    }
+
+    // Negative export deps: min 4 + 8 = 12 bytes.
+    let neg_count = bounded_count(&mut reader, 12)?;
+    let mut negative_export_deps = BTreeMap::new();
+    for _ in 0..neg_count {
+        let consumer_raw = reader.read_u32()?;
+        let dep_count = bounded_count(&mut reader, 12)?;
+        let mut deps = BTreeSet::new();
+        for _ in 0..dep_count {
+            let src_raw = reader.read_u32()?;
+            let name = reader.read_str()?.to_owned();
+            deps.insert((src_raw, name));
+        }
+        negative_export_deps.insert(consumer_raw, deps);
+    }
+
+    // HIR item hashes: min 8 + 4 + 32 + 32 + 1 = 77 bytes.
+    let hir_count = bounded_count(&mut reader, 77)?;
+    let mut hir_item_hashes = BTreeMap::new();
+    for _ in 0..hir_count {
+        let pkg = reader.read_u64()?;
+        let local = reader.read_u32()?;
+        let header_hash = reader.read_array32()?;
+        let body_hash = reader.read_array32()?;
+        let is_transparent = reader.read_bool()?;
+        hir_item_hashes.insert((pkg, local), (header_hash, body_hash, is_transparent));
+    }
+
+    // Tracked build keys: min 8 bytes per string.
+    let key_count = bounded_count(&mut reader, 8)?;
+    let mut tracked_build_keys = BTreeSet::new();
+    for _ in 0..key_count {
+        tracked_build_keys.insert(reader.read_str()?.to_owned());
+    }
+
+    if reader.remaining() != 0 {
+        return Err(CodecError::InvalidStructure(
+            "trailing bytes in resolved export snapshot",
+        ));
+    }
+    Ok(ResolvedExportSnapshot {
+        export_slots,
+        exported_traits,
+        negative_export_deps,
+        hir_item_hashes,
+        tracked_build_keys,
+    })
+}
+
+pub fn global_stage4_cache() -> &'static MemoryPackageCache<Stage4AstCacheSnapshot> {
+    static CACHE: OnceLock<MemoryPackageCache<Stage4AstCacheSnapshot>> = OnceLock::new();
+    CACHE.get_or_init(|| MemoryPackageCache::new(128))
+}
+
+pub fn global_resolved_export_cache() -> &'static MemoryPackageCache<ResolvedExportSnapshot> {
+    static CACHE: OnceLock<MemoryPackageCache<ResolvedExportSnapshot>> = OnceLock::new();
+    CACHE.get_or_init(|| MemoryPackageCache::new(64))
 }
 
 #[cfg(test)]

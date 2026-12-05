@@ -120,8 +120,10 @@ mod method_identity;
 pub use method_identity::{CallableValueRef, TraitMethodIdentity};
 
 pub mod declaration_fields;
+pub mod impl_slots;
 pub mod match_plan;
 pub mod reachable;
 pub mod runtime_fields;
 
+pub use impl_slots::{ImplSlotKey, ImplTypeHead, declaration_slot_id, type_head};
 pub use pattern_automata;

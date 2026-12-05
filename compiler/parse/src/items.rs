@@ -1330,6 +1330,20 @@ impl Parser<'_> {
     pub fn try_implementation(&mut self) -> ParseResult {
         self.scoped_with_expected_prefix(TokenKind::Impl.as_ref(), |p| {
             p.eat_tokens(1);
+            let impl_name = if p.eat_token(TokenKind::Colon) {
+                let name = p.try_id()?;
+                if name == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected an implementation name after `impl:`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                name
+            } else {
+                0
+            };
+
             let expr = p.try_expr_without_extended_call()?;
             if expr == 0 {
                 return Err(ParseError::invalid_syntax(
@@ -1347,7 +1361,7 @@ impl Parser<'_> {
             }
 
             if p.eat_token(TokenKind::For) {
-                // impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+                // impl(:id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
                 let ty = p.try_expr_without_extended_call()?;
                 if ty == 0 {
                     return Err(ParseError::invalid_syntax(
@@ -1381,14 +1395,26 @@ impl Parser<'_> {
                     }),
                 ])?;
 
-                Ok(NodeBuilder::new(NodeKind::ImplTraitDef, p.current_span())
-                    .add_single_child(expr)
-                    .add_single_child(ty)
-                    .add_multiple_children(clauses)
-                    .add_single_child(block)
-                    .build(&mut p.ast))
+                if impl_name != 0 {
+                    Ok(
+                        NodeBuilder::new(NodeKind::NamedImplTraitDef, p.current_span())
+                            .add_single_child(impl_name)
+                            .add_single_child(expr)
+                            .add_single_child(ty)
+                            .add_multiple_children(clauses)
+                            .add_single_child(block)
+                            .build(&mut p.ast),
+                    )
+                } else {
+                    Ok(NodeBuilder::new(NodeKind::ImplTraitDef, p.current_span())
+                        .add_single_child(expr)
+                        .add_single_child(ty)
+                        .add_multiple_children(clauses)
+                        .add_single_child(block)
+                        .build(&mut p.ast))
+                }
             } else {
-                // impl expr clauses? { (definition | statement)* }
+                // impl(:id)? expr clauses? { (definition | statement)* }
                 let clauses = p.try_clauses()?;
                 if !p.peek(TokenKind::LBrace.as_ref()) {
                     return Err(ParseError::invalid_syntax(
@@ -1405,11 +1431,20 @@ impl Parser<'_> {
                     }),
                 ])?;
 
-                Ok(NodeBuilder::new(NodeKind::ImplDef, p.current_span())
-                    .add_single_child(expr)
-                    .add_multiple_children(clauses)
-                    .add_single_child(block)
-                    .build(&mut p.ast))
+                if impl_name != 0 {
+                    Ok(NodeBuilder::new(NodeKind::NamedImplDef, p.current_span())
+                        .add_single_child(impl_name)
+                        .add_single_child(expr)
+                        .add_multiple_children(clauses)
+                        .add_single_child(block)
+                        .build(&mut p.ast))
+                } else {
+                    Ok(NodeBuilder::new(NodeKind::ImplDef, p.current_span())
+                        .add_single_child(expr)
+                        .add_multiple_children(clauses)
+                        .add_single_child(block)
+                        .build(&mut p.ast))
+                }
             }
         })
     }
@@ -1502,12 +1537,33 @@ impl Parser<'_> {
         })
     }
 
-    // derive expr for expr clauses?
+    // derive(:id)? expr for expr clauses?
     pub fn try_derivation(&mut self) -> ParseResult {
         self.scoped_with_expected_prefix(TokenKind::Derive.as_ref(), |p| {
             p.eat_tokens(1); // eat the 'derive'
 
-            if p.eat_token(TokenKind::Fn) {
+            let derive_name = if p.eat_token(TokenKind::Colon) {
+                let name = p.try_id()?;
+                if name == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected a derivation name after `derive:`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                if p.peek(TokenKind::Fn.as_ref()) {
+                    return Err(ParseError::invalid_syntax(
+                        "`derive fn` strategy definitions cannot use `derive:name`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                name
+            } else {
+                0
+            };
+
+            if derive_name == 0 && p.eat_token(TokenKind::Fn) {
                 return p.finish_deriver_definition();
             }
 
@@ -1544,11 +1600,20 @@ impl Parser<'_> {
 
             let clauses = p.try_clauses()?;
 
-            Ok(NodeBuilder::new(NodeKind::DeriveDef, p.current_span())
-                .add_single_child(trait_expr)
-                .add_single_child(target)
-                .add_multiple_children(clauses)
-                .build(&mut p.ast))
+            if derive_name != 0 {
+                Ok(NodeBuilder::new(NodeKind::NamedDeriveDef, p.current_span())
+                    .add_single_child(derive_name)
+                    .add_single_child(trait_expr)
+                    .add_single_child(target)
+                    .add_multiple_children(clauses)
+                    .build(&mut p.ast))
+            } else {
+                Ok(NodeBuilder::new(NodeKind::DeriveDef, p.current_span())
+                    .add_single_child(trait_expr)
+                    .add_single_child(target)
+                    .add_multiple_children(clauses)
+                    .build(&mut p.ast))
+            }
         })
     }
 

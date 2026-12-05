@@ -26,7 +26,7 @@ pub use applicability::{HeadMatch, TypeAssessment, TypeEvidence, TypeResolution}
 use nir::{DeclarationId, Sort, Term};
 pub use ownership::{
     Ownership, OwnershipError, default_strategy as default_strategy_ownership,
-    inherent as inherent_ownership,
+    inherent as inherent_ownership, local_subject_identity,
 };
 pub use phases::PhaseSelection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -493,6 +493,13 @@ struct Entry {
     phases: [Option<DeclarationId>; 2],
 }
 
+#[derive(Clone, Debug)]
+struct NamedEntry {
+    name: String,
+    head: ImplementationHead,
+    phases: [Option<DeclarationId>; 2],
+}
+
 #[derive(Clone, Copy)]
 enum ArgFilter<'a> {
     Any,
@@ -613,6 +620,74 @@ impl InterfaceBucket {
     }
 }
 
+#[derive(Default)]
+struct SlotArgBucket {
+    no_args: Vec<usize>,
+    open_arg0: Vec<usize>,
+    by_arg0: BTreeMap<KeyDiscriminant, Vec<usize>>,
+}
+
+impl SlotArgBucket {
+    fn insert(&mut self, slot_idx: usize, arguments: &[Key]) {
+        if let Some(first) = arguments.first() {
+            match first.discriminant() {
+                Some(disc) => self.by_arg0.entry(disc).or_default().push(slot_idx),
+                None => self.open_arg0.push(slot_idx),
+            }
+        } else {
+            self.no_args.push(slot_idx);
+        }
+    }
+
+    fn visit(
+        &self,
+        filter: ArgFilter<'_>,
+        visit_idx: &mut impl FnMut(usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match filter {
+            ArgFilter::Any => {
+                for &idx in &self.no_args {
+                    visit_idx(idx)?;
+                }
+                for &idx in &self.open_arg0 {
+                    visit_idx(idx)?;
+                }
+                for indices in self.by_arg0.values() {
+                    for &idx in indices {
+                        visit_idx(idx)?;
+                    }
+                }
+            }
+            ArgFilter::Empty => {
+                for &idx in &self.no_args {
+                    visit_idx(idx)?;
+                }
+            }
+            ArgFilter::First(Some(disc)) => {
+                for &idx in &self.open_arg0 {
+                    visit_idx(idx)?;
+                }
+                if let Some(indices) = self.by_arg0.get(disc) {
+                    for &idx in indices {
+                        visit_idx(idx)?;
+                    }
+                }
+            }
+            ArgFilter::First(None) => {
+                for &idx in &self.open_arg0 {
+                    visit_idx(idx)?;
+                }
+                for indices in self.by_arg0.values() {
+                    for &idx in indices {
+                        visit_idx(idx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Index {
     builtin_packages: BTreeSet<u64>,
     pub(crate) parameter_domains: BTreeMap<DeclarationId, Term>,
@@ -622,6 +697,26 @@ pub struct Index {
     entries: BTreeMap<DeclarationId, Entry>,
     contributions: BTreeSet<DeclarationId>,
     buckets: BTreeMap<Option<DeclarationId>, InterfaceBucket>,
+    /// Dense table mapping slot entry indices to anonymous implementation IDs.
+    slot_declarations: Vec<DeclarationId>,
+    /// Double-keyed sharded `ImplSlot(TraitId, TypeHeadId)` lookup table for
+    /// concrete anonymous trait implementations.
+    slots: BTreeMap<nir::ImplSlotKey, Vec<usize>>,
+    /// Per-slot `arg0` sub-index for fast lookup within a concrete `ImplSlot`.
+    slot_arg_buckets: BTreeMap<nir::ImplSlotKey, SlotArgBucket>,
+    /// Sharded `BlanketList(TraitId)` lookup table for blanket / unnarrowed
+    /// anonymous trait implementations.
+    blankets: BTreeMap<DeclarationId, Vec<usize>>,
+    /// Per-trait `arg0` sub-index for fast lookup within `BlanketList(TraitId)`.
+    blanket_arg_buckets: BTreeMap<DeclarationId, SlotArgBucket>,
+    /// Supplemental indices of anonymous trait implementations whose subject is
+    /// a `Term::NormalForm { sort: Sort::Type, .. }`, preserved for sound lookup
+    /// against opaque normal-form heads without scanning unrelated concrete slots.
+    normal_form_slots: BTreeMap<DeclarationId, Vec<usize>>,
+    /// Named implementations (`impl:name` / `derive:name`) excluded from global
+    /// implicit `ImplSlot` / `BlanketList` lookup and global coherence overlap checks.
+    named_entries: BTreeMap<DeclarationId, NamedEntry>,
+    named_contributions: BTreeSet<DeclarationId>,
     revision: u64,
 }
 
@@ -636,6 +731,14 @@ impl Default for Index {
             entries: BTreeMap::new(),
             contributions: BTreeSet::new(),
             buckets: BTreeMap::new(),
+            slot_declarations: Vec::new(),
+            slots: BTreeMap::new(),
+            slot_arg_buckets: BTreeMap::new(),
+            blankets: BTreeMap::new(),
+            blanket_arg_buckets: BTreeMap::new(),
+            normal_form_slots: BTreeMap::new(),
+            named_entries: BTreeMap::new(),
+            named_contributions: BTreeSet::new(),
             revision: 0,
         }
     }
@@ -651,6 +754,12 @@ impl Index {
         let mut index = Self::for_target(target);
         index.builtin_packages.extend(packages);
         index
+    }
+
+    /// Returns `true` iff `subject` is a compiler built-in type constructor
+    /// eligible for the Wave 0 built-in package exemption.
+    pub fn is_builtin_subject_term(&self, subject: &Term) -> bool {
+        self.is_builtin_subject(subject)
     }
 
     pub(super) fn is_builtin_subject(&self, subject: &Term) -> bool {
@@ -911,12 +1020,212 @@ impl Index {
         self.entries.get(&declaration).map(|entry| &entry.head)
     }
 
+    /// Borrow a registered named implementation head (`impl:name` / `derive:name`)
+    /// by its explicit declaration identity. Named implementations are excluded
+    /// from global implicit `ImplSlot` / `BlanketList` lookup and coherence.
+    pub fn named_head(&self, declaration: DeclarationId) -> Option<&ImplementationHead> {
+        self.named_entries
+            .get(&declaration)
+            .map(|entry| &entry.head)
+    }
+
+    /// Return the explicit name attached to a named implementation, if registered.
+    pub fn named_name(&self, declaration: DeclarationId) -> Option<&str> {
+        self.named_entries
+            .get(&declaration)
+            .map(|entry| entry.name.as_str())
+    }
+
+    /// Returns `true` iff `declaration` is registered as a named implementation
+    /// (excluded from global `ImplSlot` / `BlanketList`).
+    pub fn is_named_implementation(&self, declaration: DeclarationId) -> bool {
+        self.named_entries.contains_key(&declaration)
+            || self.named_contributions.contains(&declaration)
+    }
+
+    /// Match a concrete `subject` directly against a registered named
+    /// implementation (`impl:name` / `derive:name`) by its explicit declaration ID.
+    ///
+    /// Returns `Ok(None)` if `declaration` is not registered as a named
+    /// implementation. Never consults global `ImplSlot` or `BlanketList` indices.
+    pub fn match_named_subject(
+        &self,
+        declaration: DeclarationId,
+        subject: &Term,
+        context: &crate::ptc::Context,
+        budget: Budget,
+    ) -> Result<Option<TypeAssessment>, Error> {
+        let Some(entry) = self.named_entries.get(&declaration) else {
+            return Ok(None);
+        };
+        let matching_head = ImplementationHead {
+            interface: None,
+            interface_arguments: vec![],
+            ..entry.head.clone()
+        };
+        let mut allowance = budget;
+        let matched = matching_head.match_subject_types_with_domains_metered(
+            subject,
+            &[],
+            context,
+            &mut allowance,
+            &self.parameter_domains,
+            &self.runtime_domains,
+            Some(&self.nominal_layouts),
+        );
+        let assessment = match matched {
+            Ok(matched) => matched.discharge_with(|goal, budget| context.prove(goal, budget)),
+            Err(assessment) => assessment,
+        };
+        Ok(Some(assessment))
+    }
+
+    /// Iterate all registered named implementations in deterministic declaration order.
+    pub fn named_implementations(
+        &self,
+    ) -> impl Iterator<Item = (DeclarationId, &str, &ImplementationHead)> {
+        self.named_entries
+            .iter()
+            .map(|(&id, entry)| (id, entry.name.as_str(), &entry.head))
+    }
+
+    /// Read-only view of the double-keyed `ImplSlot(TraitId, TypeHeadId)` table.
+    pub fn slots(&self) -> &BTreeMap<nir::ImplSlotKey, Vec<usize>> {
+        &self.slots
+    }
+
+    /// Read-only view of the `BlanketList(TraitId)` table.
+    pub fn blankets(&self) -> &BTreeMap<DeclarationId, Vec<usize>> {
+        &self.blankets
+    }
+
+    /// Resolve a dense slot entry index back to its implementation [`DeclarationId`].
+    pub fn slot_entry_declaration(&self, index: usize) -> Option<DeclarationId> {
+        self.slot_declarations.get(index).copied()
+    }
+
+    /// Return all anonymous implementation declarations stored in `slot`.
+    pub fn slot_declarations(&self, slot: nir::ImplSlotKey) -> Vec<DeclarationId> {
+        if slot.is_blanket() {
+            return self.blanket_declarations(slot.trait_id);
+        }
+        let mut ids: Vec<DeclarationId> = self
+            .slots
+            .get(&slot)
+            .into_iter()
+            .flatten()
+            .filter_map(|&idx| self.slot_declarations.get(idx).copied())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Return all blanket anonymous implementation declarations for `trait_id`.
+    pub fn blanket_declarations(&self, trait_id: DeclarationId) -> Vec<DeclarationId> {
+        let mut ids: Vec<DeclarationId> = self
+            .blankets
+            .get(&trait_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|&idx| self.slot_declarations.get(idx).copied())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Compute a deterministic SHA-256 header-only fingerprint for `slot`.
+    ///
+    /// Only implementation headers (interface, subject, arguments, type parameters,
+    /// parameter domains, requirements, and phase links) enter this digest; editing
+    /// an implementation's method body leaves `slot_fingerprint` unchanged.
+    pub fn slot_fingerprint(&self, slot: nir::ImplSlotKey) -> [u8; 32] {
+        if slot.is_blanket() {
+            return self.blanket_fingerprint(slot.trait_id);
+        }
+        let mut sha = nir::Sha256::new();
+        sha.update(b"flurry:type-resolution:impl-slot:v1\0");
+        sha.update(&slot.trait_id.package.to_le_bytes());
+        sha.update(&slot.trait_id.local.to_le_bytes());
+        sha.update(&slot.type_head.stable_id().to_le_bytes());
+        let ids = self.slot_declarations(slot);
+        sha.update(&(ids.len() as u64).to_le_bytes());
+        for id in ids {
+            if let Some(entry) = self.entries.get(&id) {
+                hash_entry_header(&mut sha, entry);
+            }
+        }
+        sha.finish()
+    }
+
+    /// Compute a deterministic SHA-256 header-only fingerprint for `BlanketList(trait_id)`.
+    ///
+    /// Editing a blanket implementation's method body does not change this digest.
+    pub fn blanket_fingerprint(&self, trait_id: DeclarationId) -> [u8; 32] {
+        let mut sha = nir::Sha256::new();
+        sha.update(b"flurry:type-resolution:blanket-list:v1\0");
+        sha.update(&trait_id.package.to_le_bytes());
+        sha.update(&trait_id.local.to_le_bytes());
+        let ids = self.blanket_declarations(trait_id);
+        sha.update(&(ids.len() as u64).to_le_bytes());
+        for id in ids {
+            if let Some(entry) = self.entries.get(&id) {
+                hash_entry_header(&mut sha, entry);
+            }
+        }
+        sha.finish()
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
     pub fn insert(&mut self, head: ImplementationHead, budget: Budget) -> Result<(), Error> {
         self.insert_metered(head, &mut { budget })
+    }
+
+    /// Register a named implementation (`impl:name` / `derive:name`) checked under
+    /// package-level ownership rules, excluded from global implicit `ImplSlot` /
+    /// `BlanketList` lookup and global coherence overlap checks.
+    pub fn insert_named(
+        &mut self,
+        name: impl Into<String>,
+        head: ImplementationHead,
+        budget: Budget,
+    ) -> Result<(), Error> {
+        self.insert_named_metered(name, head, &mut { budget })
+    }
+
+    /// Metered registration of a named implementation excluded from global
+    /// `ImplSlot` / `BlanketList` indices.
+    pub fn insert_named_metered(
+        &mut self,
+        name: impl Into<String>,
+        head: ImplementationHead,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        if self.contributions.contains(&head.declaration)
+            || self.named_contributions.contains(&head.declaration)
+        {
+            return Err(Error::DuplicateDeclaration(head.declaration));
+        }
+        let fuel = &mut budget.steps;
+        self.check_ownership(&head, fuel, budget.max_depth)?;
+        let _ = Key::with_fuel(&head.subject, fuel, budget.max_depth)?;
+        for ty in &head.interface_arguments {
+            let _ = Key::with_fuel(ty, fuel, budget.max_depth)?;
+        }
+        let decl = head.declaration;
+        self.named_contributions.insert(decl);
+        self.named_entries.insert(
+            decl,
+            NamedEntry {
+                name: name.into(),
+                head,
+                phases: [Some(decl), None],
+            },
+        );
+        self.revision += 1;
+        Ok(())
     }
 
     /// Publish one contribution only after ownership and every key validate;
@@ -926,7 +1235,9 @@ impl Index {
         head: ImplementationHead,
         budget: &mut Budget,
     ) -> Result<(), Error> {
-        if self.contributions.contains(&head.declaration) {
+        if self.contributions.contains(&head.declaration)
+            || self.named_contributions.contains(&head.declaration)
+        {
             return Err(Error::DuplicateDeclaration(head.declaration));
         }
         let fuel = &mut budget.steps;
@@ -942,15 +1253,47 @@ impl Index {
             .collect::<Result<_, _>>()?;
         // Publish only after all keys have validated successfully.
         let cut_key = key.cut(precision.0);
-        self.contributions.insert(head.declaration);
-        self.buckets.entry(head.interface).or_default().insert(
-            head.declaration,
-            &cut_key,
-            &arguments,
+        let decl = head.declaration;
+        let interface = head.interface;
+        let is_normal_form_subject = matches!(
+            head.subject,
+            Term::NormalForm {
+                sort: Sort::Type,
+                ..
+            }
         );
-        let phases = [Some(head.declaration), None];
+        self.contributions.insert(decl);
+        self.buckets
+            .entry(interface)
+            .or_default()
+            .insert(decl, &cut_key, &arguments);
+        if let Some(trait_id) = interface {
+            let slot_idx = self.slot_declarations.len();
+            self.slot_declarations.push(decl);
+            let slot_key = nir::ImplSlotKey::from_subject(trait_id, &head.subject);
+            if slot_key.is_blanket() {
+                self.blankets.entry(trait_id).or_default().push(slot_idx);
+                self.blanket_arg_buckets
+                    .entry(trait_id)
+                    .or_default()
+                    .insert(slot_idx, &arguments);
+            } else {
+                self.slots.entry(slot_key).or_default().push(slot_idx);
+                self.slot_arg_buckets
+                    .entry(slot_key)
+                    .or_default()
+                    .insert(slot_idx, &arguments);
+            }
+            if is_normal_form_subject {
+                self.normal_form_slots
+                    .entry(trait_id)
+                    .or_default()
+                    .push(slot_idx);
+            }
+        }
+        let phases = [Some(decl), None];
         self.entries.insert(
-            head.declaration,
+            decl,
             Entry {
                 head,
                 key: cut_key,
@@ -961,6 +1304,26 @@ impl Index {
         );
         self.revision += 1;
         Ok(())
+    }
+
+    fn is_tuple_nf_head(&self, head: DeclarationId) -> bool {
+        self.nominal_layouts.normal_forms.iter().any(|meta| {
+            meta.declaration == head && matches!(meta.role, nir::normal_forms::Role::Tuple)
+        })
+    }
+
+    fn is_known_non_opaque_nf_head(&self, head: DeclarationId) -> bool {
+        self.nominal_layouts.normal_forms.iter().any(|meta| {
+            meta.declaration == head
+                && matches!(
+                    meta.role,
+                    nir::normal_forms::Role::Tuple
+                        | nir::normal_forms::Role::TypeList
+                        | nir::normal_forms::Role::Array
+                        | nir::normal_forms::Role::MaybeUninitStorage
+                        | nir::normal_forms::Role::ManuallyDropStorage
+                )
+        })
     }
 
     pub fn candidates(
@@ -983,59 +1346,164 @@ impl Index {
     ) -> Result<Candidates, Error> {
         let max_depth = budget.max_depth;
         let remaining = &mut budget.steps;
-        let subject = Key::with_fuel(subject, remaining, max_depth)?;
+        let subject_term = subject;
+        let subject = Key::with_fuel(subject_term, remaining, max_depth)?;
         let arguments = arguments
             .iter()
             .map(|ty| Key::with_fuel(ty, remaining, max_depth))
             .collect::<Result<Vec<_>, _>>()?;
         let fixed_interface = interface.is_some() && arguments.iter().all(|arg| !arg.is_open());
         let mut candidates = Vec::new();
-        let subject_disc = subject.discriminant();
-        let arg0_disc = arguments.first().and_then(Key::discriminant);
-        let buckets: Vec<(Option<DeclarationId>, &InterfaceBucket)> = match interface {
-            Some(id) => [Some(id), None]
-                .into_iter()
-                .filter_map(|key| self.buckets.get(&key).map(|bucket| (key, bucket)))
-                .collect(),
-            None => self
-                .buckets
-                .iter()
-                .map(|(key, bucket)| (*key, bucket))
-                .collect(),
+        let mut check_candidate = |id: DeclarationId, remaining: &mut usize| -> Result<(), Error> {
+            spend(remaining)?;
+            let entry = &self.entries[&id];
+            if !entry.key.compatible(&subject, remaining)? {
+                return Ok(());
+            }
+            let mut compatible = true;
+            if interface.is_some() && entry.head.interface.is_some() {
+                compatible = entry.arguments.len() == arguments.len();
+                if compatible {
+                    for (a, b) in entry.arguments.iter().zip(&arguments) {
+                        if !a.compatible(b, remaining)? {
+                            compatible = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if compatible {
+                candidates.push(id);
+            }
+            Ok(())
         };
-        for (bucket_interface, bucket) in buckets {
-            let arg_filter = if interface.is_some() && bucket_interface.is_some() {
-                if arguments.is_empty() {
-                    ArgFilter::Empty
-                } else {
-                    ArgFilter::First(arg0_disc.as_ref())
+
+        if let Some(trait_id) = interface {
+            // Double-keyed sharded lookup: visit ONLY `slots.get(&ImplSlotKey)` +
+            // `blankets.get(&trait_id)` (sub-indexed by arg0) for concrete subjects
+            // instead of scanning all implementations of `trait_id`.
+            let query_slot = nir::ImplSlotKey::from_subject(trait_id, subject_term);
+            let query_is_opaque_nf = matches!(
+                subject_term,
+                Term::NormalForm {
+                    head,
+                    sort: Sort::Type,
+                    ..
+                } if !self.is_known_non_opaque_nf_head(*head)
+            );
+            let arg0_disc = arguments.first().and_then(Key::discriminant);
+            let arg_filter = if arguments.is_empty() {
+                ArgFilter::Empty
+            } else {
+                ArgFilter::First(arg0_disc.as_ref())
+            };
+            let mut seen = BTreeSet::new();
+            let mut visit_slot_bucket =
+                |bucket: &SlotArgBucket, remaining: &mut usize| -> Result<(), Error> {
+                    bucket.visit(arg_filter, &mut |idx| {
+                        let id = self.slot_declarations[idx];
+                        if seen.insert(id) {
+                            check_candidate(id, remaining)?;
+                        }
+                        Ok(())
+                    })
+                };
+
+            if matches!(subject, Key::Wildcard) || query_is_opaque_nf {
+                // Open subject (`T`, `?0`, `AssociatedType`, empty `ErrorResult`,
+                // or opaque `NormalForm`): visit all concrete slots for `trait_id`
+                // plus its `BlanketList(trait_id)`.
+                let start = nir::ImplSlotKey::new(
+                    trait_id,
+                    nir::ImplTypeHead::Nominal(DeclarationId {
+                        package: 0,
+                        local: 0,
+                    }),
+                );
+                for (slot_key, bucket) in self.slot_arg_buckets.range(start..) {
+                    if slot_key.trait_id != trait_id {
+                        break;
+                    }
+                    visit_slot_bucket(bucket, remaining)?;
+                }
+                if let Some(blanket_bucket) = self.blanket_arg_buckets.get(&trait_id) {
+                    visit_slot_bucket(blanket_bucket, remaining)?;
                 }
             } else {
-                ArgFilter::Any
-            };
-            bucket.visit(subject_disc.as_ref(), arg_filter, &mut |id| {
-                spend(remaining)?;
-                let entry = &self.entries[id];
-                if !entry.key.compatible(&subject, remaining)? {
-                    return Ok(());
-                }
-                let mut compatible = true;
-                if interface.is_some() && entry.head.interface.is_some() {
-                    compatible = entry.arguments.len() == arguments.len();
-                    if compatible {
-                        for (a, b) in entry.arguments.iter().zip(&arguments) {
-                            if !a.compatible(b, remaining)? {
-                                compatible = false;
-                                break;
+                if !query_slot.is_blanket() {
+                    if let Some(slot_bucket) = self.slot_arg_buckets.get(&query_slot) {
+                        visit_slot_bucket(slot_bucket, remaining)?;
+                    }
+                    // Preserve Tuple <-> Unit <-> Role::Tuple normal-form equivalence.
+                    let is_tuple_like = matches!(
+                        subject_term,
+                        Term::Tuple(_) | Term::Primitive(nir::Primitive::Unit)
+                    ) || matches!(
+                        subject_term,
+                        Term::NormalForm {
+                            head,
+                            sort: Sort::Type,
+                            ..
+                        } if self.is_tuple_nf_head(*head)
+                    );
+                    if is_tuple_like {
+                        for extra_head in [
+                            nir::ImplTypeHead::Tuple,
+                            nir::ImplTypeHead::Primitive(nir::Primitive::Unit),
+                        ] {
+                            let extra_key = nir::ImplSlotKey::new(trait_id, extra_head);
+                            if extra_key != query_slot
+                                && let Some(bucket) = self.slot_arg_buckets.get(&extra_key)
+                            {
+                                visit_slot_bucket(bucket, remaining)?;
+                            }
+                        }
+                        for meta in &self.nominal_layouts.normal_forms {
+                            if matches!(meta.role, nir::normal_forms::Role::Tuple) {
+                                let extra_key = nir::ImplSlotKey::new(
+                                    trait_id,
+                                    nir::ImplTypeHead::Nominal(meta.declaration),
+                                );
+                                if extra_key != query_slot
+                                    && let Some(bucket) = self.slot_arg_buckets.get(&extra_key)
+                                {
+                                    visit_slot_bucket(bucket, remaining)?;
+                                }
                             }
                         }
                     }
                 }
-                if compatible {
-                    candidates.push(*id);
+                if let Some(blanket_bucket) = self.blanket_arg_buckets.get(&trait_id) {
+                    visit_slot_bucket(blanket_bucket, remaining)?;
                 }
-                Ok(())
-            })?;
+                drop(visit_slot_bucket);
+                if let Some(nf_indices) = self.normal_form_slots.get(&trait_id) {
+                    for &idx in nf_indices {
+                        let id = self.slot_declarations[idx];
+                        if seen.insert(id) {
+                            check_candidate(id, remaining)?;
+                        }
+                    }
+                }
+            }
+
+            // Also consult open-interface supplemental bucket (`interface == None`), if any.
+            if let Some(open_bucket) = self.buckets.get(&None) {
+                let subject_disc = subject.discriminant();
+                open_bucket.visit(subject_disc.as_ref(), ArgFilter::Any, &mut |id| {
+                    if seen.insert(*id) {
+                        check_candidate(*id, remaining)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        } else {
+            let subject_disc = subject.discriminant();
+            for bucket in self.buckets.values() {
+                bucket.visit(subject_disc.as_ref(), ArgFilter::Any, &mut |id| {
+                    check_candidate(*id, remaining)
+                })?;
+            }
         }
         candidates.sort_by_key(|id| (std::cmp::Reverse(self.entries[id].precision), *id));
         Ok(Candidates {
@@ -1091,6 +1559,50 @@ impl Index {
         }
         Selection::NoApplicableCandidate
     }
+}
+
+fn hash_entry_header(sha: &mut nir::Sha256, entry: &Entry) {
+    sha.update(&entry.head.declaration.package.to_le_bytes());
+    sha.update(&entry.head.declaration.local.to_le_bytes());
+    for phase in entry.phases {
+        match phase {
+            Some(id) => {
+                sha.update(&[1]);
+                sha.update(&id.package.to_le_bytes());
+                sha.update(&id.local.to_le_bytes());
+            }
+            None => sha.update(&[0]),
+        }
+    }
+    let header_repr = format!(
+        "(impl-header (interface {:?}) (subject {}) (args {}) (params {:?}) (param-types {}) (reqs {}))",
+        entry.head.interface,
+        entry.head.subject,
+        entry
+            .head
+            .interface_arguments
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        entry.head.type_parameters,
+        entry
+            .head
+            .parameter_types
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        entry
+            .head
+            .requirements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    sha.update(&(header_repr.len() as u64).to_le_bytes());
+    sha.update(header_repr.as_bytes());
 }
 
 #[derive(Clone, Debug)]
@@ -1221,6 +1733,18 @@ impl fmt::Display for Index {
                 write!(f, " {requirement}")?;
             }
             f.write_str("))")?;
+        }
+        for (id, entry) in &self.named_entries {
+            write!(
+                f,
+                " (named-implementation (id {id}) (name {}) (interface ",
+                nir::QuotedDisplay(&entry.name)
+            )?;
+            match entry.head.interface {
+                Some(interface) => write!(f, "{interface}")?,
+                None => f.write_str("open")?,
+            }
+            write!(f, ") (subject {}))", entry.head.subject)?;
         }
         f.write_str(")")
     }
