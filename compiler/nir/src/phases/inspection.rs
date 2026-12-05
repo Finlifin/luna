@@ -356,7 +356,8 @@ mod tests {
                 collector: None,
                 parameters: vec![],
                 requirements: vec![crate::program::TypePredicate::Bool(true); 1000],
-            }],
+            }]
+            .into(),
             ..Default::default()
         })
     }

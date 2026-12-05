@@ -1232,7 +1232,8 @@ mod tests {
                         },
                     },
                 ],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let expression = expr(

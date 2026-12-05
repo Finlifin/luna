@@ -95,8 +95,8 @@ fn package(initializer: bool, width: usize, members: usize) -> Package {
         associated_initializers: implementation.associated_initializers.clone(),
     };
     Package {
-        traits: vec![contract],
-        implementations: vec![implementation],
+        traits: vec![contract].into(),
+        implementations: vec![implementation].into(),
         dispatch_instances: vec![dispatch],
         ..Default::default()
     }

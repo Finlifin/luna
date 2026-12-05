@@ -31,7 +31,8 @@ fn world() -> nir::program::Package {
                 kind: nir::normal_forms::Kind::Type,
                 ty: p(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

@@ -2090,7 +2090,8 @@ mod tuple_layout_tests {
                         ty: Term::Primitive(nir::Primitive::Type),
                     }],
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         nir::normal_forms::validate(&package).unwrap();
@@ -2150,7 +2151,8 @@ mod verified_drop_cache_tests {
                 parameter_types: vec![],
                 fields: vec![],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             traits: vec![Trait {
                 comptime_only: false,
                 parameter_types: vec![],
@@ -2188,7 +2190,8 @@ mod verified_drop_cache_tests {
                     requirements: vec![],
                     default: None,
                 }],
-            }],
+            }]
+            .into(),
             implementations: vec![Implementation {
                 phases: Default::default(),
                 parameter_types: vec![],
@@ -2202,7 +2205,8 @@ mod verified_drop_cache_tests {
                 subject: struct_ty.clone(),
                 interface: Some(drop_trait_id),
                 methods: vec![("drop".into(), body_id)],
-            }],
+            }]
+            .into(),
             functions: vec![Function {
                 interface: FunctionDeclaration {
                     source,
@@ -2348,7 +2352,8 @@ mod verified_drop_cache_tests {
                 parameter_types: vec![],
                 fields: vec![("target".into(), ptr_bool_ty.clone())],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             traits: vec![Trait {
                 comptime_only: false,
                 parameter_types: vec![],
@@ -2386,7 +2391,8 @@ mod verified_drop_cache_tests {
                     requirements: vec![],
                     default: None,
                 }],
-            }],
+            }]
+            .into(),
             implementations: vec![Implementation {
                 phases: Default::default(),
                 parameter_types: vec![],
@@ -2400,7 +2406,8 @@ mod verified_drop_cache_tests {
                 subject: writer_ty.clone(),
                 interface: Some(drop_trait_id),
                 methods: vec![("drop".into(), body_id)],
-            }],
+            }]
+            .into(),
             functions: vec![Function {
                 interface: FunctionDeclaration {
                     source,

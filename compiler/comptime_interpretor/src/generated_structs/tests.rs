@@ -35,7 +35,7 @@ fn structure(local: u32, fields: Vec<(&str, Term)>) -> Struct {
 fn package() -> Package {
     let binding = LocalId { owner: 1, index: 0 };
     Package {
-        structs: vec![structure(10, vec![("flag", boolean())])],
+        structs: vec![structure(10, vec![("flag", boolean())])].into(),
         functions: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },

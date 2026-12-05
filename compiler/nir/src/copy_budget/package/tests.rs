@@ -321,7 +321,7 @@ fn packages() -> Vec<(&'static str, n::Package)> {
     cases.push((
         "fixed enum encoding",
         n::Package {
-            enums: vec![definition],
+            enums: vec![definition].into(),
             ..Default::default()
         },
     ));
@@ -462,7 +462,8 @@ fn assembled_head_capture_charges_domains_and_synthesized_trait_predicates() {
                 .cloned()
                 .chain(capabilities.iter().cloned().map(n::TypePredicate::Trait))
                 .collect(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let mut whole = cost + 1; // The Package node is separate from the head.
@@ -598,7 +599,7 @@ fn declaration_comparison_enters_shared_code_that_source_capture_only_retains() 
     let mut declaration = interface();
     declaration.methods.push(contract);
     let package = n::Package {
-        traits: vec![declaration],
+        traits: vec![declaration].into(),
         ..Default::default()
     };
     assert!(clone_declaration_source(&package, &mut 100_000).is_ok());
@@ -615,7 +616,7 @@ fn capturing_an_initializer_shares_its_program_but_comparing_rows_observes_it() 
     let mut row = implementation();
     row.associated_initializers.push((id(8), initializer));
     let package = n::Package {
-        implementations: vec![row],
+        implementations: vec![row].into(),
         ..Default::default()
     };
     let captured = clone_declaration_source(&package, &mut 128).unwrap();

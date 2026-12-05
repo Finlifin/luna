@@ -65,11 +65,13 @@ fn fixture() -> (n::Package, n::Expr, n::Expr) {
             capabilities: vec![],
             parents: vec![],
             methods: vec![method(3, "first"), method(4, "second")],
-        }],
+        }]
+        .into(),
         implementations: vec![
             implementation(5, ty(Primitive::Bool)),
             implementation(8, ty(Primitive::Char)),
-        ],
+        ]
+        .into(),
         newtypes: (100..228)
             .map(|local| nir::newtypes::Newtype {
                 declaration: id(local),

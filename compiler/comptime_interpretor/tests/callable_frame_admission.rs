@@ -164,7 +164,8 @@ fn bodyless_trait_contracts_cannot_alias_or_omit_input_bindings() {
                 default: None,
                 program: Default::default(),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     Interpreter::new(&package, Budget::default()).unwrap();

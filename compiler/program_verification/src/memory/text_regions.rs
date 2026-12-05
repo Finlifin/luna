@@ -3549,7 +3549,8 @@ mod tests {
                 name: "Pair".into(),
                 fields: vec![("s".into(), str_ty.clone()), ("n".into(), u32_ty.clone())],
                 packed: nir::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             functions: vec![
                 Function {
                     interface: fn_decl(
@@ -3715,7 +3716,7 @@ mod tests {
         .unwrap();
         let raw_read_fn = decl(1);
         let package = Package {
-            enums: vec![family],
+            enums: vec![family].into(),
             functions: vec![Function {
                 interface: fn_decl(raw_read_fn, "forged_str", vec![], vec![], str_ty.clone()),
                 body: expr(
@@ -4248,7 +4249,8 @@ mod tests {
                 capabilities: vec![],
                 fields: vec![("s".into(), str_ty)],
                 packed: nir::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             functions,
             ..Default::default()
         };

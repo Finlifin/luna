@@ -263,7 +263,8 @@ mod tests {
                 requirements: vec![],
                 capabilities: vec![],
                 packed: crate::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let ty = Term::Nominal {
@@ -351,7 +352,8 @@ mod tests {
                 requirements: vec![],
                 capabilities: vec![],
                 packed: crate::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut b = a.clone();
@@ -412,7 +414,8 @@ mod tests {
                 capabilities: vec![],
                 fields: vec![("data".into(), Term::Primitive(P::Bool))],
                 packed: crate::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut b = a.clone();

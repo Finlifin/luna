@@ -126,7 +126,8 @@ fn world(mut functions: Vec<Function>, arity: usize) -> Package {
                     ty: p(P::Type),
                 })
                 .collect(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

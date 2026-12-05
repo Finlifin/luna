@@ -1054,6 +1054,103 @@ pub struct Interpreter<'a> {
     emitted_diagnostics: Vec<EmittedDiagnostic>,
 }
 
+struct ResolvingBaseKey {
+    target: Option<nir::target::TargetData>,
+    traits: nir::SharedVecKey<nir::program::Trait>,
+    implementations: nir::SharedVecKey<nir::program::Implementation>,
+    structs: nir::SharedVecKey<nir::program::Struct>,
+    enums: nir::SharedVecKey<nir::program::Enum>,
+    newtypes: nir::SharedVecKey<nir::newtypes::Newtype>,
+    alias_contracts: nir::SharedVecKey<nir::type_aliases::Contract>,
+    normal_forms: nir::SharedVecKey<nir::normal_forms::Head>,
+    effects: nir::SharedVecKey<nir::effects::Declaration>,
+}
+
+impl ResolvingBaseKey {
+    fn from_package(package: &Package) -> Self {
+        Self {
+            target: package.target,
+            traits: package.traits.weak_key(),
+            implementations: package.implementations.weak_key(),
+            structs: package.structs.weak_key(),
+            enums: package.enums.weak_key(),
+            newtypes: package.newtypes.weak_key(),
+            alias_contracts: package.alias_contracts.weak_key(),
+            normal_forms: package.normal_forms.weak_key(),
+            effects: package.effects.weak_key(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.traits.is_alive()
+            && self.implementations.is_alive()
+            && self.structs.is_alive()
+            && self.enums.is_alive()
+            && self.newtypes.is_alive()
+            && self.alias_contracts.is_alive()
+            && self.normal_forms.is_alive()
+            && self.effects.is_alive()
+    }
+
+    fn matches(&self, package: &Package) -> bool {
+        self.target == package.target
+            && self.traits.matches(&package.traits)
+            && self.implementations.matches(&package.implementations)
+            && self.structs.matches(&package.structs)
+            && self.enums.matches(&package.enums)
+            && self.newtypes.matches(&package.newtypes)
+            && self.alias_contracts.matches(&package.alias_contracts)
+            && self.normal_forms.matches(&package.normal_forms)
+            && self.effects.matches(&package.effects)
+    }
+}
+
+struct ResolvingBaseIndexes {
+    effects: Arc<BTreeMap<DeclarationId, usize>>,
+    normal_forms: Arc<BTreeMap<DeclarationId, usize>>,
+    traits: Arc<BTreeMap<DeclarationId, usize>>,
+    implementations: Arc<BTreeMap<DeclarationId, usize>>,
+    method_parameters: Arc<BTreeMap<(DeclarationId, DeclarationId), Vec<LocalId>>>,
+    method_contracts: Arc<method_catalog::Entries>,
+    method_origins: Arc<BTreeMap<DeclarationId, Option<DeclarationId>>>,
+    has_any_trait_methods: bool,
+    has_any_impl_methods: bool,
+    concrete_validation_fuel: usize,
+    binders_fuel: usize,
+}
+
+const MAX_RESOLVING_BASE_CACHE: usize = 8;
+
+thread_local! {
+    static RESOLVING_BASE_CACHE: std::cell::RefCell<Vec<(ResolvingBaseKey, Arc<ResolvingBaseIndexes>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lookup_resolving_base(package: &Package) -> Option<Arc<ResolvingBaseIndexes>> {
+    RESOLVING_BASE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|(key, _)| key.is_alive());
+        let pos = entries.iter().position(|(key, _)| key.matches(package))?;
+        let found = Arc::clone(&entries[pos].1);
+        if pos > 0 {
+            let entry = entries.remove(pos);
+            entries.insert(0, entry);
+        }
+        Some(found)
+    })
+}
+
+fn store_resolving_base(package: &Package, base: Arc<ResolvingBaseIndexes>) {
+    RESOLVING_BASE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|(key, _)| key.is_alive() && !key.matches(package));
+        if entries.len() >= MAX_RESOLVING_BASE_CACHE {
+            entries.pop();
+        }
+        entries.insert(0, (ResolvingBaseKey::from_package(package), base));
+    });
+}
+
 impl<'a> Interpreter<'a> {
     pub(crate) fn runtime_domains(&self) -> &'a BTreeMap<nir::RuntimeId, Term> {
         static EMPTY: std::sync::OnceLock<BTreeMap<nir::RuntimeId, Term>> =
@@ -1152,17 +1249,34 @@ impl<'a> Interpreter<'a> {
                 })?
             }
         };
+        let cached_resolving = if positions.is_none() && !closed_dispatch {
+            lookup_resolving_base(package)
+        } else {
+            None
+        };
+        let initial_step_allowance = usize::try_from(budget.steps).unwrap_or(usize::MAX);
+        let cached_resolving = cached_resolving.filter(|cached| {
+            initial_step_allowance
+                >= cached
+                    .concrete_validation_fuel
+                    .saturating_add(cached.binders_fuel)
+        });
         let effect_declarations = declaration_index::Effects::new(
             &package.effects,
-            positions.as_ref().map(|index| index.effects.clone()),
+            positions
+                .as_ref()
+                .map(|index| index.effects.clone())
+                .or_else(|| cached_resolving.as_ref().map(|c| c.effects.clone())),
             |effect| effect.declaration,
         )?;
-        for effect in &package.effects {
-            if !matches!(effect.signature, Term::Function { .. }) {
-                return Err(Error {
-                    kind: ErrorKind::InvalidCallPlan,
-                    source: None,
-                });
+        if cached_resolving.is_none() {
+            for effect in &package.effects {
+                if !matches!(effect.signature, Term::Function { .. }) {
+                    return Err(Error {
+                        kind: ErrorKind::InvalidCallPlan,
+                        source: None,
+                    });
+                }
             }
         }
         let mut structs = positions
@@ -1173,7 +1287,8 @@ impl<'a> Interpreter<'a> {
             .as_ref()
             .map(|index| layout_catalog::Catalog::from_base(index.enums.clone()))
             .unwrap_or_default();
-        let skip_enum_validation = positions.is_some() || admitted_domains.is_some();
+        let skip_enum_validation =
+            positions.is_some() || admitted_domains.is_some() || cached_resolving.is_some();
         for definition in &package.enums {
             if !skip_enum_validation && definition.validate_encoding_in(package.target).is_err() {
                 return Err(Error {
@@ -1222,36 +1337,54 @@ impl<'a> Interpreter<'a> {
         }
         let normal_forms = declaration_index::NormalForms::new(
             &package.normal_forms,
-            positions.as_ref().map(|index| index.normal_forms.clone()),
+            positions
+                .as_ref()
+                .map(|index| index.normal_forms.clone())
+                .or_else(|| cached_resolving.as_ref().map(|c| c.normal_forms.clone())),
             |head| head.declaration,
         )?;
         let traits = declaration_index::Traits::new(
             &package.traits,
-            positions.as_ref().map(|index| index.traits.clone()),
+            positions
+                .as_ref()
+                .map(|index| index.traits.clone())
+                .or_else(|| cached_resolving.as_ref().map(|c| c.traits.clone())),
             |interface| interface.declaration,
         )?;
-        for interface in &package.traits {
-            let mut names = BTreeSet::new();
-            let mut members = BTreeSet::new();
-            for member in &interface.methods {
-                if !matches!(
-                    member.signature.ordinary(),
-                    Ok(Term::Function { .. }
-                        | Term::ComptimeFunction(_)
-                        | Term::UnsafeFunction(_)
-                        | Term::PureFunction(_))
-                ) {
-                    return Err(invalid());
+        let mut has_any_trait_methods = cached_resolving
+            .as_ref()
+            .is_some_and(|c| c.has_any_trait_methods);
+        if cached_resolving
+            .as_ref()
+            .is_none_or(|c| c.has_any_trait_methods)
+        {
+            for interface in &package.traits {
+                if interface.methods.is_empty() {
+                    continue;
                 }
-                if !names.insert(&member.name) || !members.insert(member.declaration) {
-                    return Err(invalid());
-                }
-                if member.default.is_some_and(|body| {
-                    functions
-                        .method_slot(&body)
-                        .is_none_or(|(_, quote, _)| quote != member.is_quote)
-                }) {
-                    return Err(invalid());
+                has_any_trait_methods = true;
+                let mut names = BTreeSet::new();
+                let mut members = BTreeSet::new();
+                for member in &interface.methods {
+                    if !matches!(
+                        member.signature.ordinary(),
+                        Ok(Term::Function { .. }
+                            | Term::ComptimeFunction(_)
+                            | Term::UnsafeFunction(_)
+                            | Term::PureFunction(_))
+                    ) {
+                        return Err(invalid());
+                    }
+                    if !names.insert(&member.name) || !members.insert(member.declaration) {
+                        return Err(invalid());
+                    }
+                    if member.default.is_some_and(|body| {
+                        functions
+                            .method_slot(&body)
+                            .is_none_or(|(_, quote, _)| quote != member.is_quote)
+                    }) {
+                        return Err(invalid());
+                    }
                 }
             }
         }
@@ -1271,13 +1404,15 @@ impl<'a> Interpreter<'a> {
         let assumed_interfaces =
             constructor_premises::expand(assumptions, &traits, &mut trait_parameter_fuel)?;
         let mut method_bodies = DeterministicMap::new();
-        for interface in &package.traits {
-            if interface
-                .parents
-                .iter()
-                .any(|parent| !traits.contains_key(&parent.declaration))
-            {
-                return Err(invalid());
+        if cached_resolving.is_none() {
+            for interface in &package.traits {
+                if interface
+                    .parents
+                    .iter()
+                    .any(|parent| !traits.contains_key(&parent.declaration))
+                {
+                    return Err(invalid());
+                }
             }
         }
         // Explicit instances contain demanded members only. Index them before
@@ -1291,138 +1426,174 @@ impl<'a> Interpreter<'a> {
             }
         }
         let mut worlds = DeterministicMap::new();
-        let mut implementations = BTreeMap::new();
-        for implementation in &package.implementations {
-            if !implementation.phases.runtime && !implementation.phases.comptime {
-                return Err(invalid());
-            }
-            if implementations
-                .insert(implementation.declaration, implementation)
-                .is_some()
-            {
-                return Err(invalid());
-            }
-            let concrete =
-                implementation.type_parameters.is_empty() && implementation.requirements.is_empty();
-            let Some(interface_id) = implementation.interface else {
-                if implementation.phases.runtime && implementation.phases.comptime {
+        let implementations = declaration_index::Implementations::new(
+            &package.implementations,
+            cached_resolving.as_ref().map(|c| c.implementations.clone()),
+            |implementation| implementation.declaration,
+        )?;
+        let mut has_any_impl_methods = cached_resolving
+            .as_ref()
+            .is_some_and(|c| c.has_any_impl_methods);
+        let mut concrete_validation_fuel = 0usize;
+        if let Some(cached) = &cached_resolving {
+            trait_parameter_fuel = trait_parameter_fuel
+                .checked_sub(cached.concrete_validation_fuel)
+                .ok_or(Error {
+                    kind: ErrorKind::StepsExhausted,
+                    source: None,
+                })?;
+            concrete_validation_fuel = cached.concrete_validation_fuel;
+        }
+        let skip_impl_loop = cached_resolving
+            .as_ref()
+            .is_some_and(|c| !c.has_any_trait_methods && !c.has_any_impl_methods);
+        if !skip_impl_loop {
+            for implementation in &package.implementations {
+                if cached_resolving.is_none()
+                    && !implementation.phases.runtime
+                    && !implementation.phases.comptime
+                {
                     return Err(invalid());
                 }
-                continue;
-            };
-            let contract = traits.get(&interface_id).ok_or_else(invalid)?;
-            if implementation.interface_arguments.len() != contract.type_parameters.len() {
-                return Err(invalid());
-            }
-            if concrete {
-                contract
-                    .validate_arguments_with_layouts(
-                        &implementation.subject,
-                        &implementation.interface_arguments,
-                        &[],
-                        &package.traits,
-                        &BTreeMap::new(),
-                        &mut trait_parameter_fuel,
-                        |_, _, _| Ok(false),
-                        Some(package),
-                    )
-                    .map_err(|error| match error {
-                        nir::NominalAdmissionError::Budget => Error {
-                            kind: ErrorKind::StepsExhausted,
-                            source: None,
-                        },
-                        nir::NominalAdmissionError::Unresolved(_) => Error {
-                            kind: ErrorKind::TypeContractUnresolved,
-                            source: None,
-                        },
-                        nir::NominalAdmissionError::Invalid(_) => invalid(),
-                    })?;
-            }
-            let implicit_interface = if concrete && closed_dispatch {
-                let interface = nir::program::InterfaceInstance {
-                    declaration: interface_id,
-                    arguments: implementation.interface_arguments.clone(),
-                };
-                let key = (interface.clone(), implementation.subject.clone());
-                let implicit = !explicit.contains_key(&key);
-                if worlds.insert(key, implementation.declaration).is_some() {
-                    return Err(invalid());
-                }
-                implicit.then_some(interface)
-            } else {
-                None
-            };
-            let mut supplied = BTreeMap::new();
-            for (name, body) in &implementation.methods {
-                if supplied.insert(name, body).is_some() || functions.method_slot(body).is_none() {
-                    return Err(invalid());
-                }
-            }
-            for member in &contract.methods {
-                if !implementation.phases.contains(member.phase) {
-                    if supplied.contains_key(&member.name) {
+                let concrete = implementation.type_parameters.is_empty()
+                    && implementation.requirements.is_empty();
+                let Some(interface_id) = implementation.interface else {
+                    if cached_resolving.is_none()
+                        && implementation.phases.runtime
+                        && implementation.phases.comptime
+                    {
                         return Err(invalid());
                     }
                     continue;
+                };
+                if !implementation.methods.is_empty() {
+                    has_any_impl_methods = true;
                 }
-                let Some(&&body) = supplied.get(&member.name) else {
-                    if member.is_optional {
+                let contract = traits.get(&interface_id).ok_or_else(invalid)?;
+                if cached_resolving.is_none() {
+                    if implementation.interface_arguments.len() != contract.type_parameters.len() {
+                        return Err(invalid());
+                    }
+                    if concrete {
+                        let fuel_before = trait_parameter_fuel;
+                        contract
+                            .validate_arguments_with_layouts(
+                                &implementation.subject,
+                                &implementation.interface_arguments,
+                                &[],
+                                &package.traits,
+                                &BTreeMap::new(),
+                                &mut trait_parameter_fuel,
+                                |_, _, _| Ok(false),
+                                Some(package),
+                            )
+                            .map_err(|error| match error {
+                                nir::NominalAdmissionError::Budget => Error {
+                                    kind: ErrorKind::StepsExhausted,
+                                    source: None,
+                                },
+                                nir::NominalAdmissionError::Unresolved(_) => Error {
+                                    kind: ErrorKind::TypeContractUnresolved,
+                                    source: None,
+                                },
+                                nir::NominalAdmissionError::Invalid(_) => invalid(),
+                            })?;
+                        concrete_validation_fuel = concrete_validation_fuel
+                            .saturating_add(fuel_before - trait_parameter_fuel);
+                    }
+                }
+                let implicit_interface = if concrete && closed_dispatch {
+                    let interface = nir::program::InterfaceInstance {
+                        declaration: interface_id,
+                        arguments: implementation.interface_arguments.clone(),
+                    };
+                    let key = (interface.clone(), implementation.subject.clone());
+                    let implicit = !explicit.contains_key(&key);
+                    if worlds.insert(key, implementation.declaration).is_some() {
+                        return Err(invalid());
+                    }
+                    implicit.then_some(interface)
+                } else {
+                    None
+                };
+                if implementation.methods.is_empty() && contract.methods.is_empty() {
+                    continue;
+                }
+                let mut supplied = BTreeMap::new();
+                for (name, body) in &implementation.methods {
+                    if supplied.insert(name, body).is_some()
+                        || functions.method_slot(body).is_none()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                for member in &contract.methods {
+                    if !implementation.phases.contains(member.phase) {
+                        if supplied.contains_key(&member.name) {
+                            return Err(invalid());
+                        }
                         continue;
                     }
-                    return Err(invalid());
-                };
-                let (phase, quote, type_parameters) =
-                    functions.method_slot(&body).ok_or_else(invalid)?;
-                if member.is_quote != quote {
-                    return Err(invalid());
-                }
-                if phase == nir::program::FunctionPhase::NormalForm
-                    || (phase == nir::program::FunctionPhase::Comptime)
-                        != member.signature.is_comptime_callable()
-                {
-                    return Err(invalid());
-                }
-                let expected_parameters = if member.default == Some(body) {
-                    contract.parameters_with_self()
-                } else {
-                    implementation.type_parameters.clone()
-                };
-                if type_parameters.len() != expected_parameters.len() + member.type_parameters.len()
-                {
-                    return Err(invalid());
-                }
-                if !type_parameters.starts_with(&expected_parameters)
-                    && !nir::function_parameters::equivalent_prefix_domains(
-                        &expected_parameters,
-                        &type_parameters[..expected_parameters.len()],
-                        &declaration_parameter_domains,
-                        &mut trait_parameter_fuel,
-                    )
-                    .map_err(|_| Error {
-                        kind: ErrorKind::StepsExhausted,
-                        source: None,
-                    })?
-                {
-                    return Err(invalid());
-                }
-                if let Some(interface) = &implicit_interface
-                    && !member.is_quote
-                {
-                    let arguments = if member.default == Some(body) {
-                        std::iter::once(implementation.subject.clone())
-                            .chain(interface.arguments.iter().cloned())
-                            .collect()
-                    } else {
-                        vec![]
+                    let Some(&&body) = supplied.get(&member.name) else {
+                        if member.is_optional {
+                            continue;
+                        }
+                        return Err(invalid());
                     };
-                    method_bodies.insert(
-                        (
-                            interface.clone(),
-                            implementation.subject.clone(),
-                            member.declaration,
-                        ),
-                        (body, arguments),
-                    );
+                    let (phase, quote, type_parameters) =
+                        functions.method_slot(&body).ok_or_else(invalid)?;
+                    if member.is_quote != quote {
+                        return Err(invalid());
+                    }
+                    if phase == nir::program::FunctionPhase::NormalForm
+                        || (phase == nir::program::FunctionPhase::Comptime)
+                            != member.signature.is_comptime_callable()
+                    {
+                        return Err(invalid());
+                    }
+                    let expected_parameters = if member.default == Some(body) {
+                        contract.parameters_with_self()
+                    } else {
+                        implementation.type_parameters.clone()
+                    };
+                    if type_parameters.len()
+                        != expected_parameters.len() + member.type_parameters.len()
+                    {
+                        return Err(invalid());
+                    }
+                    if !type_parameters.starts_with(&expected_parameters)
+                        && !nir::function_parameters::equivalent_prefix_domains(
+                            &expected_parameters,
+                            &type_parameters[..expected_parameters.len()],
+                            &declaration_parameter_domains,
+                            &mut trait_parameter_fuel,
+                        )
+                        .map_err(|_| Error {
+                            kind: ErrorKind::StepsExhausted,
+                            source: None,
+                        })?
+                    {
+                        return Err(invalid());
+                    }
+                    if let Some(interface) = &implicit_interface
+                        && !member.is_quote
+                    {
+                        let arguments = if member.default == Some(body) {
+                            std::iter::once(implementation.subject.clone())
+                                .chain(interface.arguments.iter().cloned())
+                                .collect()
+                        } else {
+                            vec![]
+                        };
+                        method_bodies.insert(
+                            (
+                                interface.clone(),
+                                implementation.subject.clone(),
+                                member.declaration,
+                            ),
+                            (body, arguments),
+                        );
+                    }
                 }
             }
         }
@@ -1488,7 +1659,6 @@ impl<'a> Interpreter<'a> {
         for instance in dispatch_instances {
             let implementation = implementations
                 .get(&instance.implementation)
-                .copied()
                 .ok_or_else(invalid)?;
             let implementation_inputs = nir::DeclarationSubstitution::bounded(
                 &implementation.type_parameters,
@@ -1669,6 +1839,8 @@ impl<'a> Interpreter<'a> {
         }
         let method_parameters = if let Some(index) = &positions {
             index.method_parameters.clone()
+        } else if let Some(cached) = &cached_resolving {
+            cached.method_parameters.clone()
         } else {
             let method_parameters: BTreeMap<_, _> = package
                 .traits
@@ -1681,44 +1853,81 @@ impl<'a> Interpreter<'a> {
                 .collect();
             Arc::new(method_parameters)
         };
-        let mut method_contracts = BTreeMap::new();
-        let mut method_origins = BTreeMap::new();
-        if positions.is_none() {
-            for (interface_index, contract) in package.traits.iter().enumerate() {
-                let parameters = contract
-                    .binders_with_self_checked(&mut trait_parameter_fuel)
-                    .map_err(constructor_premises::failure)?;
-                for (member_index, member) in contract.methods.iter().enumerate() {
-                    method_origins
-                        .entry(member.declaration)
-                        .and_modify(|origin| *origin = None)
-                        .or_insert(Some(contract.declaration));
-                    let ids = parameters
-                        .iter()
-                        .map(|p| p.declaration)
-                        .chain(member.type_parameters.iter().copied())
-                        .collect();
-                    method_contracts.insert(
-                        (contract.declaration, member.declaration),
-                        method_catalog::Entry {
-                            parameters: ids,
-                            interface: interface_index,
-                            member: member_index,
-                        },
-                    );
+        let (method_origins, method_contracts_entries, binders_fuel) =
+            if let Some(index) = &positions {
+                (
+                    index.method_origins.clone(),
+                    index.method_contracts.clone(),
+                    0usize,
+                )
+            } else if let Some(cached) = &cached_resolving {
+                trait_parameter_fuel = trait_parameter_fuel
+                    .checked_sub(cached.binders_fuel)
+                    .ok_or(Error {
+                        kind: ErrorKind::StepsExhausted,
+                        source: None,
+                    })?;
+                (
+                    cached.method_origins.clone(),
+                    cached.method_contracts.clone(),
+                    cached.binders_fuel,
+                )
+            } else {
+                let mut method_contracts = BTreeMap::new();
+                let mut method_origins = BTreeMap::new();
+                let binders_before = trait_parameter_fuel;
+                for (interface_index, contract) in package.traits.iter().enumerate() {
+                    let parameters = contract
+                        .binders_with_self_checked(&mut trait_parameter_fuel)
+                        .map_err(constructor_premises::failure)?;
+                    for (member_index, member) in contract.methods.iter().enumerate() {
+                        method_origins
+                            .entry(member.declaration)
+                            .and_modify(|origin| *origin = None)
+                            .or_insert(Some(contract.declaration));
+                        let ids = parameters
+                            .iter()
+                            .map(|p| p.declaration)
+                            .chain(member.type_parameters.iter().copied())
+                            .collect();
+                        method_contracts.insert(
+                            (contract.declaration, member.declaration),
+                            method_catalog::Entry {
+                                parameters: ids,
+                                interface: interface_index,
+                                member: member_index,
+                            },
+                        );
+                    }
                 }
-            }
+                let binders_fuel = binders_before - trait_parameter_fuel;
+                (
+                    Arc::new(method_origins),
+                    Arc::new(method_contracts),
+                    binders_fuel,
+                )
+            };
+        if positions.is_none() && !closed_dispatch && cached_resolving.is_none() {
+            store_resolving_base(
+                package,
+                Arc::new(ResolvingBaseIndexes {
+                    effects: Arc::clone(&effect_declarations.positions),
+                    normal_forms: Arc::clone(&normal_forms.positions),
+                    traits: Arc::clone(&traits.positions),
+                    implementations: Arc::clone(&implementations.positions),
+                    method_parameters: Arc::clone(&method_parameters),
+                    method_contracts: Arc::clone(&method_contracts_entries),
+                    method_origins: Arc::clone(&method_origins),
+                    has_any_trait_methods,
+                    has_any_impl_methods,
+                    concrete_validation_fuel,
+                    binders_fuel,
+                }),
+            );
         }
-        let method_origins = positions
-            .as_ref()
-            .map(|index| index.method_origins.clone())
-            .unwrap_or_else(|| Arc::new(method_origins));
         let method_contracts = method_catalog::Contracts {
             traits: &package.traits,
-            entries: positions
-                .as_ref()
-                .map(|index| index.method_contracts.clone())
-                .unwrap_or_else(|| Arc::new(method_contracts)),
+            entries: method_contracts_entries,
         };
         let remaining_steps = budget.steps - (initial_trait_fuel - trait_parameter_fuel) as u64;
         let mut interpreter = Self::from_source_state(
@@ -6064,7 +6273,7 @@ mod computation_type_tests {
         };
         let ty = metadata.callable_type().unwrap();
         let package = Package {
-            normal_forms: vec![metadata],
+            normal_forms: vec![metadata].into(),
             ..Default::default()
         };
         let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
@@ -6118,7 +6327,7 @@ mod computation_type_tests {
         };
         let ty = head.callable_type().unwrap();
         let package = Package {
-            normal_forms: vec![head],
+            normal_forms: vec![head].into(),
             ..Default::default()
         };
         let frozen = Value::Function(id)
@@ -6507,7 +6716,8 @@ mod normal_input_data_tests {
                 requirements: vec![],
                 capabilities: vec![],
                 packed: nir::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -6560,7 +6770,8 @@ mod normal_input_data_tests {
                     kind: nir::normal_forms::Kind::Type,
                     ty: Term::Primitive(Primitive::Type),
                 }],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -7290,7 +7501,8 @@ mod nominal_environment_tests {
                 capabilities: vec![],
                 fields: vec![],
                 packed: nir::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();

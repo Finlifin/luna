@@ -6734,7 +6734,7 @@ mod higher_order_nf_tests {
         };
         let package = n::Package {
             functions: vec![helper_fn, nf_fn, root_fn],
-            normal_forms: vec![nf_head],
+            normal_forms: vec![nf_head].into(),
             ..Default::default()
         };
         let roots = [iir::InstanceKey {
@@ -6884,9 +6884,9 @@ mod higher_order_nf_tests {
             }),
         };
         let package = n::Package {
-            structs: vec![struct_def],
+            structs: vec![struct_def].into(),
             functions: vec![helper_fn, root_fn],
-            statics: vec![static_def],
+            statics: vec![static_def].into(),
             ..Default::default()
         };
         let roots = [iir::InstanceKey {

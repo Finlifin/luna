@@ -548,7 +548,8 @@ mod tests {
                 declaration: id,
                 parameters: vec![parameter],
                 domains: vec![Term::Primitive(Primitive::Bool)],
-            }],
+            }]
+            .into(),
             functions: vec![nir::program::Function {
                 interface: nir::program::FunctionDeclaration {
                     source: nir::program::SourceRange { start: 0, end: 0 },

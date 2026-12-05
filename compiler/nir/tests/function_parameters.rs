@@ -26,7 +26,7 @@ fn callable_domains_preserve_dependent_value_sorts_without_bodies() {
         vec![Sort::Type, Sort::ComptimeValue]
     );
     let package = Package {
-        function_parameters: vec![declaration.clone()],
+        function_parameters: vec![declaration.clone()].into(),
         ..Default::default()
     };
     let domains = package.declaration_parameter_domains(&mut 1000).unwrap();
@@ -44,7 +44,7 @@ fn shared_captures_require_consistent_domains_and_unique_callable_entries() {
     let mut second = first.clone();
     second.declaration = id(11);
     let mut package = Package {
-        function_parameters: vec![first, second],
+        function_parameters: vec![first, second].into(),
         ..Default::default()
     };
     assert!(package.declaration_parameter_domains(&mut 1000).is_ok());
@@ -73,13 +73,13 @@ fn callable_domain_validation_rejects_malformed_and_exhausted_inputs() {
             }
         }
         let package = Package {
-            function_parameters: vec![invalid],
+            function_parameters: vec![invalid].into(),
             ..Default::default()
         };
         assert!(package.declaration_parameter_domains(&mut 1000).is_err());
     }
     let package = Package {
-        function_parameters: vec![good],
+        function_parameters: vec![good].into(),
         ..Default::default()
     };
     assert!(package.declaration_parameter_domains(&mut 0).is_err());
@@ -111,7 +111,7 @@ fn callable_list_inputs_require_unique_representation_evidence_and_recover() {
         requirements: vec![],
     };
     let package = Package {
-        normal_forms: vec![head.clone()],
+        normal_forms: vec![head.clone()].into(),
         ..Default::default()
     };
     let frozen = |fields| Term::NominalValue {
@@ -137,7 +137,7 @@ fn callable_list_inputs_require_unique_representation_evidence_and_recover() {
         assert!(
             check(
                 &Package {
-                    normal_forms: heads,
+                    normal_forms: heads.into(),
                     ..Default::default()
                 },
                 valid.clone(),
@@ -210,7 +210,8 @@ fn callable_collections_preserve_dependent_domains_and_scalar_ranges() {
                 ty: Term::Primitive(Primitive::Type),
             }],
             requirements: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let bools = list(Term::Primitive(Primitive::Bool));

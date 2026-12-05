@@ -4,8 +4,8 @@
 use super::*;
 
 pub(super) struct TraitWorld {
-    pub(super) traits: Vec<n::Trait>,
-    pub(super) implementations: Vec<n::Implementation>,
+    pub(super) traits: nir::SharedVec<n::Trait>,
+    pub(super) implementations: nir::SharedVec<n::Implementation>,
     pub(super) method_links: Vec<n::MethodLink>,
 }
 
@@ -15,35 +15,71 @@ impl Checker<'_, '_> {
         retained: &BTreeSet<Dependency>,
         span: Span,
     ) -> Result<TraitWorld, Error> {
-        let mut traits = Vec::with_capacity(self.checked_traits.len());
-        let mut method_names = BTreeMap::new();
-        for interface in self.checked_traits.iter() {
-            let mut methods = Vec::new();
-            for method in &interface.methods {
-                if retained.contains(&Dependency::InterfaceMember(Member::Method(
-                    method.declaration,
-                ))) {
-                    method_names
-                        .entry(interface.declaration)
-                        .or_insert_with(BTreeSet::new)
-                        .insert(method.name.as_str());
-                    methods.push(method.clone());
+        let has_retained_methods = retained
+            .iter()
+            .any(|dep| matches!(dep, Dependency::InterfaceMember(Member::Method(_))));
+        let has_retained_assoc_inits = retained.iter().any(|dep| {
+            matches!(
+                dep,
+                Dependency::ImplementationMember {
+                    member: Member::Associated(_),
+                    ..
                 }
-            }
-            traits.push(n::Trait {
-                declaration: interface.declaration,
-                name: interface.name.clone(),
-                comptime_only: interface.comptime_only,
-                self_parameter: interface.self_parameter,
-                type_parameters: interface.type_parameters.clone(),
-                parameter_types: interface.parameter_types.clone(),
-                parents: interface.parents.clone(),
-                requirements: interface.requirements.clone(),
-                capabilities: interface.capabilities.clone(),
-                associated: interface.associated.clone(),
-                methods,
+            )
+        });
+        if !has_retained_methods && !has_retained_assoc_inits {
+            let (implementations, total_inits) =
+                self.checked_implementations.base_required_snapshot();
+            self.required_steps = self
+                .required_steps
+                .checked_sub(total_inits as u64)
+                .ok_or_else(|| {
+                    error(
+                        span,
+                        "required associated program directory budget exhausted",
+                    )
+                })?;
+            return Ok(TraitWorld {
+                traits: self.base_required_traits(),
+                implementations,
+                method_links: Vec::new(),
             });
         }
+
+        let mut method_names = BTreeMap::new();
+        let mut traits = if !has_retained_methods {
+            self.base_required_traits()
+        } else {
+            let mut traits = Vec::with_capacity(self.checked_traits.len());
+            for interface in self.checked_traits.iter() {
+                let mut methods = Vec::new();
+                for method in &interface.methods {
+                    if retained.contains(&Dependency::InterfaceMember(Member::Method(
+                        method.declaration,
+                    ))) {
+                        method_names
+                            .entry(interface.declaration)
+                            .or_insert_with(BTreeSet::new)
+                            .insert(method.name.as_str());
+                        methods.push(method.clone());
+                    }
+                }
+                traits.push(n::Trait {
+                    declaration: interface.declaration,
+                    name: interface.name.clone(),
+                    comptime_only: interface.comptime_only,
+                    self_parameter: interface.self_parameter,
+                    type_parameters: interface.type_parameters.clone(),
+                    parameter_types: interface.parameter_types.clone(),
+                    parents: interface.parents.clone(),
+                    requirements: interface.requirements.clone(),
+                    capabilities: interface.capabilities.clone(),
+                    associated: interface.associated.clone(),
+                    methods,
+                });
+            }
+            nir::SharedVec::from_vec(traits)
+        };
 
         let mut implementations = Vec::with_capacity(self.checked_implementations.len());
         let mut targets = BTreeSet::new();
@@ -66,12 +102,14 @@ impl Checker<'_, '_> {
                         "required associated program directory budget exhausted",
                     )
                 })?;
-            for (member, program) in &row.associated_initializers {
-                if retained.contains(&Dependency::ImplementationMember {
-                    implementation: row.declaration,
-                    member: Member::Associated(*member),
-                }) {
-                    associated_initializers.push((*member, program.clone()));
+            if has_retained_assoc_inits {
+                for (member, program) in &row.associated_initializers {
+                    if retained.contains(&Dependency::ImplementationMember {
+                        implementation: row.declaration,
+                        member: Member::Associated(*member),
+                    }) {
+                        associated_initializers.push((*member, program.clone()));
+                    }
                 }
             }
             implementations.push(n::Implementation {
@@ -89,14 +127,16 @@ impl Checker<'_, '_> {
                 methods,
             });
         }
-        for method in traits
-            .iter_mut()
-            .flat_map(|interface| &mut interface.methods)
-        {
-            if method.default.is_some_and(|id| {
-                !targets.contains(&id) && !retained.contains(&Dependency::Definition(id))
-            }) {
-                method.default = None;
+        if has_retained_methods {
+            for method in traits
+                .iter_mut()
+                .flat_map(|interface| &mut interface.methods)
+            {
+                if method.default.is_some_and(|id| {
+                    !targets.contains(&id) && !retained.contains(&Dependency::Definition(id))
+                }) {
+                    method.default = None;
+                }
             }
         }
         let method_links = targets
@@ -106,7 +146,7 @@ impl Checker<'_, '_> {
             .collect::<Result<_, _>>()?;
         Ok(TraitWorld {
             traits,
-            implementations,
+            implementations: nir::SharedVec::from_vec(implementations),
             method_links,
         })
     }

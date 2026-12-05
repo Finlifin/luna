@@ -1860,7 +1860,8 @@ mod tests {
                     parameters: vec![id(81)],
                     domains: vec![ty(82)],
                 },
-            ];
+            ]
+            .into();
         });
 
         let expected = BTreeSet::from([id(22), id(23), id(24), id(25), id(28)]);

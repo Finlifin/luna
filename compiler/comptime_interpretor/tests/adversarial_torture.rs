@@ -609,7 +609,8 @@ fn bit_write_pointer_rejected_at_comptime_and_object_query_releases_lock_before_
                 kind: nir::normal_forms::Kind::Type,
                 ty: p(P::Type),
             }],
-        }],
+        }]
+        .into(),
         functions: vec![obj_query_fn, make_closure_fn, list_index_fn],
         ..Default::default()
     };
@@ -979,7 +980,7 @@ fn scalar_math_single_rounds_ldexp_validates_inputs_and_supports_half_pending_fl
         ),
     );
     let pkg = Package {
-        enums: vec![intrinsic_enum.clone()],
+        enums: vec![intrinsic_enum.clone()].into(),
         functions: vec![ldexp_fn, ldexp_f64_fn, f16_pending_fn, bf16_pending_fn],
         ..Default::default()
     };
@@ -1103,7 +1104,7 @@ fn scalar_math_single_rounds_ldexp_validates_inputs_and_supports_half_pending_fl
         ),
     );
     let mut bad_fma_pkg = Package {
-        enums: vec![intrinsic_enum.clone()],
+        enums: vec![intrinsic_enum.clone()].into(),
         functions: vec![iabs_fn],
         ..Default::default()
     };

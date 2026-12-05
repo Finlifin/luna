@@ -22,7 +22,8 @@ fn world() -> Package {
                     sort: Sort::Type,
                 },
             ],
-        }],
+        }]
+        .into(),
         functions: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: SourceRange { start: 4, end: 20 },

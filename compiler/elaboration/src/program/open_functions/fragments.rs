@@ -246,28 +246,33 @@ impl Checker<'_, '_> {
             body: value,
         };
         let normal_forms = self.normal_form_metadata();
-        let mut traits = Vec::with_capacity(self.checked_traits.len());
-        for interface in self.checked_traits.iter() {
-            let mut methods = Vec::new();
-            for method in &interface.methods {
-                if referenced_methods.contains(&method.declaration) {
-                    methods.push(method.clone());
+        let traits = if referenced_methods.is_empty() {
+            self.base_required_traits()
+        } else {
+            let mut traits = Vec::with_capacity(self.checked_traits.len());
+            for interface in self.checked_traits.iter() {
+                let mut methods = Vec::new();
+                for method in &interface.methods {
+                    if referenced_methods.contains(&method.declaration) {
+                        methods.push(method.clone());
+                    }
                 }
+                traits.push(n::Trait {
+                    declaration: interface.declaration,
+                    name: interface.name.clone(),
+                    comptime_only: interface.comptime_only,
+                    self_parameter: interface.self_parameter,
+                    type_parameters: interface.type_parameters.clone(),
+                    parameter_types: interface.parameter_types.clone(),
+                    parents: interface.parents.clone(),
+                    requirements: interface.requirements.clone(),
+                    capabilities: interface.capabilities.clone(),
+                    associated: interface.associated.clone(),
+                    methods,
+                });
             }
-            traits.push(n::Trait {
-                declaration: interface.declaration,
-                name: interface.name.clone(),
-                comptime_only: interface.comptime_only,
-                self_parameter: interface.self_parameter,
-                type_parameters: interface.type_parameters.clone(),
-                parameter_types: interface.parameter_types.clone(),
-                parents: interface.parents.clone(),
-                requirements: interface.requirements.clone(),
-                capabilities: interface.capabilities.clone(),
-                associated: interface.associated.clone(),
-                methods,
-            });
-        }
+            nir::SharedVec::from_vec(traits)
+        };
         let mut keep_param_decls = BTreeSet::new();
         let mut extra_param_owners = BTreeSet::new();
         keep_param_decls.insert(region.owner);
@@ -275,11 +280,13 @@ impl Checker<'_, '_> {
         for nf in &normal_forms {
             keep_param_decls.insert(nf.declaration);
         }
-        for t in &traits {
-            for m in &t.methods {
-                keep_param_decls.insert(m.declaration);
-                if let Some(default_id) = m.default {
-                    keep_param_decls.insert(default_id);
+        if !referenced_methods.is_empty() {
+            for t in &traits {
+                for m in &t.methods {
+                    keep_param_decls.insert(m.declaration);
+                    if let Some(default_id) = m.default {
+                        keep_param_decls.insert(default_id);
+                    }
                 }
             }
         }
@@ -314,11 +321,11 @@ impl Checker<'_, '_> {
         let package = n::Package {
             target: self.target,
             normal_forms,
-            function_parameters,
-            structs: self.structs.values().cloned().collect(),
-            newtypes: self.newtypes.values().cloned().collect(),
-            alias_contracts: self.alias_contracts.values().cloned().collect(),
-            enums: self.enums.values().cloned().collect(),
+            function_parameters: function_parameters.into(),
+            structs: self.structs.values_snapshot(),
+            newtypes: self.newtypes.values_snapshot(),
+            alias_contracts: self.alias_contracts.values_snapshot(),
+            enums: self.enums.values_snapshot(),
             traits,
             ..Default::default()
         };

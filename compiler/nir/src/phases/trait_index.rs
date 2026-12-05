@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn construction_limits_names_empty_interfaces_and_duplicate_identities() {
         let mut package = Package {
-            traits: vec![interface(0)],
+            traits: vec![interface(0)].into(),
             ..Default::default()
         };
         let mut member = method();

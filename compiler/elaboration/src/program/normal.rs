@@ -1143,11 +1143,20 @@ impl Checker<'_, '_> {
         })
     }
 
-    pub(super) fn normal_form_metadata(&self) -> Vec<nir::normal_forms::Head> {
-        self.normal_parameters
+    pub(super) fn normal_form_metadata(&self) -> nir::SharedVec<nir::normal_forms::Head> {
+        let heads: Vec<nir::normal_forms::Head> = self
+            .normal_parameters
             .keys()
             .filter_map(|owner| self.normal_form_head_metadata(*owner))
-            .collect()
+            .collect();
+        if let Some(cached) = self.cached_normal_forms.borrow().as_ref()
+            && *cached == heads
+        {
+            return cached.clone();
+        }
+        let shared = nir::SharedVec::from_vec(heads);
+        *self.cached_normal_forms.borrow_mut() = Some(shared.clone());
+        shared
     }
 
     pub(super) fn normal_form_results(&self) -> std::collections::BTreeMap<DeclarationId, Term> {

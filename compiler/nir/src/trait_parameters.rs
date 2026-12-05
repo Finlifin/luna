@@ -1020,47 +1020,18 @@ impl crate::program::Package {
         std::collections::BTreeMap<crate::DeclarationId, Term>,
         crate::type_computations::Error,
     > {
-        #[inline]
-        fn validate_declaration_parameters(
-            ids: &[crate::DeclarationId],
-            domains: &[Term],
-        ) -> Result<(), crate::TypeError> {
-            if !domains.is_empty() && domains.len() != ids.len() {
-                return Err(crate::TypeError::ArgumentCount {
-                    expected: ids.len(),
-                    actual: domains.len(),
-                });
-            }
-            if ids.len() <= 16 {
-                for (i, &id) in ids.iter().enumerate() {
-                    if ids[..i].contains(&id) {
-                        return Err(crate::TypeError::DuplicateDeclarationParameter(id));
-                    }
-                }
-            } else {
-                let mut seen = BTreeSet::new();
-                for &id in ids {
-                    if !seen.insert(id) {
-                        return Err(crate::TypeError::DuplicateDeclarationParameter(id));
-                    }
-                }
-            }
-            for domain in domains {
-                if matches!(domain, Term::Primitive(Primitive::Type)) {
-                    continue;
-                }
-                let sort = domain.sort();
-                if sort != Sort::Type {
-                    return Err(crate::TypeError::WrongSort {
-                        expected: Sort::Type,
-                        actual: sort,
-                    });
-                }
-                domain.check_scope(&[])?;
-            }
-            Ok(())
-        }
+        let mut result = self.declaration_parameter_domains_base_checked(fuel)?;
+        Self::merge_function_parameter_domains(&mut result, &self.function_parameters, fuel)?;
+        Ok(result)
+    }
 
+    pub(crate) fn declaration_parameter_domains_base_checked(
+        &self,
+        fuel: &mut usize,
+    ) -> Result<
+        std::collections::BTreeMap<crate::DeclarationId, Term>,
+        crate::type_computations::Error,
+    > {
         let mut result = std::collections::BTreeMap::new();
         for declaration in &self.traits {
             *fuel = fuel
@@ -1142,22 +1113,6 @@ impl crate::program::Package {
                 }
             }
         }
-        let mut callable_ids = BTreeSet::new();
-        for declaration in &self.function_parameters {
-            *fuel = fuel
-                .checked_sub(declaration.parameters.len().saturating_add(1))
-                .ok_or(crate::type_computations::Error::Budget)?;
-            if !callable_ids.insert(declaration.declaration) {
-                return Err(crate::type_computations::Error::Structure(
-                    "duplicate function parameter declaration".into(),
-                ));
-            }
-            for domain in &declaration.domains {
-                crate::type_computations::charge_term(domain, fuel)?;
-            }
-            validate_declaration_parameters(&declaration.parameters, &declaration.domains)
-                .map_err(crate::type_computations::Error::Scope)?;
-        }
         let mut inherited_ids = BTreeSet::new();
         for (ids, domains) in self
             .structs
@@ -1183,7 +1138,7 @@ impl crate::program::Package {
             for domain in domains {
                 crate::type_computations::charge_term(domain, fuel)?;
             }
-            validate_declaration_parameters(ids, domains)
+            Self::validate_declaration_parameters(ids, domains)
                 .map_err(crate::type_computations::Error::Scope)?;
             for (index, &id) in ids.iter().enumerate() {
                 let domain = domains
@@ -1210,19 +1165,14 @@ impl crate::program::Package {
         // Newtypes and transparent alias guards can repeat lexical captures
         // from traits or nominal containers. Reuse requires the same domain;
         // their own inputs also provide declaration evidence to generated code.
-        for (ids, domains, already_validated) in self
+        for (ids, domains) in self
             .newtypes
             .iter()
-            .map(|d| (&d.type_parameters, &d.parameter_types, false))
+            .map(|d| (&d.type_parameters, &d.parameter_types))
             .chain(
                 self.alias_contracts
                     .iter()
-                    .map(|d| (&d.parameters, &d.parameter_types, false)),
-            )
-            .chain(
-                self.function_parameters
-                    .iter()
-                    .map(|d| (&d.parameters, &d.domains, true)),
+                    .map(|d| (&d.parameters, &d.parameter_types)),
             )
         {
             *fuel = fuel
@@ -1234,10 +1184,8 @@ impl crate::program::Package {
             for domain in domains {
                 crate::type_computations::charge_term(domain, fuel)?;
             }
-            if !already_validated {
-                validate_declaration_parameters(ids, domains)
-                    .map_err(crate::type_computations::Error::Scope)?;
-            }
+            Self::validate_declaration_parameters(ids, domains)
+                .map_err(crate::type_computations::Error::Scope)?;
             for (index, &id) in ids.iter().enumerate() {
                 let domain = domains
                     .get(index)
@@ -1254,5 +1202,181 @@ impl crate::program::Package {
             }
         }
         Ok(result)
+    }
+
+    #[inline]
+    fn validate_declaration_parameters(
+        ids: &[crate::DeclarationId],
+        domains: &[Term],
+    ) -> Result<(), crate::TypeError> {
+        if !domains.is_empty() && domains.len() != ids.len() {
+            return Err(crate::TypeError::ArgumentCount {
+                expected: ids.len(),
+                actual: domains.len(),
+            });
+        }
+        if ids.len() <= 16 {
+            for (i, &id) in ids.iter().enumerate() {
+                if ids[..i].contains(&id) {
+                    return Err(crate::TypeError::DuplicateDeclarationParameter(id));
+                }
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for &id in ids {
+                if !seen.insert(id) {
+                    return Err(crate::TypeError::DuplicateDeclarationParameter(id));
+                }
+            }
+        }
+        for domain in domains {
+            if matches!(domain, Term::Primitive(Primitive::Type)) {
+                continue;
+            }
+            let sort = domain.sort();
+            if sort != Sort::Type {
+                return Err(crate::TypeError::WrongSort {
+                    expected: Sort::Type,
+                    actual: sort,
+                });
+            }
+            domain.check_scope(&[])?;
+        }
+        Ok(())
+    }
+
+    fn merge_function_parameter_domains(
+        result: &mut std::collections::BTreeMap<crate::DeclarationId, Term>,
+        function_parameters: &[crate::function_parameters::Declaration],
+        fuel: &mut usize,
+    ) -> Result<(), crate::type_computations::Error> {
+        if function_parameters.is_empty() {
+            return Ok(());
+        }
+        let mut callable_ids = BTreeSet::new();
+        for declaration in function_parameters {
+            *fuel = fuel
+                .checked_sub(declaration.parameters.len().saturating_add(1))
+                .ok_or(crate::type_computations::Error::Budget)?;
+            if !callable_ids.insert(declaration.declaration) {
+                return Err(crate::type_computations::Error::Structure(
+                    "duplicate function parameter declaration".into(),
+                ));
+            }
+            for domain in &declaration.domains {
+                crate::type_computations::charge_term(domain, fuel)?;
+            }
+            Self::validate_declaration_parameters(&declaration.parameters, &declaration.domains)
+                .map_err(crate::type_computations::Error::Scope)?;
+        }
+        for declaration in function_parameters {
+            let ids = &declaration.parameters;
+            let domains = &declaration.domains;
+            *fuel = fuel
+                .checked_sub(ids.len().saturating_add(1))
+                .ok_or(crate::type_computations::Error::Budget)?;
+            if ids.is_empty() && domains.is_empty() {
+                continue;
+            }
+            for domain in domains {
+                crate::type_computations::charge_term(domain, fuel)?;
+            }
+            for (index, &id) in ids.iter().enumerate() {
+                let domain = domains
+                    .get(index)
+                    .unwrap_or(&Term::Primitive(Primitive::Type));
+                if let Some(previous) = result.get(&id) {
+                    if previous != domain {
+                        return Err(crate::type_computations::Error::Structure(
+                            "conflicting captured declaration parameter domain".into(),
+                        ));
+                    }
+                } else {
+                    result.insert(id, domain.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Extend a shared base parameter-domain map with per-package `function_parameters`
+    /// without cloning the base map unless at least one new parameter identity is added.
+    pub(crate) fn extend_parameter_domains_with_functions(
+        base: &std::sync::Arc<std::collections::BTreeMap<crate::DeclarationId, Term>>,
+        function_parameters: &[crate::function_parameters::Declaration],
+        fuel: &mut usize,
+    ) -> Result<
+        std::sync::Arc<std::collections::BTreeMap<crate::DeclarationId, Term>>,
+        crate::type_computations::Error,
+    > {
+        if function_parameters.is_empty() {
+            return Ok(std::sync::Arc::clone(base));
+        }
+        let mut needs_insert = false;
+        let mut seen_callables = BTreeSet::new();
+        for declaration in function_parameters {
+            *fuel = fuel
+                .checked_sub(declaration.parameters.len().saturating_add(1))
+                .ok_or(crate::type_computations::Error::Budget)?;
+            if !seen_callables.insert(declaration.declaration) {
+                return Err(crate::type_computations::Error::Structure(
+                    "duplicate function parameter declaration".into(),
+                ));
+            }
+            for domain in &declaration.domains {
+                crate::type_computations::charge_term(domain, fuel)?;
+            }
+            Self::validate_declaration_parameters(&declaration.parameters, &declaration.domains)
+                .map_err(crate::type_computations::Error::Scope)?;
+        }
+        for declaration in function_parameters {
+            let ids = &declaration.parameters;
+            let domains = &declaration.domains;
+            *fuel = fuel
+                .checked_sub(ids.len().saturating_add(1))
+                .ok_or(crate::type_computations::Error::Budget)?;
+            if ids.is_empty() && domains.is_empty() {
+                continue;
+            }
+            for domain in domains {
+                crate::type_computations::charge_term(domain, fuel)?;
+            }
+            for (index, &id) in ids.iter().enumerate() {
+                let domain = domains
+                    .get(index)
+                    .unwrap_or(&Term::Primitive(Primitive::Type));
+                if let Some(previous) = base.get(&id) {
+                    if previous != domain {
+                        return Err(crate::type_computations::Error::Structure(
+                            "conflicting captured declaration parameter domain".into(),
+                        ));
+                    }
+                } else {
+                    needs_insert = true;
+                }
+            }
+        }
+        if !needs_insert {
+            return Ok(std::sync::Arc::clone(base));
+        }
+        let mut extended = (**base).clone();
+        for declaration in function_parameters {
+            for (index, &id) in declaration.parameters.iter().enumerate() {
+                let domain = declaration
+                    .domains
+                    .get(index)
+                    .unwrap_or(&Term::Primitive(Primitive::Type));
+                if let Some(previous) = extended.get(&id) {
+                    if previous != domain {
+                        return Err(crate::type_computations::Error::Structure(
+                            "conflicting captured declaration parameter domain".into(),
+                        ));
+                    }
+                } else {
+                    extended.insert(id, domain.clone());
+                }
+            }
+        }
+        Ok(std::sync::Arc::new(extended))
     }
 }

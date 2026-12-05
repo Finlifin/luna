@@ -92,7 +92,8 @@ fn package(noise: u32) -> Package {
                 ty: Term::Primitive(Primitive::Type),
             }],
             requirements: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

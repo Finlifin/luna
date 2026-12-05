@@ -731,8 +731,8 @@ fn synthetic_impls_share_container_binders_only_with_identical_domains() {
         associated: vec![],
     };
     let mut package = nir::program::Package {
-        structs: vec![declaration],
-        implementations: vec![implementation],
+        structs: vec![declaration].into(),
+        implementations: vec![implementation].into(),
         ..Default::default()
     };
     let sorts = package.declaration_parameter_sorts(&mut 1000).unwrap();
@@ -758,7 +758,7 @@ fn completed_nominal_value_layouts_check_domains_even_without_payloads() {
     let mut declaration = record(vec![Term::Primitive(P::Type), Term::Primitive(P::Bool)]);
     declaration.fields.clear();
     let package = nir::program::Package {
-        structs: vec![declaration],
+        structs: vec![declaration].into(),
         ..Default::default()
     };
     let nominal = |index| Term::Nominal {
@@ -842,7 +842,7 @@ fn admission_budget_failures_are_not_domain_failures() {
 #[test]
 fn package_parameter_domains_preserve_dependent_telescope_evidence() {
     let package = nir::program::Package {
-        structs: vec![record(vec![Term::Primitive(P::Type), rigid(1, Sort::Type)])],
+        structs: vec![record(vec![Term::Primitive(P::Type), rigid(1, Sort::Type)])].into(),
         ..Default::default()
     };
     let domains = package.declaration_parameter_domains(&mut 1000).unwrap();
@@ -861,7 +861,7 @@ fn package_parameter_domains_preserve_dependent_telescope_evidence() {
 #[test]
 fn newtype_and_alias_domains_include_shared_captured_inputs() {
     let mut package = nir::program::Package {
-        structs: vec![record(vec![Term::Primitive(P::Type), rigid(1, Sort::Type)])],
+        structs: vec![record(vec![Term::Primitive(P::Type), rigid(1, Sort::Type)])].into(),
         newtypes: vec![nir::newtypes::Newtype {
             declaration: id(30),
             name: "Member".into(),
@@ -875,7 +875,8 @@ fn newtype_and_alias_domains_include_shared_captured_inputs() {
             representation: Term::Primitive(P::Bool),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         alias_contracts: vec![nir::type_aliases::Contract {
             declaration: id(40),
             parameters: vec![id(1), id(2), id(4)],
@@ -886,7 +887,8 @@ fn newtype_and_alias_domains_include_shared_captured_inputs() {
             ],
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let domains = package.declaration_parameter_domains(&mut 1000).unwrap();
@@ -993,7 +995,8 @@ fn layout_lookup_preserves_exhaustion_evidence_for_valid_indices() {
         structs: vec![record(vec![
             Term::Primitive(P::Type),
             Term::Primitive(P::U8),
-        ])],
+        ])]
+        .into(),
         newtypes: vec![nir::newtypes::Newtype {
             declaration: id(5),
             name: "Captured".into(),
@@ -1003,7 +1006,8 @@ fn layout_lookup_preserves_exhaustion_evidence_for_valid_indices() {
             representation: Term::Primitive(P::Bool),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let inner = Term::Nominal {
@@ -1329,8 +1333,9 @@ fn nominal_collection_layouts_use_registered_domains_and_capture_order() {
                 ty: Term::Primitive(P::Type),
             }],
             requirements: vec![],
-        }],
-        structs: vec![structure],
+        }]
+        .into(),
+        structs: vec![structure].into(),
         enums: vec![Enum {
             declaration: id(10),
             name: "Choice".into(),
@@ -1347,7 +1352,8 @@ fn nominal_collection_layouts_use_registered_domains_and_capture_order() {
                 shape: VariantShape::Tuple,
                 fields: vec![rigid(2, Sort::Type)],
             }],
-        }],
+        }]
+        .into(),
         newtypes: vec![nir::newtypes::Newtype {
             declaration: id(20),
             name: "Wrapped".into(),
@@ -1357,7 +1363,8 @@ fn nominal_collection_layouts_use_registered_domains_and_capture_order() {
             requirements: vec![],
             capabilities: vec![],
             representation: rigid(2, Sort::Type),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     for (declaration, variant) in [(0, None), (10, Some(0)), (20, None)] {
@@ -1394,7 +1401,8 @@ fn nominal_collection_layouts_use_registered_domains_and_capture_order() {
         assert!(fields(&package, &valid, variant, &mut 10000).is_none());
         package.normal_forms[0].role = Role::TypeList;
         assert!(fields(&package, &valid, variant, &mut 10000).is_some());
-        package.normal_forms.push(package.normal_forms[0].clone());
+        let duplicate_head = package.normal_forms[0].clone();
+        package.normal_forms.push(duplicate_head);
         assert!(fields(&package, &valid, variant, &mut 10000).is_none());
         package.normal_forms.pop();
     }

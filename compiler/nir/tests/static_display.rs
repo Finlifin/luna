@@ -75,7 +75,7 @@ fn nir_static_and_package_display_emit_valid_sexpr() {
     assert!(!empty_dump.contains("(statics"), "{empty_dump}");
 
     let pkg = Package {
-        statics: vec![bare, initialized],
+        statics: vec![bare, initialized].into(),
         ..Default::default()
     };
     let dump = pkg.to_string();

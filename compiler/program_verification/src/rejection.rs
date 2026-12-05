@@ -967,7 +967,8 @@ mod tests {
                 declaration: id(0),
                 parameters: vec![id(10)],
                 domains: vec![Term::ClosureContextType],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut cache = Cache::new(Some(&package));
@@ -1337,7 +1338,8 @@ mod tests {
                         sort: nir::Sort::Type,
                     },
                 ],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let callee = generic_callee(

@@ -701,7 +701,7 @@ mod tests {
             packed: nir::program::PackedMode::None,
         };
         let package = Arc::new(n::Package {
-            structs: vec![definition],
+            structs: vec![definition].into(),
             ..Default::default()
         });
         let snapshot = DeclarationSnapshot::new(package.clone());
@@ -745,7 +745,8 @@ mod tests {
                 declaration: id,
                 parameters: vec![id],
                 domains: vec![Term::Tuple(vec![Term::Bool(true); 2048])],
-            }],
+            }]
+            .into(),
             dispatch_instances: vec![n::DispatchInstance {
                 interface: id,
                 interface_arguments: vec![Term::Tuple(vec![Term::Bool(false); 100_000])],

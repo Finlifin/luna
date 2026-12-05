@@ -225,7 +225,8 @@ mod tests {
                     kind: Kind::Type,
                     ty: Term::Primitive(Primitive::Type),
                 }],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let source = SourceRange { start: 1, end: 2 };

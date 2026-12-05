@@ -193,7 +193,7 @@ fn stable_defaults_discard_tuple_values_using_registered_collector_layout() {
         requirements: vec![],
     };
     let mut package = Package {
-        normal_forms: vec![head],
+        normal_forms: vec![head].into(),
         ..Default::default()
     };
     let tuple = |fields: Vec<Expr>| Expr {

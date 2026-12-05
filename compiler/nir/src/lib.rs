@@ -5,11 +5,13 @@
 //! equality here is an interning/cache operation, not a complete type solver.
 
 pub mod ptc_types;
+pub mod shared_vec;
 pub mod target;
 mod type_children;
 pub mod types;
 
 pub use ptc_types::*;
+pub use shared_vec::{SharedVec, SharedVecKey};
 pub use types::*;
 
 pub mod enum_encoding;

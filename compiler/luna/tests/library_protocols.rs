@@ -736,9 +736,10 @@ fn tuple_implementation_infers_one_complete_type_list_input() {
             1 => {
                 changed.normal_forms.remove(list);
             }
-            _ => changed
-                .normal_forms
-                .push(changed.normal_forms[list].clone()),
+            _ => {
+                let dup = changed.normal_forms[list].clone();
+                changed.normal_forms.push(dup);
+            }
         }
         assert!(
             head.match_types_with_layouts(

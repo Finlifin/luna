@@ -26,7 +26,7 @@ fn definition() -> nir::newtypes::Newtype {
 }
 fn package() -> Package {
     Package {
-        newtypes: vec![definition()],
+        newtypes: vec![definition()].into(),
         ..Default::default()
     }
 }

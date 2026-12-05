@@ -75,7 +75,8 @@ fn frozen_identity_needs_formation_evidence_before_iir_publication() {
                 ty: signature.clone(),
             }],
             requirements: vec![],
-        }],
+        }]
+        .into(),
         runtime_function_identities: vec![RuntimeFunctionIdentity {
             source: nir::program::SourceRange { start: 0, end: 0 },
             declaration,

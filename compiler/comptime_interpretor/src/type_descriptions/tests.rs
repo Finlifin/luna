@@ -207,7 +207,7 @@ fn active_nf_admission_preserves_failed_reservations_and_can_retry() {
         }],
     };
     let package = Package {
-        normal_forms: vec![descriptor],
+        normal_forms: vec![descriptor].into(),
         ..Package::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -254,7 +254,7 @@ fn successive_dependent_domains_do_not_rescan_the_parameter_prefix() {
         }],
     };
     let package = Package {
-        normal_forms: vec![descriptor],
+        normal_forms: vec![descriptor].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -326,7 +326,8 @@ fn registered_runtime_dependency_in_type_description_is_admitted_and_domain_chec
             requirements: vec![],
             capabilities: vec![],
             fields: vec![],
-        }],
+        }]
+        .into(),
         ..Package::default()
     };
     package.runtime_domains.insert(rt_valid, lift_alloc.clone());

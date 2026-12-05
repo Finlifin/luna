@@ -121,9 +121,8 @@ fn implementation_batches_cannot_refresh_their_world_budget() {
     DeclarationWorld::new_metered(&package, &mut exact, None).unwrap();
     assert_eq!(exact.steps, 0);
     // Invalid metadata is distinct from exhaustion and leaves unused work.
-    package
-        .implementations
-        .push(package.implementations[0].clone());
+    let duplicate_impl = package.implementations[0].clone();
+    package.implementations.push(duplicate_impl);
     let mut invalid = Budget::default();
     assert!(matches!(
         DeclarationWorld::new_metered(&package, &mut invalid, None),

@@ -64,7 +64,8 @@ fn package() -> Package {
                     ty: list_type(),
                 }],
             },
-        ],
+        ]
+        .into(),
         functions: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },

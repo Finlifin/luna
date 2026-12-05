@@ -107,7 +107,8 @@ pub(super) fn boolean_member_contracts(
                     default: None,
                 })
                 .collect(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

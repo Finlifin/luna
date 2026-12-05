@@ -81,7 +81,7 @@ fn infer_in_package_validates_specialized_pending_and_payload_intrinsics() {
     let p1 = nir::program::LocalId { owner: 2, index: 0 };
 
     let package = Package {
-        enums: vec![sqrt_family, read_family],
+        enums: vec![sqrt_family, read_family].into(),
         structs: vec![nir::program::Struct {
             declaration: nominal_decl,
             name: "Item".into(),
@@ -91,7 +91,8 @@ fn infer_in_package_validates_specialized_pending_and_payload_intrinsics() {
             requirements: vec![],
             capabilities: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         functions: vec![
             Function {
                 interface: FunctionDeclaration {

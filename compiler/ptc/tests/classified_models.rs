@@ -201,7 +201,7 @@ fn nominal_model_search_requires_formation_evidence_for_unmentioned_heads() {
     let mut guarded = record(11);
     guarded.requirements.push(TypePredicate::Bool(false));
     let mut package = Package {
-        structs: vec![generic, guarded, record(12), record(13)],
+        structs: vec![generic, guarded, record(12), record(13)].into(),
         ..Default::default()
     };
     let kind = TypeKind::Nominal(NominalKind::Struct);

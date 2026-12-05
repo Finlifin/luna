@@ -26,7 +26,8 @@ fn package() -> Package {
                 kind: Kind::Type,
                 ty: Term::Primitive(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

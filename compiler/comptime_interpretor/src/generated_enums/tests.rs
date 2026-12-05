@@ -45,7 +45,7 @@ fn enumeration(local: u32) -> Enum {
 
 fn package() -> Package {
     Package {
-        enums: vec![enumeration(10)],
+        enums: vec![enumeration(10)].into(),
         ..Default::default()
     }
 }

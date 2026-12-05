@@ -43,7 +43,8 @@ fn baseline() -> Package {
             requirements: vec![],
             capabilities: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

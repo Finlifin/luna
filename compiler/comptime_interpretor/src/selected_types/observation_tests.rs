@@ -103,7 +103,8 @@ fn package() -> Package {
                     default: None,
                 })
                 .collect(),
-        }],
+        }]
+        .into(),
         functions: vec![
             function(9, expression(K::TypeValue(ty(Primitive::Bool)))),
             function(

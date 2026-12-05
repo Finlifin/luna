@@ -1811,7 +1811,8 @@ fn dynamic_trait_defaults_specialize_comptime_value_inputs_per_invocation() {
             parameters: vec![id(4), id(3)],
             domains: vec![Term::Primitive(Primitive::Type), boolean.clone()],
         },
-    ];
+    ]
+    .into();
     let method_signature = Term::Function {
         parameters: vec![
             nir::Parameter {

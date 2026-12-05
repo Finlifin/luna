@@ -36,7 +36,7 @@ fn captured_environment_must_be_explicit_in_nominal_identity() {
         },
     ]);
     let mut package = Package {
-        newtypes: vec![definition.clone()],
+        newtypes: vec![definition.clone()].into(),
         ..Default::default()
     };
     assert_eq!(
@@ -142,7 +142,7 @@ fn representation_instantiation_requires_the_callers_scope() {
 fn metadata_rejects_duplicate_identity_parameters_and_non_types() {
     let definition = generic();
     let mut package = Package {
-        newtypes: vec![definition.clone()],
+        newtypes: vec![definition.clone()].into(),
         ..Default::default()
     };
     assert!(nir::normal_forms::validate(&package).is_ok());
@@ -393,7 +393,7 @@ fn package_admission_bounds_newtype_representations_before_recursive_copying() {
         representation = Term::Pointer(Box::new(representation));
     }
     let mut package = Package {
-        newtypes: vec![wrapper(10, representation)],
+        newtypes: vec![wrapper(10, representation)].into(),
         ..Default::default()
     };
     assert!(nir::normal_forms::validate(&package).is_err());
@@ -438,7 +438,7 @@ fn captures_in_formation_premises_belong_to_the_nominal_telescope() {
         definition.requirements = requirements;
         definition.capabilities = capabilities;
         let mut package = Package {
-            newtypes: vec![definition],
+            newtypes: vec![definition].into(),
             ..Default::default()
         };
         assert_eq!(
@@ -462,7 +462,7 @@ fn newtype_contract_capture_validation_checks_sorts_and_budget() {
         Term::Bool(true),
     )];
     let mut package = Package {
-        newtypes: vec![definition],
+        newtypes: vec![definition].into(),
         ..Default::default()
     };
     assert_eq!(
@@ -512,7 +512,7 @@ fn value_parameter_representation_preserves_sort_and_opaque_identity() {
             .is_err()
     );
     let package = nir::program::Package {
-        newtypes: vec![definition.clone()],
+        newtypes: vec![definition.clone()].into(),
         ..Default::default()
     };
     nir::newtypes::validate(&package).unwrap();
@@ -547,7 +547,7 @@ fn newtype_value_domains_form_an_ordered_telescope() {
     assert_eq!(parameters[0].sort, Sort::Type);
     assert_eq!(parameters[1].sort, Sort::ComptimeValue);
     let mut package = nir::program::Package {
-        newtypes: vec![definition.clone()],
+        newtypes: vec![definition.clone()].into(),
         ..Default::default()
     };
     nir::newtypes::validate(&package).unwrap();
@@ -630,7 +630,7 @@ fn captured_domains_precede_own_domains_without_reordering_identity() {
         Term::Primitive(Primitive::Type),
     ];
     let mut package = Package {
-        newtypes: vec![definition.clone()],
+        newtypes: vec![definition.clone()].into(),
         ..Default::default()
     };
     nir::newtypes::validate(&package).unwrap();

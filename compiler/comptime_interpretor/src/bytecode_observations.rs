@@ -118,7 +118,7 @@ fn attribute_queries_keep_target_identity_and_the_invocations_publication_state(
     };
     let package = Package {
         definition_attributes: DefinitionAttributes::Pending(BTreeSet::from([target]).into()),
-        structs: vec![definition(target), definition(plain)],
+        structs: vec![definition(target), definition(plain)].into(),
         ..Default::default()
     };
     for (compiled, supply) in [(false, false), (false, true), (true, false), (true, true)] {

@@ -154,7 +154,8 @@ mod tests {
                 declaration: id(1),
                 parameters: vec![id(2)],
                 domains: vec![Term::Primitive(Primitive::Bool)],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let table = iir::template_storage::TemplateStorage::from_package(

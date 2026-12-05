@@ -9614,7 +9614,8 @@ mod tuple_storage_tests {
                     ty: domain.clone(),
                 }],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let byte = Term::Primitive(nir::Primitive::U8);
@@ -10421,7 +10422,8 @@ mod incremental_and_parallel_tests {
                     associated_initializers: vec![(id(2, 2), good_init)],
                     methods: vec![],
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let snapshot = DeclarationSnapshot::capture_member_programs(source, &mut 1000).unwrap();

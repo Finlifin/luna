@@ -881,7 +881,8 @@ fn invalid_bindings_are_rejected_without_publishing_partial_registry() {
         Err(Error::UnsupportedFamily(_))
     ));
     package.enums[0].parameter_types.clear();
-    package.enums.push(package.enums[0].clone());
+    let dup_enum = package.enums[0].clone();
+    package.enums.push(dup_enum);
     assert!(matches!(
         Registry::new(&package, &[binding]),
         Err(Error::AmbiguousFamily(_))

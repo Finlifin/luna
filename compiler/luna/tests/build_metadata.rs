@@ -433,7 +433,8 @@ fn metadata_world() -> nir::program::Package {
                 shape: nir::program::VariantShape::Named(vec!["enabled".into()]),
                 fields: vec![Term::Primitive(Primitive::Bool)],
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

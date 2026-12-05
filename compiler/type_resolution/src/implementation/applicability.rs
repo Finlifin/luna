@@ -2731,7 +2731,8 @@ mod captured_head_domains {
                     ty: Term::Primitive(P::Type),
                 }],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let check = |domain: Term,
@@ -2872,7 +2873,8 @@ mod captured_head_domains {
             .is_err()
         );
         package.normal_forms[0].role = Role::TypeList;
-        package.normal_forms.push(package.normal_forms[0].clone());
+        let duplicate_head = package.normal_forms[0].clone();
+        package.normal_forms.push(duplicate_head);
         assert!(
             check(
                 types.clone(),

@@ -334,7 +334,8 @@ mod tests {
                         sort: Sort::Type,
                     },
                 ],
-            }],
+            }]
+            .into(),
             runtime_function_identities: vec![nir::program::RuntimeFunctionIdentity {
                 source: nir::program::SourceRange { start: 0, end: 0 },
                 requirements: vec![],
@@ -413,12 +414,14 @@ mod tests {
                     ty: Term::Primitive(Primitive::Type),
                 }],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             function_parameters: vec![nir::function_parameters::Declaration {
                 declaration: target,
                 parameters: vec![input],
                 domains: vec![domain.clone()],
-            }],
+            }]
+            .into(),
             runtime_function_identities: vec![nir::program::RuntimeFunctionIdentity {
                 source: nir::program::SourceRange { start: 0, end: 0 },
                 requirements: vec![],

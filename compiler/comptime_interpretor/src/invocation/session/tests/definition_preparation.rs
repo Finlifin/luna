@@ -23,7 +23,8 @@ fn world() -> Package {
                 kind: Kind::Type,
                 ty: ty(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

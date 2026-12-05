@@ -186,7 +186,8 @@ fn fixture(count: usize) -> (Package, Expr, Vec<nir::DeclarationParameter>, Vec<
                     ty: domain.clone(),
                 })
                 .collect(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let input = expression(
@@ -730,14 +731,16 @@ fn recursive_application_keeps_caller_binders_in_ready_and_resumed_operands() {
             role: Role::Opaque,
             requirements: vec![],
             parameters,
-        }],
+        }]
+        .into(),
         alias_contracts: vec![nir::type_aliases::Contract {
             declaration: id(101),
             parameters: (0..4).map(id).collect(),
             parameter_types: domains,
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let outer = Value::AbstractValue {

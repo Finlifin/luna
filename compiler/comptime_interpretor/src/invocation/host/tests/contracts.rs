@@ -28,7 +28,8 @@ fn package(returned: bool) -> Package {
             self_parameter: id(5),
             name: "Conditions".into(),
             methods: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![nir::program::Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },

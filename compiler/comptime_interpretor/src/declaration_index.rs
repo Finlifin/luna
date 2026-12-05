@@ -57,6 +57,8 @@ pub(super) type Effects<'a> = Declarations<'a, nir::effects::Declaration>;
 
 pub(super) type Traits<'a> = Declarations<'a, nir::program::Trait>;
 
+pub(super) type Implementations<'a> = Declarations<'a, nir::program::Implementation>;
+
 /// Source indexes stay shared across invocations; published additions are local.
 pub(super) struct Newtypes<'a> {
     pub(super) source: Declarations<'a, nir::newtypes::Newtype>,

@@ -179,7 +179,8 @@ mod tests {
                         ty: Term::Primitive(Primitive::Type),
                     })
                     .collect(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();

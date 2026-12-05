@@ -231,8 +231,8 @@ fn concrete_projection_inputs_select_values_despite_scoped_givens() {
     marker.self_parameter = id(100);
     marker.associated.clear();
     let package = nir::program::Package {
-        traits: vec![source, marker],
-        implementations: vec![implementation(ty(P::Bool), ty(P::U8))],
+        traits: vec![source, marker].into(),
+        implementations: vec![implementation(ty(P::Bool), ty(P::U8))].into(),
         ..Default::default()
     };
     let (declarations, _) =
@@ -307,8 +307,8 @@ fn closed_and_coherent_projections_ignore_unrelated_unvalidated_given_models() {
         interface_arguments: vec![],
     })];
     let package = nir::program::Package {
-        traits: vec![source, marker],
-        implementations: vec![implementation(ty(P::Bool), ty(P::Char)), pointer_impl],
+        traits: vec![source, marker].into(),
+        implementations: vec![implementation(ty(P::Bool), ty(P::Char)), pointer_impl].into(),
         ..Default::default()
     };
     let (declarations, _) =
@@ -369,8 +369,8 @@ fn declaration_selection_preserves_query_fuel_and_failure_categories() {
         implementation::{Selection, TypeAssessment},
     };
     let package = nir::program::Package {
-        traits: vec![contract()],
-        implementations: vec![implementation(ty(P::Bool), ty(P::U8))],
+        traits: vec![contract()].into(),
+        implementations: vec![implementation(ty(P::Bool), ty(P::U8))].into(),
         ..Default::default()
     };
     let (declarations, _) = DeclarationWorld::new(&package, Budget::default(), None).unwrap();
@@ -1528,8 +1528,8 @@ fn distinct_projection_sequences_share_work_without_discarding_unused_allowances
 fn declaration_world_queries_keep_caches_private_and_failure_fuel_spent() {
     use type_resolution::dispatch::{DeclarationWorld, normalize_concrete_type};
     let package = |result| nir::program::Package {
-        traits: vec![contract()],
-        implementations: vec![implementation(ty(P::Bool), result)],
+        traits: vec![contract()].into(),
+        implementations: vec![implementation(ty(P::Bool), result)].into(),
         ..Default::default()
     };
     let first = package(ty(P::U8));
@@ -1630,8 +1630,8 @@ fn prepared_methods_preserve_default_binders_and_pending_contracts() {
         let mut selected = implementation(ty(P::Bool), ty(P::U8));
         selected.methods = vec![("convert".into(), if use_default { id(30) } else { id(31) })];
         nir::program::Package {
-            traits: vec![interface],
-            implementations: vec![selected],
+            traits: vec![interface].into(),
+            implementations: vec![selected].into(),
             ..Default::default()
         }
     };
@@ -1951,8 +1951,8 @@ fn declaration_world_failed_retention_does_not_publish_completed_children() {
             .collect(),
     );
     let package = nir::program::Package {
-        traits: vec![contract()],
-        implementations: vec![implementation(ty(P::Bool), result.clone())],
+        traits: vec![contract()].into(),
+        implementations: vec![implementation(ty(P::Bool), result.clone())].into(),
         ..Default::default()
     };
     let query = Term::Pointer(Box::new(projection(ty(P::Bool), vec![])));
@@ -2292,8 +2292,8 @@ fn associated_view_propagates_context_scope_for_bound_assumptions_and_requires_s
         local: 1,
     };
     let mut package = nir::program::Package {
-        traits: vec![display_trait, alloc_trait, byte_writer_trait],
-        implementations: vec![alloc_impl, vec_writer_impl],
+        traits: vec![display_trait, alloc_trait, byte_writer_trait].into(),
+        implementations: vec![alloc_impl, vec_writer_impl].into(),
         ..Default::default()
     };
     package.runtime_domains.insert(

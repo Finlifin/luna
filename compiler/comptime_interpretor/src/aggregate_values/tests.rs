@@ -33,7 +33,8 @@ fn package() -> Package {
             name: "Holder".into(),
             fields: vec![("item".into(), parameter.clone())],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         enums: vec![nir::program::Enum {
             is_intrinsic: false,
             parameter_types: vec![],
@@ -57,7 +58,8 @@ fn package() -> Package {
             groups: vec![],
             encoding: None,
             symbol_encoding: None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

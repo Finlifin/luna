@@ -125,7 +125,7 @@ fn owned_definitions_execute_conversions_in_both_carriers_and_release_with_vm() 
 #[test]
 fn unknown_representations_and_failed_commits_leave_no_partial_batch() {
     let package = Package {
-        newtypes: vec![definition(1, boolean())],
+        newtypes: vec![definition(1, boolean())].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -162,7 +162,7 @@ fn unknown_representations_and_failed_commits_leave_no_partial_batch() {
 #[test]
 fn phase_formation_scope_and_identity_checks_precede_publication() {
     let package = Package {
-        newtypes: vec![definition(1, boolean())],
+        newtypes: vec![definition(1, boolean())].into(),
         ..Default::default()
     };
     let mut impossible = definition(2, boolean());

@@ -1014,7 +1014,8 @@ fn comptime_snapshot_effect_types_check_identity_arguments_and_requirements() {
         .is_err()
     );
     let mut duplicate = package.clone();
-    duplicate.effects.push(duplicate.effects[0].clone());
+    let dup_effect = duplicate.effects[0].clone();
+    duplicate.effects.push(dup_effect);
     assert!(Interpreter::for_comptime(&duplicate, Budget::default()).is_err());
 }
 
@@ -8705,7 +8706,8 @@ fn struct_host_values_require_matching_identity_arity_and_field_types() {
         assert!(interpreter.events().is_empty());
     }
     let mut duplicate = package.clone();
-    duplicate.structs.push(duplicate.structs[0].clone());
+    let dup_struct = duplicate.structs[0].clone();
+    duplicate.structs.push(dup_struct);
     assert!(matches!(
         Interpreter::new(&duplicate, Budget::default()),
         Err(comptime_interpretor::Error {
@@ -10865,13 +10867,17 @@ fn interpreter_rejects_malformed_default_dispatch_worlds_before_execution() {
     for corruption in 0..4 {
         let mut package = original.clone();
         match corruption {
-            0 => package
-                .implementations
-                .push(package.implementations[0].clone()),
+            0 => {
+                let dup = package.implementations[0].clone();
+                package.implementations.push(dup);
+            }
             1 => {
                 package.implementations[0].methods.pop();
             }
-            2 => package.traits.push(package.traits[0].clone()),
+            2 => {
+                let dup = package.traits[0].clone();
+                package.traits.push(dup);
+            }
             3 => {
                 let entry = package.implementations[0].methods[0].clone();
                 package.implementations[0].methods.push(entry);
@@ -29777,7 +29783,7 @@ fn staged_direct_call_graph(package: &Package) -> (iir::Package, iir::InstanceKe
     };
     let mut graph = iir::Package {
         roots: vec![root.clone()],
-        normal_forms: package.normal_forms.clone(),
+        normal_forms: package.normal_forms.to_vec(),
         ..Default::default()
     };
     for function in &package.functions {

@@ -112,7 +112,8 @@ fn evaluated_arguments_are_checked_against_the_nominal_contract_before_escape() 
                 sort: Sort::Type,
             },
             p(P::Bool),
-        )])],
+        )])]
+        .into(),
         functions: vec![
             function(0, nominal(call(1))),
             function(1, value(p(P::Char))),
@@ -173,7 +174,7 @@ fn missing_descriptors_arity_and_non_type_inputs_do_not_construct_nominals() {
         nominal(value(Term::Bool(true))),
     ] {
         let package = Package {
-            structs: vec![record(vec![])],
+            structs: vec![record(vec![])].into(),
             functions: vec![function(0, body), function(1, nominal(value(p(P::Bool))))],
             ..Default::default()
         };
@@ -195,7 +196,7 @@ fn specialization_preserves_the_template_and_bounded_construction_recovers() {
     let specialized = body.instantiate_types(&[id(9)], &[p(P::Char)]).unwrap();
     assert_ne!(body, specialized);
     let package = Package {
-        structs: vec![record(vec![])],
+        structs: vec![record(vec![])].into(),
         functions: vec![function(0, specialized)],
         ..Default::default()
     };
@@ -243,7 +244,8 @@ fn transparent_alias_guards_check_before_body_and_do_not_produce_nominal_values(
                 parameter_types: vec![],
                 requirements: vec![nir::program::TypePredicate::Bool(allowed)],
                 capabilities: vec![],
-            }],
+            }]
+            .into(),
             functions: vec![
                 function(
                     1,
@@ -310,7 +312,7 @@ fn alias_guards_reject_runtime_placement_and_malformed_inputs() {
         },
     );
     let mut package = Package {
-        alias_contracts: vec![contract],
+        alias_contracts: vec![contract].into(),
         functions: vec![function(
             1,
             expr(
@@ -361,7 +363,7 @@ fn nominal_constructor_checks_value_domains_before_export_and_recovers() {
         )
     };
     let package = Package {
-        structs: vec![descriptor],
+        structs: vec![descriptor].into(),
         functions: vec![function(0, integer(256)), function(1, integer(255))],
         ..Default::default()
     };
@@ -395,7 +397,7 @@ fn nominal_constructor_value_indices_keep_contract_substitution_sorts() {
     descriptor.fields.clear();
     let argument = |flag| expr(p(P::Bool), K::Literal(nir::program::Literal::Bool(flag)));
     let package = Package {
-        structs: vec![descriptor],
+        structs: vec![descriptor].into(),
         functions: vec![
             function(0, nominal(argument(false))),
             function(1, nominal(argument(true))),
@@ -433,7 +435,7 @@ fn nominal_record_index_budget_boundaries_do_not_report_type_errors() {
         },
     );
     let package = Package {
-        structs: vec![descriptor],
+        structs: vec![descriptor].into(),
         functions: vec![function(0, nominal(argument))],
         ..Default::default()
     };
@@ -501,7 +503,8 @@ fn contextual_nominal_input_waits_for_capture_without_replaying_effects() {
             representation: p(P::Bool),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![
             function(0, body),
             function(1, value(p(P::U8))),
@@ -535,7 +538,7 @@ fn contextual_nominal_input_waits_for_capture_without_replaying_effects() {
 fn nominal_input_order_is_checked_before_the_world_can_execute_producers() {
     for order in [vec![], vec![1], vec![0, 0], vec![usize::MAX]] {
         let mut package = Package {
-            structs: vec![record(vec![])],
+            structs: vec![record(vec![])].into(),
             functions: vec![
                 function(
                     0,
@@ -595,7 +598,7 @@ fn nominal_input_bindings_allow_repeated_construction_and_invocation() {
         )),
     ] {
         let package = Package {
-            structs: vec![record(vec![])],
+            structs: vec![record(vec![])].into(),
             functions: vec![function(
                 0,
                 expr(
@@ -707,8 +710,8 @@ fn alias_value_guards_instantiate_dependent_domains_and_preserve_transparency() 
             indexed.parameter_types = vec![p(P::Bool)];
             indexed.fields.clear();
             let package = Package {
-                structs: vec![indexed],
-                alias_contracts: vec![contract],
+                structs: vec![indexed].into(),
+                alias_contracts: vec![contract].into(),
                 functions: vec![
                     function(
                         1,
@@ -802,7 +805,8 @@ fn alias_argument_specialization_charges_shared_closure_bodies() {
             parameter_types: vec![p(P::Type), domain],
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![function(
             1,
             expr(
@@ -887,7 +891,8 @@ fn alias_body_specialization_happens_after_admission_and_obeys_budget() {
                 parameter_types: vec![],
                 requirements: vec![nir::program::TypePredicate::Bool(allowed)],
                 capabilities: vec![],
-            }],
+            }]
+            .into(),
             functions: vec![function(1, guard)],
             ..Default::default()
         };
@@ -980,7 +985,7 @@ fn captured_values_check_specialized_domains_without_poisoning_later_calls() {
     unused.declaration = id(82);
     unused.body.kind = K::Literal(nir::program::Literal::Bool(true));
     let package = Package {
-        structs: vec![holder],
+        structs: vec![holder].into(),
         functions: vec![read, unused],
         ..Default::default()
     };
@@ -1098,7 +1103,7 @@ fn unused_dependent_and_record_function_inputs_are_admitted_before_instantiation
             result: Box::new(p(P::Bool)),
         };
         let package = Package {
-            structs: vec![holder],
+            structs: vec![holder].into(),
             functions: vec![body],
             ..Default::default()
         };
@@ -1146,7 +1151,8 @@ fn newtype_only_metadata_admits_value_indexed_function_instances() {
             representation: p(P::Bool),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![body],
         ..Default::default()
     };
@@ -1173,7 +1179,7 @@ fn immutable_nominal_inputs_validate_mixed_domains_and_recover() {
     descriptor.parameter_types = vec![p(P::Type), p(P::U8)];
     descriptor.fields.clear();
     let package = Package {
-        structs: vec![descriptor],
+        structs: vec![descriptor].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -1235,7 +1241,7 @@ fn immutable_nominal_inputs_preserve_value_indexed_formation_contracts() {
     descriptor.parameter_types = vec![p(P::Bool)];
     descriptor.fields.clear();
     let package = Package {
-        structs: vec![descriptor],
+        structs: vec![descriptor].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -1271,7 +1277,8 @@ fn immutable_newtype_inputs_admit_captured_domains_before_own_values() {
             representation: p(P::Bool),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -1313,7 +1320,7 @@ fn immutable_captured_record_indices_check_payloads_and_inner_contracts() {
         config.type_parameters.clear();
         config.fields = vec![("flag".into(), p(P::Bool))];
         let package = Package {
-            structs: vec![config],
+            structs: vec![config].into(),
             newtypes: vec![nir::newtypes::Newtype {
                 declaration: id(20),
                 name: "Captured".into(),
@@ -1329,7 +1336,8 @@ fn immutable_captured_record_indices_check_payloads_and_inner_contracts() {
                 representation: p(P::Bool),
                 requirements: vec![],
                 capabilities: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let config_ty = Term::Nominal {
@@ -1398,7 +1406,8 @@ fn shared_alias_catalog_rechecks_proofs_before_executing_the_body() {
                 subject: p(P::Bool),
             })],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![
             function(
                 1,

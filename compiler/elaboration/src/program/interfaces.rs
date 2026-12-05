@@ -785,9 +785,9 @@ impl Checker<'_, '_> {
             ));
         }
         inherent_index.set_nominal_layouts(
-            self.structs.values().cloned().collect(),
-            self.enums.values().cloned().collect(),
-            self.newtypes.values().cloned().collect(),
+            self.structs.values_snapshot(),
+            self.enums.values_snapshot(),
+            self.newtypes.values_snapshot(),
         );
         let normal_forms = self.normal_form_metadata();
         let normal_form_results = self.normal_form_results();
@@ -1941,7 +1941,7 @@ impl Checker<'_, '_> {
                 self.named_implementations = named_implementations;
                 let previously_published = self.published_local_implementations.clone();
                 if !previously_published.is_empty() {
-                    self.checked_implementations = implementations;
+                    *self.checked_implementations = implementations;
                     self.implementation_positions = self
                         .checked_implementations
                         .iter()

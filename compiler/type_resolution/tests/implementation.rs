@@ -1131,7 +1131,8 @@ fn tuple_kind_conflict_excludes_uninferable_generic_candidates() {
                     ty: Term::Primitive(nir::Primitive::Type),
                 }],
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let tuple = |field| Term::NormalForm {
@@ -1233,7 +1234,8 @@ fn tuple_subject_eligibility_requires_trusted_metadata_at_selection_and_replay()
                     ty: Term::Primitive(nir::Primitive::Type),
                 }],
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let subject = Term::NormalForm {
@@ -3445,7 +3447,8 @@ fn list_subject_eligibility_requires_trusted_metadata_at_selection_and_replay() 
                 kind: Kind::Type,
                 ty: ty(P::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let subject = Term::NormalForm {
@@ -4529,7 +4532,8 @@ fn symbolic_list_subject_excludes_generic_nominal_candidates() {
                 kind: Kind::Type,
                 ty: ty(P::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let list = |element| Term::NormalForm {
@@ -4635,7 +4639,8 @@ fn opaque_normal_form_subject_does_not_exclude_generic_nominal_candidate() {
                 kind: Kind::Type,
                 ty: ty(P::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let opaque = |element| Term::NormalForm {

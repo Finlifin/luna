@@ -481,7 +481,7 @@ mod tests {
                     unreachable!()
                 };
                 let source = Package {
-                    enums: vec![definition.clone()],
+                    enums: vec![definition.clone()].into(),
                     ..Default::default()
                 };
                 let mut vm = if source_world {

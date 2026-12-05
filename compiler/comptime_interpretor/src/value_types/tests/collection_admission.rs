@@ -13,7 +13,8 @@ fn list_package() -> Package {
                 kind: nir::normal_forms::Kind::Type,
                 ty: Term::Primitive(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }
@@ -127,7 +128,8 @@ fn nominal_decoding_can_spend_more_than_the_old_private_query_ceiling() {
             capabilities: vec![],
             requirements: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let ty = Term::Nominal {

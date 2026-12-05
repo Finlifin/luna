@@ -2869,7 +2869,7 @@ mod higher_order_nf_tests {
         };
         let package = Package {
             functions: vec![helper_fn, nf_function, caller],
-            normal_forms: vec![nf_head.clone()],
+            normal_forms: vec![nf_head.clone()].into(),
             ..Default::default()
         };
         let mut fuel = 10_000;

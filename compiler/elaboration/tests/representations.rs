@@ -813,7 +813,7 @@ fn ordinary_tuple_payloads_use_declared_layout_in_baseline_and_candidate_worlds(
         .check(&nominal(0), &mut 100_000)
         .unwrap();
     let package = nir::program::Package {
-        normal_forms: vec![head],
+        normal_forms: vec![head].into(),
         ..Default::default()
     };
     let mut incremental = IncrementalChecker::new(&package, &mut 100_000).unwrap();

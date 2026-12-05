@@ -314,7 +314,8 @@ fn source_owned_member_programs_keep_their_machine_proofs_in_the_original_world(
                 associated: vec![],
                 associated_initializers: vec![(id(2), template)],
                 methods: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let snapshot = DeclarationSnapshot::capture_member_programs(source, &mut 1000).unwrap();

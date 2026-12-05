@@ -105,7 +105,8 @@ mod tests {
                 parameter_types: vec![domain.clone()],
                 requirements: vec![],
                 capabilities: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let metadata = Metadata::new(Some(&package));

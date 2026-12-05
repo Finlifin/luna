@@ -1,19 +1,159 @@
 //! Immutable declaration data, paired with its source by the inspection owner.
 //! All references into contracts and parameter frames are recovered by position.
 use super::*;
+use std::cell::RefCell;
+use std::sync::Arc;
 
 pub(super) struct Declarations {
-    pub(super) aliases: BTreeMap<crate::DeclarationId, crate::type_aliases::AdmittedContract>,
-    pub(super) parameter_domains: std::sync::Arc<BTreeMap<crate::DeclarationId, Term>>,
-    pub(super) trait_index: trait_index::Index,
-    pub(super) callables: std::sync::Arc<crate::callable_source::Positions>,
+    pub(super) aliases: Arc<BTreeMap<crate::DeclarationId, crate::type_aliases::AdmittedContract>>,
+    pub(super) parameter_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    pub(super) trait_index: Arc<trait_index::Index>,
+    pub(super) callables: Arc<crate::callable_source::Positions>,
+}
+
+struct BaseDeclarationsKey {
+    target: Option<crate::target::TargetData>,
+    traits: crate::SharedVecKey<crate::program::Trait>,
+    implementations: crate::SharedVecKey<crate::program::Implementation>,
+    structs: crate::SharedVecKey<crate::program::Struct>,
+    enums: crate::SharedVecKey<crate::program::Enum>,
+    newtypes: crate::SharedVecKey<crate::newtypes::Newtype>,
+    alias_contracts: crate::SharedVecKey<crate::type_aliases::Contract>,
+    normal_forms: crate::SharedVecKey<crate::normal_forms::Head>,
+}
+
+impl BaseDeclarationsKey {
+    fn from_package(package: &Package) -> Self {
+        Self {
+            target: package.target,
+            traits: package.traits.weak_key(),
+            implementations: package.implementations.weak_key(),
+            structs: package.structs.weak_key(),
+            enums: package.enums.weak_key(),
+            newtypes: package.newtypes.weak_key(),
+            alias_contracts: package.alias_contracts.weak_key(),
+            normal_forms: package.normal_forms.weak_key(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.traits.is_alive()
+            && self.implementations.is_alive()
+            && self.structs.is_alive()
+            && self.enums.is_alive()
+            && self.newtypes.is_alive()
+            && self.alias_contracts.is_alive()
+            && self.normal_forms.is_alive()
+    }
+
+    fn matches(&self, package: &Package) -> bool {
+        self.target == package.target
+            && self.traits.matches(&package.traits)
+            && self.implementations.matches(&package.implementations)
+            && self.structs.matches(&package.structs)
+            && self.enums.matches(&package.enums)
+            && self.newtypes.matches(&package.newtypes)
+            && self.alias_contracts.matches(&package.alias_contracts)
+            && self.normal_forms.matches(&package.normal_forms)
+    }
+}
+
+struct BaseDeclarations {
+    aliases: Arc<BTreeMap<crate::DeclarationId, crate::type_aliases::AdmittedContract>>,
+    base_parameter_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    trait_index: Arc<trait_index::Index>,
+    fuel_cost: usize,
+}
+
+const MAX_CACHED_BASE_DECLARATIONS: usize = 8;
+
+thread_local! {
+    static BASE_DECLARATIONS_CACHE: RefCell<Vec<(BaseDeclarationsKey, Arc<BaseDeclarations>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn map_domain_error(package: &Package, error: crate::type_computations::Error) -> Error {
+    let source = super::package_source(package);
+    match error {
+        crate::type_computations::Error::Budget => Error {
+            kind: ErrorKind::Budget,
+            source,
+            message: "declaration parameter domain analysis budget exhausted",
+        },
+        _ => Error {
+            kind: ErrorKind::Invalid,
+            source,
+            message: "invalid declaration parameter domains",
+        },
+    }
+}
+
+fn map_nf_error(package: &Package, error: crate::normal_forms::ValidationError) -> Error {
+    Error {
+        kind: match error {
+            crate::normal_forms::ValidationError::Budget
+            | crate::normal_forms::ValidationError::Newtype(
+                crate::newtypes::ValidationError::Budget,
+            ) => ErrorKind::Budget,
+            _ => ErrorKind::Invalid,
+        },
+        source: super::normal_form_source(package),
+        message: error.message(),
+    }
+}
+
+fn lookup_cached_base(package: &Package) -> Option<Arc<BaseDeclarations>> {
+    BASE_DECLARATIONS_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|(key, _)| key.is_alive());
+        let pos = entries.iter().position(|(key, _)| key.matches(package))?;
+        let found = Arc::clone(&entries[pos].1);
+        if pos > 0 {
+            let entry = entries.remove(pos);
+            entries.insert(0, entry);
+        }
+        Some(found)
+    })
+}
+
+fn store_cached_base(package: &Package, base: Arc<BaseDeclarations>) {
+    BASE_DECLARATIONS_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|(key, _)| key.is_alive() && !key.matches(package));
+        if entries.len() >= MAX_CACHED_BASE_DECLARATIONS {
+            entries.pop();
+        }
+        entries.insert(0, (BaseDeclarationsKey::from_package(package), base));
+    });
 }
 
 impl Declarations {
     pub(super) fn new(package: &Package, declaration_fuel: &mut usize) -> Result<Self, Error> {
+        if let Some(cached) = lookup_cached_base(package)
+            && *declaration_fuel >= cached.fuel_cost
+        {
+            *declaration_fuel -= cached.fuel_cost;
+            let parameter_domains = Package::extend_parameter_domains_with_functions(
+                &cached.base_parameter_domains,
+                &package.function_parameters,
+                declaration_fuel,
+            )
+            .map_err(|error| map_domain_error(package, error))?;
+            crate::normal_forms::validate_functions_in(package, declaration_fuel)
+                .map_err(|error| map_nf_error(package, error))?;
+            let callables = crate::callable_source::Positions::build(package, declaration_fuel)?;
+            return Ok(Self {
+                aliases: Arc::clone(&cached.aliases),
+                parameter_domains,
+                trait_index: Arc::clone(&cached.trait_index),
+                callables,
+            });
+        }
+
         // Reserve membership and position tables before allocating them. Their
         // entries hold IDs/slots; parameter and contract payloads are metered by
         // the shared domain/frame validators below.
+        let fuel_before_base = *declaration_fuel;
         let package_fallback = super::package_source(package);
         *declaration_fuel = declaration_fuel
             .checked_sub(package.enums.len())
@@ -23,17 +163,23 @@ impl Declarations {
                     "phase declaration directory budget exhausted",
                 )
             })?;
-        let parameter_domains = parameters::domains(package, declaration_fuel)
-            .map_err(parameters::Failure::into_diagnostic)?;
-        let aliases = crate::type_aliases::admit_in(&package.alias_contracts, declaration_fuel)
-            .map_err(|failure| match failure {
-                crate::type_aliases::ValidationError::Budget => {
-                    Error::budget(package_fallback, failure.message())
-                }
-                crate::type_aliases::ValidationError::Invalid(message) => {
-                    Error::invalid(package_fallback, message)
-                }
-            })?;
+        let base_parameter_domains = Arc::new(
+            package
+                .declaration_parameter_domains_base_checked(declaration_fuel)
+                .map_err(|error| map_domain_error(package, error))?,
+        );
+        let aliases = Arc::new(
+            crate::type_aliases::admit_in(&package.alias_contracts, declaration_fuel).map_err(
+                |failure| match failure {
+                    crate::type_aliases::ValidationError::Budget => {
+                        Error::budget(package_fallback, failure.message())
+                    }
+                    crate::type_aliases::ValidationError::Invalid(message) => {
+                        Error::invalid(package_fallback, message)
+                    }
+                },
+            )?,
+        );
         for definition in &package.enums {
             definition
                 .validate_encoding_in(package.target)
@@ -43,23 +189,35 @@ impl Declarations {
                     message,
                 })?;
         }
-        let trait_index = trait_index::Index::new(package, declaration_fuel)
-            .map_err(|error| Error::member(error.source().unwrap_or(package_fallback), error))?;
-        crate::normal_forms::validate_in(package, declaration_fuel).map_err(|error| Error {
-            kind: match error {
-                crate::normal_forms::ValidationError::Budget
-                | crate::normal_forms::ValidationError::Newtype(
-                    crate::newtypes::ValidationError::Budget,
-                ) => ErrorKind::Budget,
-                _ => ErrorKind::Invalid,
-            },
-            source: super::normal_form_source(package),
-            message: error.message(),
-        })?;
+        let trait_index = Arc::new(
+            trait_index::Index::new(package, declaration_fuel).map_err(|error| {
+                Error::member(error.source().unwrap_or(package_fallback), error)
+            })?,
+        );
+        crate::normal_forms::validate_declarations_in(package, declaration_fuel)
+            .map_err(|error| map_nf_error(package, error))?;
+        let base_fuel_cost = fuel_before_base - *declaration_fuel;
+        store_cached_base(
+            package,
+            Arc::new(BaseDeclarations {
+                aliases: Arc::clone(&aliases),
+                base_parameter_domains: Arc::clone(&base_parameter_domains),
+                trait_index: Arc::clone(&trait_index),
+                fuel_cost: base_fuel_cost,
+            }),
+        );
+        let parameter_domains = Package::extend_parameter_domains_with_functions(
+            &base_parameter_domains,
+            &package.function_parameters,
+            declaration_fuel,
+        )
+        .map_err(|error| map_domain_error(package, error))?;
+        crate::normal_forms::validate_functions_in(package, declaration_fuel)
+            .map_err(|error| map_nf_error(package, error))?;
         let callables = crate::callable_source::Positions::build(package, declaration_fuel)?;
         Ok(Self {
             aliases,
-            parameter_domains: std::sync::Arc::new(parameter_domains),
+            parameter_domains,
             trait_index,
             callables,
         })

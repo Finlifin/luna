@@ -265,7 +265,7 @@ fn forward_enum_batch_is_retained_together_and_external_rejection_publishes_noth
         .prepare_enums(Arc::clone(&definitions), source(), &mut budget)
         .unwrap();
     let conflicting = Package {
-        enums: vec![enumeration(1, boolean())],
+        enums: vec![enumeration(1, boolean())].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&conflicting, fuel()).unwrap();

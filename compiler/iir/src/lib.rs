@@ -785,7 +785,7 @@ impl Package {
         // they must not rely on the producer's generic source declarations.
         let storage_metadata = nir::program::Package {
             target: self.target,
-            normal_forms: self.normal_forms.clone(),
+            normal_forms: self.normal_forms.clone().into(),
             ..Default::default()
         };
         let resolve_storage = |ty: &Term,

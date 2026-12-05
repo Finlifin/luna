@@ -29,7 +29,8 @@ fn trait_admission_preserves_nested_lookup_and_relation_failures() {
             requirements: vec![],
             capabilities: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let optional = Term::Optional(Box::new(boolean.clone()));
@@ -431,7 +432,7 @@ fn compact_type_domains_and_malformed_metadata_stay_distinct() {
 fn package_inherited_sorts_are_declared_bounded_and_unambiguous() {
     let contract = declaration();
     let mut package = nir::program::Package {
-        traits: vec![contract.clone()],
+        traits: vec![contract.clone()].into(),
         ..Default::default()
     };
     let sorts = package.declaration_parameter_sorts(&mut 1000).unwrap();
@@ -643,7 +644,7 @@ fn captured_newtype_and_alias_inputs_reuse_trait_domains_without_erasing_them() 
     let mut domains = vec![Term::Primitive(Primitive::Type)];
     domains.extend(contract.parameter_types.clone());
     let mut package = nir::program::Package {
-        traits: vec![contract],
+        traits: vec![contract].into(),
         newtypes: vec![nir::newtypes::Newtype {
             declaration: DeclarationId {
                 package: 92,
@@ -656,7 +657,8 @@ fn captured_newtype_and_alias_inputs_reuse_trait_domains_without_erasing_them() 
             representation: Term::Primitive(Primitive::Bool),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         alias_contracts: vec![nir::type_aliases::Contract {
             declaration: DeclarationId {
                 package: 92,
@@ -666,7 +668,8 @@ fn captured_newtype_and_alias_inputs_reuse_trait_domains_without_erasing_them() 
             parameter_types: domains.clone(),
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let evidence = package.declaration_parameter_domains(&mut 10000).unwrap();

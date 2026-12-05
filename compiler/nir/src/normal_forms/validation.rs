@@ -47,9 +47,16 @@ pub fn validate(package: &Package) -> Result<(), &'static str> {
 }
 
 pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), ValidationError> {
+    validate_declarations_in(package, fuel)?;
+    validate_functions_in(package, fuel)
+}
+
+pub(crate) fn validate_declarations_in(
+    package: &Package,
+    fuel: &mut usize,
+) -> Result<(), ValidationError> {
     use ValidationError::Invalid;
     crate::newtypes::validate_in(package, fuel).map_err(ValidationError::Newtype)?;
-    spend(fuel, package.functions.len())?;
     spend(fuel, package.normal_forms.len())?;
     spend(fuel, package.structs.len())?;
     spend(fuel, package.enums.len())?;
@@ -65,12 +72,6 @@ pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), Validation
     for head in &package.normal_forms {
         if descriptors.insert(head.declaration, head).is_some() {
             return Err(Invalid("duplicate normal-form head metadata"));
-        }
-    }
-    let mut functions = BTreeMap::new();
-    for function in &package.functions {
-        if functions.insert(function.declaration, function).is_some() {
-            return Err(Invalid("duplicate function declaration"));
         }
     }
     for head in &package.normal_forms {
@@ -119,16 +120,8 @@ pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), Validation
         {
             return Err(Invalid("normal-form collector must be the final input"));
         }
-        let function = functions.get(&head.declaration);
-        if function.is_some_and(|f| f.phase != FunctionPhase::NormalForm || !f.pure) {
-            return Err(Invalid(
-                "normal-form metadata requires a pure opaque definition",
-            ));
-        }
         let mut prior = BTreeMap::new();
         let mut bindings = BTreeSet::new();
-        let mut types = Vec::new();
-        let mut values = Vec::new();
         for parameter in &head.parameters {
             if prior.contains_key(&parameter.declaration) || !bindings.insert(parameter.binding) {
                 return Err(Invalid("duplicate normal-form input identity"));
@@ -138,7 +131,6 @@ pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), Validation
                     if parameter.ty != Term::Primitive(Primitive::Type) {
                         return Err(Invalid("normal-form Type input must have Type type"));
                     }
-                    types.push(parameter.declaration);
                 }
                 Kind::Value => {
                     if matches!(&parameter.ty, Term::Lift(_)) {
@@ -175,7 +167,6 @@ pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), Validation
                             "normal-form value input has an unsupported or forward-dependent type",
                         ));
                     }
-                    values.push(parameter);
                 }
             }
             prior.insert(
@@ -191,11 +182,95 @@ pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), Validation
         for predicate in &head.requirements {
             charge_predicate(predicate, fuel)?;
         }
-        // Head declarations can accompany a required-computation package
-        // without transporting their non-invocable definition bodies.
-        let Some(function) = function else {
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_functions_in(
+    package: &Package,
+    fuel: &mut usize,
+) -> Result<(), ValidationError> {
+    use ValidationError::Invalid;
+    spend(fuel, package.functions.len())?;
+    if package.functions.len() <= 16 {
+        for (i, function) in package.functions.iter().enumerate() {
+            if package.functions[..i]
+                .iter()
+                .any(|prev| prev.declaration == function.declaration)
+            {
+                return Err(Invalid("duplicate function declaration"));
+            }
+        }
+    } else {
+        let mut seen = BTreeSet::new();
+        for function in &package.functions {
+            if !seen.insert(function.declaration) {
+                return Err(Invalid("duplicate function declaration"));
+            }
+        }
+    }
+    if package.normal_forms.is_empty() {
+        if package
+            .functions
+            .iter()
+            .any(|f| f.phase == FunctionPhase::NormalForm)
+        {
+            return Err(Invalid(
+                "normal-form definition is missing its ordered input metadata",
+            ));
+        }
+        return Ok(());
+    }
+    // Fast path for required-computation snapshots where functions are small
+    // and none of them is a normal-form definition.
+    let mut matched_any = false;
+    if package.functions.len() <= 8 {
+        for function in &package.functions {
+            let has_head = package
+                .normal_forms
+                .iter()
+                .any(|h| h.declaration == function.declaration);
+            if has_head {
+                matched_any = true;
+                break;
+            }
+            if function.phase == FunctionPhase::NormalForm {
+                return Err(Invalid(
+                    "normal-form definition is missing its ordered input metadata",
+                ));
+            }
+        }
+        if !matched_any {
+            return Ok(());
+        }
+    }
+    let descriptors: BTreeMap<_, _> = package
+        .normal_forms
+        .iter()
+        .map(|head| (head.declaration, head))
+        .collect();
+    for function in &package.functions {
+        let Some(&head) = descriptors.get(&function.declaration) else {
+            if function.phase == FunctionPhase::NormalForm {
+                return Err(Invalid(
+                    "normal-form definition is missing its ordered input metadata",
+                ));
+            }
             continue;
         };
+        if function.phase != FunctionPhase::NormalForm || !function.pure {
+            return Err(Invalid(
+                "normal-form metadata requires a pure opaque definition",
+            ));
+        }
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        for parameter in &head.parameters {
+            match parameter.kind {
+                Kind::Type => types.push(parameter.declaration),
+                Kind::Value => values.push(parameter),
+            }
+        }
         // Formation must retain both ordinary predicates and trait capability
         // obligations, including when the non-invocable body is omitted later.
         spend(fuel, function.requirements.len())?;
@@ -258,15 +333,6 @@ pub fn validate_in(package: &Package, fuel: &mut usize) -> Result<(), Validation
                 "normal-form body signature disagrees with its input telescope",
             ));
         }
-    }
-    if package
-        .functions
-        .iter()
-        .any(|f| f.phase == FunctionPhase::NormalForm && !descriptors.contains_key(&f.declaration))
-    {
-        return Err(Invalid(
-            "normal-form definition is missing its ordered input metadata",
-        ));
     }
     Ok(())
 }

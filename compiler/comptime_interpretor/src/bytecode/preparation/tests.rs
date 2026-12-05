@@ -312,7 +312,8 @@ fn transfers_during_an_operand_discard_only_calls_opened_inside_the_loop() {
                 kind: Kind::Value,
                 ty: boolean.clone(),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     for (repeat, in_plan) in [(false, false), (true, false), (false, true), (true, true)] {

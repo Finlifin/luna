@@ -44,7 +44,8 @@ fn method_host_unwind_and_refill_cannot_leave_budget_or_selection() {
                 requirements: vec![],
                 default: None,
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let source = SourceRange { start: 1, end: 2 };
@@ -166,7 +167,8 @@ fn first_class_trait_method_preserves_open_ordinary_contract_bounds_and_rejects_
                     )],
                     default: None,
                 }],
-            }],
+            }]
+            .into(),
             implementations: vec![Implementation {
                 declaration: id(4),
                 interface: Some(id(1)),
@@ -183,7 +185,8 @@ fn first_class_trait_method_preserves_open_ordinary_contract_bounds_and_rejects_
                     runtime: false,
                     comptime: true,
                 },
-            }],
+            }]
+            .into(),
             functions: vec![nir::program::Function {
                 interface: nir::program::FunctionDeclaration {
                     source: SourceRange { start: 0, end: 0 },

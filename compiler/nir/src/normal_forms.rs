@@ -9,6 +9,7 @@ use std::{
 mod validation;
 
 pub use validation::{ValidationError, validate, validate_in};
+pub(crate) use validation::{validate_declarations_in, validate_functions_in};
 
 /// Open a callable's positional binder frame in the private namespace of one
 /// application. Domains can mention earlier slots and keep their outer scope.

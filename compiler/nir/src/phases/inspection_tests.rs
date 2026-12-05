@@ -165,7 +165,8 @@ fn opaque_metadata_consumes_the_phase_declaration_allowance() {
             collector: None,
             parameters: vec![],
             requirements: vec![crate::program::TypePredicate::Bool(true); 40],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let mut fuel = 1000;

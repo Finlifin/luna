@@ -464,7 +464,8 @@ mod tests {
                     declaration: parameter,
                     sort: nir::Sort::Type,
                 },
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let projection = Term::AssociatedType {
@@ -640,7 +641,8 @@ mod tests {
                     declaration: parameter,
                     sort: nir::Sort::Type,
                 },
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let applied = |argument| Term::Nominal {

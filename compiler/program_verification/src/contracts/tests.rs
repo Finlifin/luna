@@ -94,7 +94,8 @@ fn package() -> Package {
             self_parameter: id(1),
             name: "Contract".into(),
             methods,
-        }],
+        }]
+        .into(),
         implementations: vec![Implementation {
             phases: Default::default(),
             parameter_types: vec![],
@@ -108,7 +109,8 @@ fn package() -> Package {
             subject: boolean(true).ty,
             interface: Some(id(0)),
             methods: vec![("method_2".into(), id(12)), ("method_3".into(), id(13))],
-        }],
+        }]
+        .into(),
         functions,
         ..Default::default()
     }
@@ -365,6 +367,7 @@ fn incremental_inheritance_skips_verified_upstream_while_checking_downstream() {
     downstream_fn.interface.preconditions = vec![];
     downstream_fn.interface.postconditions = vec![];
     candidate.functions.push(downstream_fn);
+    let base_impl = candidate.implementations[0].clone();
     candidate.implementations.push(Implementation {
         declaration: nir::DeclarationId {
             package: 2,
@@ -374,7 +377,7 @@ fn incremental_inheritance_skips_verified_upstream_while_checking_downstream() {
             ("method_2".into(), id(12)),
             ("method_3".into(), downstream_fn_id),
         ],
-        ..candidate.implementations[0].clone()
+        ..base_impl
     });
     // Ensure upstream method_2 body also isn't rejected due to id(12)'s own preconditions.
     let mut verified = flow::VerifiedUpstream::default();
@@ -443,6 +446,7 @@ fn inherit_incremental_skip_proofs_installs_drafts_without_reproving_upstream() 
     candidate.functions[1].interface.pure = false;
     candidate.functions[1].postconditions = vec![];
 
+    let base_impl = candidate.implementations[0].clone();
     candidate.implementations.push(Implementation {
         declaration: nir::DeclarationId {
             package: 2,
@@ -452,7 +456,7 @@ fn inherit_incremental_skip_proofs_installs_drafts_without_reproving_upstream() 
             ("method_2".into(), id(12)),
             ("method_3".into(), downstream_fn_id),
         ],
-        ..candidate.implementations[0].clone()
+        ..base_impl
     });
 
     let mut verified = flow::VerifiedUpstream::default();

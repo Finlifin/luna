@@ -34,8 +34,11 @@ impl<'a> Interpreter<'a> {
     pub(super) fn admit_dispatch_inputs(
         &mut self,
         instances: &[nir::program::DispatchInstance],
-        implementations: &BTreeMap<DeclarationId, &nir::program::Implementation>,
+        implementations: &declaration_index::Implementations<'_>,
     ) -> Result<(), Error> {
+        if instances.is_empty() {
+            return Ok(());
+        }
         let before = usize::try_from(self.budget.steps).unwrap_or(usize::MAX);
         let mut remaining = before;
         let admitted = self.with_admission_queries(|queries| {

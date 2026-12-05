@@ -149,7 +149,7 @@ mod tests {
         });
         (
             Package {
-                traits: vec![base, derived],
+                traits: vec![base, derived].into(),
                 ..Default::default()
             },
             TraitRequirement {

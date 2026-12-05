@@ -20078,7 +20078,8 @@ mod record_shape_tests {
                         },
                     )],
                     packed: nir::program::PackedMode::None,
-                }],
+                }]
+                .into(),
                 effects: vec![nir::effects::Declaration {
                     declaration: effect_id,
                     group: None,
@@ -20090,7 +20091,8 @@ mod record_shape_tests {
                     inline: false,
                     requirements: vec![],
                     capabilities: vec![],
-                }],
+                }]
+                .into(),
                 functions: vec![Function {
                     interface: nir::program::FunctionDeclaration {
                         source,
@@ -20323,7 +20325,8 @@ mod record_shape_tests {
                     inline: false,
                     requirements: vec![],
                     capabilities: vec![],
-                }],
+                }]
+                .into(),
                 functions: vec![Function {
                     interface: nir::program::FunctionDeclaration {
                         source,
@@ -21309,7 +21312,8 @@ mod return_result_cache_tests {
                 parameter_types: vec![],
                 fields: vec![],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             traits: vec![Trait {
                 comptime_only: false,
                 parameter_types: vec![],
@@ -21347,7 +21351,8 @@ mod return_result_cache_tests {
                     requirements: vec![],
                     default: None,
                 }],
-            }],
+            }]
+            .into(),
             implementations: vec![Implementation {
                 phases: Default::default(),
                 parameter_types: vec![],
@@ -21361,7 +21366,8 @@ mod return_result_cache_tests {
                 subject: owned_ty,
                 interface: Some(drop_trait),
                 methods: vec![("drop".into(), drop_body)],
-            }],
+            }]
+            .into(),
             functions: vec![drop_fn, helper_fn, callee_fn, caller_fn],
             ..Default::default()
         };

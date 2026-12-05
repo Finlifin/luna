@@ -42,7 +42,7 @@ fn source() -> Arc<Package> {
         arguments: vec![],
     });
     Arc::new(Package {
-        traits: vec![base, derived],
+        traits: vec![base, derived].into(),
         functions: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },
@@ -78,7 +78,8 @@ fn source() -> Arc<Package> {
             collector: None,
             parameters: vec![],
             requirements: vec![nir::program::TypePredicate::Bool(true); 2000],
-        }],
+        }]
+        .into(),
         ..Default::default()
     })
 }

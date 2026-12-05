@@ -13650,9 +13650,8 @@ mod binder_cache_tests {
                 .substitution(Some(&package), &parameters, &type_inputs, &[], &mut 1000)
                 .is_err()
         );
-        package
-            .function_parameters
-            .push(package.function_parameters[0].clone());
+        let duplicate_params = package.function_parameters[0].clone();
+        package.function_parameters.push(duplicate_params);
         let mut invalid = Round::default();
         assert!(
             invalid
@@ -15003,7 +15002,7 @@ mod effect_cache_tests {
         let zero_env_fn = make_zero_arg_closure_fn(3, "zero_env_closure", empty_closure_ty);
         let ptr_env_fn = make_zero_arg_closure_fn(4, "ptr_env_closure", ptr_capture_closure_ty);
         let closure_pkg = Package {
-            enums: vec![family],
+            enums: vec![family].into(),
             functions: vec![zero_env_fn.clone(), ptr_env_fn.clone()],
             ..Package::default()
         };

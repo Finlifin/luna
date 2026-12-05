@@ -40,7 +40,7 @@ fn fixture(domain: Term, argument: Term) -> n::Package {
     unrelated.parameter_types = vec![boolean()];
     unrelated.name = "Unrelated".into();
     n::Package {
-        traits: vec![interface, unrelated],
+        traits: vec![interface, unrelated].into(),
         implementations: vec![n::Implementation {
             declaration: id(10),
             phases: n::ImplementationPhases {
@@ -57,7 +57,8 @@ fn fixture(domain: Term, argument: Term) -> n::Package {
             associated: vec![],
             associated_initializers: vec![],
             methods: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![n::Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },
@@ -464,7 +465,8 @@ fn staged_associated_fixture(second_associated_on_body: bool) -> n::Package {
                 requirements: vec![],
                 default: None,
             }],
-        }],
+        }]
+        .into(),
         implementations: vec![n::Implementation {
             declaration: id(10),
             phases: n::ImplementationPhases {
@@ -487,7 +489,8 @@ fn staged_associated_fixture(second_associated_on_body: bool) -> n::Package {
             )],
             associated_initializers: vec![],
             methods: vec![("project".into(), id(11))],
-        }],
+        }]
+        .into(),
         functions: vec![
             n::Function {
                 interface: n::FunctionDeclaration {
@@ -702,7 +705,8 @@ fn staged_callable_with_dependent_and_closed_associated_types_retains_only_close
             capabilities: vec![],
             parents: vec![],
             methods: vec![],
-        }],
+        }]
+        .into(),
         implementations: vec![n::Implementation {
             declaration: id(10),
             phases: n::ImplementationPhases {
@@ -725,7 +729,8 @@ fn staged_callable_with_dependent_and_closed_associated_types_retains_only_close
             )],
             associated_initializers: vec![],
             methods: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![n::Function {
             interface: n::FunctionDeclaration {
                 source,

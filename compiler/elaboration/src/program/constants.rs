@@ -1455,9 +1455,9 @@ impl Checker<'_, '_> {
             }
             let metadata = n::Package {
                 target: self.target,
-                structs: self.structs.values().cloned().collect(),
-                enums: self.enums.values().cloned().collect(),
-                newtypes: self.newtypes.values().cloned().collect(),
+                structs: self.structs.values_snapshot(),
+                enums: self.enums.values_snapshot(),
+                newtypes: self.newtypes.values_snapshot(),
                 normal_forms: self.normal_form_metadata(),
                 ..Default::default()
             };
@@ -1928,9 +1928,9 @@ impl Checker<'_, '_> {
                         } else {
                             let metadata = metadata.get_or_insert_with(|| n::Package {
                                 target: self.target,
-                                structs: self.structs.values().cloned().collect(),
-                                enums: self.enums.values().cloned().collect(),
-                                newtypes: self.newtypes.values().cloned().collect(),
+                                structs: self.structs.values_snapshot(),
+                                enums: self.enums.values_snapshot(),
+                                newtypes: self.newtypes.values_snapshot(),
                                 normal_forms: self.normal_form_metadata(),
                                 ..Default::default()
                             });

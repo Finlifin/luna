@@ -404,7 +404,8 @@ mod tests {
                 collector: None,
                 parameters: vec![],
                 requirements: vec![nir::program::TypePredicate::Bool(true); 2000],
-            }],
+            }]
+            .into(),
             traits: vec![nir::program::Trait {
                 declaration: id(1),
                 self_parameter: id(2),
@@ -417,7 +418,8 @@ mod tests {
                 capabilities: vec![],
                 parents: vec![],
                 methods: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         });
         let premise = nir::program::TraitRequirement {
@@ -664,7 +666,8 @@ mod tests {
                 role: Default::default(),
                 requirements: vec![],
                 parameters: vec![],
-            }],
+            }]
+            .into(),
             newtypes: vec![nir::newtypes::Newtype {
                 declaration: DeclarationId {
                     package: 1,
@@ -677,7 +680,8 @@ mod tests {
                 requirements: vec![],
                 capabilities: vec![],
                 representation: Term::Primitive(Primitive::Bool),
-            }],
+            }]
+            .into(),
             alias_contracts: vec![nir::type_aliases::Contract {
                 declaration: DeclarationId {
                     package: 1,
@@ -687,12 +691,14 @@ mod tests {
                 parameter_types: vec![],
                 requirements: vec![],
                 capabilities: vec![],
-            }],
+            }]
+            .into(),
             function_parameters: vec![nir::function_parameters::Declaration {
                 declaration: identity,
                 parameters: vec![parameter],
                 domains: vec![Term::Primitive(Primitive::Bool)],
-            }],
+            }]
+            .into(),
             effects: vec![nir::effects::Declaration {
                 declaration: effect,
                 group: None,
@@ -704,7 +710,8 @@ mod tests {
                 inline: false,
                 requirements: vec![],
                 capabilities: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         });
         let mut session = CodeSession::new(source.clone());
@@ -810,7 +817,8 @@ mod tests {
                 requirements: vec![],
                 capabilities: vec![],
                 packed: nir::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         });
         let types = |_: &nir::program::TypePredicate, _: &mut u64| Ok(ContractOutcome::Unknown);

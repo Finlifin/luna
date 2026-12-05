@@ -1,7 +1,7 @@
 //! Shared parameter admission for one phase-validation pass. This owns no
 //! allowance: every index, domain and default consumes the caller's fuel.
-use crate::{Term, program::Package};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::Term;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -15,28 +15,6 @@ impl Failure {
             Self::Budget(error) | Self::Invalid(error) => error,
         }
     }
-}
-
-pub(super) fn domains(
-    package: &Package,
-    fuel: &mut usize,
-) -> Result<BTreeMap<crate::DeclarationId, Term>, Failure> {
-    let source = super::package_source(package);
-    let domains = package
-        .declaration_parameter_domains_checked(fuel)
-        .map_err(|error| match error {
-            crate::type_computations::Error::Budget => Failure::Budget(super::Error {
-                kind: super::ErrorKind::Budget,
-                source,
-                message: "declaration parameter domain analysis budget exhausted",
-            }),
-            _ => Failure::Invalid(super::Error {
-                kind: super::ErrorKind::Invalid,
-                source,
-                message: "invalid declaration parameter domains",
-            }),
-        })?;
-    Ok(domains)
 }
 
 /// Per-callable inspection data. It borrows the original telescope and owns
@@ -139,7 +117,7 @@ mod tests {
     use super::*;
     use crate::{
         DeclarationId, Parameter, Primitive, Sort,
-        program::{Expr, ExprKind, Function, FunctionPhase, LocalId, SourceRange},
+        program::{Expr, ExprKind, Function, FunctionPhase, LocalId, Package, SourceRange},
     };
 
     fn function(local: u32) -> Function {
@@ -419,7 +397,8 @@ mod tests {
                 parameter_types: vec![],
                 capabilities: vec![],
                 requirements: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let run = |package, fuel: &mut usize| {

@@ -409,7 +409,8 @@ fn code_method_package() -> nir::program::Package {
             requirements: vec![],
             capabilities: vec![],
             associated: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }

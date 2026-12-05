@@ -2003,7 +2003,8 @@ mod tuple_context_tests {
                         ty: Term::Primitive(nir::Primitive::Type),
                     }],
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let domain = package.normal_forms[0].parameters[0].ty.clone();
@@ -2664,7 +2665,8 @@ mod borrowed_checkpoint_tests {
                     kind: Kind::Type,
                     ty: Term::Primitive(Primitive::Type),
                 }],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let signature = Term::Function {

@@ -207,7 +207,8 @@ fn normal_plan_cleans_exported_bindings_and_executes_trailing_empty_packets() {
                     },
                 },
             ],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     for (invalid, reversed, compiled) in [

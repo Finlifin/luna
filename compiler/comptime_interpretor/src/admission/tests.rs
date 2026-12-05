@@ -23,7 +23,8 @@ fn nominal_contract_substitution_charges_payloads_before_copying() {
             capabilities: vec![],
             requirements: vec![TypePredicate::Equal(wide.clone(), wide)],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let nominal = Term::Nominal {
@@ -57,7 +58,8 @@ fn alias_capability_failure_prevents_body_effects_and_can_retry() {
             parameter_types: vec![],
             requirements: vec![],
             capabilities: vec![capability.clone()],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let source = SourceRange { start: 1, end: 7 };
@@ -174,8 +176,8 @@ fn nested_value_domains_use_the_telescope_that_declared_the_index() {
         capabilities: vec![],
     };
     let package = Package {
-        structs: vec![structure],
-        effects: vec![operation],
+        structs: vec![structure].into(),
+        effects: vec![operation].into(),
         ..Default::default()
     };
     let mut vm = Interpreter::for_comptime(&package, Budget::default()).unwrap();
@@ -259,7 +261,8 @@ fn callable_formation_keeps_inner_binders_out_of_closed_proof_queries() {
             requirements: vec![TypePredicate::Equal(subject, ty(Primitive::Bool))],
             capabilities: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let queried = Cell::new(0);

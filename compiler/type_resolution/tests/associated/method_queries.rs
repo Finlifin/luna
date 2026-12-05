@@ -46,8 +46,8 @@ fn fixture() -> (Package, Expr) {
     };
     (
         Package {
-            traits: vec![interface],
-            implementations: vec![selected],
+            traits: vec![interface].into(),
+            implementations: vec![selected].into(),
             ..Default::default()
         },
         callee,

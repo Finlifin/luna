@@ -208,7 +208,8 @@ fn fixture(direct: bool) -> (Package, Expr) {
                 requirements: vec![],
                 default: None,
             }],
-        }],
+        }]
+        .into(),
         functions: vec![
             function(9, result.clone(), body),
             function(

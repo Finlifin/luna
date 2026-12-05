@@ -36,9 +36,9 @@ impl Checker<'_, '_> {
         Ok(n::Package {
             target: self.target,
             normal_forms: self.normal_form_metadata(),
-            structs: self.structs.values().cloned().collect(),
-            newtypes: self.newtypes.values().cloned().collect(),
-            enums: self.enums.values().cloned().collect(),
+            structs: self.structs.values_snapshot(),
+            newtypes: self.newtypes.values_snapshot(),
+            enums: self.enums.values_snapshot(),
             ..Default::default()
         })
     }

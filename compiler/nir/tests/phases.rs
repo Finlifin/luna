@@ -79,7 +79,7 @@ fn normal_form_values_require_matching_metadata_and_comptime_storage() {
     f.body.kind = K::Function(head.declaration);
     let package = Package {
         functions: vec![f],
-        normal_forms: vec![head],
+        normal_forms: vec![head].into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();
@@ -758,7 +758,7 @@ fn nominal_callback_storage_preserves_ordinary_input_frames() {
         arguments: vec![callback.clone()],
     };
     let mut package = Package {
-        structs: vec![definition],
+        structs: vec![definition].into(),
         functions: vec![root],
         ..Default::default()
     };
@@ -820,7 +820,7 @@ fn recursive_runtime_callback_storage_terminates_across_function_frames() {
     };
     parameters[0].ty = node;
     let mut package = Package {
-        structs: vec![definition],
+        structs: vec![definition].into(),
         functions: vec![root],
         ..Default::default()
     };
@@ -1331,7 +1331,8 @@ fn alias_body_cannot_hide_missing_function_references_or_runtime_execution() {
             parameter_types: vec![],
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         functions: vec![entry],
         ..Default::default()
     };
@@ -2046,7 +2047,8 @@ fn parameter_domain_resource_failure_is_not_reported_as_invalid_metadata() {
             )])],
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let error = nir::phases::validate(&package).unwrap_err();
@@ -2106,7 +2108,8 @@ fn associated_contract_inputs_are_bounded_before_copying_even_when_unused() {
             parents: vec![],
             name: "Feature".into(),
             methods: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let error = nir::phases::validate(&package).unwrap_err();
@@ -2153,7 +2156,8 @@ fn duplicate_associated_identities_cannot_make_phase_lookup_order_dependent() {
             parents: vec![],
             methods: vec![],
             associated: vec![member.clone(), member],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert_eq!(
@@ -2227,7 +2231,8 @@ fn borrowed_method_contracts_keep_predicate_and_snapshot_admission() {
                     result_binding: None,
                 },
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let owners = nir::phases::machine_arithmetic_functions(&package).unwrap();
@@ -2366,7 +2371,8 @@ fn alias_guard_uses_admitted_dependencies_inside_callable_instances() {
             ],
             requirements: vec![],
             capabilities: vec![],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     nir::phases::validate(&package).unwrap();

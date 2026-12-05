@@ -277,7 +277,7 @@ fn tuple_head_registration_requires_explicit_package_qualified_identity() {
         requirements: vec![],
     };
     let package = nir::program::Package {
-        normal_forms: vec![make(first), make(second)],
+        normal_forms: vec![make(first), make(second)].into(),
         ..Default::default()
     };
     let mut items = LangItems::new();
@@ -320,7 +320,7 @@ fn normal_form_registration_rolls_back_missing_duplicate_and_wrong_kind_heads() 
         requirements: vec![],
     };
     let package = nir::program::Package {
-        normal_forms: vec![metadata.clone()],
+        normal_forms: vec![metadata.clone()].into(),
         ..Default::default()
     };
     let mut items = LangItems::new();
@@ -340,7 +340,7 @@ fn normal_form_registration_rolls_back_missing_duplicate_and_wrong_kind_heads() 
             .is_err()
     );
     let duplicate = nir::program::Package {
-        normal_forms: vec![metadata.clone(), metadata],
+        normal_forms: vec![metadata.clone(), metadata].into(),
         ..Default::default()
     };
     assert!(

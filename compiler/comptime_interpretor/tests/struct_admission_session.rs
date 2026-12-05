@@ -65,8 +65,9 @@ fn source_admission_obtains_metered_formation_evidence_and_recovers() {
             parents: vec![],
             associated: vec![],
             methods: vec![],
-        }],
-        structs: checked,
+        }]
+        .into(),
+        structs: checked.into(),
         ..Default::default()
     };
     let calls = Cell::new(0);

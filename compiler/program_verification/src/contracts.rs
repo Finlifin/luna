@@ -198,6 +198,59 @@ fn inherit_inner(
     Ok(())
 }
 
+struct EmptyContractsEntry {
+    traits: nir::SharedVecKey<nir::program::Trait>,
+    implementations: nir::SharedVecKey<nir::program::Implementation>,
+    step_cost: usize,
+}
+
+const MAX_EMPTY_CONTRACTS_CACHE: usize = 8;
+
+thread_local! {
+    static EMPTY_CONTRACTS_CACHE: std::cell::RefCell<Vec<EmptyContractsEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lookup_empty_contracts_steps(package: &Package) -> Option<usize> {
+    EMPTY_CONTRACTS_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|entry| entry.traits.is_alive() && entry.implementations.is_alive());
+        let pos = entries.iter().position(|entry| {
+            entry.traits.matches(&package.traits)
+                && entry.implementations.matches(&package.implementations)
+        })?;
+        let cost = entries[pos].step_cost;
+        if pos > 0 {
+            let entry = entries.remove(pos);
+            entries.insert(0, entry);
+        }
+        Some(cost)
+    })
+}
+
+fn store_empty_contracts_steps(package: &Package, step_cost: usize) {
+    EMPTY_CONTRACTS_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|entry| {
+            entry.traits.is_alive()
+                && entry.implementations.is_alive()
+                && !(entry.traits.matches(&package.traits)
+                    && entry.implementations.matches(&package.implementations))
+        });
+        if entries.len() >= MAX_EMPTY_CONTRACTS_CACHE {
+            entries.pop();
+        }
+        entries.insert(
+            0,
+            EmptyContractsEntry {
+                traits: package.traits.weak_key(),
+                implementations: package.implementations.weak_key(),
+                step_cost,
+            },
+        );
+    });
+}
+
 fn prepare(
     package: &Package,
     next: &mut u32,
@@ -210,7 +263,6 @@ fn prepare(
     ),
     flow::Error,
 > {
-    let metadata = super::declarations::Metadata::new(Some(package));
     let fallback_source = package
         .functions
         .first()
@@ -223,17 +275,68 @@ fn prepare(
                 .map(|m| m.source)
         })
         .unwrap_or(SourceRange { start: 0, end: 0 });
+    let header_steps = package
+        .traits
+        .len()
+        .saturating_add(package.runtime_function_identities.len())
+        .saturating_add(package.functions.len())
+        .saturating_add(package.method_links.len())
+        .saturating_add(1);
+    if verified.is_none()
+        && let Some(cached_steps) = lookup_empty_contracts_steps(package)
+    {
+        limits
+            .step(header_steps.saturating_add(cached_steps))
+            .map_err(|_| budget(fallback_source))?;
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
     limits
-        .step(
-            package
-                .traits
-                .len()
-                .saturating_add(package.runtime_function_identities.len())
-                .saturating_add(package.functions.len())
-                .saturating_add(package.method_links.len())
-                .saturating_add(1),
-        )
+        .step(header_steps)
         .map_err(|_| budget(fallback_source))?;
+
+    let has_any_impl_methods = package
+        .implementations
+        .iter()
+        .any(|implementation| !implementation.methods.is_empty());
+    if !has_any_impl_methods {
+        let mut seen_traits = BTreeSet::new();
+        let mut extra_steps = 0usize;
+        for definition in &package.traits {
+            if seen_traits.insert(definition.declaration) {
+                let trait_source = definition
+                    .methods
+                    .first()
+                    .map(|m| m.source)
+                    .unwrap_or(fallback_source);
+                let step = definition.methods.len().saturating_add(1);
+                limits.step(step).map_err(|_| budget(trait_source))?;
+                extra_steps = extra_steps.saturating_add(step);
+            }
+        }
+        for implementation in &package.implementations {
+            limits.step(1).map_err(|_| budget(fallback_source))?;
+            extra_steps = extra_steps.saturating_add(1);
+            let skip_all = matches!(
+                verified,
+                Some(IncrementalFilter::SkipAll(v))
+                    if v.implementations.contains(&implementation.declaration)
+            );
+            if skip_all {
+                continue;
+            }
+            if let Some(interface) = implementation.interface
+                && !seen_traits.contains(&interface)
+            {
+                return Err(failure(fallback_source, "trait contract is missing"));
+            }
+        }
+        if verified.is_none() {
+            store_empty_contracts_steps(package, extra_steps);
+        }
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+
+    let metadata = super::declarations::Metadata::new(Some(package));
     let mut traits_by_id = BTreeMap::new();
     let mut trait_methods = BTreeMap::new();
     for definition in &package.traits {

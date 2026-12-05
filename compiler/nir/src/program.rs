@@ -2572,7 +2572,7 @@ pub struct Package {
     pub tests: Vec<DeclarationId>,
     /// Callable declaration telescopes; available even when a body is omitted
     /// from a required invocation snapshot. They do not authorize execution.
-    pub function_parameters: Vec<crate::function_parameters::Declaration>,
+    pub function_parameters: crate::SharedVec<crate::function_parameters::Declaration>,
     /// Completed residual bodies supplied by a concrete runtime graph. Keys
     /// retain both clause arguments and ordinary staged invocation inputs.
     pub runtime_instances: Vec<RuntimeInstance>,
@@ -2593,7 +2593,7 @@ pub struct Package {
     /// Index corresponds to SourceRange::generated(index). Entries retain
     /// both the definition location and the site of each hygienic connection.
     pub expansion_sources: Vec<ExpansionSource>,
-    pub effects: Vec<crate::effects::Declaration>,
+    pub effects: crate::SharedVec<crate::effects::Declaration>,
     /// Body-free identities carried by required comptime evaluation. These do
     /// not authorize execution and must not substitute for runtime definitions.
     pub runtime_function_identities: Vec<RuntimeFunctionIdentity>,
@@ -2605,21 +2605,21 @@ pub struct Package {
     pub method_links: Vec<MethodLink>,
     /// Declaration-ordered inputs for opaque heads; separate from executable
     /// function parameters so Type/value interleaving is never reconstructed.
-    pub normal_forms: Vec<crate::normal_forms::Head>,
+    pub normal_forms: crate::SharedVec<crate::normal_forms::Head>,
     pub normal_form_results: std::collections::BTreeMap<DeclarationId, Term>,
     pub dispatch_instances: Vec<DispatchInstance>,
     pub observed_associated_types: std::sync::Arc<ObservedAssociatedTypes>,
-    pub traits: Vec<Trait>,
-    pub implementations: Vec<Implementation>,
+    pub traits: crate::SharedVec<Trait>,
+    pub implementations: crate::SharedVec<Implementation>,
     pub functions: Vec<Function>,
     /// Positive formation evidence published after contract checking. Invocation
     /// snapshots may contain additional, still provisional layout descriptors.
     pub formed_nullary_nominals: FormedNullaryNominals,
-    pub structs: Vec<Struct>,
-    pub newtypes: Vec<crate::newtypes::Newtype>,
-    pub alias_contracts: Vec<crate::type_aliases::Contract>,
-    pub enums: Vec<Enum>,
-    pub statics: Vec<Static>,
+    pub structs: crate::SharedVec<Struct>,
+    pub newtypes: crate::SharedVec<crate::newtypes::Newtype>,
+    pub alias_contracts: crate::SharedVec<crate::type_aliases::Contract>,
+    pub enums: crate::SharedVec<Enum>,
+    pub statics: crate::SharedVec<Static>,
     pub definition_attributes: DefinitionAttributes,
     pub volatile_storage: VolatileStorage,
     pub layout_alignments: LayoutAlignments,

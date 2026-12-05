@@ -219,7 +219,8 @@ mod tests {
                 capabilities: vec![],
                 parents: vec![],
                 methods: vec![],
-            }],
+            }]
+            .into(),
             implementations: vec![nir::program::Implementation {
                 declaration: id(4),
                 interface: Some(id(1)),
@@ -236,7 +237,8 @@ mod tests {
                 capabilities: vec![],
                 requirements: vec![],
                 methods: vec![],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let before = package.to_string();
@@ -300,7 +302,8 @@ mod tests {
                 collector: None,
                 parameters: vec![],
                 requirements: vec![nir::program::TypePredicate::Bool(true); 100],
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -355,7 +358,8 @@ mod tests {
                 requirements: vec![],
                 capabilities: vec![],
                 representation: Term::Tuple(vec![Term::Primitive(Primitive::Bool); 100]),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut short = Budget {
@@ -425,7 +429,7 @@ mod tests {
             domains: vec![Term::Optional(Box::new(Term::Primitive(Primitive::Bool)))],
         };
         let mut package = Package {
-            function_parameters: vec![parameter.clone()],
+            function_parameters: vec![parameter.clone()].into(),
             ..Default::default()
         };
         let mut succeeded = false;

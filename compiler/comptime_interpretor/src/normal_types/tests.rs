@@ -47,7 +47,8 @@ fn sequential_normal_inputs_preserve_identity_order_and_recovery() {
                     },
                 },
             ],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     for compiled in [false, true] {
@@ -147,7 +148,8 @@ fn final_requirements_reject_and_next_construction_recovers() {
                 kind: Kind::Type,
                 ty: Term::Primitive(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     for compiled in [false, true] {
@@ -203,7 +205,8 @@ fn malformed_normal_constructor_rejects_before_operand_effects() {
                 kind: Kind::Type,
                 ty: Term::Primitive(Primitive::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let effect = A::Value(expr(
@@ -323,7 +326,8 @@ fn contextual_scalars_use_the_preceding_type_input() {
                     },
                 },
             ],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let integer = |spelling: &str, negative| A::integer(SOURCE, spelling.into(), negative);
@@ -406,7 +410,8 @@ fn diverging_annotation_cannot_produce_a_normal_input_value() {
                 kind: Kind::Value,
                 ty: Term::Primitive(Primitive::Bool),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let body = expr(
@@ -481,7 +486,8 @@ fn container_package() -> Package {
                     container_list(Term::Primitive(Primitive::Type)),
                 )],
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -1621,7 +1627,7 @@ fn dynamic_normal_calls_compile_and_preserve_order_plan_checks_and_identity() {
     };
     let callable = metadata.callable_type().unwrap();
     let package = Package {
-        normal_forms: vec![metadata],
+        normal_forms: vec![metadata].into(),
         ..Default::default()
     };
     let set = |value| {

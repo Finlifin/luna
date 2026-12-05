@@ -826,13 +826,22 @@ impl Index {
     /// selection evidence, including changes to phantom or payload domains.
     pub fn set_nominal_layouts(
         &mut self,
-        mut structs: Vec<nir::program::Struct>,
-        mut enums: Vec<nir::program::Enum>,
-        mut newtypes: Vec<nir::newtypes::Newtype>,
+        structs: impl Into<nir::SharedVec<nir::program::Struct>>,
+        enums: impl Into<nir::SharedVec<nir::program::Enum>>,
+        newtypes: impl Into<nir::SharedVec<nir::newtypes::Newtype>>,
     ) {
-        structs.sort_by_key(|d| d.declaration);
-        enums.sort_by_key(|d| d.declaration);
-        newtypes.sort_by_key(|d| d.declaration);
+        let mut structs = structs.into();
+        let mut enums = enums.into();
+        let mut newtypes = newtypes.into();
+        if !structs.is_sorted_by_key(|d| d.declaration) {
+            structs.sort_by_key(|d| d.declaration);
+        }
+        if !enums.is_sorted_by_key(|d| d.declaration) {
+            enums.sort_by_key(|d| d.declaration);
+        }
+        if !newtypes.is_sorted_by_key(|d| d.declaration) {
+            newtypes.sort_by_key(|d| d.declaration);
+        }
         if self.nominal_layouts.structs == structs
             && self.nominal_layouts.enums == enums
             && self.nominal_layouts.newtypes == newtypes
@@ -853,8 +862,14 @@ impl Index {
 
     /// Representation contracts are part of argument admission and therefore
     /// selection identity. Changing or removing a role invalidates old evidence.
-    pub fn set_normal_form_metadata(&mut self, mut heads: Vec<nir::normal_forms::Head>) {
-        heads.sort_by_key(|head| head.declaration);
+    pub fn set_normal_form_metadata(
+        &mut self,
+        heads: impl Into<nir::SharedVec<nir::normal_forms::Head>>,
+    ) {
+        let mut heads = heads.into();
+        if !heads.is_sorted_by_key(|head| head.declaration) {
+            heads.sort_by_key(|head| head.declaration);
+        }
         if self.nominal_layouts.normal_forms != heads {
             self.nominal_layouts.normal_forms = heads;
             self.revision += 1;
@@ -898,9 +913,9 @@ impl Index {
             return;
         }
         self.set_nominal_layouts(
-            structs.into_iter().cloned().collect(),
-            enums.into_iter().cloned().collect(),
-            newtypes.into_iter().cloned().collect(),
+            structs.into_iter().cloned().collect::<nir::SharedVec<_>>(),
+            enums.into_iter().cloned().collect::<nir::SharedVec<_>>(),
+            newtypes.into_iter().cloned().collect::<nir::SharedVec<_>>(),
         );
     }
 

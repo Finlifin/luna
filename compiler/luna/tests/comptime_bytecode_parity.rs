@@ -358,7 +358,7 @@ fn higher_order_non_type_normal_form_head_executes_identically_in_tree_and_bytec
     };
     let package = Package {
         functions: vec![helper_fn, nf_fn, entry_fn],
-        normal_forms: vec![nf_head],
+        normal_forms: vec![nf_head].into(),
         ..Default::default()
     };
     nir::phases::Inspection::new(&package)

@@ -2309,8 +2309,8 @@ impl Checker<'_, '_> {
             this.unsafe_depth = usize::from(sig.modifiers.is_unsafe);
             let metadata = n::Package {
                 target: this.target,
-                structs: this.structs.values().cloned().collect(),
-                enums: this.enums.values().cloned().collect(),
+                structs: this.structs.values_snapshot(),
+                enums: this.enums.values_snapshot(),
                 normal_forms: this.normal_form_metadata(),
                 ..Default::default()
             };

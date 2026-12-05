@@ -44,7 +44,7 @@ fn wrapper() -> nir::newtypes::Newtype {
 fn newtype_resources_are_not_invalid_representations_and_retries_are_fresh() {
     use nir::newtypes::{ValidationError, validate_in};
     let mut package = Package {
-        newtypes: vec![wrapper()],
+        newtypes: vec![wrapper()].into(),
         ..Default::default()
     };
     let mut fuel = 10_000;
@@ -86,7 +86,7 @@ fn borrowed_capture_inspection_keeps_sort_conflicts_and_nested_predicates() {
         type_input, wrong_sort,
     )])];
     let mut package = Package {
-        newtypes: vec![value],
+        newtypes: vec![value].into(),
         ..Default::default()
     };
     assert_eq!(
@@ -119,7 +119,7 @@ fn all_head_domains_and_retained_contracts_share_one_allowance() {
     let mut head = opaque(10, Term::Primitive(Primitive::Bool));
     head.requirements = vec![TypePredicate::And(vec![TypePredicate::Bool(true); 20])];
     let mut package = Package {
-        normal_forms: vec![head],
+        normal_forms: vec![head].into(),
         ..Default::default()
     };
     let mut fuel = 10_000;
@@ -184,7 +184,7 @@ fn normal_form_heads_reject_runtime_lift_domains_and_structs_accept_them() {
         Primitive::U32,
     )))));
     let nf_package = Package {
-        normal_forms: vec![opaque(20, lift_ptr.clone())],
+        normal_forms: vec![opaque(20, lift_ptr.clone())].into(),
         ..Default::default()
     };
     assert_eq!(
@@ -204,7 +204,8 @@ fn normal_form_heads_reject_runtime_lift_domains_and_structs_accept_them() {
             requirements: vec![],
             capabilities: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     normal_forms::validate_in(&struct_package, &mut 10_000).unwrap();

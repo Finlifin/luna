@@ -61,7 +61,8 @@ mod tests {
                 requirements: vec![],
                 fields: (0..16).map(|i| (format!("field{i}"), p(P::Bool))).collect(),
                 packed: nir::program::PackedMode::None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }

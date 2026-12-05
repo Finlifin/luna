@@ -1598,7 +1598,7 @@ fn receiving_world_fields_admit_registered_products_in_nested_nominal_inputs() {
         Term::Integer(comptime_runtime::Integer::from_u128(255)),
     ]);
     let mut package = nir::program::Package::default();
-    package.normal_forms = vec![list_head(), tuple_head()];
+    package.normal_forms = vec![list_head(), tuple_head()].into();
     package.structs.push(nir::program::Struct {
         declaration: id(40),
         name: "Indexed".into(),

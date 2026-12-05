@@ -75,12 +75,14 @@ fn source() -> Arc<Package> {
             requirements: vec![],
             subject: boolean(),
             methods: vec![],
-        }],
+        }]
+        .into(),
         function_parameters: vec![nir::function_parameters::Declaration {
             declaration: id(2),
             parameters: vec![],
             domains: vec![],
-        }],
+        }]
+        .into(),
         quote_templates: vec![Function {
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },

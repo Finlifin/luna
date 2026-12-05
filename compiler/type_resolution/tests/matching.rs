@@ -138,7 +138,8 @@ fn tuple_pack_inference_preserves_head_proofs_and_transaction_isolation() {
                     ty: Term::Primitive(nir::Primitive::Type),
                 }],
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let context = type_resolution::ptc::Context::from_package(&package).unwrap();

@@ -235,7 +235,8 @@ mod tests {
                 collector: None,
                 parameters: vec![],
                 requirements: vec![n::TypePredicate::Bool(true); 1000],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let mut builder = builder(&package);

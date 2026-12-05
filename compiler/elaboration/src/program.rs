@@ -1091,7 +1091,9 @@ fn elaborate_in_mode(
         checking_method_contract: false,
         pending_contract_projections: Vec::new(),
         checked_traits: Default::default(),
-        checked_implementations: Vec::new(),
+        checked_implementations: TrackedImplementations::default(),
+        base_required_traits: std::cell::RefCell::new(None),
+        cached_normal_forms: std::cell::RefCell::new(None),
         observed_associated_types: Default::default(),
         implementation_positions: BTreeMap::new(),
         associated_initializers: BTreeMap::new(),
@@ -1230,12 +1232,12 @@ fn elaborate_in_mode(
         effect_resume_result: None,
         preserve_effect_value: false,
         captures: Vec::new(),
-        structs: BTreeMap::new(),
-        statics: BTreeMap::new(),
+        structs: TrackedMap::default(),
+        statics: TrackedMap::default(),
         active_statics: BTreeSet::new(),
-        newtypes: BTreeMap::new(),
-        alias_contracts: BTreeMap::new(),
-        enums: BTreeMap::new(),
+        newtypes: TrackedMap::default(),
+        alias_contracts: TrackedMap::default(),
+        enums: TrackedMap::default(),
         enum_sources: BTreeMap::new(),
         field_defaults: SourceBindings::default(),
         active_defaults: BTreeSet::new(),
@@ -1666,7 +1668,7 @@ fn elaborate_candidate<'a, 'h>(
             Vec::new(),
         ));
     }
-    checker.checked_implementations = checker.check_interfaces()?;
+    *checker.checked_implementations = checker.check_interfaces()?;
     checker.implementation_positions = checker
         .checked_implementations
         .iter()
@@ -2234,9 +2236,9 @@ fn elaborate_candidate<'a, 'h>(
         }
     }
 
-    output.normal_forms = checker.normal_form_metadata();
+    output.normal_forms = checker.normal_form_metadata().into();
     output.normal_form_results = checker.normal_form_results();
-    output.function_parameters = checker.function_parameter_metadata();
+    output.function_parameters = checker.function_parameter_metadata().into();
     for (owner, info) in package.owners() {
         if checker.comptime_fn_local_owners.contains(&owner) {
             continue;
@@ -2284,7 +2286,7 @@ fn elaborate_candidate<'a, 'h>(
             });
         }
     }
-    output.traits = checker.checked_traits.to_vec();
+    output.traits = checker.checked_traits.to_vec().into();
     for (&decl_id, info) in &checker.named_implementations {
         output.set_named_implementation(decl_id, info.name.clone());
     }
@@ -2298,7 +2300,7 @@ fn elaborate_candidate<'a, 'h>(
             );
         }
     }
-    output.implementations = implementations;
+    output.implementations = implementations.into();
     output.statics = checker.statics.values().cloned().collect();
     // Code methods belong to the elaboration world. Ordinary execution keeps
     // the same trait/implementation identities but no code-only member slots.
@@ -2602,7 +2604,7 @@ fn elaborate_candidate<'a, 'h>(
                 .push(checker.runtime_function_identity(owner, signature));
         }
     }
-    output.function_parameters = checker.function_parameter_metadata();
+    output.function_parameters = checker.function_parameter_metadata().into();
     output
         .functions
         .extend(std::mem::take(&mut checker.generated_functions).into_bodies());
@@ -4451,7 +4453,14 @@ struct Checker<'a, 'h> {
     checking_method_contract: bool,
     pending_contract_projections: Vec<interfaces::PendingProjection>,
     checked_traits: std::sync::Arc<interfaces::CheckedTraits>,
-    checked_implementations: Vec<n::Implementation>,
+    checked_implementations: TrackedImplementations,
+    base_required_traits: std::cell::RefCell<
+        Option<(
+            std::sync::Weak<interfaces::CheckedTraits>,
+            nir::SharedVec<n::Trait>,
+        )>,
+    >,
+    cached_normal_forms: std::cell::RefCell<Option<nir::SharedVec<nir::normal_forms::Head>>>,
     observed_associated_types: n::ObservedAssociatedTypes,
     implementation_positions: BTreeMap<DeclarationId, usize>,
     associated_initializers: BTreeMap<(DeclarationId, DeclarationId), interfaces::AssociatedRecipe>,
@@ -4599,12 +4608,12 @@ struct Checker<'a, 'h> {
     effect_resume_result: Option<Term>,
     preserve_effect_value: bool,
     captures: Vec<CaptureFrame>,
-    structs: BTreeMap<DeclarationId, n::Struct>,
-    statics: BTreeMap<OwnerId, n::Static>,
+    structs: TrackedMap<DeclarationId, n::Struct>,
+    statics: TrackedMap<OwnerId, n::Static>,
     active_statics: BTreeSet<OwnerId>,
-    newtypes: BTreeMap<DeclarationId, nir::newtypes::Newtype>,
-    alias_contracts: BTreeMap<DeclarationId, nir::type_aliases::Contract>,
-    enums: BTreeMap<DeclarationId, n::Enum>,
+    newtypes: TrackedMap<DeclarationId, nir::newtypes::Newtype>,
+    alias_contracts: TrackedMap<DeclarationId, nir::type_aliases::Contract>,
+    enums: TrackedMap<DeclarationId, n::Enum>,
     enum_sources: BTreeMap<DeclarationId, Vec<&'h hir::item::Variant<'h>>>,
     field_defaults: SourceBindings<n::Expr>,
     active_defaults: BTreeSet<(OwnerId, Option<usize>, usize)>,
@@ -4632,6 +4641,164 @@ struct Checker<'a, 'h> {
     flow_verified_required_functions: BTreeSet<DeclarationId>,
     checked_required_functions:
         std::collections::HashMap<(OwnerId, bool, bool), required::CachedRequiredFunction>,
+}
+
+/// Map wrapper that caches a `SharedVec<V>` snapshot of its values in sorted
+/// key order and automatically invalidates the snapshot on any `DerefMut` access.
+pub(super) struct TrackedMap<K, V> {
+    map: BTreeMap<K, V>,
+    values_snapshot: std::cell::RefCell<Option<nir::SharedVec<V>>>,
+}
+
+impl<K, V> Default for TrackedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            values_snapshot: std::cell::RefCell::new(None),
+        }
+    }
+}
+
+impl<K, V> std::ops::Deref for TrackedMap<K, V> {
+    type Target = BTreeMap<K, V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<K, V> std::ops::DerefMut for TrackedMap<K, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.values_snapshot.get_mut() = None;
+        &mut self.map
+    }
+}
+
+impl<K, V: Clone> TrackedMap<K, V> {
+    pub(super) fn values_snapshot(&self) -> nir::SharedVec<V> {
+        if let Some(existing) = self.values_snapshot.borrow().as_ref() {
+            return existing.clone();
+        }
+        let snapshot = nir::SharedVec::from_vec(self.map.values().cloned().collect());
+        *self.values_snapshot.borrow_mut() = Some(snapshot.clone());
+        snapshot
+    }
+}
+
+/// Implementation list wrapper that caches the method- and initializer-stripped
+/// `SharedVec<n::Implementation>` snapshot for required-world captures and
+/// automatically invalidates it on any `DerefMut` access.
+#[derive(Default)]
+pub(super) struct TrackedImplementations {
+    items: Vec<n::Implementation>,
+    base_required: std::cell::RefCell<Option<(nir::SharedVec<n::Implementation>, usize)>>,
+}
+
+impl std::ops::Deref for TrackedImplementations {
+    type Target = Vec<n::Implementation>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl std::ops::DerefMut for TrackedImplementations {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.base_required.get_mut() = None;
+        &mut self.items
+    }
+}
+
+impl<'a> IntoIterator for &'a TrackedImplementations {
+    type Item = &'a n::Implementation;
+    type IntoIter = std::slice::Iter<'a, n::Implementation>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut TrackedImplementations {
+    type Item = &'a mut n::Implementation;
+    type IntoIter = std::slice::IterMut<'a, n::Implementation>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        *self.base_required.get_mut() = None;
+        self.items.iter_mut()
+    }
+}
+
+impl TrackedImplementations {
+    pub(super) fn base_required_snapshot(&self) -> (nir::SharedVec<n::Implementation>, usize) {
+        if let Some((existing, init_count)) = self.base_required.borrow().as_ref() {
+            return (existing.clone(), *init_count);
+        }
+        let mut init_count = 0usize;
+        let stripped = self
+            .items
+            .iter()
+            .map(|row| {
+                init_count = init_count.saturating_add(row.associated_initializers.len());
+                n::Implementation {
+                    declaration: row.declaration,
+                    interface: row.interface,
+                    phases: row.phases,
+                    interface_arguments: row.interface_arguments.clone(),
+                    type_parameters: row.type_parameters.clone(),
+                    parameter_types: row.parameter_types.clone(),
+                    requirements: row.requirements.clone(),
+                    capabilities: row.capabilities.clone(),
+                    subject: row.subject.clone(),
+                    associated: row.associated.clone(),
+                    associated_initializers: Vec::new(),
+                    methods: Vec::new(),
+                }
+            })
+            .collect();
+        let snapshot = nir::SharedVec::from_vec(stripped);
+        *self.base_required.borrow_mut() = Some((snapshot.clone(), init_count));
+        (snapshot, init_count)
+    }
+}
+
+impl Checker<'_, '_> {
+    pub(super) fn base_required_traits(&self) -> nir::SharedVec<n::Trait> {
+        if let Some((weak, snapshot)) = self.base_required_traits.borrow().as_ref()
+            && std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(&self.checked_traits))
+            && weak.strong_count() > 0
+        {
+            return snapshot.clone();
+        }
+        let stripped = self
+            .checked_traits
+            .iter()
+            .map(|interface| n::Trait {
+                declaration: interface.declaration,
+                name: interface.name.clone(),
+                comptime_only: interface.comptime_only,
+                self_parameter: interface.self_parameter,
+                type_parameters: interface.type_parameters.clone(),
+                parameter_types: interface.parameter_types.clone(),
+                parents: interface.parents.clone(),
+                requirements: interface.requirements.clone(),
+                capabilities: interface.capabilities.clone(),
+                associated: interface.associated.clone(),
+                methods: Vec::new(),
+            })
+            .collect();
+        let snapshot = nir::SharedVec::from_vec(stripped);
+        *self.base_required_traits.borrow_mut() = Some((
+            std::sync::Arc::downgrade(&self.checked_traits),
+            snapshot.clone(),
+        ));
+        snapshot
+    }
 }
 
 fn build_short_name_counts(

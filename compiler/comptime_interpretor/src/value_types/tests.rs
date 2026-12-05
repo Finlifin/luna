@@ -30,7 +30,8 @@ fn fixture() -> (Package, Term, Value) {
             }],
             requirements: vec![],
             packed: nir::program::PackedMode::None,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let ty = Term::Nominal {

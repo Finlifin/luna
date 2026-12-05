@@ -1365,7 +1365,8 @@ fn bound_tuple_inference_proposes_fields_and_preserves_context_identity() {
                     ty: Term::Primitive(nir::Primitive::Type),
                 }],
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let context = Context::from_package(&package).unwrap();
@@ -2730,7 +2731,8 @@ fn bound_list_head_proposes_element_types_without_an_inverse_equality_rule() {
                 kind: Kind::Type,
                 ty: primitive(P::Type),
             }],
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let context = Context::from_package(&package).unwrap();

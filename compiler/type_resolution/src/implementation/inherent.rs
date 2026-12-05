@@ -71,14 +71,17 @@ impl InherentIndex {
 
     pub fn set_nominal_layouts(
         &mut self,
-        structs: Vec<nir::program::Struct>,
-        enums: Vec<nir::program::Enum>,
-        newtypes: Vec<nir::newtypes::Newtype>,
+        structs: impl Into<nir::SharedVec<nir::program::Struct>>,
+        enums: impl Into<nir::SharedVec<nir::program::Enum>>,
+        newtypes: impl Into<nir::SharedVec<nir::newtypes::Newtype>>,
     ) {
         self.index.set_nominal_layouts(structs, enums, newtypes);
     }
 
-    pub fn set_normal_form_metadata(&mut self, heads: Vec<nir::normal_forms::Head>) {
+    pub fn set_normal_form_metadata(
+        &mut self,
+        heads: impl Into<nir::SharedVec<nir::normal_forms::Head>>,
+    ) {
         self.index.set_normal_form_metadata(heads);
     }
 
