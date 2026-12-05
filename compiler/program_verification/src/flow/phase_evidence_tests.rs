@@ -20,15 +20,18 @@ fn package(left: u128, in_default: bool) -> Package {
         ..integer(0)
     };
     let local = LocalId { owner: 1, index: 0 };
+    let decl = DeclarationId {
+        package: 1,
+        local: 1,
+    };
+    let mut safety_contracts = SafetyContracts::default();
+    safety_contracts.levels.insert(decl, SafetyLevel::Verified);
     Package {
         functions: vec![Function {
             body: if in_default { integer(0) } else { body.clone() },
             interface: nir::program::FunctionDeclaration {
                 source: nir::program::SourceRange { start: 0, end: 0 },
-                declaration: DeclarationId {
-                    package: 1,
-                    local: 1,
-                },
+                declaration: decl,
                 name: "arithmetic".into(),
                 phase: FunctionPhase::Comptime,
                 inline: false,
@@ -60,6 +63,7 @@ fn package(left: u128, in_default: bool) -> Package {
             },
             runtime_deliveries: Default::default(),
         }],
+        safety_contracts,
         ..Default::default()
     }
 }
@@ -174,7 +178,6 @@ fn region_calls_use_the_selected_residual_contract_or_the_imported_declaration()
 
 #[test]
 fn projected_integer_domains_prove_every_admitted_width_before_execution() {
-    let package = Package::default();
     let binder = DeclarationId {
         package: 1,
         local: 2,
@@ -192,11 +195,18 @@ fn projected_integer_domains_prove_every_admitted_width_before_execution() {
         }),
     };
     let domain = |p| TypePredicate::Equal(ty.clone(), Term::Primitive(p));
+    let owner = DeclarationId {
+        package: 1,
+        local: 1,
+    };
+    let mut safety_contracts = SafetyContracts::default();
+    safety_contracts.levels.insert(owner, SafetyLevel::Verified);
+    let package = Package {
+        safety_contracts: safety_contracts.clone(),
+        ..Package::default()
+    };
     let mut region = DefinitionRegion {
-        owner: DeclarationId {
-            package: 1,
-            local: 1,
-        },
+        owner,
         type_parameters: vec![binder],
         signature: Term::Function {
             parameters: vec![],
@@ -234,6 +244,7 @@ fn projected_integer_domains_prove_every_admitted_width_before_execution() {
     );
     let known = Package {
         target: Some(nir::target::TargetData::new(16).unwrap()),
+        safety_contracts,
         ..Package::default()
     };
     validate_definition_region(&known, &region).unwrap();

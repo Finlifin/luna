@@ -32,7 +32,7 @@ fn established_branches_keep_condition_effects_and_selected_value_facts() {
         "do { var local: Byte = 0; if local < 1 { local = value; if local < 255 { 0 } else { local + 1 } } else { 0 } }",
     ] {
         let invalid = format!(
-            "typealias Byte = .u8'builtin; fn bad(flag: bool, value: Byte) -> Byte {{ {body} }}"
+            "typealias Byte = .u8'builtin; verified fn bad(flag: bool, value: Byte) -> Byte {{ {body} }}"
         );
         let error = compile_with_protocols(&invalid, &Default::default()).unwrap_err();
         assert!(error.contains("range"), "{error}");
@@ -80,7 +80,7 @@ fn checked_execution_revalidates_residual_arithmetic_evidence() {
     let mut package = compile(
         "trait Duplicate {} trait Retire {fn drop(*self);}
          typealias Byte=.u8'builtin;
-         fn increment(value:Byte)->Byte {assumes value < 255;value + 1}
+         verified fn increment(value:Byte)->Byte {assumes value < 255;value + 1}
          fn run()->Byte {increment(254)}",
     );
     let value =
@@ -326,7 +326,7 @@ fn residual_contract_validation_avoids_report_snapshots_without_losing_checks() 
     use elaboration::verification::{Limits, flow};
     let checks = "assumes value < 255;".repeat(24);
     let source = format!(
-        "typealias Byte = .u8'builtin; fn increment(value: Byte) -> Byte {{ {checks} value + 1 }}"
+        "typealias Byte = .u8'builtin; verified fn increment(value: Byte) -> Byte {{ {checks} value + 1 }}"
     );
     let package = compile(&source);
     let function = package
@@ -445,8 +445,9 @@ fn observational_short_circuit_keeps_guarded_overflow_and_effect_order() {
         "value != 255 or value + 1 > 0",
         "value == 255 and value + 1 > 0",
     ] {
-        let source =
-            format!("typealias Byte = .u8'builtin; fn bad(value: Byte) -> bool {{ {expression} }}");
+        let source = format!(
+            "typealias Byte = .u8'builtin; verified fn bad(value: Byte) -> bool {{ {expression} }}"
+        );
         let error = compile_with_protocols(&source, &Default::default()).unwrap_err();
         assert!(error.contains("range"), "{error}");
     }

@@ -19667,7 +19667,7 @@ fn checked_relational_capture_initializers_preserve_evaluation_versions() {
     use nir::program::{Expr, ExprKind as K, Literal, Place};
     use nir::{Primitive as P, Term};
     let original = compile(
-        "typealias Byte = .u8'builtin; fn run(a: Byte, b: Byte) -> Byte { var x = a; var y = b; assumes x <= y; let callback = || { let saved = x; y - saved }; callback() }",
+        "typealias Byte = .u8'builtin; verified fn run(a: Byte, b: Byte) -> Byte { var x = a; var y = b; assumes x <= y; let callback = || { let saved = x; y - saved }; callback() }",
     );
     for mode in 0..3 {
         let mut package = original.clone();
@@ -43788,7 +43788,7 @@ fn readonly_pointer_postconditions_do_not_reuse_rebound_parameter_addresses() {
     let mut package = compile(
         "typealias Byte=.u8'builtin;
         fn read(p:*Byte,q:*Byte)->result:Byte where ensures result == p.* {p.*}
-        fn run()->Byte {let good:Byte=41;let bad:Byte=255;read(good.ref,bad.ref) + 1}",
+        verified fn run()->Byte {let good:Byte=41;let bad:Byte=255;read(good.ref,bad.ref) + 1}",
     );
     let function = package
         .functions

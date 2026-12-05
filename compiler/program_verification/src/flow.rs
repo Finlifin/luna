@@ -457,7 +457,7 @@ impl Error {
     pub fn notes(&self) -> Vec<String> {
         match &self.reason {
             Reason::MissingMachineProof => vec![
-                "Flurry requires machine integer arithmetic to be statically proven free of overflow"
+                "verified and spec functions require machine integer arithmetic to be statically proven free of overflow"
                     .to_string(),
             ],
             Reason::MissingDivisionProof => vec![
@@ -4092,29 +4092,67 @@ impl Walker<'_> {
         Ok(())
     }
 
+    fn enforce_machine_overflow(&self) -> bool {
+        match (self.package, self.current_declaration) {
+            (Some(package), Some(decl)) => matches!(
+                package.safety_contracts.level(decl),
+                nir::program::SafetyLevel::Verified | nir::program::SafetyLevel::Spec
+            ),
+            // Associated constant initializers (no enclosing function declaration)
+            // and standalone `flow::analyze` unit calls enforce full arithmetic proofs.
+            (Some(_), None) | (None, _) => true,
+        }
+    }
+
     fn check_machine(
         &mut self,
         expr: &Expr,
         state: &State,
         range: Option<&Interval>,
-    ) -> Result<(), Reason> {
+    ) -> Result<Option<Interval>, Reason> {
         if !state.facts.is_reachable() || self.assuming_postcondition {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(primitive) = nir::program::machine_integer_type_in(expr, self.target()) {
             let (signed, width) = self
                 .integer_layout(primitive)
                 .ok_or(Reason::InvalidSignature)?;
             let target = Interval::machine(width as u16, signed, self.limits)?;
-            if !range
+            let proven = range
                 .map(|range| range.within(&target, self.limits))
                 .transpose()?
-                .unwrap_or(false)
-            {
-                return Err(Reason::MissingMachineProof);
+                .unwrap_or(false);
+            if !proven {
+                if self.enforce_machine_overflow() {
+                    return Err(Reason::MissingMachineProof);
+                }
+                return Ok(Some(match range {
+                    Some(range) => {
+                        let lower = if self.limits.compare(range.lower(), target.lower())?.is_gt() {
+                            range.lower()
+                        } else {
+                            target.lower()
+                        };
+                        let upper = if self.limits.compare(range.upper(), target.upper())?.is_lt() {
+                            range.upper()
+                        } else {
+                            target.upper()
+                        };
+                        if !self.limits.compare(lower, upper)?.is_gt() {
+                            Interval::new(
+                                self.limits.integer(lower)?,
+                                self.limits.integer(upper)?,
+                                self.limits,
+                            )?
+                        } else {
+                            target
+                        }
+                    }
+                    None => target,
+                }));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn eval(&mut self, expr: &Expr, state: &mut State, depth: usize) -> Result<Value, Error> {
@@ -10263,8 +10301,20 @@ mod incremental_and_parallel_tests {
             },
         );
 
+        let mut safety_contracts = nir::program::SafetyContracts::default();
+        safety_contracts
+            .levels
+            .insert(up_id, nir::program::SafetyLevel::Verified);
+        safety_contracts.levels.insert(
+            DeclarationId {
+                package: 2,
+                local: 2,
+            },
+            nir::program::SafetyLevel::Verified,
+        );
         let pkg = Package {
             functions: vec![upstream, downstream_ok],
+            safety_contracts,
             ..Default::default()
         };
         // Full check fails inside upstream (source 10..15).
@@ -10278,9 +10328,16 @@ mod incremental_and_parallel_tests {
         verified.functions.insert(up_id);
         validate_machine_operations_incremental(&pkg, &verified).unwrap();
 
-        // Downstream unproved overflow MUST still fail even when upstream is verified!
+        // Downstream unproved overflow MUST still fail on verified functions even when upstream is verified!
         let mut bad_pkg = pkg.clone();
         bad_pkg.functions.push(u8_add_fn(2, 3, 255, 300));
+        bad_pkg.safety_contracts.levels.insert(
+            DeclarationId {
+                package: 2,
+                local: 3,
+            },
+            nir::program::SafetyLevel::Verified,
+        );
         let err = validate_machine_operations_incremental(&bad_pkg, &verified).unwrap_err();
         assert_eq!(err.reason, Reason::MissingMachineProof);
         assert_eq!(
@@ -10359,10 +10416,21 @@ mod incremental_and_parallel_tests {
 
     #[test]
     fn parallel_machine_validation_matches_sequential_and_returns_first_error() {
+        let mut safety_contracts = nir::program::SafetyContracts::default();
+        for i in 0..12 {
+            safety_contracts.levels.insert(
+                DeclarationId {
+                    package: 1,
+                    local: i + 1,
+                },
+                nir::program::SafetyLevel::Verified,
+            );
+        }
         let valid = Package {
             functions: (0..12)
                 .map(|i| u8_add_fn(1, i + 1, 254, (i + 1) * 10))
                 .collect(),
+            safety_contracts,
             ..Default::default()
         };
         validate_machine_operations_with_jobs(&valid, &VerifiedUpstream::default(), 1).unwrap();
@@ -10380,6 +10448,38 @@ mod incremental_and_parallel_tests {
         assert_eq!(seq_err.reason, Reason::MissingMachineProof);
         assert_eq!(seq_err.source, SourceRange { start: 40, end: 45 });
         assert_eq!(par_err, seq_err);
+    }
+
+    #[test]
+    fn ordinary_safe_functions_skip_static_overflow_proof_while_verified_enforces_it() {
+        let decl = DeclarationId {
+            package: 1,
+            local: 1,
+        };
+        let safe_pkg = Package {
+            functions: vec![u8_add_fn(1, 1, 255, 10)],
+            ..Default::default()
+        };
+        validate_machine_operations(&safe_pkg).unwrap();
+
+        let mut unsafe_pkg = safe_pkg.clone();
+        unsafe_pkg
+            .safety_contracts
+            .levels
+            .insert(decl, nir::program::SafetyLevel::Unsafe);
+        validate_machine_operations(&unsafe_pkg).unwrap();
+
+        for level in [
+            nir::program::SafetyLevel::Verified,
+            nir::program::SafetyLevel::Spec,
+        ] {
+            let mut strict_pkg = safe_pkg.clone();
+            strict_pkg.safety_contracts.levels.insert(decl, level);
+            assert_eq!(
+                validate_machine_operations(&strict_pkg).unwrap_err().reason,
+                Reason::MissingMachineProof
+            );
+        }
     }
 
     #[test]

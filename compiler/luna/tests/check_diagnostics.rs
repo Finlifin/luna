@@ -170,12 +170,32 @@ fn read_moved_var() -> bool {
 }
 
 #[test]
+fn luna_check_ordinary_fn_allows_unproven_arithmetic_overflow() {
+    let sandbox = Sandbox::new("luna-check-ordinary-arith");
+    let source = "\
+typealias U = .u8'builtin;
+
+fn add_ordinary(a: U, b: U) -> U {
+    a + b
+}
+";
+    sandbox.write("ordinary.fl", source);
+
+    let output = sandbox.run(&["check", "ordinary.fl"]);
+    assert!(
+        output.status.success(),
+        "expected luna check to allow arithmetic in ordinary safe fn:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn luna_check_unproven_machine_overflow_reports_file_line_col_and_snippet() {
     let sandbox = Sandbox::new("luna-check-overflow");
     let source = "\
 typealias U = .u8'builtin;
 
-fn add_unproven(a: U, b: U) -> U {
+verified fn add_unproven(a: U, b: U) -> U {
     a + b
 }
 ";
@@ -206,7 +226,7 @@ fn add_unproven(a: U, b: U) -> U {
 fn luna_check_sysroot_unproven_machine_overflow_reports_user_file_line_col_and_snippet() {
     let sandbox = Sandbox::new("luna-check-sysroot-overflow");
     let source = "\
-fn add_unproven(a: u8, b: u8) -> u8 {
+verified fn add_unproven(a: u8, b: u8) -> u8 {
     a + b
 }
 ";
@@ -307,7 +327,7 @@ fn mismatch(x: U) -> B {
         "pkg_overflow.fl",
         "\
 typealias U = .u8'builtin;
-fn f(x: U, y: U) -> U {
+verified fn f(x: U, y: U) -> U {
     x + y
 }
 ",

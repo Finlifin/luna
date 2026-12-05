@@ -381,7 +381,7 @@ pub pure fn safe_inc(x: u8) -> u8 where requires x < 200 {
 pub typealias u8 = .u8'builtin;
 pub typealias bool = .bool'builtin;
 pub mod prelude { pub use .bool; pub use .u8; pub use .safe_inc; }
-pub fn safe_inc(x: u8) -> u8 { x + 1 }
+pub verified fn safe_inc(x: u8) -> u8 { x + 1 }
 ",
     );
     let flow_err = run_luna(&[
@@ -541,10 +541,10 @@ fn downstream_failures_still_rejected_under_warm_upstream_cache() {
         String::from_utf8_lossy(&warm.stderr)
     );
 
-    // 1. Downstream arithmetic overflow under warm upstream cache.
+    // 1. Downstream arithmetic overflow in verified fn under warm upstream cache.
     let overflow = ws.write(
         "overflow.fl",
-        "use std.prelude.*; fn bad(x: u32) -> u32 { x + 1 }",
+        "use std.prelude.*; verified fn bad(x: u32) -> u32 { x + 1 }",
     );
     let res = run_luna(&[
         "check",
@@ -980,7 +980,7 @@ pub mod prelude {
     pub use .upstream_inc;
 }
 pub pure fn upstream_val() -> u8 { 10 }
-pub fn upstream_inc(x: u8) -> u8 { x + 1 }
+pub verified fn upstream_inc(x: u8) -> u8 { x + 1 }
 "
             .to_string()
         }

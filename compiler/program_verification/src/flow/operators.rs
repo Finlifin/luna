@@ -279,7 +279,9 @@ impl Walker<'_> {
                     _ => None,
                 };
                 self.refine_polynomial(expr, &mut result, state)?;
-                self.check_machine(expr, state, result.range.as_ref())?;
+                if let Some(clamped) = self.check_machine(expr, state, result.range.as_ref())? {
+                    result.range = Some(clamped);
+                }
                 if upper_bound.is_some() || divisor_bound.is_some() {
                     if let Some(root) = self.result_root(&expr.ty)? {
                         self.bind_result(state, root, &expr.ty, result)?;
@@ -356,7 +358,9 @@ impl Walker<'_> {
                     )?);
                 }
                 self.refine_polynomial(expr, &mut result, state)?;
-                self.check_machine(expr, state, result.range.as_ref())?;
+                if let Some(clamped) = self.check_machine(expr, state, result.range.as_ref())? {
+                    result.range = Some(clamped);
+                }
                 self.record(expr, state, PointKind::Negate, result.range.as_ref())?;
             }
             _ => unreachable!("flow operator dispatcher selected an incompatible expression"),
