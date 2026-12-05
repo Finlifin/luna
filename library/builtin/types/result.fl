@@ -1,20 +1,79 @@
 {-
-    Operations on native error results with one error type E. E retains its
+    Operations on native error results with one error type `E`. `E` retains its
     complete type identity and payload. Heterogeneous error rows use the
-    language's matching, propagation and error elimination rules.
+    language's matching, propagation, and error elimination rules.
 -}
-use primitives.{Type, bool}
+use primitives.{NoReturn, Type, bool, str}
+use protocols.resources.{Clone, Copy}
+use protocols.traits.Default;
+use runtime_impl.control.{runtime_abort, runtime_panic}
 
 pub trait ErrorResultOps where T, E {
     fn is_ok(self) -> bool;
     fn is_err(self) -> bool;
-    fn inspect(self, observer: %c fn(*T)) -> !E T where c: Type.vars.Closure;
-    fn inspect_err(self, observer: %c fn(*E)) -> !E T where c: Type.vars.Closure;
+    fn is_ok_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
+    fn is_err_and(self, pred: %c fn(E) -> bool) -> bool where c: Type.vars.Closure;
+
+    fn ok(self) -> ?T;
+    fn err(self) -> ?E;
+
+    fn unwrap_or(self, fallback: T) -> T;
+    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> T where c: Type.vars.Closure;
+    fn unwrap_or_default(self) -> T where requires T :- Default;
+
     fn map(self, f: %c fn(T) -> U) -> !E U where U, c: Type.vars.Closure;
     fn map_err(self, f: %c fn(E) -> F) -> !F T where F, c: Type.vars.Closure;
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure;
+    fn map_or_else(
+        self,
+        fallback: %c1 fn(E) -> U,
+        f: %c2 fn(T) -> U,
+    ) -> U
+    where
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure;
+
     fn and_then(self, f: %c fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure;
     fn or_else(self, f: %c fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure;
-    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> T where c: Type.vars.Closure;
+    fn inspect(self, observer: %c fn(*T)) -> !E T where c: Type.vars.Closure;
+    fn inspect_err(self, observer: %c fn(*E)) -> !E T where c: Type.vars.Closure;
+
+    fn flatten(self) -> !E Inner
+    where
+        Inner,
+        requires T == !E Inner;
+    fn transpose_opt(self) -> ?!E Inner
+    where
+        Inner,
+        requires T == ?Inner;
+
+    fn copied(self) -> !E Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Copy;
+    fn cloned(self) -> !E Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Clone;
+
+    fn into_ok(self) -> T where requires E == NoReturn;
+    fn into_err(self) -> E where requires T == NoReturn;
+}
+
+pub trait ErrorResultUnwrap :- ErrorResultOps<T, E>
+where
+    T,
+    E,
+{
+    fn unwrap(self) -> T;
+    fn expect(self, message: str) -> T;
+    fn unwrap_err(self) -> E;
+    fn expect_err(self, message: str) -> E;
+    unsafe fn unwrap_unchecked(self) -> T;
+    unsafe fn unwrap_err_unchecked(self) -> E;
 }
 
 impl ErrorResultOps<T, E> for !E T where T, E {
@@ -25,6 +84,48 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         }
 
     fn is_err(self) -> bool = not self.as(ErrorResultOps<T, E>).is_ok();
+
+    fn is_ok_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure =
+        self match {
+            value! => pred(value),
+            error _ => false,
+        }
+
+    fn is_err_and(self, pred: %c fn(E) -> bool) -> bool where c: Type.vars.Closure =
+        self match {
+            _! => false,
+            error failure => pred(failure),
+        }
+
+    fn ok(self) -> ?T =
+        self match {
+            value! => value,
+            error _ => null,
+        }
+
+    fn err(self) -> ?E =
+        self match {
+            _! => null,
+            error failure => failure,
+        }
+
+    fn unwrap_or(self, fallback: T) -> T =
+        self match {
+            value! => value,
+            error _ => fallback,
+        }
+
+    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> T where c: Type.vars.Closure =
+        self match {
+            value! => value,
+            error failure => fallback(failure),
+        }
+
+    fn unwrap_or_default(self) -> T where requires T :- Default =
+        self match {
+            value! => value,
+            error _ => T.as(Default).default(),
+        }
 
     {- Observe only the active branch, then transfer its complete payload.
        The observer borrows the payload; ownership remains with the result. -}
@@ -60,6 +161,28 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error failure => error f(failure),
         }
 
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure =
+        self match {
+            value! => f(value),
+            error _ => default_val,
+        }
+
+    fn map_or_else(
+        self,
+        fallback: %c1 fn(E) -> U,
+        f: %c2 fn(T) -> U,
+    ) -> U
+    where
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+    {
+        self match {
+            value! => f(value),
+            error failure => fallback(failure),
+        }
+    }
+
     fn and_then(self, f: %c fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure =
         self match {
             value! => f(value),
@@ -72,9 +195,128 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error failure => f(failure),
         }
 
-    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> T where c: Type.vars.Closure =
+    fn flatten(self) -> !E Inner
+    where
+        Inner,
+        requires T == !E Inner,
+    {
+        self match {
+            value! => {
+                let inner: !E Inner = value;
+                inner
+            },
+            error failure => error failure,
+        }
+    }
+
+    fn transpose_opt(self) -> ?!E Inner
+    where
+        Inner,
+        requires T == ?Inner,
+    {
+        self match {
+            value! => {
+                let opt: ?Inner = value;
+                opt match {
+                    inner? => {
+                        let ok_val: !E Inner = inner;
+                        ok_val
+                    },
+                    null => null,
+                }
+            },
+            error failure => {
+                let err_val: !E Inner = error failure;
+                err_val
+            },
+        }
+    }
+
+    fn copied(self) -> !E Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Copy,
+    {
+        self match {
+            ptr! => {
+                let concrete: *Inner = ptr;
+                concrete.*
+            },
+            error failure => error failure,
+        }
+    }
+
+    fn cloned(self) -> !E Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Clone,
+    {
+        self match {
+            ptr! => {
+                let concrete: *Inner = ptr;
+                Inner.as(Clone).clone(concrete)
+            },
+            error failure => error failure,
+        }
+    }
+
+    fn into_ok(self) -> T where requires E == NoReturn {
         self match {
             value! => value,
-            error failure => fallback(failure),
+            error failure => {
+                let impossible: NoReturn = failure;
+                impossible
+            },
+        }
+    }
+
+    fn into_err(self) -> E where requires T == NoReturn {
+        self match {
+            value! => {
+                let impossible: NoReturn = value;
+                impossible
+            },
+            error failure => failure,
+        }
+    }
+}
+
+impl ErrorResultUnwrap<T, E> for !E T where T, E {
+    fn unwrap(self) -> T =
+        self match {
+            value! => value,
+            error _ => runtime_panic("called unwrap() on an error result"),
+        }
+
+    fn expect(self, message: str) -> T =
+        self match {
+            value! => value,
+            error _ => runtime_panic(message),
+        }
+
+    fn unwrap_err(self) -> E =
+        self match {
+            _! => runtime_panic("called unwrap_err() on a success result"),
+            error failure => failure,
+        }
+
+    fn expect_err(self, message: str) -> E =
+        self match {
+            _! => runtime_panic(message),
+            error failure => failure,
+        }
+
+    unsafe fn unwrap_unchecked(self) -> T =
+        self match {
+            value! => value,
+            error _ => runtime_abort(),
+        }
+
+    unsafe fn unwrap_err_unchecked(self) -> E =
+        self match {
+            _! => runtime_abort(),
+            error failure => failure,
         }
 }

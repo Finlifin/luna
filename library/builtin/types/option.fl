@@ -1,21 +1,91 @@
 {-
-    Operations on the language's optional type. Each ?T layer preserves the
-    complete T value; no library enum or declaration binding defines this type.
-    Panic-dependent unwrap remains a draft in development/library-prototypes.
+    Operations on the language's native optional type `?T`. Each `?T` layer
+    preserves the complete `T` value; no library enum or declaration binding
+    defines this type.
 -}
-use primitives.{Type, bool}
+use mem_impl.raw;
+use primitives.{Type, bool, str}
+use protocols.resources.{Clone, Copy}
+use protocols.traits.Default;
+use runtime_impl.control.{runtime_abort, runtime_panic}
+use types.tuple.Tuple;
 
 pub trait OptionalOps where T {
     fn is_some(self) -> bool;
     fn is_none(self) -> bool;
+    fn is_some_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
+    fn is_none_or(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
+
     fn unwrap_or(self, fallback: T) -> T;
     fn unwrap_or_else(self, fallback: %c fn() -> T) -> T where c: Type.vars.Closure;
+    fn unwrap_or_default(self) -> T where requires T :- Default;
+
     fn map(self, f: %c fn(T) -> U) -> ?U where U, c: Type.vars.Closure;
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure;
+    fn map_or_else(
+        self,
+        default_fn: %c1 fn() -> U,
+        f: %c2 fn(T) -> U,
+    ) -> U
+    where
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure;
+
     fn and_then(self, f: %c fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure;
+    fn or_opt(self, fallback: ?T) -> ?T;
+    fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure;
+    fn xor(self, other: ?T) -> ?T;
     fn filter(self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure;
     fn inspect(self, observer: %c fn(*T)) -> ?T where c: Type.vars.Closure;
-    fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure;
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure;
+
+    fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
+    fn zip_with(
+        self,
+        other: ?U,
+        combine: %c fn(T, U) -> V,
+    ) -> ?V
+    where
+        U,
+        V,
+        c: Type.vars.Closure;
+    fn unzip(self) -> Tuple<?A, ?B>
+    where
+        A,
+        B,
+        requires T == Tuple<A, B>;
+    fn flatten(self) -> ?Inner
+    where
+        Inner,
+        requires T == ?Inner;
+
+    fn take(*self) -> ?T;
+    fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure;
+    fn replace(*self, value: T) -> ?T;
+
+    fn ok_or(self, err: E) -> !E T where E;
+    fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure;
+    fn copied(self) -> ?Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Copy;
+    fn cloned(self) -> ?Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Clone;
+    fn transpose_err(self) -> !E ?OkVal
+    where
+        OkVal,
+        E,
+        requires T == !E OkVal;
+}
+
+pub trait OptionalUnwrap :- OptionalOps<T> where T {
+    fn unwrap(self) -> T;
+    fn expect(self, message: str) -> T;
+    unsafe fn unwrap_unchecked(self) -> T;
 }
 
 impl OptionalOps<T> for ?T where T {
@@ -26,6 +96,18 @@ impl OptionalOps<T> for ?T where T {
         }
 
     fn is_none(self) -> bool = not self.as(OptionalOps<T>).is_some();
+
+    fn is_some_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure =
+        self match {
+            value? => pred(value),
+            null => false,
+        }
+
+    fn is_none_or(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure =
+        self match {
+            value? => pred(value),
+            null => true,
+        }
 
     fn unwrap_or(self, fallback: T) -> T =
         self match {
@@ -40,16 +122,67 @@ impl OptionalOps<T> for ?T where T {
             null => fallback(),
         }
 
+    fn unwrap_or_default(self) -> T where requires T :- Default =
+        self match {
+            value? => value,
+            null => T.as(Default).default(),
+        }
+
     fn map(self, f: %c fn(T) -> U) -> ?U where U, c: Type.vars.Closure =
         self match {
             value? => f(value),
             null => null,
         }
 
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure =
+        self match {
+            value? => f(value),
+            null => default_val,
+        }
+
+    fn map_or_else(
+        self,
+        default_fn: %c1 fn() -> U,
+        f: %c2 fn(T) -> U,
+    ) -> U
+    where
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+    {
+        self match {
+            value? => f(value),
+            null => default_fn(),
+        }
+    }
+
     fn and_then(self, f: %c fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure =
         self match {
             value? => f(value),
             null => null,
+        }
+
+    fn or_opt(self, fallback: ?T) -> ?T =
+        self match {
+            value? => value,
+            null => fallback,
+        }
+
+    -- Invoke the alternative only when this outer optional layer is absent.
+    fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure =
+        self match {
+            value? => value,
+            null => fallback(),
+        }
+
+    fn xor(self, other: ?T) -> ?T =
+        self match {
+            left? =>
+                other match {
+                    _? => null,
+                    null => left,
+                },
+            null => other,
         }
 
     {- Observe the owned payload in place before deciding whether to retain it.
@@ -70,16 +203,28 @@ impl OptionalOps<T> for ?T where T {
             null => null,
         }
 
-    -- Invoke the alternative only when this outer optional layer is absent.
-    fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure =
+    fn zip(self, other: ?U) -> ?Tuple<T, U> where U =
         self match {
-            value? => value,
-            null => fallback(),
+            left? =>
+                other match {
+                    right? => (left, right),
+                    null => null,
+                },
+            null => null,
         }
 
     {- Both inputs are ordinary, eagerly evaluated arguments. Only combination
        is conditional; an unmatched payload still has its normal cleanup. -}
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure =
+    fn zip_with(
+        self,
+        other: ?U,
+        combine: %c fn(T, U) -> V,
+    ) -> ?V
+    where
+        U,
+        V,
+        c: Type.vars.Closure,
+    {
         self match {
             left? =>
                 other match {
@@ -88,4 +233,143 @@ impl OptionalOps<T> for ?T where T {
                 },
             null => null,
         }
+    }
+
+    fn unzip(self) -> Tuple<?A, ?B>
+    where
+        A,
+        B,
+        requires T == Tuple<A, B>,
+    {
+        self match {
+            pair? => {
+                let concrete: Tuple<A, B> = pair;
+                let (a, b) = concrete;
+                (a, b)
+            },
+            null => (null, null),
+        }
+    }
+
+    fn flatten(self) -> ?Inner
+    where
+        Inner,
+        requires T == ?Inner,
+    {
+        self match {
+            inner? => {
+                let concrete: ?Inner = inner;
+                concrete
+            },
+            null => null,
+        }
+    }
+
+    fn take(*self) -> ?T {
+        unsafe { raw.replace<?T>(self, null) }
+    }
+
+    fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure {
+        let current = unsafe { raw.replace<?T>(self, null) };
+        current match {
+            value? =>
+                if pred(value.ref) {
+                    value
+                } else {
+                    unsafe { raw.write<?T>(self, value) };
+                    null
+                },
+            null => null,
+        }
+    }
+
+    fn replace(*self, value: T) -> ?T {
+        unsafe { raw.replace<?T>(self, value) }
+    }
+
+    fn ok_or(self, err: E) -> !E T where E =
+        self match {
+            value? => value,
+            null => error err,
+        }
+
+    fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure =
+        self match {
+            value? => value,
+            null => error err(),
+        }
+
+    fn copied(self) -> ?Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Copy,
+    {
+        self match {
+            ptr? => {
+                let concrete: *Inner = ptr;
+                concrete.*
+            },
+            null => null,
+        }
+    }
+
+    fn cloned(self) -> ?Inner
+    where
+        Inner,
+        requires T == *Inner,
+        requires Inner :- Clone,
+    {
+        self match {
+            ptr? => {
+                let concrete: *Inner = ptr;
+                Inner.as(Clone).clone(concrete)
+            },
+            null => null,
+        }
+    }
+
+    fn transpose_err(self) -> !E ?OkVal
+    where
+        OkVal,
+        E,
+        requires T == !E OkVal,
+    {
+        self match {
+            res? => {
+                let concrete: !E OkVal = res;
+                concrete match {
+                    value! => value,
+                    error failure => error failure,
+                }
+            },
+            null => null,
+        }
+    }
+}
+
+impl OptionalUnwrap<T> for ?T where T {
+    fn unwrap(self) -> T =
+        self match {
+            value? => value,
+            null => runtime_panic("called unwrap() on an absent optional value"),
+        }
+
+    fn expect(self, message: str) -> T =
+        self match {
+            value? => value,
+            null => runtime_panic(message),
+        }
+
+    unsafe fn unwrap_unchecked(self) -> T =
+        self match {
+            value? => value,
+            null => runtime_abort(),
+        }
+}
+
+impl Default for ?T where T {
+    fn default() -> Self {
+        null
+    }
 }

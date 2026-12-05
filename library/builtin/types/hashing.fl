@@ -1,37 +1,51 @@
-use protocols.hash.{Hash, Hasher}
+use mem_impl.raw;
 use primitives.Type;
-use traits.Copy;
+use protocols.hash.{Hash, Hasher}
+use types.tuple.Tuple;
 
-impl Hash for ?T
-where
-    T :- Copy + Hash,
-{
+{-
+    Streaming hash implementations for `?T`, `!E T`, and `Tuple<>` supporting
+    arbitrary affine non-Copy payloads.
+-}
+impl Hash for ?T where T :- Hash {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.* match {
+        let cur = unsafe { raw.read<?T>(self) };
+        cur match {
             value? => {
                 state.as(Hasher).write_u8(1);
-                value.ref.as(Hash).hash(state);
+                T.as(Hash).hash(value.ref, state);
+                unsafe { raw.write<?T>(self, value) };
             },
-            null => state.as(Hasher).write_u8(0),
+            null => {
+                state.as(Hasher).write_u8(0);
+                unsafe { raw.write<?T>(self, null) };
+            },
         }
     }
 }
 
 impl Hash for !E T
 where
-    T :- Copy + Hash,
-    E :- Copy + Hash,
+    T :- Hash,
+    E :- Hash,
 {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.* match {
+        let cur = unsafe { raw.read<!E T>(self) };
+        cur match {
             value! => {
                 state.as(Hasher).write_u8(0);
-                value.ref.as(Hash).hash(state);
+                T.as(Hash).hash(value.ref, state);
+                unsafe { raw.write<!E T>(self, value) };
             },
             error failure => {
                 state.as(Hasher).write_u8(1);
-                failure.ref.as(Hash).hash(state);
+                E.as(Hash).hash(failure.ref, state);
+                unsafe { raw.write<!E T>(self, error failure) };
             },
         }
     }
+}
+
+impl Hash for Tuple<> {
+    fn hash(*self, _state: *H) where H: Type, requires H :- Hasher {}
 }

@@ -1,30 +1,63 @@
 use comparison.{Ord, Order}
-use traits.Copy;
+use mem_impl.raw;
+use types.tuple.Tuple;
 
 {-
     Absence precedes presence. Compare payloads only when both outer layers are
     present, retaining nested optional layers and the payload's own ordering.
-    Tagged-union pointer projection (`*?T -> ?*T` / `*!E T -> !*E *T`) does
-    not exist yet in NIR/IIR/backend, so `T :- Copy + Ord` (and `E :- Copy + Ord`)
-    is kept to read payloads out and borrow those local copies.
+    Supports affine non-Copy payloads via alias-guarded raw move-out/restore.
 -}
-impl Ord for ?T
-where
-    T :- Copy + Ord,
-{
-    fn cmp(*self, other: *Self) -> Order =
-        self.* match {
-            left? =>
-                other.* match {
-                    right? => left.ref.as(Ord).cmp(right.ref),
-                    null => .greater,
+impl Ord for ?T where T :- Ord {
+    fn cmp(*self, other: *Self) -> Order {
+        let la = unsafe { raw.ptr_addr<?T>(self) };
+        let ra = unsafe { raw.ptr_addr<?T>(other) };
+        if la == ra {
+            let cur = unsafe { raw.read<?T>(self) };
+            cur match {
+                val? => {
+                    let res = T.as(Ord).cmp(val.ref, val.ref);
+                    unsafe { raw.write<?T>(self, val) };
+                    res
                 },
-            null =>
-                other.* match {
-                    _? => .less,
-                    null => .equal,
+                null => {
+                    unsafe { raw.write<?T>(self, null) };
+                    .equal
                 },
+            }
+        } else {
+            let lhs = unsafe { raw.read<?T>(self) };
+            let rhs = unsafe { raw.read<?T>(other) };
+            lhs match {
+                left? =>
+                    rhs match {
+                        right? => {
+                            let res = T.as(Ord).cmp(left.ref, right.ref);
+                            unsafe { raw.write<?T>(self, left) };
+                            unsafe { raw.write<?T>(other, right) };
+                            res
+                        },
+                        null => {
+                            unsafe { raw.write<?T>(self, left) };
+                            unsafe { raw.write<?T>(other, null) };
+                            .greater
+                        },
+                    },
+                null =>
+                    rhs match {
+                        right? => {
+                            unsafe { raw.write<?T>(self, null) };
+                            unsafe { raw.write<?T>(other, right) };
+                            .less
+                        },
+                        null => {
+                            unsafe { raw.write<?T>(self, null) };
+                            unsafe { raw.write<?T>(other, null) };
+                            .equal
+                        },
+                    },
+            }
         }
+    }
 }
 
 {-
@@ -34,20 +67,68 @@ where
 -}
 impl Ord for !E T
 where
-    T :- Copy + Ord,
-    E :- Copy + Ord,
+    T :- Ord,
+    E :- Ord,
 {
-    fn cmp(*self, other: *Self) -> Order =
-        self.* match {
-            left! =>
-                other.* match {
-                    right! => left.ref.as(Ord).cmp(right.ref),
-                    error _ => .less,
+    fn cmp(*self, other: *Self) -> Order {
+        let la = unsafe { raw.ptr_addr<!E T>(self) };
+        let ra = unsafe { raw.ptr_addr<!E T>(other) };
+        if la == ra {
+            let cur = unsafe { raw.read<!E T>(self) };
+            cur match {
+                val! => {
+                    let res = T.as(Ord).cmp(val.ref, val.ref);
+                    unsafe { raw.write<!E T>(self, val) };
+                    res
                 },
-            error left =>
-                other.* match {
-                    _! => .greater,
-                    error right => left.ref.as(Ord).cmp(right.ref),
+                error failure => {
+                    let res = E.as(Ord).cmp(failure.ref, failure.ref);
+                    unsafe { raw.write<!E T>(self, error failure) };
+                    res
                 },
+            }
+        } else {
+            let lhs = unsafe { raw.read<!E T>(self) };
+            let rhs = unsafe { raw.read<!E T>(other) };
+            lhs match {
+                left! =>
+                    rhs match {
+                        right! => {
+                            let res = T.as(Ord).cmp(left.ref, right.ref);
+                            unsafe { raw.write<!E T>(self, left) };
+                            unsafe { raw.write<!E T>(other, right) };
+                            res
+                        },
+                        error right_err => {
+                            unsafe { raw.write<!E T>(self, left) };
+                            unsafe { raw.write<!E T>(other, error right_err) };
+                            .less
+                        },
+                    },
+                error left_err =>
+                    rhs match {
+                        right! => {
+                            unsafe { raw.write<!E T>(self, error left_err) };
+                            unsafe { raw.write<!E T>(other, right) };
+                            .greater
+                        },
+                        error right_err => {
+                            let res = E.as(Ord).cmp(left_err.ref, right_err.ref);
+                            unsafe { raw.write<!E T>(self, error left_err) };
+                            unsafe { raw.write<!E T>(other, error right_err) };
+                            res
+                        },
+                    },
+            }
         }
+    }
 }
+
+impl Ord for Tuple<> {
+    fn cmp(*self, _other: *Self) -> Order {
+        .equal
+    }
+}
+
+
+

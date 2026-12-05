@@ -1,8 +1,10 @@
-use bindings.{str_byte, str_byte_length}
+use bindings.{str_byte, str_byte_length, usize_representation}
+use mem_impl.raw;
 use primitives.*;
 use protocols.formatting.display.Display;
 use protocols.formatting.float;
 use protocols.formatting.writer.ByteWriter;
+use types.tuple.Tuple;
 
 {-
     Developer-facing representation formatting. Receivers are borrowed so
@@ -196,5 +198,82 @@ impl Debug for f32 {
 impl Debug for f64 {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         float.write_f64(self.*, true, output)
+    }
+}
+
+fn write_hex_u128(value: u128, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    if value >= 16 {
+        write_hex_u128(value / 16, output)!;
+    }
+    let nibble = (value % 16)'bitvec[0..8].as(u8);
+    output.write_byte(hex_digit(nibble))
+}
+
+impl Debug for ?T where T :- Debug {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        let addr = unsafe { raw.ptr_addr<?T>(self) };
+        let value = unsafe { raw.raw_read<?T>(addr) };
+        value match {
+            inner? => {
+                let res = T.as(Debug).write_debug(inner.ref, output);
+                unsafe { raw.raw_write<?T>(addr, inner); }
+                res!;
+                output.write_byte(63)
+            },
+            null => {
+                unsafe { raw.raw_write<?T>(addr, null); }
+                output.write_str("null")
+            },
+        }
+    }
+}
+
+impl Debug for !E T
+where
+    E :- Debug,
+    T :- Debug,
+{
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        let addr = unsafe { raw.ptr_addr<!E T>(self) };
+        let value = unsafe { raw.raw_read<!E T>(addr) };
+        value match {
+            inner! => {
+                let res = T.as(Debug).write_debug(inner.ref, output);
+                unsafe { raw.raw_write<!E T>(addr, inner); }
+                res!;
+                output.write_byte(33)
+            },
+            error failure => {
+                let prefix_res = output.write_str("error ");
+                let res = prefix_res match {
+                    _! => E.as(Debug).write_debug(failure.ref, output),
+                    error err => error err,
+                };
+                unsafe { raw.raw_write<!E T>(addr, error failure); }
+                res
+            },
+        }
+    }
+}
+
+{-
+    Format a raw pointer address as `0x<hex>`. Kept as an explicit helper
+    rather than `impl Debug for *T` because `.ref` produces `*T`, so a blanket
+    `impl Debug for *T` hijacks `value.ref.as(Debug).write_debug(out)` across
+    the library (resolving `*T` before auto-deref to `T`).
+-}
+pub fn write_ptr_debug(ptr: *T, output: *W) -> !W.as(ByteWriter).Err void
+where
+    T,
+    W :- ByteWriter,
+{
+    let addr = unsafe { raw.ptr_addr<T>(ptr) };
+    output.write_str("0x")!;
+    write_hex_u128(usize_representation(addr), output)
+}
+
+impl Debug for Tuple<> {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("()")
     }
 }

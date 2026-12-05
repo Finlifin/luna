@@ -1,17 +1,75 @@
 {-
-    Inline iteration delivers owned items to the consumer's handler. Producing
-    an item does not allocate a resumable iterator state. Implementations and
-    adapters expose their bodies for joint expansion with the consumer.
+    Inline push iteration (`Iterator` + `emit_item`) and lockstep pull/step
+    iteration (`StepIterator`, `DoubleEndedIterator`, `ExactSizeIterator`,
+    `FusedIterator`), plus `IntoIterator`, `FromIterator`, `Extend`, `Sum`,
+    `Product`, full adapters, consumers, generators, and primitive impls.
 -}
+use mem_impl.raw;
 use mem_impl.raw.checked_add_usize;
-use numeric.comparison.{Ord, Order}
-use primitives.Type as IterationType;
-use primitives.usize as IterationIndex;
-use primitives.void as IterationUnit;
-use protocols.resources.Copy;
+use mem_impl.slice.Slice;
+use numeric.comparison.{Eq, Ord, Order}
+use primitives.{
+    Type as IterationType,
+    bf16,
+    bool,
+    f16,
+    f32,
+    f64,
+    i128,
+    i16,
+    i32,
+    i64,
+    i8,
+    isize,
+    u128,
+    u16,
+    u32,
+    u64,
+    u8,
+    usize as IterationIndex,
+    void as IterationUnit,
+}
+use protocols.resources.{Clone, Copy}
+use protocols.traits.Default;
 use types.tuple.Tuple;
 
 pub inline effect emit_item(value: T) where T;
+
+pub trait Extend where T {
+    fn extend_from(*self, iter: I)
+    where
+        I :- Iterator,
+        requires I.as(Iterator).Item == T;
+
+    fn extend_one(*self, item: T) {
+        self.extend_from(once<T>(item));
+    }
+}
+
+fn extend_one_owned(bucket: B, item: T) -> B where B, T, requires B :- Extend<T> {
+    var slot = bucket;
+    B.as(Extend<T>).extend_one(slot.ref, item);
+    slot
+}
+
+fn duplicate_clone(val: T) -> Tuple<T, T> where T :- Clone {
+    let copy = T.as(Clone).clone(val.ref);
+    (val, copy)
+}
+
+pub trait Sum where .A: IterationType = Self {
+    inline fn sum(iter: I) -> Self
+    where
+        I :- Iterator,
+        requires I.as(Iterator).Item == A;
+}
+
+pub trait Product where .A: IterationType = Self {
+    inline fn product(iter: I) -> Self
+    where
+        I :- Iterator,
+        requires I.as(Iterator).Item == A;
+}
 
 pub trait Iterator {
     assoc Item: IterationType;
@@ -29,6 +87,16 @@ pub trait Iterator {
         f: %c fn(Item) -> U,
     ) -> MapIterator<Self, U, c> where U, c: IterationType.vars.Closure {
         MapIterator<Self, U, c> { iter: self, f: f }
+    }
+
+    inline fn intersperse(self, separator: Item) -> IntersperseIterator<Self, Item>
+    where
+        requires Item :- Clone,
+    {
+        IntersperseIterator<Self, Item> {
+            iter: self,
+            separator: separator,
+        }
     }
 
     inline fn intersperse_with(
@@ -101,7 +169,7 @@ pub trait Iterator {
     }
 
     inline fn enumerate(self) -> EnumerateIterator<Self> {
-        EnumerateIterator<Self> { iter: self }
+        EnumerateIterator<Self> { iter: self, index: 0 }
     }
 
     inline fn step_by(self, step: IterationIndex) -> StepByIterator<Self> {
@@ -127,7 +195,71 @@ pub trait Iterator {
         J :- Iterator,
         requires J.as(Iterator).Item == Item,
     {
-        ChainIterator<Self, J> { first: self, second: next }
+        ChainIterator<Self, J> {
+            first: self,
+            second: next,
+            first_done: false,
+        }
+    }
+
+    inline fn cycle(self) -> CycleIterator<Self>
+    where
+        requires Self :- Clone,
+    {
+        CycleIterator<Self> { iter: self }
+    }
+
+    inline fn copied(self) -> CopiedIterator<Self, Inner>
+    where
+        Inner,
+        requires Item == *Inner,
+        requires Inner :- Copy,
+    {
+        CopiedIterator<Self, Inner> { iter: self }
+    }
+
+    inline fn cloned(self) -> ClonedIterator<Self, Inner>
+    where
+        Inner,
+        requires Item == *Inner,
+        requires Inner :- Clone,
+    {
+        ClonedIterator<Self, Inner> { iter: self }
+    }
+
+    inline fn fuse(self) -> FuseIterator<Self> {
+        FuseIterator<Self> {
+            iter: self,
+            done: false,
+        }
+    }
+
+    inline fn zip(self, other: J) -> ZipIterator<Self, J>
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+    {
+        ZipIterator<Self, J> {
+            first: self,
+            second: other,
+        }
+    }
+
+    inline fn peekable(self) -> PeekableIterator<Self, Item>
+    where
+        requires Self :- StepIterator,
+    {
+        PeekableIterator<Self, Item> {
+            iter: self,
+            peeked: null,
+        }
+    }
+
+    inline fn rev(self) -> RevIterator<Self>
+    where
+        requires Self :- DoubleEndedIterator,
+    {
+        RevIterator<Self> { iter: self }
     }
 
     inline fn any(self, pred: %c fn(*Item) -> bool) -> bool where c: IterationType.vars.Closure {
@@ -189,12 +321,98 @@ pub trait Iterator {
         C.from_iter(self)
     }
 
-    {-
-        Each callback consumes the accumulator and the next owned item once.
-        An error exits this consumer, stopping upstream production and retiring
-        the remaining source. Error results retain their ordinary ABI; they
-        are not another effect handled by the iteration handler.
-    -}
+    inline fn sum(self) -> S
+    where
+        S,
+        requires S :- Sum<.A = Item>,
+    {
+        S.as(Sum<.A = Item>).sum(self)
+    }
+
+    inline fn product(self) -> P
+    where
+        P,
+        requires P :- Product<.A = Item>,
+    {
+        P.as(Product<.A = Item>).product(self)
+    }
+
+    inline fn partition(self, pred: %c fn(*Item) -> bool) -> Tuple<B, B>
+    where
+        B :- Default + Extend<Item>,
+        c: IterationType.vars.Closure,
+    {
+        var left: ?B = B.as(Default).default();
+        var right: ?B = B.as(Default).default();
+        self.iterate()# {
+            emit_item<Item>(value) => {
+                if pred(value.ref) {
+                    let prev = left;
+                    left = null;
+                    left = prev match {
+                        bucket? => extend_one_owned<B, Item>(bucket, value),
+                        null => extend_one_owned<B, Item>(B.as(Default).default(), value),
+                    };
+                } else {
+                    let prev = right;
+                    right = null;
+                    right = prev match {
+                        bucket? => extend_one_owned<B, Item>(bucket, value),
+                        null => extend_one_owned<B, Item>(B.as(Default).default(), value),
+                    };
+                }
+            },
+        };
+        let out_left = left match {
+            bucket? => bucket,
+            null => B.as(Default).default(),
+        };
+        let out_right = right match {
+            bucket? => bucket,
+            null => B.as(Default).default(),
+        };
+        (out_left, out_right)
+    }
+
+    inline fn unzip(self) -> Tuple<A, B>
+    where
+        First,
+        Second,
+        A :- Default + Extend<First>,
+        B :- Default + Extend<Second>,
+        requires Item == Tuple<First, Second>,
+    {
+        var left: ?A = A.as(Default).default();
+        var right: ?B = B.as(Default).default();
+        self.iterate()# {
+            emit_item<Item>(value) => {
+                let pair: Tuple<First, Second> = value;
+                let (a, b) = pair;
+                let prev_l = left;
+                left = null;
+                left = prev_l match {
+                    bucket? => extend_one_owned<A, First>(bucket, a),
+                    null => extend_one_owned<A, First>(A.as(Default).default(), a),
+                };
+                let prev_r = right;
+                right = null;
+                right = prev_r match {
+                    bucket? => extend_one_owned<B, Second>(bucket, b),
+                    null => extend_one_owned<B, Second>(B.as(Default).default(), b),
+                };
+            },
+        };
+        let out_left = left match {
+            bucket? => bucket,
+            null => A.as(Default).default(),
+        };
+        let out_right = right match {
+            bucket? => bucket,
+            null => B.as(Default).default(),
+        };
+        (out_left, out_right)
+    }
+
     inline fn try_fold(
         self,
         initial: A,
@@ -214,12 +432,6 @@ pub trait Iterator {
         accumulator
     }
 
-    {-
-        Use the first item as the accumulator. Empty and singleton streams do
-        not call f. Success preserves the optional layer distinguishing an
-        empty stream from a present item; the first error stops production and
-        transfers its payload while retiring the pending source normally.
-    -}
     inline fn try_reduce(
         self,
         f: %c fn(Item, Item) -> !E Item,
@@ -242,7 +454,6 @@ pub trait Iterator {
         accumulator
     }
 
-    -- Stop at the first error; empty input succeeds without calling f.
     inline fn try_foreach(
         self,
         f: %c fn(Item) -> !E IterationUnit,
@@ -261,11 +472,6 @@ pub trait Iterator {
         }
     }
 
-    {-
-        Select the zero-based item and stop production immediately. Skipped
-        items and the unproduced source remainder are retired normally. A
-        missing position returns null; a present null payload stays present.
-    -}
     inline fn nth(self, index: IterationIndex) -> ?Item {
         var remaining = index;
         self.iterate()# {
@@ -279,10 +485,6 @@ pub trait Iterator {
         null
     }
 
-    {-
-        Consume the whole stream, retiring each replaced item. The final
-        item moves to the caller without requiring Clone or Copy.
-    -}
     inline fn last(self) -> ?Item {
         var result: ?Item = null;
         self.iterate()# {
@@ -293,12 +495,6 @@ pub trait Iterator {
         result
     }
 
-    {-
-        The first item becomes the accumulator without calling f. Each later
-        item and the previous accumulator move into f exactly once. Empty
-        input returns null; a null item inside an optional item type remains
-        a present result. No identity value or Copy implementation is required.
-    -}
     inline fn reduce(
         self,
         f: %c fn(Item, Item) -> Item,
@@ -371,6 +567,29 @@ pub trait Iterator {
         null
     }
 
+    inline fn rposition(self, pred: %c fn(*Item) -> bool) -> ?IterationIndex
+    where
+        c: IterationType.vars.Closure,
+        requires Self :- DoubleEndedIterator,
+        requires Self :- ExactSizeIterator,
+    {
+        var iter = self;
+        var remaining = iter.as(ExactSizeIterator).exact_len();
+        while remaining > 0 {
+            iter.as(DoubleEndedIterator).next_back() match {
+                value? => {
+                    remaining = remaining - 1;
+                    var item = value;
+                    if pred(item.ref) {
+                        return remaining;
+                    }
+                },
+                null => break,
+            }
+        }
+        null
+    }
+
     inline fn min_by(
         self,
         compare: %c fn(*Item, *Item) -> Order,
@@ -426,31 +645,869 @@ pub trait Iterator {
     where
         requires Item :- Ord,
     {
-        self.min_by(|a, b| a.as(Ord).cmp(b))
+        self.min_by(|a, b| Item.as(Ord).cmp(a, b))
     }
 
     inline fn max(self) -> ?Item
     where
         requires Item :- Ord,
     {
-        self.max_by(|a, b| a.as(Ord).cmp(b))
+        self.max_by(|a, b| Item.as(Ord).cmp(a, b))
+    }
+
+    inline fn min_by_key(self, key: %c fn(*Item) -> K) -> ?Item
+    where
+        K :- Ord,
+        c: IterationType.vars.Closure,
+    {
+        var best: ?Tuple<K, Item> = null;
+        self.iterate()# {
+            emit_item<Item>(value) => {
+                var cand = value;
+                let cand_key = key(cand.ref);
+                let prev = best;
+                best = null;
+                best = prev match {
+                    current? => {
+                        let (cur_key, cur_val) = current;
+                        K.as(Ord).cmp(cand_key.ref, cur_key.ref) match {
+                            .less => (cand_key, cand),
+                            _ => (cur_key, cur_val),
+                        }
+                    },
+                    null => (cand_key, cand),
+                }
+            },
+        }
+        best match {
+            pair? => {
+                let (_, v) = pair;
+                v
+            },
+            null => null,
+        }
+    }
+
+    inline fn max_by_key(self, key: %c fn(*Item) -> K) -> ?Item
+    where
+        K :- Ord,
+        c: IterationType.vars.Closure,
+    {
+        var best: ?Tuple<K, Item> = null;
+        self.iterate()# {
+            emit_item<Item>(value) => {
+                var cand = value;
+                let cand_key = key(cand.ref);
+                let prev = best;
+                best = null;
+                best = prev match {
+                    current? => {
+                        let (cur_key, cur_val) = current;
+                        K.as(Ord).cmp(cand_key.ref, cur_key.ref) match {
+                            .less => (cur_key, cur_val),
+                            .equal => (cand_key, cand),
+                            .greater => (cand_key, cand),
+                        }
+                    },
+                    null => (cand_key, cand),
+                }
+            },
+        }
+        best match {
+            pair? => {
+                let (_, v) = pair;
+                v
+            },
+            null => null,
+        }
+    }
+
+    inline fn eq_by(
+        self,
+        other: J,
+        eq_fn: %c fn(*Item, *J.as(Iterator).Item) -> bool,
+    ) -> bool
+    where
+        J :- StepIterator,
+        c: IterationType.vars.Closure,
+        requires Self :- StepIterator,
+    {
+        var left = self;
+        var right = other;
+        while true {
+            let l = left.as(StepIterator).next();
+            let r = right.as(StepIterator).next();
+            l match {
+                lv? =>
+                    r match {
+                        rv? => {
+                            if not eq_fn(lv.ref, rv.ref) {
+                                return false;
+                            }
+                        },
+                        null => return false,
+                    },
+                null =>
+                    r match {
+                        _? => return false,
+                        null => return true,
+                    },
+            }
+        }
+        true
+    }
+
+    inline fn cmp_by(
+        self,
+        other: J,
+        cmp_fn: %c fn(*Item, *J.as(Iterator).Item) -> Order,
+    ) -> Order
+    where
+        J :- StepIterator,
+        c: IterationType.vars.Closure,
+        requires Self :- StepIterator,
+    {
+        var left = self;
+        var right = other;
+        while true {
+            let l = left.as(StepIterator).next();
+            let r = right.as(StepIterator).next();
+            l match {
+                lv? =>
+                    r match {
+                        rv? =>
+                            cmp_fn(lv.ref, rv.ref) match {
+                                .equal => {},
+                                non_eq => return non_eq,
+                            },
+                        null => return .greater,
+                    },
+                null =>
+                    r match {
+                        _? => return .less,
+                        null => return .equal,
+                    },
+            }
+        }
+        .equal
+    }
+
+    inline fn eq(self, other: J) -> bool
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Eq,
+        requires J.as(Iterator).Item == Item,
+    {
+        var left = self;
+        var right = other;
+        while true {
+            let l = left.as(StepIterator).next();
+            let r = right.as(StepIterator).next();
+            l match {
+                lv? =>
+                    r match {
+                        rv? => {
+                            let rv_item: Item = rv;
+                            if not Item.as(Eq).eq(lv.ref, rv_item.ref) {
+                                return false;
+                            }
+                        },
+                        null => return false,
+                    },
+                null =>
+                    r match {
+                        _? => return false,
+                        null => return true,
+                    },
+            }
+        }
+        true
+    }
+
+    inline fn ne(self, other: J) -> bool
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Eq,
+        requires J.as(Iterator).Item == Item,
+    {
+        not Self.as(Iterator).eq(self, other)
+    }
+
+    inline fn cmp(self, other: J) -> Order
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Ord,
+        requires J.as(Iterator).Item == Item,
+    {
+        var left = self;
+        var right = other;
+        while true {
+            let l = left.as(StepIterator).next();
+            let r = right.as(StepIterator).next();
+            l match {
+                lv? =>
+                    r match {
+                        rv? => {
+                            let rv_item: Item = rv;
+                            Item.as(Ord).cmp(lv.ref, rv_item.ref) match {
+                                .equal => {},
+                                non_eq => return non_eq,
+                            }
+                        },
+                        null => return .greater,
+                    },
+                null =>
+                    r match {
+                        _? => return .less,
+                        null => return .equal,
+                    },
+            }
+        }
+        .equal
+    }
+
+    inline fn lt(self, other: J) -> bool
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Ord,
+        requires J.as(Iterator).Item == Item,
+    {
+        Self.as(Iterator).cmp(self, other) matches .less
+    }
+
+    inline fn le(self, other: J) -> bool
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Ord,
+        requires J.as(Iterator).Item == Item,
+    {
+        not (Self.as(Iterator).cmp(self, other) matches .greater)
+    }
+
+    inline fn gt(self, other: J) -> bool
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Ord,
+        requires J.as(Iterator).Item == Item,
+    {
+        Self.as(Iterator).cmp(self, other) matches .greater
+    }
+
+    inline fn ge(self, other: J) -> bool
+    where
+        J :- StepIterator,
+        requires Self :- StepIterator,
+        requires Item :- Ord,
+        requires J.as(Iterator).Item == Item,
+    {
+        not (Self.as(Iterator).cmp(self, other) matches .less)
     }
 }
 
-{-
-    An optional contributes its payload exactly once when present. Only this
-    optional layer is consumed: a present null payload in ??T is still an item.
--}
-impl Iterator for ?T where T {
+-- ── Pull / Step / Double-Ended / Exact-Size / Fused subtraits ──────────────
+
+pub trait StepIterator :- Iterator {
+    fn next(*self) -> ?Self.as(Iterator).Item;
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        (0, null)
+    }
+}
+
+pub trait DoubleEndedIterator :- StepIterator {
+    fn next_back(*self) -> ?Self.as(Iterator).Item;
+
+    inline fn rev_iterate(self) -> #emit_item<Self.as(Iterator).Item> IterationUnit {
+        var iter = self;
+        while true {
+            iter.next_back() match {
+                value? => emit_item<Self.as(Iterator).Item>(value)#,
+                null => break,
+            }
+        }
+    }
+}
+
+pub trait ExactSizeIterator :- StepIterator {
+    fn exact_len(*self) -> IterationIndex;
+}
+
+pub trait FusedIterator :- StepIterator {}
+
+-- ── IntoIterator & FromIterator ────────────────────────────────────────────
+
+{- Container conversion transfers ownership to the returned iterator. -}
+pub trait IntoIterator {
+    assoc Iter: IterationType;
+
+    fn into_iter(self) -> Iter;
+}
+
+pub trait FromIterator where T {
+    fn from_iter(iter: I) -> Self
+    where
+        I :- Iterator,
+        requires I.as(Iterator).Item == T;
+}
+
+-- ── Primitive IntoIterator implementations (?T, !E T, Slice<T>) ────────────
+-- `?T` and `!E T` implement `IntoIterator` (returning `OnceIter<T>`, which
+-- implements `Iterator` + `StepIterator` + `DoubleEndedIterator` +
+-- `ExactSizeIterator` + `FusedIterator`) rather than `Iterator` directly so
+-- `OptionalOps` / `ErrorResultOps` methods (`map`, `filter`, `inspect`, `zip`,
+-- `take`, `flatten`, `unzip`) never collide with `Iterator` methods.
+
+impl IntoIterator for ?T where T {
+    assoc Iter: IterationType = OnceIter<T>;
+
+    fn into_iter(self) -> OnceIter<T> {
+        OnceIter<T> { item: self }
+    }
+}
+
+impl IntoIterator for !E T where T, E {
+    assoc Iter: IterationType = OnceIter<T>;
+
+    fn into_iter(self) -> OnceIter<T> {
+        self match {
+            value! => OnceIter<T> { item: value },
+            error _ => OnceIter<T> { item: null },
+        }
+    }
+}
+
+{- Borrowing step/double-ended/exact-size iterator over `Slice<T>`. -}
+pub struct SliceIter where T {
+    slice: Slice<T>,
+    front: IterationIndex,
+    back: IterationIndex,
+}
+
+impl Clone for SliceIter<T> where T {
+    fn clone(*self) -> Self {
+        SliceIter<T> {
+            slice: self.slice.*,
+            front: self.front.*,
+            back: self.back.*,
+        }
+    }
+}
+
+impl Copy for SliceIter<T> where T {}
+
+impl Iterator for SliceIter<T> where T {
+    assoc Item: IterationType = *T;
+
+    inline fn iterate(self) -> #emit_item<*T> IterationUnit {
+        var i = self.front;
+        let end = self.back;
+        while i < end {
+            self.slice.get_ref(i) match {
+                ptr? => emit_item<*T>(ptr)#,
+                null => break,
+            }
+            i = i + 1;
+        }
+    }
+}
+
+impl StepIterator for SliceIter<T> where T {
+    fn next(*self) -> ?*T {
+        let f = self.front.*;
+        let b = self.back.*;
+        if f >= b {
+            return null;
+        }
+        self.front.* = f + 1;
+        self.slice.get_ref(f)
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        let rem = self.exact_len();
+        (rem, rem)
+    }
+}
+
+impl DoubleEndedIterator for SliceIter<T> where T {
+    fn next_back(*self) -> ?*T {
+        let f = self.front.*;
+        let b = self.back.*;
+        if f >= b {
+            return null;
+        }
+        let next_b = b - 1;
+        self.back.* = next_b;
+        self.slice.get_ref(next_b)
+    }
+}
+
+impl ExactSizeIterator for SliceIter<T> where T {
+    fn exact_len(*self) -> IterationIndex {
+        let f = self.front.*;
+        let b = self.back.*;
+        if f >= b { 0 } else { b - f }
+    }
+}
+
+impl FusedIterator for SliceIter<T> where T {}
+
+pub fn slice_iter(slice: Slice<T>) -> SliceIter<T> where T {
+    SliceIter<T> {
+        slice: slice,
+        front: 0,
+        back: slice.len(),
+    }
+}
+
+impl IntoIterator for Slice<T> where T {
+    assoc Iter: IterationType = SliceIter<T>;
+
+    fn into_iter(self) -> SliceIter<T> {
+        slice_iter<T>(self)
+    }
+}
+
+-- ── Generators ─────────────────────────────────────────────────────────────
+
+pub struct EmptyIter where T {}
+
+impl Clone for EmptyIter<T> where T {
+    fn clone(*self) -> Self {
+        EmptyIter<T> {}
+    }
+}
+
+impl Copy for EmptyIter<T> where T {}
+
+impl Iterator for EmptyIter<T> where T {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {}
+}
+
+impl StepIterator for EmptyIter<T> where T {
+    fn next(*self) -> ?T {
+        null
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        (0, 0)
+    }
+}
+
+impl DoubleEndedIterator for EmptyIter<T> where T {
+    fn next_back(*self) -> ?T {
+        null
+    }
+}
+
+impl ExactSizeIterator for EmptyIter<T> where T {
+    fn exact_len(*self) -> IterationIndex {
+        0
+    }
+}
+
+impl FusedIterator for EmptyIter<T> where T {}
+
+pub fn empty() -> EmptyIter<T> where T {
+    EmptyIter<T> {}
+}
+
+pub struct OnceIter where T {
+    item: ?T,
+}
+
+fn clone_ptr(ptr: *T) -> T where T :- Clone {
+    T.as(Clone).clone(ptr)
+}
+
+impl Clone for OnceIter<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        OnceIter<T> {
+            item: clone_ptr<?T>(self.item),
+        }
+    }
+}
+
+impl Copy for OnceIter<T> where T :- Copy {}
+
+impl Iterator for OnceIter<T> where T {
     assoc Item: IterationType = T;
 
     inline fn iterate(self) -> #emit_item<T> IterationUnit {
-        self match {
+        self.item match {
             value? => emit_item<T>(value)#,
             null => {},
         };
     }
 }
+
+impl StepIterator for OnceIter<T> where T {
+    fn next(*self) -> ?T {
+        unsafe { raw.replace<?T>(self.item, null) }
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        let n = self.exact_len();
+        (n, n)
+    }
+}
+
+impl DoubleEndedIterator for OnceIter<T> where T {
+    fn next_back(*self) -> ?T {
+        unsafe { raw.replace<?T>(self.item, null) }
+    }
+}
+
+impl ExactSizeIterator for OnceIter<T> where T {
+    fn exact_len(*self) -> IterationIndex {
+        let cur = unsafe { raw.read<?T>(self.item) };
+        cur match {
+            val? => {
+                unsafe { raw.write<?T>(self.item, val) };
+                1
+            },
+            null => {
+                unsafe { raw.write<?T>(self.item, null) };
+                0
+            },
+        }
+    }
+}
+
+impl FusedIterator for OnceIter<T> where T {}
+
+pub fn once(value: T) -> OnceIter<T> where T {
+    OnceIter<T> { item: value }
+}
+
+pub struct OnceWithIter where T, c: IterationType.vars.Closure {
+    make: %c fn() -> T,
+    done: bool,
+}
+
+impl Iterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        if not self.done {
+            let f = self.make;
+            emit_item<T>(f())#;
+        }
+    }
+}
+
+impl StepIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
+    fn next(*self) -> ?T {
+        if self.done.* {
+            return null;
+        }
+        self.done.* = true;
+        let f = unsafe { raw.read<%c fn() -> T>(self.make) };
+        let val = f();
+        unsafe { raw.write<%c fn() -> T>(self.make, f) };
+        val
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        let n = self.exact_len();
+        (n, n)
+    }
+}
+
+impl DoubleEndedIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
+    fn next_back(*self) -> ?T {
+        self.next()
+    }
+}
+
+impl ExactSizeIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
+    fn exact_len(*self) -> IterationIndex {
+        if self.done.* { 0 } else { 1 }
+    }
+}
+
+impl FusedIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {}
+
+pub fn once_with(f: %c fn() -> T) -> OnceWithIter<T, c>
+where
+    T,
+    c: IterationType.vars.Closure,
+{
+    OnceWithIter<T, c> { make: f, done: false }
+}
+
+pub struct RepeatIter where T :- Clone {
+    value: T,
+}
+
+impl Clone for RepeatIter<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        RepeatIter<T> {
+            value: T.as(Clone).clone(self.value),
+        }
+    }
+}
+
+impl Iterator for RepeatIter<T> where T :- Clone {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        let val = self.value;
+        while true {
+            emit_item<T>(T.as(Clone).clone(val.ref))#;
+        }
+    }
+}
+
+impl StepIterator for RepeatIter<T> where T :- Clone {
+    fn next(*self) -> ?T {
+        T.as(Clone).clone(self.value)
+    }
+}
+
+impl DoubleEndedIterator for RepeatIter<T> where T :- Clone {
+    fn next_back(*self) -> ?T {
+        T.as(Clone).clone(self.value)
+    }
+}
+
+impl FusedIterator for RepeatIter<T> where T :- Clone {}
+
+pub fn repeat(value: T) -> RepeatIter<T> where T :- Clone {
+    RepeatIter<T> { value: value }
+}
+
+pub struct RepeatWithIter where T, c: IterationType.vars.Closure {
+    make: %c fn() -> T,
+}
+
+impl Iterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        let f = self.make;
+        while true {
+            emit_item<T>(f())#;
+        }
+    }
+}
+
+impl StepIterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {
+    fn next(*self) -> ?T {
+        let f = unsafe { raw.read<%c fn() -> T>(self.make) };
+        let res = f();
+        unsafe { raw.write<%c fn() -> T>(self.make, f) };
+        res
+    }
+}
+
+impl FusedIterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {}
+
+pub fn repeat_with(f: %c fn() -> T) -> RepeatWithIter<T, c>
+where
+    T,
+    c: IterationType.vars.Closure,
+{
+    RepeatWithIter<T, c> { make: f }
+}
+
+{-
+    Produces `count` copies of `value`. When `count == 0`, `clone` is never
+    called; when `count > 0`, the first `count - 1` items are cloned and the
+    final item transfers ownership of the stored value directly.
+-}
+pub struct RepeatNIter where T :- Clone {
+    value: ?T,
+    remaining: IterationIndex,
+}
+
+impl Clone for RepeatNIter<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        RepeatNIter<T> {
+            value: clone_ptr<?T>(self.value),
+            remaining: self.remaining.*,
+        }
+    }
+}
+
+impl Iterator for RepeatNIter<T> where T :- Clone {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        var rem = self.remaining;
+        if rem == 0 {
+            return;
+        }
+        self.value match {
+            val? => {
+                while rem > 1 {
+                    rem = rem - 1;
+                    emit_item<T>(T.as(Clone).clone(val.ref))#;
+                }
+                emit_item<T>(val)#;
+            },
+            null => {},
+        };
+    }
+}
+
+impl StepIterator for RepeatNIter<T> where T :- Clone {
+    fn next(*self) -> ?T {
+        let rem = self.remaining.*;
+        if rem == 0 {
+            return null;
+        }
+        if rem == 1 {
+            self.remaining.* = 0;
+            return unsafe { raw.replace<?T>(self.value, null) };
+        }
+        self.remaining.* = rem - 1;
+        let cur = unsafe { raw.read<?T>(self.value) };
+        cur match {
+            val? => {
+                let cloned = T.as(Clone).clone(val.ref);
+                unsafe { raw.write<?T>(self.value, val) };
+                cloned
+            },
+            null => {
+                unsafe { raw.write<?T>(self.value, null) };
+                self.remaining.* = 0;
+                null
+            },
+        }
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        let rem = self.remaining.*;
+        (rem, rem)
+    }
+}
+
+impl DoubleEndedIterator for RepeatNIter<T> where T :- Clone {
+    fn next_back(*self) -> ?T {
+        self.next()
+    }
+}
+
+impl ExactSizeIterator for RepeatNIter<T> where T :- Clone {
+    fn exact_len(*self) -> IterationIndex {
+        self.remaining.*
+    }
+}
+
+impl FusedIterator for RepeatNIter<T> where T :- Clone {}
+
+pub fn repeat_n(value: T, count: IterationIndex) -> RepeatNIter<T> where T :- Clone {
+    if count == 0 {
+        RepeatNIter<T> {
+            value: null,
+            remaining: 0,
+        }
+    } else {
+        RepeatNIter<T> {
+            value: value,
+            remaining: count,
+        }
+    }
+}
+
+pub struct SuccessorsIter where T, c: IterationType.vars.Closure {
+    next_item: ?T,
+    step: %c fn(*T) -> ?T,
+}
+
+impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        var cur = self.next_item;
+        let step = self.step;
+        while true {
+            let item = cur;
+            cur = null;
+            item match {
+                val? => {
+                    cur = step(val.ref);
+                    emit_item<T>(val)#;
+                },
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
+    fn next(*self) -> ?T {
+        let cur = unsafe { raw.replace<?T>(self.next_item, null) };
+        cur match {
+            val? => {
+                let step = unsafe { raw.read<%c fn(*T) -> ?T>(self.step) };
+                let following = step(val.ref);
+                unsafe { raw.write<%c fn(*T) -> ?T>(self.step, step) };
+                unsafe { raw.write<?T>(self.next_item, following) };
+                val
+            },
+            null => null,
+        }
+    }
+}
+
+impl FusedIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {}
+
+pub fn successors(first: ?T, succ: %c fn(*T) -> ?T) -> SuccessorsIter<T, c>
+where
+    T,
+    c: IterationType.vars.Closure,
+{
+    SuccessorsIter<T, c> {
+        next_item: first,
+        step: succ,
+    }
+}
+
+pub struct FromFnIter where T, c: IterationType.vars.Closure {
+    make: %c fn() -> ?T,
+}
+
+impl Iterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        let f = self.make;
+        while true {
+            f() match {
+                val? => emit_item<T>(val)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
+    fn next(*self) -> ?T {
+        let f = unsafe { raw.read<%c fn() -> ?T>(self.make) };
+        let res = f();
+        unsafe { raw.write<%c fn() -> ?T>(self.make, f) };
+        res
+    }
+}
+
+pub fn from_fn(f: %c fn() -> ?T) -> FromFnIter<T, c>
+where
+    T,
+    c: IterationType.vars.Closure,
+{
+    FromFnIter<T, c> { make: f }
+}
+
+-- ── Adapters ───────────────────────────────────────────────────────────────
 
 pub struct ChainIterator
 where
@@ -460,6 +1517,7 @@ where
 {
     first: I,
     second: J,
+    first_done: bool,
 }
 
 impl Iterator for ChainIterator<I, J>
@@ -471,23 +1529,38 @@ where
     assoc Item: IterationType = I.as(Iterator).Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
-        self.first.as(Iterator).iterate();
+        if not self.first_done {
+            self.first.as(Iterator).iterate();
+        }
         self.second.as(Iterator).iterate();
     }
 }
 
-pub trait FromIterator where T {
-    fn from_iter(iter: I) -> Self
-    where
-        I :- Iterator,
-        requires I.as(Iterator).Item == T;
+impl StepIterator for ChainIterator<I, J>
+where
+    I :- Iterator + StepIterator,
+    J :- Iterator + StepIterator,
+    requires I.as(Iterator).Item == J.as(Iterator).Item,
+{
+    fn next(*self) -> ?I.as(Iterator).Item {
+        if not self.first_done.* {
+            I.as(StepIterator).next(self.first) match {
+                val? => return val,
+                null => {
+                    self.first_done.* = true;
+                },
+            }
+        }
+        J.as(StepIterator).next(self.second) match {
+            val? => {
+                let item: I.as(Iterator).Item = val;
+                item
+            },
+            null => null,
+        }
+    }
 }
 
-{-
-    The first rejected item ends this adapter's iteration. The lexical return
-    belongs to this iterate method, so an enclosing chain can still continue
-    with its next source. Neither rejection nor downstream exit leaks items.
--}
 pub struct TakeWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
     pred: %c fn(*I.as(Iterator).Item) -> bool,
@@ -509,11 +1582,6 @@ impl Iterator for TakeWhileIterator<I, c> where I :- Iterator, c: IterationType.
     }
 }
 
-{-
-    Finish each mapped source before requesting the next outer item. The inner
-    iterate call propagates its effect to the enclosing consumer; it does not
-    request the outer source's emit operation again.
--}
 pub struct FlatMapIterator
 where
     I :- Iterator,
@@ -540,11 +1608,6 @@ where
     }
 }
 
-{-
-    Consume one nested iterator layer. Finish each inner source before asking
-    the outer source for another item. A downstream exit retires both pending
-    inner items and the outer remainder through ordinary resource cleanup.
--}
 pub struct FlattenIterator
 where
     I :- Iterator,
@@ -583,15 +1646,140 @@ impl Iterator for MapIterator<I, U, c> where I :- Iterator, U, c: IterationType.
     }
 }
 
+impl StepIterator for MapIterator<I, U, c>
+where
+    I :- StepIterator,
+    U,
+    c: IterationType.vars.Closure,
+{
+    fn next(*self) -> ?U {
+        self.iter.as(StepIterator).next() match {
+            val? => {
+                let f = unsafe { raw.read<%c fn(I.as(Iterator).Item) -> U>(self.f) };
+                let out = f(val);
+                unsafe { raw.write<%c fn(I.as(Iterator).Item) -> U>(self.f, f) };
+                out
+            },
+            null => null,
+        }
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        self.iter.as(StepIterator).size_hint()
+    }
+}
+
+impl DoubleEndedIterator for MapIterator<I, U, c>
+where
+    I :- DoubleEndedIterator,
+    U,
+    c: IterationType.vars.Closure,
+{
+    fn next_back(*self) -> ?U {
+        self.iter.as(DoubleEndedIterator).next_back() match {
+            val? => {
+                let f = unsafe { raw.read<%c fn(I.as(Iterator).Item) -> U>(self.f) };
+                let out = f(val);
+                unsafe { raw.write<%c fn(I.as(Iterator).Item) -> U>(self.f, f) };
+                out
+            },
+            null => null,
+        }
+    }
+}
+
+impl ExactSizeIterator for MapIterator<I, U, c>
+where
+    I :- ExactSizeIterator,
+    U,
+    c: IterationType.vars.Closure,
+{
+    fn exact_len(*self) -> IterationIndex {
+        self.iter.as(ExactSizeIterator).exact_len()
+    }
+}
+
+impl FusedIterator for MapIterator<I, U, c>
+where
+    I :- FusedIterator,
+    U,
+    c: IterationType.vars.Closure,
+{}
+
 pub struct FilterIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
     pred: %c fn(*I.as(Iterator).Item) -> bool,
 }
 
-{-
-    Each input is consumed by the mapper once. An absent result emits nothing;
-    a present result transfers its payload, preserving any inner optional layer.
--}
+impl Iterator for FilterIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
+    assoc Item: IterationType = I.as(Iterator).Item;
+
+    inline fn iterate(self) -> #emit_item<Item> IterationUnit {
+        let pred = self.pred;
+        self.iter.as(Iterator).iterate()# {
+            emit_item<
+                Item>(
+                value,
+            ) =>
+                if pred(value.ref) {
+                    emit_item<Item>(value)#;
+                },
+        }
+    }
+}
+
+impl StepIterator for FilterIterator<I, c>
+where
+    I :- StepIterator,
+    c: IterationType.vars.Closure,
+{
+    fn next(*self) -> ?I.as(Iterator).Item {
+        while true {
+            self.iter.as(StepIterator).next() match {
+                val? => {
+                    let pred = unsafe { raw.read<%c fn(*I.as(Iterator).Item) -> bool>(self.pred) };
+                    let keep = pred(val.ref);
+                    unsafe { raw.write<%c fn(*I.as(Iterator).Item) -> bool>(self.pred, pred) };
+                    if keep {
+                        return val;
+                    }
+                },
+                null => return null,
+            }
+        }
+        null
+    }
+}
+
+impl DoubleEndedIterator for FilterIterator<I, c>
+where
+    I :- DoubleEndedIterator,
+    c: IterationType.vars.Closure,
+{
+    fn next_back(*self) -> ?I.as(Iterator).Item {
+        while true {
+            self.iter.as(DoubleEndedIterator).next_back() match {
+                val? => {
+                    let pred = unsafe { raw.read<%c fn(*I.as(Iterator).Item) -> bool>(self.pred) };
+                    let keep = pred(val.ref);
+                    unsafe { raw.write<%c fn(*I.as(Iterator).Item) -> bool>(self.pred, pred) };
+                    if keep {
+                        return val;
+                    }
+                },
+                null => return null,
+            }
+        }
+        null
+    }
+}
+
+impl FusedIterator for FilterIterator<I, c>
+where
+    I :- FusedIterator,
+    c: IterationType.vars.Closure,
+{}
+
 pub struct FilterMapIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
     f: %c fn(I.as(Iterator).Item) -> ?U,
@@ -617,10 +1805,31 @@ impl Iterator for FilterMapIterator<I, U, c> where I :- Iterator, U, c: Iteratio
     }
 }
 
-{-
-    Observe an item before forwarding ownership to the next handler. The
-    callback borrows the item; inspection neither clones nor consumes it.
--}
+impl StepIterator for FilterMapIterator<I, U, c>
+where
+    I :- StepIterator,
+    U,
+    c: IterationType.vars.Closure,
+{
+    fn next(*self) -> ?U {
+        while true {
+            self.iter.as(StepIterator).next() match {
+                val? => {
+                    let f = unsafe { raw.read<%c fn(I.as(Iterator).Item) -> ?U>(self.f) };
+                    let mapped = f(val);
+                    unsafe { raw.write<%c fn(I.as(Iterator).Item) -> ?U>(self.f, f) };
+                    mapped match {
+                        out? => return out,
+                        null => {},
+                    }
+                },
+                null => return null,
+            }
+        }
+        null
+    }
+}
+
 pub struct InspectIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
     f: %c fn(*I.as(Iterator).Item),
@@ -640,28 +1849,6 @@ impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.va
     }
 }
 
-impl Iterator for FilterIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
-    assoc Item: IterationType = I.as(Iterator).Item;
-
-    inline fn iterate(self) -> #emit_item<Item> IterationUnit {
-        let pred = self.pred;
-        self.iter.as(Iterator).iterate()# {
-            emit_item<
-                Item>(
-                value,
-            ) =>
-                if pred(value.ref) {
-                    emit_item<Item>(value)#;
-                },
-        }
-    }
-}
-
-{-
-    Test only the initial prefix. The first rejected item is forwarded and
-    disables the predicate for all later items. Skipped items keep their normal
-    cleanup; downstream exit retires the remaining source and environment.
--}
 pub struct SkipWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
     pred: %c fn(*I.as(Iterator).Item) -> bool,
@@ -686,11 +1873,6 @@ impl Iterator for SkipWhileIterator<I, c> where I :- Iterator, c: IterationType.
     }
 }
 
-{-
-    A zero limit does not start the source. After the last permitted emission,
-    return before the source can produce another item. Pending source resources
-    are still retired by the ordinary early-exit cleanup.
--}
 pub struct TakeIterator where I :- Iterator {
     iter: I,
     count: IterationIndex,
@@ -717,6 +1899,19 @@ impl Iterator for TakeIterator<I> where I :- Iterator {
     }
 }
 
+impl StepIterator for TakeIterator<I> where I :- StepIterator {
+    fn next(*self) -> ?I.as(Iterator).Item {
+        let rem = self.count.*;
+        if rem == 0 {
+            return null;
+        }
+        self.count.* = rem - 1;
+        self.iter.as(StepIterator).next()
+    }
+}
+
+impl FusedIterator for TakeIterator<I> where I :- FusedIterator {}
+
 pub struct SkipIterator where I :- Iterator {
     iter: I,
     count: IterationIndex,
@@ -739,19 +1934,67 @@ impl Iterator for SkipIterator<I> where I :- Iterator {
     }
 }
 
-{- Container conversion transfers ownership to the returned iterator. -}
-pub trait IntoIterator {
-    assoc Iter: IterationType;
-
-    fn into_iter(self) -> Iter;
+impl StepIterator for SkipIterator<I> where I :- StepIterator {
+    fn next(*self) -> ?I.as(Iterator).Item {
+        while self.count.* > 0 {
+            self.count.* = self.count.* - 1;
+            self.iter.as(StepIterator).next() match {
+                _? => {},
+                null => {
+                    self.count.* = 0;
+                    return null;
+                },
+            }
+        }
+        self.iter.as(StepIterator).next()
+    }
 }
 
-{-
-    Produce separators only between items. The next source item is already
-    owned when make runs; downstream exit at a separator retires that pending
-    item and the remaining source normally. Empty and singleton sources never
-    invoke make, and neither item cloning nor buffering the stream is needed.
--}
+impl FusedIterator for SkipIterator<I> where I :- FusedIterator {}
+
+pub struct IntersperseIterator
+where
+    I :- Iterator,
+    T :- Clone,
+    requires I.as(Iterator).Item == T,
+{
+    iter: I,
+    separator: T,
+}
+
+impl Iterator for IntersperseIterator<I, T>
+where
+    I :- Iterator,
+    T :- Clone,
+    requires I.as(Iterator).Item == T,
+{
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        var sep: ?T = self.separator;
+        var first = true;
+        self.iter.as(Iterator).iterate()# {
+            emit_item<I.as(Iterator).Item>(value) => {
+                if first {
+                    first = false;
+                } else {
+                    let prev = sep;
+                    sep = null;
+                    prev match {
+                        cur? => {
+                            let (kept, copy) = duplicate_clone<T>(cur);
+                            sep = kept;
+                            emit_item<T>(copy)#;
+                        },
+                        null => {},
+                    };
+                }
+                emit_item<T>(value)#;
+            },
+        }
+    }
+}
+
 pub struct IntersperseWithIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
     make: %c fn() -> I.as(Iterator).Item,
@@ -776,11 +2019,6 @@ impl Iterator for IntersperseWithIterator<I, c> where I :- Iterator, c: Iteratio
     }
 }
 
-{-
-    Transfer each item into the mapper once. The first absent result ends this
-    adapter, leaving an enclosing chain free to start its next source. A present
-    null payload remains an emitted item when U itself is optional.
--}
 pub struct MapWhileIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
     f: %c fn(I.as(Iterator).Item) -> ?U,
@@ -808,11 +2046,6 @@ impl Iterator for MapWhileIterator<I, U, c> where I :- Iterator, U, c: Iteration
     }
 }
 
-{-
-    State is owned by this traversal. Each callback observes the same state
-    location and consumes one item. An absent result ends only this adapter;
-    normal cleanup retires the state, callback and unproduced input remainder.
--}
 pub struct ScanIterator where I :- Iterator, A, U, c: IterationType.vars.Closure {
     iter: I,
     state: A,
@@ -846,13 +2079,14 @@ impl Iterator
 
 pub struct EnumerateIterator where I :- Iterator {
     iter: I,
+    index: IterationIndex,
 }
 
 impl Iterator for EnumerateIterator<I> where I :- Iterator {
     assoc Item: IterationType = Tuple<IterationIndex, I.as(Iterator).Item>;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
-        var index: IterationIndex = 0;
+        var index = self.index;
         self.iter.as(Iterator).iterate()# {
             emit_item<I.as(Iterator).Item>(value) => {
                 let current = index;
@@ -869,6 +2103,36 @@ impl Iterator for EnumerateIterator<I> where I :- Iterator {
         }
     }
 }
+
+impl StepIterator for EnumerateIterator<I> where I :- StepIterator {
+    fn next(*self) -> ?Tuple<IterationIndex, I.as(Iterator).Item> {
+        self.iter.as(StepIterator).next() match {
+            val? => {
+                let cur = self.index.*;
+                checked_add_usize(cur, 1) match {
+                    next_idx? => {
+                        self.index.* = next_idx;
+                    },
+                    null => {},
+                };
+                (cur, val)
+            },
+            null => null,
+        }
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        self.iter.as(StepIterator).size_hint()
+    }
+}
+
+impl ExactSizeIterator for EnumerateIterator<I> where I :- ExactSizeIterator {
+    fn exact_len(*self) -> IterationIndex {
+        self.iter.as(ExactSizeIterator).exact_len()
+    }
+}
+
+impl FusedIterator for EnumerateIterator<I> where I :- FusedIterator {}
 
 pub struct StepByIterator where I :- Iterator {
     iter: I,
@@ -895,5 +2159,844 @@ impl Iterator for StepByIterator<I> where I :- Iterator {
                 }
             },
         }
+    }
+}
+
+{-
+    Repeats the underlying `Clone` iterator endlessly. Stops immediately if an
+    entire pass emits zero elements, preventing an infinite empty loop.
+-}
+pub struct CycleIterator
+where
+    I :- Iterator,
+    requires I :- Clone,
+{
+    iter: I,
+}
+
+impl Iterator for CycleIterator<I>
+where
+    I :- Iterator,
+    requires I :- Clone,
+{
+    assoc Item: IterationType = I.as(Iterator).Item;
+
+    inline fn iterate(self) -> #emit_item<Item> IterationUnit {
+        let orig = self.iter;
+        while true {
+            var emitted = false;
+            let pass = I.as(Clone).clone(orig.ref);
+            pass.as(Iterator).iterate()# {
+                emit_item<Item>(value) => {
+                    emitted = true;
+                    emit_item<Item>(value)#;
+                },
+            }
+            if not emitted {
+                return;
+            }
+        }
+    }
+}
+
+pub struct CopiedIterator
+where
+    I :- Iterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{
+    iter: I,
+}
+
+impl Clone for CopiedIterator<I, Inner>
+where
+    I :- Iterator + Clone,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{
+    fn clone(*self) -> Self {
+        CopiedIterator<I, Inner> {
+            iter: I.as(Clone).clone(self.iter),
+        }
+    }
+}
+
+impl Iterator for CopiedIterator<I, Inner>
+where
+    I :- Iterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{
+    assoc Item: IterationType = Inner;
+
+    inline fn iterate(self) -> #emit_item<Inner> IterationUnit {
+        self.iter.as(Iterator).iterate()# {
+            emit_item<I.as(Iterator).Item>(ptr) => {
+                let p: *Inner = ptr;
+                emit_item<Inner>(unsafe { raw.read<Inner>(p) })#;
+            },
+        }
+    }
+}
+
+impl StepIterator for CopiedIterator<I, Inner>
+where
+    I :- StepIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{
+    fn next(*self) -> ?Inner {
+        self.iter.as(StepIterator).next() match {
+            ptr? => {
+                let p: *Inner = ptr;
+                unsafe { raw.read<Inner>(p) }
+            },
+            null => null,
+        }
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        self.iter.as(StepIterator).size_hint()
+    }
+}
+
+impl DoubleEndedIterator for CopiedIterator<I, Inner>
+where
+    I :- DoubleEndedIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{
+    fn next_back(*self) -> ?Inner {
+        self.iter.as(DoubleEndedIterator).next_back() match {
+            ptr? => {
+                let p: *Inner = ptr;
+                unsafe { raw.read<Inner>(p) }
+            },
+            null => null,
+        }
+    }
+}
+
+impl ExactSizeIterator for CopiedIterator<I, Inner>
+where
+    I :- ExactSizeIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{
+    fn exact_len(*self) -> IterationIndex {
+        self.iter.as(ExactSizeIterator).exact_len()
+    }
+}
+
+impl FusedIterator for CopiedIterator<I, Inner>
+where
+    I :- FusedIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Copy,
+{}
+
+pub struct ClonedIterator
+where
+    I :- Iterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{
+    iter: I,
+}
+
+impl Clone for ClonedIterator<I, Inner>
+where
+    I :- Iterator + Clone,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{
+    fn clone(*self) -> Self {
+        ClonedIterator<I, Inner> {
+            iter: I.as(Clone).clone(self.iter),
+        }
+    }
+}
+
+impl Iterator for ClonedIterator<I, Inner>
+where
+    I :- Iterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{
+    assoc Item: IterationType = Inner;
+
+    inline fn iterate(self) -> #emit_item<Inner> IterationUnit {
+        self.iter.as(Iterator).iterate()# {
+            emit_item<I.as(Iterator).Item>(ptr) => {
+                let p: *Inner = ptr;
+                emit_item<Inner>(Inner.as(Clone).clone(p))#;
+            },
+        }
+    }
+}
+
+impl StepIterator for ClonedIterator<I, Inner>
+where
+    I :- StepIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{
+    fn next(*self) -> ?Inner {
+        self.iter.as(StepIterator).next() match {
+            ptr? => {
+                let p: *Inner = ptr;
+                Inner.as(Clone).clone(p)
+            },
+            null => null,
+        }
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        self.iter.as(StepIterator).size_hint()
+    }
+}
+
+impl DoubleEndedIterator for ClonedIterator<I, Inner>
+where
+    I :- DoubleEndedIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{
+    fn next_back(*self) -> ?Inner {
+        self.iter.as(DoubleEndedIterator).next_back() match {
+            ptr? => {
+                let p: *Inner = ptr;
+                Inner.as(Clone).clone(p)
+            },
+            null => null,
+        }
+    }
+}
+
+impl ExactSizeIterator for ClonedIterator<I, Inner>
+where
+    I :- ExactSizeIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{
+    fn exact_len(*self) -> IterationIndex {
+        self.iter.as(ExactSizeIterator).exact_len()
+    }
+}
+
+impl FusedIterator for ClonedIterator<I, Inner>
+where
+    I :- FusedIterator,
+    Inner,
+    requires I.as(Iterator).Item == *Inner,
+    requires Inner :- Clone,
+{}
+
+pub struct FuseIterator where I :- Iterator {
+    iter: I,
+    done: bool,
+}
+
+impl Iterator for FuseIterator<I> where I :- Iterator {
+    assoc Item: IterationType = I.as(Iterator).Item;
+
+    inline fn iterate(self) -> #emit_item<Item> IterationUnit {
+        if self.done {
+            return;
+        }
+        self.iter.as(Iterator).iterate();
+    }
+}
+
+impl StepIterator for FuseIterator<I> where I :- StepIterator {
+    fn next(*self) -> ?I.as(Iterator).Item {
+        if self.done.* {
+            return null;
+        }
+        self.iter.as(StepIterator).next() match {
+            val? => val,
+            null => {
+                self.done.* = true;
+                null
+            },
+        }
+    }
+}
+
+impl FusedIterator for FuseIterator<I> where I :- StepIterator {}
+
+pub struct ZipIterator
+where
+    A :- StepIterator,
+    B :- StepIterator,
+{
+    first: A,
+    second: B,
+}
+
+impl Iterator for ZipIterator<A, B>
+where
+    A :- StepIterator,
+    B :- StepIterator,
+{
+    assoc Item: IterationType = Tuple<A.as(Iterator).Item, B.as(Iterator).Item>;
+
+    inline fn iterate(self) -> #emit_item<Item> IterationUnit {
+        var first = self.first;
+        var second = self.second;
+        while true {
+            let a_opt = first.as(StepIterator).next();
+            a_opt match {
+                a? =>
+                    second.as(StepIterator).next() match {
+                        b? => emit_item<Item>((a, b))#,
+                        null => break,
+                    },
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for ZipIterator<A, B>
+where
+    A :- StepIterator,
+    B :- StepIterator,
+{
+    fn next(*self) -> ?Tuple<A.as(Iterator).Item, B.as(Iterator).Item> {
+        self.first.as(StepIterator).next() match {
+            a? =>
+                self.second.as(StepIterator).next() match {
+                    b? => (a, b),
+                    null => null,
+                },
+            null => null,
+        }
+    }
+}
+
+impl ExactSizeIterator for ZipIterator<A, B>
+where
+    A :- ExactSizeIterator,
+    B :- ExactSizeIterator,
+{
+    fn exact_len(*self) -> IterationIndex {
+        let la = self.first.as(ExactSizeIterator).exact_len();
+        let lb = self.second.as(ExactSizeIterator).exact_len();
+        if la < lb { la } else { lb }
+    }
+}
+
+impl FusedIterator for ZipIterator<A, B>
+where
+    A :- FusedIterator,
+    B :- FusedIterator,
+{}
+
+pub fn zip(first: A, second: B) -> ZipIterator<A, B>
+where
+    A :- StepIterator,
+    B :- StepIterator,
+{
+    ZipIterator<A, B> {
+        first: first,
+        second: second,
+    }
+}
+
+pub struct PeekableIterator
+where
+    I :- StepIterator,
+    T,
+    requires I.as(Iterator).Item == T,
+{
+    iter: I,
+    peeked: ?(?T),
+}
+
+impl PeekableIterator<I, T>
+where
+    I :- StepIterator,
+    T,
+    requires I.as(Iterator).Item == T,
+{
+    pub fn peek_with(*self, f: %c fn(*T) -> R) -> ?R
+    where
+        R,
+        c: IterationType.vars.Closure,
+    {
+        let cur = unsafe { raw.replace<?(?T)>(self.peeked, null) };
+        let inner: ?T = cur match {
+            stored? => stored,
+            null => self.iter.as(StepIterator).next(),
+        };
+        inner match {
+            val? => {
+                let out = f(val.ref);
+                let restored: ?T = val;
+                unsafe { raw.write<?(?T)>(self.peeked, restored) };
+                out
+            },
+            null => {
+                let empty_inner: ?T = null;
+                unsafe { raw.write<?(?T)>(self.peeked, empty_inner) };
+                null
+            },
+        }
+    }
+
+    pub fn peek_copy(*self) -> ?T
+    where
+        requires T :- Copy,
+    {
+        self.peek_with(|p| p.*)
+    }
+
+    pub fn next_if(*self, pred: %c fn(*T) -> bool) -> ?T
+    where
+        c: IterationType.vars.Closure,
+    {
+        let cur = unsafe { raw.replace<?(?T)>(self.peeked, null) };
+        let inner: ?T = cur match {
+            stored? => stored,
+            null => self.iter.as(StepIterator).next(),
+        };
+        inner match {
+            val? =>
+                if pred(val.ref) {
+                    val
+                } else {
+                    let restored: ?T = val;
+                    unsafe { raw.write<?(?T)>(self.peeked, restored) };
+                    null
+                },
+            null => {
+                let empty_inner: ?T = null;
+                unsafe { raw.write<?(?T)>(self.peeked, empty_inner) };
+                null
+            },
+        }
+    }
+}
+
+impl Iterator for PeekableIterator<I, T>
+where
+    I :- StepIterator,
+    T,
+    requires I.as(Iterator).Item == T,
+{
+    assoc Item: IterationType = T;
+
+    inline fn iterate(self) -> #emit_item<T> IterationUnit {
+        self.peeked match {
+            stored? =>
+                stored match {
+                    val? => emit_item<T>(val)#,
+                    null => return,
+                },
+            null => {},
+        }
+        self.iter.as(Iterator).iterate();
+    }
+}
+
+impl StepIterator for PeekableIterator<I, T>
+where
+    I :- StepIterator,
+    T,
+    requires I.as(Iterator).Item == T,
+{
+    fn next(*self) -> ?T {
+        let cur = unsafe { raw.replace<?(?T)>(self.peeked, null) };
+        cur match {
+            stored? => stored,
+            null => self.iter.as(StepIterator).next(),
+        }
+    }
+}
+
+impl FusedIterator for PeekableIterator<I, T>
+where
+    I :- FusedIterator,
+    T,
+    requires I.as(Iterator).Item == T,
+{}
+
+pub struct RevIterator where I :- DoubleEndedIterator {
+    iter: I,
+}
+
+impl Iterator for RevIterator<I> where I :- DoubleEndedIterator {
+    assoc Item: IterationType = I.as(Iterator).Item;
+
+    inline fn iterate(self) -> #emit_item<Item> IterationUnit {
+        self.iter.as(DoubleEndedIterator).rev_iterate();
+    }
+}
+
+impl StepIterator for RevIterator<I> where I :- DoubleEndedIterator {
+    fn next(*self) -> ?I.as(Iterator).Item {
+        self.iter.as(DoubleEndedIterator).next_back()
+    }
+
+    fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
+        self.iter.as(StepIterator).size_hint()
+    }
+}
+
+impl DoubleEndedIterator for RevIterator<I> where I :- DoubleEndedIterator {
+    fn next_back(*self) -> ?I.as(Iterator).Item {
+        self.iter.as(StepIterator).next()
+    }
+}
+
+impl ExactSizeIterator for RevIterator<I> where I :- DoubleEndedIterator, requires I :- ExactSizeIterator {
+    fn exact_len(*self) -> IterationIndex {
+        self.iter.as(ExactSizeIterator).exact_len()
+    }
+}
+
+impl FusedIterator for RevIterator<I> where I :- DoubleEndedIterator, requires I :- FusedIterator {}
+
+-- ── Sum & Product numeric implementations ──────────────────────────────────
+
+impl Sum for u8 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u8 {
+        var acc: u8 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<u8>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for u8 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u8 {
+        var acc: u8 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<u8>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for u16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u16 {
+        var acc: u16 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<u16>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for u16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u16 {
+        var acc: u16 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<u16>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for u32 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u32 {
+        var acc: u32 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<u32>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for u32 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u32 {
+        var acc: u32 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<u32>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for u64 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u64 {
+        var acc: u64 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<u64>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for u64 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u64 {
+        var acc: u64 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<u64>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for u128 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u128 {
+        var acc: u128 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<u128>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for u128 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u128 {
+        var acc: u128 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<u128>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for IterationIndex {
+    inline fn sum(iter: I) -> Self
+    where
+        I :- Iterator,
+        requires I.as(Iterator).Item == IterationIndex,
+    {
+        var acc: IterationIndex = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<IterationIndex>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for IterationIndex {
+    inline fn product(iter: I) -> Self
+    where
+        I :- Iterator,
+        requires I.as(Iterator).Item == IterationIndex,
+    {
+        var acc: IterationIndex = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<IterationIndex>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for i8 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i8 {
+        var acc: i8 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<i8>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for i8 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i8 {
+        var acc: i8 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<i8>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for i16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i16 {
+        var acc: i16 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<i16>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for i16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i16 {
+        var acc: i16 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<i16>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for i32 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i32 {
+        var acc: i32 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<i32>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for i32 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i32 {
+        var acc: i32 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<i32>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for i64 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i64 {
+        var acc: i64 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<i64>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for i64 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i64 {
+        var acc: i64 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<i64>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for i128 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i128 {
+        var acc: i128 = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<i128>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for i128 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i128 {
+        var acc: i128 = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<i128>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for isize {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == isize {
+        var acc: isize = 0;
+        iter.as(Iterator).iterate()# {
+            emit_item<isize>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for isize {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == isize {
+        var acc: isize = 1;
+        iter.as(Iterator).iterate()# {
+            emit_item<isize>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for f16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f16 {
+        var acc: f16 = 0.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<f16>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for f16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f16 {
+        var acc: f16 = 1.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<f16>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for bf16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == bf16 {
+        var acc: bf16 = 0.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<bf16>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for bf16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == bf16 {
+        var acc: bf16 = 1.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<bf16>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for f32 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f32 {
+        var acc: f32 = 0.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<f32>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for f32 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f32 {
+        var acc: f32 = 1.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<f32>(x) => { acc = acc * x; },
+        }
+        acc
+    }
+}
+
+impl Sum for f64 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f64 {
+        var acc: f64 = 0.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<f64>(x) => { acc = acc + x; },
+        }
+        acc
+    }
+}
+
+impl Product for f64 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f64 {
+        var acc: f64 = 1.0;
+        iter.as(Iterator).iterate()# {
+            emit_item<f64>(x) => { acc = acc * x; },
+        }
+        acc
     }
 }

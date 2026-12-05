@@ -1,6 +1,45 @@
-use primitives.*;
+use bindings.{integer_to_usize, tuple_elem, tuple_len}
+use meta;
+use primitives.{Integer, Type, bool, usize, void}
+use protocols.traits.Default;
 
 {- Tuple retains its opaque head and accepts one ordinary comptime list input.
    Layout observations do not unfold the head or replace its identity.
 -}
 pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;
+
+pub pure comptime fn TupleElemType(es: meta.List<Type>, idx: usize) -> Type {
+    es.get(meta.from_usize(idx)) match {
+        elem? => elem,
+        null => void,
+    }
+}
+
+pub pure comptime fn tuple_slice_types(
+    es: meta.List<Type>,
+    start: usize,
+    end: usize,
+) -> meta.List<Type> {
+    es.slice(meta.from_usize(start), meta.from_usize(end)) match {
+        sliced? => sliced,
+        null => [],
+    }
+}
+
+impl Tuple<.Es = Es> where Es: meta.List<Type> {
+    pub pure fn len(*self) -> usize {
+        const N: usize = integer_to_usize(Es.length());
+        N
+    }
+
+    pub pure fn is_empty(*self) -> bool {
+        const N: usize = integer_to_usize(Es.length());
+        N == 0
+    }
+}
+
+impl Default for Tuple<> {
+    fn default() -> Self {
+        ()
+    }
+}

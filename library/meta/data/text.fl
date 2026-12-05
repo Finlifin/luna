@@ -1,43 +1,316 @@
-use builtin.{Symbol, bool, char, str, u64, u8}
-use text_impl.bindings;
+use List;
+use bindings;
+use builtin.{
+    Integer,
+    ParseBoolErr,
+    ParseCharErr,
+    ParseFloatErr,
+    ParseIntErr,
+    Symbol,
+    Tuple,
+    Type,
+    bf16,
+    bool,
+    char,
+    f16,
+    f32,
+    f64,
+    i128,
+    i16,
+    i32,
+    i64,
+    i8,
+    isize,
+    str,
+    u128,
+    u16,
+    u32,
+    u64,
+    u8,
+    usize,
+}
+use numeric.bindings as num_bindings;
+use text_impl.bindings as str_bindings;
 
 {-
-    Comptime byte observations use the same names and UTF-8 byte indexing as
-    builtin.TextBytes. The pure comptime trait takes precedence in comptime
-    contexts; its self parameter follows comptime value-reference semantics.
+    Comptime UTF-8 text operations and `ComptimeFromStr` parsing protocol.
+    Uses the same method names as `builtin.TextBytes` and `builtin.FromStr`
+    with comptime value-reference `self` semantics (zero pointers) and
+    `Integer` length/repetition helpers.
 -}
+
+pub pure comptime trait ComptimeFromStr {
+    assoc Err: Type;
+
+    comptime fn from_str(input: str) -> !Err Self;
+}
+
 pub pure comptime trait ComptimeTextBytes {
     pure comptime fn byte_length(self) -> u64;
+    pure comptime fn len(self) -> Integer;
     pure comptime fn byte(self, index: u64) -> ?u8;
     pure comptime fn is_empty(self) -> bool;
     pure comptime fn is_ascii(self) -> bool;
     pure comptime fn is_char_boundary(self, index: u64) -> bool;
+    pure comptime fn floor_char_boundary(self, index: u64) -> u64;
+    pure comptime fn ceil_char_boundary(self, index: u64) -> u64;
     pure comptime fn slice(self, start: u64, end: u64) -> ?str;
+    pure comptime fn get(self, start: u64, end: u64) -> ?str;
+    pure comptime fn split_at(self, mid: u64) -> ?Tuple<str, str>;
+    pure comptime fn split_at_checked(self, mid: u64) -> ?Tuple<str, str>;
     pure comptime fn concat(self, other: str) -> str;
     pure comptime fn starts_with(self, prefix: str) -> bool;
     pure comptime fn ends_with(self, suffix: str) -> bool;
+    pure comptime fn strip_prefix(self, prefix: str) -> ?str;
+    pure comptime fn strip_suffix(self, suffix: str) -> ?str;
     pure comptime fn find(self, needle: str) -> ?u64;
+    pure comptime fn rfind(self, needle: str) -> ?u64;
     pure comptime fn contains(self, needle: str) -> bool;
+    pure comptime fn split_once(self, sep: str) -> ?Tuple<str, str>;
+    pure comptime fn rsplit_once(self, sep: str) -> ?Tuple<str, str>;
+    pure comptime fn eq_ignore_ascii_case(self, other: str) -> bool;
+    pure comptime fn trim(self) -> str;
+    pure comptime fn trim_start(self) -> str;
+    pure comptime fn trim_end(self) -> str;
+    pure comptime fn trim_ascii(self) -> str;
+    pure comptime fn trim_ascii_start(self) -> str;
+    pure comptime fn trim_ascii_end(self) -> str;
+    comptime fn trim_matches(
+        self,
+        pred: %c comptime fn(char) -> bool,
+    ) -> str where c: Type.vars.Closure;
+    comptime fn trim_start_matches(
+        self,
+        pred: %c comptime fn(char) -> bool,
+    ) -> str where c: Type.vars.Closure;
+    comptime fn trim_end_matches(
+        self,
+        pred: %c comptime fn(char) -> bool,
+    ) -> str where c: Type.vars.Closure;
+    pure comptime fn replace(self, from: str, to: str) -> str;
+    pure comptime fn replacen(self, from: str, to: str, count: Integer) -> str;
+    pure comptime fn to_ascii_lowercase(self) -> str;
+    pure comptime fn to_ascii_uppercase(self) -> str;
+    pure comptime fn repeat(self, count: Integer) -> str;
+    comptime fn bytes(self) -> List<u8>;
+    comptime fn chars(self) -> List<char>;
+    comptime fn char_indices(self) -> List<Tuple<u64, char>>;
+    comptime fn lines(self) -> List<str>;
+    comptime fn split(self, sep: str) -> List<str>;
+    comptime fn split_whitespace(self) -> List<str>;
+    comptime fn split_ascii_whitespace(self) -> List<str>;
+    comptime fn parse(self) -> !T.as(ComptimeFromStr).Err T
+    where
+        T,
+        requires T :- ComptimeFromStr;
+}
+
+pure comptime fn ct_is_cont(byte: u8) -> bool {
+    byte >= 128 and byte <= 191
+}
+
+pure comptime fn ct_is_ascii_ws(b: u8) -> bool {
+    b == 32 or b == 9 or b == 10 or b == 12 or b == 13
+}
+
+pure comptime fn ct_is_unicode_ws(ch: char) -> bool {
+    let c = ch'bitvec.as(u32);
+    if c <= 127 {
+        c == 32 or (c >= 9 and c <= 13)
+    } else {
+        c == 133
+            or c == 160
+            or c == 5760
+            or (c >= 8192 and c <= 8202)
+            or c == 8232
+            or c == 8233
+            or c == 8239
+            or c == 8287
+            or c == 12288
+    }
+}
+
+pure comptime fn ct_ascii_lower(b: u8) -> u8 {
+    if b >= 65 and b <= 90 { b + 32 } else { b }
+}
+
+pure comptime fn ct_ascii_upper(b: u8) -> u8 {
+    if b >= 97 and b <= 122 { b - 32 } else { b }
+}
+
+pub pure comptime fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
+    let len = str_bindings.byte_length(text);
+    if pos >= len {
+        return null;
+    }
+    let b0 = str_bindings.byte(text, pos) match {
+        b? => b,
+        null => return null,
+    };
+    if b0 <= 127 {
+        let ch = num_bindings.try_u32_to_char(b0'bitvec.as(u32)) match {
+            c? => c,
+            null => return null,
+        };
+        return (ch, pos + 1);
+    }
+    if b0 >= 194 and b0 <= 223 {
+        if len - pos < 2 {
+            return null;
+        }
+        let b1 = str_bindings.byte(text, pos + 1) match {
+            b? => b,
+            null => return null,
+        };
+        if not ct_is_cont(b1) {
+            return null;
+        }
+        let code = (b0 - 192)'bitvec.as(u32) * 64 + (b1 - 128)'bitvec.as(u32);
+        let ch = num_bindings.try_u32_to_char(code) match {
+            c? => c,
+            null => return null,
+        };
+        return (ch, pos + 2);
+    }
+    if b0 >= 224 and b0 <= 239 {
+        if len - pos < 3 {
+            return null;
+        }
+        let b1 = str_bindings.byte(text, pos + 1) match {
+            b? => b,
+            null => return null,
+        };
+        let b2 = str_bindings.byte(text, pos + 2) match {
+            b? => b,
+            null => return null,
+        };
+        if not ct_is_cont(b1) or not ct_is_cont(b2) {
+            return null;
+        }
+        let code = (b0 - 224)'bitvec.as(u32) * 4096
+            + (b1 - 128)'bitvec.as(u32) * 64
+            + (b2 - 128)'bitvec.as(u32);
+        let ch = num_bindings.try_u32_to_char(code) match {
+            c? => c,
+            null => return null,
+        };
+        return (ch, pos + 3);
+    }
+    if b0 >= 240 and b0 <= 244 {
+        if len - pos < 4 {
+            return null;
+        }
+        let b1 = str_bindings.byte(text, pos + 1) match {
+            b? => b,
+            null => return null,
+        };
+        let b2 = str_bindings.byte(text, pos + 2) match {
+            b? => b,
+            null => return null,
+        };
+        let b3 = str_bindings.byte(text, pos + 3) match {
+            b? => b,
+            null => return null,
+        };
+        if not ct_is_cont(b1) or not ct_is_cont(b2) or not ct_is_cont(b3) {
+            return null;
+        }
+        let code = (b0 - 240)'bitvec.as(u32) * 262144
+            + (b1 - 128)'bitvec.as(u32) * 4096
+            + (b2 - 128)'bitvec.as(u32) * 64
+            + (b3 - 128)'bitvec.as(u32);
+        let ch = num_bindings.try_u32_to_char(code) match {
+            c? => c,
+            null => return null,
+        };
+        return (ch, pos + 4);
+    }
+    null
+}
+
+pub pure comptime fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, u64> {
+    let len = str_bindings.byte_length(text);
+    if end == 0 or end > len {
+        return null;
+    }
+    var start = end - 1;
+    var steps: u8 = 0;
+    while start > 0 and steps < 3 {
+        let b = str_bindings.byte(text, start) match {
+            v? => v,
+            null => return null,
+        };
+        if not ct_is_cont(b) {
+            break;
+        }
+        start = start - 1;
+        steps = steps + 1;
+    }
+    let decoded = decode_utf8_char(text, start) match {
+        pair? => pair,
+        null => return null,
+    };
+    let (ch, next_pos) = decoded;
+    if next_pos != end {
+        return null;
+    }
+    (ch, start)
+}
+
+pure comptime fn ct_slice_or_empty(text: str, start: u64, end: u64) -> str {
+    str_bindings.slice(text, start, end) match {
+        s? => s,
+        null => "",
+    }
+}
+
+pure comptime fn ct_find_from(haystack: str, needle: str, from: u64) -> ?u64 {
+    let len = str_bindings.byte_length(haystack);
+    let nlen = str_bindings.byte_length(needle);
+    if nlen == 0 {
+        if from <= len { return from; }
+        return null;
+    }
+    if from > len or nlen > len - from {
+        return null;
+    }
+    let last = len - nlen;
+    var pos = from;
+    while pos < last {
+        if haystack.matches_bytes_at(needle, pos, nlen) {
+            return pos;
+        }
+        pos = pos + 1;
+    }
+    if haystack.matches_bytes_at(needle, last, nlen) {
+        last
+    } else {
+        null
+    }
 }
 
 comptime impl ComptimeTextBytes for str {
     pure comptime fn byte_length(self) -> u64 {
-        bindings.byte_length(self)
+        str_bindings.byte_length(self)
+    }
+
+    pure comptime fn len(self) -> Integer {
+        bindings.from_u64(str_bindings.byte_length(self))
     }
 
     pure comptime fn byte(self, index: u64) -> ?u8 {
-        bindings.byte(self, index)
+        str_bindings.byte(self, index)
     }
 
     pure comptime fn is_empty(self) -> bool {
-        bindings.byte_length(self) == 0
+        str_bindings.byte_length(self) == 0
     }
 
     pure comptime fn is_ascii(self) -> bool {
-        let length = bindings.byte_length(self);
+        let length = str_bindings.byte_length(self);
         var index: u64 = 0;
         while index < length {
-            let value = bindings.byte(self, index) match {
+            let value = str_bindings.byte(self, index) match {
                 b? => b,
                 null => return false,
             }
@@ -50,42 +323,103 @@ comptime impl ComptimeTextBytes for str {
     }
 
     pure comptime fn is_char_boundary(self, index: u64) -> bool {
-        let length = bindings.byte_length(self);
+        let length = str_bindings.byte_length(self);
         if index == 0 or index == length {
             return true;
         }
         if index > length {
             return false;
         }
-        bindings.byte(self, index) match {
+        str_bindings.byte(self, index) match {
             value? => value < 128 or value >= 192,
             null => false,
         }
     }
 
+    pure comptime fn floor_char_boundary(self, index: u64) -> u64 {
+        let length = str_bindings.byte_length(self);
+        if index >= length {
+            return length;
+        }
+        var cur = index;
+        while cur > 0 and not self.is_char_boundary(cur) {
+            cur = cur - 1;
+        }
+        cur
+    }
+
+    pure comptime fn ceil_char_boundary(self, index: u64) -> u64 {
+        let length = str_bindings.byte_length(self);
+        if index >= length {
+            return length;
+        }
+        var cur = index;
+        while cur < length and not self.is_char_boundary(cur) {
+            cur = cur + 1;
+        }
+        cur
+    }
+
     pure comptime fn slice(self, start: u64, end: u64) -> ?str {
-        bindings.slice(self, start, end)
+        str_bindings.slice(self, start, end)
+    }
+
+    pure comptime fn get(self, start: u64, end: u64) -> ?str {
+        str_bindings.slice(self, start, end)
+    }
+
+    pure comptime fn split_at(self, mid: u64) -> ?Tuple<str, str> {
+        let len = str_bindings.byte_length(self);
+        let left = str_bindings.slice(self, 0, mid) match {
+            s? => s,
+            null => return null,
+        };
+        let right = str_bindings.slice(self, mid, len) match {
+            s? => s,
+            null => return null,
+        };
+        (left, right)
+    }
+
+    pure comptime fn split_at_checked(self, mid: u64) -> ?Tuple<str, str> {
+        self.split_at(mid)
     }
 
     pure comptime fn concat(self, other: str) -> str {
-        bindings.concat(self, other)
+        str_bindings.concat(self, other)
     }
 
     pure comptime fn starts_with(self, prefix: str) -> bool {
-        let length = bindings.byte_length(prefix);
-        if length > bindings.byte_length(self) {
+        let length = str_bindings.byte_length(prefix);
+        if length > str_bindings.byte_length(self) {
             return false;
         }
         self.matches_bytes_at(prefix, 0, length)
     }
 
     pure comptime fn ends_with(self, suffix: str) -> bool {
-        let length = bindings.byte_length(self);
-        let suffix_length = bindings.byte_length(suffix);
+        let length = str_bindings.byte_length(self);
+        let suffix_length = str_bindings.byte_length(suffix);
         if suffix_length > length {
             return false;
         }
         self.matches_bytes_at(suffix, length - suffix_length, suffix_length)
+    }
+
+    pure comptime fn strip_prefix(self, prefix: str) -> ?str {
+        if not self.starts_with(prefix) {
+            return null;
+        }
+        str_bindings.slice(self, str_bindings.byte_length(prefix), str_bindings.byte_length(self))
+    }
+
+    pure comptime fn strip_suffix(self, suffix: str) -> ?str {
+        if not self.ends_with(suffix) {
+            return null;
+        }
+        let len = str_bindings.byte_length(self);
+        let slen = str_bindings.byte_length(suffix);
+        str_bindings.slice(self, 0, len - slen)
     }
 
     {-
@@ -94,8 +428,8 @@ comptime impl ComptimeTextBytes for str {
         it does not promise linear-time substring search or Unicode folding.
     -}
     pure comptime fn find(self, needle: str) -> ?u64 {
-        let length = bindings.byte_length(self);
-        let needle_length = bindings.byte_length(needle);
+        let length = str_bindings.byte_length(self);
+        let needle_length = str_bindings.byte_length(needle);
         if needle_length == 0 {
             return 0;
         }
@@ -117,14 +451,1279 @@ comptime impl ComptimeTextBytes for str {
         }
     }
 
+    pure comptime fn rfind(self, needle: str) -> ?u64 {
+        let length = str_bindings.byte_length(self);
+        let needle_length = str_bindings.byte_length(needle);
+        if needle_length == 0 {
+            return length;
+        }
+        if needle_length > length {
+            return null;
+        }
+        var start = length - needle_length;
+        while start > 0 {
+            if self.matches_bytes_at(needle, start, needle_length) {
+                return start;
+            }
+            start = start - 1;
+        }
+        if self.matches_bytes_at(needle, 0, needle_length) {
+            0
+        } else {
+            null
+        }
+    }
+
     pure comptime fn contains(self, needle: str) -> bool {
         self.find(needle) matches _?
+    }
+
+    pure comptime fn split_once(self, sep: str) -> ?Tuple<str, str> {
+        let pos = self.find(sep) match {
+            idx? => idx,
+            null => return null,
+        };
+        let slen = str_bindings.byte_length(sep);
+        let len = str_bindings.byte_length(self);
+        let left = str_bindings.slice(self, 0, pos) match {
+            s? => s,
+            null => return null,
+        };
+        let right = str_bindings.slice(self, pos + slen, len) match {
+            s? => s,
+            null => return null,
+        };
+        (left, right)
+    }
+
+    pure comptime fn rsplit_once(self, sep: str) -> ?Tuple<str, str> {
+        let pos = self.rfind(sep) match {
+            idx? => idx,
+            null => return null,
+        };
+        let slen = str_bindings.byte_length(sep);
+        let len = str_bindings.byte_length(self);
+        let left = str_bindings.slice(self, 0, pos) match {
+            s? => s,
+            null => return null,
+        };
+        let right = str_bindings.slice(self, pos + slen, len) match {
+            s? => s,
+            null => return null,
+        };
+        (left, right)
+    }
+
+    pure comptime fn eq_ignore_ascii_case(self, other: str) -> bool {
+        let la = str_bindings.byte_length(self);
+        let lb = str_bindings.byte_length(other);
+        if la != lb {
+            return false;
+        }
+        var i: u64 = 0;
+        while i < la {
+            let a = str_bindings.byte(self, i) match {
+                v? => v,
+                null => return false,
+            };
+            let b = str_bindings.byte(other, i) match {
+                v? => v,
+                null => return false,
+            };
+            if ct_ascii_lower(a) != ct_ascii_lower(b) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    pure comptime fn trim_start(self) -> str {
+        let len = str_bindings.byte_length(self);
+        var cur: u64 = 0;
+        while cur < len {
+            let pair = decode_utf8_char(self, cur) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            if not ct_is_unicode_ws(ch) {
+                break;
+            }
+            cur = next_pos;
+        }
+        ct_slice_or_empty(self, cur, len)
+    }
+
+    pure comptime fn trim_end(self) -> str {
+        var end = str_bindings.byte_length(self);
+        while end > 0 {
+            let pair = decode_utf8_char_back(self, end) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, prev_pos) = pair;
+            if not ct_is_unicode_ws(ch) {
+                break;
+            }
+            end = prev_pos;
+        }
+        ct_slice_or_empty(self, 0, end)
+    }
+
+    pure comptime fn trim(self) -> str {
+        self.trim_start().trim_end()
+    }
+
+    pure comptime fn trim_ascii_start(self) -> str {
+        let len = str_bindings.byte_length(self);
+        var cur: u64 = 0;
+        while cur < len {
+            let b = str_bindings.byte(self, cur) match {
+                v? => v,
+                null => break,
+            };
+            if not ct_is_ascii_ws(b) {
+                break;
+            }
+            cur = cur + 1;
+        }
+        ct_slice_or_empty(self, cur, len)
+    }
+
+    pure comptime fn trim_ascii_end(self) -> str {
+        var end = str_bindings.byte_length(self);
+        while end > 0 {
+            let b = str_bindings.byte(self, end - 1) match {
+                v? => v,
+                null => break,
+            };
+            if not ct_is_ascii_ws(b) {
+                break;
+            }
+            end = end - 1;
+        }
+        ct_slice_or_empty(self, 0, end)
+    }
+
+    pure comptime fn trim_ascii(self) -> str {
+        self.trim_ascii_start().trim_ascii_end()
+    }
+
+    comptime fn trim_start_matches(
+        self,
+        pred: %c comptime fn(char) -> bool,
+    ) -> str where c: Type.vars.Closure {
+        let len = str_bindings.byte_length(self);
+        var cur: u64 = 0;
+        while cur < len {
+            let pair = decode_utf8_char(self, cur) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            if not pred(ch) {
+                break;
+            }
+            cur = next_pos;
+        }
+        ct_slice_or_empty(self, cur, len)
+    }
+
+    comptime fn trim_end_matches(
+        self,
+        pred: %c comptime fn(char) -> bool,
+    ) -> str where c: Type.vars.Closure {
+        var end = str_bindings.byte_length(self);
+        while end > 0 {
+            let pair = decode_utf8_char_back(self, end) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, prev_pos) = pair;
+            if not pred(ch) {
+                break;
+            }
+            end = prev_pos;
+        }
+        ct_slice_or_empty(self, 0, end)
+    }
+
+    comptime fn trim_matches(
+        self,
+        pred: %c comptime fn(char) -> bool,
+    ) -> str where c: Type.vars.Closure {
+        let len = str_bindings.byte_length(self);
+        var start: u64 = 0;
+        while start < len {
+            let pair = decode_utf8_char(self, start) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            if not pred(ch) {
+                break;
+            }
+            start = next_pos;
+        }
+        var end = len;
+        while end > start {
+            let pair = decode_utf8_char_back(self, end) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, prev_pos) = pair;
+            if not pred(ch) {
+                break;
+            }
+            end = prev_pos;
+        }
+        ct_slice_or_empty(self, start, end)
+    }
+
+    pure comptime fn replacen(self, from: str, to: str, count: Integer) -> str {
+        if count <= 0 {
+            return self;
+        }
+        let len = str_bindings.byte_length(self);
+        let flen = str_bindings.byte_length(from);
+        var out = "";
+        var pos: u64 = 0;
+        var replaced: Integer = 0;
+        if flen == 0 {
+            out = str_bindings.concat(out, to);
+            replaced = replaced + 1;
+            while pos < len and replaced < count {
+                let pair = decode_utf8_char(self, pos) match {
+                    v? => v,
+                    null => break,
+                };
+                let (_, next_pos) = pair;
+                out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
+                out = str_bindings.concat(out, to);
+                pos = next_pos;
+                replaced = replaced + 1;
+            }
+            return str_bindings.concat(out, ct_slice_or_empty(self, pos, len));
+        }
+        while pos <= len and replaced < count {
+            ct_find_from(self, from, pos) match {
+                found? => {
+                    out = str_bindings.concat(out, ct_slice_or_empty(self, pos, found));
+                    out = str_bindings.concat(out, to);
+                    pos = found + flen;
+                    replaced = replaced + 1;
+                },
+                null => break,
+            }
+        }
+        str_bindings.concat(out, ct_slice_or_empty(self, pos, len))
+    }
+
+    pure comptime fn replace(self, from: str, to: str) -> str {
+        let len = str_bindings.byte_length(self);
+        let max_replacements = bindings.from_u64(len) + 2;
+        self.replacen(from, to, max_replacements)
+    }
+
+    pure comptime fn to_ascii_lowercase(self) -> str {
+        let len = str_bindings.byte_length(self);
+        var out = "";
+        var pos: u64 = 0;
+        while pos < len {
+            let pair = decode_utf8_char(self, pos) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            let code = ch'bitvec.as(u32);
+            if code >= 65 and code <= 90 {
+                let lower_ch = num_bindings.try_u32_to_char(code + 32) match {
+                    c? => c,
+                    null => ch,
+                };
+                out = str_bindings.concat(out, str_bindings.from_char(lower_ch));
+            } else {
+                out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
+            }
+            pos = next_pos;
+        }
+        out
+    }
+
+    pure comptime fn to_ascii_uppercase(self) -> str {
+        let len = str_bindings.byte_length(self);
+        var out = "";
+        var pos: u64 = 0;
+        while pos < len {
+            let pair = decode_utf8_char(self, pos) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            let code = ch'bitvec.as(u32);
+            if code >= 97 and code <= 122 {
+                let upper_ch = num_bindings.try_u32_to_char(code - 32) match {
+                    c? => c,
+                    null => ch,
+                };
+                out = str_bindings.concat(out, str_bindings.from_char(upper_ch));
+            } else {
+                out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
+            }
+            pos = next_pos;
+        }
+        out
+    }
+
+    pure comptime fn repeat(self, count: Integer) -> str {
+        if count <= 0 {
+            return "";
+        }
+        var rem = count;
+        var chunk = self;
+        var out = "";
+        while rem > 0 {
+            if bindings.rem_trunc(rem, 2) == 1 {
+                out = str_bindings.concat(out, chunk);
+            }
+            rem = bindings.div_trunc(rem, 2);
+            if rem > 0 {
+                chunk = str_bindings.concat(chunk, chunk);
+            }
+        }
+        out
+    }
+
+    comptime fn bytes(self) -> List<u8> {
+        let len = str_bindings.byte_length(self);
+        var out: List<u8> = [];
+        var i: u64 = 0;
+        while i < len {
+            str_bindings.byte(self, i) match {
+                b? => out.append(b),
+                null => break,
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    comptime fn chars(self) -> List<char> {
+        let len = str_bindings.byte_length(self);
+        var out: List<char> = [];
+        var pos: u64 = 0;
+        while pos < len {
+            let pair = decode_utf8_char(self, pos) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            out.append(ch);
+            pos = next_pos;
+        }
+        out
+    }
+
+    comptime fn char_indices(self) -> List<Tuple<u64, char>> {
+        let len = str_bindings.byte_length(self);
+        var out: List<Tuple<u64, char>> = [];
+        var pos: u64 = 0;
+        while pos < len {
+            let pair = decode_utf8_char(self, pos) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            out.append((pos, ch));
+            pos = next_pos;
+        }
+        out
+    }
+
+    comptime fn lines(self) -> List<str> {
+        let len = str_bindings.byte_length(self);
+        var out: List<str> = [];
+        var start: u64 = 0;
+        while start < len {
+            var cur = start;
+            var found_nl = false;
+            while cur < len {
+                let b = str_bindings.byte(self, cur) match {
+                    v? => v,
+                    null => break,
+                };
+                if b == 10 {
+                    let line_end = if cur > start {
+                        let prev = str_bindings.byte(self, cur - 1) match {
+                            v? => v,
+                            null => 0,
+                        };
+                        if prev == 13 { cur - 1 } else { cur }
+                    } else {
+                        cur
+                    };
+                    out.append(ct_slice_or_empty(self, start, line_end));
+                    start = cur + 1;
+                    found_nl = true;
+                    break;
+                }
+                cur = cur + 1;
+            }
+            if not found_nl {
+                out.append(ct_slice_or_empty(self, start, len));
+                break;
+            }
+        }
+        out
+    }
+
+    comptime fn split(self, sep: str) -> List<str> {
+        let len = str_bindings.byte_length(self);
+        let slen = str_bindings.byte_length(sep);
+        var out: List<str> = [];
+        var pos: u64 = 0;
+        if slen == 0 {
+            out.append("");
+            while pos < len {
+                let pair = decode_utf8_char(self, pos) match {
+                    v? => v,
+                    null => break,
+                };
+                let (_, next_pos) = pair;
+                out.append(ct_slice_or_empty(self, pos, next_pos));
+                pos = next_pos;
+            }
+            out.append("");
+            return out;
+        }
+        while true {
+            ct_find_from(self, sep, pos) match {
+                found? => {
+                    out.append(ct_slice_or_empty(self, pos, found));
+                    pos = found + slen;
+                },
+                null => {
+                    out.append(ct_slice_or_empty(self, pos, len));
+                    break;
+                },
+            }
+        }
+        out
+    }
+
+    comptime fn split_whitespace(self) -> List<str> {
+        let len = str_bindings.byte_length(self);
+        var out: List<str> = [];
+        var cur: u64 = 0;
+        while cur < len {
+            while cur < len {
+                let pair = decode_utf8_char(self, cur) match {
+                    v? => v,
+                    null => break,
+                };
+                let (ch, next_pos) = pair;
+                if not ct_is_unicode_ws(ch) {
+                    break;
+                }
+                cur = next_pos;
+            }
+            if cur >= len {
+                break;
+            }
+            let start = cur;
+            while cur < len {
+                let pair = decode_utf8_char(self, cur) match {
+                    v? => v,
+                    null => break,
+                };
+                let (ch, next_pos) = pair;
+                if ct_is_unicode_ws(ch) {
+                    break;
+                }
+                cur = next_pos;
+            }
+            out.append(ct_slice_or_empty(self, start, cur));
+        }
+        out
+    }
+
+    comptime fn split_ascii_whitespace(self) -> List<str> {
+        let len = str_bindings.byte_length(self);
+        var out: List<str> = [];
+        var cur: u64 = 0;
+        while cur < len {
+            while cur < len {
+                let b = str_bindings.byte(self, cur) match {
+                    v? => v,
+                    null => break,
+                };
+                if not ct_is_ascii_ws(b) {
+                    break;
+                }
+                cur = cur + 1;
+            }
+            if cur >= len {
+                break;
+            }
+            let start = cur;
+            while cur < len {
+                let b = str_bindings.byte(self, cur) match {
+                    v? => v,
+                    null => break,
+                };
+                if ct_is_ascii_ws(b) {
+                    break;
+                }
+                cur = cur + 1;
+            }
+            out.append(ct_slice_or_empty(self, start, cur));
+        }
+        out
+    }
+
+    comptime fn parse(self) -> !T.as(ComptimeFromStr).Err T
+    where
+        T,
+        requires T :- ComptimeFromStr,
+    {
+        T.as(ComptimeFromStr).from_str(self)
+    }
+}
+
+{- ── ComptimeFromStr parsers & implementations ─────────────────────────────── -}
+
+pure comptime fn ct_digit_val(byte: u8, radix: u32) -> ?u32 {
+    let d: u32 = if byte >= 48 and byte <= 57 {
+        (byte - 48)'bitvec.as(u32)
+    } else if byte >= 65 and byte <= 90 {
+        (byte - 55)'bitvec.as(u32)
+    } else if byte >= 97 and byte <= 122 {
+        (byte - 87)'bitvec.as(u32)
+    } else {
+        return null;
+    };
+    if d < radix { d } else { null }
+}
+
+pure comptime fn ct_parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u128 {
+    if radix < 2 or radix > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let len = str_bindings.byte_length(input);
+    if len == 0 {
+        return error ParseIntErr.Empty;
+    }
+    var i: u64 = 0;
+    let first = str_bindings.byte(input, 0) match {
+        b? => b,
+        null => return error ParseIntErr.Empty,
+    };
+    if first == 43 {
+        i = 1;
+        if i >= len {
+            return error ParseIntErr.InvalidDigit;
+        }
+    }
+    let base: u128 = radix'bitvec.as(u128);
+    if base < 2 or base > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let max_u128: u128 = 340282366920938463463374607431768211455;
+    var acc: u128 = 0;
+    while i < len {
+        let byte = str_bindings.byte(input, i) match {
+            b? => b,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d32 = ct_digit_val(byte, radix) match {
+            v? => v,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d: u128 = d32'bitvec.as(u128);
+        if d >= base {
+            return error ParseIntErr.InvalidDigit;
+        }
+        if acc > (max_u128 - d) / base {
+            return error ParseIntErr.PosOverflow;
+        }
+        assumes acc <= (max_u128 - d) / base;
+        acc = acc * base + d;
+        i = i + 1;
+    }
+    acc
+}
+
+pure comptime fn ct_parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i128 {
+    if radix < 2 or radix > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let len = str_bindings.byte_length(input);
+    if len == 0 {
+        return error ParseIntErr.Empty;
+    }
+    var i: u64 = 0;
+    var neg = false;
+    let first = str_bindings.byte(input, 0) match {
+        b? => b,
+        null => return error ParseIntErr.Empty,
+    };
+    if first == 45 {
+        neg = true;
+        i = 1;
+    } else if first == 43 {
+        i = 1;
+    }
+    if i >= len {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let base: u128 = radix'bitvec.as(u128);
+    if base < 2 or base > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let max_pos: u128 = 170141183460469231731687303715884105727;
+    let max_neg_mag: u128 = 170141183460469231731687303715884105728;
+    let limit: u128 = if neg { max_neg_mag } else { max_pos };
+    var mag: u128 = 0;
+    while i < len {
+        let byte = str_bindings.byte(input, i) match {
+            b? => b,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d32 = ct_digit_val(byte, radix) match {
+            v? => v,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d: u128 = d32'bitvec.as(u128);
+        if d >= base {
+            return error ParseIntErr.InvalidDigit;
+        }
+        if mag > (limit - d) / base {
+            if neg {
+                return error ParseIntErr.NegOverflow;
+            }
+            return error ParseIntErr.PosOverflow;
+        }
+        assumes mag <= (limit - d) / base;
+        mag = mag * base + d;
+        i = i + 1;
+    }
+    if neg {
+        if mag == 0 {
+            0
+        } else if mag == max_neg_mag {
+            let min_bits: u128 = 170141183460469231731687303715884105728;
+            min_bits'bitvec.as(i128)
+        } else {
+            let pos = mag'bitvec.as(i128);
+            -pos
+        }
+    } else {
+        mag'bitvec.as(i128)
+    }
+}
+
+pure comptime fn ct_parse_integer_radix(input: str, radix: u32) -> !ParseIntErr Integer {
+    if radix < 2 or radix > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let len = str_bindings.byte_length(input);
+    if len == 0 {
+        return error ParseIntErr.Empty;
+    }
+    var i: u64 = 0;
+    var neg = false;
+    let first = str_bindings.byte(input, 0) match {
+        b? => b,
+        null => return error ParseIntErr.Empty,
+    };
+    if first == 45 {
+        neg = true;
+        i = 1;
+    } else if first == 43 {
+        i = 1;
+    }
+    if i >= len {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let base: Integer = bindings.from_u32(radix);
+    var acc: Integer = 0;
+    while i < len {
+        let byte = str_bindings.byte(input, i) match {
+            b? => b,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d32 = ct_digit_val(byte, radix) match {
+            v? => v,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        acc = acc * base + bindings.from_u32(d32);
+        i = i + 1;
+    }
+    if neg {
+        return 0 - acc;
+    }
+    acc
+}
+
+pure comptime fn ct_apply_pow10_pos_f64(val_in: f64, exp_in: i32) -> f64 {
+    var val = val_in;
+    var e = exp_in;
+    var p: f64 = 10.0;
+    while e > 0 {
+        if e % 2 == 1 {
+            val = val * p;
+        }
+        e = e / 2;
+        if e > 0 {
+            p = p * p;
+        }
+    }
+    val
+}
+
+pure comptime fn ct_apply_pow10_neg_f64(val_in: f64, exp_in: i32) -> f64 {
+    var val = val_in;
+    var e = exp_in;
+    if e > 300 {
+        val = val / 1.0e300;
+        e = e - 300;
+    }
+    var p: f64 = 10.0;
+    while e > 0 {
+        if e % 2 == 1 {
+            val = val / p;
+        }
+        e = e / 2;
+        if e > 0 {
+            p = p * p;
+        }
+    }
+    val
+}
+
+pure comptime fn ct_f64_to_f32(value: f64) -> f32 {
+    let bits = value'bitvec.as(u64);
+    let sign_bit: u32 = bits'bitvec[63..64].as(u32) * 2147483648;
+    let exp64: i32 = bits'bitvec[52..63].as(u16)'bitvec.as(u32)'bitvec.as(i32);
+    let frac64: u64 = bits'bitvec[0..52].as(u64);
+    if exp64 == 2047 {
+        if frac64 != 0 {
+            return (sign_bit + 2143289344)'bitvec.as(f32);
+        }
+        return (sign_bit + 2139095040)'bitvec.as(f32);
+    }
+    if exp64 == 0 {
+        return sign_bit'bitvec.as(f32);
+    }
+    let exp32 = exp64 - 1023 + 127;
+    if exp32 >= 255 {
+        return (sign_bit + 2139095040)'bitvec.as(f32);
+    }
+    if exp32 <= 0 {
+        if exp32 < -24 {
+            return sign_bit'bitvec.as(f32);
+        }
+        let full_sig: u64 = 4503599627370496 + frac64;
+        let shift: u64 = (1 - exp32 + 29)'bitvec.as(u64);
+        var div: u64 = 1;
+        var s: u64 = 0;
+        while s < shift and s < 63 {
+            if div > 9223372036854775807 {
+                break;
+            }
+            div = div * 2;
+            s = s + 1;
+        }
+        if div == 0 {
+            return sign_bit'bitvec.as(f32);
+        }
+        var mant = full_sig / div;
+        let rem = full_sig % div;
+        let half = div / 2;
+        if rem > half or (rem == half and mant % 2 == 1) {
+            mant = mant + 1;
+        }
+        return (sign_bit + mant'bitvec[0..32].as(u32))'bitvec.as(f32);
+    }
+    var mant32: u32 = (frac64 / 536870912)'bitvec[0..32].as(u32);
+    let rem = frac64 % 536870912;
+    let half: u64 = 268435456;
+    if rem > half or (rem == half and mant32 % 2 == 1) {
+        mant32 = mant32 + 1;
+    }
+    var final_exp: u32 = exp32'bitvec.as(u32);
+    if mant32 >= 8388608 {
+        mant32 = 0;
+        final_exp = final_exp + 1;
+        if final_exp >= 255 {
+            return (sign_bit + 2139095040)'bitvec.as(f32);
+        }
+    }
+    (sign_bit + final_exp * 8388608 + mant32)'bitvec.as(f32)
+}
+
+pure comptime fn ct_f64_to_f16(value: f64) -> f16 {
+    let bits = value'bitvec.as(u64);
+    let sign_bit: u16 = bits'bitvec[63..64].as(u16) * 32768;
+    let exp64: i32 = bits'bitvec[52..63].as(u16)'bitvec.as(u32)'bitvec.as(i32);
+    let frac64: u64 = bits'bitvec[0..52].as(u64);
+    if exp64 == 2047 {
+        if frac64 != 0 {
+            return (sign_bit + 32256)'bitvec.as(f16);
+        }
+        return (sign_bit + 31744)'bitvec.as(f16);
+    }
+    if exp64 == 0 {
+        return sign_bit'bitvec.as(f16);
+    }
+    let exp16 = exp64 - 1023 + 15;
+    if exp16 >= 31 {
+        return (sign_bit + 31744)'bitvec.as(f16);
+    }
+    if exp16 <= 0 {
+        if exp16 < -11 {
+            return sign_bit'bitvec.as(f16);
+        }
+        let full_sig: u64 = 4503599627370496 + frac64;
+        let shift: u64 = (1 - exp16 + 42)'bitvec.as(u64);
+        var div: u64 = 1;
+        var s: u64 = 0;
+        while s < shift and s < 63 {
+            if div > 9223372036854775807 {
+                break;
+            }
+            div = div * 2;
+            s = s + 1;
+        }
+        if div == 0 {
+            return sign_bit'bitvec.as(f16);
+        }
+        var mant = full_sig / div;
+        let rem = full_sig % div;
+        let half = div / 2;
+        if rem > half or (rem == half and mant % 2 == 1) {
+            mant = mant + 1;
+        }
+        return (sign_bit + mant'bitvec[0..16].as(u16))'bitvec.as(f16);
+    }
+    var mant16: u16 = (frac64 / 4398046511104)'bitvec[0..16].as(u16);
+    let rem = frac64 % 4398046511104;
+    let half: u64 = 2199023255552;
+    if rem > half or (rem == half and mant16 % 2 == 1) {
+        mant16 = mant16 + 1;
+    }
+    var final_exp: u16 = exp16'bitvec[0..16].as(u16);
+    if mant16 >= 1024 {
+        mant16 = 0;
+        final_exp = final_exp + 1;
+        if final_exp >= 31 {
+            return (sign_bit + 31744)'bitvec.as(f16);
+        }
+    }
+    (sign_bit + final_exp * 1024 + mant16)'bitvec.as(f16)
+}
+
+pure comptime fn ct_f64_to_bf16(value: f64) -> bf16 {
+    let f32_val = ct_f64_to_f32(value);
+    let bits = f32_val'bitvec.as(u32);
+    let raw_exp = bits'bitvec[23..31].as(u8);
+    let frac = bits'bitvec[0..23].as(u32);
+    if raw_exp == 255 and frac != 0 {
+        let qnan: u16 = (bits / 65536)'bitvec[0..16].as(u16);
+        let forced: u16 = if qnan % 128 == 0 { qnan + 64 } else { qnan };
+        return forced'bitvec.as(bf16);
+    }
+    var hi: u16 = (bits / 65536)'bitvec[0..16].as(u16);
+    let lo: u32 = bits % 65536;
+    if lo > 32768 or (lo == 32768 and hi % 2 == 1) {
+        hi = hi + 1;
+    }
+    hi'bitvec.as(bf16)
+}
+
+pure comptime fn ct_parse_f64_exponent(input: str, start: u64, len: u64) -> !ParseFloatErr i32 {
+    var i = start;
+    var exp_neg = false;
+    if i < len {
+        let sb = str_bindings.byte(input, i) match {
+            v? => v,
+            null => 0,
+        };
+        if sb == 45 {
+            exp_neg = true;
+            i = i + 1;
+        } else if sb == 43 {
+            i = i + 1;
+        }
+    }
+    var saw_exp_digit = false;
+    var exp_mag: i32 = 0;
+    while i < len {
+        let b = str_bindings.byte(input, i) match {
+            v? => v,
+            null => break,
+        };
+        if b >= 48 and b <= 57 {
+            saw_exp_digit = true;
+            let d: i32 = (b - 48)'bitvec.as(u32)'bitvec.as(i32);
+            if exp_mag < 100000 {
+                exp_mag = exp_mag * 10 + d;
+            }
+            i = i + 1;
+        } else {
+            return error ParseFloatErr.Invalid;
+        }
+    }
+    if not saw_exp_digit {
+        return error ParseFloatErr.Invalid;
+    }
+    if exp_neg { 0 - exp_mag } else { exp_mag }
+}
+
+struct CtFloatMantissaScan {
+    mant: u64,
+    dec_exp: i32,
+    next_index: u64,
+    saw_digit: bool,
+}
+
+pure comptime fn ct_scan_f64_mantissa(input: str, start: u64, len: u64) -> CtFloatMantissaScan {
+    var i = start;
+    var mant: u64 = 0;
+    var digits_kept: u8 = 0;
+    var saw_digit = false;
+    var dec_exp: i32 = 0;
+    var in_frac = false;
+
+    while i < len {
+        let b = str_bindings.byte(input, i) match {
+            v? => v,
+            null => break,
+        };
+        if b == 46 and not in_frac {
+            in_frac = true;
+            i = i + 1;
+        } else if b >= 48 and b <= 57 {
+            saw_digit = true;
+            let d: u64 = (b - 48)'bitvec.as(u64);
+            if mant == 0 and d == 0 {
+                if in_frac and dec_exp > -100000 {
+                    dec_exp = dec_exp - 1;
+                }
+            } else if digits_kept < 19 and mant <= 1844674407370955160 {
+                mant = mant * 10 + d;
+                digits_kept = digits_kept + 1;
+                if in_frac and dec_exp > -100000 {
+                    dec_exp = dec_exp - 1;
+                }
+            } else if not in_frac and dec_exp < 100000 {
+                dec_exp = dec_exp + 1;
+            }
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    CtFloatMantissaScan {
+        mant: mant,
+        dec_exp: dec_exp,
+        next_index: i,
+        saw_digit: saw_digit,
+    }
+}
+
+pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
+    let len = str_bindings.byte_length(input);
+    if len == 0 {
+        return error ParseFloatErr.Empty;
+    }
+    var i: u64 = 0;
+    var neg = false;
+    let first = str_bindings.byte(input, 0) match {
+        b? => b,
+        null => return error ParseFloatErr.Empty,
+    };
+    if first == 45 {
+        neg = true;
+        i = 1;
+    } else if first == 43 {
+        i = 1;
+    }
+    if i >= len {
+        return error ParseFloatErr.Invalid;
+    }
+    let tail = ct_slice_or_empty(input, i, len);
+    if tail.eq_ignore_ascii_case("nan") {
+        let nan_bits: u64 = if neg { 18444492273895866368 } else { 9221120237041090560 };
+        return nan_bits'bitvec.as(f64);
+    }
+    if tail.eq_ignore_ascii_case("inf") or tail.eq_ignore_ascii_case("infinity") {
+        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 };
+        return inf_bits'bitvec.as(f64);
+    }
+
+    let scan = ct_scan_f64_mantissa(input, i, len);
+    if not scan.saw_digit {
+        return error ParseFloatErr.Invalid;
+    }
+    var dec_exp = scan.dec_exp;
+    let idx = scan.next_index;
+    if idx < len {
+        let eb = str_bindings.byte(input, idx) match {
+            v? => v,
+            null => 0,
+        };
+        if eb == 101 or eb == 69 {
+            let signed_exp = ct_parse_f64_exponent(input, idx + 1, len)!;
+            dec_exp = dec_exp + signed_exp;
+        } else {
+            return error ParseFloatErr.Invalid;
+        }
+    }
+
+    let mant = scan.mant;
+    if mant == 0 {
+        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+        return zero_bits'bitvec.as(f64);
+    }
+    if dec_exp > 350 {
+        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 };
+        return inf_bits'bitvec.as(f64);
+    }
+    if dec_exp < -350 {
+        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+        return zero_bits'bitvec.as(f64);
+    }
+    let hi: u32 = mant'bitvec[32..64].as(u32);
+    let lo: u32 = mant'bitvec[0..32].as(u32);
+    let base_val: f64 = hi.as(f64) * 4294967296.0 + lo.as(f64);
+    let scaled: f64 = if dec_exp > 0 {
+        ct_apply_pow10_pos_f64(base_val, dec_exp)
+    } else if dec_exp < 0 {
+        ct_apply_pow10_neg_f64(base_val, 0 - dec_exp)
+    } else {
+        base_val
+    };
+    if neg { -scaled } else { scaled }
+}
+
+comptime impl ComptimeFromStr for bool {
+    assoc Err: Type = ParseBoolErr;
+
+    comptime fn from_str(input: str) -> !ParseBoolErr Self {
+        if input == "true" {
+            true
+        } else if input == "false" {
+            false
+        } else {
+            error ParseBoolErr.InvalidFormat
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for char {
+    assoc Err: Type = ParseCharErr;
+
+    comptime fn from_str(input: str) -> !ParseCharErr Self {
+        let len = str_bindings.byte_length(input);
+        if len == 0 {
+            return error ParseCharErr.EmptyString;
+        }
+        let decoded = decode_utf8_char(input, 0) match {
+            pair? => pair,
+            null => return error ParseCharErr.TooManyChars,
+        };
+        let (ch, next_pos) = decoded;
+        if next_pos != len {
+            return error ParseCharErr.TooManyChars;
+        }
+        ch
+    }
+}
+
+comptime impl ComptimeFromStr for Integer {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        ct_parse_integer_radix(input, 10)
+    }
+}
+
+comptime impl ComptimeFromStr for u8 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_u128_radix(input, 10)!;
+        num_bindings.try_u128_to_u8(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for u16 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_u128_radix(input, 10)!;
+        num_bindings.try_u128_to_u16(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for u32 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_u128_radix(input, 10)!;
+        num_bindings.try_u128_to_u32(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for u64 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_u128_radix(input, 10)!;
+        num_bindings.try_u128_to_u64(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for u128 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        ct_parse_u128_radix(input, 10)
+    }
+}
+
+comptime impl ComptimeFromStr for usize {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_u128_radix(input, 10)!;
+        num_bindings.try_u128_to_usize(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for i8 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_i128_radix(input, 10)!;
+        num_bindings.try_i128_to_i8(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for i16 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_i128_radix(input, 10)!;
+        num_bindings.try_i128_to_i16(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for i32 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_i128_radix(input, 10)!;
+        num_bindings.try_i128_to_i32(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for i64 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_i128_radix(input, 10)!;
+        num_bindings.try_i128_to_i64(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for i128 {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        ct_parse_i128_radix(input, 10)
+    }
+}
+
+comptime impl ComptimeFromStr for isize {
+    assoc Err: Type = ParseIntErr;
+
+    comptime fn from_str(input: str) -> !ParseIntErr Self {
+        let v = ct_parse_i128_radix(input, 10)!;
+        num_bindings.try_i128_to_isize(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+comptime impl ComptimeFromStr for f16 {
+    assoc Err: Type = ParseFloatErr;
+
+    comptime fn from_str(input: str) -> !ParseFloatErr Self {
+        let v = ct_parse_f64(input)!;
+        ct_f64_to_f16(v)
+    }
+}
+
+comptime impl ComptimeFromStr for bf16 {
+    assoc Err: Type = ParseFloatErr;
+
+    comptime fn from_str(input: str) -> !ParseFloatErr Self {
+        let v = ct_parse_f64(input)!;
+        ct_f64_to_bf16(v)
+    }
+}
+
+comptime impl ComptimeFromStr for f32 {
+    assoc Err: Type = ParseFloatErr;
+
+    comptime fn from_str(input: str) -> !ParseFloatErr Self {
+        let v = ct_parse_f64(input)!;
+        ct_f64_to_f32(v)
+    }
+}
+
+comptime impl ComptimeFromStr for f64 {
+    assoc Err: Type = ParseFloatErr;
+
+    comptime fn from_str(input: str) -> !ParseFloatErr Self {
+        ct_parse_f64(input)
     }
 }
 
 impl str {
     pub pure comptime fn from_char(ch: char) -> str {
-        bindings.from_char(ch)
+        str_bindings.from_char(ch)
     }
 
     {-
@@ -133,17 +1732,17 @@ impl str {
         representation is introduced by this library helper.
     -}
     pure comptime fn matches_bytes_at(self, pattern: str, start: u64, pattern_length: u64) -> bool {
-        let length = bindings.byte_length(self);
+        let length = str_bindings.byte_length(self);
         assumes start <= length;
         assumes pattern_length <= length - start;
         var index: u64 = 0;
         while index < pattern_length {
             assumes index <= 18446744073709551615 - start;
-            let actual = bindings.byte(self, start + index) match {
+            let actual = str_bindings.byte(self, start + index) match {
                 value? => value,
                 null => return false,
             }
-            let expected = bindings.byte(pattern, index) match {
+            let expected = str_bindings.byte(pattern, index) match {
                 value? => value,
                 null => return false,
             }
@@ -157,15 +1756,15 @@ impl str {
 }
 
 pub pure comptime fn str_from_char(ch: char) -> str {
-    bindings.from_char(ch)
+    str_bindings.from_char(ch)
 }
 
 impl Symbol {
     pub pure comptime fn byte_length(self) -> u64 {
-        bindings.symbol_byte_length(self)
+        str_bindings.symbol_byte_length(self)
     }
 
     pub pure comptime fn byte(self, index: u64) -> ?u8 {
-        bindings.symbol_byte(self, index)
+        str_bindings.symbol_byte(self, index)
     }
 }

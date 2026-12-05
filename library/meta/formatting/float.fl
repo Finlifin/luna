@@ -1,0 +1,780 @@
+use builtin.{bf16, bool, f16, f32, f64, i32, str, u128, u16, u32, u64, u8}
+use builtin.fmt.options.FormatOptions;
+use data.text.ComptimeTextBytes;
+use formatting.helpers.{pad_comptime_str, repeat_comptime_char}
+use numeric.scalar_math;
+
+{-
+    Pure comptime IEEE-754 binary-float-to-decimal formatter for `f16`, `bf16`,
+    `f32`, and `f64`. Mirrors `builtin.protocols.formatting.float` using value
+    semantics with zero pointers.
+-}
+
+struct ComptimeScaled128 {
+    mant: u128,
+    exp: i32,
+}
+
+struct ComptimeDecimalDigits {
+    digits: u64,
+    count: u8,
+    dec_exp: i32,
+}
+
+struct ComptimeFixedInterval {
+    slo: u128,
+    smid: u128,
+    shi: u128,
+    dec_exp: i32,
+    exact_ten: bool,
+}
+
+struct ComptimeUnpackedFloat {
+    sign: bool,
+    is_special: bool,
+    mant: u64,
+    exp2: i32,
+    asymmetric: bool,
+    max_digits: u8,
+}
+
+pure comptime fn digit_char_str(d: u8) -> str {
+    d match {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        _ => "0",
+    }
+}
+
+pure comptime fn ct_mul_hi128(a: u128, b: u128) -> u128 {
+    let a_hi = a'bitvec[64..128].as(u128);
+    let a_lo = a'bitvec[0..64].as(u128);
+    let b_hi = b'bitvec[64..128].as(u128);
+    let b_lo = b'bitvec[0..64].as(u128);
+
+    let p0_hi = (a_lo * b_lo)'bitvec[64..128].as(u128);
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid = p0_hi + p1'bitvec[0..64].as(u128) + p2'bitvec[0..64].as(u128);
+    let carry = mid'bitvec[64..66].as(u128);
+    let round_bit = mid'bitvec[63..64].as(u128);
+
+    let p1_hi = p1'bitvec[64..128].as(u128);
+    let p2_hi = p2'bitvec[64..128].as(u128);
+    let hi = p3 + p1_hi + p2_hi + carry;
+    if hi < 340282366920938463463374607431768211455 {
+        hi + round_bit
+    } else {
+        hi
+    }
+}
+
+pure comptime fn ct_normalize_u128(mant: u128, exp: i32) -> ComptimeScaled128 {
+    if mant == 0 or exp < -100000 or exp > 100000 {
+        return ComptimeScaled128 { mant: 0, exp: 0 };
+    }
+    let lz = scalar_math.leading_zeros(mant);
+    if lz >= 128 {
+        return ComptimeScaled128 { mant: 0, exp: 0 };
+    }
+    let shifted = scalar_math.funnel_shift_left(mant, 0, lz);
+    let lz_i32 = lz'bitvec[0..7].as(u8)'bitvec.as(u32)'bitvec.as(i32);
+    ComptimeScaled128 {
+        mant: shifted,
+        exp: exp - lz_i32,
+    }
+}
+
+pure comptime fn ct_s128_mul(a: ComptimeScaled128, b: ComptimeScaled128) -> ComptimeScaled128 {
+    if a.mant == 0 or b.mant == 0 {
+        return ComptimeScaled128 { mant: 0, exp: 0 };
+    }
+    if a.exp < -100000 or a.exp > 100000 or b.exp < -100000 or b.exp > 100000 {
+        return ComptimeScaled128 { mant: 0, exp: 0 };
+    }
+    let hi = ct_mul_hi128(a.mant, b.mant);
+    if hi'bitvec[127..128].as(u8) == 0 {
+        ComptimeScaled128 {
+            mant: scalar_math.funnel_shift_left(hi, 0, 1),
+            exp: a.exp + b.exp + 127,
+        }
+    } else {
+        ComptimeScaled128 {
+            mant: hi,
+            exp: a.exp + b.exp + 128,
+        }
+    }
+}
+
+pure comptime fn ct_pow5_scaled(p: i32) -> ComptimeScaled128 {
+    let one = ComptimeScaled128 {
+        mant: 170141183460469231731687303715884105728,
+        exp: -127,
+    };
+    if p == 0 or p < -1000 or p > 1000 {
+        return one;
+    }
+    var base = if p > 0 {
+        ct_normalize_u128(5, 0)
+    } else {
+        ComptimeScaled128 {
+            mant: 272225893536750770770699685945414569165,
+            exp: -130,
+        }
+    };
+    let abs_p: i32 = if p > 0 { p } else { -p };
+    var exponent: u32 = abs_p'bitvec.as(u32);
+    var acc = one;
+    while exponent > 0 {
+        if exponent % 2 == 1 {
+            acc = ct_s128_mul(acc, base);
+        }
+        exponent = exponent / 2;
+        if exponent > 0 {
+            base = ct_s128_mul(base, base);
+        }
+    }
+    acc
+}
+
+pure comptime fn ct_to_fixed120(mant: u128, exp: i32, scale: ComptimeScaled128) -> u128 {
+    let prod = ct_s128_mul(ct_normalize_u128(mant, exp), scale);
+    if prod.mant == 0 or prod.exp < -100000 or prod.exp > 100000 {
+        return 0;
+    }
+    let pe120 = prod.exp + 120;
+    let u128_max: u128 = 340282366920938463463374607431768211455;
+    if pe120 >= 0 {
+        return u128_max;
+    }
+    let shift = -pe120;
+    if shift >= 128 {
+        return 0;
+    }
+    let shift_u128 = shift'bitvec[0..7].as(u128);
+    if shift_u128 == 0 or shift_u128 >= 128 {
+        return 0;
+    }
+    let q = scalar_math.funnel_shift_right(0, prod.mant, shift_u128);
+    let round_bit = scalar_math.funnel_shift_right(0, prod.mant, shift_u128 - 1) % 2;
+    if q < u128_max { q + round_bit } else { q }
+}
+
+pure comptime fn ct_estimate_dec_exp(mant: u64, exp2: i32) -> i32 {
+    if exp2 < -1200 or exp2 > 1200 {
+        return 0;
+    }
+    let lz64 = scalar_math.leading_zeros(mant);
+    let lz64_i32 = lz64'bitvec[0..7].as(u8)'bitvec.as(u32)'bitvec.as(i32);
+    let bit_len = if lz64_i32 >= 0 and lz64_i32 < 64 { 64 - lz64_i32 } else { 1 };
+    let n = exp2 + bit_len - 1;
+    let abs_n_i32: i32 = if n >= 0 { n } else { -n };
+    let abs_n: u32 = abs_n_i32'bitvec.as(u32);
+    if abs_n > 2000 {
+        return 0;
+    }
+    let k_mag: u32 = if n >= 0 {
+        (abs_n * 78913) / 262144
+    } else {
+        (abs_n * 78913 + 262143) / 262144
+    };
+    let k_i32 = k_mag'bitvec.as(i32);
+    if k_i32 < 0 or k_i32 > 1000 {
+        return 0;
+    }
+    if n >= 0 { k_i32 } else { -k_i32 }
+}
+
+pure comptime fn ct_compute_scaled_triplet(
+    mant_u128: u128,
+    b_exp: i32,
+    asymmetric: bool,
+    k: i32,
+) -> ComptimeFixedInterval {
+    if mant_u128 == 0 or mant_u128 > 9007199254740991 or k < -1000 or k > 1000 {
+        return ComptimeFixedInterval { slo: 0, smid: 0, shi: 0, dec_exp: k, exact_ten: false };
+    }
+    let mid_m = 4 * mant_u128;
+    let hi_m = mid_m + 2;
+    let lo_m = if asymmetric { mid_m - 1 } else { mid_m - 2 };
+    let p5 = ct_pow5_scaled(-k);
+    if p5.exp < -100000 or p5.exp > 100000 {
+        return ComptimeFixedInterval { slo: 0, smid: 0, shi: 0, dec_exp: k, exact_ten: false };
+    }
+    let scale = ComptimeScaled128 { mant: p5.mant, exp: p5.exp - k };
+    let slo_raw = ct_to_fixed120(lo_m, b_exp, scale);
+    let smid = ct_to_fixed120(mid_m, b_exp, scale);
+    let shi_raw = ct_to_fixed120(hi_m, b_exp, scale);
+    let u128_max: u128 = 340282366920938463463374607431768211455;
+    let err_margin: u128 = 256;
+    let slo = if slo_raw <= u128_max - err_margin { slo_raw + err_margin } else { u128_max };
+    let shi = if shi_raw >= err_margin { shi_raw - err_margin } else { 0 };
+    ComptimeFixedInterval { slo: slo, smid: smid, shi: shi, dec_exp: k, exact_ten: false }
+}
+
+pure comptime fn ct_scale_finite_interval(
+    mant_u128: u128,
+    b_exp: i32,
+    asymmetric: bool,
+    init_k: i32,
+) -> ComptimeFixedInterval {
+    let one120: u128 = 1329227995784915872903807060280344576;
+    let ten120: u128 = 13292279957849158729038070602803445760;
+    var k: i32 = init_k;
+    var tries: u8 = 0;
+    var iv = ComptimeFixedInterval { slo: 0, smid: 0, shi: 0, dec_exp: k, exact_ten: false };
+    while tries < 6 {
+        if k < -1000 or k > 1000 {
+            break;
+        }
+        iv = ct_compute_scaled_triplet(mant_u128, b_exp, asymmetric, k);
+        if iv.shi < one120 {
+            k = k - 1;
+            tries = tries + 1;
+        } else if iv.slo >= ten120 {
+            k = k + 1;
+            tries = tries + 1;
+        } else if iv.shi >= ten120 {
+            return ComptimeFixedInterval {
+                slo: iv.slo,
+                smid: iv.smid,
+                shi: iv.shi,
+                dec_exp: k + 1,
+                exact_ten: true,
+            };
+        } else {
+            break;
+        }
+    }
+    iv
+}
+
+pure comptime fn ct_choose_terminal_digit(
+    d_lo: u8,
+    f_lo: u128,
+    d_mid: u8,
+    f_mid: u128,
+    d_hi: u8,
+) -> u8 {
+    let low_ceil: u8 = if f_lo == 0 {
+        d_lo
+    } else if d_lo < 255 {
+        d_lo + 1
+    } else {
+        255
+    };
+    if low_ceil > d_hi {
+        return 255;
+    }
+    let half120: u128 = 664613997892457936451903530140172288;
+    if d_mid < low_ceil {
+        low_ceil
+    } else if d_mid > d_hi {
+        d_hi
+    } else if d_mid < d_hi and (f_mid > half120 or (f_mid == half120 and d_mid % 2 == 1)) {
+        d_mid + 1
+    } else {
+        d_mid
+    }
+}
+
+pure comptime fn ct_extract_finite_digits(
+    iv_in: ComptimeFixedInterval,
+    max_digits: u8,
+) -> ComptimeDecimalDigits {
+    let ten120: u128 = 13292279957849158729038070602803445760;
+    var slo = iv_in.slo;
+    var smid = iv_in.smid;
+    var shi = iv_in.shi;
+    if slo > smid { slo = smid; }
+    if shi < smid { shi = smid; }
+    if shi >= ten120 {
+        shi = ten120 - 1;
+        if smid > shi { smid = shi; }
+        if slo > smid { slo = smid; }
+    }
+    var digits: u64 = 0;
+    var count: u8 = 0;
+    var i: u8 = 0;
+    while i < max_digits {
+        let d_lo = slo'bitvec[120..128].as(u8);
+        let f_lo = slo'bitvec[0..120].as(u128);
+        let d_mid = smid'bitvec[120..128].as(u8);
+        let f_mid = smid'bitvec[0..120].as(u128);
+        let d_hi = shi'bitvec[120..128].as(u8);
+        let f_hi = shi'bitvec[0..120].as(u128);
+        let term = ct_choose_terminal_digit(d_lo, f_lo, d_mid, f_mid, d_hi);
+        if term <= 9 {
+            if count < 17 {
+                digits = digits * 10 + term'bitvec.as(u64);
+                count = count + 1;
+            }
+            break;
+        } else if i + 1 >= max_digits {
+            if count < 17 {
+                digits = digits * 10 + d_mid'bitvec.as(u64);
+                count = count + 1;
+            }
+            break;
+        } else {
+            if count < 17 {
+                digits = digits * 10 + d_lo'bitvec.as(u64);
+                count = count + 1;
+            }
+            slo = f_lo * 10;
+            smid = f_mid * 10;
+            shi = f_hi * 10;
+            if smid < slo { smid = slo; }
+            if shi < smid { shi = smid; }
+            i = i + 1;
+        }
+    }
+    while count > 1 and digits % 10 == 0 {
+        digits = digits / 10;
+        count = count - 1;
+    }
+    ComptimeDecimalDigits { digits: digits, count: count, dec_exp: iv_in.dec_exp }
+}
+
+pure comptime fn ct_format_finite_digits(
+    mant: u64,
+    exp2: i32,
+    asymmetric: bool,
+    max_digits: u8,
+) -> ComptimeDecimalDigits {
+    if mant == 0
+        or mant > 9007199254740991
+        or exp2 < -1200
+        or exp2 > 1200
+        or max_digits == 0
+        or max_digits > 17
+    {
+        return ComptimeDecimalDigits { digits: 0, count: 1, dec_exp: 0 };
+    }
+    let init_k = ct_estimate_dec_exp(mant, exp2);
+    let iv = ct_scale_finite_interval(mant'bitvec.as(u128), exp2 - 2, asymmetric, init_k);
+    if iv.exact_ten {
+        return ComptimeDecimalDigits { digits: 1, count: 1, dec_exp: iv.dec_exp };
+    }
+    ct_extract_finite_digits(iv, max_digits)
+}
+
+pure comptime fn digits_slice_str(digits: u64, count: u8, start: u8, end: u8) -> str {
+    if count == 0 or count > 17 or start >= end or end > count {
+        return "";
+    }
+    var divisor: u64 = 1;
+    var step: u8 = 1;
+    while step < count {
+        if divisor > 1844674407370955161 {
+            return "";
+        }
+        divisor = divisor * 10;
+        step = step + 1;
+    }
+    var rem = digits;
+    var pos: u8 = 0;
+    var out = "";
+    while pos < end {
+        if divisor == 0 or pos >= 17 {
+            return out;
+        }
+        let q = rem / divisor;
+        rem = rem % divisor;
+        if pos >= start {
+            out = out.as(ComptimeTextBytes).concat(digit_char_str((q % 10)'bitvec[0..8].as(u8)));
+        }
+        if divisor >= 10 {
+            divisor = divisor / 10;
+        }
+        pos = pos + 1;
+    }
+    out
+}
+
+pure comptime fn exp_uint_str(value: u32) -> str {
+    if value == 0 {
+        return "0";
+    }
+    var v = value;
+    var out = "";
+    while v > 0 {
+        let d = (v % 10)'bitvec[0..8].as(u8);
+        out = digit_char_str(d).as(ComptimeTextBytes).concat(out);
+        v = v / 10;
+    }
+    out
+}
+
+pure comptime fn ct_pow10_u64(n: u8) -> u64 {
+    var acc: u64 = 1;
+    var i: u8 = 0;
+    while i < n and i < 19 {
+        acc = acc * 10;
+        i = i + 1;
+    }
+    acc
+}
+
+pure comptime fn ct_round_decimal(dec: ComptimeDecimalDigits, keep: i32) -> ComptimeDecimalDigits {
+    let count_i32 = dec.count'bitvec.as(u32)'bitvec.as(i32);
+    if keep <= 0 or keep >= count_i32 or dec.count == 0 or dec.count > 17 {
+        return dec;
+    }
+    let drop_u8 = (count_i32 - keep)'bitvec[0..5].as(u8);
+    let div = ct_pow10_u64(drop_u8);
+    if div == 0 {
+        return dec;
+    }
+    let head = dec.digits / div;
+    let rem = dec.digits % div;
+    let half = div / 2;
+    let round_up = rem > half or (rem == half and head % 2 == 1);
+    let next_head = if round_up { head + 1 } else { head };
+    let keep_u8 = keep'bitvec[0..5].as(u8);
+    if next_head == ct_pow10_u64(keep_u8) {
+        ComptimeDecimalDigits { digits: 1, count: 1, dec_exp: dec.dec_exp + 1 }
+    } else {
+        ComptimeDecimalDigits { digits: next_head, count: keep_u8, dec_exp: dec.dec_exp }
+    }
+}
+
+pure comptime fn format_decimal_abs(dec: ComptimeDecimalDigits, require_decimal: bool) -> str {
+    let digits = dec.digits;
+    let count = dec.count;
+    let dec_exp = dec.dec_exp;
+    if count == 0 or count > 17 {
+        return if require_decimal { "0.0" } else { "0" };
+    }
+    let count_i32 = count'bitvec.as(u32)'bitvec.as(i32);
+    if dec_exp >= -4 and dec_exp <= 15 {
+        if dec_exp >= count_i32 - 1 {
+            let trailing = (dec_exp - (count_i32 - 1))'bitvec.as(u32);
+            var out = digits_slice_str(digits, count, 0, count)
+                .as(ComptimeTextBytes)
+                .concat(repeat_comptime_char('0', trailing));
+            if require_decimal {
+                out = out.as(ComptimeTextBytes).concat(".0");
+            }
+            out
+        } else if dec_exp >= 0 {
+            let split = (dec_exp + 1)'bitvec[0..5].as(u8);
+            digits_slice_str(digits, count, 0, split)
+                .as(ComptimeTextBytes)
+                .concat(".")
+                .as(ComptimeTextBytes)
+                .concat(digits_slice_str(digits, count, split, count))
+        } else {
+            let zeros = (-dec_exp - 1)'bitvec.as(u32);
+            "0."
+                .as(ComptimeTextBytes)
+                .concat(repeat_comptime_char('0', zeros))
+                .as(ComptimeTextBytes)
+                .concat(digits_slice_str(digits, count, 0, count))
+        }
+    } else {
+        var out = digits_slice_str(digits, count, 0, 1);
+        if count > 1 {
+            out = out
+                .as(ComptimeTextBytes)
+                .concat(".")
+                .as(ComptimeTextBytes)
+                .concat(digits_slice_str(digits, count, 1, count));
+        } else if require_decimal {
+            out = out.as(ComptimeTextBytes).concat(".0");
+        }
+        out = out.as(ComptimeTextBytes).concat("e");
+        if dec_exp < 0 {
+            out = out
+                .as(ComptimeTextBytes)
+                .concat("-")
+                .as(ComptimeTextBytes)
+                .concat(exp_uint_str((-dec_exp)'bitvec.as(u32)));
+        } else {
+            out = out
+                .as(ComptimeTextBytes)
+                .concat(exp_uint_str(dec_exp'bitvec.as(u32)));
+        }
+        out
+    }
+}
+
+pure comptime fn format_fixed_abs(dec: ComptimeDecimalDigits, precision: u32) -> str {
+    let p_i32: i32 = if precision <= 65535 { precision'bitvec.as(i32) } else { 65535 };
+    let keep: i32 = dec.dec_exp + 1 + p_i32;
+    if keep < 0 {
+        return if precision == 0 {
+            "0"
+        } else {
+            "0.".as(ComptimeTextBytes).concat(repeat_comptime_char('0', precision))
+        };
+    }
+    if keep == 0 {
+        let scale = ct_pow10_u64(dec.count - 1);
+        let lead = if scale > 0 { dec.digits / scale } else { 0 };
+        let tail = if scale > 0 { dec.digits % scale } else { 0 };
+        if lead > 5 or (lead == 5 and tail > 0) {
+            if precision == 0 {
+                return "1";
+            }
+            return "0."
+                .as(ComptimeTextBytes)
+                .concat(repeat_comptime_char('0', precision - 1))
+                .as(ComptimeTextBytes)
+                .concat("1");
+        }
+        return if precision == 0 {
+            "0"
+        } else {
+            "0.".as(ComptimeTextBytes).concat(repeat_comptime_char('0', precision))
+        };
+    }
+    let count_i32 = dec.count'bitvec.as(u32)'bitvec.as(i32);
+    let rounded = if keep < count_i32 { ct_round_decimal(dec, keep) } else { dec };
+    let rc_i32 = rounded.count'bitvec.as(u32)'bitvec.as(i32);
+    if rounded.dec_exp < 0 {
+        if precision == 0 {
+            return "0";
+        }
+        let lead_zeros_i32 = -rounded.dec_exp - 1;
+        let lz_u32: u32 = if lead_zeros_i32 > 0 {
+            if lead_zeros_i32 <= p_i32 { lead_zeros_i32'bitvec.as(u32) } else { precision }
+        } else {
+            0
+        };
+        let rem_p = if precision > lz_u32 { precision - lz_u32 } else { 0 };
+        let rc_u32 = rounded.count'bitvec.as(u32);
+        var out = "0.".as(ComptimeTextBytes).concat(repeat_comptime_char('0', lz_u32));
+        if rem_p >= rc_u32 {
+            out = out
+                .as(ComptimeTextBytes)
+                .concat(digits_slice_str(rounded.digits, rounded.count, 0, rounded.count))
+                .as(ComptimeTextBytes)
+                .concat(repeat_comptime_char('0', rem_p - rc_u32));
+        } else if rem_p > 0 {
+            out = out
+                .as(ComptimeTextBytes)
+                .concat(digits_slice_str(rounded.digits, rounded.count, 0, rem_p'bitvec[0..5].as(u8)));
+        }
+        return out;
+    }
+    if rounded.dec_exp >= rc_i32 - 1 {
+        let trailing = (rounded.dec_exp - (rc_i32 - 1))'bitvec.as(u32);
+        var out = digits_slice_str(rounded.digits, rounded.count, 0, rounded.count)
+            .as(ComptimeTextBytes)
+            .concat(repeat_comptime_char('0', trailing));
+        if precision > 0 {
+            out = out
+                .as(ComptimeTextBytes)
+                .concat(".")
+                .as(ComptimeTextBytes)
+                .concat(repeat_comptime_char('0', precision));
+        }
+        return out;
+    }
+    let split = (rounded.dec_exp + 1)'bitvec[0..5].as(u8);
+    var out = digits_slice_str(rounded.digits, rounded.count, 0, split);
+    if precision == 0 {
+        return out;
+    }
+    out = out.as(ComptimeTextBytes).concat(".");
+    let avail = rounded.count - split;
+    let avail_u32 = avail'bitvec.as(u32);
+    if precision >= avail_u32 {
+        out = out
+            .as(ComptimeTextBytes)
+            .concat(digits_slice_str(rounded.digits, rounded.count, split, rounded.count))
+            .as(ComptimeTextBytes)
+            .concat(repeat_comptime_char('0', precision - avail_u32));
+    } else {
+        let end_pos = split + precision'bitvec[0..5].as(u8);
+        out = out
+            .as(ComptimeTextBytes)
+            .concat(digits_slice_str(rounded.digits, rounded.count, split, end_pos));
+    }
+    out
+}
+
+pure comptime fn ct_unpack_f64(value: f64) -> ComptimeUnpackedFloat {
+    let bits = value'bitvec.as(u64);
+    let sign = bits'bitvec[63..64].as(u8) != 0;
+    let raw_exp = bits'bitvec[52..63].as(u16);
+    let frac = bits'bitvec[0..52].as(u64);
+    if raw_exp == 2047 {
+        ComptimeUnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 17 }
+    } else if raw_exp == 0 {
+        ComptimeUnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -1074, asymmetric: false, max_digits: 17 }
+    } else {
+        let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
+        ComptimeUnpackedFloat {
+            sign: sign,
+            is_special: false,
+            mant: 4503599627370496 + frac,
+            exp2: raw_i32 - 1075,
+            asymmetric: frac == 0 and raw_exp > 1,
+            max_digits: 17,
+        }
+    }
+}
+
+pure comptime fn ct_unpack_f32(value: f32) -> ComptimeUnpackedFloat {
+    let bits = value'bitvec.as(u32);
+    let sign = bits'bitvec[31..32].as(u8) != 0;
+    let raw_exp = bits'bitvec[23..31].as(u8);
+    let frac = bits'bitvec[0..23].as(u64);
+    if raw_exp == 255 {
+        ComptimeUnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 9 }
+    } else if raw_exp == 0 {
+        ComptimeUnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -149, asymmetric: false, max_digits: 9 }
+    } else {
+        let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
+        ComptimeUnpackedFloat {
+            sign: sign,
+            is_special: false,
+            mant: 8388608 + frac,
+            exp2: raw_i32 - 150,
+            asymmetric: frac == 0 and raw_exp > 1,
+            max_digits: 9,
+        }
+    }
+}
+
+pure comptime fn ct_unpack_f16(value: f16) -> ComptimeUnpackedFloat {
+    let bits = value'bitvec.as(u16);
+    let sign = bits'bitvec[15..16].as(u8) != 0;
+    let raw_exp = bits'bitvec[10..15].as(u8);
+    let frac = bits'bitvec[0..10].as(u64);
+    if raw_exp == 31 {
+        ComptimeUnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 5 }
+    } else if raw_exp == 0 {
+        ComptimeUnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -24, asymmetric: false, max_digits: 5 }
+    } else {
+        let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
+        ComptimeUnpackedFloat {
+            sign: sign,
+            is_special: false,
+            mant: 1024 + frac,
+            exp2: raw_i32 - 25,
+            asymmetric: frac == 0 and raw_exp > 1,
+            max_digits: 5,
+        }
+    }
+}
+
+pure comptime fn ct_unpack_bf16(value: bf16) -> ComptimeUnpackedFloat {
+    let bits = value'bitvec.as(u16);
+    let sign = bits'bitvec[15..16].as(u8) != 0;
+    let raw_exp = bits'bitvec[7..15].as(u8);
+    let frac = bits'bitvec[0..7].as(u64);
+    if raw_exp == 255 {
+        ComptimeUnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 4 }
+    } else if raw_exp == 0 {
+        ComptimeUnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -133, asymmetric: false, max_digits: 4 }
+    } else {
+        let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
+        ComptimeUnpackedFloat {
+            sign: sign,
+            is_special: false,
+            mant: 128 + frac,
+            exp2: raw_i32 - 134,
+            asymmetric: frac == 0 and raw_exp > 1,
+            max_digits: 4,
+        }
+    }
+}
+
+pure comptime fn format_unpacked_plain(u: ComptimeUnpackedFloat, require_decimal: bool) -> str {
+    if u.is_special {
+        if u.mant != 0 {
+            return "NaN";
+        } else if u.sign {
+            return "-inf";
+        } else {
+            return "inf";
+        }
+    }
+    let sign_prefix = if u.sign { "-" } else { "" };
+    if u.mant == 0 {
+        return sign_prefix.as(ComptimeTextBytes).concat(if require_decimal { "0.0" } else { "0" });
+    }
+    let dec = ct_format_finite_digits(u.mant, u.exp2, u.asymmetric, u.max_digits);
+    sign_prefix.as(ComptimeTextBytes).concat(format_decimal_abs(dec, require_decimal))
+}
+
+pure comptime fn format_unpacked_formatted(u: ComptimeUnpackedFloat, opts: FormatOptions) -> str {
+    let is_nan = u.is_special and u.mant != 0;
+    let prefix = if is_nan {
+        ""
+    } else if u.sign {
+        "-"
+    } else if opts.sign == 1 {
+        "+"
+    } else if opts.sign == 2 {
+        " "
+    } else {
+        ""
+    };
+    let body = if u.is_special {
+        if u.mant != 0 { "NaN" } else { "inf" }
+    } else if u.mant == 0 {
+        if opts.has_precision {
+            if opts.precision == 0 {
+                "0"
+            } else {
+                "0.".as(ComptimeTextBytes).concat(repeat_comptime_char('0', opts.precision))
+            }
+        } else {
+            "0"
+        }
+    } else {
+        let dec = ct_format_finite_digits(u.mant, u.exp2, u.asymmetric, u.max_digits);
+        if opts.has_precision {
+            format_fixed_abs(dec, opts.precision)
+        } else {
+            format_decimal_abs(dec, false)
+        }
+    };
+    pad_comptime_str(prefix, body, opts, true, not u.is_special)
+}
+
+pub pure comptime fn format_f64_comptime(value: f64, require_decimal: bool) -> str {
+    format_unpacked_plain(ct_unpack_f64(value), require_decimal)
+}
+
+pub pure comptime fn format_f32_comptime(value: f32, require_decimal: bool) -> str {
+    format_unpacked_plain(ct_unpack_f32(value), require_decimal)
+}
+
+pub pure comptime fn format_f16_comptime(value: f16, require_decimal: bool) -> str {
+    format_unpacked_plain(ct_unpack_f16(value), require_decimal)
+}
+
+pub pure comptime fn format_bf16_comptime(value: bf16, require_decimal: bool) -> str {
+    format_unpacked_plain(ct_unpack_bf16(value), require_decimal)
+}
+
+pub pure comptime fn format_f64_formatted_comptime(value: f64, opts: FormatOptions) -> str {
+    format_unpacked_formatted(ct_unpack_f64(value), opts)
+}
+
+pub pure comptime fn format_f32_formatted_comptime(value: f32, opts: FormatOptions) -> str {
+    format_unpacked_formatted(ct_unpack_f32(value), opts)
+}
+
+pub pure comptime fn format_f16_formatted_comptime(value: f16, opts: FormatOptions) -> str {
+    format_unpacked_formatted(ct_unpack_f16(value), opts)
+}
+
+pub pure comptime fn format_bf16_formatted_comptime(value: bf16, opts: FormatOptions) -> str {
+    format_unpacked_formatted(ct_unpack_bf16(value), opts)
+}

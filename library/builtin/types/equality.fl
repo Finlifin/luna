@@ -1,44 +1,132 @@
 use comparison.Eq;
+use mem_impl.raw;
 use primitives.bool;
-use traits.Copy;
+use types.tuple.Tuple;
 
 {-
-    Runtime comparison borrows wrappers via `*self` / `*Self`. Tagged-union
-    pointer projection (`*?T -> ?*T` / `*!E T -> !*E *T`) does not exist yet
-    in NIR/IIR/backend, so `T :- Copy + Eq` (and `E :- Copy + Eq`) is kept to
-    read payloads out and borrow those local copies.
+    Runtime equality for native `?T`, `!E T`, and `Tuple<>` without requiring
+    `Copy`. Temporarily moves values out via `raw.read` and restores them via
+    `raw.write`, guarding against aliasing when `self` and `other` point to the
+    same address.
+
+    Arbitrary-arity `Tuple<.Es = Es>` trait impls await generic `where`
+    expansion of `Es.all(|E| E :- Eq)` (or list-length disjointness in the
+    interface solver) without per-arity unsoundness or ambiguity.
 -}
-impl Eq for ?T
-where
-    T :- Copy + Eq,
-{
-    fn eq(*self, other: *Self) -> bool =
-        self.* match {
-            left? =>
-                other.* match {
-                    right? => left.ref.as(Eq).eq(right.ref),
-                    null => false,
+impl Eq for ?T where T :- Eq {
+    fn eq(*self, other: *Self) -> bool {
+        let la = unsafe { raw.ptr_addr<?T>(self) };
+        let ra = unsafe { raw.ptr_addr<?T>(other) };
+        if la == ra {
+            let cur = unsafe { raw.read<?T>(self) };
+            cur match {
+                val? => {
+                    let result = T.as(Eq).eq(val.ref, val.ref);
+                    unsafe { raw.write<?T>(self, val) };
+                    result
                 },
-            null => other.* matches null,
+                null => {
+                    unsafe { raw.write<?T>(self, null) };
+                    true
+                },
+            }
+        } else {
+            let lhs = unsafe { raw.read<?T>(self) };
+            let rhs = unsafe { raw.read<?T>(other) };
+            lhs match {
+                left? =>
+                    rhs match {
+                        right? => {
+                            let result = T.as(Eq).eq(left.ref, right.ref);
+                            unsafe { raw.write<?T>(self, left) };
+                            unsafe { raw.write<?T>(other, right) };
+                            result
+                        },
+                        null => {
+                            unsafe { raw.write<?T>(self, left) };
+                            unsafe { raw.write<?T>(other, null) };
+                            false
+                        },
+                    },
+                null =>
+                    rhs match {
+                        right? => {
+                            unsafe { raw.write<?T>(self, null) };
+                            unsafe { raw.write<?T>(other, right) };
+                            false
+                        },
+                        null => {
+                            unsafe { raw.write<?T>(self, null) };
+                            unsafe { raw.write<?T>(other, null) };
+                            true
+                        },
+                    },
+            }
         }
+    }
 }
 
 impl Eq for !E T
 where
-    T :- Copy + Eq,
-    E :- Copy + Eq,
+    T :- Eq,
+    E :- Eq,
 {
-    fn eq(*self, other: *Self) -> bool =
-        self.* match {
-            left! =>
-                other.* match {
-                    right! => left.ref.as(Eq).eq(right.ref),
-                    error _ => false,
+    fn eq(*self, other: *Self) -> bool {
+        let la = unsafe { raw.ptr_addr<!E T>(self) };
+        let ra = unsafe { raw.ptr_addr<!E T>(other) };
+        if la == ra {
+            let cur = unsafe { raw.read<!E T>(self) };
+            cur match {
+                val! => {
+                    let result = T.as(Eq).eq(val.ref, val.ref);
+                    unsafe { raw.write<!E T>(self, val) };
+                    result
                 },
-            error left =>
-                other.* match {
-                    _! => false,
-                    error right => left.ref.as(Eq).eq(right.ref),
+                error failure => {
+                    let result = E.as(Eq).eq(failure.ref, failure.ref);
+                    unsafe { raw.write<!E T>(self, error failure) };
+                    result
                 },
+            }
+        } else {
+            let lhs = unsafe { raw.read<!E T>(self) };
+            let rhs = unsafe { raw.read<!E T>(other) };
+            lhs match {
+                left! =>
+                    rhs match {
+                        right! => {
+                            let result = T.as(Eq).eq(left.ref, right.ref);
+                            unsafe { raw.write<!E T>(self, left) };
+                            unsafe { raw.write<!E T>(other, right) };
+                            result
+                        },
+                        error right_err => {
+                            unsafe { raw.write<!E T>(self, left) };
+                            unsafe { raw.write<!E T>(other, error right_err) };
+                            false
+                        },
+                    },
+                error left_err =>
+                    rhs match {
+                        right! => {
+                            unsafe { raw.write<!E T>(self, error left_err) };
+                            unsafe { raw.write<!E T>(other, right) };
+                            false
+                        },
+                        error right_err => {
+                            let result = E.as(Eq).eq(left_err.ref, right_err.ref);
+                            unsafe { raw.write<!E T>(self, error left_err) };
+                            unsafe { raw.write<!E T>(other, error right_err) };
+                            result
+                        },
+                    },
+            }
         }
+    }
+}
+
+impl Eq for Tuple<> {
+    fn eq(*self, _other: *Self) -> bool {
+        true
+    }
 }

@@ -1,28 +1,89 @@
 {- Comptime operations on native optional/error values use value references
    for self and value parameters for callbacks; no comptime pointers. -}
-use builtin.{Order, Type, bool, u64}
+use bindings;
+use builtin.{Order, Tuple, Type, bool, str, u64}
 use hashing.{ComptimeHash, ComptimeHasher}
+use numeric.conversions.ComptimeDefault;
 use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
 
 pub pure comptime trait ComptimeOptionalOps where T {
     comptime fn is_some(self) -> bool;
     comptime fn is_none(self) -> bool;
+    comptime fn is_some_and(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
+    comptime fn is_none_or(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
+
     comptime fn unwrap_or(self, fallback: T) -> T;
     comptime fn unwrap_or_else(
         self,
         fallback: %c comptime fn() -> T,
     ) -> T where c: Type.vars.Closure;
+    comptime fn unwrap_or_default(self) -> T where requires T :- ComptimeDefault;
+
     comptime fn map(self, f: %c comptime fn(T) -> U) -> ?U where U, c: Type.vars.Closure;
+    comptime fn map_or(
+        self,
+        default_val: U,
+        f: %c comptime fn(T) -> U,
+    ) -> U where U, c: Type.vars.Closure;
+    comptime fn map_or_else(
+        self,
+        default_fn: %c1 comptime fn() -> U,
+        f: %c2 comptime fn(T) -> U,
+    ) -> U
+    where
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure;
+
     comptime fn and_then(self, f: %c comptime fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure;
     comptime fn filter(self, pred: %c comptime fn(T) -> bool) -> ?T where c: Type.vars.Closure;
     comptime fn inspect(self, observer: %c comptime fn(T)) -> ?T where c: Type.vars.Closure;
+    comptime fn or_opt(self, fallback: ?T) -> ?T;
     comptime fn or_else(self, fallback: %c comptime fn() -> ?T) -> ?T where c: Type.vars.Closure;
+    comptime fn xor(self, other: ?T) -> ?T;
+
+    comptime fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
     comptime fn zip_with(
         self,
         other: ?U,
         combine: %c comptime fn(T, U) -> V,
     ) -> ?V where U, V, c: Type.vars.Closure;
+    comptime fn unzip(self) -> Tuple<?A, ?B>
+    where
+        A,
+        B,
+        requires T == Tuple<A, B>;
+    comptime fn flatten(self) -> ?Inner
+    where
+        Inner,
+        requires T == ?Inner;
+
+    comptime fn take(self) -> ?T;
+    comptime fn take_if(self, pred: %c comptime fn(T) -> bool) -> ?T where c: Type.vars.Closure;
+    comptime fn replace(self, value: T) -> ?T;
+    comptime fn get_or_insert(self, value: T) -> T;
+    comptime fn get_or_insert_with(
+        self,
+        f: %c comptime fn() -> T,
+    ) -> T where c: Type.vars.Closure;
+    comptime fn get_or_insert_default(self) -> T where requires T :- ComptimeDefault;
+
+    comptime fn ok_or(self, err: E) -> !E T where E;
+    comptime fn ok_or_else(
+        self,
+        err: %c comptime fn() -> E,
+    ) -> !E T where E, c: Type.vars.Closure;
+    comptime fn transpose_err(self) -> !E ?OkVal
+    where
+        OkVal,
+        E,
+        requires T == !E OkVal;
+}
+
+pub pure comptime trait ComptimeOptionalUnwrap :- ComptimeOptionalOps<T> where T {
+    comptime fn unwrap(self) -> T;
+    comptime fn expect(self, message: str) -> T;
 }
 
 comptime impl ComptimeOptionalOps<T> for ?T where T {
@@ -33,6 +94,18 @@ comptime impl ComptimeOptionalOps<T> for ?T where T {
         }
 
     comptime fn is_none(self) -> bool = not self.as(ComptimeOptionalOps<T>).is_some();
+
+    comptime fn is_some_and(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure =
+        self match {
+            value? => pred(value),
+            null => false,
+        }
+
+    comptime fn is_none_or(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure =
+        self match {
+            value? => pred(value),
+            null => true,
+        }
 
     comptime fn unwrap_or(self, fallback: T) -> T =
         self match {
@@ -50,11 +123,43 @@ comptime impl ComptimeOptionalOps<T> for ?T where T {
             null => fallback(),
         }
 
+    comptime fn unwrap_or_default(self) -> T where requires T :- ComptimeDefault =
+        self match {
+            value? => value,
+            null => T.as(ComptimeDefault).default(),
+        }
+
     comptime fn map(self, f: %c comptime fn(T) -> U) -> ?U where U, c: Type.vars.Closure =
         self match {
             value? => f(value),
             null => null,
         }
+
+    comptime fn map_or(
+        self,
+        default_val: U,
+        f: %c comptime fn(T) -> U,
+    ) -> U where U, c: Type.vars.Closure =
+        self match {
+            value? => f(value),
+            null => default_val,
+        }
+
+    comptime fn map_or_else(
+        self,
+        default_fn: %c1 comptime fn() -> U,
+        f: %c2 comptime fn(T) -> U,
+    ) -> U
+    where
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+    {
+        self match {
+            value? => f(value),
+            null => default_fn(),
+        }
+    }
 
     comptime fn and_then(self, f: %c comptime fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure =
         self match {
@@ -79,11 +184,37 @@ comptime impl ComptimeOptionalOps<T> for ?T where T {
             null => null,
         }
 
+    comptime fn or_opt(self, fallback: ?T) -> ?T =
+        self match {
+            value? => value,
+            null => fallback,
+        }
+
     -- Invoke the alternative only when this outer optional layer is absent.
     comptime fn or_else(self, fallback: %c comptime fn() -> ?T) -> ?T where c: Type.vars.Closure =
         self match {
             value? => value,
             null => fallback(),
+        }
+
+    comptime fn xor(self, other: ?T) -> ?T =
+        self match {
+            left? =>
+                other match {
+                    _? => null,
+                    null => left,
+                },
+            null => other,
+        }
+
+    comptime fn zip(self, other: ?U) -> ?Tuple<T, U> where U =
+        self match {
+            left? =>
+                other match {
+                    right? => (left, right),
+                    null => null,
+                },
+            null => null,
         }
 
     -- Both inputs are evaluated eagerly; invoke combine only when both exist.
@@ -100,6 +231,158 @@ comptime impl ComptimeOptionalOps<T> for ?T where T {
                 },
             null => null,
         }
+
+    comptime fn unzip(self) -> Tuple<?A, ?B>
+    where
+        A,
+        B,
+        requires T == Tuple<A, B>,
+    {
+        self match {
+            pair? => {
+                let narrowed: Tuple<A, B> = pair;
+                let (a, b) = narrowed;
+                (a, b)
+            },
+            null => (null, null),
+        }
+    }
+
+    comptime fn flatten(self) -> ?Inner
+    where
+        Inner,
+        requires T == ?Inner,
+    {
+        self match {
+            nested? => {
+                let inner: ?Inner = nested;
+                inner
+            },
+            null => null,
+        }
+    }
+
+    comptime fn take(self) -> ?T {
+        let old = self;
+        self = null;
+        old
+    }
+
+    comptime fn take_if(self, pred: %c comptime fn(T) -> bool) -> ?T where c: Type.vars.Closure {
+        self match {
+            value? => {
+                if pred(value) {
+                    self = null;
+                    value
+                } else {
+                    null
+                }
+            },
+            null => null,
+        }
+    }
+
+    comptime fn replace(self, value: T) -> ?T {
+        let old = self;
+        self = value;
+        old
+    }
+
+    comptime fn get_or_insert(self, value: T) -> T {
+        self match {
+            existing? => existing,
+            null => {
+                self = value;
+                value
+            },
+        }
+    }
+
+    comptime fn get_or_insert_with(
+        self,
+        f: %c comptime fn() -> T,
+    ) -> T where c: Type.vars.Closure {
+        self match {
+            existing? => existing,
+            null => {
+                let computed = f();
+                self = computed;
+                computed
+            },
+        }
+    }
+
+    comptime fn get_or_insert_default(self) -> T where requires T :- ComptimeDefault {
+        self match {
+            existing? => existing,
+            null => {
+                let computed = T.as(ComptimeDefault).default();
+                self = computed;
+                computed
+            },
+        }
+    }
+
+    comptime fn ok_or(self, err: E) -> !E T where E =
+        self match {
+            value? => value,
+            null => error err,
+        }
+
+    comptime fn ok_or_else(
+        self,
+        err: %c comptime fn() -> E,
+    ) -> !E T where E, c: Type.vars.Closure =
+        self match {
+            value? => value,
+            null => error err(),
+        }
+
+    comptime fn transpose_err(self) -> !E ?OkVal
+    where
+        OkVal,
+        E,
+        requires T == !E OkVal,
+    {
+        self match {
+            res? => {
+                let r: !E OkVal = res;
+                r match {
+                    value! => {
+                        let some_val: ?OkVal = value;
+                        some_val
+                    },
+                    error failure => error failure,
+                }
+            },
+            null => {
+                let none_val: ?OkVal = null;
+                none_val
+            },
+        }
+    }
+}
+
+comptime impl ComptimeOptionalUnwrap<T> for ?T where T {
+    comptime fn unwrap(self) -> T {
+        self match {
+            value? => value,
+            null => bindings.compile_error("called `unwrap()` on a `null` optional value"),
+        }
+    }
+
+    comptime fn expect(self, message: str) -> T {
+        self match {
+            value? => value,
+            null => bindings.compile_error(message),
+        }
+    }
+}
+
+comptime impl ComptimeDefault for ?T where T {
+    pure comptime fn default() -> Self {
+        null
+    }
 }
 
 {- Compare only matching present layers, using the payload's own protocol. -}

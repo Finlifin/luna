@@ -1,0 +1,1052 @@
+use bindings.{str_byte_length, try_u32_to_usize, try_usize_to_u32}
+use numeric.comparison.Eq;
+use primitives.{Type, bool, char, str, u32, u8, usize, void}
+use protocols.formatting.debug.Debug;
+use protocols.formatting.display.Display;
+use protocols.formatting.options.{
+    FormatOptions,
+    count_str_chars,
+    default_format_options,
+    write_char_repeat,
+    write_char_utf8,
+}
+use protocols.formatting.writer.ByteWriter;
+use protocols.iterator.{Iterator, StepIterator};
+use protocols.resources.{Clone, Copy}
+use types.tuple.Tuple;
+
+{-
+    Structured formatting errors, alignment configuration, stateful Formatter,
+    and zero-allocation Debug builders (`DebugStruct`, `DebugTuple`,
+    `DebugList`, `DebugSet`, `DebugMap`).
+-}
+
+pub enum FormatErr {
+    UnclosedField(usize),
+    UnmatchedClose(usize),
+    UnsupportedField(usize),
+    InvalidSpec(usize),
+    WriteFailed,
+}
+
+impl Clone for FormatErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            FormatErr.UnclosedField(pos) => FormatErr.UnclosedField(pos),
+            FormatErr.UnmatchedClose(pos) => FormatErr.UnmatchedClose(pos),
+            FormatErr.UnsupportedField(pos) => FormatErr.UnsupportedField(pos),
+            FormatErr.InvalidSpec(pos) => FormatErr.InvalidSpec(pos),
+            FormatErr.WriteFailed => FormatErr.WriteFailed,
+        }
+    }
+}
+
+impl Copy for FormatErr {}
+
+impl Eq for FormatErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            FormatErr.UnclosedField(a) => other.* match {
+                FormatErr.UnclosedField(b) => a == b,
+                _ => false,
+            },
+            FormatErr.UnmatchedClose(a) => other.* match {
+                FormatErr.UnmatchedClose(b) => a == b,
+                _ => false,
+            },
+            FormatErr.UnsupportedField(a) => other.* match {
+                FormatErr.UnsupportedField(b) => a == b,
+                _ => false,
+            },
+            FormatErr.InvalidSpec(a) => other.* match {
+                FormatErr.InvalidSpec(b) => a == b,
+                _ => false,
+            },
+            FormatErr.WriteFailed => other.* match {
+                FormatErr.WriteFailed => true,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Debug for FormatErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            FormatErr.UnclosedField(pos) => {
+                output.write_str("FormatErr.UnclosedField(")!;
+                pos.ref.as(Display).fmt(output)!;
+                output.write_byte(41)
+            },
+            FormatErr.UnmatchedClose(pos) => {
+                output.write_str("FormatErr.UnmatchedClose(")!;
+                pos.ref.as(Display).fmt(output)!;
+                output.write_byte(41)
+            },
+            FormatErr.UnsupportedField(pos) => {
+                output.write_str("FormatErr.UnsupportedField(")!;
+                pos.ref.as(Display).fmt(output)!;
+                output.write_byte(41)
+            },
+            FormatErr.InvalidSpec(pos) => {
+                output.write_str("FormatErr.InvalidSpec(")!;
+                pos.ref.as(Display).fmt(output)!;
+                output.write_byte(41)
+            },
+            FormatErr.WriteFailed => output.write_str("FormatErr.WriteFailed"),
+        }
+    }
+}
+
+impl Display for FormatErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter
+    {
+        self.write_debug(output)
+    }
+}
+
+pub enum FormatAlign {
+    none,
+    left,
+    center,
+    right,
+}
+
+impl Clone for FormatAlign {
+    fn clone(*self) -> Self {
+        self.* match {
+            FormatAlign.none => FormatAlign.none,
+            FormatAlign.left => FormatAlign.left,
+            FormatAlign.center => FormatAlign.center,
+            FormatAlign.right => FormatAlign.right,
+        }
+    }
+}
+
+impl Copy for FormatAlign {}
+
+impl Eq for FormatAlign {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            FormatAlign.none => other.* matches FormatAlign.none,
+            FormatAlign.left => other.* matches FormatAlign.left,
+            FormatAlign.center => other.* matches FormatAlign.center,
+            FormatAlign.right => other.* matches FormatAlign.right,
+        }
+    }
+}
+
+impl Debug for FormatAlign {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            FormatAlign.none => output.write_str("FormatAlign.none"),
+            FormatAlign.left => output.write_str("FormatAlign.left"),
+            FormatAlign.center => output.write_str("FormatAlign.center"),
+            FormatAlign.right => output.write_str("FormatAlign.right"),
+        }
+    }
+}
+
+pure fn align_from_code(code: u8) -> FormatAlign {
+    if code == 1 {
+        FormatAlign.left
+    } else if code == 2 {
+        FormatAlign.center
+    } else if code == 3 {
+        FormatAlign.right
+    } else {
+        FormatAlign.none
+    }
+}
+
+pub struct Formatter
+where
+    W,
+    requires W :- ByteWriter,
+{
+    output: *W,
+    options: FormatOptions,
+    is_alternate: bool,
+    indent: usize,
+    width: ?usize,
+    precision: ?usize,
+    fill: char,
+    align: FormatAlign,
+    sign_plus: bool,
+    sign_aware_zero_pad: bool,
+}
+
+impl ByteWriter for Formatter<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    assoc Err: Type = FormatErr;
+
+    fn write_byte(*self, byte: u8) -> !FormatErr void {
+        self.output.*.as(ByteWriter).write_byte(byte) match {
+            _! => {},
+            error _ => return error FormatErr.WriteFailed,
+        }
+    }
+
+    fn write_str(*self, text: str) -> !FormatErr void {
+        self.output.*.as(ByteWriter).write_str(text) match {
+            _! => {},
+            error _ => return error FormatErr.WriteFailed,
+        }
+    }
+
+    fn write_char(*self, ch: char) -> !FormatErr void {
+        self.output.*.as(ByteWriter).write_char(ch) match {
+            _! => {},
+            error _ => return error FormatErr.WriteFailed,
+        }
+    }
+}
+
+impl Formatter<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    pub fn new(output: *W) -> Self {
+        let opts: FormatOptions = default_format_options();
+        Formatter<W> {
+            output: output,
+            options: opts,
+            is_alternate: false,
+            indent: 0,
+            width: null,
+            precision: null,
+            fill: ' ',
+            align: FormatAlign.none,
+            sign_plus: false,
+            sign_aware_zero_pad: false,
+        }
+    }
+
+    pub fn with_options(output: *W, options: FormatOptions) -> Self {
+        let width: ?usize = if options.has_len {
+            try_u32_to_usize(options.len)
+        } else {
+            null
+        };
+        let precision: ?usize = if options.has_precision {
+            try_u32_to_usize(options.precision)
+        } else {
+            null
+        };
+        let align = align_from_code(options.align);
+        let zero_pad = options.align == 0 and options.placeholder == '0';
+        Formatter<W> {
+            output: output,
+            options: options,
+            is_alternate: options.alt,
+            indent: 0,
+            width: width,
+            precision: precision,
+            fill: options.placeholder,
+            align: align,
+            sign_plus: options.sign == 1,
+            sign_aware_zero_pad: zero_pad,
+        }
+    }
+
+    pub fn alternate(*self) -> bool {
+        self.is_alternate.*
+    }
+
+    pub fn set_alternate(*self, alt: bool) {
+        self.is_alternate.* = alt;
+    }
+
+    pub fn sign_plus(*self) -> bool {
+        self.sign_plus.*
+    }
+
+    pub fn sign_minus(*self) -> bool {
+        not self.sign_plus.*
+    }
+
+    pub fn width(*self) -> ?usize {
+        self.width.*
+    }
+
+    pub fn precision(*self) -> ?usize {
+        self.precision.*
+    }
+
+    pub fn fill(*self) -> char {
+        self.fill.*
+    }
+
+    pub fn align(*self) -> FormatAlign {
+        self.align.*
+    }
+
+    pub fn write_str(*self, s: str) -> !FormatErr void {
+        self.as(ByteWriter).write_str(s)
+    }
+
+    pub fn write_char(*self, c: char) -> !FormatErr void {
+        self.as(ByteWriter).write_char(c)
+    }
+
+    fn write_indent(*self) -> !FormatErr void {
+        var i: usize = 0;
+        let depth = self.indent.*;
+        while i < depth {
+            self.write_str("    ")!;
+            i = i + 1;
+        }
+    }
+
+    fn write_fill_repeat(*self, ch: char, count: usize) -> !FormatErr void {
+        let count_u32 = try_usize_to_u32(count) match {
+            v? => v,
+            null => 0,
+        };
+        write_char_repeat(ch, count_u32, self)
+    }
+
+    pub fn pad(*self, s: str) -> !FormatErr void {
+        let target = self.width.* match {
+            w? => w,
+            null => return self.write_str(s),
+        };
+        let char_count_u32 = count_str_chars(s);
+        let char_count = try_u32_to_usize(char_count_u32) match {
+            v? => v,
+            null => return self.write_str(s),
+        };
+        if target <= char_count {
+            return self.write_str(s);
+        }
+        let pad_total = target - char_count;
+        let fill_ch = self.fill.*;
+        self.align.* match {
+            FormatAlign.right => {
+                self.write_fill_repeat(fill_ch, pad_total)!;
+                self.write_str(s)
+            },
+            FormatAlign.center => {
+                let left = pad_total / 2;
+                let right = pad_total - left;
+                self.write_fill_repeat(fill_ch, left)!;
+                self.write_str(s)!;
+                self.write_fill_repeat(fill_ch, right)
+            },
+            _ => {
+                self.write_str(s)!;
+                self.write_fill_repeat(fill_ch, pad_total)
+            },
+        }
+    }
+
+    pub fn pad_integral(
+        *self,
+        is_nonnegative: bool,
+        prefix: str,
+        buf: str,
+    ) -> !FormatErr void {
+        let sign_str = if not is_nonnegative {
+            "-"
+        } else if self.sign_plus.* {
+            "+"
+        } else {
+            ""
+        };
+        let target = self.width.* match {
+            w? => w,
+            null => {
+                self.write_str(sign_str)!;
+                self.write_str(prefix)!;
+                return self.write_str(buf);
+            },
+        };
+        let sign_len: usize = if str_byte_length(sign_str) > 0 { 1 } else { 0 };
+        let prefix_len = try_u32_to_usize(count_str_chars(prefix)) match {
+            v? => v,
+            null => 0,
+        };
+        let buf_len = try_u32_to_usize(count_str_chars(buf)) match {
+            v? => v,
+            null => 0,
+        };
+        let content_len = sign_len + prefix_len + buf_len;
+        if target <= content_len {
+            self.write_str(sign_str)!;
+            self.write_str(prefix)!;
+            return self.write_str(buf);
+        }
+        let pad_total = target - content_len;
+        if self.sign_aware_zero_pad.* {
+            self.write_str(sign_str)!;
+            self.write_str(prefix)!;
+            self.write_fill_repeat('0', pad_total)!;
+            return self.write_str(buf);
+        }
+        let fill_ch = self.fill.*;
+        self.align.* match {
+            FormatAlign.left => {
+                self.write_str(sign_str)!;
+                self.write_str(prefix)!;
+                self.write_str(buf)!;
+                self.write_fill_repeat(fill_ch, pad_total)
+            },
+            FormatAlign.center => {
+                let left = pad_total / 2;
+                let right = pad_total - left;
+                self.write_fill_repeat(fill_ch, left)!;
+                self.write_str(sign_str)!;
+                self.write_str(prefix)!;
+                self.write_str(buf)!;
+                self.write_fill_repeat(fill_ch, right)
+            },
+            _ => {
+                self.write_fill_repeat(fill_ch, pad_total)!;
+                self.write_str(sign_str)!;
+                self.write_str(prefix)!;
+                self.write_str(buf)
+            },
+        }
+    }
+
+    pub fn debug_struct(*self, name: str) -> DebugStruct<W> {
+        let ok = self.write_str(name) match {
+            _! => true,
+            error _ => false,
+        };
+        DebugStruct<W> {
+            fmt: self,
+            has_fields: false,
+            has_err: not ok,
+        }
+    }
+
+    pub fn debug_tuple(*self, name: str) -> DebugTuple<W> {
+        let is_empty_name = str_byte_length(name) == 0;
+        let ok = if is_empty_name {
+            true
+        } else {
+            self.write_str(name) match {
+                _! => true,
+                error _ => false,
+            }
+        };
+        DebugTuple<W> {
+            fmt: self,
+            fields: 0,
+            is_empty_name: is_empty_name,
+            has_err: not ok,
+        }
+    }
+
+    pub fn debug_list(*self) -> DebugList<W> {
+        let ok = self.write_str("[") match {
+            _! => true,
+            error _ => false,
+        };
+        DebugList<W> {
+            fmt: self,
+            has_entries: false,
+            has_err: not ok,
+        }
+    }
+
+    pub fn debug_set(*self) -> DebugSet<W> {
+        let ok = self.write_str("{") match {
+            _! => true,
+            error _ => false,
+        };
+        DebugSet<W> {
+            fmt: self,
+            has_entries: false,
+            has_err: not ok,
+        }
+    }
+
+    pub fn debug_map(*self) -> DebugMap<W> {
+        let ok = self.write_str("{") match {
+            _! => true,
+            error _ => false,
+        };
+        DebugMap<W> {
+            fmt: self,
+            has_entries: false,
+            has_key: false,
+            has_err: not ok,
+        }
+    }
+}
+
+pub struct DebugStruct
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fmt: *Formatter<W>,
+    has_fields: bool,
+    has_err: bool,
+}
+
+impl DebugStruct<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fn record(*self, res: !FormatErr void) {
+        res match {
+            _! => {},
+            error _ => {
+                self.has_err.* = true;
+            },
+        }
+    }
+
+    fn write_field_prefix(*self, name: str) {
+        let f = self.fmt.*;
+        let alt = f.alternate();
+        if not self.has_fields.* {
+            self.has_fields.* = true;
+            if alt {
+                self.record(f.write_str(" {\n"));
+                f.indent.* = f.indent.* + 1;
+            } else {
+                self.record(f.write_str(" { "));
+            }
+        } else if alt {
+            self.record(f.write_str(",\n"));
+        } else {
+            self.record(f.write_str(", "));
+        }
+        if not self.has_err.* and alt {
+            self.record(f.write_indent());
+        }
+        if not self.has_err.* {
+            self.record(f.write_str(name));
+        }
+        if not self.has_err.* {
+            self.record(f.write_str(": "));
+        }
+    }
+
+    pub fn field(*self, name: str, value: *V) -> *Self
+    where
+        V,
+        requires V :- Debug,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_field_prefix(name);
+        if not self.has_err.* {
+            self.record(V.as(Debug).write_debug(value, self.fmt.*));
+        }
+        self
+    }
+
+    pub fn field_with(
+        *self,
+        name: str,
+        value_fn: %c fn(*Formatter<W>) -> !FormatErr void,
+    ) -> *Self
+    where
+        c: Type.vars.Closure,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_field_prefix(name);
+        if not self.has_err.* {
+            self.record(value_fn(self.fmt.*));
+        }
+        self
+    }
+
+    pub fn finish(*self) -> !FormatErr void {
+        if self.has_err.* {
+            return error FormatErr.WriteFailed;
+        }
+        if self.has_fields.* {
+            let f = self.fmt.*;
+            if f.alternate() {
+                f.write_str(",\n")!;
+                if f.indent.* > 0 {
+                    f.indent.* = f.indent.* - 1;
+                }
+                f.write_indent()!;
+                f.write_str("}")
+            } else {
+                f.write_str(" }")
+            }
+        }
+    }
+
+    pub fn finish_non_exhaustive(*self) -> !FormatErr void {
+        if self.has_err.* {
+            return error FormatErr.WriteFailed;
+        }
+        let f = self.fmt.*;
+        if self.has_fields.* {
+            if f.alternate() {
+                f.write_str(",\n")!;
+                f.write_indent()!;
+                f.write_str("..\n")!;
+                if f.indent.* > 0 {
+                    f.indent.* = f.indent.* - 1;
+                }
+                f.write_indent()!;
+                f.write_str("}")
+            } else {
+                f.write_str(", .. }")
+            }
+        } else {
+            f.write_str(" { .. }")
+        }
+    }
+}
+
+pub struct DebugTuple
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fmt: *Formatter<W>,
+    fields: usize,
+    is_empty_name: bool,
+    has_err: bool,
+}
+
+impl DebugTuple<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fn record(*self, res: !FormatErr void) {
+        res match {
+            _! => {},
+            error _ => {
+                self.has_err.* = true;
+            },
+        }
+    }
+
+    fn write_elem_prefix(*self) {
+        let f = self.fmt.*;
+        let alt = f.alternate();
+        if self.fields.* == 0 {
+            if alt {
+                self.record(f.write_str("(\n"));
+                f.indent.* = f.indent.* + 1;
+            } else {
+                self.record(f.write_str("("));
+            }
+        } else if alt {
+            self.record(f.write_str(",\n"));
+        } else {
+            self.record(f.write_str(", "));
+        }
+        self.fields.* = self.fields.* + 1;
+        if not self.has_err.* and alt {
+            self.record(f.write_indent());
+        }
+    }
+
+    pub fn field(*self, value: *V) -> *Self
+    where
+        V,
+        requires V :- Debug,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_elem_prefix();
+        if not self.has_err.* {
+            self.record(V.as(Debug).write_debug(value, self.fmt.*));
+        }
+        self
+    }
+
+    pub fn field_with(
+        *self,
+        value_fn: %c fn(*Formatter<W>) -> !FormatErr void,
+    ) -> *Self
+    where
+        c: Type.vars.Closure,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_elem_prefix();
+        if not self.has_err.* {
+            self.record(value_fn(self.fmt.*));
+        }
+        self
+    }
+
+    pub fn finish(*self) -> !FormatErr void {
+        if self.has_err.* {
+            return error FormatErr.WriteFailed;
+        }
+        let f = self.fmt.*;
+        let count = self.fields.*;
+        if count == 0 {
+            if self.is_empty_name.* {
+                return f.write_str("()");
+            }
+            return;
+        }
+        if f.alternate() {
+            f.write_str(",\n")!;
+            if f.indent.* > 0 {
+                f.indent.* = f.indent.* - 1;
+            }
+            f.write_indent()!;
+            f.write_str(")")
+        } else if self.is_empty_name.* and count == 1 {
+            f.write_str(",)")
+        } else {
+            f.write_str(")")
+        }
+    }
+}
+
+pub struct DebugList
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fmt: *Formatter<W>,
+    has_entries: bool,
+    has_err: bool,
+}
+
+impl DebugList<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fn record(*self, res: !FormatErr void) {
+        res match {
+            _! => {},
+            error _ => {
+                self.has_err.* = true;
+            },
+        }
+    }
+
+    fn write_entry_prefix(*self) {
+        let f = self.fmt.*;
+        let alt = f.alternate();
+        if not self.has_entries.* {
+            self.has_entries.* = true;
+            if alt {
+                self.record(f.write_str("\n"));
+                f.indent.* = f.indent.* + 1;
+            }
+        } else if alt {
+            self.record(f.write_str(",\n"));
+        } else {
+            self.record(f.write_str(", "));
+        }
+        if not self.has_err.* and alt {
+            self.record(f.write_indent());
+        }
+    }
+
+    pub fn entry(*self, entry: *V) -> *Self
+    where
+        V,
+        requires V :- Debug,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_entry_prefix();
+        if not self.has_err.* {
+            self.record(V.as(Debug).write_debug(entry, self.fmt.*));
+        }
+        self
+    }
+
+    pub fn entry_with(
+        *self,
+        entry_fn: %c fn(*Formatter<W>) -> !FormatErr void,
+    ) -> *Self
+    where
+        c: Type.vars.Closure,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_entry_prefix();
+        if not self.has_err.* {
+            self.record(entry_fn(self.fmt.*));
+        }
+        self
+    }
+
+    pub fn entries(*self, entries: I) -> *Self
+    where
+        I :- StepIterator,
+        requires I.as(Iterator).Item :- Debug,
+    {
+        var it = entries;
+        while true {
+            it.ref.as(StepIterator).next() match {
+                item? => {
+                    self.entry(item.ref);
+                },
+                null => break,
+            };
+        }
+        self
+    }
+
+    pub fn finish(*self) -> !FormatErr void {
+        if self.has_err.* {
+            return error FormatErr.WriteFailed;
+        }
+        let f = self.fmt.*;
+        if self.has_entries.* and f.alternate() {
+            f.write_str(",\n")!;
+            if f.indent.* > 0 {
+                f.indent.* = f.indent.* - 1;
+            }
+            f.write_indent()!;
+        }
+        f.write_str("]")
+    }
+}
+
+pub struct DebugSet
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fmt: *Formatter<W>,
+    has_entries: bool,
+    has_err: bool,
+}
+
+impl DebugSet<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fn record(*self, res: !FormatErr void) {
+        res match {
+            _! => {},
+            error _ => {
+                self.has_err.* = true;
+            },
+        }
+    }
+
+    fn write_entry_prefix(*self) {
+        let f = self.fmt.*;
+        let alt = f.alternate();
+        if not self.has_entries.* {
+            self.has_entries.* = true;
+            if alt {
+                self.record(f.write_str("\n"));
+                f.indent.* = f.indent.* + 1;
+            }
+        } else if alt {
+            self.record(f.write_str(",\n"));
+        } else {
+            self.record(f.write_str(", "));
+        }
+        if not self.has_err.* and alt {
+            self.record(f.write_indent());
+        }
+    }
+
+    pub fn entry(*self, entry: *V) -> *Self
+    where
+        V,
+        requires V :- Debug,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_entry_prefix();
+        if not self.has_err.* {
+            self.record(V.as(Debug).write_debug(entry, self.fmt.*));
+        }
+        self
+    }
+
+    pub fn entry_with(
+        *self,
+        entry_fn: %c fn(*Formatter<W>) -> !FormatErr void,
+    ) -> *Self
+    where
+        c: Type.vars.Closure,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        self.write_entry_prefix();
+        if not self.has_err.* {
+            self.record(entry_fn(self.fmt.*));
+        }
+        self
+    }
+
+    pub fn entries(*self, entries: I) -> *Self
+    where
+        I :- StepIterator,
+        requires I.as(Iterator).Item :- Debug,
+    {
+        var it = entries;
+        while true {
+            it.ref.as(StepIterator).next() match {
+                item? => {
+                    self.entry(item.ref);
+                },
+                null => break,
+            };
+        }
+        self
+    }
+
+    pub fn finish(*self) -> !FormatErr void {
+        if self.has_err.* {
+            return error FormatErr.WriteFailed;
+        }
+        let f = self.fmt.*;
+        if self.has_entries.* and f.alternate() {
+            f.write_str(",\n")!;
+            if f.indent.* > 0 {
+                f.indent.* = f.indent.* - 1;
+            }
+            f.write_indent()!;
+        }
+        f.write_str("}")
+    }
+}
+
+pub struct DebugMap
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fmt: *Formatter<W>,
+    has_entries: bool,
+    has_key: bool,
+    has_err: bool,
+}
+
+impl DebugMap<W>
+where
+    W,
+    requires W :- ByteWriter,
+{
+    fn record(*self, res: !FormatErr void) {
+        res match {
+            _! => {},
+            error _ => {
+                self.has_err.* = true;
+            },
+        }
+    }
+
+    pub fn key(*self, key: *K) -> *Self
+    where
+        K,
+        requires K :- Debug,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        let f = self.fmt.*;
+        let alt = f.alternate();
+        if not self.has_entries.* {
+            self.has_entries.* = true;
+            if alt {
+                self.record(f.write_str("\n"));
+                f.indent.* = f.indent.* + 1;
+            }
+        } else if alt {
+            self.record(f.write_str(",\n"));
+        } else {
+            self.record(f.write_str(", "));
+        }
+        if not self.has_err.* and alt {
+            self.record(f.write_indent());
+        }
+        if not self.has_err.* {
+            self.record(K.as(Debug).write_debug(key, f));
+        }
+        self.has_key.* = true;
+        self
+    }
+
+    pub fn value(*self, value: *V) -> *Self
+    where
+        V,
+        requires V :- Debug,
+    {
+        if self.has_err.* {
+            return self;
+        }
+        let f = self.fmt.*;
+        self.record(f.write_str(": "));
+        if not self.has_err.* {
+            self.record(V.as(Debug).write_debug(value, f));
+        }
+        self.has_key.* = false;
+        self
+    }
+
+    pub fn entry(*self, key: *K, value: *V) -> *Self
+    where
+        K,
+        V,
+        requires K :- Debug,
+        requires V :- Debug,
+    {
+        self.key(key).value(value)
+    }
+
+    pub fn entries(*self, entries: I) -> *Self
+    where
+        I :- StepIterator,
+        K :- Debug,
+        V :- Debug,
+        requires I.as(Iterator).Item == Tuple<K, V>,
+    {
+        var it = entries;
+        while true {
+            it.ref.as(StepIterator).next() match {
+                pair? => {
+                    let kv: Tuple<K, V> = pair;
+                    let (k, v) = kv;
+                    self.entry(k.ref, v.ref);
+                },
+                null => break,
+            };
+        }
+        self
+    }
+
+    pub fn finish(*self) -> !FormatErr void {
+        if self.has_err.* {
+            return error FormatErr.WriteFailed;
+        }
+        let f = self.fmt.*;
+        if self.has_entries.* and f.alternate() {
+            f.write_str(",\n")!;
+            if f.indent.* > 0 {
+                f.indent.* = f.indent.* - 1;
+            }
+            f.write_indent()!;
+        }
+        f.write_str("}")
+    }
+}

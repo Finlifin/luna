@@ -1,0 +1,1502 @@
+use bindings.{str_byte, str_byte_length, str_slice, try_u64_to_usize}
+use primitives.{Type, bool, char, str, u64, u8, usize, void}
+use protocols.iterator.{
+    DoubleEndedIterator,
+    ExactSizeIterator,
+    FusedIterator,
+    Iterator,
+    StepIterator,
+    emit_item,
+}
+use protocols.resources.{Clone, Copy}
+use text_impl.utf8.{
+    decode_utf8_char,
+    decode_utf8_char_back,
+    is_ascii_whitespace_byte,
+    is_unicode_whitespace,
+}
+use types.tuple.Tuple;
+
+{-
+    Zero-allocation iterators over UTF-8 `str` views. Every iterator supports
+    both push-based `Iterator.drive` and pull-based `StepIterator.next`
+    (plus `DoubleEndedIterator` / `ExactSizeIterator` where structurally exact).
+-}
+
+fn slice_or_empty(text: str, start: u64, end: u64) -> str {
+    str_slice(text, start, end) match {
+        s? => s,
+        null => "",
+    }
+}
+
+pure fn match_at(haystack: str, needle: str, start: u64, needle_len: u64) -> bool {
+    let hlen = str_byte_length(haystack);
+    if start > hlen or needle_len > hlen - start {
+        return false;
+    }
+    var i: u64 = 0;
+    while i < needle_len {
+        let a = str_byte(haystack, start + i) match {
+            v? => v,
+            null => return false,
+        };
+        let b = str_byte(needle, i) match {
+            v? => v,
+            null => return false,
+        };
+        if a != b {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pure fn find_from(haystack: str, needle: str, from: u64, limit_end: u64) -> ?u64 {
+    let nlen = str_byte_length(needle);
+    if nlen == 0 {
+        if from <= limit_end {
+            return from;
+        }
+        return null;
+    }
+    if from > limit_end or nlen > limit_end - from {
+        return null;
+    }
+    let last = limit_end - nlen;
+    var pos = from;
+    while pos < last {
+        if match_at(haystack, needle, pos, nlen) {
+            return pos;
+        }
+        pos = pos + 1;
+    }
+    if match_at(haystack, needle, last, nlen) {
+        last
+    } else {
+        null
+    }
+}
+
+pure fn rfind_in(haystack: str, needle: str, start_bound: u64, end_bound: u64) -> ?u64 {
+    let nlen = str_byte_length(needle);
+    if nlen == 0 {
+        if start_bound <= end_bound {
+            return end_bound;
+        }
+        return null;
+    }
+    if start_bound > end_bound or nlen > end_bound - start_bound {
+        return null;
+    }
+    var pos = end_bound - nlen;
+    while pos > start_bound {
+        if match_at(haystack, needle, pos, nlen) {
+            return pos;
+        }
+        pos = pos - 1;
+    }
+    if match_at(haystack, needle, start_bound, nlen) {
+        start_bound
+    } else {
+        null
+    }
+}
+
+{- ── BytesIter ─────────────────────────────────────────────────────────────── -}
+
+pub struct BytesIter {
+    text: str,
+    start: u64,
+    end: u64,
+}
+
+impl Clone for BytesIter {
+    fn clone(*self) -> Self {
+        BytesIter {
+            text: self.text.*,
+            start: self.start.*,
+            end: self.end.*,
+        }
+    }
+}
+
+impl Copy for BytesIter {}
+
+impl BytesIter {
+    pub pure fn new(text: str) -> Self {
+        BytesIter {
+            text: text,
+            start: 0,
+            end: str_byte_length(text),
+        }
+    }
+}
+
+impl Iterator for BytesIter {
+    assoc Item: Type = u8;
+
+    inline fn iterate(self) -> #emit_item<u8> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                b? => emit_item<u8>(b)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for BytesIter {
+    fn next(*self) -> ?u8 {
+        let pos = self.start.*;
+        if pos >= self.end.* {
+            return null;
+        }
+        self.start.* = pos + 1;
+        str_byte(self.text.*, pos)
+    }
+}
+
+impl DoubleEndedIterator for BytesIter {
+    fn next_back(*self) -> ?u8 {
+        let end = self.end.*;
+        if end <= self.start.* {
+            return null;
+        }
+        let next_end = end - 1;
+        self.end.* = next_end;
+        str_byte(self.text.*, next_end)
+    }
+}
+
+impl ExactSizeIterator for BytesIter {
+    fn exact_len(*self) -> usize {
+        let rem = if self.end.* > self.start.* { self.end.* - self.start.* } else { 0 };
+        try_u64_to_usize(rem) match {
+            v? => v,
+            null => 0,
+        }
+    }
+}
+
+impl FusedIterator for BytesIter {}
+
+{- ── CharsIter ─────────────────────────────────────────────────────────────── -}
+
+pub struct CharsIter {
+    text: str,
+    start: u64,
+    end: u64,
+}
+
+impl Clone for CharsIter {
+    fn clone(*self) -> Self {
+        CharsIter {
+            text: self.text.*,
+            start: self.start.*,
+            end: self.end.*,
+        }
+    }
+}
+
+impl Copy for CharsIter {}
+
+impl CharsIter {
+    pub pure fn new(text: str) -> Self {
+        CharsIter {
+            text: text,
+            start: 0,
+            end: str_byte_length(text),
+        }
+    }
+
+    pub fn as_str(*self) -> str {
+        slice_or_empty(self.text.*, self.start.*, self.end.*)
+    }
+}
+
+impl Iterator for CharsIter {
+    assoc Item: Type = char;
+
+    inline fn iterate(self) -> #emit_item<char> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                ch? => emit_item<char>(ch)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for CharsIter {
+    fn next(*self) -> ?char {
+        if self.start.* >= self.end.* {
+            return null;
+        }
+        let pair = decode_utf8_char(self.text.*, self.start.*) match {
+            v? => v,
+            null => return null,
+        };
+        let (ch, next_pos) = pair;
+        if next_pos > self.end.* {
+            return null;
+        }
+        self.start.* = next_pos;
+        ch
+    }
+}
+
+impl DoubleEndedIterator for CharsIter {
+    fn next_back(*self) -> ?char {
+        if self.end.* <= self.start.* {
+            return null;
+        }
+        let pair = decode_utf8_char_back(self.text.*, self.end.*) match {
+            v? => v,
+            null => return null,
+        };
+        let (ch, prev_pos) = pair;
+        if prev_pos < self.start.* {
+            return null;
+        }
+        self.end.* = prev_pos;
+        ch
+    }
+}
+
+impl FusedIterator for CharsIter {}
+
+{- ── CharIndicesIter ───────────────────────────────────────────────────────── -}
+
+pub struct CharIndicesIter {
+    text: str,
+    start: u64,
+    end: u64,
+}
+
+impl Clone for CharIndicesIter {
+    fn clone(*self) -> Self {
+        CharIndicesIter {
+            text: self.text.*,
+            start: self.start.*,
+            end: self.end.*,
+        }
+    }
+}
+
+impl Copy for CharIndicesIter {}
+
+impl CharIndicesIter {
+    pub pure fn new(text: str) -> Self {
+        CharIndicesIter {
+            text: text,
+            start: 0,
+            end: str_byte_length(text),
+        }
+    }
+
+    pub fn as_str(*self) -> str {
+        slice_or_empty(self.text.*, self.start.*, self.end.*)
+    }
+}
+
+impl Iterator for CharIndicesIter {
+    assoc Item: Type = Tuple<u64, char>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<u64, char>> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                pair? => emit_item<Tuple<u64, char>>(pair)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for CharIndicesIter {
+    fn next(*self) -> ?Tuple<u64, char> {
+        let pos = self.start.*;
+        if pos >= self.end.* {
+            return null;
+        }
+        let pair = decode_utf8_char(self.text.*, pos) match {
+            v? => v,
+            null => return null,
+        };
+        let (ch, next_pos) = pair;
+        if next_pos > self.end.* {
+            return null;
+        }
+        self.start.* = next_pos;
+        (pos, ch)
+    }
+}
+
+impl DoubleEndedIterator for CharIndicesIter {
+    fn next_back(*self) -> ?Tuple<u64, char> {
+        if self.end.* <= self.start.* {
+            return null;
+        }
+        let pair = decode_utf8_char_back(self.text.*, self.end.*) match {
+            v? => v,
+            null => return null,
+        };
+        let (ch, prev_pos) = pair;
+        if prev_pos < self.start.* {
+            return null;
+        }
+        self.end.* = prev_pos;
+        (prev_pos, ch)
+    }
+}
+
+impl FusedIterator for CharIndicesIter {}
+
+{- ── LinesIter ─────────────────────────────────────────────────────────────── -}
+
+pub struct LinesIter {
+    text: str,
+    pos: u64,
+    len: u64,
+}
+
+impl Clone for LinesIter {
+    fn clone(*self) -> Self {
+        LinesIter {
+            text: self.text.*,
+            pos: self.pos.*,
+            len: self.len.*,
+        }
+    }
+}
+
+impl Copy for LinesIter {}
+
+impl LinesIter {
+    pub pure fn new(text: str) -> Self {
+        LinesIter {
+            text: text,
+            pos: 0,
+            len: str_byte_length(text),
+        }
+    }
+}
+
+impl Iterator for LinesIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                line? => emit_item<str>(line)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for LinesIter {
+    fn next(*self) -> ?str {
+        let len = self.len.*;
+        let start = self.pos.*;
+        if start >= len {
+            return null;
+        }
+        let text = self.text.*;
+        var cur = start;
+        while cur < len {
+            let b = str_byte(text, cur) match {
+                v? => v,
+                null => break,
+            };
+            if b == 10 {
+                let line_end = if cur > start {
+                    let prev = str_byte(text, cur - 1) match {
+                        v? => v,
+                        null => 0,
+                    };
+                    if prev == 13 { cur - 1 } else { cur }
+                } else {
+                    cur
+                };
+                self.pos.* = cur + 1;
+                return slice_or_empty(text, start, line_end);
+            }
+            cur = cur + 1;
+        }
+        self.pos.* = len;
+        slice_or_empty(text, start, len)
+    }
+}
+
+impl FusedIterator for LinesIter {}
+
+{- ── SplitWhitespaceIter & SplitAsciiWhitespaceIter ────────────────────────── -}
+
+pub struct SplitWhitespaceIter {
+    text: str,
+    pos: u64,
+    len: u64,
+}
+
+impl Clone for SplitWhitespaceIter {
+    fn clone(*self) -> Self {
+        SplitWhitespaceIter {
+            text: self.text.*,
+            pos: self.pos.*,
+            len: self.len.*,
+        }
+    }
+}
+
+impl Copy for SplitWhitespaceIter {}
+
+impl SplitWhitespaceIter {
+    pub pure fn new(text: str) -> Self {
+        SplitWhitespaceIter {
+            text: text,
+            pos: 0,
+            len: str_byte_length(text),
+        }
+    }
+}
+
+impl Iterator for SplitWhitespaceIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                word? => emit_item<str>(word)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitWhitespaceIter {
+    fn next(*self) -> ?str {
+        let text = self.text.*;
+        let len = self.len.*;
+        var cur = self.pos.*;
+        while cur < len {
+            let pair = decode_utf8_char(text, cur) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            if not is_unicode_whitespace(ch) {
+                break;
+            }
+            cur = next_pos;
+        }
+        if cur >= len {
+            self.pos.* = len;
+            return null;
+        }
+        let word_start = cur;
+        while cur < len {
+            let pair = decode_utf8_char(text, cur) match {
+                v? => v,
+                null => break,
+            };
+            let (ch, next_pos) = pair;
+            if is_unicode_whitespace(ch) {
+                break;
+            }
+            cur = next_pos;
+        }
+        self.pos.* = cur;
+        slice_or_empty(text, word_start, cur)
+    }
+}
+
+impl FusedIterator for SplitWhitespaceIter {}
+
+pub struct SplitAsciiWhitespaceIter {
+    text: str,
+    pos: u64,
+    len: u64,
+}
+
+impl Clone for SplitAsciiWhitespaceIter {
+    fn clone(*self) -> Self {
+        SplitAsciiWhitespaceIter {
+            text: self.text.*,
+            pos: self.pos.*,
+            len: self.len.*,
+        }
+    }
+}
+
+impl Copy for SplitAsciiWhitespaceIter {}
+
+impl SplitAsciiWhitespaceIter {
+    pub pure fn new(text: str) -> Self {
+        SplitAsciiWhitespaceIter {
+            text: text,
+            pos: 0,
+            len: str_byte_length(text),
+        }
+    }
+}
+
+impl Iterator for SplitAsciiWhitespaceIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                word? => emit_item<str>(word)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitAsciiWhitespaceIter {
+    fn next(*self) -> ?str {
+        let text = self.text.*;
+        let len = self.len.*;
+        var cur = self.pos.*;
+        while cur < len {
+            let b = str_byte(text, cur) match {
+                v? => v,
+                null => break,
+            };
+            if not is_ascii_whitespace_byte(b) {
+                break;
+            }
+            cur = cur + 1;
+        }
+        if cur >= len {
+            self.pos.* = len;
+            return null;
+        }
+        let word_start = cur;
+        while cur < len {
+            let b = str_byte(text, cur) match {
+                v? => v,
+                null => break,
+            };
+            if is_ascii_whitespace_byte(b) {
+                break;
+            }
+            cur = cur + 1;
+        }
+        self.pos.* = cur;
+        slice_or_empty(text, word_start, cur)
+    }
+}
+
+impl FusedIterator for SplitAsciiWhitespaceIter {}
+
+{- ── SplitIter / RSplitIter / SplitInclusiveIter / SplitNIter / RSplitNIter ── -}
+
+pub struct SplitIter {
+    text: str,
+    sep: str,
+    pos: u64,
+    len: u64,
+    finished: bool,
+}
+
+impl Clone for SplitIter {
+    fn clone(*self) -> Self {
+        SplitIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            pos: self.pos.*,
+            len: self.len.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for SplitIter {}
+
+impl SplitIter {
+    pub pure fn new(text: str, sep: str) -> Self {
+        SplitIter {
+            text: text,
+            sep: sep,
+            pos: 0,
+            len: str_byte_length(text),
+            finished: false,
+        }
+    }
+}
+
+impl Iterator for SplitIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitIter {
+    fn next(*self) -> ?str {
+        if self.finished.* {
+            return null;
+        }
+        let text = self.text.*;
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        let len = self.len.*;
+        let start = self.pos.*;
+        if sep_len == 0 {
+            if start == 0 {
+                let first = decode_utf8_char(text, 0);
+                first match {
+                    (_, next_pos)? => {
+                        self.pos.* = next_pos;
+                        return slice_or_empty(text, 0, next_pos);
+                    },
+                    null => {
+                        self.finished.* = true;
+                        return "";
+                    },
+                }
+            }
+            if start >= len {
+                self.finished.* = true;
+                return "";
+            }
+            decode_utf8_char(text, start) match {
+                (_, next_pos)? => {
+                    self.pos.* = next_pos;
+                    return slice_or_empty(text, start, next_pos);
+                },
+                null => {
+                    self.finished.* = true;
+                    return null;
+                },
+            }
+        }
+        find_from(text, sep, start, len) match {
+            found? => {
+                self.pos.* = found + sep_len;
+                slice_or_empty(text, start, found)
+            },
+            null => {
+                self.finished.* = true;
+                self.pos.* = len;
+                slice_or_empty(text, start, len)
+            },
+        }
+    }
+}
+
+impl FusedIterator for SplitIter {}
+
+pub struct RSplitIter {
+    text: str,
+    sep: str,
+    end: u64,
+    finished: bool,
+}
+
+impl Clone for RSplitIter {
+    fn clone(*self) -> Self {
+        RSplitIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            end: self.end.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for RSplitIter {}
+
+impl RSplitIter {
+    pub pure fn new(text: str, sep: str) -> Self {
+        RSplitIter {
+            text: text,
+            sep: sep,
+            end: str_byte_length(text),
+            finished: false,
+        }
+    }
+}
+
+impl Iterator for RSplitIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for RSplitIter {
+    fn next(*self) -> ?str {
+        if self.finished.* {
+            return null;
+        }
+        let text = self.text.*;
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        let end = self.end.*;
+        if sep_len == 0 {
+            if end == 0 {
+                self.finished.* = true;
+                return "";
+            }
+            decode_utf8_char_back(text, end) match {
+                (_, prev_pos)? => {
+                    self.end.* = prev_pos;
+                    return slice_or_empty(text, prev_pos, end);
+                },
+                null => {
+                    self.finished.* = true;
+                    return null;
+                },
+            }
+        }
+        rfind_in(text, sep, 0, end) match {
+            found? => {
+                self.end.* = found;
+                slice_or_empty(text, found + sep_len, end)
+            },
+            null => {
+                self.finished.* = true;
+                self.end.* = 0;
+                slice_or_empty(text, 0, end)
+            },
+        }
+    }
+}
+
+impl FusedIterator for RSplitIter {}
+
+pub struct SplitInclusiveIter {
+    text: str,
+    sep: str,
+    pos: u64,
+    len: u64,
+}
+
+impl Clone for SplitInclusiveIter {
+    fn clone(*self) -> Self {
+        SplitInclusiveIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            pos: self.pos.*,
+            len: self.len.*,
+        }
+    }
+}
+
+impl Copy for SplitInclusiveIter {}
+
+impl SplitInclusiveIter {
+    pub pure fn new(text: str, sep: str) -> Self {
+        SplitInclusiveIter {
+            text: text,
+            sep: sep,
+            pos: 0,
+            len: str_byte_length(text),
+        }
+    }
+}
+
+impl Iterator for SplitInclusiveIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitInclusiveIter {
+    fn next(*self) -> ?str {
+        let len = self.len.*;
+        let start = self.pos.*;
+        if start >= len {
+            return null;
+        }
+        let text = self.text.*;
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        if sep_len == 0 {
+            decode_utf8_char(text, start) match {
+                (_, next_pos)? => {
+                    self.pos.* = next_pos;
+                    return slice_or_empty(text, start, next_pos);
+                },
+                null => {
+                    self.pos.* = len;
+                    return null;
+                },
+            }
+        }
+        find_from(text, sep, start, len) match {
+            found? => {
+                let end = found + sep_len;
+                self.pos.* = end;
+                slice_or_empty(text, start, end)
+            },
+            null => {
+                self.pos.* = len;
+                slice_or_empty(text, start, len)
+            },
+        }
+    }
+}
+
+impl FusedIterator for SplitInclusiveIter {}
+
+pub struct SplitNIter {
+    text: str,
+    sep: str,
+    pos: u64,
+    len: u64,
+    remaining: usize,
+    finished: bool,
+}
+
+impl Clone for SplitNIter {
+    fn clone(*self) -> Self {
+        SplitNIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            pos: self.pos.*,
+            len: self.len.*,
+            remaining: self.remaining.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for SplitNIter {}
+
+impl SplitNIter {
+    pub pure fn new(text: str, n: usize, sep: str) -> Self {
+        SplitNIter {
+            text: text,
+            sep: sep,
+            pos: 0,
+            len: str_byte_length(text),
+            remaining: n,
+            finished: n == 0,
+        }
+    }
+}
+
+impl Iterator for SplitNIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitNIter {
+    fn next(*self) -> ?str {
+        if self.finished.* or self.remaining.* == 0 {
+            self.finished.* = true;
+            return null;
+        }
+        let text = self.text.*;
+        let len = self.len.*;
+        let start = self.pos.*;
+        if self.remaining.* == 1 {
+            self.remaining.* = 0;
+            self.finished.* = true;
+            self.pos.* = len;
+            return slice_or_empty(text, start, len);
+        }
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        self.remaining.* = self.remaining.* - 1;
+        if sep_len == 0 {
+            decode_utf8_char(text, start) match {
+                (_, next_pos)? => {
+                    self.pos.* = next_pos;
+                    return slice_or_empty(text, start, next_pos);
+                },
+                null => {
+                    self.finished.* = true;
+                    return "";
+                },
+            }
+        }
+        find_from(text, sep, start, len) match {
+            found? => {
+                self.pos.* = found + sep_len;
+                slice_or_empty(text, start, found)
+            },
+            null => {
+                self.finished.* = true;
+                self.pos.* = len;
+                slice_or_empty(text, start, len)
+            },
+        }
+    }
+}
+
+impl FusedIterator for SplitNIter {}
+
+pub struct RSplitNIter {
+    text: str,
+    sep: str,
+    end: u64,
+    remaining: usize,
+    finished: bool,
+}
+
+impl Clone for RSplitNIter {
+    fn clone(*self) -> Self {
+        RSplitNIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            end: self.end.*,
+            remaining: self.remaining.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for RSplitNIter {}
+
+impl RSplitNIter {
+    pub pure fn new(text: str, n: usize, sep: str) -> Self {
+        RSplitNIter {
+            text: text,
+            sep: sep,
+            end: str_byte_length(text),
+            remaining: n,
+            finished: n == 0,
+        }
+    }
+}
+
+impl Iterator for RSplitNIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for RSplitNIter {
+    fn next(*self) -> ?str {
+        if self.finished.* or self.remaining.* == 0 {
+            self.finished.* = true;
+            return null;
+        }
+        let text = self.text.*;
+        let end = self.end.*;
+        if self.remaining.* == 1 {
+            self.remaining.* = 0;
+            self.finished.* = true;
+            self.end.* = 0;
+            return slice_or_empty(text, 0, end);
+        }
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        self.remaining.* = self.remaining.* - 1;
+        if sep_len == 0 {
+            decode_utf8_char_back(text, end) match {
+                (_, prev_pos)? => {
+                    self.end.* = prev_pos;
+                    return slice_or_empty(text, prev_pos, end);
+                },
+                null => {
+                    self.finished.* = true;
+                    return "";
+                },
+            }
+        }
+        rfind_in(text, sep, 0, end) match {
+            found? => {
+                self.end.* = found;
+                slice_or_empty(text, found + sep_len, end)
+            },
+            null => {
+                self.finished.* = true;
+                self.end.* = 0;
+                slice_or_empty(text, 0, end)
+            },
+        }
+    }
+}
+
+impl FusedIterator for RSplitNIter {}
+
+{- ── SplitTerminatorIter & RSplitTerminatorIter ────────────────────────────── -}
+
+pub struct SplitTerminatorIter {
+    text: str,
+    sep: str,
+    pos: u64,
+    len: u64,
+}
+
+impl Clone for SplitTerminatorIter {
+    fn clone(*self) -> Self {
+        SplitTerminatorIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            pos: self.pos.*,
+            len: self.len.*,
+        }
+    }
+}
+
+impl Copy for SplitTerminatorIter {}
+
+impl SplitTerminatorIter {
+    pub pure fn new(text: str, sep: str) -> Self {
+        SplitTerminatorIter {
+            text: text,
+            sep: sep,
+            pos: 0,
+            len: str_byte_length(text),
+        }
+    }
+}
+
+impl Iterator for SplitTerminatorIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for SplitTerminatorIter {
+    fn next(*self) -> ?str {
+        let len = self.len.*;
+        let start = self.pos.*;
+        if start >= len {
+            return null;
+        }
+        let text = self.text.*;
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        if sep_len == 0 {
+            decode_utf8_char(text, start) match {
+                (_, next_pos)? => {
+                    self.pos.* = next_pos;
+                    return slice_or_empty(text, start, next_pos);
+                },
+                null => {
+                    self.pos.* = len;
+                    return null;
+                },
+            }
+        }
+        find_from(text, sep, start, len) match {
+            found? => {
+                self.pos.* = found + sep_len;
+                slice_or_empty(text, start, found)
+            },
+            null => {
+                self.pos.* = len;
+                slice_or_empty(text, start, len)
+            },
+        }
+    }
+}
+
+impl FusedIterator for SplitTerminatorIter {}
+
+pub struct RSplitTerminatorIter {
+    text: str,
+    sep: str,
+    end: u64,
+    finished: bool,
+}
+
+impl Clone for RSplitTerminatorIter {
+    fn clone(*self) -> Self {
+        RSplitTerminatorIter {
+            text: self.text.*,
+            sep: self.sep.*,
+            end: self.end.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for RSplitTerminatorIter {}
+
+impl RSplitTerminatorIter {
+    pub pure fn new(text: str, sep: str) -> Self {
+        let len = str_byte_length(text);
+        let sep_len = str_byte_length(sep);
+        let adj_end = if sep_len > 0 and sep_len <= len and match_at(text, sep, len - sep_len, sep_len) {
+            len - sep_len
+        } else {
+            len
+        };
+        RSplitTerminatorIter {
+            text: text,
+            sep: sep,
+            end: adj_end,
+            finished: len == 0,
+        }
+    }
+}
+
+impl Iterator for RSplitTerminatorIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                part? => emit_item<str>(part)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for RSplitTerminatorIter {
+    fn next(*self) -> ?str {
+        if self.finished.* {
+            return null;
+        }
+        let text = self.text.*;
+        let sep = self.sep.*;
+        let sep_len = str_byte_length(sep);
+        let end = self.end.*;
+        if sep_len == 0 {
+            if end == 0 {
+                self.finished.* = true;
+                return null;
+            }
+            decode_utf8_char_back(text, end) match {
+                (_, prev_pos)? => {
+                    self.end.* = prev_pos;
+                    return slice_or_empty(text, prev_pos, end);
+                },
+                null => {
+                    self.finished.* = true;
+                    return null;
+                },
+            }
+        }
+        rfind_in(text, sep, 0, end) match {
+            found? => {
+                self.end.* = found;
+                slice_or_empty(text, found + sep_len, end)
+            },
+            null => {
+                self.finished.* = true;
+                self.end.* = 0;
+                slice_or_empty(text, 0, end)
+            },
+        }
+    }
+}
+
+impl FusedIterator for RSplitTerminatorIter {}
+
+{- ── MatchesIter / RMatchesIter / MatchIndicesIter / RMatchIndicesIter ────── -}
+
+pub struct MatchIndicesIter {
+    text: str,
+    pat: str,
+    pos: u64,
+    len: u64,
+    finished: bool,
+}
+
+impl Clone for MatchIndicesIter {
+    fn clone(*self) -> Self {
+        MatchIndicesIter {
+            text: self.text.*,
+            pat: self.pat.*,
+            pos: self.pos.*,
+            len: self.len.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for MatchIndicesIter {}
+
+impl MatchIndicesIter {
+    pub pure fn new(text: str, pat: str) -> Self {
+        MatchIndicesIter {
+            text: text,
+            pat: pat,
+            pos: 0,
+            len: str_byte_length(text),
+            finished: false,
+        }
+    }
+}
+
+impl Iterator for MatchIndicesIter {
+    assoc Item: Type = Tuple<u64, str>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                item? => emit_item<Tuple<u64, str>>(item)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for MatchIndicesIter {
+    fn next(*self) -> ?Tuple<u64, str> {
+        if self.finished.* {
+            return null;
+        }
+        let text = self.text.*;
+        let pat = self.pat.*;
+        let pat_len = str_byte_length(pat);
+        let len = self.len.*;
+        let pos = self.pos.*;
+        if pat_len == 0 {
+            if pos >= len {
+                self.finished.* = true;
+                return (len, "");
+            }
+            decode_utf8_char(text, pos) match {
+                (_, next_pos)? => {
+                    self.pos.* = next_pos;
+                    return (pos, "");
+                },
+                null => {
+                    self.finished.* = true;
+                    return (pos, "");
+                },
+            }
+        }
+        find_from(text, pat, pos, len) match {
+            found? => {
+                self.pos.* = found + pat_len;
+                (found, slice_or_empty(text, found, found + pat_len))
+            },
+            null => {
+                self.finished.* = true;
+                null
+            },
+        }
+    }
+}
+
+impl FusedIterator for MatchIndicesIter {}
+
+pub struct RMatchIndicesIter {
+    text: str,
+    pat: str,
+    end: u64,
+    finished: bool,
+}
+
+impl Clone for RMatchIndicesIter {
+    fn clone(*self) -> Self {
+        RMatchIndicesIter {
+            text: self.text.*,
+            pat: self.pat.*,
+            end: self.end.*,
+            finished: self.finished.*,
+        }
+    }
+}
+
+impl Copy for RMatchIndicesIter {}
+
+impl RMatchIndicesIter {
+    pub pure fn new(text: str, pat: str) -> Self {
+        RMatchIndicesIter {
+            text: text,
+            pat: pat,
+            end: str_byte_length(text),
+            finished: false,
+        }
+    }
+}
+
+impl Iterator for RMatchIndicesIter {
+    assoc Item: Type = Tuple<u64, str>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                item? => emit_item<Tuple<u64, str>>(item)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for RMatchIndicesIter {
+    fn next(*self) -> ?Tuple<u64, str> {
+        if self.finished.* {
+            return null;
+        }
+        let text = self.text.*;
+        let pat = self.pat.*;
+        let pat_len = str_byte_length(pat);
+        let end = self.end.*;
+        if pat_len == 0 {
+            if end == 0 {
+                self.finished.* = true;
+                return (0, "");
+            }
+            decode_utf8_char_back(text, end) match {
+                (_, prev_pos)? => {
+                    self.end.* = prev_pos;
+                    return (end, "");
+                },
+                null => {
+                    self.finished.* = true;
+                    return (end, "");
+                },
+            }
+        }
+        rfind_in(text, pat, 0, end) match {
+            found? => {
+                self.end.* = found;
+                (found, slice_or_empty(text, found, found + pat_len))
+            },
+            null => {
+                self.finished.* = true;
+                null
+            },
+        }
+    }
+}
+
+impl FusedIterator for RMatchIndicesIter {}
+
+pub struct MatchesIter {
+    inner: MatchIndicesIter,
+}
+
+impl Clone for MatchesIter {
+    fn clone(*self) -> Self {
+        MatchesIter { inner: MatchIndicesIter.as(Clone).clone(self.inner) }
+    }
+}
+
+impl Copy for MatchesIter {}
+
+impl MatchesIter {
+    pub pure fn new(text: str, pat: str) -> Self {
+        MatchesIter { inner: MatchIndicesIter.new(text, pat) }
+    }
+}
+
+impl Iterator for MatchesIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                s? => emit_item<str>(s)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for MatchesIter {
+    fn next(*self) -> ?str {
+        self.inner.as(StepIterator).next() match {
+            (_, s)? => s,
+            null => null,
+        }
+    }
+}
+
+impl FusedIterator for MatchesIter {}
+
+pub struct RMatchesIter {
+    inner: RMatchIndicesIter,
+}
+
+impl Clone for RMatchesIter {
+    fn clone(*self) -> Self {
+        RMatchesIter { inner: RMatchIndicesIter.as(Clone).clone(self.inner) }
+    }
+}
+
+impl Copy for RMatchesIter {}
+
+impl RMatchesIter {
+    pub pure fn new(text: str, pat: str) -> Self {
+        RMatchesIter { inner: RMatchIndicesIter.new(text, pat) }
+    }
+}
+
+impl Iterator for RMatchesIter {
+    assoc Item: Type = str;
+
+    inline fn iterate(self) -> #emit_item<str> void {
+        var it = self;
+        while true {
+            it.as(StepIterator).next() match {
+                s? => emit_item<str>(s)#,
+                null => break,
+            }
+        }
+    }
+}
+
+impl StepIterator for RMatchesIter {
+    fn next(*self) -> ?str {
+        self.inner.as(StepIterator).next() match {
+            (_, s)? => s,
+            null => null,
+        }
+    }
+}
+
+impl FusedIterator for RMatchesIter {}

@@ -6,36 +6,70 @@
 use numeric.{comparison, conversions, literals, math_intrinsics}
 use mem_impl.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice, slice_ops};
 use protocols.capabilities.{effects as capability_effects, errors as capability_errors}
-use protocols.formatting.{debug, display, float, options as formatting_options, radix, writer}
-use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator, native_resources, ops, patterns, resources, traits}
+use protocols.formatting.{debug, display, float, formatter, options as formatting_options, radix, writer}
+use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator as iterator_impl, native_resources, ops, patterns, resources, traits}
 use range;
 use runtime_impl.{atomics as runtime_atomics, continuation as runtime_continuation, control as runtime_control};
+use text_impl.{bytes as text_bytes, iter as text_iter, parse as text_parse, utf8 as text_utf8}
 use types.{equality, hashing, option, ordering, result, tuple}
 
 pub use capability_effects.{HandleCapturingEffect, HandleEffect};
 pub use capability_errors.HandleError;
 pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
-pub use iterator.{
+pub use iterator_impl.{
     ChainIterator,
+    ClonedIterator,
+    CopiedIterator,
+    CycleIterator,
+    DoubleEndedIterator,
+    EmptyIter,
     EnumerateIterator,
+    ExactSizeIterator,
+    Extend,
     FilterIterator,
     FilterMapIterator,
     FlatMapIterator,
     FlattenIterator,
+    FromFnIter,
     FromIterator,
+    FusedIterator,
     InspectIterator,
+    IntersperseIterator,
     IntersperseWithIterator,
     IntoIterator,
     Iterator,
     MapIterator,
     MapWhileIterator,
+    OnceIter,
+    OnceWithIter,
+    PeekableIterator,
+    Product,
+    RepeatIter,
+    RepeatNIter,
+    RepeatWithIter,
+    RevIterator,
     ScanIterator,
     SkipIterator,
     SkipWhileIterator,
+    SliceIter,
     StepByIterator,
+    StepIterator,
+    SuccessorsIter,
+    Sum,
     TakeIterator,
     TakeWhileIterator,
+    ZipIterator,
     emit_item,
+    empty,
+    from_fn,
+    once,
+    once_with,
+    repeat,
+    repeat_n,
+    repeat_with,
+    slice_iter,
+    successors,
+    zip,
 }
 pub use ops.{
     Add,
@@ -62,7 +96,7 @@ pub use ops.{
     TryVariadicCollector,
     VariadicCollector,
 };
-pub use option.OptionalOps;
+pub use option.{OptionalOps, OptionalUnwrap};
 pub use range.{
     Bound,
     Range,
@@ -143,10 +177,11 @@ pub mod deriving {
         pub use ..deriving_impl.ord.by_fields;
     }
 }
-pub use result.ErrorResultOps;
+pub use result.{ErrorResultOps, ErrorResultUnwrap};
 pub use slice.Slice;
 pub use array.{Array, ArrayIter, VariadicArrayBuffer};
-pub use text_impl.bytes.TextBytes;
+pub use text_bytes.TextBytes;
+pub use text_parse.{FromStr, ParseBoolErr, ParseCharErr, ParseFloatErr, ParseIntErr};
 pub use traits.{
     AsMut,
     AsRef,
@@ -171,7 +206,7 @@ pub use traits.{
     TryFrom,
     TryInto,
 };
-pub use tuple.Tuple;
+pub use tuple.{Tuple, TupleElemType, tuple_slice_types};
 
 {- Shared operation identities for the other builtin packages; not a prelude. -}
 pub mod compiler {
@@ -397,9 +432,77 @@ pub mod mem {
     pub use array.{Array, ArrayIter, VariadicArrayBuffer};
 }
 
+pub mod iterator {
+    pub use iterator_impl.{
+        ChainIterator,
+        ClonedIterator,
+        CopiedIterator,
+        CycleIterator,
+        DoubleEndedIterator,
+        EmptyIter,
+        EnumerateIterator,
+        ExactSizeIterator,
+        Extend,
+        FilterIterator,
+        FilterMapIterator,
+        FlatMapIterator,
+        FlattenIterator,
+        FromFnIter,
+        FromIterator,
+        FusedIterator,
+        InspectIterator,
+        IntersperseIterator,
+        IntersperseWithIterator,
+        IntoIterator,
+        Iterator,
+        MapIterator,
+        MapWhileIterator,
+        OnceIter,
+        OnceWithIter,
+        PeekableIterator,
+        Product,
+        RepeatIter,
+        RepeatNIter,
+        RepeatWithIter,
+        RevIterator,
+        ScanIterator,
+        SkipIterator,
+        SkipWhileIterator,
+        SliceIter,
+        StepByIterator,
+        StepIterator,
+        SuccessorsIter,
+        Sum,
+        TakeIterator,
+        TakeWhileIterator,
+        ZipIterator,
+        emit_item,
+        empty,
+        from_fn,
+        once,
+        once_with,
+        repeat,
+        repeat_n,
+        repeat_with,
+        slice_iter,
+        successors,
+        zip,
+    };
+}
+
 pub mod fmt {
-    pub use debug.Debug;
+    pub use debug.{Debug, write_ptr_debug};
     pub use display.Display;
+    pub use formatter.{
+        DebugList,
+        DebugMap,
+        DebugSet,
+        DebugStruct,
+        DebugTuple,
+        FormatAlign,
+        FormatErr,
+        Formatter,
+    };
     pub use formatting_options.FormatOptions;
     pub use writer.ByteWriter;
 
@@ -428,7 +531,51 @@ pub mod fmt {
 }
 
 pub mod text {
-    pub use text_impl.bytes.TextBytes;
+    pub use text_bytes.TextBytes;
+    pub use text_iter.{
+        BytesIter,
+        CharIndicesIter,
+        CharsIter,
+        LinesIter,
+        MatchIndicesIter,
+        MatchesIter,
+        RMatchIndicesIter,
+        RMatchesIter,
+        RSplitIter,
+        RSplitNIter,
+        RSplitTerminatorIter,
+        SplitAsciiWhitespaceIter,
+        SplitInclusiveIter,
+        SplitIter,
+        SplitNIter,
+        SplitTerminatorIter,
+        SplitWhitespaceIter,
+    };
+    pub use text_parse.{
+        FromStr,
+        ParseBoolErr,
+        ParseCharErr,
+        ParseFloatErr,
+        ParseIntErr,
+        parse_bf16,
+        parse_bool,
+        parse_char,
+        parse_f16,
+        parse_f32,
+        parse_f64,
+        parse_i128_radix,
+        parse_u128_radix,
+    };
+    pub use text_utf8.{
+        Utf8Err,
+        decode_utf8_char,
+        decode_utf8_char_back,
+        from_utf8,
+        from_utf8_unchecked,
+        is_ascii_whitespace_byte,
+        is_unicode_whitespace,
+        validate_utf8,
+    };
 }
 
 pub mod math {
@@ -526,7 +673,18 @@ pub mod prelude {
 pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
     pub use debug.Debug;
     pub use display.Display;
-    pub use iterator.{FromIterator, IntoIterator, Iterator}
+    pub use iterator_impl.{
+        DoubleEndedIterator,
+        ExactSizeIterator,
+        Extend,
+        FromIterator,
+        FusedIterator,
+        IntoIterator,
+        Iterator,
+        Product,
+        StepIterator,
+        Sum,
+    }
     pub use ops.{
         Add,
         AddAssign,
@@ -552,7 +710,7 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         TryVariadicCollector,
         VariadicCollector,
     };
-    pub use option.OptionalOps;
+    pub use option.{OptionalOps, OptionalUnwrap};
     pub use range.{
         Bound,
         Range,
@@ -609,10 +767,11 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         void,
     };
     pub use protocols.staging.{Splice, splice_auto};
-    pub use result.ErrorResultOps;
+    pub use result.{ErrorResultOps, ErrorResultUnwrap};
     pub use slice.Slice;
     pub use array.Array;
-    pub use text_impl.bytes.TextBytes;
+    pub use text_bytes.TextBytes;
+    pub use text_parse.{FromStr, ParseBoolErr, ParseCharErr, ParseFloatErr, ParseIntErr};
     pub use traits.{
         AsMut,
         AsRef,
@@ -637,5 +796,5 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         TryFrom,
         TryInto,
     };
-    pub use tuple.Tuple;
+    pub use tuple.{Tuple, TupleElemType, tuple_slice_types};
 }

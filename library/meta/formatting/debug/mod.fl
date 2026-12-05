@@ -3,9 +3,14 @@ use bindings;
 use builtin.{
     Integer,
     Symbol,
+    Tuple,
     Type,
+    bf16,
     bool,
     char,
+    f16,
+    f32,
+    f64,
     i128,
     i16,
     i32,
@@ -23,6 +28,12 @@ use builtin.{
 }
 use data.text.{ComptimeTextBytes, str_from_char};
 use formatting.display.ComptimeDisplay;
+use formatting.float.{
+    format_bf16_comptime,
+    format_f16_comptime,
+    format_f32_comptime,
+    format_f64_comptime,
+}
 use numeric.bindings as num_bindings;
 
 {-
@@ -219,5 +230,35 @@ where
             value! => value.as(ComptimeDebug).fmt().as(ComptimeTextBytes).concat("!"),
             error err => "error ".as(ComptimeTextBytes).concat(err.as(ComptimeDebug).fmt()),
         }
+    }
+}
+
+comptime impl ComptimeDebug for f16 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        format_f16_comptime(self, true)
+    }
+}
+
+comptime impl ComptimeDebug for bf16 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        format_bf16_comptime(self, true)
+    }
+}
+
+comptime impl ComptimeDebug for f32 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        format_f32_comptime(self, true)
+    }
+}
+
+comptime impl ComptimeDebug for f64 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        format_f64_comptime(self, true)
+    }
+}
+
+comptime impl ComptimeDebug for Tuple<> {
+    comptime fn fmt(self, .format: str = "") -> str {
+        "()"
     }
 }

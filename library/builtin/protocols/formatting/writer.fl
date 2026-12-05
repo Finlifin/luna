@@ -1,6 +1,6 @@
 use bindings.{str_byte, str_byte_length}
 use mem_impl.raw.{checked_add_usize, raw_read}
-use primitives.{str, u64, u8, usize, void}
+use primitives.{char, str, u32, u64, u8, usize, void}
 
 {-
     A synchronous byte sink. Success accepts the requested bytes in order.
@@ -54,6 +54,34 @@ pub trait ByteWriter {
             }
             self.write_byte(byte)!;
             index = index + 1;
+        }
+    }
+
+    fn write_char(*self, ch: char) -> !Err void {
+        let code = ch'bitvec.as(u32);
+        if code <= 127 {
+            self.write_byte(code'bitvec[0..8].as(u8))
+        } else if code <= 2047 {
+            let first = (code / 64) + 192;
+            let second = (code % 64) + 128;
+            self.write_byte(first'bitvec[0..8].as(u8))!;
+            self.write_byte(second'bitvec[0..8].as(u8))
+        } else if code <= 65535 {
+            let first = (code / 4096) + 224;
+            let second = (code / 64 % 64) + 128;
+            let third = (code % 64) + 128;
+            self.write_byte(first'bitvec[0..8].as(u8))!;
+            self.write_byte(second'bitvec[0..8].as(u8))!;
+            self.write_byte(third'bitvec[0..8].as(u8))
+        } else {
+            let first = (code / 262144) + 240;
+            let second = (code / 4096 % 64) + 128;
+            let third = (code / 64 % 64) + 128;
+            let fourth = (code % 64) + 128;
+            self.write_byte(first'bitvec[0..8].as(u8))!;
+            self.write_byte(second'bitvec[0..8].as(u8))!;
+            self.write_byte(third'bitvec[0..8].as(u8))!;
+            self.write_byte(fourth'bitvec[0..8].as(u8))
         }
     }
 }

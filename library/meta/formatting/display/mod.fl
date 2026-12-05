@@ -1,13 +1,43 @@
 use bindings;
-use builtin.{Integer, Symbol, Type, bool, char, isize, str, u8, u16, u32, u64, u128, usize}
+use builtin.{
+    Integer,
+    Symbol,
+    Type,
+    bf16,
+    bool,
+    char,
+    f16,
+    f32,
+    f64,
+    i128,
+    i16,
+    i32,
+    i64,
+    i8,
+    isize,
+    str,
+    u128,
+    u16,
+    u32,
+    u64,
+    u8,
+    usize,
+}
 use builtin.fmt.options.{
     FormatOptions,
     parse_comptime_int_options,
+    parse_float_options,
     parse_int_options,
     parse_plain_options,
     parse_text_options,
 }
 use data.text.{ComptimeTextBytes, str_from_char};
+use formatting.float.{
+    format_bf16_formatted_comptime,
+    format_f16_formatted_comptime,
+    format_f32_formatted_comptime,
+    format_f64_formatted_comptime,
+}
 use formatting.helpers.{
     format_integer_comptime,
     format_signed_comptime,
@@ -188,5 +218,33 @@ comptime impl ComptimeDisplay for Symbol {
     comptime fn fmt(self, .format: str = "") -> str {
         let opts: FormatOptions = parse_plain_options(format);
         pad_comptime_str("", self'tag_name, opts, false, false)
+    }
+}
+
+comptime impl ComptimeDisplay for f16 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        let opts: FormatOptions = parse_float_options(format);
+        format_f16_formatted_comptime(self, opts)
+    }
+}
+
+comptime impl ComptimeDisplay for bf16 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        let opts: FormatOptions = parse_float_options(format);
+        format_bf16_formatted_comptime(self, opts)
+    }
+}
+
+comptime impl ComptimeDisplay for f32 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        let opts: FormatOptions = parse_float_options(format);
+        format_f32_formatted_comptime(self, opts)
+    }
+}
+
+comptime impl ComptimeDisplay for f64 {
+    comptime fn fmt(self, .format: str = "") -> str {
+        let opts: FormatOptions = parse_float_options(format);
+        format_f64_formatted_comptime(self, opts)
     }
 }
