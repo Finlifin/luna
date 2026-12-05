@@ -210,58 +210,11 @@ impl<'a> ModuleBuilder<'a> {
             }
         }
 
-        // Incrementally track pending explicit import counts per `(owner, name)`
-        // and reverse `source_scope -> glob consumer scopes` edges so each
-        // resolved import only rebuilds the affected scopes rather than scanning
-        // and clearing the entire scope tree on every single `use` directive.
-        let mut pending_explicit: FxHashMap<(ScopeId, Symbol), usize> = FxHashMap::default();
-        for directive in &self.unresolved_imports {
-            if directive.resolved {
-                continue;
-            }
-            match &directive.kind {
-                ImportKind::Single { name, .. } => {
-                    *pending_explicit
-                        .entry((directive.owner_scope, *name))
-                        .or_insert(0) += 1;
-                }
-                ImportKind::Alias { alias, .. } => {
-                    *pending_explicit
-                        .entry((directive.owner_scope, *alias))
-                        .or_insert(0) += 1;
-                }
-                ImportKind::Multi { names, .. } => {
-                    for &name in names {
-                        *pending_explicit
-                            .entry((directive.owner_scope, name))
-                            .or_insert(0) += 1;
-                    }
-                }
-                ImportKind::Glob { .. } => {}
-            }
-        }
-        let decrement_pending = |pending: &mut FxHashMap<(ScopeId, Symbol), usize>,
-                                 directive: &ImportDirective| {
-            let mut dec = |owner: ScopeId, name: Symbol| {
-                if let Some(count) = pending.get_mut(&(owner, name)) {
-                    if *count <= 1 {
-                        pending.remove(&(owner, name));
-                    } else {
-                        *count -= 1;
-                    }
-                }
-            };
-            match &directive.kind {
-                ImportKind::Single { name, .. } => dec(directive.owner_scope, *name),
-                ImportKind::Alias { alias, .. } => dec(directive.owner_scope, *alias),
-                ImportKind::Multi { names, .. } => {
-                    for &name in names {
-                        dec(directive.owner_scope, name);
-                    }
-                }
-                ImportKind::Glob { .. } => {}
-            }
-        };
+        // Incrementally track pending explicit and glob import indices per scope
+        // plus reverse `source_scope -> glob consumer scopes` edges so import
+        // probing and dirty-glob refreshes stay O(1) per lookup instead of
+        // scanning every unresolved directive.
+        let mut pending_imports = PendingImportIndex::new(&self.unresolved_imports);
 
         let mut glob_consumers_of: FxHashMap<ScopeId, Vec<ScopeId>> = FxHashMap::default();
         let mut dirty_glob_scopes: FxHashSet<ScopeId> = FxHashSet::default();
@@ -284,7 +237,7 @@ impl<'a> ModuleBuilder<'a> {
 
         while remaining_count > 0 && iteration < max_iterations {
             if !dirty_glob_scopes.is_empty() {
-                self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_explicit);
+                self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_imports);
             }
             let mut progress = false;
 
@@ -298,13 +251,13 @@ impl<'a> ModuleBuilder<'a> {
                 {
                     // Explicit imports must observe newly installed glob sources
                     // before deciding that they can fall back to an outer scope.
-                    self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_explicit);
+                    self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_imports);
                 }
 
-                match self.try_resolve_import(i) {
+                match self.try_resolve_import(i, &pending_imports) {
                     Ok(resolved) => {
                         self.unresolved_imports[i].resolved = true;
-                        decrement_pending(&mut pending_explicit, &self.unresolved_imports[i]);
+                        pending_imports.remove(i, &self.unresolved_imports[i]);
                         let owner_scope = self.unresolved_imports[i].owner_scope;
                         let is_reexport = self.unresolved_imports[i].is_reexport;
 
@@ -350,13 +303,13 @@ impl<'a> ModuleBuilder<'a> {
                         progress = true;
                         remaining_count -= 1;
                     }
-                    Err(ResolveError::UnresolvedImportSegment { .. }) => {
+                    Err(ImportAttemptError::Pending) => {
                         // Might succeed in a later iteration once more scopes are populated.
                     }
-                    Err(e) => {
+                    Err(ImportAttemptError::Fatal(e)) => {
                         self.errors.push(e);
                         self.unresolved_imports[i].resolved = true;
-                        decrement_pending(&mut pending_explicit, &self.unresolved_imports[i]);
+                        pending_imports.remove(i, &self.unresolved_imports[i]);
                         let owner_scope = self.unresolved_imports[i].owner_scope;
                         if let Some(consumers) = glob_consumers_of.get(&owner_scope) {
                             dirty_glob_scopes.extend(consumers.iter().copied());
@@ -395,28 +348,15 @@ impl<'a> ModuleBuilder<'a> {
         }
 
         if !dirty_glob_scopes.is_empty() {
-            self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_explicit);
+            self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_imports);
         }
         Ok(())
-    }
-
-    fn pending_explicit(&self, owner: ScopeId, name: Symbol) -> bool {
-        self.unresolved_imports.iter().any(|directive| {
-            !directive.resolved
-                && directive.owner_scope == owner
-                && match &directive.kind {
-                    ImportKind::Single { name: imported, .. } => *imported == name,
-                    ImportKind::Alias { alias, .. } => *alias == name,
-                    ImportKind::Multi { names, .. } => names.contains(&name),
-                    ImportKind::Glob { .. } => false,
-                }
-        })
     }
 
     fn rebuild_dirty_globs(
         &mut self,
         dirty_scopes: &mut FxHashSet<ScopeId>,
-        pending_explicit: &FxHashMap<(ScopeId, Symbol), usize>,
+        pending_imports: &PendingImportIndex,
     ) {
         if dirty_scopes.is_empty() {
             return;
@@ -442,7 +382,7 @@ impl<'a> ModuleBuilder<'a> {
                     continue;
                 };
                 for (&name, binding) in source_scope.items.declarations() {
-                    if pending_explicit.contains_key(&(source, name))
+                    if pending_imports.has_explicit(source, name)
                         || scope.items.get_local(name).is_some()
                     {
                         continue;
@@ -575,7 +515,11 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     /// Try to resolve a single import directive.
-    fn try_resolve_import(&self, import_idx: usize) -> ResolveResult<ResolvedImport> {
+    fn try_resolve_import(
+        &self,
+        import_idx: usize,
+        pending: &PendingImportIndex,
+    ) -> Result<ResolvedImport, ImportAttemptError> {
         let directive = &self.unresolved_imports[import_idx];
         let starting_scope = directive.owner_scope;
 
@@ -585,13 +529,14 @@ impl<'a> ModuleBuilder<'a> {
         if directive.anchor == PathAnchor::Local && directive.path_segments.is_empty() {
             match &directive.kind {
                 ImportKind::Single { name, .. } => {
-                    let source = self.lexical_import_source(import_idx, *name)?;
+                    let source = self.lexical_import_source(import_idx, *name, pending)?;
                     return Ok(ResolvedImport::Single(source, *name));
                 }
                 ImportKind::Alias {
                     original, alias, ..
                 } => {
-                    let source_scope = self.lexical_import_source(import_idx, *original)?;
+                    let source_scope =
+                        self.lexical_import_source(import_idx, *original, pending)?;
                     return Ok(ResolvedImport::Alias {
                         source_scope,
                         original: *original,
@@ -609,24 +554,25 @@ impl<'a> ModuleBuilder<'a> {
             directive.origin_scope.unwrap_or(starting_scope),
             starting_scope,
             directive.span,
+            pending,
         )?;
 
         match &directive.kind {
             ImportKind::Single { name, .. } => {
-                self.verify_name_in_scope(*name, target_scope, directive.span)?;
+                self.verify_name_in_scope(*name, target_scope, pending)?;
                 Ok(ResolvedImport::Single(target_scope, *name))
             }
             ImportKind::Glob { .. } => Ok(ResolvedImport::Glob(target_scope)),
             ImportKind::Multi { names, .. } => {
                 for name in names {
-                    self.verify_name_in_scope(*name, target_scope, directive.span)?;
+                    self.verify_name_in_scope(*name, target_scope, pending)?;
                 }
                 Ok(ResolvedImport::Multi(target_scope, names.clone()))
             }
             ImportKind::Alias {
                 original, alias, ..
             } => {
-                self.verify_name_in_scope(*original, target_scope, directive.span)?;
+                self.verify_name_in_scope(*original, target_scope, pending)?;
                 Ok(ResolvedImport::Alias {
                     source_scope: target_scope,
                     original: *original,
@@ -640,7 +586,13 @@ impl<'a> ModuleBuilder<'a> {
     /// still has an unresolved import that could supply `name`. Because public
     /// glob re-exports are banned, glob sources only contribute their own
     /// direct declarations and explicit imports (single hop, no glob chaining).
-    fn import_sources_pending(&self, import_idx: usize, name: Symbol, start: ScopeId) -> bool {
+    fn import_sources_pending(
+        &self,
+        import_idx: usize,
+        name: Symbol,
+        start: ScopeId,
+        pending: &PendingImportIndex,
+    ) -> bool {
         let directive = &self.unresolved_imports[import_idx];
         let Some(start_scope) = self.scope_tree.get(start) else {
             return false;
@@ -649,11 +601,15 @@ impl<'a> ModuleBuilder<'a> {
             return false;
         }
         let has_pending_in = |scope_id: ScopeId, allow_glob: bool| {
-            self.unresolved_imports
+            let explicit_match = pending
+                .explicit_indices(scope_id, name)
                 .iter()
-                .enumerate()
-                .any(|(index, other)| {
-                    if other.resolved || other.owner_scope != scope_id || index == import_idx {
+                .any(|&index| {
+                    if index == import_idx {
+                        return false;
+                    }
+                    let other = &self.unresolved_imports[index];
+                    if other.resolved {
                         return false;
                     }
                     let identical_source = other.owner_scope == directive.owner_scope
@@ -667,13 +623,15 @@ impl<'a> ModuleBuilder<'a> {
                             _ => false,
                         };
                     !identical_source
-                        && match &other.kind {
-                            ImportKind::Single { name: n, .. } => *n == name,
-                            ImportKind::Alias { alias, .. } => *alias == name,
-                            ImportKind::Multi { names, .. } => names.contains(&name),
-                            ImportKind::Glob { .. } => allow_glob,
-                        }
-                })
+                });
+            if explicit_match {
+                return true;
+            }
+            allow_glob
+                && pending
+                    .glob_indices(scope_id)
+                    .iter()
+                    .any(|&index| index != import_idx && !self.unresolved_imports[index].resolved)
         };
         if has_pending_in(start, true) {
             return true;
@@ -685,19 +643,14 @@ impl<'a> ModuleBuilder<'a> {
             .any(|&(source, _)| has_pending_in(source, false))
     }
 
-    fn lexical_import_source(&self, import_idx: usize, name: Symbol) -> ResolveResult<ScopeId> {
+    fn lexical_import_source(
+        &self,
+        import_idx: usize,
+        name: Symbol,
+        pending: &PendingImportIndex,
+    ) -> Result<ScopeId, ImportAttemptError> {
         let directive = &self.unresolved_imports[import_idx];
         let origin = directive.origin_scope.unwrap_or(directive.owner_scope);
-        let missing = || ResolveError::UnresolvedImportSegment {
-            segment: name.to_string(),
-            span: directive.span,
-            suggestion: self.suggest_import_segment(
-                name.as_str(),
-                origin,
-                directive.owner_scope,
-                true,
-            ),
-        };
         let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
         for scope in self.scope_tree.ancestors(origin) {
             if scope.items.get_local(name).is_some() {
@@ -709,16 +662,16 @@ impl<'a> ModuleBuilder<'a> {
                 self.record_negative_export_deps(&missed_globs, name);
                 return Ok(scope.id);
             }
-            if self.import_sources_pending(import_idx, name, scope.id) {
-                return Err(missing());
+            if self.import_sources_pending(import_idx, name, scope.id, pending) {
+                return Err(ImportAttemptError::Pending);
             }
             if scope.items.ambiguous_glob(name) {
                 let candidates = self.ambiguous_glob_candidates(scope.id, name);
-                return Err(ResolveError::AmbiguousImport {
+                return Err(ImportAttemptError::Fatal(ResolveError::AmbiguousImport {
                     name: name.to_string(),
                     candidates,
                     span: directive.span,
-                });
+                }));
             }
             if scope.items.unique_glob(name).is_some() {
                 self.record_negative_export_deps(&missed_globs, name);
@@ -730,7 +683,7 @@ impl<'a> ModuleBuilder<'a> {
                 }
             }
         }
-        Err(missing())
+        Err(ImportAttemptError::Pending)
     }
 
     fn source_exports_name(&self, source: ScopeId, name: Symbol, requester: ScopeId) -> bool {
@@ -753,6 +706,7 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     /// Walk a path anchor + name segments to find the target scope.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_path_segments(
         &self,
         import_idx: usize,
@@ -761,7 +715,8 @@ impl<'a> ModuleBuilder<'a> {
         scope_id: ScopeId,
         starting_requester: ScopeId,
         span: rustc_span::Span,
-    ) -> ResolveResult<ScopeId> {
+        pending: &PendingImportIndex,
+    ) -> Result<ScopeId, ImportAttemptError> {
         // Apply anchor first.
         let mut scope_id = match anchor {
             PathAnchor::Local => scope_id,
@@ -772,11 +727,7 @@ impl<'a> ModuleBuilder<'a> {
                         .scope_tree
                         .get(sid)
                         .and_then(|s| s.parent)
-                        .ok_or_else(|| ResolveError::UnresolvedImportSegment {
-                            segment: ".".to_string(),
-                            span,
-                            suggestion: None,
-                        })?;
+                        .ok_or(ImportAttemptError::Pending)?;
                 }
                 sid
             }
@@ -785,9 +736,11 @@ impl<'a> ModuleBuilder<'a> {
                 .ancestors(scope_id)
                 .find(|scope| scope.kind == ScopeKind::Package)
                 .map(|scope| scope.id)
-                .ok_or_else(|| ResolveError::ModuleNotFound {
-                    message: "current package root is unavailable".into(),
-                    span,
+                .ok_or_else(|| {
+                    ImportAttemptError::Fatal(ResolveError::ModuleNotFound {
+                        message: "current package root is unavailable".into(),
+                        span,
+                    })
                 })?,
         };
 
@@ -805,11 +758,11 @@ impl<'a> ModuleBuilder<'a> {
                     for scope in self.scope_tree.ancestors(scope_id) {
                         if scope.items.ambiguous_glob(*name) {
                             let candidates = self.ambiguous_glob_candidates(scope.id, *name);
-                            return Err(ResolveError::AmbiguousImport {
+                            return Err(ImportAttemptError::Fatal(ResolveError::AmbiguousImport {
                                 name: name.to_string(),
                                 candidates,
                                 span,
-                            });
+                            }));
                         }
                         if let Some(binding) = self.lookup_in_scope(*name, scope.id) {
                             selected = Some(binding);
@@ -818,25 +771,16 @@ impl<'a> ModuleBuilder<'a> {
                     }
                     selected
                 } else {
-                    let source = self.lexical_import_source(import_idx, *name)?;
+                    let source = self.lexical_import_source(import_idx, *name, pending)?;
                     self.lookup_in_scope(*name, source)
                 }
             } else {
                 self.lookup_in_scope(*name, scope_id)
             })
-            .ok_or_else(|| ResolveError::UnresolvedImportSegment {
-                segment: name.to_string(),
-                span,
-                suggestion: self.suggest_import_segment(
-                    name.as_str(),
-                    scope_id,
-                    starting_requester,
-                    walk_ancestors,
-                ),
-            })?;
+            .ok_or(ImportAttemptError::Pending)?;
 
             if !binding.accessible(&self.scope_tree, starting_requester) {
-                return Err(ResolveError::Inaccessible {
+                return Err(ImportAttemptError::Fatal(ResolveError::Inaccessible {
                     message: format!(
                         "module path entry `{name}` is not accessible from this scope"
                     ),
@@ -845,18 +789,14 @@ impl<'a> ModuleBuilder<'a> {
                         "consider marking the module or item `pub` if it should be accessible here"
                             .into(),
                     ),
-                });
+                }));
             }
             match binding.kind {
                 BindingKind::Definition(def_id, _) => {
                     // Follow the DefId to its owning scope.
-                    scope_id = self.find_scope_for_def(def_id).ok_or_else(|| {
-                        ResolveError::UnresolvedImportSegment {
-                            segment: name.as_str().to_owned(),
-                            span,
-                            suggestion: None,
-                        }
-                    })?;
+                    scope_id = self
+                        .find_scope_for_def(def_id)
+                        .ok_or(ImportAttemptError::Pending)?;
                 }
                 _ => {}
             }
@@ -948,17 +888,12 @@ impl<'a> ModuleBuilder<'a> {
         &self,
         name: Symbol,
         scope_id: ScopeId,
-        span: rustc_span::Span,
-    ) -> ResolveResult<()> {
-        if !self.pending_explicit(scope_id, name) && self.lookup_in_scope(name, scope_id).is_some()
-        {
+        pending: &PendingImportIndex,
+    ) -> Result<(), ImportAttemptError> {
+        if !pending.has_explicit(scope_id, name) && self.lookup_in_scope(name, scope_id).is_some() {
             return Ok(());
         }
-        Err(ResolveError::UnresolvedImportSegment {
-            segment: name.to_string(),
-            span,
-            suggestion: self.suggest_import_segment(name.as_str(), scope_id, scope_id, false),
-        })
+        Err(ImportAttemptError::Pending)
     }
 
     /// Find the ScopeId that a DefId owns.
@@ -968,6 +903,99 @@ impl<'a> ModuleBuilder<'a> {
                 .get(*id)
                 .is_some_and(|scope| scope.is_module() || scope.kind == ScopeKind::AdtBody)
         })
+    }
+}
+
+enum ImportAttemptError {
+    Pending,
+    Fatal(ResolveError),
+}
+
+struct PendingImportIndex {
+    explicit: FxHashMap<(ScopeId, Symbol), Vec<usize>>,
+    globs: FxHashMap<ScopeId, Vec<usize>>,
+}
+
+impl PendingImportIndex {
+    fn new(imports: &[ImportDirective]) -> Self {
+        let mut explicit: FxHashMap<(ScopeId, Symbol), Vec<usize>> = FxHashMap::default();
+        let mut globs: FxHashMap<ScopeId, Vec<usize>> = FxHashMap::default();
+        for (idx, directive) in imports.iter().enumerate() {
+            if directive.resolved {
+                continue;
+            }
+            match &directive.kind {
+                ImportKind::Single { name, .. } => {
+                    explicit
+                        .entry((directive.owner_scope, *name))
+                        .or_default()
+                        .push(idx);
+                }
+                ImportKind::Alias { alias, .. } => {
+                    explicit
+                        .entry((directive.owner_scope, *alias))
+                        .or_default()
+                        .push(idx);
+                }
+                ImportKind::Multi { names, .. } => {
+                    for &name in names {
+                        explicit
+                            .entry((directive.owner_scope, name))
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                ImportKind::Glob { .. } => {
+                    globs.entry(directive.owner_scope).or_default().push(idx);
+                }
+            }
+        }
+        Self { explicit, globs }
+    }
+
+    fn remove(&mut self, idx: usize, directive: &ImportDirective) {
+        let remove_explicit =
+            |map: &mut FxHashMap<(ScopeId, Symbol), Vec<usize>>, owner: ScopeId, name: Symbol| {
+                if let Some(indices) = map.get_mut(&(owner, name)) {
+                    indices.retain(|&i| i != idx);
+                    if indices.is_empty() {
+                        map.remove(&(owner, name));
+                    }
+                }
+            };
+        match &directive.kind {
+            ImportKind::Single { name, .. } => {
+                remove_explicit(&mut self.explicit, directive.owner_scope, *name);
+            }
+            ImportKind::Alias { alias, .. } => {
+                remove_explicit(&mut self.explicit, directive.owner_scope, *alias);
+            }
+            ImportKind::Multi { names, .. } => {
+                for &name in names {
+                    remove_explicit(&mut self.explicit, directive.owner_scope, name);
+                }
+            }
+            ImportKind::Glob { .. } => {
+                if let Some(indices) = self.globs.get_mut(&directive.owner_scope) {
+                    indices.retain(|&i| i != idx);
+                    if indices.is_empty() {
+                        self.globs.remove(&directive.owner_scope);
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_explicit(&self, scope: ScopeId, name: Symbol) -> bool {
+        self.explicit.contains_key(&(scope, name))
+    }
+
+    fn explicit_indices(&self, scope: ScopeId, name: Symbol) -> &[usize] {
+        self.explicit.get(&(scope, name)).map_or(&[], Vec::as_slice)
+    }
+
+    fn glob_indices(&self, scope: ScopeId) -> &[usize] {
+        self.globs.get(&scope).map_or(&[], Vec::as_slice)
     }
 }
 

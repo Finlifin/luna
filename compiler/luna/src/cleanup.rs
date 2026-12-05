@@ -545,8 +545,10 @@ pub fn prepare_source(
     budget: Budget,
 ) -> Result<Executable, String> {
     let mut scratch_package = None;
+    let source = DeclarationSource::Borrowed(package);
+    let mut instantiation = elaboration::materialization::InstantiationSession::new(source);
     prepare_source_impl(
-        DeclarationSource::Borrowed(package),
+        source,
         world,
         items,
         entry,
@@ -554,6 +556,7 @@ pub fn prepare_source(
         budget,
         false,
         &mut scratch_package,
+        &mut instantiation,
     )
 }
 
@@ -567,18 +570,29 @@ pub(crate) fn prepare_checked_source(
     budget: Budget,
 ) -> Result<Executable, String> {
     let mut scratch_package = None;
-    prepare_checked_source_with_scratch(protocols, entry, fuel, budget, &mut scratch_package)
+    let mut instantiation =
+        elaboration::materialization::InstantiationSession::new(protocols.source());
+    prepare_checked_source_with_scratch(
+        protocols,
+        entry,
+        fuel,
+        budget,
+        &mut scratch_package,
+        &mut instantiation,
+    )
 }
 
 /// Variant of [`prepare_checked_source`] that reuses a single cloned `Package`
-/// scratch overlay across multiple roots from the same immutable base package,
-/// avoiding repeated full-package clones when checking many primary functions.
-pub(crate) fn prepare_checked_source_with_scratch(
-    protocols: &crate::resources::ProtocolContext,
+/// scratch overlay and a single `InstantiationSession` across multiple roots
+/// from the same immutable base package, avoiding repeated full-package clones
+/// and redundant reachable-phase verification when checking many primary functions.
+pub(crate) fn prepare_checked_source_with_scratch<'a>(
+    protocols: &'a crate::resources::ProtocolContext,
     entry: iir::InstanceKey,
     fuel: &mut usize,
     budget: Budget,
     scratch_package: &mut Option<Package>,
+    instantiation: &mut elaboration::materialization::InstantiationSession<'a>,
 ) -> Result<Executable, String> {
     prepare_source_impl(
         protocols.source(),
@@ -589,12 +603,13 @@ pub(crate) fn prepare_checked_source_with_scratch(
         budget,
         true,
         scratch_package,
+        instantiation,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_source_impl(
-    source: DeclarationSource<'_>,
+fn prepare_source_impl<'a>(
+    source: DeclarationSource<'a>,
     world: &World<'_>,
     items: &intrinsic::LangItems,
     entry: iir::InstanceKey,
@@ -602,6 +617,7 @@ fn prepare_source_impl(
     budget: Budget,
     validate_contracts: bool,
     owned_layouts: &mut Option<Package>,
+    instantiation: &mut elaboration::materialization::InstantiationSession<'a>,
 ) -> Result<Executable, String> {
     let package = source.package();
     if let Some(scratch) = owned_layouts.as_mut() {
@@ -620,7 +636,6 @@ fn prepare_source_impl(
     let mut generated_layouts = std::collections::BTreeSet::new();
     let mut cleanup_accesses: Vec<(iir::InstanceKey, Vec<nir::program::RuntimeCleanupAccess>)> =
         vec![];
-    let mut instantiation = elaboration::materialization::InstantiationSession::new(source);
     // Graph construction and resource planning are distinct bounded stages.
     // Rebuilding for new destructor roots consumes the same graph allowance;
     // it must not receive a fresh budget on each pass through the loop.
@@ -665,7 +680,7 @@ fn prepare_source_impl(
         );
         if graph_changed {
             let graph = elaboration::materialization::extend_with_types_in_session(
-                &mut instantiation,
+                instantiation,
                 &roots,
                 &source_types,
                 Default::default(),

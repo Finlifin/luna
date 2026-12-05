@@ -58,10 +58,10 @@ impl Sha256 {
         }
 
         while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+            let (block, rest) = data.split_at(64);
+            let block: &[u8; 64] = block.try_into().expect("64-byte slice");
+            self.compress(block);
+            data = rest;
         }
 
         if !data.is_empty() {
@@ -118,56 +118,173 @@ impl Sha256 {
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+        {
+            // SAFETY: CPU feature flags `sha`, `ssse3`, and `sse4.1` were just verified.
+            unsafe {
+                compress_shani(&mut self.state, block);
+            }
+            return;
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+        compress_scalar(&mut self.state, block);
+    }
+}
+
+fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn compress_shani(state: &mut [u32; 8], block: &[u8; 64]) {
+    use core::arch::x86_64::*;
+
+    unsafe {
+        let shuf_mask = _mm_set_epi64x(
+            0x0c0d_0e0f_0809_0a0b_u64 as i64,
+            0x0405_0607_0001_0203_u64 as i64,
+        );
+        let tmp = _mm_loadu_si128(state.as_ptr() as *const __m128i);
+        let mut state1 = _mm_loadu_si128(state.as_ptr().add(4) as *const __m128i);
+
+        let tmp = _mm_shuffle_epi32(tmp, 0xB1);
+        state1 = _mm_shuffle_epi32(state1, 0x1B);
+        let mut state0 = _mm_alignr_epi8(tmp, state1, 8);
+        state1 = _mm_blend_epi16(state1, tmp, 0xF0);
+
+        let abef_save = state0;
+        let cdgh_save = state1;
+
+        let mut msg0 =
+            _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr() as *const __m128i), shuf_mask);
+        let mut msg1 = _mm_shuffle_epi8(
+            _mm_loadu_si128(block.as_ptr().add(16) as *const __m128i),
+            shuf_mask,
+        );
+        let mut msg2 = _mm_shuffle_epi8(
+            _mm_loadu_si128(block.as_ptr().add(32) as *const __m128i),
+            shuf_mask,
+        );
+        let mut msg3 = _mm_shuffle_epi8(
+            _mm_loadu_si128(block.as_ptr().add(48) as *const __m128i),
+            shuf_mask,
+        );
+
+        macro_rules! rounds4 {
+            ($msg:expr, $k0:expr, $k1:expr, $k2:expr, $k3:expr) => {{
+                let msg = _mm_add_epi32(
+                    $msg,
+                    _mm_set_epi32($k3 as i32, $k2 as i32, $k1 as i32, $k0 as i32),
+                );
+                state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+                let msg = _mm_shuffle_epi32(msg, 0x0E);
+                state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            }};
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+        macro_rules! schedule {
+            ($m0:ident, $m1:ident, $m2:ident, $m3:ident) => {{
+                $m0 = _mm_sha256msg1_epu32($m0, $m1);
+                let t = _mm_alignr_epi8($m3, $m2, 4);
+                $m0 = _mm_add_epi32($m0, t);
+                $m0 = _mm_sha256msg2_epu32($m0, $m3);
+            }};
         }
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        rounds4!(msg0, K[0], K[1], K[2], K[3]);
+        schedule!(msg0, msg1, msg2, msg3);
+        rounds4!(msg1, K[4], K[5], K[6], K[7]);
+        schedule!(msg1, msg2, msg3, msg0);
+        rounds4!(msg2, K[8], K[9], K[10], K[11]);
+        schedule!(msg2, msg3, msg0, msg1);
+        rounds4!(msg3, K[12], K[13], K[14], K[15]);
+        schedule!(msg3, msg0, msg1, msg2);
+
+        rounds4!(msg0, K[16], K[17], K[18], K[19]);
+        schedule!(msg0, msg1, msg2, msg3);
+        rounds4!(msg1, K[20], K[21], K[22], K[23]);
+        schedule!(msg1, msg2, msg3, msg0);
+        rounds4!(msg2, K[24], K[25], K[26], K[27]);
+        schedule!(msg2, msg3, msg0, msg1);
+        rounds4!(msg3, K[28], K[29], K[30], K[31]);
+        schedule!(msg3, msg0, msg1, msg2);
+
+        rounds4!(msg0, K[32], K[33], K[34], K[35]);
+        schedule!(msg0, msg1, msg2, msg3);
+        rounds4!(msg1, K[36], K[37], K[38], K[39]);
+        schedule!(msg1, msg2, msg3, msg0);
+        rounds4!(msg2, K[40], K[41], K[42], K[43]);
+        schedule!(msg2, msg3, msg0, msg1);
+        rounds4!(msg3, K[44], K[45], K[46], K[47]);
+        schedule!(msg3, msg0, msg1, msg2);
+
+        rounds4!(msg0, K[48], K[49], K[50], K[51]);
+        rounds4!(msg1, K[52], K[53], K[54], K[55]);
+        rounds4!(msg2, K[56], K[57], K[58], K[59]);
+        rounds4!(msg3, K[60], K[61], K[62], K[63]);
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+
+        let tmp = _mm_shuffle_epi32(state0, 0x1B);
+        state1 = _mm_shuffle_epi32(state1, 0xB1);
+        state0 = _mm_blend_epi16(tmp, state1, 0xF0);
+        state1 = _mm_alignr_epi8(state1, tmp, 8);
+
+        _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, state0);
+        _mm_storeu_si128(state.as_mut_ptr().add(4) as *mut __m128i, state1);
     }
 }
 
@@ -202,5 +319,32 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn scalar_and_hardware_compress_agree() {
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 1000] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8)
+                .collect();
+            let got = Sha256::digest(&data);
+            // Reference scalar computation.
+            let mut state = INITIAL_STATE;
+            let mut padded = data.clone();
+            let bits = (data.len() as u64) * 8;
+            padded.push(0x80);
+            while padded.len() % 64 != 56 {
+                padded.push(0);
+            }
+            padded.extend_from_slice(&bits.to_be_bytes());
+            for chunk in padded.chunks_exact(64) {
+                compress_scalar(&mut state, chunk.try_into().unwrap());
+            }
+            let mut expected = [0u8; 32];
+            for (i, w) in state.iter().enumerate() {
+                expected[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+            }
+            assert_eq!(got, expected, "mismatch at len {len}");
+        }
     }
 }

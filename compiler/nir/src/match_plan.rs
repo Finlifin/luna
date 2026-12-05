@@ -4,6 +4,7 @@ use crate::program::{LocalId, SourceRange};
 use crate::{DeclarationId, Term};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Unique key identifying a compiled `match` site within an optional owner function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,7 +162,7 @@ impl fmt::Display for MatchPlan {
 /// Package-level table of compiled pattern decision DAGs indexed by `(function, source)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MatchPlans {
-    pub plans: BTreeMap<MatchPlanKey, MatchPlan>,
+    pub plans: Arc<BTreeMap<MatchPlanKey, MatchPlan>>,
 }
 
 impl MatchPlans {
@@ -180,7 +181,7 @@ impl MatchPlans {
     }
 
     pub fn insert(&mut self, key: MatchPlanKey, plan: MatchPlan) -> Option<MatchPlan> {
-        self.plans.insert(key, plan)
+        Arc::make_mut(&mut self.plans).insert(key, plan)
     }
 
     pub fn get(&self, function: Option<DeclarationId>, source: SourceRange) -> Option<&MatchPlan> {
@@ -199,8 +200,16 @@ impl MatchPlans {
     }
 
     pub fn extend(&mut self, other: &Self) {
-        for (key, plan) in &other.plans {
-            self.plans.insert(*key, plan.clone());
+        if other.plans.is_empty() {
+            return;
+        }
+        if self.plans.is_empty() {
+            self.plans = Arc::clone(&other.plans);
+            return;
+        }
+        let plans = Arc::make_mut(&mut self.plans);
+        for (key, plan) in other.plans.iter() {
+            plans.insert(*key, plan.clone());
         }
     }
 }
@@ -208,7 +217,7 @@ impl MatchPlans {
 impl fmt::Display for MatchPlans {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("(match-plans")?;
-        for (key, plan) in &self.plans {
+        for (key, plan) in self.plans.iter() {
             write!(f, "\n  (plan {key} {plan})")?;
         }
         f.write_str(")")

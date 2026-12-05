@@ -501,6 +501,7 @@ dependencies = [
  "intrinsic",
  "lex",
  "macro_expander",
+ "memmap2",
  "middle",
  "nir",
  "parse",

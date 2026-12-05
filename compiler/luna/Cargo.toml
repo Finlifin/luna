@@ -19,6 +19,7 @@ parse = { path = "../parse" }
 resolve = { path = "../resolve" }
 hir = { path = "../hir" }
 rustc_span = { workspace = true }
+memmap2 = "0.2.3"
 elaboration = { path = "../elaboration" }
 nir = { path = "../nir" }
 iir = { path = "../iir" }

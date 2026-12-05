@@ -1620,8 +1620,10 @@ fn compile_packages_core(
             let cached = global_parsed_cache()
                 .get(pkg_key, ArtifactKind::ParsedPackage)
                 .or_else(|| {
-                    let bytes = disk_cache.load(&pkg_key, ArtifactKind::ParsedPackage)?;
-                    let decoded = Arc::new(decode_parsed_package(&bytes).ok()?);
+                    let decoded =
+                        disk_cache.load_with(&pkg_key, ArtifactKind::ParsedPackage, |bytes| {
+                            decode_parsed_package(bytes).ok().map(Arc::new)
+                        })?;
                     global_parsed_cache().insert(
                         pkg_key,
                         ArtifactKind::ParsedPackage,
@@ -2183,8 +2185,11 @@ fn compile_packages_core(
         let cached_cert = global_verified_cache()
             .get(upstream_key, ArtifactKind::VerifiedUpstream)
             .or_else(|| {
-                let bytes = disk_cache.load(&upstream_key, ArtifactKind::VerifiedUpstream)?;
-                let decoded = Arc::new(decode_verified_upstream(&bytes).ok()?);
+                let decoded = disk_cache.load_with(
+                    &upstream_key,
+                    ArtifactKind::VerifiedUpstream,
+                    |bytes| decode_verified_upstream(bytes).ok().map(Arc::new),
+                )?;
                 global_verified_cache().insert(
                     upstream_key,
                     ArtifactKind::VerifiedUpstream,
@@ -2200,9 +2205,15 @@ fn compile_packages_core(
                 .get(upstream_key, ArtifactKind::ElaboratedBase)
                 .or_else(|| {
                     let elaborated_key = derive_elaborated_base_key(upstream_key);
-                    let bytes = disk_cache.load(&elaborated_key, ArtifactKind::ElaboratedBase)?;
-                    let decoded =
-                        Arc::new(elaboration::program::decode_cached_upstream_bodies(&bytes).ok()?);
+                    let decoded = disk_cache.load_with(
+                        &elaborated_key,
+                        ArtifactKind::ElaboratedBase,
+                        |bytes| {
+                            elaboration::program::decode_cached_upstream_bodies(bytes)
+                                .ok()
+                                .map(Arc::new)
+                        },
+                    )?;
                     global_elaborated_cache().insert(
                         upstream_key,
                         ArtifactKind::ElaboratedBase,
@@ -2223,37 +2234,39 @@ fn compile_packages_core(
         BTreeSet::new()
     };
 
-    let (prev_item_hashes, prev_tracked_build_keys) = if let Some(ref bodies) =
-        cached_upstream_bodies
-    {
-        (
-            bodies.item_hashes.clone(),
-            bodies.tracked_build_keys.clone(),
-        )
-    } else if let Some(upstream_key) = upstream_cache_key {
-        let export_key = derive_resolved_export_key(upstream_key);
-        let cached_snapshot = global_resolved_export_cache()
-            .get(export_key, ArtifactKind::ResolvedExportSnapshot)
-            .or_else(|| {
-                let bytes = disk_cache.load(&export_key, ArtifactKind::ResolvedExportSnapshot)?;
-                let decoded = Arc::new(decode_resolved_export_snapshot(&bytes).ok()?);
-                global_resolved_export_cache().insert(
-                    export_key,
-                    ArtifactKind::ResolvedExportSnapshot,
-                    Arc::clone(&decoded),
-                );
-                Some(decoded)
-            });
-        match cached_snapshot {
-            Some(snapshot) => (
-                snapshot.to_hir_item_hashes(),
-                snapshot.tracked_build_keys.clone(),
-            ),
-            None => (BTreeMap::new(), BTreeSet::new()),
-        }
-    } else {
-        (BTreeMap::new(), BTreeSet::new())
-    };
+    let (prev_item_hashes, prev_tracked_build_keys) =
+        if let Some(ref bodies) = cached_upstream_bodies {
+            (
+                bodies.item_hashes.clone(),
+                bodies.tracked_build_keys.clone(),
+            )
+        } else if let Some(upstream_key) = upstream_cache_key {
+            let export_key = derive_resolved_export_key(upstream_key);
+            let cached_snapshot = global_resolved_export_cache()
+                .get(export_key, ArtifactKind::ResolvedExportSnapshot)
+                .or_else(|| {
+                    let decoded = disk_cache.load_with(
+                        &export_key,
+                        ArtifactKind::ResolvedExportSnapshot,
+                        |bytes| decode_resolved_export_snapshot(bytes).ok().map(Arc::new),
+                    )?;
+                    global_resolved_export_cache().insert(
+                        export_key,
+                        ArtifactKind::ResolvedExportSnapshot,
+                        Arc::clone(&decoded),
+                    );
+                    Some(decoded)
+                });
+            match cached_snapshot {
+                Some(snapshot) => (
+                    snapshot.to_hir_item_hashes(),
+                    snapshot.tracked_build_keys.clone(),
+                ),
+                None => (BTreeMap::new(), BTreeSet::new()),
+            }
+        } else {
+            (BTreeMap::new(), BTreeSet::new())
+        };
 
     let (mut nir, recorded_bodies, warnings) =
         elaboration::program::elaborate_packages_incremental_with_cache_and_warnings(

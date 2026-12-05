@@ -651,22 +651,22 @@ impl IncrementalFunnelSession {
     }
 
     pub fn load_stage4_from_disk(&self, key: PackageSnapshotKey) -> Option<Stage4AstCacheSnapshot> {
-        let bytes = self
-            .disk_cache
+        self.disk_cache
             .as_ref()?
-            .load(&key, ArtifactKind::Stage4AstCache)?;
-        decode_stage4_ast_cache(&bytes).ok()
+            .load_with(&key, ArtifactKind::Stage4AstCache, |bytes| {
+                decode_stage4_ast_cache(bytes).ok()
+            })
     }
 
     pub fn load_export_snapshot_from_disk(
         &self,
         key: PackageSnapshotKey,
     ) -> Option<ResolvedExportSnapshot> {
-        let bytes = self
-            .disk_cache
+        self.disk_cache
             .as_ref()?
-            .load(&key, ArtifactKind::ResolvedExportSnapshot)?;
-        decode_resolved_export_snapshot(&bytes).ok()
+            .load_with(&key, ArtifactKind::ResolvedExportSnapshot, |bytes| {
+                decode_resolved_export_snapshot(bytes).ok()
+            })
     }
 
     /// Synchronize anonymous NIR `ImplSlotKey` entries into `PushPullEngine`
