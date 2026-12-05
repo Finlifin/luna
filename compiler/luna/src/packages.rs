@@ -9,10 +9,11 @@ use crate::package_cache::{
     VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
     compute_upstream_key_with_preloaded, decode_parsed_package, decode_resolved_export_snapshot,
     decode_verified_check, decode_verified_upstream, derive_elaborated_base_key,
-    derive_resolved_base_key, derive_resolved_export_key, derive_stage4_ast_key,
-    derive_verified_check_key, encode_parsed_package, encode_resolved_export_snapshot,
-    encode_selectors_tag, encode_stage4_ast_cache, encode_verified_check, encode_verified_upstream,
-    global_elaborated_cache, global_parsed_cache, global_resolved_base_cache,
+    derive_hir_base_key, derive_resolved_base_key, derive_resolved_export_key,
+    derive_stage4_ast_key, derive_verified_check_key, encode_parsed_package,
+    encode_resolved_export_snapshot, encode_selectors_tag, encode_stage4_ast_cache,
+    encode_verified_check, encode_verified_upstream, global_elaborated_cache,
+    global_hir_base_cache, global_parsed_cache, global_resolved_base_cache,
     global_resolved_export_cache, global_stage4_cache, global_verified_cache,
     global_verified_check_cache, parallel_map_ordered, partition_closed_upstream,
 };
@@ -1782,6 +1783,109 @@ fn compile_packages_core(
         inputs.observe_config_files(&config_paths)?;
     }
 
+    // Early closed-upstream ResolvedBase + HirBase lookup. When both hit on a
+    // macro-free upstream prefix, skip upstream ParsedPackage AST decoding,
+    // upstream VfsScanner/resolve, and upstream AST->HIR lowering completely.
+    let upstream_count = if reordered_packages {
+        partition.upstream.len()
+    } else {
+        0
+    };
+    let mut pre_scanned_upstream_macros = false;
+    let mut early_upstream_key: Option<PackageSnapshotKey> = None;
+    let mut preloaded_resolved_base: Option<resolve::PackageSetBase> = None;
+    let mut preloaded_hir_base: Option<Arc<[u8]>> = None;
+    if cache_enabled
+        && reordered_packages
+        && upstream_count > 0
+        && virtual_sources.is_empty()
+        && preludes.iter().all(|p| upstream_set.contains(p))
+    {
+        let upstream_macro_flags = parallel_map_ordered(
+            &packages[..upstream_count],
+            jobs,
+            |pkg| -> Result<bool, ()> {
+                if crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some() {
+                    return Ok(true);
+                }
+                let Some(pre) = preloaded_for_key.get(&pkg.resolution_id) else {
+                    return Ok(true);
+                };
+                for text in pre.file_texts.values() {
+                    if macro_expander::scan_referenced_macro_roots(text).has_non_builtin_macros {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+        .expect("upstream macro scan never returns Err");
+        if upstream_macro_flags.into_iter().any(|b| b) {
+            pre_scanned_upstream_macros = true;
+        } else {
+            let (key, _) = compute_upstream_key_with_preloaded(
+                &UpstreamKeyInputs {
+                    all_packages: packages,
+                    upstream_ids: &partition.upstream,
+                    upstream_edges: &partition.upstream_edges,
+                    builtin,
+                    preludes,
+                    extra_config_files,
+                    target: target.clone(),
+                    protocols,
+                    selector_tag: &selector_tag,
+                    compiler_override: None,
+                },
+                jobs,
+                Some(&boundaries),
+                Some(&preloaded_for_key),
+            )?;
+            early_upstream_key = Some(key);
+            let expected_upstream_ids: Vec<u32> = packages[..upstream_count]
+                .iter()
+                .map(|p| p.resolution_id)
+                .collect();
+            let resolved_key = derive_resolved_base_key(key);
+            preloaded_resolved_base = global_resolved_base_cache()
+                .get(key, ArtifactKind::ResolvedBase)
+                .filter(|base| {
+                    base.source_end_pos == upstream_source_end_pos
+                        && base.upstream_ids == expected_upstream_ids
+                })
+                .map(|cached| (*cached).clone())
+                .or_else(|| {
+                    disk_cache
+                        .load_with(&resolved_key, ArtifactKind::ResolvedBase, |bytes| {
+                            resolve::decode_package_set_base(bytes).ok()
+                        })
+                        .filter(|base| {
+                            base.source_end_pos == upstream_source_end_pos
+                                && base.upstream_ids == expected_upstream_ids
+                        })
+                });
+            let hir_key = derive_hir_base_key(key);
+            preloaded_hir_base = global_hir_base_cache()
+                .get(key, ArtifactKind::HirBase)
+                .filter(|arc| {
+                    hir::codec::peek_hir_base_source_end_pos(arc).ok()
+                        == Some(upstream_source_end_pos)
+                })
+                .map(|cached| Arc::clone(&*cached))
+                .or_else(|| {
+                    disk_cache.load_with(&hir_key, ArtifactKind::HirBase, |bytes| {
+                        if hir::codec::peek_hir_base_source_end_pos(bytes).ok()
+                            == Some(upstream_source_end_pos)
+                        {
+                            Some(Arc::<[u8]>::from(bytes))
+                        } else {
+                            None
+                        }
+                    })
+                });
+        }
+    }
+    let skip_upstream_parse = preloaded_resolved_base.is_some() && preloaded_hir_base.is_some();
+
     // Closed-upstream ParsedPackage AST cache lookup (memory LRU + `.flpkg`).
     struct PendingParsedCache {
         pkg_idx: usize,
@@ -1789,9 +1893,8 @@ fn compile_packages_core(
         file_meta: Vec<(String, [u8; 32])>,
     }
     let mut pending_parsed_stores = Vec::new();
-    let mut pre_scanned_upstream_macros = false;
 
-    if cache_enabled && !upstream_set.is_empty() {
+    if cache_enabled && !upstream_set.is_empty() && !skip_upstream_parse {
         struct PkgScanInput {
             pkg_idx: usize,
             pkg_name: String,
@@ -1955,38 +2058,57 @@ fn compile_packages_core(
         }
     }
 
-    let mut owned_host;
-    let active_host = match macro_host {
-        Some(existing) => existing,
-        None => {
-            owned_host = crate::macro_host::MacroHost::new(
-                packages,
-                dependencies,
-                builtin,
-                protocols,
-                macro_selectors.unwrap_or(selectors),
-                target.clone(),
-                preludes,
-            )
-            .with_incremental(incremental.clone());
-            &mut owned_host
-        }
+    let downstream_has_macros = if skip_upstream_parse && macro_host.is_none() {
+        inputs[upstream_count..].iter().any(|(_, vfs)| {
+            vfs.files().any(|(_, entry)| {
+                entry.source_file.src.as_deref().is_some_and(|src| {
+                    macro_expander::scan_referenced_macro_roots(src).has_non_builtin_macros
+                })
+            })
+        })
+    } else {
+        true
     };
-    active_host.expand_and_parse_packages(
-        &session.source_map,
-        &instance.diag_ctx,
-        packages,
-        dependencies,
-        &mut inputs,
-        observed.as_deref_mut(),
-    )?;
+    let mut owned_host;
+    let mut expanded_upstream_via_host = false;
+    if downstream_has_macros || macro_host.is_some() {
+        let active_host = match macro_host {
+            Some(existing) => existing,
+            None => {
+                owned_host = crate::macro_host::MacroHost::new(
+                    packages,
+                    dependencies,
+                    builtin,
+                    protocols,
+                    macro_selectors.unwrap_or(selectors),
+                    target.clone(),
+                    preludes,
+                )
+                .with_incremental(incremental.clone());
+                &mut owned_host
+            }
+        };
+        active_host.expand_and_parse_packages(
+            &session.source_map,
+            &instance.diag_ctx,
+            packages,
+            dependencies,
+            &mut inputs,
+            observed.as_deref_mut(),
+        )?;
+        expanded_upstream_via_host = packages.iter().any(|pkg| {
+            upstream_set.contains(&pkg.resolution_id)
+                && active_host.expanded_package(pkg.resolution_id)
+        });
+    }
 
     let any_upstream_used_macros = pre_scanned_upstream_macros
-        || packages.iter().any(|pkg| {
-            upstream_set.contains(&pkg.resolution_id)
-                && (crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some()
-                    || active_host.expanded_package(pkg.resolution_id))
-        });
+        || expanded_upstream_via_host
+        || (!skip_upstream_parse
+            && packages.iter().any(|pkg| {
+                upstream_set.contains(&pkg.resolution_id)
+                    && crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some()
+            }));
 
     // Parallel per-file builtin-macro expansion & parsing for any remaining unparsed
     // files (skips when emitting single-file AST or already populated by cache/macro_host).
@@ -1999,7 +2121,10 @@ fn compile_packages_core(
             target_start_pos: rustc_span::BytePos,
         }
         let mut parse_work = Vec::new();
-        for (pkg_idx, (_, vfs)) in inputs.iter().enumerate() {
+        for (pkg_idx, (res_id, vfs)) in inputs.iter().enumerate() {
+            if skip_upstream_parse && upstream_set.contains(res_id) {
+                continue;
+            }
             for (file_id, entry) in vfs.files() {
                 if vfs.get_ast(file_id).is_some() {
                     continue;
@@ -2226,64 +2351,12 @@ fn compile_packages_core(
         ));
     }
 
-    let upstream_count = if reordered_packages {
-        partition.upstream.len()
-    } else {
-        0
-    };
-    let resolved_base_eligible = cache_enabled
-        && reordered_packages
-        && upstream_count > 0
-        && virtual_sources.is_empty()
-        && !any_upstream_used_macros
-        && preludes.iter().all(|p| upstream_set.contains(p));
-    let mut early_upstream_key: Option<PackageSnapshotKey> = None;
-    if resolved_base_eligible {
-        let (key, _) = compute_upstream_key_with_preloaded(
-            &UpstreamKeyInputs {
-                all_packages: packages,
-                upstream_ids: &partition.upstream,
-                upstream_edges: &partition.upstream_edges,
-                builtin,
-                preludes,
-                extra_config_files,
-                target: target.clone(),
-                protocols,
-                selector_tag: &selector_tag,
-                compiler_override: None,
-            },
-            jobs,
-            Some(&boundaries),
-            Some(&preloaded_for_key),
-        )?;
-        early_upstream_key = Some(key);
-    }
-
     let mut references: Vec<_> = inputs.iter_mut().map(|(id, vfs)| (*id, vfs)).collect();
-    let resolved = if let Some(upstream_key) = early_upstream_key {
+    let resolved = if let Some(upstream_key) = early_upstream_key
+        && !any_upstream_used_macros
+    {
         let resolved_key = derive_resolved_base_key(upstream_key);
-        let expected_upstream_ids: Vec<u32> = references[..upstream_count]
-            .iter()
-            .map(|(id, _)| *id)
-            .collect();
-        let cached_base = global_resolved_base_cache()
-            .get(upstream_key, ArtifactKind::ResolvedBase)
-            .filter(|base| {
-                base.source_end_pos == upstream_source_end_pos
-                    && base.upstream_ids == expected_upstream_ids
-            })
-            .map(|cached| (*cached).clone())
-            .or_else(|| {
-                disk_cache
-                    .load_with(&resolved_key, ArtifactKind::ResolvedBase, |bytes| {
-                        resolve::decode_package_set_base(bytes).ok()
-                    })
-                    .filter(|base| {
-                        base.source_end_pos == upstream_source_end_pos
-                            && base.upstream_ids == expected_upstream_ids
-                    })
-            });
-        let base = if let Some(cached) = cached_base {
+        let base = if let Some(cached) = preloaded_resolved_base.take() {
             cached
         } else {
             let base = resolve::build_package_set_base(
@@ -2369,7 +2442,33 @@ fn compile_packages_core(
         &session.source_map,
         Arc::clone(&instance.diag_ctx),
     );
+    let hir_base_capture_slot = if preloaded_hir_base.is_none()
+        && early_upstream_key.is_some()
+        && !any_upstream_used_macros
+    {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        input.captured_hir_base = Some(Arc::clone(&slot));
+        Some(slot)
+    } else {
+        None
+    };
+    if reordered_packages && upstream_count > 0 {
+        input.upstream_source_end_pos = upstream_source_end_pos;
+        input.upstream_package_ids = partition.upstream.clone();
+    }
+    let using_hir_base = if let Some(hir_bytes) = preloaded_hir_base.take()
+        && !any_upstream_used_macros
+    {
+        input.upstream_hir_base = Some(hir_bytes);
+        input.materialize_hir_base_bodies = emit == Emit::Hir;
+        true
+    } else {
+        false
+    };
     for (id, vfs) in &inputs {
+        if using_hir_base && upstream_set.contains(id) {
+            continue;
+        }
         for (local_file, _) in vfs.files() {
             let combined = vfs::FileId::from_raw(local_file.raw() + resolved.file_offsets[id]);
             if combined == file_id {
@@ -2401,6 +2500,18 @@ fn compile_packages_core(
             &instance.diag_ctx,
             "multi-package HIR lowering",
         ));
+    }
+    if let (Some(upstream_key), Some(slot)) = (early_upstream_key, hir_base_capture_slot)
+        && let Some(encoded) = slot.lock().expect("hir_base capture lock").take()
+    {
+        let hir_key = derive_hir_base_key(upstream_key);
+        let shared: Arc<[u8]> = encoded.as_slice().into();
+        global_hir_base_cache().insert(upstream_key, ArtifactKind::HirBase, Arc::new(shared));
+        if let Err(err) = disk_cache.store(&hir_key, ArtifactKind::HirBase, &encoded)
+            && incremental.cache_dir.is_some()
+        {
+            return Err(err);
+        }
     }
     let has_expansion = expansion.is_some();
     let expanded;

@@ -14,7 +14,7 @@ use std::mem;
 
 use rustc_arena_modified::typed_arena::TypedArena;
 
-use crate::body::BodyParam;
+use crate::body::{Body, BodyParam};
 use crate::clause::{ClauseConstraint, ClauseParam};
 use crate::common::{Arg, FnParam, PathSegment, TyParam};
 use crate::decl::LetDecl;
@@ -50,6 +50,7 @@ pub struct HirArena {
     ty_params: TypedArena<TyParam<'static>>,
     fn_params: TypedArena<FnParam<'static>>,
     cond_arms: TypedArena<CondictionArm<'static>>,
+    bodies: TypedArena<Body<'static>>,
 }
 
 impl Default for HirArena {
@@ -88,6 +89,7 @@ impl HirArena {
             ty_params: TypedArena::new(),
             fn_params: TypedArena::new(),
             cond_arms: TypedArena::new(),
+            bodies: TypedArena::new(),
         }
     }
 }
@@ -190,4 +192,5 @@ impl HirArena {
         cond_arms,
         CondictionArm
     );
+    impl_arena_alloc!(alloc_body, alloc_body_slice, bodies, Body);
 }

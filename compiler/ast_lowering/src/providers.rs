@@ -17,6 +17,88 @@ use middle::HirPackageBox;
 use middle::queries::{Db, Providers};
 use resolve::Resolver;
 
+/// Synthesize directory-only modules for `scopes` and link child modules into
+/// their parent `ModDef.items`.
+fn synthesize_and_link_modules<'hir>(
+    package: &mut Package<'hir>,
+    arena: &'hir hir::HirArena,
+    module_tree: &resolve::ModuleTree,
+    scopes: &[&resolve::Scope],
+) {
+    let mut pending_identities = std::collections::BTreeSet::new();
+    let missing: Vec<_> = scopes
+        .iter()
+        .copied()
+        .filter(|scope| {
+            package.definition_owner(scope.owner_def).is_none()
+                && pending_identities.insert(scope.owner_def)
+        })
+        .collect();
+    if !missing.is_empty() {
+        // Publication also checks that generated module identities do not collide
+        // with the resolver identities of already-lowered comptime parameters.
+        let mut publication_fuel = missing
+            .len()
+            .saturating_mul(4)
+            .saturating_add(package.staged_parameter_definitions.len())
+            .saturating_add(1);
+        let mut generated = hir::definitions::DefinitionBatch::new(package);
+        for scope in missing {
+            let owner = generated
+                .reserve()
+                .expect("generated module owner identity exhausted");
+            let item = arena.alloc_item(hir::Item {
+                owner_id: owner,
+                ident: hir::common::Ident::new(scope.name.unwrap(), rustc_span::DUMMY_SP),
+                kind: hir::ItemKind::Mod(hir::item::ModDef { items: Vec::new() }),
+                span: rustc_span::DUMMY_SP,
+            });
+            generated
+                .define(
+                    hir::owner::OwnerInfo {
+                        node: hir::owner::OwnerNode::Item(item),
+                        nodes: hir::owner::OwnerNodes::new(),
+                    },
+                    Some(scope.owner_def),
+                    None,
+                )
+                .expect("generated module owner must belong to its publication batch");
+        }
+        generated
+            .publish(&mut publication_fuel)
+            .expect("resolved generated modules must have complete unique identities");
+    }
+    for scope in scopes {
+        let Some(owner) = package.definition_owner(scope.owner_def) else {
+            continue;
+        };
+        let mut item = package.owner(owner).unwrap().node.expect_item().clone();
+        let mut changed = false;
+        if let hir::ItemKind::Mod(module) = &mut item.kind {
+            for child in &scope.children {
+                let child = module_tree.scope_tree.get(*child).unwrap();
+                if matches!(child.kind, resolve::scope::ScopeKind::Module) {
+                    if let Some(child_owner) = package.definition_owner(child.owner_def)
+                        && !module.items.contains(&child_owner)
+                    {
+                        module.items.push(child_owner);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            package.insert_owner(
+                owner,
+                hir::owner::OwnerInfo {
+                    node: hir::owner::OwnerNode::Item(arena.alloc_item(item)),
+                    nodes: hir::owner::OwnerNodes::new(),
+                },
+            );
+        }
+    }
+}
+
 /// Provider for the `hir_package` query.
 ///
 /// Reads all inputs from `db.hir_input()`, runs `lower_to_hir`, and returns
@@ -30,19 +112,78 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
     let diag_ctx = input.diag_ctx();
 
     Arc::new(HirPackageBox::new(|arena| {
-        let mut package = Package::new();
         let mut resolver = Resolver::new(&input.module_tree);
-        for (file_id, ast, scope) in &input.prefix_files {
-            crate::lower_to_hir(
-                ast,
-                *file_id,
+        let upstream_pkgs: std::collections::HashSet<u32> =
+            input.upstream_package_ids.iter().copied().collect();
+
+        let all_mod_scopes: Vec<_> = input
+            .module_tree
+            .scope_tree
+            .iter()
+            .filter(|scope| {
+                matches!(
+                    scope.kind,
+                    resolve::scope::ScopeKind::Package | resolve::scope::ScopeKind::Module
+                )
+            })
+            .collect();
+
+        let mut loaded_from_base = false;
+        let mut package = if let Some(base_bytes) = &input.upstream_hir_base {
+            match hir::codec::decode_hir_base(
+                Arc::clone(base_bytes),
                 arena,
-                source_map,
-                diag_ctx,
-                &mut package,
-                &mut resolver,
-                *scope,
-            );
+                Some(input.upstream_source_end_pos),
+                input.materialize_hir_base_bodies,
+            ) {
+                Ok(pkg) => {
+                    loaded_from_base = true;
+                    pkg
+                }
+                Err(_) => Package::new(),
+            }
+        } else {
+            Package::new()
+        };
+
+        if !loaded_from_base {
+            for (file_id, ast, scope) in &input.prefix_files {
+                crate::lower_to_hir(
+                    ast,
+                    *file_id,
+                    arena,
+                    source_map,
+                    diag_ctx,
+                    &mut package,
+                    &mut resolver,
+                    *scope,
+                );
+            }
+            if !upstream_pkgs.is_empty() {
+                let upstream_scopes: Vec<_> = all_mod_scopes
+                    .iter()
+                    .copied()
+                    .filter(|s| upstream_pkgs.contains(&s.owner_def.pkg))
+                    .collect();
+                synthesize_and_link_modules(
+                    &mut package,
+                    arena,
+                    &input.module_tree,
+                    &upstream_scopes,
+                );
+                if let Some(slot) = &input.captured_hir_base
+                    && !diag_ctx.has_errors()
+                {
+                    crate::test_templates::link(&mut package, arena, diag_ctx);
+                    crate::function_templates::link(&mut package, arena, diag_ctx);
+                    if !diag_ctx.has_errors()
+                        && let Ok(encoded) =
+                            hir::codec::encode_hir_base(&package, input.upstream_source_end_pos)
+                    {
+                        *slot.lock().expect("hir_base capture lock") = Some(encoded);
+                    }
+                }
+            }
         }
 
         crate::lower_to_hir(
@@ -72,77 +213,19 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
         package.root_mod = root;
         // Directory-only modules have no file to lower, but remain real HIR
         // containers. Reconstruct their parent edges from resolved scope identity.
-        let scopes: Vec<_> = input
-            .module_tree
-            .scope_tree
-            .iter()
-            .filter(|scope| {
-                matches!(
-                    scope.kind,
-                    resolve::scope::ScopeKind::Package | resolve::scope::ScopeKind::Module
-                )
-            })
-            .collect();
-        let mut pending_identities = std::collections::BTreeSet::new();
-        let missing: Vec<_> = scopes
-            .iter()
-            .filter(|scope| {
-                package.definition_owner(scope.owner_def).is_none()
-                    && pending_identities.insert(scope.owner_def)
-            })
-            .collect();
-        // Publication also checks that generated module identities do not collide
-        // with the resolver identities of already-lowered comptime parameters.
-        let mut publication_fuel = missing
-            .len()
-            .saturating_mul(4)
-            .saturating_add(package.staged_parameter_definitions.len())
-            .saturating_add(1);
-        let mut generated = hir::definitions::DefinitionBatch::new(&mut package);
-        for scope in missing {
-            let owner = generated
-                .reserve()
-                .expect("generated module owner identity exhausted");
-            let item = arena.alloc_item(hir::Item {
-                owner_id: owner,
-                ident: hir::common::Ident::new(scope.name.unwrap(), rustc_span::DUMMY_SP),
-                kind: hir::ItemKind::Mod(hir::item::ModDef { items: Vec::new() }),
-                span: rustc_span::DUMMY_SP,
-            });
-            generated
-                .define(
-                    hir::owner::OwnerInfo {
-                        node: hir::owner::OwnerNode::Item(item),
-                        nodes: hir::owner::OwnerNodes::new(),
-                    },
-                    Some(scope.owner_def),
-                    None,
-                )
-                .expect("generated module owner must belong to its publication batch");
-        }
-        generated
-            .publish(&mut publication_fuel)
-            .expect("resolved generated modules must have complete unique identities");
-        for scope in &scopes {
-            let owner = package.definition_owner(scope.owner_def).unwrap();
-            let mut item = package.owner(owner).unwrap().node.expect_item().clone();
-            if let hir::ItemKind::Mod(module) = &mut item.kind {
-                for child in &scope.children {
-                    let child = input.module_tree.scope_tree.get(*child).unwrap();
-                    if matches!(child.kind, resolve::scope::ScopeKind::Module) {
-                        let child_owner = package.definition_owner(child.owner_def).unwrap();
-                        if !module.items.contains(&child_owner) {
-                            module.items.push(child_owner);
-                        }
-                    }
-                }
-            }
-            package.insert_owner(
-                owner,
-                hir::owner::OwnerInfo {
-                    node: hir::owner::OwnerNode::Item(arena.alloc_item(item)),
-                    nodes: hir::owner::OwnerNodes::new(),
-                },
+        if upstream_pkgs.is_empty() {
+            synthesize_and_link_modules(&mut package, arena, &input.module_tree, &all_mod_scopes);
+        } else {
+            let downstream_scopes: Vec<_> = all_mod_scopes
+                .iter()
+                .copied()
+                .filter(|s| !upstream_pkgs.contains(&s.owner_def.pkg))
+                .collect();
+            synthesize_and_link_modules(
+                &mut package,
+                arena,
+                &input.module_tree,
+                &downstream_scopes,
             );
         }
 

@@ -2,7 +2,7 @@
 //! the source map is borrowed for the database lifetime and diagnostics retain
 //! shared ownership. Query reuse cannot outlive either dependency.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ast::Ast;
 use diagnostic::DiagnosticContext;
@@ -22,6 +22,19 @@ pub struct HirQueryInput<'session> {
     pub file_scope: ScopeId,
     /// File ID of the source file being lowered.
     pub file_id: vfs::FileId,
+    /// Optional serialized `FLHB` upstream HIR prefix; when set, replaces
+    /// lowering `prefix_files`.
+    pub upstream_hir_base: Option<Arc<[u8]>>,
+    /// When `true`, materialize cold opaque bodies from `upstream_hir_base`
+    /// eagerly (used for `--emit hir`).
+    pub materialize_hir_base_bodies: bool,
+    /// Exact `SourceMap` end byte position of upstream files for span checks.
+    pub upstream_source_end_pos: u32,
+    /// Resolution IDs of packages belonging to the closed-upstream prefix.
+    pub upstream_package_ids: Vec<u32>,
+    /// When set on cold fill, receives the encoded `FLHB` upstream HIR prefix
+    /// captured right after lowering `prefix_files` and upstream directory modules.
+    pub captured_hir_base: Option<Arc<Mutex<Option<Vec<u8>>>>>,
     source_map: &'session SourceMap,
     diagnostics: Arc<DiagnosticContext<'session>>,
 }
@@ -42,6 +55,11 @@ impl<'session> HirQueryInput<'session> {
             file_id,
             module_tree,
             file_scope,
+            upstream_hir_base: None,
+            materialize_hir_base_bodies: false,
+            upstream_source_end_pos: 0,
+            upstream_package_ids: Vec::new(),
+            captured_hir_base: None,
             source_map,
             diagnostics,
         }
