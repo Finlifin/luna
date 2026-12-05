@@ -336,6 +336,11 @@ impl<'pkg, 'arena> Checker<'pkg, 'arena> {
                     "normal-form heads cannot be invoked as ordinary functions",
                 ));
             }
+            if explicit.is_none()
+                && let Some(sibling_callee) = self.sibling_trait_method_value(owner, callee.span)?
+            {
+                return self.finish_call(expr, sibling_callee, args, Vec::new(), expected, partial);
+            }
             self.require_non_trait_body_reference(owner, callee.span)?;
             self.ensure_signature(owner, expr.span)?;
             if self.open_functions.contains_key(&owner) {

@@ -756,6 +756,11 @@ impl Checker<'_, '_> {
                         "ref pattern requires a pointer subject",
                     ));
                 };
+                if let Some(borrowed) =
+                    self.try_borrowed_ref_enum_pattern(inner, ty, &pointee, pattern.span)?
+                {
+                    return Ok(borrowed);
+                }
                 let staged = !self.in_code_body
                     && self.captures.last().map(|frame| frame.comptime).unwrap_or_else(|| {
                         self.in_required_comptime
@@ -809,6 +814,211 @@ impl Checker<'_, '_> {
                 "pattern view/protocol elaboration is not implemented for this pattern",
             )),
         }
+    }
+
+    /// Elaborate `ref <enum_variant_pattern>` on `*Enum` by inspecting the enum
+    /// tag via `K::EnumVariantIndex` and projecting any bound payload fields as
+    /// borrowed `*Field` pointers via `K::EnumVariantFieldPtr`. This avoids
+    /// dereferencing/copying non-`Copy` enums while preserving affine ownership.
+    fn try_borrowed_ref_enum_pattern(
+        &mut self,
+        inner: &hir::pattern::Pattern<'_>,
+        ptr_ty: &Term,
+        pointee: &Term,
+        span: Span,
+    ) -> Result<Option<n::Pattern>, Error> {
+        use hir::pattern::PatternKind as HP;
+        let pointee_shape = self.structural_type(pointee, span)?;
+        let Term::Nominal { declaration, .. } = &pointee_shape else {
+            return Ok(None);
+        };
+        if !self.enums.contains_key(declaration) {
+            return Ok(None);
+        }
+
+        enum BorrowedVariant<'hir> {
+            Unit {
+                variant_ty: Term,
+                index: usize,
+            },
+            Tuple {
+                variant_ty: Term,
+                index: usize,
+                fields: &'hir [hir::pattern::Pattern<'hir>],
+            },
+            Named {
+                variant_ty: Term,
+                index: usize,
+                fields: &'hir [hir::pattern::FieldPat<'hir>],
+            },
+        }
+
+        let matched = match &inner.kind {
+            HP::Const(callee)
+                if !self.is_type_head(callee)
+                    && let Some((variant_ty, index)) =
+                        self.variant_target(callee, Some(pointee))? =>
+            {
+                BorrowedVariant::Unit { variant_ty, index }
+            }
+            HP::AppTuple(callee_pat, fields) => {
+                let HP::Const(callee) = &callee_pat.kind else {
+                    return Ok(None);
+                };
+                if self.is_type_head(callee) {
+                    return Ok(None);
+                }
+                let Some((variant_ty, index)) = self.variant_target(callee, Some(pointee))? else {
+                    return Ok(None);
+                };
+                BorrowedVariant::Tuple {
+                    variant_ty,
+                    index,
+                    fields,
+                }
+            }
+            HP::Struct(callee_pat, fields, _rest) => {
+                let HP::Const(callee) = &callee_pat.kind else {
+                    return Ok(None);
+                };
+                let head = self.named_record_head(callee, Some(pointee))?;
+                let Some(index) = head.variant else {
+                    return Ok(None);
+                };
+                BorrowedVariant::Named {
+                    variant_ty: head.ty,
+                    index,
+                    fields,
+                }
+            }
+            _ => return Ok(None),
+        };
+
+        let (variant_ty, index, field_specs): (
+            Term,
+            usize,
+            Vec<(usize, &hir::pattern::Pattern<'_>)>,
+        ) = match matched {
+            BorrowedVariant::Unit { variant_ty, index } => {
+                self.require(&variant_ty, pointee, span)?;
+                let variant = self
+                    .instantiated_variants(&variant_ty, span)?
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(|| error(span, "enum variant index out of bounds"))?;
+                if variant.shape != n::VariantShape::Unit {
+                    return Err(error(span, "enum variant requires payload fields"));
+                }
+                (variant_ty, index, vec![])
+            }
+            BorrowedVariant::Tuple {
+                variant_ty,
+                index,
+                fields,
+            } => {
+                self.require(&variant_ty, pointee, span)?;
+                let variant = self
+                    .instantiated_variants(&variant_ty, span)?
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(|| error(span, "enum variant index out of bounds"))?;
+                if variant.shape != n::VariantShape::Tuple || fields.len() != variant.fields.len() {
+                    return Err(error(span, "enum payload pattern arity mismatch"));
+                }
+                let specs = fields.iter().enumerate().collect();
+                (variant_ty, index, specs)
+            }
+            BorrowedVariant::Named {
+                variant_ty,
+                index,
+                fields,
+            } => {
+                self.require_type_identity(&variant_ty, pointee, span)?;
+                let variant = self
+                    .instantiated_variants(&variant_ty, span)?
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(|| error(span, "enum variant index out of bounds"))?;
+                let n::VariantShape::Named(names) = &variant.shape else {
+                    return Err(error(span, "enum variant does not have named fields"));
+                };
+                let mut routed = vec![None; names.len()];
+                let mut seen = BTreeSet::new();
+                for field in fields {
+                    let slot = names
+                        .iter()
+                        .position(|n| n == field.ident.name.as_str())
+                        .ok_or_else(|| error(field.span, "unknown enum payload field"))?;
+                    if !seen.insert(slot) {
+                        return Err(error(field.span, "duplicate enum payload pattern field"));
+                    }
+                    routed[slot] = Some(&field.pat);
+                }
+                let specs = routed
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(slot, pat)| pat.map(|p| (slot, p)))
+                    .collect();
+                (variant_ty, index, specs)
+            }
+        };
+
+        let variant = self
+            .instantiated_variants(&variant_ty, span)?
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| error(span, "enum variant index out of bounds"))?;
+
+        let binding = self.spread_binding(span)?;
+        let src = source(span);
+        let subject_local = || n::Expr {
+            ty: ptr_ty.clone(),
+            source: src,
+            kind: K::Local(binding),
+        };
+        let tag_expr = n::Expr {
+            ty: p(P::Usize),
+            source: src,
+            kind: K::EnumVariantIndex(Box::new(subject_local())),
+        };
+        let mut chain = n::Pattern::Literal(n::Literal::UnsignedInteger(index as u128));
+        for (slot, field_pat) in field_specs {
+            if matches!(field_pat.kind, HP::Wild) {
+                continue;
+            }
+            let field_ptr_ty = Term::Pointer(Box::new(variant.fields[slot].clone()));
+            let checked_sub = self.pattern(field_pat, &field_ptr_ty)?;
+            let field_ptr_expr = n::Expr {
+                ty: Term::Optional(Box::new(field_ptr_ty)),
+                source: src,
+                kind: K::EnumVariantFieldPtr {
+                    pointer: Box::new(subject_local()),
+                    variant: Box::new(n::Expr {
+                        ty: p(P::Usize),
+                        source: src,
+                        kind: K::Literal(n::Literal::UnsignedInteger(index as u128)),
+                    }),
+                    field: Box::new(n::Expr {
+                        ty: p(P::Usize),
+                        source: src,
+                        kind: K::Literal(n::Literal::UnsignedInteger(slot as u128)),
+                    }),
+                },
+            };
+            chain = n::Pattern::Then {
+                first: Box::new(chain),
+                value: Box::new(field_ptr_expr),
+                next: Box::new(n::Pattern::OptionalPresent(Box::new(checked_sub))),
+            };
+        }
+        Ok(Some(n::Pattern::Observe {
+            binding,
+            inner: Box::new(n::Pattern::Then {
+                first: Box::new(n::Pattern::Wild),
+                value: Box::new(tag_expr),
+                next: Box::new(chain),
+            }),
+        }))
     }
 
     fn resolve_pattern_head_owner(&mut self, head: &Expr<'_>) -> Result<OwnerId, Error> {

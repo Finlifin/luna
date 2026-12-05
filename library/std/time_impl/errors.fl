@@ -1,0 +1,105 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use sync_impl.marker.{Send, Sync}
+use time_impl.duration.Duration;
+
+{-
+    Errors returned by wall-clock observations and time arithmetic (`std.time`).
+-}
+pub enum TimeErr {
+    Overflow,
+    NonMonotonic(Duration),
+    InvalidFloatDuration,
+    ClockUnavailable(i64),
+}
+
+impl Clone for TimeErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            .Overflow => .Overflow,
+            .NonMonotonic(diff) => .NonMonotonic(diff),
+            .InvalidFloatDuration => .InvalidFloatDuration,
+            .ClockUnavailable(code) => .ClockUnavailable(code),
+        }
+    }
+}
+
+impl Copy for TimeErr {}
+
+impl Eq for TimeErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .Overflow =>
+                other.* match {
+                    .Overflow => true,
+                    _ => false,
+                },
+            .NonMonotonic(
+                left,
+            ) =>
+                other.* match {
+                    .NonMonotonic(right) => left.ref.as(Eq).eq(right.ref),
+                    _ => false,
+                },
+            .InvalidFloatDuration =>
+                other.* match {
+                    .InvalidFloatDuration => true,
+                    _ => false,
+                },
+            .ClockUnavailable(
+                left,
+            ) =>
+                other.* match {
+                    .ClockUnavailable(right) => left == right,
+                    _ => false,
+                },
+        }
+    }
+}
+
+impl Debug for TimeErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .Overflow => output.write_str("TimeErr.Overflow"),
+            .NonMonotonic(diff) => {
+                output.write_str("TimeErr.NonMonotonic(")!;
+                diff.ref.as(Debug).write_debug(output)!;
+                output.write_byte(41)
+            },
+            .InvalidFloatDuration => output.write_str("TimeErr.InvalidFloatDuration"),
+            .ClockUnavailable(code) => {
+                output.write_str("TimeErr.ClockUnavailable(")!;
+                code.ref.as(Debug).write_debug(output)!;
+                output.write_byte(41)
+            },
+        }
+    }
+}
+
+impl Display for TimeErr {
+    fn fmt(
+        *self,
+        output: *W,
+        comptime .format: str = "",
+    ) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        let _ = format;
+        self.* match {
+            .Overflow => output.write_str("time arithmetic overflow"),
+            .NonMonotonic(diff) => {
+                output.write_str("system time went backwards by ")!;
+                let secs = diff.as_secs();
+                secs.ref.as(Display).fmt(output)!;
+                output.write_str("s")
+            },
+            .InvalidFloatDuration => output.write_str("invalid floating-point duration"),
+            .ClockUnavailable(code) => {
+                output.write_str("system clock unavailable (code ")!;
+                code.ref.as(Display).fmt(output)!;
+                output.write_byte(41)
+            },
+        }
+    }
+}
+
+impl Send for TimeErr {}
+
+impl Sync for TimeErr {}

@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 mod help;
+mod manifest;
 mod subcommands;
 
 pub use help::{HELP, USAGE};

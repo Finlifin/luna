@@ -756,19 +756,19 @@ type Key = (DeclarationId, Vec<Term>, Inputs);
 
 const PER_FUNCTION_FUEL: usize = 100_000;
 
-const MAX_PREPARATION_FUEL: usize = 16_000_000;
+const MAX_PREPARATION_FUEL: usize = 128_000_000;
 
 fn package_preparation_fuel(package: &n::Package) -> usize {
     PER_FUNCTION_FUEL
-        .saturating_add(package.functions.len().saturating_mul(256))
-        .saturating_add(package.implementations.len().saturating_mul(512))
-        .saturating_add(package.structs.len().saturating_mul(256))
-        .saturating_add(package.enums.len().saturating_mul(256))
-        .saturating_add(package.traits.len().saturating_mul(256))
-        .saturating_add(package.newtypes.len().saturating_mul(128))
-        .saturating_add(package.alias_contracts.len().saturating_mul(128))
-        .saturating_add(package.normal_forms.len().saturating_mul(128))
-        .saturating_add(package.statics.len().saturating_mul(128))
+        .saturating_add(package.functions.len().saturating_mul(1024))
+        .saturating_add(package.implementations.len().saturating_mul(4096))
+        .saturating_add(package.structs.len().saturating_mul(512))
+        .saturating_add(package.enums.len().saturating_mul(512))
+        .saturating_add(package.traits.len().saturating_mul(1024))
+        .saturating_add(package.newtypes.len().saturating_mul(256))
+        .saturating_add(package.alias_contracts.len().saturating_mul(256))
+        .saturating_add(package.normal_forms.len().saturating_mul(256))
+        .saturating_add(package.statics.len().saturating_mul(256))
         .min(MAX_PREPARATION_FUEL)
 }
 
@@ -1572,20 +1572,21 @@ fn validate_runtime_promises_incremental_with_optional_catalog<'a>(
             "invalid declaration parameter sorts in purity analysis",
         ));
     };
-    if protocols.drop.is_some() {
-        // Prepare and cache the immutable resource world under package-scaled fuel
-        // before assigning an independent budget to each runtime pure function.
-        let _ = analysis.resource_world_parts();
-    }
     let mut catalog_budget = crate::ptc::Budget {
         steps: prep_fuel,
         ..Default::default()
     };
     let _ = analysis.declaration_catalog.prepare(&mut catalog_budget);
-    let mut theory_steps = catalog_budget.steps;
+    let mut theory_steps = prep_fuel;
     let _ = analysis
         .declaration_catalog
         .package_context(&mut theory_steps);
+    if protocols.drop.is_some() {
+        // Prepare and cache the immutable resource world under package-scaled fuel
+        // before assigning an independent budget to each runtime pure function.
+        analysis.fuel = prep_fuel;
+        let _ = analysis.resource_world_parts();
+    }
     for (static_item, init, source) in static_targets {
         verify_pure_closures_in_expr(
             &mut analysis,
@@ -2065,9 +2066,13 @@ impl<'a> Analysis<'a> {
         })
     }
 
-    fn copy_type(&self, ty: &Term) -> bool {
-        // Pure comptime-only primitive domains (`Type`, `Integer`, `Float`) have
-        // no runtime cleanup identity or Drop responsibility in either P3 or P4.
+    fn copy_type_in_heads(
+        tuple_heads: &BTreeMap<DeclarationId, &nir::normal_forms::Head>,
+        ty: &Term,
+    ) -> bool {
+        // Pure comptime-only primitive domains (`Type`, `Integer`, `Float`,
+        // `Symbol`) have no runtime cleanup identity or Drop responsibility in
+        // either P3 or P4.
         fn inspect(
             ty: &Term,
             heads: &BTreeMap<DeclarationId, &nir::normal_forms::Head>,
@@ -2077,7 +2082,7 @@ impl<'a> Analysis<'a> {
                 return false;
             }
             match ty {
-                Term::Primitive(P::Type | P::Integer | P::Float) => true,
+                Term::Primitive(P::Type | P::Integer | P::Float | P::Symbol) => true,
                 Term::Tuple(fields) => fields.iter().all(|ty| inspect(ty, heads, depth + 1)),
                 Term::Record(fields) => fields.iter().all(|(_, ty)| inspect(ty, heads, depth + 1)),
                 Term::NormalForm { head, .. } => heads
@@ -2087,7 +2092,11 @@ impl<'a> Analysis<'a> {
                 _ => copy_scalar(ty),
             }
         }
-        inspect(ty, &self.tuple_heads, 0)
+        inspect(ty, tuple_heads, 0)
+    }
+
+    fn copy_type(&self, ty: &Term) -> bool {
+        Self::copy_type_in_heads(&self.tuple_heads, ty)
     }
 
     fn type_is_volatile(&mut self, ty: &Term) -> bool {
@@ -3184,6 +3193,9 @@ impl<'a> Analysis<'a> {
                 self.fuel = budget.steps;
                 valid
             }
+            // Forming a static text view is infallible and does not acquire an
+            // external owner. This is construction evidence, not Str Copy evidence.
+            K::Literal(n::Literal::String(_)) => value.ty == p(P::Str),
             K::ComptimeValue(_)
             | K::StagedValue(_)
             | K::TypeValue(_)
@@ -3997,11 +4009,12 @@ impl<'a> Analysis<'a> {
             HashSet::new()
         };
         if self.protocols.drop.is_none() {
+            let tuple_heads = &self.tuple_heads;
             let report = moves::analyze_with_declarations(
                 self.declarations.clone(),
                 function,
                 |ty| {
-                    Ok(if self.copy_type(ty) {
+                    Ok(if Self::copy_type_in_heads(tuple_heads, ty) {
                         Delivery::Copy
                     } else {
                         Delivery::Move
@@ -4015,6 +4028,10 @@ impl<'a> Analysis<'a> {
                 vec![],
                 &borrowed_fields,
                 text_provenance,
+                Some(::materialization::DeclarationSource::Prepared(
+                    &*self.declaration_catalog,
+                )),
+                Some(&mut self.method_callees),
             );
             let Ok(report) = report else {
                 return false;
@@ -4039,14 +4056,17 @@ impl<'a> Analysis<'a> {
             implementations: &self.package.implementations,
             assumptions: &function.capabilities,
         };
+        let package = self.package;
+        let tuple_heads = &self.tuple_heads;
+        let protocols = &self.protocols;
         let report = moves::analyze_with_declarations(
             self.declarations.clone(),
             function,
             |ty| {
-                if self.copy_type(ty) || copy_types.contains(ty) {
+                if Self::copy_type_in_heads(tuple_heads, ty) || copy_types.contains(ty) {
                     return Ok(Delivery::Copy);
                 }
-                let (Some(copy), Some(drop)) = (self.protocols.copy, self.protocols.drop) else {
+                let (Some(copy), Some(drop)) = (protocols.copy, protocols.drop) else {
                     return Ok(Delivery::Move);
                 };
                 use crate::copy::{self, Classification};
@@ -4058,7 +4078,7 @@ impl<'a> Analysis<'a> {
                     Classification::Affine => Ok(Delivery::Move),
                     Classification::Pending(reason) => Err(reason),
                     _ => {
-                        copy::acquire(self.package, &world, copy, drop, ty, budget, &mut fuel)?;
+                        copy::acquire(package, &world, copy, drop, ty, budget, &mut fuel)?;
                         copy_types.insert(ty.clone());
                         Ok(Delivery::Copy)
                     }
@@ -4072,6 +4092,10 @@ impl<'a> Analysis<'a> {
             vec![],
             &borrowed_fields,
             text_provenance,
+            Some(::materialization::DeclarationSource::Prepared(
+                &*self.declaration_catalog,
+            )),
+            Some(&mut self.method_callees),
         );
         self.fuel = fuel;
         let Ok(report) = report else {
@@ -5805,6 +5829,13 @@ impl<'a> Analysis<'a> {
         let Some(function) = self.functions.get(&id).copied() else {
             return false;
         };
+        if function.phase == n::FunctionPhase::Comptime {
+            let valid = function.pure
+                && !function.is_unsafe
+                && function.type_parameters.len() == types.len();
+            self.proven.insert(key, valid);
+            return valid;
+        }
         if function.phase != n::FunctionPhase::Runtime
             || function.type_parameters.len() != types.len()
         {
@@ -7018,5 +7049,179 @@ mod pointer_projection_p4_tests {
         ));
         let err = validate_runtime_promises(&leak_pkg, &leak_protocols).unwrap_err();
         assert!(err.message.contains("leak_str"), "{err}");
+    }
+
+    #[test]
+    fn runtime_pure_fn_admits_pure_comptime_callees_and_static_str_literals() {
+        let src = |start, end| n::SourceRange { start, end };
+        let u8_ty = Term::Primitive(P::U8);
+        let str_ty = Term::Primitive(P::Str);
+        let ct_fn_ty = |pure: bool, is_unsafe: bool| {
+            let base = Term::ComptimeFunction(Box::new(Term::Function {
+                parameters: vec![nir::Parameter {
+                    sort: Sort::Runtime,
+                    ty: u8_ty.clone(),
+                }],
+                result: Box::new(u8_ty.clone()),
+            }));
+            if is_unsafe {
+                Term::UnsafeFunction(Box::new(base))
+            } else if pure {
+                Term::PureFunction(Box::new(base))
+            } else {
+                base
+            }
+        };
+        let build_pkg = |ct_pure: bool, ct_unsafe: bool| {
+            let mut pkg = n::Package::default();
+            let ct_decl = DeclarationId {
+                package: 0,
+                local: 100,
+            };
+            let ct_param = n::LocalId {
+                owner: 100,
+                index: 0,
+            };
+            pkg.functions.push(n::Function {
+                interface: nir::program::FunctionDeclaration {
+                    declaration: ct_decl,
+                    name: "ct_helper".into(),
+                    source: src(1, 10),
+                    phase: n::FunctionPhase::Comptime,
+                    inline: false,
+                    pure: ct_pure,
+                    is_unsafe: ct_unsafe,
+                    type_parameters: vec![],
+                    parameters: vec![ct_param],
+                    env_parameters: vec![],
+                    defaults: vec![],
+                    preconditions: vec![],
+                    postconditions: vec![],
+                    result_binding: None,
+                    result_type_binder: None,
+                    result_guarantees: vec![],
+                    entry_snapshots: vec![],
+                    capabilities: vec![],
+                    requirements: vec![],
+                    signature: Term::Function {
+                        parameters: vec![nir::Parameter {
+                            sort: Sort::Runtime,
+                            ty: u8_ty.clone(),
+                        }],
+                        result: Box::new(u8_ty.clone()),
+                    },
+                },
+                body: n::Expr {
+                    source: src(2, 9),
+                    ty: u8_ty.clone(),
+                    kind: K::Local(ct_param),
+                },
+                runtime_deliveries: Default::default(),
+            });
+            pkg.functions.push(n::Function {
+                interface: nir::program::FunctionDeclaration {
+                    declaration: DeclarationId {
+                        package: 0,
+                        local: 101,
+                    },
+                    name: "rt_caller".into(),
+                    source: src(20, 40),
+                    phase: n::FunctionPhase::Runtime,
+                    inline: false,
+                    pure: true,
+                    is_unsafe: false,
+                    type_parameters: vec![],
+                    parameters: vec![],
+                    env_parameters: vec![],
+                    defaults: vec![],
+                    preconditions: vec![],
+                    postconditions: vec![],
+                    result_binding: None,
+                    result_type_binder: None,
+                    result_guarantees: vec![],
+                    entry_snapshots: vec![],
+                    capabilities: vec![],
+                    requirements: vec![],
+                    signature: Term::Function {
+                        parameters: vec![],
+                        result: Box::new(u8_ty.clone()),
+                    },
+                },
+                body: n::Expr {
+                    source: src(25, 39),
+                    ty: u8_ty.clone(),
+                    kind: K::Call {
+                        callee: Box::new(n::Expr {
+                            source: src(25, 34),
+                            ty: ct_fn_ty(ct_pure, ct_unsafe),
+                            kind: K::Function(ct_decl),
+                        }),
+                        arguments: vec![n::CallArgument {
+                            passing: n::ArgumentPassing::Value,
+                            parameter: 0,
+                            value: n::Expr {
+                                source: src(35, 36),
+                                ty: u8_ty.clone(),
+                                kind: K::Literal(n::Literal::UnsignedInteger(1)),
+                            },
+                            is_default: false,
+                        }],
+                        parameter_bindings: vec![],
+                        env_arguments: vec![],
+                    },
+                },
+                runtime_deliveries: Default::default(),
+            });
+            pkg
+        };
+
+        // Pure, safe comptime callee is admitted by P4.
+        assert!(validate_runtime_promises(&build_pkg(true, false), &Protocols::default()).is_ok());
+        // Non-pure comptime callee is rejected by P4.
+        assert!(
+            validate_runtime_promises(&build_pkg(false, false), &Protocols::default()).is_err()
+        );
+        // Unsafe comptime callee is rejected by P4 even if marked pure.
+        assert!(validate_runtime_promises(&build_pkg(true, true), &Protocols::default()).is_err());
+
+        // Static `str` literal return is admitted by P4 without granting Copy to `str`.
+        let mut str_pkg = n::Package::default();
+        str_pkg.functions.push(n::Function {
+            interface: nir::program::FunctionDeclaration {
+                declaration: DeclarationId {
+                    package: 0,
+                    local: 102,
+                },
+                name: "static_label".into(),
+                source: src(50, 70),
+                phase: n::FunctionPhase::Runtime,
+                inline: false,
+                pure: true,
+                is_unsafe: false,
+                type_parameters: vec![],
+                parameters: vec![],
+                env_parameters: vec![],
+                defaults: vec![],
+                preconditions: vec![],
+                postconditions: vec![],
+                result_binding: None,
+                result_type_binder: None,
+                result_guarantees: vec![],
+                entry_snapshots: vec![],
+                capabilities: vec![],
+                requirements: vec![],
+                signature: Term::Function {
+                    parameters: vec![],
+                    result: Box::new(str_ty.clone()),
+                },
+            },
+            body: n::Expr {
+                source: src(55, 65),
+                ty: str_ty,
+                kind: K::Literal(n::Literal::String("INFO".into())),
+            },
+            runtime_deliveries: Default::default(),
+        });
+        assert!(validate_runtime_promises(&str_pkg, &Protocols::default()).is_ok());
     }
 }

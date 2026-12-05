@@ -297,7 +297,7 @@ impl<'a> PackageSession<'a> {
         arguments: &[nir::Term],
         fuel: &mut usize,
     ) -> Result<memory::TextRegionSummary, String> {
-        memory::infer_text_regions_with_context(
+        memory::infer_text_regions_with_borrowed_context(
             self.package,
             self.source,
             self.declarations.as_ref(),

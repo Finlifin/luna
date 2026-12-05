@@ -475,7 +475,35 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     };
     if command == "check" {
         match result {
-            Command::Compile(options) => Ok(Command::Check(options)),
+            Command::Compile(mut options) => {
+                if let Some(graph) =
+                    super::manifest::resolve_package_graph_for_input(&options.input)?
+                {
+                    if !graph.dependencies.is_empty() || graph.input_was_directory {
+                        if let Some(primary_pkg) = graph
+                            .packages
+                            .iter()
+                            .find(|pkg| pkg.resolution_id == graph.primary)
+                        {
+                            options.input = primary_pkg.entry.clone();
+                        }
+                        return Ok(Command::CheckPackages(Box::new(
+                            crate::package_cli::Request {
+                                packages: graph.packages,
+                                dependencies: graph.dependencies,
+                                primary: graph.primary,
+                                builtin: None,
+                                builtin_implementation_packages: std::collections::BTreeSet::new(),
+                                options,
+                                action: crate::package_cli::Action::Compile,
+                                with_inputs: false,
+                                metadata: None,
+                            },
+                        )));
+                    }
+                }
+                Ok(Command::Check(options))
+            }
             Command::Packages(request) => Ok(Command::CheckPackages(request)),
             _ => unreachable!(),
         }

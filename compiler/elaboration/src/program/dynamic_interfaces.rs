@@ -50,13 +50,89 @@ impl Checker<'_, '_> {
             .ok_or_else(|| error(span, "dyn Trait requires a checked trait declaration"))
     }
 
+    fn validate_dyn_trait_contract_declaration(
+        &mut self,
+        instance: &n::InterfaceInstance,
+        span: Span,
+    ) -> Result<(), Error> {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut stack = vec![instance.declaration];
+        while let Some(decl_id) = stack.pop() {
+            if !visited.insert(decl_id) {
+                continue;
+            }
+            if let Some(current) = self.checked_traits.by_id(decl_id) {
+                if current.comptime_only {
+                    return Err(error(
+                        span,
+                        "pure comptime trait cannot form a runtime dyn Trait interface",
+                    ));
+                }
+                if !current.associated.is_empty() {
+                    return Err(error(
+                        span,
+                        "dyn Trait cannot contain unfixed associated items",
+                    ));
+                }
+                for parent in &current.parents {
+                    stack.push(parent.declaration);
+                }
+                continue;
+            }
+            let owner = self
+                .associated_owner(decl_id)
+                .ok_or_else(|| error(span, "dyn Trait requires a checked trait declaration"))?;
+            let ItemKind::Trait(def) = &self.package.item(owner).unwrap().kind else {
+                return Err(error(
+                    span,
+                    "dyn Trait requires a checked trait declaration",
+                ));
+            };
+            if def.comptime_only {
+                return Err(error(
+                    span,
+                    "pure comptime trait cannot form a runtime dyn Trait interface",
+                ));
+            }
+            let has_associated = def.items.iter().any(|member| {
+                matches!(
+                    self.package.item(*member).map(|item| &item.kind),
+                    Some(ItemKind::Associated(_))
+                )
+            });
+            if has_associated {
+                return Err(error(
+                    span,
+                    "dyn Trait cannot contain unfixed associated items",
+                ));
+            }
+            let super_traits = def.super_traits;
+            if let Some(expr) = super_traits {
+                let saved_owner = self.signature_owner.replace(owner);
+                let def_ctx = self.definition_context(owner);
+                let saved_context = std::mem::replace(&mut self.context, def_ctx);
+                let parents = self.parent_interfaces(expr);
+                self.signature_owner = saved_owner;
+                self.context = saved_context;
+                for parent in parents? {
+                    stack.push(parent.declaration);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::program) fn dyn_trait_type_term(
         &mut self,
         trait_expr: &Expr<'_>,
         span: Span,
     ) -> Result<Term, Error> {
         let instance = self.interface_expr_optional_subject(trait_expr, None)?;
-        self.validate_dyn_trait_contract(&instance, span)?;
+        if self.checked_traits.by_id(instance.declaration).is_some() {
+            self.validate_dyn_trait_contract(&instance, span)?;
+        } else {
+            self.validate_dyn_trait_contract_declaration(&instance, span)?;
+        }
         Ok(Term::TraitObject {
             interface: instance.declaration,
             arguments: instance.arguments,

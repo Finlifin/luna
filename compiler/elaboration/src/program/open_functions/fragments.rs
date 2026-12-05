@@ -215,7 +215,35 @@ impl Checker<'_, '_> {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let (imports, referenced_methods) = self.fragment_declarations_and_methods(&value, span)?;
+        let (imports, mut referenced_methods) =
+            self.fragment_declarations_and_methods(&value, span)?;
+        let mut referenced_traits: BTreeSet<DeclarationId> = BTreeSet::new();
+        {
+            let mut walk_fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+            let before = walk_fuel;
+            let walked = nir::visit::expression(&value, &mut walk_fuel, |node, _| {
+                match &node.kind {
+                    K::AssociatedValue { interface, .. } => {
+                        referenced_traits.insert(interface.declaration);
+                    }
+                    K::TraitMethod {
+                        interface, member, ..
+                    } => {
+                        referenced_traits.insert(*interface);
+                        referenced_methods.insert(*member);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+            self.required_steps = self
+                .required_steps
+                .saturating_sub((before - walk_fuel) as u64);
+            walked.map_err(|failure| error(span, failure.to_string()))?;
+        }
+        for capability in &capabilities {
+            referenced_traits.insert(capability.interface);
+        }
         let region = n::DefinitionRegion {
             owner: declaration(self.package, &self.package_identities, owner),
             phase: if self.in_staged_input || sig.modifiers.is_comptime {
@@ -246,11 +274,17 @@ impl Checker<'_, '_> {
             body: value,
         };
         let normal_forms = self.normal_form_metadata();
-        let traits = if referenced_methods.is_empty() {
+        let has_unchecked_trait = referenced_traits
+            .iter()
+            .any(|decl| self.checked_traits.by_id(*decl).is_none());
+        let traits = if referenced_methods.is_empty() && !has_unchecked_trait {
             self.base_required_traits()
         } else {
-            let mut traits = Vec::with_capacity(self.checked_traits.len());
+            let mut traits =
+                Vec::with_capacity(self.checked_traits.len() + referenced_traits.len());
+            let mut included_traits = BTreeSet::new();
             for interface in self.checked_traits.iter() {
+                included_traits.insert(interface.declaration);
                 let mut methods = Vec::new();
                 for method in &interface.methods {
                     if referenced_methods.contains(&method.declaration) {
@@ -270,6 +304,25 @@ impl Checker<'_, '_> {
                     associated: interface.associated.clone(),
                     methods,
                 });
+            }
+            let mut pending_traits: Vec<DeclarationId> = referenced_traits
+                .into_iter()
+                .filter(|decl| !included_traits.contains(decl))
+                .collect();
+            while let Some(decl) = pending_traits.pop() {
+                if !included_traits.insert(decl) {
+                    continue;
+                }
+                if let Some(contract) =
+                    self.declaration_trait_contract(decl, &referenced_methods, span)?
+                {
+                    for parent in &contract.parents {
+                        if !included_traits.contains(&parent.declaration) {
+                            pending_traits.push(parent.declaration);
+                        }
+                    }
+                    traits.push(contract);
+                }
             }
             nir::SharedVec::from_vec(traits)
         };

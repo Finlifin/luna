@@ -1433,18 +1433,50 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         returned: &mut Option<Regions>,
         next: usize,
     ) -> Result<Option<Regions>, String> {
-        if self.type_may_hold_text_or_callable(&expr.ty)? {
+        // Callables and text-bearing pointers across effect request boundaries
+        // require explicit handler capture contracts and stay fail-closed.
+        // Plain `str` views (including `?str`, `!E str`, and data aggregates
+        // containing `str`) are tracked as reads on input and `EffectResult`
+        // origins on output; effect handlers remain separately verified.
+        if !self.owned_callable_paths(&expr.ty)?.is_empty() {
             return Err("text effect request cannot return text or callables".into());
         }
-        for argument in arguments {
-            if self.type_may_hold_text_or_callable(&argument.ty)? {
-                return Err("text effect request cannot transmit text or callables".into());
-            }
-            if self.expr(argument, locals, returned, next)?.is_none() {
-                return Ok(None);
+        let mut result_regions = Regions::new();
+        for leaf in self.borrowed_input_layout(&expr.ty)? {
+            match leaf {
+                BorrowedInputLeaf::Text(text_leaf) => {
+                    result_regions.insert(
+                        text_leaf.input_fields,
+                        BTreeSet::from([TextRegionOrigin::EffectResult]),
+                    );
+                }
+                BorrowedInputLeaf::Pointer(ptr_leaf) => {
+                    if self.type_may_hold_text_or_callable(&ptr_leaf.pointee)? {
+                        return Err("text effect request cannot return text or callables".into());
+                    }
+                    result_regions.places.insert(ptr_leaf.input_fields, None);
+                }
             }
         }
-        Ok(Some(Regions::new()))
+        for argument in arguments {
+            if !self.owned_callable_paths(&argument.ty)?.is_empty() {
+                return Err("text effect request cannot transmit text or callables".into());
+            }
+            for leaf in self.borrowed_input_layout(&argument.ty)? {
+                if let BorrowedInputLeaf::Pointer(ptr_leaf) = leaf
+                    && self.type_may_hold_text_or_callable(&ptr_leaf.pointee)?
+                {
+                    return Err("text effect request cannot transmit text or callables".into());
+                }
+            }
+            let Some(arg_regions) = self.expr(argument, locals, returned, next)? else {
+                return Ok(None);
+            };
+            for origins in arg_regions.text.into_values() {
+                self.record_reads(origins)?;
+            }
+        }
+        Ok(Some(result_regions))
     }
 
     #[inline(never)]

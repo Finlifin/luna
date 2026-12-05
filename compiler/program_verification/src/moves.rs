@@ -17412,6 +17412,8 @@ pub(crate) fn analyze_with_declarations<'a>(
     effects: Vec<EffectResultInput>,
     borrowed_fields: &[BorrowedField],
     text_provenance: super::memory::TextProvenance,
+    declaration_source: Option<::materialization::DeclarationSource<'a>>,
+    method_callees: Option<&'a mut super::memory::MethodCallees>,
 ) -> Result<Report, Error> {
     let package = declarations.package().ok_or_else(|| {
         error(
@@ -17439,8 +17441,8 @@ pub(crate) fn analyze_with_declarations<'a>(
         Some(declarations),
         text_provenance,
         None,
-        None,
-        None,
+        declaration_source,
+        method_callees,
         None,
         None,
         None,

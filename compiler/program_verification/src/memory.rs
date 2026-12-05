@@ -30,7 +30,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
 };
-pub(crate) use text_regions::infer_text_regions_with_context;
+pub(crate) use text_regions::infer_text_regions_with_borrowed_context;
 pub use text_regions::{
     TextCallbackInput, TextRegionCache, TextRegionOrigin, TextRegionSummary, infer_text_regions,
     infer_text_regions_with_callbacks,

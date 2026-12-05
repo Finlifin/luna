@@ -319,6 +319,268 @@ impl Checker<'_, '_> {
         })
     }
 
+    /// Construct a declaration-level `n::Trait` contract for an interface whose
+    /// full body/implementation pass (`check_interfaces_in_range`) has not yet
+    /// run. Used during signature checking when dependent signatures reference
+    /// associated constants (`K::AssociatedValue`) or sibling trait methods
+    /// (`K::TraitMethod`) declared in the same package.
+    pub(in crate::program) fn declaration_trait_contract(
+        &mut self,
+        decl: DeclarationId,
+        needed_methods: &BTreeSet<DeclarationId>,
+        span: Span,
+    ) -> Result<Option<n::Trait>, Error> {
+        if let Some(existing) = self.checked_traits.by_id(decl) {
+            let methods = if needed_methods.is_empty() {
+                Vec::new()
+            } else {
+                existing
+                    .methods
+                    .iter()
+                    .filter(|m| needed_methods.contains(&m.declaration))
+                    .cloned()
+                    .collect()
+            };
+            return Ok(Some(n::Trait {
+                declaration: existing.declaration,
+                name: existing.name.clone(),
+                comptime_only: existing.comptime_only,
+                self_parameter: existing.self_parameter,
+                type_parameters: existing.type_parameters.clone(),
+                parameter_types: existing.parameter_types.clone(),
+                parents: existing.parents.clone(),
+                requirements: existing.requirements.clone(),
+                capabilities: existing.capabilities.clone(),
+                associated: existing.associated.clone(),
+                methods,
+            }));
+        }
+        let Some(owner) = self.associated_owner(decl) else {
+            return Ok(None);
+        };
+        let item = self.package.item(owner).unwrap();
+        let ItemKind::Trait(def) = &item.kind else {
+            return Ok(None);
+        };
+        let def_items = def.items.clone();
+        let super_traits = def.super_traits;
+        let comptime_only = def.comptime_only;
+        let name = item.ident.name.to_string();
+
+        let saved_owner = self.signature_owner;
+        let def_ctx = self.definition_context(owner);
+        let saved_context = std::mem::replace(&mut self.context, def_ctx);
+        self.signature_owner = Some(owner);
+        let parents = super_traits
+            .map(|expr| self.parent_interfaces(expr))
+            .transpose();
+        self.signature_owner = saved_owner;
+        self.context = saved_context;
+        let parents: Vec<_> = parents?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+
+        let mut associated = Vec::new();
+        let mut methods = Vec::new();
+        for member in def_items {
+            let member_item = self.package.item(member).unwrap();
+            match &member_item.kind {
+                ItemKind::Associated(_) => {
+                    if self.active_associated_signatures.len() < 32
+                        && self.active_associated_signatures.insert(member)
+                    {
+                        let saved_owner = self.signature_owner.replace(owner);
+                        let contract = self.associated_contract(member, false);
+                        self.signature_owner = saved_owner;
+                        self.active_associated_signatures.remove(&member);
+                        let mut contract = contract?;
+                        if comptime_only {
+                            contract.phase = n::TraitPhase::Comptime;
+                        }
+                        associated.push(contract);
+                    }
+                }
+                ItemKind::Fn(signature, _)
+                | ItemKind::Case(signature, _)
+                | ItemKind::FnDeclaration(signature) => {
+                    let member_decl = declaration(self.package, &self.package_identities, member);
+                    if !needed_methods.contains(&member_decl) {
+                        continue;
+                    }
+                    let signature = signature.clone();
+                    let member_span = member_item.span;
+                    let member_name = member_item.ident.name.to_string();
+                    self.ensure_signature(member, span)?;
+                    let Some(declared_sig) =
+                        self.declared_signature(member).map(|s| s.into_owned())
+                    else {
+                        continue;
+                    };
+                    let phase = self.member_phases.get(&member).copied().unwrap_or_else(|| {
+                        if comptime_only || signature.modifiers.is_comptime {
+                            n::TraitPhase::Comptime
+                        } else {
+                            n::TraitPhase::Runtime
+                        }
+                    });
+                    methods.push(n::MethodContract {
+                        source: source(member_span),
+                        phase,
+                        is_quote: signature.modifiers.is_quote,
+                        is_optional: false,
+                        pure: signature.modifiers.is_pure,
+                        is_unsafe: signature.modifiers.is_unsafe,
+                        type_arguments: vec![],
+                        type_parameters: signature
+                            .clause_params
+                            .iter()
+                            .filter_map(|parameter| {
+                                parameter.definition.map(|id| DeclarationId {
+                                    package: semantic_package(&self.package_identities, id.pkg),
+                                    local: id.index,
+                                })
+                            })
+                            .collect(),
+                        capabilities: self.capabilities.get(&member).cloned().unwrap_or_default(),
+                        program: nir::contracts::ProgramContract::default(),
+                        parameter_bindings: signature
+                            .params
+                            .iter()
+                            .map(|p| local(p.hir_id))
+                            .collect(),
+                        declaration: member_decl,
+                        by_reference_receiver: signature.params.first().is_some_and(|p| {
+                            matches!(p.ty.kind, TyParamKind::Itself { is_ref: true })
+                        }),
+                        by_value_receiver: signature.params.first().is_some_and(|p| {
+                            matches!(p.ty.kind, TyParamKind::Itself { is_ref: false })
+                        }),
+                        name: member_name,
+                        signature: self.callable_type(member, declared_sig).into(),
+                        requirements: self.requirements.get(&member).cloned().unwrap_or_default(),
+                        default: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Some(n::Trait {
+            comptime_only,
+            parameter_types: self
+                .trait_parameter_types
+                .get(&owner)
+                .cloned()
+                .unwrap_or_default(),
+            associated,
+            capabilities: self.capabilities.get(&owner).cloned().unwrap_or_default(),
+            requirements: self.requirements.get(&owner).cloned().unwrap_or_default(),
+            type_parameters: self
+                .type_parameters
+                .get(&owner)
+                .cloned()
+                .unwrap_or_default(),
+            declaration: decl,
+            parents,
+            self_parameter: decl,
+            name,
+            methods,
+        }))
+    }
+
+    /// Resolve a bare call to a sibling method declared in the enclosing trait
+    /// (or an inherited supertrait) into a `K::TraitMethod` bound to the
+    /// enclosing `Self` subject and trait clause arguments.
+    pub(in crate::program) fn sibling_trait_method_value(
+        &mut self,
+        owner: OwnerId,
+        span: Span,
+    ) -> Result<Option<n::Expr>, Error> {
+        let Some(subject) = self.self_types.get(&owner).cloned() else {
+            return Ok(None);
+        };
+        let (ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig)) =
+            &self.package.item(owner).unwrap().kind
+        else {
+            return Ok(None);
+        };
+        if sig.modifiers.is_function_template
+            || sig.modifiers.is_normal_form_head
+            || !sig.clause_params.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(parent) = self.package.owners().find_map(|(candidate, info)| {
+            match &info.node.expect_item().kind {
+                ItemKind::Trait(def) if def.items.contains(&owner) => Some(candidate),
+                _ => None,
+            }
+        }) else {
+            return Ok(None);
+        };
+        let parent_decl = declaration(self.package, &self.package_identities, parent);
+        let arguments: Vec<_> = self.type_parameters[&parent]
+            .iter()
+            .map(|parameter| Term::Rigid {
+                declaration: *parameter,
+                sort: self
+                    .trait_input_domain(*parameter)
+                    .as_ref()
+                    .map_or(Sort::Type, Sort::of_comptime_domain),
+            })
+            .collect();
+        let interface_instance = n::InterfaceInstance {
+            declaration: parent_decl,
+            arguments: arguments.clone(),
+        };
+        let Some(current) = self
+            .signature_owner
+            .and_then(|current| self.self_types.get(&current))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let target_subject = if current == subject
+            || self
+                .symbolic_interface_evidence(&current, &interface_instance)
+                .map_err(|failure| error(span, failure.to_string()))?
+        {
+            current
+        } else {
+            return Ok(None);
+        };
+        self.ensure_signature(owner, span)?;
+        let declared = self
+            .declared_signature(owner)
+            .ok_or_else(|| error(span, "sibling trait method requires a function signature"))?
+            .into_owned();
+        let instantiated = if target_subject == subject {
+            declared
+        } else {
+            let params: Vec<_> = std::iter::once(parent_decl)
+                .chain(self.type_parameters[&parent].iter().copied())
+                .collect();
+            let inputs: Vec<_> = std::iter::once(target_subject.clone())
+                .chain(arguments.iter().cloned())
+                .collect();
+            self.instantiate_input_types(&declared, &params, &inputs, span)?
+        };
+        let ty = self.callable_type(owner, instantiated);
+        Ok(Some(n::Expr {
+            ty,
+            source: source(span),
+            kind: K::TraitMethod {
+                interface: parent_decl,
+                interface_arguments: arguments,
+                member: declaration(self.package, &self.package_identities, owner),
+                subject: target_subject,
+                method_arguments: vec![],
+            },
+        }))
+    }
+
     pub(super) fn check_interfaces_in_range(
         &mut self,
         verified_upstream: &BTreeSet<u64>,

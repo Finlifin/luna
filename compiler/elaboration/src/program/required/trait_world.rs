@@ -15,6 +15,53 @@ impl Checker<'_, '_> {
         retained: &BTreeSet<Dependency>,
         span: Span,
     ) -> Result<TraitWorld, Error> {
+        let mut unchecked_trait_methods: BTreeMap<DeclarationId, BTreeSet<DeclarationId>> =
+            BTreeMap::new();
+        for dep in retained {
+            let (member, is_method) = match dep {
+                Dependency::InterfaceMember(Member::Associated(member)) => (*member, false),
+                Dependency::InterfaceMember(Member::Method(member)) => (*member, true),
+                _ => continue,
+            };
+            let Some(member_owner) = self.associated_owner(member) else {
+                continue;
+            };
+            let Some(trait_owners) = self.trait_memberships.get(&member_owner) else {
+                continue;
+            };
+            for &trait_owner in trait_owners {
+                let decl = declaration(self.package, &self.package_identities, trait_owner);
+                if self.checked_traits.by_id(decl).is_none() {
+                    let entry = unchecked_trait_methods.entry(decl).or_default();
+                    if is_method {
+                        entry.insert(member);
+                    }
+                }
+            }
+        }
+        let mut synthesized_traits = Vec::new();
+        if !unchecked_trait_methods.is_empty() {
+            let mut visited = BTreeSet::new();
+            let mut pending: Vec<(DeclarationId, BTreeSet<DeclarationId>)> =
+                unchecked_trait_methods.into_iter().collect();
+            while let Some((decl, needed_methods)) = pending.pop() {
+                if !visited.insert(decl) || self.checked_traits.by_id(decl).is_some() {
+                    continue;
+                }
+                if let Some(contract) =
+                    self.declaration_trait_contract(decl, &needed_methods, span)?
+                {
+                    for parent in &contract.parents {
+                        if !visited.contains(&parent.declaration)
+                            && self.checked_traits.by_id(parent.declaration).is_none()
+                        {
+                            pending.push((parent.declaration, BTreeSet::new()));
+                        }
+                    }
+                    synthesized_traits.push(contract);
+                }
+            }
+        }
         let has_retained_methods = retained
             .iter()
             .any(|dep| matches!(dep, Dependency::InterfaceMember(Member::Method(_))));
@@ -27,7 +74,7 @@ impl Checker<'_, '_> {
                 }
             )
         });
-        if !has_retained_methods && !has_retained_assoc_inits {
+        if !has_retained_methods && !has_retained_assoc_inits && synthesized_traits.is_empty() {
             let (implementations, total_inits) =
                 self.checked_implementations.base_required_snapshot();
             self.required_steps = self
@@ -47,10 +94,11 @@ impl Checker<'_, '_> {
         }
 
         let mut method_names = BTreeMap::new();
-        let mut traits = if !has_retained_methods {
+        let mut traits = if !has_retained_methods && synthesized_traits.is_empty() {
             self.base_required_traits()
         } else {
-            let mut traits = Vec::with_capacity(self.checked_traits.len());
+            let mut traits =
+                Vec::with_capacity(self.checked_traits.len() + synthesized_traits.len());
             for interface in self.checked_traits.iter() {
                 let mut methods = Vec::new();
                 for method in &interface.methods {
@@ -78,6 +126,7 @@ impl Checker<'_, '_> {
                     methods,
                 });
             }
+            traits.extend(synthesized_traits);
             nir::SharedVec::from_vec(traits)
         };
 

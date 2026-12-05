@@ -59,9 +59,21 @@ impl Checker<'_, '_> {
                             "required comptime evaluation is waiting for the trait implementation world",
                         ));
                     }
-                    let (_, contract) = self.checked_traits.method(member).ok_or_else(|| {
-                        error(span, "required comptime method contract is missing")
-                    })?;
+                    let Some((_, contract)) = self.checked_traits.method(member) else {
+                        // A same-package trait method (such as a sibling `comptime fn`
+                        // referenced in another method's signature before
+                        // `check_interfaces_in_range` finishes its enclosing trait) has
+                        // not been published to `checked_traits` yet; `required_trait_world`
+                        // synthesizes its declaration-level contract for the snapshot.
+                        if self
+                            .associated_owner(member)
+                            .and_then(|owner| self.trait_memberships.get(&owner))
+                            .is_some_and(|traits| !traits.is_empty())
+                        {
+                            continue;
+                        }
+                        return Err(error(span, "required comptime method contract is missing"));
+                    };
                     if !contract.signature.is_comptime_callable()
                         && !contract.program.preconditions.is_empty()
                         && !matches!(contract.signature.callable_signature(), Ok(Term::Function { parameters, .. })
@@ -125,6 +137,16 @@ impl Checker<'_, '_> {
                                         member,
                                     }),
                             ),
+                            &mut self.required_steps,
+                            span,
+                        )?;
+                    } else if self
+                        .associated_owner(id)
+                        .and_then(|owner| self.trait_memberships.get(&owner))
+                        .is_some_and(|traits| !traits.is_empty())
+                    {
+                        work.extend(
+                            [Dependency::InterfaceMember(Member::Method(id))],
                             &mut self.required_steps,
                             span,
                         )?;

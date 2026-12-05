@@ -12,6 +12,18 @@ pub enum TextRegionOrigin {
         parameter: usize,
         fields: Vec<usize>,
     },
+    /// Text residing inside a caller-borrowed pointer parameter (`p: *T` or a
+    /// pointer field at `input_fields` inside parameter `parameter`, with text
+    /// located at `pointee_fields` within `*T`).
+    BorrowedParameter {
+        parameter: usize,
+        input_fields: Vec<usize>,
+        pointee_fields: Vec<usize>,
+    },
+    /// Text yielded by an unhandled algebraic effect request whose handler is
+    /// separately responsible for proving backing-region safety at the handling
+    /// boundary.
+    EffectResult,
 }
 
 impl fmt::Display for TextRegionOrigin {
@@ -23,6 +35,21 @@ impl fmt::Display for TextRegionOrigin {
                 display_owned_path(fields, f)?;
                 f.write_str("))")
             }
+            Self::BorrowedParameter {
+                parameter,
+                input_fields,
+                pointee_fields,
+            } => {
+                write!(
+                    f,
+                    "(borrowed-parameter-text-region {parameter} (input-fields"
+                )?;
+                display_owned_path(input_fields, f)?;
+                f.write_str(") (pointee-fields")?;
+                display_owned_path(pointee_fields, f)?;
+                f.write_str("))")
+            }
+            Self::EffectResult => f.write_str("(effect-result-text-region)"),
         }
     }
 }
@@ -693,8 +720,16 @@ fn charge_regions(regions: &Regions, fuel: &mut usize) -> Result<(), String> {
             charge(
                 fuel,
                 match origin {
-                    TextRegionOrigin::Static => 1,
+                    TextRegionOrigin::Static | TextRegionOrigin::EffectResult => 1,
                     TextRegionOrigin::Parameter { fields, .. } => fields.len().saturating_add(1),
+                    TextRegionOrigin::BorrowedParameter {
+                        input_fields,
+                        pointee_fields,
+                        ..
+                    } => input_fields
+                        .len()
+                        .saturating_add(pointee_fields.len())
+                        .saturating_add(1),
                 },
             )?;
         }
@@ -1027,7 +1062,7 @@ pub(crate) fn infer_text_regions_with_context<'a>(
     arguments: &[Term],
     fuel: &mut usize,
 ) -> Result<TextRegionSummary, String> {
-    infer_text_regions_with_callbacks_and_context(
+    infer_text_regions_internal(
         package,
         source,
         declarations,
@@ -1037,6 +1072,34 @@ pub(crate) fn infer_text_regions_with_context<'a>(
         declaration,
         arguments,
         &[],
+        false,
+        fuel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infer_text_regions_with_borrowed_context<'a>(
+    package: &'a Package,
+    source: Option<::materialization::DeclarationSource<'a>>,
+    declarations: &crate::declarations::Metadata<'a>,
+    methods: &mut MethodCallees,
+    layout_cache: Option<&mut TypeLayoutCache>,
+    text_cache: Option<&mut TextRegionCache>,
+    declaration: DeclarationId,
+    arguments: &[Term],
+    fuel: &mut usize,
+) -> Result<TextRegionSummary, String> {
+    infer_text_regions_internal(
+        package,
+        source,
+        declarations,
+        methods,
+        layout_cache,
+        text_cache,
+        declaration,
+        arguments,
+        &[],
+        true,
         fuel,
     )
 }
@@ -1052,6 +1115,35 @@ pub(crate) fn infer_text_regions_with_callbacks_and_context<'a>(
     declaration: DeclarationId,
     arguments: &[Term],
     callback_inputs: &[TextCallbackInput],
+    fuel: &mut usize,
+) -> Result<TextRegionSummary, String> {
+    infer_text_regions_internal(
+        package,
+        source,
+        declarations,
+        methods,
+        layout_cache,
+        text_cache,
+        declaration,
+        arguments,
+        callback_inputs,
+        false,
+        fuel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_text_regions_internal<'a>(
+    package: &'a Package,
+    source: Option<::materialization::DeclarationSource<'a>>,
+    declarations: &crate::declarations::Metadata<'a>,
+    methods: &mut MethodCallees,
+    layout_cache: Option<&mut TypeLayoutCache>,
+    text_cache: Option<&mut TextRegionCache>,
+    declaration: DeclarationId,
+    arguments: &[Term],
+    callback_inputs: &[TextCallbackInput],
+    allow_root_borrowed_pointer_inputs: bool,
     fuel: &mut usize,
 ) -> Result<TextRegionSummary, String> {
     let mut callbacks = Vec::new();
@@ -1087,6 +1179,9 @@ pub(crate) fn infer_text_regions_with_callbacks_and_context<'a>(
         cached_domains: None,
         fuel,
         current: None,
+        allow_root_borrowed_pointer_inputs,
+        root_key: None,
+        borrowed_entry_keys: BTreeSet::new(),
         local_callables: BTreeMap::new(),
         closed_closures: vec![],
         storage_entries: vec![],
@@ -1139,6 +1234,9 @@ pub(crate) fn verify_handler_arm_text_regions(
         cached_domains: None,
         fuel,
         current: None,
+        allow_root_borrowed_pointer_inputs: false,
+        root_key: None,
+        borrowed_entry_keys: BTreeSet::new(),
         local_callables: BTreeMap::new(),
         closed_closures: vec![],
         storage_entries: vec![],
@@ -1236,6 +1334,9 @@ struct Query<'a, 'd, 'm, 'f, 'l, 'c> {
     cached_domains: Option<std::sync::Arc<BTreeMap<DeclarationId, Term>>>,
     fuel: &'f mut usize,
     current: Option<SummaryKey>,
+    allow_root_borrowed_pointer_inputs: bool,
+    root_key: Option<SummaryKey>,
+    borrowed_entry_keys: BTreeSet<SummaryKey>,
     local_callables: BTreeMap<LocalId, CodeValue>,
     closed_closures: Vec<ClosedClosure>,
     storage_entries: Vec<StorageEntry>,
@@ -1960,6 +2061,14 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             charge(self.fuel, summary.reads.len())?;
             return Ok(summary.clone());
         }
+        self.root_key = self.allow_root_borrowed_pointer_inputs.then(|| SummaryKey {
+            instance: iir::InstanceKey {
+                declaration,
+                arguments: arguments.to_vec().into(),
+            },
+            callbacks: callbacks.to_vec(),
+            borrowed_callbacks: borrowed_callbacks.to_vec(),
+        });
         self.function_with_callbacks_and_borrowed(
             declaration,
             arguments,
@@ -1975,7 +2084,10 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         )?;
         if let Some(cache) = self.external_cache.as_borrowed_mut() {
             for (key, summary) in &self.cache {
-                if key.callbacks.is_empty() && key.borrowed_callbacks.is_empty() {
+                if key.callbacks.is_empty()
+                    && key.borrowed_callbacks.is_empty()
+                    && !self.borrowed_entry_keys.contains(key)
+                {
                     cache
                         .summaries
                         .entry(OrderedInstanceKey(key.instance.clone()))
@@ -2158,6 +2270,8 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             }
         }
         let mut locals = Locals::new();
+        let mut borrowed_entry_frames: BTreeSet<usize> = BTreeSet::new();
+        let allow_borrowed_inputs = self.root_key.as_ref() == Some(key);
         for (parameter, (id, ty)) in body.parameters.iter().zip(parameters).enumerate() {
             if ty.sort != nir::Sort::Runtime
                 && matches!(
@@ -2186,21 +2300,40 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             {
                 regions.code.insert(path.clone(), Some(code.clone()));
             }
+            let mut borrowed_frames: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
             for leaf in self.borrowed_input_layout(&ty.ty)? {
-                if let BorrowedInputLeaf::Pointer(leaf) = &leaf {
-                    regions.places.insert(leaf.input_fields.clone(), None);
-                }
-                if let BorrowedInputLeaf::Text(leaf) = leaf {
-                    regions.insert(
-                        leaf.input_fields.clone(),
-                        BTreeSet::from([TextRegionOrigin::Parameter {
-                            parameter,
-                            fields: leaf.input_fields,
-                        }]),
-                    );
+                match leaf {
+                    BorrowedInputLeaf::Pointer(leaf) => {
+                        if allow_borrowed_inputs
+                            && let Some(frame_id) = self.allocate_borrowed_text_frame(
+                                parameter,
+                                &leaf.input_fields,
+                                &leaf.pointee,
+                                &mut locals,
+                                &mut borrowed_entry_frames,
+                                0,
+                            )?
+                        {
+                            borrowed_frames.insert(leaf.input_fields.clone(), frame_id);
+                            regions.places.insert(
+                                leaf.input_fields,
+                                Some(BTreeSet::from([(DescriptorRoot::Frame(frame_id), vec![])])),
+                            );
+                        } else {
+                            regions.places.insert(leaf.input_fields, None);
+                        }
+                    }
+                    BorrowedInputLeaf::Text(leaf) => {
+                        regions.insert(
+                            leaf.input_fields.clone(),
+                            BTreeSet::from([TextRegionOrigin::Parameter {
+                                parameter,
+                                fields: leaf.input_fields,
+                            }]),
+                        );
+                    }
                 }
             }
-            let mut borrowed_frames: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
             for (_, input_fields, path, code) in key
                 .borrowed_callbacks
                 .iter()
@@ -2212,6 +2345,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                         let frame_id = self.next_storage_frame;
                         self.next_storage_frame += 1;
                         locals.frames.insert(frame_id, Regions::new());
+                        borrowed_entry_frames.insert(frame_id);
                         regions.places.insert(
                             input_fields.clone(),
                             Some(BTreeSet::from([(DescriptorRoot::Frame(frame_id), vec![])])),
@@ -2240,22 +2374,43 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 regions.code.insert(path.clone(), Some(code.clone()));
             }
             for leaf in self.borrowed_input_layout(&env.ty)? {
-                if let BorrowedInputLeaf::Pointer(leaf) = &leaf {
-                    regions.places.insert(leaf.input_fields.clone(), None);
-                }
-                if let BorrowedInputLeaf::Text(leaf) = leaf {
-                    regions.insert(
-                        leaf.input_fields.clone(),
-                        BTreeSet::from([TextRegionOrigin::Parameter {
-                            parameter,
-                            fields: leaf.input_fields,
-                        }]),
-                    );
+                match leaf {
+                    BorrowedInputLeaf::Pointer(leaf) => {
+                        if allow_borrowed_inputs
+                            && let Some(frame_id) = self.allocate_borrowed_text_frame(
+                                parameter,
+                                &leaf.input_fields,
+                                &leaf.pointee,
+                                &mut locals,
+                                &mut borrowed_entry_frames,
+                                0,
+                            )?
+                        {
+                            regions.places.insert(
+                                leaf.input_fields,
+                                Some(BTreeSet::from([(DescriptorRoot::Frame(frame_id), vec![])])),
+                            );
+                        } else {
+                            regions.places.insert(leaf.input_fields, None);
+                        }
+                    }
+                    BorrowedInputLeaf::Text(leaf) => {
+                        regions.insert(
+                            leaf.input_fields.clone(),
+                            BTreeSet::from([TextRegionOrigin::Parameter {
+                                parameter,
+                                fields: leaf.input_fields,
+                            }]),
+                        );
+                    }
                 }
             }
             if locals.insert(env.binding, regions).is_some() {
                 return Err("text region env parameter identity mismatch".into());
             }
+        }
+        if !borrowed_entry_frames.is_empty() {
+            self.borrowed_entry_keys.insert(key.clone());
         }
         for snapshot in &body.entry_snapshots {
             let value = locals
@@ -2307,9 +2462,19 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         self.exits.pop();
         let reads = self.reads.pop().unwrap();
         checked?;
-        if let Some(returned) = &returned {
-            if returned.places.values().any(Option::is_some) {
+        if let Some(returned) = &mut returned {
+            if returned.places.values().any(|targets| {
+                targets.as_ref().is_some_and(|set| {
+                    set.iter().any(|(root, _)| match root {
+                        DescriptorRoot::Local(_) => true,
+                        DescriptorRoot::Frame(id) => !borrowed_entry_frames.contains(id),
+                    })
+                })
+            }) {
                 return Err("text summary cannot export local descriptor addresses".into());
+            }
+            for targets in returned.places.values_mut() {
+                *targets = None;
             }
             let mut completion = result.as_ref();
             while let Term::Computation { result: inner, .. } = completion {
@@ -2334,6 +2499,72 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             returned,
         };
         Ok(summary)
+    }
+
+    fn allocate_borrowed_text_frame(
+        &mut self,
+        parameter: usize,
+        input_fields: &[usize],
+        pointee: &Term,
+        locals: &mut Locals,
+        borrowed_entry_frames: &mut BTreeSet<usize>,
+        depth: usize,
+    ) -> Result<Option<usize>, String> {
+        if depth >= 8 {
+            return Ok(None);
+        }
+        let pointee_leaves = self.borrowed_input_layout(pointee)?;
+        let mut frame_regions = Regions::new();
+        let mut has_text = false;
+        for leaf in pointee_leaves {
+            match leaf {
+                BorrowedInputLeaf::Text(text_leaf) => {
+                    has_text = true;
+                    frame_regions.insert(
+                        text_leaf.input_fields.clone(),
+                        BTreeSet::from([TextRegionOrigin::BorrowedParameter {
+                            parameter,
+                            input_fields: input_fields.to_vec(),
+                            pointee_fields: text_leaf.input_fields,
+                        }]),
+                    );
+                }
+                BorrowedInputLeaf::Pointer(nested) => {
+                    if let Some(nested_frame) = self.allocate_borrowed_text_frame(
+                        parameter,
+                        input_fields,
+                        &nested.pointee,
+                        locals,
+                        borrowed_entry_frames,
+                        depth + 1,
+                    )? {
+                        has_text = true;
+                        frame_regions.places.insert(
+                            nested.input_fields,
+                            Some(BTreeSet::from([(
+                                DescriptorRoot::Frame(nested_frame),
+                                vec![],
+                            )])),
+                        );
+                    } else {
+                        frame_regions.places.insert(nested.input_fields, None);
+                    }
+                }
+            }
+        }
+        if !has_text {
+            return Ok(None);
+        }
+        frame_regions.code = self
+            .owned_callable_paths(pointee)?
+            .into_iter()
+            .map(|path| (path, None))
+            .collect();
+        let frame_id = self.next_storage_frame;
+        self.next_storage_frame += 1;
+        locals.frames.insert(frame_id, frame_regions);
+        borrowed_entry_frames.insert(frame_id);
+        Ok(Some(frame_id))
     }
 
     // Canonical frame numbers describe input alias topology, independent of
@@ -2674,6 +2905,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 TextRegionOrigin::Static => {
                     translated.insert(TextRegionOrigin::Static);
                 }
+                TextRegionOrigin::EffectResult => {
+                    translated.insert(TextRegionOrigin::EffectResult);
+                }
                 TextRegionOrigin::Parameter { parameter, fields } => {
                     charge(self.fuel, fields.len())?;
                     let value = actual
@@ -2682,6 +2916,24 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                     if let Some(origins) = value.get(fields) {
                         charge(self.fuel, origins.len())?;
                         translated.extend(origins.iter().cloned());
+                    }
+                }
+                TextRegionOrigin::BorrowedParameter {
+                    parameter,
+                    input_fields,
+                    ..
+                } => {
+                    charge(self.fuel, input_fields.len().saturating_add(1))?;
+                    let value = actual
+                        .get(parameter)
+                        .ok_or("missing text region call argument")?;
+                    let has_known_target = value
+                        .places
+                        .get(input_fields)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|targets| !targets.is_empty());
+                    if !has_known_target {
+                        return Err("text descriptor pointer target is unknown".into());
                     }
                 }
             }
@@ -3650,13 +3902,85 @@ mod tests {
                             Term::Pointer(Box::new(str_ty.clone())),
                             K::PointerField {
                                 pointer: Box::new(expr(
-                                    Term::Pointer(Box::new(pair_ty)),
+                                    Term::Pointer(Box::new(pair_ty.clone())),
                                     K::Local(p0),
                                 )),
                                 declaration: pair_decl,
                                 index: 0,
                             },
                         ))),
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+                Function {
+                    interface: fn_decl(
+                        decl(6),
+                        "call_read_str_on_static",
+                        vec![],
+                        vec![],
+                        str_ty.clone(),
+                    ),
+                    body: expr(
+                        str_ty.clone(),
+                        K::Call {
+                            callee: Box::new(expr(
+                                Term::Function {
+                                    parameters: vec![nir::Parameter {
+                                        sort: nir::Sort::Runtime,
+                                        ty: Term::Pointer(Box::new(str_ty.clone())),
+                                    }],
+                                    result: Box::new(str_ty.clone()),
+                                },
+                                K::Function(ptr_str_fn),
+                            )),
+                            arguments: vec![nir::program::CallArgument {
+                                passing: nir::program::ArgumentPassing::Value,
+                                parameter: 0,
+                                value: expr(
+                                    Term::Pointer(Box::new(str_ty.clone())),
+                                    K::StaticAddress(decl(90)),
+                                ),
+                                is_default: false,
+                            }],
+                            env_arguments: vec![],
+                            parameter_bindings: vec![p0],
+                        },
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+                Function {
+                    interface: fn_decl(
+                        decl(7),
+                        "call_read_pair_str_on_static",
+                        vec![],
+                        vec![],
+                        str_ty.clone(),
+                    ),
+                    body: expr(
+                        str_ty.clone(),
+                        K::Call {
+                            callee: Box::new(expr(
+                                Term::Function {
+                                    parameters: vec![nir::Parameter {
+                                        sort: nir::Sort::Runtime,
+                                        ty: Term::Pointer(Box::new(pair_ty.clone())),
+                                    }],
+                                    result: Box::new(str_ty.clone()),
+                                },
+                                K::Function(pair_str_fn),
+                            )),
+                            arguments: vec![nir::program::CallArgument {
+                                passing: nir::program::ArgumentPassing::Value,
+                                parameter: 0,
+                                value: expr(
+                                    Term::Pointer(Box::new(pair_ty)),
+                                    K::StaticAddress(decl(91)),
+                                ),
+                                is_default: false,
+                            }],
+                            env_arguments: vec![],
+                            parameter_bindings: vec![p0],
+                        },
                     ),
                     runtime_deliveries: Default::default(),
                 },
@@ -3674,13 +3998,54 @@ mod tests {
         infer_text_regions_with_metadata(&package, &metadata, pair_num_fn, &[], &mut fuel)
             .expect("reading non-text field from opaque *Pair succeeds");
 
+        // Closed-root `infer_text_regions_with_metadata` keeps bare pointer
+        // parameters fail-closed unless a caller supplies concrete storage.
         let err = infer_text_regions_with_metadata(&package, &metadata, ptr_str_fn, &[], &mut fuel)
-            .expect_err("opaque *str read must fail closed");
+            .expect_err("closed-root bare *str read must fail closed");
         assert!(err.contains("pointer target is unknown"), "{err}");
 
         let err =
             infer_text_regions_with_metadata(&package, &metadata, pair_str_fn, &[], &mut fuel)
-                .expect_err("reading str field from opaque *Pair must fail closed");
+                .expect_err("closed-root bare *Pair text read must fail closed");
+        assert!(err.contains("pointer target is unknown"), "{err}");
+
+        // Standalone package verification (`PackageSession::infer_text_regions`)
+        // models caller-borrowed pointer parameters with `BorrowedParameter` origins.
+        let mut session = crate::PackageSession::new(&package);
+        let ptr_summary = session
+            .infer_text_regions(ptr_str_fn, &[], &mut fuel)
+            .expect("borrowed *str parameter read preserves borrowed parameter provenance");
+        assert_eq!(
+            ptr_summary.returned.expect("returned str").get(&vec![]),
+            Some(&BTreeSet::from([TextRegionOrigin::BorrowedParameter {
+                parameter: 0,
+                input_fields: vec![],
+                pointee_fields: vec![],
+            }]))
+        );
+
+        let pair_summary = session
+            .infer_text_regions(pair_str_fn, &[], &mut fuel)
+            .expect("borrowed *Pair text field read preserves borrowed parameter provenance");
+        assert_eq!(
+            pair_summary.returned.expect("returned str").get(&vec![]),
+            Some(&BTreeSet::from([TextRegionOrigin::BorrowedParameter {
+                parameter: 0,
+                input_fields: vec![],
+                pointee_fields: vec![0],
+            }]))
+        );
+
+        // Passing an ungrounded static pointer into a borrowed-text reader must
+        // still fail closed even in the same `PackageSession` after checking the callee.
+        let err = session
+            .infer_text_regions(decl(6), &[], &mut fuel)
+            .expect_err("ungrounded *str argument must fail closed");
+        assert!(err.contains("pointer target is unknown"), "{err}");
+
+        let err = session
+            .infer_text_regions(decl(7), &[], &mut fuel)
+            .expect_err("ungrounded *Pair argument must fail closed");
         assert!(err.contains("pointer target is unknown"), "{err}");
     }
 
@@ -3891,7 +4256,7 @@ mod tests {
                 Function {
                     interface: fn_decl(
                         bad_result_fn,
-                        "effect_bad_result",
+                        "effect_str_result",
                         vec![],
                         vec![],
                         str_ty.clone(),
@@ -3899,12 +4264,44 @@ mod tests {
                     body: expr(
                         str_ty.clone(),
                         K::EffectRequest {
-                            operation: op,
+                            operation: op.clone(),
                             abi: nir::effects::Abi::Direct,
                             allowed_index: 0,
                             signature: Box::new(Term::Function {
                                 parameters: vec![],
                                 result: Box::new(str_ty.clone()),
+                            }),
+                            arguments: vec![],
+                        },
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+                Function {
+                    interface: fn_decl(
+                        decl(95),
+                        "effect_callable_result",
+                        vec![],
+                        vec![],
+                        Term::Function {
+                            parameters: vec![],
+                            result: Box::new(void_ty.clone()),
+                        },
+                    ),
+                    body: expr(
+                        Term::Function {
+                            parameters: vec![],
+                            result: Box::new(void_ty.clone()),
+                        },
+                        K::EffectRequest {
+                            operation: op,
+                            abi: nir::effects::Abi::Direct,
+                            allowed_index: 0,
+                            signature: Box::new(Term::Function {
+                                parameters: vec![],
+                                result: Box::new(Term::Function {
+                                    parameters: vec![],
+                                    result: Box::new(void_ty.clone()),
+                                }),
                             }),
                             arguments: vec![],
                         },
@@ -3929,9 +4326,19 @@ mod tests {
                 .expect_err("effect handler with str payload must fail closed");
         assert!(err.contains("text or callables"), "{err}");
 
-        let err =
+        let effect_str_summary =
             infer_text_regions_with_metadata(&package, &metadata, bad_result_fn, &[], &mut fuel)
-                .expect_err("effect request returning str must fail closed");
+                .expect("unhandled effect request returning str yields EffectResult provenance");
+        assert_eq!(
+            effect_str_summary
+                .returned
+                .expect("effect str return")
+                .get(&vec![]),
+            Some(&BTreeSet::from([TextRegionOrigin::EffectResult]))
+        );
+
+        let err = infer_text_regions_with_metadata(&package, &metadata, decl(95), &[], &mut fuel)
+            .expect_err("effect request returning callable must fail closed");
         assert!(err.contains("text or callables"), "{err}");
     }
 
@@ -4302,6 +4709,9 @@ mod tests {
             cached_domains: None,
             fuel: &mut fuel,
             current: None,
+            allow_root_borrowed_pointer_inputs: false,
+            root_key: None,
+            borrowed_entry_keys: BTreeSet::new(),
             local_callables: BTreeMap::new(),
             closed_closures: vec![],
             storage_entries: vec![],

@@ -1,0 +1,209 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+use sync_impl.marker.{Send, Sync}
+use time_impl.duration.{Duration, ZERO}
+
+{-
+    Monotonic clock timestamp (`std.time.Instant`).
+
+    Observation via `Instant.now()` is intentionally non-`pure` because reading
+    a clock depends on external elapsed time.
+
+    HOOK(@llvm-effects): Replace the process-local monotonic atomic tick source
+    with OS `CLOCK_MONOTONIC` / `mach_continuous_time` / `QueryPerformanceCounter`
+    once host clock intrinsics are wired into `std.os`.
+-}
+static monotonic_clock_nanos: AtomicU64 = static_atomic_u64(1);
+
+pub struct Instant {
+    raw_secs: u64,
+    raw_nanos: u32,
+}
+
+pure fn duration_between(
+    later_secs: u64,
+    later_nanos: u32,
+    earlier_secs: u64,
+    earlier_nanos: u32,
+) -> ?Duration {
+    let later_sub = later_nanos'bitvec.as(u64);
+    let earlier_sub = earlier_nanos'bitvec.as(u64);
+    if later_sub >= 1000000000 or earlier_sub >= 1000000000 {
+        return null;
+    }
+    if later_secs < earlier_secs {
+        return null;
+    }
+    if later_secs == earlier_secs {
+        if later_sub < earlier_sub {
+            return null;
+        }
+        let diff_nanos = later_sub - earlier_sub;
+        return Duration.new(0, diff_nanos'bitvec[0..32].as(u32));
+    }
+    if later_sub >= earlier_sub {
+        let diff_secs = later_secs - earlier_secs;
+        let diff_nanos = later_sub - earlier_sub;
+        Duration.new(diff_secs, diff_nanos'bitvec[0..32].as(u32))
+    } else {
+        let diff_secs = later_secs - 1 - earlier_secs;
+        let borrowed = later_sub + 1000000000 - earlier_sub;
+        Duration.new(diff_secs, borrowed'bitvec[0..32].as(u32))
+    }
+}
+
+pure fn add_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) -> ?Instant {
+    let lhs_nanos = base_nanos'bitvec.as(u64);
+    let rhs_nanos = duration.subsec_nanos()'bitvec.as(u64);
+    if lhs_nanos >= 1000000000 or rhs_nanos >= 1000000000 {
+        return null;
+    }
+    let total_nanos = lhs_nanos + rhs_nanos;
+    let carry = total_nanos / 1000000000;
+    let rem_nanos = total_nanos % 1000000000;
+    if carry > 18446744073709551615 - base_secs {
+        return null;
+    }
+    let partial_secs = base_secs + carry;
+    let add_secs = duration.as_secs();
+    if add_secs > 18446744073709551615 - partial_secs {
+        return null;
+    }
+    Instant {
+        raw_secs: partial_secs + add_secs,
+        raw_nanos: rem_nanos'bitvec[0..32].as(u32),
+    }
+}
+
+pure fn sub_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) -> ?Instant {
+    let lhs_nanos = base_nanos'bitvec.as(u64);
+    let rhs_nanos = duration.subsec_nanos()'bitvec.as(u64);
+    let sub_secs = duration.as_secs();
+    if lhs_nanos >= 1000000000 or rhs_nanos >= 1000000000 {
+        return null;
+    }
+    if base_secs < sub_secs {
+        return null;
+    }
+    if lhs_nanos >= rhs_nanos {
+        Instant {
+            raw_secs: base_secs - sub_secs,
+            raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32),
+        }
+    } else {
+        if base_secs == sub_secs {
+            return null;
+        }
+        let secs = base_secs - 1 - sub_secs;
+        let nanos = lhs_nanos + 1000000000 - rhs_nanos;
+        Instant {
+            raw_secs: secs,
+            raw_nanos: nanos'bitvec[0..32].as(u32),
+        }
+    }
+}
+
+impl Instant {
+    pub fn now() -> Instant {
+        -- HOOK(@llvm-effects): query OS monotonic clock (`CLOCK_MONOTONIC`).
+        let tick = monotonic_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
+        let secs = tick / 1000000000;
+        let nanos = tick % 1000000000;
+        Instant {
+            raw_secs: secs,
+            raw_nanos: nanos'bitvec[0..32].as(u32),
+        }
+    }
+
+    pub pure fn checked_duration_since(self, earlier: Instant) -> ?Duration {
+        duration_between(
+            self.raw_secs,
+            self.raw_nanos,
+            earlier.raw_secs,
+            earlier.raw_nanos,
+        )
+    }
+
+    pub pure fn saturating_duration_since(self, earlier: Instant) -> Duration {
+        self.checked_duration_since(earlier) match {
+            diff? => diff,
+            null => ZERO,
+        }
+    }
+
+    pub pure fn duration_since(self, earlier: Instant) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+
+    pub fn elapsed(self) -> Duration {
+        Instant.now().saturating_duration_since(self)
+    }
+
+    pub pure fn checked_add(self, duration: Duration) -> ?Instant {
+        add_duration_parts(self.raw_secs, self.raw_nanos, duration)
+    }
+
+    pub pure fn checked_sub(self, duration: Duration) -> ?Instant {
+        sub_duration_parts(self.raw_secs, self.raw_nanos, duration)
+    }
+}
+
+impl Clone for Instant {
+    fn clone(*self) -> Self {
+        Instant {
+            raw_secs: self.raw_secs.*,
+            raw_nanos: self.raw_nanos.*,
+        }
+    }
+}
+
+impl Copy for Instant {}
+
+impl Eq for Instant {
+    fn eq(*self, other: *Self) -> bool {
+        self.raw_secs.* == other.raw_secs.* and self.raw_nanos.* == other.raw_nanos.*
+    }
+}
+
+impl Ord for Instant {
+    fn cmp(*self, other: *Self) -> Order {
+        if self.raw_secs.* < other.raw_secs.* {
+            return .less;
+        }
+        if self.raw_secs.* > other.raw_secs.* {
+            return .greater;
+        }
+        if self.raw_nanos.* < other.raw_nanos.* {
+            return .less;
+        }
+        if self.raw_nanos.* > other.raw_nanos.* {
+            return .greater;
+        }
+        .equal
+    }
+}
+
+impl Hash for Instant {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        self.raw_secs.as(Hash).hash(state);
+        self.raw_nanos.as(Hash).hash(state);
+    }
+}
+
+impl Debug for Instant {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Instant { secs: ")!;
+        self.raw_secs.as(Display).fmt(output)!;
+        output.write_str(", nanos: ")!;
+        self.raw_nanos.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+impl Send for Instant {}
+
+impl Sync for Instant {}

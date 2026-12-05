@@ -1418,6 +1418,11 @@ fn compile_packages_core(
     if packages.is_empty() {
         return Err("at least one source package is required".into());
     }
+    let target = match target {
+        Some(target) => Some(target),
+        None if builtin.is_some() => nir::target::TargetData::new(usize::BITS).ok(),
+        None => None,
+    };
     let jobs = incremental.effective_jobs();
     let single_shot = incremental.single_shot;
     let cache_enabled = incremental.cache_enabled();

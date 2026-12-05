@@ -6,6 +6,16 @@ use crate::{
 };
 use std::ffi::OsString;
 
+struct ExpandedSysroot {
+    packages: Vec<SourcePackage>,
+    dependencies: Vec<resolve::DependencyEdge>,
+    builtin: Option<u32>,
+    builtin_implementation_packages: std::collections::BTreeSet<u64>,
+    preludes: Vec<u32>,
+    extra_config_files: Vec<std::path::PathBuf>,
+    sysroot_bindings: Option<crate::protocols::type_constructors::SysrootBindings>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub packages: Vec<SourcePackage>,
@@ -197,6 +207,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request, String
                 | "--cache-dir"
                 | "-j"
                 | "--jobs"
+                | "--sysroot"
                 | "--emit-llvm"
                 | "--emit-asm"
                 | "--emit-object"
@@ -654,15 +665,7 @@ impl Request {
     }
 
     fn check_via_incremental(&self) -> Result<(), String> {
-        let dependencies = self
-            .dependencies
-            .iter()
-            .map(|(requester, alias, provider)| resolve::DependencyEdge {
-                requester: *requester,
-                alias: alias.clone(),
-                provider: *provider,
-            })
-            .collect::<Vec<_>>();
+        let expanded = self.expand_with_sysroot()?;
         let options = &self.options;
         options.build_modes.validate_stage(options.emit)?;
         options.build_targets.validate_stage(options.emit)?;
@@ -691,32 +694,25 @@ impl Request {
             _ => (None, None),
         };
         let target = self.semantic_target()?;
-        let primary_identity = self
+        let primary_identity = expanded
             .packages
             .iter()
             .find(|package| package.resolution_id == self.primary)
             .ok_or("primary source package is absent")?
             .identity;
         let configured = options.build_modes.bind(
-            self.packages.iter().map(|package| package.identity),
+            expanded.packages.iter().map(|package| package.identity),
             primary_identity,
             &Default::default(),
         )?;
         let mut configured = options.build_targets.bind(
-            self.packages.iter().map(|package| package.identity),
+            expanded.packages.iter().map(|package| package.identity),
             primary_identity,
             &configured,
         )?;
-        for id in &self.builtin_implementation_packages {
-            let package = self
-                .packages
-                .iter()
-                .find(|package| package.resolution_id == *id)
-                .ok_or_else(|| format!("builtin implementation package {id} is absent"))?;
-            configured
-                .builtin_implementation_packages
-                .insert(package.identity);
-        }
+        configured
+            .builtin_implementation_packages
+            .extend(expanded.builtin_implementation_packages.iter().copied());
         if let Some(inputs) = &self.metadata {
             let mut fuel = 100_000usize
                 .checked_sub(inputs.len())
@@ -737,97 +733,122 @@ impl Request {
             }
             crate::build_context::metadata::Snapshot::new(
                 crate::build_context::metadata::VERSION,
-                &self.packages,
-                &dependencies,
+                &expanded.packages,
+                &expanded.dependencies,
                 inputs.clone(),
                 &mut fuel,
             )
             .map_err(|error| error.to_string())?
             .configure(&mut configured);
         }
-        crate::packages::check_for_target_with_incremental(
-            &self.packages,
-            &dependencies,
-            self.primary,
-            self.builtin,
-            options.output.as_deref(),
-            &configured,
-            crate::protocols::type_constructors::Selectors {
-                dispatch_fuel: self.options.dispatch_fuel,
-                comptime_intrinsics: &options.comptime_intrinsics,
-                copy,
-                drop,
-                splice: options.splice_protocol.as_deref(),
-                meta_list: options.meta_list_type.as_deref(),
-                tuple: options.tuple_type.as_deref(),
-                array: options.array_type.as_deref(),
-                maybe_uninit_storage: options.maybe_uninit_storage_type.as_deref(),
-                manually_drop_storage: options.manually_drop_storage_type.as_deref(),
-                list_pattern: options.list_pattern_protocol.as_deref(),
-                comptime_list_pattern: options.comptime_list_pattern_protocol.as_deref(),
-                stable_list_pattern: options.stable_list_pattern_protocol.as_deref(),
-                list_pattern_endless: options.list_pattern_endless_protocol.as_deref(),
-                stable_list_pattern_endless: options
-                    .stable_list_pattern_endless_protocol
-                    .as_deref(),
-                range_full: options.range_full_type.as_deref(),
-                range_from: options.range_from_type.as_deref(),
-                range_to: options.range_to_type.as_deref(),
-                range_to_inclusive: options.range_to_inclusive_type.as_deref(),
-                range: options.range_type.as_deref(),
-                range_inclusive: options.range_inclusive_type.as_deref(),
-                range_end: options.range_end_type.as_deref(),
-                range_pattern: options.range_pattern_protocol.as_deref(),
-                stable_range_pattern: options.stable_range_pattern_protocol.as_deref(),
-                concat: options.concat_protocol.as_deref(),
-                comptime_concat: options.comptime_concat_protocol.as_deref(),
-                concat_pattern: options.concat_pattern_protocol.as_deref(),
-                stable_concat_pattern: options.stable_concat_pattern_protocol.as_deref(),
-                map_pattern: options.map_pattern_protocol.as_deref(),
-                stable_map_pattern: options.stable_map_pattern_protocol.as_deref(),
-                struct_pattern: options.struct_pattern_protocol.as_deref(),
-                stable_struct_pattern: options.stable_struct_pattern_protocol.as_deref(),
-                type_pattern: options.type_pattern_protocol.as_deref(),
-                iterator: options.iterator_protocol.as_deref(),
-                into_iterator: options.into_iterator_protocol.as_deref(),
-                variadic_collector: options.variadic_collector_protocol.as_deref(),
-                try_variadic_collector: options.try_variadic_collector_protocol.as_deref(),
-                extended_variadic_collector: options
-                    .extended_variadic_collector_protocol
-                    .as_deref(),
-                index: options.index_protocol.as_deref(),
-                index_mut: options.index_mut_protocol.as_deref(),
-                space_apply: options.space_apply_protocol.as_deref(),
-                comptime_index: options.comptime_index_protocol.as_deref(),
-                ordering: options.ord_protocol.as_deref(),
-                equality: options.eq_protocol.as_deref(),
-                comptime_ordering: options.comptime_ord_protocol.as_deref(),
-                comptime_equality: options.comptime_eq_protocol.as_deref(),
-                literal_into: options.literal_into_protocol.as_deref(),
-                implies: options.implies_protocol.as_deref(),
-                comptime_implies: options.comptime_implies_protocol.as_deref(),
-                deref: options.deref_protocol.as_deref(),
-                deref_mut: options.deref_mut_protocol.as_deref(),
-                reference: options.reference_protocol.as_deref(),
-                implicit_passing: options.implicit_passing_protocol.as_deref(),
-                call_context: options.call_context_type.as_deref(),
-                call_description: options.call_description_type.as_deref(),
-                source_span: options.source_span_type.as_deref(),
-                arithmetic: std::array::from_fn(|i| options.arithmetic_protocols[i].as_deref()),
-                compound_arithmetic: std::array::from_fn(|i| {
-                    options.compound_arithmetic_protocols[i].as_deref()
-                }),
-                comptime_compound_arithmetic: std::array::from_fn(|i| {
-                    options.comptime_compound_arithmetic_protocols[i].as_deref()
-                }),
-                comptime_arithmetic: std::array::from_fn(|i| {
-                    options.comptime_arithmetic_protocols[i].as_deref()
-                }),
-                ..Default::default()
-            },
-            target,
-            &self.options.incremental,
-        )
+        let base_selectors = crate::protocols::type_constructors::Selectors {
+            dispatch_fuel: self.options.dispatch_fuel,
+            comptime_intrinsics: &options.comptime_intrinsics,
+            copy,
+            drop,
+            splice: options.splice_protocol.as_deref(),
+            meta_list: options.meta_list_type.as_deref(),
+            tuple: options.tuple_type.as_deref(),
+            array: options.array_type.as_deref(),
+            maybe_uninit_storage: options.maybe_uninit_storage_type.as_deref(),
+            manually_drop_storage: options.manually_drop_storage_type.as_deref(),
+            list_pattern: options.list_pattern_protocol.as_deref(),
+            comptime_list_pattern: options.comptime_list_pattern_protocol.as_deref(),
+            stable_list_pattern: options.stable_list_pattern_protocol.as_deref(),
+            list_pattern_endless: options.list_pattern_endless_protocol.as_deref(),
+            stable_list_pattern_endless: options.stable_list_pattern_endless_protocol.as_deref(),
+            range_full: options.range_full_type.as_deref(),
+            range_from: options.range_from_type.as_deref(),
+            range_to: options.range_to_type.as_deref(),
+            range_to_inclusive: options.range_to_inclusive_type.as_deref(),
+            range: options.range_type.as_deref(),
+            range_inclusive: options.range_inclusive_type.as_deref(),
+            range_end: options.range_end_type.as_deref(),
+            range_pattern: options.range_pattern_protocol.as_deref(),
+            stable_range_pattern: options.stable_range_pattern_protocol.as_deref(),
+            concat: options.concat_protocol.as_deref(),
+            comptime_concat: options.comptime_concat_protocol.as_deref(),
+            concat_pattern: options.concat_pattern_protocol.as_deref(),
+            stable_concat_pattern: options.stable_concat_pattern_protocol.as_deref(),
+            map_pattern: options.map_pattern_protocol.as_deref(),
+            stable_map_pattern: options.stable_map_pattern_protocol.as_deref(),
+            struct_pattern: options.struct_pattern_protocol.as_deref(),
+            stable_struct_pattern: options.stable_struct_pattern_protocol.as_deref(),
+            type_pattern: options.type_pattern_protocol.as_deref(),
+            iterator: options.iterator_protocol.as_deref(),
+            into_iterator: options.into_iterator_protocol.as_deref(),
+            variadic_collector: options.variadic_collector_protocol.as_deref(),
+            try_variadic_collector: options.try_variadic_collector_protocol.as_deref(),
+            extended_variadic_collector: options.extended_variadic_collector_protocol.as_deref(),
+            index: options.index_protocol.as_deref(),
+            index_mut: options.index_mut_protocol.as_deref(),
+            space_apply: options.space_apply_protocol.as_deref(),
+            comptime_index: options.comptime_index_protocol.as_deref(),
+            ordering: options.ord_protocol.as_deref(),
+            equality: options.eq_protocol.as_deref(),
+            comptime_ordering: options.comptime_ord_protocol.as_deref(),
+            comptime_equality: options.comptime_eq_protocol.as_deref(),
+            literal_into: options.literal_into_protocol.as_deref(),
+            implies: options.implies_protocol.as_deref(),
+            comptime_implies: options.comptime_implies_protocol.as_deref(),
+            deref: options.deref_protocol.as_deref(),
+            deref_mut: options.deref_mut_protocol.as_deref(),
+            reference: options.reference_protocol.as_deref(),
+            implicit_passing: options.implicit_passing_protocol.as_deref(),
+            call_context: options.call_context_type.as_deref(),
+            call_description: options.call_description_type.as_deref(),
+            source_span: options.source_span_type.as_deref(),
+            arithmetic: std::array::from_fn(|i| options.arithmetic_protocols[i].as_deref()),
+            compound_arithmetic: std::array::from_fn(|i| {
+                options.compound_arithmetic_protocols[i].as_deref()
+            }),
+            comptime_compound_arithmetic: std::array::from_fn(|i| {
+                options.comptime_compound_arithmetic_protocols[i].as_deref()
+            }),
+            comptime_arithmetic: std::array::from_fn(|i| {
+                options.comptime_arithmetic_protocols[i].as_deref()
+            }),
+            ..Default::default()
+        };
+        if let Some(defaults) = &expanded.sysroot_bindings {
+            let host_intrinsics = defaults.merged_host_intrinsics(base_selectors, &configured);
+            let comptime_intrinsics =
+                defaults.merged_comptime_intrinsics(base_selectors, &configured);
+            let full_selectors = defaults.apply(
+                crate::protocols::type_constructors::Selectors {
+                    host_intrinsics: &host_intrinsics,
+                    comptime_intrinsics: &comptime_intrinsics,
+                    ..base_selectors
+                },
+                &configured,
+            );
+            crate::packages::check_packages_with_incremental(
+                &expanded.packages,
+                &expanded.dependencies,
+                self.primary,
+                expanded.builtin,
+                options.output.as_deref(),
+                &configured,
+                full_selectors,
+                Some(full_selectors),
+                target,
+                &expanded.preludes,
+                &self.options.incremental,
+                &expanded.extra_config_files,
+            )
+        } else {
+            crate::packages::check_for_target_with_incremental(
+                &expanded.packages,
+                &expanded.dependencies,
+                self.primary,
+                expanded.builtin,
+                options.output.as_deref(),
+                &configured,
+                base_selectors,
+                target,
+                &self.options.incremental,
+            )
+        }
     }
 
     fn compile_bound(&self) -> Result<(Artifact, elaboration::program::Protocols), String> {
@@ -865,10 +886,134 @@ impl Request {
             )
         } else if matches!(&self.action, Action::Tests { native: true, .. }) {
             crate::frontend::native_test_target()
+        } else if self.options.sysroot.is_some() {
+            nir::target::TargetData::new(usize::BITS).ok()
         } else {
             None
         };
         Ok(target)
+    }
+
+    fn expand_with_sysroot(&self) -> Result<ExpandedSysroot, String> {
+        let mut packages = self.packages.clone();
+        let mut dependencies = self
+            .dependencies
+            .iter()
+            .map(|(requester, alias, provider)| resolve::DependencyEdge {
+                requester: *requester,
+                alias: alias.clone(),
+                provider: *provider,
+            })
+            .collect::<Vec<_>>();
+        let mut builtin = self.builtin;
+        let mut builtin_implementation_packages = std::collections::BTreeSet::new();
+        for id in &self.builtin_implementation_packages {
+            let package = packages
+                .iter()
+                .find(|package| package.resolution_id == *id)
+                .ok_or_else(|| format!("builtin implementation package {id} is absent"))?;
+            builtin_implementation_packages.insert(package.identity);
+        }
+        let Some(root) = &self.options.sysroot else {
+            return Ok(ExpandedSysroot {
+                packages,
+                dependencies,
+                builtin,
+                builtin_implementation_packages,
+                preludes: Vec::new(),
+                extra_config_files: Vec::new(),
+                sysroot_bindings: None,
+            });
+        };
+        if !intrinsic::sysroot::Sysroot::is_valid_minimal_dir(root) {
+            return Err(format!(
+                "invalid sysroot '{}': expected a directory containing builtin/",
+                root.display()
+            ));
+        }
+        let mut next_res_id = packages
+            .iter()
+            .map(|p| p.resolution_id)
+            .max()
+            .map_or(0, |id| id + 1);
+        let mut next_identity = packages
+            .iter()
+            .map(|p| p.identity)
+            .max()
+            .map_or(1, |id| id + 1);
+        let mut sysroot_entries: Vec<(u32, String)> = Vec::new();
+        for name in ["builtin", "std", "meta", "build", "attrs", "verification"] {
+            if let Some(existing) = packages.iter().find(|p| p.name == name) {
+                let res_id = existing.resolution_id;
+                let ident = existing.identity;
+                if name == "builtin" && builtin.is_none() {
+                    builtin = Some(res_id);
+                }
+                builtin_implementation_packages.insert(ident);
+                sysroot_entries.push((res_id, name.to_string()));
+                continue;
+            }
+            let directory = root.join(name);
+            if !directory.exists() && directory.symlink_metadata().is_err() && name != "builtin" {
+                continue;
+            }
+            let entry = directory.join("lib.fl");
+            if !entry.is_file() {
+                return Err(format!(
+                    "sysroot package '{name}' requires '{}'",
+                    entry.display()
+                ));
+            }
+            let res_id = next_res_id;
+            next_res_id += 1;
+            let identity = next_identity;
+            next_identity += 1;
+            if name == "builtin" && builtin.is_none() {
+                builtin = Some(res_id);
+            }
+            builtin_implementation_packages.insert(identity);
+            sysroot_entries.push((res_id, name.to_string()));
+            packages.push(SourcePackage {
+                resolution_id: res_id,
+                identity,
+                name: name.into(),
+                entry,
+            });
+        }
+        let existing_edges: std::collections::BTreeSet<(u32, String)> = dependencies
+            .iter()
+            .map(|edge| (edge.requester, edge.alias.clone()))
+            .collect();
+        for requester in &packages {
+            for (provider_id, provider_name) in &sysroot_entries {
+                if requester.resolution_id != *provider_id
+                    && !existing_edges.contains(&(requester.resolution_id, provider_name.clone()))
+                {
+                    dependencies.push(resolve::DependencyEdge {
+                        requester: requester.resolution_id,
+                        alias: provider_name.clone(),
+                        provider: *provider_id,
+                    });
+                }
+            }
+        }
+        let preludes = sysroot_entries
+            .iter()
+            .filter(|(_, name)| name != "std")
+            .map(|(res_id, _)| *res_id)
+            .collect();
+        let config_path = root.join("language-items.conf");
+        crate::packages::protect_source_output(&config_path, self.options.output.as_deref())?;
+        let sysroot_bindings = crate::protocols::type_constructors::SysrootBindings::load(root)?;
+        Ok(ExpandedSysroot {
+            packages,
+            dependencies,
+            builtin,
+            builtin_implementation_packages,
+            preludes,
+            extra_config_files: vec![config_path],
+            sysroot_bindings: Some(sysroot_bindings),
+        })
     }
 
     pub(crate) fn compile_observed(
@@ -891,15 +1036,7 @@ impl Request {
         ),
         String,
     > {
-        let dependencies = self
-            .dependencies
-            .iter()
-            .map(|(requester, alias, provider)| resolve::DependencyEdge {
-                requester: *requester,
-                alias: alias.clone(),
-                provider: *provider,
-            })
-            .collect::<Vec<_>>();
+        let expanded = self.expand_with_sysroot()?;
         let options = &self.options;
         options.build_modes.validate_stage(options.emit)?;
         options.build_targets.validate_stage(options.emit)?;
@@ -928,33 +1065,25 @@ impl Request {
             _ => (None, None),
         };
         let target = self.semantic_target()?;
-        let primary_identity = self
+        let primary_identity = expanded
             .packages
             .iter()
             .find(|package| package.resolution_id == self.primary)
             .ok_or("primary source package is absent")?
             .identity;
         let configured = options.build_modes.bind(
-            self.packages.iter().map(|package| package.identity),
+            expanded.packages.iter().map(|package| package.identity),
             primary_identity,
             &Default::default(),
         )?;
-        let configured = options.build_targets.bind(
-            self.packages.iter().map(|package| package.identity),
+        let mut configured = options.build_targets.bind(
+            expanded.packages.iter().map(|package| package.identity),
             primary_identity,
             &configured,
         )?;
-        let mut configured = configured;
-        for id in &self.builtin_implementation_packages {
-            let package = self
-                .packages
-                .iter()
-                .find(|package| package.resolution_id == *id)
-                .ok_or_else(|| format!("builtin implementation package {id} is absent"))?;
-            configured
-                .builtin_implementation_packages
-                .insert(package.identity);
-        }
+        configured
+            .builtin_implementation_packages
+            .extend(expanded.builtin_implementation_packages.iter().copied());
         if let Some(inputs) = &self.metadata {
             if options.emit != Emit::Nir {
                 return Err("package metadata requires --emit nir".into());
@@ -980,8 +1109,8 @@ impl Request {
             }
             crate::build_context::metadata::Snapshot::new(
                 crate::build_context::metadata::VERSION,
-                &self.packages,
-                &dependencies,
+                &expanded.packages,
+                &expanded.dependencies,
                 inputs.clone(),
                 &mut fuel,
             )
@@ -1002,123 +1131,152 @@ impl Request {
                         ..
                     }
             );
-        crate::packages::compile_observed_for_target_with_incremental_and_catalog(
-            &self.packages,
-            &dependencies,
-            self.primary,
-            self.builtin,
-            options.emit,
-            options.output.as_deref(),
-            &configured,
-            crate::protocols::type_constructors::Selectors {
-                dispatch_fuel: self.options.dispatch_fuel,
-                comptime_intrinsics: &options.comptime_intrinsics,
-                host_fma: match &self.action {
-                    Action::Build { host_fma, .. }
-                    | Action::EmitHost { host_fma, .. }
-                    | Action::Tests { host_fma, .. } => host_fma.as_deref(),
-                    _ => None,
-                },
-                host_sqrt: match &self.action {
-                    Action::Build { host_sqrt, .. }
-                    | Action::EmitHost { host_sqrt, .. }
-                    | Action::Tests { host_sqrt, .. } => host_sqrt.as_deref(),
-                    _ => None,
-                },
-                host_copysign: match &self.action {
-                    Action::Build { host_copysign, .. }
-                    | Action::EmitHost { host_copysign, .. }
-                    | Action::Tests { host_copysign, .. } => host_copysign.as_deref(),
-                    _ => None,
-                },
-                host_intrinsics: match &self.action {
-                    Action::Build {
-                        host_intrinsics, ..
-                    }
-                    | Action::EmitHost {
-                        host_intrinsics, ..
-                    }
-                    | Action::Tests {
-                        host_intrinsics, ..
-                    } => host_intrinsics,
-                    _ => &[],
-                },
-                copy,
-                drop,
-                splice: options.splice_protocol.as_deref(),
-                meta_list: options.meta_list_type.as_deref(),
-                tuple: options.tuple_type.as_deref(),
-                array: options.array_type.as_deref(),
-                maybe_uninit_storage: options.maybe_uninit_storage_type.as_deref(),
-                manually_drop_storage: options.manually_drop_storage_type.as_deref(),
-                list_pattern: options.list_pattern_protocol.as_deref(),
-                comptime_list_pattern: options.comptime_list_pattern_protocol.as_deref(),
-                stable_list_pattern: options.stable_list_pattern_protocol.as_deref(),
-                list_pattern_endless: options.list_pattern_endless_protocol.as_deref(),
-                stable_list_pattern_endless: options
-                    .stable_list_pattern_endless_protocol
-                    .as_deref(),
-                range_full: options.range_full_type.as_deref(),
-                range_from: options.range_from_type.as_deref(),
-                range_to: options.range_to_type.as_deref(),
-                range_to_inclusive: options.range_to_inclusive_type.as_deref(),
-                range: options.range_type.as_deref(),
-                range_inclusive: options.range_inclusive_type.as_deref(),
-                range_end: options.range_end_type.as_deref(),
-                range_pattern: options.range_pattern_protocol.as_deref(),
-                stable_range_pattern: options.stable_range_pattern_protocol.as_deref(),
-                concat: options.concat_protocol.as_deref(),
-                comptime_concat: options.comptime_concat_protocol.as_deref(),
-                concat_pattern: options.concat_pattern_protocol.as_deref(),
-                stable_concat_pattern: options.stable_concat_pattern_protocol.as_deref(),
-                map_pattern: options.map_pattern_protocol.as_deref(),
-                stable_map_pattern: options.stable_map_pattern_protocol.as_deref(),
-                struct_pattern: options.struct_pattern_protocol.as_deref(),
-                stable_struct_pattern: options.stable_struct_pattern_protocol.as_deref(),
-                type_pattern: options.type_pattern_protocol.as_deref(),
-                iterator: options.iterator_protocol.as_deref(),
-                into_iterator: options.into_iterator_protocol.as_deref(),
-                variadic_collector: options.variadic_collector_protocol.as_deref(),
-                try_variadic_collector: options.try_variadic_collector_protocol.as_deref(),
-                extended_variadic_collector: options
-                    .extended_variadic_collector_protocol
-                    .as_deref(),
-                index: options.index_protocol.as_deref(),
-                index_mut: options.index_mut_protocol.as_deref(),
-                space_apply: options.space_apply_protocol.as_deref(),
-                comptime_index: options.comptime_index_protocol.as_deref(),
-                ordering: options.ord_protocol.as_deref(),
-                equality: options.eq_protocol.as_deref(),
-                comptime_ordering: options.comptime_ord_protocol.as_deref(),
-                comptime_equality: options.comptime_eq_protocol.as_deref(),
-                literal_into: options.literal_into_protocol.as_deref(),
-                implies: options.implies_protocol.as_deref(),
-                comptime_implies: options.comptime_implies_protocol.as_deref(),
-                deref: options.deref_protocol.as_deref(),
-                deref_mut: options.deref_mut_protocol.as_deref(),
-                reference: options.reference_protocol.as_deref(),
-                implicit_passing: options.implicit_passing_protocol.as_deref(),
-                call_context: options.call_context_type.as_deref(),
-                call_description: options.call_description_type.as_deref(),
-                source_span: options.source_span_type.as_deref(),
-                arithmetic: std::array::from_fn(|i| options.arithmetic_protocols[i].as_deref()),
-                compound_arithmetic: std::array::from_fn(|i| {
-                    options.compound_arithmetic_protocols[i].as_deref()
-                }),
-                comptime_compound_arithmetic: std::array::from_fn(|i| {
-                    options.comptime_compound_arithmetic_protocols[i].as_deref()
-                }),
-                comptime_arithmetic: std::array::from_fn(|i| {
-                    options.comptime_arithmetic_protocols[i].as_deref()
-                }),
-                ..Default::default()
+        let base_selectors = crate::protocols::type_constructors::Selectors {
+            dispatch_fuel: self.options.dispatch_fuel,
+            comptime_intrinsics: &options.comptime_intrinsics,
+            host_fma: match &self.action {
+                Action::Build { host_fma, .. }
+                | Action::EmitHost { host_fma, .. }
+                | Action::Tests { host_fma, .. } => host_fma.as_deref(),
+                _ => None,
             },
-            inputs,
-            target,
-            invocation,
-            &self.options.incremental,
-            reachable_upstream_only,
-        )
+            host_sqrt: match &self.action {
+                Action::Build { host_sqrt, .. }
+                | Action::EmitHost { host_sqrt, .. }
+                | Action::Tests { host_sqrt, .. } => host_sqrt.as_deref(),
+                _ => None,
+            },
+            host_copysign: match &self.action {
+                Action::Build { host_copysign, .. }
+                | Action::EmitHost { host_copysign, .. }
+                | Action::Tests { host_copysign, .. } => host_copysign.as_deref(),
+                _ => None,
+            },
+            host_intrinsics: match &self.action {
+                Action::Build {
+                    host_intrinsics, ..
+                }
+                | Action::EmitHost {
+                    host_intrinsics, ..
+                }
+                | Action::Tests {
+                    host_intrinsics, ..
+                } => host_intrinsics,
+                _ => &[],
+            },
+            copy,
+            drop,
+            splice: options.splice_protocol.as_deref(),
+            meta_list: options.meta_list_type.as_deref(),
+            tuple: options.tuple_type.as_deref(),
+            array: options.array_type.as_deref(),
+            maybe_uninit_storage: options.maybe_uninit_storage_type.as_deref(),
+            manually_drop_storage: options.manually_drop_storage_type.as_deref(),
+            list_pattern: options.list_pattern_protocol.as_deref(),
+            comptime_list_pattern: options.comptime_list_pattern_protocol.as_deref(),
+            stable_list_pattern: options.stable_list_pattern_protocol.as_deref(),
+            list_pattern_endless: options.list_pattern_endless_protocol.as_deref(),
+            stable_list_pattern_endless: options.stable_list_pattern_endless_protocol.as_deref(),
+            range_full: options.range_full_type.as_deref(),
+            range_from: options.range_from_type.as_deref(),
+            range_to: options.range_to_type.as_deref(),
+            range_to_inclusive: options.range_to_inclusive_type.as_deref(),
+            range: options.range_type.as_deref(),
+            range_inclusive: options.range_inclusive_type.as_deref(),
+            range_end: options.range_end_type.as_deref(),
+            range_pattern: options.range_pattern_protocol.as_deref(),
+            stable_range_pattern: options.stable_range_pattern_protocol.as_deref(),
+            concat: options.concat_protocol.as_deref(),
+            comptime_concat: options.comptime_concat_protocol.as_deref(),
+            concat_pattern: options.concat_pattern_protocol.as_deref(),
+            stable_concat_pattern: options.stable_concat_pattern_protocol.as_deref(),
+            map_pattern: options.map_pattern_protocol.as_deref(),
+            stable_map_pattern: options.stable_map_pattern_protocol.as_deref(),
+            struct_pattern: options.struct_pattern_protocol.as_deref(),
+            stable_struct_pattern: options.stable_struct_pattern_protocol.as_deref(),
+            type_pattern: options.type_pattern_protocol.as_deref(),
+            iterator: options.iterator_protocol.as_deref(),
+            into_iterator: options.into_iterator_protocol.as_deref(),
+            variadic_collector: options.variadic_collector_protocol.as_deref(),
+            try_variadic_collector: options.try_variadic_collector_protocol.as_deref(),
+            extended_variadic_collector: options.extended_variadic_collector_protocol.as_deref(),
+            index: options.index_protocol.as_deref(),
+            index_mut: options.index_mut_protocol.as_deref(),
+            space_apply: options.space_apply_protocol.as_deref(),
+            comptime_index: options.comptime_index_protocol.as_deref(),
+            ordering: options.ord_protocol.as_deref(),
+            equality: options.eq_protocol.as_deref(),
+            comptime_ordering: options.comptime_ord_protocol.as_deref(),
+            comptime_equality: options.comptime_eq_protocol.as_deref(),
+            literal_into: options.literal_into_protocol.as_deref(),
+            implies: options.implies_protocol.as_deref(),
+            comptime_implies: options.comptime_implies_protocol.as_deref(),
+            deref: options.deref_protocol.as_deref(),
+            deref_mut: options.deref_mut_protocol.as_deref(),
+            reference: options.reference_protocol.as_deref(),
+            implicit_passing: options.implicit_passing_protocol.as_deref(),
+            call_context: options.call_context_type.as_deref(),
+            call_description: options.call_description_type.as_deref(),
+            source_span: options.source_span_type.as_deref(),
+            arithmetic: std::array::from_fn(|i| options.arithmetic_protocols[i].as_deref()),
+            compound_arithmetic: std::array::from_fn(|i| {
+                options.compound_arithmetic_protocols[i].as_deref()
+            }),
+            comptime_compound_arithmetic: std::array::from_fn(|i| {
+                options.comptime_compound_arithmetic_protocols[i].as_deref()
+            }),
+            comptime_arithmetic: std::array::from_fn(|i| {
+                options.comptime_arithmetic_protocols[i].as_deref()
+            }),
+            ..Default::default()
+        };
+        if let Some(defaults) = &expanded.sysroot_bindings {
+            let host_intrinsics = defaults.merged_host_intrinsics(base_selectors, &configured);
+            let comptime_intrinsics =
+                defaults.merged_comptime_intrinsics(base_selectors, &configured);
+            let full_selectors = defaults.apply(
+                crate::protocols::type_constructors::Selectors {
+                    host_intrinsics: &host_intrinsics,
+                    comptime_intrinsics: &comptime_intrinsics,
+                    ..base_selectors
+                },
+                &configured,
+            );
+            crate::packages::compile_observed_with_preludes_and_macro_selectors_and_incremental_with_catalog(
+                &expanded.packages,
+                &expanded.dependencies,
+                self.primary,
+                expanded.builtin,
+                options.emit,
+                options.output.as_deref(),
+                &configured,
+                full_selectors,
+                Some(full_selectors),
+                inputs,
+                target,
+                &expanded.preludes,
+                invocation,
+                &self.options.incremental,
+                &expanded.extra_config_files,
+                reachable_upstream_only,
+            )
+        } else {
+            crate::packages::compile_observed_for_target_with_incremental_and_catalog(
+                &expanded.packages,
+                &expanded.dependencies,
+                self.primary,
+                expanded.builtin,
+                options.emit,
+                options.output.as_deref(),
+                &configured,
+                base_selectors,
+                inputs,
+                target,
+                invocation,
+                &self.options.incremental,
+                reachable_upstream_only,
+            )
+        }
     }
 }
 

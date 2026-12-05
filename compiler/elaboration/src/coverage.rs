@@ -204,6 +204,7 @@ enum Head<'a> {
     Bool(bool),
     Unit,
     Variant(DeclarationId, usize),
+    BorrowedVariant(usize),
     Optional(bool),
     ErrorResult(Option<&'a Term>),
     // The residual domain of an open scalar or unsupported type. A literal
@@ -243,6 +244,83 @@ fn newtype_observe_inner(pat: &Pattern) -> Option<(&Pattern, &nir::program::Expr
         return None;
     };
     (source == *binding).then_some((first.as_ref(), value.as_ref(), next.as_ref()))
+}
+
+fn borrowed_enum_variant_observe<'a>(
+    pat: &'a Pattern,
+    arity: usize,
+) -> Option<(usize, Vec<&'a Pattern>)> {
+    let Pattern::Observe { binding, inner } = pat else {
+        return None;
+    };
+    let Pattern::Then { first, value, next } = inner.as_ref() else {
+        return None;
+    };
+    if !matches!(first.as_ref(), Pattern::Wild) {
+        return None;
+    }
+    let nir::program::ExprKind::EnumVariantIndex(ptr) = &value.kind else {
+        return None;
+    };
+    if !matches!(ptr.kind, nir::program::ExprKind::Local(id) if id == *binding) {
+        return None;
+    }
+    let mut field_pats = vec![&WILD; arity];
+    let mut cursor = next.as_ref();
+    loop {
+        match cursor {
+            Pattern::Literal(Literal::UnsignedInteger(index)) => {
+                return Some((*index as usize, field_pats));
+            }
+            Pattern::Then { first, value, next } => {
+                let nir::program::ExprKind::EnumVariantFieldPtr { pointer, field, .. } =
+                    &value.kind
+                else {
+                    return None;
+                };
+                if !matches!(pointer.kind, nir::program::ExprKind::Local(id) if id == *binding) {
+                    return None;
+                }
+                let nir::program::ExprKind::Literal(Literal::UnsignedInteger(slot)) = field.kind
+                else {
+                    return None;
+                };
+                let Pattern::OptionalPresent(sub) = next.as_ref() else {
+                    return None;
+                };
+                let slot = slot as usize;
+                if slot >= arity {
+                    return None;
+                }
+                field_pats[slot] = sub.as_ref();
+                cursor = first.as_ref();
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn has_borrowed_enum_variant_pattern(pat: &Pattern) -> bool {
+    let mut stack = vec![pat];
+    while let Some(current) = stack.pop() {
+        match current {
+            Pattern::Binding { inner, .. }
+            | Pattern::Remap { pattern: inner, .. }
+            | Pattern::Guard { pattern: inner, .. } => stack.push(inner),
+            Pattern::Or(items) => stack.extend(items.iter()),
+            Pattern::Observe { binding, inner } => {
+                if let Pattern::Then { first, value, .. } = inner.as_ref()
+                    && matches!(first.as_ref(), Pattern::Wild)
+                    && let nir::program::ExprKind::EnumVariantIndex(ptr) = &value.kind
+                    && matches!(ptr.kind, nir::program::ExprKind::Local(id) if id == *binding)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 impl Engine<'_> {
@@ -550,6 +628,41 @@ impl Engine<'_> {
                 return self.interval_matrix(&domain, &types[1..], rows, depth);
             }
         }
+        let borrowed_enum_variants = match types[0] {
+            Term::Pointer(pointee)
+                if rows
+                    .iter()
+                    .any(|row| has_borrowed_enum_variant_pattern(row[0])) =>
+            {
+                let pointee_domain = self.domain(pointee)?;
+                match pointee_domain {
+                    Term::Nominal {
+                        declaration,
+                        arguments,
+                    } if self.enums.contains_key(&declaration) => {
+                        let variants = self.enums[&declaration]
+                            .instantiate_variant_fields(
+                                &arguments,
+                                self.context.scope(),
+                                &mut self.steps,
+                            )
+                            .map_err(|_| ())?;
+                        let ptr_variants: Vec<Vec<Term>> = variants
+                            .into_iter()
+                            .map(|fields| {
+                                fields
+                                    .into_iter()
+                                    .map(|ty| Term::Pointer(Box::new(ty)))
+                                    .collect()
+                            })
+                            .collect();
+                        Some((declaration, ptr_variants))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let instantiated = match types[0] {
             Term::Nominal {
                 declaration,
@@ -608,6 +721,13 @@ impl Engine<'_> {
                 self.spend(variants.len())?;
                 for (index, variant) in variants.iter().enumerate() {
                     branches.push((Head::Variant(*declaration, index), variant.iter().collect()));
+                }
+            }
+            Term::Pointer(_) if borrowed_enum_variants.is_some() => {
+                let (declaration, variants) = borrowed_enum_variants.as_ref().unwrap();
+                self.spend(variants.len())?;
+                for (index, variant) in variants.iter().enumerate() {
+                    branches.push((Head::BorrowedVariant(index), variant.iter().collect()));
                 }
             }
             _ => branches.push((Head::Other, vec![])),
@@ -925,6 +1045,15 @@ impl Engine<'_> {
                     Head::Variant(d, i),
                 ) if *declaration == d && *index == i && fields.len() == arity => {
                     fields.iter().collect()
+                }
+                (pat, Head::BorrowedVariant(i)) => {
+                    let Some((index, fields)) = borrowed_enum_variant_observe(pat, arity) else {
+                        continue;
+                    };
+                    if index != i {
+                        continue;
+                    }
+                    fields
                 }
                 _ => continue,
             };
