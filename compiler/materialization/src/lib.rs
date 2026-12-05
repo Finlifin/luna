@@ -725,6 +725,18 @@ impl<'a> InstantiationSession<'a> {
         runtime_bindings: &BTreeSet<nir::RuntimeId>,
         fuel: &mut usize,
     ) -> Result<(), String> {
+        if self.checked_global_deliveries
+            && types.is_empty()
+            && roots.iter().all(|root| {
+                root.arguments.is_empty() && self.checked_declarations.contains(&root.declaration)
+            })
+            && runtime_bindings
+                .iter()
+                .all(|rt| self.checked_runtime_ids.contains(rt))
+        {
+            self.phase_checked = true;
+            return Ok(());
+        }
         let mut seed_decls: Vec<_> = roots.iter().map(|root| root.declaration).collect();
         let mut seed_rts: Vec<_> = runtime_bindings.iter().copied().collect();
         let mut seed_terms: Vec<&nir::Term> = roots
@@ -768,6 +780,19 @@ impl<'a> InstantiationSession<'a> {
             .map_err(|e| format!("IIR input phase: {}", e.message))?;
         self.phase_checked = true;
         Ok(())
+    }
+
+    /// Pre-validate phase reachability across a batch of roots in a single
+    /// closure/prune pass so subsequent `extend` or `instantiate` calls over
+    /// any subset of those roots hit the O(1) checked-closure fast path.
+    pub fn precheck_reachable_roots(
+        &mut self,
+        roots: &[iir::InstanceKey],
+        fuel: &mut usize,
+    ) -> Result<(), String> {
+        let package = self.source.package();
+        let runtime_bindings: BTreeSet<_> = package.runtime_domains.keys().copied().collect();
+        self.check_reachable_phase(package, roots, &[], &runtime_bindings, fuel)
     }
 
     pub fn instantiate(

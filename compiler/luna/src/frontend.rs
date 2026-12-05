@@ -177,11 +177,8 @@ pub(crate) fn check_nir_package(
 
     let mut scan_session = elaboration::verification::PackageSession::new(context.package());
     let mut scan_fuel = steps;
-    let mut checked_unconditional = std::collections::BTreeSet::new();
-    let mut cleanup_scratch_package = None;
-    let mut instantiation_session =
-        elaboration::materialization::InstantiationSession::new(context.source());
-
+    let mut classified = Vec::with_capacity(primary_functions.len());
+    let mut precheck_roots = Vec::new();
     for function in primary_functions {
         let env_types: Vec<nir::Term> = function
             .env_parameters
@@ -220,7 +217,33 @@ pub(crate) fn check_nir_package(
             elaboration::verification::memory::TextProvenance::VerifiedByRegionAnalysis,
             &mut scan_fuel,
         )?;
+        let is_unconditional = !function.is_unsafe
+            && !has_callables
+            && !has_effects
+            && borrows.is_empty()
+            && fields.is_empty();
+        if is_unconditional {
+            precheck_roots.push(iir::InstanceKey {
+                declaration: function.declaration,
+                arguments: vec![].into(),
+            });
+        }
+        classified.push((function, has_callables, has_effects, is_unconditional));
+    }
 
+    let mut checked_unconditional = std::collections::BTreeSet::new();
+    let mut cleanup_scratch_package = None;
+    let mut instantiation_session =
+        elaboration::materialization::InstantiationSession::new(context.source());
+    if precheck_roots.len() > 1 {
+        let mut precheck_fuel = steps;
+        // Transactional batch pre-check: if any root fails phase checking or
+        // exceeds the combined budget, the session state is left unchanged and
+        // the per-function loop below reports the exact failing diagnostic.
+        let _ = instantiation_session.precheck_reachable_roots(&precheck_roots, &mut precheck_fuel);
+    }
+
+    for (function, has_callables, has_effects, is_unconditional) in classified {
         if function.is_unsafe {
             check_nir_function_directly(
                 &context,
@@ -234,7 +257,7 @@ pub(crate) fn check_nir_package(
             continue;
         }
 
-        if !has_callables && !has_effects && borrows.is_empty() && fields.is_empty() {
+        if is_unconditional {
             if checked_unconditional.contains(&function.declaration) {
                 continue;
             }
