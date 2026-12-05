@@ -3,7 +3,18 @@
   Public root re-exports also supply names to builtin's own child modules.
   The prelude supplies default imports to other packages.
 -}
-use numeric.{comparison, conversions, literals, math_intrinsics}
+use numeric.{
+    char_methods,
+    comparison,
+    consts as math_consts,
+    conversions,
+    float_methods,
+    int_methods,
+    literals,
+    math_ext,
+    math_intrinsics,
+    prim_methods,
+};
 use mem_impl.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice, slice_ops};
 use protocols.capabilities.{effects as capability_effects, errors as capability_errors}
 use protocols.formatting.{debug, display, float, formatter, options as formatting_options, radix, writer}
@@ -214,6 +225,15 @@ pub mod compiler {
         bounded_stack_bytes,
         compile_error,
         emit_diagnostic,
+        float_to_bf16,
+        float_to_f16,
+        float_to_f32,
+        float_to_f64,
+        integer_to_bf16,
+        integer_to_f16,
+        integer_to_f32,
+        integer_to_f64,
+        integer_to_float,
         integer_to_i128,
         integer_to_i16,
         integer_to_i32,
@@ -392,6 +412,10 @@ pub mod mem {
     pub use mem_impl.maybe_uninit.MaybeUninit;
     pub use mem_impl.non_null.NonNull;
     pub use mem_impl.raw.{
+        MemoryView,
+        addresses_disjoint,
+        align_of,
+        align_of_val,
         align_up_usize,
         borrow_str,
         checked_add_usize,
@@ -407,28 +431,64 @@ pub mod mem {
         null_ptr,
         ptr_add,
         ptr_addr,
+        ptr_align_offset,
+        ptr_byte_add,
+        ptr_byte_offset,
+        ptr_byte_offset_from,
+        ptr_byte_sub,
         ptr_cast,
+        ptr_is_aligned,
         ptr_is_null,
+        ptr_map_addr,
+        ptr_offset,
+        ptr_offset_from,
         ptr_sub,
+        ptr_with_addr,
+        ptr_without_provenance,
+        ptr_wrapping_add,
+        ptr_wrapping_byte_offset,
+        ptr_wrapping_offset,
+        ptr_wrapping_sub,
         raw_ptr,
         raw_read,
+        raw_read_unaligned,
+        raw_volatile_read,
+        raw_volatile_write,
         raw_write,
+        raw_write_unaligned,
         read,
+        read_unaligned,
         replace,
         set_bytes,
+        size_of,
+        size_of_val,
         swap,
         target,
+        transmute,
         uninit_storage,
         unwrap_manually_drop,
         usize_max,
+        volatile_read,
+        volatile_write,
         wrap_manually_drop,
         write,
         write_bytes,
+        write_unaligned,
         zeroed,
         zeroed_storage,
     };
-    pub use slice.Slice;
-    pub use slice.SliceBounds;
+    pub use iterator_impl.SliceIter;
+    pub use slice.{
+        BinarySearch,
+        ChunksExactIter,
+        ChunksIter,
+        RChunksExactIter,
+        RChunksIter,
+        Slice,
+        SliceBounds,
+        SliceCopyLenErr,
+        WindowsIter,
+    };
     pub use array.{Array, ArrayIter, VariadicArrayBuffer};
 }
 
@@ -531,6 +591,15 @@ pub mod fmt {
 }
 
 pub mod text {
+    pub use char_methods.{
+        EncodeUtf16Err,
+        EncodeUtf8Err,
+        EscapeDebugIter,
+        EscapeDefaultIter,
+        EscapeUnicodeIter,
+        ToLowercaseIter,
+        ToUppercaseIter,
+    };
     pub use text_bytes.TextBytes;
     pub use text_iter.{
         BytesIter,
@@ -579,7 +648,80 @@ pub mod text {
 }
 
 pub mod math {
+    pub mod consts {
+        pub use ..math_consts.{bf16, f16, f32, f64};
+    }
     pub use comparison.{Eq, Ord, Order, TotalFloat, TotalOrd}
+    pub use float_methods.FpCategory;
+    pub use math_ext.{
+        acos,
+        acosh,
+        add_overflow,
+        asin,
+        asinh,
+        atan,
+        atan2,
+        atanh,
+        bf16_from_bits,
+        bf16_to_bits,
+        cbrt,
+        cosh,
+        erf,
+        erfc,
+        expm1,
+        f16_from_bits,
+        f16_to_bits,
+        f32_from_bits,
+        f32_to_bits,
+        f64_from_bits,
+        f64_to_bits,
+        fdim,
+        hypot,
+        lgamma,
+        lgamma_sign,
+        lgamma_val,
+        log1p,
+        mul_high,
+        mul_overflow,
+        nextafter,
+        overflowing_add,
+        overflowing_mul,
+        overflowing_sub,
+        remquo,
+        remquo_quo,
+        remquo_rem,
+        sadd_sat,
+        sadd_with_overflow,
+        sincos,
+        sinh,
+        sint_widening_mul,
+        smax,
+        smin,
+        smul_with_overflow,
+        ssub_sat,
+        ssub_with_overflow,
+        sub_overflow,
+        tan,
+        tanh,
+        tgamma,
+        uadd_sat,
+        uadd_with_overflow,
+        uint_borrowing_sub,
+        uint_carrying_add,
+        uint_widening_mul,
+        umax,
+        umin,
+        umul_with_overflow,
+        usub_sat,
+        usub_with_overflow,
+        wrapping_add,
+        wrapping_ashr,
+        wrapping_lshr,
+        wrapping_mul,
+        wrapping_shl,
+        wrapping_shr,
+        wrapping_sub,
+    };
     pub use math_intrinsics.{
         abs,
         bit_and,

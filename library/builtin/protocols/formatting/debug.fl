@@ -211,17 +211,16 @@ fn write_hex_u128(value: u128, output: *W) -> !W.as(ByteWriter).Err void where W
 
 impl Debug for ?T where T :- Debug {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        let addr = unsafe { raw.ptr_addr<?T>(self) };
-        let value = unsafe { raw.raw_read<?T>(addr) };
+        let value = unsafe { raw.read<?T>(self) };
         value match {
             inner? => {
                 let res = T.as(Debug).write_debug(inner.ref, output);
-                unsafe { raw.raw_write<?T>(addr, inner); }
+                unsafe { raw.write<?T>(self, inner); }
                 res!;
                 output.write_byte(63)
             },
             null => {
-                unsafe { raw.raw_write<?T>(addr, null); }
+                unsafe { raw.write<?T>(self, null); }
                 output.write_str("null")
             },
         }
@@ -234,12 +233,11 @@ where
     T :- Debug,
 {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        let addr = unsafe { raw.ptr_addr<!E T>(self) };
-        let value = unsafe { raw.raw_read<!E T>(addr) };
+        let value = unsafe { raw.read<!E T>(self) };
         value match {
             inner! => {
                 let res = T.as(Debug).write_debug(inner.ref, output);
-                unsafe { raw.raw_write<!E T>(addr, inner); }
+                unsafe { raw.write<!E T>(self, inner); }
                 res!;
                 output.write_byte(33)
             },
@@ -249,7 +247,7 @@ where
                     _! => E.as(Debug).write_debug(failure.ref, output),
                     error err => error err,
                 };
-                unsafe { raw.raw_write<!E T>(addr, error failure); }
+                unsafe { raw.write<!E T>(self, error failure); }
                 res
             },
         }

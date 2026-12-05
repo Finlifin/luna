@@ -1274,10 +1274,111 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         // Admitted operations do not retain text or mutate caller memory.
         // Platform operations may synchronously read their text inputs.
         let checked = nir::intrinsics::checked(expr).map_err(|e| e.to_string())?;
-        if checked.operation() == nir::intrinsics::Operation::MemBorrowStr {
-            return self.transfer_borrow_str_intrinsic(inputs, locals, returned, next);
+        match checked.operation() {
+            nir::intrinsics::Operation::MemBorrowStr => {
+                return self.transfer_borrow_str_intrinsic(inputs, locals, returned, next);
+            }
+            nir::intrinsics::Operation::MemPtrRead => {
+                return self.transfer_ptr_read_intrinsic(expr, inputs, locals, returned, next);
+            }
+            nir::intrinsics::Operation::MemPtrWrite => {
+                return self.transfer_ptr_write_intrinsic(inputs, locals, returned, next);
+            }
+            _ => {}
         }
         self.ground_intrinsic_text_outputs(inputs, &expr.ty, locals, returned, next)
+    }
+
+    fn transfer_ptr_read_intrinsic(
+        &mut self,
+        expr: &Expr,
+        inputs: &[Expr],
+        locals: &mut Locals,
+        returned: &mut Option<Regions>,
+        next: usize,
+    ) -> Result<Option<Regions>, String> {
+        let Some(ptr_regions) = self.expr(&inputs[0], locals, returned, next)? else {
+            return Ok(None);
+        };
+        let Some(targets) = ptr_regions
+            .places
+            .get(&vec![])
+            .and_then(Option::as_ref)
+            .filter(|targets| !targets.is_empty())
+        else {
+            if !self.type_may_hold_text_or_callable(&expr.ty)? {
+                return Ok(Some(Regions::new()));
+            }
+            return Err("text descriptor pointer target is unknown".into());
+        };
+        let mut result = None;
+        for (root, path) in targets {
+            let storage = locals
+                .get_storage(root)
+                .ok_or("text descriptor storage is no longer live")?;
+            charge_regions(storage, self.fuel)?;
+            merge(
+                &mut result,
+                Some(project(storage.clone(), path, self.fuel)?),
+                self.fuel,
+            )?;
+        }
+        Ok(result)
+    }
+
+    fn transfer_ptr_write_intrinsic(
+        &mut self,
+        inputs: &[Expr],
+        locals: &mut Locals,
+        returned: &mut Option<Regions>,
+        next: usize,
+    ) -> Result<Option<Regions>, String> {
+        let Some(ptr_regions) = self.expr(&inputs[0], locals, returned, next)? else {
+            return Ok(None);
+        };
+        if let Some(ro) = &self.readonly_storage {
+            ro.check_pointer_write(&ptr_regions)
+                .map_err(str::to_owned)?;
+        }
+        let Some(value_regions) = self.expr(&inputs[1], locals, returned, next)? else {
+            return Ok(None);
+        };
+        let Some(targets) = ptr_regions
+            .places
+            .get(&vec![])
+            .and_then(Option::as_ref)
+            .filter(|targets| !targets.is_empty())
+        else {
+            if !self.type_may_hold_text_or_callable(&inputs[1].ty)?
+                && value_regions.text.is_empty()
+                && value_regions.code.is_empty()
+                && value_regions.places.is_empty()
+            {
+                return Ok(Some(Regions::new()));
+            }
+            return Err("text descriptor pointer target is unknown".into());
+        };
+        for (root, path) in targets {
+            charge_regions(&value_regions, self.fuel)?;
+            let replacement = prefix(value_regions.clone(), path, self.fuel)?;
+            let target = locals
+                .get_storage_mut(root)
+                .ok_or("text descriptor storage is no longer live")?;
+            charge_regions(target, self.fuel)?;
+            if targets.len() == 1 {
+                target.text.retain(|fields, _| !fields.starts_with(path));
+                target.code.retain(|fields, _| !fields.starts_with(path));
+                target.places.retain(|fields, _| !fields.starts_with(path));
+                target.text.extend(replacement.text);
+                target.code.extend(replacement.code);
+                target.places.extend(replacement.places);
+            } else {
+                let mut joined = Some(target.clone());
+                merge(&mut joined, Some(replacement), self.fuel)?;
+                *target = joined.ok_or("text descriptor pointer write join produced no state")?;
+            }
+        }
+        Ok(Some(Regions::new()))
     }
 
     fn transfer_borrow_str_intrinsic(

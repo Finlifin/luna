@@ -39,6 +39,7 @@ impl Walker<'_> {
         if matches!(
             checked.operation(),
             MemRawWrite
+                | MemPtrWrite
                 | MemVolatileWrite
                 | MemWriteUnaligned
                 | MemCopy

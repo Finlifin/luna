@@ -146,6 +146,8 @@ fn intrinsic_op_tag(op: IntrinsicOp) -> u16 {
         O::MemVolatileWrite => 122,
         O::MemReadUnaligned => 123,
         O::MemWriteUnaligned => 124,
+        O::MemPtrRead => 125,
+        O::MemPtrWrite => 126,
     }
 }
 

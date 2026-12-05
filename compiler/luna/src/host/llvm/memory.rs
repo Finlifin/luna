@@ -30,6 +30,46 @@ impl Emitter<'_> {
                     format!("inttoptr {} {} to ptr", addr.ty.llvm(), addr.text),
                 ))
             }
+            Operation::MemPtrRead => {
+                let [ptr] = values else {
+                    return Err("host mem_ptr_read requires 1 argument".into());
+                };
+                if ptr.ty != Ty::Pointer {
+                    return Err("host mem_ptr_read representation mismatch".into());
+                }
+                if result_ty == Ty::Unit {
+                    return Ok(Value::unit());
+                }
+                let align_suffix = result_ty
+                    .explicit_align()
+                    .map_or(String::new(), |a| format!(", align {a}"));
+                Ok(self.instruction(
+                    result_ty.clone(),
+                    format!("load {}, ptr {}{align_suffix}", result_ty.llvm(), ptr.text),
+                ))
+            }
+            Operation::MemPtrWrite => {
+                let [ptr, val] = values else {
+                    return Err("host mem_ptr_write requires 2 arguments".into());
+                };
+                if ptr.ty != Ty::Pointer || result_ty != Ty::Unit {
+                    return Err("host mem_ptr_write representation mismatch".into());
+                }
+                if val.ty == Ty::Unit {
+                    return Ok(Value::unit());
+                }
+                let align_suffix = val
+                    .ty
+                    .explicit_align()
+                    .map_or(String::new(), |a| format!(", align {a}"));
+                self.line(format!(
+                    "store {} {}, ptr {}{align_suffix}",
+                    val.ty.llvm(),
+                    val.text,
+                    ptr.text
+                ));
+                Ok(Value::unit())
+            }
             Operation::MemRawRead | Operation::MemVolatileRead | Operation::MemReadUnaligned => {
                 let [addr] = values else {
                     return Err("host mem_raw_read requires 1 argument".into());

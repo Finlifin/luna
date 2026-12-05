@@ -18,6 +18,11 @@ fn hash_host_intrinsics() -> Vec<(nir::intrinsics::Operation, String)> {
             Op::MemRawWrite,
             "input.mem_impl.raw.target.Memory.raw_write",
         ),
+        (Op::MemPtrRead, "input.mem_impl.raw.target.Memory.ptr_read"),
+        (
+            Op::MemPtrWrite,
+            "input.mem_impl.raw.target.Memory.ptr_write",
+        ),
         (Op::MemCopy, "input.mem_impl.raw.target.Memory.copy"),
         (
             Op::MemCopyNonOverlapping,

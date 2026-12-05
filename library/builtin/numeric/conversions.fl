@@ -93,9 +93,14 @@ impl From<char> for u128 {
     }
 }
 
-impl From<char> for usize {
-    fn from(source: char) -> Self {
-        source.as(Self)
+impl TryFrom<char> for usize {
+    assoc Err: Type = ConversionErr;
+
+    fn try_from(source: char) -> !ConversionErr Self {
+        try_u32_to_usize(source.as(u32)) match {
+            value? => value,
+            null => return error ConversionErr.Overflow,
+        }
     }
 }
 

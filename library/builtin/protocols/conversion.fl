@@ -148,8 +148,8 @@ impl AsMut<T> for T where T {
 }
 
 pub trait LiteralInto where suffix: Symbol, R: Type {
-    fn literal_into(comptime value: Self) -> R;
+    pure fn literal_into(comptime value: Self) -> R;
 
     ^attrs.comptime_phase
-    comptime fn comptime_literal_into(comptime value: Self) -> R;
+    pure comptime fn comptime_literal_into(comptime value: Self) -> R;
 }

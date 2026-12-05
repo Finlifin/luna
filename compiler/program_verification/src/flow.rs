@@ -1189,6 +1189,7 @@ pub fn analyze(function: &Function, limits: &mut Limits) -> Result<Report, Error
         None,
         None,
         None,
+        None,
         limits,
         true,
     )
@@ -1206,6 +1207,27 @@ pub fn analyze_in_package(
         None,
         None,
         None,
+        None,
+        limits,
+        true,
+    )
+}
+
+pub(crate) fn analyze_in_package_with_context<'a>(
+    package: &'a nir::program::Package,
+    declarations: Option<std::rc::Rc<crate::declarations::Metadata<'a>>>,
+    declaration_source: Option<::materialization::DeclarationSource<'a>>,
+    function: &Function,
+    limits: &mut Limits,
+) -> Result<Report, Error> {
+    analyze_impl(
+        CallableProgram::function(function),
+        &function.requirements,
+        Some(package),
+        None,
+        None,
+        declarations,
+        declaration_source,
         limits,
         true,
     )
@@ -1289,6 +1311,7 @@ pub(crate) fn validate_residual_contracts_with_declarations<'a>(
             None,
             None,
             Some(declarations),
+            None,
             limits,
             false,
         )?;
@@ -1320,6 +1343,7 @@ pub fn prove_implication(
         None,
         None,
         None,
+        None,
         limits,
         true,
     )
@@ -1333,6 +1357,7 @@ fn analyze_impl<'a, 'b>(
     cache: Option<&'b mut MachineOwnerCache<'a>>,
     imports: Option<&'a RegionDeclarations>,
     declarations: Option<std::rc::Rc<crate::declarations::Metadata<'a>>>,
+    declaration_source_override: Option<::materialization::DeclarationSource<'a>>,
     limits: &mut Limits,
     collect_points: bool,
 ) -> Result<Report, Error>
@@ -1509,7 +1534,7 @@ where
             SummaryCacheStorage::Borrowed(&mut cache.memory_summaries),
         ),
         None => (
-            None,
+            declaration_source_override,
             declarations
                 .unwrap_or_else(|| std::rc::Rc::new(crate::declarations::Metadata::new(package))),
             Default::default(),
@@ -7747,6 +7772,7 @@ fn validate_machine_body<'a>(
             Some(package),
             cache.as_deref_mut(),
             imports,
+            None,
             None,
             &mut Limits::default(),
             false,

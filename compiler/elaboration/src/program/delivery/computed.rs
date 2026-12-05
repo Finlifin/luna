@@ -208,7 +208,7 @@ impl Checker<'_, '_> {
         value
     }
 
-    fn optional_injection_layers(
+    pub(in crate::program) fn optional_injection_layers(
         &self,
         actual: &Term,
         target: &Term,

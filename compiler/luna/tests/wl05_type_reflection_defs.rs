@@ -22,98 +22,14 @@ use luna::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target);
-        } else {
-            std::fs::copy(&path, &target).unwrap();
-        }
-    }
-}
-
-/// Compile and invoke `entry` against a temporary sysroot copy where `library/meta/lib.fl`
-/// includes the pending WL-05 re-exports (since `library/meta/lib.fl` is owned by another track).
+/// Compile and invoke `entry` against the real `library/` sysroot.
 fn invoke_with_overlay_meta_exports(source: &str, entry: &str) -> Result<Value, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let base =
         std::env::temp_dir().join(format!("luna-wl05-overlay-{}-{}", std::process::id(), id));
-    let sysroot_dir = base.join("library");
-    let src_library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
-    copy_dir_recursive(&src_library, &sysroot_dir);
-
-    let meta_lib_path = sysroot_dir.join("meta/lib.fl");
-    let mut meta_lib = std::fs::read_to_string(&meta_lib_path).unwrap();
-    meta_lib.push_str(
-        r#"
-use data.float as data_float;
-use reflection_impl.items as reflection_items;
-use definitions.{
-    common as def_common,
-    functions as def_functions,
-    impls as def_impls,
-    modules as def_modules,
-    traits as def_traits,
-    type_aliases as def_type_aliases,
-    unions as def_unions,
-}
-
-pub use data_float.Float;
-pub use integer.DataErr;
-pub use list.{IndexedItem, ListPair};
-pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec};
-pub use def_functions.FunctionBuilder;
-pub use def_impls.ImplBuilder;
-pub use def_modules.ModuleBuilder;
-pub use def_traits.TraitBuilder;
-pub use def_type_aliases.TypeAliasBuilder;
-pub use def_unions.UnionBuilder;
-pub use structure.{
-    AttributeArg,
-    AttributeInfo,
-    LayoutErr,
-    NewtypeInfo,
-    TypeRepr,
-    Visibility,
-    attributes_of,
-    get_attribute,
-    reflect_bits_enum,
-    reflect_newtype,
-    reflect_symbol_enum,
-};
-pub use reflection_items.{
-    AssocItemInfo,
-    AssocItemKind,
-    ClauseInfo,
-    ClauseKind,
-    ContractInfo,
-    ExportInfo,
-    ExportKind,
-    FunctionInfo,
-    FunctionStage,
-    ImplInfo,
-    ModuleInfo,
-    ParamInfo,
-    TraitInfo,
-    TraitPhaseKind,
-    TupleInfo,
-    UnionFieldInfo,
-    UnionInfo,
-    reflect_function,
-    reflect_impls_of,
-    reflect_module,
-    reflect_trait,
-    reflect_tuple,
-    reflect_union,
-};
-"#,
-    );
-    std::fs::write(&meta_lib_path, meta_lib).unwrap();
+    std::fs::create_dir_all(&base).unwrap();
+    let sysroot_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
 
     let source_path = base.join("main.fl");
     std::fs::write(&source_path, source).unwrap();
@@ -141,9 +57,8 @@ fn compile_with_overlay_meta_exports(source: &str) -> Result<PathBuf, String> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let base =
         std::env::temp_dir().join(format!("luna-wl05-compile-{}-{}", std::process::id(), id));
-    let sysroot_dir = base.join("library");
-    let src_library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
-    copy_dir_recursive(&src_library, &sysroot_dir);
+    std::fs::create_dir_all(&base).unwrap();
+    let sysroot_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
     let source_path = base.join("main.fl");
     std::fs::write(&source_path, source).unwrap();
     let Command::Check(options) = cli::parse([

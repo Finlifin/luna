@@ -2861,6 +2861,33 @@ impl Checker<'_, '_> {
                     });
                 }
             }
+            if !is_never(actual)
+                && (matches!(expected, Term::Optional(_))
+                    || self
+                        .type_identity_view(expected, span)
+                        .is_ok_and(|ty| matches!(ty, Term::Optional(_))))
+            {
+                let mut unwrapped = actual;
+                if let Some(effect_env) = self.active_effect_environment()
+                    && let Term::Computation { effects, result } = actual
+                {
+                    crate::effects::embed_row(
+                        effects,
+                        effect_env,
+                        &self.context,
+                        crate::ptc::Budget::default(),
+                    )
+                    .map_err(|failure| error(span, failure.to_string()))?;
+                    unwrapped = result;
+                }
+                if !is_never(unwrapped)
+                    && self
+                        .optional_injection_layers(unwrapped, expected, span)
+                        .is_ok()
+                {
+                    return Ok(());
+                }
+            }
             self.require_expression(actual, expected, span)?;
         }
         Ok(())

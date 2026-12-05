@@ -4111,6 +4111,259 @@ mod tests {
     }
 
     #[test]
+    fn ptr_read_and_ptr_write_intrinsics_preserve_provenance_and_fail_closed() {
+        let str_ty = Term::Primitive(Primitive::Str);
+        let ptr_str_ty = Term::Pointer(Box::new(str_ty.clone()));
+        let usize_ty = Term::Primitive(Primitive::Usize);
+        let void_ty = Term::Primitive(Primitive::Void);
+        let family_decl = decl(100);
+        let tag_read = nir::intrinsics::Tag {
+            family: family_decl,
+            variant: 0,
+        };
+        let tag_write = nir::intrinsics::Tag {
+            family: family_decl,
+            variant: 1,
+        };
+        let tag_raw_ptr = nir::intrinsics::Tag {
+            family: family_decl,
+            variant: 2,
+        };
+        let family = nir::program::Enum {
+            is_intrinsic: true,
+            parameter_types: vec![],
+            capabilities: vec![],
+            requirements: vec![],
+            type_parameters: vec![],
+            declaration: family_decl,
+            name: "PtrMemOps".into(),
+            variants: vec![
+                nir::program::Variant {
+                    name: "PtrRead".into(),
+                    shape: nir::program::VariantShape::Unit,
+                    fields: vec![],
+                },
+                nir::program::Variant {
+                    name: "PtrWrite".into(),
+                    shape: nir::program::VariantShape::Unit,
+                    fields: vec![],
+                },
+                nir::program::Variant {
+                    name: "RawPtr".into(),
+                    shape: nir::program::VariantShape::Unit,
+                    fields: vec![],
+                },
+            ],
+            groups: vec![],
+            encoding: None,
+            symbol_encoding: None,
+        };
+        let pkg_for_reg = Package {
+            enums: vec![family.clone()].into(),
+            ..Default::default()
+        };
+        let registry = nir::intrinsics::Registry::new(
+            &pkg_for_reg,
+            &[
+                (tag_read, nir::intrinsics::Operation::MemPtrRead),
+                (tag_write, nir::intrinsics::Operation::MemPtrWrite),
+                (tag_raw_ptr, nir::intrinsics::Operation::MemRawPtr),
+            ],
+        )
+        .unwrap();
+        let checked_read = registry
+            .check(tag_read, std::slice::from_ref(&ptr_str_ty), &str_ty)
+            .unwrap();
+        let checked_write = registry
+            .check(tag_write, &[ptr_str_ty.clone(), str_ty.clone()], &void_ty)
+            .unwrap();
+        let checked_raw_ptr = registry
+            .check(tag_raw_ptr, std::slice::from_ref(&usize_ty), &ptr_str_ty)
+            .unwrap();
+
+        let p0 = lid(1);
+        let p1 = lid(2);
+        let slot = lid(3);
+        let borrowed_read_fn = decl(1);
+        let forged_read_fn = decl(2);
+        let overwrite_read_fn = decl(3);
+        let forged_write_fn = decl(4);
+
+        let raw_ptr_expr = || {
+            expr(
+                ptr_str_ty.clone(),
+                K::Intrinsic {
+                    tag: tag_raw_ptr,
+                    binding: Some(checked_raw_ptr.clone()),
+                    inputs: vec![expr(usize_ty.clone(), K::Unit)],
+                },
+            )
+        };
+
+        let package = Package {
+            enums: vec![family].into(),
+            functions: vec![
+                // 1. Grounded borrowed *str read preserves BorrowedParameter provenance.
+                Function {
+                    interface: fn_decl(
+                        borrowed_read_fn,
+                        "borrowed_ptr_read",
+                        vec![ptr_str_ty.clone()],
+                        vec![p0],
+                        str_ty.clone(),
+                    ),
+                    body: expr(
+                        str_ty.clone(),
+                        K::Intrinsic {
+                            tag: tag_read,
+                            binding: Some(checked_read.clone()),
+                            inputs: vec![expr(ptr_str_ty.clone(), K::Local(p0))],
+                        },
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+                // 2. Ungrounded *str read from raw_ptr fails closed.
+                Function {
+                    interface: fn_decl(
+                        forged_read_fn,
+                        "forged_ptr_read",
+                        vec![],
+                        vec![],
+                        str_ty.clone(),
+                    ),
+                    body: expr(
+                        str_ty.clone(),
+                        K::Intrinsic {
+                            tag: tag_read,
+                            binding: Some(checked_read.clone()),
+                            inputs: vec![raw_ptr_expr()],
+                        },
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+                // 3. ptr_write into a local slot updates its text provenance to p1.
+                Function {
+                    interface: fn_decl(
+                        overwrite_read_fn,
+                        "ptr_write_updates_origin",
+                        vec![str_ty.clone(), str_ty.clone()],
+                        vec![p0, p1],
+                        str_ty.clone(),
+                    ),
+                    body: expr(
+                        str_ty.clone(),
+                        K::Block {
+                            statements: vec![
+                                expr(
+                                    void_ty.clone(),
+                                    K::Let {
+                                        binding: slot,
+                                        value: Box::new(expr(str_ty.clone(), K::Local(p0))),
+                                    },
+                                ),
+                                expr(
+                                    void_ty.clone(),
+                                    K::Intrinsic {
+                                        tag: tag_write,
+                                        binding: Some(checked_write.clone()),
+                                        inputs: vec![
+                                            expr(
+                                                ptr_str_ty.clone(),
+                                                K::AddressOf(Box::new(expr(
+                                                    str_ty.clone(),
+                                                    K::Local(slot),
+                                                ))),
+                                            ),
+                                            expr(str_ty.clone(), K::Local(p1)),
+                                        ],
+                                    },
+                                ),
+                            ],
+                            result: Some(Box::new(expr(
+                                str_ty.clone(),
+                                K::Intrinsic {
+                                    tag: tag_read,
+                                    binding: Some(checked_read),
+                                    inputs: vec![expr(
+                                        ptr_str_ty.clone(),
+                                        K::AddressOf(Box::new(expr(
+                                            str_ty.clone(),
+                                            K::Local(slot),
+                                        ))),
+                                    )],
+                                },
+                            ))),
+                        },
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+                // 4. ptr_write of str into ungrounded raw_ptr fails closed.
+                Function {
+                    interface: fn_decl(
+                        forged_write_fn,
+                        "forged_ptr_write",
+                        vec![str_ty.clone()],
+                        vec![p0],
+                        void_ty.clone(),
+                    ),
+                    body: expr(
+                        void_ty,
+                        K::Intrinsic {
+                            tag: tag_write,
+                            binding: Some(checked_write),
+                            inputs: vec![raw_ptr_expr(), expr(str_ty, K::Local(p0))],
+                        },
+                    ),
+                    runtime_deliveries: Default::default(),
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+
+        let mut fuel = 10_000;
+        let mut session = crate::PackageSession::new(&package);
+        let borrowed_summary = session
+            .infer_text_regions(borrowed_read_fn, &[], &mut fuel)
+            .expect("grounded ptr_read on borrowed *str must preserve provenance");
+        assert_eq!(
+            borrowed_summary
+                .returned
+                .expect("returned str")
+                .get(&vec![]),
+            Some(&BTreeSet::from([TextRegionOrigin::BorrowedParameter {
+                parameter: 0,
+                input_fields: vec![],
+                pointee_fields: vec![],
+            }]))
+        );
+
+        let err = session
+            .infer_text_regions(forged_read_fn, &[], &mut fuel)
+            .expect_err("ungrounded ptr_read of str must fail closed");
+        assert!(err.contains("pointer target is unknown"), "{err}");
+
+        let overwrite_summary = session
+            .infer_text_regions(overwrite_read_fn, &[], &mut fuel)
+            .expect("grounded ptr_write + ptr_read must preserve updated origin");
+        assert_eq!(
+            overwrite_summary
+                .returned
+                .expect("returned str")
+                .get(&vec![]),
+            Some(&BTreeSet::from([TextRegionOrigin::Parameter {
+                parameter: 1,
+                fields: vec![],
+            }]))
+        );
+
+        let err = session
+            .infer_text_regions(forged_write_fn, &[], &mut fuel)
+            .expect_err("ptr_write of str to ungrounded pointer must fail closed");
+        assert!(err.contains("pointer target is unknown"), "{err}");
+    }
+
+    #[test]
     fn effect_handle_and_request_preserve_text_mutations_and_fail_closed_for_text_payloads() {
         let str_ty = Term::Primitive(Primitive::Str);
         let u32_ty = Term::Primitive(Primitive::U32);

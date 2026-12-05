@@ -1133,6 +1133,7 @@ impl<'a> Analysis<'a> {
                             && matches!(
                                 op,
                                 Op::MemRawWrite
+                                    | Op::MemPtrWrite
                                     | Op::MemVolatileRead
                                     | Op::MemVolatileWrite
                                     | Op::MemWriteUnaligned
@@ -5875,8 +5876,15 @@ impl<'a> Analysis<'a> {
         let function = if !self.finite && has_checks {
             let mut limits = crate::Limits::default();
             limits.arithmetic.steps = self.fuel;
-            let simplified =
-                crate::optimization::elide_function_checks(self.package, &function, &mut limits);
+            let simplified = crate::optimization::elide_function_checks_with_context(
+                self.package,
+                Some(self.declarations.clone()),
+                Some(::materialization::DeclarationSource::Prepared(
+                    &*self.declaration_catalog,
+                )),
+                &function,
+                &mut limits,
+            );
             self.fuel = limits.arithmetic.steps;
             simplified
                 .ok()

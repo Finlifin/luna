@@ -18,7 +18,7 @@ use primitives.{Type, bool, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
-use protocols.iterator.{IntoIterator, Iterator, emit_item}
+use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
 use protocols.ops.{Index, IndexMut, SpaceApply, VariadicCollector}
 use protocols.patterns.{
     ConcatPatternView,
@@ -146,36 +146,6 @@ impl Eq for SliceCopyLenErr {
 impl Debug for SliceCopyLenErr {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         output.write_str("SliceCopyLenErr.LengthMismatch")
-    }
-}
-
-pub struct SliceIter
-where
-    T,
-{
-    slice: Slice<T>,
-}
-
-impl Clone for SliceIter<T> where T {
-    fn clone(*self) -> Self {
-        SliceIter<T> { slice: self.slice.* }
-    }
-}
-
-impl Copy for SliceIter<T> where T {}
-
-impl Iterator for SliceIter<T> where T {
-    assoc Item: Type = *T;
-
-    inline fn iterate(self) -> #emit_item<*T> void {
-        let len = self.slice.len();
-        let base = self.slice.as_addr();
-        var i: usize = 0;
-        while i < len {
-            let elem = unsafe { raw_ptr<T>(slot_address<T>(base, i)) };
-            emit_item<*T>(elem)#;
-            i = i + 1;
-        }
     }
 }
 
@@ -555,7 +525,7 @@ impl Slice<T> where T {
     }
 
     pub fn iter(*self) -> SliceIter<T> {
-        SliceIter<T> { slice: self.* }
+        slice_iter<T>(self.*)
     }
 
     pub fn chunks(*self, chunk_size: usize) -> ?ChunksIter<T> {
@@ -1124,14 +1094,6 @@ impl Slice<T> where T {
             null => Slice<T>.empty(),
         };
         (left, pivot, right)
-    }
-}
-
-impl IntoIterator for Slice<T> where T {
-    assoc Iter: Type = SliceIter<T>;
-
-    fn into_iter(self) -> SliceIter<T> {
-        SliceIter<T> { slice: self }
     }
 }
 

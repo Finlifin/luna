@@ -73,6 +73,16 @@ pub(crate) fn elide_function_checks(
     source: &nir::program::Function,
     limits: &mut Limits,
 ) -> Result<Option<(nir::program::Function, Vec<ElidedCheck>)>, ()> {
+    elide_function_checks_with_context(package, None, None, source, limits)
+}
+
+pub(crate) fn elide_function_checks_with_context<'a>(
+    package: &'a Package,
+    declarations: Option<std::rc::Rc<crate::declarations::Metadata<'a>>>,
+    declaration_source: Option<::materialization::DeclarationSource<'a>>,
+    source: &nir::program::Function,
+    limits: &mut Limits,
+) -> Result<Option<(nir::program::Function, Vec<ElidedCheck>)>, ()> {
     let mut checks = 0;
     nir::visit::expression(&source.body, &mut limits.arithmetic.steps, |expr, _| {
         checks += usize::from(matches!(expr.kind, K::CheckPredicate(_)));
@@ -94,7 +104,13 @@ pub(crate) fn elide_function_checks(
         Ok(())
     })
     .map_err(|_| ())?;
-    let Ok(analysis) = flow::analyze_in_package(package, &candidate, limits) else {
+    let Ok(analysis) = flow::analyze_in_package_with_context(
+        package,
+        declarations,
+        declaration_source,
+        &candidate,
+        limits,
+    ) else {
         return Err(());
     };
     let mut proven = BTreeMap::<flow::ExprSite, Option<PredicateProof>>::new();

@@ -16,6 +16,8 @@ pub mod target {
     pub enum Memory {
         raw_read,
         raw_write,
+        ptr_read,
+        ptr_write,
         volatile_read,
         volatile_write,
         read_unaligned,
@@ -188,11 +190,11 @@ pub unsafe fn unwrap_manually_drop(storage: ManuallyDropStorage<T>) -> T where T
 }
 
 pub unsafe fn read(ptr: *T) -> T where T {
-    raw_read<T>(ptr_addr<T>(ptr))
+    target.Memory.ptr_read'intrinsic(ptr).as(T)
 }
 
 pub unsafe fn write(ptr: *T, value: T) where T {
-    raw_write<T>(ptr_addr<T>(ptr), value);
+    target.Memory.ptr_write'intrinsic(ptr, value)
 }
 
 pub unsafe fn zeroed() -> T where T {

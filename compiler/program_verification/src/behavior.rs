@@ -1703,6 +1703,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             | Op::WrappingShr
             | Op::MulHigh => {}
             Op::MemRawRead
+            | Op::MemPtrRead
             | Op::MemReadUnaligned
             | Op::MemRawPtr
             | Op::MemCompareBytes
@@ -1715,6 +1716,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             | Op::MemManuallyDropWrap
             | Op::MemManuallyDropUnwrap => {}
             Op::MemRawWrite
+            | Op::MemPtrWrite
             | Op::MemWriteUnaligned
             | Op::MemCopy
             | Op::MemCopyNonOverlapping

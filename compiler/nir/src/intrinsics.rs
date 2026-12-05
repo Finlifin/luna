@@ -179,6 +179,8 @@ pub enum Operation {
     MemVolatileWrite,
     MemReadUnaligned,
     MemWriteUnaligned,
+    MemPtrRead,
+    MemPtrWrite,
 }
 
 impl Operation {
@@ -309,6 +311,8 @@ impl Operation {
         Self::MemVolatileWrite,
         Self::MemReadUnaligned,
         Self::MemWriteUnaligned,
+        Self::MemPtrRead,
+        Self::MemPtrWrite,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -438,6 +442,8 @@ impl Operation {
             Self::MemVolatileWrite => "mem_volatile_write",
             Self::MemReadUnaligned => "mem_read_unaligned",
             Self::MemWriteUnaligned => "mem_write_unaligned",
+            Self::MemPtrRead => "mem_ptr_read",
+            Self::MemPtrWrite => "mem_ptr_write",
         }
     }
 
@@ -466,6 +472,8 @@ impl Operation {
             self,
             Self::MemRawRead
                 | Self::MemRawWrite
+                | Self::MemPtrRead
+                | Self::MemPtrWrite
                 | Self::MemVolatileRead
                 | Self::MemVolatileWrite
                 | Self::MemReadUnaligned
@@ -531,6 +539,8 @@ impl Operation {
             self,
             Self::MemRawRead
                 | Self::MemRawWrite
+                | Self::MemPtrRead
+                | Self::MemPtrWrite
                 | Self::MemVolatileRead
                 | Self::MemVolatileWrite
                 | Self::MemReadUnaligned
@@ -635,7 +645,11 @@ impl Operation {
         } else if self.is_polymorphic_atomic()
             || matches!(
                 self,
-                Self::MemBorrowStr | Self::MemPtrAddr | Self::MemManuallyDropUnwrap
+                Self::MemBorrowStr
+                    | Self::MemPtrAddr
+                    | Self::MemPtrRead
+                    | Self::MemPtrWrite
+                    | Self::MemManuallyDropUnwrap
             )
         {
             match inputs.first() {
@@ -689,9 +703,13 @@ impl Operation {
         } else if self.is_memory() {
             use Primitive::*;
             match (self, index) {
-                (Self::MemRawWrite | Self::MemVolatileWrite | Self::MemWriteUnaligned, 1) => {
-                    scalar.clone()
-                }
+                (
+                    Self::MemRawWrite
+                    | Self::MemPtrWrite
+                    | Self::MemVolatileWrite
+                    | Self::MemWriteUnaligned,
+                    1,
+                ) => scalar.clone(),
                 (Self::MemManuallyDropWrap, 0) => match scalar {
                     Term::NormalForm { arguments, .. } => {
                         arguments.first().cloned().unwrap_or_else(|| scalar.clone())
@@ -699,9 +717,10 @@ impl Operation {
                     _ => scalar.clone(),
                 },
                 (Self::MemManuallyDropUnwrap, 0) => scalar.clone(),
-                (Self::MemBorrowStr | Self::MemPtrAddr, 0) => {
-                    Term::Pointer(Box::new(scalar.clone()))
-                }
+                (
+                    Self::MemBorrowStr | Self::MemPtrAddr | Self::MemPtrRead | Self::MemPtrWrite,
+                    0,
+                ) => Term::Pointer(Box::new(scalar.clone())),
                 (Self::MemRawRead, 0)
                 | (Self::MemRawWrite, 0)
                 | (Self::MemVolatileRead, 0)
@@ -801,12 +820,14 @@ impl Operation {
             Self::LinuxAlloc => Term::Primitive(Primitive::Usize),
             Self::LinuxDealloc
             | Self::MemRawWrite
+            | Self::MemPtrWrite
             | Self::MemVolatileWrite
             | Self::MemWriteUnaligned
             | Self::MemCopy
             | Self::MemCopyNonOverlapping
             | Self::MemSetBytes => Term::Primitive(Primitive::Void),
             Self::MemRawRead
+            | Self::MemPtrRead
             | Self::MemVolatileRead
             | Self::MemReadUnaligned
             | Self::MemUninit
@@ -868,6 +889,7 @@ impl Operation {
             | Self::LinuxReadRaw => &[I64],
             Self::LinuxAlloc
             | Self::MemRawRead
+            | Self::MemPtrRead
             | Self::MemVolatileRead
             | Self::MemReadUnaligned
             | Self::MemRawPtr
@@ -881,6 +903,7 @@ impl Operation {
             Self::MemBorrowStr => &[Str],
             Self::LinuxDealloc
             | Self::MemRawWrite
+            | Self::MemPtrWrite
             | Self::MemVolatileWrite
             | Self::MemWriteUnaligned
             | Self::MemCopy
@@ -1014,6 +1037,7 @@ impl Operation {
             Self::LinuxWriteByte
             | Self::LinuxAlloc
             | Self::MemRawWrite
+            | Self::MemPtrWrite
             | Self::MemVolatileWrite
             | Self::MemWriteUnaligned
             | Self::AtomicLoad => 2,
@@ -1021,6 +1045,7 @@ impl Operation {
             | Self::LinuxClose
             | Self::LinuxUnlink
             | Self::MemRawRead
+            | Self::MemPtrRead
             | Self::MemVolatileRead
             | Self::MemReadUnaligned
             | Self::MemRawPtr
