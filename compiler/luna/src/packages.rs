@@ -9,12 +9,12 @@ use crate::package_cache::{
     VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
     compute_upstream_key_with_preloaded, decode_parsed_package, decode_resolved_export_snapshot,
     decode_verified_check, decode_verified_upstream, derive_elaborated_base_key,
-    derive_resolved_export_key, derive_stage4_ast_key, derive_verified_check_key,
-    encode_parsed_package, encode_resolved_export_snapshot, encode_selectors_tag,
-    encode_stage4_ast_cache, encode_verified_check, encode_verified_upstream,
-    global_elaborated_cache, global_parsed_cache, global_resolved_export_cache,
-    global_stage4_cache, global_verified_cache, global_verified_check_cache, parallel_map_ordered,
-    partition_closed_upstream,
+    derive_resolved_base_key, derive_resolved_export_key, derive_stage4_ast_key,
+    derive_verified_check_key, encode_parsed_package, encode_resolved_export_snapshot,
+    encode_selectors_tag, encode_stage4_ast_cache, encode_verified_check, encode_verified_upstream,
+    global_elaborated_cache, global_parsed_cache, global_resolved_base_cache,
+    global_resolved_export_cache, global_stage4_cache, global_verified_cache,
+    global_verified_check_cache, parallel_map_ordered, partition_closed_upstream,
 };
 use diagnostic::FlurryError;
 use interface::{CompilerConfig, CompilerInstance, Session};
@@ -1642,6 +1642,7 @@ fn compile_packages_core(
         directories: Vec<(u32, PathBuf)>,
     }
     let mut observed_by_package: HashMap<u32, PackageObserved> = HashMap::new();
+    let mut upstream_source_end_pos = 0u32;
     for (package, read_pkg) in packages.iter().zip(parallel_reads) {
         let directory = package
             .entry
@@ -1738,6 +1739,13 @@ fn compile_packages_core(
         }
         if let Some(obs) = pkg_obs {
             observed_by_package.insert(package.resolution_id, obs);
+        }
+        if upstream_set.contains(&package.resolution_id) {
+            upstream_source_end_pos = session.source_map.files().last().map_or(0, |f| {
+                f.start_pos
+                    .0
+                    .saturating_add(f.src.as_deref().map_or(0, |s| s.len() as u32))
+            });
         }
         inputs.push((package.resolution_id, vfs));
     }
@@ -2218,19 +2226,122 @@ fn compile_packages_core(
         ));
     }
 
+    let upstream_count = if reordered_packages {
+        partition.upstream.len()
+    } else {
+        0
+    };
+    let resolved_base_eligible = cache_enabled
+        && reordered_packages
+        && upstream_count > 0
+        && virtual_sources.is_empty()
+        && !any_upstream_used_macros
+        && preludes.iter().all(|p| upstream_set.contains(p));
+    let mut early_upstream_key: Option<PackageSnapshotKey> = None;
+    if resolved_base_eligible {
+        let (key, _) = compute_upstream_key_with_preloaded(
+            &UpstreamKeyInputs {
+                all_packages: packages,
+                upstream_ids: &partition.upstream,
+                upstream_edges: &partition.upstream_edges,
+                builtin,
+                preludes,
+                extra_config_files,
+                target: target.clone(),
+                protocols,
+                selector_tag: &selector_tag,
+                compiler_override: None,
+            },
+            jobs,
+            Some(&boundaries),
+            Some(&preloaded_for_key),
+        )?;
+        early_upstream_key = Some(key);
+    }
+
     let mut references: Vec<_> = inputs.iter_mut().map(|(id, vfs)| (*id, vfs)).collect();
-    let resolved = resolve::build_package_set_with_preludes(
-        &session.source_map,
-        &instance.diag_ctx,
-        &mut references,
-        dependencies,
-        builtin,
-        preludes,
-    )
-    .map_err(|e| {
-        e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
-        crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
-    })?;
+    let resolved = if let Some(upstream_key) = early_upstream_key {
+        let resolved_key = derive_resolved_base_key(upstream_key);
+        let expected_upstream_ids: Vec<u32> = references[..upstream_count]
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        let cached_base = global_resolved_base_cache()
+            .get(upstream_key, ArtifactKind::ResolvedBase)
+            .filter(|base| {
+                base.source_end_pos == upstream_source_end_pos
+                    && base.upstream_ids == expected_upstream_ids
+            })
+            .map(|cached| (*cached).clone())
+            .or_else(|| {
+                disk_cache
+                    .load_with(&resolved_key, ArtifactKind::ResolvedBase, |bytes| {
+                        resolve::decode_package_set_base(bytes).ok()
+                    })
+                    .filter(|base| {
+                        base.source_end_pos == upstream_source_end_pos
+                            && base.upstream_ids == expected_upstream_ids
+                    })
+            });
+        let base = if let Some(cached) = cached_base {
+            cached
+        } else {
+            let base = resolve::build_package_set_base(
+                &session.source_map,
+                &instance.diag_ctx,
+                &mut references[..upstream_count],
+                &partition.upstream_edges,
+                builtin,
+                preludes,
+                upstream_source_end_pos,
+            )
+            .map_err(|e| {
+                e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
+                crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+            })?;
+            if base.tree.errors.is_empty() && !instance.diag_ctx.has_errors() {
+                let encoded = resolve::encode_package_set_base(&base);
+                global_resolved_base_cache().insert(
+                    upstream_key,
+                    ArtifactKind::ResolvedBase,
+                    Arc::new(base.clone()),
+                );
+                if let Err(err) =
+                    disk_cache.store(&resolved_key, ArtifactKind::ResolvedBase, &encoded)
+                    && incremental.cache_dir.is_some()
+                {
+                    return Err(err);
+                }
+            }
+            base
+        };
+        resolve::extend_package_set_with_downstream(
+            base,
+            &session.source_map,
+            &instance.diag_ctx,
+            &mut references[upstream_count..],
+            dependencies,
+            builtin,
+            preludes,
+        )
+        .map_err(|e| {
+            e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
+            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+        })?
+    } else {
+        resolve::build_package_set_with_preludes(
+            &session.source_map,
+            &instance.diag_ctx,
+            &mut references,
+            dependencies,
+            builtin,
+            preludes,
+        )
+        .map_err(|e| {
+            e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
+            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+        })?
+    };
     for error in &resolved.tree.errors {
         error.emit(&instance.diag_ctx, rustc_span::BytePos(0));
     }
@@ -2417,23 +2528,29 @@ fn compile_packages_core(
     let mut cached_upstream_bodies = None;
     let mut record_upstream_packages = BTreeSet::new();
     let verified_upstream_packages = if cache_enabled && upstream_verification_eligible {
-        let (upstream_key, _) = compute_upstream_key_with_preloaded(
-            &UpstreamKeyInputs {
-                all_packages: packages,
-                upstream_ids: &partition.upstream,
-                upstream_edges: &partition.upstream_edges,
-                builtin,
-                preludes,
-                extra_config_files,
-                target: target.clone(),
-                protocols: initial_protocols,
-                selector_tag: &selector_tag,
-                compiler_override: None,
-            },
-            jobs,
-            Some(&boundaries),
-            Some(&preloaded_for_key),
-        )?;
+        let upstream_key = match early_upstream_key {
+            Some(key) => key,
+            None => {
+                let (key, _) = compute_upstream_key_with_preloaded(
+                    &UpstreamKeyInputs {
+                        all_packages: packages,
+                        upstream_ids: &partition.upstream,
+                        upstream_edges: &partition.upstream_edges,
+                        builtin,
+                        preludes,
+                        extra_config_files,
+                        target: target.clone(),
+                        protocols: initial_protocols,
+                        selector_tag: &selector_tag,
+                        compiler_override: None,
+                    },
+                    jobs,
+                    Some(&boundaries),
+                    Some(&preloaded_for_key),
+                )?;
+                key
+            }
+        };
         upstream_cache_key = Some(upstream_key);
         let expected_sorted: Vec<u64> = upstream_identities.iter().copied().collect();
         let cached_cert = global_verified_cache()

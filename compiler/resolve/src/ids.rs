@@ -85,6 +85,15 @@ impl ScopeIdGen {
         Self { next: 0 }
     }
 
+    pub fn from_next(next: u32) -> Self {
+        Self { next }
+    }
+
+    #[inline]
+    pub fn next_raw(&self) -> u32 {
+        self.next
+    }
+
     pub fn next(&mut self) -> ScopeId {
         let id = ScopeId::new(self.next);
         self.next += 1;

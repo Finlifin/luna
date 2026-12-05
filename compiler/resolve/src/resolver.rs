@@ -35,9 +35,6 @@ use crate::scope::{ScopeKind, ScopeTree};
 pub struct Resolver<'a> {
     /// The pre-built module tree (scope tree + def names).
     tree: &'a ModuleTree,
-    /// Fallback export slot table when `ModuleTree` was hand-built without
-    /// running `ModuleBuilder::finish()`.
-    fallback_export_slots: Option<ExportSlotTable>,
     trait_sources: TraitSourceIndex,
     /// Cached base trait-source plan per module/file scope (before lexical ribs).
     scope_trait_sources: RefCell<FxHashMap<ScopeId, CachedScopeTraitSources>>,
@@ -67,23 +64,7 @@ impl<'a> Resolver<'a> {
 
     /// Create a resolver that queries against `tree`.
     pub fn new(tree: &'a ModuleTree) -> Self {
-        let fallback_export_slots = if tree.scope_tree.export_slots.slots.is_empty()
-            && tree
-                .scope_tree
-                .iter()
-                .any(|scope| !scope.items.declarations().is_empty())
-        {
-            Some(ExportSlotTable::from_scope_tree(
-                &tree.scope_tree,
-                &tree.def_names,
-            ))
-        } else {
-            None
-        };
-        let slots_ref = fallback_export_slots
-            .as_ref()
-            .unwrap_or(&tree.scope_tree.export_slots);
-        let trait_sources = TraitSourceIndex::new(tree, slots_ref);
+        let trait_sources = TraitSourceIndex::new(tree);
         let negative_export_deps = RefCell::new(FxHashMap::default());
         let mut adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>> = FxHashMap::default();
         let mut def_scopes: FxHashMap<DefId, ScopeId> = FxHashMap::default();
@@ -118,7 +99,6 @@ impl<'a> Resolver<'a> {
         }
         Self {
             tree,
-            fallback_export_slots,
             trait_sources,
             scope_trait_sources: RefCell::new(FxHashMap::default()),
             ribs: RibStack::new(),
@@ -132,9 +112,7 @@ impl<'a> Resolver<'a> {
 
     /// Return the sharded export slot table and isolated `ExportedTraits(Module)`.
     pub fn export_slots(&self) -> &ExportSlotTable {
-        self.fallback_export_slots
-            .as_ref()
-            .unwrap_or(&self.tree.scope_tree.export_slots)
+        self.tree.export_slots()
     }
 
     /// Return a snapshot of all recorded per-consumer negative export dependencies.

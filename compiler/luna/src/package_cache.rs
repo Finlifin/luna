@@ -48,6 +48,8 @@ const RESOLVED_EXPORT_SNAPSHOT_CODEC_VERSION: u32 = 1;
 
 const STAGE4_KEY_DOMAIN_V1: &[u8] = b"flurry-stage4-ast-cache-v1";
 
+const RESOLVED_BASE_KEY_DOMAIN_V1: &[u8] = b"flurry-resolved-base-v1";
+
 const RESOLVED_EXPORT_KEY_DOMAIN_V1: &[u8] = b"flurry-resolved-export-snapshot-v1";
 
 const ELABORATED_BASE_KEY_DOMAIN_V1: &[u8] = b"flurry-elaborated-base-v1";
@@ -2211,6 +2213,7 @@ impl fmt::Display for CleanReport {
 /// Clear in-process package caches and remove `.flpkg` artifacts from disk.
 pub fn clean_cache(cache_dir: Option<&Path>) -> Result<CleanReport, String> {
     global_parsed_cache().clear();
+    global_resolved_base_cache().clear();
     global_verified_cache().clear();
     global_verified_check_cache().clear();
     global_elaborated_cache().clear();
@@ -2968,6 +2971,11 @@ pub fn global_verified_check_cache() -> &'static MemoryPackageCache<VerifiedChec
     CACHE.get_or_init(|| MemoryPackageCache::new(64))
 }
 
+pub fn global_resolved_base_cache() -> &'static MemoryPackageCache<resolve::PackageSetBase> {
+    static CACHE: OnceLock<MemoryPackageCache<resolve::PackageSetBase>> = OnceLock::new();
+    CACHE.get_or_init(|| MemoryPackageCache::new(32))
+}
+
 pub fn global_elaborated_cache()
 -> &'static MemoryPackageCache<elaboration::program::CachedUpstreamBodies> {
     static CACHE: OnceLock<MemoryPackageCache<elaboration::program::CachedUpstreamBodies>> =
@@ -2978,6 +2986,14 @@ pub fn global_elaborated_cache()
 // ---------------------------------------------------------------------------
 // Stage 4 AST Hash Cache & Stage 5 Resolved Export Snapshot Codecs
 // ---------------------------------------------------------------------------
+
+/// Derive a domain-separated `.flpkg` key for [`ArtifactKind::ResolvedBase`].
+pub fn derive_resolved_base_key(base: PackageSnapshotKey) -> PackageSnapshotKey {
+    let mut hasher = Sha256::new();
+    hasher.update_str(std::str::from_utf8(RESOLVED_BASE_KEY_DOMAIN_V1).expect("ASCII domain tag"));
+    hasher.update(&base.0);
+    PackageSnapshotKey(hasher.finalize())
+}
 
 /// Derive a domain-separated `.flpkg` key for [`ArtifactKind::Stage4AstCache`]
 /// so it never collides on disk with [`ArtifactKind::ParsedPackage`] or

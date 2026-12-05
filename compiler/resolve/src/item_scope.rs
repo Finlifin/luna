@@ -95,6 +95,30 @@ impl ItemScope {
         self.declaration_spans.get(&name).copied()
     }
 
+    pub(crate) fn declaration_spans(&self) -> &FxHashMap<Symbol, rustc_span::Span> {
+        &self.declaration_spans
+    }
+
+    pub(crate) fn from_parts(
+        declarations: FxHashMap<Symbol, Binding>,
+        declaration_spans: FxHashMap<Symbol, rustc_span::Span>,
+        glob_entries: Vec<(crate::ids::ScopeId, crate::binding::Visibility)>,
+        glob_candidates: FxHashMap<Symbol, Vec<Binding>>,
+        imports: Vec<ResolvedImport>,
+        reexports: Vec<ResolvedImport>,
+        clauses: Vec<ClauseBinding>,
+    ) -> Self {
+        Self {
+            declarations,
+            declaration_spans,
+            glob_entries,
+            glob_candidates,
+            imports,
+            reexports,
+            clauses,
+        }
+    }
+
     /// Define a name, allowing shadowing (overwrites previous binding).
     pub fn define_or_overwrites(&mut self, name: Symbol, binding: Binding) {
         self.declarations.insert(name, binding);

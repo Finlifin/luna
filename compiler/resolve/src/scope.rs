@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::OnceLock;
 
 use symbol::Symbol;
 
@@ -39,6 +40,7 @@ pub enum ScopeKind {
 }
 
 /// A node in the scope tree.
+#[derive(Clone)]
 pub struct Scope {
     /// Unique id of this scope.
     pub id: ScopeId,
@@ -146,8 +148,21 @@ pub struct ScopeTree {
     scopes: Vec<Scope>,
     /// Sharded per-`(ScopeId, Symbol)` export table and isolated `ExportedTraits(Module)`.
     pub export_slots: ExportSlotTable,
+    /// Lazy cache for `ExportSlotTable` computed on demand by `ModuleTree::export_slots()`.
+    pub(crate) export_slots_cache: OnceLock<ExportSlotTable>,
     /// Per-consumer-module negative export dependencies recorded for local `use M.*;`.
     pub negative_export_deps: BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>,
+}
+
+impl Clone for ScopeTree {
+    fn clone(&self) -> Self {
+        Self {
+            scopes: self.scopes.clone(),
+            export_slots: self.export_slots.clone(),
+            export_slots_cache: OnceLock::new(),
+            negative_export_deps: self.negative_export_deps.clone(),
+        }
+    }
 }
 
 impl ScopeTree {
@@ -155,7 +170,24 @@ impl ScopeTree {
         Self {
             scopes: Vec::new(),
             export_slots: ExportSlotTable::new(),
+            export_slots_cache: OnceLock::new(),
             negative_export_deps: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn raw_scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    pub(crate) fn from_raw_scopes(
+        scopes: Vec<Scope>,
+        negative_export_deps: BTreeMap<ScopeId, BTreeSet<NegativeExportDep>>,
+    ) -> Self {
+        Self {
+            scopes,
+            export_slots: ExportSlotTable::new(),
+            export_slots_cache: OnceLock::new(),
+            negative_export_deps,
         }
     }
 

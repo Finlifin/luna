@@ -33,6 +33,7 @@ use crate::scope::{Scope, ScopeKind, ScopeTree};
 ///
 /// This is the immutable artifact that the [`Resolver`](crate::resolver::Resolver)
 /// borrows during AST lowering.
+#[derive(Clone)]
 pub struct ModuleTree {
     /// The fully constructed scope tree.
     pub scope_tree: ScopeTree,
@@ -141,6 +142,14 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn finish(&mut self) -> ModuleTree {
+        self.finish_since(0, HashMap::new())
+    }
+
+    fn finish_since(
+        &mut self,
+        start_scope_id: u32,
+        mut base_def_names: HashMap<DefId, Symbol>,
+    ) -> ModuleTree {
         // Build DefId→ScopeId index now that the scope tree is complete.
         self.def_to_scope = self
             .scope_tree
@@ -149,25 +158,23 @@ impl<'a> ModuleBuilder<'a> {
             .collect();
 
         // Phase 2: fixpoint import resolution
-        if let Err(e) = self.import_resolution_phase() {
+        if let Err(e) = self.import_resolution_phase_since(start_scope_id) {
             self.errors.push(e);
         }
 
         // Produce the final artifact.
         let def_count = self.def_gen.count();
-        let def_names: HashMap<DefId, Symbol> =
-            std::mem::take(&mut self.def_names).into_iter().collect();
+        base_def_names.extend(std::mem::take(&mut self.def_names));
         let impls = std::mem::take(&mut self.impls);
         let errors = std::mem::take(&mut self.errors);
-        self.scope_tree.export_slots =
-            ExportSlotTable::from_scope_tree(&self.scope_tree, &def_names);
+        // ExportSlotTable is computed lazily on demand by `ModuleTree::export_slots()`.
         self.scope_tree.negative_export_deps = self.negative_export_deps.take();
         let scope_tree = std::mem::replace(&mut self.scope_tree, ScopeTree::new());
         let file_scopes = std::mem::take(&mut self.file_scopes);
 
         ModuleTree {
             scope_tree,
-            def_names,
+            def_names: base_def_names,
             def_count,
             impls,
             errors,
@@ -196,7 +203,7 @@ impl<'a> ModuleBuilder<'a> {
         Ok(())
     }
 
-    fn import_resolution_phase(&mut self) -> ResolveResult<()> {
+    fn import_resolution_phase_since(&mut self, start_scope_id: u32) -> ResolveResult<()> {
         // Reject public wildcard re-exports (`pub use ...*;`) upfront so they
         // never enter glob tables or trigger cross-module glob re-export loops.
         for directive in &mut self.unresolved_imports {
@@ -219,7 +226,7 @@ impl<'a> ModuleBuilder<'a> {
         let mut glob_consumers_of: FxHashMap<ScopeId, Vec<ScopeId>> = FxHashMap::default();
         let mut dirty_glob_scopes: FxHashSet<ScopeId> = FxHashSet::default();
         for scope in self.scope_tree.iter() {
-            if !scope.items.glob_entries.is_empty() {
+            if scope.id.raw() >= start_scope_id && !scope.items.glob_entries.is_empty() {
                 dirty_glob_scopes.insert(scope.id);
                 for &(source, _) in &scope.items.glob_entries {
                     glob_consumers_of.entry(source).or_default().push(scope.id);
@@ -1002,7 +1009,13 @@ impl PendingImportIndex {
 impl ModuleTree {
     /// Sharded per-`(ScopeId, Symbol)` export slots and isolated `ExportedTraits(Module)`.
     pub fn export_slots(&self) -> &ExportSlotTable {
-        &self.scope_tree.export_slots
+        if !self.scope_tree.export_slots.slots.is_empty() {
+            &self.scope_tree.export_slots
+        } else {
+            self.scope_tree
+                .export_slots_cache
+                .get_or_init(|| ExportSlotTable::from_scope_tree(&self.scope_tree, &self.def_names))
+        }
     }
 
     /// Negative export dependencies recorded during module import resolution.
@@ -1368,6 +1381,357 @@ pub fn build_package_set_with_preludes(
     }
     Ok(PackageSetTree {
         tree: builder.finish(),
+        file_offsets,
+        package_scopes,
+    })
+}
+
+/// Persisted prefix of a resolved upward-closed upstream package set.
+///
+/// Extending a [`PackageSetBase`] with downstream packages via
+/// [`extend_package_set_with_downstream`] produces a [`PackageSetTree`] with
+/// bit-for-bit identical [`ScopeId`], [`DefId`], file offset, and binding
+/// assignments as running [`build_package_set_with_preludes`] from scratch.
+#[derive(Clone)]
+pub struct PackageSetBase {
+    pub tree: ModuleTree,
+    pub roots: HashMap<u32, ScopeId>,
+    pub package_scopes: HashMap<u32, ScopeId>,
+    pub file_offsets: HashMap<u32, u32>,
+    pub next_file_offset: u32,
+    pub next_scope_id: u32,
+    pub upstream_ids: Vec<u32>,
+    pub source_end_pos: u32,
+}
+
+/// Build the resolved prefix for an upward-closed set of upstream packages.
+pub fn build_package_set_base(
+    source_map: &SourceMap,
+    diag_ctx: &DiagnosticContext<'_>,
+    upstream_packages: &mut [(u32, &mut vfs::Vfs)],
+    upstream_dependencies: &[DependencyEdge],
+    builtin: Option<u32>,
+    upstream_preludes: &[u32],
+    source_end_pos: u32,
+) -> ResolveResult<PackageSetBase> {
+    use crate::binding::Visibility;
+    let invalid = |message: &str| ResolveError::InternalError(message.into());
+    validate_package_dependencies(
+        upstream_packages.iter().map(|(id, _)| *id),
+        upstream_dependencies,
+        builtin,
+    )?;
+    let mut seen = std::collections::HashSet::new();
+    for provider in upstream_preludes {
+        if !upstream_packages.iter().any(|(id, _)| id == provider) {
+            return Err(ResolveError::InvalidPackageGraph(format!(
+                "prelude provider {provider} is absent"
+            )));
+        }
+        if !seen.insert(*provider) {
+            return Err(ResolveError::InvalidPackageGraph(format!(
+                "duplicate prelude provider {provider}"
+            )));
+        }
+    }
+    let mut effective_dependencies = upstream_dependencies.to_vec();
+    if let Some(builtin) = builtin {
+        for (requester, _) in upstream_packages.iter() {
+            if *requester != builtin
+                && !upstream_dependencies
+                    .iter()
+                    .any(|edge| edge.requester == *requester && edge.alias == "builtin")
+            {
+                effective_dependencies.push(DependencyEdge {
+                    requester: *requester,
+                    alias: "builtin".into(),
+                    provider: builtin,
+                });
+            }
+        }
+    }
+    let mut builder = ModuleBuilder::new(source_map, diag_ctx);
+    let mut roots = HashMap::new();
+    let mut package_scopes = HashMap::new();
+    let mut file_offsets = HashMap::new();
+    let mut file_offset = 0u32;
+    let upstream_ids: Vec<u32> = upstream_packages.iter().map(|(id, _)| *id).collect();
+    for (identity, vfs) in upstream_packages.iter_mut() {
+        builder.def_gen.set_package(*identity);
+        let root = builder.scope_gen.next();
+        let root_def = builder.def_gen.next();
+        builder.scope_tree.add_scope(Scope::new(
+            root,
+            ScopeKind::Root,
+            None,
+            None,
+            root_def,
+            false,
+        ));
+        roots.insert(*identity, root);
+        file_offsets.insert(*identity, file_offset);
+        let count =
+            u32::try_from(vfs.files().count()).map_err(|_| invalid("too many source files"))?;
+        let next_offset = file_offset
+            .checked_add(count)
+            .filter(|n| *n < u32::MAX)
+            .ok_or_else(|| invalid("combined file identity space exhausted"))?;
+        let mut scanner = VfsScanner::new(
+            source_map,
+            diag_ctx,
+            vfs,
+            &mut builder.scope_tree,
+            &mut builder.def_gen,
+            &mut builder.scope_gen,
+        );
+        scanner.file_offset = file_offset;
+        if let Err(error) = scanner.scan_package(root) {
+            builder.errors.push(error);
+        }
+        let (imports, impls, names, files) = scanner.into_results();
+        builder.unresolved_imports.extend(imports);
+        builder.impls.extend(impls);
+        builder.def_names.extend(names);
+        builder.file_scopes.extend(
+            files
+                .into_iter()
+                .map(|(file, scope)| (vfs::FileId::from_raw(file.raw() + file_offset), scope)),
+        );
+        let scope = builder
+            .scope_tree
+            .iter()
+            .find(|s| s.parent == Some(root) && s.kind == ScopeKind::Package)
+            .ok_or_else(|| invalid("package scan did not create a scope"))?
+            .id;
+        package_scopes.insert(*identity, scope);
+        file_offset = next_offset;
+    }
+    for dependency in &effective_dependencies {
+        let root = roots[&dependency.requester];
+        let provider_scope = package_scopes[&dependency.provider];
+        let provider = builder.scope_tree.get(provider_scope).unwrap();
+        let binding = Binding {
+            kind: BindingKind::Definition(provider.owner_def, provider.parent.unwrap()),
+            vis: Visibility::Public,
+            entry: None,
+        };
+        builder
+            .scope_tree
+            .get_mut(root)
+            .unwrap()
+            .items
+            .define(Symbol::intern(&dependency.alias), binding)
+            .map_err(|_| {
+                ResolveError::InvalidPackageGraph(format!(
+                    "dependency from package {} via alias {:?} to package {} conflicts with a package name",
+                    dependency.requester, dependency.alias, dependency.provider
+                ))
+            })?;
+    }
+    for provider in upstream_preludes {
+        for (identity, _) in upstream_packages.iter() {
+            if identity == provider {
+                continue;
+            }
+            let mut import = ImportDirective::new(
+                package_scopes[identity],
+                PathAnchor::Local,
+                ImportKind::Glob { source_scope: None },
+                vec![Symbol::intern("prelude")],
+                rustc_span::DUMMY_SP,
+                0,
+                vfs::FileId::INVALID,
+                Visibility::Package,
+            );
+            import.origin_scope = Some(package_scopes[provider]);
+            builder.unresolved_imports.push(import);
+        }
+    }
+    let next_scope_id = builder.scope_gen.next_raw();
+    let tree = builder.finish();
+    Ok(PackageSetBase {
+        tree,
+        roots,
+        package_scopes,
+        file_offsets,
+        next_file_offset: file_offset,
+        next_scope_id,
+        upstream_ids,
+        source_end_pos,
+    })
+}
+
+/// Extend a previously resolved upward-closed upstream [`PackageSetBase`] with
+/// downstream packages, scanning and resolving only the downstream packages.
+pub fn extend_package_set_with_downstream(
+    base: PackageSetBase,
+    source_map: &SourceMap,
+    diag_ctx: &DiagnosticContext<'_>,
+    downstream_packages: &mut [(u32, &mut vfs::Vfs)],
+    all_dependencies: &[DependencyEdge],
+    builtin: Option<u32>,
+    preludes: &[u32],
+) -> ResolveResult<PackageSetTree> {
+    use crate::binding::Visibility;
+    let invalid = |message: &str| ResolveError::InternalError(message.into());
+    let all_ids: Vec<u32> = base
+        .upstream_ids
+        .iter()
+        .copied()
+        .chain(downstream_packages.iter().map(|(id, _)| *id))
+        .collect();
+    validate_package_dependencies(all_ids.iter().copied(), all_dependencies, builtin)?;
+    let mut seen = std::collections::HashSet::new();
+    for provider in preludes {
+        if !all_ids.contains(provider) {
+            return Err(ResolveError::InvalidPackageGraph(format!(
+                "prelude provider {provider} is absent"
+            )));
+        }
+        if !seen.insert(*provider) {
+            return Err(ResolveError::InvalidPackageGraph(format!(
+                "duplicate prelude provider {provider}"
+            )));
+        }
+    }
+    let downstream_id_set: std::collections::HashSet<u32> =
+        downstream_packages.iter().map(|(id, _)| *id).collect();
+    let mut downstream_dependencies: Vec<DependencyEdge> = all_dependencies
+        .iter()
+        .filter(|edge| downstream_id_set.contains(&edge.requester))
+        .cloned()
+        .collect();
+    if let Some(builtin) = builtin {
+        for (requester, _) in downstream_packages.iter() {
+            if *requester != builtin
+                && !all_dependencies
+                    .iter()
+                    .any(|edge| edge.requester == *requester && edge.alias == "builtin")
+            {
+                downstream_dependencies.push(DependencyEdge {
+                    requester: *requester,
+                    alias: "builtin".into(),
+                    provider: builtin,
+                });
+            }
+        }
+    }
+
+    let start_scope_id = base.next_scope_id;
+    let base_neg_deps = base.tree.scope_tree.negative_export_deps.clone();
+    let mut builder = ModuleBuilder {
+        source_map,
+        diag_ctx,
+        scope_tree: base.tree.scope_tree,
+        def_gen: DefIdGen::from_next_index(0, base.tree.def_count),
+        scope_gen: ScopeIdGen::from_next(base.next_scope_id),
+        root_scope: ScopeId::ROOT,
+        unresolved_imports: Vec::new(),
+        impls: base.tree.impls,
+        errors: base.tree.errors,
+        def_names: Vec::new(),
+        def_to_scope: HashMap::new(),
+        file_scopes: base.tree.file_scopes,
+        negative_export_deps: RefCell::new(base_neg_deps),
+    };
+    let mut roots = base.roots;
+    let mut package_scopes = base.package_scopes;
+    let mut file_offsets = base.file_offsets;
+    let mut file_offset = base.next_file_offset;
+
+    for (identity, vfs) in downstream_packages.iter_mut() {
+        builder.def_gen.set_package(*identity);
+        let root = builder.scope_gen.next();
+        let root_def = builder.def_gen.next();
+        builder.scope_tree.add_scope(Scope::new(
+            root,
+            ScopeKind::Root,
+            None,
+            None,
+            root_def,
+            false,
+        ));
+        roots.insert(*identity, root);
+        file_offsets.insert(*identity, file_offset);
+        let count =
+            u32::try_from(vfs.files().count()).map_err(|_| invalid("too many source files"))?;
+        let next_offset = file_offset
+            .checked_add(count)
+            .filter(|n| *n < u32::MAX)
+            .ok_or_else(|| invalid("combined file identity space exhausted"))?;
+        let mut scanner = VfsScanner::new(
+            source_map,
+            diag_ctx,
+            vfs,
+            &mut builder.scope_tree,
+            &mut builder.def_gen,
+            &mut builder.scope_gen,
+        );
+        scanner.file_offset = file_offset;
+        if let Err(error) = scanner.scan_package(root) {
+            builder.errors.push(error);
+        }
+        let (imports, impls, names, files) = scanner.into_results();
+        builder.unresolved_imports.extend(imports);
+        builder.impls.extend(impls);
+        builder.def_names.extend(names);
+        builder.file_scopes.extend(
+            files
+                .into_iter()
+                .map(|(file, scope)| (vfs::FileId::from_raw(file.raw() + file_offset), scope)),
+        );
+        let scope = builder
+            .scope_tree
+            .iter()
+            .find(|s| s.parent == Some(root) && s.kind == ScopeKind::Package)
+            .ok_or_else(|| invalid("package scan did not create a scope"))?
+            .id;
+        package_scopes.insert(*identity, scope);
+        file_offset = next_offset;
+    }
+    for dependency in &downstream_dependencies {
+        let root = roots[&dependency.requester];
+        let provider_scope = package_scopes[&dependency.provider];
+        let provider = builder.scope_tree.get(provider_scope).unwrap();
+        let binding = Binding {
+            kind: BindingKind::Definition(provider.owner_def, provider.parent.unwrap()),
+            vis: Visibility::Public,
+            entry: None,
+        };
+        builder
+            .scope_tree
+            .get_mut(root)
+            .unwrap()
+            .items
+            .define(Symbol::intern(&dependency.alias), binding)
+            .map_err(|_| {
+                ResolveError::InvalidPackageGraph(format!(
+                    "dependency from package {} via alias {:?} to package {} conflicts with a package name",
+                    dependency.requester, dependency.alias, dependency.provider
+                ))
+            })?;
+    }
+    for provider in preludes {
+        for (identity, _) in downstream_packages.iter() {
+            if identity == provider {
+                continue;
+            }
+            let mut import = ImportDirective::new(
+                package_scopes[identity],
+                PathAnchor::Local,
+                ImportKind::Glob { source_scope: None },
+                vec![Symbol::intern("prelude")],
+                rustc_span::DUMMY_SP,
+                0,
+                vfs::FileId::INVALID,
+                Visibility::Package,
+            );
+            import.origin_scope = Some(package_scopes[provider]);
+            builder.unresolved_imports.push(import);
+        }
+    }
+    Ok(PackageSetTree {
+        tree: builder.finish_since(start_scope_id, base.tree.def_names),
         file_offsets,
         package_scopes,
     })

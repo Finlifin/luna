@@ -33,6 +33,7 @@
 //! The public entry point is [`build_module_tree`] followed by
 //! [`Resolver::new`].
 
+pub mod base_codec;
 pub mod binding;
 pub mod deferred;
 pub mod error;
@@ -47,6 +48,7 @@ pub mod rib;
 pub mod scanner;
 pub mod scope;
 
+pub use base_codec::{BaseCodecError, decode_package_set_base, encode_package_set_base};
 pub use binding::{Binding, BindingKind, Resolution};
 pub use error::{ResolveError, ResolveResult};
 pub use export_slot::{
@@ -58,8 +60,10 @@ pub use impl_directive::{ImplDirective, ImplKind};
 pub use import::{ImportDirective, ImportKind};
 pub use item_scope::ItemScope;
 pub use module_builder::{
-    DependencyEdge, ModuleTree, PackageSetTree, build_module_tree, build_package_set,
-    build_package_set_with_builtin, build_package_set_with_preludes, validate_package_dependencies,
+    DependencyEdge, ModuleTree, PackageSetBase, PackageSetTree, build_module_tree,
+    build_package_set, build_package_set_base, build_package_set_with_builtin,
+    build_package_set_with_preludes, extend_package_set_with_downstream,
+    validate_package_dependencies,
 };
 pub use resolver::Resolver;
 pub use rib::{Rib, RibKind, RibStack};

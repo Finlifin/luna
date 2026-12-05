@@ -53,36 +53,32 @@ pub(super) struct CachedScopeTraitSources {
 }
 
 impl TraitSourceIndex {
-    pub(super) fn new(
-        tree: &ModuleTree,
-        export_slots: &crate::export_slot::ExportSlotTable,
-    ) -> Self {
+    pub(super) fn new(tree: &ModuleTree) -> Self {
         let declarations: FxHashSet<_> = tree
             .scope_tree
             .iter()
             .filter(|scope| scope.kind == ScopeKind::TraitBody)
             .map(|scope| scope.owner_def)
             .collect();
-        // Pre-intern exported trait symbols once per exporting module and pair
-        // them with their `ExportSlot` references so we do not re-intern strings
-        // or probe `BTreeMap` slots repeatedly for every glob-importing scope.
+        // Collect per-module exported trait bindings directly from `ScopeTree`
+        // without forcing full SHA-256 `ExportSlotTable` construction.
         let mut module_exported_traits: FxHashMap<
             ScopeId,
-            Vec<(Symbol, Option<&crate::export_slot::ExportSlot>)>,
+            Vec<(Symbol, &crate::binding::Binding)>,
         > = FxHashMap::default();
-        for (&module, names) in &export_slots.exported_traits {
-            if names.is_empty() {
-                continue;
+        for scope in tree.scope_tree.iter() {
+            let mut entries = Vec::new();
+            for (&sym, binding) in scope.items.declarations() {
+                if matches!(
+                    binding.kind,
+                    BindingKind::Definition(id, _) if declarations.contains(&id)
+                ) {
+                    entries.push((sym, binding));
+                }
             }
-            let entries = names
-                .iter()
-                .map(|name| {
-                    let sym = Symbol::intern(name);
-                    let slot = export_slots.slot(module, sym);
-                    (sym, slot)
-                })
-                .collect();
-            module_exported_traits.insert(module, entries);
+            if !entries.is_empty() {
+                module_exported_traits.insert(scope.id, entries);
+            }
         }
         let mut names: FxHashMap<ScopeId, Vec<Symbol>> = FxHashMap::default();
         let mut scope_names: FxHashSet<Symbol> = FxHashSet::default();
@@ -97,15 +93,12 @@ impl TraitSourceIndex {
                     scope_names.insert(sym);
                 }
             }
-            // Glob-imported trait dot-method discovery reads strictly from
-            // the isolated `ExportedTraits(source_module)` table, never
-            // scanning non-trait items in `source_module`.
+            // Glob-imported trait dot-method discovery reads strictly from the
+            // module's exported trait declarations, never non-trait items.
             for &(source_module, _) in &scope.items.glob_entries {
                 if let Some(exported) = module_exported_traits.get(&source_module) {
-                    for &(sym, slot) in exported {
-                        if slot
-                            .is_some_and(|slot| slot.binding.accessible(&tree.scope_tree, scope.id))
-                        {
+                    for &(sym, binding) in exported {
+                        if binding.accessible(&tree.scope_tree, scope.id) {
                             scope_names.insert(sym);
                         }
                     }
