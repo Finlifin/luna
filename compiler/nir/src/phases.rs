@@ -136,7 +136,7 @@ impl Error {
 #[derive(Clone, Debug)]
 pub struct ArithmeticObligations {
     programs: Option<std::sync::Arc<crate::associated_initializers::MemberPrograms>>,
-    domains: std::sync::Arc<BTreeMap<crate::DeclarationId, Term>>,
+    domains: std::sync::Arc<declarations::ParameterDomains>,
     functions: BTreeSet<crate::DeclarationId>,
     initializers: BTreeSet<(crate::DeclarationId, crate::DeclarationId)>,
 }
@@ -155,7 +155,7 @@ impl ArithmeticObligations {
     }
 
     pub fn parameter_domains(&self) -> &BTreeMap<crate::DeclarationId, Term> {
-        &self.domains
+        self.domains.merged()
     }
 
     pub fn functions(&self) -> &BTreeSet<crate::DeclarationId> {

@@ -121,7 +121,7 @@ impl<'a> Inspection<'a> {
         }
         self.declarations
             .get()
-            .map(|declarations| Arc::clone(&declarations.parameter_domains))
+            .map(|declarations| Arc::clone(declarations.parameter_domains.merged()))
     }
 
     /// Borrow callable metadata for the same source after directory publication.

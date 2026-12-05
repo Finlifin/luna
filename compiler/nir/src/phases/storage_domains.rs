@@ -5,7 +5,7 @@ use std::{cell::OnceCell, collections::BTreeMap};
 
 pub(super) struct Domains<'a> {
     package: &'a Package,
-    borrowed: Option<&'a BTreeMap<DeclarationId, Term>>,
+    borrowed: Option<&'a super::declarations::Declarations>,
     prepared: OnceCell<BTreeMap<DeclarationId, Term>>,
 }
 
@@ -23,7 +23,7 @@ impl<'a> Domains<'a> {
         declarations: &'a super::declarations::Declarations,
     ) -> Self {
         Self {
-            borrowed: Some(&declarations.parameter_domains),
+            borrowed: Some(declarations),
             ..Self::new(package)
         }
     }
@@ -34,8 +34,8 @@ impl<'a> Domains<'a> {
         fuel: &mut usize,
     ) -> Result<Option<&Term>, StorageError> {
         *fuel = fuel.checked_sub(1).ok_or(StorageError::Budget)?;
-        if let Some(domains) = self.borrowed {
-            return Ok(domains.get(declaration));
+        if let Some(declarations) = self.borrowed {
+            return Ok(declarations.parameter_domains.get(declaration));
         }
         if self.prepared.get().is_none() {
             let domains = self.package.declaration_parameter_domains_checked(fuel)?;

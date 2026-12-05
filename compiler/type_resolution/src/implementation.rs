@@ -847,6 +847,12 @@ impl Index {
         if !newtypes.is_sorted_by_key(|d| d.declaration) {
             newtypes.sort_by_key(|d| d.declaration);
         }
+        if nir::SharedVec::ptr_eq(&self.nominal_layouts.structs, &structs)
+            && nir::SharedVec::ptr_eq(&self.nominal_layouts.enums, &enums)
+            && nir::SharedVec::ptr_eq(&self.nominal_layouts.newtypes, &newtypes)
+        {
+            return;
+        }
         if self.nominal_layouts.structs == structs
             && self.nominal_layouts.enums == enums
             && self.nominal_layouts.newtypes == newtypes
@@ -862,6 +868,51 @@ impl Index {
             newtypes,
             ..Default::default()
         };
+        self.revision += 1;
+    }
+
+    /// Incrementally insert or update one struct layout in canonical sorted order.
+    pub fn insert_nominal_struct(&mut self, def: nir::program::Struct) {
+        let structs = &mut self.nominal_layouts.structs;
+        match structs.binary_search_by_key(&def.declaration, |d| d.declaration) {
+            Ok(pos) => {
+                if structs[pos] == def {
+                    return;
+                }
+                structs[pos] = def;
+            }
+            Err(pos) => structs.insert(pos, def),
+        }
+        self.revision += 1;
+    }
+
+    /// Incrementally insert or update one enum layout in canonical sorted order.
+    pub fn insert_nominal_enum(&mut self, def: nir::program::Enum) {
+        let enums = &mut self.nominal_layouts.enums;
+        match enums.binary_search_by_key(&def.declaration, |d| d.declaration) {
+            Ok(pos) => {
+                if enums[pos] == def {
+                    return;
+                }
+                enums[pos] = def;
+            }
+            Err(pos) => enums.insert(pos, def),
+        }
+        self.revision += 1;
+    }
+
+    /// Incrementally insert or update one newtype layout in canonical sorted order.
+    pub fn insert_nominal_newtype(&mut self, def: nir::newtypes::Newtype) {
+        let newtypes = &mut self.nominal_layouts.newtypes;
+        match newtypes.binary_search_by_key(&def.declaration, |d| d.declaration) {
+            Ok(pos) => {
+                if newtypes[pos] == def {
+                    return;
+                }
+                newtypes[pos] = def;
+            }
+            Err(pos) => newtypes.insert(pos, def),
+        }
         self.revision += 1;
     }
 

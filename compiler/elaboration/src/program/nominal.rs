@@ -793,7 +793,8 @@ impl Checker<'_, '_> {
                         self.context
                             .admit_enum_variants(enum_decl_id, binders, variant_names);
                     }
-                    self.enums.insert(enum_decl_id, enum_def);
+                    self.enums.insert(enum_decl_id, enum_def.clone());
+                    self.implementation_index.insert_nominal_enum(enum_def);
                     self.enum_sources
                         .insert(id, leaves.into_iter().map(|(variant, _)| variant).collect());
                     self.reflection_spans.enums.insert(
@@ -857,7 +858,8 @@ impl Checker<'_, '_> {
                             struct_def.fields.clone(),
                         );
                     }
-                    self.structs.insert(decl_id, struct_def);
+                    self.structs.insert(decl_id, struct_def.clone());
+                    self.implementation_index.insert_nominal_struct(struct_def);
                 }
                 _ => return Err(error(span, "declaration is not a struct or enum")),
             }
@@ -869,13 +871,6 @@ impl Checker<'_, '_> {
         self.alias_substitution = saved_substitution;
         self.alias_value_bindings = saved_bindings;
         self.active_nominals.remove(&owner);
-        if result.is_ok() {
-            self.implementation_index.sync_nominal_layouts(
-                self.structs.values(),
-                self.enums.values(),
-                self.newtypes.values(),
-            );
-        }
         result
     }
 }

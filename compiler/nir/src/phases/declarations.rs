@@ -4,11 +4,75 @@ use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(super) struct ParameterDomains {
+    trait_impl_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    nominal_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    function_domains: BTreeMap<crate::DeclarationId, Term>,
+    merged: std::sync::OnceLock<Arc<BTreeMap<crate::DeclarationId, Term>>>,
+}
+
+impl ParameterDomains {
+    #[inline]
+    pub(super) fn get(&self, id: &crate::DeclarationId) -> Option<&Term> {
+        self.function_domains
+            .get(id)
+            .or_else(|| self.nominal_domains.get(id))
+            .or_else(|| self.trait_impl_domains.get(id))
+    }
+
+    pub(super) fn merged(&self) -> &Arc<BTreeMap<crate::DeclarationId, Term>> {
+        self.merged.get_or_init(|| {
+            if self.nominal_domains.is_empty() && self.function_domains.is_empty() {
+                return Arc::clone(&self.trait_impl_domains);
+            }
+            let mut merged = (*self.trait_impl_domains).clone();
+            for (id, domain) in self.nominal_domains.iter() {
+                merged.insert(*id, domain.clone());
+            }
+            for (id, domain) in &self.function_domains {
+                merged.insert(*id, domain.clone());
+            }
+            Arc::new(merged)
+        })
+    }
+}
+
 pub(super) struct Declarations {
     pub(super) aliases: Arc<BTreeMap<crate::DeclarationId, crate::type_aliases::AdmittedContract>>,
-    pub(super) parameter_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    pub(super) parameter_domains: Arc<ParameterDomains>,
     pub(super) trait_index: Arc<trait_index::Index>,
     pub(super) callables: Arc<crate::callable_source::Positions>,
+}
+
+struct TraitImplBaseKey {
+    traits: crate::SharedVecKey<crate::program::Trait>,
+    implementations: crate::SharedVecKey<crate::program::Implementation>,
+}
+
+impl TraitImplBaseKey {
+    fn from_package(package: &Package) -> Self {
+        Self {
+            traits: package.traits.weak_key(),
+            implementations: package.implementations.weak_key(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.traits.is_alive() && self.implementations.is_alive()
+    }
+
+    fn matches(&self, package: &Package) -> bool {
+        self.traits.matches(&package.traits)
+            && self.implementations.matches(&package.implementations)
+    }
+}
+
+struct TraitImplBase {
+    trait_impl_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    trait_ids: Arc<BTreeSet<crate::DeclarationId>>,
+    trait_index: Arc<trait_index::Index>,
+    fuel_cost: usize,
 }
 
 struct BaseDeclarationsKey {
@@ -60,7 +124,8 @@ impl BaseDeclarationsKey {
 
 struct BaseDeclarations {
     aliases: Arc<BTreeMap<crate::DeclarationId, crate::type_aliases::AdmittedContract>>,
-    base_parameter_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    trait_impl_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
+    nominal_domains: Arc<BTreeMap<crate::DeclarationId, Term>>,
     trait_index: Arc<trait_index::Index>,
     fuel_cost: usize,
 }
@@ -68,6 +133,8 @@ struct BaseDeclarations {
 const MAX_CACHED_BASE_DECLARATIONS: usize = 8;
 
 thread_local! {
+    static TRAIT_IMPL_BASE_CACHE: RefCell<Vec<(TraitImplBaseKey, Arc<TraitImplBase>)>> =
+        const { RefCell::new(Vec::new()) };
     static BASE_DECLARATIONS_CACHE: RefCell<Vec<(BaseDeclarationsKey, Arc<BaseDeclarations>)>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -102,6 +169,31 @@ fn map_nf_error(package: &Package, error: crate::normal_forms::ValidationError) 
     }
 }
 
+fn lookup_cached_trait_impl_base(package: &Package) -> Option<Arc<TraitImplBase>> {
+    TRAIT_IMPL_BASE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|(key, _)| key.is_alive());
+        let pos = entries.iter().position(|(key, _)| key.matches(package))?;
+        let found = Arc::clone(&entries[pos].1);
+        if pos > 0 {
+            let entry = entries.remove(pos);
+            entries.insert(0, entry);
+        }
+        Some(found)
+    })
+}
+
+fn store_cached_trait_impl_base(package: &Package, base: Arc<TraitImplBase>) {
+    TRAIT_IMPL_BASE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        entries.retain(|(key, _)| key.is_alive() && !key.matches(package));
+        if entries.len() >= MAX_CACHED_BASE_DECLARATIONS {
+            entries.pop();
+        }
+        entries.insert(0, (TraitImplBaseKey::from_package(package), base));
+    });
+}
+
 fn lookup_cached_base(package: &Package) -> Option<Arc<BaseDeclarations>> {
     BASE_DECLARATIONS_CACHE.with(|cache| {
         let mut entries = cache.borrow_mut();
@@ -133,8 +225,9 @@ impl Declarations {
             && *declaration_fuel >= cached.fuel_cost
         {
             *declaration_fuel -= cached.fuel_cost;
-            let parameter_domains = Package::extend_parameter_domains_with_functions(
-                &cached.base_parameter_domains,
+            let function_domains = Package::collect_function_parameter_domains_overlay(
+                &cached.trait_impl_domains,
+                &cached.nominal_domains,
                 &package.function_parameters,
                 declaration_fuel,
             )
@@ -144,7 +237,12 @@ impl Declarations {
             let callables = crate::callable_source::Positions::build(package, declaration_fuel)?;
             return Ok(Self {
                 aliases: Arc::clone(&cached.aliases),
-                parameter_domains,
+                parameter_domains: Arc::new(ParameterDomains {
+                    trait_impl_domains: Arc::clone(&cached.trait_impl_domains),
+                    nominal_domains: Arc::clone(&cached.nominal_domains),
+                    function_domains,
+                    merged: std::sync::OnceLock::new(),
+                }),
                 trait_index: Arc::clone(&cached.trait_index),
                 callables,
             });
@@ -163,9 +261,46 @@ impl Declarations {
                     "phase declaration directory budget exhausted",
                 )
             })?;
-        let base_parameter_domains = Arc::new(
+        let (trait_impl_domains, trait_ids, trait_index) =
+            if let Some(cached) = lookup_cached_trait_impl_base(package)
+                && *declaration_fuel >= cached.fuel_cost
+            {
+                *declaration_fuel -= cached.fuel_cost;
+                (
+                    Arc::clone(&cached.trait_impl_domains),
+                    Arc::clone(&cached.trait_ids),
+                    Arc::clone(&cached.trait_index),
+                )
+            } else {
+                let fuel_before_ti = *declaration_fuel;
+                let (domains, ids) = package
+                    .declaration_parameter_domains_traits_impls_checked(declaration_fuel)
+                    .map_err(|error| map_domain_error(package, error))?;
+                let trait_index =
+                    Arc::new(trait_index::Index::new(package, declaration_fuel).map_err(
+                        |error| Error::member(error.source().unwrap_or(package_fallback), error),
+                    )?);
+                let ti_fuel_cost = fuel_before_ti - *declaration_fuel;
+                let domains = Arc::new(domains);
+                let ids = Arc::new(ids);
+                store_cached_trait_impl_base(
+                    package,
+                    Arc::new(TraitImplBase {
+                        trait_impl_domains: Arc::clone(&domains),
+                        trait_ids: Arc::clone(&ids),
+                        trait_index: Arc::clone(&trait_index),
+                        fuel_cost: ti_fuel_cost,
+                    }),
+                );
+                (domains, ids, trait_index)
+            };
+        let nominal_domains = Arc::new(
             package
-                .declaration_parameter_domains_base_checked(declaration_fuel)
+                .collect_nominal_parameter_domains_overlay(
+                    &trait_impl_domains,
+                    &trait_ids,
+                    declaration_fuel,
+                )
                 .map_err(|error| map_domain_error(package, error))?,
         );
         let aliases = Arc::new(
@@ -189,11 +324,6 @@ impl Declarations {
                     message,
                 })?;
         }
-        let trait_index = Arc::new(
-            trait_index::Index::new(package, declaration_fuel).map_err(|error| {
-                Error::member(error.source().unwrap_or(package_fallback), error)
-            })?,
-        );
         crate::normal_forms::validate_declarations_in(package, declaration_fuel)
             .map_err(|error| map_nf_error(package, error))?;
         let base_fuel_cost = fuel_before_base - *declaration_fuel;
@@ -201,13 +331,15 @@ impl Declarations {
             package,
             Arc::new(BaseDeclarations {
                 aliases: Arc::clone(&aliases),
-                base_parameter_domains: Arc::clone(&base_parameter_domains),
+                trait_impl_domains: Arc::clone(&trait_impl_domains),
+                nominal_domains: Arc::clone(&nominal_domains),
                 trait_index: Arc::clone(&trait_index),
                 fuel_cost: base_fuel_cost,
             }),
         );
-        let parameter_domains = Package::extend_parameter_domains_with_functions(
-            &base_parameter_domains,
+        let function_domains = Package::collect_function_parameter_domains_overlay(
+            &trait_impl_domains,
+            &nominal_domains,
             &package.function_parameters,
             declaration_fuel,
         )
@@ -217,7 +349,12 @@ impl Declarations {
         let callables = crate::callable_source::Positions::build(package, declaration_fuel)?;
         Ok(Self {
             aliases,
-            parameter_domains,
+            parameter_domains: Arc::new(ParameterDomains {
+                trait_impl_domains,
+                nominal_domains,
+                function_domains,
+                merged: std::sync::OnceLock::new(),
+            }),
             trait_index,
             callables,
         })
