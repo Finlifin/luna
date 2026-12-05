@@ -24,7 +24,7 @@ pub struct CachedUpstreamFunction {
 }
 
 /// Pre-checked open definition state and its deterministic side outputs.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct CachedOpenDefinition {
     initial_owner: OwnerId,
     initial_requires_open: bool,
@@ -35,7 +35,7 @@ pub(super) struct CachedOpenDefinition {
     initial_capabilities: Vec<n::TraitRequirement>,
     initial_result_guarantees: Option<(DeclarationId, Vec<n::TypePredicate>)>,
     initial_defaults: Vec<(usize, n::Expr)>,
-    checked_definition: open_functions::Definition,
+    checked_outcome: open_functions::CheckedOpenOutcome,
     ordinary_behavior_function: Option<n::Function>,
     match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
     safety_level: Option<n::SafetyLevel>,
@@ -667,12 +667,13 @@ impl UpstreamBodyRecorder {
         }
         let added_expansion_sources =
             checker.expansion_sources[pending.before_expansion_len..].to_vec();
-        let Some(checked_definition) = checker.open_functions.get(&pending.owner).cloned() else {
+        let Some(checked_outcome) = checker
+            .open_functions
+            .get(&pending.owner)
+            .and_then(open_functions::Definition::checked_outcome)
+        else {
             return;
         };
-        if !checked_definition.is_checked() {
-            return;
-        }
         self.bodies.open_definitions.insert(
             pending.decl_id,
             CachedOpenDefinition {
@@ -685,7 +686,7 @@ impl UpstreamBodyRecorder {
                 initial_capabilities: pending.initial_capabilities,
                 initial_result_guarantees: pending.initial_result_guarantees,
                 initial_defaults: pending.initial_defaults,
-                checked_definition,
+                checked_outcome,
                 ordinary_behavior_function,
                 match_plans: collect_body_match_plans(checker, pending.decl_id),
                 safety_level: checker
@@ -856,7 +857,9 @@ pub(super) fn try_reuse_open_definition(
     }
     checker
         .open_functions
-        .insert(owner, cached.checked_definition.clone());
+        .get_mut(&owner)
+        .expect("verified open function definition")
+        .apply_checked_outcome(&cached.checked_outcome);
     if let Some(behavior) = &cached.ordinary_behavior_function {
         checker.ordinary_behavior_functions.push(behavior.clone());
     }
@@ -968,7 +971,7 @@ pub(super) fn try_reuse_function(
 }
 
 const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
-const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 1;
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 2;
 
 fn encode_cached_function_entry(
     enc: &mut nir::codec::Encoder,
@@ -1052,13 +1055,218 @@ fn decode_cached_function_entry(
     ))
 }
 
+fn encode_cached_open_definition_entry(
+    enc: &mut nir::codec::Encoder,
+    decl_id: DeclarationId,
+    cached: &CachedOpenDefinition,
+) -> nir::codec::CodecResult {
+    enc.write_declaration_id(decl_id);
+    enc.write_var_u32(cached.initial_owner.def_id.raw());
+    let flags = u8::from(cached.initial_requires_open)
+        | (u8::from(cached.checked_outcome.requires_open_instance) << 1);
+    enc.write_u8(flags);
+    enc.write_slice(&cached.initial_input_domains, |enc, (sort, domain)| {
+        enc.write_sort(*sort);
+        enc.write_option(domain.as_ref(), |enc, term| enc.write_term(term))
+    })?;
+    enc.write_option(cached.initial_declared_signature.as_ref(), |enc, term| {
+        enc.write_term(term)
+    })?;
+    enc.write_slice(&cached.initial_type_parameters, |enc, id| {
+        enc.write_declaration_id(*id);
+        Ok(())
+    })?;
+    enc.write_slice(&cached.initial_requirements, |enc, pred| {
+        enc.write_type_predicate(pred)
+    })?;
+    enc.write_slice(&cached.initial_capabilities, |enc, cap| {
+        enc.write_trait_requirement(cap)
+    })?;
+    enc.write_option(
+        cached.initial_result_guarantees.as_ref(),
+        |enc, (binder, guarantees)| {
+            enc.write_declaration_id(*binder);
+            enc.write_slice(guarantees, |enc, pred| enc.write_type_predicate(pred))
+        },
+    )?;
+    enc.write_slice(&cached.initial_defaults, |enc, (slot, expr)| {
+        enc.write_usize(*slot);
+        enc.write_expr(expr)
+    })?;
+    enc.write_usize(cached.checked_outcome.default_types.len());
+    for (&slot, ty) in &cached.checked_outcome.default_types {
+        enc.write_usize(slot);
+        enc.write_term(ty)?;
+    }
+    enc.write_usize(cached.checked_outcome.default_dependencies.len());
+    for (&slot, deps) in &cached.checked_outcome.default_dependencies {
+        enc.write_usize(slot);
+        enc.write_usize(deps.len());
+        for &dep in deps {
+            enc.write_usize(dep);
+        }
+    }
+    enc.write_usize(cached.checked_outcome.regions.tuple_loops.len());
+    for &id in &cached.checked_outcome.regions.tuple_loops {
+        enc.write_local_id(id);
+    }
+    enc.write_usize(
+        cached
+            .checked_outcome
+            .regions
+            .const_continuation_blocks
+            .len(),
+    );
+    for &id in &cached.checked_outcome.regions.const_continuation_blocks {
+        enc.write_local_id(id);
+    }
+    enc.write_option(cached.ordinary_behavior_function.as_ref(), |enc, func| {
+        enc.write_function(func)
+    })?;
+    enc.write_slice(&cached.match_plans, |enc, (key, plan)| {
+        enc.write_match_plan_key(*key);
+        enc.write_match_plan(plan)
+    })?;
+    enc.write_option(cached.safety_level.as_ref(), |enc, level| {
+        enc.write_safety_level(*level);
+        Ok(())
+    })?;
+    enc.write_option(cached.decreases.as_ref(), |enc, exprs| {
+        enc.write_slice(exprs, |enc, expr| enc.write_expr(expr))
+    })?;
+    enc.write_slice(&cached.predicate_roles, |enc, (range, role)| {
+        enc.write_source_range(*range);
+        enc.write_predicate_role(*role);
+        Ok(())
+    })?;
+    enc.write_usize(cached.expansion_sources_base);
+    enc.write_slice(&cached.added_expansion_sources, |enc, source| {
+        enc.write_expansion_source(source);
+        Ok(())
+    })?;
+    enc.write_var_u32(cached.temp_binding_base);
+    enc.write_var_u32(cached.temp_binding_delta);
+    Ok(())
+}
+
+fn decode_cached_open_definition_entry(
+    dec: &mut nir::codec::Decoder<'_>,
+) -> nir::codec::CodecResult<(DeclarationId, CachedOpenDefinition)> {
+    let decl_id = dec.read_declaration_id()?;
+    let initial_owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+    let flags = dec.read_u8()?;
+    if (flags & !0x03) != 0 {
+        return Err(nir::codec::CodecError::InvalidValue(
+            "CachedOpenDefinition flags",
+        ));
+    }
+    let initial_requires_open = (flags & 0x01) != 0;
+    let requires_open_instance = (flags & 0x02) != 0;
+    let initial_input_domains = dec.read_vec(2, |dec| {
+        let sort = dec.read_sort()?;
+        let domain = dec.read_option(|dec| dec.read_term())?;
+        Ok((sort, domain))
+    })?;
+    let initial_declared_signature = dec.read_option(|dec| dec.read_term())?;
+    let initial_type_parameters = dec.read_vec(2, |dec| dec.read_declaration_id())?;
+    let initial_requirements = dec.read_vec(1, |dec| dec.read_type_predicate())?;
+    let initial_capabilities = dec.read_vec(2, |dec| dec.read_trait_requirement())?;
+    let initial_result_guarantees = dec.read_option(|dec| {
+        let binder = dec.read_declaration_id()?;
+        let guarantees = dec.read_vec(1, |dec| dec.read_type_predicate())?;
+        Ok((binder, guarantees))
+    })?;
+    let initial_defaults = dec.read_vec(2, |dec| {
+        let slot = dec.read_usize()?;
+        let expr = dec.read_expr()?;
+        Ok((slot, expr))
+    })?;
+    let default_types_len = dec.read_bounded_len(2)?;
+    let mut default_types = BTreeMap::new();
+    for _ in 0..default_types_len {
+        let slot = dec.read_usize()?;
+        let ty = dec.read_term()?;
+        default_types.insert(slot, ty);
+    }
+    let default_deps_len = dec.read_bounded_len(2)?;
+    let mut default_dependencies = BTreeMap::new();
+    for _ in 0..default_deps_len {
+        let slot = dec.read_usize()?;
+        let deps_len = dec.read_bounded_len(1)?;
+        let mut deps = BTreeSet::new();
+        for _ in 0..deps_len {
+            deps.insert(dec.read_usize()?);
+        }
+        default_dependencies.insert(slot, deps);
+    }
+    let tuple_loops_len = dec.read_bounded_len(2)?;
+    let mut tuple_loops = BTreeSet::new();
+    for _ in 0..tuple_loops_len {
+        tuple_loops.insert(dec.read_local_id()?);
+    }
+    let const_blocks_len = dec.read_bounded_len(2)?;
+    let mut const_continuation_blocks = BTreeSet::new();
+    for _ in 0..const_blocks_len {
+        const_continuation_blocks.insert(dec.read_local_id()?);
+    }
+    let ordinary_behavior_function = dec.read_option(|dec| dec.read_function())?;
+    let match_plans = dec.read_vec(2, |dec| {
+        let key = dec.read_match_plan_key()?;
+        let plan = dec.read_match_plan()?;
+        Ok((key, plan))
+    })?;
+    let safety_level = dec.read_option(|dec| dec.read_safety_level())?;
+    let decreases = dec.read_option(|dec| dec.read_vec(1, |dec| dec.read_expr()))?;
+    let predicate_roles = dec.read_vec(3, |dec| {
+        let range = dec.read_source_range()?;
+        let role = dec.read_predicate_role()?;
+        Ok((range, role))
+    })?;
+    let expansion_sources_base = dec.read_usize()?;
+    let added_expansion_sources = dec.read_vec(4, |dec| dec.read_expansion_source())?;
+    let temp_binding_base = dec.read_var_u32()?;
+    let temp_binding_delta = dec.read_var_u32()?;
+    Ok((
+        decl_id,
+        CachedOpenDefinition {
+            initial_owner,
+            initial_requires_open,
+            initial_input_domains,
+            initial_declared_signature,
+            initial_type_parameters,
+            initial_requirements,
+            initial_capabilities,
+            initial_result_guarantees,
+            initial_defaults,
+            checked_outcome: open_functions::CheckedOpenOutcome {
+                default_types,
+                default_dependencies,
+                regions: open_functions::CheckedRegions {
+                    tuple_loops,
+                    const_continuation_blocks,
+                },
+                requires_open_instance,
+            },
+            ordinary_behavior_function,
+            match_plans,
+            safety_level,
+            decreases,
+            predicate_roles,
+            expansion_sources_base,
+            added_expansion_sources,
+            temp_binding_base,
+            temp_binding_delta,
+        },
+    ))
+}
+
 /// Serialize [`CachedUpstreamBodies`] into a deterministic binary payload for
 /// cross-process `.flpkg` persistence (`ArtifactKind::ElaboratedBase`).
 ///
-/// Individual functions containing session-local handles (`Term::Value`,
-/// `DescriptionLiteral::Refined` / `Application`) are skipped cleanly so the
-/// remaining upstream functions can still be persisted and reused on disk.
-/// Session-local open-definition handles are omitted and re-checked on demand.
+/// Individual functions or open definitions containing session-local handles
+/// (`Term::Value`, `DescriptionLiteral::Refined` / `Application`) are skipped
+/// cleanly so the remaining upstream items can still be persisted and reused on
+/// disk.
 pub fn encode_cached_upstream_bodies(
     bodies: &CachedUpstreamBodies,
 ) -> nir::codec::CodecResult<Vec<u8>> {
@@ -1077,12 +1285,28 @@ pub fn encode_cached_upstream_bodies(
         }
     }
 
-    let mut enc = nir::codec::Encoder::with_capacity(entries_buf.len() + 64);
+    let mut open_buf = Vec::new();
+    let mut encoded_open = 0usize;
+    for (&decl_id, cached) in &bodies.open_definitions {
+        entry_enc.clear();
+        match encode_cached_open_definition_entry(&mut entry_enc, decl_id, cached) {
+            Ok(()) => {
+                open_buf.extend_from_slice(entry_enc.as_slice());
+                encoded_open += 1;
+            }
+            Err(nir::codec::CodecError::Unserializable(_)) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut enc = nir::codec::Encoder::with_capacity(entries_buf.len() + open_buf.len() + 64);
     enc.write_raw_bytes(&CACHED_UPSTREAM_BODIES_MAGIC);
     enc.write_u32(CACHED_UPSTREAM_BODIES_CODEC_VERSION);
     enc.write_u32(nir::codec::NIR_CODEC_VERSION);
     enc.write_usize(encoded_functions);
     enc.write_raw_bytes(&entries_buf);
+    enc.write_usize(encoded_open);
+    enc.write_raw_bytes(&open_buf);
 
     enc.write_usize(bodies.item_hashes.len());
     for (&decl_id, hash) in &bodies.item_hashes {
@@ -1134,6 +1358,13 @@ pub fn decode_cached_upstream_bodies(
         functions.insert(decl_id, cached);
     }
 
+    let open_count = dec.read_bounded_len(16)?;
+    let mut open_definitions = BTreeMap::new();
+    for _ in 0..open_count {
+        let (decl_id, cached) = decode_cached_open_definition_entry(&mut dec)?;
+        open_definitions.insert(decl_id, cached);
+    }
+
     let hash_count = dec.read_bounded_len(74)?;
     let mut item_hashes = BTreeMap::new();
     for _ in 0..hash_count {
@@ -1171,7 +1402,7 @@ pub fn decode_cached_upstream_bodies(
     dec.finish()?;
     Ok(CachedUpstreamBodies {
         functions,
-        open_definitions: BTreeMap::new(),
+        open_definitions,
         item_hashes,
         tracked_build_keys,
     })
@@ -1274,6 +1505,57 @@ mod codec_tests {
                 temp_binding_delta: 0,
             },
         );
+        let open_good_id = DeclarationId {
+            package: 100,
+            local: 3,
+        };
+        let open_bad_id = DeclarationId {
+            package: 100,
+            local: 4,
+        };
+        let mut default_types = BTreeMap::new();
+        default_types.insert(0, Term::Primitive(P::U32));
+        let mut default_dependencies = BTreeMap::new();
+        default_dependencies.insert(1, BTreeSet::from([0]));
+        let good_open = CachedOpenDefinition {
+            initial_owner: OwnerId::new(hir::LocalDefId::new(7)),
+            initial_requires_open: true,
+            initial_input_domains: vec![(Sort::Runtime, Some(Term::Primitive(P::U32)))],
+            initial_declared_signature: Some(Term::Function {
+                parameters: vec![],
+                result: Box::new(Term::Primitive(P::U32)),
+            }),
+            initial_type_parameters: vec![good_id],
+            initial_requirements: vec![],
+            initial_capabilities: vec![],
+            initial_result_guarantees: None,
+            initial_defaults: vec![],
+            checked_outcome: open_functions::CheckedOpenOutcome {
+                default_types,
+                default_dependencies,
+                regions: open_functions::CheckedRegions {
+                    tuple_loops: BTreeSet::from([n::LocalId { owner: 7, index: 2 }]),
+                    const_continuation_blocks: BTreeSet::from([n::LocalId { owner: 7, index: 5 }]),
+                },
+                requires_open_instance: false,
+            },
+            ordinary_behavior_function: None,
+            match_plans: vec![],
+            safety_level: Some(n::SafetyLevel::Verified),
+            decreases: None,
+            predicate_roles: vec![(range, n::PredicateRole::Assert)],
+            expansion_sources_base: 1,
+            added_expansion_sources: vec![],
+            temp_binding_base: 4,
+            temp_binding_delta: 3,
+        };
+        let mut bad_open = good_open.clone();
+        bad_open
+            .checked_outcome
+            .default_types
+            .insert(0, Term::Value { store: 2, index: 9 });
+        bodies.open_definitions.insert(open_good_id, good_open);
+        bodies.open_definitions.insert(open_bad_id, bad_open);
         bodies.item_hashes.insert(
             good_id,
             hir::HirItemHash {
@@ -1294,6 +1576,12 @@ mod codec_tests {
             bodies.functions.get(&good_id)
         );
         assert!(!decoded.functions.contains_key(&bad_id));
+        assert_eq!(decoded.open_definitions.len(), 1);
+        assert_eq!(
+            decoded.open_definitions.get(&open_good_id),
+            bodies.open_definitions.get(&open_good_id)
+        );
+        assert!(!decoded.open_definitions.contains_key(&open_bad_id));
         assert_eq!(decoded.item_hashes, bodies.item_hashes);
         assert_eq!(decoded.tracked_build_keys, bodies.tracked_build_keys);
     }

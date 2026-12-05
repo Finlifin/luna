@@ -252,20 +252,25 @@ impl CompletedInvocation {
                 self.span,
             )?;
         }
-        publication::Receiver {
-            context: &mut checker.context,
-            declared_nominals: &mut checker.declared_theory,
-            structs: &mut checker.structs,
-            enums: &mut checker.enums,
-            newtypes: &mut checker.newtypes,
-            implementation_index: &mut checker.implementation_index,
+        if !self.definitions.structs.is_empty()
+            || !self.definitions.enums.is_empty()
+            || !self.definitions.newtypes.is_empty()
+        {
+            publication::Receiver {
+                context: &mut checker.context,
+                declared_nominals: &mut checker.declared_theory,
+                structs: &mut checker.structs,
+                enums: &mut checker.enums,
+                newtypes: &mut checker.newtypes,
+                implementation_index: &mut checker.implementation_index,
+            }
+            .register(&self.definitions, &mut checker.required_steps, self.span)?;
+            checker.inherent_index.sync_nominal_layouts(
+                checker.structs.values(),
+                checker.enums.values(),
+                checker.newtypes.values(),
+            );
         }
-        .register(&self.definitions, &mut checker.required_steps, self.span)?;
-        checker.inherent_index.sync_nominal_layouts(
-            checker.structs.values(),
-            checker.enums.values(),
-            checker.newtypes.values(),
-        );
         if !self.local_defs.is_empty() {
             for function in self.local_defs.functions {
                 if checker

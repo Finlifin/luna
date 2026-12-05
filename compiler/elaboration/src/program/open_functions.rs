@@ -172,10 +172,20 @@ struct OpenCondition {
 }
 
 /// Source regions whose ordinary checks are complete before specialization.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct CheckedRegions {
-    tuple_loops: BTreeSet<n::LocalId>,
-    const_continuation_blocks: BTreeSet<n::LocalId>,
+    pub(super) tuple_loops: BTreeSet<n::LocalId>,
+    pub(super) const_continuation_blocks: BTreeSet<n::LocalId>,
+}
+
+/// Serializable outputs produced by checking an open definition's source body.
+/// `parameters` and `result` are never mutated by `check_definition_source`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CheckedOpenOutcome {
+    pub(super) default_types: BTreeMap<usize, Term>,
+    pub(super) default_dependencies: BTreeMap<usize, BTreeSet<usize>>,
+    pub(super) regions: CheckedRegions,
+    pub(super) requires_open_instance: bool,
 }
 
 #[derive(Clone)]
@@ -208,6 +218,23 @@ impl Definition {
 
     pub(super) fn is_checked(&self) -> bool {
         self.checked
+    }
+
+    pub(super) fn checked_outcome(&self) -> Option<CheckedOpenOutcome> {
+        self.checked.then(|| CheckedOpenOutcome {
+            default_types: self.default_types.clone(),
+            default_dependencies: self.default_dependencies.clone(),
+            regions: self.regions.clone(),
+            requires_open_instance: self.requires_open_instance,
+        })
+    }
+
+    pub(super) fn apply_checked_outcome(&mut self, outcome: &CheckedOpenOutcome) {
+        self.default_types = outcome.default_types.clone();
+        self.default_dependencies = outcome.default_dependencies.clone();
+        self.regions = outcome.regions.clone();
+        self.checked = true;
+        self.requires_open_instance = outcome.requires_open_instance;
     }
 
     pub(super) fn checked_empty_iteration(&self, site: hir::HirId) -> bool {
