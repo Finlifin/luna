@@ -8,6 +8,7 @@ pub(super) struct Snapshot {
     source: DeclarationSnapshot,
     code: CodeSession,
     from_published_scope: bool,
+    source_package_ptr: usize,
     seed_declarations: std::collections::BTreeSet<nir::DeclarationId>,
     seed_runtime_ids: std::collections::BTreeSet<nir::RuntimeId>,
     seed_primitives: std::collections::BTreeSet<nir::Primitive>,
@@ -19,12 +20,14 @@ impl Snapshot {
         source: DeclarationSource<'_>,
         fuel: &mut usize,
     ) -> Result<Self, nir::copy_budget::CopyBudgetExhausted> {
+        let source_package_ptr = source.package() as *const n::Package as usize;
         let source = source.retain_for_invocation(fuel)?;
         let code = CodeSession::new(source.package().clone());
         Ok(Self {
             source,
             code,
             from_published_scope: false,
+            source_package_ptr,
             seed_declarations: std::collections::BTreeSet::new(),
             seed_runtime_ids: std::collections::BTreeSet::new(),
             seed_primitives: std::collections::BTreeSet::new(),
@@ -32,6 +35,7 @@ impl Snapshot {
         })
     }
 
+    #[allow(dead_code)]
     fn for_scope<'s>(
         slot: &'s mut Option<Self>,
         scope: &type_resolution::dispatch::DeclarationScope<'_>,
@@ -56,11 +60,8 @@ impl Snapshot {
         expression: &n::Expr,
         fuel: &mut usize,
     ) -> Result<&'s mut Self, nir::copy_budget::CopyBudgetExhausted> {
-        if scope.published_snapshot().is_some()
-            || matches!(scope.declaration_source(), DeclarationSource::Snapshot(_))
-        {
-            return Self::for_scope(slot, scope, fuel);
-        }
+        let package = scope.declaration_source().package();
+        let source_package_ptr = package as *const n::Package as usize;
         let mut expr_decls = std::collections::BTreeSet::new();
         let mut expr_rts = std::collections::BTreeSet::new();
         let mut expr_prims = std::collections::BTreeSet::new();
@@ -72,37 +73,41 @@ impl Snapshot {
             &mut expr_prims,
             &mut expr_structural,
         );
-        let covered = slot.as_ref().is_some_and(|existing| {
-            !existing.from_published_scope
-                && expr_decls.is_subset(&existing.seed_declarations)
-                && expr_rts.is_subset(&existing.seed_runtime_ids)
-                && expr_prims.is_subset(&existing.seed_primitives)
-                && expr_structural.is_subset(&existing.seed_structural)
-        });
+        let same_source = slot
+            .as_ref()
+            .is_some_and(|existing| existing.source_package_ptr == source_package_ptr);
+        let covered = same_source
+            && slot.as_ref().is_some_and(|existing| {
+                !existing.from_published_scope
+                    && expr_decls.is_subset(&existing.seed_declarations)
+                    && expr_rts.is_subset(&existing.seed_runtime_ids)
+                    && expr_prims.is_subset(&existing.seed_primitives)
+                    && expr_structural.is_subset(&existing.seed_structural)
+            });
         if covered {
             return Ok(slot.as_mut().expect("source snapshot was captured"));
         }
         let mut merged_decls = slot
             .as_ref()
-            .filter(|existing| !existing.from_published_scope)
+            .filter(|existing| same_source && !existing.from_published_scope)
             .map(|existing| existing.seed_declarations.clone())
             .unwrap_or_default();
         merged_decls.extend(expr_decls);
         let mut merged_rts = slot
             .as_ref()
-            .filter(|existing| !existing.from_published_scope)
+            .filter(|existing| same_source && !existing.from_published_scope)
             .map(|existing| existing.seed_runtime_ids.clone())
             .unwrap_or_default();
         merged_rts.extend(expr_rts);
         let mut merged_prims = slot
             .as_ref()
-            .filter(|existing| !existing.from_published_scope)
+            .filter(|existing| same_source && !existing.from_published_scope)
             .map(|existing| existing.seed_primitives.clone())
             .unwrap_or_default();
         merged_prims.extend(expr_prims);
         let mut merged_structural = slot
             .as_ref()
-            .filter(|existing| !existing.from_published_scope)
+            .filter(|existing| same_source && !existing.from_published_scope)
             .map(|existing| existing.seed_structural)
             .unwrap_or_default();
         merged_structural.merge(expr_structural);
@@ -114,7 +119,6 @@ impl Snapshot {
         let mut shape_terms = merged_structural.representative_terms();
         shape_terms.extend(merged_prims.iter().copied().map(Term::Primitive));
         let shape_term_refs: Vec<_> = shape_terms.iter().collect();
-        let package = scope.declaration_source().package();
         let seeds = nir::reachable::Seeds {
             declarations: &decl_vec,
             runtime_ids: &rt_vec,
@@ -130,6 +134,7 @@ impl Snapshot {
             source,
             code,
             from_published_scope: false,
+            source_package_ptr,
             seed_declarations: merged_decls,
             seed_runtime_ids: merged_rts,
             seed_primitives: merged_prims,

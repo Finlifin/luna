@@ -279,10 +279,8 @@ fn scan<'a>(
                 // Analyze the selected residual, including its contracts. Its
                 // completed staging inputs remain in the cache key, but are
                 // no longer substitutions for the residual body's telescope.
-                let selected = declarations
-                    .package()
-                    .ok_or("missing rejection package")?
-                    .runtime_body_checked(id.declaration, &id.arguments);
+                let selected =
+                    declarations.runtime_body_checked_unmetered(id.declaration, &id.arguments);
                 let (function, body_arguments) = match selected {
                     Ok(selected) => selected,
                     Err("function type arguments have incorrect arity") => {

@@ -7706,12 +7706,16 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                         };
                         parameters.clone()
                     } else {
-                        package
-                            .runtime_body(keys[0].declaration, &keys[0].arguments)
-                            .ok_or("memory callee body is missing")?
-                            .0
-                            .parameters
-                            .clone()
+                        lookup_runtime_body(
+                            package,
+                            self.round.declarations,
+                            keys[0].declaration,
+                            &keys[0].arguments,
+                        )
+                        .ok_or("memory callee body is missing")?
+                        .0
+                        .parameters
+                        .clone()
                     };
                     recovered.as_slice()
                 } else {
@@ -10101,6 +10105,19 @@ struct Round<'cleanup, 'ctx, 'pkg> {
     active: Option<usize>,
 }
 
+fn lookup_runtime_body<'r, 'b>(
+    package: &'r Package,
+    declarations: Option<&crate::declarations::Metadata<'r>>,
+    declaration: DeclarationId,
+    arguments: &'b [Term],
+) -> Option<(&'r Function, &'b [Term])> {
+    if let Some(declarations) = declarations {
+        declarations.runtime_body_unmetered(declaration, arguments)
+    } else {
+        package.runtime_body(declaration, arguments)
+    }
+}
+
 impl Round<'_, '_, '_> {
     fn domains(
         &mut self,
@@ -10582,7 +10599,12 @@ fn selected_method_callee_with_context(
     // Use the same residual body as memory inference. Selecting the original
     // generic signature here reintroduces associated projections that the
     // concrete instance has already resolved.
-    let (body, body_arguments) = package.runtime_body_checked(method.body, &method.arguments)?;
+    let (body, body_arguments) = match declarations {
+        Some(declarations) => {
+            declarations.runtime_body_checked_unmetered(method.body, &method.arguments)?
+        }
+        None => package.runtime_body_checked(method.body, &method.arguments)?,
+    };
     bound_type(&body.signature, fuel)?;
     let domains = resolve_parameter_domains(
         Some(package),
@@ -11043,9 +11065,13 @@ fn infer_borrowed_context_with_full_context_inner<'cleanup, 'ctx, 'pkg>(
         effects::charge_inputs(&round.queue[index].effects, fuel)?;
         borrowed_code::charge(&round.queue[index].borrowed, fuel)?;
         let key = round.queue[index].clone();
-        let (function, body_arguments) = package
-            .runtime_body(key.instance.declaration, &key.instance.arguments)
-            .ok_or("memory summary function is missing")?;
+        let (function, body_arguments) = lookup_runtime_body(
+            package,
+            round.declarations,
+            key.instance.declaration,
+            &key.instance.arguments,
+        )
+        .ok_or("memory summary function is missing")?;
         let prepared = key
             .prepared
             .iter()
@@ -11251,12 +11277,14 @@ pub(crate) fn signature_may_have_effects(signature: &Term) -> bool {
     }
 }
 
-fn callee_may_have_effects(
-    package: &Package,
+fn callee_may_have_effects<'r>(
+    package: &'r Package,
+    declarations: Option<&crate::declarations::Metadata<'r>>,
     declaration: DeclarationId,
     arguments: &[Term],
 ) -> bool {
-    let Some((function, _)) = package.runtime_body(declaration, arguments) else {
+    let Some((function, _)) = lookup_runtime_body(package, declarations, declaration, arguments)
+    else {
         return true;
     };
     signature_may_have_effects(&function.signature)
@@ -11274,7 +11302,7 @@ fn derive_with_borrowed(
 ) -> Result<Summary, String> {
     let drop_effects = (round.complete_calls || round.active.is_some())
         && !round.effects.is_empty()
-        && !callee_may_have_effects(package, declaration, arguments);
+        && !callee_may_have_effects(package, round.declarations, declaration, arguments);
     if round.complete_calls {
         let effects = if drop_effects {
             &[][..]
@@ -11419,9 +11447,9 @@ fn derive_with_borrowed(
         }
         return Ok(summary.clone());
     }
-    let (function, body_arguments) = package
-        .runtime_body(declaration, arguments)
-        .ok_or("memory summary function is missing")?;
+    let (function, body_arguments) =
+        lookup_runtime_body(package, round.declarations, declaration, arguments)
+            .ok_or("memory summary function is missing")?;
     if function.phase != FunctionPhase::Runtime
         || function.type_parameters.len() != body_arguments.len()
     {
@@ -11559,9 +11587,9 @@ fn validate_code_premise(
         if !seen.insert(OrderedInstanceKey(key.clone())) {
             return Err("duplicate memory callable candidate".into());
         }
-        let (function, body_arguments) = package
-            .runtime_body(key.declaration, &key.arguments)
-            .ok_or("memory callable definition is missing")?;
+        let (function, body_arguments) =
+            lookup_runtime_body(package, round.declarations, key.declaration, &key.arguments)
+                .ok_or("memory callable definition is missing")?;
         if function.phase != FunctionPhase::Runtime
             || function.type_parameters.len() != body_arguments.len()
         {
@@ -13372,9 +13400,13 @@ fn infer_closure_pass(
                 return Err("duplicate closure memory callable candidate".into());
             }
             seen.push(key);
-            let (function, body_arguments) = package
-                .runtime_body(key.declaration, &key.arguments)
-                .ok_or("closure memory callable definition is missing")?;
+            let (function, body_arguments) = lookup_runtime_body(
+                package,
+                infer.round.declarations,
+                key.declaration,
+                &key.arguments,
+            )
+            .ok_or("closure memory callable definition is missing")?;
             if function.phase != FunctionPhase::Runtime
                 || function.type_parameters.len() != body_arguments.len()
             {

@@ -6172,7 +6172,13 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                         }
                     },
                 };
-                validate_callable_input(self.package, &definition, &mut self.fuel, depth)?;
+                validate_callable_input_with_declarations(
+                    self.package,
+                    Some(&self.declarations),
+                    &definition,
+                    &mut self.fuel,
+                    depth,
+                )?;
                 callable_source(&definition, &Flow::default(), &mut self.fuel)
             }
             PreparedCode::Closure {
@@ -6507,8 +6513,9 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 }
             }
         }
-        let (original, body_arguments) = package
-            .runtime_body(declaration, arguments)
+        let (original, body_arguments) = self
+            .declarations
+            .runtime_body_unmetered(declaration, arguments)
             .ok_or_else(|| error(source, "callable result function is missing"))?;
         if original.phase != FunctionPhase::Runtime
             || original.type_parameters.len() != body_arguments.len()
@@ -13806,9 +13813,9 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         callee: &Expr,
         source: SourceRange,
     ) -> Result<bool, Error> {
-        let Some(package) = self.package else {
+        if self.package.is_none() {
             return Ok(false);
-        };
+        }
         nir::visit::expression(callee, &mut self.fuel, |_, _| Ok(()))
             .map_err(|e| error(source, e))?;
         let mut pending = vec![callee.clone()];
@@ -13833,7 +13840,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             if !seen.insert((declaration, arguments.to_vec())) {
                 continue;
             }
-            let Some((function, arguments)) = package.runtime_body(declaration, arguments) else {
+            let Some((function, arguments)) = self
+                .declarations
+                .runtime_body_unmetered(declaration, arguments)
+            else {
                 return Ok(false);
             };
             let function = self
@@ -18306,8 +18316,11 @@ fn infer_callable_memory_with_borrowed_full_context<'b>(
     }
     let mut move_layouts =
         move_layouts.map_or_else(Default::default, MoveLayoutCacheStorage::Borrowed);
-    let (function, body_arguments) = package
-        .runtime_body(declaration, arguments)
+    let (function, body_arguments) = declarations
+        .map_or_else(
+            || package.runtime_body(declaration, arguments),
+            |declarations| declarations.runtime_body_unmetered(declaration, arguments),
+        )
         .ok_or("memory function is missing")?;
     super::memory::bound_type(&function.signature, fuel)?;
     for argument in arguments {
@@ -19496,6 +19509,16 @@ fn validate_callable_input(
     fuel: &mut usize,
     depth: usize,
 ) -> Result<(), Error> {
+    validate_callable_input_with_declarations(package, None, expr, fuel, depth)
+}
+
+fn validate_callable_input_with_declarations(
+    package: Option<&Package>,
+    declarations: Option<&crate::declarations::Metadata<'_>>,
+    expr: &Expr,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<(), Error> {
     if *fuel == 0 || depth >= 128 {
         return Err(error(
             expr.source,
@@ -19514,9 +19537,13 @@ fn validate_callable_input(
     if let Some((declaration, arguments)) = named {
         let package = package
             .ok_or_else(|| error(expr.source, "callable input refers to an unknown function"))?;
-        let (function, body_arguments) = package
-            .runtime_body_checked(declaration, arguments)
-            .map_err(|reason| error(expr.source, format!("callable input {reason}")))?;
+        let (function, body_arguments) = match declarations {
+            Some(declarations) => {
+                declarations.runtime_body_checked_unmetered(declaration, arguments)
+            }
+            None => package.runtime_body_checked(declaration, arguments),
+        }
+        .map_err(|reason| error(expr.source, format!("callable input {reason}")))?;
         if function.phase != FunctionPhase::Runtime {
             return Err(error(
                 expr.source,

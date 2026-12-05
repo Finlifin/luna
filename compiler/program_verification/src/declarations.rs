@@ -487,6 +487,65 @@ impl<'a> Metadata<'a> {
         Ok(None)
     }
 
+    pub(crate) fn runtime_instance_body_checked_unmetered(
+        &self,
+        declaration: DeclarationId,
+        arguments: &[Term],
+    ) -> Result<Option<&'a Function>, &'static str> {
+        let mut matches = self.runtime_instances().iter().filter(|instance| {
+            instance.declaration == declaration && instance.arguments == arguments
+        });
+        if let Some(instance) = matches.next() {
+            if matches.next().is_some()
+                || instance.function.declaration != declaration
+                || !instance.function.type_parameters.is_empty()
+                || instance.function.phase != FunctionPhase::Runtime
+                || !matches!(&instance.function.signature, Term::Function { parameters, .. }
+                    if parameters.len() == instance.function.parameters.len()
+                        && parameters.iter().all(|p| p.sort == Sort::Runtime))
+            {
+                return Err("runtime function instance is ambiguous or malformed");
+            }
+            return Ok(Some(&instance.function));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn runtime_body_checked_unmetered<'b>(
+        &self,
+        declaration: DeclarationId,
+        arguments: &'b [Term],
+    ) -> Result<(&'a Function, &'b [Term]), &'static str> {
+        if let Some(instance) =
+            self.runtime_instance_body_checked_unmetered(declaration, arguments)?
+        {
+            return Ok((instance, &[]));
+        }
+        let package = self.package.ok_or("unknown function")?;
+        let mut declarations = package
+            .functions
+            .iter()
+            .chain(&package.quote_templates)
+            .filter(|function| function.declaration == declaration);
+        let function = declarations.next().ok_or("unknown function")?;
+        if declarations.next().is_some() {
+            return Err("function declaration is ambiguous");
+        }
+        if function.type_parameters.len() != arguments.len() {
+            return Err("function type arguments have incorrect arity");
+        }
+        Ok((function, arguments))
+    }
+
+    pub(crate) fn runtime_body_unmetered<'b>(
+        &self,
+        declaration: DeclarationId,
+        arguments: &'b [Term],
+    ) -> Option<(&'a Function, &'b [Term])> {
+        self.runtime_body_checked_unmetered(declaration, arguments)
+            .ok()
+    }
+
     pub(crate) fn runtime_body_checked<'b>(
         &self,
         declaration: DeclarationId,

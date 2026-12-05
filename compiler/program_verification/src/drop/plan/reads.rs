@@ -350,8 +350,12 @@ impl CleanupSession<'_, '_> {
             if self.require_runtime_instances {
                 let mut missing_instance = false;
                 for reader in &readers {
-                    if package
-                        .runtime_instance_body_checked(reader.method.body, &reader.method.arguments)
+                    if self
+                        .declarations
+                        .runtime_instance_body_checked_unmetered(
+                            reader.method.body,
+                            &reader.method.arguments,
+                        )
                         .map_err(str::to_owned)?
                         .is_none()
                     {

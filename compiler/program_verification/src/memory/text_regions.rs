@@ -2096,7 +2096,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
     fn analyze(&mut self, key: &SummaryKey) -> Result<Summary, String> {
         let declaration = key.instance.declaration;
         let arguments = key.instance.arguments.as_ref();
-        let (body, arguments) = self.package.runtime_body_checked(declaration, arguments)?;
+        let (body, arguments) = self
+            .declarations
+            .runtime_body_checked_unmetered(declaration, arguments)?;
         if body.phase != FunctionPhase::Runtime || body.type_parameters.len() != arguments.len() {
             return Err("text region inference requires a concrete runtime body".into());
         }
@@ -2544,8 +2546,8 @@ impl Query<'_, '_, '_, '_, '_, '_> {
 
     fn analyze_storage(&mut self, key: &StorageKey) -> Result<StorageSummary, String> {
         let (body, arguments) = self
-            .package
-            .runtime_body_checked(key.declaration, &key.arguments)?;
+            .declarations
+            .runtime_body_checked_unmetered(key.declaration, &key.arguments)?;
         if body.phase != FunctionPhase::Runtime || body.type_parameters.len() != arguments.len() {
             return Err("text descriptor call requires a concrete runtime body".into());
         }
@@ -2749,16 +2751,16 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 .saturating_add(parameter_bindings.len()),
         )?;
         let ordinary_count = self
-            .package
-            .runtime_body_checked(first.declaration, &first.arguments)?
+            .declarations
+            .runtime_body_checked_unmetered(first.declaration, &first.arguments)?
             .0
             .parameters
             .len();
         for candidate in candidates {
             charge(self.fuel, 1)?;
             let (body, _) = self
-                .package
-                .runtime_body_checked(candidate.declaration, &candidate.arguments)?;
+                .declarations
+                .runtime_body_checked_unmetered(candidate.declaration, &candidate.arguments)?;
             validate_argument_plan(arguments, parameter_bindings, body.parameters.len())?;
             if body.parameters.len() != ordinary_count
                 || body.env_parameters.len() != env_arguments.len()

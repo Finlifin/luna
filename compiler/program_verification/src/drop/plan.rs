@@ -837,14 +837,18 @@ impl Planner<'_, '_> {
                     );
                 }
                 if let Some(missing) = self.missing_runtime_instances.as_deref_mut()
-                    && self
-                        .package
-                        .runtime_instance_body_checked(
+                    && match self.access_context.as_ref() {
+                        Some(ctx) => ctx.declarations.runtime_instance_body_checked_unmetered(
                             selected.method.body,
                             &selected.method.arguments,
-                        )
-                        .map_err(str::to_owned)?
-                        .is_none()
+                        ),
+                        None => self.package.runtime_instance_body_checked(
+                            selected.method.body,
+                            &selected.method.arguments,
+                        ),
+                    }
+                    .map_err(str::to_owned)?
+                    .is_none()
                 {
                     record_missing_runtime_instance(
                         missing,
@@ -1692,11 +1696,12 @@ impl crate::moves::CleanupPolicy for CleanupSession<'_, '_> {
             return Ok(true);
         }
         if self.require_runtime_instances {
-            let package = self.package()?;
+            let _ = self.package()?;
             let mut missing_instance = false;
             for (method, arguments, subject) in &methods {
-                if package
-                    .runtime_instance_body_checked(*method, arguments)
+                if self
+                    .declarations
+                    .runtime_instance_body_checked_unmetered(*method, arguments)
                     .map_err(str::to_owned)?
                     .is_none()
                 {
