@@ -12,8 +12,8 @@ mod match_plan;
 mod term;
 
 use crate::program::{
-    EntrySnapshot, ExpansionSource, Function, FunctionDeclaration, FunctionPhase, LocalId,
-    PredicateRole, RuntimeEnvParameter, SafetyLevel, SourceRange,
+    DispatchInstance, EntrySnapshot, ExpansionSource, Function, FunctionDeclaration, FunctionPhase,
+    LocalId, MethodInstance, PredicateRole, RuntimeEnvParameter, SafetyLevel, SourceRange,
 };
 use crate::{DeclarationId, RuntimeId};
 use std::collections::BTreeMap;
@@ -341,6 +341,34 @@ impl Encoder {
             self.write_expr(expr)?;
         }
         Ok(())
+    }
+
+    pub fn write_method_instance(&mut self, method: &MethodInstance) -> CodecResult {
+        self.write_slice(&method.method_arguments, |enc, term| enc.write_term(term))?;
+        self.write_declaration_id(method.member);
+        self.write_declaration_id(method.body);
+        self.write_slice(&method.arguments, |enc, term| enc.write_term(term))
+    }
+
+    pub fn write_dispatch_instance(&mut self, instance: &DispatchInstance) -> CodecResult {
+        self.write_slice(&instance.interface_arguments, |enc, term| {
+            enc.write_term(term)
+        })?;
+        self.write_declaration_id(instance.interface);
+        self.write_term(&instance.subject)?;
+        self.write_declaration_id(instance.implementation);
+        self.write_slice(&instance.arguments, |enc, term| enc.write_term(term))?;
+        self.write_slice(&instance.methods, |enc, method| {
+            enc.write_method_instance(method)
+        })?;
+        self.write_slice(&instance.associated, |enc, (id, expr)| {
+            enc.write_declaration_id(*id);
+            enc.write_expr(expr)
+        })?;
+        self.write_slice(&instance.associated_initializers, |enc, (id, init)| {
+            enc.write_declaration_id(*id);
+            enc.write_expr(init.expression())
+        })
     }
 }
 
@@ -671,6 +699,51 @@ impl<'a> Decoder<'a> {
             interface,
             body,
             runtime_deliveries,
+        })
+    }
+
+    pub fn read_method_instance(&mut self) -> CodecResult<MethodInstance> {
+        let method_arguments = self.read_vec(1, |dec| dec.read_term())?;
+        let member = self.read_declaration_id()?;
+        let body = self.read_declaration_id()?;
+        let arguments = self.read_vec(1, |dec| dec.read_term())?;
+        Ok(MethodInstance {
+            method_arguments,
+            member,
+            body,
+            arguments,
+        })
+    }
+
+    pub fn read_dispatch_instance(&mut self) -> CodecResult<DispatchInstance> {
+        let interface_arguments = self.read_vec(1, |dec| dec.read_term())?;
+        let interface = self.read_declaration_id()?;
+        let subject = self.read_term()?;
+        let implementation = self.read_declaration_id()?;
+        let arguments = self.read_vec(1, |dec| dec.read_term())?;
+        let methods = self.read_vec(4, |dec| dec.read_method_instance())?;
+        let associated = self.read_vec(3, |dec| {
+            let id = dec.read_declaration_id()?;
+            let expr = dec.read_expr()?;
+            Ok((id, expr))
+        })?;
+        let associated_initializers = self.read_vec(3, |dec| {
+            let id = dec.read_declaration_id()?;
+            let expr = dec.read_expr()?;
+            let mut fuel = 1_000_000usize;
+            let init = crate::associated_initializers::AssociatedInitializer::new(expr, &mut fuel)
+                .map_err(|_| CodecError::InvalidValue("AssociatedInitializer"))?;
+            Ok((id, init))
+        })?;
+        Ok(DispatchInstance {
+            interface_arguments,
+            interface,
+            subject,
+            implementation,
+            arguments,
+            methods,
+            associated,
+            associated_initializers,
         })
     }
 }

@@ -86,11 +86,17 @@ pub struct CachedUpstreamBodies {
     /// Fine-grained `build.*` configuration keys actually read during
     /// elaboration/comptime evaluation of this compilation.
     pub tracked_build_keys: BTreeSet<String>,
+    /// Pre-computed concrete dispatch instances for the verified upstream
+    /// package prefix, avoiding re-draining upstream functions and impls on
+    /// downstream-only edits.
+    pub upstream_dispatch: Option<crate::materialization::CachedUpstreamDispatch>,
 }
 
 impl CachedUpstreamBodies {
     pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.open_definitions.is_empty()
+        self.functions.is_empty()
+            && self.open_definitions.is_empty()
+            && self.upstream_dispatch.is_none()
     }
 }
 
@@ -1286,7 +1292,7 @@ pub(super) fn try_reuse_function(
 }
 
 const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
-const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 3;
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 4;
 
 fn encode_cached_function_entry(
     enc: &mut nir::codec::Encoder,
@@ -1679,6 +1685,32 @@ pub fn encode_cached_upstream_bodies(
     for key in &bodies.tracked_build_keys {
         enc.write_str(key);
     }
+
+    let mut dispatch_buf = None;
+    if let Some(dispatch) = &bodies.upstream_dispatch {
+        entry_enc.clear();
+        let encoded = (|| -> nir::codec::CodecResult {
+            entry_enc.write_usize(dispatch.packages.len());
+            for &pkg in &dispatch.packages {
+                entry_enc.write_u64(pkg);
+            }
+            entry_enc.write_slice(&dispatch.instances, |enc, instance| {
+                enc.write_dispatch_instance(instance)
+            })
+        })();
+        match encoded {
+            Ok(()) => dispatch_buf = Some(entry_enc.as_slice().to_vec()),
+            Err(nir::codec::CodecError::Unserializable(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    match dispatch_buf {
+        Some(bytes) => {
+            enc.write_u8(1);
+            enc.write_raw_bytes(&bytes);
+        }
+        None => enc.write_u8(0),
+    }
     Ok(enc.into_bytes())
 }
 
@@ -1755,12 +1787,35 @@ pub fn decode_cached_upstream_bodies(
         tracked_build_keys.insert(dec.read_string()?);
     }
 
+    let upstream_dispatch = match dec.read_u8()? {
+        0 => None,
+        1 => {
+            let pkg_count = dec.read_bounded_len(8)?;
+            let mut packages = Vec::with_capacity(pkg_count);
+            for _ in 0..pkg_count {
+                packages.push(dec.read_u64()?);
+            }
+            let instances = dec.read_vec(8, |dec| dec.read_dispatch_instance())?;
+            Some(crate::materialization::CachedUpstreamDispatch {
+                packages,
+                instances,
+            })
+        }
+        tag => {
+            return Err(nir::codec::CodecError::InvalidTag(
+                "CachedUpstreamDispatch tag",
+                u32::from(tag),
+            ));
+        }
+    };
+
     dec.finish()?;
     Ok(CachedUpstreamBodies {
         functions,
         open_definitions,
         item_hashes,
         tracked_build_keys,
+        upstream_dispatch,
     })
 }
 
@@ -1948,6 +2003,31 @@ mod codec_tests {
         bodies
             .tracked_build_keys
             .insert("build.target.os".to_owned());
+        bodies.upstream_dispatch = Some(crate::materialization::CachedUpstreamDispatch {
+            packages: vec![1, 2],
+            instances: vec![n::DispatchInstance {
+                interface_arguments: vec![Term::Primitive(P::U32)],
+                interface: good_id,
+                subject: Term::Primitive(P::Bool),
+                implementation: bad_id,
+                arguments: vec![],
+                methods: vec![n::MethodInstance {
+                    method_arguments: vec![],
+                    member: good_id,
+                    body: bad_id,
+                    arguments: vec![Term::Primitive(P::U32)],
+                }],
+                associated: vec![(
+                    good_id,
+                    n::Expr {
+                        ty: Term::Primitive(P::U32),
+                        source: range,
+                        kind: K::Literal(n::Literal::UnsignedInteger(9)),
+                    },
+                )],
+                associated_initializers: vec![],
+            }],
+        });
 
         let bytes = encode_cached_upstream_bodies(&bodies).expect("encode");
         let decoded = decode_cached_upstream_bodies(&bytes).expect("decode");
@@ -1965,5 +2045,6 @@ mod codec_tests {
         assert!(!decoded.open_definitions.contains_key(&open_bad_id));
         assert_eq!(decoded.item_hashes, bodies.item_hashes);
         assert_eq!(decoded.tracked_build_keys, bodies.tracked_build_keys);
+        assert_eq!(decoded.upstream_dispatch, bodies.upstream_dispatch);
     }
 }

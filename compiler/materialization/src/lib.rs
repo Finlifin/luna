@@ -338,6 +338,14 @@ struct Builder<'a, 'e> {
     active_closure_scopes: Vec<ClosureScope>,
 }
 
+/// Pre-computed concrete dispatch instances for a verified upstream package
+/// prefix, reusable across downstream edits without re-draining upstream items.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedUpstreamDispatch {
+    pub packages: Vec<u64>,
+    pub instances: Vec<n::DispatchInstance>,
+}
+
 /// Bounded, transactional: failure returns no partially materialized world.
 pub fn dispatch_instances(
     package: &n::Package,
@@ -353,6 +361,54 @@ pub fn dispatch_instances(
         None,
     )
     .map(|result| result.dispatch)
+}
+
+/// Incremental variant of [`dispatch_instances`] that reuses a cached upstream
+/// package-prefix dispatch table when all prefix packages are verified and
+/// unchanged, and optionally snapshots the verified upstream prefix for
+/// downstream reuse.
+pub fn dispatch_instances_incremental(
+    package: &n::Package,
+    budget: Budget,
+    verified_upstream_packages: &BTreeSet<u64>,
+    seed: Option<&CachedUpstreamDispatch>,
+    record_upstream_packages: &BTreeSet<u64>,
+) -> Result<(Vec<n::DispatchInstance>, Option<CachedUpstreamDispatch>), String> {
+    let package_order = collect_dispatch_package_order(package);
+    let active_seed = seed.filter(|s| {
+        !s.packages.is_empty()
+            && s.packages.len() <= package_order.len()
+            && package_order[..s.packages.len()] == s.packages[..]
+            && s.packages
+                .iter()
+                .all(|pkg| verified_upstream_packages.contains(pkg))
+    });
+    if let Some(seed) = active_seed
+        && seed.packages.len() == package_order.len()
+    {
+        let record_prefix_len = package_order
+            .iter()
+            .take_while(|pkg| record_upstream_packages.contains(pkg))
+            .count();
+        let recorded = (record_prefix_len == seed.packages.len()).then(|| seed.clone());
+        return Ok((seed.instances.clone(), recorded));
+    }
+    let mut recorded = None;
+    let result = build(
+        DeclarationSource::Borrowed(package),
+        budget,
+        Roots::AllIncremental {
+            verified_upstream: verified_upstream_packages,
+            seed: active_seed,
+            record_upstream: record_upstream_packages,
+            recorded: &mut recorded,
+        },
+        BTreeSet::new(),
+        &[],
+        None,
+        None,
+    )?;
+    Ok((result.dispatch, recorded))
 }
 
 /// Prepare transitive dispatch dependencies of explicit entry points and the
@@ -1253,6 +1309,12 @@ impl std::fmt::Display for InstantiationSession<'_> {
 
 enum Roots<'a> {
     All,
+    AllIncremental {
+        verified_upstream: &'a BTreeSet<u64>,
+        seed: Option<&'a CachedUpstreamDispatch>,
+        record_upstream: &'a BTreeSet<u64>,
+        recorded: &'a mut Option<CachedUpstreamDispatch>,
+    },
     AllWithMethods(&'a [comptime_interpretor::TraitMethodIdentity]),
     Annotations(&'a mut n::Function),
     Dispatch(&'a [iir::InstanceKey]),
@@ -1306,7 +1368,7 @@ fn build(
     // function bodies are reachable. IIR instead owns its reachable world.
     let retain_concrete_world = matches!(
         roots,
-        Roots::All | Roots::AllWithMethods(_) | Roots::Dispatch(_) | Roots::Invocation(_)
+        Roots::AllWithMethods(_) | Roots::Dispatch(_) | Roots::Invocation(_)
     );
     let mut construction_budget = budget;
     let world = source.world(
@@ -1359,7 +1421,10 @@ fn build(
         },
         retain_templates: matches!(
             roots,
-            Roots::All | Roots::AllWithMethods(_) | Roots::Invocation(_)
+            Roots::All
+                | Roots::AllIncremental { .. }
+                | Roots::AllWithMethods(_)
+                | Roots::Invocation(_)
         ),
         package,
         world,
@@ -1459,6 +1524,27 @@ fn build(
                 .push_back(Task::Function(method.body, method.arguments.clone()));
         }
         *selected = Some(method);
+    } else if matches!(roots, Roots::All | Roots::AllIncremental { .. }) {
+        let empty = BTreeSet::new();
+        let mut unused_recorded = None;
+        let (verified_upstream, seed, record_upstream, recorded) = match roots {
+            Roots::All => (&empty, None, &empty, &mut unused_recorded),
+            Roots::AllIncremental {
+                verified_upstream,
+                seed,
+                record_upstream,
+                recorded,
+            } => (verified_upstream, seed, record_upstream, recorded),
+            _ => unreachable!(),
+        };
+        run_package_grouped_dispatch_all(
+            &mut builder,
+            package,
+            verified_upstream,
+            seed,
+            record_upstream,
+            recorded,
+        )?;
     } else {
         if let Roots::AllWithMethods(methods) = roots {
             for method in methods {
@@ -1560,6 +1646,160 @@ fn build(
         global_runtime_deliveries: builder.global_runtime_deliveries,
         type_cores: builder.type_cores,
     })
+}
+
+fn collect_dispatch_package_order(package: &n::Package) -> Vec<u64> {
+    const GENERATED_PACKAGE: u64 = u64::MAX - 1;
+    let mut min_local: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut has_generated = false;
+    let mut observe = |decl: nir::DeclarationId| {
+        if decl.package == GENERATED_PACKAGE {
+            has_generated = true;
+        } else {
+            min_local
+                .entry(decl.package)
+                .and_modify(|min| *min = (*min).min(decl.local))
+                .or_insert(decl.local);
+        }
+    };
+    for function in &package.functions {
+        if function.type_parameters.is_empty() && function.requirements.is_empty() {
+            observe(function.declaration);
+        }
+    }
+    for implementation in &package.implementations {
+        if !package.is_named_implementation(implementation.declaration)
+            && implementation.interface.is_some()
+            && implementation.type_parameters.is_empty()
+            && implementation.requirements.is_empty()
+        {
+            observe(implementation.declaration);
+        }
+    }
+    let mut ordered: Vec<(u32, u64)> = min_local
+        .into_iter()
+        .map(|(pkg, local)| (local, pkg))
+        .collect();
+    ordered.sort_unstable();
+    let mut result: Vec<u64> = ordered.into_iter().map(|(_, pkg)| pkg).collect();
+    if has_generated {
+        result.push(GENERATED_PACKAGE);
+    }
+    result
+}
+
+fn run_package_grouped_dispatch_all(
+    builder: &mut Builder<'_, '_>,
+    package: &n::Package,
+    verified_upstream: &BTreeSet<u64>,
+    seed: Option<&CachedUpstreamDispatch>,
+    record_upstream: &BTreeSet<u64>,
+    recorded: &mut Option<CachedUpstreamDispatch>,
+) -> Result<(), String> {
+    let package_order = collect_dispatch_package_order(package);
+    let active_seed = seed.filter(|s| {
+        !s.packages.is_empty()
+            && s.packages.len() <= package_order.len()
+            && package_order[..s.packages.len()] == s.packages[..]
+            && s.packages.iter().all(|pkg| verified_upstream.contains(pkg))
+    });
+    let start_index = if let Some(seed) = active_seed {
+        builder.output = seed.instances.clone();
+        for (slot, instance) in builder.output.iter().enumerate() {
+            let key = OrderedInterfaceSubject::new(
+                instance.interface_instance(),
+                instance.subject.clone(),
+            );
+            builder.interfaces.insert(key, slot);
+            for (member, _) in &instance.associated {
+                builder.associated_demands.insert((slot, *member));
+            }
+            for (member, _) in &instance.associated_initializers {
+                builder.associated_demands.insert((slot, *member));
+            }
+        }
+        let seeded_pkgs: BTreeSet<u64> = seed.packages.iter().copied().collect();
+        for function in &package.functions {
+            if seeded_pkgs.contains(&function.declaration.package)
+                && function.type_parameters.is_empty()
+                && function.requirements.is_empty()
+            {
+                builder
+                    .functions
+                    .insert(OrderedFunctionKey::new(function.declaration, &[]));
+            }
+        }
+        seed.packages.len()
+    } else {
+        0
+    };
+    let record_prefix_len = package_order
+        .iter()
+        .take_while(|pkg| record_upstream.contains(pkg))
+        .count();
+    if record_prefix_len > 0 && start_index >= record_prefix_len {
+        *recorded = Some(CachedUpstreamDispatch {
+            packages: package_order[..record_prefix_len].to_vec(),
+            instances: builder.output.clone(),
+        });
+    }
+    let mut fns_by_pkg: BTreeMap<u64, Vec<nir::DeclarationId>> = BTreeMap::new();
+    for function in &package.functions {
+        if function.type_parameters.is_empty() && function.requirements.is_empty() {
+            fns_by_pkg
+                .entry(function.declaration.package)
+                .or_default()
+                .push(function.declaration);
+        }
+    }
+    let mut impls_by_pkg: BTreeMap<u64, Vec<&n::Implementation>> = BTreeMap::new();
+    for implementation in &package.implementations {
+        if !package.is_named_implementation(implementation.declaration)
+            && implementation.interface.is_some()
+            && implementation.type_parameters.is_empty()
+            && implementation.requirements.is_empty()
+        {
+            impls_by_pkg
+                .entry(implementation.declaration.package)
+                .or_default()
+                .push(implementation);
+        }
+    }
+    for (idx, &pkg_id) in package_order.iter().enumerate().skip(start_index) {
+        if let Some(decls) = fns_by_pkg.get(&pkg_id) {
+            for &decl in decls {
+                builder.queue.push_back(Task::Function(decl, vec![]));
+            }
+        }
+        if let Some(impls) = impls_by_pkg.get(&pkg_id) {
+            for implementation in impls {
+                builder.tick(0)?;
+                let interface = implementation
+                    .interface
+                    .expect("filtered concrete trait implementation");
+                for term in std::iter::once(&implementation.subject)
+                    .chain(&implementation.interface_arguments)
+                {
+                    crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
+                }
+                builder.queue.push_back(Task::Interface(
+                    n::InterfaceInstance {
+                        declaration: interface,
+                        arguments: implementation.interface_arguments.clone(),
+                    },
+                    implementation.subject.clone(),
+                ));
+            }
+        }
+        drain_queue(builder)?;
+        if record_prefix_len > 0 && idx + 1 == record_prefix_len {
+            *recorded = Some(CachedUpstreamDispatch {
+                packages: package_order[..record_prefix_len].to_vec(),
+                instances: builder.output.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn drain_queue(builder: &mut Builder<'_, '_>) -> Result<(), String> {

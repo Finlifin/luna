@@ -2579,7 +2579,7 @@ fn elaborate_candidate<'a, 'h>(
             output.functions.push(function);
         }
     }
-    let recorded_bodies = body_recorder.map(|recorder| {
+    let mut recorded_bodies = body_recorder.map(|recorder| {
         let mut bodies = recorder.bodies;
         bodies.item_hashes = incremental::compute_package_item_hashes(package, package_identities);
         bodies.tracked_build_keys = checker.tracked_build_keys.clone();
@@ -2849,17 +2849,28 @@ fn elaborate_candidate<'a, 'h>(
             .saturating_add(output.functions.len().saturating_mul(1_000))
             .saturating_add(output.implementations.len().saturating_mul(1_000))
             .min(16_000_000);
-        output.dispatch_instances = crate::materialization::dispatch_instances(
-            &output,
-            crate::ptc::Budget {
-                steps: checker
-                    .protocols
-                    .dispatch_fuel
-                    .unwrap_or(default_dispatch_fuel),
-                ..crate::ptc::Budget::default()
-            },
-        )
-        .map_err(|message| error(Span::default(), message))?;
+        let (dispatched, recorded_dispatch) =
+            crate::materialization::dispatch_instances_incremental(
+                &output,
+                crate::ptc::Budget {
+                    steps: checker
+                        .protocols
+                        .dispatch_fuel
+                        .unwrap_or(default_dispatch_fuel),
+                    ..crate::ptc::Budget::default()
+                },
+                &incremental.verified_upstream_packages,
+                incremental
+                    .cached_upstream_bodies
+                    .as_deref()
+                    .and_then(|cached| cached.upstream_dispatch.as_ref()),
+                &incremental.record_upstream_packages,
+            )
+            .map_err(|message| error(Span::default(), message))?;
+        output.dispatch_instances = dispatched;
+        if let (Some(bodies), Some(dispatch)) = (recorded_bodies.as_mut(), recorded_dispatch) {
+            bodies.upstream_dispatch = Some(dispatch);
+        }
     }
     // Ordinary behavior witnesses cover all inline branches but are not
     // executable artifacts: their comptime inputs remain abstract.
