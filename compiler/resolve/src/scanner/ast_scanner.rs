@@ -50,9 +50,21 @@ impl<'a> AstScanner<'a> {
 
     /// Scan a list of AST item nodes.
     fn scan_items(&mut self, parent_scope: ScopeId, items: &[NodeIndex]) -> ResolveResult<()> {
+        self.scan_items_with_default_visibility(parent_scope, items, Visibility::Package)
+    }
+
+    /// Scan a list of AST item nodes using `default_vis` when an item carries no
+    /// explicit `pub`/`private` modifier (e.g., operations inside an `effect enum`
+    /// inherit the enclosing effect group's visibility).
+    fn scan_items_with_default_visibility(
+        &mut self,
+        parent_scope: ScopeId,
+        items: &[NodeIndex],
+        default_vis: Visibility,
+    ) -> ResolveResult<()> {
         for &item in items {
-            // Strip a leading `pub` wrapper if present and determine visibility.
-            let (inner, vis) = self.strip_pub_wrapper(item);
+            // Strip a leading `pub`/`private` wrapper if present and determine visibility.
+            let (inner, vis) = self.strip_pub_wrapper_with_default(item, default_vis);
             let item_kind = self
                 .ast
                 .get_node_kind(inner)
@@ -134,10 +146,18 @@ impl<'a> AstScanner<'a> {
         Ok(())
     }
 
+    fn strip_pub_wrapper(&self, item: NodeIndex) -> (NodeIndex, Visibility) {
+        self.strip_pub_wrapper_with_default(item, Visibility::Package)
+    }
+
     /// Attributes/modifiers preserve declaration identity. Semantic processing
     /// remains in lowering; scanning only exposes the wrapped declaration.
-    fn strip_pub_wrapper(&self, mut item: NodeIndex) -> (NodeIndex, Visibility) {
-        let mut visibility = Visibility::Package;
+    fn strip_pub_wrapper_with_default(
+        &self,
+        mut item: NodeIndex,
+        default_vis: Visibility,
+    ) -> (NodeIndex, Visibility) {
+        let mut visibility = default_vis;
         loop {
             match self.ast.get_node_kind(item) {
                 Some(NodeKind::FunctionTemplateDef) => {
@@ -293,7 +313,13 @@ impl<'a> AstScanner<'a> {
         let body_index = self.ast.get_children(item)[clause_index + 1];
         let body_items_index = self.ast.get_children(body_index)[0];
         if let Some(body_items) = self.ast.get_multi_child_slice(body_items_index) {
-            self.scan_items(scope_id, body_items)?;
+            let member_default_vis =
+                if self.ast.get_node_kind(item) == Some(NodeKind::EffectEnumDef) {
+                    vis
+                } else {
+                    Visibility::Package
+                };
+            self.scan_items_with_default_visibility(scope_id, body_items, member_default_vis)?;
         }
 
         Ok(())

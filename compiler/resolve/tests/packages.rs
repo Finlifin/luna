@@ -276,3 +276,68 @@ fn scope_dump_escapes_names_and_contains_clause_bindings() {
     assert!(dump.contains("(clause (name \"T\") (parameter (definition (package 1)"));
     std::fs::write("/tmp/luna-package-scopes-escaped.lisp", dump).unwrap();
 }
+
+#[test]
+fn effect_enum_operations_inherit_enclosing_visibility_across_packages() {
+    let map = SourceMap::new(FilePathMapping::empty());
+    let diagnostics = diagnostic::DiagnosticContext::new(&map);
+    let mut provider = package(
+        &map,
+        "telemetry",
+        "pub effect enum Log { event(), enabled() -> bool } effect enum Internal { ping() }",
+    );
+    let mut consumer = package(&map, "app", "use telemetry.Log; fn ok() { Log.event()#; }");
+    let result = build_package_set(
+        &map,
+        &diagnostics,
+        &mut [(7, &mut consumer), (9, &mut provider)],
+        &[edge(7, "telemetry", 9)],
+    )
+    .unwrap();
+    assert!(result.tree.errors.is_empty(), "{:?}", result.tree.errors);
+
+    let resolver = resolve::resolver::Resolver::new(&result.tree);
+    let app_scope = result.package_scopes[&7];
+    let provider_scope = result.package_scopes[&9];
+    let pub_op = resolver.resolve_root_path(
+        &[
+            Symbol::intern("telemetry"),
+            Symbol::intern("Log"),
+            Symbol::intern("event"),
+        ],
+        app_scope,
+        rustc_span::DUMMY_SP,
+    );
+    assert!(
+        pub_op.is_ok(),
+        "pub effect enum operation must be accessible cross-package: {pub_op:?}"
+    );
+
+    let hidden_op = resolver.resolve_root_path(
+        &[
+            Symbol::intern("telemetry"),
+            Symbol::intern("Internal"),
+            Symbol::intern("ping"),
+        ],
+        app_scope,
+        rustc_span::DUMMY_SP,
+    );
+    assert!(
+        hidden_op.is_err(),
+        "package-private effect enum operation must stay inaccessible cross-package"
+    );
+
+    let same_pkg_hidden_op = resolver.resolve_root_path(
+        &[
+            Symbol::intern("telemetry"),
+            Symbol::intern("Internal"),
+            Symbol::intern("ping"),
+        ],
+        provider_scope,
+        rustc_span::DUMMY_SP,
+    );
+    assert!(
+        same_pkg_hidden_op.is_ok(),
+        "package-private effect enum operation must remain accessible within its package: {same_pkg_hidden_op:?}"
+    );
+}
