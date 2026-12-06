@@ -2456,7 +2456,6 @@ pub const FLURRY_KEYWORDS: &[&str] = &[
     "match",
     "matches",
     "mod",
-    "move",
     "newtype",
     "NoReturn",
     "not",

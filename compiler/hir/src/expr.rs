@@ -213,8 +213,12 @@ pub enum ExprKind<'hir> {
     TyNFFn(&'hir [TyParam<'hir>]),
     TyFnArrow(&'hir Expr<'hir>, &'hir Expr<'hir>),
 
-    /// TODO
-    ReachabilityType,
+    /// Reachability-qualified type `&r T` / `&(r1, r2) T`.
+    /// `targets` are specification-layer `MemoryView` expressions adapted via `AsCell`.
+    ReachabilityQualifiedType {
+        targets: &'hir [Expr<'hir>],
+        inner: &'hir Expr<'hir>,
+    },
     ErrorQualifiedType(&'hir Expr<'hir>, &'hir Expr<'hir>),
     EffectQualifiedType(&'hir Expr<'hir>, &'hir Expr<'hir>),
 
@@ -246,6 +250,13 @@ pub enum ExprKind<'hir> {
 
     Builtin(Symbol),
     TakeOld(&'hir Expr<'hir>),
+    /// Storage slot memory view `place'cell`.
+    TakeCell(&'hir Expr<'hir>),
+    /// Pointed allocation/element/range memory view `ptr'refcell` / `ptr'refcell(idx_or_range)`.
+    TakeRefCell {
+        target: &'hir Expr<'hir>,
+        range: Option<&'hir Expr<'hir>>,
+    },
     TakeBitVec(&'hir Expr<'hir>),
     TakeTagName(&'hir Expr<'hir>),
     TakeAttribute(&'hir Expr<'hir>),

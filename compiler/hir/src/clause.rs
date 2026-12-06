@@ -52,6 +52,25 @@ pub struct ClauseConstraint<'hir> {
     pub span: Span,
 }
 
+/// A conditional arm inside an `outcomes` clause:
+/// `case (:label)? (cond | else) => effect`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutcomeCase<'hir> {
+    pub label: Option<Ident>,
+    /// `None` represents the `else` fallback arm.
+    pub condition: Option<&'hir Expr<'hir>>,
+    pub effect: &'hir Expr<'hir>,
+    pub span: Span,
+}
+
+/// Body of an `outcomes` clause: either an unconditional memory effect
+/// expression or ordered conditional `case` arms evaluated at the entry snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OutcomeExpr<'hir> {
+    Unconditional(&'hir Expr<'hir>),
+    Cases(&'hir [OutcomeCase<'hir>]),
+}
+
 /// The specific form of a [`ClauseConstraint`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClauseConstraintKind<'hir> {
@@ -61,7 +80,6 @@ pub enum ClauseConstraintKind<'hir> {
     Ensures(&'hir Expr<'hir>),
     /// Termination metric for recursive functions.
     Decreases(&'hir Expr<'hir>),
-
-    /// TODO
-    Outcome,
+    /// Declared memory effect footprint upper bound (`outcomes`).
+    Outcome(OutcomeExpr<'hir>),
 }

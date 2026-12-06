@@ -125,7 +125,6 @@ pub enum TokenKind {
     Lift,      // lift
     Match,     // match
     Matches,   // matches
-    Move,      // move
     Mod,       // mod
     Newtype,   // newtype
     Not,       // not
@@ -295,7 +294,6 @@ impl TokenKind {
             TokenKind::Lift => "lift",
             TokenKind::Match => "match",
             TokenKind::Matches => "matches",
-            TokenKind::Move => "move",
             TokenKind::Mod => "mod",
             TokenKind::Newtype => "newtype",
             TokenKind::Not => "not",
@@ -476,7 +474,6 @@ impl TokenKind {
             TokenKind::Lift => "kw_lift",
             TokenKind::Match => "kw_match",
             TokenKind::Matches => "kw_matches",
-            TokenKind::Move => "kw_move",
             TokenKind::Mod => "kw_mod",
             TokenKind::Newtype => "kw_newtype",
             TokenKind::Not => "kw_not",
@@ -644,7 +641,6 @@ impl TokenKind {
             "kw_lift" => TokenKind::Lift,
             "kw_match" => TokenKind::Match,
             "kw_matches" => TokenKind::Matches,
-            "kw_move" => TokenKind::Move,
             "kw_mod" => TokenKind::Mod,
             "kw_newtype" => TokenKind::Newtype,
             "kw_not" => TokenKind::Not,
@@ -809,7 +805,6 @@ impl TokenKind {
         TokenKind::Lift,
         TokenKind::Match,
         TokenKind::Matches,
-        TokenKind::Move,
         TokenKind::Mod,
         TokenKind::Newtype,
         TokenKind::Not,
@@ -914,7 +909,6 @@ impl Token {
             "lift" => TokenKind::Lift,
             "match" => TokenKind::Match,
             "matches" => TokenKind::Matches,
-            "move" => TokenKind::Move,
             "mod" => TokenKind::Mod,
             "newtype" => TokenKind::Newtype,
             "not" => TokenKind::Not,
@@ -1008,7 +1002,6 @@ impl Token {
         map.insert("lift", TokenKind::Lift);
         map.insert("match", TokenKind::Match);
         map.insert("matches", TokenKind::Matches);
-        map.insert("move", TokenKind::Move);
         map.insert("mod", TokenKind::Mod);
         map.insert("newtype", TokenKind::Newtype);
         map.insert("not", TokenKind::Not);

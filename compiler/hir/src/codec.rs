@@ -28,7 +28,9 @@ use symbol::{DefId, PathAnchor, Symbol};
 
 use crate::arena::HirArena;
 use crate::body::{Body, BodyId, BodyParam};
-use crate::clause::{ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind};
+use crate::clause::{
+    ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind, OutcomeCase, OutcomeExpr,
+};
 use crate::common::{
     Arg, BinOp, BindingMode, FnParam, Ident, Lit, LitKind, Path, PathSegment, TyParam, TyParamKind,
     UnOp,
@@ -58,7 +60,7 @@ use crate::{AttributeTarget, DeferredDefinitionAttribute, Package};
 
 const MAGIC: [u8; 4] = *b"FLHB";
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 const MAX_COLLECTION_LEN: usize = 16 * 1024 * 1024;
 
@@ -495,7 +497,25 @@ impl HirWriter {
                     self.enc.write_u8(2);
                     self.write_expr(e)?;
                 }
-                ClauseConstraintKind::Outcome => self.enc.write_u8(3),
+                ClauseConstraintKind::Outcome(outcome) => {
+                    self.enc.write_u8(3);
+                    match outcome {
+                        OutcomeExpr::Unconditional(e) => {
+                            self.enc.write_u8(0);
+                            self.write_expr(e)?;
+                        }
+                        OutcomeExpr::Cases(cases) => {
+                            self.enc.write_u8(1);
+                            self.enc.write_var_u32(cases.len() as u32);
+                            for case in *cases {
+                                self.write_opt_ident(case.label);
+                                self.write_opt_expr(case.condition)?;
+                                self.write_expr(case.effect)?;
+                                self.write_span(case.span);
+                            }
+                        }
+                    }
+                }
             }
             self.write_span(c.span);
         }
@@ -1253,7 +1273,14 @@ impl HirWriter {
                 self.write_expr(l)?;
                 self.write_expr(r)?;
             }
-            ExprKind::ReachabilityType => self.enc.write_u8(87),
+            ExprKind::ReachabilityQualifiedType { targets, inner } => {
+                self.enc.write_u8(87);
+                self.enc.write_var_u32(targets.len() as u32);
+                for target in *targets {
+                    self.write_expr(target)?;
+                }
+                self.write_expr(inner)?;
+            }
             ExprKind::ErrorQualifiedType(l, r) => {
                 self.enc.write_u8(88);
                 self.write_expr(l)?;
@@ -1289,6 +1316,15 @@ impl HirWriter {
             ExprKind::TakeOld(e) => {
                 self.enc.write_u8(105);
                 self.write_expr(e)?;
+            }
+            ExprKind::TakeCell(e) => {
+                self.enc.write_u8(115);
+                self.write_expr(e)?;
+            }
+            ExprKind::TakeRefCell { target, range } => {
+                self.enc.write_u8(116);
+                self.write_expr(target)?;
+                self.write_opt_expr(*range)?;
             }
             ExprKind::TakeBitVec(e) => {
                 self.enc.write_u8(106);
@@ -2073,6 +2109,12 @@ pub fn encode_hir_base(package: &Package<'_>, source_end_pos: u32) -> CodecResul
         w.enc.write_var_u32(m);
     }
 
+    w.enc.write_var_u32(package.statement_labels.len() as u32);
+    for (&h, &ident) in &package.statement_labels {
+        w.write_hir_id(h);
+        w.write_ident(ident);
+    }
+
     let maps_bytes = w.enc.into_bytes();
     w.enc = Encoder::with_capacity(256 * 1024);
 
@@ -2481,7 +2523,32 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                 0 => ClauseConstraintKind::Requires(self.read_expr_alloc()?),
                 1 => ClauseConstraintKind::Ensures(self.read_expr_alloc()?),
                 2 => ClauseConstraintKind::Decreases(self.read_expr_alloc()?),
-                3 => ClauseConstraintKind::Outcome,
+                3 => {
+                    let outcome = match self.dec.read_u8()? {
+                        0 => OutcomeExpr::Unconditional(self.read_expr_alloc()?),
+                        1 => {
+                            let case_len = self.read_len("outcome_cases")?;
+                            let mut cases = Vec::with_capacity(case_len);
+                            for _ in 0..case_len {
+                                let label = self.read_opt_ident()?;
+                                let condition = self.read_opt_expr_alloc()?;
+                                let effect = self.read_expr_alloc()?;
+                                let span = self.read_span()?;
+                                cases.push(OutcomeCase {
+                                    label,
+                                    condition,
+                                    effect,
+                                    span,
+                                });
+                            }
+                            OutcomeExpr::Cases(self.arena.alloc_outcome_case_slice(cases))
+                        }
+                        tag => {
+                            return Err(CodecError::InvalidTag("OutcomeExpr", u32::from(tag)));
+                        }
+                    };
+                    ClauseConstraintKind::Outcome(outcome)
+                }
                 tag => {
                     return Err(CodecError::InvalidTag(
                         "ClauseConstraintKind",
@@ -3058,7 +3125,18 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                 ExprKind::TyNFFn(self.arena.alloc_ty_param_slice(params))
             }
             86 => ExprKind::TyFnArrow(self.read_expr_alloc()?, self.read_expr_alloc()?),
-            87 => ExprKind::ReachabilityType,
+            87 => {
+                let len = self.read_len("reachability_targets")?;
+                let mut targets = Vec::with_capacity(len);
+                for _ in 0..len {
+                    targets.push(self.read_expr()?);
+                }
+                let inner = self.read_expr_alloc()?;
+                ExprKind::ReachabilityQualifiedType {
+                    targets: self.arena.alloc_expr_slice(targets),
+                    inner,
+                }
+            }
             88 => ExprKind::ErrorQualifiedType(self.read_expr_alloc()?, self.read_expr_alloc()?),
             89 => ExprKind::EffectQualifiedType(self.read_expr_alloc()?, self.read_expr_alloc()?),
             90 => ExprKind::TyPlaceholder,
@@ -3086,6 +3164,11 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
             112 => ExprKind::TypeOf(self.read_expr_alloc()?),
             113 => ExprKind::MultiDeref(self.read_expr_alloc()?),
             114 => ExprKind::Invalid,
+            115 => ExprKind::TakeCell(self.read_expr_alloc()?),
+            116 => ExprKind::TakeRefCell {
+                target: self.read_expr_alloc()?,
+                range: self.read_opt_expr_alloc()?,
+            },
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         };
         Ok(Expr { hir_id, kind, span })
@@ -3610,6 +3693,7 @@ struct SectionBDecoded {
     module_parents: HashMap<u32, u32>,
     package_root_modules: HashSet<u32>,
     pattern_fn_arm_modules: HashMap<HirId, u32>,
+    statement_labels: BTreeMap<HirId, Ident>,
     cold_index: FxHashMap<BodyId, (u32, u32)>,
     cold_base: usize,
 }
@@ -3938,6 +4022,15 @@ fn decode_section_b(
         pattern_fn_arm_modules.insert(read_hir_id_raw(&mut dec)?, dec.read_var_u32()?);
     }
 
+    let sl_len = read_len_raw(&mut dec, "statement_labels")?;
+    let mut statement_labels = BTreeMap::new();
+    for _ in 0..sl_len {
+        let hid = read_hir_id_raw(&mut dec)?;
+        let name = read_sym_raw(&mut dec, symbols)?;
+        let span = read_span_raw(&mut dec)?;
+        statement_labels.insert(hid, Ident { name, span });
+    }
+
     // 5. Cold body index + bounds validation
     let cold_count = read_len_raw(&mut dec, "cold_bodies")?;
     let mut cold_index = FxHashMap::with_capacity_and_hasher(cold_count, Default::default());
@@ -3988,6 +4081,7 @@ fn decode_section_b(
         module_parents,
         package_root_modules,
         pattern_fn_arm_modules,
+        statement_labels,
         cold_index,
         cold_base,
     })
@@ -4245,6 +4339,7 @@ pub fn decode_hir_base<'hir>(
         sec_b.module_parents,
         sec_b.package_root_modules,
         sec_b.pattern_fn_arm_modules,
+        sec_b.statement_labels,
     );
     if materialize_all_bodies {
         pkg.materialize_lazy_bodies();
@@ -4385,6 +4480,132 @@ mod tests {
                 false
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn hir_base_roundtrips_memory_effects_views_reachability_and_stmt_labels() {
+        let arena = HirArena::new();
+        let mut pkg = Package::new();
+        let owner = OwnerId::new(LocalDefId::new(1));
+        let span = Span::new(BytePos(0), BytePos(40));
+
+        let x_expr = arena.alloc_expr(Expr {
+            hir_id: HirId::new(owner, ItemLocalId::new(1)),
+            kind: ExprKind::Lit(Lit {
+                kind: LitKind::Integer("1".into()),
+                span,
+            }),
+            span,
+        });
+        let cell_expr = arena.alloc_expr(Expr {
+            hir_id: HirId::new(owner, ItemLocalId::new(2)),
+            kind: ExprKind::TakeCell(x_expr),
+            span,
+        });
+        let refcell_expr = arena.alloc_expr(Expr {
+            hir_id: HirId::new(owner, ItemLocalId::new(3)),
+            kind: ExprKind::TakeRefCell {
+                target: x_expr,
+                range: Some(x_expr),
+            },
+            span,
+        });
+        let targets = arena.alloc_expr_slice(vec![cell_expr.clone(), refcell_expr.clone()]);
+        let inner_ty = arena.alloc_expr(Expr {
+            hir_id: HirId::new(owner, ItemLocalId::new(4)),
+            kind: ExprKind::TyType,
+            span,
+        });
+        let reach_ty = arena.alloc_expr(Expr {
+            hir_id: HirId::new(owner, ItemLocalId::new(5)),
+            kind: ExprKind::ReachabilityQualifiedType {
+                targets,
+                inner: inner_ty,
+            },
+            span,
+        });
+        let cases = arena.alloc_outcome_case_slice(vec![
+            crate::OutcomeCase {
+                label: Some(Ident::new("fast", span)),
+                condition: Some(x_expr),
+                effect: cell_expr,
+                span,
+            },
+            crate::OutcomeCase {
+                label: Some(Ident::new("slow", span)),
+                condition: None,
+                effect: refcell_expr,
+                span,
+            },
+        ]);
+        let constraints = arena.alloc_clause_slice(vec![
+            ClauseConstraint {
+                hir_id: HirId::new(owner, ItemLocalId::new(6)),
+                label: None,
+                kind: ClauseConstraintKind::Outcome(crate::OutcomeExpr::Cases(cases)),
+                span,
+            },
+            ClauseConstraint {
+                hir_id: HirId::new(owner, ItemLocalId::new(7)),
+                label: Some(Ident::new("uncond", span)),
+                kind: ClauseConstraintKind::Outcome(crate::OutcomeExpr::Unconditional(cell_expr)),
+                span,
+            },
+        ]);
+        let assumes_id = HirId::new(owner, ItemLocalId::new(8));
+        let assumes_expr = arena.alloc_expr(Expr {
+            hir_id: assumes_id,
+            kind: ExprKind::Assumes(x_expr),
+            span,
+        });
+        pkg.statement_labels
+            .insert(assumes_id, Ident::new("pre_ok", span));
+
+        let body_id = BodyId::new(HirId::new(owner, ItemLocalId::new(9)));
+        pkg.insert_body(
+            body_id,
+            Body {
+                params: &[],
+                value: assumes_expr,
+            },
+        );
+        let item = arena.alloc_item(Item {
+            owner_id: owner,
+            ident: Ident::new("f", span),
+            kind: ItemKind::Fn(
+                FnSig {
+                    params: &[],
+                    return_ty: Some(reach_ty),
+                    return_bind: None,
+                    return_binding: None,
+                    modifiers: FnModifiers::default(),
+                    clause_params: &[],
+                    clause_constraints: constraints,
+                    span,
+                },
+                body_id,
+            ),
+            span,
+        });
+        pkg.insert_owner(
+            owner,
+            OwnerInfo {
+                node: OwnerNode::Item(item),
+                nodes: OwnerNodes::new(),
+            },
+        );
+        pkg.root_mod = owner;
+
+        let encoded = encode_hir_base(&pkg, 40).expect("encode");
+        let arena2 = HirArena::new();
+        let mut decoded =
+            decode_hir_base(Arc::from(encoded), &arena2, Some(40), false).expect("decode");
+        decoded.materialize_lazy_bodies();
+        assert_eq!(decoded.dump_to_lisp(), pkg.dump_to_lisp());
+        assert_eq!(
+            decoded.statement_labels.get(&assumes_id).map(|id| id.name),
+            Some(Symbol::intern("pre_ok"))
         );
     }
 }

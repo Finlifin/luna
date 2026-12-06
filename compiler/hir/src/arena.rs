@@ -15,7 +15,7 @@ use std::mem;
 use rustc_arena_modified::typed_arena::TypedArena;
 
 use crate::body::{Body, BodyParam};
-use crate::clause::{ClauseConstraint, ClauseParam};
+use crate::clause::{ClauseConstraint, ClauseParam, OutcomeCase};
 use crate::common::{Arg, FnParam, PathSegment, TyParam};
 use crate::decl::LetDecl;
 use crate::expr::{Block, ClosureEnvironmentBinding, ClosureParam, CondictionArm, Expr, FieldExpr};
@@ -38,6 +38,7 @@ pub struct HirArena {
     field_defs: TypedArena<FieldDef<'static>>,
     variants: TypedArena<Variant<'static>>,
     clauses: TypedArena<ClauseConstraint<'static>>,
+    outcome_cases: TypedArena<OutcomeCase<'static>>,
     params: TypedArena<BodyParam<'static>>,
     let_decls: TypedArena<LetDecl<'static>>,
     closure_params: TypedArena<ClosureParam<'static>>,
@@ -78,6 +79,7 @@ impl HirArena {
             field_defs: TypedArena::new(),
             variants: TypedArena::new(),
             clauses: TypedArena::new(),
+            outcome_cases: TypedArena::new(),
             params: TypedArena::new(),
             let_decls: TypedArena::new(),
             closure_params: TypedArena::new(),
@@ -168,6 +170,13 @@ impl HirArena {
     impl_arena_alloc!(alloc_variant, alloc_variant_slice, variants, Variant);
 
     impl_arena_alloc!(alloc_clause, alloc_clause_slice, clauses, ClauseConstraint);
+
+    impl_arena_alloc!(
+        alloc_outcome_case,
+        alloc_outcome_case_slice,
+        outcome_cases,
+        OutcomeCase
+    );
 
     impl_arena_alloc!(alloc_param, alloc_param_slice, params, BodyParam);
 

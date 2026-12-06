@@ -19,7 +19,9 @@ use nir::Sha256;
 use symbol::{DefId, PathAnchor};
 
 use crate::body::{Body, BodyId, BodyParam};
-use crate::clause::{ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind};
+use crate::clause::{
+    ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind, OutcomeExpr,
+};
 use crate::common::{
     Arg, BinOp, BindingMode, FnParam, Lit, LitKind, Path, PathSegment, TyParam, TyParamKind, UnOp,
 };
@@ -160,6 +162,7 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         | ExprKind::TyTraitObject(inner)
         | ExprKind::LiftType(inner)
         | ExprKind::TakeOld(inner)
+        | ExprKind::TakeCell(inner)
         | ExprKind::TakeBitVec(inner)
         | ExprKind::TakeTagName(inner)
         | ExprKind::TakeAttribute(inner)
@@ -177,6 +180,12 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         }
         ExprKind::RefinedType { requirement, base } => {
             expr_contains_placeholder(requirement) || expr_contains_placeholder(base)
+        }
+        ExprKind::ReachabilityQualifiedType { targets, inner } => {
+            expr_contains_placeholder(inner) || targets.iter().any(expr_contains_placeholder)
+        }
+        ExprKind::TakeRefCell { target, range } => {
+            expr_contains_placeholder(target) || range.is_some_and(expr_contains_placeholder)
         }
         ExprKind::TyFn(params)
         | ExprKind::TyComptimeFn(params)
@@ -1032,8 +1041,23 @@ impl<'a> HashCtx<'a> {
                     h.u8(2);
                     h.hash_expr(e);
                 }
-                ClauseConstraintKind::Outcome => {
+                ClauseConstraintKind::Outcome(outcome) => {
                     h.u8(3);
+                    match outcome {
+                        OutcomeExpr::Unconditional(e) => {
+                            h.u8(0);
+                            h.hash_expr(e);
+                        }
+                        OutcomeExpr::Cases(cases) => {
+                            h.u8(1);
+                            h.slice(cases, |h, case| {
+                                h.tag(b"outcome-case");
+                                h.opt(case.label, |h, id| h.str(&id.name));
+                                h.opt(case.condition, |h, cond| h.hash_expr(cond));
+                                h.hash_expr(case.effect);
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -1862,7 +1886,11 @@ impl<'a> HashCtx<'a> {
                 self.hash_expr(a);
                 self.hash_expr(b);
             }
-            ExprKind::ReachabilityType => self.tag(b"t:reachability"),
+            ExprKind::ReachabilityQualifiedType { targets, inner } => {
+                self.tag(b"t:reach-qual");
+                self.slice(targets, |h, target| h.hash_expr(target));
+                self.hash_expr(inner);
+            }
             ExprKind::ErrorQualifiedType(e, t) => {
                 self.tag(b"t:err-qual");
                 self.hash_expr(e);
@@ -1898,6 +1926,15 @@ impl<'a> HashCtx<'a> {
             ExprKind::TakeOld(e) => {
                 self.tag(b"e:take-old");
                 self.hash_expr(e);
+            }
+            ExprKind::TakeCell(e) => {
+                self.tag(b"e:take-cell");
+                self.hash_expr(e);
+            }
+            ExprKind::TakeRefCell { target, range } => {
+                self.tag(b"e:take-refcell");
+                self.hash_expr(target);
+                self.opt(*range, |h, r| h.hash_expr(r));
             }
             ExprKind::TakeBitVec(e) => {
                 self.tag(b"e:take-bitvec");

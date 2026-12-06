@@ -613,8 +613,15 @@ pub enum NodeKind {
     Invariant, // a, b
     // decreases(: label_id)? expr
     Decreases, // a, b
-    // TODO
-    Outcomes, // TODO
+    // outcomes (expr | outcome_case*)
+    // child 0: unconditional effect expr (0 if conditional cases)
+    // child 1: multi-child OutcomeCase list (empty if unconditional)
+    Outcomes, // a, N
+    // case (: label_id)? (expr | else) => expr
+    // child 0: label_id (0 if absent)
+    // child 1: condition expr (0 for `else`)
+    // child 2: effect expr
+    OutcomeCase, // a, b, c
     // requires(: label_id)? expr
     Requires, // a, b
     // ensures(: label_id)? expr
@@ -1031,6 +1038,7 @@ impl NodeKind {
             Invariant,
             Decreases,
             Outcomes,
+            OutcomeCase,
             Requires,
             Ensures,
             TraitBoundDeclClause,
@@ -1245,7 +1253,8 @@ impl NodeKind {
             | OptionalDeclClause
             | OptionalParam
             | StructField
-            | ClosureEnvironmentBinding => NodeType::TripleChildren,
+            | ClosureEnvironmentBinding
+            | OutcomeCase => NodeType::TripleChildren,
 
             // Quadruple children (a, b, c, d)
             LetDecl | VarDecl | ConstDecl | IfIsMatch | WhileIsMatch | ForStatement => {
@@ -1305,10 +1314,11 @@ impl NodeKind {
             | SpliceExpr
             | SplicePattern
             | ContextualExprType
-            | ContextualPatternType => NodeType::SingleWithMultiChildren, // a, N
+            | ContextualPatternType
+            | Outcomes => NodeType::SingleWithMultiChildren, // a, N
 
             // TODO items
-            FieldMethodBound | DeclarationBound | Outcomes => NodeType::SingleChild,
+            FieldMethodBound | DeclarationBound => NodeType::SingleChild,
         }
     }
 }

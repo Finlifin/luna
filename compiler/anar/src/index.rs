@@ -1645,7 +1645,17 @@ impl<'a> IndexBuilder<'a> {
             | ClauseConstraintKind::Decreases(e) => {
                 self.walk_expr(ctx, e, false);
             }
-            ClauseConstraintKind::Outcome => {}
+            ClauseConstraintKind::Outcome(outcome) => match outcome {
+                hir::OutcomeExpr::Unconditional(e) => self.walk_expr(ctx, e, false),
+                hir::OutcomeExpr::Cases(cases) => {
+                    for case in cases {
+                        if let Some(cond) = case.condition {
+                            self.walk_expr(ctx, cond, false);
+                        }
+                        self.walk_expr(ctx, case.effect, false);
+                    }
+                }
+            },
         }
     }
 
@@ -2003,6 +2013,7 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::TyTraitObject(inner)
             | ExprKind::LiftType(inner)
             | ExprKind::TakeOld(inner)
+            | ExprKind::TakeCell(inner)
             | ExprKind::TakeBitVec(inner)
             | ExprKind::TakeTagName(inner)
             | ExprKind::TakeAttribute(inner)
@@ -2220,6 +2231,18 @@ impl<'a> IndexBuilder<'a> {
                     }
                 }
             }
+            ExprKind::TakeRefCell { target, range } => {
+                self.walk_expr(ctx, target, false);
+                if let Some(r) = range {
+                    self.walk_expr(ctx, r, false);
+                }
+            }
+            ExprKind::ReachabilityQualifiedType { targets, inner } => {
+                for target in *targets {
+                    self.walk_expr(ctx, target, false);
+                }
+                self.walk_expr(ctx, inner, false);
+            }
             ExprKind::DeliveredType(_)
             | ExprKind::Lit(_)
             | ExprKind::UnresolvedIdent(_)
@@ -2231,7 +2254,6 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::Undefined
             | ExprKind::Null
             | ExprKind::Unit
-            | ExprKind::ReachabilityType
             | ExprKind::TyPlaceholder
             | ExprKind::TyNoReturn
             | ExprKind::TyVoid
@@ -3865,7 +3887,6 @@ pub fn is_keyword_token(kind: TokenKind) -> bool {
             | TokenKind::Lift
             | TokenKind::Match
             | TokenKind::Matches
-            | TokenKind::Move
             | TokenKind::Mod
             | TokenKind::Newtype
             | TokenKind::Not

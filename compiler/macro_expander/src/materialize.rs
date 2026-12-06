@@ -138,7 +138,6 @@ fn is_keyword(kind: TokenKind) -> bool {
             | TokenKind::Lift
             | TokenKind::Match
             | TokenKind::Matches
-            | TokenKind::Move
             | TokenKind::Mod
             | TokenKind::Newtype
             | TokenKind::Not

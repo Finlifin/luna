@@ -2373,7 +2373,7 @@ impl<'a> Formatter<'a> {
         let header = if label != 0 {
             let lbl = self.decode_id(label, cursor + 1);
             cursor += 2;
-            format!("{kw}: {lbl}")
+            format!("{kw}:{lbl}")
         } else {
             kw.to_string()
         };
@@ -2385,6 +2385,74 @@ impl<'a> Formatter<'a> {
             Doc::indent(tab, Doc::concat([Doc::Line, pred_doc])),
         ]));
         (doc, ends_b)
+    }
+
+    pub fn format_outcomes_clause(&mut self, node: NodeIndex, slot: TokenSlot) -> Doc {
+        let ch = self.parsed.ast.get_children(node);
+        let tab = self.tab_spaces();
+        if ch[0] != 0 {
+            let eff_slot = slot.child_slot_from(self.parsed, slot.first + 1, ch[0]);
+            let eff_doc = self.format_expr(ch[0], eff_slot);
+            return Doc::group(Doc::concat([
+                Doc::str("outcomes"),
+                Doc::indent(tab, Doc::concat([Doc::Line, eff_doc])),
+            ]));
+        }
+        let cases = self
+            .parsed
+            .ast
+            .get_multi_child_slice(ch[1])
+            .unwrap_or(&[])
+            .to_vec();
+        let mut cursor = slot.first + 1;
+        let mut case_docs = Vec::with_capacity(cases.len() * 3);
+        for (idx, case_node) in cases.iter().copied().enumerate() {
+            let cs = slot.child_slot_from(self.parsed, cursor, case_node);
+            let case_ch = self.parsed.ast.get_children(case_node);
+            let label = case_ch[0];
+            let cond = case_ch[1];
+            let eff = case_ch[2];
+            let mut inner_cursor = cs.first + 1; // past `case`
+            let header = if label != 0 {
+                let lbl = self.decode_id(label, inner_cursor + 1);
+                inner_cursor += 2; // past `:` and label
+                format!("case:{lbl}")
+            } else {
+                "case".to_string()
+            };
+            let arrow_tok = self
+                .parsed
+                .find_depth_zero_token(inner_cursor, cs.last, |k| k == TokenKind::FatArrow, false)
+                .unwrap_or(inner_cursor);
+            let cond_doc = if cond == 0 {
+                Doc::str("else")
+            } else {
+                let cond_slot =
+                    TokenSlot::new(inner_cursor, arrow_tok.saturating_sub(1).max(inner_cursor));
+                self.format_expr(cond, cond_slot)
+            };
+            let eff_slot = cs.child_slot_from(self.parsed, arrow_tok + 1, eff);
+            let eff_doc = self.format_expr(eff, eff_slot);
+            if idx > 0 {
+                case_docs.push(Doc::str(","));
+                case_docs.push(Doc::HardLine);
+            }
+            case_docs.push(Doc::group(Doc::concat([
+                Doc::text(header),
+                Doc::space(),
+                cond_doc,
+                Doc::str(" =>"),
+                Doc::indent(tab, Doc::concat([Doc::Line, eff_doc])),
+            ])));
+            cursor = cs.last + 1;
+            if cursor <= slot.last && self.parsed.sig_tokens[cursor].kind == TokenKind::Comma {
+                cursor += 1;
+            }
+        }
+        Doc::concat([
+            Doc::str("outcomes"),
+            Doc::indent(tab, Doc::concat([Doc::HardLine, Doc::concat(case_docs)])),
+        ])
     }
 
     /// Format `{ arm1, arm2, ... }` for `match`, `when`, `!`, `#`, `if ... is do`, and `while ... is do`.

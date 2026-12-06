@@ -175,8 +175,6 @@ impl Parser<'_> {
     }
 
     // Predicate nodes share the clause layout (optional label, predicate).
-    // Statements currently have no label syntax, so retain an explicit empty
-    // slot rather than exposing the next arena allocation as a second child.
     fn try_predicate_statement(
         &mut self,
         rule: Rule,
@@ -186,6 +184,19 @@ impl Parser<'_> {
     ) -> ParseResult {
         self.scoped_with_expected_prefix(&[prefix], |p| {
             p.eat_tokens(1);
+            let label_id = if p.eat_token(TokenKind::Colon) {
+                let id = p.try_id()?;
+                if id == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected an identifier after `:`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                id
+            } else {
+                0
+            };
             let predicate = (rule.parser)(p)?;
             if predicate == 0 {
                 return Err(ParseError::invalid_syntax(
@@ -195,7 +206,7 @@ impl Parser<'_> {
                 ));
             }
             Ok(NodeBuilder::new(kind, p.current_span())
-                .add_single_child(0)
+                .add_single_child(label_id)
                 .add_single_child(predicate)
                 .build(&mut p.ast))
         })

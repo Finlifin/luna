@@ -592,6 +592,108 @@ impl Parser<'_> {
         .build(&mut self.ast))
     }
 
+    /// outcome_clause -> outcomes outcome_expr
+    /// outcome_expr -> outcome_case (',' outcome_case)* ','? | expr
+    /// outcome_case -> case (':' id)? (expr | else) '=>' expr
+    fn parse_outcomes_clause(&mut self) -> ParseResult {
+        self.eat_tokens(1); // eat `outcomes`
+        if self.peek_next_token().kind == TokenKind::Case {
+            let mut cases = Vec::new();
+            loop {
+                let case_node = self.parse_outcome_case()?;
+                cases.push(case_node);
+                if self.peek(&[TokenKind::Comma, TokenKind::Case]) {
+                    self.eat_tokens(1); // consume `,` between outcome cases
+                    continue;
+                }
+                break;
+            }
+            return Ok(NodeBuilder::new(NodeKind::Outcomes, self.current_span())
+                .add_single_child(0)
+                .add_multiple_children(cases)
+                .build(&mut self.ast));
+        }
+
+        let effect = self.try_expr_without_extended_call()?;
+        if effect == 0 {
+            return Err(ParseError::invalid_syntax(
+                "expected a memory effect expression or `case` arm after `outcomes`".to_string(),
+                self.peek_next_token().kind,
+                self.next_token_span(),
+            ));
+        }
+        if let Some(err) = self.check_non_block_extended_call_conflict(
+            effect,
+            "an `outcomes` clause",
+            Some(TokenKind::LBrace),
+        ) {
+            return Err(err);
+        }
+        Ok(NodeBuilder::new(NodeKind::Outcomes, self.current_span())
+            .add_single_child(effect)
+            .add_multiple_children(Vec::new())
+            .build(&mut self.ast))
+    }
+
+    fn parse_outcome_case(&mut self) -> ParseResult {
+        self.scoped_with_expected_prefix(TokenKind::Case.as_ref(), |p| {
+            p.eat_tokens(1); // eat `case`
+            let label_id = if p.eat_token(TokenKind::Colon) {
+                let id = p.try_id()?;
+                if id == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected an identifier after `:`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                id
+            } else {
+                0
+            };
+            let condition = if p.eat_token(TokenKind::Else) {
+                0
+            } else {
+                let cond = p.try_expr_without_extended_call()?;
+                if cond == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected a condition expression or `else` in `outcomes` case".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                cond
+            };
+            if !p.eat_token(TokenKind::FatArrow) {
+                return Err(ParseError::unexpected_token(
+                    TokenKind::FatArrow,
+                    p.peek_next_token().kind,
+                    p.next_token_span(),
+                ));
+            }
+            let effect = p.try_expr_without_extended_call()?;
+            if effect == 0 {
+                return Err(ParseError::invalid_syntax(
+                    "expected a memory effect expression after `=>` in `outcomes` case".to_string(),
+                    p.peek_next_token().kind,
+                    p.next_token_span(),
+                ));
+            }
+            if let Some(err) = p.check_non_block_extended_call_conflict(
+                effect,
+                "an `outcomes` case arm",
+                Some(TokenKind::LBrace),
+            ) {
+                return Err(err);
+            }
+            Ok(NodeBuilder::new(NodeKind::OutcomeCase, p.current_span())
+                .add_single_child(label_id)
+                .add_single_child(condition)
+                .add_single_child(effect)
+                .build(&mut p.ast))
+        })
+    }
+
     /// Parse a single clause in a `where` block.
     /// clause -> decl_clause | verification_clause | outcome_clause
     pub fn try_clause(&mut self) -> ParseResult {
@@ -603,11 +705,12 @@ impl Parser<'_> {
             if delimited && let Some(err) = p.check_param_heuristics() {
                 return Err(err);
             }
-            // Verification clauses
+            // Verification and outcome clauses
             match p.peek_next_token().kind {
                 TokenKind::Requires => return p.parse_predicate_clause(TokenKind::Requires),
                 TokenKind::Ensures => return p.parse_predicate_clause(TokenKind::Ensures),
                 TokenKind::Decreases => return p.parse_predicate_clause(TokenKind::Decreases),
+                TokenKind::Outcomes => return p.parse_outcomes_clause(),
                 _ => (),
             }
 
@@ -668,6 +771,7 @@ impl Parser<'_> {
                 .with_secondary_label(where_span, "`where` starts here"));
             }
             if let Some(&last_clause) = clauses.last()
+                && p.ast.get_node_kind(last_clause) != Some(NodeKind::Outcomes)
                 && let Some(last_ty) = p.ast.get_children(last_clause).last().copied()
                 && last_ty != 0
                 && let Some(err) = p.check_non_block_extended_call_conflict(

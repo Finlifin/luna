@@ -406,7 +406,17 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
                 hir::clause::ClauseConstraintKind::Requires(e)
                 | hir::clause::ClauseConstraintKind::Ensures(e)
                 | hir::clause::ClauseConstraintKind::Decreases(e) => self.walk_expr(e)?,
-                hir::clause::ClauseConstraintKind::Outcome => {}
+                hir::clause::ClauseConstraintKind::Outcome(outcome) => match outcome {
+                    hir::OutcomeExpr::Unconditional(e) => self.walk_expr(e)?,
+                    hir::OutcomeExpr::Cases(cases) => {
+                        for case in cases {
+                            if let Some(cond) = case.condition {
+                                self.walk_expr(cond)?;
+                            }
+                            self.walk_expr(case.effect)?;
+                        }
+                    }
+                },
             }
         }
         Ok(())
@@ -821,6 +831,7 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
             | H::TyTraitObject(a)
             | H::LiftType(a)
             | H::TakeOld(a)
+            | H::TakeCell(a)
             | H::TakeBitVec(a)
             | H::TakeTagName(a)
             | H::TakeAttribute(a)
@@ -873,6 +884,18 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
                     self.walk_ty_param(param)?;
                 }
             }
+            H::TakeRefCell { target, range } => {
+                self.walk_expr(target)?;
+                if let Some(range) = range {
+                    self.walk_expr(range)?;
+                }
+            }
+            H::ReachabilityQualifiedType { targets, inner } => {
+                for target in *targets {
+                    self.walk_expr(target)?;
+                }
+                self.walk_expr(inner)?;
+            }
             H::DeliveredType(_)
             | H::Lit(_)
             | H::Path(_)
@@ -888,7 +911,6 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
             | H::Undefined
             | H::Null
             | H::Unit
-            | H::ReachabilityType
             | H::TyPlaceholder
             | H::TyNoReturn
             | H::TyVoid

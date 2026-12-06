@@ -832,3 +832,38 @@ fn buffers(x: i32, y: i32, z: i32) {
         "{got}"
     );
 }
+
+#[test]
+fn formats_memory_effects_outcomes_reachability_views_and_labels() {
+    let src = "\
+pub spec fn move(v: MemoryView) -> MemoryEffect = v;
+
+pub fn longer(a: str, b: str) -> &a &b str
+where
+    outcomes read(a'cell) and read(b'refcell(0..n)),
+{
+    assumes:nonempty true;
+    a
+}
+
+pub fn push(*self, value: i32) -> !AllocErr void
+where
+    outcomes
+        case:within_cap self.length() < self.capacity() => modify(self) and write(self.at_view(self.length())),
+        case:need_realloc else => modify(self) and kill(self.buffer()),
+    ensures:len_inc self.length() == self.length()'old + 1,
+{
+}
+";
+    let once = fmt_ok(src);
+    let twice = fmt_ok(&once);
+    assert_eq!(once, twice, "formatting must be idempotent:\n{once}");
+    assert!(once.contains("pub spec fn move("), "{once}");
+    assert!(once.contains("-> &a &b str"), "{once}");
+    assert!(once.contains("a'cell"), "{once}");
+    assert!(once.contains("b'refcell(0..n)"), "{once}");
+    assert!(once.contains("assumes:nonempty true;"), "{once}");
+    assert!(once.contains("case:within_cap"), "{once}");
+    assert!(once.contains("case:need_realloc else =>"), "{once}");
+    assert!(once.contains("ensures:len_inc"), "{once}");
+}

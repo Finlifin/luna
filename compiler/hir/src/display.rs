@@ -752,13 +752,35 @@ impl Display for ClauseConstraint<'_> {
     }
 }
 
+impl Display for OutcomeCase<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        form!(
+            f,
+            "outcome-case",
+            "label" => Maybe(self.label.map(Name)),
+            "condition" => Maybe(self.condition),
+            "effect" => self.effect,
+            "span" => Location(self.span),
+        )
+    }
+}
+
+impl Display for OutcomeExpr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unconditional(expr) => form!(f, "unconditional", "effect" => expr),
+            Self::Cases(cases) => form!(f, "cases", "arms" => List(cases)),
+        }
+    }
+}
+
 impl Display for ClauseConstraintKind<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Requires(expr) => form!(f, "requires", "value" => expr),
             Self::Ensures(expr) => form!(f, "ensures", "value" => expr),
             Self::Decreases(expr) => form!(f, "decreases", "value" => expr),
-            Self::Outcome => form!(f, "outcome"),
+            Self::Outcome(outcome) => form!(f, "outcome", "value" => outcome),
         }
     }
 }
@@ -1008,7 +1030,9 @@ impl Display for ExprKind<'_> {
             Self::TyFnArrow(params, ret) => {
                 form!(f, "ty-fn-arrow", "params" => params, "return-type" => ret)
             }
-            Self::ReachabilityType => form!(f, "reachability-type"),
+            Self::ReachabilityQualifiedType { targets, inner } => {
+                form!(f, "reachability-qualified-type", "targets" => List(targets), "inner" => inner)
+            }
             Self::ErrorQualifiedType(errors, result) => {
                 form!(f, "error-qualified-type", "errors" => errors, "result" => result)
             }
@@ -1037,6 +1061,10 @@ impl Display for ExprKind<'_> {
             Self::Exist => form!(f, "exist"),
             Self::Builtin(name) => form!(f, "builtin", "name" => Quoted(name)),
             Self::TakeOld(value) => form!(f, "take-old", "value" => value),
+            Self::TakeCell(value) => form!(f, "take-cell", "value" => value),
+            Self::TakeRefCell { target, range } => {
+                form!(f, "take-refcell", "target" => target, "range" => Maybe(*range))
+            }
             Self::TakeIntrinsic(value) => form!(f, "take-intrinsic", "tag" => value),
             Self::TakeAttribute(value) => form!(f, "take-attribute", "value" => value),
             Self::TakeTagName(value) => form!(f, "take-tag-name", "value" => value),

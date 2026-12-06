@@ -354,6 +354,7 @@ fn expr_mentions_clause<'h>(
         | E::ErrorPropagate(e)
         | E::OptionPropagate(e)
         | E::TakeOld(e)
+        | E::TakeCell(e)
         | E::TakeBitVec(e)
         | E::TakeIntrinsic(e)
         | E::TakeAttribute(e)
@@ -1100,6 +1101,21 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
             }
             E::TypeOf(a) => E::TypeOf(self.rewrite_expr(a, d)?),
             E::TakeOld(a) => E::TakeOld(self.rewrite_expr(a, d)?),
+            E::TakeCell(a) => E::TakeCell(self.rewrite_expr(a, d)?),
+            E::TakeRefCell { target, range } => E::TakeRefCell {
+                target: self.rewrite_expr(target, d)?,
+                range: range.map(|r| self.rewrite_expr(r, d)).transpose()?,
+            },
+            E::ReachabilityQualifiedType { targets, inner } => {
+                let mut cloned = Vec::with_capacity(targets.len());
+                for t in *targets {
+                    cloned.push(self.rewrite_expr(t, d)?.clone());
+                }
+                E::ReachabilityQualifiedType {
+                    targets: self.arena.alloc_expr_slice(cloned),
+                    inner: self.rewrite_expr(inner, d)?,
+                }
+            }
             E::TakeBitVec(a) => E::TakeBitVec(self.rewrite_expr(a, d)?),
             E::TakeIntrinsic(a) => E::TakeIntrinsic(self.rewrite_expr(a, d)?),
             E::TakeAttribute(a) => E::TakeAttribute(self.rewrite_expr(a, d)?),
@@ -1518,7 +1534,26 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
                 C::Requires(e) => C::Requires(self.rewrite_expr(e, depth)?),
                 C::Ensures(e) => C::Ensures(self.rewrite_expr(e, depth)?),
                 C::Decreases(e) => C::Decreases(self.rewrite_expr(e, depth)?),
-                C::Outcome => C::Outcome,
+                C::Outcome(outcome) => C::Outcome(match outcome {
+                    hir::OutcomeExpr::Unconditional(e) => {
+                        hir::OutcomeExpr::Unconditional(self.rewrite_expr(e, depth)?)
+                    }
+                    hir::OutcomeExpr::Cases(cases) => {
+                        let mut cloned = Vec::with_capacity(cases.len());
+                        for case in cases {
+                            cloned.push(hir::OutcomeCase {
+                                label: case.label,
+                                condition: case
+                                    .condition
+                                    .map(|cond| self.rewrite_expr(cond, depth))
+                                    .transpose()?,
+                                effect: self.rewrite_expr(case.effect, depth)?,
+                                span: case.span,
+                            });
+                        }
+                        hir::OutcomeExpr::Cases(self.arena.alloc_outcome_case_slice(cloned))
+                    }
+                }),
             };
             out.push(c);
         }
@@ -2167,15 +2202,31 @@ pub(super) fn prune_unused_execution_clauses<'h>(
         }
         if !referenced {
             for c in sig.clause_constraints {
-                let expr = match c.kind {
-                    C::Requires(e) | C::Ensures(e) | C::Decreases(e) => Some(e),
-                    C::Outcome => None,
+                let mentioned = match c.kind {
+                    C::Requires(e) | C::Ensures(e) | C::Decreases(e) => {
+                        expr_mentions_clause(e, fresh, fuel, 0)?
+                    }
+                    C::Outcome(hir::OutcomeExpr::Unconditional(e)) => {
+                        expr_mentions_clause(e, fresh, fuel, 0)?
+                    }
+                    C::Outcome(hir::OutcomeExpr::Cases(cases)) => {
+                        let mut hit = false;
+                        for case in cases {
+                            if let Some(cond) = case.condition
+                                && expr_mentions_clause(cond, fresh, fuel, 0)?
+                            {
+                                hit = true;
+                                break;
+                            }
+                            if expr_mentions_clause(case.effect, fresh, fuel, 0)? {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    }
                 };
-                if expr
-                    .map(|e| expr_mentions_clause(e, fresh, fuel, 0))
-                    .transpose()?
-                    .unwrap_or(false)
-                {
+                if mentioned {
                     referenced = true;
                     break;
                 }
@@ -2300,7 +2351,26 @@ pub(super) fn generic_request_requirement_check_drafts<'h>(
             C::Requires(e) => C::Requires(target_subst.subst_source_expr(e, 0)?),
             C::Ensures(e) => C::Ensures(target_subst.subst_source_expr(e, 0)?),
             C::Decreases(e) => C::Decreases(target_subst.subst_source_expr(e, 0)?),
-            C::Outcome => C::Outcome,
+            C::Outcome(outcome) => C::Outcome(match outcome {
+                hir::OutcomeExpr::Unconditional(e) => {
+                    hir::OutcomeExpr::Unconditional(target_subst.subst_source_expr(e, 0)?)
+                }
+                hir::OutcomeExpr::Cases(cases) => {
+                    let mut cloned = Vec::with_capacity(cases.len());
+                    for case in cases {
+                        cloned.push(hir::OutcomeCase {
+                            label: case.label,
+                            condition: case
+                                .condition
+                                .map(|cond| target_subst.subst_source_expr(cond, 0))
+                                .transpose()?,
+                            effect: target_subst.subst_source_expr(case.effect, 0)?,
+                            span: case.span,
+                        });
+                    }
+                    hir::OutcomeExpr::Cases(arena.alloc_outcome_case_slice(cloned))
+                }
+            }),
         };
         target_reqs.push(c);
     }
@@ -2410,7 +2480,26 @@ pub(super) fn generic_request_requirement_check_drafts<'h>(
             C::Requires(e) => C::Requires(caller_subst.subst_source_expr(e, 0)?),
             C::Ensures(e) => C::Ensures(caller_subst.subst_source_expr(e, 0)?),
             C::Decreases(e) => C::Decreases(caller_subst.subst_source_expr(e, 0)?),
-            C::Outcome => C::Outcome,
+            C::Outcome(outcome) => C::Outcome(match outcome {
+                hir::OutcomeExpr::Unconditional(e) => {
+                    hir::OutcomeExpr::Unconditional(caller_subst.subst_source_expr(e, 0)?)
+                }
+                hir::OutcomeExpr::Cases(cases) => {
+                    let mut cloned = Vec::with_capacity(cases.len());
+                    for case in cases {
+                        cloned.push(hir::OutcomeCase {
+                            label: case.label,
+                            condition: case
+                                .condition
+                                .map(|cond| caller_subst.subst_source_expr(cond, 0))
+                                .transpose()?,
+                            effect: caller_subst.subst_source_expr(case.effect, 0)?,
+                            span: case.span,
+                        });
+                    }
+                    hir::OutcomeExpr::Cases(arena.alloc_outcome_case_slice(cloned))
+                }
+            }),
         };
         caller_reqs.push(c);
     }

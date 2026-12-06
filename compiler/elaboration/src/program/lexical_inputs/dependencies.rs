@@ -494,12 +494,17 @@ impl<'a, 'h> Reads<'a, 'h> {
                 Constraint::Requires(value)
                 | Constraint::Ensures(value)
                 | Constraint::Decreases(value) => self.expression(value)?,
-                Constraint::Outcome => {
-                    return Err(error(
-                        constraint.span,
-                        "lexical dependency has an unformed outcome contract",
-                    ));
-                }
+                Constraint::Outcome(outcome) => match outcome {
+                    hir::OutcomeExpr::Unconditional(value) => self.expression(value)?,
+                    hir::OutcomeExpr::Cases(cases) => {
+                        for case in cases {
+                            if let Some(condition) = case.condition {
+                                self.expression(condition)?;
+                            }
+                            self.expression(case.effect)?;
+                        }
+                    }
+                },
             }
         }
         Ok(())
@@ -934,6 +939,7 @@ impl<'a, 'h> Reads<'a, 'h> {
             | H::TyTraitObject(value)
             | H::LiftType(value)
             | H::TakeOld(value)
+            | H::TakeCell(value)
             | H::TakeBitVec(value)
             | H::TakeTagName(value)
             | H::TakeAttribute(value)
@@ -1118,6 +1124,18 @@ impl<'a, 'h> Reads<'a, 'h> {
                     "lexical dependency contains unresolved source",
                 ));
             }
+            H::TakeRefCell { target, range } => {
+                self.expression(target)?;
+                if let Some(range) = range {
+                    self.expression(range)?;
+                }
+            }
+            H::ReachabilityQualifiedType { targets, inner } => {
+                for target in *targets {
+                    self.expression(target)?;
+                }
+                self.expression(inner)?;
+            }
             H::Lit(_)
             | H::TacticParameter(_)
             | H::ResolvedLoopLabel(..)
@@ -1130,7 +1148,6 @@ impl<'a, 'h> Reads<'a, 'h> {
             | H::Undefined
             | H::Null
             | H::Unit
-            | H::ReachabilityType
             | H::TyPlaceholder
             | H::TyNoReturn
             | H::TyVoid

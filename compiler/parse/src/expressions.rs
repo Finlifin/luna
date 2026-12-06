@@ -2227,4 +2227,75 @@ mod cmtt_qualifier_tests {
             Some(NodeKind::ContextualExprType)
         );
     }
+
+    #[test]
+    fn memory_effects_outcomes_reachability_and_move_identifier_parse() {
+        let cases = [
+            "pub spec fn move(v: MemoryView) -> MemoryEffect = v;",
+            "pub fn f(a: str) -> &a str { a }",
+            "pub fn f(a: str, b: str) -> &a &b str { a }",
+            "pub fn f(a: str, b: str) -> &(a, b) str { a }",
+            "pub fn f(*self) -> &self.buffer() str { self }",
+            "pub fn f(*self) -> &self.pointer.* *i32 { self.pointer.* }",
+            "pub fn f() -> &.constant str { \"hi\" }",
+            "pub fn f(a: i32) -> &a'cell *i32 { a.ref }",
+            "pub fn f(a: *i32, n: usize) -> &a'refcell(0..n) *i32 { a }",
+            "pub fn f(a: *i32) -> &a ?*i32 { null }",
+            "pub fn f(a: str) -> &a !IoErr str { a }",
+            "pub fn f(a: str) -> !IoErr &a str { a }",
+            r#"pub fn set_if_zero(target: *i32, value: i32)
+               where outcomes modify(target) { target.* = value; }"#,
+            r#"pub fn push(*self, value: i32) -> !AllocErr void
+               where outcomes
+                   case:within_cap self.length() < self.capacity() =>
+                       modify(self) and write(self.at_view(self.length())),
+                   case:need_realloc else =>
+                       modify(self) and kill(self.buffer()),
+                   ensures:len_inc self.length() == self.length()'old + 1
+               { }"#,
+            r#"pub fn labeled(x: i32) {
+                   assumes:pos x > 0;
+                   asserts:nonneg x >= 0;
+                   invariant:bound x < 100;
+               }"#,
+        ];
+        for src in cases {
+            let _ = parse_ok(src);
+        }
+
+        // Verify chained `&a &b str` nests two ReachabilityQualifiedType nodes.
+        let chained = parse_ok("pub fn f(a: str, b: str) -> &a &b str { a }");
+        let outer = find_last(&chained, NodeKind::ReachabilityQualifiedType)
+            .expect("outer reachability node");
+        // In post-order build, inner is created before outer, so outer has inner as child 1.
+        let inner = chained.get_children(outer)[1];
+        assert_eq!(
+            chained.get_node_kind(inner),
+            Some(NodeKind::ReachabilityQualifiedType)
+        );
+
+        // Verify conditional outcomes produces OutcomeCase children and leaves trailing ensures clause intact.
+        let cond = parse_ok(
+            "pub fn push(*self) where outcomes case:a c => e1, case:b else => e2, ensures:ok true { }",
+        );
+        let outcomes = find_last(&cond, NodeKind::Outcomes).expect("outcomes clause");
+        let children = cond.get_children(outcomes);
+        assert_eq!(
+            children[0], 0,
+            "conditional outcomes has no unconditional expr"
+        );
+        let case_slice = cond
+            .get_multi_child_slice(children[1])
+            .expect("outcome cases");
+        assert_eq!(case_slice.len(), 2);
+        assert_eq!(
+            cond.get_node_kind(case_slice[0]),
+            Some(NodeKind::OutcomeCase)
+        );
+        assert_eq!(
+            cond.get_node_kind(case_slice[1]),
+            Some(NodeKind::OutcomeCase)
+        );
+        assert!(find_last(&cond, NodeKind::Ensures).is_some());
+    }
 }

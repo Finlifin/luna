@@ -6,17 +6,19 @@ use crate::{LoweringContext, expr::ExprContext};
 use ast::{NodeIndex, NodeKind};
 use hir::{
     ClauseParam,
-    clause::{ClauseConstraint, ClauseConstraintKind, ClauseParamKind},
+    clause::{ClauseConstraint, ClauseConstraintKind, ClauseParamKind, OutcomeCase, OutcomeExpr},
 };
 
 pub struct LoweredClauses<'hir> {
     pub params: Vec<ClauseParam<'hir>>,
     pub constraints: Vec<ClauseConstraint<'hir>>,
 }
+
 impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     pub fn lower_clauses(&mut self, nodes: &[NodeIndex]) -> LoweredClauses<'hir> {
         self.lower_clauses_with_result(nodes, None)
     }
+
     pub(crate) fn lower_clauses_with_result(
         &mut self,
         nodes: &[NodeIndex],
@@ -70,6 +72,49 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     label,
                     hir_id: self.next_hir_id(),
                     kind,
+                    span,
+                });
+                continue;
+            }
+            if kind == NodeKind::Outcomes {
+                let outcome = if children[0] != 0 {
+                    let effect = self.lower_expr(ExprContext::RuntimeProposition, children[0]);
+                    OutcomeExpr::Unconditional(self.arena.alloc_expr(effect))
+                } else {
+                    let case_nodes = self
+                        .ast
+                        .get_multi_child_slice(children[1])
+                        .unwrap_or(&[])
+                        .to_vec();
+                    let mut cases = Vec::with_capacity(case_nodes.len());
+                    for case_node in case_nodes {
+                        let Some((NodeKind::OutcomeCase, case_span, case_children)) =
+                            self.ast.get_node(case_node)
+                        else {
+                            continue;
+                        };
+                        let label =
+                            (case_children[0] != 0).then(|| self.node_to_ident(case_children[0]));
+                        let condition = (case_children[1] != 0).then(|| {
+                            let cond =
+                                self.lower_expr(ExprContext::RuntimeProposition, case_children[1]);
+                            &*self.arena.alloc_expr(cond)
+                        });
+                        let effect =
+                            self.lower_expr(ExprContext::RuntimeProposition, case_children[2]);
+                        cases.push(OutcomeCase {
+                            label,
+                            condition,
+                            effect: self.arena.alloc_expr(effect),
+                            span: case_span,
+                        });
+                    }
+                    OutcomeExpr::Cases(self.arena.alloc_outcome_case_slice(cases))
+                };
+                result.constraints.push(ClauseConstraint {
+                    label: None,
+                    hir_id: self.next_hir_id(),
+                    kind: ClauseConstraintKind::Outcome(outcome),
                     span,
                 });
                 continue;

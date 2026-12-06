@@ -36,7 +36,9 @@ pub mod trait_sources;
 
 pub use arena::HirArena;
 pub use body::{Body, BodyParam};
-pub use clause::{ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind};
+pub use clause::{
+    ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind, OutcomeCase, OutcomeExpr,
+};
 pub use common::{BinOp, BindingMode, Ident, Lit, LitKind, Path, Symbol, UnOp};
 pub use decl::LetDecl;
 pub use expr::{Block, CondictionArm, Expr, ExprKind, FieldExpr};
@@ -141,6 +143,9 @@ pub struct Package<'hir> {
     pub package_root_modules: std::collections::HashSet<u32>,
     /// Module ID where each `open fn` candidate arm is declared.
     pub pattern_fn_arm_modules: std::collections::HashMap<HirId, u32>,
+    /// DOD side table for `:label` annotations on verification statements
+    /// (`assumes:lbl`, `asserts:lbl`, `invariant:lbl`, `decreases:lbl`).
+    pub statement_labels: std::collections::BTreeMap<HirId, common::Ident>,
     /// Exclusive upper bound (`OwnerId.def_id.raw()`) of the closed upstream
     /// package prefix when lowered from a stratified upstream base.
     pub upstream_owner_end: Option<u32>,
@@ -181,6 +186,7 @@ impl<'hir> Package<'hir> {
             module_parents: std::collections::HashMap::new(),
             package_root_modules: std::collections::HashSet::new(),
             pattern_fn_arm_modules: std::collections::HashMap::new(),
+            statement_labels: std::collections::BTreeMap::new(),
             upstream_owner_end: None,
         }
     }
@@ -444,6 +450,7 @@ impl<'hir> Package<'hir> {
         module_parents: std::collections::HashMap<u32, u32>,
         package_root_modules: std::collections::HashSet<u32>,
         pattern_fn_arm_modules: std::collections::HashMap<HirId, u32>,
+        statement_labels: std::collections::BTreeMap<HirId, common::Ident>,
     ) -> Self {
         Self {
             owners,
@@ -478,6 +485,7 @@ impl<'hir> Package<'hir> {
             module_parents,
             package_root_modules,
             pattern_fn_arm_modules,
+            statement_labels,
             upstream_owner_end: None,
         }
     }

@@ -190,7 +190,7 @@ impl Checker<'_, '_> {
                 }
                 hir::clause::ClauseConstraintKind::Ensures(_)
                 | hir::clause::ClauseConstraintKind::Decreases(_)
-                | hir::clause::ClauseConstraintKind::Outcome => {
+                | hir::clause::ClauseConstraintKind::Outcome(_) => {
                     return Err(error(
                         clause.span,
                         "associated declarations only support requires precondition clauses",

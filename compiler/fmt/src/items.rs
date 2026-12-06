@@ -1891,6 +1891,7 @@ impl<'a> Formatter<'a> {
             | NodeKind::Asserts
             | NodeKind::Assumes
             | NodeKind::Axiom => self.format_verification_stmt_or_clause(node, kind, slot).0,
+            NodeKind::Outcomes => self.format_outcomes_clause(node, slot),
             _ => self.format_expr(node, slot),
         }
     }

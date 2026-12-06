@@ -626,6 +626,7 @@ fn hir_type_contains_placeholder(expr: &Expr<'_>) -> bool {
         | H::TyTraitObject(inner)
         | H::LiftType(inner)
         | H::TakeOld(inner)
+        | H::TakeCell(inner)
         | H::TakeBitVec(inner)
         | H::TakeTagName(inner)
         | H::TakeAttribute(inner)
@@ -643,6 +644,14 @@ fn hir_type_contains_placeholder(expr: &Expr<'_>) -> bool {
         | H::Cast(a, b) => hir_type_contains_placeholder(a) || hir_type_contains_placeholder(b),
         H::RefinedType { requirement, base } => {
             hir_type_contains_placeholder(requirement) || hir_type_contains_placeholder(base)
+        }
+        H::ReachabilityQualifiedType { targets, inner } => {
+            hir_type_contains_placeholder(inner)
+                || targets.iter().any(hir_type_contains_placeholder)
+        }
+        H::TakeRefCell { target, range } => {
+            hir_type_contains_placeholder(target)
+                || range.is_some_and(hir_type_contains_placeholder)
         }
         H::TyFn(params)
         | H::TyComptimeFn(params)

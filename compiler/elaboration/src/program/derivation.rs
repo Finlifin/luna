@@ -501,7 +501,22 @@ pub(super) fn expand_with_options<'h>(
                 | hir::clause::ClauseConstraintKind::Decreases(e) => {
                     clauses::expr_mentions_fn_param(e, fuel)?
                 }
-                hir::clause::ClauseConstraintKind::Outcome => false,
+                hir::clause::ClauseConstraintKind::Outcome(outcome) => match outcome {
+                    hir::OutcomeExpr::Unconditional(e) => clauses::expr_mentions_fn_param(e, fuel)?,
+                    hir::OutcomeExpr::Cases(cases) => {
+                        let mut found = false;
+                        for case in cases {
+                            if case.condition.is_some_and(|c| {
+                                clauses::expr_mentions_fn_param(c, fuel).unwrap_or(false)
+                            }) || clauses::expr_mentions_fn_param(case.effect, fuel)?
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    }
+                },
             };
             if request.clause_params.is_empty() || mentions_fn_param {
                 exec_constraints.push(constraint.clone());
@@ -1822,7 +1837,7 @@ mod splice_auto {
             | E::InlineIf { .. }
             | E::InlineMatch(_)
             | E::InlineFor { .. }
-            | E::ReachabilityType
+            | E::ReachabilityQualifiedType { .. }
             | E::TyPlaceholder
             | E::TyNoReturn
             | E::TyVoid
@@ -1837,6 +1852,8 @@ mod splice_auto {
             | E::Exist
             | E::Builtin(_)
             | E::TakeOld(_)
+            | E::TakeCell(_)
+            | E::TakeRefCell { .. }
             | E::TakeBitVec(_)
             | E::TakeTagName(_)
             | E::TakeAttribute(_)

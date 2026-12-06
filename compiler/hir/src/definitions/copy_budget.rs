@@ -88,6 +88,7 @@ pub(super) fn charge_package(package: &Package<'_>, fuel: &mut usize) -> Result<
         module_parents,
         package_root_modules,
         pattern_fn_arm_modules,
+        statement_labels,
         upstream_owner_end: _,
     } = package;
     charge(fuel, pattern_fn_arms.len())?;
@@ -137,6 +138,7 @@ pub(super) fn charge_package(package: &Package<'_>, fuel: &mut usize) -> Result<
         module_parents.capacity(),
         package_root_modules.capacity(),
         pattern_fn_arm_modules.capacity(),
+        statement_labels.len(),
     ] {
         charge(fuel, count)?;
     }

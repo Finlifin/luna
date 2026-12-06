@@ -433,6 +433,27 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             span,
                         }
                     }
+                    "cell" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::TakeCell(inner_ref),
+                            span,
+                        }
+                    }
+                    "refcell" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::TakeRefCell {
+                                target: inner_ref,
+                                range: None,
+                            },
+                            span,
+                        }
+                    }
                     "tuple_enumerate" => {
                         let value = self.lower_expr(ctx, children[0]);
                         Expr {
@@ -945,6 +966,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     span,
                 }
             }
+            NodeKind::ReachabilityQualifiedType => {
+                let target_nodes: Vec<NodeIndex> =
+                    if let Some((NodeKind::Tuple, _, tuple_children)) =
+                        self.ast.get_node(children[0])
+                    {
+                        self.ast
+                            .get_multi_child_slice(tuple_children[0])
+                            .unwrap_or(&[])
+                            .to_vec()
+                    } else {
+                        vec![children[0]]
+                    };
+                let targets: Vec<_> = target_nodes
+                    .into_iter()
+                    .map(|target| self.lower_expr(ExprContext::ReachabilityAnnotation, target))
+                    .collect();
+                let inner = self.lower_expr(ExprContext::Type, children[1]);
+                Expr {
+                    hir_id: self.next_hir_id(),
+                    kind: ExprKind::ReachabilityQualifiedType {
+                        targets: self.arena.alloc_expr_slice(targets),
+                        inner: self.arena.alloc_expr(inner),
+                    },
+                    span,
+                }
+            }
             NodeKind::OptionPropagation => {
                 let value = self.lower_expr(ctx, children[0]);
                 Expr {
@@ -1003,32 +1050,52 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
             NodeKind::Assumes => {
                 let condition = self.lower_expr(ExprContext::RuntimeProposition, children[1]);
+                let hir_id = self.next_hir_id();
+                if children[0] != 0 {
+                    let label = self.node_to_ident(children[0]);
+                    self.package.statement_labels.insert(hir_id, label);
+                }
                 Expr {
-                    hir_id: self.next_hir_id(),
+                    hir_id,
                     kind: ExprKind::Assumes(self.arena.alloc_expr(condition)),
                     span,
                 }
             }
             NodeKind::Asserts => {
                 let condition = self.lower_expr(ExprContext::RuntimeProposition, children[1]);
+                let hir_id = self.next_hir_id();
+                if children[0] != 0 {
+                    let label = self.node_to_ident(children[0]);
+                    self.package.statement_labels.insert(hir_id, label);
+                }
                 Expr {
-                    hir_id: self.next_hir_id(),
+                    hir_id,
                     kind: ExprKind::Asserts(self.arena.alloc_expr(condition)),
                     span,
                 }
             }
             NodeKind::Invariant => {
                 let condition = self.lower_expr(ExprContext::RuntimeProposition, children[1]);
+                let hir_id = self.next_hir_id();
+                if children[0] != 0 {
+                    let label = self.node_to_ident(children[0]);
+                    self.package.statement_labels.insert(hir_id, label);
+                }
                 Expr {
-                    hir_id: self.next_hir_id(),
+                    hir_id,
                     kind: ExprKind::Invariant(self.arena.alloc_expr(condition)),
                     span,
                 }
             }
             NodeKind::Decreases => {
                 let metric = self.lower_expr(ExprContext::RuntimeProposition, children[1]);
+                let hir_id = self.next_hir_id();
+                if children[0] != 0 {
+                    let label = self.node_to_ident(children[0]);
+                    self.package.statement_labels.insert(hir_id, label);
+                }
                 Expr {
-                    hir_id: self.next_hir_id(),
+                    hir_id,
                     kind: ExprKind::Decreases(self.arena.alloc_expr(metric)),
                     span,
                 }
@@ -1792,6 +1859,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         args_multi: NodeIndex,
         span: Span,
     ) -> Expr<'hir> {
+        if let Some((NodeKind::TakeView, _, view_children)) = self.ast.get_node(callee_node)
+            && self.node_to_symbol(view_children[1]).as_str() == "refcell"
+        {
+            let target = self.lower_expr(ctx, view_children[0]);
+            let target_ref = self.arena.alloc_expr(target);
+            let args = self.lower_args(ctx, args_multi);
+            let range = match args {
+                [] => None,
+                [hir::common::Arg::Positional(expr)] => Some(*expr),
+                _ => {
+                    self.emit_malformed(
+                        "`'refcell(...)` expects at most one positional index or range argument",
+                        span,
+                    );
+                    None
+                }
+            };
+            return Expr {
+                hir_id: self.next_hir_id(),
+                kind: ExprKind::TakeRefCell {
+                    target: target_ref,
+                    range,
+                },
+                span,
+            };
+        }
         let callee = self.lower_expr(ctx, callee_node);
         let callee_ref = self.arena.alloc_expr(callee);
         let args = self.lower_args(ctx, args_multi);

@@ -56,7 +56,23 @@ impl<'h> Rebind<'_, 'h> {
                 C::Requires(value) => C::Requires(self.expr(value, 0)?),
                 C::Ensures(value) => C::Ensures(self.expr(value, 0)?),
                 C::Decreases(value) => C::Decreases(self.expr(value, 0)?),
-                C::Outcome => C::Outcome,
+                C::Outcome(outcome) => C::Outcome(match outcome {
+                    hir::OutcomeExpr::Unconditional(e) => {
+                        hir::OutcomeExpr::Unconditional(self.expr(e, 0)?)
+                    }
+                    hir::OutcomeExpr::Cases(cases) => {
+                        let mut cloned = Vec::with_capacity(cases.len());
+                        for case in cases {
+                            cloned.push(hir::OutcomeCase {
+                                label: case.label,
+                                condition: case.condition.map(|c| self.expr(c, 0)).transpose()?,
+                                effect: self.expr(case.effect, 0)?,
+                                span: case.span,
+                            });
+                        }
+                        hir::OutcomeExpr::Cases(self.arena.alloc_outcome_case_slice(cloned))
+                    }
+                }),
             };
             result.push(constraint);
         }

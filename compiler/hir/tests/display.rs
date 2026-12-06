@@ -802,7 +802,14 @@ fn every_expression_variant_keeps_its_tag_and_payload() {
             "ty-fn-arrow",
             vec![("params", &a_tree), ("return-type", &b_tree)],
         ),
-        (ExprKind::ReachabilityType, "reachability-type", vec![]),
+        (
+            ExprKind::ReachabilityQualifiedType {
+                targets: &[],
+                inner: &b,
+            },
+            "reachability-qualified-type",
+            vec![("inner", &b_tree)],
+        ),
         (
             ExprKind::ErrorQualifiedType(&a, &b),
             "error-qualified-type",
@@ -1138,7 +1145,7 @@ fn function_signatures_preserve_parameters_flags_clauses_return_binding_and_body
         ClauseConstraintKind::Requires(&default),
         ClauseConstraintKind::Ensures(&default),
         ClauseConstraintKind::Decreases(&default),
-        ClauseConstraintKind::Outcome,
+        ClauseConstraintKind::Outcome(hir::OutcomeExpr::Unconditional(&default)),
     ]
     .into_iter()
     .enumerate()

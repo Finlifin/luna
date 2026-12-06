@@ -319,7 +319,26 @@ pub(super) fn expand<'h>(source: &Package<'h>, arena: &'h HirArena) -> Result<Pa
                         C::Requires(e) => C::Requires(rebind.expr(e, 0)?),
                         C::Ensures(e) => C::Ensures(rebind.expr(e, 0)?),
                         C::Decreases(e) => C::Decreases(rebind.expr(e, 0)?),
-                        C::Outcome => C::Outcome,
+                        C::Outcome(outcome) => C::Outcome(match outcome {
+                            hir::OutcomeExpr::Unconditional(e) => {
+                                hir::OutcomeExpr::Unconditional(rebind.expr(e, 0)?)
+                            }
+                            hir::OutcomeExpr::Cases(cases) => {
+                                let mut cloned = Vec::with_capacity(cases.len());
+                                for case in cases {
+                                    cloned.push(hir::OutcomeCase {
+                                        label: case.label,
+                                        condition: case
+                                            .condition
+                                            .map(|cond| rebind.expr(cond, 0))
+                                            .transpose()?,
+                                        effect: rebind.expr(case.effect, 0)?,
+                                        span: case.span,
+                                    });
+                                }
+                                hir::OutcomeExpr::Cases(arena.alloc_outcome_case_slice(cloned))
+                            }
+                        }),
                     };
                     Ok(c)
                 })
@@ -899,6 +918,21 @@ impl<'h> Rebind<'_, 'h> {
             }
             E::TypeOf(a) => E::TypeOf(self.expr(a, depth)?),
             E::TakeOld(a) => E::TakeOld(self.expr(a, depth)?),
+            E::TakeCell(a) => E::TakeCell(self.expr(a, depth)?),
+            E::TakeRefCell { target, range } => E::TakeRefCell {
+                target: self.expr(target, depth)?,
+                range: range.map(|r| self.expr(r, depth)).transpose()?,
+            },
+            E::ReachabilityQualifiedType { targets, inner } => {
+                let mut cloned = Vec::with_capacity(targets.len());
+                for t in *targets {
+                    cloned.push(self.expr(t, depth)?.clone());
+                }
+                E::ReachabilityQualifiedType {
+                    targets: self.arena.alloc_expr_slice(cloned),
+                    inner: self.expr(inner, depth)?,
+                }
+            }
             E::TakeBitVec(a) => E::TakeBitVec(self.expr(a, depth)?),
             E::TakeIntrinsic(a) => E::TakeIntrinsic(self.expr(a, depth)?),
             E::TakeAttribute(a) => E::TakeAttribute(self.expr(a, depth)?),
