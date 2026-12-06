@@ -3,9 +3,11 @@
 //! Other expression rules
 //! remain atomic adapters until their continuations can join the region.
 use super::*;
+
 mod children;
 mod region;
 mod root;
+
 pub(super) use root::{Execution, Root};
 
 struct ExpressionBoundary {
@@ -14,6 +16,7 @@ struct ExpressionBoundary {
     partial_input: bool,
     span: Span,
 }
+
 impl ExpressionBoundary {
     fn enter(
         checker: &mut Checker<'_, '_>,
@@ -32,10 +35,12 @@ impl ExpressionBoundary {
             span: expr.span,
         }
     }
+
     fn leave(&self, checker: &mut Checker<'_, '_>) {
         checker.comptime_callee_result = self.callee;
     }
 }
+
 impl std::fmt::Display for ExpressionBoundary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -57,6 +62,7 @@ struct BlockFrame<'h> {
     scope: LexicalScope,
     boundary: Option<ExpressionBoundary>,
 }
+
 impl std::fmt::Display for BlockFrame<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "(block-frame {} {} (delivery", self.progress, self.scope)?;
@@ -66,6 +72,7 @@ impl std::fmt::Display for BlockFrame<'_> {
         f.write_str("))")
     }
 }
+
 impl BlockFrame<'_> {
     fn finish(
         self,
@@ -96,6 +103,7 @@ impl BlockFrame<'_> {
         }
         result.map(|value| value.with_selected_exit(selected))
     }
+
     fn unwind(self, checker: &mut Checker<'_, '_>) {
         self.scope.leave(checker);
         if let Some(boundary) = self.boundary {
@@ -306,12 +314,11 @@ impl<'h> BlockFrame<'h> {
                 }
                 None => Ok(Step::Continue),
             },
-            Phase::SelectedExit => {
-                self.progress
-                    .tail
-                    .complete(checker, &self.progress.block, true, None)
-                    .map(Step::Tail)
-            }
+            Phase::SelectedExit => self
+                .progress
+                .tail
+                .complete(checker, &self.progress.block, true, None)
+                .map(Step::Tail),
             Phase::Tail => {
                 let tail = self.progress.request_tail()?.clone();
                 match tail.prepare(checker, &self.progress.block, self.progress.diverges)? {
@@ -497,6 +504,7 @@ impl<'a, 'arena> Checker<'a, 'arena> {
             .ok_or_else(|| error(span, "block checking budget exhausted"))?;
         Ok(())
     }
+
     pub(in crate::program) fn check_ordinary_block_region(
         &mut self,
         block: &hir::Block<'_>,
