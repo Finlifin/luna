@@ -263,8 +263,25 @@ pub fn machine_arithmetic_functions(
     Ok(machine_arithmetic_obligations(package)?.functions)
 }
 
+fn default_package_phase_fuel(package: &Package) -> usize {
+    let item_count = package
+        .functions
+        .len()
+        .saturating_add(package.quote_templates.len())
+        .saturating_add(package.implementations.len())
+        .saturating_add(package.traits.len())
+        .saturating_add(package.structs.len())
+        .saturating_add(package.enums.len())
+        .saturating_add(package.newtypes.len())
+        .saturating_add(package.runtime_domains.len());
+    1_000_000usize.saturating_add(item_count.saturating_mul(2_048))
+}
+
 pub fn machine_arithmetic_obligations(package: &Package) -> Result<ArithmeticObligations, Error> {
-    arithmetic_obligations_with_budgets(package, &mut 1_000_000, &mut 1_000_000)
+    let base = default_package_phase_fuel(package);
+    let mut declaration_fuel = base;
+    let mut inspection_fuel = base;
+    arithmetic_obligations_with_budgets(package, &mut declaration_fuel, &mut inspection_fuel)
 }
 
 /// Incremental version of [`machine_arithmetic_obligations`] that skips phase
@@ -274,8 +291,9 @@ pub fn machine_arithmetic_obligations_skipping(
     skip_declarations: &BTreeSet<crate::DeclarationId>,
     skip_implementations: &BTreeSet<crate::DeclarationId>,
 ) -> Result<ArithmeticObligations, Error> {
-    let mut declaration_fuel = 1_000_000;
-    let mut inspection_fuel = 1_000_000;
+    let base = default_package_phase_fuel(package);
+    let mut declaration_fuel = base;
+    let mut inspection_fuel = base;
     let declarations = declarations::Declarations::new(package, &mut declaration_fuel)?;
     PhaseContext::new(package, &declarations).check_package_skipping(
         skip_declarations,
@@ -322,8 +340,9 @@ pub fn inspect_definition_region_obligations(
     imports: &crate::callable_source::RegionDeclarations,
     region: &crate::program::DefinitionRegion,
 ) -> Result<(ArithmeticObligations, bool), Error> {
-    let mut declaration_fuel = 1_000_000;
-    let mut inspection_fuel = 1_000_000;
+    let base = default_package_phase_fuel(package);
+    let mut declaration_fuel = base;
+    let mut inspection_fuel = base;
     let declarations = declarations::Declarations::new(package, &mut declaration_fuel)?;
     let mut program = CallableProgram::definition_region(region);
     program.parts.is_spec = package.safety_contracts.is_spec(region.owner);

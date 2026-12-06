@@ -728,7 +728,7 @@ pub fn elaborate_packages_with_protocols(
 
 /// Default allowance for checking a source world, scaled by its package count.
 pub(crate) fn default_elaboration_steps(package_count: usize) -> u64 {
-    const STEPS_PER_PACKAGE: u64 = 32_000_000;
+    const STEPS_PER_PACKAGE: u64 = 128_000_000;
     STEPS_PER_PACKAGE.saturating_mul((package_count as u64).max(1))
 }
 

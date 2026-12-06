@@ -56,7 +56,7 @@ fn main() -> ExitCode {
             request.options.incremental.single_shot = true;
         }
         Command::Workspace(request) => {
-            request.options.incremental.single_shot = true;
+            request.options.incremental.single_shot = !request.workspace;
         }
         Command::Run(_)
         | Command::Fmt(_)

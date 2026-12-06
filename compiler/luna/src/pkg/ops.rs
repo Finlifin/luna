@@ -1579,12 +1579,13 @@ impl WorkspaceRequest {
 
         for pkg in &selection.packages {
             total_pkgs += 1;
-            let request = self.build_pkg_request(
+            let mut request = self.build_pkg_request(
                 pkg,
                 selection.umbrella.as_ref(),
                 TargetSelection::Default,
                 true,
             )?;
+            request.options.incremental.single_shot = false;
             match request.run() {
                 Ok(report) => {
                     let (count, fails, filtered) = parse_test_report_counts(&report);
@@ -1702,13 +1703,19 @@ impl WorkspaceRequest {
         }
 
         if matches!(self.action, WorkspaceAction::Check) {
-            let req = self.build_pkg_request(pkg, umbrella, effective_target, include_dev)?;
+            let mut req = self.build_pkg_request(pkg, umbrella, effective_target, include_dev)?;
+            if is_batch {
+                req.options.incremental.single_shot = false;
+            }
             return req.check();
         }
 
         if let WorkspaceAction::Build { output_kind, .. } = &self.action {
-            let (request, target_name) =
+            let (mut request, target_name) =
                 self.build_pkg_request_with_name(pkg, umbrella, effective_target, include_dev)?;
+            if is_batch {
+                request.options.incremental.single_shot = false;
+            }
             let out_path = match &self.options.output {
                 Some(p) => p.clone(),
                 None => default_build_output_path(&pkg.root_dir, &target_name, *output_kind),
@@ -1728,7 +1735,10 @@ impl WorkspaceRequest {
             return Ok(());
         }
 
-        let req = self.build_pkg_request(pkg, umbrella, effective_target, include_dev)?;
+        let mut req = self.build_pkg_request(pkg, umbrella, effective_target, include_dev)?;
+        if is_batch {
+            req.options.incremental.single_shot = false;
+        }
         let dump = req.run()?;
         emit_text_output(self.options.output.as_deref(), &dump)
     }
