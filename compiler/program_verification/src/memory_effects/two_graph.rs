@@ -1,0 +1,4487 @@
+//! Forward flow-sensitive two-graph analysis over $\Sigma = (G_R, G_D, \mathcal{F})$.
+//!
+//! - $G_R$ (`ResourceGraph`): storage/allocation lifecycle (`Alive`/`Dead`),
+//!   generations (`GenId`), cardinality (`Singleton`/`Summary`), `owns` and
+//!   `contains` hierarchies, initialization state, and content versions.
+//! - $G_D$ (`DepGraph`): pointer/view/value dependencies (`Alive` vs
+//!   `LayoutStable`) with reverse index by `ResourceInstanceId` for O(affected)
+//!   invalidation and deferred causal-chain diagnostics.
+//! - $\mathcal{F}$ (`AlgebraFacts` + path bool/int snapshots): bounded SSA
+//!   integer relations, `separated` pairs, and branch facts.
+use super::contracts::{ContractOracle, EffectiveCallContract};
+use super::view_algebra::{
+    AlgebraFacts, Cardinality, FieldStep, GenId, IndexTerm, IntRelation, Recency,
+    ResourceInstanceId, SymbolicArg, TriBool, ViewIdentity, ViewPath, ViewProvenance, ViewRecord,
+    view_separated, view_subset,
+};
+use super::{Error, ErrorKind};
+use crate::Limits;
+use nir::intrinsics::Operation as IntrinsicOp;
+use nir::program::{
+    AtomicMemoryEffectKind, ContractBoundary, Expr, ExprKind as K, Function, Literal, LocalId,
+    MemoryRootKind, OutcomeContract, Package, Pattern, SourceRange,
+};
+use nir::{DeclarationId, Primitive as P, Term};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Maximum loop widening rounds before conservatively stabilizing (Hard Boundary 3).
+const MAX_LOOP_ITERATIONS: usize = 8;
+
+/// Maximum expression / `spec fn` unfolding recursion depth.
+const MAX_EVAL_DEPTH: usize = 48;
+
+/// Causal record of why a resource node or view was killed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KillProvenance {
+    pub source: SourceRange,
+    pub reason: String,
+    pub label: Option<String>,
+}
+
+impl KillProvenance {
+    pub fn new(source: SourceRange, reason: impl Into<String>, label: Option<String>) -> Self {
+        Self {
+            source,
+            reason: reason.into(),
+            label,
+        }
+    }
+}
+
+impl fmt::Display for KillProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(kill-provenance (source {}) (reason {:?})",
+            self.source, self.reason
+        )?;
+        if let Some(label) = &self.label {
+            write!(f, " (label {label:?})")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Lifecycle state of a node in the resource graph $G_R$.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    Alive,
+    Dead(KillProvenance),
+    MaybeDead(KillProvenance),
+}
+
+impl Liveness {
+    pub fn is_alive(&self) -> bool {
+        matches!(self, Self::Alive)
+    }
+
+    pub fn kill_provenance(&self) -> Option<&KillProvenance> {
+        match self {
+            Self::Alive => None,
+            Self::Dead(p) | Self::MaybeDead(p) => Some(p),
+        }
+    }
+
+    /// Must-intersection of liveness at CFG join: alive only if alive on both paths.
+    pub fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Alive, Self::Alive) => Self::Alive,
+            (Self::Dead(p), Self::Dead(_)) => Self::Dead(p.clone()),
+            (Self::Dead(p) | Self::MaybeDead(p), _) | (_, Self::Dead(p) | Self::MaybeDead(p)) => {
+                Self::MaybeDead(p.clone())
+            }
+        }
+    }
+}
+
+impl fmt::Display for Liveness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Alive => f.write_str("alive"),
+            Self::Dead(p) => write!(f, "(dead {p})"),
+            Self::MaybeDead(p) => write!(f, "(maybe-dead {p})"),
+        }
+    }
+}
+
+/// Initialization state of a storage node in $G_R$.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitState {
+    Initialized,
+    Uninitialized,
+    MovedOut(SourceRange),
+    MaybeMovedOut(SourceRange),
+}
+
+impl InitState {
+    pub fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Initialized, Self::Initialized) => Self::Initialized,
+            (Self::Uninitialized, Self::Uninitialized) => Self::Uninitialized,
+            (Self::MovedOut(s), Self::MovedOut(_)) => Self::MovedOut(*s),
+            (Self::MovedOut(s) | Self::MaybeMovedOut(s), _)
+            | (_, Self::MovedOut(s) | Self::MaybeMovedOut(s)) => Self::MaybeMovedOut(*s),
+            _ => Self::Uninitialized,
+        }
+    }
+}
+
+impl fmt::Display for InitState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Initialized => f.write_str("initialized"),
+            Self::Uninitialized => f.write_str("uninitialized"),
+            Self::MovedOut(s) => write!(f, "(moved-out {s})"),
+            Self::MaybeMovedOut(s) => write!(f, "(maybe-moved-out {s})"),
+        }
+    }
+}
+
+/// One node in the resource graph $G_R$.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceNode {
+    pub kind: MemoryRootKind,
+    pub generation: GenId,
+    pub cardinality: Cardinality,
+    pub liveness: Liveness,
+    pub init: InitState,
+    pub is_enum: bool,
+    pub owns: BTreeSet<ResourceInstanceId>,
+    pub contains: BTreeSet<ResourceInstanceId>,
+    pub content_version: u64,
+    pub alloc_source: SourceRange,
+    pub label: String,
+}
+
+impl fmt::Display for ResourceNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(resource-node (kind {}) {} (card {}) (liveness {}) (init {}) (enum {}) (ver {}) (label {:?}))",
+            self.kind,
+            self.generation,
+            self.cardinality,
+            self.liveness,
+            self.init,
+            self.is_enum,
+            self.content_version,
+            self.label
+        )
+    }
+}
+
+/// Resource graph $G_R$: tracks lifetimes, generations, `owns` & `contains`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResourceGraph {
+    pub nodes: BTreeMap<ResourceInstanceId, ResourceNode>,
+    pub next_gen: u64,
+}
+
+impl ResourceGraph {
+    pub fn fresh_gen(&mut self) -> GenId {
+        self.next_gen = self.next_gen.saturating_add(1);
+        GenId(self.next_gen)
+    }
+
+    pub fn insert_alive(
+        &mut self,
+        id: ResourceInstanceId,
+        kind: MemoryRootKind,
+        cardinality: Cardinality,
+        is_enum: bool,
+        alloc_source: SourceRange,
+        label: impl Into<String>,
+    ) -> GenId {
+        let generation = self.fresh_gen();
+        self.nodes.insert(
+            id,
+            ResourceNode {
+                kind,
+                generation,
+                cardinality,
+                liveness: Liveness::Alive,
+                init: InitState::Initialized,
+                is_enum,
+                owns: BTreeSet::new(),
+                contains: BTreeSet::new(),
+                content_version: 0,
+                alloc_source,
+                label: label.into(),
+            },
+        );
+        generation
+    }
+
+    pub fn current_gen(&self, id: &ResourceInstanceId) -> GenId {
+        self.nodes.get(id).map_or(GenId(0), |n| n.generation)
+    }
+
+    pub fn bump_content_version(&mut self, id: &ResourceInstanceId) {
+        if let Some(node) = self.nodes.get_mut(id) {
+            node.content_version = node.content_version.saturating_add(1);
+        }
+    }
+
+    /// Kill `id` and recursively its entire `contains` subtree (never following
+    /// `G_D` dependency edges!), returning every `(instance, killed_gen)` pair.
+    pub fn kill_subtree(
+        &mut self,
+        root: &ResourceInstanceId,
+        provenance: KillProvenance,
+    ) -> Vec<(ResourceInstanceId, GenId)> {
+        let mut killed = Vec::new();
+        let mut work = vec![root.clone()];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(&id) {
+                let generation = node.generation;
+                node.liveness = Liveness::Dead(provenance.clone());
+                let children: Vec<_> = node.contains.iter().cloned().collect();
+                killed.push((id, generation));
+                work.extend(children);
+            } else {
+                killed.push((id, GenId(0)));
+            }
+        }
+        killed
+    }
+
+    /// Re-open a killed container/heap resource with a fresh generation `g1 != g0`
+    /// (e.g., after `Vec.push` reallocates its buffer, subsequent `vec.at(0)`
+    /// binds to `g1` while old views remain bound to dead `g0`).
+    pub fn allocate_next_gen(&mut self, id: &ResourceInstanceId) -> GenId {
+        let next = self.fresh_gen();
+        if let Some(node) = self.nodes.get_mut(id) {
+            node.generation = next;
+            node.liveness = Liveness::Alive;
+            node.content_version = node.content_version.saturating_add(1);
+        }
+        next
+    }
+
+    /// Move ownership (`owns`) from `src` to `dst` without killing owned heap
+    /// allocations! Marks `src` as `MovedOut`.
+    pub fn move_ownership(
+        &mut self,
+        src: &ResourceInstanceId,
+        dst: Option<&ResourceInstanceId>,
+        source: SourceRange,
+    ) {
+        let owned = if let Some(src_node) = self.nodes.get_mut(src) {
+            src_node.init = InitState::MovedOut(source);
+            std::mem::take(&mut src_node.owns)
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(dst_id) = dst
+            && let Some(dst_node) = self.nodes.get_mut(dst_id)
+        {
+            dst_node.owns.extend(owned);
+        }
+    }
+
+    /// Must-intersection join of two resource graphs at a CFG merge point.
+    pub fn join(&self, other: &Self) -> Self {
+        let mut nodes = BTreeMap::new();
+        for (id, left) in &self.nodes {
+            if let Some(right) = other.nodes.get(id) {
+                let mut merged = left.clone();
+                merged.cardinality = left.cardinality.join(right.cardinality);
+                merged.liveness = left.liveness.join(&right.liveness);
+                merged.init = left.init.join(&right.init);
+                merged.generation = GenId(left.generation.0.max(right.generation.0));
+                merged.content_version = left.content_version.max(right.content_version);
+                merged.owns = left.owns.union(&right.owns).cloned().collect();
+                merged.contains = left.contains.union(&right.contains).cloned().collect();
+                nodes.insert(id.clone(), merged);
+            } else {
+                nodes.insert(id.clone(), left.clone());
+            }
+        }
+        for (id, right) in &other.nodes {
+            if !nodes.contains_key(id) {
+                nodes.insert(id.clone(), right.clone());
+            }
+        }
+        Self {
+            nodes,
+            next_gen: self.next_gen.max(other.next_gen),
+        }
+    }
+}
+
+/// Strength of a dependency edge in $G_D$ (`docs/resource-management/reachability.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DepKind {
+    /// Target storage & generation must remain `Alive`; ordinary scalar `write`
+    /// does not invalidate this edge.
+    Alive,
+    /// In addition to `Alive`, the enclosing `enum`/variant layout must not be
+    /// overwritten by whole-enum `write(v'cell)`.
+    LayoutStable,
+}
+
+impl fmt::Display for DepKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Alive => "alive",
+            Self::LayoutStable => "layout-stable",
+        })
+    }
+}
+
+/// One directed dependency edge in $G_D$: holder depends on `target` with `kind`.
+#[derive(Clone, Debug)]
+pub struct DepEdge {
+    pub target: ViewIdentity,
+    pub kind: DepKind,
+    pub provenance: ViewProvenance,
+}
+
+impl PartialEq for DepEdge {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target && self.kind == other.kind
+    }
+}
+
+impl Eq for DepEdge {}
+
+impl fmt::Display for DepEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(dep-edge {} (kind {}) {})",
+            self.target, self.kind, self.provenance
+        )
+    }
+}
+
+/// Holder key in the dependency graph $G_D$.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HolderKey {
+    Local(LocalId),
+    Field(LocalId, Vec<FieldStep>),
+    Return,
+    External,
+}
+
+impl fmt::Display for HolderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(id) => write!(f, "(holder-local {id})"),
+            Self::Field(id, path) => {
+                write!(f, "(holder-field {id}")?;
+                for step in path {
+                    write!(f, " {step}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Return => f.write_str("(holder-return)"),
+            Self::External => f.write_str("(holder-external)"),
+        }
+    }
+}
+
+/// Deferred invalidation reason attached to a holder in $G_D$ until actual use
+/// or escape (`docs/resource-management/memory-effects.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InvalidationRecord {
+    Killed {
+        target: ViewIdentity,
+        kill: KillProvenance,
+        edge_provenance: String,
+        edge_source: SourceRange,
+    },
+    LayoutOverwritten {
+        target: ViewIdentity,
+        overwrite_source: SourceRange,
+        overwrite_desc: String,
+        edge_provenance: String,
+        edge_source: SourceRange,
+    },
+}
+
+/// Dependency graph $G_D$ with reverse index by top-level `ResourceInstanceId`.
+#[derive(Clone, Debug, Default)]
+pub struct DepGraph {
+    pub holder_deps: BTreeMap<HolderKey, Vec<DepEdge>>,
+    pub reverse_index: BTreeMap<ResourceInstanceId, BTreeSet<HolderKey>>,
+    pub invalidated: BTreeMap<HolderKey, InvalidationRecord>,
+}
+
+impl DepGraph {
+    /// Strong update on a `Singleton` holder: replaces previous dependencies and
+    /// clears prior invalidations (the holder now carries a fresh valid view).
+    pub fn set_strong(&mut self, holder: HolderKey, edges: Vec<DepEdge>) {
+        self.remove_from_reverse_index(&holder);
+        self.invalidated.remove(&holder);
+        let deduped = dedup_edges(edges);
+        if deduped.is_empty() {
+            self.holder_deps.remove(&holder);
+            return;
+        }
+        self.index_holder(&holder, &deduped);
+        self.holder_deps.insert(holder, deduped);
+    }
+
+    /// Weak update on a `Summary` or aliased holder: unions dependencies without
+    /// discarding old edges or old invalidation records.
+    pub fn add_weak(&mut self, holder: HolderKey, edges: Vec<DepEdge>) {
+        if edges.is_empty() {
+            return;
+        }
+        let entry = self.holder_deps.entry(holder.clone()).or_default();
+        for edge in edges {
+            if !entry.contains(&edge) {
+                entry.push(edge);
+            }
+        }
+        let snapshot = entry.clone();
+        self.index_holder(&holder, &snapshot);
+    }
+
+    pub fn deps_of(&self, holder: &HolderKey) -> Vec<DepEdge> {
+        self.holder_deps.get(holder).cloned().unwrap_or_default()
+    }
+
+    fn remove_from_reverse_index(&mut self, holder: &HolderKey) {
+        if let Some(old_edges) = self.holder_deps.get(holder) {
+            let mut roots = BTreeSet::new();
+            for edge in old_edges {
+                edge.target.root_instances(&mut roots);
+            }
+            for root in roots {
+                if let Some(holders) = self.reverse_index.get_mut(&root) {
+                    holders.remove(holder);
+                    if holders.is_empty() {
+                        self.reverse_index.remove(&root);
+                    }
+                }
+            }
+        }
+    }
+
+    fn index_holder(&mut self, holder: &HolderKey, edges: &[DepEdge]) {
+        let mut roots = BTreeSet::new();
+        for edge in edges {
+            edge.target.root_instances(&mut roots);
+        }
+        for root in roots {
+            self.reverse_index
+                .entry(root)
+                .or_default()
+                .insert(holder.clone());
+        }
+    }
+
+    /// Invalidate all holders whose edges depend on a killed view/instance
+    /// (matching generation `killed_gen`, or matching symbolic view).
+    pub fn invalidate_killed_view(
+        &mut self,
+        killed_view: &ViewIdentity,
+        killed_instance: Option<(&ResourceInstanceId, GenId)>,
+        kill: &KillProvenance,
+        facts: &AlgebraFacts,
+    ) {
+        let mut candidate_holders = BTreeSet::new();
+        if let Some((inst, _)) = killed_instance {
+            if let Some(holders) = self.reverse_index.get(inst) {
+                candidate_holders.extend(holders.iter().cloned());
+            }
+        }
+        let mut view_roots = BTreeSet::new();
+        killed_view.root_instances(&mut view_roots);
+        for root in &view_roots {
+            if let Some(holders) = self.reverse_index.get(root) {
+                candidate_holders.extend(holders.iter().cloned());
+            }
+        }
+        for holder in candidate_holders {
+            let Some(edges) = self.holder_deps.get(&holder) else {
+                continue;
+            };
+            for edge in edges {
+                let hit_by_instance = killed_instance.is_some_and(|(inst, generation)| {
+                    matches!(
+                        &edge.target,
+                        ViewIdentity::Grounded { instance, generation: eg, .. }
+                            if instance == inst && (generation == GenId(0) || *eg == generation)
+                    )
+                });
+                let hit_by_view = !matches!(killed_view, ViewIdentity::Empty)
+                    && (view_subset(&edge.target, killed_view, facts) == TriBool::True
+                        || view_separated(&edge.target, killed_view, facts) == TriBool::False);
+                if hit_by_instance || hit_by_view {
+                    self.invalidated.entry(holder.clone()).or_insert_with(|| {
+                        InvalidationRecord::Killed {
+                            target: edge.target.clone(),
+                            kill: kill.clone(),
+                            edge_provenance: edge.provenance.description.clone(),
+                            edge_source: edge.provenance.source,
+                        }
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Invalidate all `DepKind::LayoutStable` edges targeting `written_instance`
+    /// (called on whole-enum overwrite `write(v'cell)`).
+    pub fn invalidate_layout_stable(
+        &mut self,
+        written_instance: &ResourceInstanceId,
+        overwrite_source: SourceRange,
+        overwrite_desc: impl Into<String>,
+    ) {
+        let desc = overwrite_desc.into();
+        let Some(holders) = self.reverse_index.get(written_instance).cloned() else {
+            return;
+        };
+        for holder in holders {
+            let Some(edges) = self.holder_deps.get(&holder) else {
+                continue;
+            };
+            for edge in edges {
+                if edge.kind != DepKind::LayoutStable {
+                    continue;
+                }
+                let mut roots = BTreeSet::new();
+                edge.target.root_instances(&mut roots);
+                if roots.contains(written_instance) {
+                    self.invalidated.entry(holder.clone()).or_insert_with(|| {
+                        InvalidationRecord::LayoutOverwritten {
+                            target: edge.target.clone(),
+                            overwrite_source,
+                            overwrite_desc: desc.clone(),
+                            edge_provenance: edge.provenance.description.clone(),
+                            edge_source: edge.provenance.source,
+                        }
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Verify a holder has no pending invalidation before dereferencing/using it.
+    pub fn check_holder_valid(
+        &self,
+        holder: &HolderKey,
+        use_source: SourceRange,
+    ) -> Result<(), Error> {
+        if let Some(record) = self.invalidated.get(holder) {
+            return Err(invalidation_to_error(record, use_source));
+        }
+        Ok(())
+    }
+
+    /// May-union of two dependency graphs at a CFG join.
+    pub fn join(&self, other: &Self) -> Self {
+        let mut merged = DepGraph::default();
+        let all_holders: BTreeSet<_> = self
+            .holder_deps
+            .keys()
+            .chain(other.holder_deps.keys())
+            .cloned()
+            .collect();
+        for holder in all_holders {
+            let mut edges = Vec::new();
+            if let Some(left) = self.holder_deps.get(&holder) {
+                edges.extend(left.iter().cloned());
+            }
+            if let Some(right) = other.holder_deps.get(&holder) {
+                edges.extend(right.iter().cloned());
+            }
+            let deduped = dedup_edges(edges);
+            if !deduped.is_empty() {
+                merged.index_holder(&holder, &deduped);
+                merged.holder_deps.insert(holder, deduped);
+            }
+        }
+        for (holder, rec) in &self.invalidated {
+            merged.invalidated.insert(holder.clone(), rec.clone());
+        }
+        for (holder, rec) in &other.invalidated {
+            merged
+                .invalidated
+                .entry(holder.clone())
+                .or_insert_with(|| rec.clone());
+        }
+        merged
+    }
+}
+
+fn invalidation_to_error(record: &InvalidationRecord, use_source: SourceRange) -> Error {
+    match record {
+        InvalidationRecord::Killed {
+            kill,
+            edge_provenance,
+            edge_source,
+            ..
+        } => {
+            let label_suffix = kill
+                .label
+                .as_deref()
+                .map(|l| format!(" (case:{l})"))
+                .unwrap_or_default();
+            Error::new(
+                ErrorKind::UseAfterKill,
+                use_source,
+                format!(
+                    "memory view `{edge_provenance}` cannot be used because its target was killed by {}{label_suffix}",
+                    kill.reason
+                ),
+            )
+            .with_note(*edge_source, format!("view `{edge_provenance}` was acquired here"))
+            .with_note(
+                kill.source,
+                format!("target resource was killed here by {}{label_suffix}", kill.reason),
+            )
+        }
+        InvalidationRecord::LayoutOverwritten {
+            overwrite_source,
+            overwrite_desc,
+            edge_provenance,
+            edge_source,
+            ..
+        } => Error::new(
+            ErrorKind::LayoutInvalidated,
+            use_source,
+            format!(
+                "variant payload view `{edge_provenance}` cannot be used after overwriting the enclosing enum ({overwrite_desc})"
+            ),
+        )
+        .with_note(
+            *edge_source,
+            format!("`LayoutStable` payload view `{edge_provenance}` was acquired here"),
+        )
+        .with_note(
+            *overwrite_source,
+            format!("enclosing enum was overwritten here ({overwrite_desc})"),
+        ),
+    }
+}
+
+fn dedup_edges(edges: Vec<DepEdge>) -> Vec<DepEdge> {
+    let mut out: Vec<DepEdge> = Vec::new();
+    for edge in edges {
+        if matches!(edge.target, ViewIdentity::Empty) {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|e| e.target == edge.target) {
+            // LayoutStable is strictly stronger than Alive.
+            if edge.kind == DepKind::LayoutStable {
+                existing.kind = DepKind::LayoutStable;
+            }
+        } else {
+            out.push(edge);
+        }
+    }
+    out
+}
+
+/// Accumulated memory side-effect footprint across the six orthogonal effects.
+#[derive(Clone, Debug, Default)]
+pub struct EffectFootprint {
+    pub reads: Vec<ViewRecord>,
+    pub writes: Vec<ViewRecord>,
+    pub kills: Vec<ViewRecord>,
+    pub moves: Vec<ViewRecord>,
+    pub connects: Vec<(ViewRecord, ViewRecord)>,
+    pub has_system: bool,
+    pub system_sources: Vec<SourceRange>,
+}
+
+impl EffectFootprint {
+    pub fn record_read(&mut self, view: ViewRecord) {
+        if !matches!(view.identity, ViewIdentity::Empty) && !self.reads.contains(&view) {
+            self.reads.push(view);
+        }
+    }
+
+    pub fn record_write(&mut self, view: ViewRecord) {
+        if !matches!(view.identity, ViewIdentity::Empty) && !self.writes.contains(&view) {
+            self.writes.push(view);
+        }
+    }
+
+    pub fn record_kill(&mut self, view: ViewRecord) {
+        if !matches!(view.identity, ViewIdentity::Empty) && !self.kills.contains(&view) {
+            self.kills.push(view);
+        }
+    }
+
+    pub fn record_move(&mut self, view: ViewRecord) {
+        if !matches!(view.identity, ViewIdentity::Empty) && !self.moves.contains(&view) {
+            self.moves.push(view);
+        }
+    }
+
+    pub fn record_connect(&mut self, holder: ViewRecord, target: ViewRecord) {
+        if !self.connects.contains(&(holder.clone(), target.clone())) {
+            self.connects.push((holder, target));
+        }
+    }
+
+    pub fn record_system(&mut self, source: SourceRange) {
+        self.has_system = true;
+        if !self.system_sources.contains(&source) {
+            self.system_sources.push(source);
+        }
+    }
+
+    pub fn union_with(&mut self, other: &Self) {
+        for v in &other.reads {
+            self.record_read(v.clone());
+        }
+        for v in &other.writes {
+            self.record_write(v.clone());
+        }
+        for v in &other.kills {
+            self.record_kill(v.clone());
+        }
+        for v in &other.moves {
+            self.record_move(v.clone());
+        }
+        for (h, t) in &other.connects {
+            self.record_connect(h.clone(), t.clone());
+        }
+        if other.has_system {
+            self.has_system = true;
+            for s in &other.system_sources {
+                if !self.system_sources.contains(s) {
+                    self.system_sources.push(*s);
+                }
+            }
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.writes.is_empty() && self.kills.is_empty() && !self.has_system
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reads.is_empty()
+            && self.writes.is_empty()
+            && self.kills.is_empty()
+            && self.moves.is_empty()
+            && self.connects.is_empty()
+            && !self.has_system
+    }
+
+    /// Hide callee-private non-escaping local stack storage (`LocalSlot`/`ParamSlot`
+    /// and private scratch `AllocSite`) and immutable `.constant` reads when
+    /// forming a function's observable boundary footprint.
+    pub fn external_only(&self) -> Self {
+        let keep_view = |v: &ViewRecord| !is_private_local_view(&v.identity);
+        let keep_read =
+            |v: &ViewRecord| !is_private_local_view(&v.identity) && !is_constant_view(&v.identity);
+        Self {
+            reads: self
+                .reads
+                .iter()
+                .filter(|v| keep_read(v))
+                .cloned()
+                .collect(),
+            writes: self
+                .writes
+                .iter()
+                .filter(|v| keep_view(v))
+                .cloned()
+                .collect(),
+            kills: self
+                .kills
+                .iter()
+                .filter(|v| keep_view(v))
+                .cloned()
+                .collect(),
+            moves: self
+                .moves
+                .iter()
+                .filter(|v| keep_view(v))
+                .cloned()
+                .collect(),
+            connects: self
+                .connects
+                .iter()
+                .filter(|(h, t)| keep_view(h) || keep_view(t))
+                .cloned()
+                .collect(),
+            has_system: self.has_system,
+            system_sources: self.system_sources.clone(),
+        }
+    }
+}
+
+pub fn is_private_local_view(identity: &ViewIdentity) -> bool {
+    match identity {
+        ViewIdentity::Grounded { instance, .. } => instance.is_callee_local(),
+        ViewIdentity::RootTop(MemoryRootKind::Local) => true,
+        ViewIdentity::Empty => true,
+        ViewIdentity::Union(items) => items.iter().all(is_private_local_view),
+        _ => false,
+    }
+}
+
+pub fn is_constant_view(identity: &ViewIdentity) -> bool {
+    match identity {
+        ViewIdentity::Grounded { instance, .. } => {
+            matches!(
+                instance,
+                ResourceInstanceId::ConstSlot(_)
+                    | ResourceInstanceId::Root(MemoryRootKind::Constant)
+            )
+        }
+        ViewIdentity::RootTop(MemoryRootKind::Constant) => true,
+        ViewIdentity::Empty => true,
+        ViewIdentity::Union(items) => items.iter().all(is_constant_view),
+        _ => false,
+    }
+}
+
+impl fmt::Display for EffectFootprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(footprint")?;
+        if !self.reads.is_empty() {
+            f.write_str(" (read")?;
+            for r in &self.reads {
+                write!(f, " {}", r.identity)?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.writes.is_empty() {
+            f.write_str(" (write")?;
+            for w in &self.writes {
+                write!(f, " {}", w.identity)?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.kills.is_empty() {
+            f.write_str(" (kill")?;
+            for k in &self.kills {
+                write!(f, " {}", k.identity)?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.moves.is_empty() {
+            f.write_str(" (move")?;
+            for m in &self.moves {
+                write!(f, " {}", m.identity)?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.connects.is_empty() {
+            f.write_str(" (connect")?;
+            for (h, t) in &self.connects {
+                write!(f, " ({} {})", h.identity, t.identity)?;
+            }
+            f.write_str(")")?;
+        }
+        if self.has_system {
+            f.write_str(" (system)")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Complete two-graph abstract state $\Sigma = (G_R, G_D, \mathcal{F})$.
+#[derive(Clone, Debug, Default)]
+pub struct TwoGraphState {
+    pub resources: ResourceGraph,
+    pub deps: DepGraph,
+    pub facts: AlgebraFacts,
+    pub bool_facts: BTreeMap<LocalId, bool>,
+    pub local_versions: BTreeMap<LocalId, u64>,
+    pub local_int_values: BTreeMap<LocalId, IndexTerm>,
+    pub local_views: BTreeMap<LocalId, Vec<ViewRecord>>,
+    pub local_types: BTreeMap<LocalId, Term>,
+    pub param_by_local: BTreeMap<LocalId, u32>,
+    pub param_labels: BTreeMap<u32, String>,
+    pub scope_stack: Vec<Vec<LocalId>>,
+    pub footprint: EffectFootprint,
+    pub return_deps: Vec<DepEdge>,
+    pub terminated: bool,
+    pub snapshot_counter: u64,
+}
+
+impl TwoGraphState {
+    pub fn next_snapshot(&mut self) -> u64 {
+        self.snapshot_counter = self.snapshot_counter.saturating_add(1);
+        self.snapshot_counter
+    }
+
+    pub fn local_version(&self, local: LocalId) -> u64 {
+        self.local_versions.get(&local).copied().unwrap_or(0)
+    }
+
+    pub fn bump_local_version(&mut self, local: LocalId) -> u64 {
+        let entry = self.local_versions.entry(local).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Join two surviving CFG paths: may-union for footprint/$G_D$/views;
+    /// must-intersection for $G_R$ liveness/init and $\mathcal{F}$ facts.
+    pub fn join(&self, other: &Self) -> Self {
+        if self.terminated && !other.terminated {
+            let mut merged = other.clone();
+            merged.footprint.union_with(&self.footprint);
+            merged.return_deps = dedup_edges(
+                merged
+                    .return_deps
+                    .into_iter()
+                    .chain(self.return_deps.iter().cloned())
+                    .collect(),
+            );
+            return merged;
+        }
+        if other.terminated && !self.terminated {
+            let mut merged = self.clone();
+            merged.footprint.union_with(&other.footprint);
+            merged.return_deps = dedup_edges(
+                merged
+                    .return_deps
+                    .into_iter()
+                    .chain(other.return_deps.iter().cloned())
+                    .collect(),
+            );
+            return merged;
+        }
+        let mut footprint = self.footprint.clone();
+        footprint.union_with(&other.footprint);
+        let mut local_views = self.local_views.clone();
+        for (local, views) in &other.local_views {
+            let entry = local_views.entry(*local).or_default();
+            for v in views {
+                if !entry.contains(v) {
+                    entry.push(v.clone());
+                }
+            }
+        }
+        let bool_facts = self
+            .bool_facts
+            .iter()
+            .filter(|(k, v)| other.bool_facts.get(k) == Some(*v))
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let local_int_values = self
+            .local_int_values
+            .iter()
+            .filter(|(k, v)| other.local_int_values.get(k) == Some(*v))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let mut local_versions = self.local_versions.clone();
+        for (k, v) in &other.local_versions {
+            let entry = local_versions.entry(*k).or_insert(0);
+            *entry = (*entry).max(*v);
+        }
+        let mut local_types = self.local_types.clone();
+        for (k, t) in &other.local_types {
+            local_types.entry(*k).or_insert_with(|| t.clone());
+        }
+        Self {
+            resources: self.resources.join(&other.resources),
+            deps: self.deps.join(&other.deps),
+            facts: self.facts.intersect(&other.facts),
+            bool_facts,
+            local_versions,
+            local_int_values,
+            local_views,
+            local_types,
+            param_by_local: self.param_by_local.clone(),
+            param_labels: self.param_labels.clone(),
+            scope_stack: self.scope_stack.clone(),
+            footprint,
+            return_deps: dedup_edges(
+                self.return_deps
+                    .iter()
+                    .chain(&other.return_deps)
+                    .cloned()
+                    .collect(),
+            ),
+            terminated: self.terminated && other.terminated,
+            snapshot_counter: self.snapshot_counter.max(other.snapshot_counter),
+        }
+    }
+}
+
+/// Abstract value summary returned by evaluating an expression in $\Sigma$.
+#[derive(Clone, Debug, Default)]
+pub struct ExprValue {
+    /// Target memory views if this expression evaluates to a pointer or view.
+    pub views: Vec<ViewRecord>,
+    /// Reachability dependencies carried by this value in $G_D$.
+    pub deps: Vec<DepEdge>,
+    /// Exact integer snapshot term if this expression is a trackable integer.
+    pub int_term: Option<IndexTerm>,
+    /// Source local if this expression directly named a local binding.
+    pub source_local: Option<LocalId>,
+    /// Source holder key if this expression directly read a tracked holder.
+    pub source_holder: Option<HolderKey>,
+}
+
+/// Complete output of analyzing one function body under entry state $\sigma_0$.
+#[derive(Clone, Debug)]
+pub struct BodyAnalysis {
+    pub entry_state: TwoGraphState,
+    pub exit_state: TwoGraphState,
+    pub external_footprint: EffectFootprint,
+    pub return_deps: Vec<DepEdge>,
+    pub required_separations: Vec<(ViewIdentity, ViewIdentity)>,
+}
+
+/// Package-scoped forward two-graph analyzer.
+pub struct Analyzer<'a> {
+    pub package: &'a Package,
+    pub oracle: &'a dyn ContractOracle,
+    pub current_package_id: u64,
+    enum_decls: BTreeSet<DeclarationId>,
+    drop_trait: Option<DeclarationId>,
+    as_cell_trait: Option<DeclarationId>,
+    functions_by_id: BTreeMap<DeclarationId, &'a Function>,
+}
+
+impl<'a> Analyzer<'a> {
+    pub fn new(
+        package: &'a Package,
+        oracle: &'a dyn ContractOracle,
+        current_package_id: u64,
+    ) -> Self {
+        let enum_decls = package.enums.iter().map(|e| e.declaration).collect();
+        let drop_trait = package
+            .traits
+            .iter()
+            .find(|t| t.name == "Drop")
+            .map(|t| t.declaration);
+        let as_cell_trait = package
+            .traits
+            .iter()
+            .find(|t| t.name == "AsCell")
+            .map(|t| t.declaration);
+        let functions_by_id = package
+            .functions
+            .iter()
+            .map(|f| (f.declaration, f))
+            .collect();
+        Self {
+            package,
+            oracle,
+            current_package_id,
+            enum_decls,
+            drop_trait,
+            as_cell_trait,
+            functions_by_id,
+        }
+    }
+
+    pub fn is_enum_type(&self, ty: &Term) -> bool {
+        match ty {
+            Term::Nominal { declaration, .. } => self.enum_decls.contains(declaration),
+            Term::Optional(_) | Term::ErrorResult { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_pointer_or_view_type(&self, ty: &Term) -> bool {
+        match ty {
+            Term::Pointer(_) => true,
+            Term::Primitive(P::Str | P::MemoryView) => true,
+            Term::Nominal {
+                declaration,
+                arguments,
+            } => {
+                // Structs like Slice<T>, NonNull<T>, or structs carrying pointer/str fields.
+                if let Some(st) = self
+                    .package
+                    .structs
+                    .iter()
+                    .find(|s| s.declaration == *declaration)
+                {
+                    if st.name == "Slice" || st.name == "NonNull" {
+                        return true;
+                    }
+                    if st.fields.iter().any(|(_, field_ty)| {
+                        matches!(field_ty, Term::Pointer(_) | Term::Primitive(P::Str))
+                    }) {
+                        return true;
+                    }
+                }
+                arguments
+                    .iter()
+                    .any(|arg| matches!(arg, Term::Pointer(_) | Term::Primitive(P::Str)))
+            }
+            Term::Optional(inner) => self.is_pointer_or_view_type(inner),
+            Term::ErrorResult { result, .. } => self.is_pointer_or_view_type(result),
+            Term::Record(fields) => fields
+                .iter()
+                .any(|(_, ty)| self.is_pointer_or_view_type(ty)),
+            Term::Tuple(items) => items.iter().any(|ty| self.is_pointer_or_view_type(ty)),
+            Term::Function { .. } | Term::Closure { .. } | Term::TraitObject { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_pure_scalar_type(&self, ty: &Term) -> bool {
+        match ty {
+            Term::Primitive(p) => !matches!(p, P::Str | P::MemoryView | P::MemoryEffect),
+            _ => false,
+        }
+    }
+
+    /// Build initial entry state $\sigma_0$ for `function`, installing parameter
+    /// resource nodes, pointer pointees, and `requires` facts.
+    pub fn build_entry_state(
+        &self,
+        function: &Function,
+        limits: &mut Limits,
+    ) -> Result<(TwoGraphState, Vec<(ViewIdentity, ViewIdentity)>), Error> {
+        let mut state = TwoGraphState::default();
+        state.scope_stack.push(Vec::new());
+        let param_types: Vec<Term> = match function.signature.callable_signature() {
+            Term::Function { parameters, .. } => parameters.iter().map(|p| p.ty.clone()).collect(),
+            _ => vec![],
+        };
+        let is_method = self
+            .package
+            .method_links
+            .iter()
+            .any(|m| m.declaration == function.declaration)
+            || self.package.implementations.iter().any(|imp| {
+                imp.methods
+                    .iter()
+                    .any(|(_, id)| *id == function.declaration)
+            });
+
+        for (idx, &local) in function.parameters.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            let ty = param_types
+                .get(idx)
+                .cloned()
+                .unwrap_or(Term::Primitive(P::Void));
+            let label = if idx == 0 && is_method {
+                "self".to_string()
+            } else {
+                format!("arg{idx}")
+            };
+            state.param_by_local.insert(local, idx_u32);
+            state.param_labels.insert(idx_u32, label.clone());
+            state.local_types.insert(local, ty.clone());
+            state
+                .local_int_values
+                .insert(local, IndexTerm::Param(idx_u32));
+
+            let slot_inst = ResourceInstanceId::ParamSlot(idx_u32);
+            state.resources.insert_alive(
+                slot_inst,
+                MemoryRootKind::Local,
+                Cardinality::Singleton,
+                self.is_enum_type(&ty),
+                function.source,
+                label.clone(),
+            );
+
+            // Establish pointee/view nodes for `*T`, `**T`, `str`, `Slice<T>`, and
+            // struct parameters containing pointer/str fields.
+            if let Term::Pointer(inner) = &ty {
+                let pointee_inst = ResourceInstanceId::ParamPointee {
+                    param: idx_u32,
+                    deref_depth: 1,
+                };
+                let g1 = state.resources.insert_alive(
+                    pointee_inst.clone(),
+                    MemoryRootKind::External,
+                    Cardinality::Summary,
+                    self.is_enum_type(inner),
+                    function.source,
+                    label.clone(),
+                );
+                let view = ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: pointee_inst.clone(),
+                        generation: g1,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Summary,
+                    ViewProvenance::new(function.source, label.clone()),
+                );
+                let dep = DepEdge {
+                    target: view.identity.clone(),
+                    kind: DepKind::Alive,
+                    provenance: view.provenance.clone(),
+                };
+                state.local_views.insert(local, vec![view]);
+                state.deps.set_strong(HolderKey::Local(local), vec![dep]);
+
+                // Double-pointer parameter (`**T`): also seed depth-2 pointee for `p.*`.
+                if matches!(inner.as_ref(), Term::Pointer(_)) {
+                    let depth2 = ResourceInstanceId::ParamPointee {
+                        param: idx_u32,
+                        deref_depth: 2,
+                    };
+                    state.resources.insert_alive(
+                        depth2,
+                        MemoryRootKind::External,
+                        Cardinality::Summary,
+                        false,
+                        function.source,
+                        format!("{label}.*"),
+                    );
+                }
+            } else if self.is_pointer_or_view_type(&ty) {
+                let pointee_inst = ResourceInstanceId::ParamPointee {
+                    param: idx_u32,
+                    deref_depth: 1,
+                };
+                let g1 = state.resources.insert_alive(
+                    pointee_inst.clone(),
+                    MemoryRootKind::External,
+                    Cardinality::Summary,
+                    false,
+                    function.source,
+                    label.clone(),
+                );
+                let view = ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: pointee_inst,
+                        generation: g1,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Summary,
+                    ViewProvenance::new(function.source, label.clone()),
+                );
+                let dep = DepEdge {
+                    target: view.identity.clone(),
+                    kind: DepKind::Alive,
+                    provenance: view.provenance.clone(),
+                };
+                state.local_views.insert(local, vec![view]);
+                state.deps.set_strong(HolderKey::Local(local), vec![dep]);
+            }
+        }
+
+        // Install `env_parameters` (e.g., runtime-dependent `quote .allocator: lift *A`).
+        for (env_idx, env) in function.env_parameters.iter().enumerate() {
+            let slot_id = (function.parameters.len() + env_idx) as u32;
+            state.param_by_local.insert(env.binding, slot_id);
+            state.param_labels.insert(slot_id, format!("env{env_idx}"));
+            state.local_types.insert(env.binding, env.ty.clone());
+            let pointee = ResourceInstanceId::ParamPointee {
+                param: slot_id,
+                deref_depth: 1,
+            };
+            let generation = state.resources.insert_alive(
+                pointee.clone(),
+                MemoryRootKind::External,
+                Cardinality::Summary,
+                false,
+                function.source,
+                format!("env{env_idx}"),
+            );
+            let view = ViewRecord::new(
+                ViewIdentity::Grounded {
+                    instance: pointee,
+                    generation,
+                    path: ViewPath::Whole,
+                },
+                Cardinality::Summary,
+                ViewProvenance::new(function.source, format!("env{env_idx}")),
+            );
+            state.local_views.insert(env.binding, vec![view.clone()]);
+            state.deps.set_strong(
+                HolderKey::Local(env.binding),
+                vec![DepEdge {
+                    target: view.identity,
+                    kind: DepKind::Alive,
+                    provenance: view.provenance,
+                }],
+            );
+        }
+
+        // Install `requires` preconditions (extracting `separated` and scalar facts).
+        let mut required_separations = Vec::new();
+        for pre in &function.preconditions {
+            self.assume_predicate(&mut state, pre, true, &mut required_separations, limits, 0)?;
+        }
+        Ok((state, required_separations))
+    }
+
+    /// Analyze a function body starting from `entry_state` (optionally enriched
+    /// with a conditional `outcomes` case guard).
+    pub fn analyze_body(
+        &self,
+        function: &Function,
+        mut state: TwoGraphState,
+        required_separations: Vec<(ViewIdentity, ViewIdentity)>,
+        limits: &mut Limits,
+    ) -> Result<BodyAnalysis, Error> {
+        let entry_state = state.clone();
+        let result = self.eval_expr(&mut state, &function.body, limits, 0)?;
+        if !state.terminated {
+            self.finish_return(&mut state, &result, function.body.source, limits, 0)?;
+        }
+        let external_footprint = state.footprint.external_only();
+        let return_deps = state.return_deps.clone();
+        Ok(BodyAnalysis {
+            entry_state,
+            exit_state: state,
+            external_footprint,
+            return_deps,
+            required_separations,
+        })
+    }
+
+    fn charge(&self, limits: &mut Limits, source: SourceRange) -> Result<(), Error> {
+        limits.step(1).map_err(|_| {
+            Error::new(
+                ErrorKind::BudgetExceeded,
+                source,
+                "memory verification step budget exceeded",
+            )
+        })
+    }
+
+    /// Install facts from a predicate (`requires`, `if` branch, `case` guard).
+    pub fn assume_predicate(
+        &self,
+        state: &mut TwoGraphState,
+        pred: &Expr,
+        truth: bool,
+        separations_out: &mut Vec<(ViewIdentity, ViewIdentity)>,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<(), Error> {
+        self.charge(limits, pred.source)?;
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(());
+        }
+        match &pred.kind {
+            K::And(a, b) if truth => {
+                self.assume_predicate(state, a, true, separations_out, limits, depth + 1)?;
+                self.assume_predicate(state, b, true, separations_out, limits, depth + 1)?;
+            }
+            K::Or(a, b) if !truth => {
+                self.assume_predicate(state, a, false, separations_out, limits, depth + 1)?;
+                self.assume_predicate(state, b, false, separations_out, limits, depth + 1)?;
+            }
+            K::Not(inner) => {
+                self.assume_predicate(state, inner, !truth, separations_out, limits, depth + 1)?;
+            }
+            K::MemorySeparated(a, b) if truth => {
+                let va = self.eval_view_expr(state, a, limits, depth + 1)?;
+                let vb = self.eval_view_expr(state, b, limits, depth + 1)?;
+                state
+                    .facts
+                    .add_separated(va.identity.clone(), vb.identity.clone());
+                separations_out.push((va.identity, vb.identity));
+            }
+            K::Call {
+                callee, arguments, ..
+            } if truth
+                && self.is_named_builtin_spec(callee, "separated")
+                && arguments.len() == 2 =>
+            {
+                let va = self.eval_view_expr(state, &arguments[0].value, limits, depth + 1)?;
+                let vb = self.eval_view_expr(state, &arguments[1].value, limits, depth + 1)?;
+                state
+                    .facts
+                    .add_separated(va.identity.clone(), vb.identity.clone());
+                separations_out.push((va.identity, vb.identity));
+            }
+            K::Local(id) => {
+                state.bool_facts.insert(*id, truth);
+            }
+            K::ScalarLess(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                if truth {
+                    state.facts.add_relation(IntRelation::Lt(ta, tb));
+                } else {
+                    state.facts.add_relation(IntRelation::Le(tb, ta));
+                }
+            }
+            K::ScalarLessEqual(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                if truth {
+                    state.facts.add_relation(IntRelation::Le(ta, tb));
+                } else {
+                    state.facts.add_relation(IntRelation::Lt(tb, ta));
+                }
+            }
+            K::ScalarGreater(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                if truth {
+                    state.facts.add_relation(IntRelation::Lt(tb, ta));
+                } else {
+                    state.facts.add_relation(IntRelation::Le(ta, tb));
+                }
+            }
+            K::ScalarGreaterEqual(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                if truth {
+                    state.facts.add_relation(IntRelation::Le(tb, ta));
+                } else {
+                    state.facts.add_relation(IntRelation::Lt(ta, tb));
+                }
+            }
+            K::ScalarEqual(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                if truth {
+                    state.facts.add_relation(IntRelation::Eq(ta, tb));
+                } else {
+                    state.facts.add_relation(IntRelation::Ne(ta, tb));
+                }
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                self.assume_predicate(state, inner, truth, separations_out, limits, depth + 1)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Evaluate a boolean condition against snapshot `state` with strict 3-valued semantics.
+    pub fn eval_bool_condition(
+        &self,
+        state: &TwoGraphState,
+        cond: &Expr,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<TriBool, Error> {
+        self.charge(limits, cond.source)?;
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(TriBool::Unknown);
+        }
+        Ok(match &cond.kind {
+            K::Literal(Literal::Bool(b)) => {
+                if *b {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                }
+            }
+            K::Local(id) => match state.bool_facts.get(id) {
+                Some(true) => TriBool::True,
+                Some(false) => TriBool::False,
+                None => TriBool::Unknown,
+            },
+            K::Not(inner) => self
+                .eval_bool_condition(state, inner, limits, depth + 1)?
+                .not(),
+            K::And(a, b) => {
+                let la = self.eval_bool_condition(state, a, limits, depth + 1)?;
+                if la == TriBool::False {
+                    return Ok(TriBool::False);
+                }
+                let lb = self.eval_bool_condition(state, b, limits, depth + 1)?;
+                la.and(lb)
+            }
+            K::Or(a, b) => {
+                let la = self.eval_bool_condition(state, a, limits, depth + 1)?;
+                if la == TriBool::True {
+                    return Ok(TriBool::True);
+                }
+                let lb = self.eval_bool_condition(state, b, limits, depth + 1)?;
+                la.or(lb)
+            }
+            K::ScalarLess(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                state.facts.prove_lt(&ta, &tb)
+            }
+            K::ScalarLessEqual(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                state.facts.prove_le(&ta, &tb)
+            }
+            K::ScalarGreater(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                state.facts.prove_lt(&tb, &ta)
+            }
+            K::ScalarGreaterEqual(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                state.facts.prove_le(&tb, &ta)
+            }
+            K::ScalarEqual(a, b) => {
+                let ta = self.eval_index_term(state, a, depth + 1);
+                let tb = self.eval_index_term(state, b, depth + 1);
+                state.facts.prove_eq(&ta, &tb)
+            }
+            K::MemorySeparated(a, b) => {
+                let va = self.eval_view_expr(state, a, limits, depth + 1)?;
+                let vb = self.eval_view_expr(state, b, limits, depth + 1)?;
+                view_separated(&va.identity, &vb.identity, &state.facts)
+            }
+            K::Call {
+                callee, arguments, ..
+            } if self.is_named_builtin_spec(callee, "separated") && arguments.len() == 2 => {
+                let va = self.eval_view_expr(state, &arguments[0].value, limits, depth + 1)?;
+                let vb = self.eval_view_expr(state, &arguments[1].value, limits, depth + 1)?;
+                view_separated(&va.identity, &vb.identity, &state.facts)
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                self.eval_bool_condition(state, inner, limits, depth + 1)?
+            }
+            _ => TriBool::Unknown,
+        })
+    }
+
+    /// Evaluate a symbolic integer/SSA snapshot term (Hard Boundary 2).
+    pub fn eval_index_term(&self, state: &TwoGraphState, expr: &Expr, depth: usize) -> IndexTerm {
+        if depth >= MAX_EVAL_DEPTH {
+            return IndexTerm::Opaque(expr.source.start as u64);
+        }
+        match &expr.kind {
+            K::Literal(Literal::Integer(s)) => s.parse::<i128>().map_or_else(
+                |_| IndexTerm::Opaque(expr.source.start as u64),
+                IndexTerm::Const,
+            ),
+            K::Literal(Literal::SignedInteger(n)) => IndexTerm::Const(*n),
+            K::Literal(Literal::UnsignedInteger(n)) => IndexTerm::Const(*n as i128),
+            K::Local(id) => {
+                if let Some(term) = state.local_int_values.get(id) {
+                    term.clone()
+                } else if let Some(&p) = state.param_by_local.get(id) {
+                    IndexTerm::Param(p)
+                } else {
+                    IndexTerm::LocalSnap {
+                        local: *id,
+                        version: state.local_version(*id),
+                    }
+                }
+            }
+            K::IntegerBinary { op, left, right } => {
+                let l = self.eval_index_term(state, left, depth + 1);
+                let r = self.eval_index_term(state, right, depth + 1);
+                match op {
+                    nir::program::IntegerOp::Add => {
+                        IndexTerm::Add(Box::new(l), Box::new(r)).simplify()
+                    }
+                    nir::program::IntegerOp::Subtract => {
+                        IndexTerm::Sub(Box::new(l), Box::new(r)).simplify()
+                    }
+                    _ => IndexTerm::Opaque(expr.source.start as u64),
+                }
+            }
+            K::Call {
+                callee, arguments, ..
+            } => {
+                if let Some(decl) = self.callee_decl_id(callee) {
+                    let recv = arguments
+                        .first()
+                        .map(|a| Box::new(self.eval_symbolic_arg(state, &a.value, depth + 1)));
+                    let rest = arguments
+                        .iter()
+                        .skip(1)
+                        .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1))
+                        .collect();
+                    let snap_ver = recv
+                        .as_deref()
+                        .and_then(|r| match r {
+                            SymbolicArg::Instance(inst, _) => {
+                                state.resources.nodes.get(inst).map(|n| n.content_version)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    IndexTerm::SpecCall {
+                        decl,
+                        receiver: recv,
+                        args: rest,
+                        snapshot_ver: snap_ver,
+                    }
+                } else {
+                    IndexTerm::Opaque(expr.source.start as u64)
+                }
+            }
+            K::NewtypeConvert(inner)
+            | K::PrimitiveConvert(inner)
+            | K::UnsafeScope(inner)
+            | K::AssertReachability { value: inner, .. } => {
+                self.eval_index_term(state, inner, depth + 1)
+            }
+            _ => IndexTerm::Opaque(expr.source.start as u64),
+        }
+    }
+
+    fn eval_symbolic_arg(&self, state: &TwoGraphState, expr: &Expr, depth: usize) -> SymbolicArg {
+        match &expr.kind {
+            K::Local(id) => {
+                if let Some(views) = state.local_views.get(id)
+                    && let Some(ViewIdentity::Grounded {
+                        instance,
+                        generation,
+                        ..
+                    }) = views.first().map(|v| &v.identity)
+                {
+                    return SymbolicArg::Instance(instance.clone(), *generation);
+                }
+                if let Some(&p) = state.param_by_local.get(id) {
+                    let inst = ResourceInstanceId::ParamSlot(p);
+                    return SymbolicArg::Instance(inst.clone(), state.resources.current_gen(&inst));
+                }
+                let inst = ResourceInstanceId::LocalSlot(*id);
+                if state.resources.nodes.contains_key(&inst) {
+                    return SymbolicArg::Instance(inst.clone(), state.resources.current_gen(&inst));
+                }
+                SymbolicArg::Int(self.eval_index_term(state, expr, depth + 1))
+            }
+            K::Literal(Literal::Bool(b)) => SymbolicArg::Bool(*b),
+            K::Literal(
+                Literal::Integer(_) | Literal::SignedInteger(_) | Literal::UnsignedInteger(_),
+            ) => SymbolicArg::Int(self.eval_index_term(state, expr, depth + 1)),
+            K::AddressOf(inner) => self.eval_symbolic_arg(state, inner, depth + 1),
+            _ => SymbolicArg::Int(self.eval_index_term(state, expr, depth + 1)),
+        }
+    }
+
+    /// Evaluate a specification-layer `MemoryView` expression against snapshot `state`,
+    /// respecting Hard Boundary 1 (encapsulation-aware `spec fn` unfolding).
+    pub fn eval_view_expr(
+        &self,
+        state: &TwoGraphState,
+        expr: &Expr,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<ViewRecord, Error> {
+        self.charge(limits, expr.source)?;
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::External),
+                Cardinality::Summary,
+                ViewProvenance::new(expr.source, "external"),
+            ));
+        }
+        match &expr.kind {
+            K::MemoryViewEmpty => Ok(ViewRecord::empty(expr.source)),
+            K::MemoryViewRoot(root) => Ok(ViewRecord::new(
+                ViewIdentity::RootTop(*root),
+                Cardinality::Summary,
+                ViewProvenance::new(expr.source, format!(".{}", root.as_str())),
+            )),
+            K::MemoryViewUnion(views) => {
+                let mut records = Vec::with_capacity(views.len());
+                for v in views {
+                    records.push(self.eval_view_expr(state, v, limits, depth + 1)?);
+                }
+                Ok(ViewRecord::union(records, expr.source))
+            }
+            K::MemoryCellView(place_expr) => {
+                self.eval_cell_place_view(state, place_expr, expr.source, depth + 1)
+            }
+            K::MemoryRefCellView { target, range } => {
+                let base = self.eval_pointer_target_view(state, target, expr.source, depth + 1)?;
+                let Some(range_expr) = range.as_deref() else {
+                    return Ok(base);
+                };
+                let refined_path = self.eval_refcell_range_path(state, range_expr, depth + 1);
+                let is_interval = matches!(refined_path, ViewPath::Interval { .. });
+                let identity = refine_view_path(&base.identity, refined_path);
+                let card = if is_interval {
+                    Cardinality::Summary
+                } else {
+                    base.cardinality
+                };
+                Ok(ViewRecord::new(identity, card, base.provenance))
+            }
+            K::MemoryStrView(str_expr) => {
+                self.eval_pointer_target_view(state, str_expr, expr.source, depth + 1)
+            }
+            K::Call {
+                callee, arguments, ..
+            } => {
+                // Builtin `union_view` / `empty_view` / `AsCell.as_cell` / user `spec fn`.
+                if self.is_named_builtin_spec(callee, "empty_view") {
+                    return Ok(ViewRecord::empty(expr.source));
+                }
+                if self.is_named_builtin_spec(callee, "union_view") {
+                    let mut recs = Vec::new();
+                    for arg in arguments {
+                        recs.push(self.eval_view_expr(state, &arg.value, limits, depth + 1)?);
+                    }
+                    return Ok(ViewRecord::union(recs, expr.source));
+                }
+                // Unwrap `AsCell.as_cell(x)` directly to `x`'s pointer/str/view representation
+                // when `x` is a known pointer, `str`, or `MemoryView`.
+                if self.is_as_cell_call(callee) && arguments.len() == 1 {
+                    let arg = &arguments[0].value;
+                    if arg.ty == Term::Primitive(P::MemoryView) {
+                        return self.eval_view_expr(state, arg, limits, depth + 1);
+                    }
+                    if matches!(arg.ty, Term::Pointer(_) | Term::Primitive(P::Str)) {
+                        return self.eval_pointer_target_view(state, arg, expr.source, depth + 1);
+                    }
+                    // For `Slice<T>` or other structs implementing `AsCell`: if local/param has
+                    // a tracked view, return it; otherwise unfold same-package or stay symbolic.
+                    if let K::Local(id) = &arg.kind
+                        && let Some(views) = state.local_views.get(id)
+                        && !views.is_empty()
+                    {
+                        return Ok(ViewRecord::union(views.clone(), expr.source));
+                    }
+                }
+                // Hard Boundary 1: unfold `spec fn` ONLY if defined in the same package
+                // (private fields visible); cross-package or trait `spec fn` stays Symbolic!
+                if let Some(decl_id) = self.callee_decl_id(callee) {
+                    if decl_id.package == self.current_package_id
+                        && let Some(callee_fn) = self.functions_by_id.get(&decl_id).copied()
+                        && self.package.safety_contracts.is_spec(decl_id)
+                        && arguments.len() == callee_fn.parameters.len()
+                    {
+                        if let Some(unfolded) = self.try_unfold_spec_view(
+                            state,
+                            callee_fn,
+                            arguments,
+                            limits,
+                            depth + 1,
+                        )? {
+                            return Ok(unfolded);
+                        }
+                    }
+                    let recv = arguments
+                        .first()
+                        .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1));
+                    let rest = arguments
+                        .iter()
+                        .skip(1)
+                        .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1))
+                        .collect();
+                    let snap_ver = recv
+                        .as_ref()
+                        .and_then(|r| match r {
+                            SymbolicArg::Instance(inst, _) => {
+                                state.resources.nodes.get(inst).map(|n| n.content_version)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let name = self
+                        .functions_by_id
+                        .get(&decl_id)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| format!("spec#{decl_id}"));
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Symbolic {
+                            spec_fn: decl_id,
+                            receiver: recv,
+                            args: rest,
+                            snapshot_ver: snap_ver,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(expr.source, format!("{name}(...)")),
+                    ));
+                }
+                if let K::TraitMethod { member, .. } = &callee.kind {
+                    let recv = arguments
+                        .first()
+                        .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1));
+                    let rest = arguments
+                        .iter()
+                        .skip(1)
+                        .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1))
+                        .collect();
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Symbolic {
+                            spec_fn: *member,
+                            receiver: recv,
+                            args: rest,
+                            snapshot_ver: 0,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(expr.source, format!("trait_spec#{member}")),
+                    ));
+                }
+                Ok(ViewRecord::new(
+                    ViewIdentity::RootTop(MemoryRootKind::External),
+                    Cardinality::Summary,
+                    ViewProvenance::new(expr.source, "external"),
+                ))
+            }
+            K::Local(id) => {
+                if let Some(views) = state.local_views.get(id)
+                    && !views.is_empty()
+                {
+                    return Ok(ViewRecord::union(views.clone(), expr.source));
+                }
+                self.eval_pointer_target_view(state, expr, expr.source, depth + 1)
+            }
+            K::UnsafeScope(inner)
+            | K::NewtypeConvert(inner)
+            | K::AssertReachability { value: inner, .. } => {
+                self.eval_view_expr(state, inner, limits, depth + 1)
+            }
+            _ => self.eval_pointer_target_view(state, expr, expr.source, depth + 1),
+        }
+    }
+
+    fn try_unfold_spec_view(
+        &self,
+        caller_state: &TwoGraphState,
+        callee: &Function,
+        arguments: &[nir::program::CallArgument],
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<Option<ViewRecord>, Error> {
+        if depth >= MAX_EVAL_DEPTH - 4 {
+            return Ok(None);
+        }
+        let mut sub_state = caller_state.clone();
+        for (arg, &param_local) in arguments.iter().zip(&callee.parameters) {
+            if let Ok(view) = self.eval_view_expr(caller_state, &arg.value, limits, depth + 1) {
+                sub_state.local_views.insert(param_local, vec![view]);
+            }
+            sub_state.local_int_values.insert(
+                param_local,
+                self.eval_index_term(caller_state, &arg.value, depth + 1),
+            );
+        }
+        // Unfold straight-line body expression.
+        let body_expr = match &callee.body.kind {
+            K::Block {
+                statements,
+                result: Some(res),
+            } if statements.is_empty() => res.as_ref(),
+            _ => &callee.body,
+        };
+        let view = self.eval_view_expr(&sub_state, body_expr, limits, depth + 1)?;
+        Ok(Some(view))
+    }
+
+    fn eval_cell_place_view(
+        &self,
+        state: &TwoGraphState,
+        place_expr: &Expr,
+        site: SourceRange,
+        depth: usize,
+    ) -> Result<ViewRecord, Error> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::External),
+                Cardinality::Summary,
+                ViewProvenance::new(site, "'cell"),
+            ));
+        }
+        match &place_expr.kind {
+            K::Local(id) => {
+                let (inst, label) = if let Some(&p) = state.param_by_local.get(id) {
+                    (
+                        ResourceInstanceId::ParamSlot(p),
+                        state
+                            .param_labels
+                            .get(&p)
+                            .cloned()
+                            .unwrap_or_else(|| format!("arg{p}")),
+                    )
+                } else {
+                    (
+                        ResourceInstanceId::LocalSlot(*id),
+                        format!("local#{}", id.index),
+                    )
+                };
+                let generation = state.resources.current_gen(&inst);
+                let card = state
+                    .resources
+                    .nodes
+                    .get(&inst)
+                    .map_or(Cardinality::Singleton, |n| n.cardinality);
+                Ok(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    card,
+                    ViewProvenance::new(site, format!("{label}'cell")),
+                ))
+            }
+            K::StaticAddress(decl) => {
+                let inst = ResourceInstanceId::StaticSlot(*decl);
+                let generation = state.resources.current_gen(&inst);
+                Ok(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(site, format!("static#{decl}'cell")),
+                ))
+            }
+            K::ReadPointer(ptr) => {
+                // `(*ptr)'cell` or static `total` (`ReadPointer(StaticAddress(total))`)
+                if let K::StaticAddress(decl) = &ptr.kind {
+                    let inst = ResourceInstanceId::StaticSlot(*decl);
+                    let generation = state.resources.current_gen(&inst);
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Grounded {
+                            instance: inst,
+                            generation,
+                            path: ViewPath::Whole,
+                        },
+                        Cardinality::Singleton,
+                        ViewProvenance::new(site, format!("static#{decl}'cell")),
+                    ));
+                }
+                self.eval_pointer_target_view(state, ptr, site, depth + 1)
+            }
+            K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
+                let base = self.eval_cell_place_view(state, value, site, depth + 1)?;
+                let step = FieldStep::StructField(*index as u32);
+                Ok(ViewRecord::new(
+                    append_view_field(&base.identity, step),
+                    base.cardinality,
+                    ViewProvenance::new(
+                        site,
+                        format!("{}.field{index}", base.provenance.description),
+                    ),
+                ))
+            }
+            K::PointerField { pointer, index, .. }
+            | K::PointerAnonymousField { pointer, index, .. } => {
+                let base = self.eval_pointer_target_view(state, pointer, site, depth + 1)?;
+                let step = FieldStep::StructField(*index as u32);
+                Ok(ViewRecord::new(
+                    append_view_field(&base.identity, step),
+                    base.cardinality,
+                    ViewProvenance::new(
+                        site,
+                        format!("{}.field{index}", base.provenance.description),
+                    ),
+                ))
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                self.eval_cell_place_view(state, inner, site, depth + 1)
+            }
+            _ => self.eval_pointer_target_view(state, place_expr, site, depth + 1),
+        }
+    }
+
+    fn eval_pointer_target_view(
+        &self,
+        state: &TwoGraphState,
+        ptr_expr: &Expr,
+        site: SourceRange,
+        depth: usize,
+    ) -> Result<ViewRecord, Error> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::External),
+                Cardinality::Summary,
+                ViewProvenance::new(site, "external"),
+            ));
+        }
+        match &ptr_expr.kind {
+            K::Local(id) => {
+                if let Some(views) = state.local_views.get(id)
+                    && !views.is_empty()
+                {
+                    return Ok(ViewRecord::union(views.clone(), site));
+                }
+                if let Some(&p) = state.param_by_local.get(id) {
+                    let inst = ResourceInstanceId::ParamPointee {
+                        param: p,
+                        deref_depth: 1,
+                    };
+                    let generation = state.resources.current_gen(&inst);
+                    let label = state
+                        .param_labels
+                        .get(&p)
+                        .cloned()
+                        .unwrap_or_else(|| format!("arg{p}"));
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Grounded {
+                            instance: inst,
+                            generation,
+                            path: ViewPath::Whole,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(site, label),
+                    ));
+                }
+                let inst = ResourceInstanceId::LocalSlot(*id);
+                let generation = state.resources.current_gen(&inst);
+                Ok(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(site, format!("local#{}", id.index)),
+                ))
+            }
+            K::AddressOf(inner) => self.eval_cell_place_view(state, inner, site, depth + 1),
+            K::StaticAddress(decl) => {
+                let inst = ResourceInstanceId::StaticSlot(*decl);
+                let generation = state.resources.current_gen(&inst);
+                Ok(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(site, format!("static#{decl}")),
+                ))
+            }
+            K::ConstAddress { declaration, .. } => {
+                let inst = ResourceInstanceId::ConstSlot(*declaration);
+                let generation = state.resources.current_gen(&inst);
+                Ok(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(site, ".constant"),
+                ))
+            }
+            K::Literal(Literal::String(_)) => Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::Constant),
+                Cardinality::Singleton,
+                ViewProvenance::new(site, ".constant"),
+            )),
+            K::PointerField { pointer, index, .. }
+            | K::PointerAnonymousField { pointer, index, .. } => {
+                let base = self.eval_pointer_target_view(state, pointer, site, depth + 1)?;
+                let step = FieldStep::StructField(*index as u32);
+                Ok(ViewRecord::new(
+                    append_view_field(&base.identity, step),
+                    base.cardinality,
+                    ViewProvenance::new(
+                        site,
+                        format!("{}.field{index}", base.provenance.description),
+                    ),
+                ))
+            }
+            K::ReadPointer(inner) => {
+                // E.g. `self.pointer.*` (where `self.pointer: **i32`) or `target_ptr` static.
+                let base = self.eval_pointer_target_view(state, inner, site, depth + 1)?;
+                if let ViewIdentity::Grounded {
+                    instance: ResourceInstanceId::ParamPointee { param, deref_depth },
+                    ..
+                } = &base.identity
+                {
+                    let deeper = ResourceInstanceId::ParamPointee {
+                        param: *param,
+                        deref_depth: deref_depth.saturating_add(1),
+                    };
+                    let generation = state.resources.current_gen(&deeper);
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Grounded {
+                            instance: deeper,
+                            generation,
+                            path: ViewPath::Whole,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(site, format!("{}.*", base.provenance.description)),
+                    ));
+                }
+                Ok(base)
+            }
+            K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
+                let base = self.eval_pointer_target_view(state, value, site, depth + 1)?;
+                let step = FieldStep::StructField(*index as u32);
+                Ok(ViewRecord::new(
+                    append_view_field(&base.identity, step),
+                    base.cardinality,
+                    ViewProvenance::new(
+                        site,
+                        format!("{}.field{index}", base.provenance.description),
+                    ),
+                ))
+            }
+            K::MemoryAddrPtr(addr_expr) => {
+                // `ptr_from_addr<T>(self.raw_addr.*)` -> track container's owned heap if grounded on param/local.
+                self.eval_addr_origin_view(state, addr_expr, site, depth + 1)
+            }
+            K::UnsafeScope(inner)
+            | K::NewtypeConvert(inner)
+            | K::AssertReachability { value: inner, .. } => {
+                self.eval_pointer_target_view(state, inner, site, depth + 1)
+            }
+            _ => Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::External),
+                Cardinality::Summary,
+                ViewProvenance::new(site, "external"),
+            )),
+        }
+    }
+
+    fn eval_addr_origin_view(
+        &self,
+        state: &TwoGraphState,
+        addr_expr: &Expr,
+        site: SourceRange,
+        depth: usize,
+    ) -> Result<ViewRecord, Error> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::Heap),
+                Cardinality::Summary,
+                ViewProvenance::new(site, ".heap"),
+            ));
+        }
+        match &addr_expr.kind {
+            K::Field { value, .. } | K::AnonymousField { value, .. } => {
+                if let K::Local(id) = &value.kind
+                    && let Some(&param) = state.param_by_local.get(id)
+                {
+                    let inst = ResourceInstanceId::ParamOwnedHeap { param, tag: 0 };
+                    let generation = state.resources.current_gen(&inst);
+                    let label = state
+                        .param_labels
+                        .get(&param)
+                        .cloned()
+                        .unwrap_or_else(|| format!("arg{param}"));
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Grounded {
+                            instance: inst,
+                            generation,
+                            path: ViewPath::Whole,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(site, format!("{label}.buffer()")),
+                    ));
+                }
+                self.eval_addr_origin_view(state, value, site, depth + 1)
+            }
+            K::ReadPointer(ptr) => self.eval_addr_origin_view(state, ptr, site, depth + 1),
+            K::PointerField { pointer, .. } | K::PointerAnonymousField { pointer, .. } => {
+                if let K::Local(id) = &pointer.kind
+                    && let Some(&param) = state.param_by_local.get(id)
+                {
+                    let inst = ResourceInstanceId::ParamOwnedHeap { param, tag: 0 };
+                    let generation = state.resources.current_gen(&inst);
+                    let label = state
+                        .param_labels
+                        .get(&param)
+                        .cloned()
+                        .unwrap_or_else(|| format!("arg{param}"));
+                    return Ok(ViewRecord::new(
+                        ViewIdentity::Grounded {
+                            instance: inst,
+                            generation,
+                            path: ViewPath::Whole,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(site, format!("{label}.buffer()")),
+                    ));
+                }
+                self.eval_addr_origin_view(state, pointer, site, depth + 1)
+            }
+            _ => Ok(ViewRecord::new(
+                ViewIdentity::RootTop(MemoryRootKind::Heap),
+                Cardinality::Summary,
+                ViewProvenance::new(site, ".heap"),
+            )),
+        }
+    }
+
+    fn eval_refcell_range_path(
+        &self,
+        state: &TwoGraphState,
+        range_expr: &Expr,
+        depth: usize,
+    ) -> ViewPath {
+        match &range_expr.kind {
+            K::Record {
+                declaration,
+                fields,
+            } => {
+                let name = self
+                    .package
+                    .structs
+                    .iter()
+                    .find(|s| s.declaration == *declaration)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
+                match (name, fields.as_slice()) {
+                    ("Range", [start, end]) => ViewPath::Interval {
+                        start: self.eval_index_term(state, start, depth + 1),
+                        end: self.eval_index_term(state, end, depth + 1),
+                        inclusive: false,
+                    },
+                    ("RangeInclusive", [start, end]) => ViewPath::Interval {
+                        start: self.eval_index_term(state, start, depth + 1),
+                        end: self.eval_index_term(state, end, depth + 1),
+                        inclusive: true,
+                    },
+                    ("RangeTo", [end]) => ViewPath::Interval {
+                        start: IndexTerm::Const(0),
+                        end: self.eval_index_term(state, end, depth + 1),
+                        inclusive: false,
+                    },
+                    ("RangeToInclusive", [end]) => ViewPath::Interval {
+                        start: IndexTerm::Const(0),
+                        end: self.eval_index_term(state, end, depth + 1),
+                        inclusive: true,
+                    },
+                    _ => ViewPath::Whole,
+                }
+            }
+            _ => ViewPath::Element(self.eval_index_term(state, range_expr, depth + 1)),
+        }
+    }
+
+    /// Evaluate a specification-layer `MemoryEffect` expression against snapshot `state`.
+    pub fn eval_effect_expr(
+        &self,
+        state: &TwoGraphState,
+        expr: &Expr,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<EffectFootprint, Error> {
+        self.charge(limits, expr.source)?;
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(EffectFootprint::default());
+        }
+        let mut out = EffectFootprint::default();
+        match &expr.kind {
+            K::MemoryEffectAtomic { kind, view, target } => match kind {
+                AtomicMemoryEffectKind::Read => {
+                    if let Some(v) = view {
+                        out.record_read(self.eval_view_expr(state, v, limits, depth + 1)?);
+                    }
+                }
+                AtomicMemoryEffectKind::Write => {
+                    if let Some(v) = view {
+                        out.record_write(self.eval_view_expr(state, v, limits, depth + 1)?);
+                    }
+                }
+                AtomicMemoryEffectKind::Kill => {
+                    if let Some(v) = view {
+                        out.record_kill(self.eval_view_expr(state, v, limits, depth + 1)?);
+                    }
+                }
+                AtomicMemoryEffectKind::Move => {
+                    if let Some(v) = view {
+                        out.record_move(self.eval_view_expr(state, v, limits, depth + 1)?);
+                    }
+                }
+                AtomicMemoryEffectKind::Connect => {
+                    if let (Some(h), Some(t)) = (view, target) {
+                        let hv = self.eval_view_expr(state, h, limits, depth + 1)?;
+                        let tv = self.eval_view_expr(state, t, limits, depth + 1)?;
+                        out.record_connect(hv, tv);
+                    }
+                }
+                AtomicMemoryEffectKind::System => {
+                    out.record_system(expr.source);
+                }
+                AtomicMemoryEffectKind::Empty => {}
+            },
+            K::MemoryEffectJoin(a, b) | K::And(a, b) => {
+                let fa = self.eval_effect_expr(state, a, limits, depth + 1)?;
+                let fb = self.eval_effect_expr(state, b, limits, depth + 1)?;
+                out.union_with(&fa);
+                out.union_with(&fb);
+            }
+            K::Call {
+                callee, arguments, ..
+            } => {
+                if self.is_named_builtin_spec(callee, "read") {
+                    for arg in arguments {
+                        out.record_read(self.eval_view_expr(
+                            state,
+                            &arg.value,
+                            limits,
+                            depth + 1,
+                        )?);
+                    }
+                } else if self.is_named_builtin_spec(callee, "write") {
+                    for arg in arguments {
+                        out.record_write(self.eval_view_expr(
+                            state,
+                            &arg.value,
+                            limits,
+                            depth + 1,
+                        )?);
+                    }
+                } else if self.is_named_builtin_spec(callee, "kill") {
+                    for arg in arguments {
+                        out.record_kill(self.eval_view_expr(
+                            state,
+                            &arg.value,
+                            limits,
+                            depth + 1,
+                        )?);
+                    }
+                } else if self.is_named_builtin_spec(callee, "move") {
+                    for arg in arguments {
+                        out.record_move(self.eval_view_expr(
+                            state,
+                            &arg.value,
+                            limits,
+                            depth + 1,
+                        )?);
+                    }
+                } else if self.is_named_builtin_spec(callee, "modify") {
+                    for arg in arguments {
+                        let v = self.eval_view_expr(state, &arg.value, limits, depth + 1)?;
+                        out.record_read(v.clone());
+                        out.record_write(v);
+                    }
+                } else if self.is_named_builtin_spec(callee, "connect") && arguments.len() == 2 {
+                    let h = self.eval_view_expr(state, &arguments[0].value, limits, depth + 1)?;
+                    let t = self.eval_view_expr(state, &arguments[1].value, limits, depth + 1)?;
+                    out.record_connect(h, t);
+                } else if self.is_named_builtin_spec(callee, "system") {
+                    out.record_system(expr.source);
+                } else if self.is_named_builtin_spec(callee, "empty_effect") {
+                    // Empty footprint.
+                } else if let Some(decl_id) = self.callee_decl_id(callee)
+                    && let Some(callee_fn) = self.functions_by_id.get(&decl_id).copied()
+                    && self.package.safety_contracts.is_spec(decl_id)
+                    && arguments.len() == callee_fn.parameters.len()
+                {
+                    // Expand `spec fn` effect combinator (e.g., user-defined or builtin combinators).
+                    let mut sub_state = state.clone();
+                    for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                        if let Ok(v) = self.eval_view_expr(state, &arg.value, limits, depth + 1) {
+                            sub_state.local_views.insert(param_local, vec![v]);
+                        }
+                        sub_state.local_int_values.insert(
+                            param_local,
+                            self.eval_index_term(state, &arg.value, depth + 1),
+                        );
+                    }
+                    let body = match &callee_fn.body.kind {
+                        K::Block {
+                            statements,
+                            result: Some(res),
+                        } if statements.is_empty() => res.as_ref(),
+                        _ => &callee_fn.body,
+                    };
+                    let sub_eff = self.eval_effect_expr(&sub_state, body, limits, depth + 1)?;
+                    out.union_with(&sub_eff);
+                }
+            }
+            K::Block {
+                statements,
+                result: Some(res),
+            } if statements.is_empty() => {
+                let inner = self.eval_effect_expr(state, res, limits, depth + 1)?;
+                out.union_with(&inner);
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                let inner = self.eval_effect_expr(state, inner, limits, depth + 1)?;
+                out.union_with(&inner);
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    /// Forward flow-sensitive transfer of an executable NIR expression.
+    pub fn eval_expr(
+        &self,
+        state: &mut TwoGraphState,
+        expr: &Expr,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<ExprValue, Error> {
+        self.charge(limits, expr.source)?;
+        if state.terminated {
+            return Ok(ExprValue::default());
+        }
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::new(
+                ErrorKind::BudgetExceeded,
+                expr.source,
+                "memory verification expression nesting depth exceeded",
+            ));
+        }
+        match &expr.kind {
+            K::Literal(Literal::String(_)) => {
+                let view = ViewRecord::new(
+                    ViewIdentity::RootTop(MemoryRootKind::Constant),
+                    Cardinality::Singleton,
+                    ViewProvenance::new(expr.source, ".constant"),
+                );
+                Ok(ExprValue {
+                    views: vec![view],
+                    deps: vec![],
+                    int_term: None,
+                    source_local: None,
+                    source_holder: None,
+                })
+            }
+            K::Literal(
+                Literal::Integer(_) | Literal::SignedInteger(_) | Literal::UnsignedInteger(_),
+            ) => Ok(ExprValue {
+                int_term: Some(self.eval_index_term(state, expr, depth + 1)),
+                ..Default::default()
+            }),
+            K::Literal(_) | K::Unit | K::OptionalAbsent | K::TypeValue(_) | K::ComptimeValue(_) => {
+                Ok(ExprValue::default())
+            }
+            K::Local(id) => {
+                let holder = HolderKey::Local(*id);
+                // Copying/moving a view propagates its target edges without creating a
+                // dependency on the intermediate variable slot.
+                let views = state.local_views.get(id).cloned().unwrap_or_default();
+                let deps = state.deps.deps_of(&holder);
+                let int_term = state.local_int_values.get(id).cloned();
+                Ok(ExprValue {
+                    views,
+                    deps,
+                    int_term,
+                    source_local: Some(*id),
+                    source_holder: Some(holder),
+                })
+            }
+            K::StaticAddress(decl) => {
+                let inst = ResourceInstanceId::StaticSlot(*decl);
+                if !state.resources.nodes.contains_key(&inst) {
+                    state.resources.insert_alive(
+                        inst.clone(),
+                        MemoryRootKind::Global,
+                        Cardinality::Singleton,
+                        false,
+                        expr.source,
+                        format!("static#{decl}"),
+                    );
+                }
+                let generation = state.resources.current_gen(&inst);
+                let view = ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(expr.source, format!("static#{decl}")),
+                );
+                let dep = DepEdge {
+                    target: view.identity.clone(),
+                    kind: DepKind::Alive,
+                    provenance: view.provenance.clone(),
+                };
+                Ok(ExprValue {
+                    views: vec![view],
+                    deps: vec![dep],
+                    ..Default::default()
+                })
+            }
+            K::ConstAddress { declaration, value } => {
+                let _ = self.eval_expr(state, value, limits, depth + 1)?;
+                let inst = ResourceInstanceId::ConstSlot(*declaration);
+                let generation = state.resources.current_gen(&inst);
+                let view = ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(expr.source, ".constant"),
+                );
+                Ok(ExprValue {
+                    views: vec![view],
+                    deps: vec![],
+                    ..Default::default()
+                })
+            }
+            K::AddressOf(inner) => {
+                // Take address of a local/field place -> establish `DepEdge` (`Alive`
+                // for ordinary storage, `LayoutStable` if inside an enum variant payload).
+                // When `inner` is a pattern binding into an enum variant payload, taking
+                // its address targets the enclosing enum's payload (`LayoutStable`), NOT
+                // a transient arm-local binding slot!
+                if let K::Local(id) = &inner.kind {
+                    let payload_edges: Vec<DepEdge> = state
+                        .deps
+                        .deps_of(&HolderKey::Local(*id))
+                        .into_iter()
+                        .filter(|e| e.kind == DepKind::LayoutStable)
+                        .collect();
+                    if !payload_edges.is_empty() {
+                        let views = payload_edges
+                            .iter()
+                            .map(|e| {
+                                ViewRecord::new(
+                                    e.target.clone(),
+                                    Cardinality::Singleton,
+                                    ViewProvenance::new(
+                                        expr.source,
+                                        e.provenance.description.clone(),
+                                    ),
+                                )
+                            })
+                            .collect();
+                        let deps = payload_edges
+                            .into_iter()
+                            .map(|mut e| {
+                                e.provenance.source = expr.source;
+                                e
+                            })
+                            .collect();
+                        return Ok(ExprValue {
+                            views,
+                            deps: dedup_edges(deps),
+                            ..Default::default()
+                        });
+                    }
+                }
+                let view = self.eval_cell_place_view(state, inner, expr.source, depth + 1)?;
+                let dep_kind = if self.expr_is_variant_payload_place(state, inner) {
+                    DepKind::LayoutStable
+                } else {
+                    DepKind::Alive
+                };
+                let deps = vec![DepEdge {
+                    target: view.identity.clone(),
+                    kind: dep_kind,
+                    provenance: view.provenance.clone(),
+                }];
+                Ok(ExprValue {
+                    views: vec![view],
+                    deps: dedup_edges(deps),
+                    ..Default::default()
+                })
+            }
+            K::PointerField { pointer, index, .. }
+            | K::PointerAnonymousField { pointer, index, .. } => {
+                let base = self.eval_expr(state, pointer, limits, depth + 1)?;
+                if let Some(holder) = &base.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &base.deps, expr.source)?;
+                let step = FieldStep::StructField(*index as u32);
+                let views: Vec<ViewRecord> = base
+                    .views
+                    .into_iter()
+                    .map(|v| {
+                        ViewRecord::new(
+                            append_view_field(&v.identity, step.clone()),
+                            v.cardinality,
+                            ViewProvenance::new(
+                                expr.source,
+                                format!("{}.field{index}", v.provenance.description),
+                            ),
+                        )
+                    })
+                    .collect();
+                let deps = views
+                    .iter()
+                    .map(|v| DepEdge {
+                        target: v.identity.clone(),
+                        kind: DepKind::Alive,
+                        provenance: v.provenance.clone(),
+                    })
+                    .collect();
+                Ok(ExprValue {
+                    views,
+                    deps: dedup_edges(deps),
+                    ..Default::default()
+                })
+            }
+            K::EnumVariantFieldPtr {
+                pointer,
+                variant,
+                field,
+            } => {
+                let base = self.eval_expr(state, pointer, limits, depth + 1)?;
+                let _ = self.eval_expr(state, variant, limits, depth + 1)?;
+                let _ = self.eval_expr(state, field, limits, depth + 1)?;
+                if let Some(holder) = &base.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &base.deps, expr.source)?;
+                let step = FieldStep::VariantPayload {
+                    variant: 0,
+                    field: 0,
+                };
+                let views: Vec<ViewRecord> = base
+                    .views
+                    .into_iter()
+                    .map(|v| {
+                        ViewRecord::new(
+                            append_view_field(&v.identity, step.clone()),
+                            v.cardinality,
+                            ViewProvenance::new(
+                                expr.source,
+                                format!("{}.variant_payload", v.provenance.description),
+                            ),
+                        )
+                    })
+                    .collect();
+                let deps = views
+                    .iter()
+                    .map(|v| DepEdge {
+                        target: v.identity.clone(),
+                        kind: DepKind::LayoutStable,
+                        provenance: v.provenance.clone(),
+                    })
+                    .collect();
+                Ok(ExprValue {
+                    views,
+                    deps: dedup_edges(deps),
+                    ..Default::default()
+                })
+            }
+            K::ReadPointer(pointer) => {
+                let ptr_val = self.eval_expr(state, pointer, limits, depth + 1)?;
+                if let Some(holder) = &ptr_val.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &ptr_val.deps, expr.source)?;
+                for v in &ptr_val.views {
+                    state.footprint.record_read(v.clone());
+                }
+                // Reading an independent scalar detaches from source storage
+                // ("数值已经交付，不需要让原来的存储继续存在").
+                if self.is_pure_scalar_type(&expr.ty) {
+                    return Ok(ExprValue::default());
+                }
+                // Reading a pointer/view through a pointer (e.g., `self.pointer.*`
+                // on `self.pointer: **i32`): compute the loaded pointer's target view!
+                let mut loaded_views = Vec::new();
+                let mut loaded_deps = Vec::new();
+                for v in &ptr_val.views {
+                    if let ViewIdentity::Grounded {
+                        instance: ResourceInstanceId::ParamPointee { param, deref_depth },
+                        ..
+                    } = &v.identity
+                    {
+                        let deeper = ResourceInstanceId::ParamPointee {
+                            param: *param,
+                            deref_depth: deref_depth.saturating_add(1),
+                        };
+                        let generation = if state.resources.nodes.contains_key(&deeper) {
+                            state.resources.current_gen(&deeper)
+                        } else {
+                            state.resources.insert_alive(
+                                deeper.clone(),
+                                MemoryRootKind::External,
+                                Cardinality::Summary,
+                                false,
+                                expr.source,
+                                format!("{}.*", v.provenance.description),
+                            )
+                        };
+                        let inner_view = ViewRecord::new(
+                            ViewIdentity::Grounded {
+                                instance: deeper,
+                                generation,
+                                path: ViewPath::Whole,
+                            },
+                            Cardinality::Summary,
+                            ViewProvenance::new(
+                                expr.source,
+                                format!("{}.*", v.provenance.description),
+                            ),
+                        );
+                        loaded_deps.push(DepEdge {
+                            target: inner_view.identity.clone(),
+                            kind: DepKind::Alive,
+                            provenance: inner_view.provenance.clone(),
+                        });
+                        loaded_views.push(inner_view);
+                    } else if let ViewIdentity::Grounded {
+                        instance: ResourceInstanceId::LocalSlot(local_id),
+                        ..
+                    } = &v.identity
+                    {
+                        if let Some(inner_views) = state.local_views.get(local_id) {
+                            loaded_views.extend(inner_views.iter().cloned());
+                        }
+                        loaded_deps.extend(state.deps.deps_of(&HolderKey::Local(*local_id)));
+                    } else if let ViewIdentity::Grounded {
+                        instance: ResourceInstanceId::StaticSlot(_),
+                        ..
+                    } = &v.identity
+                    {
+                        let ext = ViewRecord::new(
+                            ViewIdentity::RootTop(MemoryRootKind::External),
+                            Cardinality::Summary,
+                            ViewProvenance::new(
+                                expr.source,
+                                format!("{}.*", v.provenance.description),
+                            ),
+                        );
+                        loaded_deps.push(DepEdge {
+                            target: ext.identity.clone(),
+                            kind: DepKind::Alive,
+                            provenance: ext.provenance.clone(),
+                        });
+                        loaded_views.push(ext);
+                    }
+                }
+                Ok(ExprValue {
+                    views: loaded_views,
+                    deps: dedup_edges(loaded_deps),
+                    ..Default::default()
+                })
+            }
+            K::WritePointer { pointer, value } | K::BitWritePointer { pointer, value, .. } => {
+                let ptr_val = self.eval_expr(state, pointer, limits, depth + 1)?;
+                let rhs = self.eval_expr(state, value, limits, depth + 1)?;
+                if let Some(holder) = &ptr_val.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &ptr_val.deps, expr.source)?;
+                let writing_enum = self.is_enum_type(&value.ty);
+                for v in &ptr_val.views {
+                    state.footprint.record_write(v.clone());
+                    let is_external_slot = !is_private_local_view(&v.identity);
+                    if is_external_slot {
+                        // Writing a local stack address into external storage escapes local!
+                        self.check_no_local_escape(&rhs.deps, expr.source)?;
+                    }
+                    let mut roots = BTreeSet::new();
+                    v.identity.root_instances(&mut roots);
+                    for root in roots {
+                        state.resources.bump_content_version(&root);
+                        if writing_enum
+                            || state.resources.nodes.get(&root).is_some_and(|n| n.is_enum)
+                        {
+                            state.deps.invalidate_layout_stable(
+                                &root,
+                                expr.source,
+                                format!("write({})", v.provenance.description),
+                            );
+                        }
+                        if let ResourceInstanceId::LocalSlot(local_id) = root {
+                            if v.cardinality == Cardinality::Singleton && ptr_val.views.len() == 1 {
+                                state
+                                    .deps
+                                    .set_strong(HolderKey::Local(local_id), rhs.deps.clone());
+                                state.local_views.insert(local_id, rhs.views.clone());
+                            } else {
+                                state
+                                    .deps
+                                    .add_weak(HolderKey::Local(local_id), rhs.deps.clone());
+                                state
+                                    .local_views
+                                    .entry(local_id)
+                                    .or_default()
+                                    .extend(rhs.views.iter().cloned());
+                            }
+                        }
+                    }
+                }
+                Ok(ExprValue::default())
+            }
+            K::Let { binding, value } => {
+                let rhs = self.eval_expr(state, value, limits, depth + 1)?;
+                let is_enum = self.is_enum_type(&value.ty);
+                let slot = ResourceInstanceId::LocalSlot(*binding);
+                state.resources.insert_alive(
+                    slot.clone(),
+                    MemoryRootKind::Local,
+                    Cardinality::Singleton,
+                    is_enum,
+                    expr.source,
+                    format!("local#{}", binding.index),
+                );
+                state.local_types.insert(*binding, value.ty.clone());
+                if let Some(scope) = state.scope_stack.last_mut() {
+                    scope.push(*binding);
+                }
+                if let Some(int_term) = rhs.int_term {
+                    state.local_int_values.insert(*binding, int_term);
+                } else {
+                    let ver = state.bump_local_version(*binding);
+                    state.local_int_values.insert(
+                        *binding,
+                        IndexTerm::LocalSnap {
+                            local: *binding,
+                            version: ver,
+                        },
+                    );
+                }
+                // Move transfers `owns` without killing owned heap allocations!
+                if let Some(src_local) = rhs.source_local
+                    && !self.is_pure_scalar_type(&value.ty)
+                {
+                    let src_slot = self.slot_for_local(state, src_local);
+                    state
+                        .resources
+                        .move_ownership(&src_slot, Some(&slot), expr.source);
+                }
+                if !rhs.views.is_empty() {
+                    state.local_views.insert(*binding, rhs.views);
+                }
+                state.deps.set_strong(HolderKey::Local(*binding), rhs.deps);
+                Ok(ExprValue::default())
+            }
+            K::LetPattern {
+                pattern,
+                value,
+                guard,
+                otherwise,
+            } => {
+                let scrutinee = self.eval_expr(state, value, limits, depth + 1)?;
+                let mut on_match = state.clone();
+                self.bind_pattern(
+                    &mut on_match,
+                    pattern,
+                    &scrutinee,
+                    &value.ty,
+                    expr.source,
+                    false,
+                )?;
+                if let Some(g) = guard {
+                    let _ = self.eval_expr(&mut on_match, g, limits, depth + 1)?;
+                }
+                if let Some(alt) = otherwise {
+                    let mut on_else = state.clone();
+                    let _ = self.eval_expr(&mut on_else, alt, limits, depth + 1)?;
+                    *state = on_match.join(&on_else);
+                } else {
+                    *state = on_match;
+                }
+                Ok(ExprValue::default())
+            }
+            K::Assign { place, value }
+            | K::BitAssign { place, value, .. }
+            | K::BitUpdate { place, value, .. } => {
+                let rhs = self.eval_expr(state, value, limits, depth + 1)?;
+                let root_inst = self.slot_for_local(state, place.root);
+                let is_whole_overwrite = place.fields.is_empty();
+                let root_is_enum = state
+                    .resources
+                    .nodes
+                    .get(&root_inst)
+                    .is_some_and(|n| n.is_enum)
+                    || (is_whole_overwrite && self.is_enum_type(&value.ty));
+                let generation = state.resources.current_gen(&root_inst);
+                let path = if place.fields.is_empty() {
+                    ViewPath::Whole
+                } else {
+                    ViewPath::Fields(
+                        place
+                            .fields
+                            .iter()
+                            .map(|(_, idx)| FieldStep::StructField(*idx as u32))
+                            .collect(),
+                    )
+                };
+                state.footprint.record_write(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: root_inst.clone(),
+                        generation,
+                        path,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(expr.source, format!("local#{}'cell", place.root.index)),
+                ));
+                state.resources.bump_content_version(&root_inst);
+                // Whole-enum overwrite invalidates all `LayoutStable` variant payload views!
+                if is_whole_overwrite && root_is_enum {
+                    state.deps.invalidate_layout_stable(
+                        &root_inst,
+                        expr.source,
+                        format!("write(local#{}'cell)", place.root.index),
+                    );
+                }
+                // Update SSA snapshot & strong update on Singleton local slot.
+                if is_whole_overwrite {
+                    let ver = state.bump_local_version(place.root);
+                    if let Some(int_term) = rhs.int_term {
+                        state.local_int_values.insert(place.root, int_term);
+                    } else {
+                        state.local_int_values.insert(
+                            place.root,
+                            IndexTerm::LocalSnap {
+                                local: place.root,
+                                version: ver,
+                            },
+                        );
+                    }
+                    state.local_views.insert(place.root, rhs.views);
+                    state
+                        .deps
+                        .set_strong(HolderKey::Local(place.root), rhs.deps);
+                } else {
+                    state
+                        .local_views
+                        .entry(place.root)
+                        .or_default()
+                        .extend(rhs.views);
+                    state.deps.add_weak(HolderKey::Local(place.root), rhs.deps);
+                }
+                Ok(ExprValue::default())
+            }
+            K::AssertReachability { value, targets } => {
+                // Zero-cost local reachability annotation `let p: &r T = value`:
+                // verify inferred deps of `value` are covered by declared `targets`!
+                let inner = self.eval_expr(state, value, limits, depth + 1)?;
+                let mut declared_views = Vec::with_capacity(targets.len());
+                for t in targets {
+                    declared_views.push(self.eval_view_expr(state, t, limits, depth + 1)?);
+                }
+                let declared_union =
+                    ViewIdentity::union(declared_views.iter().map(|v| v.identity.clone()));
+                for dep in &inner.deps {
+                    if is_constant_view(&dep.target) {
+                        continue;
+                    }
+                    if view_subset(&dep.target, &declared_union, &state.facts) != TriBool::True {
+                        return Err(Error::new(
+                            ErrorKind::LocalReachabilityViolation,
+                            expr.source,
+                            format!(
+                                "value depends on memory view `{}` which is not covered by the declared `&...` reachability targets",
+                                dep.provenance.description
+                            ),
+                        )
+                        .with_note(
+                            dep.provenance.source,
+                            format!("dependency `{}` originated here", dep.provenance.description),
+                        ));
+                    }
+                }
+                Ok(inner)
+            }
+            K::Block { statements, result } => {
+                state.scope_stack.push(Vec::new());
+                for stmt in statements {
+                    let _ = self.eval_expr(state, stmt, limits, depth + 1)?;
+                    if state.terminated {
+                        break;
+                    }
+                }
+                let val = if !state.terminated {
+                    if let Some(res) = result {
+                        self.eval_expr(state, res, limits, depth + 1)?
+                    } else {
+                        ExprValue::default()
+                    }
+                } else {
+                    ExprValue::default()
+                };
+                self.pop_scope(state, expr.source, &val.deps, limits, depth + 1)?;
+                Ok(val)
+            }
+            K::CallPreparation { statements, result } => {
+                for stmt in statements {
+                    let _ = self.eval_expr(state, stmt, limits, depth + 1)?;
+                    if state.terminated {
+                        break;
+                    }
+                }
+                if !state.terminated
+                    && let Some(res) = result
+                {
+                    return self.eval_expr(state, res, limits, depth + 1);
+                }
+                Ok(ExprValue::default())
+            }
+            K::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let _ = self.eval_expr(state, condition, limits, depth + 1)?;
+                let cond_val = self.eval_bool_condition(state, condition, limits, depth + 1)?;
+                if cond_val == TriBool::True {
+                    let mut ignored = Vec::new();
+                    self.assume_predicate(state, condition, true, &mut ignored, limits, depth + 1)?;
+                    return self.eval_expr(state, then_branch, limits, depth + 1);
+                }
+                if cond_val == TriBool::False {
+                    let mut ignored = Vec::new();
+                    self.assume_predicate(
+                        state,
+                        condition,
+                        false,
+                        &mut ignored,
+                        limits,
+                        depth + 1,
+                    )?;
+                    return if let Some(el) = else_branch {
+                        self.eval_expr(state, el, limits, depth + 1)
+                    } else {
+                        Ok(ExprValue::default())
+                    };
+                }
+                let mut then_state = state.clone();
+                let mut ignored = Vec::new();
+                self.assume_predicate(
+                    &mut then_state,
+                    condition,
+                    true,
+                    &mut ignored,
+                    limits,
+                    depth + 1,
+                )?;
+                let then_val = self.eval_expr(&mut then_state, then_branch, limits, depth + 1)?;
+
+                let mut else_state = state.clone();
+                self.assume_predicate(
+                    &mut else_state,
+                    condition,
+                    false,
+                    &mut ignored,
+                    limits,
+                    depth + 1,
+                )?;
+                let else_val = if let Some(el) = else_branch {
+                    self.eval_expr(&mut else_state, el, limits, depth + 1)?
+                } else {
+                    ExprValue::default()
+                };
+
+                *state = then_state.join(&else_state);
+                Ok(merge_expr_values(
+                    then_val,
+                    then_state.terminated,
+                    else_val,
+                    else_state.terminated,
+                ))
+            }
+            K::Match { value, arms } => {
+                let scrutinee = self.eval_expr(state, value, limits, depth + 1)?;
+                let is_enum_match = self.is_enum_type(&value.ty);
+                let mut merged_state: Option<TwoGraphState> = None;
+                let mut merged_val: Option<(ExprValue, bool)> = None;
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    arm_state.scope_stack.push(Vec::new());
+                    self.bind_pattern(
+                        &mut arm_state,
+                        &arm.pattern,
+                        &scrutinee,
+                        &value.ty,
+                        arm.body.source,
+                        is_enum_match,
+                    )?;
+                    if let Some(guard) = &arm.guard {
+                        let _ = self.eval_expr(&mut arm_state, guard, limits, depth + 1)?;
+                    }
+                    let arm_val = self.eval_expr(&mut arm_state, &arm.body, limits, depth + 1)?;
+                    self.pop_scope(
+                        &mut arm_state,
+                        arm.body.source,
+                        &arm_val.deps,
+                        limits,
+                        depth + 1,
+                    )?;
+                    let arm_term = arm_state.terminated;
+                    merged_state = Some(match merged_state {
+                        None => arm_state,
+                        Some(prev) => prev.join(&arm_state),
+                    });
+                    merged_val = Some(match merged_val {
+                        None => (arm_val, arm_term),
+                        Some((prev_v, prev_t)) => {
+                            let both_term = prev_t && arm_term;
+                            (
+                                merge_expr_values(prev_v, prev_t, arm_val, arm_term),
+                                both_term,
+                            )
+                        }
+                    });
+                }
+                if let Some(ms) = merged_state {
+                    *state = ms;
+                }
+                Ok(merged_val.map_or_else(ExprValue::default, |(v, _)| v))
+            }
+            K::Loop { body, .. } => {
+                // Bounded fixed-point with 1-step recency abstraction (Hard Boundary 3):
+                // current-iteration allocations demote to `History` (`Summary`) on backedge.
+                let mut current = state.clone();
+                let mut accumulated_footprint = state.footprint.clone();
+                let mut accumulated_returns = state.return_deps.clone();
+                for _iter in 0..MAX_LOOP_ITERATIONS {
+                    let prev_sig = (
+                        current.resources.nodes.len(),
+                        current.deps.invalidated.len(),
+                        current.footprint.reads.len(),
+                        current.footprint.writes.len(),
+                        current.footprint.kills.len(),
+                        current.footprint.has_system,
+                    );
+                    let mut iter_state = current.clone();
+                    iter_state.terminated = false;
+                    let _ = self.eval_expr(&mut iter_state, body, limits, depth + 1)?;
+                    accumulated_footprint.union_with(&iter_state.footprint);
+                    accumulated_returns = dedup_edges(
+                        accumulated_returns
+                            .into_iter()
+                            .chain(iter_state.return_deps.iter().cloned())
+                            .collect(),
+                    );
+                    // Demote `AllocSite { site, Current }` -> `History` (`Summary`) across backedge.
+                    demote_loop_allocations(&mut iter_state);
+                    let joined = current.join(&iter_state);
+                    let next_sig = (
+                        joined.resources.nodes.len(),
+                        joined.deps.invalidated.len(),
+                        joined.footprint.reads.len(),
+                        joined.footprint.writes.len(),
+                        joined.footprint.kills.len(),
+                        joined.footprint.has_system,
+                    );
+                    current = joined;
+                    if next_sig == prev_sig {
+                        break;
+                    }
+                }
+                current.footprint = accumulated_footprint;
+                current.return_deps = accumulated_returns;
+                current.terminated = false;
+                *state = current;
+                Ok(ExprValue::default())
+            }
+            K::Break(_) | K::Continue(_) => {
+                state.terminated = true;
+                Ok(ExprValue::default())
+            }
+            K::Return(opt_val) => {
+                let val = if let Some(v) = opt_val {
+                    self.eval_expr(state, v, limits, depth + 1)?
+                } else {
+                    ExprValue::default()
+                };
+                self.finish_return(state, &val, expr.source, limits, depth + 1)?;
+                state.terminated = true;
+                Ok(ExprValue::default())
+            }
+            K::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => self.eval_call(
+                state,
+                expr,
+                callee,
+                arguments,
+                env_arguments,
+                limits,
+                depth + 1,
+            ),
+            K::DynCall(dyn_call) => {
+                let recv = self.eval_expr(state, &dyn_call.receiver, limits, depth + 1)?;
+                let mut arg_vals = vec![recv];
+                for arg in &dyn_call.arguments {
+                    arg_vals.push(self.eval_expr(state, &arg.value, limits, depth + 1)?);
+                }
+                // Trait object dispatch uses trait contract or conservative dynamic upper bound.
+                state.footprint.record_system(expr.source);
+                Ok(ExprValue::default())
+            }
+            K::DynCast(cast) => {
+                let inner = self.eval_expr(state, &cast.value, limits, depth + 1)?;
+                for env in &cast.env_arguments {
+                    let _ = self.eval_expr(state, env, limits, depth + 1)?;
+                }
+                // Type erasure NEVER drops external reachability requirements!
+                Ok(inner)
+            }
+            K::Closure { captures, body, .. } => {
+                let mut captured_deps = Vec::new();
+                for cap in captures {
+                    if let Some(init) = &cap.value {
+                        let val = self.eval_expr(state, init, limits, depth + 1)?;
+                        captured_deps.extend(val.deps);
+                    } else {
+                        captured_deps.extend(state.deps.deps_of(&HolderKey::Local(cap.binding)));
+                    }
+                }
+                // Keep closure capture dependencies attached to the closure value so
+                // escaping closures cannot smuggle dangling local references!
+                let _ = body;
+                Ok(ExprValue {
+                    deps: dedup_edges(captured_deps),
+                    ..Default::default()
+                })
+            }
+            K::Intrinsic {
+                binding, inputs, ..
+            } => {
+                let mut vals = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    vals.push(self.eval_expr(state, input, limits, depth + 1)?);
+                }
+                self.eval_intrinsic(state, expr, binding.as_ref(), &vals)
+            }
+            K::CheckPredicate(pred) | K::RequirePredicate(pred) => {
+                let is_require = matches!(expr.kind, K::RequirePredicate(_));
+                if nir::program::is_spec_only_predicate(pred, &mut 10_000).unwrap_or(false) {
+                    let verdict = self.eval_bool_condition(state, pred, limits, depth + 1)?;
+                    match verdict {
+                        TriBool::True => {}
+                        TriBool::False | TriBool::Unknown => {
+                            let label = self
+                                .package
+                                .safety_contracts
+                                .predicate_labels
+                                .get(&pred.source)
+                                .map(|l| format!(" (:{l})"))
+                                .unwrap_or_default();
+                            let verb = if is_require { "asserts" } else { "assumes" };
+                            let reason = if verdict == TriBool::False {
+                                "falsified"
+                            } else {
+                                "not statically proven (and has no runtime checker)"
+                            };
+                            return Err(Error::new(
+                                ErrorKind::SeparatedUnproven,
+                                pred.source,
+                                format!("specification predicate in `{verb}`{label} is {reason}"),
+                            ));
+                        }
+                    }
+                } else {
+                    let _ = self.eval_expr(state, pred, limits, depth + 1)?;
+                    let mut ignored = Vec::new();
+                    self.assume_predicate(state, pred, true, &mut ignored, limits, depth + 1)?;
+                }
+                Ok(ExprValue::default())
+            }
+            K::EnsurePredicate(pred) => {
+                if !nir::program::is_spec_only_predicate(pred, &mut 10_000).unwrap_or(false) {
+                    let _ = self.eval_expr(state, pred, limits, depth + 1)?;
+                }
+                Ok(ExprValue::default())
+            }
+            K::Record { fields, .. }
+            | K::AnonymousRecord { fields }
+            | K::Tuple(fields)
+            | K::Array(fields)
+            | K::Variant { fields, .. } => {
+                let mut deps = Vec::new();
+                let mut views = Vec::new();
+                for f in fields {
+                    let v = self.eval_expr(state, f, limits, depth + 1)?;
+                    deps.extend(v.deps);
+                    views.extend(v.views);
+                }
+                Ok(ExprValue {
+                    views,
+                    deps: dedup_edges(deps),
+                    ..Default::default()
+                })
+            }
+            K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
+                let base = self.eval_expr(state, value, limits, depth + 1)?;
+                if self.is_pure_scalar_type(&expr.ty) {
+                    return Ok(ExprValue::default());
+                }
+                let step = FieldStep::StructField(*index as u32);
+                let views = base
+                    .views
+                    .into_iter()
+                    .map(|v| {
+                        ViewRecord::new(
+                            append_view_field(&v.identity, step.clone()),
+                            v.cardinality,
+                            v.provenance,
+                        )
+                    })
+                    .collect();
+                Ok(ExprValue {
+                    views,
+                    deps: base.deps,
+                    ..Default::default()
+                })
+            }
+            K::OptionalPresent(inner)
+            | K::ErrorConvert { value: inner, .. }
+            | K::NewtypeConvert(inner)
+            | K::UnsafeScope(inner)
+            | K::Snapshot(inner) => self.eval_expr(state, inner, limits, depth + 1),
+            K::Discard(inner) => {
+                let _ = self.eval_expr(state, inner, limits, depth + 1)?;
+                Ok(ExprValue::default())
+            }
+            K::TextQuery { subject, query } => {
+                let sub = self.eval_expr(state, subject, limits, depth + 1)?;
+                if let Some(holder) = &sub.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &sub.deps, expr.source)?;
+                match query {
+                    // `str.len()` reads the descriptor length only — does NOT read the
+                    // external character buffer (`docs/resource-management/reachability.md:160`)!
+                    nir::program::TextQueryKind::ByteLength
+                    | nir::program::TextQueryKind::SymbolByteLength
+                    | nir::program::TextQueryKind::SymbolByte => Ok(ExprValue::default()),
+                    nir::program::TextQueryKind::Byte => {
+                        for v in &sub.views {
+                            state.footprint.record_read(v.clone());
+                        }
+                        Ok(ExprValue::default())
+                    }
+                    nir::program::TextQueryKind::Slice
+                    | nir::program::TextQueryKind::Concat
+                    | nir::program::TextQueryKind::FromChar => Ok(ExprValue {
+                        views: sub.views,
+                        deps: sub.deps,
+                        ..Default::default()
+                    }),
+                }
+            }
+            K::IntegerBinary { left, right, .. }
+            | K::FloatBinary { left, right, .. }
+            | K::ScalarEqual(left, right)
+            | K::ScalarLess(left, right)
+            | K::ScalarLessEqual(left, right)
+            | K::ScalarGreater(left, right)
+            | K::ScalarGreaterEqual(left, right)
+            | K::BitEqual(left, right)
+            | K::BitConcat(left, right)
+            | K::BitIndex(left, right)
+            | K::And(left, right)
+            | K::Or(left, right) => {
+                let _ = self.eval_expr(state, left, limits, depth + 1)?;
+                let _ = self.eval_expr(state, right, limits, depth + 1)?;
+                let int_term = if matches!(expr.kind, K::IntegerBinary { .. }) {
+                    Some(self.eval_index_term(state, expr, depth + 1))
+                } else {
+                    None
+                };
+                Ok(ExprValue {
+                    int_term,
+                    ..Default::default()
+                })
+            }
+            K::IntegerNegate(inner)
+            | K::FloatNegate(inner)
+            | K::Not(inner)
+            | K::PrimitiveConvert(inner)
+            | K::TryIntegerConvert(inner)
+            | K::BitConvert(inner)
+            | K::BitSlice { value: inner, .. }
+            | K::TakeBits(inner)
+            | K::EnumName(inner)
+            | K::EnumVariantIndex(inner) => {
+                let _ = self.eval_expr(state, inner, limits, depth + 1)?;
+                Ok(ExprValue::default())
+            }
+            K::BitWindow { value, start, end } => {
+                let _ = self.eval_expr(state, value, limits, depth + 1)?;
+                let _ = self.eval_expr(state, start, limits, depth + 1)?;
+                let _ = self.eval_expr(state, end, limits, depth + 1)?;
+                Ok(ExprValue::default())
+            }
+            K::EffectRequest { arguments, .. } => {
+                for arg in arguments {
+                    let _ = self.eval_expr(state, arg, limits, depth + 1)?;
+                }
+                state.footprint.record_system(expr.source);
+                Ok(ExprValue::default())
+            }
+            K::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                let res = self.eval_expr(state, computation, limits, depth + 1)?;
+                for h in handlers {
+                    for arm in &h.arms {
+                        let mut h_state = state.clone();
+                        let _ = self.eval_expr(&mut h_state, &arm.body, limits, depth + 1)?;
+                        state.footprint.union_with(&h_state.footprint);
+                    }
+                }
+                Ok(res)
+            }
+            K::EffectRun { computation, .. }
+            | K::EffectComputation {
+                body: computation, ..
+            } => self.eval_expr(state, computation, limits, depth + 1),
+            K::EffectResume(inner) => self.eval_expr(state, inner, limits, depth + 1),
+            _ => Ok(ExprValue::default()),
+        }
+    }
+
+    fn eval_intrinsic(
+        &self,
+        state: &mut TwoGraphState,
+        expr: &Expr,
+        binding: Option<&nir::intrinsics::Checked>,
+        vals: &[ExprValue],
+    ) -> Result<ExprValue, Error> {
+        let Some(op) = binding.map(|b| b.operation()) else {
+            return Ok(ExprValue::default());
+        };
+        if op.is_pure() {
+            return Ok(ExprValue::default());
+        }
+        match op {
+            IntrinsicOp::LinuxAlloc => {
+                let site = ResourceInstanceId::AllocSite {
+                    site: expr.source,
+                    recency: Recency::Current,
+                };
+                let generation = state.resources.insert_alive(
+                    site.clone(),
+                    MemoryRootKind::Heap,
+                    Cardinality::Singleton,
+                    false,
+                    expr.source,
+                    "heap_alloc",
+                );
+                let view = ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: site,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Singleton,
+                    ViewProvenance::new(expr.source, "heap_alloc"),
+                );
+                Ok(ExprValue {
+                    views: vec![view],
+                    deps: vec![],
+                    ..Default::default()
+                })
+            }
+            IntrinsicOp::LinuxDealloc => {
+                if let Some(arg) = vals.first() {
+                    let prov = KillProvenance::new(expr.source, "deallocate", None);
+                    for v in &arg.views {
+                        self.apply_kill(state, v, &prov);
+                    }
+                }
+                Ok(ExprValue::default())
+            }
+            IntrinsicOp::MemBorrowStr => {
+                // `borrow_str(owner: *T, addr, len) -> str` connects result str to `owner`.
+                if let Some(owner) = vals.first() {
+                    return Ok(ExprValue {
+                        views: owner.views.clone(),
+                        deps: owner.deps.clone(),
+                        ..Default::default()
+                    });
+                }
+                Ok(ExprValue::default())
+            }
+            IntrinsicOp::MemPtrRead
+            | IntrinsicOp::MemRawRead
+            | IntrinsicOp::MemVolatileRead
+            | IntrinsicOp::MemReadUnaligned
+            | IntrinsicOp::MemCompareBytes => {
+                if let Some(ptr) = vals.first() {
+                    if let Some(holder) = &ptr.source_holder {
+                        state.deps.check_holder_valid(holder, expr.source)?;
+                    }
+                    self.check_deps_live(state, &ptr.deps, expr.source)?;
+                    for v in &ptr.views {
+                        state.footprint.record_read(v.clone());
+                    }
+                }
+                Ok(ExprValue::default())
+            }
+            IntrinsicOp::MemPtrWrite
+            | IntrinsicOp::MemRawWrite
+            | IntrinsicOp::MemVolatileWrite
+            | IntrinsicOp::MemWriteUnaligned
+            | IntrinsicOp::MemCopy
+            | IntrinsicOp::MemCopyNonOverlapping
+            | IntrinsicOp::MemSetBytes => {
+                if let Some(dst) = vals.first() {
+                    if let Some(holder) = &dst.source_holder {
+                        state.deps.check_holder_valid(holder, expr.source)?;
+                    }
+                    self.check_deps_live(state, &dst.deps, expr.source)?;
+                    for v in &dst.views {
+                        state.footprint.record_write(v.clone());
+                    }
+                }
+                Ok(ExprValue::default())
+            }
+            IntrinsicOp::MemRawPtr
+            | IntrinsicOp::MemPtrAddr
+            | IntrinsicOp::MemUninit
+            | IntrinsicOp::MemZeroed
+            | IntrinsicOp::MemManuallyDropWrap
+            | IntrinsicOp::MemManuallyDropUnwrap => {
+                if let Some(inner) = vals.first() {
+                    Ok(ExprValue {
+                        views: inner.views.clone(),
+                        deps: inner.deps.clone(),
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(ExprValue::default())
+                }
+            }
+            _ => {
+                // Platform I/O, atomics, panic/abort, continuation primitives -> `system()`.
+                state.footprint.record_system(expr.source);
+                Ok(ExprValue::default())
+            }
+        }
+    }
+
+    /// Evaluate a function or method call using ONLY the callee's boundary-appropriate
+    /// contract (never peeking into `Public`/`CaseDef`/`TraitMethod` bodies!).
+    fn eval_call(
+        &self,
+        state: &mut TwoGraphState,
+        call_expr: &Expr,
+        callee: &Expr,
+        arguments: &[nir::program::CallArgument],
+        env_arguments: &[Expr],
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<ExprValue, Error> {
+        let mut arg_vals = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            arg_vals.push(self.eval_expr(state, &arg.value, limits, depth + 1)?);
+        }
+        for env in env_arguments {
+            let _ = self.eval_expr(state, env, limits, depth + 1)?;
+        }
+
+        // Check if any pointer/view argument is already invalidated before passing to callee.
+        for (arg, val) in arguments.iter().zip(&arg_vals) {
+            if let Some(holder) = &val.source_holder {
+                state.deps.check_holder_valid(holder, arg.value.source)?;
+            }
+            self.check_deps_live(state, &val.deps, arg.value.source)?;
+        }
+
+        let Some(contract) = self.oracle.resolve_call_contract(callee, limits)? else {
+            // Unknown indirect function pointer call -> conservative `system()`.
+            state.footprint.record_system(call_expr.source);
+            return Ok(ExprValue::default());
+        };
+
+        // Build caller-side snapshot state mapping callee parameter bindings to call arguments.
+        let mut call_state = state.clone();
+        for (idx, (arg, val)) in arguments.iter().zip(&arg_vals).enumerate() {
+            if let Some(&param_local) = contract.parameter_locals.get(idx) {
+                call_state
+                    .local_views
+                    .insert(param_local, val.views.clone());
+                call_state
+                    .deps
+                    .set_strong(HolderKey::Local(param_local), val.deps.clone());
+                if let Some(int_term) = &val.int_term {
+                    call_state
+                        .local_int_values
+                        .insert(param_local, int_term.clone());
+                } else {
+                    call_state.local_int_values.insert(
+                        param_local,
+                        self.eval_index_term(state, &arg.value, depth + 1),
+                    );
+                }
+                if let K::Literal(Literal::Bool(b)) = &arg.value.kind {
+                    call_state.bool_facts.insert(param_local, *b);
+                } else if let K::Local(src_id) = &arg.value.kind
+                    && let Some(&b) = state.bool_facts.get(src_id)
+                {
+                    call_state.bool_facts.insert(param_local, b);
+                }
+            }
+        }
+
+        // 1. Check callee `requires` `separated(a, b)` obligations at call site!
+        for pre in &contract.preconditions {
+            if nir::program::is_spec_only_predicate(pre, &mut 10_000).unwrap_or(false) {
+                let verdict = self.eval_bool_condition(&call_state, pre, limits, depth + 1)?;
+                if verdict != TriBool::True {
+                    let label = self
+                        .package
+                        .safety_contracts
+                        .predicate_labels
+                        .get(&pre.source)
+                        .map(|l| format!(" (:{l})"))
+                        .unwrap_or_default();
+                    return Err(Error::new(
+                        ErrorKind::SeparatedUnproven,
+                        call_expr.source,
+                        format!(
+                            "call to `{}` does not prove required separation precondition{label}",
+                            contract.name
+                        ),
+                    )
+                    .with_note(pre.source, "required by callee precondition here"));
+                }
+            }
+        }
+
+        // 2. Evaluate callee effects (explicit outcomes / pure / inferred private / conservative default).
+        let (call_footprint, kill_label) = self.evaluate_call_footprint(
+            &call_state,
+            &contract,
+            &arg_vals,
+            call_expr.source,
+            limits,
+            depth + 1,
+        )?;
+
+        // 3. Apply instantiated effects onto caller's two graphs ($G_R$, $G_D$, $\mathcal{F}$).
+        for r in &call_footprint.reads {
+            state.footprint.record_read(r.clone());
+        }
+        for w in &call_footprint.writes {
+            state.footprint.record_write(w.clone());
+            let mut roots = BTreeSet::new();
+            w.identity.root_instances(&mut roots);
+            for root in roots {
+                state.resources.bump_content_version(&root);
+                if state.resources.nodes.get(&root).is_some_and(|n| n.is_enum)
+                    && matches!(
+                        &w.identity,
+                        ViewIdentity::Grounded {
+                            path: ViewPath::Whole,
+                            ..
+                        }
+                    )
+                {
+                    state.deps.invalidate_layout_stable(
+                        &root,
+                        call_expr.source,
+                        format!("call to `{}`", contract.name),
+                    );
+                }
+            }
+        }
+        for k in &call_footprint.kills {
+            let prov = KillProvenance::new(
+                call_expr.source,
+                format!("call to `{}`", contract.name),
+                kill_label.clone(),
+            );
+            self.apply_kill(state, k, &prov);
+        }
+        for m in &call_footprint.moves {
+            state.footprint.record_move(m.clone());
+        }
+        for (h, t) in &call_footprint.connects {
+            state.footprint.record_connect(h.clone(), t.clone());
+        }
+        if call_footprint.has_system {
+            state.footprint.record_system(call_expr.source);
+        }
+
+        // 4. Propagate return reachability dependencies strictly from contract!
+        //    For `Public`/`CaseDef`/`TraitMethod`, ONLY declared `result_reachability`
+        //    is used (never inferred body deps). For `Private`, use inferred `return_deps`.
+        let mut return_views = Vec::new();
+        let mut return_deps = Vec::new();
+        if !contract.result_reachability.is_empty() {
+            for target in &contract.result_reachability {
+                let view = self.eval_view_expr(&call_state, &target.view, limits, depth + 1)?;
+                // Refresh generation on grounded instances (e.g., `vec.at(0)` after realloc gets g1!).
+                let refreshed = refresh_view_gen(view, &state.resources);
+                return_deps.push(DepEdge {
+                    target: refreshed.identity.clone(),
+                    kind: DepKind::Alive,
+                    provenance: ViewProvenance::new(
+                        call_expr.source,
+                        format!(
+                            "result of `{}` ({})",
+                            contract.name, refreshed.provenance.description
+                        ),
+                    ),
+                });
+                return_views.push(refreshed);
+            }
+        } else if contract.boundary == ContractBoundary::Private {
+            for dep in &contract.inferred_return_deps {
+                let mapped = map_dep_to_caller(dep, &arg_vals, call_expr.source);
+                for edge in mapped {
+                    return_views.push(ViewRecord::new(
+                        edge.target.clone(),
+                        Cardinality::Summary,
+                        edge.provenance.clone(),
+                    ));
+                    return_deps.push(edge);
+                }
+            }
+        }
+        // Check if pushing a pointer/view into a container (`Vec.push(local.ref)`):
+        // if an argument carries local dependencies and another argument is a mutable
+        // receiver (`*Container`), propagate the pushed element's deps onto the container!
+        if arguments.len() >= 2
+            && matches!(arguments[0].value.ty, Term::Pointer(_))
+            && !contract.pure
+        {
+            for arg_val in arg_vals.iter().skip(1) {
+                if !arg_val.deps.is_empty() {
+                    if let Some(recv_local) = arg_vals[0].source_local {
+                        state
+                            .deps
+                            .add_weak(HolderKey::Local(recv_local), arg_val.deps.clone());
+                    }
+                    for recv_view in &arg_vals[0].views {
+                        if let ViewIdentity::Grounded {
+                            instance: ResourceInstanceId::LocalSlot(slot_id),
+                            ..
+                        } = &recv_view.identity
+                        {
+                            state
+                                .deps
+                                .add_weak(HolderKey::Local(*slot_id), arg_val.deps.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ExprValue {
+            views: return_views,
+            deps: dedup_edges(return_deps),
+            ..Default::default()
+        })
+    }
+
+    fn evaluate_call_footprint(
+        &self,
+        call_state: &TwoGraphState,
+        contract: &EffectiveCallContract,
+        arg_vals: &[ExprValue],
+        call_source: SourceRange,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<(EffectFootprint, Option<String>), Error> {
+        // Explicit `outcomes` ALWAYS disables conservative default!
+        if let Some(outcomes) = &contract.outcomes {
+            return match outcomes {
+                OutcomeContract::Unconditional { effect, .. } => {
+                    let fp = self.eval_effect_expr(call_state, effect, limits, depth + 1)?;
+                    Ok((fp, None))
+                }
+                OutcomeContract::Conditional { cases, .. } => {
+                    let mut combined = EffectFootprint::default();
+                    let mut kill_label: Option<String> = None;
+                    for case in cases {
+                        let verdict = match &case.condition {
+                            Some(cond) => {
+                                self.eval_bool_condition(call_state, cond, limits, depth + 1)?
+                            }
+                            None => TriBool::True,
+                        };
+                        match verdict {
+                            TriBool::True => {
+                                let fp = self.eval_effect_expr(
+                                    call_state,
+                                    &case.effect,
+                                    limits,
+                                    depth + 1,
+                                )?;
+                                if !fp.kills.is_empty() && kill_label.is_none() {
+                                    kill_label = case.label.clone();
+                                }
+                                combined.union_with(&fp);
+                                break;
+                            }
+                            TriBool::False => continue,
+                            TriBool::Unknown => {
+                                let fp = self.eval_effect_expr(
+                                    call_state,
+                                    &case.effect,
+                                    limits,
+                                    depth + 1,
+                                )?;
+                                if !fp.kills.is_empty() && kill_label.is_none() {
+                                    kill_label = case.label.clone();
+                                }
+                                combined.union_with(&fp);
+                            }
+                        }
+                    }
+                    Ok((combined, kill_label))
+                }
+            };
+        }
+        // `pure fn` locks to P4 (zero external write/kill/system).
+        if contract.pure {
+            return Ok((EffectFootprint::default(), None));
+        }
+        // Private callee uses body-derived exact summary mapped to caller arguments.
+        if contract.boundary == ContractBoundary::Private {
+            let fp = map_footprint_to_caller(&contract.inferred_footprint, arg_vals, call_source);
+            return Ok((fp, None));
+        }
+        // Unannotated non-`pure` interface boundary (`pub fn`/`case def`/`trait`):
+        // fixed conservative signature upper bound (`docs/resource-management/memory-effects.md:76`)!
+        let mut conservative = EffectFootprint::default();
+        conservative.record_system(call_source);
+        for (idx, val) in arg_vals.iter().enumerate() {
+            let is_ptr = contract
+                .parameter_types
+                .get(idx)
+                .is_some_and(|t| matches!(t, Term::Pointer(_)));
+            for v in &val.views {
+                conservative.record_read(v.clone());
+                if is_ptr {
+                    conservative.record_write(v.clone());
+                }
+            }
+        }
+        Ok((conservative, None))
+    }
+
+    fn apply_kill(&self, state: &mut TwoGraphState, view: &ViewRecord, prov: &KillProvenance) {
+        state.footprint.record_kill(view.clone());
+        let mut roots = BTreeSet::new();
+        view.identity.root_instances(&mut roots);
+        if roots.is_empty() {
+            state
+                .deps
+                .invalidate_killed_view(&view.identity, None, prov, &state.facts);
+            return;
+        }
+        for root in roots {
+            let killed = state.resources.kill_subtree(&root, prov.clone());
+            for (k_inst, k_gen) in killed {
+                state.deps.invalidate_killed_view(
+                    &view.identity,
+                    Some((&k_inst, k_gen)),
+                    prov,
+                    &state.facts,
+                );
+            }
+            // Bump generation for heap/container reallocation so newly acquired views
+            // after this call get `g1 != g0` and are NOT confused with dead `g0` views.
+            if matches!(
+                root,
+                ResourceInstanceId::ParamOwnedHeap { .. }
+                    | ResourceInstanceId::ParamPointee { .. }
+                    | ResourceInstanceId::AllocSite { .. }
+            ) {
+                state.resources.allocate_next_gen(&root);
+            }
+        }
+    }
+
+    /// Pop a lexical scope: expand implicit `Drop` of remaining live locals in
+    /// reverse declaration order, `kill` local stack slots, and reject any
+    /// surviving block-result dependencies pointing at those dead locals.
+    fn pop_scope(
+        &self,
+        state: &mut TwoGraphState,
+        scope_source: SourceRange,
+        escaping_deps: &[DepEdge],
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<(), Error> {
+        let Some(locals) = state.scope_stack.pop() else {
+            return Ok(());
+        };
+        let kill_prov = KillProvenance::new(scope_source, "scope exit", None);
+        for local in locals.into_iter().rev() {
+            let slot = ResourceInstanceId::LocalSlot(local);
+            let moved_out = state
+                .resources
+                .nodes
+                .get(&slot)
+                .is_some_and(|n| matches!(n.init, InitState::MovedOut(_)));
+            if !moved_out && let Some(ty) = state.local_types.get(&local).cloned() {
+                self.apply_implicit_drop(state, &ty, scope_source, limits, depth + 1)?;
+            }
+            let generation = state.resources.current_gen(&slot);
+            let killed = state.resources.kill_subtree(&slot, kill_prov.clone());
+            let view = ViewIdentity::Grounded {
+                instance: slot.clone(),
+                generation,
+                path: ViewPath::Whole,
+            };
+            for (k_inst, k_gen) in killed {
+                state.deps.invalidate_killed_view(
+                    &view,
+                    Some((&k_inst, k_gen)),
+                    &kill_prov,
+                    &state.facts,
+                );
+            }
+            // Check whether block result escapes a pointer/view to this dying local!
+            for dep in escaping_deps {
+                let mut roots = BTreeSet::new();
+                dep.target.root_instances(&mut roots);
+                if roots.contains(&slot) {
+                    return Err(Error::new(
+                        ErrorKind::LocalAddressEscape,
+                        scope_source,
+                        format!(
+                            "pointer or view `{}` to local storage escapes its defining block",
+                            dep.provenance.description
+                        ),
+                    )
+                    .with_note(
+                        dep.provenance.source,
+                        format!(
+                            "local address `{}` was taken here",
+                            dep.provenance.description
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a return path: expand reverse-order `Drop` for all active scopes,
+    /// verify returned value has no dangling or local-escaping dependencies, and
+    /// record external return dependencies into `state.return_deps`.
+    fn finish_return(
+        &self,
+        state: &mut TwoGraphState,
+        result: &ExprValue,
+        return_source: SourceRange,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if let Some(holder) = &result.source_holder {
+            state.deps.check_holder_valid(holder, return_source)?;
+        }
+        self.check_deps_live(state, &result.deps, return_source)?;
+        // Run implicit `Drop` on all live unmoved locals in reverse order across all scopes.
+        let all_scopes: Vec<Vec<LocalId>> = state.scope_stack.iter().rev().cloned().collect();
+        for scope in all_scopes {
+            for local in scope.into_iter().rev() {
+                if result.source_local == Some(local) {
+                    continue;
+                }
+                let slot = ResourceInstanceId::LocalSlot(local);
+                let moved_out = state
+                    .resources
+                    .nodes
+                    .get(&slot)
+                    .is_some_and(|n| matches!(n.init, InitState::MovedOut(_)));
+                if !moved_out && let Some(ty) = state.local_types.get(&local).cloned() {
+                    self.apply_implicit_drop(state, &ty, return_source, limits, depth + 1)?;
+                }
+            }
+        }
+        // Reject any returned dependency pointing at a callee-local stack slot (`LocalSlot`/`ParamSlot`).
+        self.check_no_local_escape(&result.deps, return_source)?;
+        // Record external return dependencies.
+        for dep in &result.deps {
+            if !is_constant_view(&dep.target) {
+                state.return_deps.push(dep.clone());
+            }
+        }
+        state.return_deps = dedup_edges(std::mem::take(&mut state.return_deps));
+        Ok(())
+    }
+
+    /// Include implicit `Drop` cleanup footprint of a live local of type `ty`
+    /// (`docs/resource-management/memory-effects.md:172-191`).
+    fn apply_implicit_drop(
+        &self,
+        state: &mut TwoGraphState,
+        ty: &Term,
+        site: SourceRange,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if depth >= MAX_EVAL_DEPTH || self.is_pure_scalar_type(ty) {
+            return Ok(());
+        }
+        let Some(drop_trait) = self.drop_trait else {
+            return Ok(());
+        };
+        let Term::Nominal { declaration, .. } = ty else {
+            return Ok(());
+        };
+        for imp in &self.package.implementations {
+            if imp.interface != Some(drop_trait) {
+                continue;
+            }
+            let matches_subject = match &imp.subject {
+                Term::Nominal { declaration: s, .. } => s == declaration,
+                _ => false,
+            };
+            if !matches_subject {
+                continue;
+            }
+            if let Some((_, drop_fn_id)) = imp.methods.iter().find(|(name, _)| name == "drop") {
+                if let Some(contract) = self.oracle.resolve_decl_contract(*drop_fn_id, limits)? {
+                    if let Some(outcomes) = &contract.outcomes {
+                        if let OutcomeContract::Unconditional { effect, .. } = outcomes {
+                            let fp = self.eval_effect_expr(state, effect, limits, depth + 1)?;
+                            state.footprint.union_with(&fp.external_only());
+                        } else {
+                            state.footprint.record_system(site);
+                        }
+                    } else if !contract.pure {
+                        // Look at the concrete `Drop.drop` body/summary if available, else conservative.
+                        if contract.inferred_footprint.has_system {
+                            state.footprint.record_system(site);
+                        }
+                        state
+                            .footprint
+                            .union_with(&contract.inferred_footprint.external_only());
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_deps_live(
+        &self,
+        state: &TwoGraphState,
+        deps: &[DepEdge],
+        use_source: SourceRange,
+    ) -> Result<(), Error> {
+        for dep in deps {
+            if let ViewIdentity::Grounded {
+                instance,
+                generation: edge_gen,
+                ..
+            } = &dep.target
+                && let Some(node) = state.resources.nodes.get(instance)
+            {
+                if let Some(kill) = node.liveness.kill_provenance() {
+                    return Err(Error::new(
+                        ErrorKind::UseAfterKill,
+                        use_source,
+                        format!(
+                            "memory view `{}` cannot be used because its target was killed by {}",
+                            dep.provenance.description, kill.reason
+                        ),
+                    )
+                    .with_note(
+                        dep.provenance.source,
+                        format!("view `{}` was acquired here", dep.provenance.description),
+                    )
+                    .with_note(
+                        kill.source,
+                        format!("target resource was killed here by {}", kill.reason),
+                    ));
+                }
+                if *edge_gen != GenId(0) && node.generation != *edge_gen {
+                    return Err(Error::new(
+                        ErrorKind::UseAfterKill,
+                        use_source,
+                        format!(
+                            "stale memory view `{}` references an earlier generation of a reallocated resource",
+                            dep.provenance.description
+                        ),
+                    )
+                    .with_note(
+                        dep.provenance.source,
+                        format!("stale view `{}` was acquired here", dep.provenance.description),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_no_local_escape(
+        &self,
+        deps: &[DepEdge],
+        escape_source: SourceRange,
+    ) -> Result<(), Error> {
+        for dep in deps {
+            if is_private_local_view(&dep.target) {
+                return Err(Error::new(
+                    ErrorKind::LocalAddressEscape,
+                    escape_source,
+                    format!(
+                        "pointer or view `{}` to local storage cannot escape this function",
+                        dep.provenance.description
+                    ),
+                )
+                .with_note(
+                    dep.provenance.source,
+                    format!(
+                        "local address `{}` was created here",
+                        dep.provenance.description
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_pattern(
+        &self,
+        state: &mut TwoGraphState,
+        pattern: &Pattern,
+        scrutinee: &ExprValue,
+        scrutinee_ty: &Term,
+        site: SourceRange,
+        inside_variant: bool,
+    ) -> Result<(), Error> {
+        match pattern {
+            Pattern::Binding { binding, inner } => {
+                let slot = ResourceInstanceId::LocalSlot(*binding);
+                state.resources.insert_alive(
+                    slot,
+                    MemoryRootKind::Local,
+                    Cardinality::Singleton,
+                    false,
+                    site,
+                    format!("pat#{}", binding.index),
+                );
+                if let Some(scope) = state.scope_stack.last_mut() {
+                    scope.push(*binding);
+                }
+                let mut deps = scrutinee.deps.clone();
+                // If binding came from matching an enum variant on a local/param enum,
+                // attach a `LayoutStable` edge to the enclosing enum's storage slot!
+                if inside_variant && let Some(src_local) = scrutinee.source_local {
+                    let enum_slot = self.slot_for_local(state, src_local);
+                    let generation = state.resources.current_gen(&enum_slot);
+                    deps.push(DepEdge {
+                        target: ViewIdentity::Grounded {
+                            instance: enum_slot,
+                            generation,
+                            path: ViewPath::Fields(vec![FieldStep::VariantPayload {
+                                variant: 0,
+                                field: 0,
+                            }]),
+                        },
+                        kind: DepKind::LayoutStable,
+                        provenance: ViewProvenance::new(
+                            site,
+                            format!("variant payload of local#{}", src_local.index),
+                        ),
+                    });
+                }
+                state.local_views.insert(*binding, scrutinee.views.clone());
+                state
+                    .deps
+                    .set_strong(HolderKey::Local(*binding), dedup_edges(deps));
+                self.bind_pattern(state, inner, scrutinee, scrutinee_ty, site, inside_variant)
+            }
+            Pattern::Variant { fields, .. } => {
+                for f in fields {
+                    self.bind_pattern(state, f, scrutinee, scrutinee_ty, site, true)?;
+                }
+                Ok(())
+            }
+            Pattern::OptionalPresent(inner) | Pattern::ErrorResult { inner, .. } => {
+                self.bind_pattern(state, inner, scrutinee, scrutinee_ty, site, true)
+            }
+            Pattern::Tuple(fields)
+            | Pattern::Record { fields, .. }
+            | Pattern::AnonymousRecord { fields, .. }
+            | Pattern::NominalType { fields, .. } => {
+                for f in fields {
+                    self.bind_pattern(state, f, scrutinee, scrutinee_ty, site, inside_variant)?;
+                }
+                Ok(())
+            }
+            Pattern::Observe { binding, inner } => {
+                state.local_views.insert(*binding, scrutinee.views.clone());
+                state
+                    .deps
+                    .set_strong(HolderKey::Local(*binding), scrutinee.deps.clone());
+                self.bind_pattern(state, inner, scrutinee, scrutinee_ty, site, inside_variant)
+            }
+            Pattern::Guard { pattern, .. } | Pattern::Remap { pattern, .. } => self.bind_pattern(
+                state,
+                pattern,
+                scrutinee,
+                scrutinee_ty,
+                site,
+                inside_variant,
+            ),
+            Pattern::Or(arms) => {
+                for a in arms {
+                    self.bind_pattern(state, a, scrutinee, scrutinee_ty, site, inside_variant)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn slot_for_local(&self, state: &TwoGraphState, local: LocalId) -> ResourceInstanceId {
+        if let Some(&p) = state.param_by_local.get(&local) {
+            ResourceInstanceId::ParamSlot(p)
+        } else {
+            ResourceInstanceId::LocalSlot(local)
+        }
+    }
+
+    fn expr_is_variant_payload_place(&self, state: &TwoGraphState, expr: &Expr) -> bool {
+        match &expr.kind {
+            K::EnumVariantFieldPtr { .. } => true,
+            K::Local(id) => state
+                .deps
+                .deps_of(&HolderKey::Local(*id))
+                .iter()
+                .any(|e| e.kind == DepKind::LayoutStable),
+            K::Field { value, .. } | K::AnonymousField { value, .. } => {
+                self.expr_is_variant_payload_place(state, value)
+            }
+            _ => false,
+        }
+    }
+
+    fn callee_decl_id(&self, callee: &Expr) -> Option<DeclarationId> {
+        match &callee.kind {
+            K::Function(id)
+            | K::FunctionInstance {
+                declaration: id, ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn is_named_builtin_spec(&self, callee: &Expr, name: &str) -> bool {
+        let Some(decl) = self.callee_decl_id(callee) else {
+            return false;
+        };
+        self.functions_by_id
+            .get(&decl)
+            .is_some_and(|f| f.name == name && self.package.safety_contracts.is_spec(decl))
+    }
+
+    fn is_as_cell_call(&self, callee: &Expr) -> bool {
+        match &callee.kind {
+            K::TraitMethod { interface, .. } => self.as_cell_trait == Some(*interface),
+            K::Function(id)
+            | K::FunctionInstance {
+                declaration: id, ..
+            } => self
+                .functions_by_id
+                .get(id)
+                .is_some_and(|f| f.name == "as_cell" && self.package.safety_contracts.is_spec(*id)),
+            _ => false,
+        }
+    }
+}
+
+fn append_view_field(identity: &ViewIdentity, step: FieldStep) -> ViewIdentity {
+    match identity {
+        ViewIdentity::Grounded {
+            instance,
+            generation,
+            path,
+        } => ViewIdentity::Grounded {
+            instance: instance.clone(),
+            generation: *generation,
+            path: path.append_field(step),
+        },
+        ViewIdentity::Union(items) => {
+            ViewIdentity::union(items.iter().map(|i| append_view_field(i, step.clone())))
+        }
+        other => other.clone(),
+    }
+}
+
+fn refine_view_path(identity: &ViewIdentity, new_path: ViewPath) -> ViewIdentity {
+    match identity {
+        ViewIdentity::Grounded {
+            instance,
+            generation,
+            ..
+        } => ViewIdentity::Grounded {
+            instance: instance.clone(),
+            generation: *generation,
+            path: new_path,
+        },
+        ViewIdentity::Union(items) => {
+            ViewIdentity::union(items.iter().map(|i| refine_view_path(i, new_path.clone())))
+        }
+        other => other.clone(),
+    }
+}
+
+fn refresh_view_gen(view: ViewRecord, resources: &ResourceGraph) -> ViewRecord {
+    fn refresh_id(id: ViewIdentity, resources: &ResourceGraph) -> ViewIdentity {
+        match id {
+            ViewIdentity::Grounded {
+                instance,
+                generation: _,
+                path,
+            } => {
+                let current = resources.current_gen(&instance);
+                ViewIdentity::Grounded {
+                    instance,
+                    generation: current,
+                    path,
+                }
+            }
+            ViewIdentity::Union(items) => {
+                ViewIdentity::union(items.into_iter().map(|i| refresh_id(i, resources)))
+            }
+            other => other,
+        }
+    }
+    ViewRecord::new(
+        refresh_id(view.identity, resources),
+        view.cardinality,
+        view.provenance,
+    )
+}
+
+fn merge_expr_values(
+    left: ExprValue,
+    left_terminated: bool,
+    right: ExprValue,
+    right_terminated: bool,
+) -> ExprValue {
+    if left_terminated && !right_terminated {
+        return right;
+    }
+    if right_terminated && !left_terminated {
+        return left;
+    }
+    let mut views = left.views;
+    for v in right.views {
+        if !views.contains(&v) {
+            views.push(v);
+        }
+    }
+    let deps = dedup_edges(left.deps.into_iter().chain(right.deps).collect());
+    let int_term = if left.int_term == right.int_term {
+        left.int_term
+    } else {
+        None
+    };
+    ExprValue {
+        views,
+        deps,
+        int_term,
+        source_local: if left.source_local == right.source_local {
+            left.source_local
+        } else {
+            None
+        },
+        source_holder: if left.source_holder == right.source_holder {
+            left.source_holder
+        } else {
+            None
+        },
+    }
+}
+
+/// 1-step recency abstraction on loop backedge (Hard Boundary 3): demote
+/// `AllocSite { site, Current }` to `AllocSite { site, History }` (`Summary`).
+fn demote_loop_allocations(state: &mut TwoGraphState) {
+    let current_allocs: Vec<(ResourceInstanceId, ResourceNode)> = state
+        .resources
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            if matches!(
+                id,
+                ResourceInstanceId::AllocSite {
+                    recency: Recency::Current,
+                    ..
+                }
+            ) {
+                Some((id.clone(), node.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (curr_id, mut node) in current_allocs {
+        let ResourceInstanceId::AllocSite { site, .. } = curr_id else {
+            continue;
+        };
+        let hist_id = ResourceInstanceId::AllocSite {
+            site,
+            recency: Recency::History,
+        };
+        node.cardinality = Cardinality::Summary;
+        state.resources.nodes.insert(hist_id, node);
+    }
+}
+
+fn map_view_to_caller(
+    view: &ViewRecord,
+    arg_vals: &[ExprValue],
+    call_source: SourceRange,
+) -> Vec<ViewRecord> {
+    match &view.identity {
+        ViewIdentity::Grounded {
+            instance: ResourceInstanceId::ParamPointee { param, .. },
+            path,
+            ..
+        } => {
+            if let Some(arg) = arg_vals.get(*param as usize)
+                && !arg.views.is_empty()
+            {
+                return arg
+                    .views
+                    .iter()
+                    .map(|av| {
+                        let id = match path {
+                            ViewPath::Whole => av.identity.clone(),
+                            ViewPath::Fields(steps) => {
+                                steps.iter().fold(av.identity.clone(), |acc, s| {
+                                    append_view_field(&acc, s.clone())
+                                })
+                            }
+                            other => refine_view_path(&av.identity, other.clone()),
+                        };
+                        ViewRecord::new(
+                            id,
+                            av.cardinality,
+                            ViewProvenance::new(call_source, av.provenance.description.clone()),
+                        )
+                    })
+                    .collect();
+            }
+            vec![view.clone()]
+        }
+        _ => vec![view.clone()],
+    }
+}
+
+fn map_dep_to_caller(
+    dep: &DepEdge,
+    arg_vals: &[ExprValue],
+    call_source: SourceRange,
+) -> Vec<DepEdge> {
+    let v = ViewRecord::new(
+        dep.target.clone(),
+        Cardinality::Summary,
+        dep.provenance.clone(),
+    );
+    map_view_to_caller(&v, arg_vals, call_source)
+        .into_iter()
+        .map(|mv| DepEdge {
+            target: mv.identity,
+            kind: dep.kind,
+            provenance: mv.provenance,
+        })
+        .collect()
+}
+
+fn map_footprint_to_caller(
+    fp: &EffectFootprint,
+    arg_vals: &[ExprValue],
+    call_source: SourceRange,
+) -> EffectFootprint {
+    let mut out = EffectFootprint::default();
+    for r in &fp.reads {
+        for m in map_view_to_caller(r, arg_vals, call_source) {
+            out.record_read(m);
+        }
+    }
+    for w in &fp.writes {
+        for m in map_view_to_caller(w, arg_vals, call_source) {
+            out.record_write(m);
+        }
+    }
+    for k in &fp.kills {
+        for m in map_view_to_caller(k, arg_vals, call_source) {
+            out.record_kill(m);
+        }
+    }
+    for mv in &fp.moves {
+        for m in map_view_to_caller(mv, arg_vals, call_source) {
+            out.record_move(m);
+        }
+    }
+    if fp.has_system {
+        out.record_system(call_source);
+    }
+    out
+}

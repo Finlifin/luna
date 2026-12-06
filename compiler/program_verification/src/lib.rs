@@ -10,6 +10,7 @@ mod effect_transfer;
 pub mod effect_usage;
 pub mod flow;
 pub mod memory;
+pub mod memory_effects;
 pub mod moves;
 mod observation_region;
 pub mod optimization;

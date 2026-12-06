@@ -425,6 +425,8 @@ fn prepare(
             if runtime_identities.contains(body)
                 && !method.signature.is_comptime_callable()
                 && (method.program.preconditions.is_empty()
+                    && method.program.outcomes.is_none()
+                    && method.program.result_reachability.is_empty()
                     || matches!(method.signature.callable_signature(), Ok(Term::Function { parameters, .. })
                         if parameters.iter().any(|p| p.sort != nir::Sort::Runtime)))
             {
@@ -603,6 +605,41 @@ fn prepare(
                 bindings.insert(snapshot.binding, binding);
             }
             remap(&mut contract.postconditions, &bindings, limits)?;
+            // Inherit omitted `outcomes` and `&r T` return reachability from trait contract.
+            if let Some(mut trait_outcomes) = contract.outcomes.take() {
+                for expr in trait_outcomes.expressions_mut() {
+                    remap_predicate_metered(expr, &bindings, &mut limits.arithmetic.steps)
+                        .map_err(|message| {
+                            if message == "program contract substitution budget exhausted" {
+                                budget(expr.source)
+                            } else {
+                                failure(expr.source, message)
+                            }
+                        })?;
+                }
+                if actual.outcomes.is_none() {
+                    actual.outcomes = Some(trait_outcomes);
+                }
+            }
+            if !contract.result_reachability.is_empty() {
+                for target in &mut contract.result_reachability {
+                    remap_predicate_metered(
+                        &mut target.view,
+                        &bindings,
+                        &mut limits.arithmetic.steps,
+                    )
+                    .map_err(|message| {
+                        if message == "program contract substitution budget exhausted" {
+                            budget(target.source)
+                        } else {
+                            failure(target.source, message)
+                        }
+                    })?;
+                }
+                if actual.result_reachability.is_empty() {
+                    actual.result_reachability = contract.result_reachability;
+                }
+            }
             // A weaker implementation domain must not make trait ensures apply
             // to inputs outside the trait's domain. Guard with frozen ENTRY
             // predicates, never with the possibly modified exit parameters.

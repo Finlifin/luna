@@ -1,0 +1,861 @@
+//! Interface visibility boundary enforcement, conditional `outcomes` checking,
+//! `&r T` return reachability verification with fix-it generation, and trait
+//! `impl` conformance checking.
+use super::two_graph::{
+    Analyzer, BodyAnalysis, DepEdge, EffectFootprint, TwoGraphState, is_constant_view,
+};
+use super::view_algebra::{
+    ExportedViewContainment, ResourceInstanceId, TriBool, ViewIdentity, ViewRecord, view_subset,
+};
+use super::{Error, ErrorKind, FunctionSummary, PackageReport};
+use crate::Limits;
+use nir::program::{
+    ContractBoundary, Expr, ExprKind as K, Function, FunctionPhase, LocalId, MethodContract,
+    OutcomeContract, Package, ReachabilityTarget, SourceRange,
+};
+use nir::{DeclarationId, Term};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Resolved callee contract exposed to callers (strictly obeying visibility boundaries).
+#[derive(Clone, Debug)]
+pub struct EffectiveCallContract {
+    pub declaration: DeclarationId,
+    pub name: String,
+    pub boundary: ContractBoundary,
+    pub pure: bool,
+    pub parameter_locals: Vec<LocalId>,
+    pub parameter_types: Vec<Term>,
+    pub preconditions: Vec<Expr>,
+    pub outcomes: Option<OutcomeContract>,
+    pub result_reachability: Vec<ReachabilityTarget>,
+    /// Populated ONLY for `Private` callees (or concrete `Drop` impls); never
+    /// used to bypass `Public`/`CaseDef`/`TraitMethod` boundaries.
+    pub inferred_footprint: EffectFootprint,
+    pub inferred_return_deps: Vec<DepEdge>,
+}
+
+/// Oracle resolving callee contracts during two-graph analysis.
+pub trait ContractOracle {
+    fn resolve_call_contract(
+        &self,
+        callee: &Expr,
+        limits: &mut Limits,
+    ) -> Result<Option<EffectiveCallContract>, Error>;
+
+    fn resolve_decl_contract(
+        &self,
+        declaration: DeclarationId,
+        limits: &mut Limits,
+    ) -> Result<Option<EffectiveCallContract>, Error>;
+}
+
+struct PackageOracle<'a> {
+    package: &'a Package,
+    functions_by_id: BTreeMap<DeclarationId, &'a Function>,
+    trait_methods_by_id: BTreeMap<(DeclarationId, DeclarationId), &'a MethodContract>,
+    summaries: RefCell<BTreeMap<DeclarationId, FunctionSummary>>,
+    in_progress: RefCell<BTreeSet<DeclarationId>>,
+}
+
+impl<'a> PackageOracle<'a> {
+    fn new(package: &'a Package) -> Self {
+        let functions_by_id = package
+            .functions
+            .iter()
+            .map(|f| (f.declaration, f))
+            .collect();
+        let mut trait_methods_by_id = BTreeMap::new();
+        for tr in &package.traits {
+            for m in &tr.methods {
+                trait_methods_by_id.insert((tr.declaration, m.declaration), m);
+            }
+        }
+        Self {
+            package,
+            functions_by_id,
+            trait_methods_by_id,
+            summaries: RefCell::new(BTreeMap::new()),
+            in_progress: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    fn boundary_of(&self, decl: DeclarationId) -> ContractBoundary {
+        self.package
+            .contract_boundaries
+            .get(&decl)
+            .copied()
+            .unwrap_or(ContractBoundary::Private)
+    }
+
+    fn record_summary(&self, summary: FunctionSummary) {
+        self.summaries
+            .borrow_mut()
+            .insert(summary.declaration, summary);
+    }
+
+    fn summary_of(&self, decl: DeclarationId) -> Option<FunctionSummary> {
+        self.summaries.borrow().get(&decl).cloned()
+    }
+
+    fn ensure_private_summary(
+        &self,
+        function: &Function,
+        limits: &mut Limits,
+    ) -> Result<Option<FunctionSummary>, Error> {
+        if let Some(existing) = self.summary_of(function.declaration) {
+            return Ok(Some(existing));
+        }
+        if !self.in_progress.borrow_mut().insert(function.declaration) {
+            // Recursive private cycle: return None so caller falls back conservatively.
+            return Ok(None);
+        }
+        let result = verify_function_inner(self.package, self, function, limits);
+        self.in_progress.borrow_mut().remove(&function.declaration);
+        let summary = result?;
+        self.record_summary(summary.clone());
+        Ok(Some(summary))
+    }
+}
+
+impl ContractOracle for PackageOracle<'_> {
+    fn resolve_call_contract(
+        &self,
+        callee: &Expr,
+        limits: &mut Limits,
+    ) -> Result<Option<EffectiveCallContract>, Error> {
+        match &callee.kind {
+            K::Function(decl)
+            | K::FunctionInstance {
+                declaration: decl, ..
+            } => self.resolve_decl_contract(*decl, limits),
+            K::TraitMethod {
+                interface, member, ..
+            } => {
+                let Some(method) = self
+                    .trait_methods_by_id
+                    .get(&(*interface, *member))
+                    .copied()
+                else {
+                    return Ok(None);
+                };
+                let param_types = match method.signature.callable_signature() {
+                    Ok(Term::Function { parameters, .. }) => {
+                        parameters.iter().map(|p| p.ty.clone()).collect()
+                    }
+                    _ => vec![],
+                };
+                Ok(Some(EffectiveCallContract {
+                    declaration: method.declaration,
+                    name: method.name.clone(),
+                    boundary: ContractBoundary::TraitMethod,
+                    pure: method.pure,
+                    parameter_locals: method.parameter_bindings.clone(),
+                    parameter_types: param_types,
+                    preconditions: method.program.preconditions.clone(),
+                    outcomes: method.program.outcomes.clone(),
+                    result_reachability: method.program.result_reachability.clone(),
+                    inferred_footprint: EffectFootprint::default(),
+                    inferred_return_deps: Vec::new(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn resolve_decl_contract(
+        &self,
+        declaration: DeclarationId,
+        limits: &mut Limits,
+    ) -> Result<Option<EffectiveCallContract>, Error> {
+        let Some(func) = self.functions_by_id.get(&declaration).copied() else {
+            return Ok(None);
+        };
+        let boundary = self.boundary_of(declaration);
+        let param_types = match func.signature.callable_signature() {
+            Term::Function { parameters, .. } => parameters.iter().map(|p| p.ty.clone()).collect(),
+            _ => vec![],
+        };
+        let (inferred_footprint, inferred_return_deps) =
+            if boundary == ContractBoundary::Private && func.outcomes.is_none() && !func.pure {
+                match self.ensure_private_summary(func, limits)? {
+                    Some(summary) => (summary.footprint, summary.return_deps),
+                    None => {
+                        let mut conservative = EffectFootprint::default();
+                        conservative.record_system(func.source);
+                        (conservative, Vec::new())
+                    }
+                }
+            } else if func.name == "drop" {
+                // Concrete `Drop.drop` body summary is allowed for implicit cleanup inclusion.
+                let summary = self.summary_of(declaration);
+                match summary {
+                    Some(s) => (s.footprint, s.return_deps),
+                    None => (EffectFootprint::default(), Vec::new()),
+                }
+            } else {
+                (EffectFootprint::default(), Vec::new())
+            };
+        Ok(Some(EffectiveCallContract {
+            declaration,
+            name: func.name.clone(),
+            boundary,
+            pure: func.pure,
+            parameter_locals: func.parameters.clone(),
+            parameter_types: param_types,
+            preconditions: func.preconditions.clone(),
+            outcomes: func.outcomes.clone(),
+            result_reachability: func.result_reachability.clone(),
+            inferred_footprint,
+            inferred_return_deps,
+        }))
+    }
+}
+
+/// Verify all runtime functions and trait implementations in `package`.
+pub fn verify_package(package: &Package, limits: &mut Limits) -> Result<PackageReport, Error> {
+    verify_package_incremental(package, &BTreeSet::new(), limits)
+}
+
+/// Incremental verification skipping already-verified upstream packages while
+/// keeping their declared contracts available to callers in the primary package.
+pub fn verify_package_incremental(
+    package: &Package,
+    verified_packages: &BTreeSet<u64>,
+    limits: &mut Limits,
+) -> Result<PackageReport, Error> {
+    let oracle = PackageOracle::new(package);
+    let mut report = PackageReport::default();
+
+    // 1. Pre-derive exported `spec fn` containment summaries within this package.
+    report.exported_containments = derive_spec_view_containments(package, &oracle, limits)?;
+
+    // 2. Verify every runtime non-`spec` function body not in `verified_packages`.
+    for function in &package.functions {
+        if verified_packages.contains(&function.declaration.package) {
+            continue;
+        }
+        if function.phase != FunctionPhase::Runtime
+            || package.safety_contracts.is_spec(function.declaration)
+        {
+            continue;
+        }
+        if let Some(existing) = oracle.summary_of(function.declaration) {
+            report.summaries.insert(function.declaration, existing);
+            continue;
+        }
+        let summary = verify_function_inner(package, &oracle, function, limits)?;
+        oracle.record_summary(summary.clone());
+        report.summaries.insert(function.declaration, summary);
+    }
+
+    // 3. Verify trait `impl` conformance for `outcomes` and `&r T` reachability.
+    verify_trait_impl_conformance(package, &oracle, verified_packages, limits)?;
+
+    Ok(report)
+}
+
+/// Verify a single function inside `package`.
+pub fn verify_single_function(
+    package: &Package,
+    function: &Function,
+    limits: &mut Limits,
+) -> Result<FunctionSummary, Error> {
+    let oracle = PackageOracle::new(package);
+    verify_function_inner(package, &oracle, function, limits)
+}
+
+fn verify_function_inner(
+    package: &Package,
+    oracle: &PackageOracle<'_>,
+    function: &Function,
+    limits: &mut Limits,
+) -> Result<FunctionSummary, Error> {
+    let boundary = oracle.boundary_of(function.declaration);
+    let analyzer = Analyzer::new(package, oracle, function.declaration.package);
+    let (entry_state, required_separations) = analyzer.build_entry_state(function, limits)?;
+
+    // Analyze body against explicit `outcomes` (unconditional or per-case conditional).
+    let primary_body = match &function.outcomes {
+        Some(OutcomeContract::Unconditional { effect, source }) => {
+            let allowed = analyzer.eval_effect_expr(&entry_state, effect, limits, 0)?;
+            let body = analyzer.analyze_body(
+                function,
+                entry_state.clone(),
+                required_separations.clone(),
+                limits,
+            )?;
+            check_footprint_within_bound(
+                &body.external_footprint,
+                &allowed,
+                &body.entry_state.facts,
+                &function.name,
+                None,
+                *source,
+            )?;
+            body
+        }
+        Some(OutcomeContract::Conditional { cases, source }) => {
+            let mut merged_body: Option<BodyAnalysis> = None;
+            let mut prior_conditions: Vec<&Expr> = Vec::new();
+            for case in cases {
+                let mut arm_state = entry_state.clone();
+                let mut ignored = Vec::new();
+                // Negate all preceding case conditions (source-order `else` complement).
+                for prev in &prior_conditions {
+                    analyzer.assume_predicate(
+                        &mut arm_state,
+                        prev,
+                        false,
+                        &mut ignored,
+                        limits,
+                        0,
+                    )?;
+                }
+                if let Some(cond) = &case.condition {
+                    analyzer.assume_predicate(
+                        &mut arm_state,
+                        cond,
+                        true,
+                        &mut ignored,
+                        limits,
+                        0,
+                    )?;
+                    prior_conditions.push(cond);
+                }
+                let allowed = analyzer.eval_effect_expr(&arm_state, &case.effect, limits, 0)?;
+                let arm_body = analyzer.analyze_body(
+                    function,
+                    arm_state,
+                    required_separations.clone(),
+                    limits,
+                )?;
+                check_footprint_within_bound(
+                    &arm_body.external_footprint,
+                    &allowed,
+                    &arm_body.entry_state.facts,
+                    &function.name,
+                    case.label.as_deref(),
+                    case.source,
+                )?;
+                merged_body = Some(match merged_body {
+                    None => arm_body,
+                    Some(mut acc) => {
+                        acc.external_footprint
+                            .union_with(&arm_body.external_footprint);
+                        for dep in arm_body.return_deps {
+                            if !acc.return_deps.contains(&dep) {
+                                acc.return_deps.push(dep);
+                            }
+                        }
+                        acc
+                    }
+                });
+            }
+            match merged_body {
+                Some(b) => b,
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::OutcomeFootprintExceeded,
+                        *source,
+                        "conditional outcomes must have at least one arm",
+                    ));
+                }
+            }
+        }
+        None => {
+            let body = analyzer.analyze_body(
+                function,
+                entry_state.clone(),
+                required_separations.clone(),
+                limits,
+            )?;
+            // `pure fn` locks to P4: no external write/kill/system effects allowed.
+            if function.pure {
+                let empty_allowed = EffectFootprint::default();
+                check_pure_no_external_mutation(
+                    &body.external_footprint,
+                    &empty_allowed,
+                    &function.name,
+                    function.source,
+                )?;
+            }
+            body
+        }
+    };
+
+    // Strict return reachability checking (`docs/resource-management/reachability.md`):
+    // - On interface boundaries (`Public`, `CaseDef`, `TraitMethod`), NEVER infer
+    //   return reachability from the body and NEVER apply single-param `&self` elision!
+    // - On private functions, verify if explicit `&...` was written; otherwise publish
+    //   body-inferred exact `return_deps`.
+    let enforce_declared_reachability =
+        boundary.is_interface_boundary() || !function.result_reachability.is_empty();
+    let published_return_deps = if enforce_declared_reachability {
+        let mut declared_views = Vec::with_capacity(function.result_reachability.len());
+        for target in &function.result_reachability {
+            declared_views.push(analyzer.eval_view_expr(&entry_state, &target.view, limits, 0)?);
+        }
+        let declared_union = ViewIdentity::union(declared_views.iter().map(|v| v.identity.clone()));
+        let mut uncovered: Vec<&DepEdge> = Vec::new();
+        for dep in &primary_body.return_deps {
+            if is_constant_view(&dep.target) {
+                continue;
+            }
+            if view_subset(&dep.target, &declared_union, &entry_state.facts) != TriBool::True {
+                uncovered.push(dep);
+            }
+        }
+        if !uncovered.is_empty() {
+            let fix_it = format_reachability_fix_it(
+                &entry_state,
+                &primary_body.return_deps,
+                &function.signature,
+            );
+            let mut err = Error::new(
+                ErrorKind::UndeclaredReturnReachability,
+                function.source,
+                format!(
+                    "function `{}` returns a view depending on `{}` which is not declared in its return type reachability qualifiers",
+                    function.name,
+                    uncovered
+                        .iter()
+                        .map(|d| d.provenance.description.as_str())
+                        .collect::<Vec<_>>()
+                        .join("`, `")
+                ),
+            )
+            .with_fix_it(fix_it);
+            for dep in uncovered {
+                err = err.with_note(
+                    dep.provenance.source,
+                    format!(
+                        "returned dependency `{}` originates here",
+                        dep.provenance.description
+                    ),
+                );
+            }
+            return Err(err);
+        }
+        declared_views
+            .into_iter()
+            .map(|v| DepEdge {
+                target: v.identity,
+                kind: super::two_graph::DepKind::Alive,
+                provenance: v.provenance,
+            })
+            .collect()
+    } else {
+        primary_body.return_deps.clone()
+    };
+
+    // Publish summary respecting visibility boundary!
+    let (published_footprint, is_precise) =
+        if function.outcomes.is_some() || function.pure || boundary == ContractBoundary::Private {
+            (primary_body.external_footprint.clone(), true)
+        } else {
+            // Unannotated non-`pure` interface boundary -> conservative signature upper bound.
+            let mut conservative = EffectFootprint::default();
+            conservative.record_system(function.source);
+            (conservative, false)
+        };
+
+    let is_read_only = published_footprint.is_read_only();
+    let is_effect_free = published_footprint.is_empty();
+    Ok(FunctionSummary {
+        declaration: function.declaration,
+        boundary,
+        footprint: published_footprint,
+        return_deps: published_return_deps,
+        required_separations,
+        is_precise,
+        is_read_only,
+        is_effect_free,
+    })
+}
+
+/// Check `actual <= allowed` for all six orthogonal memory effects.
+fn check_footprint_within_bound(
+    actual: &EffectFootprint,
+    allowed: &EffectFootprint,
+    facts: &super::view_algebra::AlgebraFacts,
+    fn_name: &str,
+    case_label: Option<&str>,
+    contract_source: SourceRange,
+) -> Result<(), Error> {
+    let arm_desc = case_label
+        .map(|l| format!(" (outcomes case:{l})"))
+        .unwrap_or_default();
+
+    let allowed_reads = ViewIdentity::union(allowed.reads.iter().map(|v| v.identity.clone()));
+    for r in &actual.reads {
+        if view_subset(&r.identity, &allowed_reads, facts) != TriBool::True {
+            return Err(Error::new(
+                ErrorKind::OutcomeFootprintExceeded,
+                r.provenance.source,
+                format!(
+                    "function `{fn_name}` reads `{}` which is not permitted by its declared `outcomes`{arm_desc}",
+                    r.provenance.description
+                ),
+            )
+            .with_note(contract_source, format!("declared `outcomes`{arm_desc} here")));
+        }
+    }
+
+    let allowed_writes = ViewIdentity::union(allowed.writes.iter().map(|v| v.identity.clone()));
+    for w in &actual.writes {
+        if view_subset(&w.identity, &allowed_writes, facts) != TriBool::True {
+            return Err(Error::new(
+                ErrorKind::OutcomeFootprintExceeded,
+                w.provenance.source,
+                format!(
+                    "function `{fn_name}` writes `{}` which is not permitted by its declared `outcomes`{arm_desc}",
+                    w.provenance.description
+                ),
+            )
+            .with_note(contract_source, format!("declared `outcomes`{arm_desc} here")));
+        }
+    }
+
+    let allowed_kills = ViewIdentity::union(allowed.kills.iter().map(|v| v.identity.clone()));
+    for k in &actual.kills {
+        if view_subset(&k.identity, &allowed_kills, facts) != TriBool::True {
+            return Err(Error::new(
+                ErrorKind::OutcomeFootprintExceeded,
+                k.provenance.source,
+                format!(
+                    "function `{fn_name}` kills `{}` which is not permitted by its declared `outcomes`{arm_desc}",
+                    k.provenance.description
+                ),
+            )
+            .with_note(contract_source, format!("declared `outcomes`{arm_desc} here")));
+        }
+    }
+
+    let allowed_moves = ViewIdentity::union(allowed.moves.iter().map(|v| v.identity.clone()));
+    for m in &actual.moves {
+        if view_subset(&m.identity, &allowed_moves, facts) != TriBool::True {
+            return Err(Error::new(
+                ErrorKind::OutcomeFootprintExceeded,
+                m.provenance.source,
+                format!(
+                    "function `{fn_name}` moves `{}` which is not permitted by its declared `outcomes`{arm_desc}",
+                    m.provenance.description
+                ),
+            )
+            .with_note(contract_source, format!("declared `outcomes`{arm_desc} here")));
+        }
+    }
+
+    if actual.has_system && !allowed.has_system {
+        let offending = actual
+            .system_sources
+            .first()
+            .copied()
+            .unwrap_or(contract_source);
+        return Err(Error::new(
+            ErrorKind::OutcomeFootprintExceeded,
+            offending,
+            format!(
+                "function `{fn_name}` performs a `system()` effect (including implicit `Drop` cleanup) not permitted by its declared `outcomes`{arm_desc}"
+            ),
+        )
+        .with_note(contract_source, format!("declared `outcomes`{arm_desc} here")));
+    }
+
+    Ok(())
+}
+
+fn check_pure_no_external_mutation(
+    actual: &EffectFootprint,
+    _empty: &EffectFootprint,
+    fn_name: &str,
+    fn_source: SourceRange,
+) -> Result<(), Error> {
+    if let Some(w) = actual.writes.first() {
+        return Err(Error::new(
+            ErrorKind::OutcomeFootprintExceeded,
+            w.provenance.source,
+            format!(
+                "pure function `{fn_name}` writes external memory `{}` (violates P4 contract)",
+                w.provenance.description
+            ),
+        )
+        .with_note(fn_source, "function declared `pure` here"));
+    }
+    if let Some(k) = actual.kills.first() {
+        return Err(Error::new(
+            ErrorKind::OutcomeFootprintExceeded,
+            k.provenance.source,
+            format!(
+                "pure function `{fn_name}` kills external resource `{}` (violates P4 contract)",
+                k.provenance.description
+            ),
+        )
+        .with_note(fn_source, "function declared `pure` here"));
+    }
+    if actual.has_system {
+        let offending = actual.system_sources.first().copied().unwrap_or(fn_source);
+        return Err(Error::new(
+            ErrorKind::OutcomeFootprintExceeded,
+            offending,
+            format!(
+                "pure function `{fn_name}` performs a `system()` effect (violates P4 contract)"
+            ),
+        )
+        .with_note(fn_source, "function declared `pure` here"));
+    }
+    Ok(())
+}
+
+/// Compute an actionable fix-it suggestion from the function body's inferred
+/// return dependencies (e.g., `consider annotating the return type with -> &a &b ...`).
+fn format_reachability_fix_it(
+    entry_state: &TwoGraphState,
+    return_deps: &[DepEdge],
+    signature: &Term,
+) -> String {
+    let mut qualifiers = Vec::new();
+    for dep in return_deps {
+        if is_constant_view(&dep.target) {
+            continue;
+        }
+        let spelling =
+            format_view_for_fix_it(entry_state, &dep.target, &dep.provenance.description);
+        if !qualifiers.contains(&spelling) {
+            qualifiers.push(spelling);
+        }
+    }
+    let prefix = qualifiers
+        .iter()
+        .map(|q| format!("&{q}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ret_ty = match signature.callable_signature() {
+        Term::Function { result, .. } => format!("{result}"),
+        other => format!("{other}"),
+    };
+    if prefix.is_empty() {
+        format!("add explicit `&...` reachability qualifiers to the return type `{ret_ty}`")
+    } else {
+        format!("consider annotating the return type with `-> {prefix} {ret_ty}`")
+    }
+}
+
+fn format_view_for_fix_it(
+    entry_state: &TwoGraphState,
+    identity: &ViewIdentity,
+    fallback: &str,
+) -> String {
+    match identity {
+        ViewIdentity::Grounded { instance, .. } => match instance {
+            ResourceInstanceId::ParamPointee { param, deref_depth } => {
+                let base = entry_state
+                    .param_labels
+                    .get(param)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{param}"));
+                if *deref_depth <= 1 {
+                    base
+                } else {
+                    let mut s = base;
+                    for _ in 1..*deref_depth {
+                        s.push_str(".*");
+                    }
+                    s
+                }
+            }
+            ResourceInstanceId::ParamOwnedHeap { param, .. } => {
+                let base = entry_state
+                    .param_labels
+                    .get(param)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{param}"));
+                format!("{base}.buffer()")
+            }
+            ResourceInstanceId::ParamSlot(param) => {
+                let base = entry_state
+                    .param_labels
+                    .get(param)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{param}"));
+                format!("{base}'cell")
+            }
+            _ => fallback.to_string(),
+        },
+        _ => fallback.to_string(),
+    }
+}
+
+/// Check that every trait `impl` method conforms to its trait's `outcomes` and
+/// `&r T` return reachability contract (`ErrorKind::TraitContractViolation` — E7308).
+fn verify_trait_impl_conformance(
+    package: &Package,
+    oracle: &PackageOracle<'_>,
+    verified_packages: &BTreeSet<u64>,
+    limits: &mut Limits,
+) -> Result<(), Error> {
+    let traits_by_id: BTreeMap<DeclarationId, _> =
+        package.traits.iter().map(|t| (t.declaration, t)).collect();
+    for imp in &package.implementations {
+        if verified_packages.contains(&imp.declaration.package) {
+            continue;
+        }
+        let Some(interface) = imp.interface else {
+            continue;
+        };
+        let Some(tr) = traits_by_id.get(&interface).copied() else {
+            continue;
+        };
+        for (method_name, body_decl) in &imp.methods {
+            let Some(trait_method) = tr.methods.iter().find(|m| m.name == *method_name) else {
+                continue;
+            };
+            if trait_method.default == Some(*body_decl) || trait_method.is_spec {
+                continue;
+            }
+            let Some(impl_fn) = oracle.functions_by_id.get(body_decl).copied() else {
+                continue;
+            };
+            if impl_fn.phase != FunctionPhase::Runtime {
+                continue;
+            }
+            let analyzer = Analyzer::new(package, oracle, impl_fn.declaration.package);
+            let (entry_state, _) = analyzer.build_entry_state(impl_fn, limits)?;
+            // Map trait parameter bindings onto impl parameter locals in a snapshot state.
+            let mut trait_state = entry_state.clone();
+            for (&trait_param, &impl_param) in trait_method
+                .parameter_bindings
+                .iter()
+                .zip(&impl_fn.parameters)
+            {
+                if let Some(views) = entry_state.local_views.get(&impl_param) {
+                    trait_state.local_views.insert(trait_param, views.clone());
+                }
+                if let Some(&p_idx) = entry_state.param_by_local.get(&impl_param) {
+                    trait_state.param_by_local.insert(trait_param, p_idx);
+                }
+            }
+
+            // 1. Outcomes conformance: if trait specifies `outcomes`, impl's explicit `outcomes`
+            //    (or body footprint) must be `<=` the trait's `outcomes`!
+            if let Some(OutcomeContract::Unconditional {
+                effect: trait_eff,
+                source: trait_src,
+            }) = &trait_method.program.outcomes
+            {
+                let trait_allowed =
+                    analyzer.eval_effect_expr(&trait_state, trait_eff, limits, 0)?;
+                if let Some(OutcomeContract::Unconditional {
+                    effect: impl_eff,
+                    source: impl_src,
+                }) = &impl_fn.outcomes
+                {
+                    let impl_declared =
+                        analyzer.eval_effect_expr(&entry_state, impl_eff, limits, 0)?;
+                    check_footprint_within_bound(
+                        &impl_declared,
+                        &trait_allowed,
+                        &entry_state.facts,
+                        &impl_fn.name,
+                        None,
+                        *trait_src,
+                    )
+                    .map_err(|inner| {
+                        Error::new(
+                            ErrorKind::TraitContractViolation,
+                            *impl_src,
+                            format!(
+                                "impl method `{}` declares `outcomes` exceeding trait `{}.{}` contract: {}",
+                                impl_fn.name, tr.name, trait_method.name, inner.message
+                            ),
+                        )
+                        .with_note(*trait_src, "trait `outcomes` declared here")
+                    })?;
+                }
+            }
+
+            // 2. Reachability conformance: impl's declared `&r T` must be `<=` trait's `&r T`.
+            if !impl_fn.result_reachability.is_empty() {
+                let mut trait_views = Vec::new();
+                for t in &trait_method.program.result_reachability {
+                    trait_views.push(analyzer.eval_view_expr(&trait_state, &t.view, limits, 0)?);
+                }
+                let trait_union =
+                    ViewIdentity::union(trait_views.iter().map(|v| v.identity.clone()));
+                for impl_t in &impl_fn.result_reachability {
+                    let impl_view =
+                        analyzer.eval_view_expr(&entry_state, &impl_t.view, limits, 0)?;
+                    if is_constant_view(&impl_view.identity) {
+                        continue;
+                    }
+                    if view_subset(&impl_view.identity, &trait_union, &entry_state.facts)
+                        != TriBool::True
+                    {
+                        return Err(Error::new(
+                            ErrorKind::TraitContractViolation,
+                            impl_t.source,
+                            format!(
+                                "impl method `{}` declares return reachability `{}` exceeding trait `{}.{}` contract",
+                                impl_fn.name,
+                                impl_view.provenance.description,
+                                tr.name,
+                                trait_method.name
+                            ),
+                        )
+                        .with_note(trait_method.source, "trait method signature declared here"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Derive exported `spec fn` view containment relationships inside the package
+/// (e.g., `at_view ⊆ buffer`, `sub_view ⊆ buffer`) by unfolding inside the
+/// defining package so cross-package callers can reason symbolically.
+fn derive_spec_view_containments(
+    package: &Package,
+    oracle: &PackageOracle<'_>,
+    limits: &mut Limits,
+) -> Result<BTreeSet<ExportedViewContainment>, Error> {
+    let mut out = BTreeSet::new();
+    let spec_view_fns: Vec<&Function> = package
+        .functions
+        .iter()
+        .filter(|f| {
+            package.safety_contracts.is_spec(f.declaration)
+                && matches!(
+                    f.signature.callable_signature(),
+                    Term::Function { result, .. } if matches!(result.as_ref(), Term::Primitive(nir::Primitive::MemoryView))
+                )
+        })
+        .collect();
+    if spec_view_fns.len() < 2 {
+        return Ok(out);
+    }
+    let mut evaluated: Vec<(DeclarationId, ViewRecord)> = Vec::new();
+    for f in &spec_view_fns {
+        let analyzer = Analyzer::new(package, oracle, f.declaration.package);
+        let (state, _) = analyzer.build_entry_state(f, limits)?;
+        if let Ok(view) = analyzer.eval_view_expr(&state, &f.body, limits, 0) {
+            evaluated.push((f.declaration, view));
+        }
+    }
+    let empty_facts = super::view_algebra::AlgebraFacts::default();
+    for (id1, v1) in &evaluated {
+        for (id2, v2) in &evaluated {
+            if id1 == id2 {
+                continue;
+            }
+            if view_subset(&v1.identity, &v2.identity, &empty_facts) == TriBool::True {
+                out.insert(ExportedViewContainment {
+                    sub_spec: *id1,
+                    sup_spec: *id2,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
