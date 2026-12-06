@@ -1,0 +1,31 @@
+{-
+    Regression for nested adapter selection under the default frontend budget.
+    The rejected prefix must stop without stopping the enclosing chain's tail.
+    Load the actual iteration and resources packages; run should return true.
+-}
+use iteration.Iterator;
+
+fn run() -> bool {
+    var calls: .u32'builtin = 0;
+    var outputs: .u32'builtin = 0;
+    let counter = calls.ref;
+    let output = outputs.ref;
+    let a: ?bool = true;
+    let b: ?bool = false;
+    let c: ?bool = true;
+    let tail: ?bool = false;
+    a.as(Iterator).chain(b).as(Iterator).chain(c).as(Iterator)
+        .take_while(|value| {
+            assumes counter.* == if value.* { 0 } else { 1 };
+            counter.* = counter.* + 1;
+            value.*
+        }).as(Iterator).chain(tail).as(Iterator).foreach(|value| {
+            assumes output.* == if value { 0 } else { 1 };
+            output.* = output.* + 1;
+        });
+    calls == 2 and outputs == 2
+}
+fn verify() {
+    let passed = run();
+    assumes passed;
+}

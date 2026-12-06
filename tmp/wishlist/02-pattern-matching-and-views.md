@@ -2002,10 +2002,14 @@ type-pattern-protocol = meta.patterns.TypePatternView
 - **推荐方案**：将 `TuplePatternView`、`TypePatternView` 及其 CMTT 协议载体全部定义为 **`meta.patterns` 的一级成员**，由 `language-items.conf`（`tuple-pattern-protocol = meta.patterns.TuplePatternView`）显式绑定编译器协议身份（无需在 `builtin` 倒挂引用 `meta` 的复杂元编程数据结构）。
 - **备选方案**：在编译器六内置包协同编译前提下保留 `meta.patterns` 为唯一真定义，仅在 `builtin.prelude` 中通过 `pub use meta.patterns.TuplePatternView` 提供别名（前提是确认不会造成编译构建 DAG 环形失效）。
 
+采用推荐方案。
+
 ### OQ-2：`ListPatternView` / `ListPatternViewEndless` 未重写 `rest` 方法时的默认错误检查机制
 - **冲突来源**：`library/builtin/protocols/patterns.fl:12-14` 目前用 `fn list_pattern_view_rest(*self, comptime start: usize) -> Rest { while true {} }` 表达可选性；但在无限序列 `ListPatternViewEndless` 和有限序列 `...rest` 绑定下，若类型实现者遗漏覆盖 `rest` 方法而用户写出了 `[head, ...rest]`，当前做法只在运行时卡死进死循环，极不安全。
 - **推荐方案**：将带剩余切片绑定能力的视图拆出独立细化标记/子 trait，或在编译期由模式 elaboration 直接检测目标类型实现的 `list_pattern_view_rest` 是否继承自协议默认占位体（通过声明身份或 `^attrs` 标记），一旦用户在臂中写了 `...rest`（绑定非 `_` 标识符）即触发**编译期错误** `"type implements ListPatternView without overriding list_pattern_view_rest required for '...rest' binding"`，同时 `..._` 仍无需覆盖 `rest`！
 - **备选方案**：将 `list_pattern_view_rest` 设为必需方法（移除默认实现），或单独新增 `trait RestListPatternView :- ListPatternView` 专供需要 `...rest` 切片的类型实现。
+
+采用推荐方案。
 
 ### OQ-3：`MapPatternView` 匹配时省略 `..` 的语义（开放默认 vs 显式 `..` 强制）
 - **冲突来源**：[pattern-matching/index.md](file:///home/fin/luna/docs/control-flow/pattern-matching/index.md) 对具名 `struct` 与闭记录要求列出全部字段或加 `..`；`proposal_trace/2026-9-7-pattern-traits.fl` 示例中则直接在 `MapPatternView` 中写出开放子集；而 `records.rs:53` 当前尚未实现记录 `..`。
@@ -2014,20 +2018,28 @@ type-pattern-protocol = meta.patterns.TypePatternView
   - `MapPatternView` 若写了 `{ a: x, .. }` 恒合法；当省略 `..`（写成 `{ a: x }`）时，建议在未声明封闭键集合的开放映射上给出编译错误或要求写 `{ a: x, .. }`，以明确区分“映射必仅此一键”与“忽略其余未知键”！
 - **备选方案**：约定所有 `MapPatternView` 类型天然视为开放键值集合，`{ a: x }` 默认等价于 `{ a: x, .. }`（但会丧失将来对 schema 封闭映射做未列键诊断的精确性）。
 
+这是笔误，应该是`...`，省略其余字段。
+
 ### OQ-4：在 `comptime` 上下文匹配自定义 `TuplePatternView` 主语时的双相策略
 - **冲突来源**：[the-comptime-phases-of-traits.md](file:///home/fin/luna/docs/comptime/the-comptime-phases-of-traits.md) 规范指出 runtime 与 comptime 分别使用普通 `trait` 与同名方法 `pure comptime trait Comptime*`；而 `TuplePatternView` 的 3 个方法本身已是 `comptime fn` 并通过 `MatchPreparation` 生成引用 runtime 变量的 `< |- T >` 报价（`2026-9-7-pattern-traits.fl:142-146` 注明不自动推导纯 CT 主语匹配）。
 - **推荐方案**：**复用意图方案（CT VM 解释残余代码）**——当主语是 `comptime` 值（例如在 `comptime fn` 中匹配一个 comptime `TripleBox` 或 `GraphAnchor`）时，编译器依然驱动同一 `TuplePatternView` 生成单臂残余 HIR/IIR 匹配块，然后直接由 CT VM 立即求值该残余块；只要里面调用的运行时辅助函数同时存在 `pure comptime` 版本（双相覆盖），无需重写第二套 `ComptimeTuplePatternView` 即可工作！
 - **备选方案**：在 `meta.patterns` 另建 `pure comptime trait ComptimeTuplePatternView`（使用 `comptime` 值而非 `CodeBinding` / `< |- T >`），但代价是每个元组视图开发者必须维护两套截然不同的状态机代码。
+
+本来就是这么设计的，comptime上下文就选comptime phase, runtime上下文就选runtime phase。而Comptime* trait的目的是为了comptime方法和runtime方法的同名，对于这些不会直接调用方法的协议trait, 优先采用两相策略，写到AGENTS.md里。
 
 ### OQ-5：无载荷谓词 `case` 的返回签名（`-> bool` vs `-> ?Tuple<>`）
 - **冲突来源**：[pattern-matching/index.md](file:///home/fin/luna/docs/control-flow/pattern-matching/index.md) 明确标明“无载荷谓词 `case` 返回 `-> bool` 还是统一使用 `-> ?Tuple<>` 尚属待定”；而现行编译器 `compiler/elaboration/src/program/pattern_checking/cases.rs` 强制要求返回值类型为 `?Tuple<...>`（可为空元组 `()`）。
 - **推荐方案**：**同时支持 `-> bool` 谓词 `case`（等价于成功返回 `()` 失败返回 `null`）**：写 `case is_even(*self) -> bool` 远比 `-> ?Tuple<> { if ... { () } else { null } }` 自然得多，且编译器仅需在 `cases.rs` 统一将 `bool` 检查与 `?Tuple<...>` 检查归并为同一 `Observe` 判别分支，不会破坏有载荷 `-> ?Tuple<A, B>` 规则。
 - **备选方案**：坚持单一返回形式 `-> ?Tuple<...>`（0 元时写 `-> ?()`），避免签名分支。
 
+同时支持。
+
 ### OQ-6：函数级 `case`（`fn foo(case ...)`）同包多臂重叠时的静态消解规则
 - **冲突来源**：[pattern-functions.md](file:///home/fin/luna/docs/functions/pattern-functions.md) 规定函数级 `case` 收集全包内分散在各文件的同名定义且**与源码书写顺序无关**，要求编译期覆盖检查与一致的分配调度。若跨文件两条 `case` 臂的模式存在交集（例如一条写 `.node(a, _)`，另一条写 `.node(0, b)`），由于没有源码前后顺序，不能简单套用 `match` 的“先写先中”。
 - **推荐方案**：**默认严格要求同包所有函数级 `case` 模式两两严格互斥（disjoint）**；遇到任意非空交集直接报错 `"overlapping case function arms across order-independent package collection"`，并提示改用显式精化条件或单一 `match` 表达式（明确把“顺序优先匹配”留给 `match`，把“可独立推理的开放互斥分派”留给 `fn foo(case ...)`）。
 - **备选方案**：引入基于模式“特化偏序（more-specific pattern first）”的自动消解规则（若仅能严格比对子结构偏序则允许特例覆写，不可比偏序仍报歧义），但这会显著增加交互覆盖可理解性复杂度。
+
+采用推荐方案。
 
 ### OQ-7：Take View `'multi_deref` / `'variant_index` 的最终去留与 `BitVec` `++` 语法统一
 - **冲突来源**：
@@ -2037,3 +2049,5 @@ type-pattern-protocol = meta.patterns.TypePatternView
   1. 对 `'multi_deref`：**保留并在 P1 补齐 elaboration 语义（按声明或安全层级穿透指针链，禁止越过 `Once` 所有权界线）OR 若作者确认“只用显式多次 `.*` 不再引入隐式多层解引用”则从 HIR 彻底删去 `'multi_deref` 死节点**——推荐明确确认前者或后者，避免半吊子 HIR 悬空；同时**拒绝**将 `'field_names`、`'as_bytes`、`'snapshot` 加入 Take View，`enum` 标签读数优先通过固定位宽 `'bitvec` 与 `Type.*` 反射承担，不单独污染 `'variant_index`；
   2. 对 `BitVec<N>` 的 `++` 模式：**保留由编译器内建位代数（第 3.7 节）处理**，因为切分点宽度直接进入静态依赖返回类型 `BitVec<N - M>`，无需强行扭曲 `ConcatPatternView` 去承载值依赖关联类型计算；两套机制共享模式 `++` 语法并在 elaboration 按主语是否为 `BitVec<N>` 正交分派。
 - **备选方案**：若未来引入类型级高阶/依赖关联类型计算，也可在 `ConcatPatternView` 上扩展依赖签名 `assoc Rest: pure comptime fn(PartType) -> Type`，以统一 `BitVec<N>` 与切片序列。
+
+采用推荐方案，'multi_deref' 保留并补全 elaboration，BitVec代数继续使用内建位代数处理。

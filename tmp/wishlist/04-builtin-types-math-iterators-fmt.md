@@ -1,6 +1,6 @@
 # 04 — `builtin` 全包与 `meta.math` 完整规格与缺口 Wishlist
 
-> **状态**：Wave 1 详细设计规格与缺口清单（owner: `builtin-author`）  
+> **状态**：Wave 1 详细设计规格与缺口清单（owner: `builtin-author`）
 > **目标范围**：`builtin` 全部子包/模块（primitives、固有方法、原生可选/错误组合子、`math`、`iterator`、`fmt`、`text`、`resources`、`mem`、集中绑定与 `language-items.conf`）以及 `meta.math` 和对应 `PureComptime*` 编译时对偶 trait 家族。
 
 ---
@@ -2750,3 +2750,27 @@ pub unsafe fn read_device_words(reg_addr: *u32) -> Array<u32, 4> {
 | **Q6** | `builtin.fmt` 进制/指数特质 vs `FormatOptions` 分歧与 `Display`/`Debug` 双阶段收口 | `library/builtin/protocols/formatting/README.md` 与 `library/std/fmt_impl/README.md` 明确“不再拆出 `LowerHex`/`UpperHex`/`Binary`/`Octal`”；而多协议需求包含 `Formatter` 与独立进位/指数/`Pointer`特质；且 `display.fl` 现存 `comptime_fmt` 违反 `AGENTS.md` §3 同名规则（同时需与 `07` 对齐 `DebugStruct..DebugMap` 究竟置于 `builtin.fmt` 还是 `std.fmt`） | 请作者裁决：<br>1. 是否接受**兼容双轨**：保留 `Display` 的 `{format: .hex}` 属性快速通道（无堆/无状态机），同时将 `Formatter`/`FormatErr`/`DebugStruct..DebugSet` 与 `LowerHex`/`UpperHex`/`Binary`/`Octal`/`LowerExp`/`UpperExp`/`Pointer` 置于 `builtin.fmt` 并由 `std.fmt` 重导出；<br>2. 确认立即删除 `Display.comptime_fmt` 并迁移至 `meta.ComptimeDisplay`（方法名严格统一为 `fmt`），以及将 `Debug.write_debug`（与对应 `ComptimeDebug`）统一更名为 `fmt` |
 | **Q7** | Pin-free 模型下的显式自引用/不可移动契约边界 | `docs/resource-management/moves-and-initialization.md` 确定按值移动不设 `Pin<T>`，但 `docs/type/self-reference.md` 实为反身代词，暂无针对内核侵入式节点或协程自引用帧的类型级禁止移动契约 | 请作者裁决：异步/协程内部栈帧或未来侵入式链表节点是全靠“编译器内部控制 + 相对偏移 + `unsafe`”实现，还是允许显式不可移动语义（例如否定 `not Movable` 约束或 `^attrs.mem.immovable`） |
 | **Q8** | `Tuple<...Es>` 位置索引与 `where` 高阶 `meta.List` 谓词展开 | `docs/grammar/syntax:153` 目前仅允许 `expr . id`（无 `t.0` 数字成员投影）；`docs/traits/implementation-resolution.md:217-223` 仍只展示单条件示例，未定 `Es.all(\|E\| E :- Trait)` 的正式谓词语法 | 请作者裁决：<br>1. 语法层面是否补充 `projection -> expr . (id | decimal_lit)` 支持 `t.0` / `t.1`，还是统一以方法 `t.get(0usize)` 与模式 `(a, b) = t` / `'tuple_indexed` 访问；<br>2. `where requires Es.all(...)` 作为通用可变参 trait bound 展开机制的正式语义与合法性边界（同步联动 `WL-03` 与 `WL-05`） |
+
+
+Q1 A
+ 2 A,不需要never,全部统一为NoReturn
+ 3 延后
+ 4 ArbitrarySizedInteger<W, .signed = ..>，位宽不能超过usize, 仅导出u8/u16等机器类型，非对齐类型一律手动typealias ASI,比如 typealias u3 = ArbitrarySizedInteger<3, .signed = false>；
+ 5 看起来有它的作用，加一下吧，以后再看看有没有人用。
+ 6 保留Display双相设计
+ 7 暂时用^attrs.mem.immovable
+ 8 tuple通过index call访问，`expr[index_expr]`，如果expr是tuple则返回tuple的index_expr位置的元素。这个规则在Index和SpaceApply优先级之上。
+
+
+不需要NonNull指针族，flurry有case view，照理说应该定义下面这样的东西：
+impl *T where {
+    ^attrs.pattern.some_variant
+    pub case some(self) -> ?Self {
+        return null if unsafe {
+            self.as(usize) == 0
+        }
+        self
+    }
+}
+考虑把option some variant做成协议trait吧，保持统一范式（直觉来说trait里允许case、predicate等等内容定义，现在好像还是只支持函数，一并推进一下）
+参考/home/fin/luna/proposal_trace/2025-10-22-optional-some-variant-case.fl

@@ -876,11 +876,15 @@ fn run_open() -> bool {
 - **推荐方案（方案 A）**：保留正式规范写法 `^attrs.derivation.default`，在词法/解析器中将成员路径段及模块导出名位置（`mod.default`、`pub const default`、`expr.default`）放宽为上下文关键字识别，解除 `library/attrs/derivation/` 导出阻塞。
 - **备选方案（方案 B）**：将官方属性路径更名为 `^attrs.derivation.default_strategy`（或 `is_default`）并同步更新 `docs/traits/derivation.md` 与 `docs/comptime/official-attribute-keys.md`。
 
+移除关键字default。
+
 ### OQ-03-02：`VariadicCollector.Tmp` 是否升级为参数化关联项 `assoc Tmp<S: Type>: Type`
 - **来源引用**：`proposal_trace/2026-9-8-variadic-argument-collecting-rules.fl:11-26`、[docs/traits/declarations.md](../../docs/traits/declarations.md#L13)、[tmp/silver-design/04-compiler-wishlist.md](file:///home/fin/luna/tmp/silver-design/04-compiler-wishlist.md#L30-L35) 与 [01-syntax-protocols-and-operators.md](file:///home/fin/luna/tmp/wishlist/01-syntax-protocols-and-operators.md#L1154-L1166)。
 - **冲突描述**：`Slice<T>` 属于 `builtin`（不能依赖 `std.collections.SmallVec` 且不应隐式堆分配）。若 `assoc Tmp: Type` 不以 `S: Type` 为参数，`Slice<T>` 无法写出“随调用元数 `S` 长度而变的精确栈数组 `Array<T, tuple_len(S)>`”，只能硬编码上限或退化为外部 `Vec`；但若将 `VariadicCollector` 改为 `assoc Tmp<S: Type>: Type`，需同步更新 `01` 中的 `SpaceApply` 示例签名。
 - **推荐方案（方案 A）**：采纳参数化关联项 `assoc Tmp<S: Type>: Type;`（[docs/traits/declarations.md](../../docs/traits/declarations.md#L13) 已原生支持 `assoc id<parameter*>: expr`），不需要根据 `S` 变化的类型（如 `Vec`/`Array`/`meta.List`/`AxisList`）可直接写 `assoc Tmp<S: Type>: Type = void;`（或借助编译器默认空白映射），同时使 `Slice<T>` 获得零堆分配、无限参数长度的 `Array<T, N>` 栈支持。
 - **备选方案（方案 B）**：保持无参 `assoc Tmp: Type;`（与 `2026-9-8` 及 `01` 当前文本一致），将 `Slice<T>` 变参收集限制为仅当 `T` 或调用环境采用固定上限栈缓冲区（如 `SmallVec<T, 8>` 迁入 `builtin` 或仅对 `Array`/`Vec` 提供收集）。
+
+`assoc Tmp: for<S: Type> Type`，其中for<...> type_expr是pure comptime fn<...> -> type_expr的语法糖； declaration.md中有严重错误，我从来没有设计过assoc id<parameter*>: expr，只有assoc id: type_expr (?= default_expr)这一种形式，勒令纠正。
 
 ### OQ-03-03：`proposal_trace/2026-9-12` 的 `Extension` 提案与 `coherence` / 孤儿规则边界
 - **来源引用**：`proposal_trace/2026-9-12-implitcit-substitution.fl:41-62` vs [docs/traits/coherence.md](../../docs/traits/coherence.md#L24-L43)、[docs/traits/derivation.md](../../docs/traits/derivation.md#L59-L64) 与 `compiler/elaboration/src/program.rs:2245-2261`。
@@ -888,11 +892,15 @@ fn run_open() -> bool {
 - **推荐方案（方案 A）**：彻底确认**不引入 `Extension` trait**，坚持 `coherence.md` 与 `derivation.md` 现行规范（所有外部类型扩展走本地 `newtype` + `.as(LocalView)`）；若需简化局部导入视角书写，可考虑参数/块级视角糖而不打破全局包归属。
 - **备选方案（方案 B）**：允许“需调用方显式作用域导入才能激活”的局部作用域扩展（不进入全局 impl 世界），但会显著增加成员来源稳定性和缓存失效复杂度。
 
+确认不引入。另外impl上的type view稳定了吗？照理说type_view允许在绝大部分的类型表达式上使用，剩下的都是将类型作为值传递的时候，这种场景type_view没啥用，但是也允许这种写法，因为其本身不会改变类型作为值的语义。
+
 ### OQ-03-04：用户自定义 `ImplicitPassing` 的作用域激活与匿名按类型查询问题
 - **来源引用**：`proposal_trace/2026-9-12-implitcit-substitution.fl:26-39`、[docs/functions/parameter-elaboration.md](../../docs/functions/parameter-elaboration.md#L86-L125)。
 - **冲突描述**：当前设计使用 `ImplicitPassing<param_name: Symbol> for ArgType`（依赖参数名字+参数类型全局唯一实现），但尚未明确当用户声明 `implicit ctx: MyExternalCtx` 时，如果希望不同调用作用域提供不同默认策略（而非全程序只能绑定一份全局构造体）应如何表达。
 - **推荐方案（方案 A）**：在 `ImplicitPassing<.param_name>` 中保持编译期源码级供应定位（主要服务 `__src__`、`__line__`、`__caller__` 及明确具名编译期元数据句柄），运行期动态环境（如 allocator、logger、DB 连接）优先走 **Flurry 代数效应（`effect` / `direct_passing`）或运行期依赖参数 `quote .allocator`**，不把 Scala 式动态隐式参数搜索混入 `implicit`。
 - **备选方案（方案 B）**：允许在函数/模块级通过属性或 `use` 声明显式绑定局部 `ImplicitPassing` 策略（类似 `.use(...)`），但需新增局部供应覆盖规则。
+
+获取__src__这些内容都需要做成intrinsic, builtin.Context暂时只提供编译执行这几个intrinsic需要的信息。builtin.CallDescription留空。不允许任何implicit passing有其它探测环境的行为，传递上下文请用代数效应。
 
 ### OQ-03-05：通用 `derive fn` 遍历结构体字段的安全无 `unsafe` 投影原语形态
 - **来源引用**：`proposal_trace/2026-8-13-derivation.fl:39`、[10-official-protocol-packages-and-boundary.md](file:///home/fin/luna/tmp/wishlist/10-official-protocol-packages-and-boundary.md#L484-L489)、[02-pattern-matching-and-views.md](file:///home/fin/luna/tmp/wishlist/02-pattern-matching-and-views.md#L1896) 与 [05-meta-cmtt-macros-reflection.md](file:///home/fin/luna/tmp/wishlist/05-meta-cmtt-macros-reflection.md#L825-L856)。
@@ -900,14 +908,27 @@ fn run_open() -> bool {
 - **推荐方案（方案 A）**：在语言核心集中绑定层导出两项编译期受 PTC `has_field` 守卫的类型安全原语：`builtin.field_ptr(ptr: *S, comptime name: Symbol) -> *FieldType(S, name)`（以及对应的只读/构造原语）与 `meta.reflection.field_value(value: S, comptime name: Symbol) -> FieldType(S, name)`（仅限合法可见字段，不打破私有字段封装，除非 `derive fn` 位于允许观察主体内部布局的受信任策略边界）。
 - **备选方案（方案 B）**：全面采用 CMTT 宏/AST 节点拼装（在 `derive fn` 中构造带静态 `expr.field_ident` AST 的方法体再降码），完全避免在类型系统层面引入动态 `Symbol` 投影原语，但会提高 `derive fn` 编写复杂度（需等 `05` `WL-05-26` 结构化 AST 落地）。
 
+A，两个都放到 meta.structs中。
+
 ### OQ-03-06：`Clone` / `Default` 派生在携带运行期依赖类型（`quote .allocator`）结构体上的约束传递
 - **来源引用**：[docs/type/runtime-dependent-type.md](../../docs/type/runtime-dependent-type.md)、`04` `WL-04-26`、`10` `WL-10-06`。
 - **冲突描述**：当结构体 `Data<.A = A, .allocator = alloc>` 含有 `Vec<u32, .A = A, .allocator = alloc>` 字段时，`derive Clone` / `derive Default` 需要将外层结构体自身携带的运行期环境 `alloc`（而非隐式硬编码 `DefaultAllocator`）传递给内部字段的 `Default.default_value` 或 `Clone.clone`；同时如果前序字段 `clone()` 成功而后续字段发生错误或分配失败，部分构造成品需可靠释放。
 - **推荐方案（方案 A）**：`derive` 引擎按普通 `impl` 签名继承宿主声明中携带的 `quote` 依赖环境到方法作用域；对 `Default` 等静态关联方法无法读取实例字段但拥有宿主类型子句上的 `quote .allocator` 参数，可直接把 `alloc` 传给字段默认构造器；复合结构体逐字段构造失败时的部分 `Drop` 交由编译器统一的局部初始化状态跟踪（`moves-and-initialization.md`）处理，不在策略源码手写裸指针释放。
 - **备选方案（方案 B）**：初期仅允许无 `quote` 依赖参数的普通类型使用内置 `Default`/`Clone` 自动派生，含运行期依赖的类型要求手写 `impl` 或显式传参构造器。
 
+B，不允许，只有quote封闭的情况才可以。
+另外，impl索引机制需要改进一下，添加第二个精度维度：(depth, concrete_assigned)，前面的是原来的构造深度，后面的是最后一层语法构造上，完全赋值的项个数。
+这样下面两个impl的可以共存，并且第一个优先级更高，并且quote item是封闭的，依然能被其它类型derive Clone
+impl Clone for Vec<T, .A = std.mem.DefaultAllocator, .allocator = std.mem.DefaultAllocator.default> where T:- Clone
+impl Clone for Vec<T, .A = A, .allocator = a> where T:- Clone, A:- Allocator, quote allocator: Allocator
+另外再加一条，允许在低精度impl存在的情况下，以低精度impl为基础，derive出高精度impl（需要quote item封闭吗？）
+derive Clone for Vec<T, .A = std.mem.DefaultAllocator, .allocator = std.mem.DefaultAllocator.default> where T:- Clone
+
+
 ### OQ-03-07：分配型容器（`Vec` 等）实现 `VariadicCollector` 时 `!AllocErr` 的失败传播机制
 - **来源引用**：`library/std/collections_impl/vec.fl:138, 288`、`proposal_trace/2026-9-8-variadic-argument-collecting-rules.fl:11-22`、`07` `WL-07-06`。
 - **冲突描述**：`VariadicCollector.variadic_collect(comptime S: Type, args: S) -> Tuple<Tmp, Self>` 返回不可失败结果，而 `std.collections.Vec.with_capacity` 与 `Vec.push` 返回 `!AllocErr`（遵守“不隐式假设堆分配永不失败”的原则）。若用户函数签名仅写 `fn log_all(...items: Vec<str, .A = A, .allocator = a>)`（未声明错误结果），`variadic_collect` 内部 OOM 只能调用 `std.process.panic`；若要显式向调用方传播 `!AllocErr`，需要可失败收集协议或异常路径契约。
 - **推荐方案（方案 A）**：保持核心 `VariadicCollector` 为无分配错误的基础收集协议（优先推荐非堆失败路径使用 `Tuple`、`Array`、`Slice` 或调用方提供足够预留）；针对确实可能发生收集阶段错误的容器，补充平行协议 `TryVariadicCollector`（`assoc Err: Type; fn try_variadic_collect(...) -> !Err Tuple<Tmp, Self>`）并在被调函数返回 `!Err ...` 时自动以 `!` 向下传播至调用方准备计划（失败时照常逆序清理已创建的 `Tmp`）。
 - **备选方案（方案 B）**：所有容器的 `variadic_collect` 统一规定 OOM 时直接调用 `std.process.panic("out of memory")`，将可能失败的收集限制为显式构造而非语法收集。
+
+A。要求函数返回值可以传播出Err, 即返回值含有该行。

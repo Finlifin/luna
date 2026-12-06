@@ -2851,40 +2851,56 @@ comptime fn deny_unauthorized_host() -> !HostInvokeErr HostOutput {
 - **受影响行为**：所有调用 `Type.predicates.*` 的 `where` 约束与 `inline if` 编译期分支。
 - **最小默认建议**：统一以本 Wishlist 第 3.2 节的短命名（`is_bool`/`is_int`/`is_signed_int`/`is_unsigned_int`/`is_float`/`is_fn`）作为正式标准，在编译器迁移窗口期对旧长名发出废弃警告并在正式发布前清理。
 
+还是用长名吧。做成builtin，然后用标准builtin绑定导出。另外这份wishlist有点久了，现在19种atom都齐了吧。
+
 ### OQ-5.2 返回 `Type` / `?Type` / `!Err Type` 的查询函数命名 `PascalCase` 边界
 - **来源依据**：`AGENTS.md` 与 [docs/grammar/index.md](file:///home/fin/luna/docs/grammar/index.md) 规定“返回 `Type` 的函数使用 `PascalCase`”，现有代码 [newtypes.fl:33](file:///home/fin/luna/library/meta/definitions/newtypes.fl#L33)（`Build(self) -> Type`）、[structure.fl:41](file:///home/fin/luna/library/meta/reflection/structure.fl#L41)（`NewtypeRepresentation(self) -> Type`）与 [bindings.fl:20](file:///home/fin/luna/library/meta/bindings.fl#L20)（`CompilerObjectEntryType(...) -> Type`）均遵守此规则；但同文件 [structure.fl:50](file:///home/fin/luna/library/meta/reflection/structure.fl#L50) 存在小写 `enum_bit_base_type(self) -> ?Type`，且下游常把 `Type.from_code`、`Type.predicates.head_of` / `optional_payload` / `field_type` / `return_type` 习惯写作 `snake_case`。
 - **受影响行为**：`Type.FromCode` vs `Type.from_code`、`Type.predicates.HeadOf` vs `head_of`、以及返回 `?Type` / `!BuildErr Type` 的函数是否属于“Type-returning”。
 - **最小默认建议**：**凡直接或通过可选/错误包装最终交付单个 `Type` 值的函数**（如 `Build() -> !BuildErr Type`、`FieldType(...) -> ?Type`、`FromCode(...) -> !CodeErr Type`、`EnumBitBaseType() -> ?Type`）统一采用 `PascalCase`（`List<Type>` 等容器集合返回函数如 `struct_field_types` 保持 `snake_case`）；待作者确认是否对 `?Type` 豁免或允许别名过渡。
+
+可以。
 
 ### OQ-5.3 `Type.vars.Reachability` 与 `Type.vars.ReachSet` 命名冲突及文档空白
 - **来源依据**：[docs/resource-management/reachability.md:132](file:///home/fin/luna/docs/resource-management/reachability.md#L132) 在现行文档中使用了 `Type.vars.ReachSet`，且 [docs/type/qualified-types/reachability-type.md](file:///home/fin/luna/docs/type/qualified-types/reachability-type.md) 当前为空文件；而规划文档与任务需求普遍使用 `Type.vars.Reachability`。
 - **受影响行为**：引用/视图可达性泛型签名 `where r: Type.vars.Reachability` vs `ReachSet`。
 - **最小默认建议**：统一规范名为 `Type.vars.Reachability` 并同步更新 `reachability.md` 与 `reachability-type.md`，由作者裁决是否保留或弃用 `ReachSet`。
 
+统一ReachSet。
+
 ### OQ-5.4 `ComptimeTextBytes` 索引从 `u64` 迁回 `Integer`
 - **来源依据**：[library/meta/data/text.fl](file:///home/fin/luna/library/meta/data/text.fl) 使用 `u64` 作为长度/切片索引，而同目录 `list.fl`、`object.fl`、`map.fl`、`set.fl` 及 `library/meta/bindings.fl` 中的 `str_byte_length`/`str_slice` 原语均统一使用任意精度 `Integer`。
 - **受影响行为**：`str` 与 `List`/`Object` 在编译期循环和 `inline for` 下标混用时的无谓类型转换。
 - **最小默认建议**：将 `ComptimeTextBytes` 全部长度与索引参数收口为 `Integer`，实现目标无关的编译期文本操作。
+
+可以。
 
 ### OQ-5.5 宏属性顶层 `__flurry_macro_*` 放行与 `library/meta/macros_impl/attributes.fl` 缺口
 - **来源依据**：[library/attrs/macros_impl/handlers.fl](file:///home/fin/luna/library/attrs/macros_impl/handlers.fl) 已定义 `ast`、`peg`、`macro3`、`macro4`，但 [library/meta/macros_impl/attributes.fl](file:///home/fin/luna/library/meta/macros_impl/attributes.fl) 仅再导出 `macro3`、`macro4`；同时 [issues/0004](file:///home/fin/luna/issues/0004-macro-system-carbon.md) 记录 `compiler/elaboration/src/program/attributes.rs` 尚未在顶层声明处放行 `__flurry_macro_*`，而 `compiler/macro_expander/src/registry.rs` 仍把 `@define_macro1`/`@define_macro2` 当作特殊内置名。
 - **受影响行为**：用户能否直接以官方 `^attrs.macros.{ast, peg, macro3, macro4}` 属性统一定义全部 4 类构造宏。
 - **最小默认建议**：由作者确认保留 `@define_macro1`/`@define_macro2` 仅为兼容糖衣或全面废弃，主线统一通过 `^attrs.macros.*`（`__flurry_macro_*`）进入通用宏注册表。
 
+可以。
+
 ### OQ-5.6 `library/meta/ast_impl/nodes.fl` 不透明句柄 vs 结构化 AST 模型迁移路径
 - **来源依据**：[library/meta/ast_impl/nodes.fl](file:///home/fin/luna/library/meta/ast_impl/nodes.fl) 的 10 个 `Flurry*` 类型（`FlurryExpr`, `FlurryPattern` 等）目前全部只是 `{ tree: SyntaxTree, node: Integer }` 的索引包装，无内部结构字段。
 - **受影响行为**：Mode 1/4 宏对语法节点的模式解构与按成分构造能力。
 - **最小默认建议**：采用第 3.7.1 节的强类型结构化枚举/结构体作为 `meta.ast` 正式主接口，同时提供 `.to_syntax_tree()` / `from_syntax_tree` 与 `SyntaxTree` 底层存储互转（待作者确认是否需要过渡兼容期）。
+
+可以。
 
 ### OQ-5.7 `meta.runtime.bounded_stack_bytes` 的目标相关性与无界判定策略
 - **来源依据**：[04-compiler-wishlist.md](file:///home/fin/luna/tmp/silver-design/04-compiler-wishlist.md) `P0-3` 要求 `bounded_stack_bytes` 为 `BoundedStackPool` 提供静态精确或保守上界，但 Flurry 的跨架构编译模式允许尚未锁定最终代码生成 ABI 细节的抽象目标配置。
 - **受影响行为**：未锁定完整栈帧布局配置、动态间接调用或未单态化函数上调用 `bounded_stack_bytes` 的返回值语义。
 - **最小默认建议**：规定未定目标 `cfg` 时按 `Unknown` 编译期拒绝，而动态/间接/递归无界调用统一安全返回 `null`，绝不退化为运行时猜测值。
 
+可以。
+
 ### OQ-5.8 `@builtin.include_str` / `@builtin.include_bytes` / `meta.runtime.invoke` 的能力授权机制
 - **来源依据**：[backends-and-artifacts.md](file:///home/fin/luna/docs/pipeline-projection/backends-and-artifacts.md) 使用 `IIR.AccessToken` 与 `Access` 控制管线/宿主求值，但 `@builtin.include_*` 与 `@builtin.env` 的默认沙盒范围（包根目录相对路径、工程配置白名单变量）尚未在 `docs/code-organization/` 落盘细则。
 - **受影响行为**：增量构建缓存精确失效、跨平台路径规范化与 CI 沙盒安全。
 - **最小默认建议**：默认仅允许读取包清单所在目录及子目录下的相对路径资源（禁止 `..` 越界与绝对路径），环境变量默认拒绝未在工程构建配置中声明白名单的读取，并全部接入编译器构建依赖图。
+
+这个需要留到未来考虑，暂时搁置。
 
 ### OQ-5.9 未正式登记的官方属性键与管线错误变体命名冲突
 - **来源依据**：
@@ -2892,3 +2908,5 @@ comptime fn deny_unauthorized_host() -> !HostInvokeErr HostOutput {
   2. [backends-and-artifacts.md:65](file:///home/fin/luna/docs/pipeline-projection/backends-and-artifacts.md) 在 `meta.runtime.invoke(...)` 错误捕获示例中使用了小写 `.diagnostic(diag)` 分支模式，与 `AGENTS.md` 第 5 节“错误枚举变体必须为 `PascalCase`”（即 `Diagnostic(diag)`）冲突。
 - **受影响行为**：管线投影脚本、CMTT 开放模板匹配与对齐属性的编译期属性校验通过率及错误模式书写规范。
 - **最小默认建议**：在 `docs/comptime/official-attribute-keys.md` 与 `library/attrs/` 正式增补上述 `__flurry_*` 键并保持 `^attrs.*` 封装出口；同时将 `HostInvokeErr` 变体及 `backends-and-artifacts.md` 文档示例统一修订为 `PascalCase` 的 `Diagnostic(Diagnostic)`。
+
+可以。

@@ -1,0 +1,39 @@
+{-
+    Regression input for direct iteration on a mapper's temporary result.
+    Load with the repository iterator and resources modules as packages named
+    iteration and resources. Resource-checked unexpanded execution should
+    return true. This direct receiver form must preserve the handler input
+    temporary when selecting a static trait method at the same source range.
+-}
+use iteration.{Iterator, emit_item};
+typealias Unit = .void'builtin;
+
+struct Pair {first: bool, second: bool}
+impl Iterator for Pair {
+    assoc Item: (.Type'builtin) = bool;
+    inline fn iterate(self) -> #emit_item<bool> Unit {
+        emit_item<bool>(self.first)#;
+        emit_item<bool>(self.second)#;
+    }
+}
+
+inline fn expand(iter: I, f: %c fn(I.as(Iterator).Item) -> J)
+    -> #emit_item<J.as(Iterator).Item> Unit
+    where I :- Iterator, J :- Iterator, c: (.Type'builtin).vars.Closure {
+    iter.as(Iterator).iterate()# {
+        emit_item<I.as(Iterator).Item>(value) => f(value).as(Iterator).iterate(),
+    }
+}
+
+fn run() -> bool {
+    var count: .u32'builtin = 0;
+    let observed = count.ref;
+    let source: ?bool = false;
+    expand(source, |value| Pair {first: value, second: not value})# {
+        emit_item<bool>(value) => {
+            assumes observed.* < 2;
+            observed.* = observed.* + 1;
+        },
+    };
+    count == 2
+}

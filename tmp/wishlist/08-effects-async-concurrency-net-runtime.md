@@ -2343,25 +2343,35 @@ Phase 4（P2 STM 软件事务内存与有序锁完备化）
   - *选项 A（推荐）*：编译器把 `effect enum G { op1(X1) -> Y1, op2(X2) -> Y2 }` 按项展开，要求处理器类型对 `G` 的每个独立操作实现 `DirectEffectHandler` / `ResumptiveEffectHandler`（或由 `HandleEffect` 接收统一 `EffectFrame`/操作分派投影），`.use(handler)` 通过 trait resolution 核对整组完备性，完全避免在任何 `fn` 签名保留 `handles`。
   - *选项 B*：为每个 `effect enum G` 自动合成配套配套 trait（类似生成 `trait HandleG`），`impl HandleG for HandlerType` 显式编写全部 variant 处理分支。
 
+A
+
 ### OQ-08-02 `std.process.panic` 展开策略、双 Panic 处理与 `__flurry_caller_location`（解除 `library/README.md:395` 阻塞）
 - **来源依据**：[library/README.md:393-395](../../library/README.md)、[effect-abi.md:195](../../docs/algebraic-effect-and-delimited-continuation/effect-abi.md)、[07-std-mem-collections-io-os.md](./07-std-mem-collections-io-os.md) §5 Q1、[06-attrs-build-pipeline-projection.md](./06-attrs-build-pipeline-projection.md)（`__flurry_caller_location`）。
 - **受影响行为**：`PanicStrategy.unwind` 沿 `{ T, ptr = 1 }` 执行 `Drop` 后如何暴露给 `ThreadJoinHandle.join` / `TaskScope`；`Drop` 内再次 panic 时（控制字校验 `effect-abi.md:195`）是否直接 trap；是否将 `__flurry_caller_location` 正式登记入 `official-attribute-keys.md`。
 - **最小决策建议**：确立默认 `unwind` 清理（仅捕获于线程/`JoinHandle` 边界，禁止用户任意函数无约束捕获 `panic`）+ `panic = .abort` 编译选项 + C 帧边界立即 trap + 登记 `__flurry_caller_location` 提供文件名与行列号。
+
+暂时unwind；这种元数据更适合implicit parameter传递，另一项工作已经推进了这个特性的实现。
 
 ### OQ-08-03 `builtin.Continuation` 物理后端迁移兼容：`BoundedStackPool` 栈切换 vs 无栈状态机优化
 - **来源依据**：[effect-abi.md:42](../../docs/algebraic-effect-and-delimited-continuation/effect-abi.md)（“首版使用地址稳定的有栈后端”）、[tmp/silver-design/04-compiler-wishlist.md](../silver-design/04-compiler-wishlist.md) `P0-3`/`P1-1`、[2026-9-28-algebraic-effects.fl:10-16](../../proposal_trace/2026-9-28-algebraic-effects.fl)。
 - **空缺描述**：若未来某些 `async effect` 或同步生成器同时引入无栈状态机（CPS/coro-split）降码，通过 `.use(pool)` 传入的 `StackPool` 契约是降为编译期空操作（只检查 `StackPool` 供应资格）还是明确规定可捕获多 prompt 协程统一运行在地址稳定池化栈上、仅由 `inline` 消除闭环？
 - **最小决策建议**：维持 [effect-abi.md](../../docs/algebraic-effect-and-delimited-continuation/effect-abi.md) 契约——标准通用路线为地址稳定的池化有栈后端（`BoundedStackPool` 消除虚内存与 guard page 开销），状态机化仅作为局部封闭 `inline`/单 prompt 优化，且不得改变语义或绕过池与依赖寿命检查。
 
+不会考虑状态机式代数效应。未来可能会给有确定上界栈占用的函数提供大小确定的小栈来优化。
+
 ### OQ-08-04 `Mutex` / `RwLock` 死后投毒（Poisoning）契约取舍
 - **来源依据**：[library/std/sync/README.md](../../library/std/sync/README.md)（空白）、`OQ-08-02`（Panic 展开契约）。
 - **冲突现状**：若线程持有 `MutexGuard` 期间发生 `Panic` 并沿控制字 `1` 展开运行 `MutexGuard.Drop` 解锁，共享数据可能处于半更新不变式破坏状态。是否沿用 Rust 式 `PoisonErr<MutexGuard<T>>` 返回错误让后续加锁者显式判断，还是保持无投毒（在 Panic 展开中若 `panic = .abort` 直接终止，或由用户自行 `unwrap`）？
 - **最小决策建议**：默认提供 `PoisonErr`（`lock() -> !PoisonErr<MutexGuard<T>> MutexGuard<T>`）以显式利用 Flurry 原生 `!E T` 零开销联合返回，另可选配 `NonPoisonMutex` 或等待作者裁定全语言 `Mutex` 是否采用无投毒模型。
 
+同意建议。
+
 ### OQ-08-05 STM `atomic(vars) { ... }` 语言原语归属、`OrderedLock` 混合以及空文档 `software-transactional-memory.md`
 - **来源依据**：[docs/concurrency/prompt.fl](../../docs/concurrency/prompt.fl)、[docs/concurrency/software-transactional-memory.md](../../docs/concurrency/software-transactional-memory.md)（目前 0 字节空文件）、[docs/grammar/syntax](../../docs/grammar/syntax)（当前语法未列入 `atomic(...)` 关键字）。
 - **受影响行为**：`atomic(destination, source) { ... }` 目前仅存在于设计草图 `prompt.fl`，既未写入正式 `syntax` 规则，也未确认其通过语言内置原语还是结构化宏（`define` / 构造宏 + 编译器事务日志降码）引入；此外同一个 `atomic(...)` 块是否允许混用 `TVar`（乐观日志回滚）与 `OrderedLock`（悲观升序锁，无法无副作用回滚）。
 - **最小决策建议**：严禁混用乐观可重试 `TVar` 与不可回滚 `OrderedLock`（`TVar` 块禁止不可逆外泄且允许 `retry`；`OrderedLock` 块采用单独 `lock_ordered(a, b) { ... }` 或静态禁止内含 `retry`/`TVar` 冲突回滚），并由作者冻结后同步补全 `docs/concurrency/software-transactional-memory.md`。
+
+这部分延后。
 
 ### OQ-08-06 通用代数效应实用套件（`State` / `Reader` / `Writer` / `Yield` / `NonDet`）归属 `std` 还是 Tier 2 `effects_ext`
 - **来源依据**：`AGENTS.md` 六内置包精简原则、Board #10 指示、[10-official-protocol-packages-and-boundary.md](./10-official-protocol-packages-and-boundary.md)。
@@ -2370,6 +2380,10 @@ Phase 4（P2 STM 软件事务内存与有序锁完备化）
   - *选项 A（推荐，极致精简 Tier 1）*：全部通用效应组合套件（`State`/`Reader`/`Writer`/`Yield`/`NonDet`）放入 Tier 2 官方薄协议包 `effects_ext`；Tier 1 `std.runtime` 仅保留 `TypedContinuation`、`StackPool`/`BoundedStackPool`/`GuardedStackPool`、`AsyncCore`、`TaskScope` 与 `CancelToken`。
   - *选项 B*：仅在 `std.runtime` 额外保留极简 `Yield<T>`，其余放入 `effects_ext`。
 
+全都不提供。全系统按需暴露。
+
 ### OQ-08-07 裸指针 `*T` 的 `Send` / `Sync` 规则与 `OnceLock` / `LazyLock` 初始化异常行为
 - **来源依据**：[docs/resource-management/pointers.md](../../docs/resource-management/pointers.md)、`07` `MutSlice` / `Box` / `Arc` 接口。
 - **受影响行为**：`Box<T>`、`Vec<T>`、`MutexGuard<T>`、`Arena<T>` 内部常保存 `raw_addr: usize`（或 `*T`）；若 `*T` 默认实现 `Send`/`Sync`，会导致 `Rc` 若用 `*RcInner` 时误获自动 `Send`（必须显式禁止）；若 `*T` 像 Rust 一样默认 `!Send` 且 `!Sync`，则所有含内部指针的容器都需显式安全声明 `impl Send`/`impl Sync`。另外 `LazyLock` 在首次求值回调触发 `Panic` 后，后续访问应直接传播/再触发失败还是进入中毒态，需与 `OQ-08-04` 一并裁定。
+
+删除MutSlice。memory effect系统还未彻底设计完，而可变性管控属于memory effect的子问题，因此现在暂时默认都可写，绝对不要在类型上区分可变性。

@@ -2993,11 +2993,15 @@ Phase C（P2/P3 领域完备化与系统集成）
 - **推荐方案（Option A）**：坚持以具名声明 **`pub trait Serialize where format: Symbol { ... }`** 作为唯一规范的 Tier 2 参数化 trait 写法；将 `for<Symbol> ...` 严格保留给 `type-identity.md` 所定义的纯编译时函数类型/值缩写，不开放匿名的头等 `trait` 值构造器，确保 `docs/traits/coherence.md` 基于名义 `TraitId` 的静态索引与重叠检查保持完备可判定。
 - **备选方案（Option B）**：若未来确实需要高阶 trait 家族，需在文法中正式引入 `Trait` 宇宙/类型描述、匿名 `trait` 表达式，并明确正常型头 `Trait` 构造器的不可展开性及包归属绑定规则。
 
+A。
+
 ### Q2. Tier 2 官方薄协议包的命名空间与包管理识别约定（高优先）
 - **精确来源依据**：[docs/code-organization/builtin-packages.md](../../docs/code-organization/builtin-packages.md#L22-L41)（明确仅存在 6 个内置包）、[AGENTS.md](../../AGENTS.md) 第 1 节（包与工程统一在 `luna` 单二进制 CLI 管理）。
 - **空缺描述**：Tier 2 包必须置于 6 个内置包之外，但官方维护的薄协议包（如 `serialization`、`http`、`async_runtime`、`crypto`）需要清晰的命名空间约定，避免与社区包重名抢占，同时不能享有编译器暗中偏袒或特殊 prelude 注入特权。
 - **推荐方案（Option A）**：在包注册表/组织命名空间使用官方组织域标识（如工程依赖声明为官方组织下的 `serialization`、`http` 等，源码内 `use serialization.Serialize;` 直接使用短包名且**不注入**隐式 prelude），与普通 Tier 3 包遵守完全相同的 `luna` 依赖解析与孤儿规则。
 - **备选方案（Option B）**：统一采用层级包前缀（如 `flurry_proto.serialization` 或 `std_proto.serialization`，源码写成 `use flurry_proto.serialization.Serialize;`），以命名空间前缀直观区隔 Tier 2 与 Tier 3，但会加长日常导入路径。
+
+在包级添加组织命名空间，官方的命名空间是lang.flurry，所有官方包（包括内置包）都应使用此命名空间。use时可以选择选择全名，不冲突的情况下优先使用短名。
 
 ### Q3. 边界集合项在 `std.collections`（`07`）vs `collections_ext`（`10`）之间的最终划界（中/高优先）
 - **精确来源依据**：[07-std-mem-collections-io-os.md](07-std-mem-collections-io-os.md#L77)（line 77 与 §5 Q11 边界审计标记）、[tmp/silver-design/04-compiler-wishlist.md](../silver-design/04-compiler-wishlist.md)（P1-4 `NodeIndex` 与 `SoA`）、[docs/type/runtime-dependent-type.md](../../docs/type/runtime-dependent-type.md#L41-L139)。
@@ -3005,17 +3009,29 @@ Phase C（P2/P3 领域完备化与系统集成）
 - **推荐方案（Option A — 最小基线 + Silver 运行时依赖保留）**：在 Tier 1 `std.collections` 保留 `Vec`、`VecDeque`、`HashMap`、`HashSet`、`BTreeMap`、`BTreeSet`、`BinaryHeap`、`Slice`/`MutSlice`，以及作为运行时依赖类型最小规范示范与系统无堆队列的 `Arena<T>`（含 `NodeIndex`）和 `RingBuffer<T, N>`；将依赖复杂结构反射生成与重度 DOD/ECS 抽象的 **`SoA<T>`、`SlotMap<K, V>`**，以及图/持久化集合统一迁入 Tier 2 `collections_ext` 协议与 Tier 3 实现包；`SmallVec`/`BitSet` 及专用分配器视 `std` 体积预算二选一（建议 `SmallVec` 留 `std.collections`、`PoolAllocator`/`SlabAllocator` 移入外部 `allocators_ext` 或保持在 `std.mem`）。
 - **备选方案（Option B — 极简 `std`）**：`std.collections` 仅保留 `Vec`、`VecDeque`、`HashMap`、`HashSet`、`Slice`/`MutSlice`，将 `BTree*`、`BinaryHeap`、`BitSet`、`SmallVec`、`RingBuffer`、`SlotMap`、`SoA` 全部移出至 Tier 2/3；`Arena` 仅留在 `std.mem` 的 `ArenaAllocator` 层而不对外暴露集合级 `SlotMap`/`SoA`。
 
+A,另外Slice已经放到builtin, 并且不存在MutSlice
+
 ### Q4. Tier 2 领域元数据多属性叠加时的合并机制（`attrs.metadata` 浅覆盖冲突）（高优先）
 - **精确来源依据**：[docs/comptime/official-attribute-keys.md](../../docs/comptime/official-attribute-keys.md#L10)（规则 3："用户自定义元数据的内部载荷应通过 `^attrs.metadata({ ... })` 封装；用户自建属性对象中的非官方业务字段不使用 `__flurry_` 前缀"）vs [docs/comptime/attribute.md](../../docs/comptime/attribute.md#L212-L218)（`merge_attributes` 按顶层键执行浅覆盖 `result[key] = value`）。
 - **冲突现象**：若两个独立属性 `^validation.attrs.non_empty` 与 `^validation.attrs.min_len(3usize)` 都按规则 3 第一句返回 `attrs.metadata({ ... })`，则两者顶层键均为 `__flurry_metadata`，经 `merge_attributes` 浅合并后外层属性将**彻底覆盖抹掉**内层的 `min_len` 载荷！
 - **推荐方案（Option A）**：允许 Tier 2 领域包与用户属性直接返回**带包前缀的普通非 `__flurry_*` 顶层键对象**（如 `{ validation_non_empty: true }`、`{ validation_min_len: 3usize }`，符合 `official-attribute-keys.md` 规则 3 后半句），在 `merge_attributes` 下天然共存互不覆盖；将 `^attrs.metadata({ ... })` 仅用于单次打包附着或由编译器支持嵌套 `Object` 深合并/列表收集。
 - **备选方案（Option B）**：扩展 `attrs.metadata` 为多键值收集或为 `merge_attributes` 引入同名 `__flurry_metadata` 条目列表保留语义（要求修改 `attribute.md` 既有合并伪代码）。
 
+这有点奇怪，docs/comptime/official-attribute-keys.md关于使用attrs.metadata的约束并不在我的设计中，移除它，attribute是开放的。另外，除了definition,
+parameter、statement、struct field、enum variant、clause等等语言项的attribute系统都接入了吗，这是我们反射配置中的重要一环，不能马虎。
+
 ### Q5. `Deserialize` 等构造函数型协议对“自身携带 vs 不携带 `allocator` 的 `Self`”统一签名机制（中优先）
 - **精确来源依据**：[library/std/mem_impl/boxed.fl](../../library/std/mem_impl/boxed.fl#L12-L21)、[docs/traits/declarations.md](../../docs/traits/declarations.md#L88-L90)、[issues/0001](../../issues/0001-runtime-dependent-origin-and-default-param.md)。
 - **冲突与空缺**：当 `Self` 是无堆 POD（`struct Point { x: i32, y: i32 }`）时，`Deserialize<.json>` 完全不需要分配器参数；当 `Self` 本身带有运行时依赖分配器参数（`struct Data where .A: Type = DefaultAllocator, quote .allocator: lift *A = ...`）时，调用 `Data<.A = FixedBufferAllocator, .allocator = fba.ref>.as(Deserialize<.json>).deserialize(bytes)` 需要将 `Data` 类型参数上的 `alloc` 自动用作内部字段 `String<.A = A, .allocator = alloc>` 的构造环境，而方法签名上额外的默认 `.A` 会形成两套独立但易混淆的分配器通道。
 - **推荐方案**：区分两种模式并在派生器中统一检查：对于自身带 `quote .allocator` 参数的类型，`impl Deserialize<.json> for Data<.A = A, .allocator = alloc>` 优先复用类型本身的 `alloc`（或者方法级 `.A` 仅用于解析过程中的临时 scratch 缓冲）；同时推进 `issues/0001` 解决泛型方法/闭包内隐式 `RuntimeEnvParameter` 透传阻塞。
 
+deserialize函数添加allocator可选参数，默认std.mem.DefaultAllocator.default，不应该引入隐式传递。
+另外std.mem.DefaultAllocator.GLOBAL.ref太丑了，把这个赋给default就好了，GLOBAL不再导出。
+还有一件事，如果Id<allocator> == Id<std.mem.DefaultAllocator.default>，那么就![] Deserialize.Target，否则![AllocErr] Deserialize.Target，
+这个应该成为通用范式，也许可以做些util，然后记到AGENTS.md里。
+
 ### Q6. 确认 Tier 2/3 开放 `Symbol` 协议禁止默认派生策略与 `regex_protocol` 对接（中优先）
 - **精确来源依据**：[02-pattern-matching-and-views.md](02-pattern-matching-and-views.md#L1294-L1299)（`WL-02-15` 与示例 C 已按 Tier 2/3 `user_regex` 消费示例对齐）、[docs/traits/derivation.md](../../docs/traits/derivation.md#L59)。
 - **需确认事项**：确认 Tier 2 官方薄协议包（`serialization`、`database`、`regex_protocol` 等）内部**不为开放 `Symbol` 参数注册默认 `^attrs.derivation.default` 策略**（防止阻断 Tier 3 生态多策略竞争），并明确 `02` 示例 C 中的 `user_regex` 模式编译器在完整生态中通过实现 Tier 2 `regex_protocol.PatternCompile<.dfa_linear>` 与 Tier 1 `TuplePatternView` 进行标准分包组织。
+
+稍微强调一下就行了，另外symbol并不是什么特殊类型，只是一种值没有归属的类型而已。

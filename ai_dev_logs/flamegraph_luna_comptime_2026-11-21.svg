@@ -1,0 +1,2137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="610" viewBox="0 0 1400 610">
+<style>
+text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: #1a1a1a; }
+.title { font-size: 15px; font-weight: bold; fill: #111; }
+.sub { font-size: 11px; fill: #444; }
+rect.frame { stroke: #fff; stroke-width: 0.6; }
+rect.frame:hover { stroke: #000; stroke-width: 1.2; opacity: 0.92; }
+</style>
+<rect width="1400" height="610" fill="#fafafa"/>
+<text x="16" y="24" class="title">Flamegraph: luna comptime (sysroot-meta-math.fl --sysroot library)</text>
+<text x="16" y="42" class="sub">Total Ir: 11,798,161,918 | Source: callgrind (release) | Colors: red=elaboration, orange=resolve, rose=comptime/nir, gold=verification</text>
+<g>
+<title>luna::main (11,798,161,918 Ir, 100.00%)</title>
+<rect class="frame" x="16.00" y="566" width="1368.00" height="19" rx="2" fill="rgb(206,141,127)"/>
+<text x="19.00" y="579">luna::main</text>
+</g>
+<g>
+<title>luna::frontend::invoke_comptime_with_definition_fuel (11,798,142,221 Ir, 100.00%)</title>
+<rect class="frame" x="16.00" y="546" width="1368.00" height="19" rx="2" fill="rgb(224,123,93)"/>
+<text x="19.00" y="559">luna::frontend::invoke_comptime_with_definition_fuel</text>
+</g>
+<g>
+<title>luna::frontend::compile_bound_for_target_with_invocation (11,788,301,717 Ir, 99.92%)</title>
+<rect class="frame" x="16.00" y="526" width="1366.86" height="19" rx="2" fill="rgb(217,148,105)"/>
+<text x="19.00" y="539">luna::frontend::compile_bound_for_target_with_invocation</text>
+</g>
+<g>
+<title>luna::frontend::compile_sysroot (11,788,293,778 Ir, 99.92%)</title>
+<rect class="frame" x="16.00" y="506" width="1366.86" height="19" rx="2" fill="rgb(234,138,107)"/>
+<text x="19.00" y="519">luna::frontend::compile_sysroot</text>
+</g>
+<g>
+<title>luna::packages::compile_with_expansion (11,787,631,007 Ir, 99.91%)</title>
+<rect class="frame" x="16.00" y="486" width="1366.78" height="19" rx="2" fill="rgb(204,148,107)"/>
+<text x="19.00" y="499">luna::packages::compile_with_expansion</text>
+</g>
+<g>
+<title>elaboration::program::elaborate_packages_for_target (7,426,497,609 Ir, 62.95%)</title>
+<rect class="frame" x="16.00" y="466" width="861.10" height="19" rx="2" fill="rgb(221,103,68)"/>
+<text x="19.00" y="479">elaboration::program::elaborate_packages_for_target</text>
+</g>
+<g>
+<title>elaboration::program::elaborate_in_mode (7,426,497,369 Ir, 62.95%)</title>
+<rect class="frame" x="16.00" y="446" width="861.10" height="19" rx="2" fill="rgb(222,110,74)"/>
+<text x="19.00" y="459">elaboration::program::elaborate_in_mode</text>
+</g>
+<g>
+<title>elaboration::program::elaborate_candidate (7,415,268,574 Ir, 62.85%)</title>
+<rect class="frame" x="16.00" y="426" width="859.80" height="19" rx="2" fill="rgb(237,154,54)"/>
+<text x="19.00" y="439">elaboration::program::elaborate_candidate</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_source_function (3,355,665,632 Ir, 28.44%)</title>
+<rect class="frame" x="16.00" y="406" width="389.09" height="19" rx="2" fill="rgb(219,95,50)"/>
+<text x="19.00" y="419">&lt;elaboration::program::Checker&gt;::check_source_function</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::function_body (3,152,923,950 Ir, 26.72%)</title>
+<rect class="frame" x="16.00" y="386" width="365.58" height="19" rx="2" fill="rgb(220,120,46)"/>
+<text x="19.00" y="399">&lt;elaboration::program::Checker&gt;::function_body</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::computation_body_with_input (3,152,923,950 Ir, 26.72%)</title>
+<rect class="frame" x="16.00" y="366" width="365.58" height="19" rx="2" fill="rgb(235,167,55)"/>
+<text x="19.00" y="379">&lt;elaboration::program::Checker&gt;::computation_body_wi..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted (3,134,781,372 Ir, 26.57%)</title>
+<rect class="frame" x="16.00" y="346" width="363.48" height="19" rx="2" fill="rgb(243,164,66)"/>
+<text x="19.00" y="359">&lt;elaboration::program::Checker&gt;::expr_context_unadap..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general (3,075,699,933 Ir, 26.07%)</title>
+<rect class="frame" x="16.00" y="326" width="356.63" height="19" rx="2" fill="rgb(231,137,47)"/>
+<text x="19.00" y="339">&lt;elaboration::program::Checker&gt;::expr_context_general</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::block_context_with_input (2,866,224,620 Ir, 24.29%)</title>
+<rect class="frame" x="16.00" y="306" width="332.34" height="19" rx="2" fill="rgb(215,94,67)"/>
+<text x="19.00" y="319">&lt;elaboration::program::Checker&gt;::block_context_..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_block_region (2,865,224,481 Ir, 24.29%)</title>
+<rect class="frame" x="16.00" y="286" width="332.22" height="19" rx="2" fill="rgb(247,102,51)"/>
+<text x="19.00" y="299">&lt;elaboration::program::Checker&gt;::check_block_re..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region (2,864,605,444 Ir, 24.28%)</title>
+<rect class="frame" x="16.00" y="266" width="332.15" height="19" rx="2" fill="rgb(237,141,53)"/>
+<text x="19.00" y="279">&lt;elaboration::program::Checker&gt;::drive_check_re..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check (2,785,872,066 Ir, 23.61%)</title>
+<rect class="frame" x="16.00" y="246" width="323.02" height="19" rx="2" fill="rgb(248,112,52)"/>
+<text x="19.00" y="259">&lt;elaboration::program::block_regions::driver::..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::check_expression (2,785,207,674 Ir, 23.61%)</title>
+<rect class="frame" x="16.00" y="226" width="322.95" height="19" rx="2" fill="rgb(223,127,69)"/>
+<text x="19.00" y="239">&lt;elaboration::program::block_regions::destinat..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_delivery (1,908,839,250 Ir, 16.18%)</title>
+<rect class="frame" x="16.00" y="206" width="221.33" height="19" rx="2" fill="rgb(216,122,69)"/>
+<text x="19.00" y="219">&lt;elaboration::program::Checker..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_delivery (1,560,202,696 Ir, 13.22%)</title>
+<rect class="frame" x="16.00" y="186" width="180.91" height="19" rx="2" fill="rgb(215,120,63)"/>
+<text x="19.00" y="199">&lt;elaboration::program::C..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::argument_attempt_with_defaults (1,201,604,743 Ir, 10.18%)</title>
+<rect class="frame" x="16.00" y="166" width="139.33" height="19" rx="2" fill="rgb(249,100,56)"/>
+<text x="19.00" y="179">&lt;elaboration::prog..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::checking_attempt::&lt;&lt;elaboration::program::Checker&gt;::argument_attempt_with_input::{closure#0}&gt; (1,200,741,575 Ir, 10.18%)</title>
+<rect class="frame" x="16.00" y="146" width="139.23" height="19" rx="2" fill="rgb(216,120,75)"/>
+<text x="19.00" y="159">&lt;elaboration::prog..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (1,180,365,496 Ir, 10.00%)</title>
+<rect class="frame" x="16.00" y="126" width="136.86" height="19" rx="2" fill="rgb(227,139,64)"/>
+<text x="19.00" y="139">&lt;elaboration::pro..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (1,162,418,564 Ir, 9.85%)</title>
+<rect class="frame" x="16.00" y="106" width="134.78" height="19" rx="2" fill="rgb(222,114,85)"/>
+<text x="19.00" y="119">&lt;elaboration::pro..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::call (504,785,551 Ir, 4.28%)</title>
+<rect class="frame" x="16.00" y="86" width="58.53" height="19" rx="2" fill="rgb(225,106,79)"/>
+<text x="19.00" y="99">&lt;elab..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call (335,898,170 Ir, 2.85%)</title>
+<rect class="frame" x="16.00" y="66" width="38.95" height="19" rx="2" fill="rgb(237,91,78)"/>
+<text x="19.00" y="79">&lt;e..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::finish_call (94,414,624 Ir, 0.80%)</title>
+<rect class="frame" x="54.95" y="66" width="10.95" height="19" rx="2" fill="rgb(245,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::resolve_receiver (57,023,981 Ir, 0.48%)</title>
+<rect class="frame" x="65.89" y="66" width="6.61" height="19" rx="2" fill="rgb(215,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner&#x27;2 (223,533,245 Ir, 1.89%)</title>
+<rect class="frame" x="74.53" y="86" width="25.92" height="19" rx="2" fill="rgb(231,102,45)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression&#x27;2 (114,299,160 Ir, 0.97%)</title>
+<rect class="frame" x="74.53" y="66" width="13.25" height="19" rx="2" fill="rgb(229,120,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::bindings_value_expression (34,369,913 Ir, 0.29%)</title>
+<rect class="frame" x="87.78" y="66" width="3.99" height="19" rx="2" fill="rgb(243,108,46)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::propagation_value_expression (25,395,025 Ir, 0.22%)</title>
+<rect class="frame" x="91.77" y="66" width="2.94" height="19" rx="2" fill="rgb(247,130,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner (209,332,373 Ir, 1.77%)</title>
+<rect class="frame" x="100.45" y="86" width="24.27" height="19" rx="2" fill="rgb(222,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression (144,386,504 Ir, 1.22%)</title>
+<rect class="frame" x="100.45" y="66" width="16.74" height="19" rx="2" fill="rgb(240,150,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::bindings_value_expression (24,261,060 Ir, 0.21%)</title>
+<rect class="frame" x="117.19" y="66" width="2.81" height="19" rx="2" fill="rgb(243,108,46)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::block_context_with_input&#x27;2 (48,147,674 Ir, 0.41%)</title>
+<rect class="frame" x="124.72" y="86" width="5.58" height="19" rx="2" fill="rgb(216,163,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_block_region&#x27;2 (48,134,980 Ir, 0.41%)</title>
+<rect class="frame" x="124.72" y="66" width="5.58" height="19" rx="2" fill="rgb(223,146,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_ordinary_match_region (39,223,410 Ir, 0.33%)</title>
+<rect class="frame" x="130.30" y="86" width="4.55" height="19" rx="2" fill="rgb(224,123,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region&#x27;2 (31,846,153 Ir, 0.27%)</title>
+<rect class="frame" x="130.30" y="66" width="3.69" height="19" rx="2" fill="rgb(249,149,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_ordinary_if_region (35,751,365 Ir, 0.30%)</title>
+<rect class="frame" x="134.85" y="86" width="4.15" height="19" rx="2" fill="rgb(222,121,86)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region&#x27;2 (35,711,256 Ir, 0.30%)</title>
+<rect class="frame" x="134.85" y="66" width="4.14" height="19" rx="2" fill="rgb(249,149,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::projection_expression (27,388,223 Ir, 0.23%)</title>
+<rect class="frame" x="139.00" y="86" width="3.18" height="19" rx="2" fill="rgb(235,95,79)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::projection_operand (26,942,738 Ir, 0.23%)</title>
+<rect class="frame" x="139.00" y="66" width="3.12" height="19" rx="2" fill="rgb(245,175,67)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::data_consumer_call (26,337,135 Ir, 0.22%)</title>
+<rect class="frame" x="142.17" y="86" width="3.05" height="19" rx="2" fill="rgb(233,108,63)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_code_method_hint (23,810,946 Ir, 0.20%)</title>
+<rect class="frame" x="142.17" y="66" width="2.76" height="19" rx="2" fill="rgb(223,119,63)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::optional_payload (210,467,458 Ir, 1.78%)</title>
+<rect class="frame" x="155.33" y="166" width="24.40" height="19" rx="2" fill="rgb(220,96,56)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::type_identity_view (210,298,131 Ir, 1.78%)</title>
+<rect class="frame" x="155.33" y="146" width="24.38" height="19" rx="2" fill="rgb(232,157,77)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::structural_view_with_heads_metered::&lt;&lt;elaboration::program::Checker&gt;::type_identity_view::{closure#0}&gt; (209,027,615 Ir, 1.77%)</title>
+<rect class="frame" x="155.33" y="126" width="24.24" height="19" rx="2" fill="rgb(248,161,55)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::prove_metered (206,079,719 Ir, 1.75%)</title>
+<rect class="frame" x="155.33" y="106" width="23.89" height="19" rx="2" fill="rgb(234,183,101)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::prove_checked_input (199,385,419 Ir, 1.69%)</title>
+<rect class="frame" x="155.33" y="86" width="23.12" height="19" rx="2" fill="rgb(218,169,107)"/>
+</g>
+<g>
+<title>&lt;ptc::Search&gt;::solve (143,336,674 Ir, 1.21%)</title>
+<rect class="frame" x="155.33" y="66" width="16.62" height="19" rx="2" fill="rgb(191,177,127)"/>
+</g>
+<g>
+<title>ptc::collect (30,118,099 Ir, 0.26%)</title>
+<rect class="frame" x="171.95" y="66" width="3.49" height="19" rx="2" fill="rgb(220,193,88)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::checking_attempt::&lt;&lt;elaboration::program::Checker&gt;::argument_attempt_with_input::{closure#0}&gt; (128,668,216 Ir, 1.09%)</title>
+<rect class="frame" x="179.73" y="166" width="14.92" height="19" rx="2" fill="rgb(216,120,75)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (126,484,770 Ir, 1.07%)</title>
+<rect class="frame" x="179.73" y="146" width="14.67" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (124,561,625 Ir, 1.06%)</title>
+<rect class="frame" x="179.73" y="126" width="14.44" height="19" rx="2" fill="rgb(222,114,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::call (54,091,452 Ir, 0.46%)</title>
+<rect class="frame" x="179.73" y="106" width="6.27" height="19" rx="2" fill="rgb(225,106,79)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call (35,993,937 Ir, 0.31%)</title>
+<rect class="frame" x="179.73" y="86" width="4.17" height="19" rx="2" fill="rgb(237,91,78)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call_with_receiver (35,993,484 Ir, 0.31%)</title>
+<rect class="frame" x="179.73" y="66" width="4.17" height="19" rx="2" fill="rgb(245,94,73)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner&#x27;2 (23,953,217 Ir, 0.20%)</title>
+<rect class="frame" x="186.00" y="106" width="2.78" height="19" rx="2" fill="rgb(231,102,45)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (332,841,416 Ir, 2.82%)</title>
+<rect class="frame" x="196.91" y="186" width="38.59" height="19" rx="2" fill="rgb(227,139,64)"/>
+<text x="199.91" y="199">&lt;e..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (327,780,710 Ir, 2.78%)</title>
+<rect class="frame" x="196.91" y="166" width="38.01" height="19" rx="2" fill="rgb(222,114,85)"/>
+<text x="199.91" y="179">&lt;e..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::call (142,340,264 Ir, 1.21%)</title>
+<rect class="frame" x="196.91" y="146" width="16.50" height="19" rx="2" fill="rgb(225,106,79)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call (94,717,121 Ir, 0.80%)</title>
+<rect class="frame" x="196.91" y="126" width="10.98" height="19" rx="2" fill="rgb(237,91,78)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call_with_receiver (94,715,929 Ir, 0.80%)</title>
+<rect class="frame" x="196.91" y="106" width="10.98" height="19" rx="2" fill="rgb(245,94,73)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::freeze_staged_call_inputs (80,127,403 Ir, 0.68%)</title>
+<rect class="frame" x="196.91" y="86" width="9.29" height="19" rx="2" fill="rgb(245,154,54)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::required_live_input (80,033,606 Ir, 0.68%)</title>
+<rect class="frame" x="196.91" y="66" width="9.28" height="19" rx="2" fill="rgb(228,96,51)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::finish_call (26,623,191 Ir, 0.23%)</title>
+<rect class="frame" x="207.89" y="126" width="3.09" height="19" rx="2" fill="rgb(245,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner&#x27;2 (63,032,274 Ir, 0.53%)</title>
+<rect class="frame" x="213.41" y="146" width="7.31" height="19" rx="2" fill="rgb(231,102,45)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression&#x27;2 (32,230,266 Ir, 0.27%)</title>
+<rect class="frame" x="213.41" y="126" width="3.74" height="19" rx="2" fill="rgb(229,120,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner (59,027,889 Ir, 0.50%)</title>
+<rect class="frame" x="220.72" y="146" width="6.84" height="19" rx="2" fill="rgb(222,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression (40,714,345 Ir, 0.35%)</title>
+<rect class="frame" x="220.72" y="126" width="4.72" height="19" rx="2" fill="rgb(240,150,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (34,643,210 Ir, 0.29%)</title>
+<rect class="frame" x="220.72" y="106" width="4.02" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (855,801,745 Ir, 7.25%)</title>
+<rect class="frame" x="237.33" y="206" width="99.23" height="19" rx="2" fill="rgb(227,139,64)"/>
+<text x="240.33" y="219">&lt;elaboration..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (842,789,660 Ir, 7.14%)</title>
+<rect class="frame" x="237.33" y="186" width="97.72" height="19" rx="2" fill="rgb(222,114,85)"/>
+<text x="240.33" y="199">&lt;elaboratio..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::call (365,985,245 Ir, 3.10%)</title>
+<rect class="frame" x="237.33" y="166" width="42.44" height="19" rx="2" fill="rgb(225,106,79)"/>
+<text x="240.33" y="179">&lt;el..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call (243,536,634 Ir, 2.06%)</title>
+<rect class="frame" x="237.33" y="146" width="28.24" height="19" rx="2" fill="rgb(237,91,78)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::generic_call_with_receiver (243,533,571 Ir, 2.06%)</title>
+<rect class="frame" x="237.33" y="126" width="28.24" height="19" rx="2" fill="rgb(245,94,73)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::freeze_staged_call_inputs (206,023,558 Ir, 1.75%)</title>
+<rect class="frame" x="237.33" y="106" width="23.89" height="19" rx="2" fill="rgb(245,154,54)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::required_live_input (205,782,389 Ir, 1.74%)</title>
+<rect class="frame" x="237.33" y="86" width="23.86" height="19" rx="2" fill="rgb(228,96,51)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_required_root_with_live_inputs::&lt;(), &lt;elaboration::program::Checker&gt;::prepare_required_expression_with_live_inputs::{closure#0}&gt; (165,191,758 Ir, 1.40%)</title>
+<rect class="frame" x="237.33" y="66" width="19.15" height="19" rx="2" fill="rgb(240,140,53)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::required::Invocation&gt;::execute (40,579,244 Ir, 0.34%)</title>
+<rect class="frame" x="256.48" y="66" width="4.71" height="19" rx="2" fill="rgb(241,139,81)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::finish_call (68,453,543 Ir, 0.58%)</title>
+<rect class="frame" x="265.57" y="146" width="7.94" height="19" rx="2" fill="rgb(245,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_input_consumer::&lt;elaboration::program::block_regions::ordinary_calls::CallInputs&gt; (55,985,002 Ir, 0.47%)</title>
+<rect class="frame" x="265.57" y="126" width="6.49" height="19" rx="2" fill="rgb(219,164,60)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::Region&lt;elaboration::program::block_regions::ordinary_calls::CallInputs&gt;&gt;::advance (40,393,559 Ir, 0.34%)</title>
+<rect class="frame" x="265.57" y="106" width="4.68" height="19" rx="2" fill="rgb(218,138,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::ordinary_calls::CallInputs as elaboration::program::block_regions::driver::root::Root&gt;::advance (39,812,281 Ir, 0.34%)</title>
+<rect class="frame" x="265.57" y="86" width="4.62" height="19" rx="2" fill="rgb(221,134,87)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::resolve_receiver (41,344,162 Ir, 0.35%)</title>
+<rect class="frame" x="273.51" y="146" width="4.79" height="19" rx="2" fill="rgb(215,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner&#x27;2 (162,068,564 Ir, 1.37%)</title>
+<rect class="frame" x="279.77" y="166" width="18.79" height="19" rx="2" fill="rgb(231,102,45)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression&#x27;2 (82,870,450 Ir, 0.70%)</title>
+<rect class="frame" x="279.77" y="146" width="9.61" height="19" rx="2" fill="rgb(229,120,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (44,463,126 Ir, 0.38%)</title>
+<rect class="frame" x="279.77" y="126" width="5.16" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::block_context_with_input&#x27;2 (28,036,907 Ir, 0.24%)</title>
+<rect class="frame" x="284.92" y="126" width="3.25" height="19" rx="2" fill="rgb(216,163,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_block_region&#x27;2 (28,029,515 Ir, 0.24%)</title>
+<rect class="frame" x="284.92" y="106" width="3.25" height="19" rx="2" fill="rgb(223,146,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region&#x27;2 (28,019,843 Ir, 0.24%)</title>
+<rect class="frame" x="284.92" y="86" width="3.25" height="19" rx="2" fill="rgb(249,149,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check&#x27;2 (25,614,997 Ir, 0.22%)</title>
+<rect class="frame" x="284.92" y="66" width="2.97" height="19" rx="2" fill="rgb(225,167,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::bindings_value_expression (24,919,257 Ir, 0.21%)</title>
+<rect class="frame" x="289.38" y="146" width="2.89" height="19" rx="2" fill="rgb(243,108,46)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner (151,772,490 Ir, 1.29%)</title>
+<rect class="frame" x="298.56" y="166" width="17.60" height="19" rx="2" fill="rgb(222,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression (104,684,712 Ir, 0.89%)</title>
+<rect class="frame" x="298.56" y="146" width="12.14" height="19" rx="2" fill="rgb(240,150,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (89,074,612 Ir, 0.75%)</title>
+<rect class="frame" x="298.56" y="126" width="10.33" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::block_context_with_input&#x27;2 (34,908,563 Ir, 0.30%)</title>
+<rect class="frame" x="316.16" y="166" width="4.05" height="19" rx="2" fill="rgb(216,163,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_block_region&#x27;2 (34,899,359 Ir, 0.30%)</title>
+<rect class="frame" x="316.16" y="146" width="4.05" height="19" rx="2" fill="rgb(223,146,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region&#x27;2 (34,887,316 Ir, 0.30%)</title>
+<rect class="frame" x="316.16" y="126" width="4.05" height="19" rx="2" fill="rgb(249,149,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check&#x27;2 (31,893,059 Ir, 0.27%)</title>
+<rect class="frame" x="316.16" y="106" width="3.70" height="19" rx="2" fill="rgb(225,167,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::check_expression&#x27;2 (31,863,597 Ir, 0.27%)</title>
+<rect class="frame" x="316.16" y="86" width="3.69" height="19" rx="2" fill="rgb(221,131,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (24,636,735 Ir, 0.21%)</title>
+<rect class="frame" x="316.16" y="66" width="2.86" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_ordinary_match_region (28,438,193 Ir, 0.24%)</title>
+<rect class="frame" x="320.20" y="166" width="3.30" height="19" rx="2" fill="rgb(224,123,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_ordinary_if_region (25,920,853 Ir, 0.22%)</title>
+<rect class="frame" x="323.50" y="166" width="3.01" height="19" rx="2" fill="rgb(222,121,86)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region&#x27;2 (25,891,772 Ir, 0.22%)</title>
+<rect class="frame" x="323.50" y="146" width="3.00" height="19" rx="2" fill="rgb(249,149,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check&#x27;2 (23,669,571 Ir, 0.20%)</title>
+<rect class="frame" x="323.50" y="126" width="2.74" height="19" rx="2" fill="rgb(225,167,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::check_expression&#x27;2 (23,647,705 Ir, 0.20%)</title>
+<rect class="frame" x="323.50" y="106" width="2.74" height="19" rx="2" fill="rgb(221,131,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::Region&gt;::advance (77,578,318 Ir, 0.66%)</title>
+<rect class="frame" x="339.02" y="246" width="9.00" height="19" rx="2" fill="rgb(236,134,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::BlockFrame&gt;::step (26,203,912 Ir, 0.22%)</title>
+<rect class="frame" x="339.02" y="226" width="3.04" height="19" rx="2" fill="rgb(222,152,88)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::complete (25,165,558 Ir, 0.21%)</title>
+<rect class="frame" x="339.02" y="206" width="2.92" height="19" rx="2" fill="rgb(237,178,89)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::tails::OrdinaryTail&gt;::complete (25,051,585 Ir, 0.21%)</title>
+<rect class="frame" x="339.02" y="186" width="2.90" height="19" rx="2" fill="rgb(222,139,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::require (24,705,319 Ir, 0.21%)</title>
+<rect class="frame" x="339.02" y="166" width="2.86" height="19" rx="2" fill="rgb(231,116,46)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_inner (137,128,619 Ir, 1.16%)</title>
+<rect class="frame" x="348.34" y="306" width="15.90" height="19" rx="2" fill="rgb(222,162,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::control_value_expression (94,584,137 Ir, 0.80%)</title>
+<rect class="frame" x="348.34" y="286" width="10.97" height="19" rx="2" fill="rgb(240,150,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (80,480,188 Ir, 0.68%)</title>
+<rect class="frame" x="348.34" y="266" width="9.33" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (79,256,522 Ir, 0.67%)</title>
+<rect class="frame" x="348.34" y="246" width="9.19" height="19" rx="2" fill="rgb(222,114,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::call (34,417,505 Ir, 0.29%)</title>
+<rect class="frame" x="348.34" y="226" width="3.99" height="19" rx="2" fill="rgb(225,106,79)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_ordinary_match_region (38,449,132 Ir, 0.33%)</title>
+<rect class="frame" x="364.24" y="306" width="4.46" height="19" rx="2" fill="rgb(224,123,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region&#x27;2 (31,217,504 Ir, 0.26%)</title>
+<rect class="frame" x="364.24" y="286" width="3.62" height="19" rx="2" fill="rgb(249,149,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check&#x27;2 (28,538,214 Ir, 0.24%)</title>
+<rect class="frame" x="364.24" y="266" width="3.31" height="19" rx="2" fill="rgb(225,167,72)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::check_expression&#x27;2 (28,511,851 Ir, 0.24%)</title>
+<rect class="frame" x="364.24" y="246" width="3.31" height="19" rx="2" fill="rgb(221,131,58)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region (59,066,822 Ir, 0.50%)</title>
+<rect class="frame" x="372.63" y="326" width="6.85" height="19" rx="2" fill="rgb(237,141,53)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check (57,443,376 Ir, 0.49%)</title>
+<rect class="frame" x="372.63" y="306" width="6.66" height="19" rx="2" fill="rgb(248,112,52)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::check_expression (57,429,676 Ir, 0.49%)</title>
+<rect class="frame" x="372.63" y="286" width="6.66" height="19" rx="2" fill="rgb(223,127,69)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_delivery (39,359,370 Ir, 0.33%)</title>
+<rect class="frame" x="372.63" y="266" width="4.56" height="19" rx="2" fill="rgb(216,122,69)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_delivery (32,170,647 Ir, 0.27%)</title>
+<rect class="frame" x="372.63" y="246" width="3.73" height="19" rx="2" fill="rgb(215,120,63)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::argument_attempt_with_defaults (24,776,525 Ir, 0.21%)</title>
+<rect class="frame" x="372.63" y="226" width="2.87" height="19" rx="2" fill="rgb(249,100,56)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::checking_attempt::&lt;&lt;elaboration::program::Checker&gt;::argument_attempt_with_input::{closure#0}&gt; (24,758,726 Ir, 0.21%)</title>
+<rect class="frame" x="372.63" y="206" width="2.87" height="19" rx="2" fill="rgb(216,120,75)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (24,338,580 Ir, 0.21%)</title>
+<rect class="frame" x="372.63" y="186" width="2.82" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (23,968,522 Ir, 0.20%)</title>
+<rect class="frame" x="372.63" y="166" width="2.78" height="19" rx="2" fill="rgb(222,114,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::bind_source_declaration (195,804,295 Ir, 1.66%)</title>
+<rect class="frame" x="381.58" y="386" width="22.70" height="19" rx="2" fill="rgb(230,141,81)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context (129,353,459 Ir, 1.10%)</title>
+<rect class="frame" x="381.58" y="366" width="15.00" height="19" rx="2" fill="rgb(224,143,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context_in_scope (129,295,174 Ir, 1.10%)</title>
+<rect class="frame" x="381.58" y="346" width="14.99" height="19" rx="2" fill="rgb(222,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (128,752,636 Ir, 1.09%)</title>
+<rect class="frame" x="381.58" y="326" width="14.93" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (97,890,278 Ir, 0.83%)</title>
+<rect class="frame" x="381.58" y="306" width="11.35" height="19" rx="2" fill="rgb(235,122,75)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (80,835,042 Ir, 0.69%)</title>
+<rect class="frame" x="381.58" y="286" width="9.37" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (58,423,887 Ir, 0.50%)</title>
+<rect class="frame" x="381.58" y="266" width="6.77" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (54,791,340 Ir, 0.46%)</title>
+<rect class="frame" x="381.58" y="246" width="6.35" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_assumptions (29,361,972 Ir, 0.25%)</title>
+<rect class="frame" x="392.93" y="306" width="3.40" height="19" rx="2" fill="rgb(239,158,83)"/>
+</g>
+<g>
+<title>&lt;hir::Package&gt;::owner_definition (28,792,176 Ir, 0.24%)</title>
+<rect class="frame" x="392.93" y="286" width="3.34" height="19" rx="2" fill="rgb(199,167,127)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_requirements (36,944,168 Ir, 0.31%)</title>
+<rect class="frame" x="396.58" y="366" width="4.28" height="19" rx="2" fill="rgb(236,125,69)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_assumptions (35,350,715 Ir, 0.30%)</title>
+<rect class="frame" x="396.58" y="346" width="4.10" height="19" rx="2" fill="rgb(239,158,83)"/>
+</g>
+<g>
+<title>&lt;hir::Package&gt;::owner_definition (34,664,702 Ir, 0.29%)</title>
+<rect class="frame" x="396.58" y="326" width="4.02" height="19" rx="2" fill="rgb(199,167,127)"/>
+</g>
+<g>
+<title>program_verification::flow::validate_machine_operations (890,598,843 Ir, 7.55%)</title>
+<rect class="frame" x="405.09" y="406" width="103.27" height="19" rx="2" fill="rgb(239,176,51)"/>
+<text x="408.09" y="419">program_veri..</text>
+</g>
+<g>
+<title>program_verification::flow::validate_machine_owners (814,094,046 Ir, 6.90%)</title>
+<rect class="frame" x="405.09" y="386" width="94.39" height="19" rx="2" fill="rgb(239,121,53)"/>
+<text x="408.09" y="399">program_ver..</text>
+</g>
+<g>
+<title>program_verification::flow::validate_machine_body::&lt;nir::program::function::Function&gt; (804,434,713 Ir, 6.82%)</title>
+<rect class="frame" x="405.09" y="366" width="93.27" height="19" rx="2" fill="rgb(235,138,96)"/>
+<text x="408.09" y="379">program_ver..</text>
+</g>
+<g>
+<title>program_verification::flow::analyze_impl (803,980,211 Ir, 6.81%)</title>
+<rect class="frame" x="405.09" y="346" width="93.22" height="19" rx="2" fill="rgb(245,128,50)"/>
+<text x="408.09" y="359">program_ver..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::eval (699,563,133 Ir, 5.93%)</title>
+<rect class="frame" x="405.09" y="326" width="81.11" height="19" rx="2" fill="rgb(230,175,67)"/>
+<text x="408.09" y="339">&lt;program_..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child (699,557,905 Ir, 5.93%)</title>
+<rect class="frame" x="405.09" y="306" width="81.11" height="19" rx="2" fill="rgb(234,134,42)"/>
+<text x="408.09" y="319">&lt;program_..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner (699,546,565 Ir, 5.93%)</title>
+<rect class="frame" x="405.09" y="286" width="81.11" height="19" rx="2" fill="rgb(248,164,65)"/>
+<text x="408.09" y="299">&lt;program_..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::scope_expression (607,321,358 Ir, 5.15%)</title>
+<rect class="frame" x="405.09" y="266" width="70.42" height="19" rx="2" fill="rgb(241,158,44)"/>
+<text x="408.09" y="279">&lt;progra..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (607,291,991 Ir, 5.15%)</title>
+<rect class="frame" x="405.09" y="246" width="70.42" height="19" rx="2" fill="rgb(245,128,69)"/>
+<text x="408.09" y="259">&lt;progra..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner&#x27;2 (607,169,264 Ir, 5.15%)</title>
+<rect class="frame" x="405.09" y="226" width="70.40" height="19" rx="2" fill="rgb(235,170,71)"/>
+<text x="408.09" y="239">&lt;progra..</text>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::scope_expression&#x27;2 (197,039,711 Ir, 1.67%)</title>
+<rect class="frame" x="405.09" y="206" width="22.85" height="19" rx="2" fill="rgb(232,150,73)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (165,978,876 Ir, 1.41%)</title>
+<rect class="frame" x="405.09" y="186" width="19.25" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::let_expression (31,055,556 Ir, 0.26%)</title>
+<rect class="frame" x="424.34" y="186" width="3.60" height="19" rx="2" fill="rgb(230,152,50)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (24,109,547 Ir, 0.20%)</title>
+<rect class="frame" x="424.34" y="166" width="2.80" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::control_expression&#x27;2 (124,375,468 Ir, 1.05%)</title>
+<rect class="frame" x="427.94" y="206" width="14.42" height="19" rx="2" fill="rgb(231,162,40)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::branch_expression (39,227,641 Ir, 0.33%)</title>
+<rect class="frame" x="427.94" y="186" width="4.55" height="19" rx="2" fill="rgb(247,151,56)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (24,928,608 Ir, 0.21%)</title>
+<rect class="frame" x="427.94" y="166" width="2.89" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::branch_expression&#x27;2 (34,436,061 Ir, 0.29%)</title>
+<rect class="frame" x="432.49" y="186" width="3.99" height="19" rx="2" fill="rgb(246,126,56)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::control_expression (101,196,473 Ir, 0.86%)</title>
+<rect class="frame" x="442.36" y="206" width="11.73" height="19" rx="2" fill="rgb(248,151,59)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::loop_expression (56,877,743 Ir, 0.48%)</title>
+<rect class="frame" x="442.36" y="186" width="6.59" height="19" rx="2" fill="rgb(241,163,55)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (52,752,943 Ir, 0.45%)</title>
+<rect class="frame" x="442.36" y="166" width="6.12" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::branch_expression (32,378,377 Ir, 0.27%)</title>
+<rect class="frame" x="448.95" y="186" width="3.75" height="19" rx="2" fill="rgb(247,151,56)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::general_expression (85,896,393 Ir, 0.73%)</title>
+<rect class="frame" x="454.09" y="206" width="9.96" height="19" rx="2" fill="rgb(241,166,66)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::transparent_expression (75,617,682 Ir, 0.64%)</title>
+<rect class="frame" x="454.09" y="186" width="8.77" height="19" rx="2" fill="rgb(247,123,51)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (75,612,499 Ir, 0.64%)</title>
+<rect class="frame" x="454.09" y="166" width="8.77" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::general_expression&#x27;2 (79,817,699 Ir, 0.68%)</title>
+<rect class="frame" x="464.05" y="206" width="9.25" height="19" rx="2" fill="rgb(232,148,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::transparent_expression&#x27;2 (49,482,986 Ir, 0.42%)</title>
+<rect class="frame" x="464.05" y="186" width="5.74" height="19" rx="2" fill="rgb(242,174,73)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (49,479,044 Ir, 0.42%)</title>
+<rect class="frame" x="464.05" y="166" width="5.74" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::logical_expression (85,623,909 Ir, 0.73%)</title>
+<rect class="frame" x="475.51" y="266" width="9.93" height="19" rx="2" fill="rgb(244,122,40)"/>
+</g>
+<g>
+<title>&lt;verification_core::Facts&gt;::assume (67,844,284 Ir, 0.58%)</title>
+<rect class="frame" x="475.51" y="246" width="7.87" height="19" rx="2" fill="rgb(213,169,97)"/>
+</g>
+<g>
+<title>&lt;verification_core::Facts&gt;::assume_inner_mode (29,187,742 Ir, 0.25%)</title>
+<rect class="frame" x="475.51" y="226" width="3.38" height="19" rx="2" fill="rgb(212,189,116)"/>
+</g>
+<g>
+<title>&lt;verification_core::Facts&gt;::propagate_retained_conditions (28,902,811 Ir, 0.24%)</title>
+<rect class="frame" x="478.89" y="226" width="3.35" height="19" rx="2" fill="rgb(186,143,105)"/>
+</g>
+<g>
+<title>&lt;verification_core::Facts&gt;::assume_inner_mode (27,433,743 Ir, 0.23%)</title>
+<rect class="frame" x="478.89" y="206" width="3.18" height="19" rx="2" fill="rgb(212,189,116)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::tail (100,910,255 Ir, 0.86%)</title>
+<rect class="frame" x="486.20" y="326" width="11.70" height="19" rx="2" fill="rgb(242,122,47)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::tail&#x27;2 (78,045,547 Ir, 0.66%)</title>
+<rect class="frame" x="486.20" y="306" width="9.05" height="19" rx="2" fill="rgb(245,128,56)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::check_exit (77,797,689 Ir, 0.66%)</title>
+<rect class="frame" x="486.20" y="286" width="9.02" height="19" rx="2" fill="rgb(247,177,47)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::check_conclusions (76,069,811 Ir, 0.64%)</title>
+<rect class="frame" x="486.20" y="266" width="8.82" height="19" rx="2" fill="rgb(231,147,52)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child (76,065,819 Ir, 0.64%)</title>
+<rect class="frame" x="486.20" y="246" width="8.82" height="19" rx="2" fill="rgb(234,134,42)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner (76,064,585 Ir, 0.64%)</title>
+<rect class="frame" x="486.20" y="226" width="8.82" height="19" rx="2" fill="rgb(248,164,65)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::scope_expression (66,036,557 Ir, 0.56%)</title>
+<rect class="frame" x="486.20" y="206" width="7.66" height="19" rx="2" fill="rgb(241,158,44)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (66,033,363 Ir, 0.56%)</title>
+<rect class="frame" x="486.20" y="186" width="7.66" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner&#x27;2 (66,020,018 Ir, 0.56%)</title>
+<rect class="frame" x="486.20" y="166" width="7.66" height="19" rx="2" fill="rgb(235,170,71)"/>
+</g>
+<g>
+<title>nir::phases::machine_arithmetic_obligations (76,424,802 Ir, 0.65%)</title>
+<rect class="frame" x="499.48" y="386" width="8.86" height="19" rx="2" fill="rgb(225,114,93)"/>
+</g>
+<g>
+<title>&lt;nir::phases::PhaseContext&gt;::check_package (66,984,029 Ir, 0.57%)</title>
+<rect class="frame" x="499.48" y="366" width="7.77" height="19" rx="2" fill="rgb(227,85,84)"/>
+</g>
+<g>
+<title>&lt;nir::phases::PhaseContext&gt;::inspect (66,896,101 Ir, 0.57%)</title>
+<rect class="frame" x="499.48" y="346" width="7.76" height="19" rx="2" fill="rgb(203,74,80)"/>
+</g>
+<g>
+<title>&lt;nir::phases::storage_cache::StorageScope&gt;::check (38,931,874 Ir, 0.33%)</title>
+<rect class="frame" x="499.48" y="326" width="4.51" height="19" rx="2" fill="rgb(238,123,93)"/>
+</g>
+<g>
+<title>nir::phases::validate_runtime_storage_with_domains (24,302,516 Ir, 0.21%)</title>
+<rect class="frame" x="499.48" y="306" width="2.82" height="19" rx="2" fill="rgb(226,138,104)"/>
+</g>
+<g>
+<title>&lt;nir::phases::PhaseContext&gt;::inspect_parts (25,805,567 Ir, 0.22%)</title>
+<rect class="frame" x="504.00" y="326" width="2.99" height="19" rx="2" fill="rgb(210,70,103)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::ensure_signature (714,474,567 Ir, 6.06%)</title>
+<rect class="frame" x="508.36" y="406" width="82.84" height="19" rx="2" fill="rgb(232,111,74)"/>
+<text x="511.36" y="419">&lt;elaborat..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::in_declaration_scope::&lt;(), &lt;elaboration::program::Checker&gt;::ensure_signature::{closure#1}&gt; (712,024,887 Ir, 6.04%)</title>
+<rect class="frame" x="508.36" y="386" width="82.56" height="19" rx="2" fill="rgb(218,164,66)"/>
+<text x="511.36" y="399">&lt;elaborat..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::form_signature::{closure#0} (613,304,858 Ir, 5.20%)</title>
+<rect class="frame" x="508.36" y="366" width="71.11" height="19" rx="2" fill="rgb(217,130,58)"/>
+<text x="511.36" y="379">&lt;elabor..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::signature_annotation (560,001,541 Ir, 4.75%)</title>
+<rect class="frame" x="508.36" y="346" width="64.93" height="19" rx="2" fill="rgb(244,140,65)"/>
+<text x="511.36" y="359">&lt;elabo..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_required_root_with_live_inputs::&lt;(), &lt;elaboration::program::Checker&gt;::prepare_required_expression_with_live_inputs::{closure#0}&gt; (452,208,998 Ir, 3.83%)</title>
+<rect class="frame" x="508.36" y="326" width="52.43" height="19" rx="2" fill="rgb(240,140,53)"/>
+<text x="511.36" y="339">&lt;elab..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_required_root_with_live_inputs::&lt;(), &lt;elaboration::program::Checker&gt;::prepare_required_expression_with_live_inputs::{closure#0}&gt;::{closure#1} (452,173,403 Ir, 3.83%)</title>
+<rect class="frame" x="508.36" y="306" width="52.43" height="19" rx="2" fill="rgb(246,149,65)"/>
+<text x="511.36" y="319">&lt;elab..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::required::prepared::RequiredWorld&gt;::capture (186,830,111 Ir, 1.58%)</title>
+<rect class="frame" x="508.36" y="286" width="21.66" height="19" rx="2" fill="rgb(218,90,61)"/>
+</g>
+<g>
+<title>&lt;nir::phases::inspection::Inspection&gt;::check_package_with_evidence (125,398,886 Ir, 1.06%)</title>
+<rect class="frame" x="508.36" y="266" width="14.54" height="19" rx="2" fill="rgb(231,101,101)"/>
+</g>
+<g>
+<title>&lt;nir::phases::inspection::Inspection&gt;::package_obligations (125,396,807 Ir, 1.06%)</title>
+<rect class="frame" x="508.36" y="246" width="14.54" height="19" rx="2" fill="rgb(215,96,91)"/>
+</g>
+<g>
+<title>&lt;nir::phases::inspection::Inspection&gt;::declarations (109,697,595 Ir, 0.93%)</title>
+<rect class="frame" x="508.36" y="226" width="12.72" height="19" rx="2" fill="rgb(217,118,103)"/>
+</g>
+<g>
+<title>&lt;nir::phases::declarations::Declarations&gt;::new (109,693,706 Ir, 0.93%)</title>
+<rect class="frame" x="508.36" y="206" width="12.72" height="19" rx="2" fill="rgb(209,89,71)"/>
+</g>
+<g>
+<title>&lt;nir::program::Package&gt;::declaration_parameter_domains_checked (97,972,560 Ir, 0.83%)</title>
+<rect class="frame" x="508.36" y="186" width="11.36" height="19" rx="2" fill="rgb(240,75,85)"/>
+</g>
+<g>
+<title>nir::type_computations::charge_expanded_term (27,943,374 Ir, 0.24%)</title>
+<rect class="frame" x="508.36" y="166" width="3.24" height="19" rx="2" fill="rgb(202,103,108)"/>
+</g>
+<g>
+<title>program_verification::flow::validate_machine_operations_checked (61,246,105 Ir, 0.52%)</title>
+<rect class="frame" x="522.90" y="266" width="7.10" height="19" rx="2" fill="rgb(243,162,57)"/>
+</g>
+<g>
+<title>program_verification::flow::validate_machine_owners (61,246,105 Ir, 0.52%)</title>
+<rect class="frame" x="522.90" y="246" width="7.10" height="19" rx="2" fill="rgb(239,121,53)"/>
+</g>
+<g>
+<title>program_verification::flow::validate_machine_body::&lt;nir::program::function::Function&gt; (60,519,411 Ir, 0.51%)</title>
+<rect class="frame" x="522.90" y="226" width="7.02" height="19" rx="2" fill="rgb(235,138,96)"/>
+</g>
+<g>
+<title>program_verification::flow::analyze_impl (60,485,217 Ir, 0.51%)</title>
+<rect class="frame" x="522.90" y="206" width="7.01" height="19" rx="2" fill="rgb(245,128,50)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::eval (52,629,688 Ir, 0.45%)</title>
+<rect class="frame" x="522.90" y="186" width="6.10" height="19" rx="2" fill="rgb(230,175,67)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child (52,629,294 Ir, 0.45%)</title>
+<rect class="frame" x="522.90" y="166" width="6.10" height="19" rx="2" fill="rgb(234,134,42)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner (52,628,440 Ir, 0.45%)</title>
+<rect class="frame" x="522.90" y="146" width="6.10" height="19" rx="2" fill="rgb(248,164,65)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::scope_expression (45,690,133 Ir, 0.39%)</title>
+<rect class="frame" x="522.90" y="126" width="5.30" height="19" rx="2" fill="rgb(241,158,44)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (45,687,923 Ir, 0.39%)</title>
+<rect class="frame" x="522.90" y="106" width="5.30" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner&#x27;2 (45,678,690 Ir, 0.39%)</title>
+<rect class="frame" x="522.90" y="86" width="5.30" height="19" rx="2" fill="rgb(235,170,71)"/>
+</g>
+<g>
+<title>program_verification::contracts::inherit (121,836,646 Ir, 1.03%)</title>
+<rect class="frame" x="530.02" y="286" width="14.13" height="19" rx="2" fill="rgb(246,147,55)"/>
+</g>
+<g>
+<title>program_verification::contracts::inherit_with_limits (121,836,646 Ir, 1.03%)</title>
+<rect class="frame" x="530.02" y="266" width="14.13" height="19" rx="2" fill="rgb(240,123,50)"/>
+</g>
+<g>
+<title>&lt;program_verification::declarations::Metadata&gt;::domains (116,401,932 Ir, 0.99%)</title>
+<rect class="frame" x="530.02" y="246" width="13.50" height="19" rx="2" fill="rgb(241,151,61)"/>
+</g>
+<g>
+<title>&lt;nir::program::Package&gt;::declaration_parameter_domains_checked (116,398,412 Ir, 0.99%)</title>
+<rect class="frame" x="530.02" y="226" width="13.50" height="19" rx="2" fill="rgb(240,75,85)"/>
+</g>
+<g>
+<title>nir::type_computations::charge_expanded_term (33,198,728 Ir, 0.28%)</title>
+<rect class="frame" x="530.02" y="206" width="3.85" height="19" rx="2" fill="rgb(202,103,108)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::function_parameter_metadata (67,598,547 Ir, 0.57%)</title>
+<rect class="frame" x="544.15" y="286" width="7.84" height="19" rx="2" fill="rgb(227,164,49)"/>
+</g>
+<g>
+<title>&lt;alloc::vec::Vec&lt;nir::function_parameters::Declaration&gt; as alloc::vec::spec_from_iter_nested::SpecFromIterNested&lt;nir::function_parameters::Declaration, core::iter::adapters::chain::Chain&lt;core::iter::adapters::filter_map::FilterMap&lt;alloc::collections::btree::set::IntoIter&lt;&amp;hir::hir_id::OwnerId&gt;, &lt;elaboration::program::Checker&gt;::function_parameter_metadata::{closure#0}&gt;, core::iter::adapters::cloned::Cloned&lt;core::iter::adapters::map::Map&lt;core::slice::iter::Iter&lt;(alloc::sync::Arc&lt;elaboration::program::generated_functions::InstanceKey&gt;, nir::function_parameters::Declaration)&gt;, &lt;elaboration::program::generated_functions::GeneratedFunctions&gt;::parameter_declarations::{closure#0}&gt;&gt;&gt;&gt;&gt;::from_iter (62,318,085 Ir, 0.53%)</title>
+<rect class="frame" x="544.15" y="266" width="7.23" height="19" rx="2" fill="rgb(246,113,80)"/>
+</g>
+<g>
+<title>&lt;&amp;mut &lt;elaboration::program::Checker&gt;::function_parameter_metadata::{closure#0} as core::ops::function::FnMut&lt;(&amp;hir::hir_id::OwnerId,)&gt;&gt;::call_mut (58,623,016 Ir, 0.50%)</title>
+<rect class="frame" x="544.15" y="246" width="6.80" height="19" rx="2" fill="rgb(246,146,65)"/>
+</g>
+<g>
+<title>&lt;alloc::vec::Vec&lt;nir::types::Term&gt; as alloc::vec::spec_from_iter_nested::SpecFromIterNested&lt;nir::types::Term, core::iter::adapters::map::Map&lt;core::slice::iter::Iter&lt;nir::types::DeclarationId&gt;, elaboration::program::elaborate_candidate::{closure#17}&gt;&gt;&gt;::from_iter (53,230,777 Ir, 0.45%)</title>
+<rect class="frame" x="544.15" y="226" width="6.17" height="19" rx="2" fill="rgb(217,121,52)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::trait_input_domain (46,800,157 Ir, 0.40%)</title>
+<rect class="frame" x="544.15" y="206" width="5.43" height="19" rx="2" fill="rgb(217,116,80)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;nir::types::DeclarationId&gt; (32,597,970 Ir, 0.28%)</title>
+<rect class="frame" x="544.15" y="186" width="3.78" height="19" rx="2" fill="rgb(219,107,88)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::required_source_closure (28,582,733 Ir, 0.24%)</title>
+<rect class="frame" x="551.98" y="286" width="3.31" height="19" rx="2" fill="rgb(234,136,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_source_function (28,313,821 Ir, 0.24%)</title>
+<rect class="frame" x="551.98" y="266" width="3.28" height="19" rx="2" fill="rgb(219,95,50)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::function_body (26,603,164 Ir, 0.23%)</title>
+<rect class="frame" x="551.98" y="246" width="3.08" height="19" rx="2" fill="rgb(220,120,46)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::computation_body_with_input (26,603,164 Ir, 0.23%)</title>
+<rect class="frame" x="551.98" y="226" width="3.08" height="19" rx="2" fill="rgb(235,167,55)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted (26,450,083 Ir, 0.22%)</title>
+<rect class="frame" x="551.98" y="206" width="3.07" height="19" rx="2" fill="rgb(243,164,66)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general (25,951,576 Ir, 0.22%)</title>
+<rect class="frame" x="551.98" y="186" width="3.01" height="19" rx="2" fill="rgb(231,137,47)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::block_context_with_input (24,184,103 Ir, 0.20%)</title>
+<rect class="frame" x="551.98" y="166" width="2.80" height="19" rx="2" fill="rgb(215,94,67)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_block_region (24,175,664 Ir, 0.20%)</title>
+<rect class="frame" x="551.98" y="146" width="2.80" height="19" rx="2" fill="rgb(247,102,51)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region (24,170,440 Ir, 0.20%)</title>
+<rect class="frame" x="551.98" y="126" width="2.80" height="19" rx="2" fill="rgb(237,141,53)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::completed_type (107,665,132 Ir, 0.91%)</title>
+<rect class="frame" x="560.79" y="326" width="12.48" height="19" rx="2" fill="rgb(235,102,57)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::form_type_identity (75,284,176 Ir, 0.64%)</title>
+<rect class="frame" x="560.79" y="306" width="8.73" height="19" rx="2" fill="rgb(222,146,65)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::Values&lt;hir::hir_id::OwnerId, alloc::vec::Vec&lt;nir::types::DeclarationId&gt;&gt; as core::iter::traits::iterator::Iterator&gt;::try_fold::&lt;(), core::iter::traits::iterator::Iterator::any::check&lt;&amp;alloc::vec::Vec&lt;nir::types::DeclarationId&gt;, &lt;elaboration::program::Checker&gt;::form_type_identity::{closure#10}&gt;::{closure#0}, core::ops::control_flow::ControlFlow&lt;()&gt;&gt; (29,926,618 Ir, 0.25%)</title>
+<rect class="frame" x="560.79" y="286" width="3.47" height="19" rx="2" fill="rgb(222,164,77)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::Values&lt;hir::hir_id::OwnerId, alloc::vec::Vec&lt;nir::types::DeclarationId&gt;&gt; as core::iter::traits::iterator::Iterator&gt;::next (29,926,618 Ir, 0.25%)</title>
+<rect class="frame" x="560.79" y="266" width="3.47" height="19" rx="2" fill="rgb(216,125,102)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::self_type (34,160,730 Ir, 0.29%)</title>
+<rect class="frame" x="573.29" y="346" width="3.96" height="19" rx="2" fill="rgb(238,107,46)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::completed_type (31,099,585 Ir, 0.26%)</title>
+<rect class="frame" x="573.29" y="326" width="3.61" height="19" rx="2" fill="rgb(235,102,57)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (91,446,456 Ir, 0.78%)</title>
+<rect class="frame" x="579.47" y="366" width="10.60" height="19" rx="2" fill="rgb(235,122,75)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (75,513,914 Ir, 0.64%)</title>
+<rect class="frame" x="579.47" y="346" width="8.76" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (54,578,018 Ir, 0.46%)</title>
+<rect class="frame" x="579.47" y="326" width="6.33" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (51,184,591 Ir, 0.43%)</title>
+<rect class="frame" x="579.47" y="306" width="5.93" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context (663,930,126 Ir, 5.63%)</title>
+<rect class="frame" x="591.20" y="406" width="76.98" height="19" rx="2" fill="rgb(224,143,48)"/>
+<text x="594.20" y="419">&lt;elabora..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context_in_scope (663,630,971 Ir, 5.62%)</title>
+<rect class="frame" x="591.20" y="386" width="76.95" height="19" rx="2" fill="rgb(222,147,82)"/>
+<text x="594.20" y="399">&lt;elabora..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (660,846,297 Ir, 5.60%)</title>
+<rect class="frame" x="591.20" y="366" width="76.63" height="19" rx="2" fill="rgb(245,160,60)"/>
+<text x="594.20" y="379">&lt;elabora..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (502,439,640 Ir, 4.26%)</title>
+<rect class="frame" x="591.20" y="346" width="58.26" height="19" rx="2" fill="rgb(235,122,75)"/>
+<text x="594.20" y="359">&lt;elab..</text>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (238,860,549 Ir, 2.02%)</title>
+<rect class="frame" x="591.20" y="326" width="27.70" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (67,934,865 Ir, 0.58%)</title>
+<rect class="frame" x="591.20" y="306" width="7.88" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (63,710,967 Ir, 0.54%)</title>
+<rect class="frame" x="591.20" y="286" width="7.39" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>&lt;alloc::sync::Arc&lt;alloc::collections::btree::set::BTreeSet&lt;nir::types::DeclarationId&gt;&gt;&gt;::make_mut (26,059,525 Ir, 0.22%)</title>
+<rect class="frame" x="599.08" y="306" width="3.02" height="19" rx="2" fill="rgb(230,86,99)"/>
+</g>
+<g>
+<title>&lt;hir::Package&gt;::owner_definition (27,835,164 Ir, 0.24%)</title>
+<rect class="frame" x="618.89" y="326" width="3.23" height="19" rx="2" fill="rgb(199,167,127)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_assumptions (150,705,657 Ir, 1.28%)</title>
+<rect class="frame" x="649.46" y="346" width="17.47" height="19" rx="2" fill="rgb(239,158,83)"/>
+</g>
+<g>
+<title>&lt;hir::Package&gt;::owner_definition (140,362,668 Ir, 1.19%)</title>
+<rect class="frame" x="649.46" y="326" width="16.28" height="19" rx="2" fill="rgb(199,167,127)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_open_definition (442,143,748 Ir, 3.75%)</title>
+<rect class="frame" x="668.18" y="406" width="51.27" height="19" rx="2" fill="rgb(219,114,85)"/>
+<text x="671.18" y="419">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_open_definition::{closure#1} (441,325,574 Ir, 3.74%)</title>
+<rect class="frame" x="668.18" y="386" width="51.17" height="19" rx="2" fill="rgb(224,153,54)"/>
+<text x="671.18" y="399">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::with_function_template_body::&lt;(), &lt;elaboration::program::Checker&gt;::check_open_definition::{closure#1}::{closure#6}&gt; (439,619,118 Ir, 3.73%)</title>
+<rect class="frame" x="668.18" y="366" width="50.97" height="19" rx="2" fill="rgb(217,93,67)"/>
+<text x="671.18" y="379">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_open_definition::{closure#1}::{closure#6} (439,618,698 Ir, 3.73%)</title>
+<rect class="frame" x="668.18" y="346" width="50.97" height="19" rx="2" fill="rgb(241,106,57)"/>
+<text x="671.18" y="359">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression (439,610,623 Ir, 3.73%)</title>
+<rect class="frame" x="668.18" y="326" width="50.97" height="19" rx="2" fill="rgb(233,108,63)"/>
+<text x="671.18" y="339">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression_general (439,610,231 Ir, 3.73%)</title>
+<rect class="frame" x="668.18" y="306" width="50.97" height="19" rx="2" fill="rgb(228,134,47)"/>
+<text x="671.18" y="319">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_block (439,609,930 Ir, 3.73%)</title>
+<rect class="frame" x="668.18" y="286" width="50.97" height="19" rx="2" fill="rgb(233,104,62)"/>
+<text x="671.18" y="299">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression&#x27;2 (439,566,800 Ir, 3.73%)</title>
+<rect class="frame" x="668.18" y="266" width="50.97" height="19" rx="2" fill="rgb(248,136,59)"/>
+<text x="671.18" y="279">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression_general&#x27;2 (422,437,164 Ir, 3.58%)</title>
+<rect class="frame" x="668.18" y="246" width="48.98" height="19" rx="2" fill="rgb(221,133,70)"/>
+<text x="671.18" y="259">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression&#x27;2 (151,629,282 Ir, 1.29%)</title>
+<rect class="frame" x="668.18" y="226" width="17.58" height="19" rx="2" fill="rgb(248,136,59)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_call (84,797,830 Ir, 0.72%)</title>
+<rect class="frame" x="685.76" y="226" width="9.83" height="19" rx="2" fill="rgb(236,164,66)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_known_region (51,463,722 Ir, 0.44%)</title>
+<rect class="frame" x="685.76" y="206" width="5.97" height="19" rx="2" fill="rgb(229,133,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_open_fragment (48,034,346 Ir, 0.41%)</title>
+<rect class="frame" x="685.76" y="186" width="5.57" height="19" rx="2" fill="rgb(243,102,51)"/>
+</g>
+<g>
+<title>nir::phases::inspect_definition_region_with_declarations (34,970,967 Ir, 0.30%)</title>
+<rect class="frame" x="685.76" y="166" width="4.05" height="19" rx="2" fill="rgb(209,80,75)"/>
+</g>
+<g>
+<title>nir::phases::inspect_definition_region_obligations (34,606,353 Ir, 0.29%)</title>
+<rect class="frame" x="685.76" y="146" width="4.01" height="19" rx="2" fill="rgb(227,105,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_binding (48,551,885 Ir, 0.41%)</title>
+<rect class="frame" x="695.60" y="226" width="5.63" height="19" rx="2" fill="rgb(245,134,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression&#x27;2 (44,344,271 Ir, 0.38%)</title>
+<rect class="frame" x="695.60" y="206" width="5.14" height="19" rx="2" fill="rgb(248,136,59)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_known_region (39,256,658 Ir, 0.33%)</title>
+<rect class="frame" x="701.23" y="226" width="4.55" height="19" rx="2" fill="rgb(229,133,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_open_fragment (36,640,721 Ir, 0.31%)</title>
+<rect class="frame" x="701.23" y="206" width="4.25" height="19" rx="2" fill="rgb(243,102,51)"/>
+</g>
+<g>
+<title>nir::phases::inspect_definition_region_with_declarations (26,675,942 Ir, 0.23%)</title>
+<rect class="frame" x="701.23" y="186" width="3.09" height="19" rx="2" fill="rgb(209,80,75)"/>
+</g>
+<g>
+<title>nir::phases::inspect_definition_region_obligations (26,397,813 Ir, 0.22%)</title>
+<rect class="frame" x="701.23" y="166" width="3.06" height="19" rx="2" fill="rgb(227,105,76)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_tuple_iteration (27,191,688 Ir, 0.23%)</title>
+<rect class="frame" x="705.78" y="226" width="3.15" height="19" rx="2" fill="rgb(227,167,49)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_block&#x27;2 (27,179,495 Ir, 0.23%)</title>
+<rect class="frame" x="705.78" y="206" width="3.15" height="19" rx="2" fill="rgb(239,131,53)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::describe_open_expression&#x27;2 (27,176,220 Ir, 0.23%)</title>
+<rect class="frame" x="705.78" y="186" width="3.15" height="19" rx="2" fill="rgb(248,136,59)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_interfaces (436,248,348 Ir, 3.70%)</title>
+<rect class="frame" x="719.45" y="406" width="50.58" height="19" rx="2" fill="rgb(249,164,72)"/>
+<text x="722.45" y="419">&lt;ela..</text>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context (164,778,641 Ir, 1.40%)</title>
+<rect class="frame" x="719.45" y="386" width="19.11" height="19" rx="2" fill="rgb(224,143,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context_in_scope (164,704,394 Ir, 1.40%)</title>
+<rect class="frame" x="719.45" y="366" width="19.10" height="19" rx="2" fill="rgb(222,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (164,013,274 Ir, 1.39%)</title>
+<rect class="frame" x="719.45" y="346" width="19.02" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (124,698,845 Ir, 1.06%)</title>
+<rect class="frame" x="719.45" y="326" width="14.46" height="19" rx="2" fill="rgb(235,122,75)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (102,972,803 Ir, 0.87%)</title>
+<rect class="frame" x="719.45" y="306" width="11.94" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (67,934,865 Ir, 0.58%)</title>
+<rect class="frame" x="719.45" y="286" width="7.88" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (63,710,967 Ir, 0.54%)</title>
+<rect class="frame" x="719.45" y="266" width="7.39" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>&lt;alloc::sync::Arc&lt;alloc::collections::btree::set::BTreeSet&lt;nir::types::DeclarationId&gt;&gt;&gt;::make_mut (26,059,525 Ir, 0.22%)</title>
+<rect class="frame" x="727.33" y="286" width="3.02" height="19" rx="2" fill="rgb(230,86,99)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_assumptions (37,403,142 Ir, 0.32%)</title>
+<rect class="frame" x="733.91" y="326" width="4.34" height="19" rx="2" fill="rgb(239,158,83)"/>
+</g>
+<g>
+<title>&lt;hir::Package&gt;::owner_definition (36,677,300 Ir, 0.31%)</title>
+<rect class="frame" x="733.91" y="306" width="4.25" height="19" rx="2" fill="rgb(199,167,127)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::method_contract (105,631,832 Ir, 0.90%)</title>
+<rect class="frame" x="738.55" y="386" width="12.25" height="19" rx="2" fill="rgb(230,156,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context (97,631,062 Ir, 0.83%)</title>
+<rect class="frame" x="738.55" y="366" width="11.32" height="19" rx="2" fill="rgb(224,143,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context_in_scope (97,587,071 Ir, 0.83%)</title>
+<rect class="frame" x="738.55" y="346" width="11.32" height="19" rx="2" fill="rgb(222,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (97,177,584 Ir, 0.82%)</title>
+<rect class="frame" x="738.55" y="326" width="11.27" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (73,883,852 Ir, 0.63%)</title>
+<rect class="frame" x="738.55" y="306" width="8.57" height="19" rx="2" fill="rgb(235,122,75)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (61,011,209 Ir, 0.52%)</title>
+<rect class="frame" x="738.55" y="286" width="7.07" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (44,096,123 Ir, 0.37%)</title>
+<rect class="frame" x="738.55" y="266" width="5.11" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (41,354,415 Ir, 0.35%)</title>
+<rect class="frame" x="738.55" y="246" width="4.80" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::ensure_contract (238,309,646 Ir, 2.02%)</title>
+<rect class="frame" x="770.03" y="406" width="27.63" height="19" rx="2" fill="rgb(225,107,51)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (157,447,350 Ir, 1.33%)</title>
+<rect class="frame" x="770.03" y="386" width="18.26" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (119,706,791 Ir, 1.01%)</title>
+<rect class="frame" x="770.03" y="366" width="13.88" height="19" rx="2" fill="rgb(235,122,75)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (98,850,505 Ir, 0.84%)</title>
+<rect class="frame" x="770.03" y="346" width="11.46" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (67,934,865 Ir, 0.58%)</title>
+<rect class="frame" x="770.03" y="326" width="7.88" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (63,710,967 Ir, 0.54%)</title>
+<rect class="frame" x="770.03" y="306" width="7.39" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>&lt;alloc::sync::Arc&lt;alloc::collections::btree::set::BTreeSet&lt;nir::types::DeclarationId&gt;&gt;&gt;::make_mut (26,059,525 Ir, 0.22%)</title>
+<rect class="frame" x="777.91" y="326" width="3.02" height="19" rx="2" fill="rgb(230,86,99)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_assumptions (35,905,786 Ir, 0.30%)</title>
+<rect class="frame" x="783.91" y="366" width="4.16" height="19" rx="2" fill="rgb(239,158,83)"/>
+</g>
+<g>
+<title>&lt;hir::Package&gt;::owner_definition (35,209,001 Ir, 0.30%)</title>
+<rect class="frame" x="783.91" y="346" width="4.08" height="19" rx="2" fill="rgb(199,167,127)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::positive_type_requirements (57,594,984 Ir, 0.49%)</title>
+<rect class="frame" x="788.29" y="386" width="6.68" height="19" rx="2" fill="rgb(229,175,50)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::type_predicate (39,595,071 Ir, 0.34%)</title>
+<rect class="frame" x="788.29" y="366" width="4.59" height="19" rx="2" fill="rgb(218,164,89)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::completed_type (39,377,009 Ir, 0.33%)</title>
+<rect class="frame" x="788.29" y="346" width="4.57" height="19" rx="2" fill="rgb(235,102,57)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::form_type_identity (27,534,129 Ir, 0.23%)</title>
+<rect class="frame" x="788.29" y="326" width="3.19" height="19" rx="2" fill="rgb(222,146,65)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::constant_value (152,177,569 Ir, 1.29%)</title>
+<rect class="frame" x="797.66" y="406" width="17.65" height="19" rx="2" fill="rgb(233,140,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::required_typed_expression (112,079,447 Ir, 0.95%)</title>
+<rect class="frame" x="797.66" y="386" width="13.00" height="19" rx="2" fill="rgb(233,116,57)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_required_root_with_live_inputs::&lt;(), &lt;elaboration::program::Checker&gt;::prepare_required_expression_with_live_inputs::{closure#0}&gt; (94,762,978 Ir, 0.80%)</title>
+<rect class="frame" x="797.66" y="366" width="10.99" height="19" rx="2" fill="rgb(240,140,53)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_required_root_with_live_inputs::&lt;(), &lt;elaboration::program::Checker&gt;::prepare_required_expression_with_live_inputs::{closure#0}&gt;::{closure#1} (94,755,519 Ir, 0.80%)</title>
+<rect class="frame" x="797.66" y="346" width="10.99" height="19" rx="2" fill="rgb(246,149,65)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::required::prepared::RequiredWorld&gt;::capture (39,151,316 Ir, 0.33%)</title>
+<rect class="frame" x="797.66" y="326" width="4.54" height="19" rx="2" fill="rgb(218,90,61)"/>
+</g>
+<g>
+<title>&lt;nir::phases::inspection::Inspection&gt;::check_package_with_evidence (26,278,052 Ir, 0.22%)</title>
+<rect class="frame" x="797.66" y="306" width="3.05" height="19" rx="2" fill="rgb(231,101,101)"/>
+</g>
+<g>
+<title>&lt;nir::phases::inspection::Inspection&gt;::package_obligations (26,277,616 Ir, 0.22%)</title>
+<rect class="frame" x="797.66" y="286" width="3.05" height="19" rx="2" fill="rgb(215,96,91)"/>
+</g>
+<g>
+<title>program_verification::contracts::inherit (25,531,565 Ir, 0.22%)</title>
+<rect class="frame" x="802.20" y="326" width="2.96" height="19" rx="2" fill="rgb(246,147,55)"/>
+</g>
+<g>
+<title>program_verification::contracts::inherit_with_limits (25,531,565 Ir, 0.22%)</title>
+<rect class="frame" x="802.20" y="306" width="2.96" height="19" rx="2" fill="rgb(240,123,50)"/>
+</g>
+<g>
+<title>&lt;program_verification::declarations::Metadata&gt;::domains (24,392,689 Ir, 0.21%)</title>
+<rect class="frame" x="802.20" y="286" width="2.83" height="19" rx="2" fill="rgb(241,151,61)"/>
+</g>
+<g>
+<title>&lt;nir::program::Package&gt;::declaration_parameter_domains_checked (24,391,951 Ir, 0.21%)</title>
+<rect class="frame" x="802.20" y="266" width="2.83" height="19" rx="2" fill="rgb(240,75,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::resolve_compiler_operation (36,106,019 Ir, 0.31%)</title>
+<rect class="frame" x="810.66" y="386" width="4.19" height="19" rx="2" fill="rgb(247,116,86)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::with_lexical_scope::&lt;nir::types::Term, &lt;elaboration::program::Checker&gt;::in_formal_declaration&lt;nir::types::Term, &lt;elaboration::program::Checker&gt;::binding_annotation::{closure#0}&gt;::{closure#0}&gt; (35,377,949 Ir, 0.30%)</title>
+<rect class="frame" x="810.66" y="366" width="4.10" height="19" rx="2" fill="rgb(227,133,47)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context (26,093,153 Ir, 0.22%)</title>
+<rect class="frame" x="810.66" y="346" width="3.03" height="19" rx="2" fill="rgb(224,143,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context_in_scope (26,081,395 Ir, 0.22%)</title>
+<rect class="frame" x="810.66" y="326" width="3.02" height="19" rx="2" fill="rgb(222,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (25,971,954 Ir, 0.22%)</title>
+<rect class="frame" x="810.66" y="306" width="3.01" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>materialization::dispatch_instances (123,788,974 Ir, 1.05%)</title>
+<rect class="frame" x="815.31" y="406" width="14.35" height="19" rx="2" fill="rgb(195,145,97)"/>
+</g>
+<g>
+<title>materialization::build (123,788,716 Ir, 1.05%)</title>
+<rect class="frame" x="815.31" y="386" width="14.35" height="19" rx="2" fill="rgb(230,151,112)"/>
+</g>
+<g>
+<title>&lt;materialization::Builder&gt;::interface (44,773,951 Ir, 0.38%)</title>
+<rect class="frame" x="815.31" y="366" width="5.19" height="19" rx="2" fill="rgb(212,146,126)"/>
+</g>
+<g>
+<title>&lt;type_resolution::dispatch::DeclarationWorld&gt;::select_interface (38,944,263 Ir, 0.33%)</title>
+<rect class="frame" x="815.31" y="346" width="4.52" height="19" rx="2" fill="rgb(220,202,117)"/>
+</g>
+<g>
+<title>&lt;type_resolution::capabilities::World&gt;::resolve_instance_metered (38,028,762 Ir, 0.32%)</title>
+<rect class="frame" x="815.31" y="326" width="4.41" height="19" rx="2" fill="rgb(187,180,85)"/>
+</g>
+<g>
+<title>&lt;type_resolution::capabilities::Solver&gt;::resolve (37,949,968 Ir, 0.32%)</title>
+<rect class="frame" x="815.31" y="306" width="4.40" height="19" rx="2" fill="rgb(233,136,120)"/>
+</g>
+<g>
+<title>&lt;type_resolution::implementation::Index&gt;::resolve_assessed_with_search_budget::&lt;&lt;type_resolution::capabilities::Solver&gt;::resolve::{closure#2}&gt; (36,352,502 Ir, 0.31%)</title>
+<rect class="frame" x="815.31" y="286" width="4.22" height="19" rx="2" fill="rgb(243,202,56)"/>
+</g>
+<g>
+<title>&lt;type_resolution::dispatch::catalog::DeclarationSource&gt;::world (35,149,695 Ir, 0.30%)</title>
+<rect class="frame" x="820.50" y="366" width="4.08" height="19" rx="2" fill="rgb(222,174,116)"/>
+</g>
+<g>
+<title>&lt;type_resolution::dispatch::DeclarationWorld&gt;::from_source_metered (35,149,695 Ir, 0.30%)</title>
+<rect class="frame" x="820.50" y="346" width="4.08" height="19" rx="2" fill="rgb(201,141,114)"/>
+</g>
+<g>
+<title>&lt;type_resolution::dispatch::catalog::DeclarationSource&gt;::metadata (33,205,965 Ir, 0.28%)</title>
+<rect class="frame" x="820.50" y="326" width="3.85" height="19" rx="2" fill="rgb(233,143,120)"/>
+</g>
+<g>
+<title>&lt;type_resolution::dispatch::catalog::DeclarationMetadata&gt;::build (33,205,897 Ir, 0.28%)</title>
+<rect class="frame" x="820.50" y="306" width="3.85" height="19" rx="2" fill="rgb(190,184,129)"/>
+</g>
+<g>
+<title>&lt;type_resolution::implementation::Index&gt;::from_package_metered (31,974,554 Ir, 0.27%)</title>
+<rect class="frame" x="820.50" y="286" width="3.71" height="19" rx="2" fill="rgb(214,159,107)"/>
+</g>
+<g>
+<title>&lt;materialization::Builder&gt;::function (25,869,531 Ir, 0.22%)</title>
+<rect class="frame" x="824.58" y="366" width="3.00" height="19" rx="2" fill="rgb(199,165,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_type_defaults (98,162,626 Ir, 0.83%)</title>
+<rect class="frame" x="829.66" y="406" width="11.38" height="19" rx="2" fill="rgb(240,154,54)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted (95,178,227 Ir, 0.81%)</title>
+<rect class="frame" x="829.66" y="386" width="11.04" height="19" rx="2" fill="rgb(243,164,66)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general (93,384,396 Ir, 0.79%)</title>
+<rect class="frame" x="829.66" y="366" width="10.83" height="19" rx="2" fill="rgb(231,137,47)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::block_context_with_input (87,024,306 Ir, 0.74%)</title>
+<rect class="frame" x="829.66" y="346" width="10.09" height="19" rx="2" fill="rgb(215,94,67)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_block_region (86,993,939 Ir, 0.74%)</title>
+<rect class="frame" x="829.66" y="326" width="10.09" height="19" rx="2" fill="rgb(247,102,51)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::drive_check_region (86,975,143 Ir, 0.74%)</title>
+<rect class="frame" x="829.66" y="306" width="10.08" height="19" rx="2" fill="rgb(237,141,53)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::driver::region::PendingChild&lt;elaboration::program::block_regions::driver::root::ExpressionResult&gt;&gt;::check (84,584,640 Ir, 0.72%)</title>
+<rect class="frame" x="829.66" y="286" width="9.81" height="19" rx="2" fill="rgb(248,112,52)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::block_regions::destinations::Destination&gt;::check_expression (84,564,467 Ir, 0.72%)</title>
+<rect class="frame" x="829.66" y="266" width="9.81" height="19" rx="2" fill="rgb(223,127,69)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::check_delivery (57,956,171 Ir, 0.49%)</title>
+<rect class="frame" x="829.66" y="246" width="6.72" height="19" rx="2" fill="rgb(216,122,69)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::prepare_delivery (47,370,869 Ir, 0.40%)</title>
+<rect class="frame" x="829.66" y="226" width="5.49" height="19" rx="2" fill="rgb(215,120,63)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::argument_attempt_with_defaults (36,483,119 Ir, 0.31%)</title>
+<rect class="frame" x="829.66" y="206" width="4.23" height="19" rx="2" fill="rgb(249,100,56)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::checking_attempt::&lt;&lt;elaboration::program::Checker&gt;::argument_attempt_with_input::{closure#0}&gt; (36,456,911 Ir, 0.31%)</title>
+<rect class="frame" x="829.66" y="186" width="4.23" height="19" rx="2" fill="rgb(216,120,75)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (35,838,252 Ir, 0.30%)</title>
+<rect class="frame" x="829.66" y="166" width="4.16" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (35,293,347 Ir, 0.30%)</title>
+<rect class="frame" x="829.66" y="146" width="4.09" height="19" rx="2" fill="rgb(222,114,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_unadapted&#x27;2 (25,983,850 Ir, 0.22%)</title>
+<rect class="frame" x="836.38" y="246" width="3.01" height="19" rx="2" fill="rgb(227,139,64)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::expr_context_general&#x27;2 (25,588,777 Ir, 0.22%)</title>
+<rect class="frame" x="836.38" y="226" width="2.97" height="19" rx="2" fill="rgb(222,114,85)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (96,873,629 Ir, 0.82%)</title>
+<rect class="frame" x="841.04" y="406" width="11.23" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::nominal_context (73,652,756 Ir, 0.62%)</title>
+<rect class="frame" x="841.04" y="386" width="8.54" height="19" rx="2" fill="rgb(235,122,75)"/>
+</g>
+<g>
+<title>&lt;ptc::Context&gt;::admit_nominal_constructor (60,820,377 Ir, 0.52%)</title>
+<rect class="frame" x="841.04" y="366" width="7.05" height="19" rx="2" fill="rgb(232,151,128)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry (43,958,199 Ir, 0.37%)</title>
+<rect class="frame" x="841.04" y="346" width="5.10" height="19" rx="2" fill="rgb(207,107,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::types::DeclarationId, alloc::collections::btree::set_val::SetValZST&gt;&gt;::insert_entry::{closure#0}&gt; (41,225,067 Ir, 0.35%)</title>
+<rect class="frame" x="841.04" y="326" width="4.78" height="19" rx="2" fill="rgb(235,115,119)"/>
+</g>
+<g>
+<title>elaboration::program::purity::validate_runtime_promises (46,893,457 Ir, 0.40%)</title>
+<rect class="frame" x="852.28" y="406" width="5.44" height="19" rx="2" fill="rgb(223,94,67)"/>
+</g>
+<g>
+<title>program_verification::purity::validate_runtime_promises (46,893,436 Ir, 0.40%)</title>
+<rect class="frame" x="852.28" y="386" width="5.44" height="19" rx="2" fill="rgb(247,156,68)"/>
+</g>
+<g>
+<title>&lt;program_verification::purity::Analysis&gt;::function_with_inputs (31,015,548 Ir, 0.26%)</title>
+<rect class="frame" x="852.28" y="366" width="3.60" height="19" rx="2" fill="rgb(248,144,50)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::compiler_operation_binding (42,276,497 Ir, 0.36%)</title>
+<rect class="frame" x="857.71" y="406" width="4.90" height="19" rx="2" fill="rgb(239,145,59)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::resolve_compiler_operation (42,168,315 Ir, 0.36%)</title>
+<rect class="frame" x="857.71" y="386" width="4.89" height="19" rx="2" fill="rgb(247,116,86)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::with_lexical_scope::&lt;nir::types::Term, &lt;elaboration::program::Checker&gt;::in_formal_declaration&lt;nir::types::Term, &lt;elaboration::program::Checker&gt;::binding_annotation::{closure#0}&gt;::{closure#0}&gt; (41,318,000 Ir, 0.35%)</title>
+<rect class="frame" x="857.71" y="366" width="4.79" height="19" rx="2" fill="rgb(227,133,47)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context (30,474,262 Ir, 0.26%)</title>
+<rect class="frame" x="857.71" y="346" width="3.53" height="19" rx="2" fill="rgb(224,143,48)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::definition_context_in_scope (30,460,530 Ir, 0.26%)</title>
+<rect class="frame" x="857.71" y="326" width="3.53" height="19" rx="2" fill="rgb(222,147,82)"/>
+</g>
+<g>
+<title>&lt;elaboration::program::Checker&gt;::binder_context (30,332,714 Ir, 0.26%)</title>
+<rect class="frame" x="857.71" y="306" width="3.52" height="19" rx="2" fill="rgb(245,160,60)"/>
+</g>
+<g>
+<title>resolve::module_builder::build_package_set_with_preludes (3,295,811,604 Ir, 27.93%)</title>
+<rect class="frame" x="877.10" y="466" width="382.15" height="19" rx="2" fill="rgb(249,202,62)"/>
+<text x="880.10" y="479">resolve::module_builder::build_package_set_with_preludes</text>
+</g>
+<g>
+<title>&lt;resolve::module_builder::ModuleBuilder&gt;::finish (3,111,101,025 Ir, 26.37%)</title>
+<rect class="frame" x="877.10" y="446" width="360.73" height="19" rx="2" fill="rgb(237,213,62)"/>
+<text x="880.10" y="459">&lt;resolve::module_builder::ModuleBuilder&gt;::finish</text>
+</g>
+<g>
+<title>&lt;resolve::module_builder::ModuleBuilder&gt;::rebuild_globs (3,086,438,364 Ir, 26.16%)</title>
+<rect class="frame" x="877.10" y="426" width="357.87" height="19" rx="2" fill="rgb(238,198,65)"/>
+<text x="880.10" y="439">&lt;resolve::module_builder::ModuleBuilder&gt;::rebuild_g..</text>
+</g>
+<g>
+<title>&lt;resolve::item_scope::ItemScope&gt;::selected_candidates (1,122,687,109 Ir, 9.52%)</title>
+<rect class="frame" x="877.10" y="406" width="130.18" height="19" rx="2" fill="rgb(228,173,81)"/>
+<text x="880.10" y="419">&lt;resolve::item_s..</text>
+</g>
+<g>
+<title>&lt;hashbrown::map::HashMap&lt;symbol::Symbol, alloc::vec::Vec&lt;resolve::binding::Binding&gt;, std::hash::random::RandomState&gt;&gt;::insert (780,484,213 Ir, 6.62%)</title>
+<rect class="frame" x="877.10" y="386" width="90.50" height="19" rx="2" fill="rgb(238,168,53)"/>
+<text x="880.10" y="399">&lt;hashbrown..</text>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;(symbol::Symbol, alloc::vec::Vec&lt;resolve::binding::Binding&gt;)&gt;&gt;::reserve_rehash::&lt;hashbrown::map::make_hasher&lt;symbol::Symbol, alloc::vec::Vec&lt;resolve::binding::Binding&gt;, std::hash::random::RandomState&gt;::{closure#0}&gt; (429,321,245 Ir, 3.64%)</title>
+<rect class="frame" x="877.10" y="366" width="49.78" height="19" rx="2" fill="rgb(238,218,82)"/>
+<text x="880.10" y="379">&lt;has..</text>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;symbol::Symbol&gt; (300,375,724 Ir, 2.55%)</title>
+<rect class="frame" x="877.10" y="346" width="34.83" height="19" rx="2" fill="rgb(228,169,95)"/>
+<text x="880.10" y="359">&lt;s..</text>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (300,332,480 Ir, 2.55%)</title>
+<rect class="frame" x="877.10" y="326" width="34.82" height="19" rx="2" fill="rgb(198,160,89)"/>
+<text x="880.10" y="339">&lt;c..</text>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;symbol::Symbol&gt; (220,672,828 Ir, 1.87%)</title>
+<rect class="frame" x="926.88" y="366" width="25.59" height="19" rx="2" fill="rgb(228,169,95)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (220,641,059 Ir, 1.87%)</title>
+<rect class="frame" x="926.88" y="346" width="25.58" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>__rustc::__rust_alloc (200,989,586 Ir, 1.70%)</title>
+<rect class="frame" x="967.60" y="386" width="23.30" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>__rustc::__rdl_alloc (200,989,586 Ir, 1.70%)</title>
+<rect class="frame" x="967.60" y="366" width="23.30" height="19" rx="2" fill="rgb(204,200,109)"/>
+</g>
+<g>
+<title>malloc (200,989,586 Ir, 1.70%)</title>
+<rect class="frame" x="967.60" y="346" width="23.30" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (200,989,586 Ir, 1.70%)</title>
+<rect class="frame" x="967.60" y="326" width="23.30" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;(symbol::Symbol, alloc::vec::Vec&lt;resolve::binding::Binding&gt;)&gt; as core::clone::Clone&gt;::clone (70,235,745 Ir, 0.60%)</title>
+<rect class="frame" x="990.91" y="386" width="8.14" height="19" rx="2" fill="rgb(236,167,56)"/>
+</g>
+<g>
+<title>__rustc::__rust_alloc (39,241,128 Ir, 0.33%)</title>
+<rect class="frame" x="990.91" y="366" width="4.55" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>__rustc::__rdl_alloc (39,241,128 Ir, 0.33%)</title>
+<rect class="frame" x="990.91" y="346" width="4.55" height="19" rx="2" fill="rgb(204,200,109)"/>
+</g>
+<g>
+<title>malloc (39,241,128 Ir, 0.33%)</title>
+<rect class="frame" x="990.91" y="326" width="4.55" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (39,241,128 Ir, 0.33%)</title>
+<rect class="frame" x="990.91" y="306" width="4.55" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;symbol::Symbol&gt; (399,074,812 Ir, 3.38%)</title>
+<rect class="frame" x="1007.28" y="406" width="46.27" height="19" rx="2" fill="rgb(228,169,95)"/>
+<text x="1010.28" y="419">&lt;std..</text>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (399,017,359 Ir, 3.38%)</title>
+<rect class="frame" x="1007.28" y="386" width="46.27" height="19" rx="2" fill="rgb(198,160,89)"/>
+<text x="1010.28" y="399">&lt;cor..</text>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;(resolve::ids::ScopeId, symbol::Symbol)&gt; (372,955,475 Ir, 3.16%)</title>
+<rect class="frame" x="1053.55" y="406" width="43.24" height="19" rx="2" fill="rgb(237,188,65)"/>
+<text x="1056.55" y="419">&lt;st..</text>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (222,365,700 Ir, 1.88%)</title>
+<rect class="frame" x="1053.55" y="386" width="25.78" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>__rustc::__rust_dealloc (304,857,684 Ir, 2.58%)</title>
+<rect class="frame" x="1096.80" y="406" width="35.35" height="19" rx="2" fill="rgb(213,159,95)"/>
+<text x="1099.80" y="419">__..</text>
+</g>
+<g>
+<title>__rustc::__rdl_dealloc (304,857,684 Ir, 2.58%)</title>
+<rect class="frame" x="1096.80" y="386" width="35.35" height="19" rx="2" fill="rgb(193,136,124)"/>
+<text x="1099.80" y="399">__..</text>
+</g>
+<g>
+<title>free (304,857,684 Ir, 2.58%)</title>
+<rect class="frame" x="1096.80" y="366" width="35.35" height="19" rx="2" fill="rgb(203,170,102)"/>
+<text x="1099.80" y="379">free</text>
+</g>
+<g>
+<title>0x00000000000a4fa0 (159,772,886 Ir, 1.35%)</title>
+<rect class="frame" x="1096.80" y="346" width="18.53" height="19" rx="2" fill="rgb(231,187,128)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVec&lt;resolve::binding::Binding&gt;&gt;::grow_one (123,105,287 Ir, 1.04%)</title>
+<rect class="frame" x="1132.15" y="406" width="14.27" height="19" rx="2" fill="rgb(231,185,87)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (110,251,607 Ir, 0.93%)</title>
+<rect class="frame" x="1132.15" y="386" width="12.78" height="19" rx="2" fill="rgb(198,156,112)"/>
+</g>
+<g>
+<title>__rustc::__rust_realloc (58,298,361 Ir, 0.49%)</title>
+<rect class="frame" x="1132.15" y="366" width="6.76" height="19" rx="2" fill="rgb(189,177,105)"/>
+</g>
+<g>
+<title>__rustc::__rdl_realloc (58,298,361 Ir, 0.49%)</title>
+<rect class="frame" x="1132.15" y="346" width="6.76" height="19" rx="2" fill="rgb(223,138,118)"/>
+</g>
+<g>
+<title>realloc (58,298,361 Ir, 0.49%)</title>
+<rect class="frame" x="1132.15" y="326" width="6.76" height="19" rx="2" fill="rgb(195,148,117)"/>
+</g>
+<g>
+<title>0x00000000000a7ee0 (58,298,071 Ir, 0.49%)</title>
+<rect class="frame" x="1132.15" y="306" width="6.76" height="19" rx="2" fill="rgb(217,175,108)"/>
+</g>
+<g>
+<title>0x0000000000176380 (27,942,143 Ir, 0.24%)</title>
+<rect class="frame" x="1132.15" y="286" width="3.24" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>__rustc::__rust_alloc (51,435,632 Ir, 0.44%)</title>
+<rect class="frame" x="1138.91" y="366" width="5.96" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>__rustc::__rdl_alloc (51,435,632 Ir, 0.44%)</title>
+<rect class="frame" x="1138.91" y="346" width="5.96" height="19" rx="2" fill="rgb(204,200,109)"/>
+</g>
+<g>
+<title>malloc (51,435,632 Ir, 0.44%)</title>
+<rect class="frame" x="1138.91" y="326" width="5.96" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (51,435,631 Ir, 0.44%)</title>
+<rect class="frame" x="1138.91" y="306" width="5.96" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>&lt;hashbrown::map::HashMap&lt;(resolve::ids::ScopeId, symbol::Symbol), (), std::hash::random::RandomState&gt;&gt;::insert (84,264,890 Ir, 0.71%)</title>
+<rect class="frame" x="1146.42" y="406" width="9.77" height="19" rx="2" fill="rgb(245,165,89)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;((resolve::ids::ScopeId, symbol::Symbol), ())&gt;&gt;::reserve_rehash::&lt;hashbrown::map::make_hasher&lt;(resolve::ids::ScopeId, symbol::Symbol), (), std::hash::random::RandomState&gt;::{closure#0}&gt; (47,633,374 Ir, 0.40%)</title>
+<rect class="frame" x="1146.42" y="386" width="5.52" height="19" rx="2" fill="rgb(225,178,78)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;(resolve::ids::ScopeId, symbol::Symbol)&gt; (38,087,586 Ir, 0.32%)</title>
+<rect class="frame" x="1146.42" y="366" width="4.42" height="19" rx="2" fill="rgb(237,188,65)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (38,087,586 Ir, 0.32%)</title>
+<rect class="frame" x="1146.42" y="346" width="4.42" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;(resolve::ids::ScopeId, symbol::Symbol)&gt; (26,351,114 Ir, 0.22%)</title>
+<rect class="frame" x="1151.94" y="386" width="3.06" height="19" rx="2" fill="rgb(237,188,65)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (26,351,114 Ir, 0.22%)</title>
+<rect class="frame" x="1151.94" y="366" width="3.06" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVec&lt;(resolve::ids::ScopeId, symbol::Symbol, resolve::binding::Binding)&gt;&gt;::grow_one (33,060,996 Ir, 0.28%)</title>
+<rect class="frame" x="1156.19" y="406" width="3.83" height="19" rx="2" fill="rgb(226,161,73)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (32,749,764 Ir, 0.28%)</title>
+<rect class="frame" x="1156.19" y="386" width="3.80" height="19" rx="2" fill="rgb(198,156,112)"/>
+</g>
+<g>
+<title>&lt;resolve::binding::Binding&gt;::accessible::permits (30,017,606 Ir, 0.25%)</title>
+<rect class="frame" x="1160.02" y="406" width="3.48" height="19" rx="2" fill="rgb(240,187,80)"/>
+</g>
+<g>
+<title>&lt;alloc::vec::Vec&lt;resolve::ids::ScopeId&gt; as alloc::vec::spec_from_iter_nested::SpecFromIterNested&lt;resolve::ids::ScopeId, core::iter::adapters::map::Map&lt;core::iter::adapters::filter::Filter&lt;core::slice::iter::Iter&lt;resolve::scope::Scope&gt;, &lt;resolve::scope::ScopeTree&gt;::iter::{closure#0}&gt;, &lt;resolve::module_builder::ModuleBuilder&gt;::rebuild_globs::{closure#0}&gt;&gt;&gt;::from_iter (29,202,542 Ir, 0.25%)</title>
+<rect class="frame" x="1163.50" y="406" width="3.39" height="19" rx="2" fill="rgb(231,196,56)"/>
+</g>
+<g>
+<title>&lt;resolve::scanner::vfs_scanner::VfsScanner&gt;::scan_package (184,030,822 Ir, 1.56%)</title>
+<rect class="frame" x="1237.84" y="446" width="21.34" height="19" rx="2" fill="rgb(227,195,56)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::parse (93,432,250 Ir, 0.79%)</title>
+<rect class="frame" x="1237.84" y="426" width="10.83" height="19" rx="2" fill="rgb(219,167,100)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_file_scope (93,429,478 Ir, 0.79%)</title>
+<rect class="frame" x="1237.84" y="406" width="10.83" height="19" rx="2" fill="rgb(195,159,87)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_multi_until (93,325,026 Ir, 0.79%)</title>
+<rect class="frame" x="1237.84" y="386" width="10.82" height="19" rx="2" fill="rgb(204,173,87)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_multi_until::{closure#3} (93,297,922 Ir, 0.79%)</title>
+<rect class="frame" x="1237.84" y="366" width="10.82" height="19" rx="2" fill="rgb(227,177,91)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_test::{closure#0}::{closure#1} (92,636,217 Ir, 0.79%)</title>
+<rect class="frame" x="1237.84" y="346" width="10.74" height="19" rx="2" fill="rgb(189,153,93)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_statement_or_definition::{closure#0} (92,587,947 Ir, 0.78%)</title>
+<rect class="frame" x="1237.84" y="326" width="10.74" height="19" rx="2" fill="rgb(197,183,133)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::scoped_with_expected_prefix::&lt;u32, &lt;parse::parser::Parser&gt;::try_implementation::{closure#0}&gt; (41,090,313 Ir, 0.35%)</title>
+<rect class="frame" x="1237.84" y="306" width="4.76" height="19" rx="2" fill="rgb(198,143,124)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_block_with_rules (34,207,246 Ir, 0.29%)</title>
+<rect class="frame" x="1237.84" y="286" width="3.97" height="19" rx="2" fill="rgb(202,169,103)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_block_with_rules::{closure#0} (33,585,131 Ir, 0.28%)</title>
+<rect class="frame" x="1237.84" y="266" width="3.89" height="19" rx="2" fill="rgb(216,169,126)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_multi_with_bracket::{closure#0} (32,034,043 Ir, 0.27%)</title>
+<rect class="frame" x="1237.84" y="246" width="3.71" height="19" rx="2" fill="rgb(227,166,89)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_multi_until::{closure#3}&#x27;2 (31,585,002 Ir, 0.27%)</title>
+<rect class="frame" x="1237.84" y="226" width="3.66" height="19" rx="2" fill="rgb(224,163,104)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_statement_or_definition (28,825,835 Ir, 0.24%)</title>
+<rect class="frame" x="1242.60" y="306" width="3.34" height="19" rx="2" fill="rgb(215,175,98)"/>
+</g>
+<g>
+<title>&lt;parse::parser::Parser&gt;::try_statement_or_definition::{closure#0}&#x27;2 (28,825,835 Ir, 0.24%)</title>
+<rect class="frame" x="1242.60" y="286" width="3.34" height="19" rx="2" fill="rgb(230,135,131)"/>
+</g>
+<g>
+<title>lex::lex (54,386,289 Ir, 0.46%)</title>
+<rect class="frame" x="1248.67" y="426" width="6.31" height="19" rx="2" fill="rgb(211,172,123)"/>
+</g>
+<g>
+<title>&lt;lex::lexer::Lexer&gt;::next (28,867,483 Ir, 0.24%)</title>
+<rect class="frame" x="1248.67" y="406" width="3.35" height="19" rx="2" fill="rgb(213,159,110)"/>
+</g>
+<g>
+<title>&lt;lex::lexer::Lexer&gt;::next_token (25,737,594 Ir, 0.22%)</title>
+<rect class="frame" x="1248.67" y="386" width="2.98" height="19" rx="2" fill="rgb(201,162,113)"/>
+</g>
+<g>
+<title>&lt;interface::Compiler&gt;::hir_package (807,816,909 Ir, 6.85%)</title>
+<rect class="frame" x="1259.25" y="466" width="93.67" height="19" rx="2" fill="rgb(209,167,125)"/>
+<text x="1262.25" y="479">&lt;interface:..</text>
+</g>
+<g>
+<title>&lt;middle::queries::Db&gt;::hir_package_query (807,816,907 Ir, 6.85%)</title>
+<rect class="frame" x="1259.25" y="446" width="93.67" height="19" rx="2" fill="rgb(187,190,124)"/>
+<text x="1262.25" y="459">&lt;middle::qu..</text>
+</g>
+<g>
+<title>ast_lowering::providers::lower_package_ast (807,814,427 Ir, 6.85%)</title>
+<rect class="frame" x="1259.25" y="426" width="93.67" height="19" rx="2" fill="rgb(202,157,105)"/>
+<text x="1262.25" y="439">ast_lowerin..</text>
+</g>
+<g>
+<title>&lt;middle::hir_package::HirPackageBox&gt;::new::&lt;ast_lowering::providers::lower_package_ast::{closure#0}&gt; (807,814,133 Ir, 6.85%)</title>
+<rect class="frame" x="1259.25" y="406" width="93.67" height="19" rx="2" fill="rgb(221,182,96)"/>
+<text x="1262.25" y="419">&lt;middle::hi..</text>
+</g>
+<g>
+<title>ast_lowering::lower_to_hir (505,605,729 Ir, 4.29%)</title>
+<rect class="frame" x="1259.25" y="386" width="58.63" height="19" rx="2" fill="rgb(230,142,102)"/>
+<text x="1262.25" y="399">ast_l..</text>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_file_scope (505,585,119 Ir, 4.29%)</title>
+<rect class="frame" x="1259.25" y="366" width="58.62" height="19" rx="2" fill="rgb(204,178,117)"/>
+<text x="1262.25" y="379">&lt;ast_..</text>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_top_level_node (505,330,470 Ir, 4.28%)</title>
+<rect class="frame" x="1259.25" y="346" width="58.59" height="19" rx="2" fill="rgb(228,176,130)"/>
+<text x="1262.25" y="359">&lt;ast_..</text>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_impl_def (231,031,647 Ir, 1.96%)</title>
+<rect class="frame" x="1259.25" y="326" width="26.79" height="19" rx="2" fill="rgb(221,146,120)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_trait_body (230,777,089 Ir, 1.96%)</title>
+<rect class="frame" x="1259.25" y="306" width="26.76" height="19" rx="2" fill="rgb(224,144,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_top_level_node&#x27;2 (230,652,959 Ir, 1.95%)</title>
+<rect class="frame" x="1259.25" y="286" width="26.74" height="19" rx="2" fill="rgb(215,194,99)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_callable (227,801,301 Ir, 1.93%)</title>
+<rect class="frame" x="1259.25" y="266" width="26.41" height="19" rx="2" fill="rgb(213,170,106)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr (177,050,477 Ir, 1.50%)</title>
+<rect class="frame" x="1259.25" y="246" width="20.53" height="19" rx="2" fill="rgb(185,158,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_block (132,440,694 Ir, 1.12%)</title>
+<rect class="frame" x="1259.25" y="226" width="15.36" height="19" rx="2" fill="rgb(186,147,132)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_stmts_to_block (124,933,420 Ir, 1.06%)</title>
+<rect class="frame" x="1259.25" y="206" width="14.49" height="19" rx="2" fill="rgb(226,185,90)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_expr (89,482,006 Ir, 0.76%)</title>
+<rect class="frame" x="1259.25" y="186" width="10.38" height="19" rx="2" fill="rgb(204,190,112)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr&#x27;2 (88,611,821 Ir, 0.75%)</title>
+<rect class="frame" x="1259.25" y="166" width="10.27" height="19" rx="2" fill="rgb(190,141,91)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr&#x27;2 (32,603,293 Ir, 0.28%)</title>
+<rect class="frame" x="1269.63" y="186" width="3.78" height="19" rx="2" fill="rgb(190,141,91)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_clauses_inner (34,558,569 Ir, 0.29%)</title>
+<rect class="frame" x="1279.78" y="246" width="4.01" height="19" rx="2" fill="rgb(232,191,122)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr (32,418,092 Ir, 0.27%)</title>
+<rect class="frame" x="1279.78" y="226" width="3.76" height="19" rx="2" fill="rgb(185,158,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_block (24,250,003 Ir, 0.21%)</title>
+<rect class="frame" x="1279.78" y="206" width="2.81" height="19" rx="2" fill="rgb(186,147,132)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_impl_trait_def (134,473,693 Ir, 1.14%)</title>
+<rect class="frame" x="1286.04" y="326" width="15.59" height="19" rx="2" fill="rgb(222,153,132)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_trait_body (123,130,445 Ir, 1.04%)</title>
+<rect class="frame" x="1286.04" y="306" width="14.28" height="19" rx="2" fill="rgb(224,144,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_top_level_node&#x27;2 (123,064,215 Ir, 1.04%)</title>
+<rect class="frame" x="1286.04" y="286" width="14.27" height="19" rx="2" fill="rgb(215,194,99)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_callable (121,542,721 Ir, 1.03%)</title>
+<rect class="frame" x="1286.04" y="266" width="14.09" height="19" rx="2" fill="rgb(213,170,106)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr (94,464,766 Ir, 0.80%)</title>
+<rect class="frame" x="1286.04" y="246" width="10.95" height="19" rx="2" fill="rgb(185,158,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_block (70,663,346 Ir, 0.60%)</title>
+<rect class="frame" x="1286.04" y="226" width="8.19" height="19" rx="2" fill="rgb(186,147,132)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_stmts_to_block (66,657,861 Ir, 0.56%)</title>
+<rect class="frame" x="1286.04" y="206" width="7.73" height="19" rx="2" fill="rgb(226,185,90)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_expr (47,742,862 Ir, 0.40%)</title>
+<rect class="frame" x="1286.04" y="186" width="5.54" height="19" rx="2" fill="rgb(204,190,112)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr&#x27;2 (47,278,577 Ir, 0.40%)</title>
+<rect class="frame" x="1286.04" y="166" width="5.48" height="19" rx="2" fill="rgb(190,141,91)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_callable (81,207,580 Ir, 0.69%)</title>
+<rect class="frame" x="1301.64" y="326" width="9.42" height="19" rx="2" fill="rgb(213,170,106)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr (63,115,709 Ir, 0.53%)</title>
+<rect class="frame" x="1301.64" y="306" width="7.32" height="19" rx="2" fill="rgb(185,158,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_block (47,213,023 Ir, 0.40%)</title>
+<rect class="frame" x="1301.64" y="286" width="5.47" height="19" rx="2" fill="rgb(186,147,132)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_stmts_to_block (44,536,798 Ir, 0.38%)</title>
+<rect class="frame" x="1301.64" y="266" width="5.16" height="19" rx="2" fill="rgb(226,185,90)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_expr (31,898,926 Ir, 0.27%)</title>
+<rect class="frame" x="1301.64" y="246" width="3.70" height="19" rx="2" fill="rgb(204,190,112)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr&#x27;2 (31,588,718 Ir, 0.27%)</title>
+<rect class="frame" x="1301.64" y="226" width="3.66" height="19" rx="2" fill="rgb(190,141,91)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_trait_def (43,181,117 Ir, 0.37%)</title>
+<rect class="frame" x="1311.05" y="326" width="5.01" height="19" rx="2" fill="rgb(215,192,104)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_trait_body (42,319,232 Ir, 0.36%)</title>
+<rect class="frame" x="1311.05" y="306" width="4.91" height="19" rx="2" fill="rgb(224,144,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_top_level_node&#x27;2 (42,296,469 Ir, 0.36%)</title>
+<rect class="frame" x="1311.05" y="286" width="4.90" height="19" rx="2" fill="rgb(215,194,99)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_callable (41,773,540 Ir, 0.35%)</title>
+<rect class="frame" x="1311.05" y="266" width="4.84" height="19" rx="2" fill="rgb(213,170,106)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_non_operator_expr (32,467,001 Ir, 0.28%)</title>
+<rect class="frame" x="1311.05" y="246" width="3.76" height="19" rx="2" fill="rgb(185,158,103)"/>
+</g>
+<g>
+<title>&lt;ast_lowering::LoweringContext&gt;::lower_block (24,286,588 Ir, 0.21%)</title>
+<rect class="frame" x="1311.05" y="226" width="2.82" height="19" rx="2" fill="rgb(186,147,132)"/>
+</g>
+<g>
+<title>&lt;resolve::resolver::Resolver&gt;::new (296,496,609 Ir, 2.51%)</title>
+<rect class="frame" x="1317.88" y="386" width="34.38" height="19" rx="2" fill="rgb(243,206,82)"/>
+<text x="1320.88" y="399">&lt;r..</text>
+</g>
+<g>
+<title>&lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new (296,492,836 Ir, 2.51%)</title>
+<rect class="frame" x="1317.88" y="366" width="34.38" height="19" rx="2" fill="rgb(231,206,88)"/>
+<text x="1320.88" y="379">&lt;r..</text>
+</g>
+<g>
+<title>&lt;core::iter::adapters::map::Map&lt;core::iter::adapters::filter::Filter&lt;core::slice::iter::Iter&lt;resolve::scope::Scope&gt;, &lt;resolve::scope::ScopeTree&gt;::iter::{closure#0}&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}&gt; as core::iter::traits::iterator::Iterator&gt;::fold::&lt;(), core::iter::traits::iterator::Iterator::for_each::call&lt;(resolve::ids::ScopeId, alloc::vec::Vec&lt;symbol::Symbol&gt;), &lt;hashbrown::map::HashMap&lt;resolve::ids::ScopeId, alloc::vec::Vec&lt;symbol::Symbol&gt;, std::hash::random::RandomState&gt; as core::iter::traits::collect::Extend&lt;(resolve::ids::ScopeId, alloc::vec::Vec&lt;symbol::Symbol&gt;)&gt;&gt;::extend&lt;core::iter::adapters::map::Map&lt;core::iter::adapters::filter::Filter&lt;core::slice::iter::Iter&lt;resolve::scope::Scope&gt;, &lt;resolve::scope::ScopeTree&gt;::iter::{closure#0}&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}&gt;&gt;::{closure#0}&gt;::{closure#0}&gt; (292,333,599 Ir, 2.48%)</title>
+<rect class="frame" x="1317.88" y="346" width="33.90" height="19" rx="2" fill="rgb(242,188,80)"/>
+<text x="1320.88" y="359">&lt;c..</text>
+</g>
+<g>
+<title>&lt;hashbrown::map::HashMap&lt;resolve::ids::ScopeId, alloc::vec::Vec&lt;symbol::Symbol&gt;, std::hash::random::RandomState&gt;&gt;::insert (151,755,374 Ir, 1.29%)</title>
+<rect class="frame" x="1317.88" y="326" width="17.60" height="19" rx="2" fill="rgb(242,163,81)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;(resolve::ids::ScopeId, alloc::vec::Vec&lt;symbol::Symbol&gt;)&gt;&gt;::reserve_rehash::&lt;hashbrown::map::make_hasher&lt;resolve::ids::ScopeId, alloc::vec::Vec&lt;symbol::Symbol&gt;, std::hash::random::RandomState&gt;::{closure#0}&gt; (88,523,336 Ir, 0.75%)</title>
+<rect class="frame" x="1317.88" y="306" width="10.26" height="19" rx="2" fill="rgb(243,199,80)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;u32&gt; (62,885,592 Ir, 0.53%)</title>
+<rect class="frame" x="1317.88" y="286" width="7.29" height="19" rx="2" fill="rgb(198,161,86)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (25,593,764 Ir, 0.22%)</title>
+<rect class="frame" x="1317.88" y="266" width="2.97" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;u32&gt; (35,059,332 Ir, 0.30%)</title>
+<rect class="frame" x="1328.14" y="306" width="4.07" height="19" rx="2" fill="rgb(198,161,86)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (25,593,764 Ir, 0.22%)</title>
+<rect class="frame" x="1328.14" y="286" width="2.97" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawIterRange&lt;(symbol::Symbol, resolve::binding::Binding)&gt;&gt;::fold_impl::&lt;&lt;hashbrown::map::Iter&lt;symbol::Symbol, resolve::binding::Binding&gt; as core::iter::traits::iterator::Iterator&gt;::fold&lt;(), core::iter::adapters::filter::filter_fold&lt;(&amp;symbol::Symbol, &amp;resolve::binding::Binding), (), &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#0}, core::iter::adapters::map::map_fold&lt;(&amp;symbol::Symbol, &amp;resolve::binding::Binding), symbol::Symbol, (), &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#1}, core::iter::adapters::map::map_fold&lt;symbol::Symbol, (symbol::Symbol, ()), (), &lt;hashbrown::set::HashSet&lt;symbol::Symbol, std::hash::random::RandomState&gt; as core::iter::traits::collect::Extend&lt;symbol::Symbol&gt;&gt;::extend&lt;core::iter::adapters::map::Map&lt;core::iter::adapters::filter::Filter&lt;std::collections::hash::map::Iter&lt;symbol::Symbol, resolve::binding::Binding&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#0}&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#1}&gt;&gt;::{closure#0}, core::iter::traits::iterator::Iterator::for_each::call&lt;(symbol::Symbol, ()), &lt;hashbrown::map::HashMap&lt;symbol::Symbol, (), std::hash::random::RandomState&gt; as core::iter::traits::collect::Extend&lt;(symbol::Symbol, ())&gt;&gt;::extend&lt;core::iter::adapters::map::Map&lt;core::iter::adapters::map::Map&lt;core::iter::adapters::filter::Filter&lt;std::collections::hash::map::Iter&lt;symbol::Symbol, resolve::binding::Binding&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#0}&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#1}&gt;, &lt;hashbrown::set::HashSet&lt;symbol::Symbol, std::hash::random::RandomState&gt; as core::iter::traits::collect::Extend&lt;symbol::Symbol&gt;&gt;::extend&lt;core::iter::adapters::map::Map&lt;core::iter::adapters::filter::Filter&lt;std::collections::hash::map::Iter&lt;symbol::Symbol, resolve::binding::Binding&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#0}&gt;, &lt;resolve::resolver::trait_sources::TraitSourceIndex&gt;::new::{closure#3}::{closure#1}&gt;&gt;::{closure#0}&gt;&gt;::{closure#0}&gt;::{closure#0}&gt;::{closure#0}&gt;::{closure#0}&gt;::{closure#0}&gt;::{closure#0}, ()&gt; (59,906,563 Ir, 0.51%)</title>
+<rect class="frame" x="1335.48" y="326" width="6.95" height="19" rx="2" fill="rgb(245,201,76)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;symbol::DefId&gt; (37,609,264 Ir, 0.32%)</title>
+<rect class="frame" x="1335.48" y="306" width="4.36" height="19" rx="2" fill="rgb(218,172,126)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (37,609,264 Ir, 0.32%)</title>
+<rect class="frame" x="1335.48" y="286" width="4.36" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;luna::packages::BuilderInvocation&gt;::execute (237,312,163 Ir, 2.01%)</title>
+<rect class="frame" x="1352.92" y="466" width="27.52" height="19" rx="2" fill="rgb(210,150,109)"/>
+</g>
+<g>
+<title>program_verification::optimization::elide_proven_checks (148,435,359 Ir, 1.26%)</title>
+<rect class="frame" x="1352.92" y="446" width="17.21" height="19" rx="2" fill="rgb(235,121,48)"/>
+</g>
+<g>
+<title>program_verification::optimization::elide_function_checks (148,307,158 Ir, 1.26%)</title>
+<rect class="frame" x="1352.92" y="426" width="17.20" height="19" rx="2" fill="rgb(241,161,56)"/>
+</g>
+<g>
+<title>program_verification::flow::analyze_impl (116,702,013 Ir, 0.99%)</title>
+<rect class="frame" x="1352.92" y="406" width="13.53" height="19" rx="2" fill="rgb(245,128,50)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::eval (101,545,317 Ir, 0.86%)</title>
+<rect class="frame" x="1352.92" y="386" width="11.77" height="19" rx="2" fill="rgb(230,175,67)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child (101,544,558 Ir, 0.86%)</title>
+<rect class="frame" x="1352.92" y="366" width="11.77" height="19" rx="2" fill="rgb(234,134,42)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner (101,542,911 Ir, 0.86%)</title>
+<rect class="frame" x="1352.92" y="346" width="11.77" height="19" rx="2" fill="rgb(248,164,65)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::scope_expression (88,155,930 Ir, 0.75%)</title>
+<rect class="frame" x="1352.92" y="326" width="10.22" height="19" rx="2" fill="rgb(241,158,44)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (88,151,667 Ir, 0.75%)</title>
+<rect class="frame" x="1352.92" y="306" width="10.22" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::inner&#x27;2 (88,133,852 Ir, 0.75%)</title>
+<rect class="frame" x="1352.92" y="286" width="10.22" height="19" rx="2" fill="rgb(235,170,71)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::scope_expression&#x27;2 (28,601,363 Ir, 0.24%)</title>
+<rect class="frame" x="1352.92" y="266" width="3.32" height="19" rx="2" fill="rgb(232,150,73)"/>
+</g>
+<g>
+<title>&lt;program_verification::flow::Walker&gt;::child&#x27;2 (24,092,717 Ir, 0.20%)</title>
+<rect class="frame" x="1352.92" y="246" width="2.79" height="19" rx="2" fill="rgb(245,128,69)"/>
+</g>
+<g>
+<title>program_verification::flow::analyze_in_package (25,041,401 Ir, 0.21%)</title>
+<rect class="frame" x="1366.45" y="406" width="2.90" height="19" rx="2" fill="rgb(241,170,56)"/>
+</g>
+<g>
+<title>program_verification::flow::analyze_impl (25,041,137 Ir, 0.21%)</title>
+<rect class="frame" x="1366.45" y="386" width="2.90" height="19" rx="2" fill="rgb(245,128,50)"/>
+</g>
+<g>
+<title>luna::invocation::invoke_publishing (88,719,809 Ir, 0.75%)</title>
+<rect class="frame" x="1370.13" y="446" width="10.29" height="19" rx="2" fill="rgb(207,143,112)"/>
+</g>
+<g>
+<title>&lt;luna::invocation::scope::InvocationScope&gt;::with::&lt;(comptime_interpretor::Value, elaboration::definitions::checked_definition_publisher::PublishedDefinitions, u32), luna::invocation::with_selected_invocation&lt;(comptime_interpretor::Value, elaboration::definitions::checked_definition_publisher::PublishedDefinitions, u32), luna::invocation::invoke_publishing::{closure#0}&gt;::{closure#0}&gt; (88,701,638 Ir, 0.75%)</title>
+<rect class="frame" x="1370.13" y="426" width="10.28" height="19" rx="2" fill="rgb(241,106,51)"/>
+</g>
+<g>
+<title>&lt;luna::invocation::scope::InvocationScope&gt;::execute (87,852,867 Ir, 0.74%)</title>
+<rect class="frame" x="1370.13" y="406" width="10.19" height="19" rx="2" fill="rgb(192,176,124)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::for_comptime_resolving_in_budget (79,760,984 Ir, 0.68%)</title>
+<rect class="frame" x="1370.13" y="386" width="9.25" height="19" rx="2" fill="rgb(215,94,98)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::prepare_resolving_source (79,760,220 Ir, 0.68%)</title>
+<rect class="frame" x="1370.13" y="366" width="9.25" height="19" rx="2" fill="rgb(227,122,80)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::with_assumptions_and_index (59,745,303 Ir, 0.51%)</title>
+<rect class="frame" x="1370.13" y="346" width="6.93" height="19" rx="2" fill="rgb(233,96,103)"/>
+</g>
+<g>
+<title>&lt;nir::program::Trait&gt;::validate_arguments_with_layouts::&lt;&lt;comptime_interpretor::Interpreter&gt;::with_assumptions_and_index::{closure#16}&gt; (30,314,091 Ir, 0.26%)</title>
+<rect class="frame" x="1370.13" y="326" width="3.51" height="19" rx="2" fill="rgb(208,135,74)"/>
+</g>
+</svg>

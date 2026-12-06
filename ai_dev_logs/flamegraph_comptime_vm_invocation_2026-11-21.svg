@@ -1,0 +1,656 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="430" viewBox="0 0 1400 430">
+<style>
+text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: #1a1a1a; }
+.title { font-size: 15px; font-weight: bold; fill: #111; }
+.sub { font-size: 11px; fill: #444; }
+rect.frame { stroke: #fff; stroke-width: 0.6; }
+rect.frame:hover { stroke: #000; stroke-width: 1.2; opacity: 0.92; }
+</style>
+<rect width="1400" height="430" fill="#fafafa"/>
+<text x="16" y="24" class="title">Flamegraph: comptime_interpretor bench (invocation)</text>
+<text x="16" y="42" class="sub">Total Ir: 1,816,139,895 | Source: callgrind (release) | Colors: red=elaboration, orange=resolve, rose=comptime/nir, gold=verification</text>
+<g>
+<title>invocation::main (1,816,139,895 Ir, 100.00%)</title>
+<rect class="frame" x="16.00" y="386" width="1368.00" height="19" rx="2" fill="rgb(192,144,85)"/>
+<text x="19.00" y="399">invocation::main</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::invoke (1,787,631,610 Ir, 98.43%)</title>
+<rect class="frame" x="16.00" y="366" width="1346.53" height="19" rx="2" fill="rgb(205,122,88)"/>
+<text x="19.00" y="379">&lt;comptime_interpretor::Interpreter&gt;::invoke</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::run_activation (908,359,367 Ir, 50.02%)</title>
+<rect class="frame" x="16.00" y="346" width="684.22" height="19" rx="2" fill="rgb(205,135,117)"/>
+<text x="19.00" y="359">&lt;comptime_interpretor::Interpreter&gt;::run_activation</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::invocation::session::Session&gt;::run (906,444,167 Ir, 49.91%)</title>
+<rect class="frame" x="16.00" y="326" width="682.78" height="19" rx="2" fill="rgb(209,132,75)"/>
+<text x="19.00" y="339">&lt;comptime_interpretor::invocation::session::Session&gt;::run</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::invocation::session::Session&gt;::step (900,230,755 Ir, 49.57%)</title>
+<rect class="frame" x="16.00" y="306" width="678.10" height="19" rx="2" fill="rgb(239,96,94)"/>
+<text x="19.00" y="319">&lt;comptime_interpretor::invocation::session::Session&gt;::step</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::run_frame (578,763,537 Ir, 31.87%)</title>
+<rect class="frame" x="16.00" y="286" width="435.95" height="19" rx="2" fill="rgb(203,121,84)"/>
+<text x="19.00" y="299">&lt;comptime_interpretor::Interpreter&gt;::run_frame</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::invocation_slot_value (281,194,200 Ir, 15.48%)</title>
+<rect class="frame" x="16.00" y="266" width="211.81" height="19" rx="2" fill="rgb(225,109,76)"/>
+<text x="19.00" y="279">&lt;comptime_interpretor::Interp..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::clone_representation (219,429,000 Ir, 12.08%)</title>
+<rect class="frame" x="16.00" y="246" width="165.28" height="19" rx="2" fill="rgb(203,116,102)"/>
+<text x="19.00" y="259">&lt;comptime_interpretor:..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Value as core::clone::Clone&gt;::clone (63,756,000 Ir, 3.51%)</title>
+<rect class="frame" x="16.00" y="226" width="48.02" height="19" rx="2" fill="rgb(244,129,89)"/>
+<text x="19.00" y="239">&lt;com..</text>
+</g>
+<g>
+<title>0x0000000000176380 (57,960,000 Ir, 3.19%)</title>
+<rect class="frame" x="64.02" y="226" width="43.66" height="19" rx="2" fill="rgb(224,167,94)"/>
+<text x="67.02" y="239">0x0..</text>
+</g>
+<g>
+<title>0x0000000000176380 (48,888,000 Ir, 2.69%)</title>
+<rect class="frame" x="227.81" y="266" width="36.82" height="19" rx="2" fill="rgb(224,167,94)"/>
+<text x="230.81" y="279">0x..</text>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::Value&gt; (40,162,500 Ir, 2.21%)</title>
+<rect class="frame" x="264.63" y="266" width="30.25" height="19" rx="2" fill="rgb(232,110,71)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::complete_stack (153,229,225 Ir, 8.44%)</title>
+<rect class="frame" x="451.95" y="286" width="115.42" height="19" rx="2" fill="rgb(226,84,76)"/>
+<text x="454.95" y="299">&lt;comptime_inte..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::bytecode::Frame&gt;::restore_environment (107,332,971 Ir, 5.91%)</title>
+<rect class="frame" x="451.95" y="266" width="80.85" height="19" rx="2" fill="rgb(218,117,86)"/>
+<text x="454.95" y="279">&lt;comptime..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::environment::Environment&gt;::insert (83,994,075 Ir, 4.62%)</title>
+<rect class="frame" x="451.95" y="246" width="63.27" height="19" rx="2" fill="rgb(215,130,116)"/>
+<text x="454.95" y="259">&lt;compt..</text>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::insert_entry (39,714,585 Ir, 2.19%)</title>
+<rect class="frame" x="451.95" y="226" width="29.91" height="19" rx="2" fill="rgb(226,130,104)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::program::LocalId, comptime_interpretor::Value, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::insert_entry::{closure#0}&gt; (34,069,785 Ir, 1.88%)</title>
+<rect class="frame" x="451.95" y="206" width="25.66" height="19" rx="2" fill="rgb(234,73,73)"/>
+</g>
+<g>
+<title>0x0000000000176380 (16,878,266 Ir, 0.93%)</title>
+<rect class="frame" x="451.95" y="186" width="12.71" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>__rustc::__rust_alloc (6,615,919 Ir, 0.36%)</title>
+<rect class="frame" x="464.66" y="186" width="4.98" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>malloc (6,615,919 Ir, 0.36%)</title>
+<rect class="frame" x="464.66" y="166" width="4.98" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (6,615,919 Ir, 0.36%)</title>
+<rect class="frame" x="464.66" y="146" width="4.98" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>0x0000000000176380 (37,926,000 Ir, 2.09%)</title>
+<rect class="frame" x="481.87" y="226" width="28.57" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>0x0000000000176380 (4,788,000 Ir, 0.26%)</title>
+<rect class="frame" x="515.22" y="246" width="3.61" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::complete_execution (41,427,454 Ir, 2.28%)</title>
+<rect class="frame" x="532.80" y="266" width="31.21" height="19" rx="2" fill="rgb(241,120,88)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::invocation::InvocationFrame&gt; (24,845,854 Ir, 1.37%)</title>
+<rect class="frame" x="532.80" y="246" width="18.72" height="19" rx="2" fill="rgb(216,102,90)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::environment::Environment&gt; (23,317,054 Ir, 1.28%)</title>
+<rect class="frame" x="532.80" y="226" width="17.56" height="19" rx="2" fill="rgb(238,75,93)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::BTreeMap&lt;nir::program::LocalId, comptime_interpretor::Value&gt; as core::ops::drop::Drop&gt;::drop (14,671,957 Ir, 0.81%)</title>
+<rect class="frame" x="532.80" y="206" width="11.05" height="19" rx="2" fill="rgb(230,84,75)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::IntoIter&lt;usize, comptime_interpretor::normal_types::Prepared&gt;&gt;::dying_next (9,766,357 Ir, 0.54%)</title>
+<rect class="frame" x="532.80" y="186" width="7.36" height="19" rx="2" fill="rgb(207,100,82)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::Value&gt; (4,993,800 Ir, 0.27%)</title>
+<rect class="frame" x="543.85" y="206" width="3.76" height="19" rx="2" fill="rgb(232,110,71)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::accept_invocation_step (9,693,600 Ir, 0.53%)</title>
+<rect class="frame" x="551.51" y="246" width="7.30" height="19" rx="2" fill="rgb(222,136,97)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::start_frame (125,472,649 Ir, 6.91%)</title>
+<rect class="frame" x="567.37" y="286" width="94.51" height="19" rx="2" fill="rgb(217,137,114)"/>
+<text x="570.37" y="299">&lt;comptime_i..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::environment::Environment&gt;::remove (88,246,103 Ir, 4.86%)</title>
+<rect class="frame" x="567.37" y="266" width="66.47" height="19" rx="2" fill="rgb(228,127,89)"/>
+<text x="570.37" y="279">&lt;compti..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::environment::Environment&gt;::remove_register (79,627,703 Ir, 4.38%)</title>
+<rect class="frame" x="567.37" y="246" width="59.98" height="19" rx="2" fill="rgb(241,112,74)"/>
+<text x="570.37" y="259">&lt;compt..</text>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::OccupiedEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::remove_kv (27,492,590 Ir, 1.51%)</title>
+<rect class="frame" x="567.37" y="226" width="20.71" height="19" rx="2" fill="rgb(222,117,110)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::program::LocalId, comptime_interpretor::Value, alloc::collections::btree::node::marker::LeafOrInternal&gt;, alloc::collections::btree::node::marker::KV&gt;&gt;::remove_kv_tracking::&lt;&lt;alloc::collections::btree::map::entry::OccupiedEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::remove_kv::{closure#0}, alloc::alloc::Global&gt; (22,883,065 Ir, 1.26%)</title>
+<rect class="frame" x="567.37" y="206" width="17.24" height="19" rx="2" fill="rgb(213,119,116)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::program::LocalId, comptime_interpretor::Value, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::KV&gt;&gt;::remove_leaf_kv::&lt;&lt;alloc::collections::btree::map::entry::OccupiedEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::remove_kv::{closure#0}, alloc::alloc::Global&gt; (21,482,365 Ir, 1.18%)</title>
+<rect class="frame" x="567.37" y="186" width="16.18" height="19" rx="2" fill="rgb(234,95,112)"/>
+</g>
+<g>
+<title>0x0000000000176380 (11,441,364 Ir, 0.63%)</title>
+<rect class="frame" x="567.37" y="166" width="8.62" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::BalancingContext&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::bulk_steal_right (4,538,976 Ir, 0.25%)</title>
+<rect class="frame" x="575.99" y="166" width="3.42" height="19" rx="2" fill="rgb(225,101,80)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::BTreeMap&lt;nir::program::LocalId, comptime_interpretor::Value&gt; as core::iter::traits::collect::FromIterator&lt;(nir::program::LocalId, comptime_interpretor::Value)&gt;&gt;::from_iter::&lt;core::iter::adapters::filter_map::FilterMap&lt;alloc::vec::into_iter::IntoIter&lt;(nir::program::LocalId, core::option::Option&lt;comptime_interpretor::Value&gt;)&gt;, &lt;comptime_interpretor::environment::Environment&gt;::compact::{closure#0}&gt;&gt; (26,817,597 Ir, 1.48%)</title>
+<rect class="frame" x="588.08" y="226" width="20.20" height="19" rx="2" fill="rgb(223,128,74)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Owned, nir::program::LocalId, comptime_interpretor::Value, alloc::collections::btree::node::marker::LeafOrInternal&gt;&gt;::bulk_push::&lt;alloc::collections::btree::dedup_sorted_iter::DedupSortedIter&lt;nir::program::LocalId, comptime_interpretor::Value, alloc::vec::into_iter::IntoIter&lt;(nir::program::LocalId, comptime_interpretor::Value)&gt;&gt;, alloc::alloc::Global&gt; (16,165,938 Ir, 0.89%)</title>
+<rect class="frame" x="588.08" y="206" width="12.18" height="19" rx="2" fill="rgb(228,92,80)"/>
+</g>
+<g>
+<title>0x0000000000176380 (10,143,000 Ir, 0.56%)</title>
+<rect class="frame" x="588.08" y="186" width="7.64" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>alloc::vec::in_place_collect::from_iter_in_place::&lt;core::iter::adapters::filter_map::FilterMap&lt;alloc::vec::into_iter::IntoIter&lt;(nir::program::LocalId, core::option::Option&lt;comptime_interpretor::Value&gt;)&gt;, &lt;comptime_interpretor::environment::Environment&gt;::compact::{closure#0}&gt;, (nir::program::LocalId, comptime_interpretor::Value)&gt; (7,843,500 Ir, 0.43%)</title>
+<rect class="frame" x="600.26" y="206" width="5.91" height="19" rx="2" fill="rgb(230,79,90)"/>
+</g>
+<g>
+<title>0x0000000000176380 (5,481,000 Ir, 0.30%)</title>
+<rect class="frame" x="600.26" y="186" width="4.13" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>0x0000000000176380 (12,915,000 Ir, 0.71%)</title>
+<rect class="frame" x="608.28" y="226" width="9.73" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>0x0000000000176380 (4,788,000 Ir, 0.26%)</title>
+<rect class="frame" x="627.35" y="246" width="3.61" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>0x0000000000176380 (15,657,600 Ir, 0.86%)</title>
+<rect class="frame" x="633.84" y="266" width="11.79" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVec&lt;(&amp;nir::program::Expr, usize)&gt;&gt;::grow_one (7,284,368 Ir, 0.40%)</title>
+<rect class="frame" x="645.64" y="266" width="5.49" height="19" rx="2" fill="rgb(216,103,85)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (6,729,968 Ir, 0.37%)</title>
+<rect class="frame" x="645.64" y="246" width="5.07" height="19" rx="2" fill="rgb(198,156,112)"/>
+</g>
+<g>
+<title>__rustc::__rust_realloc (5,186,860 Ir, 0.29%)</title>
+<rect class="frame" x="645.64" y="226" width="3.91" height="19" rx="2" fill="rgb(189,177,105)"/>
+</g>
+<g>
+<title>realloc (5,186,860 Ir, 0.29%)</title>
+<rect class="frame" x="645.64" y="206" width="3.91" height="19" rx="2" fill="rgb(195,148,117)"/>
+</g>
+<g>
+<title>0x00000000000a7ee0 (5,186,752 Ir, 0.29%)</title>
+<rect class="frame" x="645.64" y="186" width="3.91" height="19" rx="2" fill="rgb(217,175,108)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::invocation_code (13,992,575 Ir, 0.77%)</title>
+<rect class="frame" x="661.88" y="286" width="10.54" height="19" rx="2" fill="rgb(215,102,81)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::bytecode::CodeCache&gt;::touch (11,754,400 Ir, 0.65%)</title>
+<rect class="frame" x="661.88" y="266" width="8.85" height="19" rx="2" fill="rgb(221,119,80)"/>
+</g>
+<g>
+<title>0x0000000000176380 (13,787,894 Ir, 0.76%)</title>
+<rect class="frame" x="672.42" y="286" width="10.39" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVec&lt;comptime_interpretor::invocation::StackEntry&gt;&gt;::grow_one (5,455,697 Ir, 0.30%)</title>
+<rect class="frame" x="682.81" y="286" width="4.11" height="19" rx="2" fill="rgb(200,119,86)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (5,052,497 Ir, 0.28%)</title>
+<rect class="frame" x="682.81" y="266" width="3.81" height="19" rx="2" fill="rgb(198,156,112)"/>
+</g>
+<g>
+<title>__rustc::__rust_realloc (3,894,014 Ir, 0.21%)</title>
+<rect class="frame" x="682.81" y="246" width="2.93" height="19" rx="2" fill="rgb(189,177,105)"/>
+</g>
+<g>
+<title>realloc (3,894,014 Ir, 0.21%)</title>
+<rect class="frame" x="682.81" y="226" width="2.93" height="19" rx="2" fill="rgb(195,148,117)"/>
+</g>
+<g>
+<title>0x00000000000a7ee0 (3,893,933 Ir, 0.21%)</title>
+<rect class="frame" x="682.81" y="206" width="2.93" height="19" rx="2" fill="rgb(217,175,108)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::begin_invocation (878,583,443 Ir, 48.38%)</title>
+<rect class="frame" x="700.22" y="346" width="661.79" height="19" rx="2" fill="rgb(233,130,119)"/>
+<text x="703.22" y="359">&lt;comptime_interpretor::Interpreter&gt;::begin_invocation</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::begin_target_invocation (875,525,843 Ir, 48.21%)</title>
+<rect class="frame" x="700.22" y="326" width="659.49" height="19" rx="2" fill="rgb(223,76,82)"/>
+<text x="703.22" y="339">&lt;comptime_interpretor::Interpreter&gt;::begin_target_invocation</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::bind_invocation_inputs (759,351,550 Ir, 41.81%)</title>
+<rect class="frame" x="700.22" y="306" width="571.98" height="19" rx="2" fill="rgb(217,125,79)"/>
+<text x="703.22" y="319">&lt;comptime_interpretor::Interpreter&gt;::bind_invocation_inputs</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::check_comptime_domain (331,262,350 Ir, 18.24%)</title>
+<rect class="frame" x="700.22" y="286" width="249.52" height="19" rx="2" fill="rgb(213,105,84)"/>
+<text x="703.22" y="299">&lt;comptime_interpretor::Interpreter..</text>
+</g>
+<g>
+<title>nir::phases::validate_comptime_storage_with_nominals (331,262,350 Ir, 18.24%)</title>
+<rect class="frame" x="700.22" y="266" width="249.52" height="19" rx="2" fill="rgb(212,81,87)"/>
+<text x="703.22" y="279">nir::phases::validate_comptime_sto..</text>
+</g>
+<g>
+<title>nir::phases::comptime_storage::validate_resolved (331,262,350 Ir, 18.24%)</title>
+<rect class="frame" x="700.22" y="246" width="249.52" height="19" rx="2" fill="rgb(230,101,83)"/>
+<text x="703.22" y="259">nir::phases::comptime_storage::val..</text>
+</g>
+<g>
+<title>nir::phases::comptime_storage::contains_pointer (285,363,528 Ir, 15.71%)</title>
+<rect class="frame" x="700.22" y="226" width="214.95" height="19" rx="2" fill="rgb(234,96,76)"/>
+<text x="703.22" y="239">nir::phases::comptime_storage..</text>
+</g>
+<g>
+<title>&lt;hashbrown::map::HashMap&lt;nir::types::Term, (), std::hash::random::RandomState&gt;&gt;::insert (161,380,722 Ir, 8.89%)</title>
+<rect class="frame" x="700.22" y="206" width="121.56" height="19" rx="2" fill="rgb(204,117,77)"/>
+<text x="703.22" y="219">&lt;hashbrown::map..</text>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;nir::types::Term&gt; (77,941,328 Ir, 4.29%)</title>
+<rect class="frame" x="700.22" y="186" width="58.71" height="19" rx="2" fill="rgb(230,79,74)"/>
+<text x="703.22" y="199">&lt;std:..</text>
+</g>
+<g>
+<title>&lt;nir::types::Term as core::hash::Hash&gt;::hash::&lt;std::hash::random::DefaultHasher&gt; (50,799,234 Ir, 2.80%)</title>
+<rect class="frame" x="700.22" y="166" width="38.26" height="19" rx="2" fill="rgb(233,77,81)"/>
+<text x="703.22" y="179">&lt;n..</text>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (36,239,392 Ir, 2.00%)</title>
+<rect class="frame" x="700.22" y="146" width="27.30" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;(nir::types::Term, ())&gt;&gt;::reserve_rehash::&lt;hashbrown::map::make_hasher&lt;nir::types::Term, (), std::hash::random::RandomState&gt;::{closure#0}&gt; (52,068,818 Ir, 2.87%)</title>
+<rect class="frame" x="758.93" y="186" width="39.22" height="19" rx="2" fill="rgb(216,135,75)"/>
+<text x="761.93" y="199">&lt;ha..</text>
+</g>
+<g>
+<title>__rustc::__rust_alloc (12,936,450 Ir, 0.71%)</title>
+<rect class="frame" x="758.93" y="166" width="9.74" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>malloc (12,936,450 Ir, 0.71%)</title>
+<rect class="frame" x="758.93" y="146" width="9.74" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (12,936,450 Ir, 0.71%)</title>
+<rect class="frame" x="758.93" y="126" width="9.74" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>nir::type_computations::charge_expanded_term (73,854,566 Ir, 4.07%)</title>
+<rect class="frame" x="821.78" y="206" width="55.63" height="19" rx="2" fill="rgb(202,103,108)"/>
+<text x="824.78" y="219">nir::..</text>
+</g>
+<g>
+<title>__rustc::__rust_alloc (13,383,757 Ir, 0.74%)</title>
+<rect class="frame" x="821.78" y="186" width="10.08" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>malloc (13,383,757 Ir, 0.74%)</title>
+<rect class="frame" x="821.78" y="166" width="10.08" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (13,383,757 Ir, 0.74%)</title>
+<rect class="frame" x="821.78" y="146" width="10.08" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>__rustc::__rust_dealloc (11,001,108 Ir, 0.61%)</title>
+<rect class="frame" x="831.86" y="186" width="8.29" height="19" rx="2" fill="rgb(213,159,95)"/>
+</g>
+<g>
+<title>free (11,001,108 Ir, 0.61%)</title>
+<rect class="frame" x="831.86" y="166" width="8.29" height="19" rx="2" fill="rgb(203,170,102)"/>
+</g>
+<g>
+<title>&lt;nir::types::Term&gt;::visit_children::&lt;nir::copy_budget::CopyBudgetExhausted, &amp;mut nir::type_computations::visit_replacements::{closure#0}&gt; (8,736,174 Ir, 0.48%)</title>
+<rect class="frame" x="840.15" y="186" width="6.58" height="19" rx="2" fill="rgb(232,118,98)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVec&lt;(&amp;nir::types::Term, usize, u32)&gt;&gt;::grow_one (8,736,174 Ir, 0.48%)</title>
+<rect class="frame" x="840.15" y="166" width="6.58" height="19" rx="2" fill="rgb(243,98,99)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (8,736,174 Ir, 0.48%)</title>
+<rect class="frame" x="840.15" y="146" width="6.58" height="19" rx="2" fill="rgb(198,156,112)"/>
+</g>
+<g>
+<title>__rustc::__rust_realloc (6,733,065 Ir, 0.37%)</title>
+<rect class="frame" x="840.15" y="126" width="5.07" height="19" rx="2" fill="rgb(189,177,105)"/>
+</g>
+<g>
+<title>realloc (6,733,065 Ir, 0.37%)</title>
+<rect class="frame" x="840.15" y="106" width="5.07" height="19" rx="2" fill="rgb(195,148,117)"/>
+</g>
+<g>
+<title>0x00000000000a7ee0 (6,732,924 Ir, 0.37%)</title>
+<rect class="frame" x="840.15" y="86" width="5.07" height="19" rx="2" fill="rgb(217,175,108)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (3,767,078 Ir, 0.21%)</title>
+<rect class="frame" x="840.15" y="66" width="2.84" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>nir::copy_budget::charge_term_payload (7,118,364 Ir, 0.39%)</title>
+<rect class="frame" x="846.73" y="186" width="5.36" height="19" rx="2" fill="rgb(214,124,111)"/>
+</g>
+<g>
+<title>&lt;nir::types::Term as core::clone::Clone&gt;::clone (10,672,464 Ir, 0.59%)</title>
+<rect class="frame" x="877.41" y="206" width="8.04" height="19" rx="2" fill="rgb(215,108,74)"/>
+</g>
+<g>
+<title>&lt;alloc::vec::into_iter::IntoIter&lt;nir::types::Term&gt; as core::ops::drop::Drop&gt;::drop (8,085,200 Ir, 0.45%)</title>
+<rect class="frame" x="885.45" y="206" width="6.09" height="19" rx="2" fill="rgb(213,97,73)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::BTreeMap&lt;nir::types::RuntimeId, usize&gt; as core::ops::drop::Drop&gt;::drop (5,821,344 Ir, 0.32%)</title>
+<rect class="frame" x="891.54" y="206" width="4.38" height="19" rx="2" fill="rgb(209,122,104)"/>
+</g>
+<g>
+<title>__rustc::__rust_dealloc (10,995,872 Ir, 0.61%)</title>
+<rect class="frame" x="915.17" y="226" width="8.28" height="19" rx="2" fill="rgb(213,159,95)"/>
+</g>
+<g>
+<title>free (10,995,872 Ir, 0.61%)</title>
+<rect class="frame" x="915.17" y="206" width="8.28" height="19" rx="2" fill="rgb(203,170,102)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;nir::types::Term&gt; (6,468,160 Ir, 0.36%)</title>
+<rect class="frame" x="923.45" y="226" width="4.87" height="19" rx="2" fill="rgb(221,107,91)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::selected_type_view (85,234,800 Ir, 4.69%)</title>
+<rect class="frame" x="949.74" y="286" width="64.20" height="19" rx="2" fill="rgb(234,92,114)"/>
+<text x="952.74" y="299">&lt;compt..</text>
+</g>
+<g>
+<title>comptime_interpretor::selected_types::normalize::&lt;comptime_interpretor::selected_types::Tracked&gt; (52,714,200 Ir, 2.90%)</title>
+<rect class="frame" x="949.74" y="266" width="39.71" height="19" rx="2" fill="rgb(218,75,71)"/>
+<text x="952.74" y="279">com..</text>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::ErrorKind&gt; (15,523,200 Ir, 0.85%)</title>
+<rect class="frame" x="949.74" y="246" width="11.69" height="19" rx="2" fill="rgb(200,70,73)"/>
+</g>
+<g>
+<title>&lt;nir::types::Term as core::clone::Clone&gt;::clone (10,672,200 Ir, 0.59%)</title>
+<rect class="frame" x="961.43" y="246" width="8.04" height="19" rx="2" fill="rgb(215,108,74)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;((nir::program::InterfaceInstance, nir::types::Term, nir::types::DeclarationId), nir::program::Expr)&gt; as core::ops::drop::Drop&gt;::drop (5,821,200 Ir, 0.32%)</title>
+<rect class="frame" x="989.45" y="266" width="4.38" height="19" rx="2" fill="rgb(225,136,82)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::check_borrowed_representation (72,051,000 Ir, 3.97%)</title>
+<rect class="frame" x="1013.94" y="286" width="54.27" height="19" rx="2" fill="rgb(244,117,103)"/>
+<text x="1016.94" y="299">&lt;comp..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::clone_representation (41,391,000 Ir, 2.28%)</title>
+<rect class="frame" x="1013.94" y="266" width="31.18" height="19" rx="2" fill="rgb(203,116,102)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Value as core::clone::Clone&gt;::clone (21,681,000 Ir, 1.19%)</title>
+<rect class="frame" x="1013.94" y="246" width="16.33" height="19" rx="2" fill="rgb(244,129,89)"/>
+</g>
+<g>
+<title>0x0000000000176380 (19,710,000 Ir, 1.09%)</title>
+<rect class="frame" x="1030.27" y="246" width="14.85" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>0x0000000000176380 (9,198,000 Ir, 0.51%)</title>
+<rect class="frame" x="1045.12" y="266" width="6.93" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::Value&gt; (7,665,000 Ir, 0.42%)</title>
+<rect class="frame" x="1052.05" y="266" width="5.77" height="19" rx="2" fill="rgb(232,110,71)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::check_value_type (64,999,200 Ir, 3.58%)</title>
+<rect class="frame" x="1068.21" y="286" width="48.96" height="19" rx="2" fill="rgb(217,70,78)"/>
+<text x="1071.21" y="299">&lt;com..</text>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::has_type_at (39,454,800 Ir, 2.17%)</title>
+<rect class="frame" x="1068.21" y="266" width="29.72" height="19" rx="2" fill="rgb(216,85,85)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;comptime_interpretor::ErrorKind&gt; (7,761,600 Ir, 0.43%)</title>
+<rect class="frame" x="1068.21" y="246" width="5.85" height="19" rx="2" fill="rgb(200,70,73)"/>
+</g>
+<g>
+<title>&lt;alloc::vec::into_iter::IntoIter&lt;comptime_interpretor::value_types::ValueObligation&gt; as core::ops::drop::Drop&gt;::drop (8,731,800 Ir, 0.48%)</title>
+<rect class="frame" x="1097.93" y="266" width="6.58" height="19" rx="2" fill="rgb(223,73,103)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::environment::Environment&gt;::insert (58,569,000 Ir, 3.22%)</title>
+<rect class="frame" x="1117.18" y="286" width="44.12" height="19" rx="2" fill="rgb(215,130,116)"/>
+<text x="1120.18" y="299">&lt;co..</text>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::insert_entry (29,165,163 Ir, 1.61%)</title>
+<rect class="frame" x="1117.18" y="266" width="21.97" height="19" rx="2" fill="rgb(226,130,104)"/>
+</g>
+<g>
+<title>&lt;alloc::collections::btree::node::Handle&lt;alloc::collections::btree::node::NodeRef&lt;alloc::collections::btree::node::marker::Mut, nir::program::LocalId, comptime_interpretor::Value, alloc::collections::btree::node::marker::Leaf&gt;, alloc::collections::btree::node::marker::Edge&gt;&gt;::insert_recursing::&lt;alloc::alloc::Global, &lt;alloc::collections::btree::map::entry::VacantEntry&lt;nir::program::LocalId, comptime_interpretor::Value&gt;&gt;::insert_entry::{closure#0}&gt; (29,165,163 Ir, 1.61%)</title>
+<rect class="frame" x="1117.18" y="246" width="21.97" height="19" rx="2" fill="rgb(234,73,73)"/>
+</g>
+<g>
+<title>0x0000000000176380 (16,878,266 Ir, 0.93%)</title>
+<rect class="frame" x="1117.18" y="226" width="12.71" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>__rustc::__rust_alloc (6,615,919 Ir, 0.36%)</title>
+<rect class="frame" x="1129.89" y="226" width="4.98" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>malloc (6,615,919 Ir, 0.36%)</title>
+<rect class="frame" x="1129.89" y="206" width="4.98" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (6,615,919 Ir, 0.36%)</title>
+<rect class="frame" x="1129.89" y="186" width="4.98" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>0x0000000000176380 (27,851,681 Ir, 1.53%)</title>
+<rect class="frame" x="1139.14" y="266" width="20.98" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>0x0000000000176380 (36,792,000 Ir, 2.03%)</title>
+<rect class="frame" x="1161.29" y="286" width="27.71" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;nir::types::Term&gt;::check_scope (15,943,200 Ir, 0.88%)</title>
+<rect class="frame" x="1189.01" y="286" width="12.01" height="19" rx="2" fill="rgb(235,80,81)"/>
+</g>
+<g>
+<title>nir::types::validate (10,025,400 Ir, 0.55%)</title>
+<rect class="frame" x="1189.01" y="266" width="7.55" height="19" rx="2" fill="rgb(226,131,94)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::commit_input_domain (14,716,800 Ir, 0.81%)</title>
+<rect class="frame" x="1201.01" y="286" width="11.09" height="19" rx="2" fill="rgb(230,91,118)"/>
+</g>
+<g>
+<title>core::ptr::drop_glue::&lt;nir::types::Term&gt; (6,132,000 Ir, 0.34%)</title>
+<rect class="frame" x="1201.01" y="266" width="4.62" height="19" rx="2" fill="rgb(221,107,91)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::admit_embedded_type_descriptions (13,797,000 Ir, 0.76%)</title>
+<rect class="frame" x="1212.10" y="286" width="10.39" height="19" rx="2" fill="rgb(233,71,77)"/>
+</g>
+<g>
+<title>nir::copy_budget::charge_term_copy (70,847,317 Ir, 3.90%)</title>
+<rect class="frame" x="1272.20" y="306" width="53.37" height="19" rx="2" fill="rgb(209,84,84)"/>
+<text x="1275.20" y="319">nir::..</text>
+</g>
+<g>
+<title>nir::type_computations::visit_replacements (70,124,917 Ir, 3.86%)</title>
+<rect class="frame" x="1272.20" y="286" width="52.82" height="19" rx="2" fill="rgb(206,133,100)"/>
+<text x="1275.20" y="299">nir::..</text>
+</g>
+<g>
+<title>&lt;nir::types::Term&gt;::visit_children::&lt;nir::copy_budget::CopyBudgetExhausted, &amp;mut nir::type_computations::visit_replacements::{closure#0}&gt; (35,589,670 Ir, 1.96%)</title>
+<rect class="frame" x="1272.20" y="266" width="26.81" height="19" rx="2" fill="rgb(232,118,98)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVec&lt;(&amp;nir::types::Term, usize, u32)&gt;&gt;::grow_one (19,441,330 Ir, 1.07%)</title>
+<rect class="frame" x="1272.20" y="246" width="14.64" height="19" rx="2" fill="rgb(243,98,99)"/>
+</g>
+<g>
+<title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (18,433,369 Ir, 1.01%)</title>
+<rect class="frame" x="1272.20" y="226" width="13.88" height="19" rx="2" fill="rgb(198,156,112)"/>
+</g>
+<g>
+<title>__rustc::__rust_realloc (14,206,799 Ir, 0.78%)</title>
+<rect class="frame" x="1272.20" y="206" width="10.70" height="19" rx="2" fill="rgb(189,177,105)"/>
+</g>
+<g>
+<title>realloc (14,206,799 Ir, 0.78%)</title>
+<rect class="frame" x="1272.20" y="186" width="10.70" height="19" rx="2" fill="rgb(195,148,117)"/>
+</g>
+<g>
+<title>0x00000000000a7ee0 (14,206,503 Ir, 0.78%)</title>
+<rect class="frame" x="1272.20" y="166" width="10.70" height="19" rx="2" fill="rgb(217,175,108)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (7,948,554 Ir, 0.44%)</title>
+<rect class="frame" x="1272.20" y="146" width="5.99" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>0x00000000000a6150 (4,541,061 Ir, 0.25%)</title>
+<rect class="frame" x="1278.18" y="146" width="3.42" height="19" rx="2" fill="rgb(216,203,116)"/>
+</g>
+<g>
+<title>__rustc::__rust_alloc (4,196,252 Ir, 0.23%)</title>
+<rect class="frame" x="1282.90" y="206" width="3.16" height="19" rx="2" fill="rgb(216,135,105)"/>
+</g>
+<g>
+<title>malloc (4,196,252 Ir, 0.23%)</title>
+<rect class="frame" x="1282.90" y="186" width="3.16" height="19" rx="2" fill="rgb(227,139,124)"/>
+</g>
+<g>
+<title>0x00000000000a6de0 (4,196,252 Ir, 0.23%)</title>
+<rect class="frame" x="1282.90" y="166" width="3.16" height="19" rx="2" fill="rgb(215,136,110)"/>
+</g>
+<g>
+<title>nir::copy_budget::charge_term_payload (7,555,240 Ir, 0.42%)</title>
+<rect class="frame" x="1299.00" y="266" width="5.69" height="19" rx="2" fill="rgb(214,124,111)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::check_comptime_domain (18,127,200 Ir, 1.00%)</title>
+<rect class="frame" x="1325.56" y="306" width="13.65" height="19" rx="2" fill="rgb(213,105,84)"/>
+</g>
+<g>
+<title>nir::phases::validate_comptime_storage_with_nominals (18,127,200 Ir, 1.00%)</title>
+<rect class="frame" x="1325.56" y="286" width="13.65" height="19" rx="2" fill="rgb(212,81,87)"/>
+</g>
+<g>
+<title>nir::phases::comptime_storage::validate_resolved (18,127,200 Ir, 1.00%)</title>
+<rect class="frame" x="1325.56" y="266" width="13.65" height="19" rx="2" fill="rgb(230,101,83)"/>
+</g>
+<g>
+<title>nir::phases::comptime_storage::contains_pointer (17,081,806 Ir, 0.94%)</title>
+<rect class="frame" x="1325.56" y="246" width="12.87" height="19" rx="2" fill="rgb(234,96,76)"/>
+</g>
+<g>
+<title>&lt;hashbrown::map::HashMap&lt;nir::types::Term, (), std::hash::random::RandomState&gt;&gt;::insert (10,610,171 Ir, 0.58%)</title>
+<rect class="frame" x="1325.56" y="226" width="7.99" height="19" rx="2" fill="rgb(204,117,77)"/>
+</g>
+<g>
+<title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;nir::types::Term&gt; (6,360,817 Ir, 0.35%)</title>
+<rect class="frame" x="1325.56" y="206" width="4.79" height="19" rx="2" fill="rgb(230,79,74)"/>
+</g>
+<g>
+<title>&lt;nir::types::Term as core::hash::Hash&gt;::hash::&lt;std::hash::random::DefaultHasher&gt; (6,360,817 Ir, 0.35%)</title>
+<rect class="frame" x="1325.56" y="186" width="4.79" height="19" rx="2" fill="rgb(233,77,81)"/>
+</g>
+<g>
+<title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (6,360,817 Ir, 0.35%)</title>
+<rect class="frame" x="1325.56" y="166" width="4.79" height="19" rx="2" fill="rgb(198,160,89)"/>
+</g>
+<g>
+<title>&lt;hashbrown::raw::RawTable&lt;(nir::types::Term, ())&gt;&gt;::reserve_rehash::&lt;hashbrown::map::make_hasher&lt;nir::types::Term, (), std::hash::random::RandomState&gt;::{closure#0}&gt; (4,249,353 Ir, 0.23%)</title>
+<rect class="frame" x="1330.35" y="206" width="3.20" height="19" rx="2" fill="rgb(216,135,75)"/>
+</g>
+<g>
+<title>nir::type_computations::charge_expanded_term (4,855,658 Ir, 0.27%)</title>
+<rect class="frame" x="1333.55" y="226" width="3.66" height="19" rx="2" fill="rgb(202,103,108)"/>
+</g>
+<g>
+<title>0x0000000000176380 (4,922,400 Ir, 0.27%)</title>
+<rect class="frame" x="1339.22" y="306" width="3.71" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Interpreter&gt;::selected_type_view (4,670,400 Ir, 0.26%)</title>
+<rect class="frame" x="1342.92" y="306" width="3.52" height="19" rx="2" fill="rgb(234,92,114)"/>
+</g>
+<g>
+<title>comptime_interpretor::selected_types::normalize::&lt;comptime_interpretor::selected_types::Tracked&gt; (4,205,940 Ir, 0.23%)</title>
+<rect class="frame" x="1342.92" y="286" width="3.17" height="19" rx="2" fill="rgb(218,75,71)"/>
+</g>
+<g>
+<title>0x0000000000176380 (10,208,800 Ir, 0.56%)</title>
+<rect class="frame" x="1362.53" y="366" width="7.69" height="19" rx="2" fill="rgb(224,167,94)"/>
+</g>
+<g>
+<title>&lt;comptime_interpretor::Value as core::clone::Clone&gt;::clone (9,702,000 Ir, 0.53%)</title>
+<rect class="frame" x="1370.22" y="366" width="7.31" height="19" rx="2" fill="rgb(244,129,89)"/>
+</g>
+</svg>

@@ -1799,11 +1799,15 @@ pub trait Splice {
 - **推荐方案（方案 A）**：从 `builtin.protocols.ops` 中删除 `BitAnd`/`BitOr`/`BitXor`/`Shl`/`Shr`，位操作统一走 `BitVec<N>` 的急切 `and`/`or`/`not`、`builtin.math.bit_*` 与整数固有方法。
 - **备选方案（方案 B）**：将它们移出 `ops.fl` 置入 `builtin.numeric.bits`，补全 `BitNot`/`Ashr`/`Lshr`，仅为整数和自定义大整数类型提供统一的泛型具名方法接口（无运算符语法绑定）。
 
+A
+
 ### OQ-01-02：`+=` / `-=` / `*=` / `/=` / `%=` 采取 `AddAssign..RemAssign` trait 还是纯 `Add + writeback` 语法降码
 - **来源引用**：[docs/resource-management/bindings.md](../../docs/resource-management/bindings.md#L62-L65) & `compiler/elaboration/src/program/places.rs:293-538`。
 - **冲突描述**：`bindings.md` 将复合赋值写成“定位左值、读旧值、复用算术、写回结果”，这一规则要求 `Self :- Copy`（否则读旧值后写回或右侧失败将破坏资源线性性），无法支持 `BigInt`、`Vec`、`Tensor` 等拥有内存对象的原地高效 `+=`。
 - **推荐方案（方案 A）**：正式引入 `AddAssign..RemAssign`（`*self` 原地更新）作为首要解析协议；若目标无对应 `*Assign` 实现但 `Self :- Copy + Add` 且目标可写，由编译器安全降码为“单次定位读-算-写”回退（但遇 `*Assign` 候选 `Unknown` 或歧义时绝不静默回退）。
 - **备选方案（方案 B）**：彻底要求所有支持 `op=` 的类型显式实现（或 `derive`）`*Assign`，`builtin` 为全部原生整数/浮点提供原生 `*Assign` 行为，移除依赖 `Copy` 的隐式读-写展开。
+
+A
 
 ### OQ-01-03：`Index.index` 返回 `*Output`（槽位指针）vs `Output`（可为值视图）
 - **来源引用**：[library/builtin/protocols/ops.fl](../../library/builtin/protocols/ops.fl#L82-L90) vs `proposal_trace/2026-9-7-tensor-algebra.fl:31-39`（非权威近期草案）。
@@ -1811,11 +1815,15 @@ pub trait Splice {
 - **推荐方案（方案 A）**：`Index` 固定为 `fn index(*self, idx: Idx) -> *Output` 专责“可寻址内部槽位”，所有计算视图/掩码/切片（如 `Vec[lo..hi]`、`Tensor[mask]`、`Tensor[0..2, ..]`）统一归入 `SpaceApply.space_apply(*self, ...) -> Target`。
 - **备选方案（方案 B）**：允许 `Index.index(*self, idx: Idx) -> Output` 直接返回任意 `Output`（指针或视图），`IndexMut` 保持 `assoc MutOutput: Type; fn index_mut(*self, idx: Idx) -> *MutOutput`。
 
+A
+
 ### OQ-01-04：`PartialEq` / `PartialOrd` 是否需要从 `Eq` / `Ord` 中拆分以容纳 IEEE 浮点数
 - **来源引用**：[library/builtin/numeric/comparison.fl](../../library/builtin/numeric/comparison.fl)、`library/meta/numeric/{equality,ordering}.fl` & [docs/control-flow/pattern-matching/index.md](../../docs/control-flow/pattern-matching/index.md)。
 - **冲突描述**：Flurry 当前仅有 `Eq` 与 `Ord`（无 `PartialEq`/`PartialOrd`），并将 `f16`/`bf16`/`f32`/`f64` 排除在外（原生比较走内置分支）。这导致任何泛型算法 `where T :- Eq` / `Ord` 均拒绝 `f32`/`f64`。
 - **推荐方案（方案 A）**：保持 `Eq`/`Ord` 单层简洁模型代表等价与全序（原生浮点继续遵守 IEEE `NaN != NaN` 标量语义），新增 `TotalOrd`（`total_cmp`）与 `TotalFloat<F>` 显式包装新类型接入有序集合与排序，避免拆分两倍 trait。
 - **备选方案（方案 B）**：效仿 Rust 拆分为 `PartialEq` + `Eq` 与 `PartialOrd` + `Ord`，`==`/`<` 绑定 `Partial*` 使原生浮点可以直接参与普通比较泛型约束。
+
+A
 
 ### OQ-01-05：Pipeline `|>` 的最终优先级与注入形式
 - **来源引用**：[docs/grammar/syntax](../../docs/grammar/syntax#L123)、`compiler/fmt/src/exprs.rs:2617`、`compiler/ast_lowering/src/expr.rs`。
@@ -1823,11 +1831,15 @@ pub trait Splice {
 - **推荐方案（方案 A）**：将 `|>` 优先级修正为 **`35`**（低于比较 `40` 与所有算术 `60/70`，高于 `and`/`or`/`==>`，左结合）——若希望 `cond_a or cond_b |> to_flag` 成立也可定为 **`15`**（介于 `==>` `10` 与 `or` `20` 之间，推荐 `35` 或 `15` 二选一，以 `35` 更少意外跨越逻辑连接词，或 `15` 与 Elixir/F# 最一致）；采纳命名所示 Elixir 式首参注入 `x |> f(a, b)` -> `f(x, a, b)` 与 `x |> f` -> `f(x)`。
 - **备选方案（方案 B）**：引入显式占位符 `_`（如 `x |> f(a, _, b)`），未写占位符则仅限一元 `f(x)`；或采用末参注入。
 
+修改优先级后，将该算符保留，目前不打算支持pipeline传参，那会导致风格分裂。
+
 ### OQ-01-06：`==>` 在 `bool` 与 `parse` 中的精确边界
 - **来源引用**：[docs/grammar/syntax](../../docs/grammar/syntax#L121)、`compiler/parse/src/expressions.rs:194-198`、`compiler/fmt/src/exprs.rs:2601,2626`、`docs/type/prompt.fl`。
 - **冲突描述**：`parse` 把 `a ==> b ==> c` 解析为左结合而 `fmt` 视为右结合；同时需作者最终拍板 `==>` 在运行期是否严格为短路 `(not lhs) or rhs` 而不开放给用户类型重载。
 - **推荐方案（方案 A）**：立即修复 `parse` 为右结合（与 `fmt` 一致，优先级 `10`）；仅作用于 PTC 命题与原生 `bool`（按短路 `(not lhs) or rhs` 求值并支持 occurrence typing），不开放用户重载与 `BitVec` 重载。
 - **备选方案（方案 B）**：仅限 PTC 规范子句使用 `==>`，禁止在普通运行期值表达式出现（但需同步移除或报错于现存已接收表达语法的 `bool` 解析场景）。
+
+A, 并且新增重载trait，于是用户可以构造出 `graph_node_a ==> graph_node_b` 这样的谓词。另外，`==>`也用于一般规格系统，目前verfication系统设计还没有定下来，暂时不用管。
 
 ### OQ-01-07：`Default` 方法名 `default_value` vs `default` 与 `ComptimeHash` 状态传递形式
 - **来源引用**：[library/builtin/protocols/traits.fl](../../library/builtin/protocols/traits.fl#L197-L200)、[library/meta/data/hashing.fl](../../library/meta/data/hashing.fl) 与 `AGENTS.md`（comptime 无指针规则）。
@@ -1838,13 +1850,40 @@ pub trait Splice {
   1. 维持 `default_value()` 名称（避免与 `default` 默认策略/分配器字段冲突，且已写入现行库）；
   2. `ComptimeHasher` + `ComptimeHash.hash(self, state: H) -> H` 采用函数式线程返回状态以对齐 Runtime 流式防碰撞契约（同时允许 `DefaultComptimeHasher` 采用确定性常数种子）。
 
+我怎么不记得default是关键字？如果是的话就把它删了。我更推荐default()，另外，如果只需要一个常量或者全局变量的话，那就直接static default = ...
+
 ### OQ-01-08：表达式负字面量 `-32px` 与有符号最小值 `-128i8` 的交互
 - **来源引用**：[docs/basics/literals.md](../../docs/basics/literals.md)、[docs/traits/protocols.md](../../docs/traits/protocols.md#L141) & `compiler/parse/src/expressions.rs`。
 - **冲突描述**：[docs/basics/literals.md](../../docs/basics/literals.md) 明确规定 `-` 为一元前缀运算符而非字面量一部分。因此 `-128i8` 若严格先执行 `LiteralInto<.i8, i8>(128)` 会因 `128 > i8.MAX (127)` 溢出；同理 `-32px` 要求 `Pixel` 额外实现 `Neg` 才能取负。
 - **推荐方案（方案 A）**：对无后缀或自带内建有符号整型后缀的负字面量（如 `-128i8`），编译器原子级合并前置 `-` 与整数字面量作范围校验；自定义 `LiteralInto` 保持 `-` 走 `Neg` 协议（使 `u32` 等无符号后缀 `-10u32` 天然报缺失 `Neg` 错误），或显式文档约定需负数构造的自定义后缀实现 `Neg`。
 - **备选方案（方案 B）**：保留表达式 `-` 仅走 `Neg` 原则不例外，仅在自定义/原生类型中提供负值构造函数（对 `-128i8` 强制要求写 `-127i8 - 1` 或 `(-128).as(i8)`——体验较差，不推荐）。
 
+A
+
 ### OQ-01-09：`Concat` (`++`) 的失败与分配模型（`String ++ str` vs `BitVec`）
 - **来源引用**：`compiler/elaboration/src/program/operators.rs:551-581`、`library/std/string_impl/string.fl` & [docs/program-synthesis/bitvec-algebra.md](../../docs/program-synthesis/bitvec-algebra.md)。
 - **冲突描述**：`String` 扩容需要运行时依赖 `.allocator` 并可能产生 `!AllocErr`；若 `String ++ str` 将 `Output` 设为 `!AllocErr String`，链式 `a ++ b ++ c` 无法直接继续作为 `Concat` 左操作数（除非写成 `(a ++ b)! ++ c`）。
 - **推荐方案**：Runtime `Concat` 主要面向无分配/确定性拼接（`BitVec`、`Array`、`Tuple`、预留/借用视图或返回 `!AllocErr String` 由调用方显式 `!` 解包，不暗自吞掉 OOM 也不依赖全局默认 panic）；运行期 `str ++ str` 禁止在 `builtin` 提供，强制引导至 `comptime` 或显式分配器 `String`。
+
+对，如果是String ++ str的话，那就是返回一个!AllocErr String，而不是String。
+
+另外，对于用到了分配器的地方，如果是DefaultAllocator.default的话，那么返回类型![] T而不是!AllocErr T。也就是说，默认分配器的分配失败是不可恢复的，所以不需要返回一个错误类型：
+
+struct Box
+where T,
+    .A: Type = DefaultAllocator,
+    .allocator: A = DefaultAllocator.default
+{
+    pub fn new(value: T, .allocator: A = DefaultAllocator.default) -> !std.mem.DecideAllocErr(A, allocator) T {
+        ...
+    }
+}
+
+-- std.mem.DecideAllocErr
+pub pure comptime fn DecideAllocErr(A: Type, quote allocator: lift A) -> meta.List<Type> {
+    if A == DefaultAllocator and Id<allocator> == Id<DefaultAllocator.default> {
+        []
+    } else {
+        [std.mem.AllocErr]
+    }
+}
