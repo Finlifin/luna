@@ -2,7 +2,7 @@
   "name": "vscode-flurry",
   "displayName": "Flurry",
   "description": "Official Flurry language support for Visual Studio Code powered by luna lsp (anar).",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "flurry-lang",
   "license": "MPL-2.0",
   "engines": {

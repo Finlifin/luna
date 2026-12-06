@@ -62,6 +62,8 @@ let activeServerLabel = "luna";
 let activeServerBinary = "";
 /** @type {string | null} */
 let activeServerSysroot = null;
+/** @type {boolean} */
+let legacyAnarWarned = false;
 
 /**
  * @param {vscode.ExtensionContext} context
@@ -259,19 +261,39 @@ async function startLanguageServer(context, notifyUser) {
     return;
   }
 
-  const binaryPath = resolveLunaBinary(context.extensionPath, cfg.get("anar.path", ""));
+  const configuredPath = cfg.get("anar.path", "");
+  const sysrootPath = resolveSysroot(context.extensionPath, cfg.get("anar.sysroot", ""));
+  const legacyConfigured = isLegacyAnarBinary(configuredPath);
+  const binaryPath = resolveLunaBinary(context.extensionPath, configuredPath, sysrootPath);
   if (!binaryPath) {
-    const msg =
-      "Could not find the `luna` executable. Build luna with `cargo build --release -p luna` (or `python3 -B development/cargo.py build --release -p luna`) or set `flurry.anar.path` in Settings.";
+    const msg = legacyConfigured
+      ? `Setting \`flurry.anar.path\` points to a retired standalone \`anar\` binary (${configuredPath}), and no \`luna\` executable was found. Build \`luna\` (\`cargo build --release -p luna\`) and clear or update \`flurry.anar.path\` in Settings.`
+      : "Could not find the `luna` executable. Build luna with `cargo build --release -p luna` (or `python3 -B development/cargo.py build --release -p luna`) or set `flurry.anar.path` in Settings.";
     logLine(`[warn] ${msg}`);
     updateStatusBar("$(warning) Flurry: luna not found", msg);
-    if (notifyUser) {
-      vscode.window.showWarningMessage(msg);
+    if (notifyUser || legacyConfigured) {
+      vscode.window.showWarningMessage(msg, "Open Settings").then((choice) => {
+        if (choice === "Open Settings") {
+          vscode.commands.executeCommand("workbench.action.openSettings", "flurry.anar.path");
+        }
+      });
     }
     return;
   }
 
-  const sysrootPath = resolveSysroot(context.extensionPath, cfg.get("anar.sysroot", ""));
+  if (legacyConfigured) {
+    const warnMsg = `Ignoring legacy standalone \`anar\` binary in flurry.anar.path (${configuredPath}); using \`luna\` at ${binaryPath}. Clear or update \`flurry.anar.path\` in Settings.`;
+    logLine(`[warn] ${warnMsg}`);
+    if (!legacyAnarWarned) {
+      legacyAnarWarned = true;
+      vscode.window.showWarningMessage(warnMsg, "Open Settings").then((choice) => {
+        if (choice === "Open Settings") {
+          vscode.commands.executeCommand("workbench.action.openSettings", "flurry.anar.path");
+        }
+      });
+    }
+  }
+
   const extraArgs = cfg.get("anar.extraArgs", []);
   const ignoreResolve = cfg.get("diagnostics.ignoreNameResolutionErrors", false);
   const args = serverArguments(sysrootPath, extraArgs, ignoreResolve);
@@ -296,12 +318,22 @@ async function startLanguageServer(context, notifyUser) {
     handlePublishDiagnostics(params);
   });
 
+  let serverInitialized = false;
+
   client.on("exit", ({ code, signal, intentional }) => {
     if (!intentional && activeClient === client) {
       const detail = `luna lsp exited unexpectedly (code=${code}, signal=${signal || "none"})`;
       logLine(`[error] ${detail}`);
       activeClient = null;
       disposeFeatureProviders();
+
+      if (!serverInitialized) {
+        updateStatusBar(
+          "$(error) Flurry: init failed",
+          `${detail}\nClick to view logs or check flurry.anar.path.`
+        );
+        return;
+      }
 
       const now = Date.now();
       crashTimestamps = crashTimestamps.filter((ts) => now - ts < AUTO_RESTART_WINDOW_MS);
@@ -343,6 +375,8 @@ async function startLanguageServer(context, notifyUser) {
       await client.stop();
       return;
     }
+
+    serverInitialized = true;
 
     registerFeatureProviders(initResult);
 
@@ -452,7 +486,8 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
   }
 
   // Fallback: direct `luna fmt --emit stdout --stdin-filepath <file>` (e.g. when LSP is disabled).
-  const binaryPath = resolveLunaBinary(extensionPath, cfg.get("anar.path", ""));
+  const sysrootPath = resolveSysroot(extensionPath, cfg.get("anar.sysroot", ""));
+  const binaryPath = resolveLunaBinary(extensionPath, cfg.get("anar.path", ""), sysrootPath);
   if (!binaryPath) {
     return [];
   }
@@ -972,32 +1007,71 @@ function serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors = fa
 }
 
 /**
- * Discover the `luna` executable across explicit setting, workspace builds, dev cache, and PATH.
+ * Detect whether a configured path points to the retired standalone `anar` binary
+ * (which does not accept `luna`'s `lsp` / `fmt` subcommands).
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function isLegacyAnarBinary(filePath) {
+  if (!filePath || typeof filePath !== "string") {
+    return false;
+  }
+  const trimmed = filePath.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const base = path.basename(trimmed.replace(/\\/g, "/")).toLowerCase();
+  return base === "anar" || base === "anar.exe";
+}
+
+/**
+ * Discover the `luna` executable across explicit setting, workspace builds, sysroot parent, dev cache, and PATH.
  * Checks both `target/cargo/{release,debug}` (used by `development/cargo.py`) and standard `target/{release,debug}`,
  * picking the most recently built executable when multiple exist in the same root.
+ * If `configuredPath` points to a retired standalone `anar` binary, ignores it and falls back to `luna` discovery.
  *
  * @param {string} extensionPath
  * @param {string} configuredPath
+ * @param {string | null} [resolvedSysroot]
  * @returns {string | null}
  */
-function resolveLunaBinary(extensionPath, configuredPath) {
+function resolveLunaBinary(extensionPath, configuredPath, resolvedSysroot = null) {
   const exeName = process.platform === "win32" ? "luna.exe" : "luna";
   if (configuredPath && configuredPath.trim().length > 0) {
     const expanded = configuredPath.trim();
-    if (isExecutableFile(expanded)) {
-      return expanded;
+    if (!isLegacyAnarBinary(expanded)) {
+      if (isExecutableFile(expanded)) {
+        return expanded;
+      }
+      return null;
     }
-    return null;
+    // Legacy `.../anar`: prefer a sibling `luna` in the same directory if installed,
+    // otherwise fall through to normal `luna` auto-discovery.
+    const siblingLuna = path.join(path.dirname(expanded), exeName);
+    if (isExecutableFile(siblingLuna)) {
+      return siblingLuna;
+    }
   }
 
+  const seenRoots = new Set();
   const candidateRoots = [];
+  const pushRoot = (root) => {
+    if (root && !seenRoots.has(root)) {
+      seenRoots.add(root);
+      candidateRoots.push(root);
+    }
+  };
+
   for (const folder of vscode.workspace.workspaceFolders || []) {
-    candidateRoots.push(folder.uri.fsPath);
+    pushRoot(folder.uri.fsPath);
+  }
+  if (resolvedSysroot && typeof resolvedSysroot === "string" && resolvedSysroot.trim().length > 0) {
+    pushRoot(path.dirname(resolvedSysroot.trim()));
   }
   // Walk up from the extension directory (e.g. `<repo>/eco/vscode-flurry`).
   let dir = extensionPath;
   for (let i = 0; i < 4; i++) {
-    candidateRoots.push(dir);
+    pushRoot(dir);
     const parent = path.dirname(dir);
     if (parent === dir) {
       break;
@@ -1304,6 +1378,7 @@ function logLine(line) {
 module.exports = {
   activate,
   deactivate,
+  isLegacyAnarBinary,
   resolveLunaBinary,
   serverArguments,
   resolveSysroot,

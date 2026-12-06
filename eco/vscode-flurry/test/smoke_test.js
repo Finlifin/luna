@@ -236,6 +236,36 @@ function testExtensionModuleLoadsWithStubVscode() {
     const filtered = ext.filterLspDiagnostics(sampleDiags, true);
     assert.strictEqual(filtered.length, 1);
     assert.strictEqual(filtered[0].code, "E2007");
+
+    // Legacy standalone `anar` binary detection & fallback to `luna` discovery
+    assert.strictEqual(ext.isLegacyAnarBinary("/home/fin/.local/bin/anar"), true);
+    assert.strictEqual(ext.isLegacyAnarBinary("C:\\tools\\anar.exe"), true);
+    assert.strictEqual(ext.isLegacyAnarBinary("/usr/local/bin/luna"), false);
+    assert.strictEqual(ext.isLegacyAnarBinary(""), false);
+
+    const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "flurry-legacy-anar-"));
+    try {
+      const fakeAnar = path.join(tmpBinDir, "anar");
+      const fakeSiblingLuna = path.join(tmpBinDir, "luna");
+      fs.writeFileSync(fakeAnar, "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+      fs.writeFileSync(fakeSiblingLuna, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      assert.strictEqual(
+        ext.resolveLunaBinary(EXT_ROOT, fakeAnar, sysroot),
+        fakeSiblingLuna,
+        "legacy anar path must prefer sibling luna executable when present"
+      );
+      fs.unlinkSync(fakeSiblingLuna);
+      const fallback = ext.resolveLunaBinary(EXT_ROOT, fakeAnar, sysroot);
+      if (fallback !== null) {
+        assert.strictEqual(
+          ext.isLegacyAnarBinary(fallback),
+          false,
+          `legacy anar path must never resolve back to anar (got ${fallback})`
+        );
+      }
+    } finally {
+      fs.rmSync(tmpBinDir, { recursive: true, force: true });
+    }
   } finally {
     Module._load = origLoad;
   }
