@@ -22,9 +22,7 @@ fn demo() -> !std.io.IoErr void {
 }
 
 fn main() {
-    let succeeded = demo() match {
-        _! => true,
-        error _ => false,
-    }
-    assumes succeeded;
+    demo()! {
+        _ => std.process.abort(),
+    };
 }

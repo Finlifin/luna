@@ -38,15 +38,13 @@ fn demo() -> !std.io.IoErr void {
 }
 
 fn main() {
-    let ok = demo() match {
-        _! => true,
-        error _ => false,
+    demo()! {
+        _ => std.process.abort(),
     };
-    assumes ok;
 }
 ```
 
-上例展示了编译期函数计算格式字符串、`std.fmt.Parse` 在编译期对变参类型与数量进行静态检查、原生错误结果 `!std.io.IoErr void` 的 `?`/`!` 传播与模式解构，以及通过 `std.prelude` 调用 Linux 原生格式化输出。
+上例展示了编译期函数计算格式字符串、`std.fmt.Parse` 在编译期对变参类型与数量进行静态检查、原生错误结果 `!std.io.IoErr void` 的 `!` 传播与 `! { ... }` 错误消去，以及通过 `std.prelude` 调用 Linux 原生格式化输出。
 
 ---
 

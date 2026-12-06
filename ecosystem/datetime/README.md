@@ -52,9 +52,11 @@ where
 {
     let now: SystemTime = system_clock()#;
     let _zone_hint: str = local_timezone()#;
-    let utc_nanos: i128 = now.duration_since(SystemTime.UNIX_EPOCH) match {
-        dur! => dur.as_nanos().as(i128),
-        error _ => return error DateTimeErr.Overflow,
+    let dur = now.duration_since(SystemTime.UNIX_EPOCH)! {
+        _ => return error DateTimeErr.Overflow,
+    };
+    let utc_nanos: i128 = i128.as(TryFrom<u128>).try_from(dur.as_nanos())! {
+        _ => return error DateTimeErr.Overflow,
     };
     let offset = tz.offset_at_utc(utc_nanos)!;
     formatter.format_timestamp(utc_nanos, offset, out)
