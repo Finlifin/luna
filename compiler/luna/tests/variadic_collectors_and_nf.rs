@@ -605,3 +605,122 @@ fn sysroot_prelude_exports_variadic_collectors_and_runs_with_default_bindings() 
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(result.unwrap(), Value::UnsignedInteger(3));
 }
+
+#[test]
+fn native_sysroot_extended_variadic_collector_assoc_tmp_void_and_drop() {
+    let source = r#"
+use std.prelude.*;
+
+struct ComponentPropertySet {
+    width: u32,
+    height: u32,
+}
+
+impl ExtendedVariadicCollector for ComponentPropertySet {
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void };
+
+    fn extended_variadic_init() -> void where _Ps {
+        ()
+    }
+
+    fn extended_variadic_collect(
+        tmp: *void,
+        properties: Ps,
+    ) -> ComponentPropertySet
+    where Ps
+    {
+        let _ = tmp;
+        var w: u32 = 0u32;
+        var h: u32 = 0u32;
+        inline if Type.predicates.has_field(Ps, .width) {
+            inline if Type.predicates.eq(meta.structs.FieldType(Ps, .width), u32) {
+                w = properties.width;
+            }
+        }
+        inline if Type.predicates.has_field(Ps, .height) {
+            inline if Type.predicates.eq(meta.structs.FieldType(Ps, .height), u32) {
+                h = properties.height;
+            }
+        }
+        ComponentPropertySet { width: w, height: h }
+    }
+}
+
+fn make_box(...props: ComponentPropertySet) -> ComponentPropertySet {
+    props
+}
+
+struct BufferTmp {
+    scale: u32,
+}
+
+impl Drop for BufferTmp {
+    fn drop(*self) {
+        if self.scale.* != 3u32 {
+            std.process.panic("unexpected BufferTmp scale at drop");
+        }
+    }
+}
+
+struct ScaledBox {
+    width: u32,
+    height: u32,
+}
+
+impl ExtendedVariadicCollector for ScaledBox {
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { BufferTmp };
+
+    fn extended_variadic_init() -> BufferTmp where _Ps {
+        BufferTmp { scale: 2u32 }
+    }
+
+    fn extended_variadic_collect(tmp: *BufferTmp, properties: Ps) -> ScaledBox
+    where Ps
+    {
+        var w: u32 = 0u32;
+        var h: u32 = 0u32;
+        inline if Type.predicates.has_field(Ps, .width) {
+            inline if Type.predicates.eq(meta.structs.FieldType(Ps, .width), u32) {
+                let raw_w: u32 = properties.width;
+                w = raw_w * tmp.scale.*;
+            }
+        }
+        inline if Type.predicates.has_field(Ps, .height) {
+            inline if Type.predicates.eq(meta.structs.FieldType(Ps, .height), u32) {
+                let raw_h: u32 = properties.height;
+                h = raw_h * tmp.scale.*;
+            }
+        }
+        tmp.scale.* = 3u32;
+        ScaledBox { width: w, height: h }
+    }
+}
+
+fn make_scaled(...props: ScaledBox) -> ScaledBox {
+    props
+}
+
+test {
+    let b = make_box { width: 10u32, height: 20u32 }
+    if b.width != 10u32 or b.height != 20u32 {
+        std.process.panic("unexpected ComponentPropertySet result");
+    }
+
+    let s = make_scaled { width: 10u32, height: 20u32 }
+    if s.width != 20u32 or s.height != 40u32 {
+        std.process.panic("unexpected ScaledBox result");
+    }
+}
+"#;
+    let dir = WorkDir::new();
+    dir.write("main.fl", source);
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let sysroot_str = sysroot.to_str().unwrap();
+    let output = dir.run(&["test", "main.fl", "--sysroot", sysroot_str]);
+    assert!(
+        output.status.success(),
+        "luna test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

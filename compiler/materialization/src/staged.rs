@@ -7,8 +7,8 @@ use comptime_interpretor::{ClosureIdentity, CodeSession, Interpreter, Value};
 pub(super) struct Snapshot {
     source: DeclarationSnapshot,
     code: CodeSession,
-    from_published_scope: bool,
     source_package_ptr: usize,
+    published_source: Option<std::sync::Weak<n::Package>>,
     seed_declarations: std::collections::BTreeSet<nir::DeclarationId>,
     seed_runtime_ids: std::collections::BTreeSet<nir::RuntimeId>,
     seed_primitives: std::collections::BTreeSet<nir::Primitive>,
@@ -16,6 +16,7 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     fn capture(
         source: DeclarationSource<'_>,
         fuel: &mut usize,
@@ -26,8 +27,8 @@ impl Snapshot {
         Ok(Self {
             source,
             code,
-            from_published_scope: false,
             source_package_ptr,
+            published_source: None,
             seed_declarations: std::collections::BTreeSet::new(),
             seed_runtime_ids: std::collections::BTreeSet::new(),
             seed_primitives: std::collections::BTreeSet::new(),
@@ -35,33 +36,16 @@ impl Snapshot {
         })
     }
 
-    #[allow(dead_code)]
-    fn for_scope<'s>(
-        slot: &'s mut Option<Self>,
-        scope: &type_resolution::dispatch::DeclarationScope<'_>,
-        fuel: &mut usize,
-    ) -> Result<&'s mut Self, nir::copy_budget::CopyBudgetExhausted> {
-        let current = scope.published_snapshot();
-        let replace = slot.as_ref().is_none_or(|existing| match current {
-            Some(source) => !std::sync::Arc::ptr_eq(existing.source.package(), source.package()),
-            None => existing.from_published_scope,
-        });
-        if replace {
-            let mut captured = Self::capture(scope.declaration_source(), fuel)?;
-            captured.from_published_scope = current.is_some();
-            *slot = Some(captured);
-        }
-        Ok(slot.as_mut().expect("source snapshot was captured"))
-    }
-
     fn for_scope_expression<'s>(
         slot: &'s mut Option<Self>,
         scope: &type_resolution::dispatch::DeclarationScope<'_>,
         expression: &n::Expr,
+        extra_declarations: &[nir::DeclarationId],
         fuel: &mut usize,
     ) -> Result<&'s mut Self, nir::copy_budget::CopyBudgetExhausted> {
         let package = scope.declaration_source().package();
         let source_package_ptr = package as *const n::Package as usize;
+        let current_published = scope.published_snapshot();
         let mut expr_decls = std::collections::BTreeSet::new();
         let mut expr_rts = std::collections::BTreeSet::new();
         let mut expr_prims = std::collections::BTreeSet::new();
@@ -73,13 +57,20 @@ impl Snapshot {
             &mut expr_prims,
             &mut expr_structural,
         );
-        let same_source = slot
-            .as_ref()
-            .is_some_and(|existing| existing.source_package_ptr == source_package_ptr);
+        expr_decls.extend(extra_declarations.iter().copied());
+        let same_source = slot.as_ref().is_some_and(|existing| {
+            existing.source_package_ptr == source_package_ptr
+                && match (&existing.published_source, current_published) {
+                    (Some(prev), Some(curr)) => prev
+                        .upgrade()
+                        .is_some_and(|prev| std::sync::Arc::ptr_eq(&prev, curr.package())),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
         let covered = same_source
             && slot.as_ref().is_some_and(|existing| {
-                !existing.from_published_scope
-                    && expr_decls.is_subset(&existing.seed_declarations)
+                expr_decls.is_subset(&existing.seed_declarations)
                     && expr_rts.is_subset(&existing.seed_runtime_ids)
                     && expr_prims.is_subset(&existing.seed_primitives)
                     && expr_structural.is_subset(&existing.seed_structural)
@@ -89,25 +80,25 @@ impl Snapshot {
         }
         let mut merged_decls = slot
             .as_ref()
-            .filter(|existing| same_source && !existing.from_published_scope)
+            .filter(|_| same_source)
             .map(|existing| existing.seed_declarations.clone())
             .unwrap_or_default();
         merged_decls.extend(expr_decls);
         let mut merged_rts = slot
             .as_ref()
-            .filter(|existing| same_source && !existing.from_published_scope)
+            .filter(|_| same_source)
             .map(|existing| existing.seed_runtime_ids.clone())
             .unwrap_or_default();
         merged_rts.extend(expr_rts);
         let mut merged_prims = slot
             .as_ref()
-            .filter(|existing| same_source && !existing.from_published_scope)
+            .filter(|_| same_source)
             .map(|existing| existing.seed_primitives.clone())
             .unwrap_or_default();
         merged_prims.extend(expr_prims);
         let mut merged_structural = slot
             .as_ref()
-            .filter(|existing| same_source && !existing.from_published_scope)
+            .filter(|_| same_source)
             .map(|existing| existing.seed_structural)
             .unwrap_or_default();
         merged_structural.merge(expr_structural);
@@ -133,8 +124,8 @@ impl Snapshot {
         *slot = Some(Self {
             source,
             code,
-            from_published_scope: false,
             source_package_ptr,
+            published_source: current_published.map(|s| std::sync::Arc::downgrade(s.package())),
             seed_declarations: merged_decls,
             seed_runtime_ids: merged_rts,
             seed_primitives: merged_prims,
@@ -282,8 +273,14 @@ pub(super) fn type_initializer_host<'a>(
             }
             _ => return Err("expected an associated Type projection".into()),
         };
-        let snapshot = Snapshot::for_scope(retained, scope, &mut budget.steps)
-            .map_err(|_| nir::NominalAdmissionError::Budget)?;
+        let snapshot = Snapshot::for_scope_expression(
+            retained,
+            scope,
+            &read,
+            &[implementation],
+            &mut budget.steps,
+        )
+        .map_err(|_| nir::NominalAdmissionError::Budget)?;
         match snapshot.execute(
             &read,
             scope.capabilities(),
@@ -391,6 +388,7 @@ impl Builder<'_, '_> {
             &mut self.invocation_snapshot,
             self.world.scope(),
             expression,
+            &[],
             &mut self.fuel,
         )
         .map_err(|error| {
