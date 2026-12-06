@@ -546,7 +546,8 @@ impl DepGraph {
                 });
                 let hit_by_view = !matches!(killed_view, ViewIdentity::Empty)
                     && (view_subset(&edge.target, killed_view, facts) == TriBool::True
-                        || view_separated(&edge.target, killed_view, facts) == TriBool::False);
+                        || view_separated(&edge.target, killed_view, facts) == TriBool::False
+                        || symbolic_view_killed_by(&edge.target, killed_view, facts));
                 if hit_by_instance || hit_by_view {
                     self.invalidated.entry(holder.clone()).or_insert_with(|| {
                         InvalidationRecord::Killed {
@@ -715,6 +716,49 @@ fn dedup_edges(edges: Vec<DepEdge>) -> Vec<DepEdge> {
         }
     }
     out
+}
+
+fn symbolic_view_killed_by(
+    edge: &ViewIdentity,
+    killed: &ViewIdentity,
+    facts: &AlgebraFacts,
+) -> bool {
+    match (edge, killed) {
+        (ViewIdentity::Union(parts), _) => parts
+            .iter()
+            .any(|p| symbolic_view_killed_by(p, killed, facts)),
+        (_, ViewIdentity::Union(parts)) => parts
+            .iter()
+            .any(|p| symbolic_view_killed_by(edge, p, facts)),
+        (
+            ViewIdentity::Symbolic {
+                spec_fn: f1,
+                receiver: r1,
+                args: a1,
+                snapshot_ver: v1,
+            },
+            ViewIdentity::Symbolic {
+                spec_fn: f2,
+                receiver: r2,
+                args: a2,
+                snapshot_ver: v2,
+            },
+        ) => {
+            if r1 != r2 || v1 > v2 {
+                return false;
+            }
+            if f1 == f2 && a1 == a2 {
+                return true;
+            }
+            facts
+                .view_containments
+                .contains(&super::view_algebra::ExportedViewContainment {
+                    sub_spec: *f1,
+                    sup_spec: *f2,
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Accumulated memory side-effect footprint across the six orthogonal effects.
@@ -1502,11 +1546,18 @@ impl<'a> Analyzer<'a> {
                 .get(idx)
                 .cloned()
                 .unwrap_or((nir::Sort::Runtime, Term::Primitive(P::Void)));
-            let label = if idx == 0 && is_method {
-                "self".to_string()
-            } else {
-                format!("arg{idx}")
-            };
+            let label = self
+                .oracle
+                .parameter_names(function.declaration)
+                .and_then(|names| names.get(idx))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if idx == 0 && is_method {
+                        "self".to_string()
+                    } else {
+                        format!("arg{idx}")
+                    }
+                });
             state.param_by_local.insert(local, idx_u32);
             state.param_labels.insert(idx_u32, label.clone());
             state.local_types.insert(local, ty.clone());
@@ -3541,6 +3592,15 @@ impl<'a> Analyzer<'a> {
                 }
                 self.check_deps_live(state, &ptr_val.deps, expr.source)?;
                 for v in &ptr_val.views {
+                    let mut read_roots = BTreeSet::new();
+                    v.identity.root_instances(&mut read_roots);
+                    for root in read_roots {
+                        if let ResourceInstanceId::LocalSlot(local_id) = root {
+                            state
+                                .deps
+                                .check_holder_valid(&HolderKey::Local(local_id), expr.source)?;
+                        }
+                    }
                     state.footprint.record_read(v.clone());
                 }
                 // Reading an independent non-pointer/non-view value detaches from source storage
@@ -4587,8 +4647,35 @@ impl<'a> Analyzer<'a> {
             )?;
 
             // 3. Apply instantiated effects onto caller's two graphs ($G_R$, $G_D$, $\mathcal{F}$).
+            // Verify that any local view/pointer holder read through a pointer argument
+            // (e.g. `old_slice.len()` passing `old_slice.ref` as `*self`) has not been invalidated.
             for r in &call_footprint.reads {
+                let mut read_roots = BTreeSet::new();
+                r.identity.root_instances(&mut read_roots);
+                for root in read_roots {
+                    if let ResourceInstanceId::LocalSlot(local_id) = root {
+                        state
+                            .deps
+                            .check_holder_valid(&HolderKey::Local(local_id), call_expr.source)?;
+                    }
+                }
                 state.footprint.record_read(r.clone());
+            }
+            if contract.pure {
+                for (arg, val) in arguments.iter().zip(&arg_vals) {
+                    for v in &val.views {
+                        let mut roots = BTreeSet::new();
+                        v.identity.root_instances(&mut roots);
+                        for root in roots {
+                            if let ResourceInstanceId::LocalSlot(local_id) = root {
+                                state.deps.check_holder_valid(
+                                    &HolderKey::Local(local_id),
+                                    arg.value.source,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
             for w in &call_footprint.writes {
                 state.footprint.record_write(w.clone());
@@ -4833,33 +4920,62 @@ impl<'a> Analyzer<'a> {
 
     fn apply_kill(&self, state: &mut TwoGraphState, view: &ViewRecord, prov: &KillProvenance) {
         state.footprint.record_kill(view.clone());
-        let mut roots = BTreeSet::new();
-        view.identity.root_instances(&mut roots);
-        if roots.is_empty() {
-            state
-                .deps
-                .invalidate_killed_view(&view.identity, None, prov, &state.facts);
-            return;
-        }
-        for root in roots {
-            let killed = state.resources.kill_subtree(&root, prov.clone());
-            for (k_inst, k_gen) in killed {
-                state.deps.invalidate_killed_view(
-                    &view.identity,
-                    Some((&k_inst, k_gen)),
-                    prov,
-                    &state.facts,
-                );
+        match &view.identity {
+            ViewIdentity::Empty | ViewIdentity::RootTop(_) => {}
+            ViewIdentity::Union(items) => {
+                for item in items {
+                    let sub =
+                        ViewRecord::new(item.clone(), view.cardinality, view.provenance.clone());
+                    self.apply_kill(state, &sub, prov);
+                }
             }
-            // Bump generation for heap/container reallocation so newly acquired views
-            // after this call get `g1 != g0` and are NOT confused with dead `g0` views.
-            if matches!(
-                root,
-                ResourceInstanceId::ParamOwnedHeap { .. }
-                    | ResourceInstanceId::ParamPointee { .. }
-                    | ResourceInstanceId::AllocSite { .. }
-            ) {
-                state.resources.allocate_next_gen(&root);
+            ViewIdentity::Grounded {
+                instance,
+                path: ViewPath::Whole,
+                ..
+            } => {
+                let killed = state.resources.kill_subtree(instance, prov.clone());
+                for (k_inst, k_gen) in killed {
+                    state.deps.invalidate_killed_view(
+                        &view.identity,
+                        Some((&k_inst, k_gen)),
+                        prov,
+                        &state.facts,
+                    );
+                }
+                // Bump generation for heap/container reallocation so newly acquired views
+                // after this call get `g1 != g0` and are NOT confused with dead `g0` views.
+                if matches!(
+                    instance,
+                    ResourceInstanceId::ParamOwnedHeap { .. }
+                        | ResourceInstanceId::ParamPointee { .. }
+                        | ResourceInstanceId::AllocSite { .. }
+                ) {
+                    state.resources.allocate_next_gen(instance);
+                }
+            }
+            ViewIdentity::Grounded { instance, .. } => {
+                // Sub-region kill (field/index/range): invalidate dependent views
+                // without killing the whole parent container/allocation.
+                state
+                    .deps
+                    .invalidate_killed_view(&view.identity, None, prov, &state.facts);
+                state.resources.bump_content_version(instance);
+            }
+            ViewIdentity::Symbolic { .. } => {
+                // Encapsulated symbolic sub-resource kill (e.g. `self.buffer()` or
+                // `self.sub_view(...)`): invalidate all views targeting this symbolic
+                // resource (and contained sub-views) at or before this snapshot version,
+                // and bump the receiver's content version so fresh post-kill views remain
+                // valid while keeping the receiver container slot itself `Alive`.
+                state
+                    .deps
+                    .invalidate_killed_view(&view.identity, None, prov, &state.facts);
+                let mut roots = BTreeSet::new();
+                view.identity.root_instances(&mut roots);
+                for root in roots {
+                    state.resources.bump_content_version(&root);
+                }
             }
         }
     }

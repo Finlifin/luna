@@ -3692,11 +3692,26 @@ fn elaborate_candidate<'a, 'h>(
         }
     })?;
     if !inspect_attributes {
+        let mut param_names: BTreeMap<DeclarationId, Vec<String>> = BTreeMap::new();
+        for (owner, info) in checker.package.owners() {
+            let sig = match &info.node.expect_item().kind {
+                ItemKind::Fn(sig, _) | ItemKind::Case(sig, _) | ItemKind::FnDeclaration(sig) => sig,
+                _ => continue,
+            };
+            let decl = declaration(checker.package, &checker.package_identities, owner);
+            let names = sig
+                .params
+                .iter()
+                .map(|p| p.name.name.as_str().to_string())
+                .collect();
+            param_names.insert(decl, names);
+        }
         let mut memory_limits = crate::verification::Limits::default();
         memory_limits.arithmetic.steps = 2_000_000;
-        crate::verification::memory_effects::verify_package_incremental(
+        crate::verification::memory_effects::verify_package_incremental_with_param_names(
             &output,
             &verified_upstream.packages,
+            Some(&param_names),
             &mut memory_limits,
         )
         .map_err(|failure| {

@@ -20,7 +20,9 @@ use nir::program::{ContractBoundary, Function, Package, SourceRange};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub use contracts::{verify_package, verify_package_incremental};
+pub use contracts::{
+    verify_package, verify_package_incremental, verify_package_incremental_with_param_names,
+};
 pub use two_graph::{DepEdge, DepKind, EffectFootprint, KillProvenance, TwoGraphState};
 pub use view_algebra::{
     AlgebraFacts, Cardinality, ExportedViewContainment, FieldStep, GenId, IndexTerm, IntRelation,

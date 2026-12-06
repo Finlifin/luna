@@ -2186,7 +2186,7 @@ impl Builder<'_, '_> {
         }
         let comptime = function.phase == n::FunctionPhase::Comptime;
         let separated_params = if !comptime {
-            extract_separated_param_pairs(&function)
+            extract_separated_param_pairs(self.package, &function)
         } else {
             Vec::new()
         };
@@ -6946,40 +6946,112 @@ fn validate_materialized_bit_convert_safety(
 /// Extract certified pairwise `separated(param_a, param_b)` parameter slot pairs
 /// from runtime function preconditions before specification erasure so downstream
 /// LLVM behavior certification can attach sound `noalias` attributes.
-fn extract_separated_param_pairs(function: &n::Function) -> Vec<(usize, usize)> {
+fn extract_separated_param_pairs(
+    package: &n::Package,
+    function: &n::Function,
+) -> Vec<(usize, usize)> {
     use nir::program::ExprKind as K;
-    fn param_slot(expr: &n::Expr, params: &[n::LocalId], depth: usize) -> Option<usize> {
+    fn is_separated_callee(package: &n::Package, callee: &n::Expr) -> bool {
+        let decl = match &callee.kind {
+            K::Function(id)
+            | K::FunctionInstance {
+                declaration: id, ..
+            }
+            | K::PlannedFunctionInstance {
+                declaration: id, ..
+            } => *id,
+            _ => return false,
+        };
+        package.functions.iter().any(|f| {
+            f.declaration == decl
+                && package.safety_contracts.is_spec(decl)
+                && (f.name == "separated" || matches!(f.body.kind, K::MemorySeparated(..)))
+        })
+    }
+    fn param_slot<'a>(
+        expr: &'a n::Expr,
+        params: &[n::LocalId],
+        aliases: &BTreeMap<n::LocalId, &'a n::Expr>,
+        depth: usize,
+    ) -> Option<usize> {
         if depth >= 16 {
             return None;
         }
         match &expr.kind {
-            K::Local(id) => params.iter().position(|p| p == id),
+            K::Local(id) => params.iter().position(|p| p == id).or_else(|| {
+                aliases
+                    .get(id)
+                    .and_then(|bound| param_slot(bound, params, aliases, depth + 1))
+            }),
             K::MemoryRefCellView {
                 target,
                 range: None,
-            } => param_slot(target, params, depth + 1),
+            } => param_slot(target, params, aliases, depth + 1),
             K::Call { arguments, .. } if arguments.len() == 1 => {
                 // `AsCell.as_cell(param)` wrapper on `*T`.
-                param_slot(&arguments[0].value, params, depth + 1)
+                param_slot(&arguments[0].value, params, aliases, depth + 1)
+            }
+            K::CallPreparation {
+                statements,
+                result: Some(tail),
+            }
+            | K::Block {
+                statements,
+                result: Some(tail),
+            } => {
+                let mut local_aliases = aliases.clone();
+                for stmt in statements {
+                    if let K::Let { binding, value } = &stmt.kind {
+                        local_aliases.insert(*binding, value);
+                    }
+                }
+                param_slot(tail, params, &local_aliases, depth + 1)
             }
             K::UnsafeScope(inner)
             | K::NewtypeConvert(inner)
-            | K::AssertReachability { value: inner, .. } => param_slot(inner, params, depth + 1),
+            | K::AssertReachability { value: inner, .. } => {
+                param_slot(inner, params, aliases, depth + 1)
+            }
             _ => None,
         }
     }
-    fn collect(expr: &n::Expr, params: &[n::LocalId], out: &mut Vec<(usize, usize)>, depth: usize) {
+    fn collect<'a>(
+        package: &n::Package,
+        expr: &'a n::Expr,
+        params: &[n::LocalId],
+        aliases: &BTreeMap<n::LocalId, &'a n::Expr>,
+        out: &mut Vec<(usize, usize)>,
+        depth: usize,
+    ) {
         if depth >= 32 {
             return;
         }
         match &expr.kind {
             K::And(a, b) => {
-                collect(a, params, out, depth + 1);
-                collect(b, params, out, depth + 1);
+                collect(package, a, params, aliases, out, depth + 1);
+                collect(package, b, params, aliases, out, depth + 1);
+            }
+            K::CallPreparation {
+                statements,
+                result: Some(tail),
+            }
+            | K::Block {
+                statements,
+                result: Some(tail),
+            } => {
+                let mut local_aliases = aliases.clone();
+                for stmt in statements {
+                    if let K::Let { binding, value } = &stmt.kind {
+                        local_aliases.insert(*binding, value);
+                    }
+                }
+                collect(package, tail, params, &local_aliases, out, depth + 1);
             }
             K::MemorySeparated(a, b) => {
-                if let (Some(i), Some(j)) = (param_slot(a, params, 0), param_slot(b, params, 0))
-                    && i != j
+                if let (Some(i), Some(j)) = (
+                    param_slot(a, params, aliases, 0),
+                    param_slot(b, params, aliases, 0),
+                ) && i != j
                 {
                     let pair = if i < j { (i, j) } else { (j, i) };
                     if !out.contains(&pair) {
@@ -6987,11 +7059,13 @@ fn extract_separated_param_pairs(function: &n::Function) -> Vec<(usize, usize)> 
                     }
                 }
             }
-            K::Call { arguments, .. } if arguments.len() == 2 => {
+            K::Call {
+                callee, arguments, ..
+            } if arguments.len() == 2 && is_separated_callee(package, callee) => {
                 // Builtin `separated(a, b)` call wrapping `MemorySeparated`.
                 if let (Some(i), Some(j)) = (
-                    param_slot(&arguments[0].value, params, 0),
-                    param_slot(&arguments[1].value, params, 0),
+                    param_slot(&arguments[0].value, params, aliases, 0),
+                    param_slot(&arguments[1].value, params, aliases, 0),
                 ) && i != j
                 {
                     let pair = if i < j { (i, j) } else { (j, i) };
@@ -7001,14 +7075,22 @@ fn extract_separated_param_pairs(function: &n::Function) -> Vec<(usize, usize)> 
                 }
             }
             K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
-                collect(inner, params, out, depth + 1);
+                collect(package, inner, params, aliases, out, depth + 1);
             }
             _ => {}
         }
     }
     let mut pairs = Vec::new();
+    let empty_aliases = BTreeMap::new();
     for pre in &function.interface.preconditions {
-        collect(pre, &function.interface.parameters, &mut pairs, 0);
+        collect(
+            package,
+            pre,
+            &function.interface.parameters,
+            &empty_aliases,
+            &mut pairs,
+            0,
+        );
     }
     pairs
 }

@@ -719,8 +719,11 @@ impl<'a, 'b> Analyzer<'a, 'b> {
     }
 
     fn mark_trap(&mut self) {
+        // `@llvm.trap()` is `noreturn memory(inaccessiblemem: write)`: `finalize()`
+        // still downgrades emitted `memory(...)` to `Unknown` when `!no_trap_or_unwind`,
+        // while leaving `self.memory` intact so certified `separated(a, b)` params
+        // can retain sound `noalias` if no non-arg memory was touched.
         self.no_trap_or_unwind = false;
-        self.memory = MemoryEffect::Unknown;
     }
 
     fn mark_volatile(&mut self, origin: Option<&PtrOrigin>) {
@@ -1836,6 +1839,10 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             memory,
             MemoryEffect::ArgMemRead | MemoryEffect::ArgMemReadWrite
         );
+        let raw_argmem_only = matches!(
+            self.memory,
+            MemoryEffect::ArgMemRead | MemoryEffect::ArgMemReadWrite
+        );
         let is_separated_from_all_other_ptrs = |slot: usize| -> bool {
             if ptr_param_count <= 1 {
                 return ptr_param_count == 1;
@@ -1863,7 +1870,8 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 } else {
                     PointerParamAttrs {
                         readonly: !self.written[slot] && !self.escaped[slot],
-                        noalias: argmem_only
+                        noalias: (argmem_only
+                            || (raw_argmem_only && !self.separated_params.is_empty()))
                             && !self.escaped[slot]
                             && is_separated_from_all_other_ptrs(slot),
                         captures_none: !self.escaped[slot],

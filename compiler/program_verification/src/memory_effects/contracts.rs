@@ -55,6 +55,10 @@ pub trait ContractOracle {
     ) -> Result<Option<EffectiveCallContract>, Error>;
 
     fn exported_containments(&self) -> &BTreeSet<ExportedViewContainment>;
+
+    fn parameter_names(&self, _declaration: DeclarationId) -> Option<&[String]> {
+        None
+    }
 }
 
 struct PackageOracle<'a> {
@@ -64,12 +68,16 @@ struct PackageOracle<'a> {
     trait_self_params: BTreeMap<DeclarationId, DeclarationId>,
     method_impls: BTreeMap<DeclarationId, (&'a nir::program::Implementation, DeclarationId)>,
     exported_containments: BTreeSet<ExportedViewContainment>,
+    parameter_names: Option<&'a BTreeMap<DeclarationId, Vec<String>>>,
     summaries: RefCell<BTreeMap<DeclarationId, FunctionSummary>>,
     in_progress: RefCell<BTreeSet<DeclarationId>>,
 }
 
 impl<'a> PackageOracle<'a> {
-    fn new(package: &'a Package) -> Self {
+    fn new(
+        package: &'a Package,
+        parameter_names: Option<&'a BTreeMap<DeclarationId, Vec<String>>>,
+    ) -> Self {
         let functions_by_id = package
             .functions
             .iter()
@@ -109,6 +117,7 @@ impl<'a> PackageOracle<'a> {
             trait_self_params,
             method_impls,
             exported_containments: BTreeSet::new(),
+            parameter_names,
             summaries: RefCell::new(BTreeMap::new()),
             in_progress: RefCell::new(BTreeSet::new()),
         }
@@ -161,6 +170,9 @@ impl ContractOracle for PackageOracle<'_> {
         match &callee.kind {
             K::Function(decl)
             | K::FunctionInstance {
+                declaration: decl, ..
+            }
+            | K::PlannedFunctionInstance {
                 declaration: decl, ..
             } => self.resolve_decl_contract(*decl, limits),
             K::TraitMethod {
@@ -259,6 +271,11 @@ impl ContractOracle for PackageOracle<'_> {
     fn exported_containments(&self) -> &BTreeSet<ExportedViewContainment> {
         &self.exported_containments
     }
+
+    fn parameter_names(&self, declaration: DeclarationId) -> Option<&[String]> {
+        self.parameter_names
+            .and_then(|map| map.get(&declaration).map(Vec::as_slice))
+    }
 }
 
 /// Verify all runtime functions and trait implementations in `package`.
@@ -273,7 +290,18 @@ pub fn verify_package_incremental(
     verified_packages: &BTreeSet<u64>,
     limits: &mut Limits,
 ) -> Result<PackageReport, Error> {
-    let mut oracle = PackageOracle::new(package);
+    verify_package_incremental_with_param_names(package, verified_packages, None, limits)
+}
+
+/// Incremental verification with source-level parameter names for diagnostic
+/// messages and actionable reachability fix-it suggestions (`-> &a &b str`).
+pub fn verify_package_incremental_with_param_names(
+    package: &Package,
+    verified_packages: &BTreeSet<u64>,
+    parameter_names: Option<&BTreeMap<DeclarationId, Vec<String>>>,
+    limits: &mut Limits,
+) -> Result<PackageReport, Error> {
+    let mut oracle = PackageOracle::new(package, parameter_names);
     let mut report = PackageReport::default();
 
     // 1. Pre-derive exported `spec fn` containment summaries within this package
@@ -313,7 +341,7 @@ pub fn verify_single_function(
     function: &Function,
     limits: &mut Limits,
 ) -> Result<FunctionSummary, Error> {
-    let oracle = PackageOracle::new(package);
+    let oracle = PackageOracle::new(package, None);
     verify_function_inner(package, &oracle, function, limits)
 }
 
