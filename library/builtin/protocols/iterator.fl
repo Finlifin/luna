@@ -971,7 +971,12 @@ impl IntoIterator for ?T where T {
     }
 }
 
-impl IntoIterator for !E T where T, E {
+impl IntoIterator for !E T
+where
+    T,
+    E,
+    requires not IterationType.predicates.is_error(T),
+{
     assoc Iter: IterationType = OnceIter<T>;
 
     fn into_iter(self) -> OnceIter<T> {

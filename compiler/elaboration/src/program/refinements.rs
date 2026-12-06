@@ -372,6 +372,11 @@ fn classify_refinement<'a>(
             {
                 observed = true
             }
+            _ if Checker::syntactic_type_predicate_qualifier_with(expr, &is_metatype)
+                .is_some_and(|(_, arg)| type_operand(arg)) =>
+            {
+                observed = true
+            }
             _ if Checker::syntactic_type_predicate_pair_with(expr, "eq", &is_metatype)
                 .is_some_and(|(a, b)| type_operand(a) && type_operand(b)) =>
             {

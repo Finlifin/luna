@@ -153,6 +153,74 @@ impl Checker<'_, '_> {
         inner(self, expr, 0)
     }
 
+    fn parse_type_predicate_qualifier(name: &str) -> Option<nir::TypeQualifier> {
+        Some(match name {
+            "is_optional" => nir::TypeQualifier::Optional,
+            "is_error" | "is_error_result" => nir::TypeQualifier::ErrorResult,
+            "is_effectful" => nir::TypeQualifier::Effectful,
+            "is_closure" => nir::TypeQualifier::Closure,
+            "is_lifted" => nir::TypeQualifier::Lifted,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn syntactic_type_predicate_qualifier_with<'h>(
+        expr: &Expr<'h>,
+        is_metatype: &impl Fn(&Expr<'_>) -> bool,
+    ) -> Option<(nir::TypeQualifier, &'h Expr<'h>)> {
+        let H::Application(callee, args) = &expr.kind else {
+            return None;
+        };
+        let H::Projection(namespace_expr, pred_name) = &callee.kind else {
+            return None;
+        };
+        let H::Projection(base, namespace) = &namespace_expr.kind else {
+            return None;
+        };
+        if namespace.name.as_str() != "predicates" || !is_metatype(base) {
+            return None;
+        }
+        let [Arg::Positional(arg)] = *args else {
+            return None;
+        };
+        let qualifier = Self::parse_type_predicate_qualifier(pred_name.name.as_str())?;
+        Some((qualifier, *arg))
+    }
+
+    pub(super) fn type_predicate_qualifier_call<'h>(
+        &mut self,
+        expr: &'h Expr<'h>,
+    ) -> Result<Option<(nir::TypeQualifier, &'h Expr<'h>)>, Error> {
+        let H::Application(callee, args) = &expr.kind else {
+            return Ok(None);
+        };
+        let H::Projection(namespace_expr, pred_name) = &callee.kind else {
+            return Ok(None);
+        };
+        let H::Projection(base, namespace) = &namespace_expr.kind else {
+            return Ok(None);
+        };
+        if namespace.name.as_str() != "predicates" {
+            return Ok(None);
+        }
+        let Some(qualifier) = Self::parse_type_predicate_qualifier(pred_name.name.as_str()) else {
+            return Ok(None);
+        };
+        if !self.is_metatype_namespace_receiver(base)? {
+            return Ok(None);
+        }
+        let [Arg::Positional(arg)] = *args else {
+            return Err(error(
+                expr.span,
+                format!(
+                    "Type.predicates.{} requires exactly one positional Type argument",
+                    pred_name.name
+                ),
+            ));
+        };
+        Ok(Some((qualifier, *arg)))
+    }
+
     fn parse_type_predicate_kind(name: &str) -> Option<nir::TypeKind> {
         Some(match name {
             "is_bool" | "is_boolean" => nir::TypeKind::Boolean,
@@ -220,7 +288,8 @@ impl Checker<'_, '_> {
         if matches!(
             pred_name.name.as_str(),
             "is_not_sized" | "eq" | "has_field" | "FieldType"
-        ) {
+        ) || Self::parse_type_predicate_qualifier(pred_name.name.as_str()).is_some()
+        {
             return Ok(None);
         }
         let Some(kind) = Self::parse_type_predicate_kind(pred_name.name.as_str()) else {

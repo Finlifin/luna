@@ -1,6 +1,6 @@
 use comparison.Eq;
 use mem_impl.raw;
-use primitives.bool;
+use primitives.{Type, bool}
 use types.tuple.Tuple;
 
 {-
@@ -70,6 +70,7 @@ impl Eq for !E T
 where
     T :- Eq,
     E :- Eq,
+    requires not Type.predicates.is_error(T),
 {
     fn eq(*self, other: *Self) -> bool {
         let la = unsafe { raw.ptr_addr<!E T>(self) };

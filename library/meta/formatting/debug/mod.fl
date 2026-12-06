@@ -224,6 +224,7 @@ comptime impl ComptimeDebug for !E T
 where
     E :- ComptimeDebug,
     T :- ComptimeDebug,
+    requires not Type.predicates.is_error(T),
 {
     comptime fn fmt(self, .format: str = "") -> str {
         self match {

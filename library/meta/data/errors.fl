@@ -281,6 +281,7 @@ comptime impl ComptimeEq for !E T
 where
     T :- ComptimeEq,
     E :- ComptimeEq,
+    requires not Type.predicates.is_error(T),
 {
     comptime fn eq(self, other: Self) -> bool =
         self match {
@@ -307,6 +308,7 @@ comptime impl ComptimeOrd for !E T
 where
     T :- ComptimeOrd,
     E :- ComptimeOrd,
+    requires not Type.predicates.is_error(T),
 {
     comptime fn cmp(self, other: Self) -> Order =
         self match {
@@ -328,6 +330,7 @@ comptime impl ComptimeHash for !E T
 where
     T :- ComptimeHash,
     E :- ComptimeHash,
+    requires not Type.predicates.is_error(T),
 {
     comptime fn hash(self, state: H) -> H
     where

@@ -4769,3 +4769,49 @@ fn closed_subject_refutation_budget_exhaustion_is_not_swallowed() {
     }
     assert!(saw_exhausted && saw_selected);
 }
+
+#[test]
+fn single_error_impl_with_non_error_result_requirement_is_excluded_on_multi_error_rows() {
+    use type_resolution::{
+        implementation::TypeAssessment,
+        ptc::{Context, TypeQualifier},
+    };
+
+    let mut head = generic(
+        220,
+        Term::error_result(vec![var(1)], var(2)),
+        vec![id(1), id(2)],
+    );
+    head.requirements = vec![nir::program::TypePredicate::Not(Box::new(
+        nir::program::TypePredicate::Qualified(var(2), TypeQualifier::ErrorResult),
+    ))];
+    let context = Context::default();
+
+    // Multi-error row with distinct concrete error labels excludes the single-error impl.
+    let multi = Term::error_result(vec![ty(P::U8), ty(P::U16)], ty(P::U32));
+    let outcome = head.assess_types(&multi, &[], &context, Budget::default());
+    let TypeAssessment::Excluded(proof) = outcome else {
+        panic!("expected multi-error subject to exclude single-error impl: {outcome:?}");
+    };
+    context.verify_proof(&proof, Budget::default()).unwrap();
+
+    // Single-error row with non-error payload remains applicable.
+    let single = Term::error_result(vec![ty(P::U8)], ty(P::U32));
+    let single_outcome = head.assess_types(&single, &[], &context, Budget::default());
+    assert!(
+        matches!(single_outcome, TypeAssessment::Applicable(_)),
+        "expected single-error subject to match: {single_outcome:?}"
+    );
+
+    // Without the non-error requirement, `T` can absorb an error label, so matching stays pending.
+    let open_head = generic(
+        221,
+        Term::error_result(vec![var(1)], var(2)),
+        vec![id(1), id(2)],
+    );
+    let open_outcome = open_head.assess_types(&multi, &[], &context, Budget::default());
+    assert!(
+        matches!(open_outcome, TypeAssessment::Pending(_)),
+        "unconstrained T may absorb error labels and must remain pending: {open_outcome:?}"
+    );
+}

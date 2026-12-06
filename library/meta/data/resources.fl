@@ -213,6 +213,7 @@ comptime impl ComptimeClone for !E T
 where
     E :- ComptimeClone,
     T :- ComptimeClone,
+    requires not Type.predicates.is_error(T),
 {
     pure comptime fn clone(self) -> Self {
         self match {

@@ -615,8 +615,6 @@ test {
 }
 ```
 
-> **ℹ️ 当前编译器说明**：单错误类型 `!Err T` 上的前后置 `catch` 均已在当前 `luna` 中跑通；多错误行 `![DecodeErr, SensorErr] ?u8` 上的前后置 `catch` 语法已通过 AST 解析并符合 `docs/algebraic-effect-and-delimited-continuation/error-handling.md` 规范，其所有权延迟约束（`[E7108]`）仍在编译器完善中。
-
 让我们顺着控制流走一遍：
 1. **如果 `read_byte(port.*)` 成功**：`! { ... }` 里的所有分支（包括两个 `catch`）全部跳过，`reading` 直接拿到 `?u8` 并 `return reading;`。
 2. **如果 `read_byte(port.*)` 失败**：

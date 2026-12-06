@@ -3772,6 +3772,15 @@ impl Checker<'_, '_> {
                         depth + 1,
                     )?;
                     D::Known(p(P::Bool))
+                } else if let Some((_, arg)) = self.type_predicate_qualifier_call(expr)? {
+                    self.describe_open_expression(
+                        arg,
+                        locals,
+                        returns,
+                        Some(&D::Known(p(P::Type))),
+                        depth + 1,
+                    )?;
+                    D::Known(p(P::Bool))
                 } else if let Some(arg) = self.type_predicate_not_sized_call(expr)? {
                     self.describe_open_expression(
                         arg,

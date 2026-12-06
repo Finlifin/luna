@@ -2574,7 +2574,12 @@ comptime impl PureComptimeIntoIterator for ComptimeErrorResultIterator<T, E> whe
     comptime fn into_iter(self) -> Self { self }
 }
 
-comptime impl PureComptimeIntoIterator for !E T where T, E {
+comptime impl PureComptimeIntoIterator for !E T
+where
+    T,
+    E,
+    requires not Type.predicates.is_error(T),
+{
     assoc Item: Type = T;
     assoc Iter: Type = ComptimeErrorResultIterator<T, E>;
 

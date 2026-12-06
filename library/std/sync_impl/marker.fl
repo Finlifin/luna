@@ -109,12 +109,14 @@ impl Send for !E T
 where
     E :- Send,
     T :- Send,
+    requires not Type.predicates.is_error(T),
 {}
 
 impl Sync for !E T
 where
     E :- Sync,
     T :- Sync,
+    requires not Type.predicates.is_error(T),
 {}
 
 impl Send for Slice<T> where T :- Sync {}

@@ -231,6 +231,7 @@ impl Debug for !E T
 where
     E :- Debug,
     T :- Debug,
+    requires not Type.predicates.is_error(T),
 {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         let value = unsafe { raw.read<!E T>(self) };

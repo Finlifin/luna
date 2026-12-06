@@ -1,5 +1,6 @@
 use comparison.{Ord, Order}
 use mem_impl.raw;
+use primitives.Type;
 use types.tuple.Tuple;
 
 {-
@@ -69,6 +70,7 @@ impl Ord for !E T
 where
     T :- Ord,
     E :- Ord,
+    requires not Type.predicates.is_error(T),
 {
     fn cmp(*self, other: *Self) -> Order {
         let la = unsafe { raw.ptr_addr<!E T>(self) };

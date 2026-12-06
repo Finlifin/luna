@@ -687,3 +687,245 @@ fn native_sysroot_multi_error_patterns_execute_o0_and_o2() {
         );
     }
 }
+
+#[test]
+fn native_sysroot_dual_catch_multi_error_rows_with_copy_and_drop_payloads() {
+    let source = "
+        use std.prelude.*;
+
+        typealias Byte = u8;
+        typealias Nibble = BitVec<4>;
+
+        enum Packet {
+            .base_type Byte,
+            .discrete_tag true,
+
+            empty = 0,
+            data: 0xA (payload: Nibble),
+        }
+
+        enum DecodeErr {
+            BadByte(Byte),
+        }
+
+        derive Clone for DecodeErr;
+        derive Copy for DecodeErr;
+
+        enum SensorErr {
+            Overflow,
+        }
+
+        derive Clone for SensorErr;
+        derive Copy for SensorErr;
+
+        fn decode_packet(raw: Byte) -> !DecodeErr Packet {
+            raw'bitvec match {
+                0x00 => Packet.empty,
+                0xA (payload: Nibble) => Packet.data { payload: payload },
+                _ => error DecodeErr.BadByte(raw),
+            }
+        }
+
+        fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
+            packet match {
+                .empty => null,
+                .data { payload: val } => {
+                    let num = val.as(u8);
+                    return error SensorErr.Overflow while num == 15u8;
+                    num
+                },
+            }
+        }
+
+        fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
+            let packet = decode_packet(raw)!;
+            read_valid_sensor(packet)
+        }
+
+        fn read_with_retry(port: *Byte, attempts_out: *u8) -> ![DecodeErr, SensorErr] ?u8 {
+            var attempts = 0u8;
+            var trace = 0u32;
+
+            while :retry_loop true {
+                let reading = read_byte(port.*)! {
+                    catch _ => {
+                        attempts += 1u8;
+                        trace = trace * 10u32 + 9u32;
+                    },
+                    DecodeErr.BadByte(_) => {
+                        trace = trace * 10u32 + 1u32;
+                    },
+                    SensorErr.Overflow => {
+                        trace = trace * 10u32 + 2u32;
+                    },
+                    catch failure => {
+                        attempts_out.* = attempts;
+                        continue retry_loop while attempts < 3u8;
+                        return failure;
+                    },
+                };
+                attempts_out.* = attempts;
+                return reading;
+            }
+        }
+
+        struct OwnedReason {
+            code: u32,
+            drops: *u32,
+        }
+
+        impl Drop for OwnedReason {
+            fn drop(*self) {
+                self.drops.*.* = self.drops.*.* * 10u32 + self.code.*;
+            }
+        }
+
+        enum FirstErr {
+            Boom(OwnedReason),
+        }
+
+        enum SecondErr {
+            Timeout(OwnedReason),
+        }
+
+        fn run_step(kind: u32, drops: *u32) -> ![FirstErr, SecondErr] u32 {
+            if kind == 1u32 {
+                error FirstErr.Boom(OwnedReason { code: 1u32, drops: drops })
+            } else if kind == 2u32 {
+                error SecondErr.Timeout(OwnedReason { code: 2u32, drops: drops })
+            } else {
+                42u32
+            }
+        }
+
+        fn handle_dual(kind: u32, drops: *u32) -> ![FirstErr, SecondErr] u32 {
+            var trace = 0u32;
+            let out = run_step(kind, drops)! {
+                catch _ => {
+                    trace = trace * 10u32 + 7u32;
+                },
+                FirstErr.Boom(_) => {
+                    trace = trace * 10u32 + 1u32;
+                },
+                SecondErr.Timeout(_) => {
+                    trace = trace * 10u32 + 2u32;
+                },
+                catch failure => {
+                    if kind == 1u32 {
+                        return failure;
+                    }
+                    return 99u32;
+                },
+            };
+            out
+        }
+
+        fn run() -> bool {
+            let ok_port: Byte = 0xA7u8;
+            let bad_port: Byte = 0xFFu8;
+            let over_port: Byte = 0xAFu8;
+            var ok_attempts = 0u8;
+            var bad_attempts = 0u8;
+            var over_attempts = 0u8;
+
+            let ok_res = read_with_retry(ok_port.ref, ok_attempts.ref);
+            let bad_res = read_with_retry(bad_port.ref, bad_attempts.ref);
+            let over_res = read_with_retry(over_port.ref, over_attempts.ref);
+
+            let copy_ok = (ok_res matches (7?)!)
+                and (bad_res matches error DecodeErr.BadByte(255))
+                and (over_res matches error SensorErr.Overflow)
+                and ok_attempts == 0u8
+                and bad_attempts == 3u8
+                and over_attempts == 3u8;
+
+            var drops = 0u32;
+            let r1 = handle_dual(1u32, drops.ref);
+            let r2 = handle_dual(2u32, drops.ref);
+            let r0 = handle_dual(0u32, drops.ref);
+            let mid_drop_ok = drops == 2u32;
+
+            let ok0 = r0 match {
+                v! => v == 42u32,
+                error _ => false,
+            };
+            let ok2 = r2 match {
+                v! => v == 99u32,
+                error _ => false,
+            };
+            let ok1 = r1 match {
+                _! => false,
+                error FirstErr.Boom(reason) => reason.code == 1u32,
+                error SecondErr.Timeout(_) => false,
+            };
+
+            copy_ok and mid_drop_ok and ok0 and ok1 and ok2 and drops == 21u32
+        }
+    ";
+    for opt in ["0", "2"] {
+        let case = NativeCase::new(source);
+        let built = case.build(opt);
+        assert!(
+            built.status.success(),
+            "build -O{opt} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr),
+        );
+        let ran = case.run();
+        assert!(
+            ran.status.success(),
+            "unexpected exit status for -O{opt}: {:?}\nstderr:\n{}",
+            ran.status,
+            String::from_utf8_lossy(&ran.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            "(bool true)\n",
+            "unexpected stdout for -O{opt}"
+        );
+    }
+}
+
+#[test]
+fn multi_error_row_double_move_reports_moved_value_not_deferred_copy() {
+    let source = "
+        use std.prelude.*;
+
+        enum AErr { A }
+        enum BErr { B }
+        derive Clone for AErr;
+        derive Copy for AErr;
+        derive Clone for BErr;
+        derive Copy for BErr;
+
+        fn produce(flag: bool) -> ![AErr, BErr] u32 {
+            if flag { error AErr.A } else { 1u32 }
+        }
+
+        fn run() -> u32 {
+            let x = produce(true);
+            let y = x;
+            let z = x;
+            let _ = y;
+            z match {
+                v! => v,
+                error _ => 0u32,
+            }
+        }
+    ";
+    let case = NativeCase::new(source);
+    let built = case.build("0");
+    assert!(
+        !built.status.success(),
+        "double move of non-Copy multi-error row must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("E7103") || stderr.contains("moved"),
+        "expected moved-value diagnostic [E7103], got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("E7108") && !stderr.contains("deferred"),
+        "multi-error row Copy check must not stall as deferred [E7108], got:\n{stderr}"
+    );
+}

@@ -28,6 +28,7 @@ impl Hash for !E T
 where
     T :- Hash,
     E :- Hash,
+    requires not Type.predicates.is_error(T),
 {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
         let cur = unsafe { raw.read<!E T>(self) };

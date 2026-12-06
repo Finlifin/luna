@@ -208,6 +208,136 @@ impl ImplementationHead {
         .is_some()
     }
 
+    fn refute_head_with_requirements(
+        &self,
+        subject: &Term,
+        shape: &Term,
+        context: &Context,
+        budget: &mut Budget,
+    ) -> Option<Outcome> {
+        let has_logical_req = self
+            .requirements
+            .iter()
+            .any(|req| !predicate_contains_trait(req, 0));
+        if !has_logical_req && !matches!(&self.subject, Term::ErrorResult { .. }) {
+            return None;
+        }
+        let (candidate_subject, requirements) =
+            self.freshen_head_for_refutation(subject, context, budget)?;
+        let targets: [&Term; 2] = [subject, shape];
+        for (idx, target) in targets.into_iter().enumerate() {
+            if idx == 1 && target == subject {
+                continue;
+            }
+            let mut parts = Vec::with_capacity(1 + requirements.len());
+            parts.push(Formula::equal(candidate_subject.clone(), target.clone()));
+            parts.extend(requirements.iter().cloned());
+            let goal = if parts.len() == 1 {
+                parts.pop().unwrap().negate()
+            } else {
+                Formula::And(parts).negate()
+            };
+            match context.prove_metered(goal, budget) {
+                outcome @ Outcome::Entailed(_) => return Some(outcome),
+                outcome @ Outcome::Unknown {
+                    reason: crate::ptc::UnknownReason::BudgetExhausted,
+                    ..
+                } => return Some(outcome),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn freshen_head_for_refutation(
+        &self,
+        subject: &Term,
+        context: &Context,
+        budget: &mut Budget,
+    ) -> Option<(Term, Vec<Formula>)> {
+        let logical_reqs: Vec<&nir::program::TypePredicate> = self
+            .requirements
+            .iter()
+            .filter(|req| !predicate_contains_trait(req, 0))
+            .collect();
+        if self.type_parameters.is_empty() {
+            let formulas = logical_reqs
+                .into_iter()
+                .map(Formula::from_predicate)
+                .collect();
+            return Some((self.subject.clone(), formulas));
+        }
+        let mut used = BTreeSet::new();
+        let mut work: Vec<FormulaOrTerm<'_>> = Vec::with_capacity(1 + context.assumptions().len());
+        work.push(FormulaOrTerm::Term(subject));
+        for formula in context.assumptions() {
+            work.push(FormulaOrTerm::Formula(formula));
+        }
+        collect_used_rigids(&mut work, &mut used, budget)?;
+        if !self.type_parameters.iter().any(|id| used.contains(id)) {
+            let formulas = logical_reqs
+                .into_iter()
+                .map(Formula::from_predicate)
+                .collect();
+            return Some((self.subject.clone(), formulas));
+        }
+        used.extend(self.type_parameters.iter().copied());
+        let raw_formulas: Vec<Formula> = logical_reqs
+            .iter()
+            .map(|req| Formula::from_predicate(req))
+            .collect();
+        let mut head_work: Vec<FormulaOrTerm<'_>> = Vec::with_capacity(1 + raw_formulas.len());
+        head_work.push(FormulaOrTerm::Term(&self.subject));
+        for formula in &raw_formulas {
+            head_work.push(FormulaOrTerm::Formula(formula));
+        }
+        collect_used_rigids(&mut head_work, &mut used, budget)?;
+        let parameters = self.parameter_binders().ok()?;
+        let mut next = u64::MAX;
+        let mut replacements = Vec::with_capacity(parameters.len());
+        for parameter in &parameters {
+            loop {
+                budget.steps = budget.steps.checked_sub(1)?;
+                let id = DeclarationId {
+                    package: next,
+                    local: 0,
+                };
+                next = next.checked_sub(1)?;
+                if used.insert(id) {
+                    replacements.push(Term::Rigid {
+                        declaration: id,
+                        sort: parameter.sort,
+                    });
+                    break;
+                }
+            }
+        }
+        let candidate_subject = nir::type_computations::instantiate_parameters_bounded(
+            &self.subject,
+            &parameters,
+            &replacements,
+            &[][..],
+            &mut budget.steps,
+        )
+        .ok()?;
+        let substitution = nir::DeclarationSubstitution::bounded(
+            &self.type_parameters,
+            &self.parameter_types,
+            &replacements,
+            &[][..],
+            &mut budget.steps,
+        )
+        .ok()?;
+        let mut formulas = Vec::with_capacity(logical_reqs.len());
+        for req in logical_reqs {
+            let instantiated = substitution
+                .instantiate_predicate_bounded(req, &mut budget.steps)
+                .ok()?;
+            formulas.push(Formula::from_predicate(&instantiated));
+        }
+        Some((candidate_subject, formulas))
+    }
+
     fn freshen_subject_for_refutation(
         &self,
         subject: &Term,
@@ -217,101 +347,13 @@ impl ImplementationHead {
         if self.type_parameters.is_empty() {
             return Some(self.subject.clone());
         }
-        enum Visit<'a> {
-            Formula(&'a Formula),
-            Term(&'a Term),
-        }
         let mut used = BTreeSet::new();
         let mut work = Vec::with_capacity(1 + context.assumptions().len());
-        work.push(Visit::Term(subject));
+        work.push(FormulaOrTerm::Term(subject));
         for formula in context.assumptions() {
-            work.push(Visit::Formula(formula));
+            work.push(FormulaOrTerm::Formula(formula));
         }
-        while let Some(item) = work.pop() {
-            budget.steps = budget.steps.checked_sub(1)?;
-            match item {
-                Visit::Formula(Formula::Equal(crate::ptc::Equality(left, right))) => {
-                    work.push(Visit::Term(left));
-                    work.push(Visit::Term(right));
-                }
-                Visit::Formula(Formula::Kind(query)) => work.push(Visit::Term(&query.ty)),
-                Visit::Formula(Formula::NotSized(query)) => work.push(Visit::Term(&query.ty)),
-                Visit::Formula(Formula::InUniverse(query)) => work.push(Visit::Term(&query.ty)),
-                Visit::Formula(Formula::Qualified(query)) => work.push(Visit::Term(&query.ty)),
-                Visit::Formula(Formula::HasSlot(query)) => work.push(Visit::Term(&query.ty)),
-                Visit::Formula(Formula::HasHeadShape(query)) => work.push(Visit::Term(&query.ty)),
-                Visit::Formula(Formula::HasField(query)) => {
-                    work.push(Visit::Term(&query.ty));
-                    work.push(Visit::Term(&query.field));
-                }
-                Visit::Formula(Formula::Matches(query)) => {
-                    let mut terms = Vec::new();
-                    query.collect_terms(&mut terms);
-                    work.extend(terms.into_iter().map(Visit::Term));
-                }
-                Visit::Formula(Formula::Compatible(query)) => {
-                    work.push(Visit::Term(&query.left));
-                    work.push(Visit::Term(&query.right));
-                }
-                Visit::Formula(Formula::Subtype(query)) => {
-                    work.push(Visit::Term(&query.sub));
-                    work.push(Visit::Term(&query.sup));
-                }
-                Visit::Formula(Formula::BvUnsignedLe(query)) => {
-                    work.push(Visit::Term(&query.left));
-                    work.push(Visit::Term(&query.right));
-                }
-                Visit::Formula(Formula::BvSignedLe(query)) => {
-                    work.push(Visit::Term(&query.left));
-                    work.push(Visit::Term(&query.right));
-                }
-                Visit::Formula(Formula::PredicateCall(query)) => {
-                    work.extend(query.arguments.iter().map(Visit::Term));
-                }
-                Visit::Formula(Formula::RowContains(query)) => {
-                    work.push(Visit::Term(&query.row));
-                    match &query.label {
-                        crate::ptc::RowLabel::Error(ty) => work.push(Visit::Term(ty)),
-                        crate::ptc::RowLabel::Effect(op) => {
-                            work.extend(op.arguments.iter().map(Visit::Term));
-                        }
-                    }
-                }
-                Visit::Formula(Formula::RowSubset(query)) => {
-                    work.push(Visit::Term(&query.left));
-                    work.push(Visit::Term(&query.right));
-                }
-                Visit::Formula(Formula::RowDisjoint(query)) => {
-                    work.push(Visit::Term(&query.left));
-                    work.push(Visit::Term(&query.right));
-                }
-                Visit::Formula(Formula::Trait(query)) => {
-                    work.extend(query.inputs().map(Visit::Term));
-                }
-                Visit::Formula(Formula::IntLe(le)) => {
-                    used.extend(le.left.variable);
-                    used.extend(le.right.variable);
-                }
-                Visit::Formula(Formula::IntCongruent(cong)) => {
-                    used.extend(cong.term.variable);
-                }
-                Visit::Formula(Formula::Not(inner)) => work.push(Visit::Formula(inner)),
-                Visit::Formula(Formula::And(parts) | Formula::Or(parts)) => {
-                    work.extend(parts.iter().map(Visit::Formula));
-                }
-                Visit::Formula(Formula::True | Formula::False) => {}
-                Visit::Term(term) => {
-                    if let Term::Rigid { declaration, .. } = term {
-                        used.insert(*declaration);
-                    }
-                    term.visit_children(|child| {
-                        work.push(Visit::Term(child));
-                        Ok::<_, std::convert::Infallible>(())
-                    })
-                    .unwrap_or_else(|never| match never {});
-                }
-            }
-        }
+        collect_used_rigids(&mut work, &mut used, budget)?;
         if !self.type_parameters.iter().any(|id| used.contains(id)) {
             return Some(self.subject.clone());
         }
@@ -759,6 +801,130 @@ pub(super) fn validate(
         }
     }
     Ok(fuel)
+}
+
+enum FormulaOrTerm<'a> {
+    Formula(&'a Formula),
+    Term(&'a Term),
+}
+
+fn collect_used_rigids<'a>(
+    work: &mut Vec<FormulaOrTerm<'a>>,
+    used: &mut BTreeSet<DeclarationId>,
+    budget: &mut Budget,
+) -> Option<()> {
+    while let Some(item) = work.pop() {
+        budget.steps = budget.steps.checked_sub(1)?;
+        match item {
+            FormulaOrTerm::Formula(Formula::Equal(crate::ptc::Equality(left, right))) => {
+                work.push(FormulaOrTerm::Term(left));
+                work.push(FormulaOrTerm::Term(right));
+            }
+            FormulaOrTerm::Formula(Formula::Kind(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty))
+            }
+            FormulaOrTerm::Formula(Formula::NotSized(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty))
+            }
+            FormulaOrTerm::Formula(Formula::InUniverse(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty))
+            }
+            FormulaOrTerm::Formula(Formula::Qualified(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty))
+            }
+            FormulaOrTerm::Formula(Formula::HasSlot(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty))
+            }
+            FormulaOrTerm::Formula(Formula::HasHeadShape(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty))
+            }
+            FormulaOrTerm::Formula(Formula::HasField(query)) => {
+                work.push(FormulaOrTerm::Term(&query.ty));
+                work.push(FormulaOrTerm::Term(&query.field));
+            }
+            FormulaOrTerm::Formula(Formula::Matches(query)) => {
+                let mut terms = Vec::new();
+                query.collect_terms(&mut terms);
+                work.extend(terms.into_iter().map(FormulaOrTerm::Term));
+            }
+            FormulaOrTerm::Formula(Formula::Compatible(query)) => {
+                work.push(FormulaOrTerm::Term(&query.left));
+                work.push(FormulaOrTerm::Term(&query.right));
+            }
+            FormulaOrTerm::Formula(Formula::Subtype(query)) => {
+                work.push(FormulaOrTerm::Term(&query.sub));
+                work.push(FormulaOrTerm::Term(&query.sup));
+            }
+            FormulaOrTerm::Formula(Formula::BvUnsignedLe(query)) => {
+                work.push(FormulaOrTerm::Term(&query.left));
+                work.push(FormulaOrTerm::Term(&query.right));
+            }
+            FormulaOrTerm::Formula(Formula::BvSignedLe(query)) => {
+                work.push(FormulaOrTerm::Term(&query.left));
+                work.push(FormulaOrTerm::Term(&query.right));
+            }
+            FormulaOrTerm::Formula(Formula::PredicateCall(query)) => {
+                work.extend(query.arguments.iter().map(FormulaOrTerm::Term));
+            }
+            FormulaOrTerm::Formula(Formula::RowContains(query)) => {
+                work.push(FormulaOrTerm::Term(&query.row));
+                match &query.label {
+                    crate::ptc::RowLabel::Error(ty) => work.push(FormulaOrTerm::Term(ty)),
+                    crate::ptc::RowLabel::Effect(op) => {
+                        work.extend(op.arguments.iter().map(FormulaOrTerm::Term));
+                    }
+                }
+            }
+            FormulaOrTerm::Formula(Formula::RowSubset(query)) => {
+                work.push(FormulaOrTerm::Term(&query.left));
+                work.push(FormulaOrTerm::Term(&query.right));
+            }
+            FormulaOrTerm::Formula(Formula::RowDisjoint(query)) => {
+                work.push(FormulaOrTerm::Term(&query.left));
+                work.push(FormulaOrTerm::Term(&query.right));
+            }
+            FormulaOrTerm::Formula(Formula::Trait(query)) => {
+                work.extend(query.inputs().map(FormulaOrTerm::Term));
+            }
+            FormulaOrTerm::Formula(Formula::IntLe(le)) => {
+                used.extend(le.left.variable);
+                used.extend(le.right.variable);
+            }
+            FormulaOrTerm::Formula(Formula::IntCongruent(cong)) => {
+                used.extend(cong.term.variable);
+            }
+            FormulaOrTerm::Formula(Formula::Not(inner)) => work.push(FormulaOrTerm::Formula(inner)),
+            FormulaOrTerm::Formula(Formula::And(parts) | Formula::Or(parts)) => {
+                work.extend(parts.iter().map(FormulaOrTerm::Formula));
+            }
+            FormulaOrTerm::Formula(Formula::True | Formula::False) => {}
+            FormulaOrTerm::Term(term) => {
+                if let Term::Rigid { declaration, .. } = term {
+                    used.insert(*declaration);
+                }
+                term.visit_children(|child| {
+                    work.push(FormulaOrTerm::Term(child));
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap_or_else(|never| match never {});
+            }
+        }
+    }
+    Some(())
+}
+
+fn predicate_contains_trait(predicate: &nir::program::TypePredicate, depth: usize) -> bool {
+    if depth >= 64 {
+        return true;
+    }
+    match predicate {
+        nir::program::TypePredicate::Trait(_) => true,
+        nir::program::TypePredicate::Not(inner) => predicate_contains_trait(inner, depth + 1),
+        nir::program::TypePredicate::And(parts) | nir::program::TypePredicate::Or(parts) => parts
+            .iter()
+            .any(|part| predicate_contains_trait(part, depth + 1)),
+        _ => false,
+    }
 }
 
 fn unresolved_metered(formula: Formula, context: &Context, budget: &mut Budget) -> TypeAssessment {
@@ -1365,7 +1531,7 @@ impl ImplementationHead {
         };
         relations.push((template.clone(), I::Stable(subject.clone())));
         if shape != *subject {
-            relations.push((template, I::Stable(shape)));
+            relations.push((template, I::Stable(shape.clone())));
         }
         // Fixed value conflicts refute the entire head, even if another input
         // has an unresolved symbolic relation. Inspect them before inference
@@ -1828,6 +1994,19 @@ impl ImplementationHead {
                 layouts,
             )? {
                 return Ok(matched);
+            }
+            if !exhausted
+                && let Some(outcome) =
+                    self.refute_head_with_requirements(subject, &shape, context, head_budget)
+            {
+                match outcome {
+                    Outcome::Entailed(proof) => return Err(TypeAssessment::Excluded(proof)),
+                    Outcome::Unknown {
+                        reason: crate::ptc::UnknownReason::BudgetExhausted,
+                        ..
+                    } => exhausted = true,
+                    _ => {}
+                }
             }
             return Err(if exhausted {
                 TypeAssessment::BudgetExhausted

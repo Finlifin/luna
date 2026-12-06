@@ -1,5 +1,5 @@
 use mem_impl.raw;
-use primitives.{bf16, f16}
+use primitives.{Type, bf16, f16}
 use resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -48,6 +48,7 @@ impl Clone for !E T
 where
     E :- Clone,
     T :- Clone,
+    requires not Type.predicates.is_error(T),
 {
     fn clone(*self) -> Self {
         let current = unsafe { raw.read<!E T>(self) };
@@ -70,6 +71,7 @@ impl Copy for !E T
 where
     E :- Copy,
     T :- Copy,
+    requires not Type.predicates.is_error(T),
 {}
 
 -- Tuple Clone and Copy implementations.

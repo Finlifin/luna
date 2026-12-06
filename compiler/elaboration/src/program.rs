@@ -8903,6 +8903,10 @@ impl Checker<'_, '_> {
             let operand = self.type_expr(arg)?;
             return Ok(n::TypePredicate::Kind(operand, kind));
         }
+        if let Some((qualifier, arg)) = self.type_predicate_qualifier_call(expr)? {
+            let operand = self.type_expr(arg)?;
+            return Ok(n::TypePredicate::Qualified(operand, qualifier));
+        }
         if let Some((lhs, rhs)) = self.type_predicate_eq_call(expr)? {
             let left = self.type_expr(lhs)?;
             let right = self.type_expr(rhs)?;

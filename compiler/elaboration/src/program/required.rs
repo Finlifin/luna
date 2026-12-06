@@ -444,6 +444,7 @@ impl Checker<'_, '_> {
             }
             if checker.type_predicate_not_sized_call(value)?.is_some()
                 || checker.type_predicate_kind_call(value)?.is_some()
+                || checker.type_predicate_qualifier_call(value)?.is_some()
                 || checker.type_predicate_eq_call(value)?.is_some()
                 || checker.type_predicate_has_field_call(value)?.is_some()
                 || matches!(value.kind, H::TraitBound(..))

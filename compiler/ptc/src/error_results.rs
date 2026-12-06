@@ -33,6 +33,37 @@ impl Search<'_> {
                     || matches!(term, Term::Record(_))
                     || self.context.is_builtin_normal_type(term);
             }
+            if !closed[slot] {
+                for (atom, value) in self.atoms.iter().zip(assignment) {
+                    self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                    match (atom, value) {
+                        (Atom::Qualified(query), Some(truth))
+                            if self
+                                .terms
+                                .ids
+                                .get(&query.ty)
+                                .is_some_and(|&id| classes.root(id) == root)
+                                && ((query.qualifier == TypeQualifier::ErrorResult && !*truth)
+                                    || (query.qualifier != TypeQualifier::ErrorResult
+                                        && *truth)) =>
+                        {
+                            closed[slot] = true;
+                            break;
+                        }
+                        (Atom::Kind(query), Some(true))
+                            if self
+                                .terms
+                                .ids
+                                .get(&query.ty)
+                                .is_some_and(|&id| classes.root(id) == root) =>
+                        {
+                            closed[slot] = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         if closed.into_iter().all(|known| known)
             && self.distinct_type_classes(lr, rr, classes, assignment, &mut BTreeSet::new(), 0)?
@@ -66,6 +97,102 @@ impl Search<'_> {
                 if absent {
                     return Ok(true);
                 }
+            }
+            // Pigeonhole / bipartite matching over provably pairwise-distinct
+            // source labels: a closed destination cannot absorb extra labels
+            // into its success tail, so any pairwise-distinct source subset must
+            // map injectively into compatible destination slots.
+            if source.len() > 1 && source.len() <= 32 && destination.len() <= 32 {
+                let src: Vec<usize> = source.iter().copied().collect();
+                let dst: Vec<usize> = destination.iter().copied().collect();
+                let n = src.len();
+                let mut distinct_pairs = vec![vec![false; n]; n];
+                let mut degrees = vec![0usize; n];
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                        if self.distinct_type_classes(
+                            src[i],
+                            src[j],
+                            classes,
+                            assignment,
+                            &mut BTreeSet::new(),
+                            0,
+                        )? {
+                            distinct_pairs[i][j] = true;
+                            distinct_pairs[j][i] = true;
+                            degrees[i] += 1;
+                            degrees[j] += 1;
+                        }
+                    }
+                }
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then_with(|| a.cmp(&b)));
+                let mut clique = Vec::new();
+                for idx in order {
+                    if clique.iter().all(|&member| distinct_pairs[idx][member]) {
+                        clique.push(idx);
+                    }
+                }
+                if clique.len() > dst.len() {
+                    return Ok(true);
+                }
+                if clique.len() > 1 {
+                    let mut adj = vec![Vec::new(); clique.len()];
+                    for (ci, &si) in clique.iter().enumerate() {
+                        for (dj, &d) in dst.iter().enumerate() {
+                            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                            if src[si] == d
+                                || !self.distinct_type_classes(
+                                    src[si],
+                                    d,
+                                    classes,
+                                    assignment,
+                                    &mut BTreeSet::new(),
+                                    0,
+                                )?
+                            {
+                                adj[ci].push(dj);
+                            }
+                        }
+                    }
+                    let mut match_dst = vec![None; dst.len()];
+                    let mut matched = 0usize;
+                    for ci in 0..clique.len() {
+                        let mut seen = vec![false; dst.len()];
+                        if self.error_row_augment(ci, &adj, &mut match_dst, &mut seen)? {
+                            matched += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if matched < clique.len() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn error_row_augment(
+        &mut self,
+        u: usize,
+        adj: &[Vec<usize>],
+        match_dst: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> Result<bool, UnknownReason> {
+        for &v in &adj[u] {
+            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+            if seen[v] {
+                continue;
+            }
+            seen[v] = true;
+            if match_dst[v].is_none()
+                || self.error_row_augment(match_dst[v].unwrap(), adj, match_dst, seen)?
+            {
+                match_dst[v] = Some(u);
+                return Ok(true);
             }
         }
         Ok(false)

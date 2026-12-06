@@ -1,5 +1,6 @@
 use nir::{DeclarationId, Primitive, Sort, Term};
 use ptc::{Budget, Context, Formula, Outcome, ProofError};
+
 fn variable(index: u32) -> Term {
     Term::Rigid {
         declaration: DeclarationId {
@@ -9,9 +10,11 @@ fn variable(index: u32) -> Term {
         sort: Sort::Type,
     }
 }
+
 fn row(errors: Vec<Term>) -> Term {
     Term::error_result(errors, Term::Primitive(Primitive::Bool))
 }
+
 fn proved(context: &Context, left: Term, right: Term) {
     let Outcome::Entailed(proof) = context.prove(Formula::equal(left, right), Budget::default())
     else {
@@ -19,6 +22,7 @@ fn proved(context: &Context, left: Term, right: Term) {
     };
     context.verify_proof(&proof, Budget::default()).unwrap();
 }
+
 #[test]
 fn error_labels_commute_without_assuming_distinctness() {
     let a = variable(1);
@@ -29,6 +33,7 @@ fn error_labels_commute_without_assuming_distinctness() {
         row(vec![b, a]),
     );
 }
+
 #[test]
 fn label_coalescing_requires_branch_evidence_and_proof_replays() {
     let a = variable(1);
@@ -50,6 +55,7 @@ fn label_coalescing_requires_branch_evidence_and_proof_replays() {
         Err(ProofError::Invalid)
     );
 }
+
 #[test]
 fn empty_and_nested_raw_error_qualifiers_have_no_extra_layer() {
     let boolean = Term::Primitive(Primitive::Bool);
@@ -68,6 +74,7 @@ fn empty_and_nested_raw_error_qualifiers_have_no_extra_layer() {
         row(vec![variable(2), variable(1)]),
     );
 }
+
 #[test]
 fn unmatched_labels_and_different_success_types_are_not_equal_by_default() {
     let context = Context::default();
@@ -93,6 +100,7 @@ fn disproved(context: &Context, left: Term, right: Term) {
     };
     context.verify_proof(&proof, Budget::default()).unwrap();
 }
+
 #[test]
 fn closed_rows_use_proved_absence_and_success_disjointness() {
     let boolean = Term::Primitive(Primitive::Bool);
@@ -114,6 +122,7 @@ fn closed_rows_use_proved_absence_and_success_disjointness() {
         Term::error_result(vec![variable(1)], Term::Primitive(Primitive::Char)),
     );
 }
+
 #[test]
 fn unknown_labels_do_not_prove_absence_but_branch_disequality_does() {
     let a = variable(1);
@@ -135,6 +144,7 @@ fn unknown_labels_do_not_prove_absence_but_branch_disequality_does() {
         Err(ProofError::Invalid)
     );
 }
+
 #[test]
 fn opaque_success_may_hide_more_errors_until_ordinary_type_is_proven() {
     let a = variable(1);
@@ -372,4 +382,57 @@ fn disjunctive_tail_evidence_is_rechecked_in_each_search_branch() {
         panic!("each alternative carries its own row evidence");
     };
     context.verify_proof(&proof, Budget::default()).unwrap();
+}
+
+#[test]
+fn closed_row_pigeonhole_and_non_error_qualifier_refute_smaller_error_arity() {
+    let e = variable(300);
+    let t = variable(301);
+    let a = Term::Primitive(Primitive::U8);
+    let b = Term::Primitive(Primitive::U16);
+    let c = Term::Primitive(Primitive::U32);
+    let single_closed = Term::error_result(vec![e.clone()], Term::Primitive(Primitive::Bool));
+    let multi_closed =
+        Term::error_result(vec![a.clone(), b.clone()], Term::Primitive(Primitive::Bool));
+
+    // Concrete closed success tail: one unknown label `e` cannot cover two distinct labels `{u8, u16}`.
+    disproved(&Context::default(), single_closed, multi_closed.clone());
+
+    // Open success tail `t`: WITHOUT `not Qualified(t, ErrorResult)`, `t` may absorb one label.
+    let single_open = Term::error_result(vec![e.clone()], t.clone());
+    assert!(!matches!(
+        Context::default().prove(
+            Formula::equal(single_open.clone(), multi_closed.clone()).negate(),
+            Budget::default(),
+        ),
+        Outcome::Entailed(_)
+    ));
+
+    // WITH `not Qualified(t, ErrorResult)`, `t` is closed and `{e}` cannot cover `{u8, u16}`.
+    let mut non_error = Context::default();
+    non_error.assume(Formula::qualified(t.clone(), ptc::TypeQualifier::ErrorResult).negate());
+    disproved(&non_error, single_open.clone(), multi_closed.clone());
+
+    // Bipartite matching refutation: `{u32, e}` cannot cover `{u8, u16}` even though sizes match
+    // because `u32` is distinct from both `u8` and `u16`, leaving only `e` for two distinct labels.
+    let partially_disjoint = Term::error_result(vec![c, e.clone()], t.clone());
+    disproved(&non_error, partially_disjoint, multi_closed);
+
+    // Two symbolic labels without distinctness evidence may coalesce, so refutation must stay open.
+    let sym_a = variable(302);
+    let sym_b = variable(303);
+    let sym_multi = Term::error_result(
+        vec![sym_a.clone(), sym_b.clone()],
+        Term::Primitive(Primitive::Bool),
+    );
+    assert!(!matches!(
+        non_error.prove(
+            Formula::equal(single_open.clone(), sym_multi.clone()).negate(),
+            Budget::default(),
+        ),
+        Outcome::Entailed(_)
+    ));
+    let mut sym_distinct = non_error.fork();
+    sym_distinct.assume(Formula::equal(sym_a, sym_b).negate());
+    disproved(&sym_distinct, single_open, sym_multi);
 }
