@@ -1612,6 +1612,11 @@ where
         }
     }
     for condition in function.preconditions {
+        if nir::program::is_spec_only_predicate(condition, &mut walker.limits.arithmetic.steps)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let checked = walker.eval(condition, &mut state, 0)?;
         let Some(condition) = checked.condition else {
             return Err(error(Reason::Unsupported));
@@ -3993,9 +3998,9 @@ impl Walker<'_> {
             return Ok(());
         }
         match &expr.kind {
-            K::UnsafeScope(body) | K::EffectComputation { body, .. } => {
-                self.tail(body, state, depth + 1)?
-            }
+            K::UnsafeScope(body)
+            | K::AssertReachability { value: body, .. }
+            | K::EffectComputation { body, .. } => self.tail(body, state, depth + 1)?,
             K::Block { statements, result } | K::CallPreparation { statements, result } => {
                 for statement in statements {
                     self.child(statement, state, depth + 1)?;
@@ -5258,6 +5263,14 @@ impl Walker<'_> {
         }
         if state.facts.is_reachable() {
             for predicate in &preconditions {
+                if nir::program::is_spec_only_predicate(
+                    predicate,
+                    &mut self.limits.arithmetic.steps,
+                )
+                .unwrap_or(false)
+                {
+                    continue;
+                }
                 let checked = self.child(predicate, &mut defaults, depth)?;
                 let condition = checked.condition.ok_or(Reason::MissingPreconditionProof)?;
                 defaults
@@ -6705,9 +6718,25 @@ impl Walker<'_> {
                 self.match_expression(value, arms, &expr.ty, state, depth, false)
             }
             K::RequirePredicate(predicate) | K::EnsurePredicate(predicate) => {
+                if nir::program::is_spec_only_predicate(
+                    predicate,
+                    &mut self.limits.arithmetic.steps,
+                )
+                .unwrap_or(false)
+                {
+                    return Ok(Value::default());
+                }
                 self.predicate_obligation_expression(expr, predicate, state, depth)
             }
             K::CheckPredicate(condition) => {
+                if nir::program::is_spec_only_predicate(
+                    condition,
+                    &mut self.limits.arithmetic.steps,
+                )
+                .unwrap_or(false)
+                {
+                    return Ok(Value::default());
+                }
                 self.check_predicate_expression(expr, condition, state, depth)
             }
             K::If { .. } => self.branch_expression(expr, state, depth),
@@ -7240,9 +7269,11 @@ impl Walker<'_> {
             | K::Assign { .. }
             | K::BitAssign { .. }
             | K::BitUpdate { .. } => self.write_expression(expr, state, depth),
-            K::Closure { .. } | K::UnsafeScope(_) | K::Discard(_) | K::NewtypeConvert(_) => {
-                self.transparent_expression(expr, state, depth)
-            }
+            K::Closure { .. }
+            | K::UnsafeScope(_)
+            | K::AssertReachability { .. }
+            | K::Discard(_)
+            | K::NewtypeConvert(_) => self.transparent_expression(expr, state, depth),
             K::PlannedFunctionInstance { .. }
             | K::ApplyNormalForm { .. }
             | K::NormalFormType { .. }
@@ -8631,6 +8662,7 @@ fn exportable_postcondition(
             | K::EnumVariantIndex(a)
             | K::BitConvert(a)
             | K::UnsafeScope(a)
+            | K::AssertReachability { value: a, .. }
             | K::Discard(a) => work.push(a),
             K::IntegerBinary {
                 left: a, right: b, ..
@@ -8774,6 +8806,8 @@ mod memory_summary_cache_tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -8890,6 +8924,8 @@ mod memory_summary_cache_tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -9000,6 +9036,8 @@ mod memory_summary_cache_tests {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -10068,6 +10106,8 @@ mod single_pass_loop_tests {
                     K::ScalarEqual(Box::new(x_expr()), Box::new(u8_lit(2))),
                     P::Bool,
                 )],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -10221,6 +10261,8 @@ mod single_pass_loop_tests {
                     ),
                     P::Bool,
                 )],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -10285,6 +10327,8 @@ mod incremental_and_parallel_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -10609,6 +10653,8 @@ mod incremental_and_parallel_tests {
                     ),
                 }],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 entry_snapshots: vec![],
                 result_binding: None,
                 result_type_binder: None,
@@ -10742,6 +10788,8 @@ mod incremental_and_parallel_tests {
                     },
                 ],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 entry_snapshots: vec![],
                 result_binding: None,
                 result_type_binder: None,

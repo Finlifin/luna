@@ -39,9 +39,12 @@ pub use function::{
 
 mod predicate_shape;
 
-pub use predicate_shape::{PredicateShapeError, checkable_predicate, predicate_call_candidate};
+pub use predicate_shape::{
+    PredicateShapeError, checkable_predicate, is_spec_only_predicate, predicate_call_candidate,
+};
 
 mod layout_alignments;
+mod memory;
 mod safety;
 mod volatile_storage;
 
@@ -49,6 +52,10 @@ pub use crate::match_plan::{
     ListObservationMode, ListViewOps, MatchPlan, MatchPlanKey, MatchPlans,
 };
 pub use layout_alignments::LayoutAlignments;
+pub use memory::{
+    AtomicMemoryEffectKind, ContractBoundary, MemoryRootKind, OutcomeCase, OutcomeContract,
+    ReachabilityTarget,
+};
 pub use safety::{PredicateRole, SafetyContracts, SafetyLevel};
 pub use volatile_storage::{VolatileNominal, VolatileStorage};
 
@@ -2021,6 +2028,39 @@ pub enum ExprKind {
         template: DeclarationId,
         captures: Vec<(LocalId, Expr)>,
     },
+    /// Specification-layer storage slot view (`place'cell`).
+    MemoryCellView(Box<Expr>),
+    /// Specification-layer pointed memory view (`ptr'refcell` or `ptr'refcell(range)`).
+    MemoryRefCellView {
+        target: Box<Expr>,
+        range: Option<Box<Expr>>,
+    },
+    /// Specification-layer named root region (`.constant`, `.heap`, `.local`, `.global`, `.tls`, `.external`).
+    MemoryViewRoot(MemoryRootKind),
+    /// Specification-layer finite union of memory views.
+    MemoryViewUnion(Vec<Expr>),
+    /// Specification-layer empty memory view (`empty_view()`).
+    MemoryViewEmpty,
+    /// Specification-layer backing view of a `str` slice (bound centrally via `.mem_str_view'builtin`).
+    MemoryStrView(Box<Expr>),
+    /// Specification-layer typed pointer projection from a raw integer address
+    /// (`ptr_from_addr<T>(addr)`), used solely inside `spec fn` to construct `'refcell` views.
+    MemoryAddrPtr(Box<Expr>),
+    /// Specification-layer atomic memory effect (`read`, `write`, `kill`, `move`, `connect`, `system`, `empty`).
+    MemoryEffectAtomic {
+        kind: AtomicMemoryEffectKind,
+        view: Option<Box<Expr>>,
+        target: Option<Box<Expr>>,
+    },
+    /// Specification-layer conjunction of memory effects (`eff1 and eff2`).
+    MemoryEffectJoin(Box<Expr>, Box<Expr>),
+    /// Specification-layer pairwise disjointness predicate (`separated(v1, v2) -> bool`).
+    MemorySeparated(Box<Expr>, Box<Expr>),
+    /// Zero-cost reachability assertion on a value (`let x: &r T = value`); erased in IIR/LLVM.
+    AssertReachability {
+        value: Box<Expr>,
+        targets: Vec<Expr>,
+    },
 }
 
 /// Layout family for a field in a program place. Anonymous records have no
@@ -2670,6 +2710,9 @@ pub struct Package {
     /// their canonical sharded [`crate::ImplSlotKey`] (`ImplSlot(TraitID, TypeHeadID)`
     /// or `BlanketList(TraitID)`).
     pub impl_slot_keys: std::collections::BTreeMap<DeclarationId, crate::ImplSlotKey>,
+    /// Visibility/interface contract boundaries (`Public`, `CaseDef`, `TraitMethod`).
+    /// Declarations absent from this table are `ContractBoundary::Private`.
+    pub contract_boundaries: std::collections::BTreeMap<DeclarationId, ContractBoundary>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -3169,6 +3212,8 @@ pub struct MethodContract {
     pub pure: bool,
     /// Caller must establish an explicit unsafe boundary; independent of phase/purity.
     pub is_unsafe: bool,
+    /// Specification-only trait method (e.g. `AsCell.as_cell`, associated effect views).
+    pub is_spec: bool,
     /// Concrete method arguments for a retained specialized interface entry.
     pub type_arguments: Vec<Term>,
     /// Method-local binders, excluding Self and enclosing trait parameters.
@@ -3294,7 +3339,11 @@ impl fmt::Display for MethodContract {
         if let Some(default) = self.default {
             write!(f, " {default}")?;
         }
-        write!(f, "))")
+        if self.is_spec {
+            f.write_str(") (spec true))")
+        } else {
+            write!(f, "))")
+        }
     }
 }
 
@@ -4536,6 +4585,44 @@ impl fmt::Display for ExprKind {
                 }
                 f.write_str("))")
             }
+            Self::MemoryCellView(v) => write!(f, "(memory-cell-view {v})"),
+            Self::MemoryRefCellView { target, range } => {
+                write!(f, "(memory-refcell-view {target}")?;
+                if let Some(range) = range {
+                    write!(f, " (range {range})")?;
+                }
+                f.write_str(")")
+            }
+            Self::MemoryViewRoot(root) => write!(f, "(memory-view-root {root})"),
+            Self::MemoryViewUnion(views) => {
+                f.write_str("(memory-view-union")?;
+                for v in views {
+                    write!(f, " {v}")?;
+                }
+                f.write_str(")")
+            }
+            Self::MemoryViewEmpty => f.write_str("(memory-view-empty)"),
+            Self::MemoryStrView(v) => write!(f, "(memory-str-view {v})"),
+            Self::MemoryAddrPtr(v) => write!(f, "(memory-addr-ptr {v})"),
+            Self::MemoryEffectAtomic { kind, view, target } => {
+                write!(f, "(memory-effect {kind}")?;
+                if let Some(v) = view {
+                    write!(f, " (view {v})")?;
+                }
+                if let Some(t) = target {
+                    write!(f, " (target {t})")?;
+                }
+                f.write_str(")")
+            }
+            Self::MemoryEffectJoin(a, b) => write!(f, "(memory-effect-join {a} {b})"),
+            Self::MemorySeparated(a, b) => write!(f, "(memory-separated {a} {b})"),
+            Self::AssertReachability { value, targets } => {
+                write!(f, "(assert-reachability {value} (targets")?;
+                for t in targets {
+                    write!(f, " {t}")?;
+                }
+                f.write_str("))")
+            }
         }
     }
 }
@@ -4653,6 +4740,13 @@ impl fmt::Display for Package {
         }
         if !self.safety_contracts.is_empty() {
             write!(f, "\n {}", self.safety_contracts)?;
+        }
+        if !self.contract_boundaries.is_empty() {
+            f.write_str("\n (contract-boundaries")?;
+            for (decl, boundary) in &self.contract_boundaries {
+                write!(f, " (boundary {decl} {boundary})")?;
+            }
+            f.write_str(")")?;
         }
         if !self.runtime_domains.is_empty() {
             f.write_str("\n (runtime-domains")?;
@@ -5006,6 +5100,17 @@ impl Expr {
                     | ExprKind::EffectRequest { .. }
                     | ExprKind::BuildMetadata { .. }
                     | ExprKind::PublishLocalDef { .. }
+                    | ExprKind::MemoryCellView(_)
+                    | ExprKind::MemoryRefCellView { .. }
+                    | ExprKind::MemoryViewRoot(_)
+                    | ExprKind::MemoryViewUnion(_)
+                    | ExprKind::MemoryViewEmpty
+                    | ExprKind::MemoryStrView(_)
+                    | ExprKind::MemoryAddrPtr(_)
+                    | ExprKind::MemoryEffectAtomic { .. }
+                    | ExprKind::MemoryEffectJoin(_, _)
+                    | ExprKind::MemorySeparated(_, _)
+                    | ExprKind::AssertReachability { .. }
             ) {
                 stacker::maybe_grow(512 * 1024, 4 * 1024 * 1024, || {
                     expr.rewrite_operation(rewriter)
@@ -5272,6 +5377,37 @@ impl Expr {
                             .map(|(_, value)| Work::Expr(value)),
                     );
                 }
+                ExprKind::MemoryCellView(v)
+                | ExprKind::MemoryStrView(v)
+                | ExprKind::MemoryAddrPtr(v) => {
+                    work.push(Work::Expr(v));
+                }
+                ExprKind::MemoryRefCellView { target, range } => {
+                    if let Some(r) = range {
+                        work.push(Work::Expr(r));
+                    }
+                    work.push(Work::Expr(target));
+                }
+                ExprKind::MemoryViewRoot(_) | ExprKind::MemoryViewEmpty => {}
+                ExprKind::MemoryViewUnion(views) => {
+                    work.extend(views.iter_mut().rev().map(Work::Expr));
+                }
+                ExprKind::MemoryEffectAtomic { view, target, .. } => {
+                    if let Some(t) = target {
+                        work.push(Work::Expr(t));
+                    }
+                    if let Some(v) = view {
+                        work.push(Work::Expr(v));
+                    }
+                }
+                ExprKind::MemoryEffectJoin(a, b) | ExprKind::MemorySeparated(a, b) => {
+                    work.push(Work::Expr(b));
+                    work.push(Work::Expr(a));
+                }
+                ExprKind::AssertReachability { value, targets } => {
+                    work.extend(targets.iter_mut().rev().map(Work::Expr));
+                    work.push(Work::Expr(value));
+                }
                 ExprKind::ClosureType {
                     environment,
                     signature,
@@ -5487,6 +5623,41 @@ impl Expr {
             ExprKind::PublishLocalDef { captures, .. } => {
                 for (_, value) in captures {
                     value.rewrite_with(rewriter)?;
+                }
+            }
+            ExprKind::MemoryCellView(v)
+            | ExprKind::MemoryStrView(v)
+            | ExprKind::MemoryAddrPtr(v) => {
+                v.rewrite_with(rewriter)?;
+            }
+            ExprKind::MemoryRefCellView { target, range } => {
+                target.rewrite_with(rewriter)?;
+                if let Some(r) = range {
+                    r.rewrite_with(rewriter)?;
+                }
+            }
+            ExprKind::MemoryViewRoot(_) | ExprKind::MemoryViewEmpty => {}
+            ExprKind::MemoryViewUnion(views) => {
+                for v in views {
+                    v.rewrite_with(rewriter)?;
+                }
+            }
+            ExprKind::MemoryEffectAtomic { view, target, .. } => {
+                if let Some(v) = view {
+                    v.rewrite_with(rewriter)?;
+                }
+                if let Some(t) = target {
+                    t.rewrite_with(rewriter)?;
+                }
+            }
+            ExprKind::MemoryEffectJoin(a, b) | ExprKind::MemorySeparated(a, b) => {
+                a.rewrite_with(rewriter)?;
+                b.rewrite_with(rewriter)?;
+            }
+            ExprKind::AssertReachability { value, targets } => {
+                value.rewrite_with(rewriter)?;
+                for t in targets {
+                    t.rewrite_with(rewriter)?;
                 }
             }
             kind @ (ExprKind::PlannedFunctionInstance { .. }

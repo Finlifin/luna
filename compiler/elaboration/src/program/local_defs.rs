@@ -2236,6 +2236,8 @@ impl Checker<'_, '_> {
                     requirements: self.requirements.get(&m_owner).cloned().unwrap_or_default(),
                     preconditions: Vec::new(),
                     postconditions: Vec::new(),
+                    outcomes: None,
+                    result_reachability: Vec::new(),
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: Vec::new(),

@@ -1394,7 +1394,11 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             | Primitive::Object
             | Primitive::Symbol
             | Primitive::Integer
-            | Primitive::Float => return Err(TypeIdError::ComptimeOnly(Term::Primitive(prim))),
+            | Primitive::Float
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect => {
+                return Err(TypeIdError::ComptimeOnly(Term::Primitive(prim)));
+            }
         }
         Ok(())
     }

@@ -1,12 +1,15 @@
 use comptime_interpretor::{Budget, ErrorKind, Event, Interpreter, Value};
 use nir::program::{Expr, ExprKind as K, Function, FunctionPhase, Literal, Package, SourceRange};
 use nir::{DeclarationId, Primitive as P, Term};
+
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 1, local }
 }
+
 fn p(primitive: P) -> Term {
     Term::Primitive(primitive)
 }
+
 fn expr(ty: Term, kind: K) -> Expr {
     Expr {
         ty,
@@ -14,6 +17,7 @@ fn expr(ty: Term, kind: K) -> Expr {
         source: SourceRange { start: 1, end: 2 },
     }
 }
+
 fn function(local: u32, body: Expr, result: Term) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -26,6 +30,8 @@ fn function(local: u32, body: Expr, result: Term) -> Function {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -45,6 +51,7 @@ fn function(local: u32, body: Expr, result: Term) -> Function {
         runtime_deliveries: Default::default(),
     }
 }
+
 fn call(local: u32) -> Expr {
     expr(
         p(P::Bool),
@@ -62,12 +69,14 @@ fn call(local: u32) -> Expr {
         },
     )
 }
+
 fn record() -> Term {
     Term::Record(vec![
         ("first".into(), p(P::Bool)),
         ("second".into(), p(P::Bool)),
     ])
 }
+
 #[test]
 fn record_ir_constructs_named_fields_once_in_order() {
     let body = expr(
@@ -115,6 +124,7 @@ fn record_ir_constructs_named_fields_once_in_order() {
     );
     println!("RECORD_IR_DUMP={package}\nRECORD_IR_END");
 }
+
 #[test]
 fn record_ir_field_control_transfer_skips_later_fields_and_construction() {
     let body = expr(
@@ -155,6 +165,7 @@ fn record_ir_field_control_transfer_skips_later_fields_and_construction() {
         vec![id(0), id(1)]
     );
 }
+
 #[test]
 fn malformed_record_ir_rejects_shape_and_runtime_field_types() {
     for ty in [p(P::Bool), record()] {
@@ -194,6 +205,7 @@ fn malformed_record_ir_rejects_shape_and_runtime_field_types() {
     let mut vm = Interpreter::new(&package, Budget::default()).unwrap();
     assert_eq!(vm.invoke(id(0), vec![]).unwrap_err().kind, ErrorKind::Type);
 }
+
 #[test]
 fn record_ir_specialization_visits_field_values_and_their_types() {
     let parameter = id(10);

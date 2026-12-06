@@ -3242,6 +3242,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             | K::ReadPointer(inner)
             | K::NewtypeConvert(inner)
             | K::UnsafeScope(inner)
+            | K::AssertReachability { value: inner, .. }
             | K::Snapshot(inner) => self.collect_delivery_locals(inner, out, source, depth + 1),
             K::PointerField { pointer: inner, .. }
             | K::PointerAnonymousField { pointer: inner, .. }
@@ -3832,6 +3833,11 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         depth: usize,
     ) -> Result<(), Error> {
         if !flow.live {
+            return Ok(());
+        }
+        if nir::program::is_spec_only_predicate(condition, &mut self.fuel)
+            .map_err(|reason| error(condition.source, reason))?
+        {
             return Ok(());
         }
         if !nir::program::checkable_predicate(condition, &mut self.fuel)
@@ -9873,7 +9879,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             return Err(error(source, message));
         }
         match &expr.kind {
-            K::UnsafeScope(body) => {
+            K::UnsafeScope(body) | K::AssertReachability { value: body, .. } => {
                 if body.ty != expr.ty {
                     return Err(error(source, "unsafe observation result type mismatch"));
                 }
@@ -20056,6 +20062,8 @@ mod record_shape_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -20224,6 +20232,8 @@ mod record_shape_tests {
                         is_unsafe: false,
                         preconditions: vec![],
                         postconditions: vec![],
+                        outcomes: None,
+                        result_reachability: vec![],
                         result_binding: None,
                         result_type_binder: None,
                         result_guarantees: vec![],
@@ -20459,6 +20469,8 @@ mod record_shape_tests {
                         is_unsafe: false,
                         preconditions: vec![],
                         postconditions: vec![],
+                        outcomes: None,
+                        result_reachability: vec![],
                         result_binding: None,
                         result_type_binder: None,
                         result_guarantees: vec![],
@@ -20873,6 +20885,8 @@ mod return_result_cache_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -21186,6 +21200,8 @@ mod return_result_cache_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -21456,6 +21472,7 @@ mod return_result_cache_tests {
                     is_optional: false,
                     pure: false,
                     is_unsafe: false,
+                    is_spec: false,
                     type_arguments: vec![],
                     type_parameters: vec![],
                     capabilities: vec![],
@@ -22097,6 +22114,8 @@ mod env_parameter_frame_tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -22180,6 +22199,8 @@ mod env_parameter_frame_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -22496,6 +22517,8 @@ mod env_parameter_frame_tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],

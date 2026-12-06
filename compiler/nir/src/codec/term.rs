@@ -54,6 +54,8 @@ impl Encoder {
             Primitive::Bf16 => self.write_u8(26),
             Primitive::F32 => self.write_u8(27),
             Primitive::F64 => self.write_u8(28),
+            Primitive::MemoryView => self.write_u8(29),
+            Primitive::MemoryEffect => self.write_u8(30),
         }
     }
 
@@ -728,6 +730,8 @@ impl<'a> Decoder<'a> {
             26 => Primitive::Bf16,
             27 => Primitive::F32,
             28 => Primitive::F64,
+            29 => Primitive::MemoryView,
+            30 => Primitive::MemoryEffect,
             tag => return Err(CodecError::InvalidTag("Primitive", u32::from(tag))),
         })
     }

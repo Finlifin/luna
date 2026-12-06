@@ -49,6 +49,11 @@ impl Checker<'_, '_> {
             };
             nir::copy_budget::charge_expression(&body, &mut self.required_steps)
                 .map_err(|_| error(span, "compiler operation body budget exhausted"))?;
+            if memory_specs::is_memory_builtin_op(name.as_str()) {
+                self.safety_contracts
+                    .levels
+                    .insert(identity, n::SafetyLevel::Spec);
+            }
             self.generated_functions.publish(n::Function {
                 interface: nir::program::FunctionDeclaration {
                     source: origin,
@@ -71,6 +76,8 @@ impl Checker<'_, '_> {
                     capabilities: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -214,6 +221,68 @@ fn operation_body(name: &str, mut inputs: Vec<n::Expr>, source: n::SourceRange) 
     }
     if name == "bounded_stack_bytes" {
         inputs.remove(0);
+    }
+    match name {
+        "mem_read" => {
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::Read,
+                view: Some(Box::new(inputs.remove(0))),
+                target: None,
+            };
+        }
+        "mem_write" => {
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::Write,
+                view: Some(Box::new(inputs.remove(0))),
+                target: None,
+            };
+        }
+        "mem_kill" => {
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::Kill,
+                view: Some(Box::new(inputs.remove(0))),
+                target: None,
+            };
+        }
+        "mem_move" => {
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::Move,
+                view: Some(Box::new(inputs.remove(0))),
+                target: None,
+            };
+        }
+        "mem_connect" => {
+            let holder = Box::new(inputs.remove(0));
+            let target = Box::new(inputs.remove(0));
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::Connect,
+                view: Some(holder),
+                target: Some(target),
+            };
+        }
+        "mem_system" => {
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::System,
+                view: None,
+                target: None,
+            };
+        }
+        "mem_empty_effect" => {
+            return K::MemoryEffectAtomic {
+                kind: n::AtomicMemoryEffectKind::Empty,
+                view: None,
+                target: None,
+            };
+        }
+        "mem_empty_view" => return K::MemoryViewEmpty,
+        "mem_union_view" => return inputs.remove(0).kind,
+        "mem_separated" => {
+            let a = Box::new(inputs.remove(0));
+            let b = Box::new(inputs.remove(0));
+            return K::MemorySeparated(a, b);
+        }
+        "mem_str_view" => return K::MemoryStrView(Box::new(inputs.remove(0))),
+        _ => {}
     }
     let subject = Box::new(inputs.pop().unwrap());
     match name {

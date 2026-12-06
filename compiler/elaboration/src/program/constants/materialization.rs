@@ -186,6 +186,8 @@ impl Checker<'_, '_> {
                 env_parameters: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 entry_snapshots: vec![],
                 result_binding: None,
                 result_type_binder: None,

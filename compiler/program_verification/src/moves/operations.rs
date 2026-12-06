@@ -199,15 +199,23 @@ impl<F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<Shap
             K::RequirePredicate(condition)
             | K::EnsurePredicate(condition)
             | K::CheckPredicate(condition) => {
-                if expr.ty != Term::Primitive(nir::Primitive::Void)
-                    || !nir::program::checkable_predicate(condition, &mut self.fuel)
-                        .map_err(|reason| error(condition.source, reason))?
-                {
+                if expr.ty != Term::Primitive(nir::Primitive::Void) {
                     return Err(error(source, "invalid runtime predicate check"));
                 }
-                self.check_contract_predicate(condition, flow, depth + 1)?;
+                if !nir::program::is_spec_only_predicate(condition, &mut self.fuel)
+                    .map_err(|reason| error(condition.source, reason))?
+                {
+                    if !nir::program::checkable_predicate(condition, &mut self.fuel)
+                        .map_err(|reason| error(condition.source, reason))?
+                    {
+                        return Err(error(source, "invalid runtime predicate check"));
+                    }
+                    self.check_contract_predicate(condition, flow, depth + 1)?;
+                }
             }
-            K::UnsafeScope(value) => self.expr(value, flow, depth + 1)?,
+            K::UnsafeScope(value) | K::AssertReachability { value, .. } => {
+                self.expr(value, flow, depth + 1)?
+            }
             K::Discard(value) => {
                 self.in_temporary_scope(
                     source,

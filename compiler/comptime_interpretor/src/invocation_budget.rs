@@ -92,6 +92,7 @@ pub(super) fn charge_world_tables(
         global_runtime_deliveries,
         reflection_spans: _,
         layout_alignments: _,
+        contract_boundaries: _,
     } = package;
     let cost = [
         volatile_storage.entry_count(),

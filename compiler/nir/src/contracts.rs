@@ -4,7 +4,8 @@ mod input_frame;
 mod program_view;
 
 use crate::program::{
-    EntrySnapshot, Expr, ExprKind as K, FunctionDeclaration, FunctionPhase, LocalId, MethodContract,
+    EntrySnapshot, Expr, ExprKind as K, FunctionDeclaration, FunctionPhase, LocalId,
+    MethodContract, OutcomeContract, ReachabilityTarget,
 };
 use crate::{DeclarationId, Term, TypeError};
 pub use alignment::BindingAlignment;
@@ -16,6 +17,8 @@ use std::{collections::BTreeMap, fmt};
 pub struct ProgramContract {
     pub preconditions: Vec<Expr>,
     pub postconditions: Vec<Expr>,
+    pub outcomes: Option<OutcomeContract>,
+    pub result_reachability: Vec<ReachabilityTarget>,
     pub result_binding: Option<LocalId>,
     pub entry_snapshots: Vec<EntrySnapshot>,
 }
@@ -54,6 +57,16 @@ impl ProgramContract {
                 .iter()
                 .map(|e| e.with_parameter_substitution(&substitution))
                 .collect::<Result<_, _>>()?,
+            outcomes: self
+                .outcomes
+                .as_ref()
+                .map(|o| o.with_parameter_substitution(&substitution))
+                .transpose()?,
+            result_reachability: self
+                .result_reachability
+                .iter()
+                .map(|t| t.with_parameter_substitution(&substitution))
+                .collect::<Result<_, _>>()?,
             result_binding: self.result_binding,
             entry_snapshots: self.entry_snapshots.clone(),
         })
@@ -73,6 +86,8 @@ impl ProgramContract {
         instantiate_program_parts(
             &self.preconditions,
             &self.postconditions,
+            self.outcomes.as_ref(),
+            &self.result_reachability,
             self.result_binding,
             &self.entry_snapshots,
             |value, fuel| substitution.instantiate_expression_bounded(value, fuel),
@@ -88,6 +103,8 @@ impl ProgramContract {
         instantiate_program_parts(
             &self.preconditions,
             &self.postconditions,
+            self.outcomes.as_ref(),
+            &self.result_reachability,
             self.result_binding,
             &self.entry_snapshots,
             |value, fuel| inputs.instantiate_expression(value, fuel),
@@ -96,28 +113,40 @@ impl ProgramContract {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.preconditions.is_empty() && self.postconditions.is_empty()
+        self.preconditions.is_empty()
+            && self.postconditions.is_empty()
+            && self.outcomes.is_none()
+            && self.result_reachability.is_empty()
     }
 }
 
 /// The owned contract and borrowed callable view use the same copy boundary.
+#[allow(clippy::too_many_arguments)]
 fn instantiate_program_parts(
     preconditions: &[Expr],
     postconditions: &[Expr],
+    outcomes: Option<&OutcomeContract>,
+    result_reachability: &[ReachabilityTarget],
     result_binding: Option<LocalId>,
     entry_snapshots: &[EntrySnapshot],
     mut instantiate: impl FnMut(&Expr, &mut usize) -> Result<Expr, crate::ExpressionInstantiationError>,
     fuel: &mut usize,
 ) -> Result<ProgramContract, crate::type_computations::Error> {
     use crate::type_computations::Error;
-    let mut expression = |value: &Expr| instantiate(value, fuel).map_err(Error::from);
     let preconditions = preconditions
         .iter()
-        .map(&mut expression)
+        .map(|value| instantiate(value, fuel).map_err(Error::from))
         .collect::<Result<_, _>>()?;
     let postconditions = postconditions
         .iter()
-        .map(&mut expression)
+        .map(|value| instantiate(value, fuel).map_err(Error::from))
+        .collect::<Result<_, _>>()?;
+    let outcomes = outcomes
+        .map(|o| o.instantiate_expression(&mut instantiate, fuel))
+        .transpose()?;
+    let result_reachability = result_reachability
+        .iter()
+        .map(|t| t.instantiate_expression(&mut instantiate, fuel))
         .collect::<Result<_, _>>()?;
     *fuel = fuel
         .checked_sub(entry_snapshots.len())
@@ -125,6 +154,8 @@ fn instantiate_program_parts(
     Ok(ProgramContract {
         preconditions,
         postconditions,
+        outcomes,
+        result_reachability,
         result_binding,
         entry_snapshots: entry_snapshots.to_vec(),
     })
@@ -140,13 +171,23 @@ impl fmt::Display for ProgramContract {
         for e in &self.postconditions {
             write!(f, " {e}")?;
         }
-        f.write_str(") (result-binding")?;
+        if let Some(outcomes) = &self.outcomes {
+            write!(f, ") {outcomes} (result-binding")?;
+        } else {
+            f.write_str(") (result-binding")?;
+        }
         if let Some(binding) = self.result_binding {
             write!(f, " {binding}")?;
         }
         f.write_str(") (entry-snapshots")?;
         for snapshot in &self.entry_snapshots {
             write!(f, " {snapshot}")?;
+        }
+        if !self.result_reachability.is_empty() {
+            f.write_str(") (result-reachability")?;
+            for target in &self.result_reachability {
+                write!(f, " {target}")?;
+            }
         }
         f.write_str("))")
     }
@@ -244,6 +285,8 @@ impl MethodContract {
             env_parameters: vec![],
             preconditions: program.preconditions,
             postconditions: program.postconditions,
+            outcomes: program.outcomes,
+            result_reachability: program.result_reachability,
             result_binding: program.result_binding,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -448,6 +491,25 @@ pub fn remap_predicate_metered(
             K::Block { statements, result } | K::CallPreparation { statements, result } => {
                 pending.extend(statements);
                 pending.extend(result.as_deref_mut());
+            }
+            K::MemoryCellView(v) | K::MemoryStrView(v) | K::MemoryAddrPtr(v) => pending.push(v),
+            K::MemoryRefCellView { target, range } => {
+                pending.push(target);
+                pending.extend(range.as_deref_mut());
+            }
+            K::MemoryViewRoot(_) | K::MemoryViewEmpty => {}
+            K::MemoryViewUnion(views) => pending.extend(views),
+            K::MemoryEffectAtomic { view, target, .. } => {
+                pending.extend(view.as_deref_mut());
+                pending.extend(target.as_deref_mut());
+            }
+            K::MemoryEffectJoin(a, b) | K::MemorySeparated(a, b) => {
+                pending.push(a);
+                pending.push(b);
+            }
+            K::AssertReachability { value, targets } => {
+                pending.push(value);
+                pending.extend(targets);
             }
             K::PublishLocalDef { .. } => {
                 return Err("invalid expression in program contract substitution");

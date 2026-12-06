@@ -322,6 +322,8 @@ mod tests {
                     env_parameters: vec![],
                     defaults: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],

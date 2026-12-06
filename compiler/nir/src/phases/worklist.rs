@@ -19,16 +19,18 @@ impl Work<'_> {
 }
 
 pub(super) struct Worklist<'a> {
-    pending: Vec<(Work<'a>, bool)>,
+    pending: Vec<(Work<'a>, bool, bool)>,
     pub(super) permits_unsafe: bool,
+    pub(super) in_spec: bool,
     owner: SourceRange,
 }
 
 impl<'a> Worklist<'a> {
-    pub(super) fn new(owner: SourceRange, permits_unsafe: bool) -> Self {
+    pub(super) fn new(owner: SourceRange, permits_unsafe: bool, in_spec: bool) -> Self {
         Self {
             pending: Vec::new(),
             permits_unsafe,
+            in_spec,
             owner,
         }
     }
@@ -44,7 +46,13 @@ impl<'a> Worklist<'a> {
 
     pub(super) fn push(&mut self, node: Work<'a>, fuel: &mut usize) -> Result<(), Error> {
         Self::charge(fuel, 1, node.source())?;
-        self.pending.push((node, self.permits_unsafe));
+        self.pending.push((node, self.permits_unsafe, self.in_spec));
+        Ok(())
+    }
+
+    pub(super) fn push_spec(&mut self, node: Work<'a>, fuel: &mut usize) -> Result<(), Error> {
+        Self::charge(fuel, 1, node.source())?;
+        self.pending.push((node, self.permits_unsafe, true));
         Ok(())
     }
 
@@ -60,7 +68,7 @@ impl<'a> Worklist<'a> {
             // iteration. A failed reservation cannot grow the pending stack.
             Self::charge(fuel, lower, self.owner)?;
             self.pending
-                .extend(nodes.map(|node| (node, self.permits_unsafe)));
+                .extend(nodes.map(|node| (node, self.permits_unsafe, self.in_spec)));
         } else {
             // Filtered captures and contextual inputs can have unknown width.
             // Their individual nodes still cannot be queued without payment.
@@ -72,8 +80,9 @@ impl<'a> Worklist<'a> {
     }
 
     pub(super) fn pop(&mut self) -> Option<Work<'a>> {
-        let (node, permits_unsafe) = self.pending.pop()?;
+        let (node, permits_unsafe, in_spec) = self.pending.pop()?;
         self.permits_unsafe = permits_unsafe;
+        self.in_spec = in_spec;
         self.owner = node.source();
         Some(node)
     }
@@ -147,7 +156,7 @@ mod tests {
             source,
             items: vec![A::unit(source); 80],
         };
-        let mut work = Worklist::new(source, false);
+        let mut work = Worklist::new(source, false, false);
         let mut limited = 20;
         assert!(work.argument_children(&input, true, &mut limited).is_err());
         assert_eq!(limited, 20);
@@ -162,7 +171,7 @@ mod tests {
     fn exact_width_is_reserved_before_iteration_and_preserves_existing_work() {
         let expr = expression();
         let owner = SourceRange { start: 1, end: 2 };
-        let mut work = Worklist::new(owner, false);
+        let mut work = Worklist::new(owner, false, false);
         let mut fuel = 4;
         work.push(Work::Expr(&expr, true, false), &mut fuel)
             .unwrap();
@@ -194,7 +203,7 @@ mod tests {
         let expr = expression();
         let pattern = Pattern::Wild;
         let owner = SourceRange { start: 1, end: 2 };
-        let mut work = Worklist::new(owner, false);
+        let mut work = Worklist::new(owner, false, false);
         let mut fuel = 2;
         let batch = [
             Work::Expr(&expr, true, false),

@@ -9,6 +9,7 @@ fn flag(value: bool) -> Expr {
         kind: K::Literal(Literal::Bool(value)),
     }
 }
+
 fn package() -> Arc<Package> {
     Arc::new(Package {
         functions: (0..100)
@@ -35,6 +36,8 @@ fn package() -> Arc<Package> {
                     defaults: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -49,6 +52,7 @@ fn package() -> Arc<Package> {
         ..Default::default()
     })
 }
+
 fn unavailable<T>(_: &Expr, _: &mut u64) -> Result<T, Error> {
     Err(Error {
         kind: ErrorKind::UnmaterializedDispatch,

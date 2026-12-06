@@ -28,6 +28,7 @@ fn contract() -> Trait {
             is_optional: false,
             pure: false,
             is_unsafe: false,
+            is_spec: false,
             type_arguments: vec![],
             type_parameters: vec![id(5)],
             capabilities: vec![],

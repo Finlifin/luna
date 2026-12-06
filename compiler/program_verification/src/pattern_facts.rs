@@ -16,6 +16,7 @@ pub(super) fn cannot_complete(expr: &Expr, fuel: &mut usize, depth: usize) -> Re
     match &expr.kind {
         K::Return(_) | K::Break(_) | K::Continue(_) => Ok(true),
         K::UnsafeScope(value)
+        | K::AssertReachability { value, .. }
         | K::Discard(value)
         | K::Let { value, .. }
         | K::Assign { value, .. } => cannot_complete(value, fuel, depth + 1),

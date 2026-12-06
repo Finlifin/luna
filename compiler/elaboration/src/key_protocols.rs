@@ -449,6 +449,7 @@ pub fn select_metered(
         is_optional: member.is_optional,
         pure: member.pure,
         is_unsafe: member.is_unsafe,
+        is_spec: member.is_spec,
         type_arguments: vec![],
         type_parameters: vec![],
         capabilities: member

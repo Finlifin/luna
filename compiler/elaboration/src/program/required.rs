@@ -648,6 +648,7 @@ impl Checker<'_, '_> {
             let mut program_requirements = Vec::new();
             let mut postconditions = Vec::new();
             let mut decreases_clauses = Vec::new();
+            let mut outcome_clause: Option<(hir::OutcomeExpr<'_>, Span)> = None;
             let mut result_binder: Option<(n::LocalId, DeclarationId)> = None;
             let mut result_guarantees = Vec::new();
             let clause_result = (|| -> Result<(), Error> {
@@ -676,6 +677,11 @@ impl Checker<'_, '_> {
                                     continue;
                                 }
                             }
+                            if let Some(label) = clause.label {
+                                self.safety_contracts
+                                    .predicate_labels
+                                    .insert(source(value.span), label.name.as_str().to_string());
+                            }
                             postconditions.push(*value);
                             continue;
                         }
@@ -689,6 +695,28 @@ impl Checker<'_, '_> {
                             ));
                         }
                         decreases_clauses.push(*value);
+                        continue;
+                    }
+                    if let hir::clause::ClauseConstraintKind::Outcome(outcome) = &clause.kind {
+                        if !matches!(&self.package.item(owner).unwrap().kind, ItemKind::Fn(sig, _) | ItemKind::Case(sig, _) | ItemKind::FnDeclaration(sig) if !sig.modifiers.is_normal_form_head)
+                        {
+                            return Err(error(
+                                clause.span,
+                                "outcomes clauses are only supported on functions",
+                            ));
+                        }
+                        if outcome_clause.is_some() {
+                            return Err(error(
+                                clause.span,
+                                "duplicate `outcomes` clause on the same function",
+                            ));
+                        }
+                        if let Some(label) = clause.label {
+                            self.safety_contracts
+                                .predicate_labels
+                                .insert(source(clause.span), label.name.as_str().to_string());
+                        }
+                        outcome_clause = Some((*outcome, clause.span));
                         continue;
                     }
                     let hir::clause::ClauseConstraintKind::Requires(value) = &clause.kind else {
@@ -709,6 +737,11 @@ impl Checker<'_, '_> {
                                 clause.span,
                                 "program specifications are not handled by PTC; this declaration cannot yet carry program preconditions",
                             ));
+                        }
+                        if let Some(label) = clause.label {
+                            self.safety_contracts
+                                .predicate_labels
+                                .insert(source(value.span), label.name.as_str().to_string());
                         }
                         program_requirements.push(*value);
                     } else {
@@ -731,6 +764,11 @@ impl Checker<'_, '_> {
                 .insert(owner, program_requirements);
             self.program_postconditions.insert(owner, postconditions);
             self.program_decreases.insert(owner, decreases_clauses);
+            if let Some(oc) = outcome_clause {
+                self.program_outcomes.insert(owner, oc);
+            } else {
+                self.program_outcomes.remove(&owner);
+            }
             Ok(requirements)
         })();
         let uses = std::mem::replace(&mut self.pending_type_uses, saved_pending).unwrap();
@@ -1042,7 +1080,10 @@ impl Checker<'_, '_> {
             let mut result = Vec::new();
             for value in values {
                 let expression = this.boolean_predicate(value)?;
-                if !this.program_predicate_shape(&expression, false, value.span)? {
+                if !this.program_predicate_shape(&expression, false, value.span)?
+                    && !(this.program_predicate_shape(&expression, true, value.span)?
+                        && this.validate_spec_body(&expression, value.span).is_ok())
+                {
                     return Err(error(
                         value.span,
                         "requires needs a supported effect-free program predicate",
@@ -1149,7 +1190,10 @@ impl Checker<'_, '_> {
                 .into_iter()
                 .map(|value| {
                     let expr = this.boolean_predicate(value)?;
-                    if !this.program_predicate_shape(&expr, false, value.span)? {
+                    if !this.program_predicate_shape(&expr, false, value.span)?
+                        && !(this.program_predicate_shape(&expr, true, value.span)?
+                            && this.validate_spec_body(&expr, value.span).is_ok())
+                    {
                         return Err(error(
                             value.span,
                             "ensures needs a supported effect-free program predicate",
@@ -3506,7 +3550,18 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::ClosureType { .. }
             | K::TraitObjectType { .. }
             | K::FunctionResultType { .. }
-            | K::ImplicitQuery { .. } => return false,
+            | K::ImplicitQuery { .. }
+            | K::MemoryCellView(_)
+            | K::MemoryRefCellView { .. }
+            | K::MemoryViewRoot(_)
+            | K::MemoryViewUnion(_)
+            | K::MemoryViewEmpty
+            | K::MemoryStrView(_)
+            | K::MemoryAddrPtr(_)
+            | K::MemoryEffectAtomic { .. }
+            | K::MemoryEffectJoin(_, _)
+            | K::MemorySeparated(_, _)
+            | K::AssertReachability { .. } => return false,
         }
     }
     true
@@ -3812,6 +3867,7 @@ fn scope_for_required(
         protocols_cfg.deref,
         protocols_cfg.deref_mut,
         protocols_cfg.reference,
+        protocols_cfg.as_cell,
         protocols_cfg.implicit_passing,
         protocols_cfg.call_context,
         protocols_cfg.call_description,
@@ -4043,6 +4099,8 @@ mod memoization_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

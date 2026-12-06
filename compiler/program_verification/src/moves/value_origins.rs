@@ -113,7 +113,7 @@ impl<F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<Shap
         {
             return self.error_transport_origins(expr, value, flow, depth);
         }
-        if let K::UnsafeScope(value) = &expr.kind {
+        if let K::UnsafeScope(value) | K::AssertReachability { value, .. } = &expr.kind {
             if value.ty != expr.ty {
                 return Err(error(expr.source, "unsafe scope changes its body type"));
             }

@@ -898,6 +898,8 @@ impl Checker<'_, '_> {
             Ok(nir::contracts::ProgramContract {
                 preconditions,
                 postconditions,
+                outcomes: None,
+                result_reachability: vec![],
                 entry_snapshots,
                 result_binding: None,
             })

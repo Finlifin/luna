@@ -11,6 +11,7 @@ fn ty() -> Term {
         ),
     ])
 }
+
 fn valid() -> Value {
     Value::AnonymousRecord(vec![
         ("enabled".into(), Value::Bool(true)),
@@ -20,6 +21,7 @@ fn valid() -> Value {
         ),
     ])
 }
+
 fn identity(ty: Term) -> Package {
     let binding = LocalId { owner: 1, index: 0 };
     Package {
@@ -37,6 +39,8 @@ fn identity(ty: Term) -> Package {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

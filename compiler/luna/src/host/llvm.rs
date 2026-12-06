@@ -2037,7 +2037,9 @@ impl Emitter<'_> {
             return Err("host mapped computation requires an explicit execution boundary".into());
         }
         match &expr.kind {
-            K::UnsafeScope(body) | K::Snapshot(body) => self.expr(body, depth),
+            K::UnsafeScope(body)
+            | K::Snapshot(body)
+            | K::AssertReachability { value: body, .. } => self.expr(body, depth),
             K::EffectComputation { .. } if selected.is_some() => {
                 self.inner_selected_effect(expr, depth, selected.unwrap())
             }
@@ -2176,7 +2178,9 @@ impl Emitter<'_> {
                     statements,
                     result: Some(res),
                 } if statements.is_empty() => field = res,
-                K::UnsafeScope(inner) | K::Snapshot(inner) => field = inner,
+                K::UnsafeScope(inner)
+                | K::Snapshot(inner)
+                | K::AssertReachability { value: inner, .. } => field = inner,
                 _ => return Err("host field access requires a resolved Symbol field name".into()),
             }
         }
@@ -3409,6 +3413,9 @@ impl Emitter<'_> {
                 Ok(Value::unit())
             }
             K::RequirePredicate(e) | K::EnsurePredicate(e) | K::CheckPredicate(e) => {
+                if nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false) {
+                    return Ok(Value::unit());
+                }
                 if matches!(&expr.kind, K::CheckPredicate(_))
                     && self.should_elide_assumes(expr.source)
                 {
@@ -6048,6 +6055,8 @@ mod layout_budget_tests {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 entry_snapshots: vec![],
                 result_binding: None,
                 result_type_binder: None,

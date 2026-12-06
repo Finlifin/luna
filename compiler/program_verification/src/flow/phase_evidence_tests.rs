@@ -54,6 +54,8 @@ fn package(left: u128, in_default: bool) -> Package {
                 defaults: if in_default { vec![(0, body)] } else { vec![] },
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

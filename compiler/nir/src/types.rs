@@ -73,6 +73,10 @@ pub enum Primitive {
     Never,
     /// Opaque, affine (non-Copy, non-Clone) delimited continuation handle.
     Continuation,
+    /// Specification-layer abstract memory view; no runtime storage layout.
+    MemoryView,
+    /// Specification-layer abstract memory effect; no runtime storage layout.
+    MemoryEffect,
     I8,
     I16,
     I32,
@@ -3135,6 +3139,8 @@ impl fmt::Display for Primitive {
             Self::Void => "void",
             Self::Never => "never",
             Self::Continuation => "Continuation",
+            Self::MemoryView => "MemoryView",
+            Self::MemoryEffect => "MemoryEffect",
             Self::I8 => "i8",
             Self::I16 => "i16",
             Self::I32 => "i32",

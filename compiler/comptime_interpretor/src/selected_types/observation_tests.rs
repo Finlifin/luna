@@ -2,12 +2,15 @@ use super::*;
 use nir::program::{Function, FunctionPhase, Literal};
 
 const SOURCE: SourceRange = SourceRange { start: 1, end: 2 };
+
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 98, local }
 }
+
 fn ty(primitive: Primitive) -> Term {
     Term::Primitive(primitive)
 }
+
 fn expression(kind: K) -> Expr {
     Expr {
         source: SOURCE,
@@ -15,6 +18,7 @@ fn expression(kind: K) -> Expr {
         kind,
     }
 }
+
 fn projection(member: u32) -> Term {
     Term::AssociatedType {
         origin: Box::new(nir::AssociatedTypeOrigin {
@@ -25,6 +29,7 @@ fn projection(member: u32) -> Term {
         arguments: vec![],
     }
 }
+
 fn access(member: u32) -> Expr {
     expression(K::AssociatedValue {
         interface: InterfaceInstance {
@@ -35,6 +40,7 @@ fn access(member: u32) -> Expr {
         member: id(member),
     })
 }
+
 fn call(declaration: u32) -> Expr {
     expression(K::Call {
         callee: Box::new(Expr {
@@ -50,6 +56,7 @@ fn call(declaration: u32) -> Expr {
         parameter_bindings: vec![],
     })
 }
+
 fn function(local: u32, body: Expr) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -65,6 +72,8 @@ fn function(local: u32, body: Expr) -> Function {
             capabilities: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -81,6 +90,7 @@ fn function(local: u32, body: Expr) -> Function {
         runtime_deliveries: Default::default(),
     }
 }
+
 fn package() -> Package {
     Package {
         traits: vec![nir::program::Trait {
@@ -121,6 +131,7 @@ fn package() -> Package {
         ..Default::default()
     }
 }
+
 fn select(access: &Expr, fuel: &mut u64) -> Result<AssociatedSelection, Error> {
     let K::AssociatedValue { member, .. } = access.kind else {
         unreachable!()
@@ -147,6 +158,7 @@ fn select(access: &Expr, fuel: &mut u64) -> Result<AssociatedSelection, Error> {
     *fuel = allowance as u64;
     Ok(AssociatedSelection::Initializer(initializer))
 }
+
 fn entries(vm: &Interpreter<'_>, start: usize) -> Vec<DeclarationId> {
     vm.events[start..]
         .iter()

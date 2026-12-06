@@ -8,9 +8,11 @@ use nir::{DeclarationId, DeclarationParameter, Parameter, Primitive as P, Sort, 
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 19, local }
 }
+
 fn binding(index: u32) -> LocalId {
     LocalId { owner: 1, index }
 }
+
 fn expression(ty: Term, kind: ExprKind) -> Expr {
     Expr {
         ty,
@@ -18,12 +20,14 @@ fn expression(ty: Term, kind: ExprKind) -> Expr {
         source: SourceRange { start: 10, end: 20 },
     }
 }
+
 fn generic() -> Term {
     Term::Rigid {
         declaration: id(2),
         sort: Sort::Type,
     }
 }
+
 fn declaration() -> FunctionDeclaration {
     let type_value = expression(Term::Primitive(P::Type), ExprKind::TypeValue(generic()));
     let condition = expression(
@@ -40,6 +44,8 @@ fn declaration() -> FunctionDeclaration {
         is_unsafe: true,
         preconditions: vec![condition.clone()],
         postconditions: vec![condition],
+        outcomes: None,
+        result_reachability: vec![],
         result_binding: Some(binding(1)),
         result_type_binder: None,
         result_guarantees: vec![],

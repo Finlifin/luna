@@ -14,11 +14,12 @@ use mem_impl.raw.{
     swap as raw_swap,
 }
 use numeric.comparison.{Eq, Ord, Order}
-use primitives.{Type, bool, usize, void}
+use primitives.{MemoryView as SpecMemoryView, Type, bool, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
+use protocols.memory.{AsCell, ptr_from_addr}
 use protocols.ops.{Index, IndexMut, SpaceApply, VariadicCollector}
 use protocols.patterns.{
     ConcatPatternView,
@@ -82,6 +83,12 @@ impl Clone for Slice<T> where T {
 }
 
 impl Copy for Slice<T> where T {}
+
+impl AsCell for Slice<T> where T {
+    spec fn as_cell(self) -> SpecMemoryView {
+        ptr_from_addr<T>(self.raw_addr)'refcell(0usize..self.raw_len)
+    }
+}
 
 pub enum BinarySearch {
     found(usize),

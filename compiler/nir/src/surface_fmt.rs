@@ -84,6 +84,8 @@ fn write_primitive(out: &mut String, prim: Primitive) {
         Primitive::Void => out.push_str("void"),
         Primitive::Never => out.push_str("never"),
         Primitive::Continuation => out.push_str("Continuation"),
+        Primitive::MemoryView => out.push_str("MemoryView"),
+        Primitive::MemoryEffect => out.push_str("MemoryEffect"),
         Primitive::I8 => out.push_str("i8"),
         Primitive::I16 => out.push_str("i16"),
         Primitive::I32 => out.push_str("i32"),

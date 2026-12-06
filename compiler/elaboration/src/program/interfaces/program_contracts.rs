@@ -153,6 +153,8 @@ impl Checker<'_, '_> {
                 env_parameters: vec![],
                 preconditions,
                 postconditions: actual.program.preconditions.clone(),
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

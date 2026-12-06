@@ -824,3 +824,16 @@ const bounded_stack_bytes_operation: pure comptime fn(comptime F: Type, F) -> ?u
 pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     bounded_stack_bytes_operation(F, entry_fn)
 }
+
+pub const mem_read = .mem_read'builtin;
+pub const mem_write = .mem_write'builtin;
+pub const mem_kill = .mem_kill'builtin;
+pub const mem_move = .mem_move'builtin;
+pub const mem_connect = .mem_connect'builtin;
+pub const mem_system = .mem_system'builtin;
+pub const mem_empty_effect = .mem_empty_effect'builtin;
+pub const mem_empty_view = .mem_empty_view'builtin;
+pub const mem_union_view = .mem_union_view'builtin;
+pub const mem_separated = .mem_separated'builtin;
+pub const mem_str_view = .mem_str_view'builtin;
+pub const mem_addr_ptr = .mem_addr_ptr'builtin;

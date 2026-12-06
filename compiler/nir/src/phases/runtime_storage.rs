@@ -63,7 +63,12 @@ impl Payloads<'_> {
             Term::ClosureContextType
             | Term::ClosureContextValue(_)
             | Term::Primitive(
-                Primitive::Integer | Primitive::Float | Primitive::Type | Primitive::Object,
+                Primitive::Integer
+                | Primitive::Float
+                | Primitive::Type
+                | Primitive::Object
+                | Primitive::MemoryView
+                | Primitive::MemoryEffect,
             )
             | Term::ComptimeFunction(_)
             | Term::NormalFormFunction(..)

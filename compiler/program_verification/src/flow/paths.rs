@@ -410,9 +410,10 @@ impl Walker<'_> {
                     self.prime_fields(branch, state, depth + 1)?;
                 }
             }
-            K::Let { value, .. } | K::UnsafeScope(value) | K::Discard(value) => {
-                self.prime_fields(value, state, depth + 1)?
-            }
+            K::Let { value, .. }
+            | K::UnsafeScope(value)
+            | K::AssertReachability { value, .. }
+            | K::Discard(value) => self.prime_fields(value, state, depth + 1)?,
             _ => {}
         }
         Ok(())

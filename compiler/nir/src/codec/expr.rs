@@ -9,11 +9,12 @@ use crate::intrinsics::{
     Tag as IntrinsicTag,
 };
 use crate::program::{
-    ArgumentPassing, BitSelection, CallArgument, Capture, ClauseOperands, ContextualLiteral,
-    DescriptionLiteral, DynCall, DynCast, EffectHandler, EnumBitQuery, EnumStructureQuery, Expr,
-    ExprKind, FieldOwner, FloatOp, ImplicitQueryKind, IntegerOp, Literal, MatchArm,
-    NormalFormArgument, NormalFormInputPlan, NormalFormPreparation, NormalMatchArm, ObjectEditKind,
-    ObjectQueryKind, Pattern, Place, TextQueryKind, TypeComponent, TypeProjections,
+    ArgumentPassing, AtomicMemoryEffectKind, BitSelection, CallArgument, Capture, ClauseOperands,
+    ContextualLiteral, DescriptionLiteral, DynCall, DynCast, EffectHandler, EnumBitQuery,
+    EnumStructureQuery, Expr, ExprKind, FieldOwner, FloatOp, ImplicitQueryKind, IntegerOp, Literal,
+    MatchArm, MemoryRootKind, NormalFormArgument, NormalFormInputPlan, NormalFormPreparation,
+    NormalMatchArm, ObjectEditKind, ObjectQueryKind, Pattern, Place, TextQueryKind, TypeComponent,
+    TypeProjections,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1711,6 +1712,72 @@ impl Encoder {
                 self.write_u8(149);
                 self.write_expr(e)
             }
+            ExprKind::MemoryCellView(v) => {
+                self.write_u8(152);
+                self.write_expr(v)
+            }
+            ExprKind::MemoryRefCellView { target, range } => {
+                self.write_u8(153);
+                self.write_expr(target)?;
+                self.write_option(range.as_deref(), |enc, r| enc.write_expr(r))
+            }
+            ExprKind::MemoryViewRoot(root) => {
+                self.write_u8(154);
+                self.write_u8(match root {
+                    MemoryRootKind::Constant => 0,
+                    MemoryRootKind::Heap => 1,
+                    MemoryRootKind::Local => 2,
+                    MemoryRootKind::Global => 3,
+                    MemoryRootKind::Tls => 4,
+                    MemoryRootKind::External => 5,
+                });
+                Ok(())
+            }
+            ExprKind::MemoryViewUnion(views) => {
+                self.write_u8(155);
+                self.write_slice(views, |enc, v| enc.write_expr(v))
+            }
+            ExprKind::MemoryViewEmpty => {
+                self.write_u8(156);
+                Ok(())
+            }
+            ExprKind::MemoryStrView(v) => {
+                self.write_u8(157);
+                self.write_expr(v)
+            }
+            ExprKind::MemoryEffectAtomic { kind, view, target } => {
+                self.write_u8(158);
+                self.write_u8(match kind {
+                    AtomicMemoryEffectKind::Read => 0,
+                    AtomicMemoryEffectKind::Write => 1,
+                    AtomicMemoryEffectKind::Kill => 2,
+                    AtomicMemoryEffectKind::Move => 3,
+                    AtomicMemoryEffectKind::Connect => 4,
+                    AtomicMemoryEffectKind::System => 5,
+                    AtomicMemoryEffectKind::Empty => 6,
+                });
+                self.write_option(view.as_deref(), |enc, v| enc.write_expr(v))?;
+                self.write_option(target.as_deref(), |enc, t| enc.write_expr(t))
+            }
+            ExprKind::MemoryEffectJoin(a, b) => {
+                self.write_u8(159);
+                self.write_expr(a)?;
+                self.write_expr(b)
+            }
+            ExprKind::MemorySeparated(a, b) => {
+                self.write_u8(160);
+                self.write_expr(a)?;
+                self.write_expr(b)
+            }
+            ExprKind::AssertReachability { value, targets } => {
+                self.write_u8(161);
+                self.write_expr(value)?;
+                self.write_slice(targets, |enc, t| enc.write_expr(t))
+            }
+            ExprKind::MemoryAddrPtr(v) => {
+                self.write_u8(162);
+                self.write_expr(v)
+            }
         }
     }
 }
@@ -2625,6 +2692,53 @@ impl<'a> Decoder<'a> {
                 variant: Box::new(self.read_expr()?),
                 field: Box::new(self.read_expr()?),
             },
+            152 => ExprKind::MemoryCellView(Box::new(self.read_expr()?)),
+            153 => ExprKind::MemoryRefCellView {
+                target: Box::new(self.read_expr()?),
+                range: self.read_option(|dec| dec.read_expr().map(Box::new))?,
+            },
+            154 => ExprKind::MemoryViewRoot(match self.read_u8()? {
+                0 => MemoryRootKind::Constant,
+                1 => MemoryRootKind::Heap,
+                2 => MemoryRootKind::Local,
+                3 => MemoryRootKind::Global,
+                4 => MemoryRootKind::Tls,
+                5 => MemoryRootKind::External,
+                tag => return Err(CodecError::InvalidTag("MemoryRootKind", u32::from(tag))),
+            }),
+            155 => ExprKind::MemoryViewUnion(self.read_vec(1, |dec| dec.read_expr())?),
+            156 => ExprKind::MemoryViewEmpty,
+            157 => ExprKind::MemoryStrView(Box::new(self.read_expr()?)),
+            158 => ExprKind::MemoryEffectAtomic {
+                kind: match self.read_u8()? {
+                    0 => AtomicMemoryEffectKind::Read,
+                    1 => AtomicMemoryEffectKind::Write,
+                    2 => AtomicMemoryEffectKind::Kill,
+                    3 => AtomicMemoryEffectKind::Move,
+                    4 => AtomicMemoryEffectKind::Connect,
+                    5 => AtomicMemoryEffectKind::System,
+                    6 => AtomicMemoryEffectKind::Empty,
+                    tag => {
+                        return Err(CodecError::InvalidTag(
+                            "AtomicMemoryEffectKind",
+                            u32::from(tag),
+                        ));
+                    }
+                },
+                view: self.read_option(|dec| dec.read_expr().map(Box::new))?,
+                target: self.read_option(|dec| dec.read_expr().map(Box::new))?,
+            },
+            159 => {
+                ExprKind::MemoryEffectJoin(Box::new(self.read_expr()?), Box::new(self.read_expr()?))
+            }
+            160 => {
+                ExprKind::MemorySeparated(Box::new(self.read_expr()?), Box::new(self.read_expr()?))
+            }
+            161 => ExprKind::AssertReachability {
+                value: Box::new(self.read_expr()?),
+                targets: self.read_vec(1, |dec| dec.read_expr())?,
+            },
+            162 => ExprKind::MemoryAddrPtr(Box::new(self.read_expr()?)),
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         })
     }

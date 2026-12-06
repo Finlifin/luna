@@ -3292,12 +3292,23 @@ impl<'a> Interpreter<'a> {
             K::Not(..) => self.eval_not(expr, environment),
             K::And(..) | K::Or(..) => self.eval_and(expr, environment),
             K::Call { .. } => self.eval_call(expr, environment),
+            K::AssertReachability { value, .. } => self.eval_inner(value, environment),
             K::ConstAddress { .. }
             | K::StaticAddress(_)
             | K::DynCast(_)
             | K::DynCall(_)
             | K::EnumVariantIndex(_)
-            | K::EnumVariantFieldPtr { .. } => {
+            | K::EnumVariantFieldPtr { .. }
+            | K::MemoryCellView(_)
+            | K::MemoryRefCellView { .. }
+            | K::MemoryViewRoot(_)
+            | K::MemoryViewUnion(_)
+            | K::MemoryViewEmpty
+            | K::MemoryStrView(_)
+            | K::MemoryAddrPtr(_)
+            | K::MemoryEffectAtomic { .. }
+            | K::MemoryEffectJoin(_, _)
+            | K::MemorySeparated(_, _) => {
                 return Err(self.failure(
                     if self.comptime_only {
                         ErrorKind::PhaseMismatch

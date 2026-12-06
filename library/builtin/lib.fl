@@ -18,7 +18,7 @@ use numeric.{
 use mem_impl.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice, slice_ops};
 use protocols.capabilities.{effects as capability_effects, errors as capability_errors}
 use protocols.formatting.{debug, display, float, formatter, options as formatting_options, radix, writer}
-use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator as iterator_impl, native_resources, ops, patterns, resources, traits}
+use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator as iterator_impl, memory as memory_protocol, native_resources, ops, patterns, resources, traits}
 use range;
 use runtime_impl.{atomics as runtime_atomics, continuation as runtime_continuation, control as runtime_control};
 use text_impl.{bytes as text_bytes, iter as text_iter, parse as text_parse, utf8 as text_utf8}
@@ -133,12 +133,29 @@ pub use patterns.{
     StableStructPatternView,
     StructPatternView,
 }
+pub use memory_protocol.{
+    AsCell,
+    connect,
+    empty_effect,
+    empty_view,
+    kill,
+    modify,
+    move,
+    ptr_from_addr,
+    read,
+    separated,
+    system,
+    union_view,
+    write,
+};
 pub use primitives.{
     Any,
     BitVec,
     Continuation,
     Float,
     Integer,
+    MemoryEffect,
+    MemoryView,
     NoReturn,
     Symbol,
     Type,
@@ -878,12 +895,29 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         StableStructPatternView,
         StructPatternView,
     }
+    pub use memory_protocol.{
+        AsCell,
+        connect,
+        empty_effect,
+        empty_view,
+        kill,
+        modify,
+        move,
+        ptr_from_addr,
+        read,
+        separated,
+        system,
+        union_view,
+        write,
+    };
     pub use primitives.{
         Any,
         BitVec,
         Continuation,
         Float,
         Integer,
+        MemoryEffect,
+        MemoryView,
         NoReturn,
         Symbol,
         Type,

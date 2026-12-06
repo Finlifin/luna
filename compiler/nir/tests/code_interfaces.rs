@@ -291,6 +291,7 @@ fn code_method() -> nir::program::MethodContract {
         is_optional: false,
         pure: true,
         is_unsafe: false,
+        is_spec: false,
         type_arguments: vec![],
         type_parameters: vec![],
         capabilities: vec![],

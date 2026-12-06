@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Current wire format version for the NIR binary codec.
-pub const NIR_CODEC_VERSION: u32 = 2;
+pub const NIR_CODEC_VERSION: u32 = 3;
 
 const MAX_DEPTH: usize = 512;
 
@@ -304,6 +304,12 @@ impl Encoder {
         self.write_u8(flags);
         self.write_slice(&decl.preconditions, |enc, e| enc.write_expr(e))?;
         self.write_slice(&decl.postconditions, |enc, e| enc.write_expr(e))?;
+        self.write_option(decl.outcomes.as_ref(), |enc, o| {
+            enc.write_outcome_contract(o)
+        })?;
+        self.write_slice(&decl.result_reachability, |enc, t| {
+            enc.write_reachability_target(t)
+        })?;
         self.write_option(decl.result_binding.as_ref(), |enc, id| {
             enc.write_local_id(*id);
             Ok(())
@@ -663,6 +669,8 @@ impl<'a> Decoder<'a> {
         let is_unsafe = (flags & 0x04) != 0;
         let preconditions = self.read_vec(1, |dec| dec.read_expr())?;
         let postconditions = self.read_vec(1, |dec| dec.read_expr())?;
+        let outcomes = self.read_option(|dec| dec.read_outcome_contract())?;
+        let result_reachability = self.read_vec(2, |dec| dec.read_reachability_target())?;
         let result_binding = self.read_option(|dec| dec.read_local_id())?;
         let result_type_binder = self.read_option(|dec| dec.read_declaration_id())?;
         let result_guarantees = self.read_vec(1, |dec| dec.read_type_predicate())?;
@@ -688,6 +696,8 @@ impl<'a> Decoder<'a> {
             is_unsafe,
             preconditions,
             postconditions,
+            outcomes,
+            result_reachability,
             result_binding,
             result_type_binder,
             result_guarantees,
@@ -908,6 +918,8 @@ mod tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: Some(local1),
                 result_type_binder: Some(param_id),
                 result_guarantees: vec![
@@ -1068,5 +1080,233 @@ mod tests {
             .write_term(&Term::Value { store: 1, index: 2 })
             .expect_err("Term::Value must report Unserializable");
         assert!(matches!(err, CodecError::Unserializable(_)));
+    }
+
+    #[test]
+    fn memory_effects_views_outcomes_and_reachability_roundtrip_and_display() {
+        use crate::program::{
+            AtomicMemoryEffectKind, ContractBoundary, MemoryRootKind, OutcomeCase, OutcomeContract,
+            Package, ReachabilityTarget,
+        };
+
+        let range = SourceRange { start: 10, end: 30 };
+        let local0 = LocalId { owner: 1, index: 0 };
+        let decl_id = DeclarationId {
+            package: 3,
+            local: 7,
+        };
+        let mv = Term::Primitive(Primitive::MemoryView);
+        let me = Term::Primitive(Primitive::MemoryEffect);
+
+        let root_heap = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryViewRoot(MemoryRootKind::Heap),
+        };
+        let cell_view = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryCellView(Box::new(Expr {
+                ty: Term::Primitive(Primitive::I32),
+                source: range,
+                kind: ExprKind::Local(local0),
+            })),
+        };
+        let refcell_view = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryRefCellView {
+                target: Box::new(Expr {
+                    ty: Term::Pointer(Box::new(Term::Primitive(Primitive::I32))),
+                    source: range,
+                    kind: ExprKind::Local(local0),
+                }),
+                range: Some(Box::new(Expr {
+                    ty: Term::Primitive(Primitive::Usize),
+                    source: range,
+                    kind: ExprKind::Literal(Literal::UnsignedInteger(0)),
+                })),
+            },
+        };
+        let str_view = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryStrView(Box::new(Expr {
+                ty: Term::Primitive(Primitive::Str),
+                source: range,
+                kind: ExprKind::Literal(Literal::String("hi".into())),
+            })),
+        };
+        let addr_ptr_refcell_view = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryRefCellView {
+                target: Box::new(Expr {
+                    ty: Term::Pointer(Box::new(Term::Primitive(Primitive::I32))),
+                    source: range,
+                    kind: ExprKind::MemoryAddrPtr(Box::new(Expr {
+                        ty: Term::Primitive(Primitive::Usize),
+                        source: range,
+                        kind: ExprKind::Literal(Literal::UnsignedInteger(4096)),
+                    })),
+                }),
+                range: None,
+            },
+        };
+        let empty_view = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryViewEmpty,
+        };
+        let union_view = Expr {
+            ty: mv.clone(),
+            source: range,
+            kind: ExprKind::MemoryViewUnion(vec![
+                root_heap.clone(),
+                cell_view.clone(),
+                refcell_view.clone(),
+                str_view.clone(),
+                addr_ptr_refcell_view.clone(),
+                empty_view.clone(),
+            ]),
+        };
+        let eff_read = Expr {
+            ty: me.clone(),
+            source: range,
+            kind: ExprKind::MemoryEffectAtomic {
+                kind: AtomicMemoryEffectKind::Read,
+                view: Some(Box::new(union_view.clone())),
+                target: None,
+            },
+        };
+        let eff_connect = Expr {
+            ty: me.clone(),
+            source: range,
+            kind: ExprKind::MemoryEffectAtomic {
+                kind: AtomicMemoryEffectKind::Connect,
+                view: Some(Box::new(cell_view.clone())),
+                target: Some(Box::new(root_heap.clone())),
+            },
+        };
+        let eff_join = Expr {
+            ty: me.clone(),
+            source: range,
+            kind: ExprKind::MemoryEffectJoin(Box::new(eff_read.clone()), Box::new(eff_connect)),
+        };
+        let sep = Expr {
+            ty: Term::Primitive(Primitive::Bool),
+            source: range,
+            kind: ExprKind::MemorySeparated(
+                Box::new(cell_view.clone()),
+                Box::new(root_heap.clone()),
+            ),
+        };
+        let assert_reach = Expr {
+            ty: Term::Pointer(Box::new(Term::Primitive(Primitive::I32))),
+            source: range,
+            kind: ExprKind::AssertReachability {
+                value: Box::new(Expr {
+                    ty: Term::Pointer(Box::new(Term::Primitive(Primitive::I32))),
+                    source: range,
+                    kind: ExprKind::Local(local0),
+                }),
+                targets: vec![root_heap.clone()],
+            },
+        };
+
+        let outcomes = OutcomeContract::Conditional {
+            cases: vec![
+                OutcomeCase {
+                    label: Some("within_cap".into()),
+                    condition: Some(sep.clone()),
+                    effect: eff_join.clone(),
+                    source: range,
+                },
+                OutcomeCase {
+                    label: Some("need_realloc".into()),
+                    condition: None,
+                    effect: eff_read.clone(),
+                    source: range,
+                },
+            ],
+            source: range,
+        };
+        let target = ReachabilityTarget {
+            view: root_heap.clone(),
+            source: range,
+        };
+
+        let mut pkg = Package::default();
+        pkg.safety_contracts
+            .predicate_labels
+            .insert(range, "disjoint".into());
+        pkg.contract_boundaries
+            .insert(decl_id, ContractBoundary::Public);
+        pkg.functions = vec![Function {
+            interface: FunctionDeclaration {
+                source: range,
+                declaration: decl_id,
+                name: "mem_fn".into(),
+                phase: FunctionPhase::Runtime,
+                inline: false,
+                pure: false,
+                is_unsafe: false,
+                signature: Term::Function {
+                    parameters: vec![],
+                    result: Box::new(Term::Pointer(Box::new(Term::Primitive(Primitive::I32)))),
+                },
+                parameters: vec![],
+                env_parameters: vec![],
+                type_parameters: vec![],
+                defaults: vec![],
+                preconditions: vec![sep],
+                postconditions: vec![],
+                outcomes: Some(outcomes.clone()),
+                result_reachability: vec![target],
+                result_binding: None,
+                result_type_binder: None,
+                result_guarantees: vec![],
+                entry_snapshots: vec![],
+                requirements: vec![],
+                capabilities: vec![],
+            },
+            body: assert_reach,
+            runtime_deliveries: Default::default(),
+        }]
+        .into();
+
+        // Check S-expression Display formatting.
+        let rendered = pkg.to_string();
+        assert!(rendered.contains("memory-view-root"), "{rendered}");
+        assert!(rendered.contains("memory-cell-view"), "{rendered}");
+        assert!(rendered.contains("memory-refcell-view"), "{rendered}");
+        assert!(rendered.contains("memory-effect-join"), "{rendered}");
+        assert!(rendered.contains("memory-separated"), "{rendered}");
+        assert!(rendered.contains("assert-reachability"), "{rendered}");
+        assert!(rendered.contains("within_cap"), "{rendered}");
+        assert!(rendered.contains("need_realloc"), "{rendered}");
+        assert!(rendered.contains("disjoint"), "{rendered}");
+
+        // Round-trip through NIR codec v3.
+        let mut enc = Encoder::new();
+        enc.write_function(&pkg.functions[0])
+            .expect("encode function");
+        enc.write_safety_contracts(&pkg.safety_contracts)
+            .expect("encode safety contracts");
+        enc.write_contract_boundary(ContractBoundary::Public);
+        let bytes = enc.into_bytes();
+        let mut dec = Decoder::new(&bytes);
+        let decoded_fn = dec.read_function().expect("decode function");
+        let decoded_safety = dec
+            .read_safety_contracts()
+            .expect("decode safety contracts");
+        let decoded_boundary = dec
+            .read_contract_boundary()
+            .expect("decode contract boundary");
+        dec.finish().unwrap();
+        assert_eq!(decoded_fn, pkg.functions[0]);
+        assert_eq!(decoded_fn.interface.outcomes, Some(outcomes));
+        assert_eq!(decoded_boundary, ContractBoundary::Public);
+        assert_eq!(decoded_safety.label(range), Some("disjoint"));
     }
 }

@@ -2749,6 +2749,9 @@ impl Checker<'_, '_> {
                     if !decreases.is_empty() {
                         this.safety_contracts.decreases.insert(decl_id, decreases);
                     }
+                    let outcomes = this.program_outcomes(owner)?;
+                    let result_reachability = this.elaborate_reachability_targets(sig.return_ty)?;
+                    this.record_contract_boundary(owner, decl_id);
                     this.ordinary_behavior_functions.push(n::Function {
                         interface: nir::program::FunctionDeclaration {
                             source: source(item.span),
@@ -2773,6 +2776,8 @@ impl Checker<'_, '_> {
                             type_parameters: this.type_parameters[&owner].clone(),
                             preconditions,
                             postconditions,
+                            outcomes,
+                            result_reachability,
                             entry_snapshots,
                             result_binding: sig.return_binding.map(local),
                             result_type_binder: None,
@@ -10937,6 +10942,9 @@ impl Checker<'_, '_> {
                 this.program_postconditions(owner, result_binding, result)?;
             let (result_type_binder, result_guarantees) =
                 this.specialized_open_result_guarantees(owner, symbols, span)?;
+            let outcomes = this.program_outcomes(owner)?;
+            let result_reachability = this.elaborate_reachability_targets(sig.return_ty)?;
+            this.record_contract_boundary(owner, id);
             let interface = n::FunctionDeclaration {
                 source: source(item.span),
                 declaration: id,
@@ -10958,6 +10966,8 @@ impl Checker<'_, '_> {
                 env_parameters,
                 preconditions,
                 postconditions,
+                outcomes,
+                result_reachability,
                 entry_snapshots,
                 result_binding,
                 result_type_binder,

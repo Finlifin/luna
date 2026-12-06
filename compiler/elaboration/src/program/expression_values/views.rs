@@ -532,6 +532,12 @@ impl Checker<'_, '_> {
                 }
                 return result;
             }
+            H::TakeCell(inner) => {
+                return self.elaborate_take_cell(expr, inner, expected);
+            }
+            H::TakeRefCell { target, range } => {
+                return self.elaborate_take_refcell(expr, target, *range, expected);
+            }
             H::TakeTupleEnumerate(input) => {
                 self.tuple_enumeration_input(input)?;
                 return Err(error(

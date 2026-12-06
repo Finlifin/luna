@@ -689,7 +689,9 @@ fn transfer_flow(
             };
             Some(TransferFlow::normal(origins))
         }
-        K::UnsafeScope(value) => transfer_flow(effects, value, inputs, fuel, depth + 1),
+        K::UnsafeScope(value) | K::AssertReachability { value, .. } => {
+            transfer_flow(effects, value, inputs, fuel, depth + 1)
+        }
         K::Discard(value) => {
             let mut flow = transfer_flow(effects, value, inputs, fuel, depth + 1)?;
             flow.normal = None;
@@ -970,7 +972,9 @@ fn observe_scalar(value: &Expr, fuel: &mut usize, depth: usize) -> Option<()> {
             }
             Some(())
         }
-        K::UnsafeScope(value) | K::Discard(value) => observe_scalar(value, fuel, depth + 1),
+        K::UnsafeScope(value) | K::AssertReachability { value, .. } | K::Discard(value) => {
+            observe_scalar(value, fuel, depth + 1)
+        }
         K::Block { statements, result } => {
             for statement in statements {
                 spend(fuel, 1)?;

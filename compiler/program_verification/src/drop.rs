@@ -187,6 +187,7 @@ fn instantiate_contract(
         is_optional: member.is_optional,
         pure: member.pure,
         is_unsafe: member.is_unsafe,
+        is_spec: member.is_spec,
         by_value_receiver: member.by_value_receiver,
         by_reference_receiver: member.by_reference_receiver,
         default: member.default,

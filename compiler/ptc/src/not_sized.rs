@@ -71,7 +71,9 @@ fn evaluate_at(
             | Primitive::Object
             | Primitive::Integer
             | Primitive::Float
-            | Primitive::Unit,
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         ) => NotSizedStatus::InvalidRepresentation(COMPTIME_ONLY_REASON),
         Term::ComptimeFunction(_)
         | Term::NormalFormFunction(..)

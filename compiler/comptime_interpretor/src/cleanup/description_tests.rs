@@ -134,6 +134,8 @@ fn cleanup_effect_index_preserves_typed_failures_and_publishes_only_a_complete_m
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

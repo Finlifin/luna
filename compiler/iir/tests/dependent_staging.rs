@@ -3,12 +3,15 @@ use nir::program::{
     TypePredicate,
 };
 use nir::{DeclarationId, Parameter, Primitive, Sort, Term};
+
 fn p(value: Primitive) -> Term {
     Term::Primitive(value)
 }
+
 fn id(index: u32) -> LocalId {
     LocalId { owner: 1, index }
 }
+
 fn expr(kind: K, ty: Term) -> Expr {
     Expr {
         source: SourceRange { start: 0, end: 1 },
@@ -74,6 +77,8 @@ fn dependent_inputs_rebind_body_contracts_defaults_and_trait_arguments() {
             defaults: vec![(2, expr(K::Local(id(1)), t.clone()))],
             preconditions: vec![observation.clone()],
             postconditions: vec![observation],
+            outcomes: None,
+            result_reachability: vec![],
             requirements: vec![TypePredicate::And(vec![
                 TypePredicate::Equal(t.clone(), t),
                 TypePredicate::Trait(capability.clone()),
@@ -171,6 +176,8 @@ fn dependent_default_values_receive_concrete_types_before_evaluation_or_runtime_
                 defaults: vec![(2, expr(K::Local(id(1)), t.clone()))],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 requirements: vec![],
                 capabilities: vec![],
                 result_binding: None,
@@ -325,6 +332,8 @@ fn dependent_defaults_do_not_recharge_unrelated_completed_payloads() {
             defaults: defaults.clone(),
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             requirements: vec![],
             capabilities: vec![],
             result_binding: None,
@@ -461,6 +470,8 @@ fn dependent_type_value_domains_rebind_body_and_contracts_compositionally() {
                 p(Primitive::Bool),
             )],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             requirements: vec![TypePredicate::Equal(opaque.clone(), opaque)],
             capabilities: vec![requirement],
             result_binding: None,

@@ -1245,6 +1245,17 @@ impl ReachabilityState {
             }
             K::Assign { place, .. } => self.scan_place(place),
             K::PublishLocalDef { template, .. } => self.note_decl(*template),
+            K::MemoryCellView(_)
+            | K::MemoryRefCellView { .. }
+            | K::MemoryViewRoot(_)
+            | K::MemoryViewUnion(_)
+            | K::MemoryViewEmpty
+            | K::MemoryStrView(_)
+            | K::MemoryAddrPtr(_)
+            | K::MemoryEffectAtomic { .. }
+            | K::MemoryEffectJoin(_, _)
+            | K::MemorySeparated(_, _)
+            | K::AssertReachability { .. } => {}
         }
     }
 

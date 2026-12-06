@@ -1774,6 +1774,7 @@ pub(crate) fn source_protocols(
         deref: options.deref_protocol.as_deref(),
         deref_mut: options.deref_mut_protocol.as_deref(),
         reference: options.reference_protocol.as_deref(),
+        as_cell: None,
         implicit_passing: options.implicit_passing_protocol.as_deref(),
         call_context: options.call_context_type.as_deref(),
         call_description: options.call_description_type.as_deref(),

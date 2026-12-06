@@ -199,10 +199,10 @@ pub struct UpstreamDeclarationWorld {
     requirements: BTreeMap<OwnerId, Vec<n::TypePredicate>>,
     result_guarantees: BTreeMap<OwnerId, (DeclarationId, Vec<n::TypePredicate>)>,
     capabilities: BTreeMap<OwnerId, Vec<n::TraitRequirement>>,
-    /// `(owner, req_clause_indices, ensures_clause_indices, decreases_clause_indices)`
+    /// `(owner, req_clause_indices, ensures_clause_indices, decreases_clause_indices, outcome_clause_index)`
     /// into each owner's HIR `clause_constraints` slice for O(1) reconstruction
-    /// of `program_requirements`, `program_postconditions`, and `program_decreases`.
-    program_contract_indices: Vec<(OwnerId, Vec<usize>, Vec<usize>, Vec<usize>)>,
+    /// of `program_requirements`, `program_postconditions`, `program_decreases`, and `program_outcomes`.
+    program_contract_indices: Vec<(OwnerId, Vec<usize>, Vec<usize>, Vec<usize>, Option<usize>)>,
 
     // Nominals, statics, aliases, constants, defaults.
     structs: BTreeMap<DeclarationId, n::Struct>,
@@ -269,6 +269,7 @@ pub struct UpstreamDeclarationWorld {
     generated_functions_bodies: Vec<n::Function>,
     match_plans: n::MatchPlans,
     safety_contracts: n::SafetyContracts,
+    contract_boundaries: BTreeMap<DeclarationId, n::ContractBoundary>,
     ordinary_behavior_functions: Vec<n::Function>,
     checked_runtime_functions: BTreeMap<OwnerId, n::Function>,
     spec_functions: BTreeMap<OwnerId, n::Function>,
@@ -408,6 +409,9 @@ impl UpstreamDeclarationWorld {
                 contract_owners.insert(o);
             }
         }
+        for &o in checker.program_outcomes.keys() {
+            contract_owners.insert(o);
+        }
         for owner in contract_owners {
             let item = checker.package.item(owner)?;
             let clauses = item_clause_constraints(item);
@@ -427,7 +431,14 @@ impl UpstreamDeclarationWorld {
             let req = find_indices(checker.program_requirements.get(&owner))?;
             let post = find_indices(checker.program_postconditions.get(&owner))?;
             let dec = find_indices(checker.program_decreases.get(&owner))?;
-            program_contract_indices.push((owner, req, post, dec));
+            let outcome = match checker.program_outcomes.get(&owner) {
+                None => None,
+                Some((_, span)) => Some(clauses.iter().position(|c| {
+                    matches!(c.kind, hir::clause::ClauseConstraintKind::Outcome(_))
+                        && c.span == *span
+                })?),
+            };
+            program_contract_indices.push((owner, req, post, dec, outcome));
         }
 
         // Capture open functions (`Pending` memoized annotations downgrade
@@ -680,6 +691,7 @@ impl UpstreamDeclarationWorld {
             generated_functions_bodies: checker.generated_functions.bodies_since(0).to_vec(),
             match_plans: checker.match_plans.clone(),
             safety_contracts: checker.safety_contracts.clone(),
+            contract_boundaries: checker.contract_boundaries.clone(),
             ordinary_behavior_functions: checker.ordinary_behavior_functions.clone(),
             checked_runtime_functions,
             spec_functions: checker.spec_functions.clone(),
@@ -969,7 +981,7 @@ impl UpstreamDeclarationWorld {
         checker.requirements = self.requirements;
         checker.result_guarantees = self.result_guarantees;
         checker.capabilities = self.capabilities;
-        for (owner, req_idx, post_idx, dec_idx) in self.program_contract_indices {
+        for (owner, req_idx, post_idx, dec_idx, outcome_idx) in self.program_contract_indices {
             let item = checker
                 .package
                 .item(owner)
@@ -994,6 +1006,20 @@ impl UpstreamDeclarationWorld {
             checker
                 .program_decreases
                 .insert(owner, resolve_list(&dec_idx)?);
+            if let Some(idx) = outcome_idx {
+                let clause = clauses.get(idx).ok_or_else(|| {
+                    error(item.span, "hydrated outcomes clause index out of bounds")
+                })?;
+                let hir::clause::ClauseConstraintKind::Outcome(outcome) = &clause.kind else {
+                    return Err(error(
+                        item.span,
+                        "hydrated outcomes clause index did not point to an outcomes clause",
+                    ));
+                };
+                checker
+                    .program_outcomes
+                    .insert(owner, (*outcome, clause.span));
+            }
         }
 
         // Reconstruct `enum_sources` directly from HIR for hydrated upstream enums.
@@ -1371,6 +1397,7 @@ impl UpstreamDeclarationWorld {
         );
         checker.match_plans = self.match_plans;
         checker.safety_contracts = self.safety_contracts;
+        checker.contract_boundaries = self.contract_boundaries;
         checker.ordinary_behavior_functions = self.ordinary_behavior_functions;
         checker.checked_runtime_functions = self
             .checked_runtime_functions
@@ -1497,21 +1524,28 @@ impl UpstreamDeclarationWorld {
         write_owner_map(enc, &self.capabilities, |enc, caps| {
             enc.write_slice(caps, |enc, c| enc.write_trait_requirement(c))
         })?;
-        enc.write_slice(&self.program_contract_indices, |enc, (owner, r, p, d)| {
-            enc.write_var_u32(owner.def_id.raw());
-            enc.write_slice(r, |enc, &i| {
-                enc.write_usize(i);
-                Ok(())
-            })?;
-            enc.write_slice(p, |enc, &i| {
-                enc.write_usize(i);
-                Ok(())
-            })?;
-            enc.write_slice(d, |enc, &i| {
-                enc.write_usize(i);
-                Ok(())
-            })
-        })?;
+        enc.write_slice(
+            &self.program_contract_indices,
+            |enc, (owner, r, p, d, o)| {
+                enc.write_var_u32(owner.def_id.raw());
+                enc.write_slice(r, |enc, &i| {
+                    enc.write_usize(i);
+                    Ok(())
+                })?;
+                enc.write_slice(p, |enc, &i| {
+                    enc.write_usize(i);
+                    Ok(())
+                })?;
+                enc.write_slice(d, |enc, &i| {
+                    enc.write_usize(i);
+                    Ok(())
+                })?;
+                enc.write_option(o.as_ref(), |enc, &i| {
+                    enc.write_usize(i);
+                    Ok(())
+                })
+            },
+        )?;
 
         enc.write_usize(self.structs.len());
         for (&id, def) in &self.structs {
@@ -1807,6 +1841,11 @@ impl UpstreamDeclarationWorld {
         })?;
         enc.write_match_plans(&self.match_plans)?;
         enc.write_safety_contracts(&self.safety_contracts)?;
+        enc.write_usize(self.contract_boundaries.len());
+        for (&id, &boundary) in &self.contract_boundaries {
+            enc.write_declaration_id(id);
+            enc.write_contract_boundary(boundary);
+        }
         enc.write_slice(&self.ordinary_behavior_functions, |enc, f| {
             enc.write_function(f)
         })?;
@@ -1958,12 +1997,13 @@ impl UpstreamDeclarationWorld {
         let capabilities = read_owner_map(dec, 2, |dec| {
             dec.read_vec(2, |dec| dec.read_trait_requirement())
         })?;
-        let program_contract_indices = dec.read_vec(4, |dec| {
+        let program_contract_indices = dec.read_vec(5, |dec| {
             let owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
             let r = dec.read_vec(1, |dec| dec.read_usize())?;
             let p = dec.read_vec(1, |dec| dec.read_usize())?;
             let d = dec.read_vec(1, |dec| dec.read_usize())?;
-            Ok((owner, r, p, d))
+            let o = dec.read_option(|dec| dec.read_usize())?;
+            Ok((owner, r, p, d, o))
         })?;
 
         let structs_len = dec.read_bounded_len(6)?;
@@ -2293,6 +2333,13 @@ impl UpstreamDeclarationWorld {
         let generated_functions_bodies = dec.read_vec(8, |dec| dec.read_function())?;
         let match_plans = dec.read_match_plans()?;
         let safety_contracts = dec.read_safety_contracts()?;
+        let cb_len = dec.read_bounded_len(3)?;
+        let mut contract_boundaries = BTreeMap::new();
+        for _ in 0..cb_len {
+            let id = dec.read_declaration_id()?;
+            let boundary = dec.read_contract_boundary()?;
+            contract_boundaries.insert(id, boundary);
+        }
         let ordinary_behavior_functions = dec.read_vec(8, |dec| dec.read_function())?;
         let checked_runtime_functions = read_owner_map(dec, 8, |dec| dec.read_function())?;
         let spec_functions = read_owner_map(dec, 8, |dec| dec.read_function())?;
@@ -2433,6 +2480,7 @@ impl UpstreamDeclarationWorld {
             generated_functions_bodies,
             match_plans,
             safety_contracts,
+            contract_boundaries,
             ordinary_behavior_functions,
             checked_runtime_functions,
             spec_functions,

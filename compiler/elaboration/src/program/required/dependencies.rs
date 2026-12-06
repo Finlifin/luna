@@ -528,6 +528,8 @@ mod tests {
                     member: id(5),
                     subject: p(P::Bool),
                 })],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

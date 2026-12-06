@@ -56,6 +56,10 @@ pub(super) struct RoutedCollection<'h> {
 }
 
 impl RoutedCollection<'_> {
+    pub(super) fn fields(&self) -> &[Expr<'_>] {
+        &self.fields
+    }
+
     pub(super) fn expression(&self) -> Expr<'_> {
         Expr {
             hir_id: self.id,
@@ -699,6 +703,31 @@ impl Checker<'_, '_> {
             if route.is_collected() {
                 if anchor_collections {
                     argument.value.source = preparation_anchor(span);
+                }
+                if argument.value.ty == p(P::MemoryView) {
+                    match &mut argument.value.kind {
+                        K::MemoryViewEmpty if route.inputs.is_empty() => {}
+                        K::MemoryViewUnion(items) if items.len() == route.inputs.len() => {
+                            for (item, (position, _)) in items.iter_mut().zip(&route.inputs) {
+                                visit(self, item, offset + position, n::ArgumentPassing::Value)?;
+                            }
+                        }
+                        _ if route.inputs.len() == 1 => {
+                            visit(
+                                self,
+                                &mut argument.value,
+                                offset + route.inputs[0].0,
+                                n::ArgumentPassing::Value,
+                            )?;
+                        }
+                        _ => {
+                            return Err(error(
+                                span,
+                                "variadic MemoryView collection arity mismatch",
+                            ));
+                        }
+                    }
+                    continue;
                 }
                 let K::Tuple(items) = &mut argument.value.kind else {
                     return Err(error(span, "variadic collection requires a tuple value"));

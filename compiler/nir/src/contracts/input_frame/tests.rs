@@ -4,12 +4,15 @@ use crate::{DeclarationId, Primitive, Sort, program::*};
 fn source() -> SourceRange {
     SourceRange { start: 10, end: 20 }
 }
+
 fn binding(index: u32) -> LocalId {
     LocalId { owner: 1, index }
 }
+
 fn boolean() -> Term {
     Term::Primitive(Primitive::Bool)
 }
+
 fn local(index: u32) -> Expr {
     Expr {
         source: SourceRange { start: 30, end: 40 },
@@ -17,6 +20,7 @@ fn local(index: u32) -> Expr {
         kind: ExprKind::Local(binding(index)),
     }
 }
+
 fn declaration() -> FunctionDeclaration {
     FunctionDeclaration {
         source: source(),
@@ -44,6 +48,8 @@ fn declaration() -> FunctionDeclaration {
         defaults: vec![(1, local(0)), (2, local(1))],
         preconditions: vec![],
         postconditions: vec![],
+        outcomes: None,
+        result_reachability: vec![],
         entry_snapshots: vec![],
         result_binding: None,
         result_type_binder: None,

@@ -496,8 +496,9 @@ impl Checker<'_, '_> {
                 _ => unreachable!(),
             }
         } else {
-            matches!(operand_ty, Term::Primitive(P::BitVec(_)))
+            matches!(operand_ty, Term::Primitive(P::BitVec(_) | P::MemoryEffect))
         };
+        let is_memory_effect = operand_ty == p(P::MemoryEffect);
         let ty = if is_never(&left.ty) || (evaluates_right && is_never(&right.ty)) {
             p(P::Never)
         } else {
@@ -507,6 +508,7 @@ impl Checker<'_, '_> {
             self.require_expression(&ty, expected, expr.span)?;
         }
         let kind = match op {
+            BinOp::And if is_memory_effect => K::MemoryEffectJoin(Box::new(left), Box::new(right)),
             BinOp::And => K::And(Box::new(left), Box::new(right)),
             BinOp::Or => K::Or(Box::new(left), Box::new(right)),
             BinOp::Implies => {

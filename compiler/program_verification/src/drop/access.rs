@@ -730,6 +730,7 @@ pub(crate) fn collect_delivery_locals(
         K::AddressOf(inner)
         | K::NewtypeConvert(inner)
         | K::UnsafeScope(inner)
+        | K::AssertReachability { value: inner, .. }
         | K::Snapshot(inner) => collect_delivery_locals(inner, locals, fuel, depth + 1),
         K::PointerField { pointer: inner, .. }
         | K::PointerAnonymousField { pointer: inner, .. }
@@ -1041,6 +1042,7 @@ fn validate_nonpointer_env_expr(
         | K::AnonymousField { value, .. }
         | K::NewtypeConvert(value)
         | K::UnsafeScope(value)
+        | K::AssertReachability { value, .. }
         | K::Snapshot(value) => validate_nonpointer_env_expr(
             package,
             value,
@@ -1165,7 +1167,10 @@ pub(crate) fn resolve_env_pointer_targets(
 ) -> Result<BTreeSet<Place>, String> {
     use nir::program::ExprKind as K;
     match &delivered.kind {
-        K::NewtypeConvert(inner) | K::UnsafeScope(inner) | K::Snapshot(inner) => {
+        K::NewtypeConvert(inner)
+        | K::UnsafeScope(inner)
+        | K::AssertReachability { value: inner, .. }
+        | K::Snapshot(inner) => {
             resolve_env_pointer_targets(
                 package,
                 inner,

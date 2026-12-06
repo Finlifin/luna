@@ -28,6 +28,77 @@ mod worklist;
 pub use storage_error::StorageError;
 use worklist::{Work, Worklist};
 
+/// Admit either a closed runtime-checkable Bool predicate or a specification
+/// Bool predicate whose calls exclusively target `spec fn` / `pure fn` /
+/// `spec` or `pure` trait methods (such as `separated(a, b)`, `AsCell.as_cell`,
+/// or `spec fn` memory views).
+fn valid_program_predicate(
+    package: &Package,
+    condition: &Expr,
+    fuel: &mut usize,
+) -> Result<bool, Error> {
+    if crate::program::checkable_predicate(condition, fuel).map_err(|_| {
+        Error::budget(
+            condition.source,
+            "program predicate inspection budget exhausted",
+        )
+    })? {
+        return Ok(true);
+    }
+    if !crate::program::predicate_call_candidate(condition, fuel).map_err(|_| {
+        Error::budget(
+            condition.source,
+            "program predicate inspection budget exhausted",
+        )
+    })? {
+        return Ok(false);
+    }
+    let mut allowed_all = true;
+    crate::visit::expression(condition, fuel, |expr, _| {
+        if !allowed_all {
+            return Ok(());
+        }
+        if let K::Call { callee, .. } = &expr.kind {
+            let allowed = match &callee.kind {
+                K::Function(id)
+                | K::FunctionInstance {
+                    declaration: id, ..
+                } => {
+                    package.safety_contracts.is_spec(*id)
+                        || package
+                            .functions
+                            .iter()
+                            .any(|f| f.interface.declaration == *id && f.interface.pure)
+                        || matches!(callee.ty, Term::PureFunction(_))
+                }
+                K::TraitMethod {
+                    interface, member, ..
+                } => {
+                    package
+                        .traits
+                        .iter()
+                        .find(|t| t.declaration == *interface)
+                        .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
+                        .is_some_and(|m| m.is_spec || m.pure)
+                        || matches!(callee.ty, Term::PureFunction(_))
+                }
+                _ => matches!(callee.ty, Term::PureFunction(_)),
+            };
+            if !allowed {
+                allowed_all = false;
+            }
+        }
+        Ok(())
+    })
+    .map_err(|_| {
+        Error::budget(
+            condition.source,
+            "program predicate inspection budget exhausted",
+        )
+    })?;
+    Ok(allowed_all)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub kind: ErrorKind,
@@ -715,7 +786,12 @@ impl<'a> PhaseContext<'a> {
         function: CallableProgram<'_>,
         inspection_fuel: &mut usize,
     ) -> Result<bool, Error> {
-        if function.parts.phase == Phase::Runtime {
+        let is_spec_decl = function.parts.is_spec
+            || function
+                .parts
+                .declaration
+                .is_some_and(|id| self.package.safety_contracts.is_spec(id));
+        if function.parts.phase == Phase::Runtime && !is_spec_decl {
             self.storage_queries
                 .scope(&[], inspection_fuel)
                 .and_then(|mut scope| scope.check_runtime(function.signature, inspection_fuel))
@@ -783,13 +859,14 @@ impl<'a> PhaseContext<'a> {
                     .map_err(|error| Error::storage(function.source, error))?;
             }
         }
-        let is_spec_function = function
-            .declaration
-            .is_some_and(|id| package.safety_contracts.is_spec(id));
+        let is_spec_function = function.is_spec
+            || function
+                .declaration
+                .is_some_and(|id| package.safety_contracts.is_spec(id));
         if is_spec_function && function.is_unsafe {
             return Err(fail(function.source, "spec function cannot be unsafe"));
         }
-        let mut work = Worklist::new(function.source, function.is_unsafe);
+        let mut work = Worklist::new(function.source, function.is_unsafe, is_spec_function);
         let mut safety_error = None;
         work.extend(
             function
@@ -807,18 +884,19 @@ impl<'a> PhaseContext<'a> {
                 ));
             }
             for condition in function.preconditions.iter().chain(function.postconditions) {
-                if !crate::program::checkable_predicate(condition, inspection_fuel).map_err(
-                    |_| {
-                        Error::budget(
-                            condition.source,
-                            "program predicate inspection budget exhausted",
-                        )
-                    },
-                )? {
+                if !valid_program_predicate(package, condition, inspection_fuel)? {
                     return Err(fail(condition.source, "invalid program contract predicate"));
                 }
-                work.push(Work::Expr(condition, false, ct), inspection_fuel)?;
+                work.push_spec(Work::Expr(condition, false, ct), inspection_fuel)?;
             }
+        }
+        if let Some(outcomes) = function.outcomes {
+            for expr in outcomes.expressions() {
+                work.push_spec(Work::Expr(expr, false, ct), inspection_fuel)?;
+            }
+        }
+        for target in function.result_reachability {
+            work.push_spec(Work::Expr(&target.view, false, ct), inspection_fuel)?;
         }
         work.extend(
             function.defaults.iter().map(|(index, value)| {
@@ -977,7 +1055,7 @@ impl<'a> PhaseContext<'a> {
                     {
                         arithmetic = true;
                     }
-                    if !ct {
+                    if !ct && !work.in_spec {
                         storage_scope
                             .check_runtime(&expr.ty, inspection_fuel)
                             .map_err(|failure| Error::storage(expr.source, failure))?;
@@ -1146,7 +1224,7 @@ impl<'a> PhaseContext<'a> {
                         | K::FunctionInstance {
                             declaration: id, ..
                         } => {
-                            if package.safety_contracts.is_spec(*id) && !is_spec_function {
+                            if package.safety_contracts.is_spec(*id) && !work.in_spec {
                                 return Err(error(
                                     "spec function cannot be called or referenced in executable code",
                                 ));
@@ -1298,6 +1376,11 @@ impl<'a> PhaseContext<'a> {
                             if contract.comptime_only && !ct {
                                 return Err(error(
                                     "comptime-only trait method requires comptime context",
+                                ));
+                            }
+                            if method.is_spec && !work.in_spec {
+                                return Err(error(
+                                    "spec trait method cannot be called or referenced in executable code",
                                 ));
                             }
                             if method.is_quote && !_callee {
@@ -1980,19 +2063,13 @@ impl<'a> PhaseContext<'a> {
                                 arithmetic = true;
                             }
                             if expr.ty != Term::Primitive(Primitive::Void)
-                                || !crate::program::checkable_predicate(condition, inspection_fuel)
-                                    .map_err(|_| {
-                                        Error::budget(
-                                            condition.source,
-                                            "program predicate inspection budget exhausted",
-                                        )
-                                    })?
+                                || !valid_program_predicate(package, condition, inspection_fuel)?
                             {
                                 return Err(error(
                                     "program check requires a supported effect-free bool predicate and void result",
                                 ));
                             }
-                            work.push(Work::Expr(condition, false, ct), inspection_fuel)?;
+                            work.push_spec(Work::Expr(condition, false, ct), inspection_fuel)?;
                         }
                         K::ComptimeFunctionInstance { declaration, .. }
                         | K::PlannedFunctionInstance { declaration, .. } => {
@@ -2132,6 +2209,70 @@ impl<'a> PhaseContext<'a> {
                                     .map(|(_, value)| Work::Expr(value, false, true)),
                                 inspection_fuel,
                             )?;
+                        }
+                        K::MemoryCellView(v) | K::MemoryStrView(v) | K::MemoryAddrPtr(v) => {
+                            if !work.in_spec {
+                                return Err(error(
+                                    "memory view expression is only allowed in specification contexts",
+                                ));
+                            }
+                            work.push_spec(Work::Expr(v, false, ct), inspection_fuel)?;
+                        }
+                        K::MemoryRefCellView { target, range } => {
+                            if !work.in_spec {
+                                return Err(error(
+                                    "memory view expression is only allowed in specification contexts",
+                                ));
+                            }
+                            work.push_spec(Work::Expr(target, false, ct), inspection_fuel)?;
+                            if let Some(r) = range {
+                                work.push_spec(Work::Expr(r, false, ct), inspection_fuel)?;
+                            }
+                        }
+                        K::MemoryViewRoot(_) | K::MemoryViewEmpty => {
+                            if !work.in_spec {
+                                return Err(error(
+                                    "memory view expression is only allowed in specification contexts",
+                                ));
+                            }
+                        }
+                        K::MemoryViewUnion(views) => {
+                            if !work.in_spec {
+                                return Err(error(
+                                    "memory view expression is only allowed in specification contexts",
+                                ));
+                            }
+                            for v in views {
+                                work.push_spec(Work::Expr(v, false, ct), inspection_fuel)?;
+                            }
+                        }
+                        K::MemoryEffectAtomic { view, target, .. } => {
+                            if !work.in_spec {
+                                return Err(error(
+                                    "memory effect expression is only allowed in specification contexts",
+                                ));
+                            }
+                            if let Some(v) = view {
+                                work.push_spec(Work::Expr(v, false, ct), inspection_fuel)?;
+                            }
+                            if let Some(t) = target {
+                                work.push_spec(Work::Expr(t, false, ct), inspection_fuel)?;
+                            }
+                        }
+                        K::MemoryEffectJoin(a, b) | K::MemorySeparated(a, b) => {
+                            if !work.in_spec {
+                                return Err(error(
+                                    "memory effect expression is only allowed in specification contexts",
+                                ));
+                            }
+                            work.push_spec(Work::Expr(a, false, ct), inspection_fuel)?;
+                            work.push_spec(Work::Expr(b, false, ct), inspection_fuel)?;
+                        }
+                        K::AssertReachability { value, targets } => {
+                            work.push(Work::Expr(value, false, ct), inspection_fuel)?;
+                            for t in targets {
+                                work.push_spec(Work::Expr(t, false, ct), inspection_fuel)?;
+                            }
                         }
                         K::AddressOf(value)
                         | K::ConstAddress { value, .. }
@@ -2785,6 +2926,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -2839,6 +2982,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -2872,6 +3017,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -2961,6 +3108,8 @@ mod higher_order_nf_tests {
                         defaults: vec![],
                         preconditions: vec![],
                         postconditions: vec![],
+                        outcomes: None,
+                        result_reachability: vec![],
                         result_binding: None,
                         result_type_binder: None,
                         result_guarantees: vec![],

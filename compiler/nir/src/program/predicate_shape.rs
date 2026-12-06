@@ -65,6 +65,43 @@ pub fn predicate_call_candidate(
     predicate_shape(expression, true, fuel)
 }
 
+/// Returns `true` if `expression` uses specification-only memory-view /
+/// memory-effect primitives (`MemoryView`, `MemoryEffect`, `'cell`, `'refcell`,
+/// `separated`, etc.) and therefore belongs solely to static program
+/// verification rather than runtime predicate evaluation.
+pub fn is_spec_only_predicate(
+    expression: &Expr,
+    fuel: &mut usize,
+) -> Result<bool, PredicateShapeError> {
+    let mut found = false;
+    crate::visit::expression(expression, fuel, |expr, _| {
+        if found {
+            return Ok(());
+        }
+        if matches!(
+            expr.ty,
+            Term::Primitive(crate::Primitive::MemoryView | crate::Primitive::MemoryEffect)
+        ) || matches!(
+            expr.kind,
+            ExprKind::MemoryCellView(_)
+                | ExprKind::MemoryRefCellView { .. }
+                | ExprKind::MemoryViewRoot(_)
+                | ExprKind::MemoryViewUnion(_)
+                | ExprKind::MemoryViewEmpty
+                | ExprKind::MemoryStrView(_)
+                | ExprKind::MemoryAddrPtr(_)
+                | ExprKind::MemoryEffectAtomic { .. }
+                | ExprKind::MemoryEffectJoin(..)
+                | ExprKind::MemorySeparated(..)
+        ) {
+            found = true;
+        }
+        Ok(())
+    })
+    .map_err(|_| PredicateShapeError::Budget)?;
+    Ok(found)
+}
+
 fn predicate_shape(
     expression: &Expr,
     calls: bool,
@@ -258,6 +295,30 @@ fn predicate_shape(
             | ExprKind::CallPreparation { statements, result } => {
                 queue(&mut pending, statements, remaining)?;
                 queue(&mut pending, result.as_deref(), remaining)?;
+            }
+            ExprKind::MemoryCellView(v)
+            | ExprKind::MemoryStrView(v)
+            | ExprKind::MemoryAddrPtr(v) => {
+                queue(&mut pending, [v.as_ref()], remaining)?;
+            }
+            ExprKind::MemoryRefCellView { target, range } => {
+                queue(&mut pending, [target.as_ref()], remaining)?;
+                queue(&mut pending, range.as_deref(), remaining)?;
+            }
+            ExprKind::MemoryViewRoot(_) | ExprKind::MemoryViewEmpty => {}
+            ExprKind::MemoryViewUnion(views) => {
+                queue(&mut pending, views, remaining)?;
+            }
+            ExprKind::MemoryEffectAtomic { view, target, .. } => {
+                queue(&mut pending, view.as_deref(), remaining)?;
+                queue(&mut pending, target.as_deref(), remaining)?;
+            }
+            ExprKind::MemoryEffectJoin(a, b) | ExprKind::MemorySeparated(a, b) => {
+                queue(&mut pending, [a.as_ref(), b.as_ref()], remaining)?;
+            }
+            ExprKind::AssertReachability { value, targets } => {
+                queue(&mut pending, [value.as_ref()], remaining)?;
+                queue(&mut pending, targets, remaining)?;
             }
             ExprKind::PublishLocalDef { .. } => return Ok(false),
             _ => return Ok(false),

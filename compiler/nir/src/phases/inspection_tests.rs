@@ -30,6 +30,8 @@ fn function(local: u32, phase: Phase) -> Function {
             defaults: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -462,6 +464,7 @@ fn package_phase_errors_report_declaration_sources_and_sexpr_display() {
             is_optional: false,
             pure: false,
             is_unsafe: false,
+            is_spec: false,
             declaration: crate::DeclarationId {
                 package: 1,
                 local: 52,

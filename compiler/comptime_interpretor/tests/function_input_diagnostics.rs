@@ -7,9 +7,11 @@ use nir::{DeclarationId, Primitive, Sort, Term};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 7, local }
 }
+
 fn boolean() -> Term {
     Term::Primitive(Primitive::Bool)
 }
+
 fn world() -> Package {
     Package {
         function_parameters: vec![nir::function_parameters::Declaration {
@@ -35,6 +37,8 @@ fn world() -> Package {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -61,6 +65,7 @@ fn world() -> Package {
         ..Default::default()
     }
 }
+
 fn rejected(kind: ErrorKind) -> FunctionInputRejection {
     let ErrorKind::FunctionInputRejected(rejection) = kind else {
         panic!("missing input rejection: {kind:?}");

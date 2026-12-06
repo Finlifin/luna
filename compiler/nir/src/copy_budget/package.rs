@@ -130,6 +130,7 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
         reflection_spans,
         named_implementations,
         impl_slot_keys,
+        contract_boundaries,
     } = package;
     let mut meter = Meter {
         fuel,
@@ -283,6 +284,7 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
         meter.width(name.len())?;
     }
     meter.width(impl_slot_keys.len())?;
+    meter.width(contract_boundaries.len())?;
     for exprs in safety_contracts.decreases.values() {
         for expr in exprs {
             meter.node(Node::Expr(expr))?;
@@ -332,6 +334,7 @@ pub fn clone_declaration_source(package: &n::Package, fuel: &mut usize) -> Resul
         reflection_spans: reflection_spans.clone(),
         named_implementations: named_implementations.clone(),
         impl_slot_keys: impl_slot_keys.clone(),
+        contract_boundaries: contract_boundaries.clone(),
     })
 }
 
@@ -499,6 +502,8 @@ impl Meter<'_> {
         let crate::contracts::ProgramContract {
             preconditions,
             postconditions,
+            outcomes,
+            result_reachability,
             result_binding: _,
             entry_snapshots,
         } = program;
@@ -507,6 +512,17 @@ impl Meter<'_> {
         self.width(postconditions.len())?;
         for expr in preconditions.iter().chain(postconditions) {
             self.node(Node::Expr(expr))?;
+        }
+        if let Some(outcomes) = outcomes {
+            let exprs = outcomes.expressions();
+            self.width(exprs.len())?;
+            for expr in exprs {
+                self.node(Node::Expr(expr))?;
+            }
+        }
+        self.width(result_reachability.len())?;
+        for target in result_reachability {
+            self.node(Node::Expr(&target.view))?;
         }
         Ok(())
     }
@@ -585,6 +601,7 @@ impl Meter<'_> {
                 is_optional: _,
                 pure: _,
                 is_unsafe: _,
+                is_spec: _,
                 type_arguments,
                 type_parameters,
                 capabilities,

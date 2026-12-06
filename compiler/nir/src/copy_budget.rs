@@ -613,7 +613,7 @@ fn walk_node_terms<E: From<CopyBudgetExhausted>>(
     root: Node<'_>,
     steps: &mut u64,
     walk: Walk,
-    mut term: impl FnMut(
+    term: impl FnMut(
         &Term,
         usize,
         &mut usize,
@@ -1540,6 +1540,43 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                                 .iter()
                                 .map(|(_, value)| (Node::Expr(value), depth + 1)),
                         );
+                        1
+                    }
+                    K::MemoryCellView(v) | K::MemoryStrView(v) | K::MemoryAddrPtr(v) => {
+                        work.push((Node::Expr(v), depth + 1));
+                        1
+                    }
+                    K::MemoryRefCellView { target, range } => {
+                        work.push((Node::Expr(target), depth + 1));
+                        if let Some(r) = range {
+                            work.push((Node::Expr(r), depth + 1));
+                        }
+                        1
+                    }
+                    K::MemoryViewRoot(_) | K::MemoryViewEmpty => 0,
+                    K::MemoryViewUnion(views) => {
+                        charge_width(steps, views.len())?;
+                        work.extend(views.iter().map(|v| (Node::Expr(v), depth + 1)));
+                        1
+                    }
+                    K::MemoryEffectAtomic { view, target, .. } => {
+                        if let Some(v) = view {
+                            work.push((Node::Expr(v), depth + 1));
+                        }
+                        if let Some(t) = target {
+                            work.push((Node::Expr(t), depth + 1));
+                        }
+                        1
+                    }
+                    K::MemoryEffectJoin(a, b) | K::MemorySeparated(a, b) => {
+                        work.push((Node::Expr(a), depth + 1));
+                        work.push((Node::Expr(b), depth + 1));
+                        1
+                    }
+                    K::AssertReachability { value, targets } => {
+                        charge_width(steps, targets.len().saturating_add(1))?;
+                        work.push((Node::Expr(value), depth + 1));
+                        work.extend(targets.iter().map(|t| (Node::Expr(t), depth + 1)));
                         1
                     }
                 }

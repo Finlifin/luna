@@ -9,6 +9,7 @@ fn expr(ty: P, kind: K) -> Expr {
         source: SourceRange { start: 1, end: 2 },
     }
 }
+
 fn package(body: Expr) -> Package {
     Package {
         functions: vec![Function {
@@ -25,6 +26,8 @@ fn package(body: Expr) -> Package {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -47,9 +50,11 @@ fn package(body: Expr) -> Package {
         ..Default::default()
     }
 }
+
 fn equal(left: Expr, right: Expr) -> Expr {
     expr(P::Bool, K::ScalarEqual(Box::new(left), Box::new(right)))
 }
+
 #[test]
 fn scalar_equality_respects_categories_and_integer_widths() {
     let cases = [
@@ -88,6 +93,7 @@ fn scalar_equality_respects_categories_and_integer_widths() {
         );
     }
 }
+
 #[test]
 fn scalar_equality_rejects_malformed_nir_and_does_not_compare_types_by_storage() {
     for (left, right) in [

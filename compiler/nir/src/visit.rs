@@ -637,6 +637,35 @@ fn walk_mut(
                             captures.iter_mut().map(|(_, value)| Node::Expr(value))
                         )
                     }
+                    K::MemoryCellView(v) | K::MemoryStrView(v) | K::MemoryAddrPtr(v) => {
+                        push!(work, fuel, Node::Expr(v))
+                    }
+                    K::MemoryRefCellView { target, range } => {
+                        push!(work, fuel, Node::Expr(target));
+                        if let Some(r) = range {
+                            push!(work, fuel, Node::Expr(r));
+                        }
+                    }
+                    K::MemoryViewRoot(_) | K::MemoryViewEmpty => {}
+                    K::MemoryViewUnion(views) => {
+                        extend!(work, fuel, views.iter_mut().map(Node::Expr))
+                    }
+                    K::MemoryEffectAtomic { view, target, .. } => {
+                        if let Some(v) = view {
+                            push!(work, fuel, Node::Expr(v));
+                        }
+                        if let Some(t) = target {
+                            push!(work, fuel, Node::Expr(t));
+                        }
+                    }
+                    K::MemoryEffectJoin(a, b) | K::MemorySeparated(a, b) => {
+                        push!(work, fuel, Node::Expr(a));
+                        push!(work, fuel, Node::Expr(b));
+                    }
+                    K::AssertReachability { value, targets } => {
+                        push!(work, fuel, Node::Expr(value));
+                        extend!(work, fuel, targets.iter_mut().map(Node::Expr))
+                    }
                     K::Closure { captures, body, .. } => {
                         work::charge_entries(fuel, captures.len())?;
                         if scope == MutableScope::Complete {

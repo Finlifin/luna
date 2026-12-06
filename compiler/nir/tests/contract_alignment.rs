@@ -1,9 +1,11 @@
 use nir::contracts::{ProgramContract, remap_predicate};
 use nir::program::{EntrySnapshot, Expr, ExprKind, LocalId, SourceRange};
 use nir::{Primitive, Term};
+
 fn local(owner: u32, index: u32) -> LocalId {
     LocalId { owner, index }
 }
+
 fn read(id: LocalId) -> Expr {
     Expr {
         source: SourceRange { start: 7, end: 11 },
@@ -11,10 +13,13 @@ fn read(id: LocalId) -> Expr {
         kind: ExprKind::Local(id),
     }
 }
+
 fn contract() -> ProgramContract {
     ProgramContract {
         preconditions: vec![read(local(1, 0))],
         postconditions: vec![read(local(1, 2)), read(local(1, 3)), read(local(1, 4))],
+        outcomes: None,
+        result_reachability: vec![],
         result_binding: Some(local(1, 2)),
         entry_snapshots: vec![
             EntrySnapshot {
@@ -28,6 +33,7 @@ fn contract() -> ProgramContract {
         ],
     }
 }
+
 #[test]
 fn alignment_reuses_body_result_and_snapshots_and_retains_missing_observations() {
     let original = contract();
@@ -79,6 +85,7 @@ fn alignment_reuses_body_result_and_snapshots_and_retains_missing_observations()
     assert!(dump.contains("(result-binding (local 2 2))"), "{dump}");
     assert_eq!(original, contract());
 }
+
 #[test]
 fn alignment_rejects_truncated_duplicate_and_colliding_frames_without_mutation() {
     let program = contract();

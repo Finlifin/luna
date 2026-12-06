@@ -39,6 +39,8 @@ fn package(returned: bool) -> Package {
                 is_unsafe: false,
                 preconditions: vec![read(2)],
                 postconditions: vec![read(4), expr(ty(Primitive::Bool), K::Local(local(8)))],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: Some(local(8)),
                 result_type_binder: None,
                 result_guarantees: vec![],

@@ -4,7 +4,7 @@ use crate::{
     DeclarationId, Term, TypeError,
     program::{
         EntrySnapshot, Expr, Function, FunctionDeclaration, FunctionPhase, LocalId, MethodContract,
-        SourceRange,
+        OutcomeContract, ReachabilityTarget, SourceRange,
     },
 };
 use std::fmt;
@@ -23,6 +23,7 @@ pub struct ProgramParts<'a> {
     pub(crate) declaration: Option<DeclarationId>,
     pub phase: FunctionPhase,
     pub(crate) is_unsafe: bool,
+    pub(crate) is_spec: bool,
     pub type_parameters: &'a [DeclarationId],
     pub parameters: &'a [LocalId],
     pub env_parameters: &'a [crate::program::RuntimeEnvParameter],
@@ -31,6 +32,8 @@ pub struct ProgramParts<'a> {
     pub(crate) defaults: &'a [(usize, Expr)],
     pub preconditions: &'a [Expr],
     pub postconditions: &'a [Expr],
+    pub outcomes: Option<&'a OutcomeContract>,
+    pub result_reachability: &'a [ReachabilityTarget],
     pub result_binding: Option<LocalId>,
     pub entry_snapshots: &'a [EntrySnapshot],
 }
@@ -65,6 +68,7 @@ impl<'a> CallableProgram<'a> {
                 self.parts.type_parameters,
             );
             program.parts.is_unsafe = self.parts.is_unsafe;
+            program.parts.is_spec = self.parts.is_spec;
             program
         })
     }
@@ -83,6 +87,7 @@ impl<'a> CallableProgram<'a> {
                 declaration: Some(function.declaration),
                 phase: function.phase,
                 is_unsafe: function.is_unsafe,
+                is_spec: false,
                 type_parameters: &function.type_parameters,
                 parameters: &function.parameters,
                 env_parameters: &function.env_parameters,
@@ -91,6 +96,8 @@ impl<'a> CallableProgram<'a> {
                 defaults: &function.defaults,
                 preconditions: &function.preconditions,
                 postconditions: &function.postconditions,
+                outcomes: function.outcomes.as_ref(),
+                result_reachability: &function.result_reachability,
                 result_binding: function.result_binding,
                 entry_snapshots: &function.entry_snapshots,
             },
@@ -149,6 +156,7 @@ impl<'a> CallableProgram<'a> {
                 declaration: None,
                 phase,
                 is_unsafe: false,
+                is_spec: false,
                 type_parameters,
                 parameters,
                 env_parameters: &[],
@@ -157,6 +165,8 @@ impl<'a> CallableProgram<'a> {
                 defaults: &[],
                 preconditions: &[],
                 postconditions: &[],
+                outcomes: None,
+                result_reachability: &[],
                 result_binding: None,
                 entry_snapshots: &[],
             },
@@ -174,6 +184,8 @@ impl<'a> CallableProgram<'a> {
         super::instantiate_program_parts(
             self.parts.preconditions,
             self.parts.postconditions,
+            self.parts.outcomes,
+            self.parts.result_reachability,
             self.parts.result_binding,
             self.parts.entry_snapshots,
             |value, fuel| substitution.instantiate_expression_bounded(value, fuel),
@@ -198,6 +210,7 @@ impl<'a> ProgramParts<'a> {
                 FunctionPhase::Runtime
             },
             is_unsafe: method.is_unsafe,
+            is_spec: method.is_spec,
             type_parameters: &method.type_parameters,
             parameters: &method.parameter_bindings,
             env_parameters: &[],
@@ -206,6 +219,8 @@ impl<'a> ProgramParts<'a> {
             defaults: &[],
             preconditions: &method.program.preconditions,
             postconditions: &method.program.postconditions,
+            outcomes: method.program.outcomes.as_ref(),
+            result_reachability: &method.program.result_reachability,
             result_binding: method.program.result_binding,
             entry_snapshots: &method.program.entry_snapshots,
         }
@@ -328,6 +343,7 @@ mod tests {
             is_optional: false,
             pure: true,
             is_unsafe: false,
+            is_spec: false,
             type_parameters: vec![DeclarationId {
                 package: 1,
                 local: 3,
@@ -350,6 +366,8 @@ mod tests {
             program: super::super::ProgramContract {
                 preconditions: vec![flag(10)],
                 postconditions: vec![flag(20)],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: Some(LocalId { owner: 2, index: 1 }),
                 entry_snapshots: vec![EntrySnapshot {
                     parameter: LocalId { owner: 2, index: 0 },

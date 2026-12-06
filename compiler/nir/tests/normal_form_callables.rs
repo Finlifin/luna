@@ -288,6 +288,8 @@ fn non_type_and_dependent_normal_form_callables_open_and_validate() {
             is_unsafe: false,
             preconditions: Vec::new(),
             postconditions: Vec::new(),
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: Vec::new(),

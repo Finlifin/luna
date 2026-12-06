@@ -33,6 +33,7 @@ fn method_host_unwind_and_refill_cannot_leave_budget_or_selection() {
                 is_optional: false,
                 pure: false,
                 is_unsafe: false,
+                is_spec: false,
                 type_arguments: vec![],
                 type_parameters: vec![],
                 capabilities: vec![],
@@ -146,6 +147,7 @@ fn first_class_trait_method_preserves_open_ordinary_contract_bounds_and_rejects_
                     is_optional: false,
                     pure: false,
                     is_unsafe: false,
+                    is_spec: false,
                     type_arguments: vec![],
                     type_parameters: vec![],
                     capabilities: vec![TraitRequirement {
@@ -206,6 +208,8 @@ fn first_class_trait_method_preserves_open_ordinary_contract_bounds_and_rejects_
                     defaults: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     requirements: vec![TypePredicate::Equal(
                         bound(0),
                         Term::Primitive(Primitive::Bool),

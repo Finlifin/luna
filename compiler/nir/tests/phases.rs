@@ -45,6 +45,8 @@ fn function(local: u32, phase: Phase, inputs: &[Sort]) -> Function {
             defaults: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -2213,6 +2215,7 @@ fn borrowed_method_contracts_keep_predicate_and_snapshot_admission() {
                 is_optional: false,
                 pure: true,
                 is_unsafe: false,
+                is_spec: false,
                 type_parameters: vec![],
                 type_arguments: vec![],
                 parameter_bindings: vec![input],
@@ -2224,6 +2227,8 @@ fn borrowed_method_contracts_keep_predicate_and_snapshot_admission() {
                 program: nir::contracts::ProgramContract {
                     preconditions: vec![flag(K::Local(input))],
                     postconditions: vec![flag(K::Local(snapshot))],
+                    outcomes: None,
+                    result_reachability: vec![],
                     entry_snapshots: vec![EntrySnapshot {
                         parameter: input,
                         binding: snapshot,

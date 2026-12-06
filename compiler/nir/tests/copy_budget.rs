@@ -9,12 +9,15 @@ fn expr(kind: K) -> Expr {
         kind,
     }
 }
+
 fn large() -> Expr {
     expr(K::Literal(Literal::String("x".repeat(2048))))
 }
+
 fn small() -> Expr {
     expr(K::Literal(Literal::String("ok".into())))
 }
+
 fn check(value: &Expr) {
     assert_eq!(
         charge_expression(value, &mut 128),
@@ -226,6 +229,8 @@ fn function() -> nir::program::Function {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

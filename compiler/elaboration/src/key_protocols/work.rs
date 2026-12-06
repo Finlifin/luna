@@ -104,6 +104,8 @@ pub(super) fn program(
             .iter()
             .map(&mut specialize)
             .collect::<Result<_, _>>()?,
+        outcomes: None,
+        result_reachability: vec![],
         result_binding,
         entry_snapshots: snapshots.to_vec(),
     })

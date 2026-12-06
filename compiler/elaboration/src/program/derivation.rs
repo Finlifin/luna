@@ -1704,6 +1704,8 @@ mod splice_auto {
                                         "Type"
                                             | "Object"
                                             | "Continuation"
+                                            | "MemoryView"
+                                            | "MemoryEffect"
                                             | "List"
                                             | "Integer"
                                             | "Float"
@@ -1759,7 +1761,14 @@ mod splice_auto {
             E::Builtin(sym)
                 if matches!(
                     sym.as_str(),
-                    "Type" | "Object" | "Continuation" | "List" | "Integer" | "Float"
+                    "Type"
+                        | "Object"
+                        | "Continuation"
+                        | "MemoryView"
+                        | "MemoryEffect"
+                        | "List"
+                        | "Integer"
+                        | "Float"
                 ) =>
             {
                 Err(error(

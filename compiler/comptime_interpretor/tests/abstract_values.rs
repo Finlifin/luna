@@ -4,15 +4,19 @@ use nir::program::{
     SourceRange,
 };
 use nir::{DeclarationId, Parameter, Primitive as P, Sort, Term};
+
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 91, local }
 }
+
 fn local() -> LocalId {
     LocalId { owner: 0, index: 0 }
 }
+
 fn bool_ty() -> Term {
     Term::Primitive(P::Bool)
 }
+
 fn expr(ty: Term, kind: K) -> Expr {
     Expr {
         ty,
@@ -20,18 +24,22 @@ fn expr(ty: Term, kind: K) -> Expr {
         source: SourceRange { start: 1, end: 2 },
     }
 }
+
 fn input() -> Expr {
     expr(bool_ty(), K::Local(local()))
 }
+
 fn literal(value: bool) -> Expr {
     expr(bool_ty(), K::Literal(Literal::Bool(value)))
 }
+
 fn opaque() -> Value {
     Value::AbstractValue {
         declaration: id(10),
         ty: bool_ty(),
     }
 }
+
 fn package(body: Expr) -> Package {
     Package {
         functions: vec![Function {
@@ -45,6 +53,8 @@ fn package(body: Expr) -> Package {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -70,12 +80,14 @@ fn package(body: Expr) -> Package {
         ..Default::default()
     }
 }
+
 fn scoped(package: &Package) -> Interpreter<'_> {
     Interpreter::for_comptime(package, Budget::default())
         .unwrap()
         .with_abstract_value_parameters(&[(id(10), bool_ty())])
         .unwrap()
 }
+
 #[test]
 fn opaque_values_require_explicit_domain_authority() {
     let package = package(input());
@@ -109,6 +121,7 @@ fn opaque_values_require_explicit_domain_authority() {
             .is_err()
     );
 }
+
 #[test]
 fn opaque_values_can_be_packaged_and_projected_without_observation() {
     let ty = Term::Record(vec![("flag".into(), bool_ty())]);
@@ -137,6 +150,7 @@ fn opaque_values_can_be_packaged_and_projected_without_observation() {
         opaque()
     );
 }
+
 #[test]
 fn opaque_values_do_not_decide_conditions_comparisons_or_fallback_matches() {
     let operations = vec![
@@ -188,6 +202,7 @@ fn opaque_values_do_not_decide_conditions_comparisons_or_fallback_matches() {
         );
     }
 }
+
 #[test]
 fn opaque_values_do_not_escape_as_completed_snapshots() {
     let value = Value::AnonymousRecord(vec![("flag".into(), opaque())]);
@@ -203,6 +218,7 @@ fn opaque_values_do_not_escape_as_completed_snapshots() {
     );
     assert!(opaque().to_string().contains("(abstract-value-input"));
 }
+
 #[test]
 fn abstract_domain_authority_rejects_conflicts_and_type_value_confusion() {
     let package = package(input());

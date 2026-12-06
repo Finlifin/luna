@@ -2688,6 +2688,7 @@ pub fn encode_selectors_tag(
         array,
         maybe_uninit_storage,
         manually_drop_storage,
+        as_cell,
     } = selectors;
 
     let mut writer = BinaryWriter::new();
@@ -2782,6 +2783,7 @@ pub fn encode_selectors_tag(
         *array,
         *maybe_uninit_storage,
         *manually_drop_storage,
+        *as_cell,
     ] {
         write_opt_str(&mut writer, opt);
     }

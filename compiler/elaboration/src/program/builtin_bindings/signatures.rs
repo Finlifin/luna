@@ -9,6 +9,78 @@ pub(super) fn callable(
     call_description: Option<DeclarationId>,
     source_span: Option<DeclarationId>,
 ) -> Result<Option<Term>, &'static str> {
+    match name {
+        "mem_read" | "mem_write" | "mem_kill" | "mem_move" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![Parameter {
+                    sort: Sort::Runtime,
+                    ty: p(P::MemoryView),
+                }],
+                result: Box::new(p(P::MemoryEffect)),
+            }));
+        }
+        "mem_connect" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![
+                    Parameter {
+                        sort: Sort::Runtime,
+                        ty: p(P::MemoryView),
+                    },
+                    Parameter {
+                        sort: Sort::Runtime,
+                        ty: p(P::MemoryView),
+                    },
+                ],
+                result: Box::new(p(P::MemoryEffect)),
+            }));
+        }
+        "mem_system" | "mem_empty_effect" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![],
+                result: Box::new(p(P::MemoryEffect)),
+            }));
+        }
+        "mem_empty_view" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![],
+                result: Box::new(p(P::MemoryView)),
+            }));
+        }
+        "mem_union_view" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![Parameter {
+                    sort: Sort::Runtime,
+                    ty: p(P::MemoryView),
+                }],
+                result: Box::new(p(P::MemoryView)),
+            }));
+        }
+        "mem_separated" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![
+                    Parameter {
+                        sort: Sort::Runtime,
+                        ty: p(P::MemoryView),
+                    },
+                    Parameter {
+                        sort: Sort::Runtime,
+                        ty: p(P::MemoryView),
+                    },
+                ],
+                result: Box::new(p(P::Bool)),
+            }));
+        }
+        "mem_str_view" => {
+            return Ok(Some(Term::Function {
+                parameters: vec![Parameter {
+                    sort: Sort::Runtime,
+                    ty: p(P::Str),
+                }],
+                result: Box::new(p(P::MemoryView)),
+            }));
+        }
+        _ => {}
+    }
     if let Some(query) = text_query(name) {
         let signature = match query {
             n::TextQueryKind::Slice => Term::Function {

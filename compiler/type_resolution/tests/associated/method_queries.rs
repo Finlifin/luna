@@ -19,6 +19,7 @@ fn fixture() -> (Package, Expr) {
         is_optional: false,
         pure: false,
         is_unsafe: false,
+        is_spec: false,
         type_parameters: vec![],
         type_arguments: vec![],
         signature: signature.clone().into(),

@@ -1521,6 +1521,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
     }
 
     fn contract(&mut self, predicate: &Expr, locals: &Locals) -> Result<(), String> {
+        if nir::program::is_spec_only_predicate(predicate, self.fuel)? {
+            return Ok(());
+        }
         if !nir::program::checkable_predicate(predicate, self.fuel)? {
             return Err("invalid text region program predicate".into());
         }
@@ -3652,7 +3655,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             } => self.transfer_error_embedding(expr, locals, returned, next),
             K::ErrorConvert { .. } => self.transfer_error_constructor(expr, locals, returned, next),
             K::Closure { .. } => self.transfer_closure(expr, locals, returned, next),
-            K::Snapshot(value) | K::UnsafeScope(value) => self.expr(value, locals, returned, next),
+            K::Snapshot(value) | K::UnsafeScope(value) | K::AssertReachability { value, .. } => {
+                self.expr(value, locals, returned, next)
+            }
             K::Discard(value)
             | K::RequirePredicate(value)
             | K::EnsurePredicate(value)
@@ -3747,6 +3752,8 @@ mod tests {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

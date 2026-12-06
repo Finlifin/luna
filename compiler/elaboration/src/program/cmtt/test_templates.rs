@@ -66,6 +66,8 @@ impl Checker<'_, '_> {
                     defaults: vec![],
                     preconditions: contract.preconditions,
                     postconditions: contract.postconditions,
+                    outcomes: contract.outcomes,
+                    result_reachability: contract.result_reachability,
                     entry_snapshots: contract.entry_snapshots,
                     result_binding: contract.result_binding,
                     result_type_binder: None,

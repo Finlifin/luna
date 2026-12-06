@@ -322,10 +322,19 @@ impl<'h> Frame<'h> {
     fn validate_domain(&self, domain: &Term) -> Result<(), Error> {
         if matches!(domain, Term::Primitive(P::Bool | P::BitVec(_) | P::Never)) {
             Ok(())
+        } else if *domain == p(P::MemoryEffect) {
+            if matches!(self.source.kind, H::Binary(BinOp::And, _, _)) {
+                Ok(())
+            } else {
+                Err(error(
+                    self.source.span,
+                    "memory effects combine with `and`, not `or` or `==>`",
+                ))
+            }
         } else {
             Err(error(
                 self.source.span,
-                "and/or require bool or equal-width BitVec operands",
+                "and/or require bool, MemoryEffect, or equal-width BitVec operands",
             ))
         }
     }

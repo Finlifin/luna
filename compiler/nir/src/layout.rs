@@ -1061,7 +1061,9 @@ fn needs_drop_at(
             | Primitive::Object
             | Primitive::Integer
             | Primitive::Float
-            | Primitive::Unit,
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         )
         | Term::ComptimeFunction(_)
         | Term::NormalFormFunction(..)
@@ -1250,7 +1252,9 @@ fn bit_width_at(
             | Primitive::Object
             | Primitive::Integer
             | Primitive::Float
-            | Primitive::Unit,
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         )
         | Term::EffectRowType
         | Term::ErrorRowType
@@ -1419,7 +1423,9 @@ fn evaluate_not_sized_at(
             | Primitive::Object
             | Primitive::Integer
             | Primitive::Float
-            | Primitive::Unit,
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         )
         | Term::ComptimeFunction(_)
         | Term::NormalFormFunction(..)
@@ -1802,7 +1808,9 @@ fn layout_with_niche_at(
             | Primitive::Object
             | Primitive::Integer
             | Primitive::Float
-            | Primitive::Unit,
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         )
         | Term::EffectRowType
         | Term::ErrorRowType
@@ -2306,7 +2314,9 @@ fn bit_packed_field_info_at(
             | Primitive::Object
             | Primitive::Integer
             | Primitive::Float
-            | Primitive::Unit,
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         ) => Err(BitPackedError::Layout(LayoutError::ComptimeOnly(
             ty.clone(),
         ))),

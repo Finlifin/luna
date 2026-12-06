@@ -9,9 +9,11 @@ fn expr(kind: K, ty: Primitive) -> Expr {
         kind,
     }
 }
+
 fn local() -> Expr {
     expr(K::Local(LocalId { owner: 1, index: 0 }), Primitive::Char)
 }
+
 fn character(value: char, frozen: bool) -> Expr {
     expr(
         if frozen {
@@ -22,12 +24,14 @@ fn character(value: char, frozen: bool) -> Expr {
         Primitive::Char,
     )
 }
+
 fn equality(value: char, frozen: bool) -> Expr {
     expr(
         K::ScalarEqual(Box::new(local()), Box::new(character(value, frozen))),
         Primitive::Bool,
     )
 }
+
 fn function(preconditions: Vec<Expr>, postconditions: Vec<Expr>) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -54,6 +58,8 @@ fn function(preconditions: Vec<Expr>, postconditions: Vec<Expr>) -> Function {
             defaults: vec![],
             preconditions,
             postconditions,
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

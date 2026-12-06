@@ -9,9 +9,11 @@ use nir::{DeclarationId, Parameter, Primitive as P, Sort, Term};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 21, local }
 }
+
 fn ty(p: P) -> Term {
     Term::Primitive(p)
 }
+
 fn list_type() -> Term {
     Term::NormalForm {
         head: id(1),
@@ -19,6 +21,7 @@ fn list_type() -> Term {
         arguments: vec![ty(P::Type)],
     }
 }
+
 fn package() -> Package {
     let binding = LocalId { owner: 3, index: 0 };
     let source = SourceRange { start: 0, end: 1 };
@@ -64,6 +67,8 @@ fn package() -> Package {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

@@ -88,6 +88,8 @@ impl Checker<'_, '_> {
             | H::DynCast(..)
             | H::MultiDeref(_)
             | H::TakeOld(_)
+            | H::TakeCell(_)
+            | H::TakeRefCell { .. }
             | H::TakeTupleEnumerate(_)
             | H::TakeTupleIndexed(_)
             | H::TakeIntrinsic(_)

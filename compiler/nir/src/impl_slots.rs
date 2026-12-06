@@ -210,5 +210,7 @@ fn hash_primitive_tag(sha: &mut Sha256, prim: Primitive) {
         Primitive::Bf16 => sha.update(&[26]),
         Primitive::F32 => sha.update(&[27]),
         Primitive::F64 => sha.update(&[28]),
+        Primitive::MemoryView => sha.update(&[29]),
+        Primitive::MemoryEffect => sha.update(&[30]),
     }
 }

@@ -794,6 +794,7 @@ impl Request {
             deref: options.deref_protocol.as_deref(),
             deref_mut: options.deref_mut_protocol.as_deref(),
             reference: options.reference_protocol.as_deref(),
+            as_cell: None,
             implicit_passing: options.implicit_passing_protocol.as_deref(),
             call_context: options.call_context_type.as_deref(),
             call_description: options.call_description_type.as_deref(),
@@ -1214,6 +1215,7 @@ impl Request {
             deref: options.deref_protocol.as_deref(),
             deref_mut: options.deref_mut_protocol.as_deref(),
             reference: options.reference_protocol.as_deref(),
+            as_cell: None,
             implicit_passing: options.implicit_passing_protocol.as_deref(),
             call_context: options.call_context_type.as_deref(),
             call_description: options.call_description_type.as_deref(),
@@ -1800,8 +1802,11 @@ pub fn instantiate_in_package_with_catalog(
 }
 
 const NATIVE_BIN_MAGIC: [u8; 4] = *b"FLBN";
+
 const NATIVE_BIN_FORMAT_VERSION: u32 = 1;
+
 const NATIVE_BIN_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 static NATIVE_BIN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Emit native host binary bytes (`executable`, `object`, or `bitcode`) with

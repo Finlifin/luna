@@ -12,6 +12,8 @@ pub typealias Symbol = .Symbol'builtin;
 pub typealias void = .void'builtin;
 pub typealias NoReturn = .NoReturn'builtin;
 pub typealias Continuation = .Continuation'builtin;
+pub typealias MemoryView = .MemoryView'builtin;
+pub typealias MemoryEffect = .MemoryEffect'builtin;
 
 pub typealias u8 = .u8'builtin;
 pub typealias u16 = .u16'builtin;

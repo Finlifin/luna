@@ -35,6 +35,14 @@ impl<'h, R> PendingChild<'h, R> {
     }
 
     fn check_inner(mut self, checker: &mut Checker<'_, '_>) -> Region<'h, R> {
+        if let arguments::RoutedSource::Collection(collection) = &self.child.expr
+            && self.child.destination.expected() == Some(&p(P::MemoryView))
+        {
+            let result = checker
+                .elaborate_memory_view_collection(collection)
+                .map(CheckedBlock::Ordinary);
+            return self.deliver(result);
+        }
         let expr = self.child.expr.view();
         let check =
             |checker: &mut Checker<'_, '_>| self.child.destination.check_expression(checker, &expr);

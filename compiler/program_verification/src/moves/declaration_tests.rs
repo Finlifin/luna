@@ -5,15 +5,18 @@ use nir::{DeclarationId, Primitive, Sort};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 17, local }
 }
+
 fn primitive(value: Primitive) -> Term {
     Term::Primitive(value)
 }
+
 fn signature(result: Term) -> Term {
     Term::Function {
         parameters: vec![],
         result: Box::new(result),
     }
 }
+
 fn expr(ty: Term, kind: K) -> Expr {
     Expr {
         source: SourceRange { start: 3, end: 7 },
@@ -21,6 +24,7 @@ fn expr(ty: Term, kind: K) -> Expr {
         kind,
     }
 }
+
 fn function(local: u32, body: Expr) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -39,6 +43,8 @@ fn function(local: u32, body: Expr) -> Function {
             capabilities: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -49,6 +55,7 @@ fn function(local: u32, body: Expr) -> Function {
         runtime_deliveries: Default::default(),
     }
 }
+
 fn reference(local: u32, result: Term, arguments: Vec<Term>) -> Expr {
     expr(
         signature(result),
@@ -58,6 +65,7 @@ fn reference(local: u32, result: Term, arguments: Vec<Term>) -> Expr {
         },
     )
 }
+
 fn fixture() -> Package {
     let mut answer = function(
         1,
@@ -105,6 +113,7 @@ fn fixture() -> Package {
         ..Default::default()
     }
 }
+
 fn type_arguments() -> Vec<Term> {
     vec![primitive(Primitive::Type), primitive(Primitive::U8)]
 }

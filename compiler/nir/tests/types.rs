@@ -6,20 +6,25 @@ const SENSOR: DeclarationId = DeclarationId {
     package: 1,
     local: 10,
 };
+
 const CALIBRATION: DeclarationId = DeclarationId {
     package: 1,
     local: 11,
 };
+
 const IDENTITY: DeclarationId = DeclarationId {
     package: 1,
     local: 12,
 };
+
 fn primitive(p: Primitive) -> Term {
     Term::Primitive(p)
 }
+
 fn hole(index: usize, sort: Sort) -> Term {
     Term::Hole { index, sort }
 }
+
 fn bound(depth: u32, index: usize, sort: Sort) -> Term {
     Term::Bound { depth, index, sort }
 }
@@ -91,6 +96,7 @@ fn scoped_declaration_substitution_preserves_local_and_caller_frames() {
             .unwrap()
     );
 }
+
 fn object(instance: u64) -> Term {
     Term::Runtime(RuntimeId { instance, local: 0 })
 }
@@ -249,12 +255,14 @@ fn function_input_domain_views_reject_invalid_sorts_scopes_and_propagate_failure
         "opaque Type-result heads are not the Type domain"
     );
 }
+
 fn calibration() -> Term {
     Term::Nominal {
         declaration: CALIBRATION,
         arguments: vec![],
     }
 }
+
 fn sensor_core(interner: &mut TypeInterner) -> Arc<TypeCore> {
     interner
         .intern(
@@ -2087,6 +2095,8 @@ fn function_specialization_covers_contracts_defaults_and_preserves_local_identit
             defaults: vec![(0, expression)],
             preconditions: vec![predicate.clone()],
             postconditions: vec![predicate],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: Some(LocalId { owner: 3, index: 2 }),
             result_type_binder: None,
             result_guarantees: vec![],

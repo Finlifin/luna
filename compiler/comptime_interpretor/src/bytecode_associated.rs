@@ -1,10 +1,13 @@
 //! Associated initialization uses isolated environments and explicit activations.
 use super::*;
 use nir::program::Literal;
+
 const SOURCE: SourceRange = SourceRange { start: 1, end: 2 };
+
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 1, local }
 }
+
 fn key(member: u32) -> (InterfaceInstance, Term, DeclarationId) {
     (
         InterfaceInstance {
@@ -15,6 +18,7 @@ fn key(member: u32) -> (InterfaceInstance, Term, DeclarationId) {
         id(member),
     )
 }
+
 fn expr(kind: K) -> Expr {
     Expr {
         source: SOURCE,
@@ -22,6 +26,7 @@ fn expr(kind: K) -> Expr {
         kind,
     }
 }
+
 fn read(member: u32) -> Expr {
     let (interface, subject, member) = key(member);
     expr(K::AssociatedValue {
@@ -30,6 +35,7 @@ fn read(member: u32) -> Expr {
         member,
     })
 }
+
 fn run(
     vm: &mut Interpreter<'_>,
     body: &Expr,
@@ -44,6 +50,7 @@ fn run(
         vm.eval(body, env)
     }
 }
+
 #[test]
 fn associated_cycles_and_failed_initializers_release_every_active_key() {
     let package = Package::default();
@@ -82,6 +89,7 @@ fn associated_cycles_and_failed_initializers_release_every_active_key() {
         }
     }
 }
+
 #[test]
 fn associated_chains_use_the_explicit_stack_and_clean_up_budget_failure() {
     let package = Package::default();
@@ -724,6 +732,8 @@ fn selected_associated_body_observes_its_domain_once_before_execution() {
             capabilities: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

@@ -53,11 +53,16 @@ pub struct SafetyContracts {
     pub levels: BTreeMap<DeclarationId, SafetyLevel>,
     pub decreases: BTreeMap<DeclarationId, Vec<Expr>>,
     pub predicate_roles: BTreeMap<SourceRange, PredicateRole>,
+    /// Optional user labels (`:label`) on verification statements (`assumes`, `asserts`, `invariant`, `decreases`).
+    pub predicate_labels: BTreeMap<SourceRange, String>,
 }
 
 impl SafetyContracts {
     pub fn is_empty(&self) -> bool {
-        self.levels.is_empty() && self.decreases.is_empty() && self.predicate_roles.is_empty()
+        self.levels.is_empty()
+            && self.decreases.is_empty()
+            && self.predicate_roles.is_empty()
+            && self.predicate_labels.is_empty()
     }
 
     pub fn entry_count(&self) -> usize {
@@ -66,6 +71,7 @@ impl SafetyContracts {
             .saturating_add(self.decreases.len())
             .saturating_add(self.decreases.values().map(Vec::len).sum::<usize>())
             .saturating_add(self.predicate_roles.len())
+            .saturating_add(self.predicate_labels.len())
     }
 
     pub fn level(&self, declaration: DeclarationId) -> SafetyLevel {
@@ -89,6 +95,10 @@ impl SafetyContracts {
 
     pub fn role(&self, source: SourceRange) -> Option<PredicateRole> {
         self.predicate_roles.get(&source).copied()
+    }
+
+    pub fn label(&self, source: SourceRange) -> Option<&str> {
+        self.predicate_labels.get(&source).map(String::as_str)
     }
 
     pub fn rewrite_decreases(
@@ -122,6 +132,12 @@ impl fmt::Display for SafetyContracts {
         f.write_str(") (predicate-roles")?;
         for (source, role) in &self.predicate_roles {
             write!(f, " (role {source} {role})")?;
+        }
+        if !self.predicate_labels.is_empty() {
+            f.write_str(") (predicate-labels")?;
+            for (source, label) in &self.predicate_labels {
+                write!(f, " (label {source} {label:?})")?;
+            }
         }
         f.write_str("))")
     }

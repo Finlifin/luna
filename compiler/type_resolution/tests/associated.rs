@@ -1606,6 +1606,7 @@ fn prepared_methods_preserve_default_binders_and_pending_contracts() {
             is_optional: false,
             pure: false,
             is_unsafe: false,
+            is_spec: false,
             declaration: id(20),
             name: "convert".into(),
             type_parameters: vec![id(6)],

@@ -575,6 +575,30 @@ impl<'pkg, 'arena> Checker<'pkg, 'arena> {
             self.check_quote_callable(owner, expr.span)?;
             self.check_spec_callable(owner, expr.span)?;
         }
+        if self.in_program_predicate == 0 {
+            if let K::TraitMethod {
+                interface, member, ..
+            } = &callee.kind
+                && self
+                    .checked_traits
+                    .iter()
+                    .find(|t| t.declaration == *interface)
+                    .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
+                    .is_some_and(|m| m.is_spec)
+            {
+                return Err(error(
+                    expr.span,
+                    "spec function can only be used in specifications or other spec functions",
+                ));
+            } else if let Some(decl_id) = direct_id
+                && self.safety_contracts.is_spec(decl_id)
+            {
+                return Err(error(
+                    expr.span,
+                    "spec function can only be used in specifications or other spec functions",
+                ));
+            }
+        }
         if direct.is_some_and(|owner| self.is_quote_function(owner)) {
             self.record_quote_application(expr.hir_id, expr.span)?;
         }

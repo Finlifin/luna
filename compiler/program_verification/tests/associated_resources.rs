@@ -7,6 +7,7 @@ use program_verification::moves::{self, Delivery};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 1, local }
 }
+
 fn projection(ty: Term) -> Expr {
     Expr {
         source: SourceRange { start: 1, end: 2 },
@@ -18,6 +19,7 @@ fn projection(ty: Term) -> Expr {
         },
     }
 }
+
 fn function(body: Expr) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -33,6 +35,8 @@ fn function(body: Expr) -> Function {
             capabilities: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

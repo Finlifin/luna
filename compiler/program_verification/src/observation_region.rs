@@ -243,6 +243,7 @@ pub(super) fn check(
             | K::Block { .. }
             | K::CallPreparation { .. }
             | K::UnsafeScope(_)
+            | K::AssertReachability { .. }
             | K::Discard(_)
             | K::If { .. }
             | K::Match { .. }

@@ -3807,7 +3807,20 @@ fn compile_root<'a>(
                     | K::ConstAddress { .. }
                     | K::StaticAddress(_)
                     | K::DynCast(_)
-                    | K::DynCall(_) => return Err(Error::Unsupported(source)),
+                    | K::DynCall(_)
+                    | K::MemoryCellView(_)
+                    | K::MemoryRefCellView { .. }
+                    | K::MemoryViewRoot(_)
+                    | K::MemoryViewUnion(_)
+                    | K::MemoryViewEmpty
+                    | K::MemoryStrView(_)
+                    | K::MemoryAddrPtr(_)
+                    | K::MemoryEffectAtomic { .. }
+                    | K::MemoryEffectJoin(_, _)
+                    | K::MemorySeparated(_, _) => return Err(Error::Unsupported(source)),
+                    K::AssertReachability { value, .. } => {
+                        work.push(Work::Expression(value, dst));
+                    }
                 }
             }
         }

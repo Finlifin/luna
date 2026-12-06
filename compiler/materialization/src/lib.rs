@@ -5629,6 +5629,7 @@ impl Builder<'_, '_> {
                 | K::Let { value, .. }
                 | K::Assign { value, .. }
                 | K::UnsafeScope(value)
+                | K::AssertReachability { value, .. }
                 | K::Discard(value)
                 | K::RequirePredicate(value)
                 | K::EnsurePredicate(value)
@@ -6272,6 +6273,7 @@ impl Builder<'_, '_> {
             | K::Let { value, .. }
             | K::Assign { value, .. }
             | K::UnsafeScope(value)
+            | K::AssertReachability { value, .. }
             | K::Discard(value)
             | K::RequirePredicate(value)
             | K::EnsurePredicate(value)
@@ -6527,7 +6529,17 @@ impl Builder<'_, '_> {
             | K::OptionalAbsent
             | K::Unit
             | K::Break(_)
-            | K::Continue(_) => {}
+            | K::Continue(_)
+            | K::MemoryCellView(_)
+            | K::MemoryRefCellView { .. }
+            | K::MemoryViewRoot(_)
+            | K::MemoryViewUnion(_)
+            | K::MemoryViewEmpty
+            | K::MemoryStrView(_)
+            | K::MemoryAddrPtr(_)
+            | K::MemoryEffectAtomic { .. }
+            | K::MemoryEffectJoin(_, _)
+            | K::MemorySeparated(_, _) => {}
             K::StaticAddress(declaration) => {
                 if self.instances.is_some()
                     || self
@@ -7008,6 +7020,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -7062,6 +7076,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -7095,6 +7111,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -7187,6 +7205,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -7220,6 +7240,8 @@ mod higher_order_nf_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

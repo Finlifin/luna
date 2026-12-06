@@ -343,6 +343,7 @@ impl Analyzer<'_, '_, '_, '_> {
             K::Let { value, .. }
             | K::Assign { value, .. }
             | K::UnsafeScope(value)
+            | K::AssertReachability { value, .. }
             | K::Discard(value)
             | K::Not(value)
             | K::IntegerNegate(value)

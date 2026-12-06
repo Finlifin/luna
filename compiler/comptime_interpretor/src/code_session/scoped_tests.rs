@@ -5,6 +5,7 @@ use nir::program::{Function, FunctionPhase, Trait, TraitRequirement};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 91, local }
 }
+
 fn flag() -> Expr {
     Expr {
         source: SourceRange { start: 10, end: 20 },
@@ -12,6 +13,7 @@ fn flag() -> Expr {
         kind: K::Literal(Literal::Bool(true)),
     }
 }
+
 fn interface(local: u32) -> Trait {
     Trait {
         declaration: id(local),
@@ -27,6 +29,7 @@ fn interface(local: u32) -> Trait {
         associated: vec![],
     }
 }
+
 fn premise(local: u32) -> TraitRequirement {
     TraitRequirement {
         interface: id(local),
@@ -34,6 +37,7 @@ fn premise(local: u32) -> TraitRequirement {
         subject: Term::Primitive(Primitive::Bool),
     }
 }
+
 fn source() -> Arc<Package> {
     let base = interface(1);
     let mut derived = interface(2);
@@ -62,6 +66,8 @@ fn source() -> Arc<Package> {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -84,6 +90,7 @@ fn source() -> Arc<Package> {
         ..Default::default()
     })
 }
+
 fn unavailable<T>(_: &Expr, _: &mut u64) -> Result<T, Error> {
     Err(Error {
         kind: ErrorKind::UnmaterializedDispatch,

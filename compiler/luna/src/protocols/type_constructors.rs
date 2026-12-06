@@ -56,6 +56,7 @@ pub struct Selectors<'a> {
     pub deref: Option<&'a str>,
     pub deref_mut: Option<&'a str>,
     pub reference: Option<&'a str>,
+    pub as_cell: Option<&'a str>,
     pub implicit_passing: Option<&'a str>,
     pub call_context: Option<&'a str>,
     pub call_description: Option<&'a str>,
@@ -136,6 +137,7 @@ impl Selectors<'_> {
                 self.deref,
                 self.deref_mut,
                 self.reference,
+                self.as_cell,
                 self.implicit_passing,
                 self.call_context,
                 self.call_description,
@@ -491,6 +493,7 @@ pub(crate) fn resolve_source(
                 selectors.reference,
                 &mut result.reference,
             ),
+            ("AsCell".into(), selectors.as_cell, &mut result.as_cell),
             (
                 "ImplicitPassing".into(),
                 selectors.implicit_passing,
@@ -922,6 +925,7 @@ pub(crate) struct SysrootBindings {
     deref: Option<String>,
     deref_mut: Option<String>,
     reference: Option<String>,
+    as_cell: Option<String>,
     implicit_passing: Option<String>,
     call_context: Option<String>,
     call_description: Option<String>,
@@ -1057,6 +1061,7 @@ impl SysrootBindings {
                 "deref-protocol" => &mut result.deref,
                 "deref-mut-protocol" => &mut result.deref_mut,
                 "reference-protocol" => &mut result.reference,
+                "as-cell-protocol" => &mut result.as_cell,
                 "implicit-passing-protocol" => &mut result.implicit_passing,
                 "call-context-type" => &mut result.call_context,
                 "call-description-type" => &mut result.call_description,
@@ -1511,6 +1516,13 @@ impl SysrootBindings {
                     .reference
                     .is_none()
                     .then_some(self.reference.as_deref())
+                    .flatten()
+            }),
+            as_cell: explicit.as_cell.or_else(|| {
+                identities
+                    .as_cell
+                    .is_none()
+                    .then_some(self.as_cell.as_deref())
                     .flatten()
             }),
             implicit_passing: explicit.implicit_passing.or_else(|| {

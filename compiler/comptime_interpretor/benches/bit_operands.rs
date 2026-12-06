@@ -11,28 +11,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 struct CountingAllocator;
+
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         unsafe { System.alloc(layout) }
     }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
+
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
+
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 const SOURCE: SourceRange = SourceRange { start: 1, end: 2 };
+
 const ID: DeclarationId = DeclarationId {
     package: 1,
     local: 1,
 };
+
 const INPUT: LocalId = LocalId { owner: 1, index: 0 };
 
 fn expression(ty: Term, kind: K) -> Expr {
@@ -94,6 +101,8 @@ fn fixture(arity: usize, repeats: usize) -> Package {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

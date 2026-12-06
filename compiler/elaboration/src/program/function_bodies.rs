@@ -302,6 +302,8 @@ impl Checker<'_, '_> {
         let result_binding = sig.return_binding.map(local);
         let (postconditions, entry_snapshots) =
             self.program_postconditions(owner, result_binding, result)?;
+        let outcomes = self.program_outcomes(owner)?;
+        let result_reachability = self.elaborate_reachability_targets(sig.return_ty)?;
         let (result_type_binder, result_guarantees) = self
             .result_guarantees
             .get(&owner)
@@ -311,9 +313,11 @@ impl Checker<'_, '_> {
         self.control.result_guarantees = result_type_binder
             .filter(|_| !result_guarantees.is_empty())
             .map(|binder| (binder, result_guarantees.clone()));
+        let decl_id = declaration(self.package, &self.package_identities, owner);
+        self.record_contract_boundary(owner, decl_id);
         Ok(n::FunctionDeclaration {
             source: source(item.span),
-            declaration: declaration(self.package, &self.package_identities, owner),
+            declaration: decl_id,
             name: item.ident.name.as_str().into(),
             phase: decl_phase,
             inline: sig.modifiers.is_inline,
@@ -321,6 +325,8 @@ impl Checker<'_, '_> {
             is_unsafe: sig.modifiers.is_unsafe,
             preconditions,
             postconditions,
+            outcomes,
+            result_reachability,
             entry_snapshots,
             result_binding,
             result_type_binder,

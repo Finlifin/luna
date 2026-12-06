@@ -7,6 +7,7 @@ use crate::{DeclarationId, Primitive, Term};
 use std::sync::Arc;
 
 const WIDTH: usize = 4096;
+
 const SOURCE: SourceRange = SourceRange { start: 0, end: 0 };
 
 fn expr(kind: K) -> Expr {
@@ -156,6 +157,8 @@ fn excluded_function_defaults_leave_the_root_budget_untouched() {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

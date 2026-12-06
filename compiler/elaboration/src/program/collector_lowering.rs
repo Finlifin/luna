@@ -21,7 +21,7 @@ impl Checker<'_, '_> {
         Ok(if extended {
             matches!(shape, Term::Record(_))
         } else {
-            matches!(shape, Term::Tuple(_))
+            matches!(shape, Term::Tuple(_) | Term::Primitive(P::MemoryView))
         })
     }
 

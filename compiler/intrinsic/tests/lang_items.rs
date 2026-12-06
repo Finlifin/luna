@@ -1,8 +1,10 @@
 use intrinsic::{LangItem, LangItemDef, LangItems};
 use nir::DeclarationId;
+
 fn definition(package: u64, local: u32) -> LangItemDef {
     LangItemDef::UserDef(DeclarationId { package, local })
 }
+
 #[test]
 fn registration_preserves_package_identity_and_rejects_conflicts() {
     let mut items = LangItems::new();
@@ -17,6 +19,7 @@ fn registration_preserves_package_identity_and_rejects_conflicts() {
     assert!(items.set(LangItem::Copy, LangItemDef::Builtin).is_err());
     assert_eq!(items.get(LangItem::Copy), Some(definition(1, 7)));
 }
+
 #[test]
 fn registry_order_is_stable_and_resource_items_remain_unbound_until_registered() {
     let mut forward = LangItems::new();
@@ -376,6 +379,8 @@ fn a_function_named_tuple_does_not_supply_a_pure_normal_form_head() {
             defaults: vec![],
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

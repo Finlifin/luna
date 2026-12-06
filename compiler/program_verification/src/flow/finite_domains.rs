@@ -8,8 +8,11 @@ use nir::{DeclarationParameter, Primitive as P, Sort};
 /// source category, including which expressions execute in its lexical frame.
 pub(super) trait MachineBody: Clone {
     fn program(&self) -> CallableProgram<'_>;
+
     fn requirements(&self) -> &[nir::program::TypePredicate];
+
     fn roots_mut(&mut self) -> impl Iterator<Item = &mut Expr>;
+
     fn instantiate(
         &self,
         binders: &[DeclarationParameter],
@@ -30,15 +33,18 @@ impl MachineBody for Function {
     fn program(&self) -> CallableProgram<'_> {
         CallableProgram::function(self)
     }
+
     fn requirements(&self) -> &[nir::program::TypePredicate] {
         &self.requirements
     }
+
     fn roots_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         std::iter::once(&mut self.body)
             .chain(&mut self.interface.preconditions)
             .chain(&mut self.interface.postconditions)
             .chain(self.interface.defaults.iter_mut().map(|(_, value)| value))
     }
+
     fn instantiate(
         &self,
         binders: &[DeclarationParameter],
@@ -64,12 +70,15 @@ impl MachineBody for nir::program::DefinitionRegion {
     fn program(&self) -> CallableProgram<'_> {
         CallableProgram::definition_region(self)
     }
+
     fn requirements(&self) -> &[nir::program::TypePredicate] {
         &self.requirements
     }
+
     fn roots_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         std::iter::once(&mut self.body)
     }
+
     fn instantiate(
         &self,
         binders: &[DeclarationParameter],
@@ -473,6 +482,8 @@ mod tests {
                 type_parameters: ids,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

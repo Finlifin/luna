@@ -102,6 +102,10 @@ pub struct FunctionDeclaration {
     /// Checked program entry predicates; never sent to the type solver.
     pub preconditions: Vec<Expr>,
     pub postconditions: Vec<Expr>,
+    /// Checked memory side-effect `outcomes` contract (unconditional or conditional cases).
+    pub outcomes: Option<OutcomeContract>,
+    /// Declared return reachability dependency targets (`&r T`).
+    pub result_reachability: Vec<ReachabilityTarget>,
     pub result_binding: Option<LocalId>,
     pub result_type_binder: Option<DeclarationId>,
     pub result_guarantees: Vec<TypePredicate>,
@@ -214,6 +218,16 @@ impl FunctionDeclaration {
                 .postconditions
                 .iter()
                 .map(|e| e.with_parameter_substitution(substitution))
+                .collect::<Result<_, _>>()?,
+            outcomes: self
+                .outcomes
+                .as_ref()
+                .map(|o| o.with_parameter_substitution(substitution))
+                .transpose()?,
+            result_reachability: self
+                .result_reachability
+                .iter()
+                .map(|t| t.with_parameter_substitution(substitution))
                 .collect::<Result<_, _>>()?,
             defaults: self
                 .defaults
@@ -437,6 +451,48 @@ impl Function {
                         .iter()
                         .map(expression)
                         .collect::<Result<_, _>>()?,
+                    outcomes: self
+                        .outcomes
+                        .as_ref()
+                        .map(|o| match o {
+                            OutcomeContract::Unconditional { effect, source } => {
+                                Ok(OutcomeContract::Unconditional {
+                                    effect: expression(effect)?,
+                                    source: *source,
+                                })
+                            }
+                            OutcomeContract::Conditional { cases, source } => {
+                                Ok(OutcomeContract::Conditional {
+                                    cases: cases
+                                        .iter()
+                                        .map(|case| {
+                                            Ok(OutcomeCase {
+                                                label: case.label.clone(),
+                                                condition: case
+                                                    .condition
+                                                    .as_ref()
+                                                    .map(expression)
+                                                    .transpose()?,
+                                                effect: expression(&case.effect)?,
+                                                source: case.source,
+                                            })
+                                        })
+                                        .collect::<Result<_, _>>()?,
+                                    source: *source,
+                                })
+                            }
+                        })
+                        .transpose()?,
+                    result_reachability: self
+                        .result_reachability
+                        .iter()
+                        .map(|t| {
+                            Ok(ReachabilityTarget {
+                                view: expression(&t.view)?,
+                                source: t.source,
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
                     defaults: self
                         .defaults
                         .iter()
@@ -516,7 +572,11 @@ impl FunctionDeclaration {
         for condition in &self.postconditions {
             write!(f, " {condition}")?;
         }
-        f.write_str(") (defaults")?;
+        if let Some(outcomes) = &self.outcomes {
+            write!(f, ") {outcomes} (defaults")?;
+        } else {
+            f.write_str(") (defaults")?;
+        }
         for (parameter, value) in &self.defaults {
             write!(f, " (default (parameter {parameter}) {value})")?;
         }
@@ -526,6 +586,12 @@ impl FunctionDeclaration {
         }
         for guarantee in &self.result_guarantees {
             write!(f, " {guarantee}")?;
+        }
+        if !self.result_reachability.is_empty() {
+            f.write_str(") (result-reachability")?;
+            for target in &self.result_reachability {
+                write!(f, " {target}")?;
+            }
         }
         f.write_str(")")
     }

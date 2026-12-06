@@ -8,6 +8,7 @@ pub struct MethodSummary {
     pub callee: Expr,
     pub summary: Summary,
 }
+
 impl fmt::Display for MethodSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -94,6 +95,7 @@ pub struct MethodInvocation {
     pub implementation: iir::InstanceKey,
     pub function: Function,
 }
+
 impl fmt::Display for MethodInvocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -229,6 +231,8 @@ pub fn prepare_method_invocation(
         is_unsafe: contract.is_unsafe,
         preconditions: vec![],
         postconditions: vec![],
+        outcomes: contract.program.outcomes.clone(),
+        result_reachability: contract.program.result_reachability.clone(),
         result_binding: None,
         result_type_binder: None,
         result_guarantees: vec![],

@@ -84,6 +84,16 @@ impl CheckedTraits {
         Some(&self.contracts[index])
     }
 
+    pub(in crate::program) fn method_mut(
+        &mut self,
+        id: DeclarationId,
+    ) -> Option<&mut n::MethodContract> {
+        let &(index, Member::Method(slot)) = self.members.get(&id)? else {
+            return None;
+        };
+        Some(&mut self.contracts[index].methods[slot])
+    }
+
     pub(in crate::program) fn by_id(&self, id: DeclarationId) -> Option<&n::Trait> {
         let index = self
             .contracts
@@ -126,6 +136,7 @@ impl CheckedTraits {
 
 impl std::ops::Deref for CheckedTraits {
     type Target = [n::Trait];
+
     fn deref(&self) -> &Self::Target {
         &self.contracts
     }
@@ -133,6 +144,7 @@ impl std::ops::Deref for CheckedTraits {
 
 impl std::ops::Index<&DeclarationId> for CheckedTraits {
     type Output = n::Trait;
+
     fn index(&self, id: &DeclarationId) -> &Self::Output {
         self.by_id(*id).expect("source interface has been checked")
     }

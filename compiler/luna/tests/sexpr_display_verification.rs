@@ -201,6 +201,8 @@ fn nir_phase_and_contract_types_render_balanced_sexprs() {
             defaults: vec![],
             preconditions: vec![expr.clone()],
             postconditions: vec![expr.clone()],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: Some(LocalId { owner: 5, index: 2 }),
             result_type_binder: None,
             result_guarantees: vec![],
@@ -248,6 +250,8 @@ fn nir_phase_and_contract_types_render_balanced_sexprs() {
     let contract = ProgramContract {
         preconditions: vec![expr.clone()],
         postconditions: vec![expr],
+        outcomes: None,
+        result_reachability: vec![],
         result_binding: Some(binding),
         entry_snapshots: vec![],
     };

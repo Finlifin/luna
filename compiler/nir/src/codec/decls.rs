@@ -12,9 +12,10 @@ use crate::contracts::ProgramContract;
 use crate::enum_encoding;
 use crate::newtypes::Newtype;
 use crate::program::{
-    AssociatedContract, DefinitionAttributes, Enum, Implementation, ImplementationPhases,
-    LayoutAlignments, MatchPlans, MethodContract, PackedMode, ReflectionSpans, SafetyContracts,
-    Static, Struct, Trait, TraitPhase, Variant, VariantShape, VolatileStorage,
+    AssociatedContract, ContractBoundary, DefinitionAttributes, Enum, Implementation,
+    ImplementationPhases, LayoutAlignments, MatchPlans, MethodContract, OutcomeCase,
+    OutcomeContract, PackedMode, ReachabilityTarget, ReflectionSpans, SafetyContracts, Static,
+    Struct, Trait, TraitPhase, Variant, VariantShape, VolatileStorage,
 };
 use crate::type_aliases;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,9 +47,58 @@ impl Encoder {
         self.write_u8(bits);
     }
 
+    pub fn write_contract_boundary(&mut self, boundary: ContractBoundary) {
+        self.write_u8(match boundary {
+            ContractBoundary::Private => 0,
+            ContractBoundary::Public => 1,
+            ContractBoundary::CaseDef => 2,
+            ContractBoundary::TraitMethod => 3,
+        });
+    }
+
+    pub fn write_outcome_case(&mut self, case: &OutcomeCase) -> CodecResult {
+        self.write_option(case.label.as_ref(), |enc, label| {
+            enc.write_str(label);
+            Ok(())
+        })?;
+        self.write_option(case.condition.as_ref(), |enc, cond| enc.write_expr(cond))?;
+        self.write_expr(&case.effect)?;
+        self.write_source_range(case.source);
+        Ok(())
+    }
+
+    pub fn write_outcome_contract(&mut self, outcomes: &OutcomeContract) -> CodecResult {
+        match outcomes {
+            OutcomeContract::Unconditional { effect, source } => {
+                self.write_u8(0);
+                self.write_expr(effect)?;
+                self.write_source_range(*source);
+                Ok(())
+            }
+            OutcomeContract::Conditional { cases, source } => {
+                self.write_u8(1);
+                self.write_slice(cases, |enc, c| enc.write_outcome_case(c))?;
+                self.write_source_range(*source);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn write_reachability_target(&mut self, target: &ReachabilityTarget) -> CodecResult {
+        self.write_expr(&target.view)?;
+        self.write_source_range(target.source);
+        Ok(())
+    }
+
     pub fn write_program_contract(&mut self, contract: &ProgramContract) -> CodecResult {
         self.write_slice(&contract.preconditions, |enc, e| enc.write_expr(e))?;
         self.write_slice(&contract.postconditions, |enc, e| enc.write_expr(e))?;
+        self.write_option(contract.outcomes.as_ref(), |enc, o| {
+            enc.write_outcome_contract(o)
+        })?;
+        self.write_slice(&contract.result_reachability, |enc, t| {
+            enc.write_reachability_target(t)
+        })?;
         self.write_option(contract.result_binding.as_ref(), |enc, id| {
             enc.write_local_id(*id);
             Ok(())
@@ -179,7 +229,8 @@ impl Encoder {
             | (u8::from(method.pure) << 2)
             | (u8::from(method.is_unsafe) << 3)
             | (u8::from(method.by_value_receiver) << 4)
-            | (u8::from(method.by_reference_receiver) << 5);
+            | (u8::from(method.by_reference_receiver) << 5)
+            | (u8::from(method.is_spec) << 6);
         self.write_u8(flags);
         self.write_slice(&method.type_arguments, |enc, t| enc.write_term(t))?;
         self.write_slice(&method.type_parameters, |enc, id| {
@@ -483,6 +534,11 @@ impl Encoder {
             self.write_source_range(range);
             self.write_predicate_role(role);
         }
+        self.write_usize(contracts.predicate_labels.len());
+        for (&range, label) in &contracts.predicate_labels {
+            self.write_source_range(range);
+            self.write_str(label);
+        }
         Ok(())
     }
 
@@ -531,14 +587,61 @@ impl Decoder<'_> {
         })
     }
 
+    pub fn read_contract_boundary(&mut self) -> CodecResult<ContractBoundary> {
+        match self.read_u8()? {
+            0 => Ok(ContractBoundary::Private),
+            1 => Ok(ContractBoundary::Public),
+            2 => Ok(ContractBoundary::CaseDef),
+            3 => Ok(ContractBoundary::TraitMethod),
+            tag => Err(CodecError::InvalidTag("ContractBoundary", u32::from(tag))),
+        }
+    }
+
+    pub fn read_outcome_case(&mut self) -> CodecResult<OutcomeCase> {
+        let label = self.read_option(|dec| dec.read_string())?;
+        let condition = self.read_option(|dec| dec.read_expr())?;
+        let effect = self.read_expr()?;
+        let source = self.read_source_range()?;
+        Ok(OutcomeCase {
+            label,
+            condition,
+            effect,
+            source,
+        })
+    }
+
+    pub fn read_outcome_contract(&mut self) -> CodecResult<OutcomeContract> {
+        match self.read_u8()? {
+            0 => Ok(OutcomeContract::Unconditional {
+                effect: self.read_expr()?,
+                source: self.read_source_range()?,
+            }),
+            1 => Ok(OutcomeContract::Conditional {
+                cases: self.read_vec(2, |dec| dec.read_outcome_case())?,
+                source: self.read_source_range()?,
+            }),
+            tag => Err(CodecError::InvalidTag("OutcomeContract", u32::from(tag))),
+        }
+    }
+
+    pub fn read_reachability_target(&mut self) -> CodecResult<ReachabilityTarget> {
+        let view = self.read_expr()?;
+        let source = self.read_source_range()?;
+        Ok(ReachabilityTarget { view, source })
+    }
+
     pub fn read_program_contract(&mut self) -> CodecResult<ProgramContract> {
         let preconditions = self.read_vec(1, |dec| dec.read_expr())?;
         let postconditions = self.read_vec(1, |dec| dec.read_expr())?;
+        let outcomes = self.read_option(|dec| dec.read_outcome_contract())?;
+        let result_reachability = self.read_vec(2, |dec| dec.read_reachability_target())?;
         let result_binding = self.read_option(|dec| dec.read_local_id())?;
         let entry_snapshots = self.read_vec(4, |dec| dec.read_entry_snapshot())?;
         Ok(ProgramContract {
             preconditions,
             postconditions,
+            outcomes,
+            result_reachability,
             result_binding,
             entry_snapshots,
         })
@@ -677,7 +780,7 @@ impl Decoder<'_> {
         let source = self.read_source_range()?;
         let phase = self.read_trait_phase()?;
         let flags = self.read_u8()?;
-        if (flags & !0x3f) != 0 {
+        if (flags & !0x7f) != 0 {
             return Err(CodecError::InvalidValue("MethodContract flags"));
         }
         let type_arguments = self.read_vec(1, |dec| dec.read_term())?;
@@ -697,6 +800,7 @@ impl Decoder<'_> {
             is_optional: (flags & 0x02) != 0,
             pure: (flags & 0x04) != 0,
             is_unsafe: (flags & 0x08) != 0,
+            is_spec: (flags & 0x40) != 0,
             by_value_receiver: (flags & 0x10) != 0,
             by_reference_receiver: (flags & 0x20) != 0,
             type_arguments,
@@ -1086,10 +1190,18 @@ impl Decoder<'_> {
             let role = self.read_predicate_role()?;
             predicate_roles.insert(range, role);
         }
+        let labels_len = self.read_bounded_len(3)?;
+        let mut predicate_labels = BTreeMap::new();
+        for _ in 0..labels_len {
+            let range = self.read_source_range()?;
+            let label = self.read_string()?;
+            predicate_labels.insert(range, label);
+        }
         Ok(SafetyContracts {
             levels,
             decreases,
             predicate_roles,
+            predicate_labels,
         })
     }
 

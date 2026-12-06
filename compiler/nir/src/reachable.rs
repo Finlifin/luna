@@ -314,6 +314,7 @@ pub fn prune_package(package: &Package, closure: &Closure) -> Package {
                 .map(|(id, exprs)| (*id, exprs.clone()))
                 .collect(),
             predicate_roles: package.safety_contracts.predicate_roles.clone(),
+            predicate_labels: package.safety_contracts.predicate_labels.clone(),
         },
         runtime_domains: package
             .runtime_domains
@@ -376,6 +377,12 @@ pub fn prune_package(package: &Package, closure: &Closure) -> Package {
             .iter()
             .filter(|(id, _)| keep_impls.contains(id))
             .map(|(id, key)| (*id, *key))
+            .collect(),
+        contract_boundaries: package
+            .contract_boundaries
+            .iter()
+            .filter(|(id, _)| keep.contains(id))
+            .map(|(id, b)| (*id, *b))
             .collect(),
     }
 }
@@ -703,6 +710,14 @@ impl<'a> Collector<'a> {
         for post in &f.postconditions {
             self.scan_expr(post);
         }
+        if let Some(outcomes) = &f.outcomes {
+            for expr in outcomes.expressions() {
+                self.scan_expr(expr);
+            }
+        }
+        for target in &f.result_reachability {
+            self.scan_expr(&target.view);
+        }
         for g in &f.result_guarantees {
             self.scan_predicate(g);
         }
@@ -828,6 +843,14 @@ impl<'a> Collector<'a> {
                         }
                         for post in &m.program.postconditions {
                             self.scan_expr(post);
+                        }
+                        if let Some(outcomes) = &m.program.outcomes {
+                            for expr in outcomes.expressions() {
+                                self.scan_expr(expr);
+                            }
+                        }
+                        for target in &m.program.result_reachability {
+                            self.scan_expr(&target.view);
                         }
                         if let Some(def) = m.default {
                             self.push_declaration(def);

@@ -1,0 +1,101 @@
+{-
+    Specification-layer memory views, `AsCell` target-guided adaptation protocol,
+    and the six atomic memory effects (`read`, `write`, `kill`, `move`, `connect`,
+    `system`) plus combinators (`modify`, `separated`, `union_view`, `empty_view`,
+    `empty_effect`).
+
+    Raw compiler bindings live centrally in `builtin.primitives` and
+    `builtin.bindings`; this module exposes the public `spec fn` API.
+-}
+use bindings.{
+    mem_addr_ptr,
+    mem_connect,
+    mem_empty_effect,
+    mem_empty_view,
+    mem_kill,
+    mem_move,
+    mem_read,
+    mem_separated,
+    mem_str_view,
+    mem_system,
+    mem_union_view,
+    mem_write,
+};
+use primitives.{MemoryEffect, MemoryView, bool, str, usize};
+
+-- Determines the default specification-layer MemoryView for a type when an
+-- expression appears in a MemoryView target position (such as read(e),
+-- write(e), or &e T).
+--
+-- Types that do not implement AsCell (including scalar values and owning
+-- heap containers such as Vec<T> / String) do NOT silently fall back to
+-- 'cell; callers must write e'cell explicitly or invoke a named spec fn view.
+pub trait AsCell {
+    spec fn as_cell(self) -> MemoryView;
+}
+
+impl AsCell for MemoryView {
+    spec fn as_cell(self) -> MemoryView {
+        self
+    }
+}
+
+impl AsCell for *T where T {
+    spec fn as_cell(self) -> MemoryView {
+        self'refcell
+    }
+}
+
+impl AsCell for str {
+    spec fn as_cell(self) -> MemoryView {
+        mem_str_view(self)
+    }
+}
+
+pub spec fn read(...views: MemoryView) -> MemoryEffect {
+    mem_read(views)
+}
+
+pub spec fn write(...views: MemoryView) -> MemoryEffect {
+    mem_write(views)
+}
+
+pub spec fn kill(...views: MemoryView) -> MemoryEffect {
+    mem_kill(views)
+}
+
+pub spec fn move(...views: MemoryView) -> MemoryEffect {
+    mem_move(views)
+}
+
+pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect {
+    mem_connect(holder, target)
+}
+
+pub spec fn system() -> MemoryEffect {
+    mem_system()
+}
+
+pub spec fn empty_effect() -> MemoryEffect {
+    mem_empty_effect()
+}
+
+pub spec fn empty_view() -> MemoryView {
+    mem_empty_view()
+}
+
+pub spec fn union_view(...views: MemoryView) -> MemoryView {
+    mem_union_view(views)
+}
+
+pub spec fn modify(...views: MemoryView) -> MemoryEffect {
+    read(views) and write(views)
+}
+
+pub spec fn separated(a: MemoryView, b: MemoryView) -> bool {
+    mem_separated(a, b)
+}
+
+pub spec fn ptr_from_addr(addr: usize) -> *T where T {
+    mem_addr_ptr(addr)
+}

@@ -2566,7 +2566,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 return Ok(fields.clone());
             }
             match &expr.kind {
-                K::UnsafeScope(body) => expr = body,
+                K::UnsafeScope(body) | K::AssertReachability { value: body, .. } => expr = body,
                 K::Block {
                     result: Some(result),
                     ..
@@ -3447,7 +3447,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
 
     fn local_candidates_for(&mut self, expr: &Expr) -> Result<Option<BTreeSet<usize>>, String> {
         self.step(0)?;
-        if let K::UnsafeScope(body) = &expr.kind {
+        if let K::UnsafeScope(body) | K::AssertReachability { value: body, .. } = &expr.kind {
             return self.local_candidates_for(body);
         }
         let place = self.callable_place(expr)?;
@@ -3846,7 +3846,9 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 result: Some(value),
                 ..
             } => self.stable_code_source(value, path, depth + 1),
-            K::UnsafeScope(value) => self.stable_code_source(value, path, depth + 1),
+            K::UnsafeScope(value) | K::AssertReachability { value, .. } => {
+                self.stable_code_source(value, path, depth + 1)
+            }
             K::If {
                 condition,
                 then_branch,
@@ -4303,7 +4305,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
         &mut self,
         expr: &Expr,
     ) -> Result<BTreeMap<Vec<usize>, CallableResult>, String> {
-        if let K::UnsafeScope(body) = &expr.kind {
+        if let K::UnsafeScope(body) | K::AssertReachability { value: body, .. } = &expr.kind {
             self.step(0)?;
             return self.value_callees(body);
         }
@@ -5198,7 +5200,9 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             return Ok(Some(BTreeSet::new()));
         }
         match &expr.kind {
-            K::UnsafeScope(body) => self.optional_target(body, depth + 1),
+            K::UnsafeScope(body) | K::AssertReachability { value: body, .. } => {
+                self.optional_target(body, depth + 1)
+            }
             K::Field { .. } | K::AnonymousField { .. } => {
                 if let Some(fields) = self.aggregate_pointers.get(&(expr as *const Expr as usize)) {
                     if let Some(Some(targets)) = fields.get(&vec![]) {
@@ -8547,17 +8551,21 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             K::RequirePredicate(condition)
             | K::EnsurePredicate(condition)
             | K::CheckPredicate(condition) => {
-                if self.ty(&expr.ty)? != Term::Primitive(Primitive::Void)
-                    || !nir::program::checkable_predicate(condition, self.fuel)?
-                {
+                if self.ty(&expr.ty)? != Term::Primitive(Primitive::Void) {
                     return Err("invalid runtime predicate check".into());
                 }
-                self.walk_guard(condition, depth + 1)?;
-                self.may_reject |= self.known_bool(condition, 0)? != Some(true);
+                if !nir::program::is_spec_only_predicate(condition, self.fuel)? {
+                    if !nir::program::checkable_predicate(condition, self.fuel)? {
+                        return Err("invalid runtime predicate check".into());
+                    }
+                    self.walk_guard(condition, depth + 1)?;
+                    self.may_reject |= self.known_bool(condition, 0)? != Some(true);
+                }
                 // The footprint is conservative over the successful path. No
                 // ownership or memory-state facts are inferred from the check.
             }
             K::UnsafeScope(value)
+            | K::AssertReachability { value, .. }
             | K::Discard(value)
             | K::Not(value)
             | K::IntegerNegate(value)
@@ -11938,6 +11946,9 @@ fn infer_body(
         });
     infer.record_parameter_cleanup_reads(&function.parameters, parameters, function.body.source)?;
     for predicate in &function.preconditions {
+        if nir::program::is_spec_only_predicate(predicate, infer.fuel)? {
+            continue;
+        }
         if !nir::program::checkable_predicate(predicate, infer.fuel)? {
             return Err("invalid runtime predicate check".into());
         }
@@ -12000,6 +12011,9 @@ fn infer_body(
         infer.environment.pointers.insert(binding, targets);
     }
     for predicate in &function.postconditions {
+        if nir::program::is_spec_only_predicate(predicate, infer.fuel)? {
+            continue;
+        }
         if !nir::program::checkable_predicate(predicate, infer.fuel)? {
             return Err("invalid runtime predicate check".into());
         }
@@ -14382,6 +14396,8 @@ mod effect_cache_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -14802,6 +14818,8 @@ mod effect_cache_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -14899,6 +14917,8 @@ mod effect_cache_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -15017,6 +15037,8 @@ mod effect_cache_tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],

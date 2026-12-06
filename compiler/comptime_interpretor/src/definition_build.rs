@@ -9,6 +9,7 @@ pub trait DefinitionBuildService {
         request: &StructBuildRequest,
         steps: &mut u64,
     ) -> Result<PreparedStructBuild<'s>, Error>;
+
     fn prepare_newtype<'s>(
         &'s self,
         request: &NewtypeBuildRequest,
@@ -19,6 +20,7 @@ pub trait DefinitionBuildService {
             source: Some(request.source),
         })
     }
+
     fn prepare_enum<'s>(
         &'s self,
         request: &EnumBuildRequest,
@@ -29,6 +31,7 @@ pub trait DefinitionBuildService {
             source: Some(request.source),
         })
     }
+
     fn prepare_local_def<'s>(
         &'s self,
         request: &LocalDefBuildRequest,
@@ -39,6 +42,7 @@ pub trait DefinitionBuildService {
             source: Some(request.source),
         })
     }
+
     fn last_diagnostic(&self) -> Option<String>;
 }
 
@@ -51,6 +55,7 @@ pub struct LocalDefBuildRequest {
     pub output: Term,
     pub source: SourceRange,
 }
+
 impl LocalDefBuildRequest {
     /// Charge descriptor assembly before copying captured terms or output type.
     pub fn charge_assembly(&self, fuel: &mut usize) -> Result<(), ()> {
@@ -63,6 +68,7 @@ impl LocalDefBuildRequest {
         nir::type_computations::charge_term(&self.output, fuel).map_err(|_| ())
     }
 }
+
 impl fmt::Display for LocalDefBuildRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "(local-def-build {} (captures", self.template)?;
@@ -93,6 +99,7 @@ pub enum PreparedLocalDefBuild<'a> {
         commit: Box<dyn FnOnce() -> Result<(), Error> + 'a>,
     },
 }
+
 impl<'a> Interpreter<'a> {
     /// A service handles all supported definition kinds in one publication world.
     pub fn with_definition_service(mut self, service: &'a dyn DefinitionBuildService) -> Self {
@@ -526,6 +533,7 @@ pub enum DefinitionBuildRequest {
     Newtype(NewtypeBuildRequest),
     LocalDef(LocalDefBuildRequest),
 }
+
 impl DefinitionBuildRequest {
     pub fn source(&self) -> SourceRange {
         match self {
@@ -536,6 +544,7 @@ impl DefinitionBuildRequest {
         }
     }
 }
+
 impl fmt::Display for DefinitionBuildRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -546,6 +555,7 @@ impl fmt::Display for DefinitionBuildRequest {
         }
     }
 }
+
 /// The receiving VM must admit the exact descriptor before committing it.
 pub enum PreparedDefinitionBuild<'a> {
     Struct(PreparedStructBuild<'a>),
@@ -560,6 +570,7 @@ pub(super) enum Resolver<'a> {
     Enum(&'a dyn Fn(&EnumBuildRequest, &mut u64) -> Result<PreparedEnumBuild<'a>, Error>),
     Newtype(&'a dyn Fn(&NewtypeBuildRequest, &mut u64) -> Result<PreparedNewtypeBuild<'a>, Error>),
 }
+
 impl<'a> Resolver<'a> {
     pub(super) fn prepare(
         &self,
@@ -681,6 +692,8 @@ mod tests {
                             defaults: vec![],
                             preconditions: vec![],
                             postconditions: vec![],
+                            outcomes: None,
+                            result_reachability: vec![],
                             result_guarantees: vec![],
                             result_binding: None,
                             result_type_binder: None,

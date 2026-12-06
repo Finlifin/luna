@@ -260,32 +260,22 @@ impl Checker<'_, '_> {
                 ));
                 return Ok(program);
             }
-            let ty = self
-                .declared_signature(owner)
-                .ok_or_else(|| error(item.span, "method contract requires a function signature"))?
-                .into_owned();
-            let Term::Function { parameters, result } = ty else {
-                unreachable!()
-            };
-            for (parameter, ty) in signature.params.iter().zip(&parameters) {
-                self.locals.insert(local(parameter.hir_id), ty.ty.clone());
-            }
-            let preconditions = self.program_preconditions(owner)?;
-            let result_binding = signature.return_binding.map(local);
-            let (postconditions, entry_snapshots) =
-                self.program_postconditions(owner, result_binding, &result)?;
-            Ok::<_, Error>(nir::contracts::ProgramContract {
-                preconditions,
-                postconditions,
-                result_binding,
-                entry_snapshots,
-            })
+            // Ordinary trait and impl method program contracts (including
+            // `outcomes`, `&r T`, and `requires`/`ensures` that may invoke
+            // `AsCell` or `spec fn` views) require `checked_implementations`
+            // and `implementation_index` to be populated. Impl methods build
+            // their contracts in `function_bodies`; trait methods are completed
+            // immediately after `interfaces_ready` in
+            // `complete_trait_program_contracts_in_range`.
+            Ok::<_, Error>(nir::contracts::ProgramContract::default())
         })();
         self.checking_method_contract = saved_contract_mode;
         self.signature_owner = saved_owner;
         self.context = saved_context;
         self.locals = saved_locals;
         let program = program?;
+        let decl_id = declaration(self.package, &self.package_identities, owner);
+        self.record_contract_boundary(owner, decl_id);
         Ok(n::MethodContract {
             source: source(item.span),
             phase: self.member_phases.get(&owner).copied().unwrap_or_default(),
@@ -293,6 +283,7 @@ impl Checker<'_, '_> {
             is_optional: false,
             pure: signature.modifiers.is_pure,
             is_unsafe: signature.modifiers.is_unsafe,
+            is_spec: signature.modifiers.is_spec,
             type_arguments: vec![],
             type_parameters: signature
                 .clause_params
@@ -307,7 +298,7 @@ impl Checker<'_, '_> {
             capabilities: self.capabilities[&owner].clone(),
             program,
             parameter_bindings: signature.params.iter().map(|p| local(p.hir_id)).collect(),
-            declaration: declaration(self.package, &self.package_identities, owner),
+            declaration: decl_id,
             by_reference_receiver: signature
                 .params
                 .first()
@@ -333,6 +324,156 @@ impl Checker<'_, '_> {
             requirements: self.requirements[&owner].clone(),
             default,
         })
+    }
+
+    /// Elaborate `preconditions`, `postconditions`, `outcomes`, and
+    /// `result_reachability` on trait method contracts once
+    /// `checked_traits`, `checked_implementations`, and `implementation_index`
+    /// are populated so trait contracts may use `AsCell` and `spec fn` views.
+    pub(super) fn complete_trait_program_contracts_in_range(
+        &mut self,
+        range: world_cache::OwnerRange,
+    ) -> Result<(), Error> {
+        let mut work: Vec<(DeclarationId, OwnerId, OwnerId)> = Vec::new();
+        for interface in self.checked_traits.iter() {
+            let Some(container) = self.source_declarations.owner(interface.declaration) else {
+                continue;
+            };
+            if !range.contains(container) {
+                continue;
+            }
+            for method in &interface.methods {
+                let Some(owner) = self.source_declarations.owner(method.declaration) else {
+                    continue;
+                };
+                if self.is_pattern_generator(owner)
+                    || self.is_code_generator(owner)
+                    || self.is_data_consumer(owner)
+                {
+                    continue;
+                }
+                let has_contract = self
+                    .program_requirements
+                    .get(&owner)
+                    .is_some_and(|v| !v.is_empty())
+                    || self
+                        .program_postconditions
+                        .get(&owner)
+                        .is_some_and(|v| !v.is_empty())
+                    || self.program_outcomes.contains_key(&owner)
+                    || self.package.item(owner).is_some_and(|item| {
+                        let sig = match &item.kind {
+                            ItemKind::Fn(s, _)
+                            | ItemKind::Case(s, _)
+                            | ItemKind::FnDeclaration(s) => Some(s),
+                            _ => None,
+                        };
+                        sig.and_then(|s| s.return_ty).is_some_and(|ret| {
+                            !memory_specs::extract_reachability_targets(ret).is_empty()
+                        })
+                    });
+                if has_contract {
+                    work.push((method.declaration, owner, container));
+                }
+            }
+        }
+        if work.is_empty() {
+            return Ok(());
+        }
+        let mut completed: Vec<(DeclarationId, nir::contracts::ProgramContract)> =
+            Vec::with_capacity(work.len());
+        for (method_decl, owner, container) in work {
+            let item = self
+                .package
+                .item(owner)
+                .ok_or_else(|| error(Span::default(), "missing trait method item"))?;
+            let signature = match &item.kind {
+                ItemKind::Fn(s, _) | ItemKind::Case(s, _) | ItemKind::FnDeclaration(s) => s.clone(),
+                _ => continue,
+            };
+            let saved_owner = self.signature_owner.replace(owner);
+            let mut context = self.nominal_context();
+            for requirement in self.requirements.get(&owner).into_iter().flatten() {
+                context.assume(Formula::from_predicate(requirement));
+            }
+            for requirement in self.requirements.get(&container).into_iter().flatten() {
+                context.assume(Formula::from_predicate(requirement));
+            }
+            let trait_decl = declaration(self.package, &self.package_identities, container);
+            if let Some(interface) = self.checked_traits.by_id(trait_decl) {
+                let assumption = n::TraitRequirement {
+                    subject: Term::Rigid {
+                        declaration: interface.self_parameter,
+                        sort: Sort::Type,
+                    },
+                    interface: trait_decl,
+                    interface_arguments: interface
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| Term::Rigid {
+                            declaration: *parameter,
+                            sort: self
+                                .trait_input_domain(*parameter)
+                                .as_ref()
+                                .map_or(Sort::Type, Sort::of_comptime_domain),
+                        })
+                        .collect(),
+                };
+                for requirement in crate::capabilities::subject_requirements_with_layouts(
+                    &self.checked_traits,
+                    &[assumption],
+                    Budget::default(),
+                    self.implementation_index.parameter_domains(),
+                    Some(self.implementation_index.nominal_layouts()),
+                ) {
+                    context.assume(Formula::from_predicate(&requirement));
+                }
+            }
+            let saved_context = std::mem::replace(&mut self.context, context);
+            let saved_locals = std::mem::take(&mut self.locals);
+            let saved_contract_mode = std::mem::replace(&mut self.checking_method_contract, true);
+            let program = (|| {
+                let ty = self
+                    .declared_signature(owner)
+                    .ok_or_else(|| {
+                        error(item.span, "method contract requires a function signature")
+                    })?
+                    .into_owned();
+                let Term::Function { parameters, result } = ty else {
+                    unreachable!()
+                };
+                for (parameter, ty) in signature.params.iter().zip(&parameters) {
+                    self.locals.insert(local(parameter.hir_id), ty.ty.clone());
+                }
+                let preconditions = self.program_preconditions(owner)?;
+                let result_binding = signature.return_binding.map(local);
+                let (postconditions, entry_snapshots) =
+                    self.program_postconditions(owner, result_binding, &result)?;
+                let outcomes = self.program_outcomes(owner)?;
+                let result_reachability =
+                    self.elaborate_reachability_targets(signature.return_ty)?;
+                Ok::<_, Error>(nir::contracts::ProgramContract {
+                    preconditions,
+                    postconditions,
+                    outcomes,
+                    result_reachability,
+                    result_binding,
+                    entry_snapshots,
+                })
+            })();
+            self.checking_method_contract = saved_contract_mode;
+            self.signature_owner = saved_owner;
+            self.context = saved_context;
+            self.locals = saved_locals;
+            completed.push((method_decl, program?));
+        }
+        let traits = std::sync::Arc::make_mut(&mut self.checked_traits);
+        for (method_decl, program) in completed {
+            if let Some(method) = traits.method_mut(method_decl) {
+                method.program = program;
+            }
+        }
+        Ok(())
     }
 
     /// Construct a declaration-level `n::Trait` contract for an interface whose
@@ -448,6 +589,7 @@ impl Checker<'_, '_> {
                         is_optional: false,
                         pure: signature.modifiers.is_pure,
                         is_unsafe: signature.modifiers.is_unsafe,
+                        is_spec: signature.modifiers.is_spec,
                         type_arguments: vec![],
                         type_parameters: signature
                             .clause_params
@@ -1538,6 +1680,22 @@ impl Checker<'_, '_> {
                                     "method `{}` requires a quote fn implementation; ordinary calls cannot satisfy deterministic expansion",
                                     contract.name
                                 ),
+                            ));
+                        }
+                        if contract.is_spec != actual.is_spec {
+                            return Err(error(
+                                item.span,
+                                if contract.is_spec {
+                                    format!(
+                                        "method `{}` is declared `spec fn` in its trait and must be implemented with `spec fn`",
+                                        contract.name
+                                    )
+                                } else {
+                                    format!(
+                                        "method `{}` cannot be implemented with `spec fn` because the trait method is not `spec fn`",
+                                        contract.name
+                                    )
+                                },
                             ));
                         }
                         if actual.by_value_receiver != contract.by_value_receiver

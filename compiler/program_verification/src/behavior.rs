@@ -982,7 +982,8 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             | K::PointerAnonymousField { pointer, .. }
             | K::FieldPtr { pointer, .. }
             | K::NewtypeConvert(pointer)
-            | K::UnsafeScope(pointer) => self.visit_expr(pointer, next),
+            | K::UnsafeScope(pointer)
+            | K::AssertReachability { value: pointer, .. } => self.visit_expr(pointer, next),
 
             K::EnumVariantFieldPtr {
                 pointer,
@@ -1908,6 +1909,8 @@ mod tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],

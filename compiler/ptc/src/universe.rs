@@ -57,7 +57,12 @@ fn evaluate_at(
             Universe::Runtime => false,
         }),
         Term::Primitive(
-            Primitive::Integer | Primitive::Float | Primitive::Object | Primitive::Unit,
+            Primitive::Integer
+            | Primitive::Float
+            | Primitive::Object
+            | Primitive::Unit
+            | Primitive::MemoryView
+            | Primitive::MemoryEffect,
         )
         | Term::AnyType
         | Term::ClosureContextType

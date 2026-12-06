@@ -29,6 +29,7 @@ mod input_selection;
 mod intrinsics;
 mod lexical_domains;
 mod local_defs;
+mod memory_specs;
 mod nominal_fields;
 mod scoped_operands;
 mod spreads;
@@ -582,6 +583,7 @@ pub struct Protocols {
     pub deref: Option<DeclarationId>,
     pub deref_mut: Option<DeclarationId>,
     pub reference: Option<DeclarationId>,
+    pub as_cell: Option<DeclarationId>,
     pub implicit_passing: Option<DeclarationId>,
     pub call_context: Option<DeclarationId>,
     pub call_description: Option<DeclarationId>,
@@ -1410,6 +1412,8 @@ fn elaborate_in_mode(
         program_requirements: BTreeMap::new(),
         program_postconditions: BTreeMap::new(),
         program_decreases: BTreeMap::new(),
+        program_outcomes: BTreeMap::new(),
+        contract_boundaries: BTreeMap::new(),
         safety_contracts: n::SafetyContracts::default(),
         in_program_predicate: 0,
         spec_functions: BTreeMap::new(),
@@ -2009,6 +2013,7 @@ fn elaborate_declaration_phase<'a, 'h>(
         }
         checker.member_sources = required::MemberSources::capture(checker)?;
         checker.interfaces_ready = true;
+        checker.complete_trait_program_contracts_in_range(range)?;
     }
     if !skip_upstream_protocol_validations {
         if let Some(id) = checker.protocols.splice {
@@ -3337,6 +3342,7 @@ fn elaborate_candidate<'a, 'h>(
     output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
     output.match_plans = std::mem::take(&mut checker.match_plans);
     output.safety_contracts = std::mem::take(&mut checker.safety_contracts);
+    output.contract_boundaries = std::mem::take(&mut checker.contract_boundaries);
     let inherit_result = if verified_upstream.implementations.is_empty() {
         crate::verification::contracts::inherit(&mut output, &mut checker.next_temporary_binding)
     } else {
@@ -5423,6 +5429,8 @@ struct Checker<'a, 'h> {
     program_requirements: BTreeMap<OwnerId, Vec<&'h Expr<'h>>>,
     program_postconditions: BTreeMap<OwnerId, Vec<&'h Expr<'h>>>,
     program_decreases: BTreeMap<OwnerId, Vec<&'h Expr<'h>>>,
+    program_outcomes: BTreeMap<OwnerId, (hir::OutcomeExpr<'h>, Span)>,
+    contract_boundaries: BTreeMap<DeclarationId, n::ContractBoundary>,
     safety_contracts: n::SafetyContracts,
     in_program_predicate: usize,
     spec_functions: BTreeMap<OwnerId, n::Function>,
@@ -8788,6 +8796,7 @@ impl Checker<'_, '_> {
             H::TyTraitObject(trait_expr) => self.dyn_trait_type_term(trait_expr, expr.span),
             H::TyPtr(inner) => Ok(Term::Pointer(Box::new(self.type_expr(inner)?))),
             H::LiftType(inner) => Ok(Term::Lift(Box::new(self.type_expr(inner)?))),
+            H::ReachabilityQualifiedType { inner, .. } => self.type_expr(inner),
             H::Tuple(_) => Err(error(
                 expr.span,
                 "a parenthesized tuple is a value, not a type; use Tuple<...> to construct a tuple type",
@@ -8815,6 +8824,8 @@ impl Checker<'_, '_> {
                     "void" => P::Void,
                     "NoReturn" => P::Never,
                     "Continuation" => P::Continuation,
+                    "MemoryView" => P::MemoryView,
+                    "MemoryEffect" => P::MemoryEffect,
                     "i8" => P::I8,
                     "i16" => P::I16,
                     "i32" => P::I32,
@@ -11848,6 +11859,19 @@ impl Checker<'_, '_> {
             _ if matches!(expr.kind, H::Block(_)) => {
                 self.expr_context_unadapted(expr, expected, partial)
             }
+            Some(target)
+                if *target == p(P::MemoryView)
+                    && !matches!(
+                        expr.kind,
+                        H::If { .. }
+                            | H::InlineIf { .. }
+                            | H::Match { .. }
+                            | H::TakeCell(_)
+                            | H::TakeRefCell { .. }
+                    ) =>
+            {
+                self.check_memory_view_delivery(expr, partial)
+            }
             Some(target) if !matches!(target, Term::Primitive(_)) => {
                 self.check_delivery(expr, target, partial)
             }
@@ -12174,6 +12198,9 @@ impl Checker<'_, '_> {
                 }
                 "declaration_span" => {
                     return self.span_reflection_builtin(expr, args, expected).map(Some);
+                }
+                op if memory_specs::is_memory_builtin_op(op) => {
+                    return self.memory_builtin_call(expr, op, args, expected).map(Some);
                 }
                 "struct_field_type"
                 | "variant_field_type"
@@ -12727,20 +12754,61 @@ impl Checker<'_, '_> {
 
     pub(super) fn validate_spec_body(&self, body: &n::Expr, span: Span) -> Result<(), Error> {
         let mut fuel = 200_000usize;
-        nir::visit::expression(body, &mut fuel, |node, _| -> Result<(), String> {
+        self.validate_spec_body_inner(body, span, false, &mut fuel)
+    }
+
+    pub(super) fn validate_spec_body_allow_static_snapshot(
+        &self,
+        body: &n::Expr,
+        span: Span,
+    ) -> Result<(), Error> {
+        let mut fuel = 200_000usize;
+        self.validate_spec_body_inner(body, span, true, &mut fuel)
+    }
+
+    fn validate_spec_body_inner(
+        &self,
+        body: &n::Expr,
+        span: Span,
+        allow_static_root: bool,
+        fuel: &mut usize,
+    ) -> Result<(), Error> {
+        let mut nested: Vec<&n::Expr> = Vec::new();
+        nir::visit::expression_pruned(body, fuel, |node, _| -> Result<bool, String> {
+            let is_memory_spec_node =
+                matches!(node.ty, Term::Primitive(P::MemoryView | P::MemoryEffect))
+                    || matches!(
+                        node.kind,
+                        K::MemoryCellView(_)
+                            | K::MemoryRefCellView { .. }
+                            | K::MemoryViewRoot(_)
+                            | K::MemoryViewUnion(_)
+                            | K::MemoryViewEmpty
+                            | K::MemoryStrView(_)
+                            | K::MemoryAddrPtr(_)
+                            | K::MemoryEffectAtomic { .. }
+                            | K::MemoryEffectJoin(..)
+                            | K::MemorySeparated(..)
+                    );
+            if !allow_static_root && is_memory_spec_node {
+                nested.push(node);
+                return Ok(false);
+            }
             match &node.kind {
                 K::UnsafeScope(_) => {
                     return Err("unsafe block is not allowed inside spec function".into());
                 }
-                K::WritePointer { .. } | K::BitWritePointer { .. } | K::ReadPointer(_) => {
+                K::WritePointer { .. } | K::BitWritePointer { .. } => {
                     return Err(
-                        "pointer memory operations are not allowed inside spec function".into(),
+                        "pointer mutation operations are not allowed inside spec function".into(),
                     );
                 }
                 K::StaticAddress(_) => {
-                    return Err(
-                        "static mutable addresses are not allowed inside spec function".into(),
-                    );
+                    if !allow_static_root {
+                        return Err(
+                            "static mutable addresses are not allowed inside spec function".into(),
+                        );
+                    }
                 }
                 K::Loop { .. } => {
                     return Err("loops are not allowed inside spec function".into());
@@ -12760,11 +12828,40 @@ impl Checker<'_, '_> {
                 }
                 K::Call { callee, .. } => {
                     let allowed_spec = match &callee.kind {
-                        K::Function(decl_id) => self
-                            .source_declarations
-                            .owner(*decl_id)
-                            .is_some_and(|owner| self.is_spec_function(owner)),
-                        _ => false,
+                        K::Function(decl_id)
+                        | K::FunctionInstance {
+                            declaration: decl_id,
+                            ..
+                        } => {
+                            self.safety_contracts.is_spec(*decl_id)
+                                || self
+                                    .source_declarations
+                                    .owner(*decl_id)
+                                    .is_some_and(|owner| {
+                                        self.is_spec_function(owner)
+                                            || self.package.item(owner).is_some_and(|item| {
+                                                matches!(
+                                                    &item.kind,
+                                                    ItemKind::Fn(sig, _)
+                                                        | ItemKind::Case(sig, _)
+                                                        | ItemKind::FnDeclaration(sig)
+                                                        if sig.modifiers.is_pure
+                                                )
+                                            })
+                                    })
+                                || matches!(callee.ty, Term::PureFunction(_))
+                        }
+                        K::TraitMethod {
+                            interface, member, ..
+                        } => {
+                            self.checked_traits
+                                .iter()
+                                .find(|t| t.declaration == *interface)
+                                .and_then(|t| t.methods.iter().find(|m| m.declaration == *member))
+                                .is_some_and(|m| m.is_spec || m.pure)
+                                || matches!(callee.ty, Term::PureFunction(_))
+                        }
+                        _ => matches!(callee.ty, Term::PureFunction(_)),
                     };
                     if !allowed_spec {
                         return Err(
@@ -12774,9 +12871,13 @@ impl Checker<'_, '_> {
                 }
                 _ => {}
             }
-            Ok(())
+            Ok(true)
         })
-        .map_err(|msg| error(span, msg))
+        .map_err(|msg| error(span, msg))?;
+        for sub in nested {
+            self.validate_spec_body_inner(sub, span, true, fuel)?;
+        }
+        Ok(())
     }
 
     fn ensure_spec_function(
@@ -12819,6 +12920,12 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<n::Expr, Error> {
         if self.in_program_predicate == 0 {
+            return Ok(expr);
+        }
+        // Preserve MemoryView / MemoryEffect spec function calls as symbolic
+        // NIR calls so program_verification enforces encapsulation boundaries
+        // and unfolds only where permitted.
+        if matches!(expr.ty, Term::Primitive(P::MemoryView | P::MemoryEffect)) {
             return Ok(expr);
         }
         let K::Call {

@@ -557,6 +557,8 @@ mod callable_budget_tests {
                         defaults: vec![],
                         preconditions: vec![],
                         postconditions: vec![],
+                        outcomes: None,
+                        result_reachability: vec![],
                         requirements: vec![],
                         capabilities: vec![],
                         result_binding: None,

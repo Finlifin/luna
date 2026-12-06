@@ -5,12 +5,15 @@ use nir::{DeclarationId, Primitive as P, Term};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 1, local }
 }
+
 fn boolean() -> Term {
     Term::Primitive(P::Bool)
 }
+
 fn optional(inner: Term) -> Term {
     Term::Optional(Box::new(inner))
 }
+
 fn expr(ty: Term, kind: K) -> Expr {
     Expr {
         ty,
@@ -18,15 +21,18 @@ fn expr(ty: Term, kind: K) -> Expr {
         source: SourceRange { start: 1, end: 2 },
     }
 }
+
 fn absent(payload: Term) -> Expr {
     expr(optional(payload), K::OptionalAbsent)
 }
+
 fn present(value: Expr) -> Expr {
     expr(
         optional(value.ty.clone()),
         K::OptionalPresent(Box::new(value)),
     )
 }
+
 fn function(local: u32, body: Expr) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -39,6 +45,8 @@ fn function(local: u32, body: Expr) -> Function {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

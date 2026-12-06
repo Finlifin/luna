@@ -1253,6 +1253,9 @@ impl Package {
         if matches!(&expr.kind, K::UnsafeScope(body) if body.ty != expr.ty) {
             return Err("unsafe scope changes its body type".into());
         }
+        if matches!(&expr.kind, K::AssertReachability { value, .. } if value.ty != expr.ty) {
+            return Err("reachability assertion changes its value type".into());
+        }
         let mut check_pattern = |pattern: &nir::program::Pattern| {
             nir::visit::pattern_types(pattern, fuel, |ty, fuel| {
                 if ty.sort() != nir::Sort::Type {
@@ -1690,6 +1693,8 @@ mod validate_memo_tests {
                     is_unsafe: false,
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],

@@ -5,9 +5,11 @@ use nir::{DeclarationId, Primitive as P, Term};
 fn id(local: u32) -> DeclarationId {
     DeclarationId { package: 1, local }
 }
+
 fn p(value: P) -> Term {
     Term::Primitive(value)
 }
+
 fn expr(ty: Term, kind: K) -> Expr {
     Expr {
         ty,
@@ -15,9 +17,11 @@ fn expr(ty: Term, kind: K) -> Expr {
         source: SourceRange { start: 1, end: 2 },
     }
 }
+
 fn value(ty: Term) -> Expr {
     expr(p(P::Type), K::TypeValue(ty))
 }
+
 fn function(local: u32, body: Expr) -> Function {
     Function {
         interface: nir::program::FunctionDeclaration {
@@ -30,6 +34,8 @@ fn function(local: u32, body: Expr) -> Function {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],
@@ -49,6 +55,7 @@ fn function(local: u32, body: Expr) -> Function {
         runtime_deliveries: Default::default(),
     }
 }
+
 #[test]
 fn optional_types_are_comptime_values_without_an_enum_world() {
     let nested = Term::Optional(Box::new(Term::Optional(Box::new(p(P::Bool)))));

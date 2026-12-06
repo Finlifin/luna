@@ -24,6 +24,7 @@ fn package() -> Package {
         is_optional: false,
         pure: true,
         is_unsafe: false,
+        is_spec: false,
         type_arguments: vec![],
         type_parameters: vec![],
         capabilities: vec![],
@@ -36,6 +37,8 @@ fn package() -> Package {
                 }),
                 ..boolean(true)
             }],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: Some(LocalId {
                 owner: index,
                 index: 0,
@@ -71,6 +74,8 @@ fn package() -> Package {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 entry_snapshots: vec![],
                 result_binding: None,
                 result_type_binder: None,

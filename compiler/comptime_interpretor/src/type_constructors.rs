@@ -124,6 +124,8 @@ impl Interpreter<'_> {
                         | Primitive::Integer
                         | Primitive::Float
                         | Primitive::Unit
+                        | Primitive::MemoryView
+                        | Primitive::MemoryEffect
                 ) | Term::Lift(_)
                     | Term::ComptimeFunction(_)
                     | Term::NormalFormFunction(_, _)

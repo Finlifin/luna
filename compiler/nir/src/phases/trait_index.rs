@@ -293,6 +293,7 @@ mod tests {
             is_optional: false,
             pure: false,
             is_unsafe: false,
+            is_spec: false,
             declaration: id(3000),
             name: "run".into(),
             signature: Term::Function {

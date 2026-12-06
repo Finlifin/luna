@@ -220,7 +220,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::EnumName(value)
         | K::FloatNegate(value)
         | K::Not(value) => stable_default(value),
-        K::UnsafeScope(value) => stable_default(value),
+        K::UnsafeScope(value) | K::AssertReachability { value, .. } => stable_default(value),
         K::Discard(value) => stable_observation(value),
         // Structural scalar packets carry no owned field cleanup. Nominal
         // projections still require separate ownership/stability evidence.
@@ -344,7 +344,17 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::DynCall(_)
         | K::ClosureType { .. }
         | K::FunctionType { .. }
-        | K::FunctionResultType { .. } => false,
+        | K::FunctionResultType { .. }
+        | K::MemoryCellView(_)
+        | K::MemoryRefCellView { .. }
+        | K::MemoryViewRoot(_)
+        | K::MemoryViewUnion(_)
+        | K::MemoryViewEmpty
+        | K::MemoryStrView(_)
+        | K::MemoryAddrPtr(_)
+        | K::MemoryEffectAtomic { .. }
+        | K::MemoryEffectJoin(_, _)
+        | K::MemorySeparated(_, _) => false,
         K::AnonymousRecord { .. }
         | K::Record { .. }
         | K::Variant { .. }

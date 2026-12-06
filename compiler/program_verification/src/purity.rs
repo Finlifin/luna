@@ -341,6 +341,8 @@ mod behavior_code_snapshot_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -1364,7 +1366,7 @@ fn collect_pure_closures<'a>(
 }
 
 fn unwrap_unsafe_scope(mut expr: &n::Expr) -> &n::Expr {
-    while let K::UnsafeScope(inner) = &expr.kind {
+    while let K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } = &expr.kind {
         expr = inner;
     }
     expr
@@ -1392,7 +1394,9 @@ fn callee_place(mut expr: &n::Expr) -> Option<CallablePlace> {
     while remaining > 0 {
         remaining -= 1;
         match &expr.kind {
-            K::UnsafeScope(inner) | K::NewtypeConvert(inner) => expr = inner,
+            K::UnsafeScope(inner)
+            | K::AssertReachability { value: inner, .. }
+            | K::NewtypeConvert(inner) => expr = inner,
             K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
                 fields.push(*index);
                 expr = value;
@@ -1976,6 +1980,8 @@ impl<'a> Analysis<'a> {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -3663,7 +3669,9 @@ impl<'a> Analysis<'a> {
                         .iter()
                         .all(|input| self.expression(input, private, returns, depth + 1))
             }
-            K::UnsafeScope(inner) => self.expression(inner, private, returns, depth + 1),
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                self.expression(inner, private, returns, depth + 1)
+            }
             K::Discard(inner) => {
                 (!self.finite
                     || self.resource_scope
@@ -6096,6 +6104,8 @@ mod resource_world_tests {
                     capabilities: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -6397,6 +6407,8 @@ mod resource_world_tests {
                     capabilities: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -6446,6 +6458,8 @@ mod resource_world_tests {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -6557,6 +6571,8 @@ mod pointer_projection_p4_tests {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -6769,6 +6785,7 @@ mod pointer_projection_p4_tests {
                 is_optional: false,
                 pure: false,
                 is_unsafe: false,
+                is_spec: false,
                 type_arguments: vec![],
                 type_parameters: vec![],
                 capabilities: vec![],
@@ -6934,6 +6951,8 @@ mod pointer_projection_p4_tests {
                 capabilities: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],
@@ -7114,6 +7133,8 @@ mod pointer_projection_p4_tests {
                     defaults: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -7153,6 +7174,8 @@ mod pointer_projection_p4_tests {
                     defaults: vec![],
                     preconditions: vec![],
                     postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
                     result_binding: None,
                     result_type_binder: None,
                     result_guarantees: vec![],
@@ -7221,6 +7244,8 @@ mod pointer_projection_p4_tests {
                 defaults: vec![],
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

@@ -73,6 +73,18 @@ fn operation(name: &str) -> bool {
             | "compile_error"
             | "emit_diagnostic"
             | "bounded_stack_bytes"
+            | "mem_read"
+            | "mem_write"
+            | "mem_kill"
+            | "mem_move"
+            | "mem_connect"
+            | "mem_system"
+            | "mem_empty_effect"
+            | "mem_empty_view"
+            | "mem_union_view"
+            | "mem_separated"
+            | "mem_str_view"
+            | "mem_addr_ptr"
     )
 }
 
@@ -239,6 +251,7 @@ impl Checker<'_, '_> {
                     // Only the original declaration may establish a phase;
                     // an alias cannot turn an untyped token into a function.
                     if (signatures::text_query(name.as_str()).is_some()
+                        || memory_specs::is_memory_builtin_op(name.as_str())
                         || matches!(
                             name.as_str(),
                             "integer_representation"

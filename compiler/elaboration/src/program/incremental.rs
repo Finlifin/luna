@@ -708,6 +708,7 @@ struct BodySideState {
     default_behavior_functions: usize,
     safety_other_levels: usize,
     safety_other_decreases: usize,
+    safety_predicate_labels: usize,
     match_plans_other: usize,
     declared_theory_nullary: usize,
     spec_functions_other: usize,
@@ -796,6 +797,7 @@ fn checker_body_side_state(
         safety_other_decreases: checker.safety_contracts.decreases.len().saturating_sub(
             usize::from(checker.safety_contracts.decreases.contains_key(&decl_id)),
         ),
+        safety_predicate_labels: checker.safety_contracts.predicate_labels.len(),
         match_plans_other: checker
             .match_plans
             .plans
@@ -958,6 +960,9 @@ fn replay_side_outputs(
     }
     if let Some(level) = safety_level {
         checker.safety_contracts.levels.insert(decl_id, level);
+    }
+    if let Some(owner) = checker.source_declarations.owner(decl_id) {
+        checker.record_contract_boundary(owner, decl_id);
     }
     if let Some(decreases) = decreases {
         checker
@@ -2117,6 +2122,11 @@ pub(super) fn hydrate_deferred_function(
             for (site, role) in &cached_fn.predicate_roles {
                 output.safety_contracts.predicate_roles.insert(*site, *role);
             }
+            if let Some(&boundary) = checker.contract_boundaries.get(&deferred.decl_id) {
+                output
+                    .contract_boundaries
+                    .insert(deferred.decl_id, boundary);
+            }
         }
         return Ok((true, extra_indices));
     }
@@ -2150,6 +2160,7 @@ pub(super) fn hydrate_deferred_function(
     if sync_output_side_tables {
         output.match_plans = checker.match_plans.clone();
         output.safety_contracts = checker.safety_contracts.clone();
+        output.contract_boundaries = checker.contract_boundaries.clone();
     }
     Ok((false, extra_indices))
 }
@@ -3250,6 +3261,8 @@ mod codec_tests {
                 is_unsafe: false,
                 preconditions: vec![],
                 postconditions: vec![],
+                outcomes: None,
+                result_reachability: vec![],
                 result_binding: None,
                 result_type_binder: None,
                 result_guarantees: vec![],

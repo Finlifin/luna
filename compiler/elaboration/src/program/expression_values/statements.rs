@@ -156,6 +156,19 @@ impl Checker<'_, '_> {
                 } else {
                     self.expr(init, None)?
                 };
+                let reach_targets = self.elaborate_reachability_targets(decl.ty)?;
+                let value = if reach_targets.is_empty() {
+                    value
+                } else {
+                    n::Expr {
+                        ty: value.ty.clone(),
+                        source: value.source,
+                        kind: K::AssertReachability {
+                            value: Box::new(value),
+                            targets: reach_targets.into_iter().map(|t| t.view).collect(),
+                        },
+                    }
+                };
                 // Preparation can exit before an operation with an already
                 // formed result. Retain that domain for static pattern checks;
                 // the initializer itself stays Never and binds no runtime value.
@@ -264,39 +277,54 @@ impl Checker<'_, '_> {
                 let condition = self.with_program_predicate(|this| this.boolean_predicate(condition))?;
                 let at = source(expr.span);
                 if !self.program_predicate_shape(&condition, false, expr.span)? {
-                    if self.program_predicate_shape(&condition, true, expr.span)? {
-                        self.require_stable_predicate(&condition, expr.span)?;
-                        let failure = Box::new(n::Expr {
-                            source: at, ty: p(P::Void),
-                            kind: K::CheckPredicate(Box::new(n::Expr {
-                                source: at, ty: p(P::Bool),
-                                kind: K::Literal(n::Literal::Bool(false)),
-                            })),
-                        });
-                        self.safety_contracts
-                            .predicate_roles
-                            .insert(at, n::PredicateRole::Assume);
-                        // Evaluate the decision once with normal short circuiting.
-                        // The true branch retains its observed facts; the failed
-                        // check makes the false branch unreachable. Keeping this
-                        // control edge avoids losing relations through a temporary
-                        // bool whose value domain alone cannot describe them.
-                        return self.finish_value_expression(expr, expected, p(P::Void), K::If {
-                            condition: Box::new(condition),
-                            then_branch: Box::new(n::Expr {
-                                source: at, ty: p(P::Void), kind: K::Unit,
-                            }),
-                            else_branch: Some(failure),
-                        });
+                    let is_spec_only_predicate = self.expr_uses_spec_only(&condition)
+                        && self.program_predicate_shape(&condition, true, expr.span)?
+                        && self.validate_spec_body(&condition, expr.span).is_ok();
+                    if !is_spec_only_predicate {
+                        if self.program_predicate_shape(&condition, true, expr.span)? {
+                            self.require_stable_predicate(&condition, expr.span)?;
+                            let failure = Box::new(n::Expr {
+                                source: at, ty: p(P::Void),
+                                kind: K::CheckPredicate(Box::new(n::Expr {
+                                    source: at, ty: p(P::Bool),
+                                    kind: K::Literal(n::Literal::Bool(false)),
+                                })),
+                            });
+                            self.safety_contracts
+                                .predicate_roles
+                                .insert(at, n::PredicateRole::Assume);
+                            if let Some(label) = self.package.statement_labels.get(&expr.hir_id) {
+                                self.safety_contracts
+                                    .predicate_labels
+                                    .insert(at, label.name.as_str().to_string());
+                            }
+                            // Evaluate the decision once with normal short circuiting.
+                            // The true branch retains its observed facts; the failed
+                            // check makes the false branch unreachable. Keeping this
+                            // control edge avoids losing relations through a temporary
+                            // bool whose value domain alone cannot describe them.
+                            return self.finish_value_expression(expr, expected, p(P::Void), K::If {
+                                condition: Box::new(condition),
+                                then_branch: Box::new(n::Expr {
+                                    source: at, ty: p(P::Void), kind: K::Unit,
+                                }),
+                                else_branch: Some(failure),
+                            });
+                        }
+                        return Err(error(
+                            expr.span,
+                            "assumes requires a supported effect-free program predicate; calls and type propositions need further contract elaboration",
+                        ));
                     }
-                    return Err(error(
-                        expr.span,
-                        "assumes requires a supported effect-free program predicate; calls and type propositions need further contract elaboration",
-                    ));
                 }
                 self.safety_contracts
                     .predicate_roles
                     .insert(at, n::PredicateRole::Assume);
+                if let Some(label) = self.package.statement_labels.get(&expr.hir_id) {
+                    self.safety_contracts
+                        .predicate_labels
+                        .insert(at, label.name.as_str().to_string());
+                }
                 (p(P::Void), K::CheckPredicate(Box::new(condition)))
             }
             H::Asserts(condition) | H::Invariant(condition) => {
@@ -307,7 +335,10 @@ impl Checker<'_, '_> {
                 };
                 let condition =
                     self.with_program_predicate(|this| this.boolean_predicate(condition))?;
-                if !self.program_predicate_shape(&condition, false, expr.span)? {
+                if !self.program_predicate_shape(&condition, false, expr.span)?
+                    && !(self.program_predicate_shape(&condition, true, expr.span)?
+                        && self.validate_spec_body(&condition, expr.span).is_ok())
+                {
                     return Err(error(
                         expr.span,
                         if role == n::PredicateRole::Assert {
@@ -319,6 +350,11 @@ impl Checker<'_, '_> {
                 }
                 let at = source(expr.span);
                 self.safety_contracts.predicate_roles.insert(at, role);
+                if let Some(label) = self.package.statement_labels.get(&expr.hir_id) {
+                    self.safety_contracts
+                        .predicate_labels
+                        .insert(at, label.name.as_str().to_string());
+                }
                 (p(P::Void), K::RequirePredicate(Box::new(condition)))
             }
             H::Decreases(metric) => {
@@ -334,6 +370,11 @@ impl Checker<'_, '_> {
                 self.safety_contracts
                     .predicate_roles
                     .insert(at, n::PredicateRole::LoopDecreases);
+                if let Some(label) = self.package.statement_labels.get(&expr.hir_id) {
+                    self.safety_contracts
+                        .predicate_labels
+                        .insert(at, label.name.as_str().to_string());
+                }
                 (p(P::Void), K::RequirePredicate(Box::new(non_negative)))
             }
             H::Return(value) => {

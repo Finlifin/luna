@@ -28,6 +28,8 @@ fn handler_arm_cleanup_restores_suspended_storage_on_value_and_resume() {
             is_unsafe: false,
             preconditions: vec![],
             postconditions: vec![],
+            outcomes: None,
+            result_reachability: vec![],
             result_binding: None,
             result_type_binder: None,
             result_guarantees: vec![],

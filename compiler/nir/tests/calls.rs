@@ -195,6 +195,7 @@ fn method_contract_summary_preserves_and_instantiates_local_binders() {
         is_optional: false,
         pure: true,
         is_unsafe: false,
+        is_spec: false,
         type_arguments: vec![],
         type_parameters: vec![id(1)],
         capabilities: vec![TraitRequirement {
@@ -568,6 +569,8 @@ fn program_contract_substitution_preserves_scope_for_type_valued_indices() {
     let contract = ProgramContract {
         preconditions: vec![predicate.clone()],
         postconditions: vec![predicate],
+        outcomes: None,
+        result_reachability: vec![],
         ..Default::default()
     };
     let frames = [vec![Sort::Type]];
