@@ -504,7 +504,7 @@ impl Checker<'_, '_> {
             return Ok(None);
         };
         let me = p(P::MemoryEffect);
-        self.with_program_predicate(|this| match outcome {
+        self.with_spec_context(|this| match outcome {
             hir::OutcomeExpr::Unconditional(eff) => {
                 let checked = this.expr(eff, Some(&me))?;
                 this.validate_spec_body(&checked, eff.span)?;
@@ -572,7 +572,7 @@ impl Checker<'_, '_> {
             return Ok(Vec::new());
         }
         let mv = p(P::MemoryView);
-        self.with_program_predicate(|this| {
+        self.with_spec_context(|this| {
             let mut result = Vec::with_capacity(raw_targets.len());
             for target in raw_targets {
                 let view = this.expr(target, Some(&mv))?;

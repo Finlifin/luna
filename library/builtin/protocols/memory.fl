@@ -52,6 +52,19 @@ impl AsCell for str {
     }
 }
 
+impl AsCell for ?T
+where
+    T,
+    requires T :- AsCell,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            value? => value,
+            null => empty_view(),
+        }
+    }
+}
+
 pub spec fn read(...views: MemoryView) -> MemoryEffect {
     mem_read(views)
 }

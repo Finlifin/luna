@@ -1777,7 +1777,9 @@ pub fn instantiate_in_package_with_catalog(
     if candidates.next().is_some() {
         return Err(format!("IIR entry `{entry}` is ambiguous"));
     }
-    if function.phase != nir::program::FunctionPhase::Runtime {
+    if function.phase != nir::program::FunctionPhase::Runtime
+        || package.safety_contracts.is_spec(function.declaration)
+    {
         return Err("IIR CLI entry must be an ordinary runtime function".into());
     }
     if !function.type_parameters.is_empty() {

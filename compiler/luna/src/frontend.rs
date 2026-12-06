@@ -244,6 +244,7 @@ fn check_nir_package_arc(
         .filter(|f| {
             f.declaration.package == primary_identity
                 && f.phase == nir::program::FunctionPhase::Runtime
+                && !package.safety_contracts.is_spec(f.declaration)
                 && f.type_parameters.is_empty()
                 && f.requirements.is_empty()
                 && f.capabilities.is_empty()

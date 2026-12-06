@@ -49,7 +49,7 @@ where
         }
     }
 
-    pub fn name(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn name(*self) -> &self.name *String<.A = A, .allocator = alloc> {
         self.name
     }
 
@@ -57,7 +57,7 @@ where
         self.required.*
     }
 
-    pub fn type_ref(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn type_ref(*self) -> &self.type_ref *String<.A = A, .allocator = alloc> {
         self.type_ref
     }
 }
@@ -95,7 +95,7 @@ where
         }
     }
 
-    pub fn title(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn title(*self) -> &self.title *String<.A = A, .allocator = alloc> {
         self.title
     }
 

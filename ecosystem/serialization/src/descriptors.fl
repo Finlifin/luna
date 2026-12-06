@@ -33,8 +33,14 @@ pub struct SchemaField {
     type_name: str,
 }
 
+impl AsCell for SchemaField {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.wire_name, self.type_name)
+    }
+}
+
 impl SchemaField {
-    pub pure fn new(wire_name: str, required: bool, type_name: str) -> Self {
+    pub pure fn new(wire_name: str, required: bool, type_name: str) -> &(wire_name, type_name) Self {
         SchemaField {
             wire_name: wire_name,
             required: required,
@@ -42,7 +48,7 @@ impl SchemaField {
         }
     }
 
-    pub pure fn wire_name(self) -> str {
+    pub pure fn wire_name(self) -> &self str {
         self.wire_name
     }
 
@@ -50,7 +56,7 @@ impl SchemaField {
         self.required
     }
 
-    pub pure fn type_name(self) -> str {
+    pub pure fn type_name(self) -> &self str {
         self.type_name
     }
 }
@@ -74,7 +80,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(kind: SchemaKind, name: str) -> Self {
+    pub fn new(kind: SchemaKind, name: str) -> &name Self {
         SchemaDescriptor<.A = A, .allocator = alloc> {
             kind: kind,
             name: name,
@@ -86,7 +92,7 @@ where
         self.kind.*
     }
 
-    pub fn name(*self) -> str {
+    pub fn name(*self) -> &self.name.* str {
         self.name.*
     }
 
@@ -94,7 +100,7 @@ where
         self.fields.len()
     }
 
-    pub fn fields(*self) -> Slice<SchemaField> {
+    pub fn fields(*self) -> &self.fields.buffer() Slice<SchemaField> {
         self.fields.as_slice()
     }
 

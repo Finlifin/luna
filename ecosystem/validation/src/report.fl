@@ -26,7 +26,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(field_path: str, code: str, message: str) -> !AllocErr Self {
+    pub fn new(field_path: str, code: str, message: str) -> &(code, message) !AllocErr Self {
         let path_buf = String<.A = A, .allocator = alloc>.from_str(field_path)!;
         ValidationIssue<.A = A, .allocator = alloc> {
             field_path: path_buf,
@@ -35,15 +35,15 @@ where
         }
     }
 
-    pub fn field_path(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn field_path(*self) -> &self.field_path *String<.A = A, .allocator = alloc> {
         self.field_path
     }
 
-    pub fn code(*self) -> str {
+    pub fn code(*self) -> &self.code.* str {
         self.code.*
     }
 
-    pub fn message(*self) -> str {
+    pub fn message(*self) -> &self.message.* str {
         self.message.*
     }
 }

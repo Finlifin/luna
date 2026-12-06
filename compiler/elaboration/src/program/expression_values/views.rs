@@ -495,7 +495,8 @@ impl Checker<'_, '_> {
                     if depth > 128 {
                         return Err(error(expr.span, "multi_deref depth exhausted"));
                     }
-                    if !self.intrinsic_pointer_input(&pointee)
+                    if self.in_spec_context == 0
+                        && !self.intrinsic_pointer_input(&pointee)
                         && !self.copy_read_input(&pointee, expr.span)
                     {
                         return Err(error(

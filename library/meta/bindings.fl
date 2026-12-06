@@ -497,14 +497,14 @@ where
     .construct_struct'builtin(S, fields)
 }
 
-pub fn enum_variant_index(ptr: *E) -> usize
+pub pure fn enum_variant_index(ptr: *E) -> usize
 where
     E: Type,
 {
     .enum_variant_index'builtin(ptr)
 }
 
-pub fn enum_variant_field_ptr(
+pub pure fn enum_variant_field_ptr(
     comptime E: Type,
     ptr: *E,
     comptime v: usize,

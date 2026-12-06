@@ -14,7 +14,7 @@ pub struct TextSegment {
 derive Clone, Copy for TextSegment;
 
 impl TextSegment {
-    pub pure fn new(start_byte: usize, end_byte: usize, text: str) -> Self {
+    pub pure fn new(start_byte: usize, end_byte: usize, text: str) -> &text Self {
         TextSegment {
             start_byte: start_byte,
             end_byte: end_byte,
@@ -150,7 +150,11 @@ impl LocaleTag {
         region: null,
     }
 
-    pub pure fn new(language: str, .script: ?str = null, .region: ?str = null) -> Self {
+    pub pure fn new(
+        language: str,
+        .script: ?str = null,
+        .region: ?str = null,
+    ) -> &(language, script, region) Self {
         LocaleTag {
             language: language,
             script: script,

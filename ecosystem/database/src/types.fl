@@ -22,6 +22,16 @@ pub enum SqlValueRef {
     bytes_val(Slice<u8>),
 }
 
+impl AsCell for SqlValueRef {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .text_val(v) => v,
+            .bytes_val(v) => v,
+            _ => empty_view(),
+        }
+    }
+}
+
 impl SqlValueRef {
     pub pure fn is_null(self) -> bool {
         self match {
@@ -51,14 +61,14 @@ impl SqlValueRef {
         }
     }
 
-    pub pure fn as_text(self) -> ?str {
+    pub pure fn as_text(self) -> &self ?str {
         self match {
             .text_val(v) => v,
             _ => null,
         }
     }
 
-    pub pure fn as_bytes(self) -> ?Slice<u8> {
+    pub pure fn as_bytes(self) -> &self ?Slice<u8> {
         self match {
             .bytes_val(v) => v,
             _ => null,

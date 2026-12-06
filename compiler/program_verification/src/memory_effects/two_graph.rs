@@ -1432,6 +1432,83 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Returns `true` only when `ty` is statically proven to contain no pointers,
+    /// `str`, `MemoryView`, `AsCell` views, closures, trait objects, runtime
+    /// identities, or unresolved generic type parameters (e.g., primitives,
+    /// unit/scalar enums such as `AllocErr`, `?bool`, `!AllocErr void`).
+    pub fn type_contains_no_views(&self, ty: &Term) -> bool {
+        self.type_contains_no_views_inner(ty, 0)
+    }
+
+    fn type_contains_no_views_inner(&self, ty: &Term, depth: usize) -> bool {
+        if depth >= 6 {
+            return false;
+        }
+        match ty {
+            Term::Primitive(p) => !matches!(p, P::Str | P::MemoryView | P::MemoryEffect),
+            Term::Optional(inner) => self.type_contains_no_views_inner(inner, depth + 1),
+            Term::ErrorResult { errors, result } => {
+                errors
+                    .iter()
+                    .all(|e| self.type_contains_no_views_inner(e, depth + 1))
+                    && self.type_contains_no_views_inner(result, depth + 1)
+            }
+            Term::Tuple(items) => items
+                .iter()
+                .all(|t| self.type_contains_no_views_inner(t, depth + 1)),
+            Term::Record(fields) => fields
+                .iter()
+                .all(|(_, t)| self.type_contains_no_views_inner(t, depth + 1)),
+            Term::Nominal {
+                declaration,
+                arguments,
+            } => {
+                if self.as_cell_nominals.contains(declaration) {
+                    return false;
+                }
+                if !arguments
+                    .iter()
+                    .all(|a| self.type_contains_no_views_inner(a, depth + 1))
+                {
+                    return false;
+                }
+                if let Some(st) = self
+                    .package
+                    .structs
+                    .iter()
+                    .find(|s| s.declaration == *declaration)
+                {
+                    return st
+                        .fields
+                        .iter()
+                        .all(|(_, f)| self.type_contains_no_views_inner(f, depth + 1));
+                }
+                if let Some(en) = self
+                    .package
+                    .enums
+                    .iter()
+                    .find(|e| e.declaration == *declaration)
+                {
+                    return en.variants.iter().all(|v| {
+                        v.fields
+                            .iter()
+                            .all(|f| self.type_contains_no_views_inner(f, depth + 1))
+                    });
+                }
+                if let Some(nt) = self
+                    .package
+                    .newtypes
+                    .iter()
+                    .find(|n| n.declaration == *declaration)
+                {
+                    return self.type_contains_no_views_inner(&nt.representation, depth + 1);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true if a container/object of type `container_ty` can store a value
     /// of type `value_ty` (matching directly, via type arguments such as `Vec<*i32>`,
     /// or inside struct/enum/newtype/tuple/record fields). Used so mutating methods
@@ -3399,11 +3476,23 @@ impl<'a> Analyzer<'a> {
             }
             K::Local(id) => {
                 let holder = HolderKey::Local(*id);
+                let int_term = state.local_int_values.get(id).cloned();
+                // Values whose type is statically proven view-free (e.g., `bool`/`i64`
+                // extracted from a mixed enum, or `AllocErr` extracted on the failure
+                // branch of `expr!`) cannot carry memory view dependencies.
+                if self.type_contains_no_views(&expr.ty) {
+                    return Ok(ExprValue {
+                        views: Vec::new(),
+                        deps: Vec::new(),
+                        int_term,
+                        source_local: Some(*id),
+                        source_holder: None,
+                    });
+                }
                 // Copying/moving a view propagates its target edges without creating a
                 // dependency on the intermediate variable slot.
                 let views = state.local_views.get(id).cloned().unwrap_or_default();
                 let deps = state.deps.deps_of(&holder);
-                let int_term = state.local_int_values.get(id).cloned();
                 Ok(ExprValue {
                     views,
                     deps,

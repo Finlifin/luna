@@ -131,7 +131,7 @@ impl Checker<'_, '_> {
                 && !sig.modifiers.is_quote
                 && !this.open_functions.contains_key(&owner);
             let body = if sig.modifiers.is_spec {
-                let body = this.with_program_predicate(|this| {
+                let body = this.with_spec_context(|this| {
                     this.function_body(owner, body.value, result)
                 })?;
                 this.validate_spec_body(&body, span)?;

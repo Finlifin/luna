@@ -19,8 +19,20 @@ pub struct UriView {
     fragment: ?str,
 }
 
+impl AsCell for UriView {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.scheme, self.authority, self.path, self.query, self.fragment)
+    }
+}
+
 impl UriView {
-    pub pure fn new(scheme: ?str, authority: ?str, path: str, query: ?str, fragment: ?str) -> Self {
+    pub pure fn new(
+        scheme: ?str,
+        authority: ?str,
+        path: str,
+        query: ?str,
+        fragment: ?str,
+    ) -> &(scheme, authority, path, query, fragment) Self {
         UriView {
             scheme: scheme,
             authority: authority,
@@ -30,7 +42,7 @@ impl UriView {
         }
     }
 
-    pub pure fn from_path(path: str) -> Self {
+    pub pure fn from_path(path: str) -> &path Self {
         UriView {
             scheme: null,
             authority: null,
@@ -40,23 +52,23 @@ impl UriView {
         }
     }
 
-    pub pure fn scheme(self) -> ?str {
+    pub pure fn scheme(self) -> &self ?str {
         self.scheme
     }
 
-    pub pure fn authority(self) -> ?str {
+    pub pure fn authority(self) -> &self ?str {
         self.authority
     }
 
-    pub pure fn path(self) -> str {
+    pub pure fn path(self) -> &self str {
         self.path
     }
 
-    pub pure fn query(self) -> ?str {
+    pub pure fn query(self) -> &self ?str {
         self.query
     }
 
-    pub pure fn fragment(self) -> ?str {
+    pub pure fn fragment(self) -> &self ?str {
         self.fragment
     }
 
@@ -137,7 +149,7 @@ where
         }
     }
 
-    pub fn raw(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn raw(*self) -> &self.raw *String<.A = A, .allocator = alloc> {
         self.raw
     }
 

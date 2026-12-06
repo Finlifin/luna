@@ -1416,6 +1416,7 @@ fn elaborate_in_mode(
         contract_boundaries: BTreeMap::new(),
         safety_contracts: n::SafetyContracts::default(),
         in_program_predicate: 0,
+        in_spec_context: 0,
         spec_functions: BTreeMap::new(),
         active_spec_functions: BTreeSet::new(),
         checked_runtime_functions: BTreeMap::new(),
@@ -5489,6 +5490,7 @@ struct Checker<'a, 'h> {
     contract_boundaries: BTreeMap<DeclarationId, n::ContractBoundary>,
     safety_contracts: n::SafetyContracts,
     in_program_predicate: usize,
+    in_spec_context: usize,
     spec_functions: BTreeMap<OwnerId, n::Function>,
     active_spec_functions: BTreeSet<OwnerId>,
     checked_runtime_functions: BTreeMap<OwnerId, std::sync::Arc<n::Function>>,
@@ -12743,6 +12745,16 @@ impl Checker<'_, '_> {
         self.in_program_predicate = self.in_program_predicate.saturating_add(1);
         let result = check(self);
         self.in_program_predicate = self.in_program_predicate.saturating_sub(1);
+        result
+    }
+
+    /// Enter a specification-only context (`spec fn` body, `outcomes`, or `&r T`
+    /// reachability target) which constructs verification specs rather than
+    /// runtime memory operations and is exempt from runtime `Copy` deref limits.
+    pub(super) fn with_spec_context<R>(&mut self, check: impl FnOnce(&mut Self) -> R) -> R {
+        self.in_spec_context = self.in_spec_context.saturating_add(1);
+        let result = self.with_program_predicate(check);
+        self.in_spec_context = self.in_spec_context.saturating_sub(1);
         result
     }
 

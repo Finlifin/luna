@@ -2005,6 +2005,11 @@ impl Builder<'_, '_> {
                 "normal-form heads are type identities, not executable IIR functions".into(),
             );
         }
+        if self.package.safety_contracts.is_spec(id) {
+            // Specification-only `spec fn` bodies are erased at zero cost and
+            // never enter executable IIR.
+            return Ok(());
+        }
         for argument in &arguments {
             iir::completed_type(argument, &self.runtime_bindings, &mut self.fuel)?;
             self.queue.push_back(Task::Type(argument.clone()));

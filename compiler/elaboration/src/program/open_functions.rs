@@ -2807,7 +2807,7 @@ impl Checker<'_, '_> {
                 }
             };
             if sig.modifiers.is_spec {
-                this.with_program_predicate(run_check)?;
+                this.with_spec_context(run_check)?;
             } else {
                 run_check(this)?;
             }
@@ -11037,7 +11037,7 @@ impl Checker<'_, '_> {
                     })
                 });
             let body = if sig.modifiers.is_spec {
-                this.with_program_predicate(|this| this.function_body(owner, body.value, result))?
+                this.with_spec_context(|this| this.function_body(owner, body.value, result))?
             } else {
                 this.function_body(owner, body.value, result)?
             };

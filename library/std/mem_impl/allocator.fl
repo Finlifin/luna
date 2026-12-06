@@ -200,6 +200,10 @@ fn system_deallocate(block: RawBlock) {
 }
 
 impl Allocator for SystemAllocator {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        empty_view()
+    }
+
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         system_allocate(layout)
     }

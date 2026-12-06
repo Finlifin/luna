@@ -1,5 +1,6 @@
 use mem_impl.raw;
-use primitives.{Type, bf16, f16}
+use primitives.{MemoryView, Type, bf16, f16}
+use protocols.memory.empty_view;
 use resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -26,6 +27,13 @@ impl Copy for bf16 {}
     restored before returning. `Copy` remains gated on payload `Copy`.
 -}
 impl Clone for ?T where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        self.* match {
+            value? => T.as(Clone).clone_view(value.ref),
+            null => empty_view(),
+        }
+    }
+
     fn clone(*self) -> Self {
         let current = unsafe { raw.read<?T>(self) };
         current match {
@@ -50,6 +58,13 @@ where
     T :- Clone,
     requires not Type.predicates.is_error(T),
 {
+    spec fn clone_view(*self) -> MemoryView {
+        self.* match {
+            value! => T.as(Clone).clone_view(value.ref),
+            error err => E.as(Clone).clone_view(err.ref),
+        }
+    }
+
     fn clone(*self) -> Self {
         let current = unsafe { raw.read<!E T>(self) };
         current match {

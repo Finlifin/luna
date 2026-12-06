@@ -124,21 +124,37 @@ pub enum FieldScalar {
 
 derive Clone, Copy for FieldScalar;
 
+impl AsCell for FieldScalar {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .str_val(v) => v,
+            .bytes_val(v) => v,
+            _ => empty_view(),
+        }
+    }
+}
+
 pub struct LogField {
     key: str,
     value: FieldScalar,
 }
 
+impl AsCell for LogField {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.key, self.value)
+    }
+}
+
 impl LogField {
-    pub pure fn new(key: str, value: FieldScalar) -> Self {
+    pub pure fn new(key: str, value: FieldScalar) -> &(key, value) Self {
         LogField { key: key, value: value }
     }
 
-    pub pure fn key(self) -> str {
+    pub pure fn key(self) -> &self str {
         self.key
     }
 
-    pub pure fn value(self) -> FieldScalar {
+    pub pure fn value(self) -> &self FieldScalar {
         self.value
     }
 }

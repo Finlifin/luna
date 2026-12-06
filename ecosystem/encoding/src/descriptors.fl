@@ -27,8 +27,18 @@ pub struct CharsetInfo {
     is_ascii_superset: bool,
 }
 
+impl AsCell for CharsetInfo {
+    spec fn as_cell(self) -> MemoryView {
+        self.canonical_name
+    }
+}
+
 impl CharsetInfo {
-    pub pure fn new(canonical_name: str, fixed_unit_bytes: ?u8, is_ascii_superset: bool) -> Self {
+    pub pure fn new(
+        canonical_name: str,
+        fixed_unit_bytes: ?u8,
+        is_ascii_superset: bool,
+    ) -> &canonical_name Self {
         CharsetInfo {
             canonical_name: canonical_name,
             fixed_unit_bytes: fixed_unit_bytes,
@@ -36,7 +46,7 @@ impl CharsetInfo {
         }
     }
 
-    pub pure fn canonical_name(self) -> str {
+    pub pure fn canonical_name(self) -> &self str {
         self.canonical_name
     }
 

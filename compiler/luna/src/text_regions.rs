@@ -44,7 +44,9 @@ fn select_entry(
     if matches.next().is_some() {
         return Err(format!("text region entry `{entry}` is ambiguous"));
     }
-    if function.phase != FunctionPhase::Runtime {
+    if function.phase != FunctionPhase::Runtime
+        || package.safety_contracts.is_spec(function.declaration)
+    {
         return Err("text region entry must be an ordinary runtime function".into());
     }
     if !function.type_parameters.is_empty()

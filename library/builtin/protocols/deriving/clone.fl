@@ -24,7 +24,26 @@ where
             }
             acc
         } else {
-            empty_view()
+            const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
+            var acc: MemoryView = empty_view();
+            inline for v in 0..VF_TYPES.length() {
+                const V_U: usize = meta.enums.to_usize(v);
+                const FIELD_COUNT = VF_TYPES[v].length();
+                inline if FIELD_COUNT > 0 {
+                    inline for f in 0..FIELD_COUNT {
+                        const F_U: usize = meta.enums.to_usize(f);
+                        const fty = meta.enums.VariantFieldType(Self, V_U, F_U);
+                        acc = union_view(
+                            acc,
+                            meta.enums.enum_variant_field_ptr(Self, self, V_U, F_U) match {
+                                fp? => fty.as(Clone).clone_view(fp),
+                                null => empty_view(),
+                            },
+                        );
+                    }
+                }
+            }
+            acc
         }
     }
 

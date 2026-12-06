@@ -175,7 +175,10 @@ impl Checker<'_, '_> {
                 self.allow_packed_pointer_projection = prev_allow;
                 let operand = operand?;
                 if let Term::Pointer(ty) = &operand.ty {
-                    if !self.intrinsic_pointer_input(ty) && !self.copy_read_input(ty, expr.span) {
+                    if self.in_spec_context == 0
+                        && !self.intrinsic_pointer_input(ty)
+                        && !self.copy_read_input(ty, expr.span)
+                    {
                         return Err(error(
                             expr.span,
                             "pointer reads of non-intrinsic values require Copy evidence or a memory transfer contract; this read is not yet supported",

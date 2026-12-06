@@ -22,6 +22,7 @@ pub(crate) enum Selection<'a> {
     Name(&'a str),
     Identity(DeclarationId),
 }
+
 impl fmt::Display for Selection<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -30,6 +31,7 @@ impl fmt::Display for Selection<'_> {
         }
     }
 }
+
 impl Selection<'_> {
     fn matches(self, definition: &nir::program::Trait) -> bool {
         match self {
@@ -45,6 +47,7 @@ pub struct Analysis {
     pub drop_protocol: Option<DeclarationId>,
     pub report: Report,
 }
+
 impl fmt::Display for Analysis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -131,7 +134,9 @@ pub(crate) fn analyze_selected(
     if entries.next().is_some() {
         return Err(format!("resource entry `{entry}` is ambiguous"));
     }
-    if function.phase != FunctionPhase::Runtime {
+    if function.phase != FunctionPhase::Runtime
+        || package.safety_contracts.is_spec(function.declaration)
+    {
         return Err("resource entry must be an ordinary runtime function".into());
     }
     if !function.type_parameters.is_empty()
@@ -182,6 +187,7 @@ pub(crate) struct ProtocolContext {
     pub drop: Option<DeclarationId>,
     declarations: ClosedDeclarations,
 }
+
 impl ProtocolContext {
     #[cfg(test)]
     pub fn new(
@@ -197,6 +203,7 @@ impl ProtocolContext {
             budget,
         )
     }
+
     pub(crate) fn selected(
         package: &Package,
         copy_protocol: Selection<'_>,

@@ -612,6 +612,13 @@ fn wl10_program_verification_text_provenance_and_purity_fixes() {
         }
 
         impl Clone for MsgErr {
+            spec fn clone_view(*self) -> builtin.MemoryView {
+                self.* match {
+                    .Empty => builtin.empty_view(),
+                    .Custom(msg) => msg,
+                }
+            }
+
             fn clone(*self) -> Self {
                 self.* match {
                     .Empty => .Empty,
@@ -639,7 +646,7 @@ fn wl10_program_verification_text_provenance_and_purity_fixes() {
 
         pub effect config_get(key: str) -> ?str;
 
-        pub fn fetch_or_default(key: str, fallback: str) -> #config_get str {
+        pub fn fetch_or_default(key: str, fallback: str) -> #config_get &fallback str {
             config_get(key)# match {
                 value? => value,
                 null => fallback,

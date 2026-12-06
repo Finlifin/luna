@@ -13,7 +13,7 @@ pub effect config_require(key: str) -> !ConfigErr str;
     Thin convenience helper returning `fallback` when `config_get(key)#` yields
     `null`.
 -}
-pub fn config_get_or(key: str, fallback: str) -> #config_get str {
+pub fn config_get_or(key: str, fallback: str) -> #config_get &fallback str {
     config_get(key)# match {
         found? => found,
         null => fallback,
