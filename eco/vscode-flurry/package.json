@@ -1,10 +1,10 @@
 {
   "name": "vscode-flurry",
   "displayName": "Flurry",
-  "description": "Official Flurry language support for Visual Studio Code powered by the anar language server.",
-  "version": "0.1.0",
+  "description": "Official Flurry language support for Visual Studio Code powered by luna lsp (anar).",
+  "version": "0.2.0",
   "publisher": "flurry-lang",
-  "license": "MIT OR Apache-2.0",
+  "license": "MPL-2.0",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -22,6 +22,7 @@
   ],
   "activationEvents": [
     "onLanguage:flurry",
+    "workspaceContains:**/package.fl",
     "workspaceContains:**/flurry.toml",
     "workspaceContains:**/flurryfmt.fl"
   ],
@@ -59,7 +60,7 @@
     "commands": [
       {
         "command": "flurry.restartServer",
-        "title": "Flurry: Restart Language Server (anar)",
+        "title": "Flurry: Restart Language Server (luna lsp)",
         "category": "Flurry"
       },
       {
@@ -74,17 +75,17 @@
         "flurry.anar.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Enable the HIR-stage Flurry language server through luna lsp."
+          "description": "Enable the HIR-stage Flurry language server through `luna lsp`."
         },
         "flurry.anar.path": {
           "type": "string",
           "default": "",
-          "description": "Explicit path to the luna executable, invoked as luna lsp. When empty, searches workspace build outputs and PATH."
+          "description": "Explicit path to the `luna` executable, invoked as `luna lsp`. When empty, searches workspace build outputs (`target/cargo/*` and `target/*`) and PATH."
         },
         "flurry.anar.sysroot": {
           "type": "string",
           "default": "",
-          "description": "Explicit path to the Flurry library sysroot directory containing builtin, meta, build, attrs, verification, and std."
+          "description": "Explicit path to the Flurry `library/` sysroot directory containing `builtin`, `meta`, `build`, `attrs`, `verification`, and `std`."
         },
         "flurry.anar.extraArgs": {
           "type": "array",
@@ -92,12 +93,24 @@
             "type": "string"
           },
           "default": [],
-          "description": "Additional command-line arguments passed to luna lsp."
+          "description": "Additional command-line arguments passed to `luna lsp`."
+        },
+        "flurry.diagnostics.ignoreNameResolutionErrors": {
+          "type": "boolean",
+          "default": false,
+          "description": "Ignore name-resolution diagnostics (E4xxx such as unresolved identifiers or imports) while keeping lexical, syntax, and HIR diagnostics."
         },
         "flurry.format.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Enable Flurry document formatting via anar."
+          "description": "Enable Flurry document formatting via `luna lsp` (or `luna fmt` when LSP is disabled)."
+        },
+        "flurry.format.timeoutMs": {
+          "type": "integer",
+          "default": 5000,
+          "minimum": 500,
+          "maximum": 30000,
+          "description": "Maximum time in milliseconds to wait for document formatting before aborting cleanly so saving never hangs."
         },
         "flurry.trace.server": {
           "type": "string",
@@ -107,7 +120,7 @@
             "verbose"
           ],
           "default": "off",
-          "description": "Trace JSON-RPC communication between VS Code and anar in the Flurry output channel."
+          "description": "Trace JSON-RPC communication between VS Code and `luna lsp` in the Flurry output channel."
         }
       }
     }

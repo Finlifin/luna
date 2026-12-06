@@ -39,16 +39,25 @@
     "prefix": "enum",
     "body": [
       "pub enum ${1:Name} {",
-      "    ${2:Variant},",
+      "    ${2:variant},",
       "}"
     ],
-    "description": "Define a Flurry enum"
+    "description": "Define a Flurry enum (snake_case variants)"
+  },
+  "Error Enum": {
+    "prefix": "errenum",
+    "body": [
+      "pub enum ${1:Domain}Err {",
+      "    ${2:InvalidInput},",
+      "}"
+    ],
+    "description": "Define a Flurry error enum (*Err with PascalCase variants)"
   },
   "Trait": {
     "prefix": "trait",
     "body": [
       "pub trait ${1:Name} {",
-      "    fn ${2:method}(self) -> ${3:void};",
+      "    fn ${2:method}(*self) -> ${3:void};",
       "}"
     ],
     "description": "Define a Flurry trait"
@@ -71,14 +80,73 @@
     ],
     "description": "Implement a trait for a type"
   },
+  "Comptime Trait Impl": {
+    "prefix": "cimpl",
+    "body": [
+      "comptime impl ${1:Trait} for ${2:Type} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Implement the comptime phase of a trait"
+  },
+  "Named Impl Mount": {
+    "prefix": "impluse",
+    "body": [
+      "impl use ${1:path.impl_name};"
+    ],
+    "description": "Mount a named impl canonically into the current type scope"
+  },
+  "Derive Strategy": {
+    "prefix": "derivefn",
+    "body": [
+      "derive fn ${1:strategy_name} for ${2:Trait} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Define a trait derivation strategy"
+  },
+  "Custom Case Pattern View": {
+    "prefix": "caseview",
+    "body": [
+      "pub case ${1:view_name}(*self) -> ?${2:Tuple<u32>} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Define a custom case pattern view"
+  },
+  "Algebraic Effect": {
+    "prefix": "effect",
+    "body": [
+      "pub effect ${1:op_name}(${2:arg: u32}) -> ${3:void};"
+    ],
+    "description": "Declare an algebraic effect operation"
+  },
   "Match Expression": {
     "prefix": "match",
     "body": [
-      "match ${1:value} {",
+      "${1:value} match {",
       "    ${2:pattern} => $0,",
       "}"
     ],
-    "description": "Pattern match expression"
+    "description": "Postfix pattern match expression"
+  },
+  "If Is Pattern Match": {
+    "prefix": "ifis",
+    "body": [
+      "if ${1:value} is ${2:pattern} do {",
+      "    $0",
+      "}"
+    ],
+    "description": "Conditional pattern match with mandatory do block"
+  },
+  "While Is Loop": {
+    "prefix": "whileis",
+    "body": [
+      "while ${1:value} is ${2:pattern} do {",
+      "    $0",
+      "}"
+    ],
+    "description": "Streaming pattern match loop with mandatory do block"
   },
   "When Expression": {
     "prefix": "when",
@@ -95,18 +163,27 @@
     "body": [
       "let ${1:pat} = ${2:expr} else {",
       "    return ${3:null};",
-      "};"
+      "}"
     ],
     "description": "Refutable let binding with else divergence"
   },
   "Test Block": {
     "prefix": "test",
     "body": [
-      "test \"${1:behavior}\" {",
+      "test ${1:behavior} {",
       "    $0",
       "}"
     ],
     "description": "Define a Flurry test block"
+  },
+  "Template Test": {
+    "prefix": "templatetest",
+    "body": [
+      "template test ${1:fixture} where body: < |- void > {",
+      "    ~<body>;",
+      "}"
+    ],
+    "description": "Define a Flurry test template"
   },
   "Formatter Skip Directive": {
     "prefix": "fmtskip",

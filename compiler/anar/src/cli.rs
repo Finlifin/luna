@@ -1,7 +1,6 @@
 //! The in-process `luna lsp` entrypoint. Stdout belongs to JSON-RPC in server mode.
 use crate::{ANAR_VERSION, LanguageServer, WorkspaceAnalyzer};
 use std::ffi::OsString;
-use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,11 +10,12 @@ pub fn help() -> String {
 Usage: luna lsp [options]
 HIR-stage Language Server for Flurry (luna {ANAR_VERSION})
 
-  --stdio             Communicate over standard input/output (default)
-  --sysroot <DIR>      Explicit Flurry library directory
-  --check <PATH>       One-shot syntax, early resolution and HIR diagnostics
-  -h, --help          Print help
-  -V, --version       Print version
+  --stdio                  Communicate over standard input/output (default)
+  --sysroot <DIR>          Explicit Flurry library directory
+  --check <PATH>           One-shot syntax, early resolution and HIR diagnostics
+  --ignore-resolve-errors  Suppress name-resolution diagnostics (E4xxx)
+  -h, --help               Print help
+  -V, --version            Print version
 
 --check and --stdio are separate modes. For full type checking, use luna check.
 Path arguments need not be UTF-8.\n"
@@ -28,10 +28,12 @@ enum Request {
     Version,
     Serve {
         sysroot: Option<PathBuf>,
+        ignore_resolve_errors: bool,
     },
     Check {
         sysroot: Option<PathBuf>,
         target: PathBuf,
+        ignore_resolve_errors: bool,
     },
 }
 
@@ -39,6 +41,7 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
     let mut sysroot = None;
     let mut target = None;
     let mut stdio = false;
+    let mut ignore_resolve_errors = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -47,6 +50,9 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
                     return Err("--stdio may only be specified once".into());
                 }
                 stdio = true;
+            }
+            Some("--ignore-resolve-errors") => {
+                ignore_resolve_errors = true;
             }
             Some(flag @ ("--sysroot" | "--check")) => {
                 let value = args
@@ -78,8 +84,15 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
     }
     match target {
         Some(_) if stdio => Err("--check cannot be combined with --stdio".into()),
-        Some(target) => Ok(Request::Check { sysroot, target }),
-        None => Ok(Request::Serve { sysroot }),
+        Some(target) => Ok(Request::Check {
+            sysroot,
+            target,
+            ignore_resolve_errors,
+        }),
+        None => Ok(Request::Serve {
+            sysroot,
+            ignore_resolve_errors,
+        }),
     }
 }
 
@@ -100,13 +113,19 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             println!("luna lsp {ANAR_VERSION}");
             ExitCode::SUCCESS
         }
-        Request::Check { sysroot, target } => check(sysroot, target),
-        Request::Serve { sysroot } => {
-            let stdin = io::stdin();
-            let stdout = io::stdout();
-            let mut reader = BufReader::new(stdin.lock());
-            let mut writer = BufWriter::new(stdout.lock());
-            match LanguageServer::new(sysroot).run(&mut reader, &mut writer) {
+        Request::Check {
+            sysroot,
+            target,
+            ignore_resolve_errors,
+        } => check(sysroot, target, ignore_resolve_errors),
+        Request::Serve {
+            sysroot,
+            ignore_resolve_errors,
+        } => {
+            match LanguageServer::new(sysroot)
+                .with_ignore_name_resolution_errors(ignore_resolve_errors)
+                .run_stdio()
+            {
                 Ok(0) => ExitCode::SUCCESS,
                 Ok(_) => ExitCode::FAILURE,
                 Err(error) => {
@@ -118,18 +137,20 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     }
 }
 
-fn check(sysroot: Option<PathBuf>, target: PathBuf) -> ExitCode {
+fn check(sysroot: Option<PathBuf>, target: PathBuf, ignore_resolve_errors: bool) -> ExitCode {
     if let Err(error) = target.metadata() {
         eprintln!("luna lsp: cannot read {}: {error}", target.display());
         return ExitCode::FAILURE;
     }
     let mut analyzer = WorkspaceAnalyzer::new(sysroot);
-    let snapshot = analyzer.ensure_snapshot(&target);
+    analyzer.set_ignore_name_resolution_errors(ignore_resolve_errors);
+    let snapshot = analyzer.ensure_snapshot(&target).clone();
     let mut errors = false;
     let mut files: Vec<_> = snapshot.diagnostics.keys().collect();
     files.sort();
     for file in files {
-        for diagnostic in &snapshot.diagnostics[file] {
+        let filtered = analyzer.filter_diagnostics(&snapshot.diagnostics[file]);
+        for diagnostic in &filtered {
             let is_error = diagnostic.severity == crate::analysis::lsp_severity::ERROR;
             errors |= is_error;
             eprintln!(
@@ -161,18 +182,26 @@ mod tests {
     #[test]
     fn modes_and_options_do_not_mix_protocol_output_with_batch_diagnostics() {
         let parse = |args: &[&str]| super::parse(args.iter().map(OsString::from).collect());
-        assert_eq!(parse(&[]).unwrap(), Request::Serve { sysroot: None });
         assert_eq!(
-            parse(&["--stdio", "--sysroot", "library"]).unwrap(),
+            parse(&[]).unwrap(),
             Request::Serve {
-                sysroot: Some("library".into())
+                sysroot: None,
+                ignore_resolve_errors: false,
+            }
+        );
+        assert_eq!(
+            parse(&["--stdio", "--sysroot", "library", "--ignore-resolve-errors"]).unwrap(),
+            Request::Serve {
+                sysroot: Some("library".into()),
+                ignore_resolve_errors: true,
             }
         );
         assert_eq!(
             parse(&["--check", "file.fl", "--sysroot=library"]).unwrap(),
             Request::Check {
                 sysroot: Some("library".into()),
-                target: "file.fl".into()
+                target: "file.fl".into(),
+                ignore_resolve_errors: false,
             }
         );
         for args in [
@@ -196,7 +225,8 @@ mod tests {
         assert_eq!(
             parse(vec!["--sysroot".into(), path.clone()]).unwrap(),
             Request::Serve {
-                sysroot: Some(path.into())
+                sysroot: Some(path.into()),
+                ignore_resolve_errors: false,
             }
         );
     }

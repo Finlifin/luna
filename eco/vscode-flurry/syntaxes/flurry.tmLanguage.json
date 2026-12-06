@@ -89,7 +89,7 @@
       "patterns": [
         {
           "name": "constant.character.escape.flurry",
-          "match": "\\\\(?:x\\{[0-9a-fA-F_]+\\}|[nrt\\\\\"'0$])"
+          "match": "\\\\(?:x\\{[0-9a-fA-F_]+\\}|u\\{[0-9a-fA-F_]+\\}|[nrt\\\\\"'0$])"
         },
         {
           "name": "meta.interpolation.flurry",
@@ -105,6 +105,14 @@
           "patterns": [
             { "include": "$self" }
           ]
+        },
+        {
+          "name": "meta.interpolation.variable.flurry",
+          "match": "(\\$)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.section.interpolation.begin.flurry" },
+            "2": { "name": "variable.other.interpolated.flurry" }
+          }
         }
       ]
     },
@@ -116,10 +124,10 @@
         },
         {
           "name": "string.quoted.single.char.flurry",
-          "match": "'(?:\\\\(?:x\\{[0-9a-fA-F_]+\\}|[nrt\\\\\"'0])|[^'\\\\\\n])'"
+          "match": "'(?:\\\\(?:x\\{[0-9a-fA-F_]+\\}|u\\{[0-9a-fA-F_]+\\}|[nrt\\\\\"'0])|[^'\\\\\\n])'"
         },
         {
-          "match": "(?<=[A-Za-z0-9_\\)\\]\\}])(')(bit_vec|tag_name|old|intrinsic|tuple_enumerate|builtin)\\b",
+          "match": "(?<=[A-Za-z0-9_\\)\\]\\}])(')(bitvec|bit_vec|tag_name|old|attribute|type|intrinsic|tuple_enumerate|tuple_indexed|cell|refcell|unfold|fold|multi_deref|builtin)\\b",
           "captures": {
             "1": { "name": "keyword.operator.view.flurry" },
             "2": { "name": "keyword.other.view.flurry" }
@@ -131,23 +139,23 @@
       "patterns": [
         {
           "name": "constant.numeric.hex.flurry",
-          "match": "\\b0x[0-9a-fA-F][0-9a-fA-F_]*\\b"
+          "match": "\\b0x[0-9a-fA-F][0-9a-fA-F_]*(?:[A-Za-z_][A-Za-z0-9_]*)?\\b"
         },
         {
           "name": "constant.numeric.octal.flurry",
-          "match": "\\b0o[0-7][0-7_]*\\b"
+          "match": "\\b0o[0-7][0-7_]*(?:[A-Za-z_][A-Za-z0-9_]*)?\\b"
         },
         {
           "name": "constant.numeric.binary.flurry",
-          "match": "\\b0b[01][01_]*\\b"
+          "match": "\\b0b[01][01_]*(?:[A-Za-z_][A-Za-z0-9_]*)?\\b"
         },
         {
           "name": "constant.numeric.float.flurry",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?\\b|\\b[0-9][0-9_]*[eE][+-]?[0-9_]+\\b"
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?(?:[A-Za-z_][A-Za-z0-9_]*)?\\b|\\b[0-9][0-9_]*[eE][+-]?[0-9_]+(?:[A-Za-z_][A-Za-z0-9_]*)?\\b"
         },
         {
           "name": "constant.numeric.integer.flurry",
-          "match": "\\b[0-9][0-9_]*\\b"
+          "match": "\\b[0-9][0-9_]*(?:[A-Za-z_][A-Za-z0-9_]*)?\\b"
         }
       ]
     },
@@ -172,6 +180,13 @@
           }
         },
         {
+          "match": "(@)(use)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.macro.flurry" },
+            "2": { "name": "keyword.declaration.flurry" }
+          }
+        },
+        {
           "match": "([@$])([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)",
           "captures": {
             "1": { "name": "punctuation.definition.macro.flurry" },
@@ -183,7 +198,15 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(fn|effect)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(impl|derive)(:)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.flurry" },
+            "2": { "name": "punctuation.separator.label.flurry" },
+            "3": { "name": "entity.name.label.flurry" }
+          }
+        },
+        {
+          "match": "\\b(fn|case|effect)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.declaration.function.flurry" },
             "2": { "name": "entity.name.function.flurry" }
@@ -209,7 +232,7 @@
       "patterns": [
         {
           "name": "keyword.control.flurry",
-          "match": "\\b(if|else|when|match|matches|for|while|in|do|return|break|continue|resume|defer|await|catch|handles)\\b"
+          "match": "\\b(if|else|when|match|matches|for|while|in|do|return|break|continue|resume|defer|await|catch|handles|error)\\b"
         },
         {
           "name": "storage.modifier.flurry",
@@ -217,7 +240,7 @@
         },
         {
           "name": "keyword.declaration.flurry",
-          "match": "\\b(fn|struct|enum|union|trait|impl|derive|extend|effect|mod|use|const|let|var|typealias|newtype|assoc|template|test|axiom|lemma|predicate|requires|ensures|decreases|invariant|asserts|assumes|opens|outcome|refines|lift|where|forall|exists|lambda|default|case|as|is)\\b"
+          "match": "\\b(fn|struct|enum|union|trait|impl|derive|extend|effect|mod|use|const|let|var|typealias|newtype|assoc|template|test|axiom|lemma|predicate|requires|ensures|decreases|invariant|asserts|assumes|opens|outcomes|refines|lift|where|forall|exists|lambda|case|as|is)\\b"
         },
         {
           "name": "keyword.operator.logical.flurry",
@@ -237,7 +260,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.flurry",
-          "match": "\\b(Type|Self|Fn|void|noreturn|any|bool|str|char|u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f16|f32|f64|f128|Int)\\b"
+          "match": "\\b(Type|Self|Fn|void|NoReturn|Any|Integer|Float|Symbol|bool|str|char|u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f16|bf16|f32|f64|BitVec|Array|Slice|Tuple|String|Vec|Box)\\b"
         },
         {
           "name": "entity.name.type.flurry",
@@ -277,7 +300,7 @@
         },
         {
           "name": "keyword.operator.other.flurry",
-          "match": "\\+\\+|\\.\\.|[+\\-*/%!?#|~&]"
+          "match": "\\+\\+|\\.\\.\\.|\\.\\.|[+\\-*/%!?#|~&]"
         }
       ]
     }

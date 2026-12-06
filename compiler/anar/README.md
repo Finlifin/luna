@@ -13,7 +13,7 @@ Because Flurry's full semantic pipeline involves dependent normal forms, staged 
 - **Hover Documentation (`textDocument/hover`)** — Reconstructs clean Flurry signatures from HIR and renders leading `--` / `{- ... -}` documentation comments.
 - **Context-Aware Completions (`textDocument/completion`)** —
   - Dot-completions (`recv.`, `Type.`, `std.io.`) for struct fields, inherent/trait `impl` methods, enum variants, module exports, and Flurry postfix operations (`.ref`, `.*`, `.as`, `.dyn`, `.use`, `.await`).
-  - Take-view completions (`'bit_vec`, `'tag_name`, `'old`, `'intrinsic`, `'tuple_enumerate`).
+  - Take-view completions (`'bitvec`, `'tag_name`, `'old`, `'attribute`, `'type`, `'intrinsic`, `'tuple_enumerate`, `'tuple_indexed`, `'cell`, `'refcell`, `'unfold`, `'fold`).
   - `--%` formatter directive completions (`--% .skip`, `--% .off`, `--% .on`, `--% .max_width = ...`).
   - Lexical locals, parameters, clauses, imports, preludes, and Flurry keywords.
 - **Signature Help (`textDocument/signatureHelp`)** — Active parameter highlighting across function and method calls.

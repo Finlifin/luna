@@ -153,6 +153,8 @@ pub struct WorkspaceAnalyzer {
     last_good_index: BTreeMap<PathBuf, SymbolIndex>,
     /// Emit compiler ariadne reports to stderr? Disabled during LSP stdio operation to keep logs quiet.
     pub quiet_diagnostics: bool,
+    /// Suppress name-resolution diagnostics (`E4000..=E4999`) while keeping syntax/HIR diagnostics.
+    pub ignore_name_resolution_errors: bool,
 }
 
 impl Default for WorkspaceAnalyzer {
@@ -170,7 +172,23 @@ impl WorkspaceAnalyzer {
             snapshots: BTreeMap::new(),
             last_good_index: BTreeMap::new(),
             quiet_diagnostics: true,
+            ignore_name_resolution_errors: false,
         }
+    }
+
+    pub fn set_ignore_name_resolution_errors(&mut self, ignore: bool) {
+        self.ignore_name_resolution_errors = ignore;
+    }
+
+    pub fn filter_diagnostics(&self, diags: &[LspDiagnostic]) -> Vec<LspDiagnostic> {
+        if !self.ignore_name_resolution_errors {
+            return diags.to_vec();
+        }
+        diags
+            .iter()
+            .filter(|d| !is_name_resolution_diagnostic(d))
+            .cloned()
+            .collect()
     }
 
     pub fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
@@ -178,11 +196,20 @@ impl WorkspaceAnalyzer {
     }
 
     pub fn set_sysroot_override(&mut self, sysroot: Option<PathBuf>) {
-        self.sysroot_override = sysroot.map(|p| normalize_path(&p));
-        self.snapshots.clear();
+        let normalized = sysroot.map(|p| normalize_path(&p));
+        if self.sysroot_override != normalized {
+            self.sysroot_override = normalized;
+            self.snapshots.clear();
+        }
     }
 
-    pub fn open_document(&mut self, uri: &str, version: i64, text: String) -> Option<PathBuf> {
+    /// Update in-memory open buffer without immediately triggering package re-analysis.
+    pub fn apply_open_document(
+        &mut self,
+        uri: &str,
+        version: i64,
+        text: String,
+    ) -> Option<PathBuf> {
         let raw_path = uri_to_path(uri)?;
         let path = normalize_path(&raw_path);
         let canonical_uri = path_to_uri(&path);
@@ -190,11 +217,17 @@ impl WorkspaceAnalyzer {
             path.clone(),
             DocumentState::new(canonical_uri, path.clone(), version, text),
         );
+        Some(path)
+    }
+
+    pub fn open_document(&mut self, uri: &str, version: i64, text: String) -> Option<PathBuf> {
+        let path = self.apply_open_document(uri, version, text)?;
         self.reanalyze_for_file(&path);
         Some(path)
     }
 
-    pub fn change_document(
+    /// Apply incremental content changes to in-memory buffer without immediately re-analyzing.
+    pub fn apply_change_document(
         &mut self,
         uri: &str,
         version: i64,
@@ -211,31 +244,81 @@ impl WorkspaceAnalyzer {
                 DocumentState::new(canonical_uri, path.clone(), version, first.to_owned()),
             );
         }
+        Some(path)
+    }
+
+    pub fn change_document(
+        &mut self,
+        uri: &str,
+        version: i64,
+        changes: &[JsonValue],
+    ) -> Option<PathBuf> {
+        let path = self.apply_change_document(uri, version, changes)?;
         self.reanalyze_for_file(&path);
         Some(path)
     }
 
-    pub fn save_document(&mut self, uri: &str, text: Option<String>) -> Option<PathBuf> {
+    /// Update buffer on save if new text was supplied. Returns `(path, needs_reanalysis)`.
+    pub fn apply_save_document(
+        &mut self,
+        uri: &str,
+        text: Option<String>,
+    ) -> Option<(PathBuf, bool)> {
         let raw_path = uri_to_path(uri)?;
         let path = normalize_path(&raw_path);
-        if let Some(new_text) = text
-            && let Some(doc) = self.open_docs.get_mut(&path)
-        {
-            doc.text = new_text;
-            doc.line_index = LineIndex::new(&doc.text);
+        let mut changed = false;
+        if let Some(new_text) = text {
+            if let Some(doc) = self.open_docs.get_mut(&path) {
+                if doc.text != new_text {
+                    doc.text = new_text;
+                    doc.line_index = LineIndex::new(&doc.text);
+                    changed = true;
+                }
+            } else {
+                changed = true;
+            }
         }
-        self.reanalyze_for_file(&path);
+        let needs_reanalysis = changed || !self.has_snapshot(&path);
+        Some((path, needs_reanalysis))
+    }
+
+    pub fn save_document(&mut self, uri: &str, text: Option<String>) -> Option<PathBuf> {
+        let (path, needs_reanalysis) = self.apply_save_document(uri, text)?;
+        if needs_reanalysis {
+            self.reanalyze_for_file(&path);
+        }
+        Some(path)
+    }
+
+    pub fn apply_close_document(&mut self, uri: &str) -> Option<PathBuf> {
+        let raw_path = uri_to_path(uri)?;
+        let path = normalize_path(&raw_path);
+        self.open_docs.remove(&path);
         Some(path)
     }
 
     pub fn close_document(&mut self, uri: &str) -> Option<PathBuf> {
-        let raw_path = uri_to_path(uri)?;
-        let path = normalize_path(&raw_path);
-        self.open_docs.remove(&path);
+        let path = self.apply_close_document(uri)?;
         if path.exists() {
             self.reanalyze_for_file(&path);
         }
         Some(path)
+    }
+
+    pub fn has_snapshot(&self, file: &Path) -> bool {
+        let norm = normalize_path(file);
+        let pkg_root = self.find_package_root(&norm);
+        self.snapshots.contains_key(&pkg_root)
+    }
+
+    pub fn invalidate_file_package(&mut self, file: &Path) {
+        let norm = normalize_path(file);
+        let pkg_root = self.find_package_root(&norm);
+        self.snapshots.remove(&pkg_root);
+    }
+
+    pub fn invalidate_snapshots_only(&mut self) {
+        self.snapshots.clear();
     }
 
     pub fn invalidate_all(&mut self) {
@@ -295,14 +378,25 @@ impl WorkspaceAnalyzer {
 
     pub fn diagnostics_for(&mut self, file: &Path) -> Vec<LspDiagnostic> {
         let norm = normalize_path(file);
+        let ignore = self.ignore_name_resolution_errors;
         let snap = self.ensure_snapshot(&norm);
-        snap.diagnostics.get(&norm).cloned().unwrap_or_default()
+        let raw = snap.diagnostics.get(&norm).cloned().unwrap_or_default();
+        if ignore {
+            raw.into_iter()
+                .filter(|d| !is_name_resolution_diagnostic(d))
+                .collect()
+        } else {
+            raw
+        }
     }
 
     /// Discover the package root directory containing `file`.
     /// Walks upwards looking for `package.fl` (preferred) or `lib.fl`/`main.fl`,
     /// stopping at workspace roots or `library/<pkg>`.
+    /// Loose `.fl` files without an enclosing `package.fl`/`lib.fl`/`main.fl` are treated
+    /// as standalone single-file packages (never scanning the entire workspace root).
     pub fn find_package_root(&self, file: &Path) -> PathBuf {
+        let is_fl_file = !file.is_dir() && file.extension().is_some_and(|e| e == "fl");
         let start_dir = if file.is_dir() {
             file.to_path_buf()
         } else {
@@ -331,12 +425,17 @@ impl WorkspaceAnalyzer {
                 return cur.to_path_buf();
             }
             if self.workspace_roots.iter().any(|r| r == cur) {
-                return cur.to_path_buf();
+                break;
             }
             let Some(parent) = cur.parent() else {
                 break;
             };
             cur = parent;
+        }
+
+        // Loose standalone `.fl` file (e.g. `tmp/test.fl`, repros, scripts): scope strictly to this file.
+        if is_fl_file {
+            return file.to_path_buf();
         }
         start_dir
     }
@@ -406,13 +505,24 @@ impl WorkspaceAnalyzer {
     /// Run lexing, parsing, multi-package early resolution, HIR lowering, and symbol indexing!
     fn analyze_package(&mut self, pkg_root: &Path, active_file: Option<&Path>) -> PackageSnapshot {
         let source_map = SourceMap::new(FilePathMapping::empty());
-        let diag_ctx = DiagnosticContext::new(&source_map);
+        let diag_ctx = if self.quiet_diagnostics {
+            DiagnosticContext::new_silent(&source_map)
+        } else {
+            DiagnosticContext::new(&source_map)
+        };
 
-        let sysroot_dir = self.discover_sysroot(pkg_root);
+        let is_standalone_file =
+            !pkg_root.is_dir() && pkg_root.extension().is_some_and(|e| e == "fl");
+        let sysroot_search_dir = if is_standalone_file {
+            pkg_root.parent().unwrap_or(Path::new("."))
+        } else {
+            pkg_root
+        };
+        let sysroot_dir = self.discover_sysroot(sysroot_search_dir);
 
         // Check whether `pkg_root` is itself one of the sysroot packages (`library/<name>`).
         let mut user_sysroot_role: Option<(&'static str, bool)> = None;
-        if let Some(ref sr) = sysroot_dir {
+        if !is_standalone_file && let Some(ref sr) = sysroot_dir {
             for &(name, is_prelude) in SYSROOT_PACKAGES {
                 if normalize_path(&sr.join(name)) == pkg_root {
                     user_sysroot_role = Some((name, is_prelude));
@@ -424,11 +534,17 @@ impl WorkspaceAnalyzer {
         let pkg_name = user_sysroot_role
             .map(|(n, _)| n.to_owned())
             .or_else(|| {
-                pkg_root
-                    .file_name()
-                    .map(|n| sanitize_ident(&n.to_string_lossy()))
+                let raw = if is_standalone_file {
+                    pkg_root.file_stem()
+                } else {
+                    pkg_root.file_name()
+                };
+                raw.map(|n| sanitize_ident(&n.to_string_lossy()))
             })
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && (!is_standalone_file || !SYSROOT_PACKAGES.iter().any(|(sr, _)| *sr == s))
+            })
             .unwrap_or_else(|| String::from("app"));
 
         // Collect exclusions (do not pull nested `library/` or nested subpackages with their own `lib.fl` into root!).
@@ -618,7 +734,7 @@ impl WorkspaceAnalyzer {
 
                 // For sysroot packages, use a throwaway DiagnosticContext if we only care about user diagnostics,
                 // or share `diag_ctx` for user package!
-                let sysroot_silent_diag = DiagnosticContext::new(&source_map);
+                let sysroot_silent_diag = DiagnosticContext::new_silent(&source_map);
                 let target_diag = if *is_user {
                     &diag_ctx
                 } else {
@@ -804,29 +920,40 @@ impl WorkspaceAnalyzer {
         BTreeSet<PathBuf>,
         BTreeMap<PathBuf, Vec<LspDiagnostic>>,
     ) {
-        let mut vfs = Vfs::new(pkg_name, pkg_root.to_path_buf());
-        let (mut rel_files, dirs) = discover_package_files(pkg_root, exclusions);
-        vfs.source_directories = dirs;
-
-        // Also include any open `.fl` buffer inside `pkg_root` that hasn't been saved to disk yet!
-        for open_path in self.open_docs.keys() {
-            if let Ok(rel) = open_path.strip_prefix(pkg_root)
+        let is_standalone_file =
+            !pkg_root.is_dir() && pkg_root.extension().is_some_and(|e| e == "fl");
+        let (vfs_root, mut rel_files, dirs) = if is_standalone_file {
+            let parent = pkg_root.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let file_name = pkg_root
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("main.fl"));
+            (parent, vec![file_name], Vec::new())
+        } else {
+            let (mut rel_files, dirs) = discover_package_files(pkg_root, exclusions);
+            // Also include any open `.fl` buffer inside `pkg_root` that hasn't been saved to disk yet!
+            for open_path in self.open_docs.keys() {
+                if let Ok(rel) = open_path.strip_prefix(pkg_root)
+                    && !rel.as_os_str().is_empty()
+                    && !exclusions.iter().any(|ex| open_path.starts_with(ex))
+                    && !rel_files.contains(&rel.to_path_buf())
+                {
+                    rel_files.push(rel.to_path_buf());
+                }
+            }
+            if let Some(act) = active_file
+                && let Ok(rel) = act.strip_prefix(pkg_root)
                 && !rel.as_os_str().is_empty()
-                && !exclusions.iter().any(|ex| open_path.starts_with(ex))
                 && !rel_files.contains(&rel.to_path_buf())
             {
                 rel_files.push(rel.to_path_buf());
             }
-        }
-        if let Some(act) = active_file
-            && let Ok(rel) = act.strip_prefix(pkg_root)
-            && !rel.as_os_str().is_empty()
-            && !rel_files.contains(&rel.to_path_buf())
-        {
-            rel_files.push(rel.to_path_buf());
-        }
-        rel_files.sort();
-        rel_files.dedup();
+            rel_files.sort();
+            rel_files.dedup();
+            (pkg_root.to_path_buf(), rel_files, dirs)
+        };
+        let mut vfs = Vfs::new(pkg_name, vfs_root.clone());
+        vfs.source_directories = dirs;
 
         // Avoid `"multiple source bodies for one module"` if a directory has BOTH `lib.fl` and `main.fl`!
         let has_lib = rel_files
@@ -835,7 +962,7 @@ impl WorkspaceAnalyzer {
         let has_main = rel_files
             .iter()
             .any(|p| p == Path::new("main.fl") || p == Path::new("src/main.fl"));
-        let active_rel = active_file.and_then(|a| a.strip_prefix(pkg_root).ok());
+        let active_rel = active_file.and_then(|a| a.strip_prefix(&vfs_root).ok());
         if has_lib && has_main {
             if active_rel == Some(Path::new("main.fl"))
                 || active_rel == Some(Path::new("src/main.fl"))
@@ -850,7 +977,7 @@ impl WorkspaceAnalyzer {
         let mut parse_diags: BTreeMap<PathBuf, Vec<LspDiagnostic>> = BTreeMap::new();
 
         for rel in rel_files {
-            let abs = normalize_path(&pkg_root.join(&rel));
+            let abs = normalize_path(&vfs_root.join(&rel));
             let content = if let Some(doc) = self.open_docs.get(&abs) {
                 doc.text.clone()
             } else if let Ok(disk) = fs::read_to_string(&abs) {
@@ -878,7 +1005,11 @@ impl WorkspaceAnalyzer {
             let (tokens, symbols, lex_errors) = lex(&content, sf.start_pos);
             let mut file_ok = lex_errors.is_empty();
 
-            let parse_diag_ctx = DiagnosticContext::new(source_map);
+            let parse_diag_ctx = if self.quiet_diagnostics {
+                DiagnosticContext::new_silent(source_map)
+            } else {
+                DiagnosticContext::new(source_map)
+            };
             for lerr in &lex_errors {
                 lerr.emit(&parse_diag_ctx, sf.start_pos);
             }
@@ -1195,7 +1326,7 @@ impl WorkspaceAnalyzer {
             }
         }
 
-        // Hovering built-in primitives or keywords (`Type`, `noreturn`, `void`, `any`, `Self`)!
+        // Hovering built-in primitives or keywords (`Type`, `NoReturn`, `void`, `Any`, `Self`, etc.)!
         let (word, (lo, hi)) = word_at(&text, offset)?;
         if let Some(defs) = snap.index.defs_by_name.get(&word)
             && let Some(&d) = defs.first()
@@ -1210,8 +1341,19 @@ impl WorkspaceAnalyzer {
         let builtin_doc = match word.as_str() {
             "Type" => Some(("Type", "Universe of runtime and comptime types in Flurry.")),
             "void" => Some(("void", "Unit / empty result type.")),
-            "noreturn" => Some(("noreturn", "Bottom type of diverging computations.")),
-            "any" => Some(("any", "Top existential / erased type.")),
+            "NoReturn" => Some(("NoReturn", "Bottom type of diverging computations.")),
+            "Any" => Some(("Any", "Top gradual / erased comptime type domain.")),
+            "Integer" => Some(("Integer", "Arbitrary-precision compile-time integer type.")),
+            "Float" => Some(("Float", "Compile-time floating-point type.")),
+            "Symbol" => Some((
+                "Symbol",
+                "Interned nominal symbol literal type (e.g. `.tag`).",
+            )),
+            "f16" => Some((
+                "f16",
+                "IEEE 754 binary16 half-precision floating-point type.",
+            )),
+            "bf16" => Some(("bf16", "Brain floating-point 16-bit type (`bfloat16`).")),
             "Self" => Some(("Self", "Enclosing nominal or trait implementing type.")),
             _ => None,
         };
@@ -1281,12 +1423,14 @@ impl WorkspaceAnalyzer {
             return items;
         }
 
-        // 3. Take-view completion after `'`: e.g. `expr'bit_vec`!
+        // 3. Take-view completion after `'`: e.g. `expr'bitvec`, `Type'attribute`!
         if let Some(view_partial) = quote_view_context(line_prefix) {
             return [
-                ("bit_vec", "Bit-vector view ('bit_vec)"),
+                ("bitvec", "Bit-vector view ('bitvec)"),
                 ("tag_name", "Enum tag name view ('tag_name)"),
                 ("old", "Pre-state value in ensures ('old)"),
+                ("attribute", "Attached attribute metadata view ('attribute)"),
+                ("type", "Static type reflection view ('type)"),
                 ("intrinsic", "Compiler intrinsic view ('intrinsic)"),
                 (
                     "tuple_enumerate",
@@ -1296,6 +1440,10 @@ impl WorkspaceAnalyzer {
                     "tuple_indexed",
                     "Indexed structural tuple enumeration ('tuple_indexed)",
                 ),
+                ("cell", "Storage cell memory view ('cell)"),
+                ("refcell", "Referenced storage cell memory view ('refcell)"),
+                ("unfold", "Unfold verification predicate view ('unfold)"),
+                ("fold", "Fold verification predicate view ('fold)"),
             ]
             .into_iter()
             .filter(|(label, _)| label.starts_with(view_partial))
@@ -1719,56 +1867,10 @@ impl WorkspaceAnalyzer {
     }
 
     pub fn folding_ranges(&self, file: &Path) -> Vec<JsonValue> {
-        let Some((text, line_idx)) = self.file_text(file) else {
+        let Some((text, _)) = self.file_text(file) else {
             return Vec::new();
         };
-        let (tokens, _, _) = lex(&text, BytePos(0));
-        let mut ranges = Vec::new();
-        let mut brace_stack: Vec<(TokenKind, u32)> = Vec::new();
-
-        for tok in &tokens {
-            if tok.to <= tok.from || tok.to > text.len() {
-                continue;
-            }
-            let start_line = line_idx.offset_to_position(&text, tok.from).line;
-            let end_line = line_idx
-                .offset_to_position(&text, tok.to.saturating_sub(1))
-                .line;
-            match tok.kind {
-                TokenKind::Comment if end_line > start_line => {
-                    ranges.push(JsonValue::object([
-                        ("startLine", JsonValue::from(start_line)),
-                        ("endLine", JsonValue::from(end_line)),
-                        ("kind", JsonValue::from("comment")),
-                    ]));
-                }
-                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
-                    brace_stack.push((tok.kind, start_line));
-                }
-                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
-                    let expected = match tok.kind {
-                        TokenKind::RBrace => TokenKind::LBrace,
-                        TokenKind::RParen => TokenKind::LParen,
-                        _ => TokenKind::LBracket,
-                    };
-                    if let Some(pos) = brace_stack.iter().rposition(|(k, _)| *k == expected) {
-                        let (_, open_line) = brace_stack.remove(pos);
-                        if end_line > open_line {
-                            ranges.push(JsonValue::object([
-                                ("startLine", JsonValue::from(open_line)),
-                                (
-                                    "endLine",
-                                    JsonValue::from(end_line.saturating_sub(1).max(open_line)),
-                                ),
-                                ("kind", JsonValue::from("region")),
-                            ]));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        ranges
+        folding_ranges_for_text(&text)
     }
 
     pub fn semantic_tokens(&mut self, file: &Path) -> Vec<u32> {
@@ -1782,20 +1884,10 @@ impl WorkspaceAnalyzer {
 
     pub fn format_document(&self, file: &Path) -> Result<Vec<JsonValue>, String> {
         let norm = normalize_path(file);
-        let Some((text, line_idx)) = self.file_text(&norm) else {
+        let Some((text, _)) = self.file_text(&norm) else {
             return Ok(Vec::new());
         };
-        let config = fmt::FormatConfig::discover(norm.parent().unwrap_or(Path::new(".")), None)
-            .unwrap_or_default();
-        let res = fmt::format_source(&text, &norm.to_string_lossy(), &config, false)
-            .map_err(|e| e.to_string())?;
-        if res.formatted == text {
-            return Ok(Vec::new());
-        }
-        Ok(vec![JsonValue::object([
-            ("range", line_idx.full_range(&text).to_json()),
-            ("newText", JsonValue::from(res.formatted)),
-        ])])
+        format_text(&norm, &text)
     }
 
     fn symbol_location_json(&self, sym: &SymbolInfo) -> Option<JsonValue> {
@@ -1809,6 +1901,95 @@ impl WorkspaceAnalyzer {
 }
 
 // ── Helper Functions ─────────────────────────────────────────────────────────
+
+/// Returns `true` when `diag` is a name-resolution diagnostic (`E4000..=E4999`).
+pub fn is_name_resolution_diagnostic(diag: &LspDiagnostic) -> bool {
+    let Some(code) = diag.code.as_deref() else {
+        return false;
+    };
+    let Some(num_str) = code.strip_prefix('E') else {
+        return false;
+    };
+    num_str
+        .parse::<u32>()
+        .is_ok_and(|n| (4000..=4999).contains(&n))
+}
+
+/// Format raw Flurry source text directly (panic-safe, independent of package HIR snapshots).
+pub fn format_text(file: &Path, text: &str) -> Result<Vec<JsonValue>, String> {
+    let norm = normalize_path(file);
+    let line_idx = LineIndex::new(text);
+    let config = fmt::FormatConfig::discover(norm.parent().unwrap_or(Path::new(".")), None)
+        .unwrap_or_default();
+    let display = norm.to_string_lossy().into_owned();
+    let formatted_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fmt::format_source(text, &display, &config, false)
+    }));
+    let res = match formatted_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err(String::from("internal panic during formatting")),
+    };
+    if res.formatted == text {
+        return Ok(Vec::new());
+    }
+    Ok(vec![JsonValue::object([
+        ("range", line_idx.full_range(text).to_json()),
+        ("newText", JsonValue::from(res.formatted)),
+    ])])
+}
+
+/// Compute LSP folding ranges directly from raw source text (independent of package HIR snapshots).
+pub fn folding_ranges_for_text(text: &str) -> Vec<JsonValue> {
+    let line_idx = LineIndex::new(text);
+    let (tokens, _, _) = lex(text, BytePos(0));
+    let mut ranges = Vec::new();
+    let mut brace_stack: Vec<(TokenKind, u32)> = Vec::new();
+
+    for tok in &tokens {
+        if tok.to <= tok.from || tok.to > text.len() {
+            continue;
+        }
+        let start_line = line_idx.offset_to_position(text, tok.from).line;
+        let end_line = line_idx
+            .offset_to_position(text, tok.to.saturating_sub(1))
+            .line;
+        match tok.kind {
+            TokenKind::Comment if end_line > start_line => {
+                ranges.push(JsonValue::object([
+                    ("startLine", JsonValue::from(start_line)),
+                    ("endLine", JsonValue::from(end_line)),
+                    ("kind", JsonValue::from("comment")),
+                ]));
+            }
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
+                brace_stack.push((tok.kind, start_line));
+            }
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                let expected = match tok.kind {
+                    TokenKind::RBrace => TokenKind::LBrace,
+                    TokenKind::RParen => TokenKind::LParen,
+                    _ => TokenKind::LBracket,
+                };
+                if let Some(pos) = brace_stack.iter().rposition(|(k, _)| *k == expected) {
+                    let (_, open_line) = brace_stack.remove(pos);
+                    if end_line > open_line {
+                        ranges.push(JsonValue::object([
+                            ("startLine", JsonValue::from(open_line)),
+                            (
+                                "endLine",
+                                JsonValue::from(end_line.saturating_sub(1).max(open_line)),
+                            ),
+                            ("kind", JsonValue::from("region")),
+                        ]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
 
 pub fn normalize_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
@@ -1882,6 +2063,10 @@ fn walk_pkg_dir(
         if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_str()) {
             continue;
         }
+        // Never crawl symlinked directories (e.g. external reference symlinks like `proposal_trace`).
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            continue;
+        }
         let norm = normalize_path(&path);
         if exclusions.iter().any(|ex| norm.starts_with(ex)) {
             continue;
@@ -1914,7 +2099,7 @@ fn walk_pkg_dir(
 
 fn build_empty_ast(source_map: &SourceMap, start_pos: BytePos) -> Ast {
     let (tokens, symbols, _) = lex("", start_pos);
-    let silent = DiagnosticContext::new(source_map);
+    let silent = DiagnosticContext::new_silent(source_map);
     let mut parser = Parser::new(source_map, tokens, symbols, start_pos);
     let _ = parser.parse(&silent);
     parser.finalize()
@@ -2221,7 +2406,7 @@ fn is_valid_flurry_ident(name: &str) -> bool {
 
 pub const FLURRY_KEYWORDS: &[&str] = &[
     "and",
-    "any",
+    "Any",
     "as",
     "asserts",
     "assoc",
@@ -2237,7 +2422,6 @@ pub const FLURRY_KEYWORDS: &[&str] = &[
     "const",
     "continue",
     "decreases",
-    "default",
     "defer",
     "define",
     "derive",
@@ -2274,13 +2458,13 @@ pub const FLURRY_KEYWORDS: &[&str] = &[
     "mod",
     "move",
     "newtype",
-    "noreturn",
+    "NoReturn",
     "not",
     "null",
     "opaque",
     "opens",
     "or",
-    "outcome",
+    "outcomes",
     "predicate",
     "private",
     "pub",

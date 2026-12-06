@@ -5,8 +5,11 @@ const { EventEmitter } = require("events");
 
 const HEADER_DELIMITER = Buffer.from("\r\n\r\n", "ascii");
 
+const ERR_CANCELLED = -32800;
+const ERR_TIMED_OUT = -32801;
+
 /**
- * Zero-dependency JSON-RPC 2.0 `Content-Length` stdio client for `anar`.
+ * Zero-dependency JSON-RPC 2.0 `Content-Length` stdio client for `luna lsp`.
  */
 class LspClient extends EventEmitter {
   /**
@@ -55,6 +58,14 @@ class LspClient extends EventEmitter {
     });
     this.proc = child;
 
+    if (child.stdin) {
+      child.stdin.on("error", (err) => {
+        if (!this.stopping) {
+          this.logger(`[luna lsp stdin error] ${err.message}`);
+        }
+      });
+    }
+
     child.stdout.on("data", (chunk) => {
       this._onStdoutData(chunk);
     });
@@ -62,12 +73,12 @@ class LspClient extends EventEmitter {
     child.stderr.on("data", (chunk) => {
       const text = chunk.toString("utf8").trimEnd();
       if (text) {
-        this.logger(`[anar stderr] ${text}`);
+        this.logger(`[luna lsp stderr] ${text}`);
       }
     });
 
     child.on("error", (err) => {
-      this.logger(`[anar process error] ${err.message}`);
+      this.logger(`[luna lsp process error] ${err.message}`);
       this._rejectAllPending(err);
       this.emit("error", err);
     });
@@ -76,7 +87,7 @@ class LspClient extends EventEmitter {
       const wasStopping = this.stopping;
       this.proc = null;
       this._rejectAllPending(
-        new Error(`anar exited (code=${code}, signal=${signal || "none"})`)
+        new Error(`luna lsp exited (code=${code}, signal=${signal || "none"})`)
       );
       this.emit("exit", { code, signal, intentional: wasStopping });
     });
@@ -85,11 +96,12 @@ class LspClient extends EventEmitter {
   /**
    * Perform the LSP `initialize` + `initialized` handshake.
    * @param {object} params
+   * @param {number} [timeoutMs]
    * @returns {Promise<object>}
    */
-  async initialize(params) {
+  async initialize(params, timeoutMs = 15000) {
     this.start();
-    const result = await this.sendRequest("initialize", params);
+    const result = await this.sendRequest("initialize", params, undefined, timeoutMs);
     this.serverCapabilities = (result && result.capabilities) || {};
     this.serverInfo = (result && result.serverInfo) || null;
     this.sendNotification("initialized", {});
@@ -97,15 +109,19 @@ class LspClient extends EventEmitter {
   }
 
   /**
-   * Send a JSON-RPC request, optionally bound to a VS Code CancellationToken.
+   * Send a JSON-RPC request, optionally bound to a VS Code CancellationToken and/or timeout.
+   * Cancellation and timeout settle the returned Promise immediately so callers (such as
+   * VS Code format-on-save) can never hang waiting on a slow or backlogged server.
+   *
    * @param {string} method
    * @param {any} params
    * @param {{ isCancellationRequested?: boolean, onCancellationRequested?: (cb: () => void) => { dispose?: () => void } }} [token]
+   * @param {number} [timeoutMs]
    * @returns {Promise<any>}
    */
-  sendRequest(method, params, token) {
+  sendRequest(method, params, token, timeoutMs) {
     if (!this.isRunning()) {
-      return Promise.reject(new Error("anar language server is not running"));
+      return Promise.reject(new Error("luna lsp language server is not running"));
     }
     if (token && token.isCancellationRequested) {
       return Promise.reject(createCancelledError());
@@ -120,33 +136,75 @@ class LspClient extends EventEmitter {
     };
 
     return new Promise((resolve, reject) => {
+      let settled = false;
       let cancelDisposable = null;
+      let timer = null;
+
+      const cleanup = () => {
+        if (cancelDisposable && typeof cancelDisposable.dispose === "function") {
+          try {
+            cancelDisposable.dispose();
+          } catch (_) {
+            // Ignore disposal failure
+          }
+          cancelDisposable = null;
+        }
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+
+      const finishResolve = (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const finishReject = (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
       if (token && typeof token.onCancellationRequested === "function") {
         cancelDisposable = token.onCancellationRequested(() => {
-          if (this.pending.has(id)) {
+          if (this.pending.delete(id)) {
             this.sendNotification("$/cancelRequest", { id });
           }
+          finishReject(createCancelledError());
         });
+      }
+
+      if (typeof timeoutMs === "number" && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (this.pending.delete(id)) {
+            this.sendNotification("$/cancelRequest", { id });
+          }
+          finishReject(createTimeoutError(method, timeoutMs));
+        }, timeoutMs);
+        if (typeof timer.unref === "function") {
+          timer.unref();
+        }
       }
 
       this.pending.set(id, {
         method,
-        resolve: (value) => {
-          if (cancelDisposable && typeof cancelDisposable.dispose === "function") {
-            cancelDisposable.dispose();
-          }
-          resolve(value);
-        },
-        reject: (err) => {
-          if (cancelDisposable && typeof cancelDisposable.dispose === "function") {
-            cancelDisposable.dispose();
-          }
-          reject(err);
-        },
+        resolve: finishResolve,
+        reject: finishReject,
       });
 
       this._traceOutgoing("request", method, id, params);
-      this._writeMessage(payload);
+      if (!this._writeMessage(payload)) {
+        this.pending.delete(id);
+        finishReject(new Error("failed to write LSP request to luna lsp stdin"));
+      }
     });
   }
 
@@ -169,7 +227,7 @@ class LspClient extends EventEmitter {
   }
 
   /**
-   * Gracefully shut down `anar` via `shutdown` + `exit`, falling back to SIGTERM after timeout.
+   * Gracefully shut down `luna lsp` via `shutdown` + `exit`, falling back to SIGTERM/SIGKILL.
    * @param {number} [timeoutMs]
    * @returns {Promise<void>}
    */
@@ -189,12 +247,7 @@ class LspClient extends EventEmitter {
     });
 
     try {
-      await Promise.race([
-        this.sendRequest("shutdown", null),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("shutdown timed out")), timeoutMs)
-        ),
-      ]);
+      await this.sendRequest("shutdown", null, undefined, timeoutMs);
       this.sendNotification("exit", null);
     } catch (_) {
       try {
@@ -207,7 +260,7 @@ class LspClient extends EventEmitter {
     await Promise.race([
       exitPromise,
       new Promise((resolve) => {
-        setTimeout(() => {
+        const t = setTimeout(() => {
           if (child.exitCode === null && !child.killed) {
             try {
               child.kill("SIGKILL");
@@ -217,18 +270,27 @@ class LspClient extends EventEmitter {
           }
           resolve();
         }, timeoutMs);
+        if (typeof t.unref === "function") {
+          t.unref();
+        }
       }),
     ]);
     this.proc = null;
   }
 
   _writeMessage(obj) {
-    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
-      return;
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed || !this.proc.stdin.writable) {
+      return false;
     }
-    const body = Buffer.from(JSON.stringify(obj), "utf8");
-    const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
-    this.proc.stdin.write(Buffer.concat([header, body]));
+    try {
+      const body = Buffer.from(JSON.stringify(obj), "utf8");
+      const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
+      this.proc.stdin.write(Buffer.concat([header, body]));
+      return true;
+    } catch (err) {
+      this.logger(`[luna lsp write error] ${err.message}`);
+      return false;
+    }
   }
 
   _onStdoutData(chunk) {
@@ -244,7 +306,7 @@ class LspClient extends EventEmitter {
       const headerStr = this.buffer.subarray(0, headerEnd).toString("ascii");
       const contentLength = parseContentLength(headerStr);
       if (contentLength === null || contentLength < 0) {
-        this.logger(`[anar protocol error] invalid LSP header: ${JSON.stringify(headerStr)}`);
+        this.logger(`[luna lsp protocol error] invalid LSP header: ${JSON.stringify(headerStr)}`);
         this.buffer = this.buffer.subarray(headerEnd + HEADER_DELIMITER.length);
         continue;
       }
@@ -265,7 +327,7 @@ class LspClient extends EventEmitter {
       try {
         msg = JSON.parse(rawBody);
       } catch (err) {
-        this.logger(`[anar protocol error] invalid JSON payload: ${err.message}`);
+        this.logger(`[luna lsp protocol error] invalid JSON payload: ${err.message}`);
         continue;
       }
       this._dispatchMessage(msg);
@@ -329,7 +391,7 @@ class LspClient extends EventEmitter {
     }
     const suffix = id !== null ? ` #${id}` : "";
     if (level === "verbose") {
-      this.logger(`-> [${kind}] ${method}${suffix} ${ safeJson(params) }`);
+      this.logger(`-> [${kind}] ${method}${suffix} ${safeJson(params)}`);
     } else {
       this.logger(`-> [${kind}] ${method}${suffix}`);
     }
@@ -342,7 +404,7 @@ class LspClient extends EventEmitter {
     }
     const suffix = id !== null ? ` #${id}` : "";
     if (level === "verbose") {
-      this.logger(`<- [${kind}] ${method}${suffix} ${ safeJson(payload) }`);
+      this.logger(`<- [${kind}] ${method}${suffix} ${safeJson(payload)}`);
     } else {
       this.logger(`<- [${kind}] ${method}${suffix}`);
     }
@@ -367,7 +429,13 @@ function parseContentLength(headerText) {
 
 function createCancelledError() {
   const err = new Error("Request cancelled");
-  err.code = -32800;
+  err.code = ERR_CANCELLED;
+  return err;
+}
+
+function createTimeoutError(method, timeoutMs) {
+  const err = new Error(`LSP request '${method}' timed out after ${timeoutMs}ms`);
+  err.code = ERR_TIMED_OUT;
   return err;
 }
 
@@ -382,4 +450,6 @@ function safeJson(val) {
 module.exports = {
   LspClient,
   parseContentLength,
+  ERR_CANCELLED,
+  ERR_TIMED_OUT,
 };

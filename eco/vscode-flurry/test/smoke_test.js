@@ -21,9 +21,22 @@ function verifyStaticAssets() {
   const pkg = readJson("package.json");
   assert.strictEqual(pkg.name, "vscode-flurry");
   assert.strictEqual(pkg.main, "./src/extension.js");
+  assert.strictEqual(pkg.license, "MPL-2.0");
   assert.ok(Array.isArray(pkg.contributes.languages));
   assert.strictEqual(pkg.contributes.languages[0].id, "flurry");
   assert.ok(pkg.contributes.languages[0].extensions.includes(".fl"));
+  assert.ok(
+    pkg.contributes.configuration.properties["flurry.diagnostics.ignoreNameResolutionErrors"],
+    "package.json must expose flurry.diagnostics.ignoreNameResolutionErrors"
+  );
+  assert.strictEqual(
+    pkg.contributes.configuration.properties["flurry.diagnostics.ignoreNameResolutionErrors"].default,
+    false
+  );
+  assert.ok(
+    pkg.contributes.configuration.properties["flurry.format.timeoutMs"],
+    "package.json must expose flurry.format.timeoutMs"
+  );
 
   const langCfg = readJson("language-configuration.json");
   assert.strictEqual(langCfg.comments.lineComment, "--");
@@ -37,10 +50,17 @@ function verifyStaticAssets() {
   const tm = readJson("syntaxes/flurry.tmLanguage.json");
   assert.strictEqual(tm.scopeName, "source.flurry");
   assert.ok(tm.repository && typeof tm.repository === "object");
+  const tmStr = JSON.stringify(tm);
+  assert.ok(tmStr.includes("bitvec"), "grammar must cover 'bitvec take view");
+  assert.ok(tmStr.includes("tuple_indexed"), "grammar must cover 'tuple_indexed take view");
+  assert.ok(tmStr.includes("attribute"), "grammar must cover 'attribute take view");
+  assert.ok(tmStr.includes("NoReturn"), "grammar must cover NoReturn type");
+  assert.ok(tmStr.includes("bf16"), "grammar must cover bf16 type");
+  assert.ok(tmStr.includes("outcomes"), "grammar must cover outcomes keyword");
 
   const snippets = readJson("snippets/flurry.code-snippets");
   const snippetKeys = Object.keys(snippets);
-  assert.ok(snippetKeys.length >= 10, "expected >= 10 Flurry snippets");
+  assert.ok(snippetKeys.length >= 15, "expected >= 15 Flurry snippets");
   for (const [key, entry] of Object.entries(snippets)) {
     const bodyText = Array.isArray(entry.body) ? entry.body.join("\n") : String(entry.body);
     assert.ok(
@@ -51,11 +71,22 @@ function verifyStaticAssets() {
       !/\b(?:Option|Result)\b/.test(bodyText),
       `snippet "${key}" must not reference non-existent Option/Result types`
     );
+    assert.ok(
+      !/^\s*match\s+\S+/m.test(bodyText),
+      `snippet "${key}" must use postfix Flurry 'expr match {', never prefix 'match expr {'`
+    );
+    const expandedBody = bodyText.replace(/\$\{\d+:([^}]*)\}/g, "$1");
+    assert.ok(
+      !/\};\s*$/m.test(expandedBody),
+      `snippet "${key}" must not emit stray trailing '};'`
+    );
   }
 }
 
-async function testChunkedMockJsonRpc() {
-  const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
+async function testChunkedMockJsonRpcAndCancellation() {
+  const { LspClient, ERR_CANCELLED, ERR_TIMED_OUT } = require(
+    path.join(EXT_ROOT, "src", "lsp_client.js")
+  );
 
   const mockServerScript = `
     let buf = Buffer.alloc(0);
@@ -80,11 +111,13 @@ async function testChunkedMockJsonRpc() {
         const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString("utf8"));
         buf = buf.subarray(idx + 4 + len);
         if (msg.method === "initialize") {
-          send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { hoverProvider: true }, serverInfo: { name: "mock-anar", version: "0.1.0" } } });
+          send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { hoverProvider: true }, serverInfo: { name: "mock-luna", version: "0.2.0" } } });
         } else if (msg.method === "initialized") {
-          send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: "file:///tmp/demo.fl", diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, severity: 1, message: "demo utf8 诊断 🚀" }] } });
+          send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: "file:///tmp/demo.fl", diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, severity: 1, code: "E4005", message: "demo utf8 诊断 🚀" }] } });
         } else if (msg.method === "textDocument/hover") {
           send({ jsonrpc: "2.0", id: msg.id, result: { contents: { kind: "markdown", value: "fn demo() -> i32" } } });
+        } else if (msg.method === "textDocument/formatting") {
+          // Deliberately hang (never reply) to test cancellation and timeout settlement!
         } else if (msg.method === "shutdown") {
           send({ jsonrpc: "2.0", id: msg.id, result: null });
         } else if (msg.method === "exit") {
@@ -104,8 +137,12 @@ async function testChunkedMockJsonRpc() {
     client.once("notification:textDocument/publishDiagnostics", resolve);
   });
 
-  const initRes = await client.initialize({ processId: process.pid, rootUri: null, capabilities: {} });
-  assert.strictEqual(initRes.serverInfo.name, "mock-anar");
+  const initRes = await client.initialize({
+    processId: process.pid,
+    rootUri: null,
+    capabilities: {},
+  });
+  assert.strictEqual(initRes.serverInfo.name, "mock-luna");
 
   const diag = await diagPromise;
   assert.strictEqual(diag.diagnostics.length, 1);
@@ -116,6 +153,28 @@ async function testChunkedMockJsonRpc() {
     position: { line: 0, character: 1 },
   });
   assert.strictEqual(hover.contents.value, "fn demo() -> i32");
+
+  // Regression test: VS Code CancellationToken must settle a hung formatting request IMMEDIATELY!
+  let cancelCb = null;
+  const fakeToken = {
+    isCancellationRequested: false,
+    onCancellationRequested(cb) {
+      cancelCb = cb;
+      return { dispose() {} };
+    },
+  };
+  const cancelReq = client.sendRequest("textDocument/formatting", {}, fakeToken, 5000);
+  setTimeout(() => {
+    fakeToken.isCancellationRequested = true;
+    cancelCb();
+  }, 15);
+  await assert.rejects(cancelReq, (err) => err && err.code === ERR_CANCELLED);
+
+  // Regression test: timeoutMs must settle a hung request cleanly!
+  await assert.rejects(
+    client.sendRequest("textDocument/formatting", {}, undefined, 40),
+    (err) => err && err.code === ERR_TIMED_OUT
+  );
 
   await client.stop();
 }
@@ -132,7 +191,12 @@ function testExtensionModuleLoadsWithStubVscode() {
         CompletionItemKind: { Text: 0 },
         SymbolKind: { File: 0, Variable: 12 },
         workspace: {
-          workspaceFolders: [{ uri: { fsPath: REPO_ROOT, toString: () => pathToFileURL(REPO_ROOT).toString() }, name: "luna" }],
+          workspaceFolders: [
+            {
+              uri: { fsPath: REPO_ROOT, toString: () => pathToFileURL(REPO_ROOT).toString() },
+              name: "luna",
+            },
+          ],
           getConfiguration: () => ({ get: (_k, def) => def }),
         },
       };
@@ -144,10 +208,34 @@ function testExtensionModuleLoadsWithStubVscode() {
     const ext = require(path.join(EXT_ROOT, "src", "extension.js"));
     assert.strictEqual(typeof ext.activate, "function");
     assert.strictEqual(typeof ext.deactivate, "function");
-    assert.deepStrictEqual(ext.serverArguments("/tmp/library path", ["--trace", "", null]),
-      ["lsp", "--stdio", "--sysroot", "/tmp/library path", "--trace"]);
+    assert.deepStrictEqual(
+      ext.serverArguments("/tmp/library path", ["--trace", "", null]),
+      ["lsp", "--stdio", "--sysroot", "/tmp/library path", "--trace"]
+    );
+    assert.deepStrictEqual(
+      ext.serverArguments("/tmp/library", [], true),
+      ["lsp", "--stdio", "--sysroot", "/tmp/library", "--ignore-resolve-errors"]
+    );
     const sysroot = ext.resolveSysroot(EXT_ROOT, "");
     assert.strictEqual(sysroot, path.join(REPO_ROOT, "library"));
+
+    // Client-side name-resolution error filter tests
+    assert.strictEqual(ext.isNameResolutionDiagnostic({ code: "E4005" }), true);
+    assert.strictEqual(ext.isNameResolutionDiagnostic({ code: "E4008" }), true);
+    assert.strictEqual(ext.isNameResolutionDiagnostic({ code: "E2001" }), false);
+    assert.strictEqual(ext.isNameResolutionDiagnostic({ code: "E5001" }), false);
+    assert.strictEqual(ext.isNameResolutionDiagnostic({ code: "W4001" }), false);
+    assert.strictEqual(ext.isNameResolutionDiagnostic({}), false);
+
+    const sampleDiags = [
+      { code: "E4005", message: "cannot find x" },
+      { code: "E2007", message: "syntax error" },
+      { code: "E4008", message: "unresolved import" },
+    ];
+    assert.strictEqual(ext.filterLspDiagnostics(sampleDiags, false).length, 3);
+    const filtered = ext.filterLspDiagnostics(sampleDiags, true);
+    assert.strictEqual(filtered.length, 1);
+    assert.strictEqual(filtered[0].code, "E2007");
   } finally {
     Module._load = origLoad;
   }
@@ -160,10 +248,12 @@ function findRealLunaBinary() {
     return explicit;
   }
   const candidates = [
-    path.join(REPO_ROOT, "target", "debug", "luna"),
+    path.join(REPO_ROOT, "target", "cargo", "release", "luna"),
     path.join(REPO_ROOT, "target", "release", "luna"),
-    "/tmp/luna-dev-002/target/debug/luna",
+    path.join(REPO_ROOT, "target", "cargo", "debug", "luna"),
+    path.join(REPO_ROOT, "target", "debug", "luna"),
     "/tmp/luna-dev-002/target/release/luna",
+    "/tmp/luna-dev-002/target/debug/luna",
   ].filter(Boolean);
 
   for (const candidate of candidates) {
@@ -180,12 +270,15 @@ function findRealLunaBinary() {
 async function testLiveLunaRoundtripIfAvailable() {
   const lunaBin = findRealLunaBinary();
   if (!lunaBin) {
-    console.log("[smoke_test] real `luna` binary not found in target cache; skipping live binary check");
+    console.log(
+      "[smoke_test] real `luna` binary not found in target cache; skipping live binary check"
+    );
     return;
   }
 
   console.log(`[smoke_test] testing live luna lsp: ${lunaBin}`);
   const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
+  const { serverArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vscode-flurry-smoke-"));
   const filePath = path.join(tmpDir, "main.fl");
   const unformatted = "--- Compute square.\npub fn   square(x: i32) -> i32 {\n    x * x\n}\n";
@@ -194,10 +287,26 @@ async function testLiveLunaRoundtripIfAvailable() {
 
   const client = new LspClient({
     command: lunaBin,
-    args: require(path.join(EXT_ROOT, "src", "extension.js")).serverArguments(path.join(REPO_ROOT, "library"), []),
+    args: serverArguments(path.join(REPO_ROOT, "library"), []),
     cwd: tmpDir,
     logger: (line) => console.error(line),
   });
+
+  const waitForDiag = (expectedUri) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`timed out waiting for diagnostics on ${expectedUri}`)),
+        10000
+      );
+      const handler = (params) => {
+        if (params && params.uri === expectedUri) {
+          clearTimeout(timer);
+          client.off("notification:textDocument/publishDiagnostics", handler);
+          resolve(params);
+        }
+      };
+      client.on("notification:textDocument/publishDiagnostics", handler);
+    });
 
   try {
     const init = await client.initialize({
@@ -205,12 +314,9 @@ async function testLiveLunaRoundtripIfAvailable() {
       rootUri: pathToFileURL(tmpDir).toString(),
       capabilities: {},
     });
-    assert.strictEqual(init.serverInfo.name, "anar");
+    assert.strictEqual(init.serverInfo.name, "luna");
 
-    const diagPromise = new Promise((resolve) => {
-      client.once("notification:textDocument/publishDiagnostics", resolve);
-    });
-
+    const diagPromise = waitForDiag(fileUri);
     client.sendNotification("textDocument/didOpen", {
       textDocument: {
         uri: fileUri,
@@ -228,14 +334,67 @@ async function testLiveLunaRoundtripIfAvailable() {
     });
     assert.ok(Array.isArray(symbols) && symbols.some((s) => s.name === "square"));
 
-    const edits = await client.sendRequest("textDocument/formatting", {
-      textDocument: { uri: fileUri },
-      options: { tabSize: 4, insertSpaces: true },
-    });
+    // Rapid burst of 20 didChanges followed immediately by textDocument/formatting must respond fast!
+    const tBurst = Date.now();
+    for (let v = 2; v <= 21; v++) {
+      client.sendNotification("textDocument/didChange", {
+        textDocument: { uri: fileUri, version: v },
+        contentChanges: [
+          {
+            text: `--- Compute square.\npub fn   square(x: i32) -> i32 {\n    x * x + ${v}\n}\n`,
+          },
+        ],
+      });
+    }
+    const edits = await client.sendRequest(
+      "textDocument/formatting",
+      {
+        textDocument: { uri: fileUri },
+        options: { tabSize: 4, insertSpaces: true },
+      },
+      undefined,
+      3000
+    );
+    const burstMs = Date.now() - tBurst;
     assert.ok(Array.isArray(edits) && edits.length === 1);
     assert.ok(edits[0].newText.includes("pub fn square(x: i32) -> i32"));
+    assert.ok(edits[0].newText.includes("x * x + 21"));
+    assert.ok(
+      burstMs < 1500,
+      `format-on-save after 20 rapid didChanges took ${burstMs}ms (expected non-blocking fast path < 1500ms)`
+    );
 
-    console.log(`[smoke_test] verified live LspClient <-> luna lsp (${lunaBin}) round-trip`);
+    // Live toggle of ignoreNameResolutionErrors: unresolved name should appear then vanish!
+    const unresolvedText = "pub fn broken_ref() -> i32 {\n    does_not_exist + 1\n}\n";
+    const diagUnresolvedPromise = waitForDiag(fileUri);
+    client.sendNotification("textDocument/didChange", {
+      textDocument: { uri: fileUri, version: 22 },
+      contentChanges: [{ text: unresolvedText }],
+    });
+    const diagUnresolved = await diagUnresolvedPromise;
+    assert.ok(
+      diagUnresolved.diagnostics.some((d) => d.code === "E4005"),
+      `expected E4005 before ignoring: ${JSON.stringify(diagUnresolved.diagnostics)}`
+    );
+
+    const diagIgnoredPromise = waitForDiag(fileUri);
+    client.sendNotification("workspace/didChangeConfiguration", {
+      settings: {
+        flurry: {
+          diagnostics: { ignoreNameResolutionErrors: true },
+        },
+      },
+    });
+    const diagIgnored = await diagIgnoredPromise;
+    assert.strictEqual(
+      diagIgnored.diagnostics.length,
+      0,
+      `expected E4005 suppressed after ignoreNameResolutionErrors=true: ${JSON.stringify(diagIgnored.diagnostics)}`
+    );
+
+    console.log(
+      `[smoke_test] verified live LspClient <-> luna lsp (${lunaBin}) round-trip (20x didChange + format in ${burstMs}ms)`
+    );
   } finally {
     await client.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -245,7 +404,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 async function main() {
   verifyStaticAssets();
   testExtensionModuleLoadsWithStubVscode();
-  await testChunkedMockJsonRpc();
+  await testChunkedMockJsonRpcAndCancellation();
   await testLiveLunaRoundtripIfAvailable();
   console.log("[smoke_test] all checks passed");
 }

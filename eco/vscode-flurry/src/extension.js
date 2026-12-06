@@ -1,9 +1,10 @@
 "use strict";
 
+const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const vscode = require("vscode");
-const { LspClient } = require("./lsp_client");
+const { LspClient, ERR_CANCELLED, ERR_TIMED_OUT } = require("./lsp_client");
 
 const LANGUAGE_ID = "flurry";
 const DOCUMENT_SELECTOR = [{ scheme: "file", language: LANGUAGE_ID }];
@@ -38,6 +39,9 @@ const DEFAULT_TOKEN_MODIFIERS = [
   "documentation",
 ];
 
+const MAX_AUTO_RESTARTS = 3;
+const AUTO_RESTART_WINDOW_MS = 60_000;
+
 /** @type {LspClient | null} */
 let activeClient = null;
 /** @type {vscode.Disposable[]} */
@@ -48,17 +52,27 @@ let outputChannel = null;
 let diagnosticCollection = null;
 /** @type {vscode.StatusBarItem | null} */
 let statusBarItem = null;
+/** @type {Map<string, any[]>} */
+let lastRawDiagnostics = new Map();
+/** @type {number[]} */
+let crashTimestamps = [];
+/** @type {string} */
+let activeServerLabel = "luna";
+/** @type {string} */
+let activeServerBinary = "";
+/** @type {string | null} */
+let activeServerSysroot = null;
 
 /**
  * @param {vscode.ExtensionContext} context
  */
 async function activate(context) {
-  outputChannel = vscode.window.createOutputChannel("Flurry Language Server (anar)");
+  outputChannel = vscode.window.createOutputChannel("Flurry Language Server (luna lsp)");
   diagnosticCollection = vscode.languages.createDiagnosticCollection(LANGUAGE_ID);
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
   statusBarItem.command = "flurry.showOutputChannel";
   statusBarItem.text = "$(sync~spin) Flurry: starting";
-  statusBarItem.tooltip = "Flurry Language Server (anar)";
+  statusBarItem.tooltip = "Flurry Language Server (luna lsp)";
   statusBarItem.show();
 
   context.subscriptions.push(outputChannel, diagnosticCollection, statusBarItem);
@@ -70,7 +84,15 @@ async function activate(context) {
       }
     }),
     vscode.commands.registerCommand("flurry.restartServer", async () => {
+      crashTimestamps = [];
       await restartLanguageServer(context, true);
+    }),
+    // Register the document formatter once at activation so formatting never hangs
+    // on LSP restarts and works even if `flurry.anar.enable` is false (via `luna fmt`).
+    vscode.languages.registerDocumentFormattingEditProvider(DOCUMENT_SELECTOR, {
+      async provideDocumentFormattingEdits(doc, options, token) {
+        return provideFlurryFormattingEdits(context.extensionPath, doc, options, token);
+      },
     })
   );
 
@@ -119,6 +141,7 @@ async function activate(context) {
       if (!isFlurryDocument(doc)) {
         return;
       }
+      lastRawDiagnostics.delete(doc.uri.toString());
       if (diagnosticCollection) {
         diagnosticCollection.delete(doc.uri);
       }
@@ -148,27 +171,46 @@ async function activate(context) {
         event.affectsConfiguration("flurry.anar.path") ||
         event.affectsConfiguration("flurry.anar.extraArgs")
       ) {
+        crashTimestamps = [];
         await restartLanguageServer(context, false);
         return;
       }
+      if (event.affectsConfiguration("flurry.diagnostics.ignoreNameResolutionErrors")) {
+        reapplyDiagnosticFilters();
+        refreshRunningStatusBar();
+      }
       if (activeClient && activeClient.isRunning()) {
         activeClient.sendNotification("workspace/didChangeConfiguration", {
-          settings: { flurry: readFlurrySettings() },
+          settings: { flurry: readFlurrySettings(activeServerSysroot) },
         });
       }
     })
   );
 
-  // Watch external `.fl` and manifest changes on disk.
+  // Watch external `.fl` and manifest changes on disk (skipping redundant `change` events for open `.fl` buffers).
   const watcher = vscode.workspace.createFileSystemWatcher(
-    "**/{*.fl,flurry.toml,flurryfmt.fl}"
+    "**/{*.fl,package.fl,flurry.toml,flurryfmt.fl}"
   );
   const notifyWatched = (uri, type) => {
-    if (activeClient && activeClient.isRunning()) {
-      activeClient.sendNotification("workspace/didChangeWatchedFiles", {
-        changes: [{ uri: uri.toString(), type }],
-      });
+    if (!activeClient || !activeClient.isRunning()) {
+      return;
     }
+    const base = path.basename(uri.fsPath || "");
+    if (base === "flurryfmt.fl") {
+      return;
+    }
+    if (type === 2 && base.endsWith(".fl") && base !== "package.fl") {
+      const uriStr = uri.toString();
+      const isOpen = (vscode.workspace.textDocuments || []).some(
+        (doc) => doc.uri.toString() === uriStr
+      );
+      if (isOpen) {
+        return;
+      }
+    }
+    activeClient.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: uri.toString(), type }],
+    });
   };
   watcher.onDidCreate((uri) => notifyWatched(uri, 1));
   watcher.onDidChange((uri) => notifyWatched(uri, 2));
@@ -180,6 +222,7 @@ async function activate(context) {
 
 async function deactivate() {
   disposeFeatureProviders();
+  lastRawDiagnostics.clear();
   if (activeClient) {
     const client = activeClient;
     activeClient = null;
@@ -193,6 +236,7 @@ async function deactivate() {
  */
 async function restartLanguageServer(context, notifyUser) {
   disposeFeatureProviders();
+  lastRawDiagnostics.clear();
   if (diagnosticCollection) {
     diagnosticCollection.clear();
   }
@@ -211,14 +255,14 @@ async function restartLanguageServer(context, notifyUser) {
 async function startLanguageServer(context, notifyUser) {
   const cfg = vscode.workspace.getConfiguration("flurry");
   if (!cfg.get("anar.enable", true)) {
-    updateStatusBar("$(circle-slash) Flurry: disabled", "anar language server is disabled");
+    updateStatusBar("$(circle-slash) Flurry: LSP disabled", "luna lsp language server is disabled");
     return;
   }
 
   const binaryPath = resolveLunaBinary(context.extensionPath, cfg.get("anar.path", ""));
   if (!binaryPath) {
     const msg =
-      "Could not find the `luna` executable. Build luna with `python3 -B development/cargo.py build -p luna` or set `flurry.anar.path` to luna in Settings.";
+      "Could not find the `luna` executable. Build luna with `cargo build --release -p luna` (or `python3 -B development/cargo.py build --release -p luna`) or set `flurry.anar.path` in Settings.";
     logLine(`[warn] ${msg}`);
     updateStatusBar("$(warning) Flurry: luna not found", msg);
     if (notifyUser) {
@@ -229,7 +273,8 @@ async function startLanguageServer(context, notifyUser) {
 
   const sysrootPath = resolveSysroot(context.extensionPath, cfg.get("anar.sysroot", ""));
   const extraArgs = cfg.get("anar.extraArgs", []);
-  const args = serverArguments(sysrootPath, extraArgs);
+  const ignoreResolve = cfg.get("diagnostics.ignoreNameResolutionErrors", false);
+  const args = serverArguments(sysrootPath, extraArgs, ignoreResolve);
 
   const workspaceFolders = vscode.workspace.workspaceFolders || [];
   const cwd =
@@ -253,9 +298,27 @@ async function startLanguageServer(context, notifyUser) {
 
   client.on("exit", ({ code, signal, intentional }) => {
     if (!intentional && activeClient === client) {
-      const detail = `anar exited unexpectedly (code=${code}, signal=${signal || "none"})`;
+      const detail = `luna lsp exited unexpectedly (code=${code}, signal=${signal || "none"})`;
       logLine(`[error] ${detail}`);
-      updateStatusBar("$(error) Flurry: stopped", detail);
+      activeClient = null;
+      disposeFeatureProviders();
+
+      const now = Date.now();
+      crashTimestamps = crashTimestamps.filter((ts) => now - ts < AUTO_RESTART_WINDOW_MS);
+      if (crashTimestamps.length < MAX_AUTO_RESTARTS) {
+        crashTimestamps.push(now);
+        const attempt = crashTimestamps.length;
+        const delayMs = attempt * 500;
+        logLine(`[info] Scheduling automatic luna lsp restart (${attempt}/${MAX_AUTO_RESTARTS}) in ${delayMs}ms`);
+        updateStatusBar("$(sync~spin) Flurry: restarting", detail);
+        setTimeout(() => {
+          if (!activeClient) {
+            startLanguageServer(context, false);
+          }
+        }, delayMs);
+      } else {
+        updateStatusBar("$(error) Flurry: stopped", `${detail}\nClick to view logs or run Restart Language Server.`);
+      }
     }
   });
 
@@ -297,25 +360,223 @@ async function startLanguageServer(context, notifyUser) {
       }
     }
 
+    const serverName =
+      (initResult && initResult.serverInfo && initResult.serverInfo.name) || "luna";
     const version =
       initResult && initResult.serverInfo && initResult.serverInfo.version
         ? ` v${initResult.serverInfo.version}`
         : "";
-    updateStatusBar(
-      `$(check) Flurry: anar${version}`,
-      `anar${version} (${binaryPath})${sysrootPath ? `\nsysroot: ${sysrootPath}` : ""}`
-    );
+    activeServerLabel = `${serverName}${version}`;
+    activeServerBinary = binaryPath;
+    activeServerSysroot = sysrootPath;
+    refreshRunningStatusBar();
+
     if (notifyUser) {
-      vscode.window.showInformationMessage(`Flurry language server restarted (anar${version}).`);
+      vscode.window.showInformationMessage(`Flurry language server restarted (${activeServerLabel}).`);
     }
   } catch (err) {
-    logLine(`[error] Failed to initialize anar: ${err.message}`);
+    logLine(`[error] Failed to initialize luna lsp: ${err.message}`);
     updateStatusBar("$(error) Flurry: init failed", err.message);
     if (activeClient === client) {
       activeClient = null;
     }
     await client.stop();
   }
+}
+
+function refreshRunningStatusBar() {
+  if (!activeClient || !activeClient.isRunning()) {
+    return;
+  }
+  const ignoreResolve = vscode.workspace
+    .getConfiguration("flurry")
+    .get("diagnostics.ignoreNameResolutionErrors", false);
+  const suffix = ignoreResolve ? " (E4xxx ignored)" : "";
+  const tooltipLines = [
+    `${activeServerLabel} (${activeServerBinary})`,
+    activeServerSysroot ? `sysroot: ${activeServerSysroot}` : null,
+    ignoreResolve ? "Name-resolution diagnostics (E4xxx): ignored" : null,
+  ].filter(Boolean);
+  updateStatusBar(`$(check) Flurry: ${activeServerLabel}${suffix}`, tooltipLines.join("\n"));
+}
+
+/**
+ * Format a Flurry document via live `luna lsp` (fast-path, non-blocking) with timeout & cancellation
+ * safety, falling back to `luna fmt --emit stdout` when the language server is disabled/unavailable.
+ *
+ * @param {string} extensionPath
+ * @param {vscode.TextDocument} doc
+ * @param {vscode.FormattingOptions} options
+ * @param {vscode.CancellationToken} token
+ * @returns {Promise<vscode.TextEdit[]>}
+ */
+async function provideFlurryFormattingEdits(extensionPath, doc, options, token) {
+  const cfg = vscode.workspace.getConfiguration("flurry");
+  if (!cfg.get("format.enable", true)) {
+    return [];
+  }
+  if (token && token.isCancellationRequested) {
+    return [];
+  }
+  const rawTimeout = cfg.get("format.timeoutMs", 5000);
+  const timeoutMs =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+      ? Math.max(500, Math.min(30000, rawTimeout))
+      : 5000;
+
+  if (activeClient && activeClient.isRunning()) {
+    try {
+      const res = await activeClient.sendRequest(
+        "textDocument/formatting",
+        {
+          textDocument: { uri: doc.uri.toString() },
+          options: {
+            tabSize: options ? options.tabSize : 4,
+            insertSpaces: options ? options.insertSpaces : true,
+          },
+        },
+        token,
+        timeoutMs
+      );
+      if (!Array.isArray(res)) {
+        return [];
+      }
+      return res.map((edit) => vscode.TextEdit.replace(fromLspRange(edit.range), edit.newText));
+    } catch (err) {
+      if (isIgnorableRequestError(err)) {
+        logLine(`[format] skipped: ${err.message}`);
+        return [];
+      }
+      logLine(`[format] LSP formatting error, falling back to luna fmt: ${err.message}`);
+    }
+  }
+
+  // Fallback: direct `luna fmt --emit stdout --stdin-filepath <file>` (e.g. when LSP is disabled).
+  const binaryPath = resolveLunaBinary(extensionPath, cfg.get("anar.path", ""));
+  if (!binaryPath) {
+    return [];
+  }
+  return formatViaCli(binaryPath, doc, token, timeoutMs);
+}
+
+/**
+ * Invoke `luna fmt --emit stdout --stdin-filepath <path> -` asynchronously with cancellation & timeout.
+ * @param {string} binaryPath
+ * @param {vscode.TextDocument} doc
+ * @param {vscode.CancellationToken} token
+ * @param {number} timeoutMs
+ * @returns {Promise<vscode.TextEdit[]>}
+ */
+function formatViaCli(binaryPath, doc, token, timeoutMs) {
+  return new Promise((resolve) => {
+    if (token && token.isCancellationRequested) {
+      resolve([]);
+      return;
+    }
+    const sourceText = doc.getText();
+    const filePath = doc.uri.fsPath;
+    const cwd = path.dirname(filePath);
+    const child = spawn(
+      binaryPath,
+      ["fmt", "--emit", "stdout", "--stdin-filepath", filePath, "-"],
+      { cwd, stdio: ["pipe", "pipe", "pipe"] }
+    );
+
+    const outChunks = [];
+    let settled = false;
+    let cancelDisposable = null;
+    let timer = null;
+
+    const finish = (edits) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (cancelDisposable) {
+        try {
+          cancelDisposable.dispose();
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      resolve(edits);
+    };
+
+    if (token && typeof token.onCancellationRequested === "function") {
+      cancelDisposable = token.onCancellationRequested(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch (_) {
+          // ignore
+        }
+        finish([]);
+      });
+    }
+
+    timer = setTimeout(() => {
+      logLine(`[format] luna fmt timed out after ${timeoutMs}ms for ${filePath}`);
+      try {
+        child.kill("SIGKILL");
+      } catch (_) {
+        // ignore
+      }
+      finish([]);
+    }, timeoutMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+
+    child.stdout.on("data", (chunk) => outChunks.push(chunk));
+    child.on("error", (err) => {
+      logLine(`[format] failed to launch luna fmt: ${err.message}`);
+      finish([]);
+    });
+    child.on("close", (code) => {
+      if (code !== 0) {
+        // Non-zero exit (e.g. syntax error in unsaved buffer): keep buffer untouched cleanly.
+        finish([]);
+        return;
+      }
+      const formatted = Buffer.concat(outChunks).toString("utf8");
+      if (formatted === sourceText) {
+        finish([]);
+        return;
+      }
+      const lastLine = Math.max(0, doc.lineCount - 1);
+      const lastChar = doc.lineAt(lastLine).text.length;
+      const fullRange = new vscode.Range(
+        new vscode.Position(0, 0),
+        new vscode.Position(lastLine, lastChar)
+      );
+      finish([vscode.TextEdit.replace(fullRange, formatted)]);
+    });
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(sourceText, "utf8");
+    }
+  });
+}
+
+async function safeLspRequest(method, params, token, fallback, timeoutMs) {
+  if (!activeClient || !activeClient.isRunning()) {
+    return fallback;
+  }
+  try {
+    return await activeClient.sendRequest(method, params, token, timeoutMs);
+  } catch (err) {
+    if (!isIgnorableRequestError(err)) {
+      logLine(`[lsp] ${method} failed: ${err.message}`);
+    }
+    return fallback;
+  }
+}
+
+function isIgnorableRequestError(err) {
+  return Boolean(err && (err.code === ERR_CANCELLED || err.code === ERR_TIMED_OUT));
 }
 
 function registerFeatureProviders(initResult) {
@@ -335,13 +596,11 @@ function registerFeatureProviders(initResult) {
   serverFeatureDisposables.push(
     vscode.languages.registerDefinitionProvider(DOCUMENT_SELECTOR, {
       async provideDefinition(doc, pos, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return null;
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/definition",
           toTextDocumentPosition(doc, pos),
-          token
+          token,
+          null
         );
         return fromLspLocations(res);
       },
@@ -349,13 +608,11 @@ function registerFeatureProviders(initResult) {
 
     vscode.languages.registerDeclarationProvider(DOCUMENT_SELECTOR, {
       async provideDeclaration(doc, pos, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return null;
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/declaration",
           toTextDocumentPosition(doc, pos),
-          token
+          token,
+          null
         );
         return fromLspLocations(res);
       },
@@ -363,16 +620,14 @@ function registerFeatureProviders(initResult) {
 
     vscode.languages.registerReferenceProvider(DOCUMENT_SELECTOR, {
       async provideReferences(doc, pos, context, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return [];
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/references",
           {
             ...toTextDocumentPosition(doc, pos),
             context: { includeDeclaration: Boolean(context && context.includeDeclaration) },
           },
-          token
+          token,
+          []
         );
         return fromLspLocations(res) || [];
       },
@@ -380,13 +635,11 @@ function registerFeatureProviders(initResult) {
 
     vscode.languages.registerDocumentHighlightProvider(DOCUMENT_SELECTOR, {
       async provideDocumentHighlights(doc, pos, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return [];
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/documentHighlight",
           toTextDocumentPosition(doc, pos),
-          token
+          token,
+          []
         );
         if (!Array.isArray(res)) {
           return [];
@@ -405,13 +658,11 @@ function registerFeatureProviders(initResult) {
 
     vscode.languages.registerHoverProvider(DOCUMENT_SELECTOR, {
       async provideHover(doc, pos, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return null;
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/hover",
           toTextDocumentPosition(doc, pos),
-          token
+          token,
+          null
         );
         if (!res || !res.contents) {
           return null;
@@ -428,13 +679,11 @@ function registerFeatureProviders(initResult) {
       DOCUMENT_SELECTOR,
       {
         async provideCompletionItems(doc, pos, token) {
-          if (!activeClient || !activeClient.isRunning()) {
-            return [];
-          }
-          const res = await activeClient.sendRequest(
+          const res = await safeLspRequest(
             "textDocument/completion",
             toTextDocumentPosition(doc, pos),
-            token
+            token,
+            []
           );
           const items = Array.isArray(res) ? res : res && Array.isArray(res.items) ? res.items : [];
           return items.map(fromLspCompletionItem);
@@ -449,13 +698,11 @@ function registerFeatureProviders(initResult) {
       DOCUMENT_SELECTOR,
       {
         async provideSignatureHelp(doc, pos, token) {
-          if (!activeClient || !activeClient.isRunning()) {
-            return null;
-          }
-          const res = await activeClient.sendRequest(
+          const res = await safeLspRequest(
             "textDocument/signatureHelp",
             toTextDocumentPosition(doc, pos),
-            token
+            token,
+            null
           );
           if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) {
             return null;
@@ -468,7 +715,9 @@ function registerFeatureProviders(initResult) {
           help.signatures = res.signatures.map((sig) => {
             const info = new vscode.SignatureInformation(
               sig.label,
-              sig.documentation ? new vscode.MarkdownString(sig.documentation.value || sig.documentation) : undefined
+              sig.documentation
+                ? new vscode.MarkdownString(sig.documentation.value || sig.documentation)
+                : undefined
             );
             if (Array.isArray(sig.parameters)) {
               info.parameters = sig.parameters.map(
@@ -486,13 +735,11 @@ function registerFeatureProviders(initResult) {
 
     vscode.languages.registerDocumentSymbolProvider(DOCUMENT_SELECTOR, {
       async provideDocumentSymbols(doc, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return [];
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/documentSymbol",
           { textDocument: { uri: doc.uri.toString() } },
-          token
+          token,
+          []
         );
         if (!Array.isArray(res)) {
           return [];
@@ -503,14 +750,7 @@ function registerFeatureProviders(initResult) {
 
     vscode.languages.registerWorkspaceSymbolProvider({
       async provideWorkspaceSymbols(query, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return [];
-        }
-        const res = await activeClient.sendRequest(
-          "workspace/symbol",
-          { query: query || "" },
-          token
-        );
+        const res = await safeLspRequest("workspace/symbol", { query: query || "" }, token, []);
         if (!Array.isArray(res)) {
           return [];
         }
@@ -532,7 +772,7 @@ function registerFeatureProviders(initResult) {
     vscode.languages.registerRenameProvider(DOCUMENT_SELECTOR, {
       async prepareRename(doc, pos, token) {
         if (!activeClient || !activeClient.isRunning()) {
-          throw new Error("anar language server is not running");
+          throw new Error("luna lsp language server is not running");
         }
         const res = await activeClient.sendRequest(
           "textDocument/prepareRename",
@@ -551,16 +791,14 @@ function registerFeatureProviders(initResult) {
         return fromLspRange(res);
       },
       async provideRenameEdits(doc, pos, newName, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return null;
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/rename",
           {
             ...toTextDocumentPosition(doc, pos),
             newName,
           },
-          token
+          token,
+          null
         );
         if (!res || !res.changes) {
           return null;
@@ -578,41 +816,13 @@ function registerFeatureProviders(initResult) {
       },
     }),
 
-    vscode.languages.registerDocumentFormattingEditProvider(DOCUMENT_SELECTOR, {
-      async provideDocumentFormattingEdits(doc, options, token) {
-        const fmtEnabled = vscode.workspace
-          .getConfiguration("flurry")
-          .get("format.enable", true);
-        if (!fmtEnabled || !activeClient || !activeClient.isRunning()) {
-          return [];
-        }
-        const res = await activeClient.sendRequest(
-          "textDocument/formatting",
-          {
-            textDocument: { uri: doc.uri.toString() },
-            options: {
-              tabSize: options ? options.tabSize : 4,
-              insertSpaces: options ? options.insertSpaces : true,
-            },
-          },
-          token
-        );
-        if (!Array.isArray(res)) {
-          return [];
-        }
-        return res.map((edit) => vscode.TextEdit.replace(fromLspRange(edit.range), edit.newText));
-      },
-    }),
-
     vscode.languages.registerFoldingRangeProvider(DOCUMENT_SELECTOR, {
       async provideFoldingRanges(doc, _context, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          return [];
-        }
-        const res = await activeClient.sendRequest(
+        const res = await safeLspRequest(
           "textDocument/foldingRange",
           { textDocument: { uri: doc.uri.toString() } },
-          token
+          token,
+          []
         );
         if (!Array.isArray(res)) {
           return [];
@@ -633,13 +843,11 @@ function registerFeatureProviders(initResult) {
       DOCUMENT_SELECTOR,
       {
         async provideDocumentSemanticTokens(doc, token) {
-          if (!activeClient || !activeClient.isRunning()) {
-            return null;
-          }
-          const res = await activeClient.sendRequest(
+          const res = await safeLspRequest(
             "textDocument/semanticTokens/full",
             { textDocument: { uri: doc.uri.toString() } },
-            token
+            token,
+            null
           );
           if (!res || !Array.isArray(res.data)) {
             return null;
@@ -663,13 +871,50 @@ function disposeFeatureProviders() {
   serverFeatureDisposables = [];
 }
 
-function handlePublishDiagnostics(params) {
-  if (!diagnosticCollection || !params || typeof params.uri !== "string") {
+/**
+ * Returns true if an LSP diagnostic represents a name-resolution error (`E4000..=E4999`).
+ * @param {{ code?: string | number }} diag
+ * @returns {boolean}
+ */
+function isNameResolutionDiagnostic(diag) {
+  if (!diag || diag.code === undefined || diag.code === null) {
+    return false;
+  }
+  const codeStr = String(diag.code);
+  const match = /^E(\d{4})$/.exec(codeStr);
+  if (!match) {
+    return false;
+  }
+  const num = Number.parseInt(match[1], 10);
+  return num >= 4000 && num <= 4999;
+}
+
+/**
+ * Filter raw LSP diagnostics according to `ignoreNameResolutionErrors`.
+ * @param {any[]} rawList
+ * @param {boolean} ignoreNameResolutionErrors
+ * @returns {any[]}
+ */
+function filterLspDiagnostics(rawList, ignoreNameResolutionErrors) {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  if (!ignoreNameResolutionErrors) {
+    return rawList;
+  }
+  return rawList.filter((d) => !isNameResolutionDiagnostic(d));
+}
+
+function applyDiagnosticsForUri(uriStr, rawList) {
+  if (!diagnosticCollection) {
     return;
   }
-  const uri = vscode.Uri.parse(params.uri);
-  const rawList = Array.isArray(params.diagnostics) ? params.diagnostics : [];
-  const converted = rawList.map((d) => {
+  const ignoreResolve = vscode.workspace
+    .getConfiguration("flurry")
+    .get("diagnostics.ignoreNameResolutionErrors", false);
+  const filtered = filterLspDiagnostics(rawList, ignoreResolve);
+  const uri = vscode.Uri.parse(uriStr);
+  const converted = filtered.map((d) => {
     const severity =
       d.severity === 1
         ? vscode.DiagnosticSeverity.Error
@@ -679,7 +924,7 @@ function handlePublishDiagnostics(params) {
             ? vscode.DiagnosticSeverity.Information
             : vscode.DiagnosticSeverity.Hint;
     const diag = new vscode.Diagnostic(fromLspRange(d.range), d.message || "", severity);
-    diag.source = d.source || "anar";
+    diag.source = d.source || "luna";
     if (d.code !== undefined) {
       diag.code = d.code;
     }
@@ -688,11 +933,33 @@ function handlePublishDiagnostics(params) {
   diagnosticCollection.set(uri, converted);
 }
 
+function reapplyDiagnosticFilters() {
+  for (const [uriStr, rawList] of lastRawDiagnostics.entries()) {
+    applyDiagnosticsForUri(uriStr, rawList);
+  }
+}
+
+function handlePublishDiagnostics(params) {
+  if (!diagnosticCollection || !params || typeof params.uri !== "string") {
+    return;
+  }
+  const rawList = Array.isArray(params.diagnostics) ? params.diagnostics : [];
+  if (rawList.length > 0) {
+    lastRawDiagnostics.set(params.uri, rawList);
+  } else {
+    lastRawDiagnostics.delete(params.uri);
+  }
+  applyDiagnosticsForUri(params.uri, rawList);
+}
+
 /** Build the single CLI's LSP subcommand without invoking a shell. */
-function serverArguments(sysrootPath, extraArgs) {
+function serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors = false) {
   const args = ["lsp", "--stdio"];
   if (sysrootPath) {
     args.push("--sysroot", sysrootPath);
+  }
+  if (ignoreNameResolutionErrors) {
+    args.push("--ignore-resolve-errors");
   }
   if (Array.isArray(extraArgs)) {
     for (const arg of extraArgs) {
@@ -706,6 +973,9 @@ function serverArguments(sysrootPath, extraArgs) {
 
 /**
  * Discover the `luna` executable across explicit setting, workspace builds, dev cache, and PATH.
+ * Checks both `target/cargo/{release,debug}` (used by `development/cargo.py`) and standard `target/{release,debug}`,
+ * picking the most recently built executable when multiple exist in the same root.
+ *
  * @param {string} extensionPath
  * @param {string} configuredPath
  * @returns {string | null}
@@ -736,16 +1006,24 @@ function resolveLunaBinary(extensionPath, configuredPath) {
   }
 
   const targetRelPaths = [
+    path.join("target", "cargo", "release", exeName),
     path.join("target", "release", exeName),
+    path.join("target", "cargo", "debug", exeName),
     path.join("target", "debug", exeName),
   ];
 
   for (const root of candidateRoots) {
+    const found = [];
     for (const rel of targetRelPaths) {
       const full = path.join(root, rel);
-      if (isExecutableFile(full)) {
-        return full;
+      const mtime = executableMtimeMs(full);
+      if (mtime !== null) {
+        found.push({ full, mtime });
       }
+    }
+    if (found.length > 0) {
+      found.sort((a, b) => b.mtime - a.mtime);
+      return found[0].full;
     }
   }
 
@@ -782,8 +1060,7 @@ function resolveLunaBinary(extensionPath, configuredPath) {
  */
 function resolveSysroot(extensionPath, configuredSysroot) {
   if (configuredSysroot && configuredSysroot.trim().length > 0) {
-    const trimmed = configuredSysroot.trim();
-    return isValidSysroot(trimmed) ? trimmed : trimmed;
+    return configuredSysroot.trim();
   }
 
   const roots = [];
@@ -820,19 +1097,23 @@ function isValidSysroot(dirPath) {
   }
 }
 
-function isExecutableFile(filePath) {
+function executableMtimeMs(filePath) {
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile()) {
-      return false;
+      return null;
     }
     if (process.platform !== "win32") {
       fs.accessSync(filePath, fs.constants.X_OK);
     }
-    return true;
+    return st.mtimeMs;
   } catch (_) {
-    return false;
+    return null;
   }
+}
+
+function isExecutableFile(filePath) {
+  return executableMtimeMs(filePath) !== null;
 }
 
 function readFlurrySettings(resolvedSysroot) {
@@ -844,8 +1125,12 @@ function readFlurrySettings(resolvedSysroot) {
       path: cfg.get("anar.path", ""),
       sysroot,
     },
+    diagnostics: {
+      ignoreNameResolutionErrors: cfg.get("diagnostics.ignoreNameResolutionErrors", false),
+    },
     format: {
       enable: cfg.get("format.enable", true),
+      timeoutMs: cfg.get("format.timeoutMs", 5000),
     },
   };
 }
@@ -1022,4 +1307,6 @@ module.exports = {
   resolveLunaBinary,
   serverArguments,
   resolveSysroot,
+  isNameResolutionDiagnostic,
+  filterLspDiagnostics,
 };

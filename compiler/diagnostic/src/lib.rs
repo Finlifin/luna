@@ -8,18 +8,25 @@ use std::{
 
 /// Lexer diagnostic code range (`1000..=1999`).
 pub const LEX_BASE: u32 = 1000;
+
 /// Parser diagnostic code range (`2000..=2999`).
 pub const PARSE_BASE: u32 = 2000;
+
 /// Macro expansion diagnostic code range (`3000..=3999`).
 pub const MACRO_BASE: u32 = 3000;
+
 /// Name resolution diagnostic code range (`4000..=4999`).
 pub const RESOLVE_BASE: u32 = 4000;
+
 /// AST-to-HIR lowering diagnostic code range (`5000..=5999`).
 pub const LOWERING_BASE: u32 = 5000;
+
 /// Elaboration and type-checking diagnostic code range (`6000..=6999`).
 pub const ELAB_BASE: u32 = 6000;
+
 /// Verification and resource-checking diagnostic code range (`7000..=7999`).
 pub const VERIF_BASE: u32 = 7000;
+
 /// Code generation and backend diagnostic code range (`8000..=8999`).
 pub const BACKEND_BASE: u32 = 8000;
 
@@ -248,6 +255,7 @@ pub struct DiagnosticContext<'a> {
     emitted_diagnostics: RefCell<Vec<Diagnostic>>,
     error_count: Cell<usize>,
     warning_count: Cell<usize>,
+    emit_to_stderr: bool,
 }
 
 impl<'a> DiagnosticContext<'a> {
@@ -257,6 +265,18 @@ impl<'a> DiagnosticContext<'a> {
             emitted_diagnostics: RefCell::new(Vec::new()),
             error_count: Cell::new(0),
             warning_count: Cell::new(0),
+            emit_to_stderr: true,
+        }
+    }
+
+    /// Create a diagnostic context that collects diagnostics without printing ANSI reports to stderr.
+    pub fn new_silent(source_map: &'a SourceMap) -> Self {
+        Self {
+            source_map,
+            emitted_diagnostics: RefCell::new(Vec::new()),
+            error_count: Cell::new(0),
+            warning_count: Cell::new(0),
+            emit_to_stderr: false,
         }
     }
 
@@ -271,8 +291,10 @@ impl<'a> DiagnosticContext<'a> {
             _ => {}
         }
 
-        // Emit to ariadne
-        self.emit_to_ariadne(&diagnostic);
+        // Emit to ariadne only when stderr reporting is enabled
+        if self.emit_to_stderr {
+            self.emit_to_ariadne(&diagnostic);
+        }
 
         // Store for later analysis
         self.emitted_diagnostics.borrow_mut().push(diagnostic);

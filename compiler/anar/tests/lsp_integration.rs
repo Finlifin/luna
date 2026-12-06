@@ -931,3 +931,364 @@ fn inspect(w: Wrapper) -> i32 {
         "{diag_sources:?}"
     );
 }
+
+#[test]
+fn lsp_ignore_name_resolution_errors_toggle_and_standalone_file_root() {
+    // 1. Loose standalone `.fl` file inside a workspace root must NOT crawl unrelated sibling dirs.
+    let ws = TempDir::new("standalone_root");
+    let loose = ws.write("scripts/scratch.fl", "fn ok() -> i32 { 1 }\n");
+    let _unrelated = ws.write("docs/broken_draft.fl", "fn broken( { {\n");
+
+    let mut analyzer = anar::WorkspaceAnalyzer::new(Some(repo_library_dir()));
+    analyzer.set_workspace_roots(vec![ws.path.clone()]);
+    assert_eq!(
+        analyzer.find_package_root(&loose),
+        anar::analysis::normalize_path(&loose)
+    );
+    assert!(
+        analyzer.diagnostics_for(&loose).is_empty(),
+        "standalone loose file should not inherit errors from unrelated workspace directories"
+    );
+
+    // 2. Live toggle of `flurry.diagnostics.ignoreNameResolutionErrors` suppresses E4xxx only,
+    //    keeping syntax diagnostics intact.
+    let pkg = TempDir::new("ignore_resolve_toggle");
+    let unresolved_src = "fn run() -> i32 {\n    missing_symbol + 1\n}\n";
+    let syntax_err_src = "fn broken( {\n";
+    let unresolved_path = pkg.write("lib.fl", unresolved_src);
+    let broken_path = pkg.write("broken.fl", syntax_err_src);
+    let unresolved_uri = path_to_uri(&unresolved_path);
+    let broken_uri = path_to_uri(&broken_path);
+    let sr = repo_library_dir().to_string_lossy().into_owned();
+
+    let requests = vec![
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(1)),
+            ("method", JsonValue::from("initialize")),
+            (
+                "params",
+                JsonValue::object([
+                    ("rootUri", JsonValue::from(path_to_uri(&pkg.path))),
+                    (
+                        "initializationOptions",
+                        JsonValue::object([(
+                            "flurry",
+                            JsonValue::object([
+                                (
+                                    "anar",
+                                    JsonValue::object([("sysroot", JsonValue::from(sr.as_str()))]),
+                                ),
+                                (
+                                    "diagnostics",
+                                    JsonValue::object([(
+                                        "ignoreNameResolutionErrors",
+                                        JsonValue::Bool(false),
+                                    )]),
+                                ),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("initialized")),
+            ("params", JsonValue::Object(Vec::new())),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("textDocument/didOpen")),
+            (
+                "params",
+                JsonValue::object([(
+                    "textDocument",
+                    JsonValue::object([
+                        ("uri", JsonValue::from(unresolved_uri.as_str())),
+                        ("languageId", JsonValue::from("flurry")),
+                        ("version", JsonValue::from(1)),
+                        ("text", JsonValue::from(unresolved_src)),
+                    ]),
+                )]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("textDocument/didOpen")),
+            (
+                "params",
+                JsonValue::object([(
+                    "textDocument",
+                    JsonValue::object([
+                        ("uri", JsonValue::from(broken_uri.as_str())),
+                        ("languageId", JsonValue::from("flurry")),
+                        ("version", JsonValue::from(1)),
+                        ("text", JsonValue::from(syntax_err_src)),
+                    ]),
+                )]),
+            ),
+        ]),
+        // Toggle ON: suppress E4xxx name resolution errors, keep syntax errors.
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            (
+                "method",
+                JsonValue::from("workspace/didChangeConfiguration"),
+            ),
+            (
+                "params",
+                JsonValue::object([(
+                    "settings",
+                    JsonValue::object([(
+                        "flurry",
+                        JsonValue::object([(
+                            "diagnostics",
+                            JsonValue::object([(
+                                "ignoreNameResolutionErrors",
+                                JsonValue::Bool(true),
+                            )]),
+                        )]),
+                    )]),
+                )]),
+            ),
+        ]),
+        // Toggle OFF again: E4005 returns immediately.
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            (
+                "method",
+                JsonValue::from("workspace/didChangeConfiguration"),
+            ),
+            (
+                "params",
+                JsonValue::object([(
+                    "settings",
+                    JsonValue::object([(
+                        "flurry",
+                        JsonValue::object([(
+                            "diagnostics",
+                            JsonValue::object([(
+                                "ignoreNameResolutionErrors",
+                                JsonValue::Bool(false),
+                            )]),
+                        )]),
+                    )]),
+                )]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(2)),
+            ("method", JsonValue::from("shutdown")),
+            ("params", JsonValue::Null),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("exit")),
+            ("params", JsonValue::Null),
+        ]),
+    ];
+
+    let input_bytes = encode_messages(&requests);
+    let mut reader = BufReader::new(Cursor::new(input_bytes));
+    let mut output_bytes = Vec::new();
+    let mut server = LanguageServer::new(None);
+    let exit_code = server.run(&mut reader, &mut output_bytes).unwrap();
+    assert_eq!(exit_code, 0);
+
+    let messages = decode_messages(&output_bytes);
+    let unresolved_publishes: Vec<Vec<String>> = messages
+        .iter()
+        .filter_map(|m| match m {
+            RpcMessage::Notification { method, params }
+                if method == "textDocument/publishDiagnostics"
+                    && params.get_str("uri") == Some(unresolved_uri.as_str()) =>
+            {
+                let codes = params
+                    .get_array("diagnostics")
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|d| d.get_str("code").map(str::to_owned))
+                    .collect();
+                Some(codes)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        unresolved_publishes.len() >= 3,
+        "expected initial + toggle-on + toggle-off publishes: {unresolved_publishes:?}"
+    );
+    assert!(
+        unresolved_publishes[0].iter().any(|c| c == "E4005"),
+        "expected E4005 initially: {unresolved_publishes:?}"
+    );
+    assert!(
+        unresolved_publishes[unresolved_publishes.len() - 2].is_empty(),
+        "expected E4005 suppressed when ignoreNameResolutionErrors=true: {unresolved_publishes:?}"
+    );
+    assert!(
+        unresolved_publishes
+            .last()
+            .unwrap()
+            .iter()
+            .any(|c| c == "E4005"),
+        "expected E4005 restored when ignoreNameResolutionErrors=false: {unresolved_publishes:?}"
+    );
+
+    // Syntax error in `broken.fl` must STILL be published even when ignoreNameResolutionErrors=true!
+    let broken_publishes: Vec<usize> = messages
+        .iter()
+        .filter_map(|m| match m {
+            RpcMessage::Notification { method, params }
+                if method == "textDocument/publishDiagnostics"
+                    && params.get_str("uri") == Some(broken_uri.as_str()) =>
+            {
+                Some(
+                    params
+                        .get_array("diagnostics")
+                        .map_or(0, <[JsonValue]>::len),
+                )
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        broken_publishes.iter().all(|&count| count > 0),
+        "syntax errors must never be suppressed by ignoreNameResolutionErrors: {broken_publishes:?}"
+    );
+}
+
+#[test]
+fn lsp_concurrent_fast_path_formats_latest_didchange_without_blocking() {
+    let tmp = TempDir::new("concurrent_fmt");
+    let main_path = tmp.write("main.fl", "fn a() -> i32 { 1 }\n");
+    let main_uri = path_to_uri(&main_path);
+
+    let mut requests = vec![
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(1)),
+            ("method", JsonValue::from("initialize")),
+            (
+                "params",
+                JsonValue::object([("rootUri", JsonValue::from(path_to_uri(&tmp.path)))]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("initialized")),
+            ("params", JsonValue::Object(Vec::new())),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("textDocument/didOpen")),
+            (
+                "params",
+                JsonValue::object([(
+                    "textDocument",
+                    JsonValue::object([
+                        ("uri", JsonValue::from(main_uri.as_str())),
+                        ("languageId", JsonValue::from("flurry")),
+                        ("version", JsonValue::from(1)),
+                        ("text", JsonValue::from("fn a() -> i32 { 1 }\n")),
+                    ]),
+                )]),
+            ),
+        ]),
+    ];
+
+    for v in 2..=15 {
+        requests.push(JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("textDocument/didChange")),
+            (
+                "params",
+                JsonValue::object([
+                    (
+                        "textDocument",
+                        JsonValue::object([
+                            ("uri", JsonValue::from(main_uri.as_str())),
+                            ("version", JsonValue::from(v)),
+                        ]),
+                    ),
+                    (
+                        "contentChanges",
+                        JsonValue::Array(vec![JsonValue::object([(
+                            "text",
+                            JsonValue::from(format!(
+                                "pub fn   calc(x: i32) -> i32 {{ x + {v} }}\n"
+                            )),
+                        )])]),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+
+    requests.push(JsonValue::object([
+        ("jsonrpc", JsonValue::from("2.0")),
+        ("id", JsonValue::from(2)),
+        ("method", JsonValue::from("textDocument/formatting")),
+        (
+            "params",
+            JsonValue::object([
+                (
+                    "textDocument",
+                    JsonValue::object([("uri", JsonValue::from(main_uri.as_str()))]),
+                ),
+                (
+                    "options",
+                    JsonValue::object([
+                        ("tabSize", JsonValue::from(4)),
+                        ("insertSpaces", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]));
+    requests.push(JsonValue::object([
+        ("jsonrpc", JsonValue::from("2.0")),
+        ("id", JsonValue::from(3)),
+        ("method", JsonValue::from("shutdown")),
+        ("params", JsonValue::Null),
+    ]));
+    requests.push(JsonValue::object([
+        ("jsonrpc", JsonValue::from("2.0")),
+        ("method", JsonValue::from("exit")),
+        ("params", JsonValue::Null),
+    ]));
+
+    let input_bytes = encode_messages(&requests);
+    let reader = BufReader::new(Cursor::new(input_bytes));
+    let shared_out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedVecWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut server = LanguageServer::new(Some(repo_library_dir()));
+    let exit_code = server
+        .run_concurrent(reader, SharedVecWriter(std::sync::Arc::clone(&shared_out)))
+        .unwrap();
+    assert_eq!(exit_code, 0);
+
+    let raw = shared_out.lock().unwrap().clone();
+    let messages = decode_messages(&raw);
+    let fmt_res = find_response(&messages, 2)
+        .as_array()
+        .expect("formatting edits");
+    assert_eq!(fmt_res.len(), 1);
+    let new_text = fmt_res[0].get_str("newText").unwrap();
+    assert!(
+        new_text.contains("pub fn calc(x: i32) -> i32") && new_text.contains("x + 15"),
+        "formatting must reflect latest version 15 text: {new_text:?}"
+    );
+}
