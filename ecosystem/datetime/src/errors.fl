@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 
 {-
     Unified error enum for calendar conversions, timezone offset resolution,
@@ -16,49 +16,4 @@ pub enum DateTimeErr {
     Overflow,
 }
 
-impl Clone for DateTimeErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .InvalidDate => .InvalidDate,
-            .InvalidTime => .InvalidTime,
-            .AmbiguousLocalTime => .AmbiguousLocalTime,
-            .NonExistentLocalTime => .NonExistentLocalTime,
-            .UnknownTimeZone => .UnknownTimeZone,
-            .ParseFailed => .ParseFailed,
-            .FormatFailed => .FormatFailed,
-            .Overflow => .Overflow,
-        }
-    }
-}
-
-impl Copy for DateTimeErr {}
-
-impl Eq for DateTimeErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .InvalidDate => other.* matches .InvalidDate,
-            .InvalidTime => other.* matches .InvalidTime,
-            .AmbiguousLocalTime => other.* matches .AmbiguousLocalTime,
-            .NonExistentLocalTime => other.* matches .NonExistentLocalTime,
-            .UnknownTimeZone => other.* matches .UnknownTimeZone,
-            .ParseFailed => other.* matches .ParseFailed,
-            .FormatFailed => other.* matches .FormatFailed,
-            .Overflow => other.* matches .Overflow,
-        }
-    }
-}
-
-impl Debug for DateTimeErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .InvalidDate => output.write_str("DateTimeErr.InvalidDate"),
-            .InvalidTime => output.write_str("DateTimeErr.InvalidTime"),
-            .AmbiguousLocalTime => output.write_str("DateTimeErr.AmbiguousLocalTime"),
-            .NonExistentLocalTime => output.write_str("DateTimeErr.NonExistentLocalTime"),
-            .UnknownTimeZone => output.write_str("DateTimeErr.UnknownTimeZone"),
-            .ParseFailed => output.write_str("DateTimeErr.ParseFailed"),
-            .FormatFailed => output.write_str("DateTimeErr.FormatFailed"),
-            .Overflow => output.write_str("DateTimeErr.Overflow"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for DateTimeErr;

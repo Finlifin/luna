@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.{bool, str, usize}
 
 {-
@@ -11,17 +11,7 @@ pub struct TextSegment {
     text: str,
 }
 
-impl Clone for TextSegment {
-    fn clone(*self) -> Self {
-        TextSegment {
-            start_byte: self.start_byte.*,
-            end_byte: self.end_byte.*,
-            text: self.text.*,
-        }
-    }
-}
-
-impl Copy for TextSegment {}
+derive Clone, Copy for TextSegment;
 
 impl TextSegment {
     pub pure fn new(start_byte: usize, end_byte: usize, text: str) -> Self {
@@ -45,15 +35,7 @@ impl TextSegment {
     }
 }
 
-impl Debug for TextSegment {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("TextSegment { start_byte: ")!;
-        self.start_byte.as(Display).fmt(output)!;
-        output.write_str(", end_byte: ")!;
-        self.end_byte.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Debug for TextSegment;
 
 {-
     Standard Unicode text segmentation boundaries (UAX #29 and UAX #14).
@@ -66,31 +48,7 @@ pub enum BoundaryKind {
     line_break,
 }
 
-impl Clone for BoundaryKind {
-    fn clone(*self) -> Self {
-        self.* match {
-            .grapheme_extended => .grapheme_extended,
-            .grapheme_legacy => .grapheme_legacy,
-            .word => .word,
-            .sentence => .sentence,
-            .line_break => .line_break,
-        }
-    }
-}
-
-impl Copy for BoundaryKind {}
-
-impl Eq for BoundaryKind {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .grapheme_extended => other.* matches .grapheme_extended,
-            .grapheme_legacy => other.* matches .grapheme_legacy,
-            .word => other.* matches .word,
-            .sentence => other.* matches .sentence,
-            .line_break => other.* matches .line_break,
-        }
-    }
-}
+derive Clone, Copy, Eq for BoundaryKind;
 
 {-
     UAX #15 canonical and compatibility normalization forms.
@@ -102,29 +60,7 @@ pub enum NormalizationForm {
     nfkd,
 }
 
-impl Clone for NormalizationForm {
-    fn clone(*self) -> Self {
-        self.* match {
-            .nfc => .nfc,
-            .nfd => .nfd,
-            .nfkc => .nfkc,
-            .nfkd => .nfkd,
-        }
-    }
-}
-
-impl Copy for NormalizationForm {}
-
-impl Eq for NormalizationForm {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .nfc => other.* matches .nfc,
-            .nfd => other.* matches .nfd,
-            .nfkc => other.* matches .nfkc,
-            .nfkd => other.* matches .nfkd,
-        }
-    }
-}
+derive Clone, Copy, Eq for NormalizationForm;
 
 {-
     UAX #15 quick-check tri-state result allowing fast-path bypass when input
@@ -136,27 +72,7 @@ pub enum QuickCheckAnswer {
     maybe,
 }
 
-impl Clone for QuickCheckAnswer {
-    fn clone(*self) -> Self {
-        self.* match {
-            .yes => .yes,
-            .no => .no,
-            .maybe => .maybe,
-        }
-    }
-}
-
-impl Copy for QuickCheckAnswer {}
-
-impl Eq for QuickCheckAnswer {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .yes => other.* matches .yes,
-            .no => other.* matches .no,
-            .maybe => other.* matches .maybe,
-        }
-    }
-}
+derive Clone, Copy, Eq for QuickCheckAnswer;
 
 {-
     UTS #10 Unicode Collation Algorithm comparison strength levels.
@@ -169,31 +85,7 @@ pub enum CollationStrength {
     identical,
 }
 
-impl Clone for CollationStrength {
-    fn clone(*self) -> Self {
-        self.* match {
-            .primary => .primary,
-            .secondary => .secondary,
-            .tertiary => .tertiary,
-            .quaternary => .quaternary,
-            .identical => .identical,
-        }
-    }
-}
-
-impl Copy for CollationStrength {}
-
-impl Eq for CollationStrength {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .primary => other.* matches .primary,
-            .secondary => other.* matches .secondary,
-            .tertiary => other.* matches .tertiary,
-            .quaternary => other.* matches .quaternary,
-            .identical => other.* matches .identical,
-        }
-    }
-}
+derive Clone, Copy, Eq for CollationStrength;
 
 {-
     Case precedence option for UCA collation tailoring.
@@ -204,27 +96,7 @@ pub enum CaseFirst {
     lower_first,
 }
 
-impl Clone for CaseFirst {
-    fn clone(*self) -> Self {
-        self.* match {
-            .off => .off,
-            .upper_first => .upper_first,
-            .lower_first => .lower_first,
-        }
-    }
-}
-
-impl Copy for CaseFirst {}
-
-impl Eq for CaseFirst {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .off => other.* matches .off,
-            .upper_first => other.* matches .upper_first,
-            .lower_first => other.* matches .lower_first,
-        }
-    }
-}
+derive Clone, Copy, Eq for CaseFirst;
 
 {-
     Configuration descriptor passed to Tier 3 UCA collator constructors.
@@ -245,18 +117,7 @@ impl CollationOptions {
     }
 }
 
-impl Clone for CollationOptions {
-    fn clone(*self) -> Self {
-        CollationOptions {
-            strength: self.strength.*,
-            case_first: self.case_first.*,
-            numeric_ordering: self.numeric_ordering.*,
-            ignore_punctuation: self.ignore_punctuation.*,
-        }
-    }
-}
-
-impl Copy for CollationOptions {}
+derive Clone, Copy for CollationOptions;
 
 {-
     Locale-sensitive casing and case-folding operations (distinct from Tier 1
@@ -270,31 +131,7 @@ pub enum CaseMappingKind {
     casefold_simple,
 }
 
-impl Clone for CaseMappingKind {
-    fn clone(*self) -> Self {
-        self.* match {
-            .uppercase => .uppercase,
-            .lowercase => .lowercase,
-            .titlecase => .titlecase,
-            .casefold_full => .casefold_full,
-            .casefold_simple => .casefold_simple,
-        }
-    }
-}
-
-impl Copy for CaseMappingKind {}
-
-impl Eq for CaseMappingKind {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .uppercase => other.* matches .uppercase,
-            .lowercase => other.* matches .lowercase,
-            .titlecase => other.* matches .titlecase,
-            .casefold_full => other.* matches .casefold_full,
-            .casefold_simple => other.* matches .casefold_simple,
-        }
-    }
-}
+derive Clone, Copy, Eq for CaseMappingKind;
 
 {-
     Lightweight BCP 47 locale identifier descriptor (language, optional script,
@@ -322,17 +159,7 @@ impl LocaleTag {
     }
 }
 
-impl Clone for LocaleTag {
-    fn clone(*self) -> Self {
-        LocaleTag {
-            language: self.language.*,
-            script: self.script.*,
-            region: self.region.*,
-        }
-    }
-}
-
-impl Copy for LocaleTag {}
+derive Clone, Copy for LocaleTag;
 
 {-
     Unicode General_Category major and minor classifications.
@@ -370,44 +197,7 @@ pub enum GeneralCategory {
     unassigned,
 }
 
-impl Clone for GeneralCategory {
-    fn clone(*self) -> Self {
-        self.* match {
-            .uppercase_letter => .uppercase_letter,
-            .lowercase_letter => .lowercase_letter,
-            .titlecase_letter => .titlecase_letter,
-            .modifier_letter => .modifier_letter,
-            .other_letter => .other_letter,
-            .nonspacing_mark => .nonspacing_mark,
-            .spacing_mark => .spacing_mark,
-            .enclosing_mark => .enclosing_mark,
-            .decimal_number => .decimal_number,
-            .letter_number => .letter_number,
-            .other_number => .other_number,
-            .connector_punctuation => .connector_punctuation,
-            .dash_punctuation => .dash_punctuation,
-            .open_punctuation => .open_punctuation,
-            .close_punctuation => .close_punctuation,
-            .initial_punctuation => .initial_punctuation,
-            .final_punctuation => .final_punctuation,
-            .other_punctuation => .other_punctuation,
-            .math_symbol => .math_symbol,
-            .currency_symbol => .currency_symbol,
-            .modifier_symbol => .modifier_symbol,
-            .other_symbol => .other_symbol,
-            .space_separator => .space_separator,
-            .line_separator => .line_separator,
-            .paragraph_separator => .paragraph_separator,
-            .control => .control,
-            .format => .format,
-            .surrogate => .surrogate,
-            .private_use => .private_use,
-            .unassigned => .unassigned,
-        }
-    }
-}
-
-impl Copy for GeneralCategory {}
+derive Clone, Copy for GeneralCategory;
 
 {-
     UAX #11 East_Asian_Width property values for terminal/layout consumers.
@@ -421,30 +211,4 @@ pub enum EastAsianWidth {
     fullwidth,
 }
 
-impl Clone for EastAsianWidth {
-    fn clone(*self) -> Self {
-        self.* match {
-            .neutral => .neutral,
-            .narrow => .narrow,
-            .halfwidth => .halfwidth,
-            .ambiguous => .ambiguous,
-            .wide => .wide,
-            .fullwidth => .fullwidth,
-        }
-    }
-}
-
-impl Copy for EastAsianWidth {}
-
-impl Eq for EastAsianWidth {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .neutral => other.* matches .neutral,
-            .narrow => other.* matches .narrow,
-            .halfwidth => other.* matches .halfwidth,
-            .ambiguous => other.* matches .ambiguous,
-            .wide => other.* matches .wide,
-            .fullwidth => other.* matches .fullwidth,
-        }
-    }
-}
+derive Clone, Copy, Eq for EastAsianWidth;

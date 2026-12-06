@@ -755,16 +755,7 @@ where
     second_part: Slice<T>,
 }
 
-impl Clone for VecDequeSlice<T> where T {
-    fn clone(*self) -> Self {
-        VecDequeSlice<T> {
-            first_part: self.first_part.*,
-            second_part: self.second_part.*,
-        }
-    }
-}
-
-impl Copy for VecDequeSlice<T> where T {}
+derive Clone, Copy for VecDequeSlice<T> where T;
 
 impl VecDequeSlice<T> where T {
     pub pure fn empty() -> Self {

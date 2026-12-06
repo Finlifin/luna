@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.{Clone, Copy, Eq, bool, i32, u32, u8, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq, bool, i32, u32, u8}
 use errors.DateTimeErr;
 
 {-
@@ -37,41 +37,7 @@ impl Weekday {
     }
 }
 
-impl Clone for Weekday {
-    fn clone(*self) -> Self {
-        self.* match {
-            .monday => .monday,
-            .tuesday => .tuesday,
-            .wednesday => .wednesday,
-            .thursday => .thursday,
-            .friday => .friday,
-            .saturday => .saturday,
-            .sunday => .sunday,
-        }
-    }
-}
-
-impl Copy for Weekday {}
-
-impl Eq for Weekday {
-    fn eq(*self, other: *Self) -> bool {
-        self.*.day_number_from_monday() == other.*.day_number_from_monday()
-    }
-}
-
-impl Debug for Weekday {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .monday => output.write_str("Weekday.monday"),
-            .tuesday => output.write_str("Weekday.tuesday"),
-            .wednesday => output.write_str("Weekday.wednesday"),
-            .thursday => output.write_str("Weekday.thursday"),
-            .friday => output.write_str("Weekday.friday"),
-            .saturday => output.write_str("Weekday.saturday"),
-            .sunday => output.write_str("Weekday.sunday"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for Weekday;
 
 {-
     Calendar-system-agnostic civil date value descriptor.
@@ -97,35 +63,7 @@ impl CivilDate {
     }
 }
 
-impl Clone for CivilDate {
-    fn clone(*self) -> Self {
-        CivilDate {
-            year: self.year.*,
-            month: self.month.*,
-            day: self.day.*,
-        }
-    }
-}
-
-impl Copy for CivilDate {}
-
-impl Eq for CivilDate {
-    fn eq(*self, other: *Self) -> bool {
-        self.year.* == other.year.* and self.month.* == other.month.* and self.day.* == other.day.*
-    }
-}
-
-impl Debug for CivilDate {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("CivilDate { year: ")!;
-        self.year.as(Display).fmt(output)!;
-        output.write_str(", month: ")!;
-        self.month.as(Display).fmt(output)!;
-        output.write_str(", day: ")!;
-        self.day.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for CivilDate;
 
 {-
     Wall-clock civil time-of-day value descriptor (hour, minute, second,
@@ -163,41 +101,7 @@ impl CivilTime {
     }
 }
 
-impl Clone for CivilTime {
-    fn clone(*self) -> Self {
-        CivilTime {
-            hour: self.hour.*,
-            minute: self.minute.*,
-            second: self.second.*,
-            nanosecond: self.nanosecond.*,
-        }
-    }
-}
-
-impl Copy for CivilTime {}
-
-impl Eq for CivilTime {
-    fn eq(*self, other: *Self) -> bool {
-        self.hour.* == other.hour.*
-            and self.minute.* == other.minute.*
-            and self.second.* == other.second.*
-            and self.nanosecond.* == other.nanosecond.*
-    }
-}
-
-impl Debug for CivilTime {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("CivilTime { hour: ")!;
-        self.hour.as(Display).fmt(output)!;
-        output.write_str(", minute: ")!;
-        self.minute.as(Display).fmt(output)!;
-        output.write_str(", second: ")!;
-        self.second.as(Display).fmt(output)!;
-        output.write_str(", nanosecond: ")!;
-        self.nanosecond.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for CivilTime;
 
 {-
     Fixed signed offset east of UTC in whole seconds (positive east, negative
@@ -226,26 +130,4 @@ impl UtcOffset {
     }
 }
 
-impl Clone for UtcOffset {
-    fn clone(*self) -> Self {
-        UtcOffset {
-            total_seconds: self.total_seconds.*,
-        }
-    }
-}
-
-impl Copy for UtcOffset {}
-
-impl Eq for UtcOffset {
-    fn eq(*self, other: *Self) -> bool {
-        self.total_seconds.* == other.total_seconds.*
-    }
-}
-
-impl Debug for UtcOffset {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("UtcOffset { total_seconds: ")!;
-        self.total_seconds.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for UtcOffset;

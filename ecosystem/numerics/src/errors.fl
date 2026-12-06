@@ -1,8 +1,8 @@
 {-
     Unified domain error type for algebraic and numeric protocol operations.
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 
 pub enum NumericErr {
     DivisionByZero,
@@ -14,47 +14,4 @@ pub enum NumericErr {
     ConvergenceFailed,
 }
 
-impl Clone for NumericErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .DivisionByZero => .DivisionByZero,
-            .DomainError => .DomainError,
-            .SingularMatrix => .SingularMatrix,
-            .DimensionMismatch => .DimensionMismatch,
-            .Overflow => .Overflow,
-            .NotInvertible => .NotInvertible,
-            .ConvergenceFailed => .ConvergenceFailed,
-        }
-    }
-}
-
-impl Copy for NumericErr {}
-
-impl Eq for NumericErr {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.DivisionByZero, .DivisionByZero) => true,
-            (.DomainError, .DomainError) => true,
-            (.SingularMatrix, .SingularMatrix) => true,
-            (.DimensionMismatch, .DimensionMismatch) => true,
-            (.Overflow, .Overflow) => true,
-            (.NotInvertible, .NotInvertible) => true,
-            (.ConvergenceFailed, .ConvergenceFailed) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for NumericErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .DivisionByZero => output.write_str("NumericErr.DivisionByZero"),
-            .DomainError => output.write_str("NumericErr.DomainError"),
-            .SingularMatrix => output.write_str("NumericErr.SingularMatrix"),
-            .DimensionMismatch => output.write_str("NumericErr.DimensionMismatch"),
-            .Overflow => output.write_str("NumericErr.Overflow"),
-            .NotInvertible => output.write_str("NumericErr.NotInvertible"),
-            .ConvergenceFailed => output.write_str("NumericErr.ConvergenceFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for NumericErr;

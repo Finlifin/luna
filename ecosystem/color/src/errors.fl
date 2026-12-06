@@ -1,8 +1,8 @@
 {-
     Unified domain error type for color space conversions and gamut validation.
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 
 pub enum ColorErr {
     OutOfGamut,
@@ -13,44 +13,4 @@ pub enum ColorErr {
     NonFiniteComponent,
 }
 
-impl Clone for ColorErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .OutOfGamut => .OutOfGamut,
-            .UnsupportedTransfer => .UnsupportedTransfer,
-            .UnsupportedColorSpace => .UnsupportedColorSpace,
-            .InvalidChannelCount => .InvalidChannelCount,
-            .InvalidAlphaMode => .InvalidAlphaMode,
-            .NonFiniteComponent => .NonFiniteComponent,
-        }
-    }
-}
-
-impl Copy for ColorErr {}
-
-impl Eq for ColorErr {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.OutOfGamut, .OutOfGamut) => true,
-            (.UnsupportedTransfer, .UnsupportedTransfer) => true,
-            (.UnsupportedColorSpace, .UnsupportedColorSpace) => true,
-            (.InvalidChannelCount, .InvalidChannelCount) => true,
-            (.InvalidAlphaMode, .InvalidAlphaMode) => true,
-            (.NonFiniteComponent, .NonFiniteComponent) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for ColorErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .OutOfGamut => output.write_str("ColorErr.OutOfGamut"),
-            .UnsupportedTransfer => output.write_str("ColorErr.UnsupportedTransfer"),
-            .UnsupportedColorSpace => output.write_str("ColorErr.UnsupportedColorSpace"),
-            .InvalidChannelCount => output.write_str("ColorErr.InvalidChannelCount"),
-            .InvalidAlphaMode => output.write_str("ColorErr.InvalidAlphaMode"),
-            .NonFiniteComponent => output.write_str("ColorErr.NonFiniteComponent"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for ColorErr;

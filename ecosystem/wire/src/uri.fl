@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, Tuple, Type, bool, str, usize, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq, Tuple, Type, bool, str, usize}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.string.String;
 
@@ -68,37 +68,7 @@ impl UriView {
     }
 }
 
-impl Clone for UriView {
-    fn clone(*self) -> Self {
-        UriView {
-            scheme: self.scheme.*,
-            authority: self.authority.*,
-            path: self.path.*,
-            query: self.query.*,
-            fragment: self.fragment.*,
-        }
-    }
-}
-
-impl Copy for UriView {}
-
-impl Eq for UriView {
-    fn eq(*self, other: *Self) -> bool {
-        self.scheme.as(Eq).eq(other.scheme)
-            and self.authority.as(Eq).eq(other.authority)
-            and self.path.as(Eq).eq(other.path)
-            and self.query.as(Eq).eq(other.query)
-            and self.fragment.as(Eq).eq(other.fragment)
-    }
-}
-
-impl Debug for UriView {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("UriView { path: ")!;
-        self.path.as(Debug).write_debug(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for UriView;
 
 pub struct OwnedUri
 where

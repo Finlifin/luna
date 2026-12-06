@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 use std.io.IoErr;
 
 {-
@@ -15,52 +15,4 @@ pub enum ConfigErr {
     AllocFailed,
 }
 
-impl Clone for ConfigErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .KeyNotFound => .KeyNotFound,
-            .ParseFailed => .ParseFailed,
-            .TypeMismatch => .TypeMismatch,
-            .SourceUnavailable => .SourceUnavailable,
-            .IoFailed(err) => .IoFailed(err),
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for ConfigErr {}
-
-impl Eq for ConfigErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .KeyNotFound => other.* matches .KeyNotFound,
-            .ParseFailed => other.* matches .ParseFailed,
-            .TypeMismatch => other.* matches .TypeMismatch,
-            .SourceUnavailable => other.* matches .SourceUnavailable,
-            .IoFailed(left) => {
-                other.* match {
-                    .IoFailed(right) => left.ref.as(Eq).eq(right.ref),
-                    _ => false,
-                }
-            },
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for ConfigErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .KeyNotFound => output.write_str("ConfigErr.KeyNotFound"),
-            .ParseFailed => output.write_str("ConfigErr.ParseFailed"),
-            .TypeMismatch => output.write_str("ConfigErr.TypeMismatch"),
-            .SourceUnavailable => output.write_str("ConfigErr.SourceUnavailable"),
-            .IoFailed(err) => {
-                output.write_str("ConfigErr.IoFailed(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_str(")")
-            },
-            .AllocFailed => output.write_str("ConfigErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for ConfigErr;

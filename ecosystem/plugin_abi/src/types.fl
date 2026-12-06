@@ -31,19 +31,7 @@ pub struct AbiDescriptor {
     byte_align: usize,
 }
 
-impl Clone for AbiDescriptor {
-    fn clone(*self) -> Self {
-        AbiDescriptor {
-            type_id_lo: self.type_id_lo.*,
-            type_id_hi: self.type_id_hi.*,
-            min_version: self.min_version.*,
-            byte_size: self.byte_size.*,
-            byte_align: self.byte_align.*,
-        }
-    }
-}
-
-impl Copy for AbiDescriptor {}
+derive Clone, Copy for AbiDescriptor;
 
 impl AbiDescriptor {
     pub pure comptime fn from_type(comptime T: Type, min_version: str) -> Self {
@@ -77,25 +65,7 @@ pub struct PluginHeader {
     api_type_id_hi: u64,
 }
 
-impl Clone for PluginHeader {
-    fn clone(*self) -> Self {
-        PluginHeader {
-            magic: self.magic.*,
-            api_type_id_lo: self.api_type_id_lo.*,
-            api_type_id_hi: self.api_type_id_hi.*,
-        }
-    }
-}
-
-impl Copy for PluginHeader {}
-
-impl Eq for PluginHeader {
-    fn eq(*self, other: *Self) -> bool {
-        self.magic.* == other.magic.*
-            and self.api_type_id_lo.* == other.api_type_id_lo.*
-            and self.api_type_id_hi.* == other.api_type_id_hi.*
-    }
-}
+derive Clone, Copy, Eq for PluginHeader;
 
 impl PluginHeader {
     pub pure comptime fn for_api(comptime Api: Type) -> Self {
@@ -126,20 +96,7 @@ pub struct PluginInfoHeader {
     vtable_addr: RawForeignAddr,
 }
 
-impl Clone for PluginInfoHeader {
-    fn clone(*self) -> Self {
-        PluginInfoHeader {
-            header: self.header.*,
-            abi_major: self.abi_major.*,
-            abi_minor: self.abi_minor.*,
-            flags: self.flags.*,
-            plugin_name: self.plugin_name.*,
-            vtable_addr: self.vtable_addr.*,
-        }
-    }
-}
-
-impl Copy for PluginInfoHeader {}
+derive Clone, Copy for PluginInfoHeader;
 
 {-
     Lifecycle phase descriptor for dynamically loaded plugin instances.
@@ -152,28 +109,4 @@ pub enum PluginState {
     failed,
 }
 
-impl Clone for PluginState {
-    fn clone(*self) -> Self {
-        self.* match {
-            .unloaded => .unloaded,
-            .handshake_verified => .handshake_verified,
-            .initialized => .initialized,
-            .shutting_down => .shutting_down,
-            .failed => .failed,
-        }
-    }
-}
-
-impl Copy for PluginState {}
-
-impl Eq for PluginState {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .unloaded => other.* matches .unloaded,
-            .handshake_verified => other.* matches .handshake_verified,
-            .initialized => other.* matches .initialized,
-            .shutting_down => other.* matches .shutting_down,
-            .failed => other.* matches .failed,
-        }
-    }
-}
+derive Clone, Copy, Eq for PluginState;

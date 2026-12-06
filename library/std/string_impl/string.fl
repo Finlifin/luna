@@ -11,21 +11,7 @@ pub struct Utf8Err {
     valid_up_to_offset: usize,
 }
 
-impl Clone for Utf8Err {
-    fn clone(*self) -> Self {
-        Utf8Err {
-            valid_up_to_offset: self.valid_up_to_offset.*,
-        }
-    }
-}
-
-impl Copy for Utf8Err {}
-
-impl Eq for Utf8Err {
-    fn eq(*self, other: *Self) -> bool {
-        self.valid_up_to_offset.* == other.valid_up_to_offset.*
-    }
-}
+derive Clone, Copy, Eq for Utf8Err;
 
 impl Utf8Err {
     pub pure fn valid_up_to(self) -> usize {
@@ -313,17 +299,7 @@ struct RawVecBytes {
     raw_cap: usize,
 }
 
-impl Clone for RawVecBytes {
-    fn clone(*self) -> Self {
-        RawVecBytes {
-            raw_addr: self.raw_addr.*,
-            raw_len: self.raw_len.*,
-            raw_cap: self.raw_cap.*,
-        }
-    }
-}
-
-impl Copy for RawVecBytes {}
+derive Clone, Copy for RawVecBytes;
 
 pub fn raw_slot_equals_str(slot_addr: usize, other: str) -> bool {
     let header = unsafe { builtin.mem.raw_read<RawVecBytes>(slot_addr) }

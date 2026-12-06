@@ -1,4 +1,4 @@
-use builtin.{Clone, Copy, Eq, Ord, Order, bool}
+use builtin.{Clone, Copy, Eq, Ord, Order}
 use errors.RngErr;
 use traits.RngCore;
 
@@ -50,19 +50,6 @@ impl Uniform<T> where T :- Ord {
     }
 }
 
-impl Clone for Uniform<T> where T :- Clone {
-    fn clone(*self) -> Self {
-        Uniform<T> {
-            low: self.low.as(Clone).clone(),
-            high_exclusive: self.high_exclusive.as(Clone).clone(),
-        }
-    }
-}
-
-impl Copy for Uniform<T> where T :- Copy {}
-
-impl Eq for Uniform<T> where T :- Eq {
-    fn eq(*self, other: *Self) -> bool {
-        self.low.as(Eq).eq(other.low) and self.high_exclusive.as(Eq).eq(other.high_exclusive)
-    }
-}
+derive Clone for Uniform<T> where T :- Clone;
+derive Copy for Uniform<T> where T :- Copy;
+derive Eq for Uniform<T> where T :- Eq;

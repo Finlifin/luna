@@ -108,21 +108,7 @@ pub struct DefaultHasher {
     ntail: u8,
 }
 
-impl Clone for DefaultHasher {
-    fn clone(*self) -> Self {
-        DefaultHasher {
-            v0: self.v0.*,
-            v1: self.v1.*,
-            v2: self.v2.*,
-            v3: self.v3.*,
-            length: self.length.*,
-            tail: self.tail.*,
-            ntail: self.ntail.*,
-        }
-    }
-}
-
-impl Copy for DefaultHasher {}
+derive Clone, Copy for DefaultHasher;
 
 impl DefaultHasher {
     pub pure fn new_with_keys(key0: u64, key1: u64) -> Self {
@@ -231,16 +217,7 @@ pub struct RandomState {
     key1: u64,
 }
 
-impl Clone for RandomState {
-    fn clone(*self) -> Self {
-        RandomState {
-            key0: self.key0.*,
-            key1: self.key1.*,
-        }
-    }
-}
-
-impl Copy for RandomState {}
+derive Clone, Copy for RandomState;
 
 impl RandomState {
     pub pure fn from_keys(key0: u64, key1: u64) -> Self {

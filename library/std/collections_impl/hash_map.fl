@@ -30,35 +30,14 @@ struct TableLayout {
     vals_offset: usize,
 }
 
-impl Clone for TableLayout {
-    fn clone(*self) -> Self {
-        TableLayout {
-            total_bytes: self.total_bytes.*,
-            align: self.align.*,
-            hashes_offset: self.hashes_offset.*,
-            keys_offset: self.keys_offset.*,
-            vals_offset: self.vals_offset.*,
-        }
-    }
-}
-
-impl Copy for TableLayout {}
+derive Clone, Copy for TableLayout;
 
 struct InsertProbe {
     found: bool,
     slot: usize,
 }
 
-impl Clone for InsertProbe {
-    fn clone(*self) -> Self {
-        InsertProbe {
-            found: self.found.*,
-            slot: self.slot.*,
-        }
-    }
-}
-
-impl Copy for InsertProbe {}
+derive Clone, Copy for InsertProbe;
 
 fn retire_value(value: T) where T {}
 

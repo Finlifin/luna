@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
@@ -28,73 +28,7 @@ pub enum StackPoolErr {
     PoolExhausted,
 }
 
-impl Clone for StackPoolErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .OutOfMemory => .OutOfMemory,
-            .StackSizeOverflow(req, cap) => .StackSizeOverflow(req, cap),
-            .InvalidSlotAlignment => .InvalidSlotAlignment,
-            .GuardPageSetupFailed(err) => .GuardPageSetupFailed(err),
-            .PoolExhausted => .PoolExhausted,
-        }
-    }
-}
-
-impl Copy for StackPoolErr {}
-
-impl Eq for StackPoolErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .OutOfMemory =>
-                other.* match {
-                    .OutOfMemory => true,
-                    _ => false,
-                },
-            .StackSizeOverflow(r1, c1) =>
-                other.* match {
-                    .StackSizeOverflow(r2, c2) => r1 == r2 and c1 == c2,
-                    _ => false,
-                },
-            .InvalidSlotAlignment =>
-                other.* match {
-                    .InvalidSlotAlignment => true,
-                    _ => false,
-                },
-            .GuardPageSetupFailed(e1) =>
-                other.* match {
-                    .GuardPageSetupFailed(e2) => e1.ref.as(Eq).eq(e2.ref),
-                    _ => false,
-                },
-            .PoolExhausted =>
-                other.* match {
-                    .PoolExhausted => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for StackPoolErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .OutOfMemory => output.write_str("StackPoolErr.OutOfMemory"),
-            .StackSizeOverflow(req, cap) => {
-                output.write_str("StackPoolErr.StackSizeOverflow(")!;
-                req.as(Display).fmt(output)!;
-                output.write_str(", ")!;
-                cap.as(Display).fmt(output)!;
-                output.write_byte(41)
-            },
-            .InvalidSlotAlignment => output.write_str("StackPoolErr.InvalidSlotAlignment"),
-            .GuardPageSetupFailed(err) => {
-                output.write_str("StackPoolErr.GuardPageSetupFailed(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .PoolExhausted => output.write_str("StackPoolErr.PoolExhausted"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for StackPoolErr;
 
 impl Send for StackPoolErr {}
 impl Sync for StackPoolErr {}

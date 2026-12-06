@@ -1,5 +1,4 @@
-use builtin.bool;
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 
 {-
     Failure categories shared across property-based testing, counterexample
@@ -17,52 +16,4 @@ pub enum TestErr {
     AllocFailed,
 }
 
-impl Clone for TestErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .AssertionFailed => .AssertionFailed,
-            .ShrunkCounterexample => .ShrunkCounterexample,
-            .Timeout => .Timeout,
-            .SetupFailed => .SetupFailed,
-            .TeardownFailed => .TeardownFailed,
-            .ReporterFailed => .ReporterFailed,
-            .RngFailure => .RngFailure,
-            .InvalidConfig => .InvalidConfig,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for TestErr {}
-
-impl Eq for TestErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .AssertionFailed => other.* matches .AssertionFailed,
-            .ShrunkCounterexample => other.* matches .ShrunkCounterexample,
-            .Timeout => other.* matches .Timeout,
-            .SetupFailed => other.* matches .SetupFailed,
-            .TeardownFailed => other.* matches .TeardownFailed,
-            .ReporterFailed => other.* matches .ReporterFailed,
-            .RngFailure => other.* matches .RngFailure,
-            .InvalidConfig => other.* matches .InvalidConfig,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for TestErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .AssertionFailed => output.write_str("TestErr.AssertionFailed"),
-            .ShrunkCounterexample => output.write_str("TestErr.ShrunkCounterexample"),
-            .Timeout => output.write_str("TestErr.Timeout"),
-            .SetupFailed => output.write_str("TestErr.SetupFailed"),
-            .TeardownFailed => output.write_str("TestErr.TeardownFailed"),
-            .ReporterFailed => output.write_str("TestErr.ReporterFailed"),
-            .RngFailure => output.write_str("TestErr.RngFailure"),
-            .InvalidConfig => output.write_str("TestErr.InvalidConfig"),
-            .AllocFailed => output.write_str("TestErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for TestErr;

@@ -36,21 +36,7 @@ impl ExitCode {
     }
 }
 
-impl Clone for ExitCode {
-    fn clone(*self) -> Self {
-        ExitCode {
-            raw_code: self.raw_code.*,
-        }
-    }
-}
-
-impl Copy for ExitCode {}
-
-impl Eq for ExitCode {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw_code.* == other.raw_code.*
-    }
-}
+derive Clone, Copy, Eq for ExitCode;
 
 impl Debug for ExitCode {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
@@ -103,25 +89,7 @@ impl CallerLocation {
     }
 }
 
-impl Clone for CallerLocation {
-    fn clone(*self) -> Self {
-        CallerLocation {
-            raw_file: self.raw_file.*,
-            raw_line: self.raw_line.*,
-            raw_column: self.raw_column.*,
-        }
-    }
-}
-
-impl Copy for CallerLocation {}
-
-impl Eq for CallerLocation {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw_file.* == other.raw_file.*
-            and self.raw_line.* == other.raw_line.*
-            and self.raw_column.* == other.raw_column.*
-    }
-}
+derive Clone, Copy, Eq for CallerLocation;
 
 impl Debug for CallerLocation {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
@@ -138,42 +106,7 @@ pub enum PanicStrategy {
     abort,
 }
 
-impl Clone for PanicStrategy {
-    fn clone(*self) -> Self {
-        self.* match {
-            .unwind => .unwind,
-            .abort => .abort,
-        }
-    }
-}
-
-impl Copy for PanicStrategy {}
-
-impl Eq for PanicStrategy {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .unwind =>
-                other.* match {
-                    .unwind => true,
-                    .abort => false,
-                },
-            .abort =>
-                other.* match {
-                    .unwind => false,
-                    .abort => true,
-                },
-        }
-    }
-}
-
-impl Debug for PanicStrategy {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .unwind => output.write_str("PanicStrategy.unwind"),
-            .abort => output.write_str("PanicStrategy.abort"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for PanicStrategy;
 
 pub struct PanicInfo {
     raw_message: str,
@@ -203,17 +136,7 @@ impl PanicInfo {
     }
 }
 
-impl Clone for PanicInfo {
-    fn clone(*self) -> Self {
-        PanicInfo {
-            raw_message: self.raw_message.*,
-            raw_location: self.raw_location.*,
-            raw_is_unwind: self.raw_is_unwind.*,
-        }
-    }
-}
-
-impl Copy for PanicInfo {}
+derive Clone, Copy for PanicInfo;
 
 impl Debug for PanicInfo {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {

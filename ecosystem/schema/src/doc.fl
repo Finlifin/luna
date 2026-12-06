@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use builtin.{Type, bool, str, usize, void}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
@@ -20,52 +20,7 @@ pub enum SchemaPrimitiveKind {
     enum_kind,
 }
 
-impl Clone for SchemaPrimitiveKind {
-    fn clone(*self) -> Self {
-        self.* match {
-            .boolean_kind => .boolean_kind,
-            .integer_kind => .integer_kind,
-            .float_kind => .float_kind,
-            .string_kind => .string_kind,
-            .bytes_kind => .bytes_kind,
-            .object_kind => .object_kind,
-            .array_kind => .array_kind,
-            .enum_kind => .enum_kind,
-        }
-    }
-}
-
-impl Copy for SchemaPrimitiveKind {}
-
-impl Eq for SchemaPrimitiveKind {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .boolean_kind => other.* matches .boolean_kind,
-            .integer_kind => other.* matches .integer_kind,
-            .float_kind => other.* matches .float_kind,
-            .string_kind => other.* matches .string_kind,
-            .bytes_kind => other.* matches .bytes_kind,
-            .object_kind => other.* matches .object_kind,
-            .array_kind => other.* matches .array_kind,
-            .enum_kind => other.* matches .enum_kind,
-        }
-    }
-}
-
-impl Debug for SchemaPrimitiveKind {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .boolean_kind => output.write_str("SchemaPrimitiveKind.boolean_kind"),
-            .integer_kind => output.write_str("SchemaPrimitiveKind.integer_kind"),
-            .float_kind => output.write_str("SchemaPrimitiveKind.float_kind"),
-            .string_kind => output.write_str("SchemaPrimitiveKind.string_kind"),
-            .bytes_kind => output.write_str("SchemaPrimitiveKind.bytes_kind"),
-            .object_kind => output.write_str("SchemaPrimitiveKind.object_kind"),
-            .array_kind => output.write_str("SchemaPrimitiveKind.array_kind"),
-            .enum_kind => output.write_str("SchemaPrimitiveKind.enum_kind"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for SchemaPrimitiveKind;
 
 pub struct SchemaProperty
 where

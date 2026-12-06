@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 use digest.DigestErr;
 
 {-
@@ -19,64 +19,4 @@ pub enum CryptoErr {
     DigestFailed(DigestErr),
 }
 
-impl Clone for CryptoErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .InvalidKey => .InvalidKey,
-            .InvalidNonce => .InvalidNonce,
-            .AuthenticationFailed => .AuthenticationFailed,
-            .BufferTooSmall => .BufferTooSmall,
-            .InvalidSignature => .InvalidSignature,
-            .KeyGenerationFailed => .KeyGenerationFailed,
-            .UnsupportedAlgorithm => .UnsupportedAlgorithm,
-            .EntropyFailed => .EntropyFailed,
-            .AllocFailed => .AllocFailed,
-            .DigestFailed(err) => .DigestFailed(err),
-        }
-    }
-}
-
-impl Copy for CryptoErr {}
-
-impl Eq for CryptoErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .InvalidKey => other.* matches .InvalidKey,
-            .InvalidNonce => other.* matches .InvalidNonce,
-            .AuthenticationFailed => other.* matches .AuthenticationFailed,
-            .BufferTooSmall => other.* matches .BufferTooSmall,
-            .InvalidSignature => other.* matches .InvalidSignature,
-            .KeyGenerationFailed => other.* matches .KeyGenerationFailed,
-            .UnsupportedAlgorithm => other.* matches .UnsupportedAlgorithm,
-            .EntropyFailed => other.* matches .EntropyFailed,
-            .AllocFailed => other.* matches .AllocFailed,
-            .DigestFailed(left) => {
-                other.* match {
-                    .DigestFailed(right) => left.ref.as(Eq).eq(right.ref),
-                    _ => false,
-                }
-            },
-        }
-    }
-}
-
-impl Debug for CryptoErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .InvalidKey => output.write_str("CryptoErr.InvalidKey"),
-            .InvalidNonce => output.write_str("CryptoErr.InvalidNonce"),
-            .AuthenticationFailed => output.write_str("CryptoErr.AuthenticationFailed"),
-            .BufferTooSmall => output.write_str("CryptoErr.BufferTooSmall"),
-            .InvalidSignature => output.write_str("CryptoErr.InvalidSignature"),
-            .KeyGenerationFailed => output.write_str("CryptoErr.KeyGenerationFailed"),
-            .UnsupportedAlgorithm => output.write_str("CryptoErr.UnsupportedAlgorithm"),
-            .EntropyFailed => output.write_str("CryptoErr.EntropyFailed"),
-            .AllocFailed => output.write_str("CryptoErr.AllocFailed"),
-            .DigestFailed(err) => {
-                output.write_str("CryptoErr.DigestFailed(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_str(")")
-            },
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for CryptoErr;

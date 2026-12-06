@@ -5,7 +5,7 @@
     No conversion matrices, ICC profile parsers, or SIMD pipelines live here;
     those belong in Tier 3 color-math/CMS packages.
 -}
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.{Array, Clone, Copy, Eq, Symbol, bool, f32, u8, usize}
 
 pub enum PixelLayout {
@@ -87,65 +87,7 @@ impl PixelLayout {
     }
 }
 
-impl Clone for PixelLayout {
-    fn clone(*self) -> Self {
-        self.* match {
-            .rgba8_unorm => .rgba8_unorm,
-            .bgra8_unorm => .bgra8_unorm,
-            .rgb8_unorm => .rgb8_unorm,
-            .rgba16_unorm => .rgba16_unorm,
-            .rgba16_float => .rgba16_float,
-            .rgba32_float => .rgba32_float,
-            .r8_unorm => .r8_unorm,
-            .rg8_unorm => .rg8_unorm,
-            .yuv420_planar => .yuv420_planar,
-            .yuv422_planar => .yuv422_planar,
-            .yuv444_planar => .yuv444_planar,
-            .nv12_biplanar => .nv12_biplanar,
-        }
-    }
-}
-
-impl Copy for PixelLayout {}
-
-impl Eq for PixelLayout {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.rgba8_unorm, .rgba8_unorm) => true,
-            (.bgra8_unorm, .bgra8_unorm) => true,
-            (.rgb8_unorm, .rgb8_unorm) => true,
-            (.rgba16_unorm, .rgba16_unorm) => true,
-            (.rgba16_float, .rgba16_float) => true,
-            (.rgba32_float, .rgba32_float) => true,
-            (.r8_unorm, .r8_unorm) => true,
-            (.rg8_unorm, .rg8_unorm) => true,
-            (.yuv420_planar, .yuv420_planar) => true,
-            (.yuv422_planar, .yuv422_planar) => true,
-            (.yuv444_planar, .yuv444_planar) => true,
-            (.nv12_biplanar, .nv12_biplanar) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for PixelLayout {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .rgba8_unorm => output.write_str("PixelLayout.rgba8_unorm"),
-            .bgra8_unorm => output.write_str("PixelLayout.bgra8_unorm"),
-            .rgb8_unorm => output.write_str("PixelLayout.rgb8_unorm"),
-            .rgba16_unorm => output.write_str("PixelLayout.rgba16_unorm"),
-            .rgba16_float => output.write_str("PixelLayout.rgba16_float"),
-            .rgba32_float => output.write_str("PixelLayout.rgba32_float"),
-            .r8_unorm => output.write_str("PixelLayout.r8_unorm"),
-            .rg8_unorm => output.write_str("PixelLayout.rg8_unorm"),
-            .yuv420_planar => output.write_str("PixelLayout.yuv420_planar"),
-            .yuv422_planar => output.write_str("PixelLayout.yuv422_planar"),
-            .yuv444_planar => output.write_str("PixelLayout.yuv444_planar"),
-            .nv12_biplanar => output.write_str("PixelLayout.nv12_biplanar"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for PixelLayout;
 
 pub enum AlphaMode {
     opaque_alpha,
@@ -153,38 +95,7 @@ pub enum AlphaMode {
     premultiplied,
 }
 
-impl Clone for AlphaMode {
-    fn clone(*self) -> Self {
-        self.* match {
-            .opaque_alpha => .opaque_alpha,
-            .straight => .straight,
-            .premultiplied => .premultiplied,
-        }
-    }
-}
-
-impl Copy for AlphaMode {}
-
-impl Eq for AlphaMode {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.opaque_alpha, .opaque_alpha) => true,
-            (.straight, .straight) => true,
-            (.premultiplied, .premultiplied) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for AlphaMode {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .opaque_alpha => output.write_str("AlphaMode.opaque_alpha"),
-            .straight => output.write_str("AlphaMode.straight"),
-            .premultiplied => output.write_str("AlphaMode.premultiplied"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for AlphaMode;
 
 pub enum TransferFunction {
     linear,
@@ -196,50 +107,7 @@ pub enum TransferFunction {
     custom,
 }
 
-impl Clone for TransferFunction {
-    fn clone(*self) -> Self {
-        self.* match {
-            .linear => .linear,
-            .srgb => .srgb,
-            .pq_st2084 => .pq_st2084,
-            .hlg => .hlg,
-            .gamma22 => .gamma22,
-            .gamma24 => .gamma24,
-            .custom => .custom,
-        }
-    }
-}
-
-impl Copy for TransferFunction {}
-
-impl Eq for TransferFunction {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.linear, .linear) => true,
-            (.srgb, .srgb) => true,
-            (.pq_st2084, .pq_st2084) => true,
-            (.hlg, .hlg) => true,
-            (.gamma22, .gamma22) => true,
-            (.gamma24, .gamma24) => true,
-            (.custom, .custom) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for TransferFunction {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .linear => output.write_str("TransferFunction.linear"),
-            .srgb => output.write_str("TransferFunction.srgb"),
-            .pq_st2084 => output.write_str("TransferFunction.pq_st2084"),
-            .hlg => output.write_str("TransferFunction.hlg"),
-            .gamma22 => output.write_str("TransferFunction.gamma22"),
-            .gamma24 => output.write_str("TransferFunction.gamma24"),
-            .custom => output.write_str("TransferFunction.custom"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for TransferFunction;
 
 pub enum ColorPrimaries {
     bt709_srgb,
@@ -251,63 +119,14 @@ pub enum ColorPrimaries {
     custom,
 }
 
-impl Clone for ColorPrimaries {
-    fn clone(*self) -> Self {
-        self.* match {
-            .bt709_srgb => .bt709_srgb,
-            .display_p3 => .display_p3,
-            .bt2020 => .bt2020,
-            .aces_ap0 => .aces_ap0,
-            .aces_ap1 => .aces_ap1,
-            .xyz_d65 => .xyz_d65,
-            .custom => .custom,
-        }
-    }
-}
-
-impl Copy for ColorPrimaries {}
-
-impl Eq for ColorPrimaries {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.bt709_srgb, .bt709_srgb) => true,
-            (.display_p3, .display_p3) => true,
-            (.bt2020, .bt2020) => true,
-            (.aces_ap0, .aces_ap0) => true,
-            (.aces_ap1, .aces_ap1) => true,
-            (.xyz_d65, .xyz_d65) => true,
-            (.custom, .custom) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for ColorPrimaries {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .bt709_srgb => output.write_str("ColorPrimaries.bt709_srgb"),
-            .display_p3 => output.write_str("ColorPrimaries.display_p3"),
-            .bt2020 => output.write_str("ColorPrimaries.bt2020"),
-            .aces_ap0 => output.write_str("ColorPrimaries.aces_ap0"),
-            .aces_ap1 => output.write_str("ColorPrimaries.aces_ap1"),
-            .xyz_d65 => output.write_str("ColorPrimaries.xyz_d65"),
-            .custom => output.write_str("ColorPrimaries.custom"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for ColorPrimaries;
 
 pub struct Chromaticity {
     x: f32,
     y: f32,
 }
 
-impl Clone for Chromaticity {
-    fn clone(*self) -> Self {
-        Chromaticity { x: self.x.*, y: self.y.* }
-    }
-}
-
-impl Copy for Chromaticity {}
+derive Clone, Copy for Chromaticity;
 
 impl Eq for Chromaticity {
     fn eq(*self, other: *Self) -> bool {
@@ -315,15 +134,7 @@ impl Eq for Chromaticity {
     }
 }
 
-impl Debug for Chromaticity {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("Chromaticity { x: ")!;
-        self.x.as(Display).fmt(output)!;
-        output.write_str(", y: ")!;
-        self.y.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Debug for Chromaticity;
 
 pub struct WhitePoint {
     x: f32,
@@ -340,13 +151,7 @@ impl WhitePoint {
     }
 }
 
-impl Clone for WhitePoint {
-    fn clone(*self) -> Self {
-        WhitePoint { x: self.x.*, y: self.y.* }
-    }
-}
-
-impl Copy for WhitePoint {}
+derive Clone, Copy for WhitePoint;
 
 impl Eq for WhitePoint {
     fn eq(*self, other: *Self) -> bool {
@@ -354,15 +159,7 @@ impl Eq for WhitePoint {
     }
 }
 
-impl Debug for WhitePoint {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("WhitePoint { x: ")!;
-        self.x.as(Display).fmt(output)!;
-        output.write_str(", y: ")!;
-        self.y.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Debug for WhitePoint;
 
 pub struct ColorSpaceDescriptor {
     space: Symbol,
@@ -398,45 +195,7 @@ impl ColorSpaceDescriptor {
     }
 }
 
-impl Clone for ColorSpaceDescriptor {
-    fn clone(*self) -> Self {
-        ColorSpaceDescriptor {
-            space: self.space.*,
-            primaries: self.primaries.*,
-            transfer: self.transfer.*,
-            alpha: self.alpha.*,
-            white_point: self.white_point.*,
-        }
-    }
-}
-
-impl Copy for ColorSpaceDescriptor {}
-
-impl Eq for ColorSpaceDescriptor {
-    fn eq(*self, other: *Self) -> bool {
-        self.space.as(Eq).eq(other.space)
-            and self.primaries.as(Eq).eq(other.primaries)
-            and self.transfer.as(Eq).eq(other.transfer)
-            and self.alpha.as(Eq).eq(other.alpha)
-            and self.white_point.as(Eq).eq(other.white_point)
-    }
-}
-
-impl Debug for ColorSpaceDescriptor {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("ColorSpaceDescriptor { space: ")!;
-        self.space.as(Debug).write_debug(output)!;
-        output.write_str(", primaries: ")!;
-        self.primaries.as(Debug).write_debug(output)!;
-        output.write_str(", transfer: ")!;
-        self.transfer.as(Debug).write_debug(output)!;
-        output.write_str(", alpha: ")!;
-        self.alpha.as(Debug).write_debug(output)!;
-        output.write_str(", white_point: ")!;
-        self.white_point.as(Debug).write_debug(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for ColorSpaceDescriptor;
 
 pub struct LinearXyz {
     x: f32,
@@ -462,17 +221,7 @@ impl LinearXyz {
     }
 }
 
-impl Clone for LinearXyz {
-    fn clone(*self) -> Self {
-        LinearXyz {
-            x: self.x.*,
-            y: self.y.*,
-            z: self.z.*,
-        }
-    }
-}
-
-impl Copy for LinearXyz {}
+derive Clone, Copy for LinearXyz;
 
 impl Eq for LinearXyz {
     fn eq(*self, other: *Self) -> bool {
@@ -480,17 +229,7 @@ impl Eq for LinearXyz {
     }
 }
 
-impl Debug for LinearXyz {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("LinearXyz { x: ")!;
-        self.x.as(Display).fmt(output)!;
-        output.write_str(", y: ")!;
-        self.y.as(Display).fmt(output)!;
-        output.write_str(", z: ")!;
-        self.z.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Debug for LinearXyz;
 
 pub struct Rgba8 {
     r: u8,
@@ -532,38 +271,4 @@ impl Rgba8 {
     }
 }
 
-impl Clone for Rgba8 {
-    fn clone(*self) -> Self {
-        Rgba8 {
-            r: self.r.*,
-            g: self.g.*,
-            b: self.b.*,
-            a: self.a.*,
-        }
-    }
-}
-
-impl Copy for Rgba8 {}
-
-impl Eq for Rgba8 {
-    fn eq(*self, other: *Self) -> bool {
-        self.r.* == other.r.*
-            and self.g.* == other.g.*
-            and self.b.* == other.b.*
-            and self.a.* == other.a.*
-    }
-}
-
-impl Debug for Rgba8 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("Rgba8 { r: ")!;
-        self.r.as(Display).fmt(output)!;
-        output.write_str(", g: ")!;
-        self.g.as(Display).fmt(output)!;
-        output.write_str(", b: ")!;
-        self.b.as(Display).fmt(output)!;
-        output.write_str(", a: ")!;
-        self.a.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for Rgba8;

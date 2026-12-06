@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{bool, void}
+use builtin.fmt.Debug;
+
 
 {-
     Unified domain error enumeration for streaming and one-shot compression
@@ -14,43 +14,4 @@ pub enum CompressErr {
     AllocFailed,
 }
 
-impl Clone for CompressErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .BufferTooSmall => .BufferTooSmall,
-            .CorruptStream => .CorruptStream,
-            .UnsupportedCodec => .UnsupportedCodec,
-            .InvalidDictionary => .InvalidDictionary,
-            .UnexpectedEof => .UnexpectedEof,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for CompressErr {}
-
-impl Eq for CompressErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .BufferTooSmall => other.* matches .BufferTooSmall,
-            .CorruptStream => other.* matches .CorruptStream,
-            .UnsupportedCodec => other.* matches .UnsupportedCodec,
-            .InvalidDictionary => other.* matches .InvalidDictionary,
-            .UnexpectedEof => other.* matches .UnexpectedEof,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for CompressErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .BufferTooSmall => output.write_str("CompressErr.BufferTooSmall"),
-            .CorruptStream => output.write_str("CompressErr.CorruptStream"),
-            .UnsupportedCodec => output.write_str("CompressErr.UnsupportedCodec"),
-            .InvalidDictionary => output.write_str("CompressErr.InvalidDictionary"),
-            .UnexpectedEof => output.write_str("CompressErr.UnexpectedEof"),
-            .AllocFailed => output.write_str("CompressErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for CompressErr;

@@ -2,8 +2,8 @@
     Unified domain error type for graph, persistent sequence, generational
     handle, and SoA table protocol operations.
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 
 pub enum GraphErr {
     NodeNotFound,
@@ -17,53 +17,4 @@ pub enum GraphErr {
     AllocFailed,
 }
 
-impl Clone for GraphErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .NodeNotFound => .NodeNotFound,
-            .EdgeNotFound => .EdgeNotFound,
-            .CycleDetected => .CycleDetected,
-            .InvalidGeneration => .InvalidGeneration,
-            .IndexOutOfBounds => .IndexOutOfBounds,
-            .DuplicateEdge => .DuplicateEdge,
-            .ColumnNotFound => .ColumnNotFound,
-            .CapacityExceeded => .CapacityExceeded,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for GraphErr {}
-
-impl Eq for GraphErr {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.NodeNotFound, .NodeNotFound) => true,
-            (.EdgeNotFound, .EdgeNotFound) => true,
-            (.CycleDetected, .CycleDetected) => true,
-            (.InvalidGeneration, .InvalidGeneration) => true,
-            (.IndexOutOfBounds, .IndexOutOfBounds) => true,
-            (.DuplicateEdge, .DuplicateEdge) => true,
-            (.ColumnNotFound, .ColumnNotFound) => true,
-            (.CapacityExceeded, .CapacityExceeded) => true,
-            (.AllocFailed, .AllocFailed) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for GraphErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .NodeNotFound => output.write_str("GraphErr.NodeNotFound"),
-            .EdgeNotFound => output.write_str("GraphErr.EdgeNotFound"),
-            .CycleDetected => output.write_str("GraphErr.CycleDetected"),
-            .InvalidGeneration => output.write_str("GraphErr.InvalidGeneration"),
-            .IndexOutOfBounds => output.write_str("GraphErr.IndexOutOfBounds"),
-            .DuplicateEdge => output.write_str("GraphErr.DuplicateEdge"),
-            .ColumnNotFound => output.write_str("GraphErr.ColumnNotFound"),
-            .CapacityExceeded => output.write_str("GraphErr.CapacityExceeded"),
-            .AllocFailed => output.write_str("GraphErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for GraphErr;

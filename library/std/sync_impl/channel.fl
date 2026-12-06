@@ -89,26 +89,7 @@ pub enum RecvErr {
     Disconnected,
 }
 
-impl Clone for RecvErr {
-    fn clone(*self) -> Self {
-        .Disconnected
-    }
-}
-
-impl Copy for RecvErr {}
-
-impl Eq for RecvErr {
-    fn eq(*self, other: *Self) -> bool {
-        let _ = other;
-        true
-    }
-}
-
-impl Debug for RecvErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("RecvErr.Disconnected")
-    }
-}
+derive Clone, Copy, Eq, Debug for RecvErr;
 
 impl Send for RecvErr {}
 impl Sync for RecvErr {}
@@ -118,42 +99,7 @@ pub enum TryRecvErr {
     Disconnected,
 }
 
-impl Clone for TryRecvErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .Empty => .Empty,
-            .Disconnected => .Disconnected,
-        }
-    }
-}
-
-impl Copy for TryRecvErr {}
-
-impl Eq for TryRecvErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .Empty =>
-                other.* match {
-                    .Empty => true,
-                    .Disconnected => false,
-                },
-            .Disconnected =>
-                other.* match {
-                    .Empty => false,
-                    .Disconnected => true,
-                },
-        }
-    }
-}
-
-impl Debug for TryRecvErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .Empty => output.write_str("TryRecvErr.Empty"),
-            .Disconnected => output.write_str("TryRecvErr.Disconnected"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for TryRecvErr;
 
 impl Send for TryRecvErr {}
 impl Sync for TryRecvErr {}
@@ -163,42 +109,7 @@ pub enum RecvTimeoutErr {
     Disconnected,
 }
 
-impl Clone for RecvTimeoutErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .Timeout => .Timeout,
-            .Disconnected => .Disconnected,
-        }
-    }
-}
-
-impl Copy for RecvTimeoutErr {}
-
-impl Eq for RecvTimeoutErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .Timeout =>
-                other.* match {
-                    .Timeout => true,
-                    .Disconnected => false,
-                },
-            .Disconnected =>
-                other.* match {
-                    .Timeout => false,
-                    .Disconnected => true,
-                },
-        }
-    }
-}
-
-impl Debug for RecvTimeoutErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .Timeout => output.write_str("RecvTimeoutErr.Timeout"),
-            .Disconnected => output.write_str("RecvTimeoutErr.Disconnected"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for RecvTimeoutErr;
 
 impl Send for RecvTimeoutErr {}
 impl Sync for RecvTimeoutErr {}

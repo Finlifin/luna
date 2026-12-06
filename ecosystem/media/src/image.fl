@@ -6,8 +6,8 @@
     Canonical format symbols include `.png`, `.jpeg`, `.webp`, `.qoi`, `.avif`.
     No concrete codecs live in Tier 2.
 -}
-use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.{Clone, Copy, Eq, Slice, Symbol, Tuple, Type, bool, u32, u8, usize, void}
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.{Clone, Copy, Eq, Slice, Symbol, Tuple, Type, u32, u8, usize, void}
 use descriptors.ImageDescriptor;
 use errors.MediaErr;
 use std.collections.Vec;
@@ -19,42 +19,7 @@ pub enum DecodeStep {
     frame_complete,
 }
 
-impl Clone for DecodeStep {
-    fn clone(*self) -> Self {
-        self.* match {
-            .need_more_input => .need_more_input,
-            .row_ready(row) => .row_ready(row),
-            .frame_complete => .frame_complete,
-        }
-    }
-}
-
-impl Copy for DecodeStep {}
-
-impl Eq for DecodeStep {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.need_more_input, .need_more_input) => true,
-            (.row_ready(lhs), .row_ready(rhs)) => lhs == rhs,
-            (.frame_complete, .frame_complete) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for DecodeStep {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .need_more_input => output.write_str("DecodeStep.need_more_input"),
-            .row_ready(row) => {
-                output.write_str("DecodeStep.row_ready(")!;
-                row.ref.as(Display).fmt(output)!;
-                output.write_str(")")
-            },
-            .frame_complete => output.write_str("DecodeStep.frame_complete"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for DecodeStep;
 
 pub trait ImageEncode where fmt: Symbol {
     fn encode_image(

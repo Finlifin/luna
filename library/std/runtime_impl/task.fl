@@ -65,49 +65,7 @@ pub enum CancelErr {
     ScopeClosed,
 }
 
-impl Clone for CancelErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .Cancelled => .Cancelled,
-            .TimedOut => .TimedOut,
-            .ScopeClosed => .ScopeClosed,
-        }
-    }
-}
-
-impl Copy for CancelErr {}
-
-impl Eq for CancelErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .Cancelled =>
-                other.* match {
-                    .Cancelled => true,
-                    _ => false,
-                },
-            .TimedOut =>
-                other.* match {
-                    .TimedOut => true,
-                    _ => false,
-                },
-            .ScopeClosed =>
-                other.* match {
-                    .ScopeClosed => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for CancelErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .Cancelled => output.write_str("CancelErr.Cancelled"),
-            .TimedOut => output.write_str("CancelErr.TimedOut"),
-            .ScopeClosed => output.write_str("CancelErr.ScopeClosed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for CancelErr;
 
 impl Send for CancelErr {}
 impl Sync for CancelErr {}
@@ -120,71 +78,7 @@ pub enum TaskErr {
     Alloc(AllocErr),
 }
 
-impl Clone for TaskErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .Cancelled => .Cancelled,
-            .Panicked => .Panicked,
-            .RuntimeShutdown => .RuntimeShutdown,
-            .Pool(err) => .Pool(err),
-            .Alloc(err) => .Alloc(err),
-        }
-    }
-}
-
-impl Copy for TaskErr {}
-
-impl Eq for TaskErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .Cancelled =>
-                other.* match {
-                    .Cancelled => true,
-                    _ => false,
-                },
-            .Panicked =>
-                other.* match {
-                    .Panicked => true,
-                    _ => false,
-                },
-            .RuntimeShutdown =>
-                other.* match {
-                    .RuntimeShutdown => true,
-                    _ => false,
-                },
-            .Pool(e1) =>
-                other.* match {
-                    .Pool(e2) => e1.ref.as(Eq).eq(e2.ref),
-                    _ => false,
-                },
-            .Alloc(e1) =>
-                other.* match {
-                    .Alloc(e2) => e1.ref.as(Eq).eq(e2.ref),
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for TaskErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .Cancelled => output.write_str("TaskErr.Cancelled"),
-            .Panicked => output.write_str("TaskErr.Panicked"),
-            .RuntimeShutdown => output.write_str("TaskErr.RuntimeShutdown"),
-            .Pool(err) => {
-                output.write_str("TaskErr.Pool(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .Alloc(err) => {
-                output.write_str("TaskErr.Alloc(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for TaskErr;
 
 impl Send for TaskErr {}
 impl Sync for TaskErr {}
@@ -197,75 +91,7 @@ pub enum RuntimeErr {
     Io(IoErr),
 }
 
-impl Clone for RuntimeErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .ExecutorShutdown => .ExecutorShutdown,
-            .QueueFull => .QueueFull,
-            .Pool(err) => .Pool(err),
-            .Alloc(err) => .Alloc(err),
-            .Io(err) => .Io(err),
-        }
-    }
-}
-
-impl Copy for RuntimeErr {}
-
-impl Eq for RuntimeErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .ExecutorShutdown =>
-                other.* match {
-                    .ExecutorShutdown => true,
-                    _ => false,
-                },
-            .QueueFull =>
-                other.* match {
-                    .QueueFull => true,
-                    _ => false,
-                },
-            .Pool(e1) =>
-                other.* match {
-                    .Pool(e2) => e1.ref.as(Eq).eq(e2.ref),
-                    _ => false,
-                },
-            .Alloc(e1) =>
-                other.* match {
-                    .Alloc(e2) => e1.ref.as(Eq).eq(e2.ref),
-                    _ => false,
-                },
-            .Io(e1) =>
-                other.* match {
-                    .Io(e2) => e1.ref.as(Eq).eq(e2.ref),
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for RuntimeErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .ExecutorShutdown => output.write_str("RuntimeErr.ExecutorShutdown"),
-            .QueueFull => output.write_str("RuntimeErr.QueueFull"),
-            .Pool(err) => {
-                output.write_str("RuntimeErr.Pool(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .Alloc(err) => {
-                output.write_str("RuntimeErr.Alloc(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .Io(err) => {
-                output.write_str("RuntimeErr.Io(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for RuntimeErr;
 
 impl Send for RuntimeErr {}
 impl Sync for RuntimeErr {}
@@ -276,49 +102,7 @@ pub enum FutureState {
     cancelled,
 }
 
-impl Clone for FutureState {
-    fn clone(*self) -> Self {
-        self.* match {
-            .pending => .pending,
-            .completed => .completed,
-            .cancelled => .cancelled,
-        }
-    }
-}
-
-impl Copy for FutureState {}
-
-impl Eq for FutureState {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .pending =>
-                other.* match {
-                    .pending => true,
-                    _ => false,
-                },
-            .completed =>
-                other.* match {
-                    .completed => true,
-                    _ => false,
-                },
-            .cancelled =>
-                other.* match {
-                    .cancelled => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for FutureState {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .pending => output.write_str("FutureState.pending"),
-            .completed => output.write_str("FutureState.completed"),
-            .cancelled => output.write_str("FutureState.cancelled"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for FutureState;
 
 impl Send for FutureState {}
 impl Sync for FutureState {}

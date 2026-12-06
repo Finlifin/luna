@@ -17,20 +17,7 @@ pub enum AtomicOrdering {
     seq_cst,
 }
 
-impl Clone for AtomicOrdering {
-    fn clone(*self) -> Self {
-        self.* match {
-            .relaxed => .relaxed,
-            .consume => .consume,
-            .acquire => .acquire,
-            .release => .release,
-            .acq_rel => .acq_rel,
-            .seq_cst => .seq_cst,
-        }
-    }
-}
-
-impl Copy for AtomicOrdering {}
+derive Clone, Copy, Eq, Debug for AtomicOrdering;
 
 pure fn ordering_rank(order: AtomicOrdering) -> u8 {
     order match {
@@ -51,25 +38,6 @@ pure fn ordering_llvm_tag(order: AtomicOrdering) -> u8 {
         .release => 2,
         .acq_rel => 3,
         .seq_cst => 4,
-    }
-}
-
-impl Eq for AtomicOrdering {
-    fn eq(*self, other: *Self) -> bool {
-        ordering_rank(self.*) == ordering_rank(other.*)
-    }
-}
-
-impl Debug for AtomicOrdering {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .relaxed => output.write_str("AtomicOrdering.relaxed"),
-            .consume => output.write_str("AtomicOrdering.consume"),
-            .acquire => output.write_str("AtomicOrdering.acquire"),
-            .release => output.write_str("AtomicOrdering.release"),
-            .acq_rel => output.write_str("AtomicOrdering.acq_rel"),
-            .seq_cst => output.write_str("AtomicOrdering.seq_cst"),
-        }
     }
 }
 
@@ -136,21 +104,11 @@ where
     }
 }
 
-impl Clone for CompareExchangeErr<T> where T :- Clone {
-    fn clone(*self) -> Self {
-        CompareExchangeErr<T> {
-            raw_current: T.as(Clone).clone(self.raw_current),
-        }
-    }
-}
+derive Clone for CompareExchangeErr<T> where T :- Clone;
 
-impl Copy for CompareExchangeErr<T> where T :- Copy {}
+derive Copy for CompareExchangeErr<T> where T :- Copy;
 
-impl Eq for CompareExchangeErr<T> where T :- Eq {
-    fn eq(*self, other: *Self) -> bool {
-        T.as(Eq).eq(self.raw_current, other.raw_current)
-    }
-}
+derive Eq for CompareExchangeErr<T> where T :- Eq;
 
 impl Debug for CompareExchangeErr<T> where T :- Debug {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {

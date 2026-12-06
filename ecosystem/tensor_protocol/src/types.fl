@@ -3,7 +3,7 @@
     runtime-dependent allocator TensorLayout descriptor, and pure comptime
     static shape broadcasting utilities.
 -}
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.{Clone, Copy, Eq, Integer, Slice, Symbol, Type, bool, u32, usize}
 use errors.TensorErr;
 use meta.List;
@@ -70,68 +70,7 @@ impl DTypeTag {
     }
 }
 
-impl Clone for DTypeTag {
-    fn clone(*self) -> Self {
-        self.* match {
-            .bool_dt => .bool_dt,
-            .i8_dt => .i8_dt,
-            .i16_dt => .i16_dt,
-            .i32_dt => .i32_dt,
-            .i64_dt => .i64_dt,
-            .u8_dt => .u8_dt,
-            .u16_dt => .u16_dt,
-            .u32_dt => .u32_dt,
-            .u64_dt => .u64_dt,
-            .f16_dt => .f16_dt,
-            .bf16_dt => .bf16_dt,
-            .f32_dt => .f32_dt,
-            .f64_dt => .f64_dt,
-        }
-    }
-}
-
-impl Copy for DTypeTag {}
-
-impl Eq for DTypeTag {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.bool_dt, .bool_dt) => true,
-            (.i8_dt, .i8_dt) => true,
-            (.i16_dt, .i16_dt) => true,
-            (.i32_dt, .i32_dt) => true,
-            (.i64_dt, .i64_dt) => true,
-            (.u8_dt, .u8_dt) => true,
-            (.u16_dt, .u16_dt) => true,
-            (.u32_dt, .u32_dt) => true,
-            (.u64_dt, .u64_dt) => true,
-            (.f16_dt, .f16_dt) => true,
-            (.bf16_dt, .bf16_dt) => true,
-            (.f32_dt, .f32_dt) => true,
-            (.f64_dt, .f64_dt) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for DTypeTag {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .bool_dt => output.write_str("DTypeTag.bool_dt"),
-            .i8_dt => output.write_str("DTypeTag.i8_dt"),
-            .i16_dt => output.write_str("DTypeTag.i16_dt"),
-            .i32_dt => output.write_str("DTypeTag.i32_dt"),
-            .i64_dt => output.write_str("DTypeTag.i64_dt"),
-            .u8_dt => output.write_str("DTypeTag.u8_dt"),
-            .u16_dt => output.write_str("DTypeTag.u16_dt"),
-            .u32_dt => output.write_str("DTypeTag.u32_dt"),
-            .u64_dt => output.write_str("DTypeTag.u64_dt"),
-            .f16_dt => output.write_str("DTypeTag.f16_dt"),
-            .bf16_dt => output.write_str("DTypeTag.bf16_dt"),
-            .f32_dt => output.write_str("DTypeTag.f32_dt"),
-            .f64_dt => output.write_str("DTypeTag.f64_dt"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for DTypeTag;
 
 pub enum MemoryOrder {
     row_major,
@@ -139,38 +78,7 @@ pub enum MemoryOrder {
     strided,
 }
 
-impl Clone for MemoryOrder {
-    fn clone(*self) -> Self {
-        self.* match {
-            .row_major => .row_major,
-            .col_major => .col_major,
-            .strided => .strided,
-        }
-    }
-}
-
-impl Copy for MemoryOrder {}
-
-impl Eq for MemoryOrder {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.row_major, .row_major) => true,
-            (.col_major, .col_major) => true,
-            (.strided, .strided) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for MemoryOrder {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .row_major => output.write_str("MemoryOrder.row_major"),
-            .col_major => output.write_str("MemoryOrder.col_major"),
-            .strided => output.write_str("MemoryOrder.strided"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for MemoryOrder;
 
 pub struct DeviceId {
     backend: Symbol,
@@ -194,32 +102,7 @@ impl DeviceId {
     }
 }
 
-impl Clone for DeviceId {
-    fn clone(*self) -> Self {
-        DeviceId {
-            backend: self.backend.*,
-            ordinal: self.ordinal.*,
-        }
-    }
-}
-
-impl Copy for DeviceId {}
-
-impl Eq for DeviceId {
-    fn eq(*self, other: *Self) -> bool {
-        self.backend.as(Eq).eq(other.backend) and self.ordinal.* == other.ordinal.*
-    }
-}
-
-impl Debug for DeviceId {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("DeviceId { backend: ")!;
-        self.backend.as(Debug).write_debug(output)!;
-        output.write_str(", ordinal: ")!;
-        self.ordinal.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for DeviceId;
 
 {-
     Runtime tensor layout descriptor carrying shape and stride metadata through

@@ -12,31 +12,7 @@ pub enum TestOutcome {
     timed_out,
 }
 
-impl Clone for TestOutcome {
-    fn clone(*self) -> Self {
-        self.* match {
-            .passed => .passed,
-            .failed => .failed,
-            .ignored => .ignored,
-            .panicked => .panicked,
-            .timed_out => .timed_out,
-        }
-    }
-}
-
-impl Copy for TestOutcome {}
-
-impl Eq for TestOutcome {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .passed => other.* matches .passed,
-            .failed => other.* matches .failed,
-            .ignored => other.* matches .ignored,
-            .panicked => other.* matches .panicked,
-            .timed_out => other.* matches .timed_out,
-        }
-    }
-}
+derive Clone, Copy, Eq for TestOutcome;
 
 {-
     Static metadata describing a discovered test case.
@@ -47,17 +23,7 @@ pub struct TestCaseInfo {
     is_ignored: bool,
 }
 
-impl Clone for TestCaseInfo {
-    fn clone(*self) -> Self {
-        TestCaseInfo {
-            name: self.name.*,
-            module_path: self.module_path.*,
-            is_ignored: self.is_ignored.*,
-        }
-    }
-}
-
-impl Copy for TestCaseInfo {}
+derive Clone, Copy for TestCaseInfo;
 
 {-
     Pure configuration descriptor passed to Tier 3 property-testing runners.
@@ -78,18 +44,7 @@ impl PropertyConfig {
     }
 }
 
-impl Clone for PropertyConfig {
-    fn clone(*self) -> Self {
-        PropertyConfig {
-            iterations: self.iterations.*,
-            max_shrink_steps: self.max_shrink_steps.*,
-            max_size_hint: self.max_size_hint.*,
-            seed: self.seed.*,
-        }
-    }
-}
-
-impl Copy for PropertyConfig {}
+derive Clone, Copy for PropertyConfig;
 
 {-
     Summary measurements reported by a Tier 3 benchmarking runner.
@@ -101,15 +56,4 @@ pub struct BenchSummary {
     bytes_per_iter: ?u64,
 }
 
-impl Clone for BenchSummary {
-    fn clone(*self) -> Self {
-        BenchSummary {
-            name: self.name.*,
-            iterations: self.iterations.*,
-            total_elapsed: self.total_elapsed.*,
-            bytes_per_iter: self.bytes_per_iter.*,
-        }
-    }
-}
-
-impl Copy for BenchSummary {}
+derive Clone, Copy for BenchSummary;

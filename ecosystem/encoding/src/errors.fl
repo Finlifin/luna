@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{bool, void}
+use builtin.fmt.Debug;
+
 
 {-
     Unified domain error enumeration for non-UTF-8 text transcoding and
@@ -14,43 +14,4 @@ pub enum CodecErr {
     AllocFailed,
 }
 
-impl Clone for CodecErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .MalformedInput => .MalformedInput,
-            .UnmappableCharacter => .UnmappableCharacter,
-            .InvalidPadding => .InvalidPadding,
-            .OutputTooSmall => .OutputTooSmall,
-            .UnsupportedCharset => .UnsupportedCharset,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for CodecErr {}
-
-impl Eq for CodecErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .MalformedInput => other.* matches .MalformedInput,
-            .UnmappableCharacter => other.* matches .UnmappableCharacter,
-            .InvalidPadding => other.* matches .InvalidPadding,
-            .OutputTooSmall => other.* matches .OutputTooSmall,
-            .UnsupportedCharset => other.* matches .UnsupportedCharset,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for CodecErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .MalformedInput => output.write_str("CodecErr.MalformedInput"),
-            .UnmappableCharacter => output.write_str("CodecErr.UnmappableCharacter"),
-            .InvalidPadding => output.write_str("CodecErr.InvalidPadding"),
-            .OutputTooSmall => output.write_str("CodecErr.OutputTooSmall"),
-            .UnsupportedCharset => output.write_str("CodecErr.UnsupportedCharset"),
-            .AllocFailed => output.write_str("CodecErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for CodecErr;

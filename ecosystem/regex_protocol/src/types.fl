@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.{bool, str, usize}
 
 {-
@@ -10,22 +10,7 @@ pub struct RegexSpan {
     end: usize,
 }
 
-impl Clone for RegexSpan {
-    fn clone(*self) -> Self {
-        RegexSpan {
-            start: self.start.*,
-            end: self.end.*,
-        }
-    }
-}
-
-impl Copy for RegexSpan {}
-
-impl Eq for RegexSpan {
-    fn eq(*self, other: *Self) -> bool {
-        self.start.* == other.start.* and self.end.* == other.end.*
-    }
-}
+derive Clone, Copy, Eq for RegexSpan;
 
 impl RegexSpan {
     pub pure fn new(start: usize, end: usize) -> Self {
@@ -45,15 +30,7 @@ impl RegexSpan {
     }
 }
 
-impl Debug for RegexSpan {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("RegexSpan { start: ")!;
-        self.start.as(Display).fmt(output)!;
-        output.write_str(", end: ")!;
-        self.end.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Debug for RegexSpan;
 
 {-
     Flavor-independent compilation flags forwarded to Tier 3 regex compilers.
@@ -76,29 +53,7 @@ impl RegexFlags {
     }
 }
 
-impl Clone for RegexFlags {
-    fn clone(*self) -> Self {
-        RegexFlags {
-            case_insensitive: self.case_insensitive.*,
-            multi_line: self.multi_line.*,
-            dot_matches_newline: self.dot_matches_newline.*,
-            unicode: self.unicode.*,
-            swap_greed: self.swap_greed.*,
-        }
-    }
-}
-
-impl Copy for RegexFlags {}
-
-impl Eq for RegexFlags {
-    fn eq(*self, other: *Self) -> bool {
-        self.case_insensitive.* == other.case_insensitive.*
-            and self.multi_line.* == other.multi_line.*
-            and self.dot_matches_newline.* == other.dot_matches_newline.*
-            and self.unicode.* == other.unicode.*
-            and self.swap_greed.* == other.swap_greed.*
-    }
-}
+derive Clone, Copy, Eq for RegexFlags;
 
 {-
     Anchoring mode descriptor for match execution protocols.
@@ -109,27 +64,7 @@ pub enum MatchAnchor {
     full_match,
 }
 
-impl Clone for MatchAnchor {
-    fn clone(*self) -> Self {
-        self.* match {
-            .unanchored => .unanchored,
-            .anchored_start => .anchored_start,
-            .full_match => .full_match,
-        }
-    }
-}
-
-impl Copy for MatchAnchor {}
-
-impl Eq for MatchAnchor {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .unanchored => other.* matches .unanchored,
-            .anchored_start => other.* matches .anchored_start,
-            .full_match => other.* matches .full_match,
-        }
-    }
-}
+derive Clone, Copy, Eq for MatchAnchor;
 
 {-
     Metadata describing one capture group slot in a compiled pattern.
@@ -139,13 +74,4 @@ pub struct CaptureGroupInfo {
     name: ?str,
 }
 
-impl Clone for CaptureGroupInfo {
-    fn clone(*self) -> Self {
-        CaptureGroupInfo {
-            index: self.index.*,
-            name: self.name.*,
-        }
-    }
-}
-
-impl Copy for CaptureGroupInfo {}
+derive Clone, Copy for CaptureGroupInfo;

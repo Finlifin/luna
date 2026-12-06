@@ -6,7 +6,6 @@ use builtin.{
     Hash,
     Hasher,
     Ord,
-    Order,
     Slice,
     Symbol,
     Type,
@@ -59,53 +58,7 @@ impl Severity {
     }
 }
 
-impl Clone for Severity {
-    fn clone(*self) -> Self {
-        self.* match {
-            .trace => .trace,
-            .debug => .debug,
-            .info => .info,
-            .warn => .warn,
-            .err => .err,
-            .fatal => .fatal,
-        }
-    }
-}
-
-impl Copy for Severity {}
-
-impl Eq for Severity {
-    fn eq(*self, other: *Self) -> bool {
-        self.*.as_rank() == other.*.as_rank()
-    }
-}
-
-impl Ord for Severity {
-    fn cmp(*self, other: *Self) -> Order {
-        let left = self.*.as_rank();
-        let right = other.*.as_rank();
-        if left < right {
-            return .less;
-        }
-        if left > right {
-            return .greater;
-        }
-        .equal
-    }
-}
-
-impl Debug for Severity {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .trace => output.write_str("Severity.trace"),
-            .debug => output.write_str("Severity.debug"),
-            .info => output.write_str("Severity.info"),
-            .warn => output.write_str("Severity.warn"),
-            .err => output.write_str("Severity.err"),
-            .fatal => output.write_str("Severity.fatal"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Ord, Debug for Severity;
 
 pub newtype SpanId = u64;
 
@@ -169,21 +122,7 @@ pub enum FieldScalar {
     symbol_val(Symbol),
 }
 
-impl Clone for FieldScalar {
-    fn clone(*self) -> Self {
-        self.* match {
-            .bool_val(v) => .bool_val(v),
-            .i64_val(v) => .i64_val(v),
-            .u64_val(v) => .u64_val(v),
-            .f64_val(v) => .f64_val(v),
-            .str_val(v) => .str_val(v),
-            .bytes_val(v) => .bytes_val(v),
-            .symbol_val(v) => .symbol_val(v),
-        }
-    }
-}
-
-impl Copy for FieldScalar {}
+derive Clone, Copy for FieldScalar;
 
 pub struct LogField {
     key: str,
@@ -204,13 +143,4 @@ impl LogField {
     }
 }
 
-impl Clone for LogField {
-    fn clone(*self) -> Self {
-        LogField {
-            key: self.key.*,
-            value: self.value.*,
-        }
-    }
-}
-
-impl Copy for LogField {}
+derive Clone, Copy for LogField;

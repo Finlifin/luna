@@ -135,49 +135,7 @@ impl Interest {
     }
 }
 
-impl Clone for Interest {
-    fn clone(*self) -> Self {
-        self.* match {
-            .readable => .readable,
-            .writable => .writable,
-            .both => .both,
-        }
-    }
-}
-
-impl Copy for Interest {}
-
-impl Eq for Interest {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .readable =>
-                other.* match {
-                    .readable => true,
-                    _ => false,
-                },
-            .writable =>
-                other.* match {
-                    .writable => true,
-                    _ => false,
-                },
-            .both =>
-                other.* match {
-                    .both => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for Interest {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .readable => output.write_str("Interest.readable"),
-            .writable => output.write_str("Interest.writable"),
-            .both => output.write_str("Interest.both"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for Interest;
 
 pub enum PollState where T {
     ready(T),
@@ -207,45 +165,7 @@ impl PollState<T> where T {
     }
 }
 
-impl Clone for PollState<T> where T :- Clone {
-    fn clone(*self) -> Self {
-        self match {
-            ref .ready(val) => .ready(val.as(Clone).clone()),
-            ref .pending => .pending,
-        }
-    }
-}
-
-impl Copy for PollState<T> where T :- Copy {}
-
-impl Eq for PollState<T> where T :- Eq {
-    fn eq(*self, other: *Self) -> bool {
-        self match {
-            ref .ready(
-                left,
-            ) =>
-                other match {
-                    ref .ready(right) => left.as(Eq).eq(right),
-                    ref .pending => false,
-                },
-            ref .pending =>
-                other match {
-                    ref .ready(_) => false,
-                    ref .pending => true,
-                },
-        }
-    }
-}
-
-impl Debug for PollState<T> where T :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self match {
-            ref .ready(val) => {
-                output.write_str("PollState.ready(")!;
-                val.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            ref .pending => output.write_str("PollState.pending"),
-        }
-    }
-}
+derive Clone for PollState<T> where T :- Clone;
+derive Copy for PollState<T> where T :- Copy;
+derive Eq for PollState<T> where T :- Eq;
+derive Debug for PollState<T> where T :- Debug;

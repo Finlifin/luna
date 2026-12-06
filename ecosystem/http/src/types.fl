@@ -57,24 +57,7 @@ impl Method {
     }
 }
 
-impl Clone for Method {
-    fn clone(*self) -> Self {
-        self.* match {
-            .get => .get,
-            .head => .head,
-            .post => .post,
-            .put => .put,
-            .delete => .delete,
-            .connect => .connect,
-            .options => .options,
-            .trace => .trace,
-            .patch => .patch,
-            .custom(name) => .custom(name),
-        }
-    }
-}
-
-impl Copy for Method {}
+derive Clone, Copy for Method;
 
 impl Eq for Method {
     fn eq(*self, other: *Self) -> bool {
@@ -107,56 +90,7 @@ impl Version {
     }
 }
 
-impl Clone for Version {
-    fn clone(*self) -> Self {
-        self.* match {
-            .http_1_0 => .http_1_0,
-            .http_1_1 => .http_1_1,
-            .http_2 => .http_2,
-            .http_3 => .http_3,
-        }
-    }
-}
-
-impl Copy for Version {}
-
-impl Eq for Version {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .http_1_0 =>
-                other.* match {
-                    .http_1_0 => true,
-                    _ => false,
-                },
-            .http_1_1 =>
-                other.* match {
-                    .http_1_1 => true,
-                    _ => false,
-                },
-            .http_2 =>
-                other.* match {
-                    .http_2 => true,
-                    _ => false,
-                },
-            .http_3 =>
-                other.* match {
-                    .http_3 => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for Version {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .http_1_0 => output.write_str("Version.http_1_0"),
-            .http_1_1 => output.write_str("Version.http_1_1"),
-            .http_2 => output.write_str("Version.http_2"),
-            .http_3 => output.write_str("Version.http_3"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for Version;
 
 pub newtype StatusCode = u16;
 

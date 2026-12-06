@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.{Slice, Type, bool, str, u16, usize, void}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
@@ -25,100 +25,7 @@ pub enum SchemaKind {
     tuple_kind,
 }
 
-impl Clone for SchemaKind {
-    fn clone(*self) -> Self {
-        self.* match {
-            .unit_kind => .unit_kind,
-            .bool_kind => .bool_kind,
-            .signed_int_kind(bits) => .signed_int_kind(bits),
-            .unsigned_int_kind(bits) => .unsigned_int_kind(bits),
-            .float_kind(bits) => .float_kind(bits),
-            .char_kind => .char_kind,
-            .string_kind => .string_kind,
-            .bytes_kind => .bytes_kind,
-            .optional_kind => .optional_kind,
-            .seq_kind => .seq_kind,
-            .map_kind => .map_kind,
-            .struct_kind => .struct_kind,
-            .enum_kind => .enum_kind,
-            .tuple_kind => .tuple_kind,
-        }
-    }
-}
-
-impl Copy for SchemaKind {}
-
-impl Eq for SchemaKind {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .unit_kind => other.* matches .unit_kind,
-            .bool_kind => other.* matches .bool_kind,
-            .signed_int_kind(
-                a,
-            ) =>
-                other.* match {
-                    .signed_int_kind(b) => a == b,
-                    _ => false,
-                },
-            .unsigned_int_kind(
-                a,
-            ) =>
-                other.* match {
-                    .unsigned_int_kind(b) => a == b,
-                    _ => false,
-                },
-            .float_kind(
-                a,
-            ) =>
-                other.* match {
-                    .float_kind(b) => a == b,
-                    _ => false,
-                },
-            .char_kind => other.* matches .char_kind,
-            .string_kind => other.* matches .string_kind,
-            .bytes_kind => other.* matches .bytes_kind,
-            .optional_kind => other.* matches .optional_kind,
-            .seq_kind => other.* matches .seq_kind,
-            .map_kind => other.* matches .map_kind,
-            .struct_kind => other.* matches .struct_kind,
-            .enum_kind => other.* matches .enum_kind,
-            .tuple_kind => other.* matches .tuple_kind,
-        }
-    }
-}
-
-impl Debug for SchemaKind {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .unit_kind => output.write_str("SchemaKind.unit_kind"),
-            .bool_kind => output.write_str("SchemaKind.bool_kind"),
-            .signed_int_kind(bits) => {
-                output.write_str("SchemaKind.signed_int_kind(")!;
-                bits.ref.as(Display).fmt(output)!;
-                output.write_str(")")
-            },
-            .unsigned_int_kind(bits) => {
-                output.write_str("SchemaKind.unsigned_int_kind(")!;
-                bits.ref.as(Display).fmt(output)!;
-                output.write_str(")")
-            },
-            .float_kind(bits) => {
-                output.write_str("SchemaKind.float_kind(")!;
-                bits.ref.as(Display).fmt(output)!;
-                output.write_str(")")
-            },
-            .char_kind => output.write_str("SchemaKind.char_kind"),
-            .string_kind => output.write_str("SchemaKind.string_kind"),
-            .bytes_kind => output.write_str("SchemaKind.bytes_kind"),
-            .optional_kind => output.write_str("SchemaKind.optional_kind"),
-            .seq_kind => output.write_str("SchemaKind.seq_kind"),
-            .map_kind => output.write_str("SchemaKind.map_kind"),
-            .struct_kind => output.write_str("SchemaKind.struct_kind"),
-            .enum_kind => output.write_str("SchemaKind.enum_kind"),
-            .tuple_kind => output.write_str("SchemaKind.tuple_kind"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for SchemaKind;
 
 pub struct SchemaField {
     wire_name: str,
@@ -148,37 +55,7 @@ impl SchemaField {
     }
 }
 
-impl Clone for SchemaField {
-    fn clone(*self) -> Self {
-        SchemaField {
-            wire_name: self.wire_name.*,
-            required: self.required.*,
-            type_name: self.type_name.*,
-        }
-    }
-}
-
-impl Copy for SchemaField {}
-
-impl Eq for SchemaField {
-    fn eq(*self, other: *Self) -> bool {
-        self.required.* == other.required.*
-            and self.wire_name.* == other.wire_name.*
-            and self.type_name.* == other.type_name.*
-    }
-}
-
-impl Debug for SchemaField {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("SchemaField { wire_name: \"")!;
-        output.write_str(self.wire_name.*)!;
-        output.write_str("\", required: ")!;
-        self.required.as(Display).fmt(output)!;
-        output.write_str(", type_name: \"")!;
-        output.write_str(self.type_name.*)!;
-        output.write_str("\" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for SchemaField;
 
 pub struct SchemaDescriptor
 where
@@ -231,31 +108,4 @@ pub enum StreamStep {
     completed,
 }
 
-impl Clone for StreamStep {
-    fn clone(*self) -> Self {
-        self.* match {
-            .more_needed => .more_needed,
-            .completed => .completed,
-        }
-    }
-}
-
-impl Copy for StreamStep {}
-
-impl Eq for StreamStep {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .more_needed => other.* matches .more_needed,
-            .completed => other.* matches .completed,
-        }
-    }
-}
-
-impl Debug for StreamStep {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .more_needed => output.write_str("StreamStep.more_needed"),
-            .completed => output.write_str("StreamStep.completed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for StreamStep;

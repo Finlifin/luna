@@ -1,6 +1,6 @@
 use builtin.Array;
 use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.hash.{Hash, Hasher}
+use builtin.hash.Hash;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
@@ -21,56 +21,7 @@ pub enum AddrParseErr {
     EmptyInput,
 }
 
-impl Clone for AddrParseErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .InvalidIp => .InvalidIp,
-            .InvalidPort => .InvalidPort,
-            .InvalidSocketAddr => .InvalidSocketAddr,
-            .EmptyInput => .EmptyInput,
-        }
-    }
-}
-
-impl Copy for AddrParseErr {}
-
-impl Eq for AddrParseErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .InvalidIp =>
-                other.* match {
-                    .InvalidIp => true,
-                    _ => false,
-                },
-            .InvalidPort =>
-                other.* match {
-                    .InvalidPort => true,
-                    _ => false,
-                },
-            .InvalidSocketAddr =>
-                other.* match {
-                    .InvalidSocketAddr => true,
-                    _ => false,
-                },
-            .EmptyInput =>
-                other.* match {
-                    .EmptyInput => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for AddrParseErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .InvalidIp => output.write_str("AddrParseErr.InvalidIp"),
-            .InvalidPort => output.write_str("AddrParseErr.InvalidPort"),
-            .InvalidSocketAddr => output.write_str("AddrParseErr.InvalidSocketAddr"),
-            .EmptyInput => output.write_str("AddrParseErr.EmptyInput"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for AddrParseErr;
 
 impl Send for AddrParseErr {}
 impl Sync for AddrParseErr {}
@@ -90,124 +41,7 @@ pub enum NetErr {
     InvalidInput,
 }
 
-impl Clone for NetErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .Io(e) => .Io(e),
-            .AddrParse(e) => .AddrParse(e),
-            .DnsResolutionFailed(c) => .DnsResolutionFailed(c),
-            .AddrInUse => .AddrInUse,
-            .AddrNotAvailable => .AddrNotAvailable,
-            .ConnectionRefused => .ConnectionRefused,
-            .ConnectionReset => .ConnectionReset,
-            .ConnectionAborted => .ConnectionAborted,
-            .NotConnected => .NotConnected,
-            .TimedOut => .TimedOut,
-            .WouldBlock => .WouldBlock,
-            .InvalidInput => .InvalidInput,
-        }
-    }
-}
-
-impl Copy for NetErr {}
-
-impl Eq for NetErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .Io(a) =>
-                other.* match {
-                    .Io(b) => a.ref.as(Eq).eq(b.ref),
-                    _ => false,
-                },
-            .AddrParse(a) =>
-                other.* match {
-                    .AddrParse(b) => a.ref.as(Eq).eq(b.ref),
-                    _ => false,
-                },
-            .DnsResolutionFailed(a) =>
-                other.* match {
-                    .DnsResolutionFailed(b) => a == b,
-                    _ => false,
-                },
-            .AddrInUse =>
-                other.* match {
-                    .AddrInUse => true,
-                    _ => false,
-                },
-            .AddrNotAvailable =>
-                other.* match {
-                    .AddrNotAvailable => true,
-                    _ => false,
-                },
-            .ConnectionRefused =>
-                other.* match {
-                    .ConnectionRefused => true,
-                    _ => false,
-                },
-            .ConnectionReset =>
-                other.* match {
-                    .ConnectionReset => true,
-                    _ => false,
-                },
-            .ConnectionAborted =>
-                other.* match {
-                    .ConnectionAborted => true,
-                    _ => false,
-                },
-            .NotConnected =>
-                other.* match {
-                    .NotConnected => true,
-                    _ => false,
-                },
-            .TimedOut =>
-                other.* match {
-                    .TimedOut => true,
-                    _ => false,
-                },
-            .WouldBlock =>
-                other.* match {
-                    .WouldBlock => true,
-                    _ => false,
-                },
-            .InvalidInput =>
-                other.* match {
-                    .InvalidInput => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for NetErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .Io(e) => {
-                output.write_str("NetErr.Io(")!;
-                e.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .AddrParse(e) => {
-                output.write_str("NetErr.AddrParse(")!;
-                e.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .DnsResolutionFailed(code) => {
-                output.write_str("NetErr.DnsResolutionFailed(")!;
-                code.ref.as(Display).fmt(output)!;
-                output.write_byte(41)
-            },
-            .AddrInUse => output.write_str("NetErr.AddrInUse"),
-            .AddrNotAvailable => output.write_str("NetErr.AddrNotAvailable"),
-            .ConnectionRefused => output.write_str("NetErr.ConnectionRefused"),
-            .ConnectionReset => output.write_str("NetErr.ConnectionReset"),
-            .ConnectionAborted => output.write_str("NetErr.ConnectionAborted"),
-            .NotConnected => output.write_str("NetErr.NotConnected"),
-            .TimedOut => output.write_str("NetErr.TimedOut"),
-            .WouldBlock => output.write_str("NetErr.WouldBlock"),
-            .InvalidInput => output.write_str("NetErr.InvalidInput"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for NetErr;
 
 impl Send for NetErr {}
 impl Sync for NetErr {}
@@ -218,49 +52,7 @@ pub enum Shutdown {
     both,
 }
 
-impl Clone for Shutdown {
-    fn clone(*self) -> Self {
-        self.* match {
-            .read => .read,
-            .write => .write,
-            .both => .both,
-        }
-    }
-}
-
-impl Copy for Shutdown {}
-
-impl Eq for Shutdown {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .read =>
-                other.* match {
-                    .read => true,
-                    _ => false,
-                },
-            .write =>
-                other.* match {
-                    .write => true,
-                    _ => false,
-                },
-            .both =>
-                other.* match {
-                    .both => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for Shutdown {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .read => output.write_str("Shutdown.read"),
-            .write => output.write_str("Shutdown.write"),
-            .both => output.write_str("Shutdown.both"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for Shutdown;
 
 impl Send for Shutdown {}
 impl Sync for Shutdown {}
@@ -531,40 +323,7 @@ impl Ipv4Addr {
     }
 }
 
-impl Clone for Ipv4Addr {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for Ipv4Addr {}
-
-impl Eq for Ipv4Addr {
-    fn eq(*self, other: *Self) -> bool {
-        self.to_bits() == other.to_bits()
-    }
-}
-
-impl Ord for Ipv4Addr {
-    fn cmp(*self, other: *Self) -> Order {
-        let l = self.to_bits();
-        let r = other.to_bits();
-        if l < r {
-            .less
-        } else if l == r {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl Hash for Ipv4Addr {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let bits = self.to_bits();
-        bits.ref.as(Hash).hash(state);
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for Ipv4Addr;
 
 impl Display for Ipv4Addr {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
@@ -614,13 +373,7 @@ struct SegmentBuffer {
     h: u16,
 }
 
-impl Clone for SegmentBuffer {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for SegmentBuffer {}
+derive Clone, Copy for SegmentBuffer;
 
 pure fn seg_empty() -> SegmentBuffer {
     SegmentBuffer { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 }
@@ -909,40 +662,7 @@ impl Ipv6Addr {
     }
 }
 
-impl Clone for Ipv6Addr {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for Ipv6Addr {}
-
-impl Eq for Ipv6Addr {
-    fn eq(*self, other: *Self) -> bool {
-        self.to_bits() == other.to_bits()
-    }
-}
-
-impl Ord for Ipv6Addr {
-    fn cmp(*self, other: *Self) -> Order {
-        let l = self.to_bits();
-        let r = other.to_bits();
-        if l < r {
-            .less
-        } else if l == r {
-            .equal
-        } else {
-            .greater
-        }
-    }
-}
-
-impl Hash for Ipv6Addr {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let bits = self.to_bits();
-        bits.ref.as(Hash).hash(state);
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for Ipv6Addr;
 
 impl Display for Ipv6Addr {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
@@ -1088,62 +808,7 @@ impl IpAddr {
     }
 }
 
-impl Clone for IpAddr {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for IpAddr {}
-
-impl Eq for IpAddr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .v4(a) =>
-                other.* match {
-                    .v4(b) => a.ref.as(Eq).eq(b.ref),
-                    .v6(_) => false,
-                },
-            .v6(a) =>
-                other.* match {
-                    .v4(_) => false,
-                    .v6(b) => a.ref.as(Eq).eq(b.ref),
-                },
-        }
-    }
-}
-
-impl Ord for IpAddr {
-    fn cmp(*self, other: *Self) -> Order {
-        self.* match {
-            .v4(a) =>
-                other.* match {
-                    .v4(b) => a.ref.as(Ord).cmp(b.ref),
-                    .v6(_) => .less,
-                },
-            .v6(a) =>
-                other.* match {
-                    .v4(_) => .greater,
-                    .v6(b) => a.ref.as(Ord).cmp(b.ref),
-                },
-        }
-    }
-}
-
-impl Hash for IpAddr {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.* match {
-            .v4(a) => {
-                state.as(Hasher).write_u8(4);
-                a.ref.as(Hash).hash(state);
-            },
-            .v6(a) => {
-                state.as(Hasher).write_u8(6);
-                a.ref.as(Hash).hash(state);
-            },
-        }
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for IpAddr;
 
 impl Display for IpAddr {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
@@ -1216,36 +881,7 @@ impl SocketAddrV4 {
     }
 }
 
-impl Clone for SocketAddrV4 {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for SocketAddrV4 {}
-
-impl Eq for SocketAddrV4 {
-    fn eq(*self, other: *Self) -> bool {
-        self.addr_ip.as(Eq).eq(other.addr_ip) and self.addr_port.* == other.addr_port.*
-    }
-}
-
-impl Ord for SocketAddrV4 {
-    fn cmp(*self, other: *Self) -> Order {
-        let ip_ord = self.addr_ip.as(Ord).cmp(other.addr_ip);
-        ip_ord match {
-            .equal => self.addr_port.as(Ord).cmp(other.addr_port),
-            _ => ip_ord,
-        }
-    }
-}
-
-impl Hash for SocketAddrV4 {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.addr_ip.as(Hash).hash(state);
-        self.addr_port.as(Hash).hash(state);
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for SocketAddrV4;
 
 impl Display for SocketAddrV4 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
@@ -1352,22 +988,7 @@ impl SocketAddrV6 {
     }
 }
 
-impl Clone for SocketAddrV6 {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for SocketAddrV6 {}
-
-impl Eq for SocketAddrV6 {
-    fn eq(*self, other: *Self) -> bool {
-        self.addr_ip.as(Eq).eq(other.addr_ip)
-            and self.addr_port.* == other.addr_port.*
-            and self.addr_flowinfo.* == other.addr_flowinfo.*
-            and self.addr_scope_id.* == other.addr_scope_id.*
-    }
-}
+derive Clone, Copy, Eq, Hash for SocketAddrV6;
 
 impl Ord for SocketAddrV6 {
     fn cmp(*self, other: *Self) -> Order {
@@ -1376,15 +997,6 @@ impl Ord for SocketAddrV6 {
             .equal => self.addr_port.as(Ord).cmp(other.addr_port),
             _ => ip_ord,
         }
-    }
-}
-
-impl Hash for SocketAddrV6 {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.addr_ip.as(Hash).hash(state);
-        self.addr_port.as(Hash).hash(state);
-        self.addr_flowinfo.as(Hash).hash(state);
-        self.addr_scope_id.as(Hash).hash(state);
     }
 }
 
@@ -1458,56 +1070,7 @@ impl SocketAddr {
     }
 }
 
-impl Clone for SocketAddr {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for SocketAddr {}
-
-impl Eq for SocketAddr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .v4(a) =>
-                other.* match {
-                    .v4(b) => a.ref.as(Eq).eq(b.ref),
-                    .v6(_) => false,
-                },
-            .v6(a) =>
-                other.* match {
-                    .v4(_) => false,
-                    .v6(b) => a.ref.as(Eq).eq(b.ref),
-                },
-        }
-    }
-}
-
-impl Ord for SocketAddr {
-    fn cmp(*self, other: *Self) -> Order {
-        self.* match {
-            .v4(a) =>
-                other.* match {
-                    .v4(b) => a.ref.as(Ord).cmp(b.ref),
-                    .v6(_) => .less,
-                },
-            .v6(a) =>
-                other.* match {
-                    .v4(_) => .greater,
-                    .v6(b) => a.ref.as(Ord).cmp(b.ref),
-                },
-        }
-    }
-}
-
-impl Hash for SocketAddr {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.* match {
-            .v4(a) => a.ref.as(Hash).hash(state),
-            .v6(a) => a.ref.as(Hash).hash(state),
-        }
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for SocketAddr;
 
 impl Display for SocketAddr {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void

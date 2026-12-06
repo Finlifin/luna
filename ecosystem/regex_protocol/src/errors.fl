@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{bool}
+use builtin.fmt.Debug;
+
 
 {-
     Failure categories for compile-time and runtime regular expression
@@ -18,55 +18,4 @@ pub enum RegexErr {
     AllocFailed,
 }
 
-impl Clone for RegexErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .EmptyPattern => .EmptyPattern,
-            .SyntaxError => .SyntaxError,
-            .UnbalancedParen => .UnbalancedParen,
-            .InvalidQuantifier => .InvalidQuantifier,
-            .InvalidEscape => .InvalidEscape,
-            .InvalidCharClass => .InvalidCharClass,
-            .CaptureOverflow => .CaptureOverflow,
-            .StateLimitExceeded => .StateLimitExceeded,
-            .UnsupportedFeature => .UnsupportedFeature,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for RegexErr {}
-
-impl Eq for RegexErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .EmptyPattern => other.* matches .EmptyPattern,
-            .SyntaxError => other.* matches .SyntaxError,
-            .UnbalancedParen => other.* matches .UnbalancedParen,
-            .InvalidQuantifier => other.* matches .InvalidQuantifier,
-            .InvalidEscape => other.* matches .InvalidEscape,
-            .InvalidCharClass => other.* matches .InvalidCharClass,
-            .CaptureOverflow => other.* matches .CaptureOverflow,
-            .StateLimitExceeded => other.* matches .StateLimitExceeded,
-            .UnsupportedFeature => other.* matches .UnsupportedFeature,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for RegexErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .EmptyPattern => output.write_str("RegexErr.EmptyPattern"),
-            .SyntaxError => output.write_str("RegexErr.SyntaxError"),
-            .UnbalancedParen => output.write_str("RegexErr.UnbalancedParen"),
-            .InvalidQuantifier => output.write_str("RegexErr.InvalidQuantifier"),
-            .InvalidEscape => output.write_str("RegexErr.InvalidEscape"),
-            .InvalidCharClass => output.write_str("RegexErr.InvalidCharClass"),
-            .CaptureOverflow => output.write_str("RegexErr.CaptureOverflow"),
-            .StateLimitExceeded => output.write_str("RegexErr.StateLimitExceeded"),
-            .UnsupportedFeature => output.write_str("RegexErr.UnsupportedFeature"),
-            .AllocFailed => output.write_str("RegexErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for RegexErr;

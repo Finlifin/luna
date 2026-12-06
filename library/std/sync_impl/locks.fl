@@ -23,42 +23,7 @@ pub enum TryLockErr {
     Poisoned,
 }
 
-impl Clone for TryLockErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .WouldBlock => .WouldBlock,
-            .Poisoned => .Poisoned,
-        }
-    }
-}
-
-impl Copy for TryLockErr {}
-
-impl Eq for TryLockErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .WouldBlock =>
-                other.* match {
-                    .WouldBlock => true,
-                    .Poisoned => false,
-                },
-            .Poisoned =>
-                other.* match {
-                    .WouldBlock => false,
-                    .Poisoned => true,
-                },
-        }
-    }
-}
-
-impl Debug for TryLockErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .WouldBlock => output.write_str("TryLockErr.WouldBlock"),
-            .Poisoned => output.write_str("TryLockErr.Poisoned"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for TryLockErr;
 
 impl Send for TryLockErr {}
 impl Sync for TryLockErr {}
@@ -481,19 +446,7 @@ impl WaitTimeoutResult {
     }
 }
 
-impl Clone for WaitTimeoutResult {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for WaitTimeoutResult {}
-
-impl Eq for WaitTimeoutResult {
-    fn eq(*self, other: *Self) -> bool {
-        self.timed_out_flag.* == other.timed_out_flag.*
-    }
-}
+derive Clone, Copy, Eq for WaitTimeoutResult;
 
 impl Debug for WaitTimeoutResult {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
@@ -934,19 +887,7 @@ impl BarrierWaitResult {
     }
 }
 
-impl Clone for BarrierWaitResult {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-impl Copy for BarrierWaitResult {}
-
-impl Eq for BarrierWaitResult {
-    fn eq(*self, other: *Self) -> bool {
-        self.is_leader_flag.* == other.is_leader_flag.*
-    }
-}
+derive Clone, Copy, Eq for BarrierWaitResult;
 
 impl Debug for BarrierWaitResult {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {

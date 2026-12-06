@@ -12,31 +12,7 @@ pub enum CallingConvention {
     sysv64_abi,
 }
 
-impl Clone for CallingConvention {
-    fn clone(*self) -> Self {
-        self.* match {
-            .c_abi => .c_abi,
-            .system_abi => .system_abi,
-            .fastcall_abi => .fastcall_abi,
-            .win64_abi => .win64_abi,
-            .sysv64_abi => .sysv64_abi,
-        }
-    }
-}
-
-impl Copy for CallingConvention {}
-
-impl Eq for CallingConvention {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .c_abi => other.* matches .c_abi,
-            .system_abi => other.* matches .system_abi,
-            .fastcall_abi => other.* matches .fastcall_abi,
-            .win64_abi => other.* matches .win64_abi,
-            .sysv64_abi => other.* matches .sysv64_abi,
-        }
-    }
-}
+derive Clone, Copy, Eq for CallingConvention;
 
 {-
     ABI-stable opaque raw address wrapper for pointers crossing foreign
@@ -82,22 +58,7 @@ pub struct FfiSliceRepr where T {
     len: usize,
 }
 
-impl Clone for FfiSliceRepr<T> where T {
-    fn clone(*self) -> Self {
-        FfiSliceRepr<T> {
-            data_addr: self.data_addr.*,
-            len: self.len.*,
-        }
-    }
-}
-
-impl Copy for FfiSliceRepr<T> where T {}
-
-impl Eq for FfiSliceRepr<T> where T {
-    fn eq(*self, other: *Self) -> bool {
-        self.data_addr.* == other.data_addr.* and self.len.* == other.len.*
-    }
-}
+derive Clone, Copy, Eq for FfiSliceRepr<T> where T;
 
 impl FfiSliceRepr<T> where T {
     pub pure fn empty() -> Self {
@@ -123,22 +84,7 @@ pub struct FfiStrRepr {
     byte_len: usize,
 }
 
-impl Clone for FfiStrRepr {
-    fn clone(*self) -> Self {
-        FfiStrRepr {
-            data_addr: self.data_addr.*,
-            byte_len: self.byte_len.*,
-        }
-    }
-}
-
-impl Copy for FfiStrRepr {}
-
-impl Eq for FfiStrRepr {
-    fn eq(*self, other: *Self) -> bool {
-        self.data_addr.* == other.data_addr.* and self.byte_len.* == other.byte_len.*
-    }
-}
+derive Clone, Copy, Eq for FfiStrRepr;
 
 impl FfiStrRepr {
     pub const EMPTY: FfiStrRepr = FfiStrRepr { data_addr: 0, byte_len: 0 }
@@ -162,25 +108,7 @@ pub struct ForeignLayoutSpec {
     abi_tag: Symbol,
 }
 
-impl Clone for ForeignLayoutSpec {
-    fn clone(*self) -> Self {
-        ForeignLayoutSpec {
-            byte_size: self.byte_size.*,
-            byte_align: self.byte_align.*,
-            abi_tag: self.abi_tag.*,
-        }
-    }
-}
-
-impl Copy for ForeignLayoutSpec {}
-
-impl Eq for ForeignLayoutSpec {
-    fn eq(*self, other: *Self) -> bool {
-        self.byte_size.* == other.byte_size.*
-            and self.byte_align.* == other.byte_align.*
-            and self.abi_tag.* == other.abi_tag.*
-    }
-}
+derive Clone, Copy, Eq for ForeignLayoutSpec;
 
 impl ForeignLayoutSpec {
     pub pure comptime fn of(comptime T: Type, abi_tag: Symbol) -> Self {

@@ -6,7 +6,7 @@
     `SoA` are protocolized here while concrete containers live in Tier 3 ECS /
     DOD packages. Contiguous column views use `builtin.Slice` (no `MutSlice`).
 -}
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.iterator.emit_item;
 use builtin.{Clone, Copy, Eq, Slice, Symbol, Tuple, Type, bool, u32, usize, void}
 use errors.GraphErr;
@@ -34,32 +34,7 @@ impl GenerationKey {
     }
 }
 
-impl Clone for GenerationKey {
-    fn clone(*self) -> Self {
-        GenerationKey {
-            index: self.index.*,
-            generation: self.generation.*,
-        }
-    }
-}
-
-impl Copy for GenerationKey {}
-
-impl Eq for GenerationKey {
-    fn eq(*self, other: *Self) -> bool {
-        self.index.* == other.index.* and self.generation.* == other.generation.*
-    }
-}
-
-impl Debug for GenerationKey {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("GenerationKey { index: ")!;
-        self.index.as(Display).fmt(output)!;
-        output.write_str(", generation: ")!;
-        self.generation.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for GenerationKey;
 
 pub trait GenerationalArena {
     assoc Handle: Type;

@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 use std.io.IoErr;
 
 {-
@@ -15,80 +15,4 @@ pub enum WireErr {
     AllocFailed,
 }
 
-impl Clone for WireErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .IncompleteFrame => .IncompleteFrame,
-            .FrameTooLarge => .FrameTooLarge,
-            .MalformedFrame => .MalformedFrame,
-            .InvalidUri => .InvalidUri,
-            .ProtocolViolation => .ProtocolViolation,
-            .IoFailed(err) => .IoFailed(err),
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for WireErr {}
-
-impl Eq for WireErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .IncompleteFrame =>
-                other.* match {
-                    .IncompleteFrame => true,
-                    _ => false,
-                },
-            .FrameTooLarge =>
-                other.* match {
-                    .FrameTooLarge => true,
-                    _ => false,
-                },
-            .MalformedFrame =>
-                other.* match {
-                    .MalformedFrame => true,
-                    _ => false,
-                },
-            .InvalidUri =>
-                other.* match {
-                    .InvalidUri => true,
-                    _ => false,
-                },
-            .ProtocolViolation =>
-                other.* match {
-                    .ProtocolViolation => true,
-                    _ => false,
-                },
-            .IoFailed(
-                left,
-            ) =>
-                other.* match {
-                    .IoFailed(right) => left.ref.as(Eq).eq(right.ref),
-                    _ => false,
-                },
-            .AllocFailed =>
-                other.* match {
-                    .AllocFailed => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for WireErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .IncompleteFrame => output.write_str("WireErr.IncompleteFrame"),
-            .FrameTooLarge => output.write_str("WireErr.FrameTooLarge"),
-            .MalformedFrame => output.write_str("WireErr.MalformedFrame"),
-            .InvalidUri => output.write_str("WireErr.InvalidUri"),
-            .ProtocolViolation => output.write_str("WireErr.ProtocolViolation"),
-            .IoFailed(err) => {
-                output.write_str("WireErr.IoFailed(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-            .AllocFailed => output.write_str("WireErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for WireErr;

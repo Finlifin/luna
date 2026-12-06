@@ -25,40 +25,6 @@ pub const ZERO: Duration = Duration {
     raw_nanos: 0,
 };
 
-pure fn fnv_mix_byte(state: u64, byte: u8) -> u64 {
-    let bits = state'bitvec;
-    let widened = byte'bitvec.as(u64);
-    let input = widened'bitvec;
-    let mixed = ((bits and not input) or (not bits and input)).as(u128);
-    if mixed > 18446744073709551615 {
-        return 0;
-    }
-    let product = mixed * 1099511628211;
-    product'bitvec[0..64].as(u64)
-}
-
-pure fn fnv_mix_u64(state: u64, value: u64) -> u64 {
-    var mixed = state;
-    mixed = fnv_mix_byte(mixed, value'bitvec[0..8].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[8..16].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[16..24].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[24..32].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[32..40].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[40..48].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[48..56].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[56..64].as(u8));
-    mixed
-}
-
-pure fn fnv_mix_u32(state: u64, value: u32) -> u64 {
-    var mixed = state;
-    mixed = fnv_mix_byte(mixed, value'bitvec[0..8].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[8..16].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[16..24].as(u8));
-    mixed = fnv_mix_byte(mixed, value'bitvec[24..32].as(u8));
-    mixed
-}
-
 impl Duration {
     pub pure fn new(secs: u64, nanos: u32) -> ?Duration {
         let nanos_u64 = nanos'bitvec.as(u64);
@@ -288,47 +254,7 @@ impl Splice for Duration {
     }
 }
 
-impl Clone for Duration {
-    fn clone(*self) -> Self {
-        Duration {
-            raw_secs: self.raw_secs.*,
-            raw_nanos: self.raw_nanos.*,
-        }
-    }
-}
-
-impl Copy for Duration {}
-
-impl Eq for Duration {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw_secs.* == other.raw_secs.* and self.raw_nanos.* == other.raw_nanos.*
-    }
-}
-
-impl Ord for Duration {
-    fn cmp(*self, other: *Self) -> Order {
-        if self.raw_secs.* < other.raw_secs.* {
-            return .less;
-        }
-        if self.raw_secs.* > other.raw_secs.* {
-            return .greater;
-        }
-        if self.raw_nanos.* < other.raw_nanos.* {
-            return .less;
-        }
-        if self.raw_nanos.* > other.raw_nanos.* {
-            return .greater;
-        }
-        .equal
-    }
-}
-
-impl Hash for Duration {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.raw_secs.as(Hash).hash(state);
-        self.raw_nanos.as(Hash).hash(state);
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for Duration;
 
 impl Debug for Duration {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {

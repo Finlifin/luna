@@ -6,9 +6,9 @@
     Concrete adjacency-list, CSR, and matrix graph implementations live in
     Tier 3 packages.
 -}
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use builtin.iterator.emit_item;
-use builtin.{Clone, Copy, Eq, Tuple, Type, bool, usize, void}
+use builtin.{Clone, Copy, Eq, Tuple, Type, usize, void}
 use errors.GraphErr;
 use std.mem.AllocErr;
 
@@ -17,35 +17,7 @@ pub enum EdgeDirection {
     incoming,
 }
 
-impl Clone for EdgeDirection {
-    fn clone(*self) -> Self {
-        self.* match {
-            .outgoing => .outgoing,
-            .incoming => .incoming,
-        }
-    }
-}
-
-impl Copy for EdgeDirection {}
-
-impl Eq for EdgeDirection {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.outgoing, .outgoing) => true,
-            (.incoming, .incoming) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for EdgeDirection {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .outgoing => output.write_str("EdgeDirection.outgoing"),
-            .incoming => output.write_str("EdgeDirection.incoming"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for EdgeDirection;
 
 pub trait GraphView {
     assoc NodeId: Type;

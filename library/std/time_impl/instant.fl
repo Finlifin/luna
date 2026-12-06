@@ -148,51 +148,7 @@ impl Instant {
     }
 }
 
-impl Clone for Instant {
-    fn clone(*self) -> Self {
-        Instant {
-            raw_secs: self.raw_secs.*,
-            raw_nanos: self.raw_nanos.*,
-        }
-    }
-}
-
-impl Copy for Instant {}
-
-impl Eq for Instant {
-    fn eq(*self, other: *Self) -> bool {
-        self.raw_secs.* == other.raw_secs.* and self.raw_nanos.* == other.raw_nanos.*
-    }
-}
-
-impl Ord for Instant {
-    fn cmp(*self, other: *Self) -> Order {
-        if self.raw_secs.* < other.raw_secs.* {
-            return .less;
-        }
-        if self.raw_secs.* > other.raw_secs.* {
-            return .greater;
-        }
-        if self.raw_nanos.* < other.raw_nanos.* {
-            return .less;
-        }
-        if self.raw_nanos.* > other.raw_nanos.* {
-            return .greater;
-        }
-        .equal
-    }
-}
-
-impl Hash for Instant {
-    fn hash(*self, state: *H)
-    where
-        H: Type,
-        requires H :- Hasher,
-    {
-        self.raw_secs.as(Hash).hash(state);
-        self.raw_nanos.as(Hash).hash(state);
-    }
-}
+derive Clone, Copy, Eq, Ord, Hash for Instant;
 
 impl Debug for Instant {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {

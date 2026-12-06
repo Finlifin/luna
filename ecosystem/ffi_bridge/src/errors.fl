@@ -1,5 +1,4 @@
-use builtin.bool;
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 
 {-
     Failure categories for cross-language FFI marshaling, pointer validation,
@@ -17,52 +16,4 @@ pub enum FfiMarshalErr {
     AllocFailed,
 }
 
-impl Clone for FfiMarshalErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .NullPointer => .NullPointer,
-            .InvalidUtf8 => .InvalidUtf8,
-            .LayoutMismatch => .LayoutMismatch,
-            .AbiVersionMismatch => .AbiVersionMismatch,
-            .SymbolNotFound => .SymbolNotFound,
-            .BufferOverflow => .BufferOverflow,
-            .InvalidAlignment => .InvalidAlignment,
-            .UnsupportedAbi => .UnsupportedAbi,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for FfiMarshalErr {}
-
-impl Eq for FfiMarshalErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .NullPointer => other.* matches .NullPointer,
-            .InvalidUtf8 => other.* matches .InvalidUtf8,
-            .LayoutMismatch => other.* matches .LayoutMismatch,
-            .AbiVersionMismatch => other.* matches .AbiVersionMismatch,
-            .SymbolNotFound => other.* matches .SymbolNotFound,
-            .BufferOverflow => other.* matches .BufferOverflow,
-            .InvalidAlignment => other.* matches .InvalidAlignment,
-            .UnsupportedAbi => other.* matches .UnsupportedAbi,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for FfiMarshalErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .NullPointer => output.write_str("FfiMarshalErr.NullPointer"),
-            .InvalidUtf8 => output.write_str("FfiMarshalErr.InvalidUtf8"),
-            .LayoutMismatch => output.write_str("FfiMarshalErr.LayoutMismatch"),
-            .AbiVersionMismatch => output.write_str("FfiMarshalErr.AbiVersionMismatch"),
-            .SymbolNotFound => output.write_str("FfiMarshalErr.SymbolNotFound"),
-            .BufferOverflow => output.write_str("FfiMarshalErr.BufferOverflow"),
-            .InvalidAlignment => output.write_str("FfiMarshalErr.InvalidAlignment"),
-            .UnsupportedAbi => output.write_str("FfiMarshalErr.UnsupportedAbi"),
-            .AllocFailed => output.write_str("FfiMarshalErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for FfiMarshalErr;

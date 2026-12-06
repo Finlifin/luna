@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 
 pub enum IoErr {
     Os(i64),
@@ -6,56 +6,7 @@ pub enum IoErr {
     UnexpectedEof,
 }
 
-impl Clone for IoErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .Os(code) => .Os(code),
-            .WriteZero => .WriteZero,
-            .UnexpectedEof => .UnexpectedEof,
-        }
-    }
-}
-
-impl Copy for IoErr {}
-
-impl Eq for IoErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .Os(left) =>
-                other.* match {
-                    .Os(right) => left == right,
-                    .WriteZero => false,
-                    .UnexpectedEof => false,
-                },
-            .WriteZero =>
-                other.* match {
-                    .Os(_) => false,
-                    .WriteZero => true,
-                    .UnexpectedEof => false,
-                },
-            .UnexpectedEof =>
-                other.* match {
-                    .Os(_) => false,
-                    .WriteZero => false,
-                    .UnexpectedEof => true,
-                },
-        }
-    }
-}
-
-impl Debug for IoErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .Os(code) => {
-                output.write_str("IoErr.Os(")!;
-                code.ref.as(Display).fmt(output)!;
-                output.write_byte(41)
-            },
-            .WriteZero => output.write_str("IoErr.WriteZero"),
-            .UnexpectedEof => output.write_str("IoErr.UnexpectedEof"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for IoErr;
 
 -- Preserve the platform error before another operation changes errno.
 pub fn check(result: i64) -> !IoErr i64 {

@@ -68,13 +68,7 @@ pub struct Writer {
     descriptor: i32,
 }
 
-impl Clone for Writer {
-    fn clone(*self) -> Self {
-        Writer { descriptor: self.descriptor.* }
-    }
-}
-
-impl Copy for Writer {}
+derive Clone, Copy for Writer;
 
 impl Writer {
     pub fn write_all(self) -> !IoErr void where text: str {

@@ -2,8 +2,8 @@
     Unified domain error type for image/audio encoding, decoding, probing,
     and color-space/IO failures.
 -}
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 use color.ColorErr;
 use std.io.IoErr;
 
@@ -20,64 +20,4 @@ pub enum MediaErr {
     AllocFailed,
 }
 
-impl Clone for MediaErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .InvalidHeader => .InvalidHeader,
-            .UnsupportedFormat => .UnsupportedFormat,
-            .CorruptBitstream => .CorruptBitstream,
-            .DimensionOverflow => .DimensionOverflow,
-            .BufferTooSmall => .BufferTooSmall,
-            .UnsupportedPixelLayout => .UnsupportedPixelLayout,
-            .UnsupportedSampleFormat => .UnsupportedSampleFormat,
-            .Color(err) => .Color(err),
-            .IoFailed(err) => .IoFailed(err),
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for MediaErr {}
-
-impl Eq for MediaErr {
-    fn eq(*self, other: *Self) -> bool {
-        (self.*, other.*) match {
-            (.InvalidHeader, .InvalidHeader) => true,
-            (.UnsupportedFormat, .UnsupportedFormat) => true,
-            (.CorruptBitstream, .CorruptBitstream) => true,
-            (.DimensionOverflow, .DimensionOverflow) => true,
-            (.BufferTooSmall, .BufferTooSmall) => true,
-            (.UnsupportedPixelLayout, .UnsupportedPixelLayout) => true,
-            (.UnsupportedSampleFormat, .UnsupportedSampleFormat) => true,
-            (.Color(lhs), .Color(rhs)) => lhs.ref.as(Eq).eq(rhs.ref),
-            (.IoFailed(lhs), .IoFailed(rhs)) => lhs.ref.as(Eq).eq(rhs.ref),
-            (.AllocFailed, .AllocFailed) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Debug for MediaErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .InvalidHeader => output.write_str("MediaErr.InvalidHeader"),
-            .UnsupportedFormat => output.write_str("MediaErr.UnsupportedFormat"),
-            .CorruptBitstream => output.write_str("MediaErr.CorruptBitstream"),
-            .DimensionOverflow => output.write_str("MediaErr.DimensionOverflow"),
-            .BufferTooSmall => output.write_str("MediaErr.BufferTooSmall"),
-            .UnsupportedPixelLayout => output.write_str("MediaErr.UnsupportedPixelLayout"),
-            .UnsupportedSampleFormat => output.write_str("MediaErr.UnsupportedSampleFormat"),
-            .Color(err) => {
-                output.write_str("MediaErr.Color(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_str(")")
-            },
-            .IoFailed(err) => {
-                output.write_str("MediaErr.IoFailed(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_str(")")
-            },
-            .AllocFailed => output.write_str("MediaErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for MediaErr;

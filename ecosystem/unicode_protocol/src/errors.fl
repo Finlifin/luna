@@ -1,5 +1,4 @@
-use builtin.bool;
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 
 {-
     Failure categories for high-level Unicode segmentation, normalization,
@@ -17,52 +16,4 @@ pub enum UnicodeErr {
     AllocFailed,
 }
 
-impl Clone for UnicodeErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .UnsupportedLocale => .UnsupportedLocale,
-            .UnsupportedForm => .UnsupportedForm,
-            .UnsupportedBoundary => .UnsupportedBoundary,
-            .UnsupportedVersion => .UnsupportedVersion,
-            .InvalidLocaleTag => .InvalidLocaleTag,
-            .InvalidUtf8 => .InvalidUtf8,
-            .CollationFailed => .CollationFailed,
-            .BufferTooSmall => .BufferTooSmall,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for UnicodeErr {}
-
-impl Eq for UnicodeErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .UnsupportedLocale => other.* matches .UnsupportedLocale,
-            .UnsupportedForm => other.* matches .UnsupportedForm,
-            .UnsupportedBoundary => other.* matches .UnsupportedBoundary,
-            .UnsupportedVersion => other.* matches .UnsupportedVersion,
-            .InvalidLocaleTag => other.* matches .InvalidLocaleTag,
-            .InvalidUtf8 => other.* matches .InvalidUtf8,
-            .CollationFailed => other.* matches .CollationFailed,
-            .BufferTooSmall => other.* matches .BufferTooSmall,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for UnicodeErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .UnsupportedLocale => output.write_str("UnicodeErr.UnsupportedLocale"),
-            .UnsupportedForm => output.write_str("UnicodeErr.UnsupportedForm"),
-            .UnsupportedBoundary => output.write_str("UnicodeErr.UnsupportedBoundary"),
-            .UnsupportedVersion => output.write_str("UnicodeErr.UnsupportedVersion"),
-            .InvalidLocaleTag => output.write_str("UnicodeErr.InvalidLocaleTag"),
-            .InvalidUtf8 => output.write_str("UnicodeErr.InvalidUtf8"),
-            .CollationFailed => output.write_str("UnicodeErr.CollationFailed"),
-            .BufferTooSmall => output.write_str("UnicodeErr.BufferTooSmall"),
-            .AllocFailed => output.write_str("UnicodeErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for UnicodeErr;

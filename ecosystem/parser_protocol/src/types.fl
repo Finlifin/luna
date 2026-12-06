@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.fmt.Debug;
 use builtin.{bool, str, u16, usize}
 use errors.ParseErr;
 
@@ -10,22 +10,7 @@ pub struct ParseSpan {
     end_byte: usize,
 }
 
-impl Clone for ParseSpan {
-    fn clone(*self) -> Self {
-        ParseSpan {
-            start_byte: self.start_byte.*,
-            end_byte: self.end_byte.*,
-        }
-    }
-}
-
-impl Copy for ParseSpan {}
-
-impl Eq for ParseSpan {
-    fn eq(*self, other: *Self) -> bool {
-        self.start_byte.* == other.start_byte.* and self.end_byte.* == other.end_byte.*
-    }
-}
+derive Clone, Copy, Eq for ParseSpan;
 
 impl ParseSpan {
     pub pure fn new(start_byte: usize, end_byte: usize) -> Self {
@@ -48,15 +33,7 @@ impl ParseSpan {
     }
 }
 
-impl Debug for ParseSpan {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("ParseSpan { start_byte: ")!;
-        self.start_byte.as(Display).fmt(output)!;
-        output.write_str(", end_byte: ")!;
-        self.end_byte.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Debug for ParseSpan;
 
 {-
     Opaque backtrack checkpoint capturing a `ParseCursor` byte offset.
@@ -92,16 +69,7 @@ pub struct ParseCursor {
     byte_offset: usize,
 }
 
-impl Clone for ParseCursor {
-    fn clone(*self) -> Self {
-        ParseCursor {
-            input: self.input.*,
-            byte_offset: self.byte_offset.*,
-        }
-    }
-}
-
-impl Copy for ParseCursor {}
+derive Clone, Copy for ParseCursor;
 
 impl ParseCursor {
     pub pure fn new(input: str) -> Self {
@@ -141,27 +109,7 @@ pub enum Associativity {
     non_associative,
 }
 
-impl Clone for Associativity {
-    fn clone(*self) -> Self {
-        self.* match {
-            .left => .left,
-            .right => .right,
-            .non_associative => .non_associative,
-        }
-    }
-}
-
-impl Copy for Associativity {}
-
-impl Eq for Associativity {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .left => other.* matches .left,
-            .right => other.* matches .right,
-            .non_associative => other.* matches .non_associative,
-        }
-    }
-}
+derive Clone, Copy, Eq for Associativity;
 
 {-
     Binding power and associativity specification for operator tables.
@@ -171,23 +119,7 @@ pub struct PrecedenceLevel {
     associativity: Associativity,
 }
 
-impl Clone for PrecedenceLevel {
-    fn clone(*self) -> Self {
-        PrecedenceLevel {
-            binding_power: self.binding_power.*,
-            associativity: self.associativity.*,
-        }
-    }
-}
-
-impl Copy for PrecedenceLevel {}
-
-impl Eq for PrecedenceLevel {
-    fn eq(*self, other: *Self) -> bool {
-        self.binding_power.* == other.binding_power.*
-            and self.associativity.as(Eq).eq(other.associativity)
-    }
-}
+derive Clone, Copy, Eq for PrecedenceLevel;
 
 {-
     Incremental progress status returned by chunked `StreamingParser` feeds.
@@ -198,27 +130,7 @@ pub enum ParseStep {
     finished,
 }
 
-impl Clone for ParseStep {
-    fn clone(*self) -> Self {
-        self.* match {
-            .needs_input => .needs_input,
-            .progress => .progress,
-            .finished => .finished,
-        }
-    }
-}
-
-impl Copy for ParseStep {}
-
-impl Eq for ParseStep {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .needs_input => other.* matches .needs_input,
-            .progress => other.* matches .progress,
-            .finished => other.* matches .finished,
-        }
-    }
-}
+derive Clone, Copy, Eq for ParseStep;
 
 {-
     Structured syntax diagnostic emitted by error-recovering parsers without
@@ -231,15 +143,4 @@ pub struct ParseDiagnostic {
     code: ParseErr,
 }
 
-impl Clone for ParseDiagnostic {
-    fn clone(*self) -> Self {
-        ParseDiagnostic {
-            span: self.span.*,
-            expected: self.expected.*,
-            found: self.found.*,
-            code: self.code.*,
-        }
-    }
-}
-
-impl Copy for ParseDiagnostic {}
+derive Clone, Copy for ParseDiagnostic;

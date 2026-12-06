@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 
 {-
     Version-independent HTTP protocol error enum.
@@ -16,88 +16,4 @@ pub enum HttpErr {
     AllocFailed,
 }
 
-impl Clone for HttpErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .InvalidMethod => .InvalidMethod,
-            .InvalidStatus => .InvalidStatus,
-            .InvalidHeaderName => .InvalidHeaderName,
-            .InvalidHeaderValue => .InvalidHeaderValue,
-            .BodyTooLarge => .BodyTooLarge,
-            .ConnectionClosed => .ConnectionClosed,
-            .Timeout => .Timeout,
-            .CodecFailed => .CodecFailed,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for HttpErr {}
-
-impl Eq for HttpErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .InvalidMethod =>
-                other.* match {
-                    .InvalidMethod => true,
-                    _ => false,
-                },
-            .InvalidStatus =>
-                other.* match {
-                    .InvalidStatus => true,
-                    _ => false,
-                },
-            .InvalidHeaderName =>
-                other.* match {
-                    .InvalidHeaderName => true,
-                    _ => false,
-                },
-            .InvalidHeaderValue =>
-                other.* match {
-                    .InvalidHeaderValue => true,
-                    _ => false,
-                },
-            .BodyTooLarge =>
-                other.* match {
-                    .BodyTooLarge => true,
-                    _ => false,
-                },
-            .ConnectionClosed =>
-                other.* match {
-                    .ConnectionClosed => true,
-                    _ => false,
-                },
-            .Timeout =>
-                other.* match {
-                    .Timeout => true,
-                    _ => false,
-                },
-            .CodecFailed =>
-                other.* match {
-                    .CodecFailed => true,
-                    _ => false,
-                },
-            .AllocFailed =>
-                other.* match {
-                    .AllocFailed => true,
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for HttpErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .InvalidMethod => output.write_str("HttpErr.InvalidMethod"),
-            .InvalidStatus => output.write_str("HttpErr.InvalidStatus"),
-            .InvalidHeaderName => output.write_str("HttpErr.InvalidHeaderName"),
-            .InvalidHeaderValue => output.write_str("HttpErr.InvalidHeaderValue"),
-            .BodyTooLarge => output.write_str("HttpErr.BodyTooLarge"),
-            .ConnectionClosed => output.write_str("HttpErr.ConnectionClosed"),
-            .Timeout => output.write_str("HttpErr.Timeout"),
-            .CodecFailed => output.write_str("HttpErr.CodecFailed"),
-            .AllocFailed => output.write_str("HttpErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for HttpErr;

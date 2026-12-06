@@ -7,8 +7,8 @@
     descriptors. Concrete CUDA, ROCm, Metal, Vulkan, and WebGPU compilers and
     runtime drivers live in Tier 3 packages.
 -}
-use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.{Clone, Copy, Eq, Symbol, Type, bool, u32, u64, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq, Symbol, Type, u32, u64, void}
 use errors.TensorErr;
 use meta.compilation;
 
@@ -35,35 +35,7 @@ impl GridDim {
     }
 }
 
-impl Clone for GridDim {
-    fn clone(*self) -> Self {
-        GridDim {
-            x: self.x.*,
-            y: self.y.*,
-            z: self.z.*,
-        }
-    }
-}
-
-impl Copy for GridDim {}
-
-impl Eq for GridDim {
-    fn eq(*self, other: *Self) -> bool {
-        self.x.* == other.x.* and self.y.* == other.y.* and self.z.* == other.z.*
-    }
-}
-
-impl Debug for GridDim {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("GridDim { x: ")!;
-        self.x.as(Display).fmt(output)!;
-        output.write_str(", y: ")!;
-        self.y.as(Display).fmt(output)!;
-        output.write_str(", z: ")!;
-        self.z.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for GridDim;
 
 pub struct BlockDim {
     x: u32,
@@ -88,35 +60,7 @@ impl BlockDim {
     }
 }
 
-impl Clone for BlockDim {
-    fn clone(*self) -> Self {
-        BlockDim {
-            x: self.x.*,
-            y: self.y.*,
-            z: self.z.*,
-        }
-    }
-}
-
-impl Copy for BlockDim {}
-
-impl Eq for BlockDim {
-    fn eq(*self, other: *Self) -> bool {
-        self.x.* == other.x.* and self.y.* == other.y.* and self.z.* == other.z.*
-    }
-}
-
-impl Debug for BlockDim {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("BlockDim { x: ")!;
-        self.x.as(Display).fmt(output)!;
-        output.write_str(", y: ")!;
-        self.y.as(Display).fmt(output)!;
-        output.write_str(", z: ")!;
-        self.z.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for BlockDim;
 
 pub struct LaunchBounds {
     grid: GridDim,
@@ -124,37 +68,7 @@ pub struct LaunchBounds {
     shared_mem_bytes: u32 = 0u32,
 }
 
-impl Clone for LaunchBounds {
-    fn clone(*self) -> Self {
-        LaunchBounds {
-            grid: self.grid.*,
-            block: self.block.*,
-            shared_mem_bytes: self.shared_mem_bytes.*,
-        }
-    }
-}
-
-impl Copy for LaunchBounds {}
-
-impl Eq for LaunchBounds {
-    fn eq(*self, other: *Self) -> bool {
-        self.grid.as(Eq).eq(other.grid)
-            and self.block.as(Eq).eq(other.block)
-            and self.shared_mem_bytes.* == other.shared_mem_bytes.*
-    }
-}
-
-impl Debug for LaunchBounds {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("LaunchBounds { grid: ")!;
-        self.grid.as(Debug).write_debug(output)!;
-        output.write_str(", block: ")!;
-        self.block.as(Debug).write_debug(output)!;
-        output.write_str(", shared_mem_bytes: ")!;
-        self.shared_mem_bytes.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+derive Clone, Copy, Eq, Debug for LaunchBounds;
 
 pub trait GpuProjection where target: Symbol {
     assoc KernelHandle: Type;

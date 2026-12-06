@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 
 {-
     Unified error enum for style-parameterized CLI argument parsing protocols.
@@ -15,49 +15,4 @@ pub enum CliErr {
     AllocFailed,
 }
 
-impl Clone for CliErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .MissingArgument => .MissingArgument,
-            .UnknownFlag => .UnknownFlag,
-            .InvalidValue => .InvalidValue,
-            .DuplicateFlag => .DuplicateFlag,
-            .MissingSubcommand => .MissingSubcommand,
-            .HelpRequested => .HelpRequested,
-            .VersionRequested => .VersionRequested,
-            .AllocFailed => .AllocFailed,
-        }
-    }
-}
-
-impl Copy for CliErr {}
-
-impl Eq for CliErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .MissingArgument => other.* matches .MissingArgument,
-            .UnknownFlag => other.* matches .UnknownFlag,
-            .InvalidValue => other.* matches .InvalidValue,
-            .DuplicateFlag => other.* matches .DuplicateFlag,
-            .MissingSubcommand => other.* matches .MissingSubcommand,
-            .HelpRequested => other.* matches .HelpRequested,
-            .VersionRequested => other.* matches .VersionRequested,
-            .AllocFailed => other.* matches .AllocFailed,
-        }
-    }
-}
-
-impl Debug for CliErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .MissingArgument => output.write_str("CliErr.MissingArgument"),
-            .UnknownFlag => output.write_str("CliErr.UnknownFlag"),
-            .InvalidValue => output.write_str("CliErr.InvalidValue"),
-            .DuplicateFlag => output.write_str("CliErr.DuplicateFlag"),
-            .MissingSubcommand => output.write_str("CliErr.MissingSubcommand"),
-            .HelpRequested => output.write_str("CliErr.HelpRequested"),
-            .VersionRequested => output.write_str("CliErr.VersionRequested"),
-            .AllocFailed => output.write_str("CliErr.AllocFailed"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for CliErr;

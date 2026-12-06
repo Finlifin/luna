@@ -1,4 +1,3 @@
-use builtin.fmt.ByteWriter;
 use builtin.fmt.Debug;
 use mem_impl.layout.Layout;
 use std.os.linux;
@@ -14,100 +13,21 @@ pub enum AllocErr {
     InvalidLayout,
 }
 
-impl Clone for AllocErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .OutOfMemory => .OutOfMemory,
-            .InvalidLayout => .InvalidLayout,
-        }
-    }
-}
-
-impl Copy for AllocErr {}
-
-impl Eq for AllocErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .OutOfMemory =>
-                other.* match {
-                    .OutOfMemory => true,
-                    .InvalidLayout => false,
-                },
-            .InvalidLayout =>
-                other.* match {
-                    .OutOfMemory => false,
-                    .InvalidLayout => true,
-                },
-        }
-    }
-}
-
-impl Debug for AllocErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .OutOfMemory => output.write_str("AllocErr.OutOfMemory"),
-            .InvalidLayout => output.write_str("AllocErr.InvalidLayout"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for AllocErr;
 
 pub enum ReallocErr {
     OutOfMemory,
     InvalidLayout,
 }
 
-impl Clone for ReallocErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .OutOfMemory => .OutOfMemory,
-            .InvalidLayout => .InvalidLayout,
-        }
-    }
-}
-
-impl Copy for ReallocErr {}
-
-impl Eq for ReallocErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .OutOfMemory =>
-                other.* match {
-                    .OutOfMemory => true,
-                    .InvalidLayout => false,
-                },
-            .InvalidLayout =>
-                other.* match {
-                    .OutOfMemory => false,
-                    .InvalidLayout => true,
-                },
-        }
-    }
-}
-
-impl Debug for ReallocErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .OutOfMemory => output.write_str("ReallocErr.OutOfMemory"),
-            .InvalidLayout => output.write_str("ReallocErr.InvalidLayout"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for ReallocErr;
 
 pub struct RawBlock {
     raw_addr: usize,
     raw_layout: Layout,
 }
 
-impl Clone for RawBlock {
-    fn clone(*self) -> Self {
-        RawBlock {
-            raw_addr: self.raw_addr.*,
-            raw_layout: self.raw_layout.*,
-        }
-    }
-}
-
-impl Copy for RawBlock {}
+derive Clone, Copy for RawBlock;
 
 impl RawBlock {
     pub fn dangling(layout: Layout) -> ?Self {
@@ -159,13 +79,7 @@ pub struct SystemAllocator {
     pub const GLOBAL: SystemAllocator = SystemAllocator {};
 }
 
-impl Clone for SystemAllocator {
-    fn clone(*self) -> Self {
-        SystemAllocator {}
-    }
-}
-
-impl Copy for SystemAllocator {}
+derive Clone, Copy for SystemAllocator;
 
 impl Splice for SystemAllocator {
     assoc RuntimeTarget: Type = SystemAllocator;

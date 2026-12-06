@@ -1,5 +1,5 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Clone, Copy, Eq, bool, void}
+use builtin.fmt.Debug;
+use builtin.{Clone, Copy, Eq}
 use std.io.IoErr;
 
 {-
@@ -16,80 +16,4 @@ pub enum AsyncRuntimeErr {
     IoFailed(IoErr),
 }
 
-impl Clone for AsyncRuntimeErr {
-    fn clone(*self) -> Self {
-        self.* match {
-            .ExecutorShutdown => .ExecutorShutdown,
-            .TaskCancelled => .TaskCancelled,
-            .TimerElapsed => .TimerElapsed,
-            .QueueFull => .QueueFull,
-            .SpawnFailed => .SpawnFailed,
-            .Timeout => .Timeout,
-            .IoFailed(err) => .IoFailed(err),
-        }
-    }
-}
-
-impl Copy for AsyncRuntimeErr {}
-
-impl Eq for AsyncRuntimeErr {
-    fn eq(*self, other: *Self) -> bool {
-        self.* match {
-            .ExecutorShutdown =>
-                other.* match {
-                    .ExecutorShutdown => true,
-                    _ => false,
-                },
-            .TaskCancelled =>
-                other.* match {
-                    .TaskCancelled => true,
-                    _ => false,
-                },
-            .TimerElapsed =>
-                other.* match {
-                    .TimerElapsed => true,
-                    _ => false,
-                },
-            .QueueFull =>
-                other.* match {
-                    .QueueFull => true,
-                    _ => false,
-                },
-            .SpawnFailed =>
-                other.* match {
-                    .SpawnFailed => true,
-                    _ => false,
-                },
-            .Timeout =>
-                other.* match {
-                    .Timeout => true,
-                    _ => false,
-                },
-            .IoFailed(
-                left,
-            ) =>
-                other.* match {
-                    .IoFailed(right) => left.ref.as(Eq).eq(right.ref),
-                    _ => false,
-                },
-        }
-    }
-}
-
-impl Debug for AsyncRuntimeErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .ExecutorShutdown => output.write_str("AsyncRuntimeErr.ExecutorShutdown"),
-            .TaskCancelled => output.write_str("AsyncRuntimeErr.TaskCancelled"),
-            .TimerElapsed => output.write_str("AsyncRuntimeErr.TimerElapsed"),
-            .QueueFull => output.write_str("AsyncRuntimeErr.QueueFull"),
-            .SpawnFailed => output.write_str("AsyncRuntimeErr.SpawnFailed"),
-            .Timeout => output.write_str("AsyncRuntimeErr.Timeout"),
-            .IoFailed(err) => {
-                output.write_str("AsyncRuntimeErr.IoFailed(")!;
-                err.ref.as(Debug).write_debug(output)!;
-                output.write_byte(41)
-            },
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for AsyncRuntimeErr;
