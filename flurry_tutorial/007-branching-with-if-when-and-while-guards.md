@@ -63,8 +63,8 @@ fn classify_alarm_initial(
 }
 ```
 
-审视这段 30 多行的 初始代码，它有三个非常典型的问题：
-1. **虚假的可变状态（`var level = .normal`）**：`level` 本来应该是一个一旦算出就不再改变的常量绑定（`let`）。但因为把 `if-else` 当成了免生值的“语句”，我们被迫用 `var` 先填一个毫无意义的占位值 `.normal`，再在每个分支里手动写 `level = ...`。万一某个分支漏写了赋值，编译器也帮不了你。
+审视这段 30 多行的初始代码，它有三个非常典型的问题：
+1. **虚假的可变状态（`var level = .normal`）**：`level` 本来应该是一个一旦算出就不再改变的常量绑定（`let`）。但因为把 `if-else` 当成了不产生值的“语句”，我们被迫用 `var` 先填一个毫无意义的占位值 `.normal`，再在每个分支里手动写 `level = ...`。万一某个分支漏写了赋值，编译器也帮不了你。
 2. **头重脚轻的 `else if` 链条**：当有四五个复合布尔条件并列时，`if ... else if ... else if ...` 既有视觉上的噪音，又掩盖了“这是一个多路条件分发表”的本质。
 3. **占了整整 9 行的前置卫语句（Guard Clauses）**：开头那三个简单的提前返回检查，写了三遍 `if ... { return .ignored; }`，把真正的核心业务逻辑挤到了屏幕下半截。
 
@@ -74,18 +74,21 @@ fn classify_alarm_initial(
 
 ## 二、 一切分支皆表达式——从 `if` 到并列多条件 `when`
 
-在 Flurry 中，**`if` 和 `when` 都是純正的表达式（Expressions）**（详见 `docs/control-flow/basic.md`）。这意味着每个分支块的最后一个表达式，都会直接作为整个分支结构的结果值交付出来。
+在 Flurry 中，**`if` 和 `when` 都是纯正的表达式（Expressions）**（详见 `docs/control-flow/basic.md`）。这意味着每个分支块的最后一个表达式，都会直接作为整个分支结构的结果值交付出来。
 
 ### 1. 作为表达式的 `if`（以及它没有 `else` 时的秘密）
 
 对于简单的二元判断，你可以直接把 `if ... else ...` 赋给 `let`：
 
 ```flurry
-let status_str = if temp >= 85i32 {
-    "HOT"
-} else {
-    "OK"
-} -- 记得第 004 篇的规则吗？以 `}` 结尾，省略分号。
+fn status_tag(temp: i32) -> str {
+    let status_str = if temp >= 85i32 {
+        "HOT"
+    } else {
+        "OK"
+    } -- 记得第 004 篇的规则吗？以 `}` 结尾，省略分号。
+    status_str
+}
 ```
 
 这时你可能会问两个刁钻的问题：
@@ -94,10 +97,13 @@ let status_str = if temp >= 85i32 {
 
 ```flurry
 -- ❌ 编译期直接报错。
-let bad_if = if temp >= 85i32 {
-    "HOT"   -- str 类型
-} else {
-    404i32  -- i32 类型，与 str 无法统一。
+fn bad_branch_types(temp: i32) {
+    let code: i32 = 404i32;
+    let bad_if = if temp >= 85i32 {
+        "HOT"   -- str 类型
+    } else {
+        code    -- i32 类型，与 str 无法统一。
+    }
 }
 ```
 
@@ -109,7 +115,7 @@ let bad_if = if temp >= 85i32 {
   if ready {
       println("ready");
   }
-  (因为当 ready 为 false 时什么都免作，所以整体只能保证产出 `void`!)
+  (因为当 ready 为 false 时什么都不做，所以整体只能保证产出 `void`!)
 
   情况 2：某个分支确定退出（如 `return` / `break`）──► 该分支类型为底类型 `never`。
   let val: i32 = if ready {
@@ -131,7 +137,7 @@ let bad_if = if temp >= 85i32 {
 对比一下你就明白了：
 - **`expr match { ... }`**：是针对**同一个主语 `expr`** 的结构与模式拆解；
 - **`if ... else ...`**：最适合**非此即彼（二选一）**的分支；
-- **`when { cond1 => ..., cond2 => ..., else => ... }`**：专门用来处理**多个互互异的布尔条件按顺序并列判断**的场景。
+- **`when { cond1 => ..., cond2 => ..., else => ... }`**：专门用来处理**多个互不相同的布尔条件按顺序并列判断**的场景。
 
 来看看 `when` 的工作原理图：
 
@@ -147,7 +153,7 @@ let bad_if = if temp >= 85i32 {
 注意 `when` 的几条贴心规则：
 1. **按书写顺序短路求值**：从上到下依次计算 `=>` 左边的布尔表达式，一旦遇到**第一个为 `true`** 的分支，立刻执行它右边的代码块或语句，后面的条件不再计算。
 2. **逗号分隔**：和 `match` 一样，`when` 的各个分支臂（arm）属于一般列表项，彼此之间用**逗号 `,`** 分隔。
-3. **无 `else` 时的行为**：如果 `when` 没有写 `else => ...` 兜底臂，正常完成时它的类型也是 `void`（除并非编译器按顺序分析发现前面有常量 `true => return ...` 导致所有可达路径都必然退出，此时类型为 `never`，且前面已经可达并正常完成的分支免遭后面的退出分支错误覆盖）。
+3. **无 `else` 时的行为**：如果 `when` 没有写 `else => ...` 兜底臂，正常完成时它的类型也是 `void`（除非编译器按顺序分析发现前面有常量 `true => return ...` 导致所有可达路径都必然退出，此时类型为 `never`，且前面已经可达并正常完成的分支不会被后面的退出分支错误覆盖）。
 
 ---
 
@@ -156,22 +162,38 @@ let bad_if = if temp >= 85i32 {
 用 `when` 干掉了 `else if` 阶梯后，我们再来看看函数开头那三个啰嗦的前置检查：
 
 ```flurry
-if not enabled { return .ignored; }
-if calibrating { return .ignored; }
-if reading == 0u8 { return .ignored; }
+enum AlarmLevel {
+    ignored,
+    normal,
+}
+
+fn check_preconditions_if(enabled: bool, calibrating: bool, reading: u8) -> AlarmLevel {
+    if not enabled { return .ignored; }
+    if calibrating { return .ignored; }
+    if reading == 0u8 { return .ignored; }
+    .normal
+}
 ```
 
 在 Flurry 中，所有的控制转移语句（`return`、`break`、`continue`）都支持在末尾直接挂载一个**后置条件守卫**。
-但是，请看清楚它的关键字——**它写作 `while cond`，省略作 `if cond`。**
+但是，请看清楚它的关键字——**它写作 `while cond`，绝不写作 `if cond`。**
 
 ```flurry
-return .ignored while not enabled;
-return .ignored while calibrating;
-return .ignored while reading == 0u8;
+enum AlarmLevel {
+    ignored,
+    normal,
+}
+
+fn check_preconditions_while(enabled: bool, calibrating: bool, reading: u8) -> AlarmLevel {
+    return .ignored while not enabled;
+    return .ignored while calibrating;
+    return .ignored while reading == 0u8;
+    .normal
+}
 ```
 
 很多第一次见到这个语法的程序员都会好奇地问：
-> **“在英语和 Ruby/Perl 里，后置条件不都写 `return x if cond` 吗？为什么 Flurry 并非要选 `while` 这个词？”**
+> **“在英语和 Ruby/Perl 里，后置条件不都写 `return x if cond` 吗？为什么 Flurry 偏偏要选 `while` 这个词？”**
 
 这不是拍脑袋的怪癖，而是因为：**在 Flurry 中，`if` 和 `when` 是合法的表达式前缀。**
 
@@ -196,7 +218,7 @@ return .ignored while reading == 0u8;
 2. **在语义上同样自然**：英语中 `while` 本就有“在……成立的条件下（as long as / whereas）”的含义——`return .ignored while not enabled;` 读作“在未使能的条件下，返回 `.ignored`”，清晰、简练、一行搞定。
 
 > **🔍 语法小贴士：求值顺序是先算返回值，还是先算 `while` 条件？**
-> 当你写 `return compute_expensive() while should_exit;` 时，千万无虞在 `should_exit` 为 `false` 时白白执行了 `compute_expensive()`。
+> 当你写 `return compute_expensive() while should_exit;` 时，千万不用担心在 `should_exit` 为 `false` 时白白执行了 `compute_expensive()`。
 > 根据 `docs/control-flow/basic.md` 的运行时规范：`return` / `break` / `continue` 带 `while` 守卫时，**永远先求值 `while` 后面的布尔条件**；只有当条件为 `true` 时，才会求值 `return` 的返回值表达式并执行跳转。
 
 现在，让我们把 `while` 守卫与 `when` 表达式结合起来，看看最终版 `classify_alarm` 有多么赏心悦目：
@@ -211,6 +233,8 @@ enum AlarmLevel {
     danger,
     critical,
 }
+
+derive Eq for AlarmLevel;
 
 fn classify_alarm(
     enabled: bool,
@@ -232,9 +256,15 @@ fn classify_alarm(
 }
 
 test {
-    assumes classify_alarm(false, false, 10u8, 120i32, 0u32) == .ignored;
-    assumes classify_alarm(true, false, 5u8, 90i32, 4u32) == .danger;
-    assumes classify_alarm(true, false, 5u8, 40i32, 0u32) == .normal;
+    let r1 = classify_alarm(false, false, 10u8, 120i32, 0u32);
+    let r2 = classify_alarm(true, false, 5u8, 90i32, 4u32);
+    let r3 = classify_alarm(true, false, 5u8, 40i32, 0u32);
+    let ok1 = r1 == AlarmLevel.ignored;
+    let ok2 = r2 == AlarmLevel.danger;
+    let ok3 = r3 == AlarmLevel.normal;
+    assumes ok1;
+    assumes ok2;
+    assumes ok3;
 }
 ```
 
@@ -254,11 +284,11 @@ test {
 
 ### 下一篇预告
 
-分支表达式让我们告别了混乱的 `if-else`。但是，我们的传感器并非孤零零的一个——在电路板上，排布着一个 **$4 \times 4$ 的二维传感器阵列网格（Sensor Grid）**，同时主控芯片还运行着一个永无停止的**后台守护主循环（Watchdog Loop）**。
+分支表达式让我们告别了混乱的 `if-else`。但是，我们的传感器并非孤零零的一个——在电路板上，排布着一个 **4 × 4 的二维传感器阵列网格（Sensor Grid）**，同时主控芯片还运行着一个永无停止的**后台守护主循环（Watchdog Loop）**。
 
 当我们开始写循环时，三个新的问题跳了出来：
-1. 既然 `if` 和 `when` 都是表达式，为什么 Flurry 规定 **`for` 和 `while` 是语句而非表达式**？为什么 `break` 后面禁止像 Rust 那样带返回值？
-2. 当我们在双层循环 `for:row` 和 `for:col` 里扫描二维传感器网格时，如果想直接跳出外层循环，标签该怎么写？如果循环内部偶有疏忽声明了一个和标签同名的局部变量 `let row = 1;`，写 `break row;` 会发生什么？
+1. 既然 `if` 和 `when` 都是表达式，为什么 Flurry 规定 **`for` 和 `while` 是语句而非表达式**？为什么 `break` 后面不能像 Rust 那样带返回值？
+2. 当我们在双层循环 `for:row` 和 `for:col` 里扫描二维传感器网格时，如果想直接跳出外层循环，标签该怎么写？如果循环内部不小心声明了一个和标签同名的局部变量 `let row = 1;`，写 `break row;` 会发生什么？
 3. 在写主控守护循环 `fn wait_ready() -> bool { while true { if check() { return true; } } }` 时，为什么我们无需在 `while true { ... }` 的大括号后面再写一行机械的 `return false;` 来哄编译器开心？
 
 在下一篇 **《Flurry 演进手记 (008)：跳出深层嵌套迷宫——带标签的 `for:label`、`while:label` 与 `never` 类型推导》** 中，我们将深入 Flurry 的循环控制、统一命名空间与出口可达性分析。

@@ -21,12 +21,15 @@
 
 ---
 
-## 一、 在单个元素内解剖 `f32`——`matches` 布尔测试与无冗余分段
+## 一、 在单个元素内解剖 `f32`——`if ... is ... do`、`matches` 与无冗余分段
 
 在跨越字节边界之前，我们先解决那个 32 位单元素的诊断小需求：把一个 `f32` 浮点数按 `1 + 8 + 23 = 32` 比特切开。
 
-除了前面我们已经熟知的后缀 `match` 之外，Flurry 还提供了一个顺手的布尔后缀运算符：**`expr matches pattern`**（详见 `docs/control-flow/pattern-matching/bitvec.md` 与 `docs/grammar/syntax`）。
-当你只想在普通 `if` 条件里判断某个位模式是否匹配（并顺手用 `if` 守卫检查绑定出来的字段），就可以直接写 `if num'bitvec matches ...`：
+除了前面已经熟知的后缀 `match` 之外，Flurry 还提供了两种简洁的单模式匹配形态（详见 `docs/control-flow/pattern-matching/index.md` 与 `docs/control-flow/pattern-matching/bitvec.md`）：
+- **`if expr is pattern do { ... }`**：单模式匹配并把模式中绑定的变量引入 `do { ... }` 块作用域（`do` 关键字必不可少）；
+- **`expr matches pattern`**：纯布尔测试表达式，直接返回 `bool`（不向外部泄露绑定名）。
+
+（注：完整语言设计中的 1 位无符号整数 `u1` 尚未在当前 `luna` 编译器接入，下面使用等价 1 位宽度的 `BitVec<1>`，可直接通过编译与测试。）
 
 ```flurry
 use std.prelude.*;
@@ -34,20 +37,24 @@ use std.prelude.*;
 test {
     let num: f32 = 13.625;
 
-    -- 用 `matches` 搭配位向量模式与守卫，一行拆出符号(1位)、指数(8位)与尾数(23位)。
-    if num'bitvec matches 0b(sign: u1) (exponent: u8) (mantissa: BitVec<23>)
-        if exponent == 130 and mantissa == 0b10110100000000000000000 {
+    -- 用 `if ... is ... do` 搭配位向量模式与守卫，拆出符号(1位)、指数(8位)与尾数(23位)并引入作用域！
+    if num'bitvec is 0b(sign: BitVec<1>) (exponent: u8) (mantissa: BitVec<23>)
+        if exponent == 130 and mantissa == 0b10110100000000000000000 do {
         println("sign: {}, exponent: {}, mantissa: {}",
-            sign'bitvec.as(u8), exponent, mantissa.as(u32));
+            sign.as(u8), exponent, mantissa.as(u32));
     }
 
+    -- 若只需布尔判断而无需绑定，直接使用 `matches` 运算符：
+    let is_target = num'bitvec matches 0b(_: BitVec<1>) 10000010 10110100000000000000000;
+    assumes is_target;
+
     -- 用 `match` 分类 IEEE 754 特殊值：
-    -- 注意：指数全为 1 (11111111) 时，尾数并非 0 是 NaN，尾数全 0 是 Infinity。
+    -- 注意：指数全为 1 (11111111) 时，尾数不为 0 是 NaN，尾数全 0 是 Infinity。
     num'bitvec match {
-        0b(_: u1) 11111111 (mantissa: BitVec<23>)
-            if mantissa != 0 => println("NaN"),
-        0b(_: u1) 11111111 00000000000000000000000 => println("Infinity"),
-        _ => println("finite"),
+        0b(_: BitVec<1>) 11111111 (mantissa: BitVec<23>)
+            if mantissa != 0 => { println("NaN"); },
+        0b(_: BitVec<1>) 11111111 00000000000000000000000 => { println("Infinity"); },
+        _ => { println("finite"); },
     }
 }
 ```
@@ -59,12 +66,12 @@ sign: 0, exponent: 130, mantissa: 5898240
 finite
 ```
 
-> **💡 核心心智模型：每一段都占据自己的宽度，彼此分离。**
+> **💡 核心心智模型：每一段都占据自己的宽度，互不重叠！**
 > 仔细看上面 `num'bitvec match` 的第一臂：
-> `0b(_: u1) 11111111 (mantissa: BitVec<23>)`
+> `0b(_: BitVec<1>) 11111111 (mantissa: BitVec<23>)`
 > 为什么我们在写了 `11111111` 之后，后面直接写 `(mantissa: BitVec<23>)`，而没有再写一个 `(exponent: u8)`？
-> 因为在 Flurry 的位向量模式中，**每一段（Segment）都会實打实地消耗掉它自己的比特宽度，绑定段不会为前一段重新命名**。
-> `(_: u1)` 消耗了最高 1 位，字面段 `11111111` 消耗了接下来的 8 位，`(mantissa: BitVec<23>)` 消耗了最后 23 位，加起来刚好是 $1 + 8 + 23 = 32$ 位。如果你既想绑定某一段、又想约束它的值，应该像上面第一个 `if` 那样写成 `(exponent: u8)` 再配合守卫 `if exponent == 130`（或内层模式），千万禁止将 `11111111` 和 `(exponent: u8)` 并排写在一起（那样总宽度就会变成 $32 + 8 = 40$ 位，直接触发编译期宽度错误）。
+> 因为在 Flurry 的位向量模式中，**每一段（Segment）都会实打实地消耗掉它自己的比特宽度，绑定段不会为前一段重新命名**。
+> `(_: BitVec<1>)` 消耗了最高 1 位，字面段 `11111111` 消耗了接下来的 8 位，`(mantissa: BitVec<23>)` 消耗了最后 23 位，加起来刚好是 $1 + 8 + 23 = 32$ 位。如果你既想绑定某一段、又想约束它的值，应该像上面第一个 `if ... is ... do` 那样写成 `(exponent: u8)` 再配合守卫 `if exponent == 130`（或内层模式），千万不要把 `11111111` 和 `(exponent: u8)` 并排写在一起（那样总宽度就会变成 $32 + 8 = 40$ 位，直接触发编译期宽度错误）。
 
 ---
 
@@ -103,7 +110,7 @@ enum BadUtf8CodePoint {
          └────────────────────────┘ └────────────────────────┘
 ```
 
-在默认情况下（未启用跨元素时），编译器要求**整条 pattern 的总宽度必须严格等于 `.base_type` 的宽度**。这保护了像 `Packet`（固定 1 字节）和 `ArithmeticInstruction`（固定 4 字节）这样的定长类型免因程序员算错比特数而越界。
+在默认情况下（未启用跨元素时），编译器要求**整条 pattern 的总宽度必须严格等于 `.base_type` 的宽度**。这保护了像 `Packet`（固定 1 字节）和 `ArithmeticInstruction`（固定 4 字节）这样的定长类型，不会因为程序员算错比特数而越界。
 
 那么，当我们**确实**需要一个逻辑值根据变体不同，动态跨越 1 个、2 个、3 个或 4 个 `u8` base 元素时，该怎么告诉编译器呢？
 
@@ -117,10 +124,10 @@ enum BadUtf8CodePoint {
 1. 一个逻辑值可以跨越多个 `.base_type`（`u8`）元素；
 2. 每个变体的位向量模式总宽度不再强制等于 8 比特，而是要求**与 `.base_type u8` 的元素边界对齐**（即 8 比特、16 比特、24 比特、32 比特均为合法的整字节倍数）。
 
-来看看官方规范中这段宛如艺术品的 `enum Utf8CodePoint` 定义：
+来看看官方规范中这段宛如艺术品的 `enum Utf8CodePoint` 定义（注：该语法已符合正式文档规范并可通过当前 `luna` 语法解析，跨元素 `.dst true` 布局的类型与代码生成检查尚在编译器开发中）：
 
 ```flurry
-use std.prelude.*,
+use std.prelude.*;
 
 enum Utf8CodePoint {
     .base_type u8,
@@ -140,9 +147,9 @@ enum Utf8CodePoint {
 - **`three`**：$4 + 4 + 2 + 6 + 2 + 6 =$ **24 bits**（恰好 3 个 `u8`）；
 - **`four`**：$5 + 3 + 2 + 6 + 2 + 6 + 2 + 6 =$ **32 bits**（恰好 4 个 `u8`）。
 
-你没有写一行 `(byte0 & 0xE0) == 0xC0`，没有写一行 `((byte0 & 0x1F) << 6) | (byte1 & 0x3F)`，甚至无须关心空白符——因为在同一条 `0b` 模式里，我们在字节交界处留出的空格（如 `0b110(ys: BitVec<5>) 10(zs: BitVec<6>)`）既让人类一眼看清了每一个 `u8` 字节的分界线，又在编译器眼里构成了一条严丝合缝的跨元素逻辑比特流。
+你没有写一行 `(byte0 & 0xE0) == 0xC0`，没有写一行 `((byte0 & 0x1F) << 6) | (byte1 & 0x3F)`，甚至无需关心空白符——因为在同一条 `0b` 模式里，我们在字节交界处留出的空格（如 `0b110(ys: BitVec<5>) 10(zs: BitVec<6>)`）既让人类一眼看清了每一个 `u8` 字节的分界线，又在编译器眼里构成了一条严丝合缝的跨元素逻辑比特流。
 
-### 跨元素位模式 数据流全景
+### 跨元素位模式数据流全景
 
 让我们钻进编译器与运行时的视角，看看当 `.dst true` 配合 `.base_type u8` 时，这四行位模式是如何跨越字节边界并转化为高效的多字节决策树的：
 
@@ -169,48 +176,42 @@ enum Utf8CodePoint {
                                                           └─► 命中 .four (消耗 4 字节，提取 ws,xs,ys,zs)
 ```
 
-如果有人在写 `three` 分支时，偶有疏忽把最后一个 `BitVec<6>` 写成了 `BitVec<5>`（总宽度变成了 $4 + 4 + 2 + 6 + 2 + 5 = 23$ 比特）：
+如果有人在写 `three` 分支时，一不小心把最后一个 `BitVec<6>` 写成了 `BitVec<5>`（总宽度变成了 $4 + 4 + 2 + 6 + 2 + 5 = 23$ 比特）：
 
 ```flurry
--- ❌ 编译期直接报错。
+-- ❌ 编译期直接报错！
 enum MisalignedUtf8 {
     .base_type u8,
     .discrete_tag true,
     .dst true,
 
-    -- 23 bits 无法与 .base_type u8 (8 bits) 的跨元素边界对齐。
+    -- 23 bits 无法与 .base_type u8 (8 bits) 的跨元素边界对齐！
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<5>),
 }
 ```
 
-编译器在静态宽度核验阶段就会算出 $23 \pmod 8 \neq 0$，由于违背跨元素布局的对齐约束，编译期报错生成匹配代码。
+编译器在静态宽度核验阶段就会算出 $23 \pmod 8 \neq 0$，由于违背跨元素布局的对齐约束，编译期直接拒绝生成匹配代码。
 
 ---
 
-## 本篇小结（兼第一卷收官回顾）
+## 本篇小结
 
 在这一篇中，我们完成了从单元素位向量剖析到跨元素变长协议定义的关键跨越：
 
 | 阶段 / 特性 | 语法与配置 | 核心语义与保证 |
 | :--- | :--- | :--- |
-| **`matches` 与无冗余分段** | `if x'bitvec matches 0b(s: u1) ...` | 每一段独立消耗自身宽度，绑定段不为前一段重命名；需同时绑定与约束时使用内层模式或 `if` 守卫 |
+| **`if ... is ... do` / `matches` 与无冗余分段** | `if x'bitvec is 0b(s: BitVec<1>) ... do { ... }` / `x'bitvec matches ...` | `if ... is ... do` 绑定变量，`matches` 返回纯 `bool`；每一段独立消耗自身宽度，绑定段不为前一段重命名 |
 | **单元素宽度约束（默认）** | `.base_type T`（无 `.dst`） | 整条位模式总宽度必须严格等于单个 `T` 的比特宽度 |
 | **跨元素变长模式** | `.base_type u8` + `.discrete_tag true` + `.dst true` | 允许单个逻辑值跨越多个 base 元素（如 1~4 字节的 `Utf8CodePoint`），编译期强制核验总宽度相对对齐基准合法，并生成多元素决策树 |
 
 ---
 
-### 第一卷完结与通往第二卷的悬念
+### 下一篇预告
 
-至此，我们已经走完了 **《Flurry 演进手记》第一卷（001 ~ 015）** 的全部旅程。
-回顾这 15 篇手记，我们从最底层的 1 个字节出发，亲手搭建起了 Flurry 语言的核心地基：
-- **从比特到类型**：`BitVec<n>`、`'bitvec` 视图、定宽与跨元素 `.dst` 枚举（`Packet`、`ArithmeticInstruction`、`Utf8CodePoint`）、`'tag_name` 视图与分组变体；
-- **从控制流到模式代数**：后缀 `match`、六层模式优先级、`(p)` vs `(p,)`、浮点 `NaN` 穷尽性证明、观察守卫与条件所有权移动；
-- **从内存绑定到契约安全**：`let` 与 `var` 的正交边界、后缀指针 `.ref` / `.*`、失败安全的 `Drop` 次序、错误限定类型 `!Err T` 与依赖参数。
+至此，我们已经从最底层的 1 个字节一路走来，打通了 `BitVec<n>`、定宽与跨元素 `.dst` 枚举、后缀 `match`、浮点 `NaN` 穷尽性证明、`struct` 声明序求值与分组枚举。
 
-但是，故事才刚刚进入最激动人心的篇章。
-在第一卷的末尾，看着我们刚刚写好的 `Utf8CodePoint`、`ArithmeticInstruction` 和 `SensorMonitor`，三个全新的问题已经浮出水面：
+但是，协议栈绝不是单行道。看着刚刚写好的 `Utf8CodePoint` 与 `ArithmeticInstruction`，一个紧迫的新问题立刻浮出水面：
 1. 当我们在匹配 `0b110(ys: BitVec<5>) 10(zs: BitVec<6>)` 拿到了拆散的比特片段 `ys` 和 `zs` 后，在表达式里该怎么把它们**零拷贝拼接（Concatenate）**成一个完整的 11 位码点，甚至**原地写回**某个寄存器的特定位段 `reg'bitvec[4..8] = ...`？
-2. 当我们的传感器驱动不再只是被动返回 `!Err T`，而是需要在读取中途向外部请求“等待定时器中断”、“申请一块临时 DMA 缓冲区”或者“发射一条异步遥测日志”，且允许调用方自由决定是**当场恢复执行（Resume）**还是中止时，Flurry 的**代数效应（Algebraic Effects，`#Eff T`）**是如何做到的？
-3. 我们在前面多次见到的 `comptime { assumes ..., }` 和 `Tuple<...Es: meta.List<Type>>`，背后的**编译期计算与证明类型检查器（PTC）**又是如何像写普通代码一样操纵类型的？
+2. Flurry 故意没有提供 `<<`、`>>`、`&`、`|`、`^`、`~` 这些传统整数位运算符——没有移位和掩码，怎么写出既安全又高效的位操作？
 
-在即将开启的 **《Flurry 演进手记》第二卷** 中，我们将深入 **`BitVec` 代数与程序合成、代数效应 `#Eff`、能力 Trait（Capabilities）以及编译期元编程与形式化验证**。敬请期待。
+在下一篇 **《Flurry 演进手记 (016)：无需移位和掩码怎么写位操作——`BitVec<n>` 拼接 `++`、切片与原位回写》** 中，我们将正式进入 **`BitVec` 代数与位置原位回写**的世界。

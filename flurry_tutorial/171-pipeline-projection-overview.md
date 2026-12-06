@@ -75,6 +75,8 @@ Flurry 的 **流水线投影（Pipeline Projection）** 用两条正交的设计
 
 ## 三、 实战：用 `^cuda.global` 声明设备核，并在宿主端类型安全地启动
 
+> **📌 示例说明**：下文中的 `cuda` 为外部异构加速生态包（GPU/CUDA 运行时引擎不属于 `builtin` 或 `std`），演示 `docs/pipeline-projection/index.md` 中定义的流水线投影协议语法。
+
 让我们直接来看 `docs/pipeline-projection/index.md` 中的基准示例。
 我们要编写一个在 GPU 上执行一次单精度浮点加法的核函数 `add_kernel`，并在宿主函数 `submit_add` 中通过 `cuda.launch_kernel` 提交它：
 
@@ -133,7 +135,7 @@ unsafe fn submit_add(
 ```
 
 > **💡 核心心智模型：主体采用 `fn` 写法，非自动承诺生成一个可按宿主函数 ABI 直接调用的入口。**
-> 哪怕代码地址、设备入口句柄和工作状态在底层都碰巧能装进一个 64 位机器字（`usize`）里，它们在 Flurry 的类型系统中也是迥然各异的实体。`unsafe` 关键字只用来授权那些需要调用者保证前置条件的底层接口，**免将一个 GPU 设备入口变成 CPU 普通函数**。
+> 哪怕代码地址、设备入口句柄和工作状态在底层都碰巧能装进一个 64 位机器字（`usize`）里，它们在 Flurry 的类型系统中也是迥然各异的实体。`unsafe` 关键字只用来授权那些需要调用者保证前置条件的底层接口，**不会把一个 GPU 设备入口变成 CPU 普通函数**。
 
 来看这个铁面无私的编译期负例（源自 `docs/pipeline-projection/declarations-and-interfaces.md`）：
 
@@ -169,7 +171,7 @@ unsafe fn invalid_host_call(left: *f32, right: *f32, output: *f32) {
 ## 六、 下一篇预告
 
 在上面的 `submit_add` 中，当我们写下：
-```flurry
+```text
 unsafe {
     cuda.launch_kernel {
         kernel: add_kernel,

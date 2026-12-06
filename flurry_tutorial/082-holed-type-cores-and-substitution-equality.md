@@ -55,37 +55,49 @@ where
     }
 }
 
-test sensor_dependency_identity {
+test {
     let first_cal = Calibration { scale: 2, offset: 1 }
     let second_cal = Calibration { scale: 2, offset: 1 }
 
     let first_sensor = Sensor<first_cal.ref> { raw: 10 }
     let second_sensor = Sensor<second_cal.ref> { raw: 10 }
 
-    unsafe {
-        assumes first_sensor.reading() == 21;
-        assumes second_sensor.reading() == 21;
-    }
-
     -- 同一绑定身份构造出的类型相等
     assumes first_sensor'type == Sensor<first_cal.ref>;
     -- 不同绑定身份构造出的类型互异（即便校准数值完全一致）
     assumes first_sensor'type != second_sensor'type;
+
+    unsafe {
+        if first_sensor.reading() != 21 { std.process.panic("unexpected first reading"); }
+        if second_sensor.reading() != 21 { std.process.panic("unexpected second reading"); }
+    }
 }
 ```
 
 如果尝试把绑定了 `second_cal.ref` 的传感器赋给要求 `Sensor<first_cal.ref>` 的位置，类型检查会直接报错：
 
 ```flurry
--- [编译期负例] 不同校准环境身份的 Sensor 类型不可混用
--- fn mix_calibrated_sensors(
---     first_cal: *Calibration,
---     second_cal: *Calibration,
--- ) -> void {
---     let s1 = Sensor<first_cal> { raw: 10 }
---     -- 编译错误：期望 Sensor<first_cal>，实际为 Sensor<second_cal>
---     let s2: Sensor<first_cal> = Sensor<second_cal> { raw: 10 }
--- }
+struct Calibration {
+    scale: i32,
+    offset: i32,
+}
+
+struct Sensor
+where
+    quote calibration: lift *Calibration,
+{
+    raw: i32,
+}
+
+-- ❌ 编译期直接拒绝：不同校准环境身份的 Sensor 类型不可混用
+fn mix_calibrated_sensors(
+    first_cal: *Calibration,
+    second_cal: *Calibration,
+) {
+    let s1 = Sensor<first_cal> { raw: 10 }
+    -- 编译错误：期望 Sensor<first_cal>，实际为 Sensor<second_cal>
+    let s2: Sensor<first_cal> = Sensor<second_cal> { raw: 10 }
+}
 ```
 
 ---
@@ -110,6 +122,22 @@ test sensor_dependency_identity {
 来看代码实现：
 
 ```flurry
+struct Calibration {
+    scale: i32,
+    offset: i32,
+}
+
+struct Sensor
+where
+    quote calibration: lift *Calibration,
+{
+    raw: i32,
+
+    unsafe fn reading(*self) -> i32 {
+        self.raw.* * calibration.scale.* + calibration.offset.*
+    }
+}
+
 struct SensorPair
 where
     quote calibration: lift *Calibration,
@@ -123,7 +151,7 @@ where
     }
 }
 
-test composed_environment_sharing {
+test {
     let cal = Calibration { scale: 3, offset: 2 }
     let pair = SensorPair<cal.ref> {
         first: Sensor<cal.ref> { raw: 4 },
@@ -135,7 +163,7 @@ test composed_environment_sharing {
 
     unsafe {
         -- (4 * 3 + 2) + (6 * 3 + 2) = 14 + 20 = 34
-        assumes pair.total() == 34;
+        if pair.total() != 34 { std.process.panic("unexpected total"); }
     }
 }
 ```
@@ -144,32 +172,51 @@ test composed_environment_sharing {
 
 ---
 
-## 四、 跨函数传递依赖类型：显式连接环境参数
+## 四、 跨函数传递依赖类型：用 `where quote` 连接环境参数
 
-当编写一个接收运行时依赖类型的通用函数时，只需将所依赖的环境对象作为参数传入，并在依赖类型参数中引用该形参即可：
+当编写一个接收运行时依赖类型的通用函数时，无需在普通实参表里手动多传一个裸指针参数，而是在函数签名上通过 `where quote cal: lift *Calibration` 声明依赖身份参数，并在形参类型中共同引用 `cal`：
 
 ```flurry
+struct Calibration {
+    scale: i32,
+    offset: i32,
+}
+
+struct Sensor
+where
+    quote calibration: lift *Calibration,
+{
+    raw: i32,
+
+    unsafe fn reading(*self) -> i32 {
+        self.raw.* * calibration.scale.* + calibration.offset.*
+    }
+}
+
 unsafe fn compute_calibrated_diff(
-    cal: *Calibration,
-    left: Sensor<cal>,
-    right: Sensor<cal>,
-) -> i32 {
+    left: *Sensor<cal>,
+    right: *Sensor<cal>,
+) -> i32
+where
+    quote cal: lift *Calibration,
+{
     left.reading() - right.reading()
 }
 
-test cross_function_dependent_call {
+test {
     let cal = Calibration { scale: 5, offset: 0 }
     let s_high = Sensor<cal.ref> { raw: 12 }
     let s_low = Sensor<cal.ref> { raw: 7 }
 
     unsafe {
-        let diff = compute_calibrated_diff(cal.ref, s_high, s_low);
-        assumes diff == 25;
+        -- 编译器从 s_high 和 s_low 的类型自动恢复出同一个 cal 环境身份
+        let diff = compute_calibrated_diff(s_high.ref, s_low.ref);
+        if diff != 25 { std.process.panic("unexpected diff"); }
     }
 }
 ```
 
-注意 `compute_calibrated_diff` 的参数列表：`left: Sensor<cal>` 和 `right: Sensor<cal>` 都引用了第一个参数 `cal: *Calibration`。这在函数边界上立下了静态契约：调用方传入的 `left` 和 `right` 必须绑定在同一个 `cal` 指针身份上，任何跨通道混传都会在调用点被静态拦截。
+注意 `compute_calibrated_diff` 的签名：`left: *Sensor<cal>` 和 `right: *Sensor<cal>` 共享同一个 `where quote cal: lift *Calibration` 依赖身份。这在函数边界上立下了静态契约：调用方传入的 `left` 和 `right` 必须绑定在同一个 `cal` 指针身份上，且运行时所需的校准环境由编译器按环境交付计划自动接通，任何跨通道混传都会在调用点被静态拦截。
 
 ---
 
@@ -179,7 +226,7 @@ test cross_function_dependent_call {
 | :--- | :--- | :--- |
 | **依赖类型相等性** | 同时核对类型构造器与依赖参数的绑定身份 | 阻止内容碰巧相同但归属不同上下文的句柄或数据包混用 |
 | **复合环境转发** | 外层 `quote` 依赖参数可直接传给内层字段类型 `Sensor<calibration>` | 多个子组件共享同一环境，内存布局保持零冗余指针开销 |
-| **跨函数依赖签名** | 形参类型直接引用同签名中的前置环境形参 `Sensor<cal>` | 在函数调用边界静态强制多个实参归属于同一运行期环境 |
+| **跨函数依赖签名** | 通过 `where quote cal: lift *Calibration` 让多个形参共享同一 `Sensor<cal>` | 在函数调用边界静态强制多个实参归属于同一运行期环境并自动交付环境 |
 
 ---
 

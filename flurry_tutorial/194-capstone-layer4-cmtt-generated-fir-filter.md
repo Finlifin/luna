@@ -38,12 +38,12 @@ $$y[\text{idx}] = \sum_{k=0}^{K-1} h[k] \cdot x[\text{idx} - k]$$
 在编写 `pure comptime fn` 递归或循环构造代码片段时，我们要把状态累积在一段携带自由变量上下文 $\Gamma$ 的闭合盒类型 `< Γ |- T >` 中。
 
 对于 Orion 的 FIR 滤波器，生成的目标表达式需要在运行时访问两个外部自由变量：
-- `samples: Array<f32, n>`：当前通道的采样滑动窗口；
+- `samples: *Array<f32, n>`：当前通道的采样滑动窗口指针；
 - `idx: usize`：当前正在计算的中心采样点下标。
 
 因此，我们的编译期代码生成器返回的类型签名是：
-```flurry
-< samples: Array<f32, n>, idx: usize |- f32 >
+```text
+< samples: *Array<f32, n>, idx: usize |- f32 >
 ```
 
 ### 警惕 CMTT 构造反模式：双孔拼接导致语法树指数级膨胀
@@ -77,37 +77,36 @@ $$y[\text{idx}] = \sum_{k=0}^{K-1} h[k] \cdot x[\text{idx} - k]$$
 ## 二、 实战第一步：用 `pure comptime fn` 实现稀疏感知的 FIR 代码生成器
 
 让我们写出 Orion Layer 4 的核心编译期生成器 `build_sparse_fir_kernel`。
-它接收窗口大小 `n` 和编译期已知的抽头系数数组 `taps: Array<f32, k>`，在编译期遍历每一个抽头：
-- 如果 `coeff == 0.0`，编译期直接 `continue`，连一个加法节点都免于生成；
-- 如果 `coeff == 1.0`，编译期省去乘法，只生成 `+ samples[idx - tap]`；
-- 否则，生成标准的乘累加项 `+ samples[idx - tap] * coeff`。
+它以类型子句参数 `where n: usize` 固定窗口大小，并接收编译期已知的抽头系数列表 `taps: meta.List<f32>`，在编译期遍历每一个抽头：
+- 如果 `coeff == 0.0f32`，编译期直接跳过，连一个加法节点都不生成；
+- 如果 `coeff == 1.0f32`，编译期省去乘法，只生成 `+ samples[idx - tap_offset].*`；
+- 否则，生成标准的乘累加项 `+ samples[idx - tap_offset].* * coeff`。
 
 ```flurry
--- 在编译期根据抽头系数数组 taps 生成完全展开的 FIR 卷积表达式代码
+-- 在编译期根据抽头系数列表 taps 生成完全展开的 FIR 卷积表达式代码
 pure comptime fn build_sparse_fir_kernel(
-    n: usize,
-    taps: Array<f32, k>,
-) -> < samples: Array<f32, n>, idx: usize |- f32 >
+    taps: meta.List<f32>,
+) -> < samples: *Array<f32, n>, idx: usize |- f32 >
 where
-    k: usize,
+    n: usize,
 {
-    -- 初始累加器代码片段：常数 0.0，在上下文 < samples, idx > 下合法
-    var acc_code: < samples: Array<f32, n>, idx: usize |- f32 > = '(0.0);
+    -- 初始累加器代码片段：常数 0.0f32，在上下文 < samples, idx > 下合法
+    var acc_code: < samples: *Array<f32, n>, idx: usize |- f32 > = '(0.0f32);
 
-    var tap: usize = 0;
-    while tap < k {
+    var tap: Integer = 0;
+    while tap < taps.length() {
         let coeff = taps[tap];
-        let tap_offset = tap;
+        let tap_offset: usize = tap.as(usize);
 
         -- 在编译期（Stage U1）直接裁剪掉零系数与单位系数。
-        if coeff == 0.0 {
-            -- 稀疏零抽头：什么都免于生成。
-        } else if coeff == 1.0 {
+        if coeff == 0.0f32 {
+            -- 稀疏零抽头：不生成任何代码节点。
+        } else if coeff == 1.0f32 {
             let previous = acc_code;
-            acc_code = '(~<previous> + samples[idx - tap_offset]);
+            acc_code = '(~<previous> + samples[idx - tap_offset].*);
         } else {
             let previous = acc_code;
-            acc_code = '(~<previous> + samples[idx - tap_offset] * coeff);
+            acc_code = '(~<previous> + samples[idx - tap_offset].* * coeff);
         }
 
         tap += 1;
@@ -118,37 +117,68 @@ where
 ```
 
 仔细品味这段代码里的两阶段（2LTT）交织之美：
-1. `while tap < k` 和 `if coeff == 0.0` 全部运行在 **编译期元语言阶段（Stage $U_1$）**；
-2. `tap_offset` 和 `coeff` 是编译期算出的标量值，当它们出现在引号 `'(` 内部时，通过**跨阶段持久化（Cross-Stage Persistence）** 直接物化为目标代码里的字面量常数（如 `0`、`2`、`0.25`）；
+1. `while tap < taps.length()` 和 `if coeff == 0.0f32` 全部运行在 **编译期元语言阶段（Stage $U_1$）**；
+2. `tap_offset` 和 `coeff` 是编译期算出的标量值，当它们出现在引号 `'(` 内部时，通过**跨阶段持久化（Cross-Stage Persistence）** 直接物化为目标代码里的字面量常数（如 `0`、`2`、`0.25f32`）；
 3. `let previous = acc_code; acc_code = '(~<previous> + ...)` 严格遵循**单孔链式构造**，每一步只把前一步的语法树填进唯一的一个孔 `~<previous>` 中，语法树大小与非零抽头个数严格呈 $O(K_{\text{nonzero}})$ 线性关系。
 
 ---
 
 ## 三、 实战第二步：用显式上下文代换 `~[...]<code_box>` 实例化滤波器
 
-生成了类型为 `< samples: Array<f32, n>, idx: usize |- f32 >` 的开放代码盒（Open Code Box）之后，我们怎么在运行时的信号处理函数 `apply_halfband_filter` 里调用它？
+生成了类型为 `< samples: *Array<f32, n>, idx: usize |- f32 >` 的开放代码盒（Open Code Box）之后，我们怎么在运行时的信号处理函数 `eval_orion_fir_point` 里调用它？
 
 在第 070 篇与 `docs/cmtt/contexts-and-substitution.md` 中我们学过：当被拼接的代码盒携带非空上下文 `< samples: ..., idx: ... |- f32 >` 时，拼接点必须通过 **显式上下文环境代换（Explicit Context Substitution）** `~[samples = window, idx = cursor]<fir_code>`，把调用点作用域里的真实运行期变量绑定到代码盒要求的自由变量名上。
 
 ```flurry
+pure comptime fn build_sparse_fir_kernel(
+    taps: meta.List<f32>,
+) -> < samples: *Array<f32, n>, idx: usize |- f32 >
+where
+    n: usize,
+{
+    var acc_code: < samples: *Array<f32, n>, idx: usize |- f32 > = '(0.0f32);
+    var tap: Integer = 0;
+    while tap < taps.length() {
+        let coeff = taps[tap];
+        let tap_offset: usize = tap.as(usize);
+        if coeff == 0.0f32 {
+        } else if coeff == 1.0f32 {
+            let previous = acc_code;
+            acc_code = '(~<previous> + samples[idx - tap_offset].*);
+        } else {
+            let previous = acc_code;
+            acc_code = '(~<previous> + samples[idx - tap_offset].* * coeff);
+        }
+        tap += 1;
+    }
+    acc_code
+}
+
 -- 定义一个 5 阶稀疏半带滤波器系数（其中第 1、第 3 抽头为 0.0，中心抽头为 1.0）
-const ORION_HALFBAND_TAPS: Array<f32, 5> = [0.25, 0.0, 1.0, 0.0, 0.25];
+const ORION_HALFBAND_TAPS: meta.List<f32> = [0.25f32, 0.0f32, 1.0f32, 0.0f32, 0.25f32];
 
 -- 在运行时安全函数中拼接编译期生成的展开卷积核
-pure fn eval_orion_fir_point(
-    window: Array<f32, 64>,
+fn eval_orion_fir_point(
+    window: *Array<f32, 8>,
     cursor: usize,
 ) -> f32
 where
-    requires cursor >= 4 and cursor < 64,
+    requires cursor >= 4 and cursor < 8,
 {
-    -- 1. 编译期调用生成器，得到 < samples: Array<f32, 64>, idx: usize |- f32 >
-    const fir_code = build_sparse_fir_kernel(64, ORION_HALFBAND_TAPS);
+    -- 1. 编译期调用生成器，得到 < samples: *Array<f32, 8>, idx: usize |- f32 >
+    const fir_code = build_sparse_fir_kernel<8>(ORION_HALFBAND_TAPS);
 
     -- 2. 通过显式代换列表 [samples = window, idx = cursor] 将开放代码盒内联拼接到此处。
     -- 展开后等价于：
-    -- (((0.0 + window[cursor - 0] * 0.25) + window[cursor - 2]) + window[cursor - 4] * 0.25)
+    -- (((0.0f32 + window[cursor - 0].* * 0.25f32) + window[cursor - 2].*) + window[cursor - 4].* * 0.25f32)
     ~[samples = window, idx = cursor]<fir_code>
+}
+
+test cmtt_sparse_fir {
+    let w: Array<f32, 8> = [0.0f32, 4.0f32, 8.0f32, 12.0f32, 16.0f32, 20.0f32, 24.0f32, 28.0f32];
+    -- 0.25 * w[4] (16.0) + 1.0 * w[2] (8.0) + 0.25 * w[0] (0.0) = 12.0
+    let out = eval_orion_fir_point(w.ref, 4);
+    assumes out == 12.0f32;
 }
 ```
 
@@ -161,17 +191,36 @@ where
 
 在传统 C 宏里，如果宏体偷偷引用了一个叫 `idx` 的外部变量，而调用宏的函数里恰好没有定义 `idx`（或者定义了一个类型完全不对的 `idx: String`），你只有在宏展开后的几百行报错栈里慢慢找原因。
 
-而在 Flurry 的 CMTT 中，上下文 `< samples: Array<f32, 64>, idx: usize |- f32 >` 是类型签名的一部分。如果拼接点漏传了 `idx`，或者传错了类型，编译器会在拼接点静态拦截：
+而在 Flurry 的 CMTT 中，上下文 `< samples: *Array<f32, 8>, idx: usize |- f32 >` 是类型签名的一部分。如果拼接点漏传了 `idx`，或者传错了类型，编译器会在拼接点静态拦截：
 
 ```flurry
--- ❌ 负例：拼接开放代码盒时遗漏了上下文要求的自由变量 `idx`
-pure fn broken_fir_eval(window: Array<f32, 64>) -> f32 {
-    const fir_code = build_sparse_fir_kernel(64, ORION_HALFBAND_TAPS);
+pure comptime fn build_sparse_fir_kernel(
+    taps: meta.List<f32>,
+) -> < samples: *Array<f32, n>, idx: usize |- f32 >
+where
+    n: usize,
+{
+    var acc_code: < samples: *Array<f32, n>, idx: usize |- f32 > = '(0.0f32);
+    var tap: Integer = 0;
+    while tap < taps.length() {
+        let coeff = taps[tap];
+        let tap_offset: usize = tap.as(usize);
+        if coeff != 0.0f32 {
+            let previous = acc_code;
+            acc_code = '(~<previous> + samples[idx - tap_offset].* * coeff);
+        }
+        tap += 1;
+    }
+    acc_code
+}
 
-    -- 编译错误：Incomplete context substitution at splice `~[...]<fir_code>`:
-    -- code box requires context `< samples: Array<f32, 64>, idx: usize >`,
-    -- but variable `idx: usize` was neither provided in the substitution map
-    -- nor available in the lexical environment.
+const ORION_HALFBAND_TAPS: meta.List<f32> = [0.25f32, 0.0f32, 1.0f32, 0.0f32, 0.25f32];
+
+-- ❌ 负例：拼接开放代码盒时遗漏了上下文要求的自由变量 `idx`
+fn broken_fir_eval(window: *Array<f32, 8>) -> f32 {
+    const fir_code = build_sparse_fir_kernel<8>(ORION_HALFBAND_TAPS);
+
+    -- 编译错误：splice is missing a required runtime binding; names do not supply identity
     ~[samples = window]<fir_code>
 }
 ```
@@ -181,10 +230,10 @@ pure fn broken_fir_eval(window: Array<f32, 64>) -> f32 {
 ## 五、 本层通关小结与下一层预告
 
 在 **Layer 4（元编程层）** 中，我们用 2LTT 与 CMTT 为 Orion 引擎打造了编译期定制化的 FIR 卷积核生成器：
-- 用显式上下文盒类型 `< samples: Array<f32, n>, idx: usize |- f32 >` 严格声明了生成代码的自由变量依赖；
+- 用显式上下文盒类型 `< samples: *Array<f32, n>, idx: usize |- f32 >` 严格声明了生成代码的自由变量依赖；
 - 用 `pure comptime fn` 配合**单孔链式构造**，在编译期自动消除了稀疏零抽头与单位乘法；
 - 用显式上下文代换 `~[samples = window, idx = cursor]<fir_code>` 安全地将生成代码缝合进运行时函数。
 
 不过，目前 `eval_orion_fir_point` 还是在单核 CPU 上一次计算一个采样点。当 Orion 引擎面对 64 通道并发的宽带射电阵列时，我们需要把这颗卷积内核直接投射到硬件 SIMD 乘累加指令（FMA）与 GPU 异构计算管线上。
 
-在下一篇 **第 195 篇（Layer 5：硬件加速层）** 中，我们将使用 Flurry 的 **`^intrinsic_enum`、`'intrinsic` 视图与 `^cuda.global` 管线投射（Pipeline Projection）**，实现 CPU/GPU 同源的硬件加速滤波内核。
+在下一篇 **第 195 篇（Layer 5：硬件加速层）** 中，我们将使用 Flurry 的 **`^attrs.compilation.intrinsic_enum`、`'intrinsic` 视图与 `^cuda.global` 管线投射（Pipeline Projection）**，实现 CPU/GPU 同源的硬件加速滤波内核。

@@ -86,7 +86,18 @@ fn run_edge(cur_state: u32, cur_byte: u8) -> ?u32 {
 test {
     let hit = run_edge(0u32, 97u8);
     let miss = run_edge(0u32, 98u8);
-    println("hit: {}, miss: {}", hit is u32, miss is null);
+    let hit_ok = hit match {
+        v? => v == 1u32,
+        null => false,
+    }
+    let miss_ok = miss match {
+        _? => false,
+        null => true,
+    }
+    if not hit_ok or not miss_ok {
+        std.process.panic("unexpected edge result");
+    }
+    println("hit_ok: {}, miss_ok: {}", hit_ok, miss_ok);
 }
 ```
 
@@ -95,12 +106,17 @@ test {
 > **“$\Psi$ 为空（即 `< |- T >`）只表示这段代码没有局部 runtime 绑定需求，并未保证代码纯（pure）、无全局访问或无代数效应。”**
 > 举个例子：
 > ```flurry
+> use std.prelude.*;
+>
 > pure comptime fn greeting_code() -> < |- void > {
->     '(println("hello"))
+>     '(do { println("hello"); })
 > }
-> 
+>
+> test {
+>     ~<greeting_code()>;
+> }
 > ```
-> - 为什么 `greeting_code` 可以标记为 `pure comptime fn`？因为在**编译期构造** `'(println("hello"))` 这份代码值时，它只是把代码装进了盒子里，**并没有在编译期打印 `"hello"`**。所以编译期构造过程是 100% 纯的。
+> - 为什么 `greeting_code` 可以标记为 `pure comptime fn`？因为在**编译期构造** `'(do { println("hello"); })` 这份代码值时，它只是把代码装进了盒子里，**并没有在编译期打印 `"hello"`**。所以编译期构造过程是 100% 纯的。
 > - 为什么返回类型是空上下文 `< |- void >`？因为 `println("hello")` 无需读取任何局部运行时变量 `x` 或 `y`；等它在运行期被 `~<greeting_code()>` 接入执行时，才会在运行期真正向终端输出 `"hello"`。
 
 ---
@@ -125,19 +141,25 @@ test {
 让我们看看违反这些边界时，编译器是如何精准拦截的：
 
 ```flurry
-fn broken_context_rules(fixed_var: i32, replacement: i32) -> i32 {
-    -- 1. 直接捕获外层运行时形参 fixed_var，未将其声明为可替换端口
+fn broken_fixed_redirect(fixed_var: i32, replacement: i32) -> i32 {
+    -- 直接捕获外层运行时形参 fixed_var，未将其声明为可替换端口
     const captured = '(fixed_var + 1i32);
 
     -- 负例 1：企图把固定外部依赖当作自由端口强行重定向给 replacement
-    -- ❌ 编译期直接报错。
+    -- ❌ 编译期直接报错：
     -- captured 中的 fixed_var 是推导出的固定依赖，不是公开的可替换端口。
     -- 若想重定向，必须在构造时用 '[port = fixed_var](fixed_var + 1i32) 显式暴露端口。
-    let _ = ~[fixed_var = replacement]<captured>;
+    ~[fixed_var = replacement]<captured>
+}
+```
 
+同样，如果一段代码显式要求虚拟端口 `needed`，而在接入时既没有默认对应、也没有用 `~[needed = ...]` 供应，编译器也会立即拒绝：
+
+```flurry
+fn missing_port_supply() -> i32 {
     -- 负例 2：定义了需要虚拟端口 needed 的开放代码，接入时却未提供任何绑定
     const open_code: < needed: i32 |- i32 > = '(needed * 2i32);
-    -- ❌ 编译期直接报错。
+    -- ❌ 编译期直接报错：
     -- 当前作用域既没有默认对应的 needed，也没有通过 ~[needed = ...] 显式供应。
     ~<open_code>
 }
@@ -148,6 +170,8 @@ fn broken_context_rules(fixed_var: i32, replacement: i32) -> i32 {
 如果我们确实想先根据当前变量 `a` 构造一段代码，同时允许后续接入时把 `a` 的位置替换成别的变量 `replacement`，正确的做法是在构造时用 `'[port = a](...)` 显式把 `a` 暴露为端口，或者直接声明虚拟上下文 `< port: i32 |- i32 >`：
 
 ```flurry
+use std.prelude.*;
+
 -- 显式声明或暴露端口，支持后续安全改名与重连
 fn safe_port_redirection(a: i32, b: i32, replacement: i32) -> i32 {
     -- '[port = a] 明确告诉编译器：
@@ -160,7 +184,11 @@ fn safe_port_redirection(a: i32, b: i32, replacement: i32) -> i32 {
 }
 
 test {
-    println("{}", safe_port_redirection(1i32, 2i32, 40i32));
+    let result = safe_port_redirection(1i32, 2i32, 40i32);
+    if result != 42i32 {
+        std.process.panic("unexpected port redirection");
+    }
+    println("{}", result);
 }
 ```
 

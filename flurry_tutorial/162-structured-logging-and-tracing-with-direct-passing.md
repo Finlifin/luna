@@ -33,7 +33,7 @@ struct FullAppConfig {
 ```
 
 **核心问题**：
-我们需要一种专门針對“配置与追踪上下文”的效应协议：
+我们需要一种专门针对“配置与追踪上下文”的效应协议：
 1. **安装时求值一次（Evaluate Once at Installation）**：在进入 `# { ... }` 作用域时，提供值的分支**严格只执行一次**，把算出的 `request_id` 存进当前安装实例的值槽里；
 2. **按需细粒度传递（Fine-Grained Implicit Passing）**：一个函数如果只写了 `#TraceEnv.request_id`，编译器就只给它传递 `request_id` 这一个值，全然无需构造包含全部配置的大对象。
 3. **局部无损覆盖（Scoped Local Override）**：内层可以随时安装一个新的 Handler 覆盖某一项（如 `trace_depth`），不篡改外层实例的值。
@@ -67,7 +67,7 @@ struct FullAppConfig {
 > **💡 核心心智模型：`direct_passing` 并非止是“优化提示”，而是严格的语义契约。**
 > 请特别注意 `direct-passing.md` 中的两条核心原则：
 > 1. **无论主体请求 0 次、1 次还是 100 次，安装时的提供分支严格执行 1 次。**
->    即使被处理的主体最终一次都没调用 `limit()#`，安装 Handler 时提供分支中的可观察动作（如打印 `"install limit"` 或分配 Span ID）依然会在主体开始前发生一次。编译器免因主体没读它就偷偷删掉安装分支的副作用。
+>    即使被处理的主体最终一次都没调用 `limit()#`，安装 Handler 时提供分支中的可观察动作（如打印 `"install limit"` 或分配 Span ID）依然会在主体开始前发生一次。编译器不会因为主体没读它就偷偷删掉安装分支的副作用。
 > 2. **细粒度单项订阅 vs. 整组订阅**：
 >    在 `effect enum Trace` 组里，如果某个辅助函数只关心请求 ID，它的签名可以直接写 **`#Trace.request_id`**；编译器在做 Elaboration 时，只向该函数传递 `request_id` 这一项，全然无须把同组的 `depth` 或 `channel` 一起传过去。
 
@@ -123,15 +123,32 @@ test {
 
 当调用链进入一个子任务（比如从网关层进入存储层子 Span）时，我们希望保留外层的 `request_id = 9527`，但把追踪深度 `depth` 从 `1` 临时覆盖为 `2`；等子任务执行完返回网关层后，`depth` 又能自动恢复为 `1`。
 
-### 在嵌套 Span 中局部覆盖追踪深度，免于污染外层实例
+### 在嵌套 Span 中局部覆盖追踪深度，而不污染外层实例
 
 ```flurry
+use std.prelude.*;
+
+effect enum Trace {
+    ^attrs.effects.direct_passing
+    request_id() -> u32,
+
+    ^attrs.effects.direct_passing
+    depth() -> u32,
+}
+
+fn trace_step(step_name: str) -> #Trace u32 {
+    let req = Trace.request_id()#;
+    let d = Trace.depth()#;
+    println("[req={}][depth={}] step: {}", req, d, step_name);
+    d
+}
+
 -- 内层安装局部覆盖 depth，离开内层后自动恢复外层值。
 fn run_with_nested_span() -> #Trace u32 {
     let d_before = trace_step("gateway_enter");
 
     -- 进入内层子任务：仅覆盖 Trace.depth() 为 d_before + 1。
-    -- 外层的 Trace.request_id() 自动透传，且外层的 depth 实例丝分毫无受影响。
+    -- 外层的 Trace.request_id() 自动透传，且外层的 depth 实例丝毫不受影响。
     let d_inside = (trace_step("storage_flush"))# {
         Trace.depth() => d_before + 1u32,
     }
@@ -147,6 +164,7 @@ test {
     }
     -- d_before (1) + d_inside (2) + d_after (1) == 4
     println("total depth sum: {}", total_depth);
+    assumes total_depth == 4;
 }
 ```
 

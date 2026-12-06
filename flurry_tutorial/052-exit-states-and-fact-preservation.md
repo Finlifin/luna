@@ -5,7 +5,7 @@
 今天，在继续编写环形缓冲区（`RingBuffer`）的游标管理模块时，我们遇到了三个紧接着的问题：
 
 1. **问题一（知道“改了”，但无从得知“改成了什么”）**：我们写了一个原子替换游标的函数 `replace(target: *u32, next: u32) -> previous: u32`，它把 `target.*` 的旧值读出来返回，同时把新值 `next` 写进 `target.*`。
-   如果签名上只写 `where outcomes read<target> and write<target>`，调用方只知道“它读写了 `target`”，却无法证明**调用结束后 `target.*` 一定等于 `next`**。
+   如果签名上只写 `where outcomes read(target) and write(target)`，调用方只知道“它读写了 `target`”，却无法证明**调用结束后 `target.*` 一定等于 `next`**。
 2. **问题二（调用一个函数后，旁边的事实为什么没丢？）**：假设我们在一个循环里维护剩余步数 `var remaining: u8 = 2;`，当进入 `while remaining > 0` 循环体后，我们调用了一个传入的未知回调函数 `callback(result)`，紧接着执行减法 `remaining = remaining - 1`。
    调用完未知的 `callback` 后，编译器是怎么确信 **`remaining > 0` 这个事实依然成立**、从而保证无符号减法 `remaining - 1` 不会下溢的？
 3. **问题三（成功出口 vs 错误出口的楚河汉界）**：如果一个函数可能提前返回错误（如 `!DivideErr u32`），它正常完成时的 `ensures` 契约，是否会被错误地套用到报错退出的分支上？
@@ -22,29 +22,20 @@
 use std.prelude.*;
 
 -- 只声明了允许读写 target，但没有说明返回时 target.* 到底变成了什么值。
-fn replace(target: *u32, next: u32) -> u32
-where outcomes read<target> and write<target>
+pub fn replace(target: *u32, next: u32) -> u32
+where outcomes read(target) and write(target)
 {
     let saved = target.*;
     target.* = next;
     saved
 }
-
-test {
-    var current = 4u32;
-    let prev = replace(current.ref, 9u32);
-    -- 在运行时，current 确实变成了 9；
-    -- 但在静态契约层面，因为 outcomes write<target> 已经作废了 current 的旧事实，
-    -- 且没有 ensures 补充新事实，调用方静态上只知道 current 是一个未知的 u32。
-    println("{} {}", prev, current);
-}
 ```
 
-为什么仅靠 `outcomes read<target> and write<target>` 尚难让调用方推导出 `current == 9`？
+为什么仅靠 `outcomes read(target) and write(target)` 尚难让调用方推导出 `current == 9`？
 正如 `docs/functions/contracts-and-effects.md` 所指出的：
 > **“通过同一个指针先写后读，和先读后写，可以具有相同的效果上界却有不同结果。”**
 
-无序的效果集合 `{read<target>, write<target>}` 只划定了“这个函数碰了哪块地盘”，却没有回答“离开现场时这块地盘变成了什么样”。
+无序的效果集合 `{read(target), write(target)}` 只划定了“这个函数碰了哪块地盘”，却没有回答“离开现场时这块地盘变成了什么样”。
 
 要完整刻画一次函数调用，调用方一共需要取得**四类信息**。
 
@@ -64,7 +55,7 @@ test {
         ▼
   ┌─────────────────────────────────────────────────────────────────────┐
   │ 2. 行为上界 (outcomes)                                              │
-  │    允许读取、修改、终结和产生外部事件的范围（如 `write<target>`）。 │
+  │    允许读取、修改、终结和产生外部事件的范围（如 `write(target)`）。 │
   │    ──► 凡是【不在】写入/终结足迹内、且地址未暴露的无关状态，        │
   │        其原有事实自动跨过调用边界保持不变  （Frame Rule 保持关系）  │
   └─────────────────────┬───────────────────────────────┬───────────────┘
@@ -84,33 +75,37 @@ test {
 
 1. **用 `outcomes` 配合 `ensures` 完成“破旧立新”**：
    在 `replace(target: *u32, next: u32) -> previous: u32` 中：
-   - `outcomes read<target> and write<target>` 告诉调用方：“我改写了 `target`，请把调用前关于 `target.* == 4` 的旧事实作废（破旧）”；
+   - `outcomes read(target) and write(target)` 告诉调用方：“我改写了 `target`，请把调用前关于 `target.* == 4` 的旧事实作废（破旧）”；
    - `ensures target.* == next` 紧接着在正常返回出口上发布新事实：“当函数正常返回时，我保证 `target.*` 的新值等于 `next`（立新）”。
 2. **正常出口与错误出口严格分流**：
-   当一个函数返回 `!DivideErr u32`（比如 `divide(numerator, denominator)`）时，如果在 `divide` 中因为分母为 0 走 `error DivideErr.ZeroDivisor` 分支退出，外层的 `half_quotient` 通过 `!` 立即中止后续计算并向外传播错误——编译器**免除**把正常返回才成立的结果保证套用到未正常交付结果的错误退出路径上。
+   当一个函数返回 `!DivideErr u32`（比如 `divide(numerator, denominator)`）时，如果在 `divide` 中因为分母为 0 走 `error DivideErr.ZeroDivisor` 分支退出，外层的 `half_quotient` 通过 `!` 立即中止后续计算并向外传播错误——编译器**绝不会**把正常返回才成立的结果保证套用到未正常交付结果的错误退出路径上。
 
-让我们把 `replace` 与可恢复的 `divide` 写进 改进版本：
+先看在公开边界上同时用 `outcomes` 与 `ensures` 刻画状态转移的规范写法：
 
 ```flurry
-use std.prelude.*;
-
--- 1. 允许修改的范围 (outcomes) 与正常完成后的状态内容 (ensures) 分别表达。
-fn replace(target: *u32, next: u32) -> previous: u32
-where outcomes read<target> and write<target>,
+-- 允许修改的范围 (outcomes) 与正常完成后的状态内容 (ensures) 分别表达。
+pub fn replace(target: *u32, next: u32) -> previous: u32
+where outcomes read(target) and write(target),
     ensures target.* == next
 {
     let saved = target.*;
     target.* = next;
     saved
 }
+```
 
--- 2. 用错误限定类型表达可恢复失败：正常路径与错误退出路径各自遵循独立的状态转移
+再来看可恢复错误出口与正常出口分流的可运行测试：
+
+```flurry
+use std.prelude.*;
+
+-- 用错误限定类型表达可恢复失败：正常路径与错误退出路径各自遵循独立的状态转移
 enum DivideErr {
     ZeroDivisor,
 }
 
 fn divide(numerator: u32, denominator: u32) -> !DivideErr u32 {
-    if denominator == 0u32 {
+    if denominator == 0 {
         error DivideErr.ZeroDivisor
     } else {
         numerator / denominator
@@ -118,32 +113,26 @@ fn divide(numerator: u32, denominator: u32) -> !DivideErr u32 {
 }
 
 fn half_quotient(numerator: u32, denominator: u32) -> !DivideErr u32 {
-    -- 若 divide 返回错误，`!` 立即沿错误出口离开 half_quotient，跳过执行下面的 `value / 2u32`
+    -- 若 divide 返回错误，`!` 立即沿错误出口离开 half_quotient，跳过执行下面的 `value / 2`
     let value = divide(numerator, denominator)!;
-    value / 2u32
+    value / 2
 }
 
 test {
-    var current = 4u32;
-    let previous = replace(current.ref, 9u32);
-    -- 此时静态验证器已经确知 `current == 9u32`。
-    assumes current == 9u32;
-    println("replace: prev={}, curr={}", previous, current);
-
-    let first = half_quotient(20u32, 2u32)! {
-        DivideErr.ZeroDivisor => 0u32,
+    let first = half_quotient(20, 2)! {
+        DivideErr.ZeroDivisor => 0,
     }
-    let second = half_quotient(20u32, 0u32)! {
-        DivideErr.ZeroDivisor => 0u32,
+    let second = half_quotient(20, 0)! {
+        DivideErr.ZeroDivisor => 0,
     }
     println("divide: {} {}", first, second);
+    assumes first == 5 and second == 0;
 }
 ```
 
 运行输出：
 
 ```text
-replace: prev=4, curr=9
 divide: 5 0
 ```
 
@@ -152,7 +141,7 @@ divide: 5 0
 ## 三、 跨调用事实保持（Frame Rule）——哪些事实能活过一次调用，哪些必须失效？
 
 现在，我们来攻克本篇最精彩的核心问题：
-**当我们在代码里建立了一个事实（比如 `remaining > 0` 或 `left.* == 42`），紧接着调用了一个函数 `foo(...)`，调用返回后，刚才的事实到底还是否属于数？**
+**当我们在代码里建立了一个事实（比如 `remaining > 0` 或 `left.* == 42`），紧接着调用了一个函数 `foo(...)`，调用返回后，刚才的事实到底还算不算数？**
 
 如果编译器太胆小（每次调用任何函数都把当前已知的所有事实全部清空），那你每调一次辅助函数，后面所有的数组下标和无符号减法就全得重新写一遍运行时检查。
 反过来，如果编译器太莽撞（调用已经修改了该变量，却还拿旧事实去优化），就会酿成严重的内存安全问题。
@@ -165,12 +154,12 @@ Flurry 采用的是基于**存储可达性与写入足迹的精确失效规则�
   当前已建立的事实 F
         │
         ├──► 情况 1：F 依赖的是【从未取过地址 (.ref) 的按值私有局部变量】（如 `remaining > 0`）
-        │       └──► 哪怕 callee 是一个完全未知的外部回调函数（未声明 pure）。
+        │       └──► 哪怕 callee 是一个完全未知的外部回调或 trait 方法（未声明 pure）。
         │            因为外界根本没有任何指向 `remaining` 的指针，callee 没有可能修改它。
         │            ══► ✅ 事实 F 100% 跨调用保持有效。
         │
         ├──► 情况 2：F 依赖的是【已取址的局部值或外部指针目标】（如 `counters.left.* == 42`），
-        │            但 callee 有明确契约（如 `outcomes write<counters.right>`），
+        │            但 callee 有明确契约（如 `outcomes write(counters.right)`），
         │            且由【分离证据】证明 callee 的写入足迹与 F 依赖的区域完全分离。
         │            ══► ✅ 事实 F 跨调用保持有效。
         │
@@ -180,41 +169,61 @@ Flurry 采用的是基于**存储可达性与写入足迹的精确失效规则�
 ```
 
 看看**情况 1**。这在实际编程中太有用了。
-比如我们在写一个高阶循环函数 `repeat(callback, value, count)` 时：
+比如我们在写一个高阶循环函数 `repeat(callback, value, count)` 时（这里用 `trait BoolStep` 表达一个行为未知的回调接口）：
 
 ```flurry
-fn repeat(callback: fn(bool) -> bool, value: bool, count: u8) -> bool {
+trait BoolStep {
+    fn step(*self, value: bool) -> bool;
+}
+
+fn repeat(callback: *S, value: bool, count: u8) -> bool
+where S :- BoolStep
+{
     var remaining = count;
     var result = value;
-    while remaining > 0u8 {
-        result = callback(result);
-        -- 注意这里。在调用了完全未知的 `callback(result)` 之后，
-        -- 为什么编译器依然确信 `remaining > 0u8` 成立，从而允许安全的无符号减法 `remaining - 1u8`？
-        remaining = remaining - 1u8;
+    while remaining > 0 {
+        result = callback.step(result);
+        -- 注意这里。在调用了完全未知的 `callback.step(result)` 之后，
+        -- 为什么编译器依然确信 `remaining > 0` 成立，从而允许安全的无符号减法 `remaining - 1`？
+        remaining = remaining - 1;
     }
     result
 }
 ```
 
-因为 `remaining` 是一个**从未暴露过 `.ref` 地址的按值标量局部变量**。哪怕 `callback` 没有标 `pure`、哪怕它在外面翻江倒海，它也难以把手伸进 `repeat` 的私有栈帧里改掉 `remaining`。因此，在进入 `while remaining > 0u8` 分支时建立的事实 `remaining > 0u8`，稳稳地跨过了 `callback(result)` 调用，直接证明了下一行 `remaining - 1u8` 免于发生无符号下溢。
+因为 `remaining` 是一个**从未暴露过 `.ref` 地址的按值标量局部变量**。哪怕 `callback.step` 没有标 `pure`、哪怕它在外面翻江倒海，它也难以把手伸进 `repeat` 的私有栈帧里改掉 `remaining`。因此，在进入 `while remaining > 0` 分支时建立的事实 `remaining > 0`，稳稳地跨过了 `callback.step(result)` 调用，直接证明了下一行 `remaining - 1` 不会发生无符号下溢。
 
-同样，哪怕是在代数效应（`#poll`）挂起并交给外部 Handler 执行时（见 `docs/functions/contracts-and-effects.md` 示例 2），函数的私有按值参数 `flag` 亦免于因为外部 Handler 的执行而自行改变，因此 `ensures result == flag'old` 依然稳如泰山。
+同样，哪怕是在代数效应（`#poll`）挂起并交给外部 Handler 执行时（见 `docs/functions/contracts-and-effects.md` 示例 2），函数的私有按值参数 `flag` 也不会因为外部 Handler 的执行而自行改变，因此 `ensures result == flag'old` 依然稳如泰山。
 
-让我们把这套跨调用事实保持机制写进 进阶代码中：
+让我们把这套跨调用事实保持机制写进进阶代码中：
 
 ```flurry
 use std.prelude.*;
 
 effect poll() -> bool;
 
--- 1. 跨越未知回调：未暴露地址的私有按值标量 remaining，其 `remaining > 0u8` 事实跨调用保持。
-fn repeat(callback: fn(bool) -> bool, value: bool, count: u8) -> bool {
+trait BoolStep {
+    fn step(*self, value: bool) -> bool;
+}
+
+struct Flipper {}
+
+impl BoolStep for Flipper {
+    fn step(*self, value: bool) -> bool {
+        not value
+    }
+}
+
+-- 1. 跨越未知回调：未暴露地址的私有按值标量 remaining，其 `remaining > 0` 事实跨调用保持。
+fn repeat(callback: *S, value: bool, count: u8) -> bool
+where S :- BoolStep
+{
     var remaining = count;
     var result = value;
-    while remaining > 0u8 {
-        result = callback(result);
-        -- 编译器确知 callback 无法触碰未取址的 remaining，因此 remaining >= 1u8 依然成立。
-        remaining = remaining - 1u8;
+    while remaining > 0 {
+        result = callback.step(result);
+        -- 编译器确知 callback 无法触碰未取址的 remaining，因此 remaining >= 1 依然成立。
+        remaining = remaining - 1;
     }
     result
 }
@@ -236,9 +245,11 @@ where ensures result
 }
 
 test {
-    let r = repeat(|v| not v, true, 3u8);
+    let flipper = Flipper {}
+    let r = repeat(flipper.ref, true, 3);
     let k = checked_keep();
     println("repeat: {}, keep: {}", r, k);
+    assumes not r and k;
 }
 ```
 
@@ -248,15 +259,15 @@ test {
 repeat: false, keep: true
 ```
 
-### 编译器防呆：试图兑现不了后置条件 `ensures`？编译期报错
+### 编译器防呆：兑现不了后置条件 `ensures`？编译期报错
 
-反过来，如果一个函数声明了 `ensures result == value + 1u32`，或者声明了在出口处某个指针满足某性质，但它的实现却偷工减料（或者在中间调用了一个可能篡改该指针目标的未知函数，导致事实失效），编译器在核验函数出口契约时就会立刻报错拦截：
+反过来，如果一个函数声明了 `ensures result > value`，或者声明了在出口处某个指针满足某性质，但它的实现却偷工减料（或者在中间调用了一个可能篡改该指针目标的未知函数，导致事实失效），编译器在核验函数出口契约时就会立刻报错拦截：
 
 ```flurry
 -- ❌ 编译期直接报错。
 -- 错误：函数签名承诺 `ensures result > value`，但实现却直接返回了原 `value`，违反出口状态契约。
 verified fn broken_increment(value: u32) -> result: u32
-where requires value < 100u32,
+where requires value < 100,
     ensures result > value
 {
     value

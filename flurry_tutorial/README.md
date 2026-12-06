@@ -191,7 +191,7 @@
 - [x] **[141：把“做什么”与“怎么做”拆开——代数效应 `effect` 与 `#Effects T` 初探](./141-algebraic-effects-separating-what-from-how.md)** (`docs/algebraic-effect-and-delimited-continuation/index.md`, `docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md`)
 - [x] **[142：发起请求与就地拦截——后缀 `#` 传播、`expr# { ... }` 效应消去与 `resume`](./142-effect-propagation-elimination-and-resume.md)** (`docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md`)
 - [x] **[143：组织一整套系统能力——`effect enum` 操作组、嵌套处理与未覆盖效应自动转发](./143-effect-enums-nesting-and-forwarding.md)** (`docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md`, `docs/type/qualified-types/effect-type.md`)
-- [x] **[144：为什么函数签名里省略 `handles`——基于 Trait 的处理能力（Handling Capability）与 `.use(handler)`](./144-handling-capabilities-and-dot-use-injection.md)** (`docs/algebraic-effect-and-delimited-continuation/handling-capability.md`, `docs/type/handlers.md`)
+- [x] **[144：为什么函数签名里不添加 `handles`——基于 Trait 的处理能力（Handling Capability）与 `.use(handler)`](./144-handling-capabilities-and-dot-use-injection.md)** (`docs/algebraic-effect-and-delimited-continuation/handling-capability.md`, `docs/type/handlers.md`)
 - [x] **[145：无须切栈也能注入配置与上下文——Direct Passing（直接传值效应）的零开销机制](./145-zero-cost-context-injection-with-direct-passing.md)** (`docs/algebraic-effect-and-delimited-continuation/direct-passing.md`)
 - [x] **[146：只跑一次、跑在尾部、还是暂停保存？——尾恢复（Tail-Resumptive）与单次限定 Continuation](./146-tail-resumptive-vs-one-shot-delimited-continuations.md)** (`docs/algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md`)
 - [x] **[147：当 Continuation 被中止（Abort）时——跨越挂起栈帧的 `Drop` 逆序清理保证](./147-aborting-continuations-and-guaranteed-drop-cleanup.md)** (`docs/algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md`)
@@ -208,7 +208,7 @@
 - [x] **[158：当闭包捕获了效应 Handler——`%c` 环境限定、可达性与效应能力的安全传递](./158-capturing-effect-handlers-in-closures-safely.md)** (`docs/algebraic-effect-and-delimited-continuation/handling-capability.md`, `docs/functions/closure-environments.md`)
 - [x] **[159：第七卷里程碑（上）：从零实现一个支持协程挂起、超时取消与协作调度的异步执行器](./159-milestone-part1-custom-async-executor-with-effects.md)** (综合实战 141–158)
 - [x] **[160：第七卷里程碑（下）：在自定义执行器上运行高并发传感器聚合服务并进行故障注入测试](./160-milestone-part2-fault-injection-on-sensor-service.md)** (综合实战 141–158)
-- [x] **[161–170：代数效应进阶专题（10 篇）**：
+- [x] **161–170：代数效应进阶专题（10 篇）**：
   - [x] **[161：用效应实现可回滚的解析器回溯（Parser Backtracking）](./161-parser-backtracking-with-effects.md)**
   - [x] **[162：用 Direct Passing 实现零全局变量的结构化日志与分布式追踪（Tracing）](./162-structured-logging-and-tracing-with-direct-passing.md)**
   - [x] **[163：`inline effect`——在编译期完全内联消去的零开销效应协议](./163-inline-effects-for-zero-overhead-abstractions.md)**
@@ -228,31 +228,31 @@
 - [x] **[171：一份源码，跨越 CPU 与加速器——流水线投影（Pipeline Projection）总览](./171-pipeline-projection-overview.md)** (`docs/pipeline-projection/index.md`)
 - [x] **[172：声明一个 GPU / 设备 Kernel——投影属性、先行类型接口与主机/设备参数契约](./172-declaring-projected-kernels-and-type-interfaces.md)** (`docs/pipeline-projection/declarations-and-interfaces.md`)
 - [x] **[173：直接调用底层硬件指令——`expr'intrinsic(args).as(T)` 与输出类型安全契约](./173-hardware-intrinsics-and-typed-outputs.md)** (`docs/pipeline-projection/intrinsics.md`)
-- [x] **[174：为什么 Intrinsic 省略 `.as(T)` 默认是 `void`——免作隐式返回类型猜测](./174-why-intrinsics-require-explicit-as-output.md)** (`docs/pipeline-projection/intrinsics.md`)
+- [x] **[174：为什么 Intrinsic 省略 `.as(T)` 默认是 `void`——不做隐式返回类型猜测](./174-why-intrinsics-require-explicit-as-output.md)** (`docs/pipeline-projection/intrinsics.md`)
 - [x] **[175：把 SIMD 向量数据路径关进安全笼子——目标约束检查、Helper 闭包与内联汇编封装](./175-target-validation-simd-datapaths-and-assembly.md)** (`docs/pipeline-projection/target-validation-and-assembly.md`)
 - [x] **[176：宿主后端与设备产物交付——Pipeline 回调、受控句柄与缓存恢复](./176-host-backends-iir-handles-and-artifact-delivery.md)** (`docs/pipeline-projection/backends-and-artifacts.md`)
 - [x] **[177：管理大型多包工程——Package、Umbrella 聚合包与最小可见性边界](./177-packages-umbrellas-and-architecture-boundaries.md)** (`docs/code-organization/packages-and-umbrella.md`)
-- [x] **[178：Anar 构建调度与编译期脚本——声明式依赖、宏准备与确定性构建缓存](./178-anar-build-scheduling-and-comptime-scripts.md)** (`docs/code-organization/configuration-and-scripts.md`)
-- [x] **[179：从源码到运行——编译期与运行时的阶段边界全景](./179-inside-the-compiler-pipeline-phases-overview.md)** (`docs/comptime/index.md`, `docs/comptime/normalization-and-instantiation.md`)
-- [x] **[180：属性修饰、代码块边界与后缀视图的语法组合法则](./180-parsing-outer-boundaries-and-hir-lowering.md)** (`docs/comptime/attribute.md`, `docs/others/view-taking.md`)
-- [x] **[181：编写自解释的领域模型——结构化调试输出与反射格式化实战](./181-why-all-flurry-irs-dump-as-lisp-s-expressions.md)** (`docs/type/reflection-and-layout.md`, `docs/traits/derivation.md`)
-- [x] **[182：多参数协同推导——参数间类型信息传递与高阶回调签名设计](./182-elaboration-sibling-parameters-and-call-plans.md)** (`docs/functions/parameter-elaboration.md`, `docs/functions/parameters.md`)
-- [x] **[183：驾驭局部类型推导——跨语句信息流、方法链与显式类型锚点](./183-local-dependencies-wait-tickets-and-wakeups.md)** (`docs/type/receiver-adaptation.md`, `docs/functions/parameter-elaboration.md`)
-- [x] **[184：多态接口的清晰消歧——Trait 约束设计、候选唯一定位与视角转换](./184-candidate-solving-isolated-probing-and-commit.md)** (`docs/traits/implementation-resolution.md`, `docs/type/receiver-adaptation.md`)
-- [x] **[185：编译期计算与类型检查的协同——纯度契约、求值时机与跨模块确定性](./185-interleaving-elaboration-comptime-and-freezing.md)** (`docs/comptime/purity-and-normal-form.md`, `docs/comptime/normalization-and-instantiation.md`)
-- [x] **[186：运行时依赖类型工程指南——动态边界封装、切片桥接与函数间传递](./186-representing-runtime-dependent-types-in-the-compiler.md)** (`docs/type/runtime-dependent-type.md`, `docs/resource-management/contracts-and-verification.md`)
-- [x] **[187：构建可快速迭代的大型代码库——接口解耦、编译期计算边界与模块组织](./187-fine-grained-incremental-queries-and-cycle-recovery.md)** (`docs/code-organization/packages-and-umbrella.md`, `docs/code-organization/visibility.md`)
-- [x] **[188：零成本抽象的工程落点——高阶控制流、局部可变性与可预测的性能模型](./188-why-iir-preserves-high-level-structure-before-codegen.md)** (`docs/resource-management/runtime-purity.md`, `docs/functions/inline-and-quote.md`)
-- [x] **[189：高可靠位级协议工程——`BitVec` 代数、双向编解码与原位字段更新](./189-implementing-verified-bitvec-synthesis-with-fallback.md)** (`docs/program-synthesis/bitvec-algebra.md`, `docs/control-flow/pattern-matching/bitvec.md`)
-- [x] **[190–200：全栈综合实战：用 Flurry 构建一个端到端的高性能异构流式信号处理系统（11 篇）**：
+- [x] **[178：Luna 统一构建调度与编译期脚本——声明式依赖、宏准备与确定性构建缓存](./178-anar-build-scheduling-and-comptime-scripts.md)** (`docs/code-organization/configuration-and-scripts.md`)
+- [x] **[179：从源码到运行时的阶段全景——定义期检查、调用点实例化与阶段边界](./179-inside-the-compiler-pipeline-phases-overview.md)** (`docs/compilation/phases.md`, `docs/comptime/normalization-and-instantiation.md`)
+- [x] **[180：复杂表达式的边界法则——多属性前缀、条件块边界与后缀视图 HIR 降级](./180-parsing-outer-boundaries-and-hir-lowering.md)** (`docs/compilation/syntax-and-hir.md`, `docs/others/view-taking.md`)
+- [x] **[181：为什么所有 Flurry IR 都以 Lisp S-expression 转储——透明内省、结构反射与布局自检](./181-why-all-flurry-irs-dump-as-lisp-s-expressions.md)** (`docs/type/reflection-and-layout.md`, `docs/traits/derivation.md`)
+- [x] **[182：函数调用中的双向类型推导——兄弟参数约束、外层期望类型与求值顺序保证](./182-elaboration-sibling-parameters-and-call-plans.md)** (`docs/compilation/elaboration.md`, `docs/functions/parameter-elaboration.md`)
+- [x] **[183：局部类型推导与递归布局边界——闭包接收者链、错误隔离与自引用指针](./183-local-dependencies-wait-tickets-and-wakeups.md)** (`docs/compilation/local-dependencies.md`, `docs/type/receiver-adaptation.md`)
+- [x] **[184：Trait 实现特化与消歧指南——结构精度法则、候选竞争与编译期冲突诊断](./184-candidate-solving-isolated-probing-and-commit.md)** (`docs/compilation/candidate-solving.md`, `docs/traits/implementation-resolution.md`)
+- [x] **[185：类型构造头 `Name<...>` 与类型计算函数 `Name(...)`——交织求值、稳定冻结与多点实例化](./185-interleaving-elaboration-comptime-and-freezing.md)** (`docs/compilation/staging-and-freezing.md`, `docs/comptime/purity-and-normal-form.md`)
+- [x] **[186：运行时依赖类型的工程模式——带洞核心、多实例身份隔离与逃逸防线](./186-representing-runtime-dependent-types-in-the-compiler.md)** (`docs/compilation/runtime-dependent-types.md`, `docs/type/runtime-dependent-type.md`)
+- [x] **[187：大型工程的接口解耦与增量编译边界——函数签名隔离、构建配置感知与求值环路防范](./187-fine-grained-incremental-queries-and-cycle-recovery.md)** (`docs/compilation/incremental-queries.md`, `docs/code-organization/packages-and-umbrella.md`)
+- [x] **[188：为什么 IIR 在代码生成前保留高层结构——结构化循环、按需捕获与双轨效应协同](./188-why-iir-preserves-high-level-structure-before-codegen.md)** (`docs/compilation/iir-and-codegen.md`, `docs/resource-management/runtime-purity.md`)
+- [x] **[189：`BitVec` 位级代数与安全边界全解——值快照、重叠写回、基准回退合成与 `unsafe` 重解释](./189-implementing-verified-bitvec-synthesis-with-fallback.md)** (`docs/program-synthesis/bitvec-algebra.md`, `docs/control-flow/pattern-matching/bitvec.md`)
+- [x] **190–200：全栈综合实战：用 Flurry 构建一个端到端的高性能异构流式信号处理系统（11 篇）**：
   - [x] **[190：系统架构设计：从硬件传感器采集、零拷贝缓冲到 SIMD/GPU 滤波内核](./190-capstone-architecture-heterogeneous-signal-system.md)**
   - [x] **[191：第一层（协议层）：用定宽 `enum` 与跨元素 `BitVec` 模式实现零拷贝帧解码](./191-capstone-layer1-zero-copy-frame-decoder.md)**
-  - [x] **[192：第二层（内存层）：用可达性类型 `&reachability` 与内存视图构建无锁分片环形队列](./192-capstone-layer2-reachability-safe-sharded-queue.md)**
-  - [x] **[193：第三层（验证层）：用 `verified fn` 与 `outcomes` 证明队列并发读写的分离性与无溢出](./193-capstone-layer3-verifying-queue-safety-and-bounds.md)**
+  - [x] **[192：第二层（内存层）：用可达性类型 `&reachability` 与内存视图构建分片环形队列](./192-capstone-layer2-reachability-safe-sharded-queue.md)**
+  - [x] **[193：第三层（验证层）：用 `verified fn` 与 `outcomes` 证明队列读写的分离性与无溢出](./193-capstone-layer3-verifying-queue-safety-and-bounds.md)**
   - [x] **[194：第四层（元编程层）：用 2LTT 与 CMTT 在编译期根据滤波器阶数生成展开的卷积代码](./194-capstone-layer4-cmtt-generated-fir-filter.md)**
   - [x] **[195：第五层（硬件加速层）：用 Pipeline Projection 与 Intrinsic 将卷积内核投射到向量指令集](./195-capstone-layer5-projecting-filter-kernels-to-simd.md)**
   - [x] **[196：第六层（控制与效应层）：用代数效应 `#Async`、`!Err` 与前后置 `catch` 编排容错流水线](./196-capstone-layer6-fault-tolerant-effect-pipeline.md)**
   - [x] **[197：第七层（状态协同层）：用 `atomic` STM 块安全汇总多通道实时统计指标](./197-capstone-layer7-stm-metrics-aggregation.md)**
   - [x] **[198：第八层（插件与配置层）：用 `derive fn`、`dyn Trait` 与扩展调用实现声明式配置热加载](./198-capstone-layer8-declarative-config-and-plugins.md)**
-  - [x] **[199：第九层（全链路仿真验收）：用 `template test` 与虚拟效应 Handler 跑通百万次确定性故障注入](./199-capstone-layer9-deterministic-chaos-testing.md)**
+  - [x] **[199：第九层（全链路仿真验收）：用 `template test` 与虚拟效应 Handler 跑通确定性故障注入](./199-capstone-layer9-deterministic-chaos-testing.md)**
   - [x] **[200：大结局：回望 200 篇旅程——当正确性、性能与抽象在类型论中合而为一](./200-grand-finale-correctness-performance-and-abstraction.md)**

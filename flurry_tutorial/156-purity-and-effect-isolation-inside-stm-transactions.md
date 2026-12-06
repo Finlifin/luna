@@ -26,7 +26,7 @@ effect send_alert(level: u32);
 -- ❌ 编译期直接报错。
 -- 企图在 atomic 事务块内部直接发起未封闭的外部 I/O 效应 `send_alert`。
 fn bad_transactional_alert(threshold: *u32, current: u32) -> #[send_alert] void {
-    atomic(threshold) {
+    let _ = atomic(threshold) {
         if current > threshold.* {
             threshold.* = current;
             -- 错误。若事务在此之后发生冲突回滚并重试，
@@ -73,7 +73,7 @@ fn bad_transactional_alert(threshold: *u32, current: u32) -> #[send_alert] void 
 1. **所有 `pure fn`（P4 / P5 值纯函数）**：
    注意 `docs/resource-management/runtime-purity.md` 中那条十分人性化的规则：**在 `pure fn` 内部使用局限于内而未逃逸的私有局部可变变量（`var`）及其局部指针，完全无伤于值纯（P4/P5）。** 因为每次调用创建的私有栈帧临时存储在外部完全不可观察，事务重试时重新算一遍总是得出相同的结果。
 2. **受 STM 日志接管的事务读写与 `atomic fn`**：
-   对声明在 `atomic(...)` 中的受管变量进行的读取（记入 Read Set）和写入（记入 Write Set），以及调用其他 `atomic fn`，在冲突回滚时只需直接丢弃私有日志，免染外部世界。
+   对声明在 `atomic(...)` 中的受管变量进行的读取（记入 Read Set）和写入（记入 Write Set），以及调用其他 `atomic fn`，在冲突回滚时只需直接丢弃私有日志，不污染外部世界。
 3. **在事务块内部已经完全自给自足、且处理过程本身满足纯度要求的局部效应**：
    如果一段计算使用了局部代数效应，但它的 Handler 就在事务块内部闭合，且组合后的整体行为零产出 P0 外部事件或外部非受管写，纯度分析器同样能够识别其安全性。
 
@@ -116,6 +116,23 @@ atomic fn try_raise_watermark(watermark: *u32, sample: u32, max_limit: u32) -> b
 ```flurry
 effect send_alert(level: u32);
 
+pure fn clamp_watermark(candidate: u32, ceiling: u32) -> u32 {
+    var result = candidate;
+    if ceiling < result {
+        result = ceiling;
+    }
+    result
+}
+
+atomic fn try_raise_watermark(watermark: *u32, sample: u32, max_limit: u32) -> bool {
+    let clamped = clamp_watermark(sample, max_limit);
+    if clamped > watermark.* {
+        watermark.* = clamped;
+        return true;
+    }
+    false
+}
+
 -- ✅ 改进写法：将“内存状态原子迁移”与“外部单向 I/O 效应”干净分离。
 fn observe_and_alert(
     watermark: *u32,
@@ -149,7 +166,7 @@ fn observe_and_alert(
 |  │               （此时没有任何网络包发出  ）                           │|
 |  │  • Attempt 2: 读 watermark=60, 准备写 80 ──► 🟢 验证通过，原子提交   │|
 |  └──────────────────────────────┬──────────────────────────────────────┘|
-|                                 │ 交付确定返回值：`Some(80u32)`         |
+|                                 │ 交付确定返回值：`80u32`（非 null `?u32`）|
 |  ===============================┼====================================== |
 |                                 ▼ （已提交不可逆区：P0 外部效应区）     |
 |                  `send_alert(80u32)#;`                                  |
@@ -167,6 +184,8 @@ fn observe_and_alert(
 正如 `runtime-purity.md` 示例 8 所示，如果一个结构体 `Trace` 的 `Drop.drop` 方法里调用了 `println("drop {}", self.id.*)`，那么哪怕你在函数里只是声明了一个 `let local = Trace { id: 7 };` 然后什么都不干就离开作用域，它的隐式退出清理（Cleanup）依然会产生 P0 级别的外部 I/O。
 
 ```flurry
+use std.prelude.*;
+
 struct NoisyTrace {
     id: u32,
 }
@@ -179,7 +198,7 @@ impl Drop for NoisyTrace {
 }
 
 fn bad_hidden_drop_in_atomic(counter: *u32) {
-    atomic(counter) {
+    let _ = atomic(counter) {
         -- ❌ 编译期直接报错。
         -- 虽然代码块表面没有显式调用 println，
         -- 但 `local` 在退出作用域（包括冲突回滚清理）时触发的 `NoisyTrace.drop`
@@ -192,7 +211,7 @@ fn bad_hidden_drop_in_atomic(counter: *u32) {
 
 ### 红线 2：禁止于可能重试的事务块中按值消耗（Move）外层单次（`Once`）资源
 正如 `runtime-purity.md` 强调的：**“无内存效果 $\neq$ 可随意复制调用。输入或结果携带 `Once` 责任。”**
-如果你在 `atomic` 块里把外层捕获的一个并非 `Copy` 单次资源 `ticket: Ticket` 按值移交消费掉，一旦事务发生回滚重试，第二次执行就没有合法的 `ticket` 可以交付了。编译器会通过仿射责任流分析直接报错这种跨重试边界的单次消耗。
+如果你在 `atomic` 块里把外层捕获的一个非 `Copy` 单次资源 `ticket: Ticket` 按值移交消费掉，一旦事务发生回滚重试，第二次执行就没有合法的 `ticket` 可以交付了。编译器会通过仿射责任流分析直接报错这种跨重试边界的单次消耗。
 
 ---
 

@@ -75,15 +75,17 @@ where A, B
 
 ```flurry
 -- ==========================================
--- 场景 A：在只依赖 base 的包 pkg_a 中
+-- 场景 A：在只依赖 base 的独立包 pkg_a 中（多包归属示例，需按包边界分别编译）
 -- ==========================================
+use base.{Label, Pair};
+
 struct LocalA {}
 
 -- 探路过程：
 -- 1. 外层构造子 Pair（外部 base 包，继续往里走）
 -- 2. 第 1 个子参数 LocalA ──► 🎯 命中本地名义身份。且此前未遇到任何自由类型变量。
 -- 3. 到达 LocalA 之后的第 2 个子参数 T 允许自由量化。
--- ✅ 编译通过。
+-- ✅ 在 pkg_a 包编译时通过有序本地身份规则！
 impl Label for Pair<LocalA, T>
 where T
 {
@@ -95,14 +97,16 @@ where T
 
 ```flurry
 -- ==========================================
--- 场景 B：在只依赖 base 的包 pkg_b 中
+-- 场景 B：在只依赖 base 的独立包 pkg_b 中（多包归属拒绝例）
 -- ==========================================
+use base.{Label, Pair};
+
 struct LocalB {}
 
 -- 探路过程：
 -- 1. 外层构造子 Pair（外部 base 包，继续往里走）
 -- 2. 第 1 个子参数 U ──► 💥 在到达本地身份 LocalB 之前，先撞上了自由量化变量 U。
--- ❌ 编译期直接报错：违反有序本地身份规则。
+-- ❌ 在 pkg_b 包编译时直接拒绝：违反有序本地身份规则！
 impl Label for Pair<U, LocalB>
 where U
 {
@@ -129,6 +133,8 @@ where U
 在 Flurry 中，真正零运行时开销、又能创建全新本地名义身份并提供显式类型视角（`.as(...)`）的正道，是使用 **`newtype`**。
 
 ```flurry
+use std.prelude.*;
+
 trait Code {
     fn code(*self) -> u32;
 }
@@ -151,8 +157,46 @@ fn show_word(word: u32.as(LocalWord)) -> void {
 
 test {
     -- 调用方直接传 7，通过参数视角按 LocalWord 的 Code 实现完成调用，
-    -- 既无需运行时包装拷贝，亦免于污染全局的 u32。
+    -- 既无需运行时包装拷贝，也不会污染全局的 u32。
     show_word(7u32);
+}
+```
+
+### 同包模块组织利器：用 `impl use` 显式挂载具名实现
+
+在大型包内部，我们常希望把某个类型或 Trait 的实现细节拆分到私有子模块里编写，但仍希望它作为规范实现随外层类型或 Trait 导出。记住普通 `use` 只控制词法名称访问、不改变规范实现世界；为此，Flurry 专门提供了 **`impl use path;`** 显式挂载机制（见 `docs/traits/coherence.md`）：
+
+- 同包内可将**不带 `pub`** 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持 `@`、`.` 相对路径及分组 `impl use @m.{a, b}`）挂载到模块作用域，或直接写在 `struct` / `enum` 定义体内；
+- **`impl use` 只挂载不引入词法名称**，不支持 `*`、`as`、`pub`/`private` 或 `comptime` 前缀；每个具名实现至多挂载一次，挂载后即升级为规范实现并接受完整的孤儿与一致性检查，且不再能通过 `.as(name)` 作为独立具名视图调用。
+
+```flurry
+use std.prelude.*;
+
+trait Tag {
+    fn tag(*self) -> str;
+}
+
+mod details {
+    use @Tag;
+    use @Device;
+
+    -- 包私有的具名实现（不可标注 pub）
+    impl:device_tag Tag for Device {
+        fn tag(*self) -> str {
+            "telemetry-device"
+        }
+    }
+}
+
+struct Device {
+    id: u32,
+    -- 将 details.device_tag 显式挂载为 Device 的规范实现
+    impl use details.device_tag;
+}
+
+test {
+    let dev = Device { id: 1u32 }
+    println("{}", dev.tag());
 }
 ```
 
@@ -189,6 +233,7 @@ test {
 | `typealias A = B` | 仅建立透明别名，展开后仍是原类型身份 | **无法**用于获取外部类型的 `impl` 归属权 |
 | `newtype Local = Ext;` | 建立全新的本地名义类型身份，底层表示与原类型相同 | 零开销为外部类型适配外部 Trait，配合 `val: Ext.as(Local)` 无缝调用 |
 | **可见世界一致性** | `use` 仅控制名称查找，无法隐藏已存在的冲突或改变 `impl` 优先级 | 保证任何模块看到的同一个类型+接口实例永远解析到唯一实现 |
+| `impl use path;` | 同包内将非 `pub` 具名实现（`impl:name`）显式挂载到模块或 `struct`/`enum` 体内 | 升级为规范实现并执行完整一致性检查，支持模块化拆分且利于增量早停 |
 
 ---
 

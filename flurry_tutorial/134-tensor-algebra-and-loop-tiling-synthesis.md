@@ -88,43 +88,61 @@
 typealias Mat4 = Array<Array<i32, 4>, 4>;
 
 -- 1. 基准降码实现 (Reference Implementation)：朴素三重循环矩阵乘 + 偏置
-pure fn matmul_bias_reference(a: Mat4, b: Mat4, bias: Mat4) -> Mat4 {
+fn matmul_bias_reference(a: Mat4, b: Mat4, bias: Mat4) -> Mat4 {
     var out = bias;
-    for i in 0usize..4usize {
-        for j in 0usize..4usize {
-            var sum: i32 = out[i][j];
-            for k in 0usize..4usize {
-                sum += a[i][k] * b[k][j];
+    var i: usize = 0usize;
+    while i < 4usize {
+        var j: usize = 0usize;
+        while j < 4usize {
+            var sum: i32 = out[i].*[j].*;
+            var k: usize = 0usize;
+            while k < 4usize {
+                sum += a[i].*[k].* * b[k].*[j].*;
+                k += 1usize;
             }
-            out[i][j] = sum;
+            out[i].*[j].* = sum;
+            j += 1usize;
         }
+        i += 1usize;
     }
     out
 }
 
 -- 2. 分块循环 + 算子融合实现 (Tiled & Fused Candidate, Tile Size = 2)
 --    消除中间矩阵分配，按 2x2 子块遍历以最大化局部性
-pure fn matmul_bias_tiled_fused(a: Mat4, b: Mat4, bias: Mat4) -> Mat4 {
+fn matmul_bias_tiled_fused(a: Mat4, b: Mat4, bias: Mat4) -> Mat4 {
     var out = bias;
-    -- 外层循环按步长 2 步进分块起点 (io_step, jo_step, ko_step in 0..2)
-    for io_block in 0usize..2usize {
-        for jo_block in 0usize..2usize {
-            for ko_block in 0usize..2usize {
+    -- 外层循环按步长 2 步进分块起点 (io_block, jo_block, ko_block in 0..2)
+    var io_block: usize = 0usize;
+    while io_block < 2usize {
+        var jo_block: usize = 0usize;
+        while jo_block < 2usize {
+            var ko_block: usize = 0usize;
+            while ko_block < 2usize {
                 let io = io_block * 2usize;
                 let jo = jo_block * 2usize;
                 let ko = ko_block * 2usize;
                 -- 内层 2x2 微核循环（可完全展开并装入寄存器）
-                for ii in 0usize..2usize {
-                    for ji in 0usize..2usize {
-                        var acc = out[io + ii][jo + ji];
-                        for ki in 0usize..2usize {
-                            acc += a[io + ii][ko + ki] * b[ko + ki][jo + ji];
+                var ii: usize = 0usize;
+                while ii < 2usize {
+                    var ji: usize = 0usize;
+                    while ji < 2usize {
+                        var acc: i32 = out[io + ii].*[jo + ji].*;
+                        var ki: usize = 0usize;
+                        while ki < 2usize {
+                            acc += a[io + ii].*[ko + ki].* * b[ko + ki].*[jo + ji].*;
+                            ki += 1usize;
                         }
-                        out[io + ii][jo + ji] = acc;
+                        out[io + ii].*[jo + ji].* = acc;
+                        ji += 1usize;
                     }
+                    ii += 1usize;
                 }
+                ko_block += 1usize;
             }
+            jo_block += 1usize;
         }
+        io_block += 1usize;
     }
     out
 }
@@ -152,10 +170,22 @@ test tensor_algebra_baseline_vs_tiled_fused_equivalence {
     let ref_result = matmul_bias_reference(a, b, bias);
     let tiled_result = matmul_bias_tiled_fused(a, b, bias);
 
-    -- 验证分块融合候选与基准降码在全元素上严格相等。
-    assumes ref_result == tiled_result;
     -- 第 0 行第 0 列：bias(10) + (1*2 + 2*1 + 0*0 + 1*3) = 10 + 7 = 17
-    assumes tiled_result[0][0] == 17;
+    let c00 = tiled_result[0usize].*[0usize].*;
+    assumes c00 == 17;
+
+    -- 验证分块融合候选与基准降码在全元素上严格相等。
+    var r: usize = 0usize;
+    while r < 4usize {
+        var c: usize = 0usize;
+        while c < 4usize {
+            let rv = ref_result[r].*[c].*;
+            let tv = tiled_result[r].*[c].*;
+            assumes rv == tv;
+            c += 1usize;
+        }
+        r += 1usize;
+    }
 }
 ```
 
@@ -177,8 +207,10 @@ test tensor_algebra_baseline_vs_tiled_fused_equivalence {
 fn safe_overlapping_shift(row: Array<i32, 4>) -> Array<i32, 4> {
     let snapshot = row;
     var updated = row;
-    for i in 0usize..3usize {
-        updated[i + 1usize] = snapshot[i];
+    var i: usize = 0usize;
+    while i < 3usize {
+        updated[i + 1usize].* = snapshot[i].*;
+        i += 1usize;
     }
     updated
 }
@@ -187,7 +219,11 @@ test overlapping_tensor_slice_update_preserves_snapshot_semantics {
     let original: Array<i32, 4> = [10, 20, 30, 40];
     let shifted = safe_overlapping_shift(original);
     -- 正确结果应为 [10, 10, 20, 30]，而非被边写边读污染出的 [10, 10, 10, 10]。
-    assumes shifted == [10, 10, 20, 30];
+    let s0 = shifted[0usize].*;
+    let s1 = shifted[1usize].*;
+    let s2 = shifted[2usize].*;
+    let s3 = shifted[3usize].*;
+    assumes s0 == 10 and s1 == 10 and s2 == 20 and s3 == 30;
 }
 ```
 
@@ -211,7 +247,7 @@ fn reject_mismatched_tensor_shapes(
 
 $$P(x) \implies \text{defined}(\text{candidate}, x) \land \text{candidate}(x) = \text{reference}(x)$$
 
-- **免于引入新的未定义行为**：比如分块余数边界（当矩阵维度不是分块大小 `T` 的整数倍时的尾部 Cleanup Loop）无法发生越界读取或整数溢出；
+- **不会引入新的未定义行为**：比如分块余数边界（当矩阵维度不是分块大小 `T` 的整数倍时的尾部 Cleanup Loop）无法发生越界读取或整数溢出；
 - **维持原状而未改浮点结合律敏感语义**：除并非用户显式开启了允许结合律重排的数学优化策略，否则严格遵守 IEEE-754 顺序求值契约；
 - **`Unknown` 或超预算时无损回退**：当面对十分复杂的动态步长或符号边界，导致等价性验证器返回 `Unknown` 或搜索预算耗尽时，编译器**直接保留已经生成的合法基准实现（`best = reference`）**，编译照常成功，结果 100% 正确。
 

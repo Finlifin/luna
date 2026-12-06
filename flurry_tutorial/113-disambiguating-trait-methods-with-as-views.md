@@ -48,9 +48,9 @@ impl VerboseLog for Header {
 }
 
 fn bad_ambiguous_call(h: Header) -> u32 {
-    -- ❌ 编译期直接报错。
+    -- ❌ 编译期直接报错：
     -- FastWire.tag 与 VerboseLog.tag 来自两个各异的 Trait。
-    -- 编译器免因 h 是按值变量、FastWire.tag(self)“少取一次地址”就自作主张选 FastWire。
+    -- 编译器不会因 h 是按值变量、FastWire.tag(self)“少取一次地址”就自作主张选 FastWire。
     -- 必须使用显式视角 `.as(FastWire)` 或 `.as(VerboseLog)` 消歧。
     h.tag()
 }
@@ -68,11 +68,13 @@ fn bad_ambiguous_call(h: Header) -> u32 {
 1. `.as(DisplayCode)` 首先将成员查找的接口来源精确锁定为 `DisplayCode`；
 2. 紧接着的 `.code()` 只在 `DisplayCode` 中查找并自动完成必要的接收者取址（`.ref`）或解引用适配。
 
-更妙的是，如果你是在一个泛型函数内部调用 `value.code()`，而该泛型函数的 `where` 子句只约束了 `T :- WireCode`——**因为在定义端 Normalization 阶段，成员来源就已经被永久锁定为 `WireCode`，所以哪怕调用者传入的具体类型 `Status` 同时还实现了 `DisplayCode`，亦免于引发歧义。**
+更妙的是，如果你是在一个泛型函数内部调用 `value.code()`，而该泛型函数的 `where` 子句只约束了 `T :- WireCode`——**因为在定义端 Normalization 阶段，成员来源就已经被永久锁定为 `WireCode`，所以哪怕调用者传入的具体类型 `Status` 同时还实现了 `DisplayCode`，也不会引发歧义。**
 
 让我们来看 `docs/type/receiver-adaptation.md` 中的这段经典代码：
 
 ```flurry
+use std.prelude.*;
+
 trait WireCode {
     fn code(*self) -> u32;
 }
@@ -85,13 +87,13 @@ struct Status {}
 
 impl WireCode for Status {
     fn code(*self) -> u32 {
-        7
+        7u32
     }
 }
 
 impl DisplayCode for Status {
     fn code(*self) -> u32 {
-        107
+        107u32
     }
 }
 
@@ -107,12 +109,15 @@ test {
     let status = Status {}
 
     -- ✅ 1. 传入泛型函数：定义端已锁定来源为 WireCode，即使 Status 还有 DisplayCode 也互无冲突。
-    --       输出：7
-    println("{}", protocol_code(status.ref));
+    let proto = protocol_code(status.ref);
 
     -- ✅ 2. 在具体类型上直接调用：通过 `.as(DisplayCode)` 后缀视角显式锁定接口来源。
-    --       输出：107
-    println("{}", status.as(DisplayCode).code());
+    let disp = status.as(DisplayCode).code();
+
+    if proto != 7u32 or disp != 107u32 {
+        std.process.panic("unexpected disambiguated code");
+    }
+    println("{} {}", proto, disp); -- 输出：7 107
 }
 ```
 
@@ -152,29 +157,34 @@ test {
 ### 实战 A：类型视角链 `u32.as(DecimalCode).as(ProtocolCode)`
 
 ```flurry
+use std.prelude.*;
+
 newtype DecimalCode = u32;
 newtype ProtocolCode = u32;
 
 impl DecimalCode {
     fn category(self) -> u32 {
-        10
+        10u32
     }
 }
 
 impl ProtocolCode {
     fn category(self) -> u32 {
-        16
+        16u32
     }
 }
 
 test {
     -- 视角为 DecimalCode，调用 category() 输出 10
-    let decimal: u32.as(DecimalCode) = 7;
+    let decimal: u32.as(DecimalCode) = 7u32;
 
     -- 视角链最外层是 ProtocolCode，优先考虑 ProtocolCode。
     -- 且 ProtocolCode 直接相对于底层 u32 适配，无需先转成 DecimalCode。输出 16
-    let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7;
+    let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7u32;
 
+    if decimal.category() != 10u32 or protocol.category() != 16u32 {
+        std.process.panic("unexpected view chain category");
+    }
     println("{} {}", decimal.category(), protocol.category());
 }
 ```
@@ -185,6 +195,8 @@ test {
 这取决于**上下文有没有明确的目标类型（Target-Guided Read）**。
 
 ```flurry
+use std.prelude.*;
+
 struct Counter {
     value: u32,
 
@@ -195,7 +207,7 @@ struct Counter {
 }
 
 test {
-    let counter = Counter { value: 7 }
+    let counter = Counter { value: 7u32 }
     let pointer = counter.ref;        -- 类型为 *Counter
     let outer = pointer.ref;          -- 类型为 **Counter（双层指针）
 
@@ -205,12 +217,15 @@ test {
     -- 2. 有明确目标类型 `: u32`（且 u32 具备 Copy 能力）：自动触发内建指针读取。
     let snapshot: u32 = pointer.value;
 
-    -- 3. outer 是双层指针 **Counter，调用 .read() 时沿内建解引用直达 *Counter，免于复制整个结构体。
+    -- 3. outer 是双层指针 **Counter，调用 .read() 时沿内建解引用直达 *Counter，不会复制整个结构体。
+    if field.* != 7u32 or snapshot != 7u32 or outer.read() != 7u32 {
+        std.process.panic("unexpected pointer field read");
+    }
     println("{} {} {}", field.*, snapshot, outer.read());
 }
 ```
 运行这段代码，三个值稳稳输出 `7 7 7`。
-而且请注意：目标引导的自动解引用读取**仅在最终读出的值具备 `Copy` 能力时才允许发生**——编译器不会借着这个规则帮你把一个并非 `Copy` 的资源对象从指针背后偷偷搬空（Move out）。
+而且请注意：目标引导的自动解引用读取**仅在最终读出的值具备 `Copy` 能力时才允许发生**——编译器不会借着这个规则帮你把一个非 `Copy` 的资源对象从指针背后偷偷搬空（Move out）。
 
 ---
 
@@ -220,9 +235,9 @@ test {
 | :--- | :--- | :--- |
 | **不同 Trait 的同名方法** | 严禁靠“少取一次地址”或“实现头更具体”隐式决胜；无固定来源时要求显式消歧 | 避免因加减引用或新增无关特化而静默改变被调接口的隐患 |
 | **显式接口视角 `.as(Trait)`** | `status.as(DisplayCode).code()` | 保持流畅的从左到右后缀链式调用，精确锁定单个接口来源 |
-| **定义端来源锁定** | 泛型函数中按 `where T :- WireCode` 在 Normalization 阶段固定来源 | 后续实例化传入实现了多个同名方法接口的具体类型时，免生二次歧义 |
+| **定义端来源锁定** | 泛型函数中按 `where T :- WireCode` 在 Normalization 阶段固定来源 | 后续实例化传入实现了多个同名方法接口的具体类型时，不会产生二次歧义 |
 | **类型视角链 `A.as(B).as(C)`** | 绑定底层类型仍为 `A`，按 `C -> B -> A` 顺序优先查找；各候选直接相对 `A` 适配 | 支持在类型标注上灵活叠加零成本 newtype 领域视角 |
-| **指针字段投影与引导读取** | 无目标类型时 `ptr.field` 保持字段指针 `*F`；有明确目标类型且 `F :- Copy` 时自动读取值 | 兼顾底层指针精确操作与日常读取的书写便利，不偷搬并非 `Copy` 资源 |
+| **指针字段投影与引导读取** | 无目标类型时 `ptr.field` 保持字段指针 `*F`；有明确目标类型且 `F :- Copy` 时自动读取值 | 兼顾底层指针精确操作与日常读取的书写便利，不偷搬非 `Copy` 资源 |
 
 ---
 

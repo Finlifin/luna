@@ -56,7 +56,7 @@ enum ParseErr {
 
 -- ❌ 错误示例：混淆 `#ask_radius` 效应请求与 `!ParseErr` 错误处理
 fn bad_compute_area() -> !ParseErr #[ask_radius] f64 {
-    -- 编译错误：`ask_radius()#` 触发的是效应通道，免生 `!Err` 错误分支；
+    -- 编译错误：`ask_radius()#` 触发的是效应通道，不会产生 `!Err` 错误分支；
     -- 且外层放弃 continuation 时的栈展开清理对业务错误处理分支隐蔽
     let r = ask_radius()! {
         .InvalidNumber => 0.0f64,
@@ -148,7 +148,7 @@ test {
 当计算确实需要在中途挂起并稍后恢复（即声明 `catch continuation: builtin.Continuation` 或使用 `async effect`）时，Flurry 采用多提示符定界延续（Multi-Prompt Delimited Continuation）：
 
 1. **跨挂起点的局部地址稳定性**：
-   被定界符包裹的计算运行在独立的定界栈切片上。当计算在中途挂起时，捕获 `continuation` 仅移交该定界切片的控制权与上下文，切片内的局部变量免于在内存中按值搬移。因此，在挂起点之前取得的局部指针（`.ref`），在挂起恢复后依然指向原位置，免因挂起本身变成自引用移动问题。
+   被定界符包裹的计算运行在独立的定界栈切片上。当计算在中途挂起时，捕获 `continuation` 仅移交该定界切片的控制权与上下文，切片内的局部变量无需在内存中按值搬移。因此，在挂起点之前取得的局部指针（`.ref`），在挂起恢复后依然指向原位置，不会因挂起本身变成自引用移动问题。
 2. **一次性仿射延续与尾恢复**：
    `builtin.Continuation` 是不可 `Copy` 的一次性资源（One-Shot Affine Resource），每次挂起最多恢复一次，恢复时无需复制栈帧。当处理器在尾部直接 `resume` 时，直接消费该恢复权并切回被恢复的计算体；若分支跳过执行 `resume`，恢复权在离开作用域时自动触发放弃与资源清理。
 3. **跨 C ABI 边界的定界保护**：
@@ -195,7 +195,8 @@ fn run_scanner() -> i32 {
 }
 
 test {
-    assumes run_scanner() == 999i32;
+    let result = run_scanner();
+    assumes result == 999i32;
 }
 ```
 

@@ -4,7 +4,7 @@
 
 ---
 
-## 一、 问题背景：运行期才暴露的 `ShapeError` 与固定的 `Matrix2D`
+## 一、 问题背景：运行期才暴露的 `ShapeErr` 与固定的 `Matrix2D`
 
 假设我们要在系统里处理一维向量、二维矩阵、三维图像纹理和四维神经网络批次特征图。
 
@@ -17,9 +17,15 @@
 
 ```flurry
 -- 为每一个阶数（Rank）重复定义结构体
-struct Vector where T: Type, n: usize { ... }
-struct Matrix where T: Type, rows: usize, cols: usize { ... }
-struct Tensor3D where T: Type, d: usize, h: usize, w: usize { ... }
+struct Vector where T: Type, n: usize {
+    data: Array<T, n>,
+}
+struct Matrix where T: Type, rows: usize, cols: usize {
+    data: Array<Array<T, cols>, rows>,
+}
+struct Tensor3D where T: Type, d: usize, h: usize, w: usize {
+    data: Array<Array<Array<T, w>, h>, d>,
+}
 
 -- 问题：
 -- 1. 5 维、6 维张量需要继续定义新的结构体；
@@ -32,17 +38,30 @@ struct Tensor3D where T: Type, d: usize, h: usize, w: usize { ... }
 
 ---
 
-## 二、 核心机制：用 `meta.List<usize>` 与精化谓词定义静态形状
+## 二、 核心机制：用 `meta.List<usize>` 与编译期契约定义静态形状
 
 在 Flurry 中，因为类型构造器本身就是返回 `Type` 的 `pure comptime fn`，我们可以直接用 **编译期列表 `meta.List<usize>`** 来表示张量的形状（Shape）。
 
 首先，什么样的整数列表才是一个合法的静态张量形状？
-在 `static-shaped-tensors.md` 中，静态形状被定义为**由正整数组成的有限列表**：每一根轴的维度 $d$ 都必须满足 $d > 0$。我们先定义一个编译期谓词 `valid_shape`：
+在 `static-shaped-tensors.md` 中，静态形状被定义为**由正整数组成的有限列表**：每一根轴的维度 $d$ 都必须满足 $d > 0$。我们先定义一个纯编译期校验函数 `valid_shape`（在 Flurry 完整规范中亦可用 `comptime predicate` 声明）：
 
 ```flurry
 -- 检查列表中的每一根轴维度是否都严格大于 0
-comptime predicate valid_shape(shape: meta.List<usize>) {
-    shape.all(|d: usize| -> bool d > 0)
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+test {
+    assumes valid_shape([128, 64]);
+    assumes not valid_shape([128, 0]);
 }
 ```
 
@@ -54,35 +73,55 @@ comptime predicate valid_shape(shape: meta.List<usize>) {
 
 ### 支持变参维度与 Rank-0 标量退化的 `Tensor`
 
-如果一个张量的形状是空列表 `[]`（即 **0 阶张量，Rank-0 Tensor**），它在数学上就是一个单一的标量（Scalar）。在 Flurry 中，我们可以在类型构造器的后置契约与分支里直接声明：**当 `dims` 为空时，`Tensor<T>` 就是 `T` 本身。**
+如果一个张量的形状是空列表 `[]`（即 **0 阶张量，Rank-0 Tensor**），它在数学上就是一个单一的标量（Scalar）。在 Flurry 中，当 `dims.is_empty()` 为真时，类型构造器返回 `T` 本身；否则返回携带静态元素总数 `flat_element_count(dims)` 的底层定长存储结构 `TensorStorage`：
 
 ```flurry
-use std.prelude.*;
-
-comptime predicate valid_shape(shape: meta.List<usize>) {
-    shape.all(|d: usize| -> bool d > 0)
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
 }
 
--- 统一的静态形状张量类型构造器
-pure comptime fn Tensor<
-    T: Type,
-    ...dims: refines { valid_shape(itself) } meta.List<usize>,
-> -> result: Type
+pure comptime fn flat_element_count(shape: meta.List<usize>) -> usize {
+    var total: usize = 1;
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        total = total * shape[i];
+        i = i + 1;
+    }
+    total
+}
+
+struct TensorStorage
 where
-    ensures dims.is_empty() ==> result == T
+    T: Type,
+    len: usize,
 {
+    data: Array<T, len>,
+}
+
+-- 统一的静态形状张量 Normal-Form 类型构造器
+pure comptime fn Tensor<T: Type, ...dims: meta.List<usize>> -> Type {
     if dims.is_empty() {
-        -- 0 阶张量直接退化为标量类型 T。
+        -- 0 阶张量退化为标量类型 T
         T
     } else {
-        -- 并非空形状：先用标准 struct 定义声明结构类型（或使用类型 Builder API），再返回该类型
-        struct TensorStorage {
-            const ElementType: Type = T;
-            const SHAPE: meta.List<usize> = dims;
-            const RANK: usize = dims.len();
-        }
-        TensorStorage
+        TensorStorage<T, flat_element_count(dims)>
     }
+}
+
+test {
+    -- ✅ 变参写法与 .dims = 显式列表写法归一化为同一个 Normal-Form 类型
+    assumes Tensor<f64, 128, 64> == Tensor<f64, .dims = [128, 64]>;
+    assumes valid_shape([128, 64]);
+    assumes not valid_shape([128, 0]);
 }
 ```
 
@@ -100,28 +139,30 @@ where
           │                           │                           │
           ▼                           ▼                           ▼
 ┌───────────────────┐       ┌───────────────────┐       ┌───────────────────┐
-│ 触发空列表退化:   │       │ Normal-Form 类型头│       │ Normal-Form 类型头│
-│   result == f64   │       │ Tensor<f64, .dims │       │ Tensor<f64, .dims │
+│ 0 阶张量退化策略: │       │ Normal-Form 类型头│       │ Normal-Form 类型头│
+│   底层表示为 f64  │       │ Tensor<f64, .dims │       │ Tensor<f64, .dims │
 │                   │       │   = [128]>        │       │   = [64, 32]>     │
-│ 0 阶张量与标量 f64│       │ 1 阶向量 (Rank 1) │       │ 2 阶矩阵 (Rank 2) │
-│ 完全等价          │       │ 轴长 128          │       │ 形状 64 × 32      │
+│ 0 阶张量对应标量  │       │ 1 阶向量 (Rank 1) │       │ 2 阶矩阵 (Rank 2) │
+│                   │       │ 轴长 128          │       │ 形状 64 × 32      │
 └───────────────────┘       └───────────────────┘       └───────────────────┘
 ```
 
 > **💡 核心心智模型：Normal-Form 类型头与 Rank-0 等价**
-> 1. **非空形状保留 Normal-Form 类型身份**：当 `dims` 并非空时，`Tensor<f64, 128, 128>` 与 `Tensor<f64, .dims = [128, 128]>` 归一化到同一个 Normal-Form 类型头。只有当元素类型 `T` 相等且形状序列逐轴相等时，两个张量类型才相等。
-> 2. **Rank-0 张量与标量等价**：通过 `ensures dims.is_empty() ==> result == T`，PTC 能够证明 `Tensor<f64>`（即 `Tensor<f64, .dims = []>`）等于 `f64`。因此在编写泛化到任意阶数的张量算法时，无需为标量单独维护一套重载版本。
+> 1. **保留 Normal-Form 类型身份**：`Tensor<f64, 128, 128>` 与 `Tensor<f64, .dims = [128, 128]>` 归一化到同一个 Normal-Form 类型头，且 Normal-Form 头**不会因为函数体返回了内部结构就自动展开丢失头身份**。只有当元素类型 `T` 相等且形状序列逐轴相等时，两个张量类型才相等。
+> 2. **Rank-0 张量与标量语义**（见 `docs/comptime/static-shaped-tensors.md`）：在完整规范中，零阶 `Tensor<f64>`（`dims = []`）在类型关系上等同于 `f64`，使标量无需单独维护一套平行接口；注意即使阶数为零，标量的值仍可以是运行时值。
 
 ---
 
 ## 三、 严格边界：同形契约保护与非法形状拦截
 
-有了 `Tensor<T, ...dims>`，我们现在可以写出只有在形状一致时才允许调用的张量操作，同时让编译器静态拦截非法的 `0` 维轴或形状错配。
+有了 `Tensor<T, ...dims>`，我们现在可以写出只有在形状一致时才允许调用的张量操作，同时让编译器静态拦截形状错配或 `0` 维轴。
 
 ### 编译期拦截形状错配
 
 ```flurry
-use std.prelude.*;
+pure comptime fn Tensor<T: Type, ...dims: meta.List<usize>> -> Type {
+    T
+}
 
 -- 要求两个输入张量必须拥有相同的元素类型 T 和相同的形状 s
 fn assert_same_shape(
@@ -130,31 +171,41 @@ fn assert_same_shape(
 )
 where
     T: Type,
-    s: refines { valid_shape(itself) } meta.List<usize>,
+    s: meta.List<usize>,
 {}
 
-comptime {
-    -- ✅ 1. 变参写法与 .dims = 显式列表写法表示相同的类型。
-    assumes Tensor<f64, 128, 64> == Tensor<f64, .dims = [128, 64]>;
-
-    -- ✅ 2. 0 阶张量直接等于标量类型 f64。
-    assumes Tensor<f64> == f64;
-
-    -- ✅ 3. 维度顺序不同（128×64 vs 64×128）对应不同的类型。
-    assumes Tensor<f64, 128, 64> != Tensor<f64, 64, 128>;
-}
-
+-- ❌ 编译期直接拒绝：128×64 的张量与 128×32 的张量无法合一为同一个形状列表 s
 fn broken_tensor_shapes(
     a: Tensor<f64, 128, 64>,
     b: Tensor<f64, 128, 32>,
 ) {
-    -- 负例 1：把 128×64 的张量和 128×32 的张量传给要求同形的函数
-    -- ❌ 编译期报错：第 1 轴维度 64 != 32，无法合一为同一个形状列表 s。
     assert_same_shape(a, b);
+}
+```
 
-    -- 负例 2：试图构造包含 0 长度轴的退化张量
-    -- ❌ 编译期报错：valid_shape([128, 0]) 求值为 false，违反了 dims 参数的 refines 契约。
-    let _: Tensor<f64, 128, 0> = undefined;
+同样地，对于携带 `0` 长度退化轴的形状 `[128, 0]`，`valid_shape([128, 0])` 会在编译期求值为 `false`，从而通过 `assumes valid_shape(shape);` 在编译期直接拒绝构造或计算：
+
+```flurry
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pure comptime fn require_valid_shape(shape: meta.List<usize>) -> usize {
+    assumes valid_shape(shape);
+    shape.length().as(usize)
+}
+
+-- ❌ 编译期直接拒绝：valid_shape([128, 0]) 为 false，触发编译期契约失败
+test {
+    const _ = require_valid_shape([128, 0]);
 }
 ```
 

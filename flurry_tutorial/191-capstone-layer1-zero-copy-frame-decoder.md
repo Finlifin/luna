@@ -14,7 +14,7 @@
 | Layer 8 (198): 声明式配置与热插拔插件 (derive fn + dyn Trait + 扩展调用)      |
 | Layer 7 (197): 多通道实时指标协同 (atomic STM 事务 + P3~P5 纯度守卫)          |
 | Layer 6 (196): 容错异步流水线编排 (#Async + ^direct_passing + 前后置 catch)   |
-| Layer 5 (195): 硬件加速管线投射 (^intrinsic_enum + ^cuda.global 向量化内核)   |
+| Layer 5 (195): 硬件加速管线投射 (^attrs.compilation.intrinsic_enum + ^cuda.global) |
 | Layer 4 (194): 编译期滤波器代码生成 (2LTT + CMTT 单孔链式展开 FIR 卷积)        |
 | Layer 3 (193): 队列分离性与无溢出证明 (verified fn + outcomes 读写视图证明)    |
 | Layer 2 (192): 可达性安全分片环形队列 (&reachability + 代际身份 + 内存视图)    |
@@ -78,7 +78,7 @@ if (buf[0] & 0x80) == 0 {
 |                      Byte 2: [      sample_lo: BitVec<8>    ]               |
 |                                ^--^--- 离散固定位 (discrete_tag = true)       |
 |                                                                             |
-| beacon   (2 Bytes):  Byte 0: [ 1  1  0 | urgent: u1 | subsys: BitVec<4> ]   |
+| beacon   (2 Bytes):  Byte 0: [ 1  1  0 | urgent: BitVec<1> | subsys: BitVec<4> ]|
 |                      Byte 1: [          status_code: BitVec<8>          ]   |
 +-----------------------------------------------------------------------------+
 ```
@@ -104,13 +104,13 @@ enum OrionWireFrame {
     -- 2 字节控制信标帧：
     -- Byte 0: 3 + 1 + 4 = 8 bits
     -- Byte 1: 8 bits
-    beacon: 0b110(urgent: u1) (subsystem: BitVec<4>) (status_code: BitVec<8>),
+    beacon: 0b110(urgent: BitVec<1>) (subsystem: BitVec<4>) (status_code: BitVec<8>),
 }
 ```
 
 注意这段声明背后的三道编译期铁闸：
 1. **元素边界宽度对齐**：因为 `.base_type` 是 `u8`（8 位），每个空格分隔的位段组（或连续位段）总宽度必须是 8 的整数倍。比如 `compact` 是 `1 + 3 + 4 = 8`，`extended` 的三个字节分别是 `2 + 6 = 8`、`2 + 6 = 8`、`8 = 8`。
-2. **离散标签合法性（`.discrete_tag true`）**：`extended` 并非但在 Byte 0 的头部有固定位 `10`，还在 Byte 1 的头部嵌入了同步校验位 `10`。开启 `.discrete_tag true` 后，编译器会自动将分散在不同字节位置的固定位合并为联合判别掩码。
+2. **离散标签合法性（`.discrete_tag true`）**：`extended` 不仅在 Byte 0 的头部有固定位 `10`，还在 Byte 1 的头部嵌入了同步校验位 `10`。开启 `.discrete_tag true` 后，编译器会自动将分散在不同字节位置的固定位合并为联合判别掩码。
 3. **动态大小变体（`.dst true`）**：三个变体分别占据 1、3、2 个 `u8` 元素。开启 `.dst true` 后，编译器知道该枚举的不同分支拥有不同的字节长度，只允许通过引用/切片视图或模式匹配安全地访问它。
 
 ### 编译器如何拦截位宽算错的协议定义？（负向示例）
@@ -121,8 +121,8 @@ enum OrionWireFrame {
 -- ❌ 负例：位段总宽度无法对齐 .base_type u8
 enum BrokenWireFrame {
     .base_type u8,
-    -- 编译错误：BitVec pattern width is 9 bits (1 + 3 + 5),
-    -- which is not a multiple of the base_type `u8` width (8 bits).
+    .discrete_tag true,
+    -- 编译错误：enum pattern width differs from the whole representation (1 + 3 + 5 = 9 != 8)
     compact: 0b0(channel: BitVec<3>) (delta_sample: BitVec<5>),
 }
 ```
@@ -140,21 +140,43 @@ enum BrokenWireFrame {
 - 提取出的定宽 `BitVec<k>` 片段可以通过 `.as(TargetType)` 零开销地转换回等宽整数类型（或配合位拼接后转换）；
 - 为了不让下游业务代码到处重复写位拼接细节，我们可以用第 189 篇学过的 **`case` 自定义模式视图（Custom Pattern View）** 把底层位段归一化为干净的领域事件 `DecodedSample`。
 
-```flurry
-struct DecodedSample {
-    channel: u8,
-    value: u16,
-    is_urgent_beacon: bool,
-}
+先看对 16 位原始校准寄存器的 `'bitvec` 视图解构与直接测试验证：
 
+```flurry
 -- 辅助纯函数：用 'bitvec 视图解构 16 位原始校准寄存器
 pure fn extract_calibration_gain(raw_reg: u16) -> u8 {
     -- 必须显式使用 raw_reg'bitvec 进入 BitVec<16> 领域
     raw_reg'bitvec match {
         -- 1 + 7 + 8 = 16 bits，精确匹配 BitVec<16>
-        0b1(gain_db: BitVec<7>) (offset_trim: BitVec<8>) => gain_db.as(u8),
+        0b1(gain_db: BitVec<7>) (_offset_trim: BitVec<8>) => gain_db.as(u8),
         0b0(_reserved: BitVec<15>) => 1,
     }
+}
+
+test calibration_gain_decode {
+    -- 高位 enable=1, gain_db=5 (0b000_0101), offset_trim=0 -> 0x8500
+    assumes extract_calibration_gain(0x8500u16) == 5;
+    -- 高位 enable=0 -> 默认增益 1
+    assumes extract_calibration_gain(0x00FFu16) == 1;
+}
+```
+
+进一步地，我们可以用自定义 `case` 模式视图把底层 `OrionWireFrame` 归一化为领域事件 `DecodedSample`：
+
+```flurry
+enum OrionWireFrame {
+    .base_type u8,
+    .discrete_tag true,
+    .dst true,
+    compact: 0b0(channel: BitVec<3>) (delta_sample: BitVec<4>),
+    extended: 0b10(channel: BitVec<6>) 10(sample_hi: BitVec<6>) (sample_lo: BitVec<8>),
+    beacon: 0b110(urgent: BitVec<1>) (subsystem: BitVec<4>) (status_code: BitVec<8>),
+}
+
+struct DecodedSample {
+    channel: u8,
+    value: u16,
+    is_urgent_beacon: bool,
 }
 
 -- 定义自定义 case 视图：将底层 OrionWireFrame 映射为高阶归一化采样点
@@ -226,11 +248,11 @@ pure fn bad_register_match(raw_reg: u16) -> u8 {
 +-----------------------------------------------------------------------------+
 ```
 
-来看看合法的位置写回代码与被拦截的错误写回代码：
+来看合法的位置写回代码与测试：
 
 ```flurry
 -- ✅ 正向示例：通过可写位置的 'bitvec 视图进行类型安全的 3-bit 通道号原地重映射
-unsafe fn remap_compact_channel(
+fn remap_compact_channel(
     raw_byte: *u8,
     new_channel: BitVec<3>,
 ) {
@@ -239,10 +261,20 @@ unsafe fn remap_compact_channel(
     raw_byte.*'bitvec[4..7] = new_channel;
 }
 
+test inplace_channel_remap {
+    var frame_byte: u8 = 0b00101101u8; -- tag=0, ch=2 (010), val=13 (1101)
+    let next_ch: BitVec<3> = 0b101;    -- 目标通道 ch=5 (101)
+    remap_compact_channel(frame_byte.ref, next_ch);
+    assumes frame_byte == 0b01011101u8;
+}
+```
+
+一旦切片宽度与右侧 `BitVec<n>` 宽度不一致，编译期会直接报错拒绝：
+
+```flurry
 -- ❌ 负向示例：切片宽度与右值 BitVec<n> 宽度失配
-unsafe fn bad_remap_width(raw_byte: *u8, wide_ch: BitVec<4>) {
-    -- 编译错误：BitVec slice `raw_byte.*'bitvec[4..7]` has width 3,
-    -- cannot assign value of type `BitVec<4>` (width mismatch: 3 != 4).
+fn bad_remap_width(raw_byte: *u8, wide_ch: BitVec<4>) {
+    -- 编译错误：[E6001] type mismatch: expected `BitVec<3>`, found `BitVec<4>`
     raw_byte.*'bitvec[4..7] = wide_ch;
 }
 ```

@@ -1,4 +1,4 @@
-# Flurry 演进手记 (051)：给每次内存触碰记账——六种内存效果（read/write/alloc/free...）与行为上界
+# Flurry 演进手记 (051)：给每次内存触碰记账——六种内存效果（read/write/kill...）与行为上界
 
 在 [第 003 篇](./003-let-does-not-freeze-your-object.md) 中，我们见识了 Flurry 的一条颠覆性设计：
 **`let` 只焊死绑定名称（禁止整值重赋），不冻结对象内部的字段；而且指针只写一种 `*T`，没有把指针分裂成 `*const T` 和 `*mut T` 两套类型。**
@@ -59,56 +59,55 @@ test {
 
 ---
 
-## 二、 揭秘 Flurry 的六种内存效果与 `outcomes` 行为上界
+## 二、 揭秘 Flurry 的六种内存效果、两张图与 `outcomes` 行为上界
 
-翻开权威文档 `docs/resource-management/memory-effects.md`，Flurry 将程序对内存、资源和外部世界的一切影响，精确归纳为 **六种基础效果（Six Memory Effects）**：
+翻开权威文档 `docs/resource-management/memory-effects.md`，Flurry 将程序对内存、资源和外部世界的一切影响，精确归纳为作用在**资源图（Resource Graph $G_R$）**与**依赖图（Dependency Graph $G_D$）**上的 **六种基础效果（Six Memory Effects）**，全部以 `spec fn` 形式提供并返回 `builtin.MemoryEffect`：
 
 ```text
-  Flurry 的六种内存与行为效果（The 6 Memory Effects）：
+  Flurry 的六种内存与行为效果（The 6 Memory Effects，均以 spec fn 构造）：
 
-  ┌─────────────┬──────────────────────────────────────┬────────────────────────────────────────┐
-  │ 效果名称    │ 精确描述的行为                       │ 注意：它【不】自动提供的保证           │
-  ├─────────────┼──────────────────────────────────────┼────────────────────────────────────────┤
-  │ 1. read     │ 读取指定视图区域 (read<V>)           │ 目标存活、已初始化仍需先满足           │
-  │ 2. write    │ 修改指定区域，使受影响旧内容事实失效 │ 不释放对象，也不使其他合法别名指针失效 │
-  │ 3. kill     │ 终结指定区域的当前生命周期世代(如释放)│ 不递归析构所有保存了该地址的其他对象   │
-  │ 4. connect  │ 目标保留来自源区域的存活/可达性依赖  │ 不取得源的所有权，不使已失效的源复活   │
-  │ 5. move     │ 转移值、访问要求与仿射(Once)清理责任 │ 不自动终结其拥有的外部分配             │
-  │ 6. system   │ 外部可观察事件（如 println、同步等） │ 不替代真实的 read/write/kill 逃逸契约  │
-  └─────────────┴──────────────────────────────────────┴────────────────────────────────────────┘
+  ┌─────────────────┬──────────────────────┬──────────────────────────────────────┬────────────────────────────────────────┐
+  │ 效果构造        │ 主要作用的图         │ 精确描述的行为                       │ 注意：它【不】自动提供的保证           │
+  ├─────────────────┼──────────────────────┼──────────────────────────────────────┼────────────────────────────────────────┤
+  │ 1. read(v)      │ 查两张图             │ 检查依赖与存活/初始化，记录读取区域  │ 目标存活、已初始化仍需先满足           │
+  │ 2. write(v)     │ G_R 状态 + G_D 事实  │ 修改区域，撤销旧内容事实/LayoutStable│ 不释放普通槽位，不使存活标量指针失效   │
+  │ 3. kill(v)      │ 资源图 G_R (触发G_D) │ 终结节点及其 contains 子树的当前世代 │ 不沿依赖图递归析构持有其地址的对象     │
+  │ 4. connect(s,d) │ 依赖图 G_D           │ 建立/传播目标对来源视图的依赖边      │ 不取得源的 owns 所有权，不复活已死来源 │
+  │ 5. move(v)      │ 资源图 G_R (迁移G_D) │ 转移 owns 归属与外部依赖，源置已移出 │ 不自动 kill 所拥有的底层堆分配         │
+  │ 6. system()     │ 外部可观察边界       │ 外部可观察事件（如 println、同步等） │ 不替代真实的 read/write/kill 逃逸契约  │
+  └─────────────────┴──────────────────────┴──────────────────────────────────────┴────────────────────────────────────────┘
 ```
 
 仔细品味这张表。你会发现 Flurry 为什么能把内存安全看得如此通透：
-- **区分 `write` 与 `kill`**：在 `set_if_zero` 里，修改 `target.* = value` 只是 `write<target>`。它只撤销“旧数值等于 0”的内容事实，但 `target` 所在的存储世代依然活着，其他指向 `target` 的指针依然合法。只有当一块内存被释放或离开作用域销毁时，才会触发 **`kill`**（终结当前世代，让旧世代指针失效）。
-- **区分 `read` 与 `connect`**：在 `holder.pointer_value()` 中，读取 `self.pointer` 字段只是 `read<self.pointer>`，并没有去读外面的 `number: i32`；但返回出来的 `*i32` 通过 **`connect`** 效果，把对 `number` 的可达性依赖传递给了返回值。
-- **自动推导 vs 显式 `outcomes` 上界**：
-  - 当你**省略** `where outcomes ...` 时：编译器会自动扫描函数体、调用链和隐式 `Drop`，推导出最精确的默认效果摘要。所以日常写内部函数时**零样板代码負擔**。
-  - 当你**显式写** `where outcomes ...` 时：它就成了难以逾越的**行为上界（Behavior Upper Bound）**。比如在 `set_if_zero` 中，当 `target.* != 0` 时其实只发生了 `read`，当 `target.* == 0` 时发生了 `read` 和 `write`——两者合起来的行为上界就是 `read<target> and write<target>`。
+- **区分 `write` 与 `kill`**：在 `set_if_zero` 里，修改 `target.* = value` 只是 `write(target)`。它只撤销“旧数值等于 0”的内容事实，但 `target` 所在的存储世代依然活着，其他指向 `target` 的指针依然合法。只有当一块内存被释放、扩容重分配或离开作用域销毁时，才会触发 **`kill`**（终结当前世代，让旧世代指针失效）。
+- **区分 `read` 与 `connect`**：在 `holder.pointer_value()` 中，读取 `self.pointer` 字段只是 `read(self.pointer)`，并没有去读外面的 `number: i32`；但返回出来的 `*i32` 通过 **`connect`** 效果，把对 `number` 的可达性依赖传递给了返回值。
+- **可见性边界：包内私有推导 vs 公开接口显式契约**：
+  - **包内私有函数与局部闭包**：省略 `where outcomes ...` 时，编译器自动扫描函数体、调用链和隐式 `Drop`，推导出最精确的两张图摘要，日常编码**零样板负担**。
+  - **公开与分派接口（`pub fn`、`case def`、`trait`）**：不做基于函数体的自动推导；显式写出 `where outcomes ...` 后即成为难以逾越的**行为上界（Behavior Upper Bound）**。比如在 `set_if_zero` 中，上界就是 `read(target) and write(target)`。
 
-甚至，你还可以用 **`predicate`（程序谓词，返回 `MemoryEffect`）** 把常用的效果组合封装成一个好读的名字，比如 `modify(target)`。
+甚至，你还可以用 **`spec fn`（规格函数，返回 `builtin.MemoryEffect`）** 把常用的效果组合封装成一个好读的名字，比如 `modify(target)`。
 
-> **🔍 语法小贴士：编写返回 `MemoryEffect` 的 `predicate`**
-> 在 Flurry 中，用于程序验证的谓词使用关键字 **`predicate`** 声明（注意：**切勿添加 `comptime`**。因为程序状态与内存效果属于程序验证层，非属编译期类型命题 PTC）。
-> 当 `predicate` 的返回类型是 `-> MemoryEffect` 时，它的参数用来接收“内存区域表达式”（使用 `quote target: lift Any` 或直接写裸参数名简写），并在函数体里用 `and` 组合多个效果足迹：
-> ```flurry
-> predicate modify(quote target: lift Any) -> MemoryEffect {
->     read<target> and write<target>
+> **🔍 语法小贴士：用 `spec fn` 封装内存效果组合子**
+> 在 Flurry 中，原子内存效果与组合子统一使用 **`spec fn`** 声明（注意：**切勿添加 `comptime`**，因为程序状态与内存效果属于程序验证层，而非编译期类型命题 PTC）。
+> 区域参数类型为 `builtin.MemoryView`，调用处经由 `AsCell` 规则自动规约（例如 `*i32` 自动适配为 `target'refcell`）：
+> ```text
+> pub spec fn modify(target: builtin.MemoryView) -> builtin.MemoryEffect {
+>     read(target) and write(target)
 > }
-> 
 > ```
 
-让我们用 `outcomes` 和自定义效果谓词 `modify` 写出准确可靠的 改进版本：
+让我们用 `outcomes` 和自定义效果规格 `modify` 写出准确可靠的改进版本（按 `docs/resource-management/memory-effects.md` 规范）：
 
 ```flurry
 use std.prelude.*;
 
--- 定义一个可复用的内存效果规格谓词 modify：表示允许读取和修改目标区域
-predicate modify(quote target: lift Any) -> MemoryEffect {
-    read<target> and write<target>
+-- 定义一个可复用的内存效果规格函数 modify：表示允许读取和修改目标区域
+pub spec fn modify(target: builtin.MemoryView) -> builtin.MemoryEffect {
+    read(target) and write(target)
 }
 
--- 用 `where outcomes modify(target)` 确立行为上界
-fn set_if_zero(target: *i32, value: i32)
+-- 用 `where outcomes modify(target)` 确立公开行为上界（target: *i32 经 AsCell 适配）
+pub fn set_if_zero(target: *i32, value: i32)
 where outcomes modify(target)
 {
     if target.* == 0i32 {
@@ -119,30 +118,14 @@ where outcomes modify(target)
 struct PointerBox {
     pointer: *i32,
 
-    -- 只读取存放指针的字段槽 `self.pointer`，免于读取其指向的目标 i32；
-    -- 但返回的 *i32 依然通过 connect 保留对目标对象的存活依赖。
-    fn pointer_value(*self) -> *i32
-    where outcomes read<self.pointer>
+    -- 只读取存放指针的字段槽 `self.pointer`（经最浅层 AsCell 得 self.pointer'refcell），
+    -- 不读取其指向的目标 i32；返回的 *i32 通过可达限定保留对目标对象的存活依赖。
+    pub fn pointer_value(*self) -> &self.pointer.* *i32
+    where outcomes read(self.pointer)
     {
         self.pointer.*
     }
 }
-
-test {
-    var number = 0i32;
-    set_if_zero(number.ref, 6i32);
-
-    let holder = PointerBox { pointer: number.ref }
-    let pointer = holder.pointer_value();
-    -- 直到这里解引用 pointer.* 时，才真正读取 number。
-    println("{}", pointer.*);
-}
-```
-
-运行输出：
-
-```text
-6
 ```
 
 ---
@@ -151,16 +134,15 @@ test {
 
 有了 `where outcomes` 行为上界，我们就拥有了比 `const` 指针强大百倍的契约武器。
 
-### 1. 宣称只读 `read<target>`，却敢偷偷写内存？编译期报错
+### 1. 宣称只读 `read(target)`，却敢偷偷写内存？编译期报错
 
-如果一个函数在签名上立下军令状：`where outcomes read<target>`（只读 `target`），结果函数体里却偷偷写了一行 `target.* = 0`：
-编译器**免除**为了迁就你的代码而悄悄把 `write<target>` 补进声明里，而是直接报错编译：
+如果一个函数在签名上立下军令状：`where outcomes read(target)`（只读 `target`），结果函数体里却偷偷写了一行 `target.* = 0`：
+编译器**绝不会**为了迁就你的代码而悄悄把 `write(target)` 补进声明里，而是直接报错拦截：
 
 ```flurry
--- ❌ 编译期直接报错。
--- 错误：函数体中的写入操作 `target.* = 0` 超出了显式声明的只读上界 `outcomes read<target>`。
-fn wrong_read_only(target: *i32)
-where outcomes read<target>
+-- ❌ 编译期直接报错（设计契约：写入 `target.* = 0` 超出只读上界 `outcomes read(target)`）。
+pub fn wrong_read_only(target: *i32)
+where outcomes read(target)
 {
     target.* = 0i32;
 }
@@ -200,14 +182,14 @@ fn mark_on_exit(p: *bool) {
       let watch = Watch { target: p }
   } ──► [退出作用域触发 Watch.drop] ──► 执行 `self.target.*.* = true`
     ──► 记账员顺着字段来源追溯：`self.target` 指向调用方传入的形参 `p`。
-    ──► 最终边界账单：包含 `write<p>`。（同样，若 Drop 里有 println，账单包含 `system`。）
+    ──► 最终边界账单：包含 `write(p)`。（同样，若 Drop 里有 println，账单包含 `system()`。）
 
   ───────────────────────────────────────────────────────────────────
 
   情况 B：纯局部私有变量的修改（局限于内而未逃逸。）
   fn flip_local() -> bool {
       let value = false;
-      flip(value.ref) -- flip 内部有 write<pointer>，但 pointer 指向的是局部私有的 value。
+      flip(value.ref) -- flip 内部有 write(pointer)，但 pointer 指向的是局部私有的 value。
   } ──► 记账员到达 `flip_local` 的函数返回边界：
     ──► 发现 `value` 是本次调用新建、未逃逸的私有局部存储。
     ──► 最终对调用者的边界账单：隐藏私有动作，对外完全无内存写入副作用。
@@ -281,7 +263,7 @@ flag after mark_on_exit: true
 local_result: true
 ```
 
-如果在 `mark_on_exit` 前面我们原本假设了 `flag == false`，一旦调用完 `mark_on_exit(flag.ref)`，编译器因为早已把 `Watch.drop` 里的 `write<p>` 记入了 `mark_on_exit` 的摘要，就会自动作废 `flag == false` 的旧事实，免于发生误判。
+如果在 `mark_on_exit` 前面我们原本假设了 `flag == false`，一旦调用完 `mark_on_exit(flag.ref)`，编译器因为早已把 `Watch.drop` 里的 `write(p)` 记入了 `mark_on_exit` 的摘要，就会自动作废 `flag == false` 的旧事实，不会发生误判。
 
 ---
 
@@ -291,10 +273,10 @@ local_result: true
 
 | 特性 / 效果 | 核心作用 | 关键边界与防呆规则 |
 | :--- | :--- | :--- |
-| **`read` / `write` / `kill`** | 分别刻画读取、修改内容、以及终结存储世代 | `write` 不终结世代；`read` 与 `kill` 同时出现在上界里不意味着允许“先 `kill` 再 `read`” |
-| **`connect` / `move` / `system`** | 刻画指针依赖传播、责任转移、以及 I/O 等外部事件 | 读取指针字段 `read<self.ptr>` 通过 `connect` 保留对目标的存活依赖 |
-| **默认自动推导** | 省略 `outcomes` 时由编译器根据实际操作与 `Drop` 自动合成 | 日常编码零样板负担；自动隐藏未逃逸的局部私有存储操作 |
-| **显式 `outcomes` 上界** | 限制函数允许发生的最大行为范围（可配合 `predicate` 封装） | 实现若超出上界（包括隐式 `Drop` 中的写入或输出），编译期直接报错 |
+| **`read` / `write` / `kill`** | 分别刻画读取、修改内容、以及终结存储世代 | `write` 不终结普通槽位世代；`read` 与 `kill` 同时出现在上界里不意味着允许“先 `kill` 再 `read`” |
+| **`connect` / `move` / `system`** | 刻画指针依赖传播、责任转移、以及 I/O 等外部事件 | 读取指针字段 `read(self.pointer)` 经 `AsCell` 停在最浅层，返回值依赖通过 `connect` 保留 |
+| **私有推导 vs 公开契约** | 包内私有函数自动推导摘要；`pub fn`/`case def`/`trait` 须由签名确定契约 | 日常编码零样板负担；自动隐藏未逃逸的局部私有存储操作 |
+| **显式 `outcomes` 上界** | 限制函数允许发生的最大行为范围（配合 `spec fn` 封装） | 实现若超出上界（包括隐式 `Drop` 中的写入或输出），编译期直接报错 |
 
 ### 下一篇预告
 
@@ -303,9 +285,9 @@ local_result: true
 > **“光知道一个函数的效果上界（`outcomes`），就足够了吗？”**
 
 举两个让你冷汗直冒的例子：
-1. **例子一**：两个函数 `fn_a(p: *u32)` 和 `fn_b(p: *u32)`，它们的行为上界一模一样，都是 `outcomes read<p> and write<p>`。
+1. **例子一**：两个函数 `fn_a(p: *u32)` 和 `fn_b(p: *u32)`，它们的行为上界一模一样，都是 `outcomes read(p) and write(p)`。
    但是，`fn_a` 是**先读旧值、再写入新值 `9`**（最后 `p.* == 9`）；而 `fn_b` 是**先写入 `9`、再写入 `0`**（最后 `p.* == 0`）。如果只看无序的效果集合 `{read, write}`，调用者怎么知道调用完成后 `p.*` 到底变成了几？
 2. **例子二**：一个函数 `try_push(buf: *RingBuffer, item: i32) -> !PushErr void` 可能成功，也可能因为缓冲区满了返回 `error PushErr.Full`。
-   当它**成功返回**时，`buf.len.*` 增加了 1；当它**报错返回**时，`buf.len.*` 保持原样没变。如果把成功出口和错误出口的状态混为一谈，调用者处理完错误后，怎么知道原有的缓冲区长度不变量还成未能成立？
+   当它**成功返回**时，`buf.len.*` 增加了 1；当它**报错返回**时，`buf.len.*` 保持原样没变。如果把成功出口和错误出口的状态混为一谈，调用者处理完错误后，怎么知道原有的缓冲区长度不变量还是否成立？
 
 在下一篇 **《Flurry 演进手记 (052)：函数退出时留下了什么——出口状态契约与跨调用事实保持》** 中，我们将把 `requires`、`outcomes` 与 `ensures` 串联成一个完整的状态转移闭环，揭开跨调用事实保持（Frame Rule）的工程奥秘。

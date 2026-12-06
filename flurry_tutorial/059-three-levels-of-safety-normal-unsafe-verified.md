@@ -41,8 +41,8 @@ Flurry 给出的解决方案，是打破传统的二分法，建立一套在同�
 ```
 
 仔细看图中标注的两个编译器检查阶段（详见 `docs/resource-management/contracts-and-verification.md` §两种检查载体）：
-1. **默认 `safe` 检查位于 Normalized IR**：它必须在泛型和模块定义端就完成责任、清理和调用契约检查，算术自动推导严格限制在总次数至多三次的多元多项式片段内——这保证了日常 `safe` 代码的编译速度快速、报错位置十分稳定，免如 C++ 模板那样等到别人实例化时才爆出莫名其妙的内部错误。
-2. **`verified` 证明位于 Instantiated IR**：当你为环形缓冲区核心算法或密码学原语标上 `verified fn` 时，编译器会在具体实例化后的 IR 上动用完整的形式化验证引擎（结合 Outcome Separation Logic、Reachability Logic 与 Matching Logic），为你完成严格的数学定理证明。
+1. **默认 `safe` 检查位于 Normalized IR**：它必须在泛型和模块定义端就完成责任、清理和调用契约检查，算术自动推导严格限制在总次数至多三次的多元多项式片段内——这保证了日常 `safe` 代码的编译速度快速、报错位置十分稳定，不会像 C++ 模板那样等到别人实例化时才爆出莫名其妙的内部错误。
+2. **`verified` 证明位于 host pipeline Instantiated IR（具体实例）**：当你为环形缓冲区核心算法或密码学原语标上 `verified fn` 时，编译器会在具体实例化后的 IR 上以 **Outcome Logic + Separation Logic（OSL）** 为形式化基底完成严格的数学证明（支持 direct passing 代数效应，非 direct passing 效应与 `verified` 的边界通过 `assumes` 渐进验证沟通；详见 `docs/program-verification/safety.md` 与 `design-vision.md`）。
 
 ---
 
@@ -69,17 +69,31 @@ where requires index < cap
 如果一个普通的 `safe` 函数想直接调用 `raw_write_slot`，而省略 `unsafe { ... }` 块，或者虽然加了 `unsafe` 块却没有满足它的 `requires index < cap` 前置契约，编译器会严苛无情地拦截：
 
 ```flurry
--- ❌ 编译期直接报错：safe 函数禁止于没有 unsafe { ... } 块的情况下直接调用 unsafe fn。
-fn bad_safe_caller(base: *u32, idx: usize, cap: usize) {
-    raw_write_slot(base, idx, cap, 42u32);
+-- ❌ 编译期直接报错：safe 函数禁止在没有 unsafe { ... } 块的情况下直接调用 unsafe fn。
+unsafe fn raw_write_slot(base: *u32, index: usize, cap: usize, val: u32)
+where requires index < cap
+{
+    base.* = val;
 }
 
--- ❌ 编译期直接报错：记住 `BitVec` 与安全规范的核心规则：
---    “进入 unsafe 亦无法跳过已声明的入口契约。”
---    这里既没有证明 idx < cap，也没有用 assumes 建立受检事实，依然报错。
+fn bad_safe_caller(base: *u32, idx: usize, cap: usize) {
+    raw_write_slot(base, idx, cap, 42);
+}
+```
+
+即使套上了 `unsafe { ... }` 块，如果没有兑现 `requires index < cap` 前置契约，编译器同样直接报错：
+
+```flurry
+-- ❌ 编译期直接报错：进入 unsafe 亦不能跳过已声明的入口契约。
+unsafe fn raw_write_slot(base: *u32, index: usize, cap: usize, val: u32)
+where requires index < cap
+{
+    base.* = val;
+}
+
 fn bad_unsafe_block(base: *u32, idx: usize, cap: usize) {
     unsafe {
-        raw_write_slot(base, idx, cap, 42u32);
+        raw_write_slot(base, idx, cap, 42);
     }
 }
 ```
@@ -89,12 +103,26 @@ fn bad_unsafe_block(base: *u32, idx: usize, cap: usize) {
 在日常快速开发阶段，我们可以写一个普通的 `safe` 包装函数 `write_slot_safe`：先用 `assumes index < cap;` 建立受检事实，再在 `unsafe { ... }` 块内调用底层原语：
 
 ```flurry
+use std.prelude.*;
+
+unsafe fn raw_write_slot(base: *u32, index: usize, cap: usize, val: u32)
+where requires index < cap
+{
+    base.* = val;
+}
+
 fn write_slot_safe(base: *u32, index: usize, cap: usize, val: u32) {
     -- 先在危险动作之前建立受检事实 index < cap
     assumes index < cap;
     unsafe {
         raw_write_slot(base, index, cap, val);
     }
+}
+
+test {
+    var slot: u32 = 0;
+    write_slot_safe(slot.ref, 0, 4, 42);
+    assumes slot == 42;
 }
 ```
 
@@ -107,23 +135,25 @@ use std.prelude.*;
 
 -- 经过形式化数学验证的 verified fn。
 verified fn checked_increment(value: u32) -> result: u32
-where requires value < 4294967295u32,
-      ensures result == value + 1u32
+where requires value < 4294967295,
+      ensures result == value + 1
 {
-    value + 1u32
+    value + 1
 }
 
 -- 普通的 safe 函数可以直接调用 verified fn，全然无须写 unsafe 块，
--- 更免于被传染成 verified fn。
+-- 更不会被传染成 verified fn。
 fn next_step(value: u32) -> u32 {
-    assumes value < 4294967295u32;
+    assumes value < 4294967295;
     let res = checked_increment(value);
-    -- 在这里，safe 代码自动获得了 verified 契约交付的事实：`res == value + 1u32`。
+    -- 在这里，safe 代码自动获得了 verified 契约交付的事实：`res == value + 1`。
     res
 }
 
 test {
-    println("next: {}", next_step(41u32)); -- 42
+    let n = next_step(41);
+    println("next: {}", n); -- 42
+    assumes n == 42;
 }
 ```
 
@@ -152,18 +182,18 @@ test {
      └──► 调用 safe / unsafe / verified ──► ✅ 均可直接调用（仍须遵守已声明的契约与资源规则）
 ```
 
-> **💡 核心心智模型：为什么 `safe` 调用 `verified` 免于发生“验证传染”？**
+> **💡 核心心智模型：为什么 `safe` 调用 `verified` 不会发生“验证传染”？**
 > 很多用过形式化验证工具的工程师最怕一件事：“一旦我给底层库的一个函数加了 `verified`，是否整个项目所有调它的上层业务函数都得被迫写成 `verified`？”
 > **在 Flurry 中，不会。**
 > `safe` 调用 `verified fn` 时，完全保持 `safe` 自己的检查模式（在 Normalized IR 上做常规检查，无法静态自动证明的入口条件只需一行 `assumes` 即可受检兑现），而编译器会在后台自动记录对那个 `verified fn` 实例的**证明依赖（Proof Dependency）**：只要 `verified fn` 自己的实现证明通过了，`safe` 调用方就能直接白嫖它 `ensures` 出来的强数学结论。如果 `verified fn` 内部写错了、证明没通过，编译器则严格禁止交付最终程序。
 
 ```flurry
 -- ❌ 编译期/交付期直接报错。
--- verified fn 的实现返回了原值 value，违反了自己声明的 ensures result == value + 1u32。
+-- verified fn 的实现返回了原值 value，违反了自己声明的 ensures result == value + 1。
 -- 哪怕外面的调用方全都满足了 requires，只要 verified 实现证明失败，程序就禁止交付。
 verified fn broken_increment(value: u32) -> result: u32
-where requires value < 4294967295u32,
-      ensures result == value + 1u32
+where requires value < 4294967295,
+      ensures result == value + 1
 {
     value
 }
@@ -215,7 +245,7 @@ test {
 | :--- | :--- | :--- | :--- |
 | **`safe`（默认）** | 无需标注 | Normalized IR；仿射类型、可达性、三次以内自动算术、`assumes` 受检事实 | **90% 日常应用与系统逻辑**：开发飞快、零悬垂零泄漏 |
 | **`unsafe`** | `unsafe fn` / `unsafe { }` | 显式放宽特定底层静态检查，由开发者在边界维护不变量 | **硬件驱动、C FFI 与底层层原语**：范围微小、边界醒目易审计 |
-| **`verified`** | `verified fn` | Instantiated IR；OSL / RL / Matching Logic 完整形式化证明 | **核心数据结构（如 `RingBuffer`）与高可信模块**：将 `unsafe` 和复杂算术封装成 100% 数学可信的 `safe` 接口 |
+| **`verified`** | `verified fn` | Host pipeline Instantiated IR；OSL（Outcome Logic + Separation Logic）形式化证明 | **核心数据结构（如 `RingBuffer`）与高可信模块**：将 `unsafe` 和复杂算术封装成 100% 数学可信的 `safe` 接口 |
 
 ---
 

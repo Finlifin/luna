@@ -37,7 +37,7 @@
 ```flurry
 use std.prelude.*;
 
--- 命令式地切比特、比对机制数字
+-- 命令式地切比特、比对魔术数字
 fn process_raw_initial(raw: u8) {
     -- 注意：Flurry 用 `--` 写单行注释，用 `and` / `or` / `not` 写逻辑运算
     if raw == 0u8 {
@@ -57,12 +57,18 @@ fn process_raw_initial(raw: u8) {
         }
     }
 }
+
+test {
+    process_raw_initial(0x00u8);
+    process_raw_initial(0xA5u8);
+    process_raw_initial(0xFFu8);
+}
 ```
 
 > **🔍 语法小贴士：为什么有的语句末尾没有分号？**
 > 仔细看上面的 `if ... { ... } else { ... }`，它的右花括号 `}` 后面没有 `;`。
-> Flurry 有一条非常清爽的规则：**当一条语句或定义的最后一个 token 是 `}` 时，省略它后面的分号**（千万切勿书写成 `};`）；而以 `)` 或标识符结尾的普通语句（如 `println(...);`、`let bits = ...;`）则正常写 `;`。
-> 另外，注意二元运算符（如 `==`）两侧的空格——在 Flurry 中，`+ - * / % < >` 等作为中缀运算符时**两侧必须有空白**，这样编译器在词法阶段就能把 `a < b`（小于）和 `BitVec<8>`（泛型参数）区分开。
+> Flurry 有一条非常清爽的规则：**当一条语句或定义的最后一个 token 是 `}` 时，省略它后面的分号**（不要写成 `};`）；而以 `)` 或标识符结尾的普通语句（如 `println(...);`、`let bits = ...;`）则正常写 `;`。
+> 另外，注意二元运算符（如 `==`）两侧的空格——在 Flurry 中，`+ - * / % < > <= >=` 作为中缀运算符时**两侧必须有空白**，这样编译器在词法阶段就能把 `a < b`（小于）和 `BitVec<8>`（泛型参数）区分开。
 
 ### 传统结构示意
 
@@ -111,18 +117,28 @@ typealias Nibble = BitVec<4>;
 fn process_raw(raw: u8) {
     -- 后缀 `match`：把被匹配的值写在前面，顺着数据流往下读
     raw'bitvec match {
-        0x00 => println("Empty heartbeat"),
+        0x00 => {
+            println("Empty heartbeat");
+        },
         0xA (payload: Nibble) => {
             println("Sensor reading: {}", payload.as(u8));
         },
-        _ => println("Corrupted byte!"),
+        _ => {
+            println("Corrupted byte!");
+        },
     }
+}
+
+test {
+    process_raw(0x00u8);
+    process_raw(0xA5u8);
+    process_raw(0xFFu8);
 }
 ```
 
-停下来欣赏一下第 9 行：
+停下来欣赏一下第二个分支的模式：
 
-```flurry
+```text
 0xA (payload: Nibble) => ...
 ```
 
@@ -146,12 +162,12 @@ fn process_raw(raw: u8) {
 
 相比手动移位与掩码，这种方式有以下改进：
 - **所见即所得的位序**：位向量模式**永远从最高有效位（MSB）写到最低有效位（LSB）**，和你阅读手册图表、阅读二进制字面量的顺序完全一致。再也无须心算 `4..8` 和 `0..4` 了。
-- **编译器替你算宽度**：`raw'bitvec` 是 8 位。模式里十六进制的 `A` 占 4 位，`Nibble`（即 `BitVec<4>`）占 4 位，$4 + 4 = 8$。如果你手滑把 `Nibble` 写成了 `BitVec<5>`，总宽度变成 9 位，编译器当场就会报静态错误。
+- **编译器替你算宽度**：`raw'bitvec` 是 8 位。模式里十六进制的 `A` 占 4 位，`Nibble`（即 `BitVec<4>`）占 4 位，`4 + 4 = 8`。如果你手滑把 `Nibble` 写成了 `BitVec<5>`，总宽度变成 9 位，编译器当场就会报静态错误。
 - **作用域安全**：变量 `payload` 只在 `0xA` 匹配成功的那个分支里存在。在 `0x00` 或 `_` 分支里，你断无可能误触它。
 
 > **🔍 语法小贴士：为什么 `match` 写在后面？**
-> 在 C 或 Rust 中，你习惯写 `match expr { ... }`；而在 Flurry 中，`match` 是**后缀操作符**：` raw'bitvec match { ... } `。
-> 为什么要这样设计？想象一下当你有一串链式调用 `packet.body().decrypt()'bitvec match { ... }` 时，后缀 `match` 让你从左到右一气呵成地读完数据变换，而无需为了包一层 `match` 跳回行首去加括号。另外要注意：`match` 的各个分支（arm）之间一律用**逗号 `,`** 分隔。
+> 在 C 或 Rust 中，你习惯写 `match expr { ... }`；而在 Flurry 中，`match` 是**后缀操作符**：`raw'bitvec match { ... }`。
+> 为什么要这样设计？想象一下当你有一串链式调用 `packet.body().decrypt()'bitvec match { ... }` 时，后缀 `match` 让你从左到右一气呵成地读完数据变换，而无需为了包一层 `match` 跳回行首去加括号。另外要注意：`match` 的各个分支（arm）之间一律用**逗号 `,`** 分隔；上面的每个分支里用 `{ println(...); }` 而不是直接写 `println(...)`，是因为 `println` 返回的是错误限定类型 `!IoErr void`，加一层带分号的块可以丢弃该结果、让每个分支统一产出 `void`（下一篇我们将专门学习 `!Err` 错误处理）。
 
 ---
 
@@ -200,7 +216,7 @@ enum Packet {
 
 看看 `enum Packet` 肚子里的那两行配置（Configuration，以 `.name expr` 的形式写在定义体开头）：
 1. **`.base_type Byte`**：告诉编译器，这个 `enum` 的底层承载类型就是一个 `u8`（8 比特）。
-2. **`.discrete_tag true`**：告诉编译器，**切勿额外分配 tag 字段**。变体之间的区分（判别条件），完全由变体后面写的表达式或位模式自己负责。
+2. **`.discrete_tag true`**：告诉编译器，**不要额外分配 tag 字段**。变体之间的区分（判别条件），完全由变体后面写的表达式或位模式自己负责。
 3. **`empty = 0`** 与 **`data: 0xA (payload: Nibble)`**：
    - `empty = 0` 是**表达式变体**：它的编码就是整数 `0`（即 `0x00`）。
    - `data: 0xA (payload: Nibble)` 是**模式变体**：只要高 4 位是 `0xA`，它就是 `data`，而低 4 位直接就是它的命名载荷字段 `payload`。
@@ -211,11 +227,14 @@ enum Packet {
 
 - **宽度核验**：`data` 的模式是 `0xA`（4 位）+ `Nibble`（4 位）= 8 位，刚好等于 `.base_type Byte` 的 8 位。如果你把 `Nibble` 写成 `BitVec<5>`，直接报错。
 - **值域核验**：`empty = 0` 在 `Byte`（`0..=255`）范围内。如果你写成 `empty = 256`，直接报错。
-- **互斥性核验（Disjointness）**：`empty` 要求高 4 位是 `0000`（因为值是 `0`），而 `data` 要求高 4 位是 `1010`（`0xA`）。两者难以同时成立。
-  想象一下，如果你偶有疏忽把 `empty` 写成了 `empty = 0xA5`：
+- **互斥性核验（Disjointness）**：`empty` 要求高 4 位是 `0000`（因为值是 `0`），而 `data` 要求高 4 位是 `1010`（`0xA`）。两者不可能同时成立。
+  想象一下，如果你不小心把 `empty` 写成了 `empty = 0xA5`：
 
 ```flurry
 -- ❌ 编译期直接报错。
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
 enum BadPacket {
     .base_type Byte,
     .discrete_tag true,
@@ -231,6 +250,19 @@ enum BadPacket {
 现在，有了 `Packet` 类型，我们怎么构造它、怎么匹配它、怎么把它变成字节发出去？
 
 ```flurry
+use std.prelude.*;
+
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
 fn encode(packet: Packet) -> Byte {
     -- 取 packet 的位视图，再零开销转换为 Byte
     (packet'bitvec).as(Byte)
@@ -240,28 +272,34 @@ fn describe(packet: Packet) {
     -- 在高层业务代码里，它就是一个完整的安全 enum。
     -- 注意：这里已无须 `_` 兜底分支了，因为合法的 Packet 只有这两种可能。
     packet match {
-        .empty => println("Empty heartbeat"),
-        .data { payload: val } => println("Sensor reading: {}", val.as(Byte)),
+        .empty => {
+            println("Empty heartbeat");
+        },
+        .data { payload: val } => {
+            println("Sensor reading: {}", val.as(Byte));
+        },
     }
 }
 
 test {
-    let p1 = Packet.empty,
+    let p1 = Packet.empty;
     -- 带命名载荷的变体，用花括号指明字段名构造
     let p2 = Packet.data { payload: 5 }
 
     -- `assumes` 是 Flurry 的契约断言，让我们验证编码结果：
-    assumes encode(p1) == 0x00;
-    assumes encode(p2) == 0xA5;
+    let raw1 = encode(p1);
+    let raw2 = encode(p2);
+    assumes raw1 == 0x00;
+    assumes raw2 == 0xA5;
 
-    describe(p1);
-    describe(p2);
+    describe(Packet.empty);
+    describe(Packet.data { payload: 5 });
 }
 ```
 
 看看我们收获了什么：
 1. **构造即编码**：当你写下 `Packet.data { payload: 5 }` 时，无需手写 `(0xA << 4) | 5`——类型定义里的位模式**既是解码器，又是编码器**。它生成的值在底层直接就是 `0xA5`。
-2. **窄化载荷的编译期保护**：`payload` 的类型是 `BitVec<4>`（`Nibble`）。当你写 `payload: 5` 时，因为 $0 \le 5 < 2^4$，编译通过；如果你手滑写了 `Packet.data { payload: 16 }`，编译器在编译期就会直接报错（超出 4 比特表示范围），免如 C 语言那样悄悄截断或污染高位的 `0xA`。
+2. **窄化载荷的编译期保护**：`payload` 的类型是 `BitVec<4>`（`Nibble`）。当你写 `payload: 5` 时，因为 `0 <= 5 < 16`，编译通过；如果你手滑写了 `Packet.data { payload: 16 }`，编译器在编译期就会直接报错（超出 4 比特表示范围），不像 C 语言那样悄悄截断或污染高位的 `0xA`。
 3. **穷尽且无噪的业务匹配**：一旦数据进入了 `Packet` 类型，在 `describe(packet: Packet)` 里做 `match` 时，你只需要处理 `.empty` 和 `.data`——已无须处理“损坏字节”，因为**非法比特根本无法成为一个合法的 `Packet` 值**。
 
 ---
@@ -290,4 +328,4 @@ test {
 - 如果我们写一个解析函数 `fn decode(raw: Byte) -> ???`，当遇到 `0xFF` 时，它应该返回什么？
 - 当我们一次要连续解析一整个帧的多个字节，中途只要有一个字节损坏就要立刻中止报错，或者在报错前统一打印日志、甚至自动触发重试时，Flurry 是如何避免写出满屏的 `if (err != 0) return err;` 的？
 
-在下一篇 **《Flurry 演进手记 (002)：当传感器遇到噪声——从空值 `?T` 到错误限定类型 `!Err T`》** 中，我们将继续改造这个传感器解析器，揭开 Flurry 对偶模式匹配（`?` 与 `!`）和错误消去块的神秘面纱。
+在下一篇 **《Flurry 演进手记 (002)：当传感器遇到噪声——从可选类型 `?T` 到错误行 `!Err T`》** 中，我们将继续改造这个传感器解析器，揭开 Flurry 对偶模式匹配（`?` 与 `!`）和错误消去块的神秘面纱。

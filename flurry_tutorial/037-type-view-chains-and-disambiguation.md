@@ -2,7 +2,7 @@
 
 在 [上一篇 (036)](./036-receiver-adaptation-and-three-tier-lookup.md) 的结尾，我们看到了一个让人眼前一亮的类型标注写法：
 
-```flurry
+```text
 let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7;
 ```
 
@@ -20,12 +20,12 @@ let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7;
 
 ---
 
-## 一、 `newtype` 的隔离墙与手动来回转换的局限
+## 一、`v0`：`newtype` 的隔离墙与手动来回转换的局限
 
 在 Flurry 中，为了防止不同领域的 `u32` 混用，我们可以用 **`newtype Name = BaseType;`** 定义新的名义类型。
-请注意 `docs/type/receiver-adaptation.md` 中的一条重要规则：**`newtype` 的底层表示关系本身免于自动继承底层类型的成员，访问仍需要对应的双向 `cast` 关系。**
+请注意 `docs/type/receiver-adaptation.md` 中的一条重要规则：**`newtype` 的底层表示关系本身不会自动继承底层类型的成员，访问仍需要对应的双向 `cast` 关系。**
 
-在没有使用类型视角链之前，如果我们想在一个 `u32` 值上既用 `DecimalCode` 的方法、又用 `ProtocolCode` 的方法，写出来的 初始代码需要在表达式里一遍遍显式转换：
+在没有使用类型视角链之前，如果我们想在一个 `u32` 值上既用 `DecimalCode` 的方法、又用 `ProtocolCode` 的方法，写出来的 `v0` 代码需要在表达式里一遍遍显式转换：
 
 ```flurry
 use std.prelude.*;
@@ -61,7 +61,7 @@ fn process_code(raw: u32) {
 
 ---
 
-## 二、 给类型戴上“多副眼镜”——`A.as(B).as(C).as(D)` 类型视角链
+## 二、`v1`：给类型戴上“多副眼镜”——`A.as(B).as(C).as(D)` 类型视角链
 
 Flurry 给出了一个简洁清晰的解法：**把 `.as(...)` 直接写在变量的类型标注上，构成一条“类型视角链（Type View Chain）”。**
 
@@ -133,7 +133,7 @@ test {
 把这张图记在心里，你就瞬间理解了它的全部精髓：
 1. **变量的本体类型依然是 `A`**：在 `let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7;` 中，`protocol` 绑定值本身的类型依然是 `u32`（所以你可以直接把 `7` 赋给它，也可以直接把它当 `u32` 用）。
 2. **查找顺序是“由外向内（后贴的眼镜最先看）”**：对于 `A.as(B).as(C).as(D)`，三层查找的第 1 层会严格按照 **`D -> C -> B -> A`** 的顺序考虑视角。因此，`protocol.category()` 先看最右边的 `ProtocolCode`，发现它有 `category()`，直接命中并返回 `16`。如果调用一个只有 `DecimalCode` 才有的方法（比如前面的 `decimal_base()`），`ProtocolCode` 里没找到，就会顺着视角链退到第 2 顺位的 `DecimalCode` 找到它。
-3. **每个视角都直接相对于本体 `A` 成立**：选中 `ProtocolCode` 时，编译器直接执行从原始类型 `u32` 到 `ProtocolCode` 的合法适配，**切勿求先从 `u32` 转成 `DecimalCode`、再从 `DecimalCode` 转成 `ProtocolCode`**。
+3. **每个视角都直接相对于本体 `A` 成立**：选中 `ProtocolCode` 时，编译器直接执行从原始类型 `u32` 到 `ProtocolCode` 的合法适配，**不要求先从 `u32` 转成 `DecimalCode`、再从 `DecimalCode` 转成 `ProtocolCode`**。
 
 反之，如果你试图把一个跟本体 `u32` 根本没有双向 `cast` 关系的类型塞进视角链里，会发生什么？
 
@@ -142,17 +142,17 @@ struct UnrelatedPacket {
     id: u32,
 }
 
--- ❌ 编译期直接报错。
+-- ❌ 编译期直接拒绝。
 fn bad_view_chain() {
-    -- 错误。UnrelatedPacket 与本体 u32 之间未存合法的双向 cast 关系，
-    -- 禁止充当 u32 的类型视角候选。
+    -- 错误。UnrelatedPacket 与本体 u32 之间不存在合法的双向 cast 关系，
+    -- 不能充当 u32 的类型视角候选。
     let bad: u32.as(UnrelatedPacket) = 7;
 }
 ```
 
 ---
 
-## 三、 显式接口视角 `.as(Trait)` 与参数化接口消歧
+## 三、`v2`：显式接口视角 `.as(Trait)` 与参数化接口消歧
 
 除了在类型标注上挂载 `newtype` 等转换视角外，`.as(...)` 在值表达式上还有一个高频使命：**显式指定 Trait 接口来源（Explicit Interface Qualification）**。
 
@@ -162,7 +162,7 @@ fn bad_view_chain() {
 来一锤定音地锁定 Trait 来源。一旦通过 `.as(Trait)` 指定了完整的接口实例，编译器就**不再让其他同名接口参与竞争**。
 
 但如果我们的接口本身还是一个**带编译期参数的参数化 Trait** 呢？
-比如在传感器数据导出模块中，我们定义了一个按格式参数化的序列化接口 `Serialize<format: Symbol>`（详见 `docs/type/member-projection.md`）：
+比如在传感器数据导出模块中，我们定义了一个按格式参数化的序列化接口 `Serialize<format: Symbol>`（详见 `docs/type/member-projection.md`）。在调用 `.serialize()` 时，Flurry 提供了两种同样清晰、正交的写法来指明接口参数 `.json` 或 `.csv`：
 
 ```flurry
 use std.prelude.*;
@@ -186,12 +186,7 @@ impl Serialize<.csv> for SensorPacket {
         "42"
     }
 }
-```
 
-现在，手里有一个 `pkt = SensorPacket { reading: 42 }`，我们想调用它的 `.serialize()` 方法。
-在 Flurry 中，你有两种同样清晰、正交的写法来指明接口参数 `.json` 或 `.csv`：
-
-```flurry
 test {
     let pkt = SensorPacket { reading: 42 }
 
@@ -215,10 +210,10 @@ csv:  42
 ```
 
 > **🔍 语法小贴士：什么时候用 `pkt.serialize<.json>()`，什么时候必须用 `pkt.as(Serialize<.json>).serialize()`？**
-> - 如果当前只有一个接口 `Serialize` 提供 `serialize` 方法，只是它的接口参数 `format` 还没填，那么写 `pkt.serialize<.json>()` 并非常简练：`.serialize` 先锁定开放来源 `Serialize`，`<.json>` 补齐该接口的参数，`()` 完成调用。
+> - 如果当前只有一个接口 `Serialize` 提供 `serialize` 方法，只是它的接口参数 `format` 还没填，那么写 `pkt.serialize<.json>()` 非常简练：`.serialize` 先锁定开放来源 `Serialize`，`<.json>` 补齐该接口的参数，`()` 完成调用。
 > - 但是，如果有**两个大相径庭的参数化接口**（比如 `Serialize<format>` 和 `Archive<mode>`）都有同名方法 `serialize`，编译器**不会靠“试着把 `<.json>` 填进去看谁零报错”来帮你猜接口来源**。此时必须写 `pkt.as(Serialize<.json>).serialize()` 先锁定接口身份。
 
-同样的道理，当你在类型层访问关联类型（Associated Type，比如智能指针 `MyPtr` 实现了 `Deref` 接口，其中定义了 `assoc Target: Type`）时，也可以通过 **`MyPtr.as(Deref).Target`** 精准指向 `Deref` 接口下的关联项，免与该类型上其他同名关联项发生混淆。
+同样的道理，当你在类型层访问关联类型（Associated Type，比如智能指针 `MyPtr` 实现了 `Deref` 接口，其中定义了 `assoc Target: Type`）时，也可以通过 **`MyPtr.as(Deref).Target`** 精准指向 `Deref` 接口下的关联项，不会与该类型上其他同名关联项发生混淆。
 
 ---
 

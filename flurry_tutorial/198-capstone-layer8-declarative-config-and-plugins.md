@@ -25,9 +25,9 @@
 
 在配置 Orion 信道采样范围时，函数 `make_channel_window` 需要三个参数：`total: u32`、可选的起始槽位 `.start: u32`（默认为 `0`），以及可选的激活槽位数 `.count: u32`（默认填满剩余所有槽位 `total - start`）。
 
-在许多语言中，默认参数表达式里根本禁止引用前面的形参，逼着你写一堆 `Option<u32>` 再去函数体里 `unwrap_or(total - start)`。
+在许多传统语言中，默认参数表达式里根本禁止引用前面的形参，逼着你写一堆类似 Rust `Option<u32>` 的包装参数再去函数体里解包（Flurry 本身没有 `Option` 枚举，而是提供 `?T` 可选类型与前向依赖可选参数）。
 而在 Flurry（见第 030 篇与 `docs/functions/parameters.md`）中：
-- 可选参数的默认值表达式按**从左到右**的严格顺序求值，**后续可选参数的默认值可以直接引用前面已经绑定的必填参数或可选参数**（如 `.count: u32 = total - start`）。
+- 可选参数的默认值表达式按**从左到右**的严格顺序求值，**后续可选参数的默认值可以直接引用前面已经绑定的必填参数或可选参数**（如 `.count: u32 = if start <= total { total - start } else { 0 }`，同时保证无符号减法绝不下溢）。
 - 同时，为了防止默认值求值引发隐蔽的全局状态污染或求值顺序问题，编译器强制要求**所有默认参数表达式必须满足至少 P3（稳定环境观测，Stable Observation）纯度**，且严禁反向引用排在它后面的参数。
 
 ```flurry
@@ -37,11 +37,12 @@ struct ChannelWindow {
     count: u32,
 }
 
--- ✅ 正向示例：.count 的默认值直接前向依赖前面已绑定的 total 与 start。
+-- ✅ 正向示例：.count 的默认值直接前向依赖前面已绑定的 total 与 start，
+-- 并显式守卫 start <= total 以通过机器整数无溢出证明。
 pure fn make_channel_window(
     total: u32,
     .start: u32 = 0,
-    .count: u32 = total - start,
+    .count: u32 = if start <= total { total - start } else { 0 },
 ) -> ChannelWindow {
     ChannelWindow {
         total: total,
@@ -50,14 +51,17 @@ pure fn make_channel_window(
     }
 }
 
-pure fn test_window_defaults() -> Tuple<ChannelWindow, ChannelWindow> {
+test window_forward_defaults {
     -- 1. 只传 total = 64：start 自动为 0，count 自动推导为 64 - 0 = 64
     let full_win = make_channel_window(64);
 
     -- 2. 传 total = 64, .start = 16：count 自动利用传入的 start = 16 推导为 64 - 16 = 48。
     let tail_win = make_channel_window(64, .start = 16);
 
-    (full_win, tail_win)
+    assumes full_win.start == 0;
+    assumes full_win.count == 64;
+    assumes tail_win.start == 16;
+    assumes tail_win.count == 48;
 }
 ```
 
@@ -85,10 +89,10 @@ pure fn bad_backward_default(
 
 在 Flurry 中（见第 025 篇与 `docs/functions/parameters.md`）：
 - `...items: Tuple<u32, bool>` 收集所有位置序列项（包括 `...expr` 展开的元组元素）；
-- `...properties: Props` 将花括号中所有 `key: value` 属性收集为一个保留各字段名和精确类型的匿名结构记录（Record）；被调函数通过 PTC 字段约束（`requires properties:: station_code : u32 and properties:: active_slots : u32` 以及可选属性的 `inline if properties:: ...`）在函数体内直接读取所需属性字段；
+- `...properties: Props` 将花括号中所有 `key: value` 属性收集为一个保留各字段名和精确类型的匿名结构记录（Record）；被调函数通过 PTC 字段谓词约束（`requires Type.predicates.has_field(Props, .station_code)`、`requires meta.structs.FieldType(Props, .station_code) == u32` 以及可选属性的 `inline if Type.predicates.has_field(Props, .extra_slots)`）在函数体内直接读取所需属性字段；
 - 调用时直接使用花括号扩展调用语法 `mount_orion_profile { ... }`（语法规则为 `extended_application -> expr { (property | extend_arg | expr)* }`；花括号扩展调用接受 `key: value` 属性、`...expr` 展开项和位置表达式，区分于圆括号调用中的 `.id = expr` 命名实参）。
 
-```
+```text
 +-----------------------------------------------------------------------------+
 |            Flurry 花括号扩展调用 (Extended Application) 分流机制             |
 +-----------------------------------------------------------------------------+
@@ -100,7 +104,7 @@ pure fn bad_backward_default(
 +-----------------------------------------------------------------------------+
 ```
 
-来看完整的代码实现：
+来看完整的可运行代码实现：
 
 ```flurry
 struct OrionNodeSummary {
@@ -110,25 +114,37 @@ struct OrionNodeSummary {
 }
 
 -- 同时收集位置元组 (...items) 与匿名属性记录 (...properties)，
--- 并在 PTC 字段约束下直接访问 `properties.active_slots` 与 `properties.station_code`
-pure fn mount_orion_profile(
+-- 并在 PTC 字段存在与类型约束下直接访问 `properties.active_slots` 与 `properties.station_code`
+fn mount_orion_profile(
     ...items: Tuple<u32, bool>,
     ...properties: Props,
 ) -> OrionNodeSummary
 where
     Props: Type,
-    requires properties:: station_code : u32
-        and properties:: active_slots : u32
+    requires Type.predicates.has_field(Props, .station_code),
+    requires Type.predicates.has_field(Props, .active_slots),
+    requires meta.structs.FieldType(Props, .station_code) == u32,
+    requires meta.structs.FieldType(Props, .active_slots) == u32,
 {
     let (primary_ch, is_on) = items;
-    let active_ch: u32 = if is_on { primary_ch + 1 } else { 0 };
+    let active_ch: u32 = if is_on and primary_ch < 1024 { primary_ch + 1 } else { 0 }
+    let base_slots: u32 = properties.active_slots;
 
     -- 可选属性字段：若调用方提供了 extra_slots: u32，则在编译期选入此分支并累加
-    let total_slots = inline if properties:: extra_slots : u32 {
-        properties.active_slots + properties.extra_slots
+    let total_slots: u32 = inline if Type.predicates.has_field(Props, .extra_slots) {
+        inline if meta.structs.FieldType(Props, .extra_slots) == u32 {
+            let extra: u32 = properties.extra_slots;
+            if base_slots <= 10000 and extra <= 10000 {
+                base_slots + extra
+            } else {
+                base_slots
+            }
+        } else {
+            base_slots
+        }
     } else {
-        properties.active_slots
-    };
+        base_slots
+    }
 
     OrionNodeSummary {
         active_slots: total_slots,
@@ -141,14 +157,24 @@ pure fn preset_channel() -> Tuple<u32, bool> {
     (0u32, true)
 }
 
-pure fn build_default_station_profile() -> OrionNodeSummary {
+test declarative_station_profile {
     -- 使用花括号扩展调用语法收集位置展开与命名属性，由 mount_orion_profile 直接消费属性并构造摘要
-    mount_orion_profile {
+    let s1 = mount_orion_profile {
         station_code: 9001u32,
         active_slots: 96u32,
         ...preset_channel(),
         region_tag: "deep-space-array-north",
     }
+    let s2 = mount_orion_profile {
+        station_code: 9002u32,
+        active_slots: 96u32,
+        extra_slots: 16u32,
+        ...preset_channel(),
+    }
+    assumes s1.station_code == 9001;
+    assumes s1.active_slots == 96;
+    assumes s1.enabled_channels == 1;
+    assumes s2.active_slots == 112;
 }
 ```
 
@@ -157,12 +183,12 @@ pure fn build_default_station_profile() -> OrionNodeSummary {
 ## 三、 实战第三步：`derive fn` 编译期自动派生与 `.dyn(Trait)` 热插拔插件分发
 
 配置加载完毕后，Layer 7 汇总出的遥测数据包 `TelemetryPacket` 需要序列化并推送给后端插件列表。
-1. **编译期反射派生（`derive fn`）**：通过 `derive PacketChecksum.use(xor_checksum) for TelemetryPacket`，在编译期遍历结构体字段生成零运行时反射开销的校验和计算实现；
-2. **显式动态分发（`.dyn(TelemetrySink)`）**：在 Flurry（见第 106 篇与 `docs/traits/dynamic-interfaces.md`）中，将具体插件实例转为动态接口胖指针**免于发生隐式强转**，必须显式调用 `.dyn(TelemetrySink)`。
+1. **编译期反射派生（`derive fn`）**：通过 `derive PacketChecksum.use(rolling_checksum) for TelemetryPacket`，在编译期利用 `meta.reflection.struct_field_names(Self)` 与 `meta.structs.field_ptr(self, sym)` 遍历结构体字段，生成零运行时反射开销的校验和计算实现；
+2. **显式动态分发（`.dyn(TelemetrySink)`）**：在 Flurry（见第 106 篇与 `docs/traits/dynamic-interfaces.md`）中，将具体插件指针转为动态接口胖指针**不会发生隐式强转**，必须显式调用 `.ref.dyn(TelemetrySink)`，且结果类型本身就是胖指针句柄 `dyn TelemetrySink`（无需再套一层 `*`）。
 
 ```flurry
 trait PacketChecksum {
-    pure fn compute_checksum(*self) -> u64;
+    fn compute_checksum(*self) -> u64;
 }
 
 struct TelemetryPacket {
@@ -171,26 +197,28 @@ struct TelemetryPacket {
     peak_energy: u64,
 }
 
--- 为只有 u64 字段的遥测包编写具名编译期派生策略
-derive fn xor_checksum for PacketChecksum {
-    pure fn compute_checksum(*self) -> u64 {
+-- 为包含 u64 字段的遥测包编写具名编译期派生策略
+derive fn rolling_checksum for PacketChecksum
+where
+    requires Type.predicates.is_struct(Self),
+{
+    fn compute_checksum(*self) -> u64 {
         -- 在 runtime 函数体中绑定编译期反射结果必须使用 const
-        const repr = Type.repr_of(Self);
-        var acc: u64 = 0x5A5A_5A5A;
-        inline if repr is do {
-            .`struct` => {
-                inline for (_, field) in repr.fields.enumerate() {
-                    acc = acc * 31 + self'get_field(field.name).*;
-                }
-            },
-            _ => {},
+        const NAMES = meta.reflection.struct_field_names(Self);
+        var acc: u64 = 0x5A5A;
+        inline for i in 0..NAMES.length() {
+            const sym: Symbol = NAMES[i];
+            inline if Type.predicates.has_field(Self, sym) {
+                let fp = meta.structs.field_ptr(self, sym);
+                acc = acc.wrapping_mul(31).wrapping_add(fp.*);
+            }
         }
         acc
     }
 }
 
 -- 启用自动派生：编译期直接生成零开销的字段展开代码
-derive PacketChecksum.use(xor_checksum) for TelemetryPacket;
+derive PacketChecksum.use(rolling_checksum) for TelemetryPacket;
 
 -- 定义热插拔遥测输出插件接口（对象安全，支持 dyn TelemetrySink）
 trait TelemetrySink {
@@ -204,22 +232,24 @@ struct RingLogSink {
 
 impl TelemetrySink for RingLogSink {
     fn push_packet(*self, _pkt: TelemetryPacket, checksum: u64) -> u64 {
-        self.written_packets.* += 1;
+        if self.written_packets.* < 1000000 {
+            self.written_packets.* += 1;
+        }
         self.last_checksum.* = checksum;
         self.written_packets.*
     }
 }
 
--- ✅ 正向示例：显式通过 .dyn(TelemetrySink) 构造动态胖指针并完成多态分发
+-- ✅ 正向示例：显式通过 .dyn(TelemetrySink) 构造动态接口句柄并完成多态分发
 fn broadcast_to_active_sink(
-    sink_ptr: *dyn TelemetrySink,
+    sink: dyn TelemetrySink,
     pkt: TelemetryPacket,
 ) -> u64 {
     let chk = pkt.ref.compute_checksum();
-    sink_ptr.push_packet(pkt, chk)
+    sink.push_packet(pkt, chk)
 }
 
-fn run_plugin_demo() -> u64 {
+test derive_and_dyn_sink {
     var local_logger = RingLogSink { written_packets: 0, last_checksum: 0 }
     let pkt = TelemetryPacket {
         station_code: 9001,
@@ -227,8 +257,10 @@ fn run_plugin_demo() -> u64 {
         peak_energy: 8800,
     }
 
-    -- 显式通过 .ref.dyn(TelemetrySink) 将具体类型指针转换为动态 Trait 对象指针
-    broadcast_to_active_sink(local_logger.ref.dyn(TelemetrySink), pkt)
+    -- 显式通过 .ref.dyn(TelemetrySink) 将具体类型指针转换为动态 Trait 对象句柄
+    let count = broadcast_to_active_sink(local_logger.ref.dyn(TelemetrySink), pkt);
+    assumes count == 1;
+    assumes local_logger.last_checksum != 0;
 }
 ```
 
@@ -237,7 +269,7 @@ fn run_plugin_demo() -> u64 {
 ## 四、 本层通关小结与下一层预告
 
 在 **Layer 8（插件与配置层）** 中，我们体验了 Flurry 将“高级工程人体工学”与“底层零开销抽象”有机结合的威力：
-- 用前向依赖可选参数（`.count: u32 = total - start`）与 P3 纯度守卫消除了繁琐的 `Option` 样板代码；
+- 用前向依赖可选参数（`.count: u32 = if start <= total { total - start } else { 0 }`）与 P3 纯度守卫消除了其他语言中繁琐的可选包装样板代码；
 - 用 `...items`、`...properties` 与花括号扩展调用实现了类型安全的声明式配置 DSL；
 - 用 `derive fn` 与显式 `.dyn(TelemetrySink)` 实现了零样板序列化校验与热插拔插件多态。
 

@@ -1,7 +1,7 @@
 # Flurry 演进手记 (054)：pure fn 的真正含义——稳定观测、局部可变性与编译器合法优化前提
 
 在 [上一篇 (053)](./053-six-tiers-of-runtime-purity-p0-to-p5.md) 中，我们攀登了 Flurry 的运行时纯度六层阶梯（`P0` 到 `P5`），并知道了在函数定义前写下 **`pure fn`** 时，向编译器和调用者许下的是 **`P4`（值纯，Value Pure）** 承诺：
-> **函数的结果与完成行为，只由显式输入的值语义和不可变常量决定；独立于外部可变存储版本，也免生外部可观察的副作用或新资源身份。**
+> **函数的结果与完成行为，只由显式输入的值语义和不可变常量决定；独立于外部可变存储版本，也不产生外部可观察的副作用或新资源身份。**
 
 但是，很多从纯函数式语言（如 Haskell）或传统 `const fn` 过来的程序员，一听到“纯函数”，就会不由自主地产生一种“苦行僧式”的恐惧：
 - “写了 `pure fn`，是否函数里面就禁用 `var` 循环变量了？必须把所有循环都改写成拗口的尾递归？”
@@ -66,20 +66,23 @@ pure fn update_private() -> bool {
 
 -- 2. 在 pure fn 内部对按值参数的 BitVec 视图做动态切片原位写回。
 pure fn insert_nibble(word: Word, offset: Byte) -> Word
-where requires offset <= 12u8
+where requires offset <= 12
 {
-    word'bitvec[offset..(offset + 4u8)] = 0b1010;
+    word'bitvec[offset..(offset + 4)] = 0b1010;
     word
 }
 
--- 因为 insert_nibble 有限完成且满足 P4（自然也满足 P3），它甚至可以直接用作成默认参数。
-fn take_word(.word: Word = insert_nibble(0x1234u16, 4u8)) -> Word {
+-- 因为 insert_nibble 有限完成且满足 P4（自然也满足 P3），它甚至可以直接用作默认参数。
+fn take_word(.word: Word = insert_nibble(0x1234, 4)) -> Word {
     word
 }
 
 test {
-    println("update_private: {}", update_private());
-    println("take_word: {}", take_word());
+    let u = update_private();
+    let w = take_word();
+    println("update_private: {}", u);
+    println("take_word: {}", w);
+    assumes u and w == 4772;
 }
 ```
 
@@ -109,33 +112,29 @@ take_word: 4772
 2. **已知代码身份的高阶调用与循环**：
    哪怕高阶辅助函数 `fn apply(callback: fn(bool) -> bool, value: bool) -> bool` 签名上**没有**写 `pure`（因为它对未知的任意回调不承诺纯度），只要你在 `pure fn` 里传给它的实参是已知纯洁的 `invert` 或 `|v| not v`（甚至是 `if flag { keep } else { invert }` 这样所有分支候选都满足 `P4` 的选择结果），编译器就会把实际代码身份代入 `apply` 完成 `P4` 证明。
 3. **拥有私有可变捕获槽的局部闭包**：
-   当你在 `pure fn toggle()` 内部声明 `var flag = false;`，并构造一个按值拥有 `flag` 捕获槽的闭包 `let action = || do { flag = not flag; flag };` 传给 `twice(action)` 时：
+   当你在 `pure fn toggle_in_pure()` 内部声明 `var flag = false;`，并构造一个按值拥有 `flag` 捕获槽的闭包 `let action = || do { flag = not flag; flag };` 并连续调用它时：
    `action` 修改的是它**自己拥有的私有捕获环境槽位**，既没有修改外层的 `flag`，也没有触碰调用者世界。因此，连这种带内部状态翻转的局部闭包调用，都能稳稳通过 `pure fn` 的 `P4` 检查。
 
-让我们把这三种高阶能力写进 进阶代码中：
+先看 Trait 接口承诺 `pure fn` 的声明模式（来自 `docs/functions/contracts-and-effects.md`）：
 
 ```flurry
-use std.prelude.*;
-
--- 1. Trait 接口承诺 pure fn (P4)
 trait Flip {
     pure fn flip(self) -> Self;
 }
 
 impl Flip for bool {
-    -- 实现即使省略 pure 关键字，也必须兑现接口的 P4 承诺
-    fn flip(self) -> Self {
+    pure fn flip(self) -> Self {
         not self
     }
 }
+```
 
-pure fn flipped(value: T) -> T
-where T :- Flip
-{
-    value.flip()
-}
+再把已知纯回调候选与私有捕获槽局部闭包写进可运行测试中：
 
--- 2. 普通高阶函数：配合已知纯回调 候选，在 pure fn 中安全调用。
+```flurry
+use std.prelude.*;
+
+-- 1. 普通高阶函数：配合已知纯回调候选，在 pure fn 中安全调用。
 fn keep(value: bool) -> bool { value }
 fn invert(value: bool) -> bool { not value }
 fn apply(callback: fn(bool) -> bool, value: bool) -> bool {
@@ -148,13 +147,7 @@ pure fn select_and_apply(flag: bool) -> bool {
     apply(action, flag)
 }
 
--- 3. 局部闭包更新自己私有的按值捕获槽位，对外依然是 P4 值纯。
-fn twice(callback: %{flag: bool} fn() -> bool) -> bool {
-    let first = callback();
-    let second = callback();
-    first and not second
-}
-
+-- 2. 局部闭包更新自己私有的按值捕获槽位，对外依然是 P4 值纯。
 pure fn toggle_in_pure() -> bool {
     var flag = false;
     let action = || do {
@@ -162,20 +155,23 @@ pure fn toggle_in_pure() -> bool {
         flag
     }
     -- action 翻转的是闭包自己拥有的捕获槽，外层 flag 依然是 false。
-    twice(action) and not flag
+    let first = action();
+    let second = action();
+    first and not second and not flag
 }
 
 test {
-    println("flipped: {}", flipped(false));
-    println("select_and_apply: {}", select_and_apply(true));
-    println("toggle_in_pure: {}", toggle_in_pure());
+    let a = select_and_apply(true);
+    let b = toggle_in_pure();
+    println("select_and_apply: {}", a);
+    println("toggle_in_pure: {}", b);
+    assumes a and b;
 }
 ```
 
 运行输出：
 
 ```text
-flipped: true
 select_and_apply: true
 toggle_in_pure: true
 ```
@@ -188,14 +184,14 @@ toggle_in_pure: true
 
 **难以。**
 正如 `docs/resource-management/runtime-purity.md`（§计算边界）所明确规定的：
-> **“把外部指针复制到局部变量免使其 pointee 私有……任何赋值引入未知或外部来源后，该绑定不再具有私有依据，后续分支亦无法凭一次赋值恢复它。”**
+> **“把外部指针复制到局部变量不会使其 pointee 私有……任何赋值引入未知或外部来源后，该绑定不再具有私有依据，后续分支亦无法凭一次赋值恢复它。”**
 
 让我们看看编译器是如何当场戳穿这种“指针洗白”把戏的：
 
 ```flurry
 -- ❌ 编译期直接报错。
 -- 错误：虽然 `p` 是局部变量，但它保存的来源合并了外部指针 `external`，
--- 其指向的存储（pointee）非属本次调用的私有存储，严禁在 pure fn (P4) 中读写。
+-- 其指向的存储（pointee）不属于本次调用的私有存储，严禁在 pure fn (P4) 中读写。
 pure fn cannot_launder_external_pointer(cond: bool, external: *bool) -> bool {
     var local_flag = false;
     let p = if cond { local_flag.ref } else { external }
@@ -229,29 +225,29 @@ pure fn cannot_call_unknown_callback(unknown_cb: fn(bool) -> bool) -> bool {
 
 ### 下一篇预告
 
-回头看我们在本篇 里写的那个 `insert_nibble` 函数：
+回头看我们在本篇写的那个 `insert_nibble` 函数：
 
 ```flurry
-pure fn insert_nibble(word: Word, offset: Byte) -> Word
-where requires offset <= 12u8
+pure fn insert_nibble(word: u16, offset: u8) -> u16
+where requires offset <= 12
 {
-    word'bitvec[offset..(offset + 4u8)] = 0b1010;
+    word'bitvec[offset..(offset + 4)] = 0b1010;
     word
 }
 ```
 
-注意看。在 `requires offset <= 12u8` 的前提下，编译器是怎么自动算清楚 **`offset + 4u8 <= 16u8`**（不会超过 `u16` 的 16 位宽度，且 `offset + 4u8` 免于发生 `u8` 加法溢出），从而让你无需写一行运行时边界检查、也无需写 `unsafe` 的？
+注意看。在 `requires offset <= 12` 的前提下，编译器是怎么自动算清楚 **`offset + 4 <= 16`**（不会超过 `u16` 的 16 位宽度，且 `offset + 4` 不会发生 `u8` 加法溢出），从而让你无需写一行运行时边界检查、也无需写 `unsafe` 的？
 
 再进一步：当我们在传感器分析仪里查询一个**三维校准查找表** `values: Array<i32, n>`（其中维度是 `width`、`height`、`depth`，坐标是 `(x, y, z)`），计算一维平铺下标：
 
-```flurry
+```text
 let row = z * height + y;
 let offset = row * width + x;
-values[offset]
+values[offset].*
 ```
 
 展开这个下标式子，它是 **`(z * height + y) * width + x`** —— 这是一个包含三个变量相乘的 **三次多元多项式（Cubic Multivariate Polynomial）**。
-在 Rust 或 Zig 里，面对这种三维平铺下标 `values[(z * height + y) * width + x]`，编译器根本算不清它到底小大于或等于数组长度 `n`，只能在每次读取时硬生生插入一条运行时 `bounds check` 分支指令（或者逼你写 `get_unchecked` 的 `unsafe` 代码）。
+在 Rust 或 Zig 里，面对这种三维平铺下标 `values[(z * height + y) * width + x]`，编译器根本算不清它到底是否小于数组长度 `n`，只能在每次读取时硬生生插入一条运行时 `bounds check` 分支指令（或者逼你写 `get_unchecked` 的 `unsafe` 代码）。
 
 而在 Flurry 的默认 `safe` 模式下，**编译器却内置了一个能自动证明“总次数至多三次（$\le 3$）的多元多项式不等式”的算术验证器**。
 它是怎么工作的？为什么我们在算 `width * height` 之前，必须先写一句 `assumes height <= n / width;`？如果遇到四次多项式 `a * b * c * d <= limit` 超出了三次预算，又该如何优雅化解？

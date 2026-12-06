@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 裸数字、机制字符串与“毫秒变微秒”的惨剧
+## 一、 裸数字、魔术字符串与“毫秒变微秒”的惨剧
 
 先看第一种直观写法：
 
@@ -87,6 +87,21 @@ const BOARD_NAME: str = "Luna-Sensor-RevB";
 -- $FIRMWARE_VER 和 ${BOARD_NAME} 在编译期直接完成格式化拼接。
 -- 注意后面的 `{ ready: true }`：因为前面没有 `$`，花括号就是普通字符，无须转义。
 const BOOT_BANNER: str = "Booting $FIRMWARE_VER on ${BOARD_NAME} { ready: true } (cost: \$5)";
+```
+
+> **ℹ️ 当前编译器说明**：上面的 `$name` / `${expr}` 编译期字符串插值严格遵循 `docs/basics/literals.md`，已通过 AST 解析，但其向 `std.fmt.comptime_format` 的自动展开降码仍在编译器完善中（`[E5001]`）。在当前 `luna` 中，等价的 `comptime_format` 调用与原始字符串 `@builtin.str.raw` 均已可直接编译运行：
+
+```flurry
+use std.prelude.*;
+
+const FIRMWARE_VER: str = "0.4.2";
+const BOARD_NAME: str = "Luna-Sensor-RevB";
+
+const BOOT_BANNER: str = comptime_format(
+    "Booting {} on {} {{ ready: true }} (cost: $5)",
+    FIRMWARE_VER,
+    BOARD_NAME,
+);
 
 const TOPOLOGY_MAP = @builtin.str.raw {
     [MCU] ---> (UART0: "115200\n") ---> [Sensor #1]
@@ -133,9 +148,11 @@ fn is_active_cmd(cmd: Symbol) -> bool {
 
 test {
     let current_cmd = .measure;
-    assumes is_active_cmd(current_cmd);
+    let active = is_active_cmd(current_cmd);
+    let reset_name = describe_symbol(.reset);
+    assumes active;
     assumes current_cmd != .sleep;
-    assumes describe_symbol(.reset) == "reset";
+    assumes reset_name == "reset";
 }
 ```
 
@@ -149,7 +166,7 @@ test {
 
 但在 Flurry 中，**所有的字面量后缀（包括整数、浮点、字符、字符串后面的标识符）都走同一套公开的 Trait 语法协议：`LiteralInto<suffix, Result>`。**（详见 `docs/traits/protocols.md`）。
 
-当你写下 **`100ms`** 时，编译器到底在背后做了什么？让我们画一张 
+当你写下 **`100ms`** 时，编译器到底在背后做了什么？让我们画一张图来看：
 
 ```text
   源码写下：  let delay: Micros = 100ms;
@@ -184,22 +201,29 @@ use std.prelude.*;
 struct Micros {
     us: u32,
 
-    fn new(us: u32) -> Self {
+    pure fn new(us: u32) -> Self {
         Self { us: us }
     }
 }
 
+-- 在编译期复用内置 `LiteralInto<.u32, u32>` 的 comptime 阶段将 Integer 安全收窄为 u32
+pure comptime fn int_to_u32(v: Integer) -> u32 {
+    Integer.as(LiteralInto<.u32, u32>).comptime_literal_into(v)
+}
+
 -- 1. 实现 `us` 后缀：100us -> Micros { us: 100 }
 impl LiteralInto<.us, Micros> for Integer {
-    fn literal_into(comptime value: Integer) -> Micros {
-        Micros.new(value.as(u32))
+    pure fn literal_into(comptime value: Integer) -> Micros {
+        const RAW: u32 = int_to_u32(value);
+        Micros.new(RAW)
     }
 }
 
 -- 2. 实现 `ms` 后缀：100ms -> Micros { us: 100 * 1000 }
 impl LiteralInto<.ms, Micros> for Integer {
-    fn literal_into(comptime value: Integer) -> Micros {
-        Micros.new((value * 1_000).as(u32))
+    pure fn literal_into(comptime value: Integer) -> Micros {
+        const RAW: u32 = int_to_u32(value * 1_000);
+        Micros.new(RAW)
     }
 }
 
@@ -227,11 +251,14 @@ test {
 
 > **🔍 语法小贴士：为什么无法叠加两个后缀写 `100u32ms`？**
 > 也许你会突发奇想：“既然 `u32` 是后缀，`ms` 也是后缀，我能否连着写 `100u32ms`？”
-> **行之难通。**
+> **行不通。**
 > ```flurry
 > -- ❌ 编译期直接报错。
-> let bad: Micros = 100u32ms;
-> 
+> struct Micros { us: u32 }
+>
+> fn bad_double_suffix() -> Micros {
+>     100u32ms
+> }
 > ```
 > 根据 `docs/basics/literals.md` 的词法产生式 `literal_suffix -> (integer | float | char | str) id`，字面量后面**只能跟一个标识符后缀**。当你写下 `100u32ms` 时，词法器会把 `u32ms` 识别为**单个名叫 `.u32ms` 的后缀标识符**，而非“先转 `u32` 再转 `ms`”的两层后缀；紧接着编译器去查 `LiteralInto<.u32ms, Micros>` 无从寻获实现，就会立刻报错。
 
@@ -244,7 +271,7 @@ test {
 | 字面量 / 机制 | 示例写法 | 编译期类型 | 核心规则与安全保证 |
 | :--- | :--- | :--- | :--- |
 | **整数字面量** | `1_000`, `0xFF_00`, `0b1010` | `Integer` | 进制前缀小写；`0x` 字母大小写须统一；无上下文默认回退 `i32` |
-| **浮点字面量** | `0.5`, `1.5e-3` | `Float` | 必须为 `digits.digits`（失配 `.5`、`1.`、`1e-3`）；默认回退 `f64` |
+| **浮点字面量** | `0.5`, `1.5e-3` | `Float` | 必须为 `digits.digits`（禁止 `.5`、`1.`、`1e-3`）；默认回退 `f64` |
 | **字符串与插值** | `"ver: $VER"`, `@builtin.str.raw { ... }` | `str` | `$name` / `${expr}` 仅限 comptime 插值；单独 `{}` 不转义；相邻字符串自动合并 |
 | **符号 (`Symbol`)** | `.measure`, `.ok'tag_name` | `Symbol` | 编译单元内同名同值；有 `enum` 上下文时优先解析为变体；`'tag_name` 取名称字符串 |
 | **自定义后缀** | `100ms`, `250us`, `"path"c` | 由 `LiteralInto` 决定 | 查询 `LiteralInto<.suffix, R> for S`；禁止叠加双后缀（如 `100u32ms`） |
@@ -253,11 +280,11 @@ test {
 
 仔细看我们在上面代码里写过的 `wait_sensor(delay: Micros)`——它没有写 `-> ReturnType`，也就是说它的返回类型是 `void`。
 而在之前的章节里，我们还见过：
-- 在 `match` 分支里什么都免作时写的 **`()`**；
+- 在 `match` 分支里什么都不做时写的 **`()`**；
 - 在返回 `?u8` 的函数里表示空心跳包时写的 **`null`**；
 - 在模式匹配和 `let _ = ...` 里用来忽略值的 **`_`**。
 
-这时候，一位写慣了 C 和 Zig 的系统程序员凑过来问了一个高风险的问题：
+这时候，一位写惯了 C 和 Zig 的系统程序员凑过来问了一个高风险的问题：
 > “如果我要分配一个容纳 64 个传感器样本的缓冲区，在硬件 DMA 把数据填进去之前，我不想浪费 CPU 周期去把内存清零——Flurry 里有没有表示**未初始化内存**的 **`undefined`**？`()`、`null`、`_` 和 `undefined` 这四个代表‘空无一物’的家伙，在底层生命周期和安全性上到底有什么区别？特别是如果我写了 `let _ = open_monitor(1u8);`，通道是当场关闭，还是等函数结束才关闭？”
 
-在下一篇 **《Flurry 演进手记 (006)：空无一物的三种面孔——`()`、`null`、`_` 与危险的 `undefined`》** 中，我们将把这四个最容易被混为一谈的“空”剖析。
+在下一篇 **《Flurry 演进手记 (006)：空无一物的三种面孔——`()`、`null`、`_` 与危险的 `undefined`》** 中，我们将把这四个最容易被混为一谈的“空”彻底剖析清楚。

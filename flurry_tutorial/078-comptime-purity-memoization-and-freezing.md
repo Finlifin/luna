@@ -15,10 +15,10 @@
 
 想象我们在为张量引擎设计一个根据精度标志 `wide: bool` 自动切换底层通道类型的函数。如果不区分“有副作用的编译期过程”和“纯确定性映射”，也不区分“函数调用”和“类型构造器头”：
 
-```flurry
--- 缺乏纯度与构造器头契约时的隐患：
--- 问题 1：如果不保证纯度与确定性缓存，两次调用 SelectType(true) 可能造出两个互异的类型。
--- 问题 2：如果把包装类型 Identity<u32> 当成普通调用直接展开成 u32，名义包装和类型模式匹配将失效。
+```text
+缺乏纯度与构造器头契约时的隐患：
+- 问题 1：如果不保证纯度与确定性缓存，两次调用 SelectType(true) 可能造出两个互异的类型。
+- 问题 2：如果把包装类型 Identity<u32> 当成普通调用直接展开成 u32，名义包装和类型模式匹配将失效。
 ```
 
 为了解决这些问题，Flurry 在编译期宇宙设立了清晰的契约。
@@ -32,10 +32,10 @@
 在 Flurry 中，当你给编译期函数标上 `pure comptime fn` 时，你向编译器立下了一份**确定性纯度契约**：对于相等的编译期输入，该函数的结果必然唯一确定，编译器可以安全地对它进行**结果记忆化（Memoization）与类型身份复用**。
 
 为了让这份缓存完全可靠，编译器内部执行四条严密规则：
-1. **输入可比较与可哈希**：只有当所有实参在编译期都已完全确定，且满足编译期相等（`Eq`）与哈希（`Hash`）契约时，才启用记忆化查找。
-2. **哈希碰撞二次核验**：缓存命中非止看 Hash 值相等，遇到相同 Hash 桶时必须执行结构化的编译期相等性（`Eq`）比对，避免因哈希碰撞张冠李戴。
-3. **非纯操作隔离**：未带 `pure` 的普通 `comptime fn`（可能在局部做非确定性操作或过程式构造）每次按调用语义求值，不混入纯类型身份缓存。
-4. **失败与超预算不缓存为成功**：如果一次编译期求值因为诊断错误、未就绪的外部依赖或**步数/内存预算耗尽（Budget Exhaustion）**而中断，编译器**免除**把半成品状态写进成功缓存。
+1. **输入可比较与可哈希**：只有当所有实参在编译期都已完全确定，且满足编译期相等（`ComptimeEq`）与哈希（`ComptimeHash`）契约时，才启用记忆化查找。
+2. **哈希碰撞二次核验**：缓存命中不止看 Hash 值相等，遇到相同 Hash 桶时必须执行结构化的编译期相等性（`ComptimeEq`）比对，避免因哈希碰撞张冠李戴。
+3. **非纯操作隔离**：未带 `pure` 的普通 `comptime fn`（可能在局部做过程式状态更新或诊断输出；注意 comptime 宇宙没有指针，方法通过 `self` 值引用语义更新局部状态）每次按调用语义求值，不混入纯类型身份缓存。
+4. **失败与超预算不缓存为成功**：如果一次编译期求值因为诊断错误、未就绪的外部依赖或**步数/内存预算耗尽（Budget Exhaustion）**而中断，编译器**绝不会**把半成品状态写进成功缓存。
 
 ### 2.2 核心规则对比：`SelectType(wide)` 立即规约 vs `Identity<T>` 保留头
 
@@ -51,13 +51,13 @@
   因此：SelectType(true) == i64  (完全相等。)
 
   [ Normal-Form 头构造器：Identity<u32> ]
-  输入 u32 就绪 ──► 检查契约与类型合法性 ──► 保留 Identity<...> 构造器头，维持未展开态消除。
+  输入 u32 就绪 ──► 检查契约与类型合法性 ──► 保留 Identity<...> 构造器头，不展开消除。
   因此：Identity<u32> != u32     (头不同，类型不等。)
 ```
 
-> **💡 核心心智模型：Normal Form 的头维持未展开态。**
-> 为什么 `pure comptime fn Identity<T: Type> -> Type { T }` 明明函数体返回了 `T`，`Identity<u32>` 却**有别于** `u32`（甚至 `Identity<Identity<u32>> != Identity<u32>`）？
-> 因为尖括号 `<...>` 声明的是一个**正規形式类型构造器头（Normal-Form Head）**（就像 `Tuple<...>`、`Array<T, n>` 一样）。它的函数体描述的是其内部结构或底层承载关系，但它的外部类型身份永远保留 `Identity<...>` 这个头。如果编译器手欠把头展开丢掉，后续的类型模式匹配（`083` 回）和抽象类型边界就会全面崩塌。
+> **💡 核心心智模型：Normal Form 的头不展开。**
+> 为什么 `pure comptime fn Identity<T: Type> -> Type { T }` 明明函数体返回了 `T`，`Identity<u32>` 却**不等于** `u32`（甚至 `Identity<Identity<u32>> != Identity<u32>`）？
+> 因为尖括号 `<...>` 声明的是一个**正规形式类型构造器头（Normal-Form Head）**（就像 `Tuple<...>`、`Array<T, n>` 一样）。它的函数体描述的是其内部结构或底层承载关系，但它的外部类型身份永远保留 `Identity<...>` 这个头。如果编译器擅自把头展开丢掉，后续的类型模式匹配和抽象类型边界就会全面崩塌。
 
 让我们在代码中同时验证这两条规律：
 
@@ -76,24 +76,40 @@ pure comptime fn Identity<T: Type> -> Type {
     T
 }
 
-test normal_form_head_vs_ordinary_comptime_call {
-    -- 圆括号调用直接规约到结果类型
-    assumes SelectType(false) == i32;
-    assumes SelectType(true) == i64;
+comptime fn is_flat_identity_u32(ty: Type) -> bool {
+    ty match {
+        Identity<Identity<_>> => false,
+        Identity<'u32> => true,
+        _ => false,
+    }
+}
 
-    -- 尖括号调用保留 Normal-Form 头：同参相等，但有别于裸 T 或嵌套层数不同的自身。
-    assumes Identity<u32> == Identity<u32>;
-    assumes Identity<u32> != u32;
-    assumes Identity<Identity<u32>> != Identity<u32>;
+-- 圆括号调用直接规约到结果类型
+const SEL_FALSE: bool = SelectType(false) == i32;
+const SEL_TRUE: bool = SelectType(true) == i64;
+
+-- 尖括号调用保留 Normal-Form 头：同参相等，但不等于裸 u32 或嵌套的 Identity<Identity<u32>>。
+const ID_SELF: bool = Identity<u32> == Identity<u32>;
+const ID_IS_FLAT_U32: bool = is_flat_identity_u32(Identity<u32>);
+const U32_IS_NOT_ID: bool = not is_flat_identity_u32(u32);
+const NESTED_IS_NOT_FLAT: bool = not is_flat_identity_u32(Identity<Identity<u32>>);
+
+test normal_form_head_vs_ordinary_comptime_call {
+    assumes SEL_FALSE and SEL_TRUE and ID_SELF;
+    assumes ID_IS_FLAT_U32 and U32_IS_NOT_ID and NESTED_IS_NOT_FLAT;
 }
 ```
 
-如果有人误以为 `Identity<u32>` 会像 `typealias` 或 `SelectType` 那样自动剥壳，试图把 `u32` 直接当成 `Identity<u32>` 混为一谈：
+如果有人误以为 `Identity<u32>` 会像 `typealias` 或 `SelectType` 那样自动剥壳，试图把 `Identity<u32>` 直接当作 `u32` 返回：
 
 ```flurry
+pure comptime fn Identity<T: Type> -> Type {
+    T
+}
+
 -- ❌ 编译期直接报错：Identity<u32> 保留 Normal-Form 头，不会因函数体返回 T 就自动与 u32 相等
-comptime {
-    let SameTypeProof: refines { Itself == u32 } Type = Identity<u32>;
+fn bad_unfold(x: Identity<u32>) -> u32 {
+    x
 }
 ```
 
@@ -104,6 +120,14 @@ comptime {
 现在来看一个分阶段计算的典型场景：当 `SelectType(wide)` 出现在一个**带编译期参数的函数签名**里时，它是如何工作的？
 
 ```flurry
+pure comptime fn SelectType(wide: bool) -> Type {
+    if wide {
+        i64
+    } else {
+        i32
+    }
+}
+
 fn keep_selected(
     comptime wide: bool,
     value: defer SelectType(wide),
@@ -113,20 +137,35 @@ fn keep_selected(
 ```
 
 请观察 `keep_selected` 的两个阶段：
-1. **定义阶段（Normalization）**：在还没有调用者传入具体 `wide` 时，形参 `wide` 是一个符号绑定。由于标记了 `defer SelectType(wide)`，该函数免于在定义点强行对未知的 `wide` 展开分支，而是验证参数 `value` 与返回值的类型都是基于同一个 `wide` 的 `SelectType(wide)`，并将这一稳定的接口契约保存下来。
-2. **调用阶段（Instantiation）**：每次调用 `keep_selected` 时，都会根据当次传入的编译期实参（`false` 或 `true`）独立完成 `SelectType(wide)` 的求值，不同调用实例之间完全隔离、互无扰于：
+1. **定义阶段（Normalization）**：在还没有调用者传入具体 `wide` 时，形参 `wide` 是一个符号绑定。由于标记了 `defer SelectType(wide)`，该函数不会在定义点强行对未知的 `wide` 展开分支，而是验证参数 `value` 与返回值的类型都是基于同一个 `wide` 的 `SelectType(wide)`，并将这一稳定的接口契约冻结保存（只冻结稳定的残余与契约，绝不冻结活动推断变量、等待者或未决事务）。
+2. **调用阶段（Instantiation）**：每次调用 `keep_selected` 时，都会根据当次传入的编译期实参（`false` 或 `true`）独立完成 `SelectType(wide)` 的求值，不同调用实例之间完全隔离、互不干扰：
 
 ```flurry
+pure comptime fn SelectType(wide: bool) -> Type {
+    if wide {
+        i64
+    } else {
+        i32
+    }
+}
+
+fn keep_selected(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+) -> defer SelectType(wide) {
+    value
+}
+
 test staged_defer_evaluation_and_instantiation {
     -- 实例 1：wide = false，将 defer SelectType(false) 规约为 i32
     let small = keep_selected(false, 3i32);
-    assumes small == 3i32;
-    assumes small'type == i32;
+    const SMALL_IS_I32: bool = small'type == i32;
+    assumes small == 3i32 and SMALL_IS_I32;
 
     -- 实例 2：wide = true，独立规约为 i64
     let large = keep_selected(true, 7i64);
-    assumes large == 7i64;
-    assumes large'type == i64;
+    const LARGE_IS_I64: bool = large'type == i64;
+    assumes large == 7i64 and LARGE_IS_I64;
 }
 ```
 
@@ -136,10 +175,10 @@ test staged_defer_evaluation_and_instantiation {
 
 | 核心概念 | 语法 / 机制表现 | 语义规则与工程保障 |
 | :--- | :--- | :--- |
-| **纯编译期函数** | `pure comptime fn F(...)` | 承诺相同输入产生确定性相同结果；要求实参满足编译期 `Eq` 与 `Hash` 才启用记忆化 |
-| **失败不入缓存** | 诊断错误 / 步数预算耗尽 | 任何求值失败或超预算中切断省略入成功缓存，防止后续查询读到残损结果 |
+| **纯编译期函数** | `pure comptime fn F(...)` | 承诺相同输入产生确定性相同结果；要求实参满足 `ComptimeEq` 与 `ComptimeHash` 才启用记忆化 |
+| **失败不入缓存** | 诊断错误 / 步数预算耗尽 | 任何求值失败或超预算中断时绝不写入成功缓存，防止后续查询读到残损结果 |
 | **Normal-Form 头** | `pure comptime fn H<T> -> Type` | 尖括号 `<...>` 构造器永远保留头身份，`Identity<T> != T` |
-| **延后类型计算** | `defer SelectType(wide)` | 在定义期保留为依赖 `wide` 的合法残余计算，待 `wide` 具象化后再规约 |
+| **延后类型计算** | `defer SelectType(wide)` | 在定义期冻结为依赖 `wide` 的稳定残余与契约，待 `wide` 具象化后再规约 |
 | **独立实例化** | 调用点代入具体 `comptime` 实参 | 每次调用根据当次编译期实参独立完成类型规约，不同调用实例间完全隔离 |
 
 ---

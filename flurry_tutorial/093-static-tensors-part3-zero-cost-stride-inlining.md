@@ -37,9 +37,9 @@ $$\text{linear\_index} = i_0 \times 128 + i_1 \times 16 + i_2 \times 1$$
 
 | 构造语法 | 编译期行为 | 对运行期生成代码的影响 |
 | :--- | :--- | :--- |
-| **`comptime { ... }`** | 整个代码块在编译期立即执行 | 免于生成运行期控制流；产生的常量可在后续代码中直接使用 |
+| **`comptime { ... }`** | 整个代码块在编译期立即执行 | 不生成运行期控制流；产生的常量可在后续代码中直接使用 |
 | **`inline if cond { A } else { B }`** | `cond` 在编译期求值 | 仅保留被选中的分支进入实例的 runtime 代码 |
-| **`inline when` / `inline if ... is do { ... }`** | 多分支或模式匹配条件在编译期求值 | 编译期确定命中分支，免于生成运行期条件跳转 |
+| **`inline when` / `inline if ... is do { ... }`** | 多分支或模式匹配条件在编译期求值 | 编译期确定命中分支，不生成运行期条件跳转 |
 | **`inline for x in iter { ... }`** | 迭代源 `iter` 的展开结构在编译期确定 | 循环体按迭代项在编译期逐次展开；循环体内的普通运行期语句保留为对应操作序列 |
 
 下面展示 `inline for` 在三维张量 `Tensor<f64, 4, 8, 16>` 上展开线性下标计算的过程：
@@ -72,58 +72,64 @@ $$\text{linear\_index} = i_0 \times 128 + i_1 \times 16 + i_2 \times 1$$
 use std.prelude.*;
 
 -- 1. 在编译期预计算行优先（Row-Major）步长列表
-pure comptime fn row_major_strides(
-    shape: refines { valid_shape(itself) } meta.List<usize>,
-) -> meta.List<usize> {
-    let rank = shape.len();
+pure comptime fn row_major_strides(shape: meta.List<usize>) -> meta.List<usize> {
+    let rank = shape.length();
     var strides: meta.List<usize> = [];
     var running: usize = 1;
 
     -- 从最后一轴向第一轴倒推累乘
-    for rev_idx in 0 .. rank {
+    var rev_idx: Integer = 0;
+    while rev_idx < rank {
         let axis = rank - 1 - rev_idx;
-        strides = [running] ++ strides;
+        strides.prepend(running);
         running = running * shape[axis];
+        rev_idx = rev_idx + 1;
     }
     strides
 }
 
 -- 2. 利用 inline for 将多维坐标寻址在编译期展开为扁平乘加
-pure fn linear_offset_3d(
-    comptime d0: refines { itself > 0 } usize,
-    comptime d1: refines { itself > 0 } usize,
-    comptime d2: refines { itself > 0 } usize,
-    coords: Array<usize, 3>,
-) -> usize
+fn linear_offset_3d(coords: Array<usize, 3>) -> usize
 where
-    requires coords[0] < d0 and coords[1] < d1 and coords[2] < d2
+    d0: usize,
+    d1: usize,
+    d2: usize,
 {
-    const SHAPE: meta.List<usize> = [d0, d1, d2];
-    const STRIDES: meta.List<usize> = row_major_strides(SHAPE);
+    const STRIDES: meta.List<usize> = row_major_strides([d0, d1, d2]);
 
     var offset: usize = 0;
     inline for axis in 0 .. 3 {
         -- axis 与 STRIDES[axis] 均为编译期已知常量，
-        -- coords[axis] 是运行期数组读取。
-        offset = offset + coords[axis] * STRIDES[axis];
+        -- coords[AXIS].* 是运行期数组读取。
+        const AXIS: usize = axis.as(usize);
+        const S: usize = STRIDES[axis];
+        offset = offset + coords[AXIS].* * S;
     }
     offset
 }
 
 test {
-    let idx = linear_offset_3d(4, 8, 16, [2, 3, 5]);
+    let idx = linear_offset_3d<4, 8, 16>([2, 3, 5]);
     -- 2 * 128 + 3 * 16 + 5 * 1 = 256 + 48 + 5 = 309
+    if idx != 309usize { std.process.panic("unexpected linear offset"); }
     println("linear offset: {}", idx);
 }
 ```
 
-> **🔍 语法小贴士：`inline for` 结合 `'tuple_enumerate` 遍历元组**
-> 除了遍历编译期已知端点的区间 `0 .. n` 和编译期列表 `meta.List` 之外，`inline for` 还可以配合第 090 篇介绍的 `'tuple_enumerate` 视图遍历元组：
+> **🔍 语法小贴士：`inline for` 结合 `'tuple_indexed` / `'tuple_enumerate` 遍历元组**
+> 除了遍历编译期已知端点的区间 `0 .. n` 之外，`inline for` 还可以配合第 090 篇介绍的 `'tuple_indexed`（带编译期下标 `(index, element)`）和 `'tuple_enumerate`（直接绑定 `element`）静态展开异构元组：
 > ```flurry
-> fn show_indexed(values: Tuple<...ts>) where ...ts: meta.List<Type> {
->     inline for (index, element) in values'tuple_enumerate {
->         println("{}: {}", index, element);
+> use std.prelude.*;
+>
+> fn show_indexed(values: Tuple<u32, str, bool>) {
+>     inline for (index, element) in values'tuple_indexed {
+>         const IDX: usize = index.as(usize);
+>         println("{}: {}", IDX, element);
 >     }
+> }
+>
+> test {
+>     show_indexed((42u32, "ok", true));
 > }
 > ```
 > 即使元组 `values` 中每个元素类型不同，`inline for` 也会在编译期逐项展开并为每次迭代分别检查元素类型与约束。
@@ -136,57 +142,80 @@ test {
 
 可以通过广播步长实现：
 - 如果某根轴是缺失的前导轴，或者原本的长度为 `1`（广播目标长度为 `128`），在编译期将该轴的**广播步长设为 `0`**；
-- 当 `inline for` 展开寻址公式 `offset = offset + coords[axis] * BCAST_STRIDES[axis]` 时，由于 `BCAST_STRIDES[0] == 0`，无论第 0 轴的索引如何变化，该项偏移始终为 `0`。
+- 当 `inline for` 展开寻址公式 `offset = offset + coords[AXIS].* * BCAST_STRIDES[axis]` 时，由于 `BCAST_STRIDES[0] == 0`，无论第 0 轴的索引如何变化，该项偏移始终为 `0`。
 
 ### 计算广播步长，并遵守 `inline` 的阶段要求
 
 ```flurry
+pure comptime fn row_major_strides(shape: meta.List<usize>) -> meta.List<usize> {
+    let rank = shape.length();
+    var strides: meta.List<usize> = [];
+    var running: usize = 1;
+    var rev_idx: Integer = 0;
+    while rev_idx < rank {
+        let axis = rank - 1 - rev_idx;
+        strides.prepend(running);
+        running = running * shape[axis];
+        rev_idx = rev_idx + 1;
+    }
+    strides
+}
+
 -- 为广播输入张量计算编译期虚拟步长（扩展轴步长置 0）
 pure comptime fn broadcast_strides(
-    source_shape: refines { valid_shape(itself) } meta.List<usize>,
-    target_shape: refines { valid_shape(itself) } meta.List<usize>,
-) -> meta.List<usize>
-where
-    requires broadcastable(source_shape, target_shape),
-    requires target_shape == broadcast_shape(source_shape, target_shape)
-{
+    source_shape: meta.List<usize>,
+    target_shape: meta.List<usize>,
+) -> meta.List<usize> {
     let base_strides = row_major_strides(source_shape);
-    let src_rank = source_shape.len();
-    let dst_rank = target_shape.len();
+    let src_rank = source_shape.length();
+    let dst_rank = target_shape.length();
 
     var out: meta.List<usize> = [];
-    for idx in 0 .. dst_rank {
+    var idx: Integer = 0;
+    while idx < dst_rank {
         let offset = dst_rank - idx;
         let stride = if offset > src_rank {
-            -- 规则 3：缺失的前导轴，虚拟步长为 0。
-            0
+            -- 规则 3：缺失的前导轴，虚拟步长为 0
+            0usize
         } else {
             let src_axis = src_rank - offset;
             if source_shape[src_axis] == 1 and target_shape[idx] > 1 {
-                -- 规则 2：长度为 1 的扩展轴，虚拟步长为 0。
-                0
+                -- 规则 2：长度为 1 的扩展轴，虚拟步长为 0
+                0usize
             } else {
                 base_strides[src_axis]
             }
         }
-        out = out.push_back(stride);
+        out.append(stride);
+        idx = idx + 1;
     }
     out
+}
+
+pure comptime fn verify_broadcast_strides() -> bool {
+    broadcast_strides([1, 64], [128, 64]) == [0, 1]
+        and broadcast_strides([64], [128, 64]) == [0, 1]
+}
+
+test {
+    assumes verify_broadcast_strides();
 }
 ```
 
 需要注意 `inline if` 与 `inline for` 的阶段规则：**它们的分支条件或展开结构必须在编译期（`comptime`）可确定。** 如果用运行期普通变量作为 `inline if` 条件或 `inline for` 边界，编译器会报错：
 
 ```flurry
+use std.prelude.*;
+
 fn broken_inline_control(runtime_flag: bool, runtime_limit: usize) {
     -- 负例 1：用运行期布尔值驱动 inline if
-    -- ❌ 编译期报错：runtime_flag 是运行期参数，无法在编译期确定分支。
+    -- ❌ 编译期直接拒绝：runtime_flag 是运行期参数，无法在编译期确定分支
     inline if runtime_flag {
         println("active");
     }
 
     -- 负例 2：用运行期整数驱动 inline for 展开
-    -- ❌ 编译期报错：inline for 必须在编译期确定展开结构。
+    -- ❌ 编译期直接拒绝：inline for 必须在编译期确定展开结构
     inline for i in 0 .. runtime_limit {
         println("{}", i);
     }
@@ -200,7 +229,7 @@ fn broken_inline_control(runtime_flag: bool, runtime_limit: usize) {
 | 编译期特性 | 在静态张量引擎中的角色 | 作用与收益 |
 | :--- | :--- | :--- |
 | **`row_major_strides`** | 编译期倒推累乘计算连续步长列表 | 步长在编译期求出，运行期无需重复计算 |
-| **`broadcast_strides`** | 将缺失前导轴与长度 `1` 扩展轴的步长设为 `0` | 支持免于复制输入存储的广播寻址 |
+| **`broadcast_strides`** | 将缺失前导轴与长度 `1` 扩展轴的步长设为 `0` | 支持无需复制输入存储的广播寻址 |
 | **`inline for axis in 0..rank`** | 在编译期将坐标点积循环按阶数展开 | 消除运行期维度循环分支，并使常量步长直接参与折叠 |
 | **阶段边界检查** | 要求 `inline if` / `inline for` 头部在编译期可确定 | 区分编译期展开与运行期动态控制流 |
 

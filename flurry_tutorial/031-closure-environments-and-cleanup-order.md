@@ -11,7 +11,7 @@
 
 ---
 
-## 一、 告别“匿名黑盒类型”——初识 `%c fn(...)` 闭包环境限定
+## 一、`v0`：告别“匿名黑盒类型”——初识 `%c fn(...)` 闭包环境限定
 
 假设我们在写一个传感器读数校准工厂，需要在函数里创建两个带偏移量的闭包 `add_offset` 和 `keep_larger`：
 
@@ -37,12 +37,12 @@ test {
 }
 ```
 
-在普通日常编码时，你直接写 `let add_offset = ...`，编译器会自动推导出它的完整类型，你连一个多余的字符都省去书写。
+在普通日常编码时，你直接写 `let add_offset = ...`，编译器会自动推导出它的完整类型，你连一个多余的字符都不用写。
 但是，如果你打开编译器的类型透视镜，或者想写一个返回这个闭包的工厂函数 `make_offset(offset: u32) -> ???`，它的类型到底是什么？
 
 在 Flurry 中，它是透明的**前缀限定类型**：
 
-```flurry
+```text
 %{ offset: u32 = offset } fn(u32) -> u32
 ```
 
@@ -61,18 +61,18 @@ test {
 1. **空环境自动消去（Empty Environment Elimination）**：
    如果一个 Lambda 什么外部变量都没捕获（比如 `|x: u32| x + 1`），它的环境是空的 `%{}`。在 Flurry 中，**空环境限定直接等于主体类型本身**：`%{} fn(u32) -> u32` 就是普普通通的 `fn(u32) -> u32`。
 2. **不按构造位置制造虚假的名义隔离**：
-   在上面的 `compare_operations(offset: u32)` 中，虽然 `add_offset` 和 `keep_larger` 是两个各异的 Lambda 表达式、函数体代码也不同，但因为它们的主体签名都是 `fn(u32) -> u32`、且所需的环境关系完全一致，**它们在类型层面的结构关系是相容的**。（当然，运行时调用时各自执行各自的函数体和实际环境值，泾渭分明而免混淆）。
-3. **局部环境绑定一致改名维持原状而未改类型（$\alpha$-Equivalence）**：
+   在上面的 `compare_operations(offset: u32)` 中，虽然 `add_offset` 和 `keep_larger` 是两个各异的 Lambda 表达式、函数体代码也不同，但因为它们的主体签名都是 `fn(u32) -> u32`、且所需的环境关系完全一致，**它们在类型层面的结构关系是相容的**。（当然，运行时调用时各自执行各自的函数体和实际环境值，泾渭分明、绝不会混淆）。
+3. **局部环境绑定一致改名不改变类型（$\alpha$-Equivalence）**：
    环境关心的是绑定的类型结构与真实外部对象的依赖身份（Identity），局部名字的拼写差异不会阻碍类型等价。
 
 ---
 
-## 二、 为什么无需 `Fn` / `FnMut` / `FnOnce` 三分天下？——调用后的状态追踪
+## 二、`v1`：为什么无需 `Fn` / `FnMut` / `FnOnce` 三分天下？——调用后的状态追踪
 
 在 Rust 中，为了知道一个闭包能否多次调用、是否会修改环境，语言发明了 `Fn`、`FnMut`、`FnOnce` 三个 Trait。
-而在 Flurry 中，**一个闭包能否再次调用，全然无需靠三个固定的接口标签去猜，而是直接看“一次调用之后，它的环境状态还满违背下一次调用的前提”**（详见 `docs/functions/closure-environments.md` §调用后的状态）。
+而在 Flurry 中，**一个闭包能否再次调用，全然无需靠三个固定的接口标签去猜，而是直接看“一次调用之后，它的环境状态还满不满足下一次调用的前提”**（详见 `docs/functions/closure-environments.md` §调用后的状态）。
 
-让我们用一张对比图，看清四种最典型的闭包调用状态转移：
+让我们用一张对比图，看清三种最典型的闭包调用状态转移：
 
 ```text
   闭包环境状态机（每个捕获字段分别追踪：持有有效值 / 已更新版本 / 已移出）：
@@ -85,9 +85,9 @@ test {
      调用前: [ remaining: *u32 (指向有效对象) ] ──(调用)──► 调用后: [ remaining: 仍在，目标内容版本更新 ]
      ──► ✅ 只要目标对象依然存活且满足入口契约，可继续调用。
 
-  [情况 C：把并非 Copy 捕获按值交出 (Move)] (如 || finish(ticket))
+  [情况 C：把非 Copy 捕获按值交出 (Move)] (如 || finish(ticket))
      调用前: [ ticket: 持有 Ticket ] ──(第 1 次调用)──► 调用后: [ ticket: ❌ 已移出 (Moved Out)! ]
-     ──► 🛑 第一次调用合法；若试图进行第 2 次调用，因缺少 ticket 责任而在编译期直接报错。
+     ──► 🛑 第一次调用合法；若试图进行第 2 次调用，因缺少 ticket 责任而在编译期直接拒绝。
 ```
 
 来看看这三种情况在代码里的直观体现：
@@ -118,17 +118,27 @@ test {
     println("{} {} {} (left={})", take_one(), take_one(), take_one(), quota);
     -- 输出: true true false (left=0)
 
-    -- 2. 按值消费并非 Copy 捕获 Ticket：只能调用一次。
+    -- 2. 按值消费非 Copy 捕获 Ticket：只能调用一次。
     let ticket = Ticket { number: 7u32 }
     let submit = || finish(ticket);
     println("submitted: {}", submit()); -- 输出: submitted: 7
 }
 ```
 
-如果有人对已经把 `ticket` 移交出去的 `submit` 闭包再调第二次，编译器根本免遭“表面上看 `submit()` 两次都没传参数”给骗过去，而是根据环境字段 `ticket` 已经处于“已移出”状态静态拦截：
+如果有人对已经把 `ticket` 移交出去的 `submit` 闭包再调第二次，编译器根本不会被“表面上看 `submit()` 两次都没传参数”骗过去，而是根据环境字段 `ticket` 已经处于“已移出”状态静态拦截：
 
 ```flurry
--- ❌ 编译期直接报错：第一次调用 submit() 已经将环境中的并非 Copy 字段 ticket 移出。
+use std.prelude.*;
+
+struct Ticket {
+    number: u32,
+}
+
+fn finish(ticket: Ticket) -> u32 {
+    ticket.number
+}
+
+-- ❌ 编译期直接拒绝：第一次调用 submit() 已经将环境中的非 Copy 字段 ticket 移出。
 fn repeated_consumption() {
     let ticket = Ticket { number: 8u32 }
     let submit = || finish(ticket);
@@ -139,13 +149,13 @@ fn repeated_consumption() {
 
 ---
 
-## 三、 闭包环境的清理规则——首次捕获词法序与局部消费免清理
+## 三、`v2`：闭包环境的清理规则——首次捕获词法序与局部消费免清理
 
 现在，我们来做一个有代表性的思维实验：
 假设我们在作用域里先后声明了两个带 `Drop` 析构函数的追踪器：`first`（编号 1）和 `second`（编号 2）。
 然后我们创建了一个闭包 `action`，在闭包的主体里，**我们先写了对 `second` 的引用，后写了对 `first` 的引用**：
 
-```flurry
+```text
 let action = || {
     println("{}", second.inspect()); -- 先出现 second。
     println("{}", first.inspect());  -- 后出现 first。
@@ -252,21 +262,23 @@ test {
 既然 `%c` 类型把闭包对外部环境的依赖完完整整地写在了脸上，当有人试图把一个捕获了短命局部变量指针 `local.ref` 的闭包返回到块外时，会发生什么？
 
 ```flurry
--- ❌ 编译期直接报错：闭包 action 捕获了指向块内局部变量 local 的指针 source，
+-- ❌ 编译期直接拒绝：闭包 action 捕获了指向块内局部变量 local 的指针 source，
 --    当 do 块结束时 local 已经被销毁，禁止携带该指针依赖的闭包逃逸出块外。
-test {
+fn invalid_escaping_closure() -> u32 {
     let action = do {
         let local: u32 = 7u32;
         let source = local.ref;
         || source.*
     }
-    println("{}", action());
+    action()
 }
 ```
 
 相反，如果闭包在 `do` 块里直接按值捕获 `local`（复制了 `u32` 的值，没有任何指向局部栈槽的指针依赖），它就可以安全地跨出 `do` 块返回：
 
 ```flurry
+use std.prelude.*;
+
 -- ✅ 完全合法。环境自己持有 u32 副本，独立于 do 块的局部栈槽继续存活。
 test {
     let action = do {
@@ -285,7 +297,7 @@ test {
 | :--- | :--- | :--- |
 | **`%c T` 闭包环境限定** | `%{ name: Type = source } fn(...) -> R`；空环境 `%{} T` 自动消去为 `T` | 环境依赖在类型中显式可追踪；无捕获 Lambda 零成本化为普通 `fn` |
 | **调用后状态追踪** | 逐字段追踪 `持有有效值` / `内容版本更新` / `已移出` | 无需割裂的 `Fn`/`FnMut`/`FnOnce` Trait，按真实状态判断能否再次调用 |
-| **语义捕获次序与清理** | 按去重后**首次出现的词法顺序**建立环境字段，退出时**逆序清理仍存活的字段** | 已在调用中移出的字段互异无重 `Drop`；未调用的闭包也会安全释放捕获资源 |
+| **语义捕获次序与清理** | 按去重后**首次出现的词法顺序**建立环境字段，退出时**逆序清理仍存活的字段** | 已在调用中移出的字段绝不会重复 `Drop`；未调用的闭包也会安全释放捕获资源 |
 | **逃逸边界检查** | 检查返回或长寿命存储的闭包环境中所有可达指针的目标有效期 | 编译期 100% 拦截悬垂指针逃逸，同时放行按值拥有的独立环境 |
 
 ---

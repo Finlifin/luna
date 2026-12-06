@@ -9,7 +9,7 @@
 - 当我们需要把任意元素类型 `T` 包装成“双缓冲采样对（Pair）”或“三通道向量（Vec3）”时，希望直接调用一个编译期工厂函数来生成对应的结构体类型。
 
 在 C++ 里，这需要写一堆冗长的 `template<bool Flag> struct SelectStorage; template<> struct SelectStorage<true> { using type = bool; };`（模板特化体操）。
-而在 Flurry 中，你只需要写一个再普难以通过的 **`comptime fn`**。
+而在 Flurry 中，你只需要写一个再普通不过的 **`comptime fn`**。
 
 不过，在敲下函数名之前，我们先来明确一条 Flurry 的标志性命名规范。
 
@@ -109,59 +109,71 @@ comptime {
 
 ---
 
-## 二、 `comptime` 函数内部的真实编程能力——局部状态、指针与多步计算
+## 二、 `comptime` 函数内部的真实编程能力——局部状态、`self` 值引用与无指针边界
 
-如果类型级计算只能写成受限的类型族或模板递归表达式，就禁止直接使用常规的局部变量 `var`、循环与辅助函数。
+如果类型级计算只能写成受限的类型族或模板递归表达式，就无法直接使用常规的局部变量 `var`、循环与辅助方法。
 
-但在 Flurry 的 $U_1$ 编译期宇宙里，一个 `comptime fn` 就是一段完整的完整程序。
-你非但可以在里面写 `let`、`var`、`while` 循环、模式匹配，甚至可以在 `comptime fn` 内部使用**临时的编译期局部指针**（详见 `docs/comptime/index.md`）：
+但在 Flurry 的 $U_1$ 编译期宇宙里，一个 `comptime fn` 就是一段完整的普通程序：你可以自由使用 `let`、`var`、`if`、`while`、模式匹配，还可以在结构体上编写 `comptime` 方法，并通过 **`self` 的值引用语义（Value-Reference Semantics）** 直接原地更新调用者的编译期对象状态（无需按值拷贝、也无需实现 runtime 的 `Copy`/`Clone`）：
 
 ```flurry
-use std.prelude.*;
-
--- 在编译期修改指针指向的 bool 值
-comptime fn set_flag(target: *bool, value: bool) {
-    target.* = value;
+struct PrecisionBuilder {
+    need_64bit: bool,
 }
 
--- 在编译期通过局部指针与状态计算决定最终返回的 Type。
-comptime fn ComputeTensorStorage(use_high_precision: bool) -> Type {
-    var need_64bit = false;
-    if use_high_precision {
-        set_flag(need_64bit.ref, true);
+impl PrecisionBuilder {
+    -- comptime 方法的 self 使用值引用语义：不写 *self，
+    -- 对 self.need_64bit 的写入会直接回写到调用者的 builder 变量。
+    comptime fn enable_high_precision(self) {
+        self.need_64bit = true;
     }
 
-    if need_64bit {
-        f64
-    } else {
-        f32
+    comptime fn build_type(self) -> Type {
+        if self.need_64bit {
+            f64
+        } else {
+            f32
+        }
     }
+}
+
+-- 在编译期通过局部状态与 comptime 方法计算最终返回的 Type。
+comptime fn ComputeTensorStorage(use_high_precision: bool) -> Type {
+    var builder = PrecisionBuilder { need_64bit: false }
+    if use_high_precision {
+        builder.enable_high_precision();
+    }
+    builder.build_type()
 }
 
 typealias HighPrecElem = ComputeTensorStorage(true);
 typealias LowPrecElem  = ComputeTensorStorage(false);
 
-comptime {
-    assumes HighPrecElem == f64;
-    assumes LowPrecElem == f32;
+const HIGH_IS_F64: bool = HighPrecElem == f64;
+const LOW_IS_F32: bool  = LowPrecElem == f32;
+
+test {
+    assumes HIGH_IS_F64;
+    assumes LOW_IS_F32;
 }
 ```
 
-看看 `ComputeTensorStorage`：
-- 我们在里面声明了可变绑定 `var need_64bit = false;`，取了它的编译期局部指针 `need_64bit.ref` 传给另一个 `comptime fn set_flag`；
-- 编译期解释器使用安全的内部存储身份（隐匿宿主机的真实内存地址）完成了指针写入；
-- 函数结束后，干干净净地返回了类型值 `f64` 或 `f32`。
+看看 `ComputeTensorStorage` 与 `PrecisionBuilder`：
+- 我们在里面声明了可变绑定 `var builder = PrecisionBuilder { need_64bit: false }`，并调用了 `comptime` 方法 `builder.enable_high_precision()`；
+- 在编译期解释器内部，`self` 以值引用语义直接绑定到 `builder` 的内部存储，因此 `self.need_64bit = true;` 会直接反映到调用点，随后 `builder.build_type()` 返回 `f64` 或 `f32`；
+- **关键边界：comptime 宇宙没有指针。** 解释器内部可以引用存储，但绝不会把内部表示暴露成编译期指针类型或操作——在 `comptime fn` / `pure comptime trait` 中**严禁使用 `*self`、`.ref` 或 `.*`**（runtime 指针规则仅属于 $U_0$）。
 
-当然，编译期解释器的安全边界同样滴水不漏：如果一个编译期局部变量的生命周期已经结束，或者有人试图把指向编译期临时局部存储的指针直接物化（Splice）塞进最终的运行时常量里，编译器会直接报错拦截。
+如果有人试图在 `comptime fn` 里像 runtime 代码那样取 `.ref` 指针并解引用 `.*`，编译器会直接报错拦截：
 
 ```flurry
 -- ❌ 编译期直接报错。
--- 编译期临时存储的指针只能在 comptime 内部计算期间使用，
--- 禁止逃逸到物化常量或 runtime 程序中。
-const BAD_ESCAPED_PTR: *bool = comptime {
-    let temp = true;
-    temp.ref
+-- comptime 宇宙没有指针，禁止在 comptime 上下文中使用 `.ref` / `.*` 等指针操作；
+-- 若要在 comptime 方法中更新接收者状态，应直接使用 `self` 的值引用语义。
+comptime fn bad_comptime_ptr(x: bool) -> bool {
+    let p = x.ref;
+    p.*
 }
+
+const BAD_RESULT: bool = bad_comptime_ptr(true);
 ```
 
 ---
@@ -214,6 +226,17 @@ test {
 而如果你在调用 `identity` 时传错了第 2 个参数的类型（比如 `flag` 传了 `false` 要求 `Byte`，你却在 `value` 位置传了个 `true`）：
 
 ```flurry
+typealias Byte = u8;
+
+comptime fn Selected(flag: bool) -> Type {
+    if flag { bool } else { Byte }
+}
+
+comptime fn identity(flag: bool, value: defer Selected(flag))
+    -> defer Selected(flag) {
+    value
+}
+
 -- ❌ 编译期直接报错。
 -- 当 flag = false 时，defer Selected(false) 求值为 Byte (u8)，
 -- 第二个实参 `true` (bool) 与期望类型 u8 失配。
@@ -229,6 +252,7 @@ const BAD_CALL = identity(false, true);
 | **返回 `Type` 的命名规范** | `comptime fn SelectStorage(...) -> Type` | 返回 `Type` 的函数使用 **`PascalCase`**，普通值函数使用 `snake_case` |
 | **圆括号类型函数调用** | `typealias T = Selected(true);` | 普通 `comptime fn` 调用具有**执行语义**，直接运行函数体并将调用处展开为结果类型 |
 | **`pure` 缓存复用** | `pure comptime fn PairOf(T: Type) -> Type` | `pure` 承诺相同输入决定相同结果；相同实参调用复用同一个生成的名义类型实例 |
+| **comptime `self` 值引用与无指针边界** | `comptime fn enable(self) { ... }` | comptime 方法的 `self` 采用值引用语义原地更新；comptime 宇宙没有指针（禁止 `.ref`/`.*`/`*self`） |
 | **开放依赖签名** | `value: defer Selected(flag)` | 允许后序参数和返回值的类型直接通过 `comptime fn` 依赖前序参数的值 |
 
 ---
@@ -245,11 +269,11 @@ typealias Number = Identity(u32);
 因为圆括号调用会直接执行函数体，所以 `Identity(u32)` 当场就化简展开成了 `u32`——在编译器眼里，`Number` 和 `u32` 完全是同一个东西。
 
 但是，请翻开 `docs/comptime/purity-and-normal-form.md` 的核心规则：
-> **“Normal form 的头维持未展开态；`Identity<T>` 不因函数体返回 `T` 就与 `T` 相等。”**
+> **“Normal form 的头不展开；`Identity<T>` 不因函数体返回 `T` 就与 `T` 相等。”**
 
 等等。
-- 为什么把圆括号 `(T: Type)` 换成**尖括号 `<T: Type>`**，写成 **`pure comptime fn Identity<T: Type> -> Type { T }`** 之后，`Identity<u32>` 却就**有别于** `u32` 了？
+- 为什么把圆括号 `(T: Type)` 换成**尖括号 `<T: Type>`**，写成 **`pure comptime fn Identity<T: Type> -> Type { T }`** 之后，`Identity<u32>` 就**不等于** `u32` 了？
 - 既然函数体里明明写着 `{ T }`，为什么编译器禁止展开它？
-- 在设计我们的静态张量类型 `Tensor<T, ...>`、元组 `Tuple<...>` 或者泛型容器时，这个“打死都维持未展开态函数体”的 **Normal-Form 头（范式头）** 究竟扮演着什么不可替代的灵魂角色？
+- 在设计我们的静态张量类型 `Tensor<T, ...>`、元组 `Tuple<...>` 或者泛型容器时，这个“坚决不展开函数体”的 **Normal-Form 头（范式头）** 究竟扮演着什么不可替代的灵魂角色？
 
 在下一篇 **《Flurry 演进手记 (068)：为什么 `Identity<T>` 有别于 `T`——`pure comptime fn Name<...>` 与 Normal-Form 头》** 中，我们将直击 Flurry 类型系统的核心脊梁。

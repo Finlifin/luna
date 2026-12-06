@@ -49,16 +49,21 @@
 ### 用 `'(expr)` 引用代码，用 `quote` 参数捕获绑定
 
 Flurry 提供了清晰直观的 Quote 语法：
-1. **表达式引用 `'(expr)` / `'{ ... }`**：把圆括号或花括号里的代码打包成一个 $U_1$ 编译期的代码片段对象（免于在当前位置执行它。）；
+1. **表达式引用 `'(expr)` / `'{ ... }`**：把圆括号或花括号里的代码打包成一个 $U_1$ 编译期的代码片段对象（不会在当前位置执行它）；
 2. **模式引用 `'<pat>`**：把一个匹配模式打包成编译期模式对象；
 3. **`quote` 参数修饰符**：在函数参数或 `where` 子句前加上 `quote`，表示该参数在编译期捕获调用点传入的符号或绑定描述。
 
 ```flurry
--- 1. 捕获表达式与模式作为编译期对象
-comptime fn build_checked_expr() {
-    -- '(x + 1) 不会去计算 x + 1，而是把它打包成 U1 的代码片段。
-    let code_piece = '(x + 1);
-    let pat_piece = '<v?>;
+-- 1. 捕获表达式作为编译期代码片段，并在稍后通过 ~<code_piece> 拼接回运行时
+fn eval_quoted(x: i32) -> i32 {
+    -- '(x + 1i32) 不会在编译期求值 x，而是把它打包成 U1 的代码片段；
+    -- 模式引用同样遵循 '<pat> 语法（如 '<v?>）。
+    const code_piece = '(x + 1i32);
+    ~<code_piece>
+}
+
+test {
+    assumes eval_quoted(41i32) == 42i32;
 }
 ```
 
@@ -77,8 +82,8 @@ fn trace_binding(quote target: lift Any, current_val: i32) -> i32 {
 
 > **💡 核心心智模型：带 `quote` 参数的函数并非 `comptime fn`。**
 > 这是一个尤为重要、无法混淆的语义边界：
-> - 带有 `quote` 参数的普通函数（有时被通俗称为 quote 函数）**依然是运行时函数，非属 `comptime fn`。**
-> - 当你调用 `trace_binding(my_var, compute_expensive())` 时，它的普通运行时实参 `compute_expensive()` **仍然严格按照普通函数调用规则求值一次（Evaluate Once）**，然后再进入函数体。它免如 C 语言 `#define` 文本宏那样把 `compute_expensive()` 复制粘贴五遍导致重复求值副作用。
+> - 带有 `quote` 参数的普通函数（有时被通俗称为 quote 函数）**依然是运行时函数，不属于 `comptime fn`。**
+> - 当你调用 `trace_binding(my_var, compute_expensive())` 时，它的普通运行时实参 `compute_expensive()` **仍然严格按照普通函数调用规则求值一次（Evaluate Once）**，然后再进入函数体。它不会像 C 语言 `#define` 文本宏那样把 `compute_expensive()` 复制粘贴五遍导致重复求值副作用。
 
 ---
 
@@ -97,6 +102,10 @@ fn eval_spliced(x: i32) -> i32 {
     const piece = '(x * 2i32 + 1i32);
     -- ~<piece> 在编译期展开为 (x * 2i32 + 1i32)
     ~<piece>
+}
+
+test {
+    assumes eval_spliced(20i32) == 41i32;
 }
 ```
 
@@ -123,7 +132,24 @@ trait Splice {
 
 `fn splice(comptime data: Self) -> RuntimeTarget` 免去额外的语法特例，它本身就是一个接收 `comptime` 参数、返回运行时 `RuntimeTarget` 值的函数。
 
-当一个类型把自己的编译期表示和运行时表示设为同一个类型（即 `RuntimeTarget = Self`）时，我们可以直接实现或自动派生 `Splice`：
+当一个简单的值结构体仅包含可物化字段（无共享引用、无环、无未初始化字段、无 `Drop`）时，Flurry 会为它自动派生 `Splice`，你可以直接把编译期常量落地为运行时值：
+
+```flurry
+struct QuantParam {
+    scale_num: i32,
+    zero_point: i32,
+}
+
+const DEFAULT_QUANT: QuantParam = QuantParam { scale_num: 128, zero_point: -4 }
+
+test {
+    -- 编译期常量 DEFAULT_QUANT 通过自动派生的 Splice 落地为运行时值
+    let q: QuantParam = DEFAULT_QUANT;
+    assumes q.scale_num == 128 and q.zero_point == -4;
+}
+```
+
+当需要定制跨阶段转换逻辑（甚至令 `RuntimeTarget` 不同于 `Self`）时，则可以显式实现 `Splice`（注意 `splice` 是静态关联函数，按 `i32.splice(data.scale_num)` 调用，而非实例接收者方法）：
 
 ```flurry
 struct QuantParam {
@@ -137,8 +163,8 @@ impl Splice for QuantParam {
     fn splice(comptime data: Self) -> Self {
         -- 将各个字段从编译期递归 splice 到运行时，组装成运行时结构体
         Self {
-            scale_num: data.scale_num.splice(),
-            zero_point: data.zero_point.splice(),
+            scale_num: i32.splice(data.scale_num),
+            zero_point: i32.splice(data.zero_point),
         }
     }
 }
@@ -146,9 +172,9 @@ impl Splice for QuantParam {
 
 ### 为什么并非所有编译期值都能随便 `Splice` 到运行时？（有限可物化边界）
 
-试想一下：如果你在编译期构造了一个包含**循环引用指针**的图，或者一个持有**编译期文件句柄/锁（需要 `Drop` 析构）**的对象，甚至是一个还没初始化完毕的半成品结构体，它能直接复制粘贴成目标二进制文件里的运行时静态数据吗？
+试想一下：如果你在编译期构造了一个包含**循环引用结构**的图，或者一个持有**编译期资源句柄（需要 `Drop` 析构）**的对象，甚至是一个还没初始化完毕的半成品结构体，或者包含只存在于编译期的 `Type` 字段，它能直接复制粘贴成目标二进制文件里的运行时静态数据吗？
 
-显然无法。编译期内存和运行时目标机器内存是两个各异的世界。因此，Flurry 对 `Splice` 的自动派生设定了严谨的**有限可物化（Finite Materialization）安全规则**。以下四类情况在编译期会**直接报错自动 `Splice`**：
+显然无法。编译期内存和运行时目标机器内存是两个各异的世界。因此，Flurry 对 `Splice` 的自动派生设定了严谨的**有限可物化（Finite Materialization）安全规则**。以下四类情况在编译期会**直接拒绝自动 `Splice`**：
 
 ```
 +-------------------------------------------------------------------------+
@@ -156,30 +182,31 @@ impl Splice for QuantParam {
 |                                                                         |
 |  U1 编译期对象 ──► [ 检查边界 ] ──► U0 运行时数据                         |
 |                                                                         |
-|  ❌ 拦截 1：共享引用 / 借用指针（编译期堆地址在运行时毫无意义  ）       |
+|  ❌ 拦截 1：共享引用 / 不可物化编译期组件（如 Type）                     |
 |  ❌ 拦截 2：引用环 / 循环结构（无法展开为有限大小的静态树  ）           |
 |  ❌ 拦截 3：包含未初始化字段（违反运行时内存初始化安全契约  ）          |
 |  ❌ 拦截 4：包含实现了 Drop 的资源字段（生命周期与清理责任不可跨阶段泄漏）|
 +-------------------------------------------------------------------------+
 ```
 
-来看一个编译器静态拦截非法跨宇宙 `Splice` 的负例：
+来看一个编译器静态拦截非法跨宇宙 `Splice` 的负例（对应关卡 4：`Drop` 资源不可自动跨阶段物化）：
 
 ```flurry
--- 假设 TempFile 实现了 Drop，代表编译期打开的临时资源句柄
-struct BadComptimeCarrier {
-    -- 包含编译期借用引用或 Drop 资源
-    borrowed_ref: &i32,
+-- TempHandle 实现了 Drop，代表带有析构清理责任的资源句柄
+struct TempHandle {
+    fd: i32,
 }
 
-fn try_bad_splice() {
-    -- ❌ 编译期直接报错。
-    -- BadComptimeCarrier 包含引用 &i32，编译期内存地址无法跨宇宙直接 Splice
-    -- 为运行时指针。无法自动派生或执行 Splice。
-    let runtime_val = comptime {
-        let local = 10i32;
-        BadComptimeCarrier { borrowed_ref: local.ref }
-    }
+impl Drop for TempHandle {
+    fn drop(*self) {}
+}
+
+const BAD_HANDLE: TempHandle = TempHandle { fd: 3 }
+
+fn try_bad_splice() -> TempHandle {
+    -- ❌ 编译期直接报错（[E6015]）。
+    -- TempHandle 实现了 Drop，清理责任不可在未显式协议化的情况下自动跨阶段 Splice。
+    BAD_HANDLE
 }
 ```
 
@@ -204,7 +231,7 @@ fn try_bad_splice() {
 这就要引出你在写 Flurry 代码时可能早就好奇过的一个现象了：
 当你在代码里写下一串很大的整数字面量计算：
 `const TOTAL_BYTES = 1000000 * 1000000 * 1000000;`
-你既没有加 `i64` 后缀，也没有加 `u128` 后缀，为什么它在编译期相乘时**永免发生 32 位整数溢出**？
+你既没有加 `i64` 后缀，也没有加 `u128` 后缀，为什么它在编译期相乘时**绝不会发生 32 位整数溢出**？
 在 Flurry 的 $U_1$ 编译期宇宙里，一个省略后缀的整数字面量 `42`，它的真实类型到底叫什么？当它通过 `Splice` 落入 $U_0$ 运行时宇宙时，又是怎么化身为 `i32`、`u8` 或 `usize` 的？
 
 下一篇 **`074-comptime-integer-float-and-runtime-proxies.md`**，我们将揭开编译期无限精度数值类型 **`Integer` / `Float`** 与运行时 **Proxy（代理类型）** 的神秘面纱。

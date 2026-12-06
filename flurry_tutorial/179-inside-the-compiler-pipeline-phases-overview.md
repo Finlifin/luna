@@ -22,16 +22,19 @@ pure comptime fn SelectType(wide: bool) -> Type {
     inline if wide { u64 } else { u32 }
 }
 
-fn keep_selected(comptime wide: bool, value: defer SelectType(wide)) -> SelectType(wide) {
+fn keep_selected(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+) -> defer SelectType(wide) {
     value
 }
 ```
 
-观察 `keep_selected` 的签名：参数 `value` 的类型是 `defer SelectType(wide)`，返回类型也是 `SelectType(wide)`。
-1. 在检查 `keep_selected` 的**函数定义**时，`wide` 只是一个抽象的编译期布尔形参，此时还无从得知它是 `true` 还是 `false`。但类型检查器已经可以验证：`SelectType(wide)` 返回的是合法的 `Type`，且函数体返回的 `value` 与声明的返回类型 `SelectType(wide)` 一致。
+观察 `keep_selected` 的签名：参数 `value` 的类型是 `defer SelectType(wide)`，返回类型也是 `defer SelectType(wide)`。
+1. 在检查 `keep_selected` 的**函数定义**时，`wide` 只是一个抽象的编译期布尔形参，此时还无从得知它是 `true` 还是 `false`。但类型检查器已经可以验证：`SelectType(wide)` 返回的是合法的 `Type`，且函数体返回的 `value` 与声明的返回类型 `defer SelectType(wide)` 一致。定义检查完成后只**冻结（Freeze）**稳定的绑定、契约与合法残余计算，绝不让本次推断的活动元变量、等待者（waiters）或试探事务逃逸出冻结边界。
 2. 而在某个具体的**调用点** `keep_selected(true, 42)` 上，为了检查字面量 `42` 是否匹配 `value` 的类型，编译期求值会先根据第一个实参 `true` 计算出 `SelectType(true) == u64`，再以 `u64` 作为期望类型检查第二个实参 `42`。
 
-因此，在 Flurry 中，**类型推导与编译期求值是按需交织推进的**。
+因此，在 Flurry 中，**Elaboration 与 Comptime interpretation / invocation 是按需交织推进的**；而在进入 **IIR（高级具体实例表示）** 时，类型的编译期部分必须全部完成，但 IIR 仍保留结构化控制流、闭包、效应与合法运行时依赖，并不预设为 SSA。
 
 ---
 
@@ -77,16 +80,29 @@ fn keep_selected(comptime wide: bool, value: defer SelectType(wide)) -> SelectTy
 让我们逐步跟踪下面这段代码在定义与调用时的检查过程：
 
 ```flurry
+use std.prelude.*;
+
 pure comptime fn SelectType(wide: bool) -> Type {
     if wide { u64 } else { u32 }
 }
 
-fn keep_selected(comptime wide: bool, value: defer SelectType(wide)) -> SelectType(wide) {
+fn keep_selected(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+) -> defer SelectType(wide) {
     value
 }
 
 pub fn demo() -> u64 {
     keep_selected(true, 42)
+}
+
+test {
+    let wide_val = keep_selected(true, 42u64);
+    let narrow_val = keep_selected(false, 7u32);
+    println("{} {}", wide_val, narrow_val);
+    assumes wide_val == 42;
+    assumes narrow_val == 7;
 }
 ```
 
@@ -128,9 +144,16 @@ fn is_even(n: u32) -> bool {
 fn is_odd(n: u32) -> bool {
     if n == 0 { false } else { is_even(n - 1) }
 }
+
+test {
+    let e = is_even(6);
+    let o = is_odd(5);
+    assumes e;
+    assumes o;
+}
 ```
 
-在检查 `is_even` 的函数体时，它调用了 `is_odd(n - 1)`。此时无需执行 `is_odd` 的函数体，因为 `is_odd` 已经显式声明了参数类型 `u32` 和返回类型 `bool`。类型检查只需核对签名契约即可通过，免因互递归而陷入编译期死循环。
+在检查 `is_even` 的函数体时，它调用了 `is_odd(n - 1)`。此时无需执行 `is_odd` 的函数体，因为 `is_odd` 已经显式声明了参数类型 `u32` 和返回类型 `bool`。类型检查只需核对签名契约即可通过，不会因为互递归而陷入编译期死循环。
 
 ### 2. 负例：禁止将运行期变量传给编译期类型构造函数
 

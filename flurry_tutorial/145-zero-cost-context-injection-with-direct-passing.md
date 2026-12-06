@@ -10,6 +10,8 @@
 如果我们在 传统中直接把它写成一个普通的 `effect`：
 
 ```flurry
+use std.prelude.*;
+
 -- 使用普通 effect 传递配置
 effect limit() -> u32;
 
@@ -29,6 +31,7 @@ test {
             8u32
         },
     }
+    assumes total == 16u32;
     println("{}", total);
 }
 ```
@@ -37,7 +40,7 @@ test {
 对于像“获取传感器采样硬件随机数”这样的操作，每次请求都重新执行一次 Handler 分支是对的；
 但对于像“**提供本次任务的配置常量、阈值或环境句柄**”这样的场景，我们真正想要的语义是：
 1. **安装时求值一次（Evaluate Once on Install）**：在进入 `expr# { ... }` 的那一刻，先把配置值算好存起来；
-2. **调用链直接取值（Direct Value Passing）**：主体内部无论调用多少次 `limit()#`，都只是像读取隐式传入的寄存器/栈参数一样直接拿到那个算好的值，**互异无重执行 Handler 分支，更无需任何切栈开销**。
+2. **调用链直接取值（Direct Value Passing）**：主体内部无论调用多少次 `limit()#`，都只是像读取隐式传入的寄存器/栈参数一样直接拿到那个算好的值，**不再重复执行 Handler 分支，更无需任何切栈开销**。
 
 ---
 
@@ -52,6 +55,8 @@ direct_passing_effect -> ^attrs.effects.direct_passing effect id() -> expr
 让我们把刚才的 `limit` 加上 `direct_passing` 属性，看看它的执行轨迹发生了什么本质变化：
 
 ```flurry
+use std.prelude.*;
+
 -- 使用 ^attrs.effects.direct_passing 声明安装时求值、直接传值的效应。
 ^attrs.effects.direct_passing
 effect limit() -> u32;
@@ -70,6 +75,7 @@ test {
             8u32
         },
     }
+    assumes total == 16u32;
     println("{}", total);
 }
 ```
@@ -109,7 +115,7 @@ test {
 effect lookup(key: u32) -> u32;
 ```
 
-3. **遵守 `Copy` 与线性资源契约**：`direct_passing` 不会替并非 `Copy` 的线性资源变出隐式的克隆能力。如果提供的值是 `u32` 等 `Copy` 类型，或者是指向有效对象的指针（保留可达性依赖 `&r`），主体可以读取任意多次；但如果提供的是只能消费一次的 `Once` 资源，编译器依然会严格执行移动与单次消费检查。
+3. **遵守 `Copy` 与线性资源契约**：`direct_passing` 不会替非 `Copy` 的线性资源变出隐式的克隆能力。如果提供的值是 `u32` 等 `Copy` 类型，或者是指向有效对象的指针（保留可达性依赖 `&r`），主体可以读取任意多次；但如果提供的是只能消费一次的 `Once` 资源，编译器依然会严格执行移动与单次消费检查。
 
 ---
 
@@ -124,6 +130,8 @@ effect lookup(key: u32) -> u32;
 ### 1. 细粒度按需依赖：`#Settings.width` 只传 `width`，无需构造整组
 
 ```flurry
+use std.prelude.*;
+
 effect enum Settings {
     ^attrs.effects.direct_passing
     width() -> u32,
@@ -155,6 +163,7 @@ test {
         Settings.width() => 6u32,
         Settings.height() => 4u32,
     }
+    assumes doubled == 12u32 and size == 24u32;
     println("{} {}", doubled, size); -- 输出：12 24
 }
 ```
@@ -164,6 +173,8 @@ test {
 当我们在外层安装了 `limit() => 10u32`，而在内层某个子表达式上临时安装了 `limit() => 3u32` 时，每个安装实例（Occurrence）都拥有自己独立的值槽：内层覆盖只在内层范围内生效，**不会篡改外层的值槽**；离开内层后，后续代码立刻无缝恢复使用外层的 `10u32`。
 
 ```flurry
+use std.prelude.*;
+
 ^attrs.effects.direct_passing
 effect limit() -> u32;
 
@@ -189,6 +200,7 @@ test {
     let result = with_override()# {
         limit() => 10u32,
     }
+    assumes result == 26u32;
     println("{}", result); -- 10 + 6 + 10，输出：26
 }
 ```

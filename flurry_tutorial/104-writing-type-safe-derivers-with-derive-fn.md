@@ -7,13 +7,13 @@
 ## 一、传统过程宏的问题：传统方案的“无类型 Token 拼接问题”
 
 如果你在 Rust 中写过自定义的 `#[derive(MySerialize)]`，你一定经历过以下四重折磨：
-1. **工程割裂**：你禁止于当前代码文件里直接写派生器，必须专门新建一个独立的 `proc-macro` Cargo 包；
+1. **工程割裂**：你无法在当前代码文件里直接写派生器，必须专门新建一个独立的 `proc-macro` Cargo 包；
 2. **丧失类型与语义视角**：你的派生宏拿到的只是一串语法记号流（`TokenStream`）。你根本无从得知某个字段的类型究竟实现了什么接口、它的内存对齐是多少，只能像做字符串拼接一样盲目生成代码；
 3. **参数传递靠发明“属性黑话”**：如果你想给派生器传一个配置参数，你得自己解析 `#[my_trait(prefix = "foo", rename_all = "camelCase")]` 这种非标准属性语法；
 4. **报错犹如天书**：一旦派生生成的代码违背某个接口契约，编译器报错往往直接糊在 `#[derive(...)]` 那一行宏调用上，调试时连生成了什么代码都看不见。
 
 在 Flurry 中，设计者问了一个关键问题：
-> **既然 Flurry 已经拥有了强大的双层类型理论（2LTT）和编译期类型反射，为什么“生成一个 Trait 实现”禁止直接写成语言里的一等公民函数？**
+> **既然 Flurry 已经拥有了强大的双层类型理论（2LTT）和编译期类型反射，为什么“生成一个 Trait 实现”不能直接写成语言里的一等公民函数？**
 
 ---
 
@@ -30,9 +30,11 @@ derive_def  -> comptime? derive expr for expr clauses?
 
 在 `derive fn` 的花括号内部，你写的不是字符串拼接，亦非晦涩的语法树节点构造，而是**直接就像写普通 `impl` 一样，写出目标 Trait 所需的关联项（`assoc`）和方法（`fn`）**。在其中，目标主体类型自动绑定为 **`Self`**。
 
-让我们先写一个最直观的 示例：为参数化格式标签接口 `FormatLabel<format>` 编写一个名为 `json_label` 的派生器，并用 `.use(json_label)` 应用到结构体 `Record` 上：
+让我们先写一个最直观的示例：为参数化格式标签接口 `FormatLabel<format>` 编写一个名为 `json_label` 的派生器，并用 `.use(json_label)` 应用到结构体 `Record` 上：
 
 ```flurry
+use std.prelude.*;
+
 -- 1. 声明一个以 Symbol 为参数的格式标签接口
 trait FormatLabel
 where format: Symbol
@@ -65,11 +67,11 @@ test {
 ### ⚠️ 核心阶段辨析：生成器在编译期运行 $\neq$ 生成的方法在编译期运行
 
 初学者第一次看到 `derive fn` 时，很容易产生一个疑问：
-“既然 `derive fn` 是在编译期执行的生成器，那它里面写的 `fn label(*self) -> str` 是否会变成 `comptime fn`？”
+“既然 `derive fn` 是在编译期执行的生成器，那它里面写的运行期方法 `fn label` 是否会变成编译期函数？”
 
 **并非如此。** 请牢记这条核心原则：
 > **Deriver 的生成逻辑运行在编译期（Comptime），但普通 `derive` 生成出来的依然是 Trait 的默认运行期相（Runtime Phase）实现。**
-> 只有当你显式写 **`comptime derive ...`** 时，才会针对接口中带有 **`^comptime_phase`** 属性的成员生成 Comptime 相的实现（等同于生成 `comptime impl`）。
+> 只有当你显式写 **`comptime derive ...`** 时，才会针对接口中带有 **`^attrs.comptime_phase`** 属性的成员（或 `pure comptime trait`）生成 Comptime 相的实现（等同于生成 `comptime impl`）。
 
 ---
 
@@ -78,9 +80,17 @@ test {
 如果我们的遥测系统需要为不同的结构体派生自定义的标签前缀或配置文本，在 Flurry 里还需要像 Rust 那样去解析字符串属性宏吗？
 
 **全然无须。** 因为 `derive fn` 本身就是一个函数，它可以**直接声明形参**。
-`derive fn` 的形参遵循与 `comptime fn` 完全相同的规则：这些参数作为**编译期输入**服务于实现代码的生成过程，而**免除**变成生成的每个运行期方法的额外运行期参数。
+`derive fn` 的形参遵循与 `comptime fn` 完全相同的规则：这些参数作为**编译期输入**服务于实现代码的生成过程，而**不会**变成生成的每个运行期方法的额外运行期参数。
 
 ```flurry
+use std.prelude.*;
+
+trait FormatLabel
+where format: Symbol
+{
+    fn label(*self) -> str;
+}
+
 -- 带形参的派生器：text 是生成器的编译时输入。
 derive fn label_from_text(text: str) for FormatLabel<.text> {
     -- 生成的 label 方法签名依然是 fn(*self) -> str，
@@ -135,16 +145,18 @@ test {
 让我们看一段结合 `where` 子句约束的 `derive fn` 示例：
 
 ```flurry
+use std.prelude.*;
+
 trait WireTag {
     assoc tag_code: u32;
     fn wire_tag(*self) -> u32;
 }
 
--- 派生器可以自带 where 子句，要求目标主体 Self 或输入参数满足特定契约。
-derive fn fixed_wire_tag(code: u32) for WireTag
-where requires code > 0u32
+-- 派生器可以自带 where 子句，要求输入参数或目标主体 Self 满足特定契约。
+derive fn fixed_wire_tag(code: Integer) for WireTag
+where requires code > 0
 {
-    assoc tag_code: u32 = code;
+    assoc tag_code: u32 = code.as(u32);
 
     fn wire_tag(*self) -> u32 {
         Self.as(WireTag).tag_code
@@ -156,11 +168,42 @@ struct GyroPacket {
     y: i32,
 }
 
--- ✅ 传入的 42u32 满足 requires code > 0u32，成功生成关联常量与方法。
-derive WireTag.use(fixed_wire_tag(42u32)) for GyroPacket;
+-- ✅ 传入的 42 满足 requires code > 0，成功生成关联常量与方法。
+derive WireTag.use(fixed_wire_tag(42)) for GyroPacket;
 
--- ❌ 若写 derive WireTag.use(fixed_wire_tag(0u32)) for GyroPacket;
--- 编译期直接报错：违反派生器自身的 requires code > 0u32 前置契约。
+test {
+    let pkt = GyroPacket { x: 1i32, y: 2i32 }
+    if pkt.wire_tag() != 42u32 {
+        std.process.panic("unexpected wire_tag");
+    }
+    println("{}", pkt.wire_tag()); -- 输出：42
+}
+```
+
+而一旦调用处传入违背前置契约的参数（例如 `0`），编译器就会直接在 `derive` 声明处拒绝：
+
+```flurry
+trait WireTag {
+    assoc tag_code: u32;
+    fn wire_tag(*self) -> u32;
+}
+
+derive fn fixed_wire_tag(code: Integer) for WireTag
+where requires code > 0
+{
+    assoc tag_code: u32 = code.as(u32);
+
+    fn wire_tag(*self) -> u32 {
+        Self.as(WireTag).tag_code
+    }
+}
+
+struct GyroPacket {
+    x: i32,
+}
+
+-- ❌ 编译期直接报错：违反派生器自身的 requires code > 0 前置契约。
+derive WireTag.use(fixed_wire_tag(0)) for GyroPacket;
 ```
 
 ---

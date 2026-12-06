@@ -118,10 +118,14 @@ pure comptime fn invert(value: bool) -> bool {
 fn configured() -> bool {
     -- 在 runtime 函数内部声明局部 const Type。
     const Flag = bool;
-    -- 编译期计算元组并未可反驳解构，不留下任何 runtime 初始化开销。
+    -- 编译期计算元组并不可反驳解构，不留下任何 runtime 初始化开销。
     const (enabled, disabled): Tuple<Flag, Flag> = (invert(false), invert(true));
     const code = '(enabled and not disabled);
     ~<code>
+}
+
+test {
+    assumes configured();
 }
 ```
 
@@ -137,7 +141,7 @@ fn configured() -> bool {
    $U_1$ 的编译期计算可以描述 $U_0$ 的运行时程序（或保留对某个运行时对象身份的依赖），但**禁止于编译期读取一个运行时变量未来的实际数值**。
 2. **`Type` 是纯编译期宇宙（$U_1$）的居民，没有运行时表示（No Runtime Proxy）**：
    在动态语言（如 Python）或带反射运行时的语言（如 Java/C#）里，类型往往对应着堆内存里的一个 `Class` 或 `TypeInfo` 对象。
-   但在系统级语言 Flurry 中，**`Type` 值只存在于编译期宇宙 $U_1$**。生成的运行时机器码里只会有已经被类型约束好的 `u32`、`Pair` 等具体数据，免于在运行时内存里塞一个神秘的“类型描述符指针”。
+   但在系统级语言 Flurry 中，**`Type` 值只存在于编译期宇宙 $U_1$**。生成的运行时机器码里只会有已经被类型约束好的 `u32`、`Pair` 等具体数据，不会在运行时内存里塞一个神秘的“类型描述符指针”。
 
 因此，如果有人糊涂地把 `Type` 当成普通运行时结构体 `struct` 的字段类型，并试图在运行时函数里构造它，会发生什么？
 
@@ -162,13 +166,13 @@ fn make_type_box() -> RuntimeTypeBox {
      typealias CounterPair = PairOf(Word); (在 U₁ 中算出含两个 u32 字段的结构体类型)
      let c = CounterPair { first: 3, second: 9 } (在 U₀ 中只存储 3 和 9 两个 u32。)
 
-  ❌ 并非法的宇宙越界（试图把 U₁ 的 Type 塞进 U₀ 的内存盒子）：
+  ❌ 非法的宇宙越界（试图把 U₁ 的 Type 塞进 U₀ 的内存盒子）：
      let box = RuntimeTypeBox { stored_type: u32 }
      ──► 编译器编译期报错。U₀ 的运行时内存里装不下 U₁ 的 `Type` 本身。
 ```
 
 同时，也要区分两个经常被初学者混为一谈的概念（详见 `docs/comptime/index.md`）：
-- **一个表达式暂时无从算出具体值 $\neq$ 它是 runtime 表达式**：在泛型函数定义里，`sizeof(T)` 暂时无从算出具体数字，只是因为编译期输入 `T` 还没传进来，它依然是 100% 的 `comptime` 表达式。
+- **一个表达式暂时无从算出具体值 $\neq$ 它是 runtime 表达式**：在泛型函数定义里，`Type.size_of(T)` 暂时无从算出具体数字，只是因为编译期输入 `T` 还没传进来，它依然是 100% 的 `comptime` 表达式。
 - **给普通函数传常量实参 $\neq$ 它自动变成了 `comptime fn`**：如果 `fn add_runtime(a: u32, b: u32) -> u32` 是一个普通的运行时函数，哪怕你写 `add_runtime(1, 2)`，它依然是运行时函数，禁止于需要编译期常量的地方直接调用它。
 
 ---
@@ -194,6 +198,6 @@ fn make_type_box() -> RuntimeTypeBox {
 但是，当你准备动笔写一个返回 `Type` 的函数时，请先停一下：
 1. 还记得 `docs/grammar/index.md` 里的命名核心规则吗？普通函数用 `snake_case`，但**返回 `Type` 的函数必须用什么命名风格**？
 2. 当一个 `comptime fn SelectStorage(bits: usize) -> Type` 在参数类型或返回类型位置被调用时（比如 `value: defer SelectStorage(bits)`），编译器是如何一步步把函数调用展开成真正的底层类型的？
-3. 为什么在 `comptime fn` 内部，我们甚至可以声明局部指针 `let p = cell.ref;` 并修改它指向的值？
+3. 在 `comptime fn` 内部，我们如何用 `var` 局部状态和 `comptime` 方法的 `self` 值引用语义原地更新状态——同时为什么 **comptime 宇宙里根本没有指针**（禁止 `.ref` / `.*` / `*self`）？
 
 在下一篇 **《Flurry 演进手记 (067)：普通函数怎么变成类型构造器——`comptime fn` 与返回 `Type` 的函数》** 中，我们将亲手编写类型工厂函数，体验“用写普通代码的姿势写类型级计算”的高度快感。

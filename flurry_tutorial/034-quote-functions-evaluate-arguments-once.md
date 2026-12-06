@@ -13,11 +13,11 @@
 
 今天，我们将认识 Flurry 中专门解决这一矛盾的重型武器——**`quote fn`**，并牢记 Flurry 语言设计的一条核心规则（见 `docs/functions/inline-and-quote.md`）：
 
-> **`quote fn` 并非属 `comptime fn`，普通实参仍求值一次。**
+> **`quote fn` 不属于 `comptime fn`，普通实参仍求值一次。**
 
 ---
 
-## 一、 C 式文本宏的问题与 `inline fn` 的边界
+## 一、`v0`：C 式文本宏的问题与 `inline fn` 的边界
 
 假设我们有一个从传感器硬件 FIFO 队列中弹出一个 32 位读数的函数 `produce()`。每次调用 `produce()`，硬件队列指针就会往前走一格，并打印一行日志 `"produce"`：
 
@@ -31,7 +31,7 @@ fn produce() -> u32 {
 ```
 
 如果我们在 C 语言里写 `#define TWICE(x) ((x) + (x))`，然后调用 `TWICE(produce())`，预处理器会无脑地做文本复制粘贴，把它变成 `(produce() + produce())`——硬件 FIFO 被错误地抽走了两个数据，日志打印了两次 `"produce"`。
-更糟糕的是，如果你写 `#define CONSTANT(x) (5)` 然后调用 `CONSTANT(produce())`，因为宏体里没用到 `x`，`produce()` 甚至连一次都跳过执行，硬件队列干脆卡死了。
+更糟糕的是，如果你写 `#define CONSTANT(x) (5)` 然后调用 `CONSTANT(produce())`，因为宏体里没用到 `x`，`produce()` 甚至连一次都不会执行，硬件队列干脆卡死了。
 
 而在 Flurry 中，如果我们写 `inline fn` 呢？
 
@@ -53,7 +53,7 @@ inline fn smaller(left: u32, right: u32) -> u32 {
 
 ---
 
-## 二、 `quote fn` 的核心契约——普通实参只求值一次，且 `return` 严守边界
+## 二、`v1`：`quote fn` 的核心契约——普通实参只求值一次，且 `return` 严守边界
 
 让我们把 `smaller`、`twice`、`constant` 和 `clamp` 用 `quote fn` 写出来（详见 `docs/functions/inline-and-quote.md` 与 `docs/cmtt/quote-functions-and-templates.md`）：
 
@@ -70,7 +70,7 @@ quote fn constant(value: u32) -> u32 {
     5
 }
 
--- 3. quote fn 内部的 return 只结束本次 quote fn 应用，免令外层 caller 提前返回。
+-- 3. quote fn 内部的 return 只结束本次 quote fn 应用，绝不会让外层 caller 提前返回。
 quote fn clamp(value: u32) -> u32 {
     if value > 8u32 { return 8u32; }
     value
@@ -108,7 +108,7 @@ produce
 9 4
 ```
 
-### `quote fn` 的接入过程 结构示意
+### `quote fn` 的接入过程结构示意
 
 为什么 `quote fn` 既能 100% 把代码展开到调用点，又不会犯 C 宏的毛病？
 下面对比普通函数、`comptime fn` 与 `quote fn` 的本质分工：
@@ -146,17 +146,17 @@ produce
 ```
 
 这里有四条核心原则：
-1. **`quote fn` 切勿求实参在编译期已知**：因为 `quote fn` 并非属 `comptime fn`，`twice(produce())` 里的 `produce()` 完全是一个运行时函数调用，接入后的 `value + value` 也是运行时加法。
-2. **新鲜的是绑定名，但保留真实的指针别名**：如果你写 `quote fn store_then_read(target: *u32, source: *u32) -> u32 { target.* = 9; source.* }`，然后传入同一个变量的地址 `store_then_read(val.ref, val.ref)`，编译器虽然为 `target` 和 `source` 建立了两个新鲜形参绑定，但免将它们当成两块互不相关的内存而错误地重排读写顺序，结果稳稳输出 `9`。
-3. **局部 `Drop` 留在 `quote fn` 的语义边界内清理**：如果 `quote fn` 内部创建了一个实现了 `Drop` 的局部变量 `let trace = Trace { id: value }`，当这次 `quote fn` 应用完成时，`trace` 会立刻在本次应用的退出边界被 `Drop`，免因代码展开到了外层函数，就把 `trace` 的寿命偷偷延长到整个外层函数结束。
-4. **普通函数体可以包含多次独立的 `quote fn` 调用**：虽然在 CMTT（上下文模态类型理论）的一段显式引用代码 `'(...)` 内部遵守“单洞（至多一个接入点）”限制，但一个**普通的 runtime 函数体**并并非一段 quote，你在 `fn combine(a: u32, b: u32)` 里连续调用十次 `twice(a)`、`twice(b)` 完全合法。
+1. **`quote fn` 不要求实参在编译期已知**：因为 `quote fn` 不属于 `comptime fn`，`twice(produce())` 里的 `produce()` 完全是一个运行时函数调用，接入后的 `value + value` 也是运行时加法。
+2. **新鲜的是绑定名，但保留真实的指针别名**：如果你写 `quote fn store_then_read(target: *u32, source: *u32) -> u32 { target.* = 9; source.* }`，然后传入同一个变量的地址 `store_then_read(val.ref, val.ref)`，编译器虽然为 `target` 和 `source` 建立了两个新鲜形参绑定，但绝不会把它们当成两块互不相关的内存而错误地重排读写顺序，结果稳稳输出 `9`。
+3. **局部 `Drop` 留在 `quote fn` 的语义边界内清理**：如果 `quote fn` 内部创建了一个实现了 `Drop` 的局部变量 `let trace = Trace { id: value }`，当这次 `quote fn` 应用完成时，`trace` 会立刻在本次应用的退出边界被 `Drop`，绝不会因为代码展开到了外层函数，就把 `trace` 的寿命偷偷延长到整个外层函数结束。
+4. **普通函数体可以包含多次独立的 `quote fn` 调用**：虽然在 CMTT（上下文模态类型理论）的一段显式引用代码 `'(...)` 内部遵守“单洞（至多一个接入点）”限制，但一个**普通的 runtime 函数体**并不是一段 quote，你在 `fn combine(a: u32, b: u32)` 里连续调用十次 `twice(a)`、`twice(b)` 完全合法。
 
 ---
 
-## 三、 当生成代码需要对接外层上下文——`implicit quote` 参数
+## 三、`v2`：当生成代码需要对接外层上下文——`implicit quote` 参数
 
 现在看第三个需求：
-有时候，我们写的 `quote fn` 并非但要接收调用者传进来的普通值参数 `value: u32`，还希望生成的代码直接绑定到调用者上下文里的某个特定变量（比如当前模块维护的校准基数指针 `context: *Context`）。
+有时候，我们写的 `quote fn` 不但要接收调用者传进来的普通值参数 `value: u32`，还希望生成的代码直接绑定到调用者上下文里的某个特定变量（比如当前模块维护的校准基数指针 `context: *Context`）。
 
 在 Flurry 中，这通过 **`implicit quote`** 参数角色来声明（详见 `docs/functions/inline-and-quote.md`）：
 
@@ -198,16 +198,20 @@ test {
 看明白 `implicit quote` 的精妙之处了吗？
 - 它**并非**在编译期去读取 `context.base.*` 的值（编译期根本还没有运行时的 `state` 对象。），而是在编译期把 `shifted` 主体里的 `context` 与调用点的 runtime 变量 `context` 建立合法的**上下文绑定对应（Contextual Correspondence）**。
 - 当你在运行时把 `state.base` 改成 `20` 后，第二次执行 `shifted` 读到的自然就是最新的 `20`。
-- 当外层环境（比如我们下一篇马上要讲的 `template fn`）已经在上下文接口中提供了对应的变量名时，你甚至连 `.context = context` 都省去书写，直接通过合法的隐式替换（Implicit Substitution）自动对接。
+- 当外层环境（比如我们下一篇马上要讲的 `template fn`）已经在上下文接口中提供了对应的变量名时，你甚至连 `.context = context` 都不用写，直接通过合法的隐式替换（Implicit Substitution）自动对接。
 
-反之，如果一个 `quote fn` 因为递归无限展开等原因无法在编译期完成代码接入，会发生什么？
+反之，如果一个 `quote fn` 在被调用时因为递归无限展开等原因无法在编译期完成代码接入，会发生什么？
 
 ```flurry
--- ❌ 编译期直接报错。
--- quote fn 必须完成接入；无法完成接入或耗尽编译预算时直接报错，
+-- ❌ 编译期直接拒绝。
+-- quote fn 必须完成接入；在调用处展开耗尽编译预算时直接报错，
 -- 编译器不会悄悄把它退化成一个普通的 runtime 函数调用来蒙混过关。
 quote fn infinite_expand(x: u32) -> u32 {
     infinite_expand(x + 1u32)
+}
+
+fn trigger() -> u32 {
+    infinite_expand(0u32)
 }
 ```
 
@@ -217,7 +221,7 @@ quote fn infinite_expand(x: u32) -> u32 {
 
 | 特性 / 维度 | C 预处理器宏 `#define` | Flurry `inline fn` | Flurry `quote fn` |
 | :--- | :--- | :--- | :--- |
-| **本质身份** | 词法 Token 文本替换 | 带内联意向的普通函数 | **必须完成代码接入的参数化代码**（非属 `comptime fn`） |
+| **本质身份** | 词法 Token 文本替换 | 带内联意向的普通函数 | **必须完成代码接入的参数化代码**（不属于 `comptime fn`） |
 | **普通实参求值** | ❌ 出现几次就算几次（0 次或多次） | ✅ 严格按顺序求值 1 次 | ✅ **严格按顺序求值 1 次**（哪怕形参出现多次或未出现） |
 | **内部 `return` 行为** | ❌ 直接从外层调用者函数返回 | ✅ 仅结束本次被调函数 | ✅ **仅结束本次 `quote fn` 应用的逻辑边界** |
 | **局部资源 `Drop`** | 无独立作用域保证 | 退出被调函数时清理 | **在本次 `quote fn` 应用完成边界即刻清理**，不拖延到外层退出 |

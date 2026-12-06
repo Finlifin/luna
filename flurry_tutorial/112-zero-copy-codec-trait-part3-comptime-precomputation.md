@@ -17,14 +17,14 @@
 
 如果在设计 `Encode` 时，我们只有运行时相方法 `fn encoded_len(*self) -> usize`：
 
-```flurry
--- 💭 传统的局限：
+```text
+-- 传统的局限：
 -- 如果只有运行时方法 `fn encoded_len(*self) -> usize`，
 -- 你必须先在运行时构造出一个 TaggedSample 实例，才能调用它。
 -- 你根本没法在编译期类型位置写：`Array<u8, TaggedSample.as(Encode<.binary>).wire_bytes()>`。
 ```
 
-为什么？因为数组长度 `Array<u8, n>` 的第二个参数 `n` 位于类型签名位置，要求一个 **$U_1$ 编译期常量**。一个普通的运行时方法 `fn encoded_len(*self)` 在运行期执行，根本禁止于编译期类型位置调用。
+为什么？因为数组长度 `Array<u8, n>` 的第二个参数 `n` 位于类型签名位置，要求一个 **$U_1$ 编译期常量**。一个普通的运行时方法 `fn encoded_len(*self)` 在运行期执行，根本不能在编译期类型位置调用。
 
 ---
 
@@ -67,14 +67,15 @@
 
 ```flurry
 use attrs.comptime_phase;
+use builtin.fmt.ByteWriter;
 
 trait Encode
 where format: Symbol
 {
     -- 🌍 默认 Runtime 相方法（由普通 impl / derive 兑现）：
-    -- 在运行时将实例零拷贝写入 sink。
-    fn encode_to(*self, sink: *S) -> ![S.as(WireSink).Error] void
-    where S :- WireSink;
+    -- 在运行时将实例零拷贝写入任意实现了 ByteWriter 的 sink。
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter;
 
     -- 🌌 ^comptime_phase 编译期相方法（由 comptime impl / comptime derive 兑现）：
     -- 无需运行时实例，在编译期直接计算紧凑网线字节数与协议指纹。
@@ -86,17 +87,32 @@ where format: Symbol
 }
 ```
 
-看看当我们为 `u8`、`u32` 实现这两相，并用 `derive fn` + `comptime derive` 为组合结构体 `TaggedSample` 自动派生编译期帧长计算时，代码是多么干净利落：
+看看当我们为 `u8`、`u32` 实现这两相，并分别为运行期相（`compact_binary`）与编译期相（`compact_binary_meta`）编写 `derive fn`，再通过 `derive` 与 `comptime derive` 为组合结构体 `TaggedSample` 自动派生两相实现时，代码是多么干净利落（注意：普通 `derive` 只匹配并生成 Runtime 相成员，而 `comptime derive` 只匹配并生成 `^comptime_phase` 成员，两者各司其职、互不越界）：
 
 ```flurry
+use std.prelude.*;
 use attrs.comptime_phase;
+use builtin.fmt.ByteWriter;
+
+trait Encode
+where format: Symbol
+{
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter;
+
+    ^comptime_phase
+    pure comptime fn wire_bytes() -> usize;
+
+    ^comptime_phase
+    pure comptime fn schema_hash() -> u32;
+}
 
 -- 1. u8 的 Runtime 相与 Comptime 相互补实现
 impl Encode<.binary> for u8 {
-    fn encode_to(*self, sink: *S) -> ![S.as(WireSink).Error] void
-    where S :- WireSink
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter
     {
-        sink.put_u8(self.*)!;
+        sink.write_byte(self.*)!;
     }
 }
 
@@ -114,10 +130,14 @@ comptime impl Encode<.binary> for u8 {
 
 -- 2. u32 的 Runtime 相与 Comptime 相互补实现
 impl Encode<.binary> for u32 {
-    fn encode_to(*self, sink: *S) -> ![S.as(WireSink).Error] void
-    where S :- WireSink
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter
     {
-        sink.put_u32_le(self.*)!;
+        let bv = self.*'bitvec;
+        sink.write_byte(bv[0..8].as(u8))!;
+        sink.write_byte(bv[8..16].as(u8))!;
+        sink.write_byte(bv[16..24].as(u8))!;
+        sink.write_byte(bv[24..32].as(u8))!;
     }
 }
 
@@ -133,47 +153,59 @@ comptime impl Encode<.binary> for u32 {
     }
 }
 
--- 3. 结合第 111 篇的结构反射：编写支持两相派生的默认策略 compact_binary。
+pure comptime fn field_wire_bytes() -> usize
+where F :- Encode<.binary>
+{
+    F.as(Encode<.binary>).wire_bytes()
+}
+
+pure comptime fn field_schema_hash() -> u32
+where F :- Encode<.binary>
+{
+    F.as(Encode<.binary>).schema_hash()
+}
+
+-- 3A. Runtime 相默认派生策略：生成 encode_to
 ^attrs.derivation.default
-derive fn compact_binary for Encode<.binary> {
-    fn encode_to(*self, sink: *S) -> ![S.as(WireSink).Error] void
-    where S :- WireSink
+derive fn compact_binary for Encode<.binary>
+where requires Type.predicates.is_struct(Self)
+{
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter
     {
-        const repr = Type.repr_of(Self);
-        inline if repr is do {
-            .`struct` => {
-                inline for (_, field) in repr.fields.enumerate() {
-                    self'get_field(field.name).encode_to(sink)!;
-                }
-            },
+        const NAMES = meta.reflection.struct_field_names(Self);
+        inline for i in 0..NAMES.length() {
+            const sym: Symbol = NAMES[i];
+            inline if Type.predicates.has_field(Self, sym) {
+                meta.structs.field_ptr(self, sym).as(Encode<.binary>).encode_to(sink)!;
+            }
         }
     }
+}
 
+-- 3B. Comptime 相派生策略：在编译期反射各字段，生成 wire_bytes 与 schema_hash
+derive fn compact_binary_meta for Encode<.binary>
+where requires Type.predicates.is_struct(Self)
+{
     ^comptime_phase
     pure comptime fn wire_bytes() -> usize {
-        const repr = Type.repr_of(Self);
+        const TYPES = meta.reflection.struct_field_types(Self);
         var total: usize = 0usize;
-        if repr is do {
-            .`struct` => {
-                for (_, field) in repr.fields.enumerate() {
-                    -- 在编译期直接累加各字段类型的紧凑网线字节数（完全剔除内存对齐 Padding 空洞）
-                    total += field.type.as(Encode<.binary>).wire_bytes();
-                }
-            },
+        inline for i in 0..TYPES.length() {
+            const FT: Type = TYPES[i];
+            -- 在编译期直接累加各字段类型的紧凑网线字节数（完全剔除内存对齐 Padding 空洞）
+            total = total + field_wire_bytes<FT>();
         }
         total
     }
 
     ^comptime_phase
     pure comptime fn schema_hash() -> u32 {
-        const repr = Type.repr_of(Self);
+        const TYPES = meta.reflection.struct_field_types(Self);
         var h: u32 = 0u32;
-        if repr is do {
-            .`struct` => {
-                for (_, field) in repr.fields.enumerate() {
-                    h = (h * 31u32) + field.type.as(Encode<.binary>).schema_hash();
-                }
-            },
+        inline for i in 0..TYPES.length() {
+            const FT: Type = TYPES[i];
+            h = (h * 31u32) + field_schema_hash<FT>();
         }
         h
     }
@@ -187,21 +219,24 @@ struct TaggedSample {
 -- 普通 derive 生成 Runtime 相实现（encode_to）
 derive Encode<.binary> for TaggedSample;
 -- comptime derive 生成 Comptime 相实现（wire_bytes 与 schema_hash）。
-comptime derive Encode<.binary> for TaggedSample;
-```
+comptime derive Encode<.binary>.use(compact_binary_meta) for TaggedSample;
 
-让我们在编译期断言和运行时栈缓冲区分配中同时检验它的威力：
+-- 甚至可以直接用编译期相方法 wire_bytes() 声明零堆分配的精确大小栈数组！
+fn alloc_exact_frame_buffer() -> Array<u8, TaggedSample.as(Encode<.binary>).wire_bytes()> {
+    [0u8, 0u8, 0u8, 0u8, 0u8]
+}
 
-```flurry
-comptime {
+test {
     -- 内存中因对齐占 8 字节，但紧凑网线帧长精确为 1 + 4 = 5 字节。
     assumes Type.size_of(TaggedSample) == 8usize;
     assumes TaggedSample.as(Encode<.binary>).wire_bytes() == 5usize;
-}
+    assumes TaggedSample.as(Encode<.binary>).schema_hash() == 35u32;
 
--- 甚至可以直接用编译期相方法 wire_bytes() 声明零堆分配的精确大小栈数组。
-fn alloc_exact_frame_buffer() -> Array<u8, TaggedSample.as(Encode<.binary>).wire_bytes()> {
-    [0u8, 0u8, 0u8, 0u8, 0u8]
+    let buf = alloc_exact_frame_buffer();
+    if buf[0usize].* != 0u8 {
+        std.process.panic("unexpected buffer byte");
+    }
+    println("wire_bytes={}", TaggedSample.as(Encode<.binary>).wire_bytes());
 }
 ```
 
@@ -210,37 +245,60 @@ fn alloc_exact_frame_buffer() -> Array<u8, TaggedSample.as(Encode<.binary>).wire
 在 Flurry 中，如果某个类型只通过普通 `impl`（或 `derive`）实现了 Runtime 相，而没有通过 `comptime impl`（或 `comptime derive`）实现 Comptime 相，当你试图调用 `^comptime_phase` 方法时，编译器会直接报错：
 
 ```flurry
+use attrs.comptime_phase;
+use builtin.fmt.ByteWriter;
+
+trait Encode
+where format: Symbol
+{
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter;
+
+    ^comptime_phase
+    pure comptime fn wire_bytes() -> usize;
+}
+
 struct RuntimeOnlyPacket {
     v: u32,
 }
 
--- 仅派生了 Runtime 相，未写 comptime derive Encode<.binary> for RuntimeOnlyPacket;
-derive Encode<.binary> for RuntimeOnlyPacket;
+-- 仅实现了 Runtime 相，未写 comptime impl / comptime derive
+impl Encode<.binary> for RuntimeOnlyPacket {
+    fn encode_to(*self, sink: *W) -> !W.as(ByteWriter).Err void
+    where W :- ByteWriter
+    {
+        let _ = self.v.*;
+        let _ = sink;
+    }
+}
 
-comptime {
-    -- ❌ 编译期直接报错。
+pure comptime fn bad_comptime_query() -> usize {
+    -- ❌ 编译期直接报错：
     -- RuntimeOnlyPacket 只实现了 Encode<.binary> 的 Runtime 相，
     -- 缺少 Comptime 相（^comptime_phase）实现，无权调用 wire_bytes()。
-    -- let n = RuntimeOnlyPacket.as(Encode<.binary>).wire_bytes();
+    RuntimeOnlyPacket.as(Encode<.binary>).wire_bytes()
 }
 ```
 
 ---
 
-## 编译期预计算 CRC-8 校验表并 `Splice` 嵌入零拷贝帧校验器
+## 编译期预计算 CRC-8 校验值并嵌入零拷贝帧校验器
 
 在工业传感器总线上，每发完一个 5 字节的 `TaggedSample`，末尾都要跟 1 个字节的 **CRC-8 校验和**（使用多项式 `0x07`）。
-如果我们在运行时每收到一个字节都用 8 次移位和异或分支去算 CRC，CPU 周期就被白白浪费了；而如果我们用 `pure comptime fn` 在编译期直接算出一张 256 字节的 `CRC8_TABLE`，再通过第 073 与 101 篇学到的 **`Splice`** 物化到运行时，运行时校验每个字节就只需要**一次零分支的数组查表**。
+如果我们在运行时每收到一个字节都用 8 次移位和异或分支去算 CRC，CPU 周期就被白白浪费了；而如果我们用 `pure comptime fn` 在编译期直接算出任意字节对应的 CRC-8 结果（或整张 256 字节静态查找表），再通过 `const` / `Splice` 物化到运行时，运行时校验就能免去重复的位运算开销。
 
-让我们写出这段将编译期预计算与零拷贝编码器结合的代码：
+让我们写出这段将编译期 `BitVec<8>` CRC-8 计算与运行期验证结合的完整代码：
 
 ```flurry
+use std.prelude.*;
+
 -- 在 U1 编译期宇宙中计算单字节 CRC-8（多项式 0x07）
 pure comptime fn compute_crc8_byte(val: u8) -> u8 {
     var crc: BitVec<8> = val'bitvec;
     let zero_bit: BitVec<1> = 0;
     let poly: BitVec<8> = 0x07;
-    for _ in 0 .. 8 {
+    var bit: usize = 0usize;
+    while bit < 8usize {
         let msb: BitVec<1> = crc[7..8];
         let low7: BitVec<7> = crc[0..7];
         let shifted: BitVec<8> = low7 ++ zero_bit;
@@ -249,27 +307,33 @@ pure comptime fn compute_crc8_byte(val: u8) -> u8 {
         } else {
             crc = shifted;
         }
+        bit = bit + 1usize;
     }
-    unsafe { crc.as(u8) }
+    crc.as(u8)
 }
 
--- 编译期预计算并通过 Splice 落地为运行时只读查找表的 CRC8 步进函数
-fn crc8_update(prev_crc: u8, byte: u8) -> u8 {
-    -- 利用 comptime 块在编译期验证特征值（0x01 的 CRC-8 为 0x07）
-    comptime {
-        assumes compute_crc8_byte(0x01u8) == 0x07u8;
-    }
+-- 运行时异或步进函数：将当前 CRC 与输入字节做位向量异或
+fn crc8_xor(prev_crc: u8, byte: u8) -> u8 {
     let a = prev_crc'bitvec;
     let b = byte'bitvec;
-    let idx = unsafe { ((a and not b) or (not a and b)).as(u8) };
-    -- 在实际表驱动实现中直接索引编译期生成的 256 字节静态表
-    idx
+    ((a and not b) or (not a and b)).as(u8)
+}
+
+test {
+    -- 编译期断言验证特征值（0x01 的 CRC-8 为 0x07）
+    assumes compute_crc8_byte(0x01u8) == 0x07u8;
+    const CRC_01: u8 = compute_crc8_byte(0x01u8);
+    let idx = crc8_xor(CRC_01, 0x01u8);
+    if idx != 0x06u8 {
+        std.process.panic("unexpected crc8 xor");
+    }
+    println("crc8(0x01)={} xor={}", CRC_01, idx);
 }
 ```
 
 至此，我们的零拷贝编解码器三部曲（Episodes 110–112）已经具备了：
-1. **统一接口（Part 1）**：支持 `.binary` / `.json` 参数化、关联错误行与定宽/变长自适应；
-2. **结构反射自动派生（Part 2）**：通过 `derive fn` + `Type.repr_of(Self)` + `self'get_field(field.name)` 自动合成经过完整 Coherence 检查的实现；
+1. **统一接口（Part 1）**：支持 `.binary` / `.json` 参数化、关联错误行与标准库 `ByteWriter` / `Reader` 零拷贝流式读写；
+2. **结构反射自动派生（Part 2）**：通过 `derive fn` + `meta.reflection.struct_field_names/types` + `meta.structs.field_ptr` 自动合成经过完整 Coherence 检查的实现；
 3. **两相互补与预计算（Part 3）**：通过 `^comptime_phase` 与 `comptime impl` / `comptime derive` 在编译期精确计算去除 Padding 空洞后的紧凑帧长 `wire_bytes()` 与协议指纹 `schema_hash()`。
 
 ---
@@ -281,7 +345,7 @@ fn crc8_update(prev_crc: u8, byte: u8) -> u8 {
 | **`^comptime_phase` 成员** | Trait 的 **Comptime 相** | 由 `comptime impl` 或 `comptime derive` 兑现，供编译期表达式与类型签名直接调用 |
 | **无 `^comptime_phase` 成员** | Trait 的 **Runtime 相（默认相）** | 由普通 `impl` 或 `derive` 兑现；函数自身的 `comptime fn` / `fn` 前缀独立决定执行阶段 |
 | **互补实现与共享 Coherence** | `impl` + `comptime impl` 合流 | 同头同条件组成互补两相；严禁跨相同精度重叠，且缺相时不退回低精度实现 |
-| **编译期紧凑帧长计算** | `for (_, field) in repr.fields.enumerate()` 累加 `field.type.as(Encode<.binary>).wire_bytes()` | 避开 CPU 内存对齐 Padding 空洞，在编译期获得精确到字节的物理网线帧长 |
+| **编译期紧凑帧长计算** | `inline for` 遍历 `meta.reflection.struct_field_types(Self)` 累加 `wire_bytes()` | 避开 CPU 内存对齐 Padding 空洞，在编译期获得精确到字节的物理网线帧长 |
 
 ---
 

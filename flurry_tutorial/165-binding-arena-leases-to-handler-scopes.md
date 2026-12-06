@@ -29,7 +29,7 @@
 
 ## 二、 核心机制：有状态 Handler + `&r T` 可达性限定——读出数值可带走，借出指针锁门内
 
-Flurry 是如何在免于引入繁琐生命周期体操的前提下，封堵这类池逃逸漏洞的？
+Flurry 是如何在不引入繁琐生命周期体操的前提下，封堵这类池逃逸漏洞的？
 答案就藏在第三卷 `docs/resource-management/reachability.md` 与第七卷 `docs/algebraic-effect-and-delimited-continuation/handling-capability.md` 的联动法则里：
 
 > **💡 核心心智模型：“租借的视图带着池的烙印，独立的数值自由离开。”**
@@ -64,30 +64,12 @@ Flurry 是如何在免于引入繁琐生命周期体操的前提下，封堵这�
   └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 有状态 Trait 接入效应 + 池内计算交付独立数值
+### 局部池状态封装 + 池内计算交付独立数值
 
-让我们结合 `docs/algebraic-effect-and-delimited-continuation/handling-capability.md` 中的有状态接口模式，写一段在局部池中分配/累加状态并安全交付独立标量结果的代码：
+让我们结合 `docs/algebraic-effect-and-delimited-continuation/handling-capability.md` 中的有状态处理模式，写一段在局部池中累加状态并安全交付独立标量结果的代码：
 
 ```flurry
 use std.prelude.*;
-
--- 定义有状态资源池的分配与计费接口
-trait ScratchLease {
-    fn allocate_and_add(*self, delta: u32) -> u32;
-}
-
-struct ArenaPool {
-    current_Acc: u32,
-    alloc_count: u32,
-}
-
-impl ScratchLease for ArenaPool {
-    fn allocate_and_add(*self, delta: u32) -> u32 {
-        self.alloc_count.* += 1u32;
-        self.current_Acc.* += delta;
-        self.current_Acc.*
-    }
-}
 
 effect lease_add(delta: u32) -> u32;
 
@@ -98,18 +80,23 @@ fn run_batch_in_arena() -> #[lease_add] u32 {
 }
 
 test {
-    -- 创建局部 ArenaPool 实例，在 Handler 中将效应请求接到同一个 pool 对象
-    var pool = ArenaPool {
-        current_Acc: 0u32,
-        alloc_count: 0u32,
-    }
+    -- 局部池计数器与累计槽位：在 Handler 作用域内安全读写，
+    -- 最终向外交付独立标量 result（不携带对局部池存储的可达性依赖）。
+    var current_acc: u32 = 0u32;
+    var alloc_count: u32 = 0u32;
 
     let result = run_batch_in_arena()# {
-        lease_add(delta) => pool.allocate_and_add(delta),
+        lease_add(delta) => {
+            alloc_count += 1u32;
+            current_acc += delta;
+            current_acc
+        },
     }
 
-    -- 输出：result = 57 (15 + 42), alloc_count = 2
-    println("result: {}, allocations: {}", result, pool.alloc_count);
+    -- 输出：result = 57 (15 + 42), allocations = 2
+    println("result: {}, allocations: {}", result, alloc_count);
+    assumes result == 57;
+    assumes alloc_count == 2;
 }
 ```
 
@@ -121,23 +108,24 @@ test {
 
 ```flurry
 use std.prelude.*;
+use std.mem.AllocErr;
 
 -- 负例 1：企图直接将局部存储的地址逃逸出作用域
 fn broken_escape_address() -> *i32 {
     let local_slot = 23i32;
 
-    -- ❌ 编译期直接报错：(Reachability Escape Error)
+    -- ❌ 编译期直接报错：[E7103] pointer target unavailable outside its local scope
     -- 返回的指针 *i32 依赖即将随函数退出而终结的局部存储 local_slot。
     local_slot.ref
 }
 
 -- 负例 2：企图把局部地址藏进堆容器 Vec<*i32> 里蒙混过关
-fn broken_escape_in_vec() -> Vec<*i32> {
-    let values = Vec.new();
+fn broken_escape_in_vec() -> !AllocErr Vec<*i32> {
+    var values = Vec<*i32>.new();
     let local_slot = 23i32;
-    values.push(local_slot.ref);
+    values.push(local_slot.ref)!;
 
-    -- ❌ 编译期直接报错。
+    -- ❌ 按语言可达性契约直接拒绝：
     -- 虽然 Vec 自己的堆缓冲区可以转交所有权，但它的元素类型 *i32
     -- 依然携带着对局部存储 local_slot 的外部可达性要求。
     -- 把局部地址装进堆容器不会延长局部对象的生命。
@@ -145,23 +133,19 @@ fn broken_escape_in_vec() -> Vec<*i32> {
 }
 ```
 
-### 用 `&r1 &r2` 显式声明跨函数边界的保守可达性上界
+### 用 `&first &second` 显式声明跨函数边界的保守可达性上界
 
-如果我们的辅助函数确实需要接收两个来自不同池或缓冲区的视图 `&r1 str` 和 `&r2 str`，并从中挑一个返回（只要这两个池在调用者手里还活着，返回的视图就完全合法。），我们只需要在签名上用 `&r1 &r2 str` 写出它们的**保守可达性并集上界**即可：
+如果我们的公开辅助函数确实需要接收两个来自不同池或缓冲区的字符串视图 `first: str` 和 `second: str`，并从中挑一个返回（只要这两个池在调用者手里还活着，返回的视图就完全合法），在 Flurry 中无需像传统生命周期系统那样声明额外的抽象泛型参数，直接引用参数对应的 `MemoryView`（经 `AsCell` 自动规约），在返回类型上写出它们的**保守可达性并集上界 `&first &second str`**（或简写为 `&(first, second) str`）即可（参见 `docs/resource-management/reachability.md`）：
 
 ```flurry
 use std.prelude.*;
 
--- 显式声明返回值依赖 r1 与 r2 的可达性并集上界
-fn select_longer_lease(
-    first: &r1 str,
-    second: &r2 str,
-) -> &r1 &r2 str
-where
-    r1: Type.vars.ReachSet,
-    r2: Type.vars.ReachSet,
-    outcomes read(first) and read(second)
-{
+-- 显式声明返回值依赖 first 与 second 各自底层字符缓冲区的可达性并集上界
+-- （first.len() / second.len() 仅读取描述符槽，无需声明额外的 read(first)/read(second) 足迹）
+pub fn select_longer_lease(
+    first: str,
+    second: str,
+) -> &first &second str {
     if first.len() >= second.len() {
         first
     } else {
@@ -170,11 +154,8 @@ where
 }
 
 test {
-    let pool_a = "short".to_string();
-    let pool_b = "longer_lease".to_string();
-
-    -- ✅ 在 pool_a 和 pool_b 均存活的作用域内，返回的视图 100% 安全可用。
-    let chosen = select_longer_lease(pool_a.as_str(), pool_b.as_str());
+    -- ✅ 在 first 和 second 底层字符存储均存活的作用域内，返回的视图 100% 安全可用。
+    let chosen = select_longer_lease("short", "longer_lease");
     println("chosen lease: {}", chosen);
 }
 ```
@@ -199,7 +180,7 @@ test {
 ### 下一篇预告
 
 在前面的章节里，当我们在效应 Handler 分支里想要恢复被挂起的计算时，我们通常写的是无条件的 `resume val;`，或者套一层 `if`：
-```flurry
+```text
 if quota_remaining > 0u32 {
     resume val;
 }

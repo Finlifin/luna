@@ -11,16 +11,17 @@
 如果像 C++ 早期模板或纯粹的编译期鸭子类型那样，在 传统中不对类型参数 `T` 施加任何接口契约，直接去调用 `value.read()`：
 
 ```flurry
+use std.prelude.*;
+
 struct Gauge {
     value: u32,
 }
 
--- 没有任何接口约束的“盲目泛型”
+-- ❌ 编译期在定义处直接拒绝：没有任何接口约束的“盲目泛型”
 fn show_reading(value: *T) -> void
 where T
 {
-    -- ❌ 编译期在定义处就会拦截。
-    -- Flurry 免如 C++ 模板那样“等到实例化时再去赌 T 有没有 read 方法”。
+    -- Flurry 不会像 C++ 模板那样“等到实例化时再去赌 T 有没有 read 方法”。
     -- 在定义检查阶段，未知类型 T 没有任何证据表明它拥有 read() 操作。
     println("reading: {}", value.read());
 }
@@ -52,6 +53,8 @@ impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definiti
 让我们用 `trait Reading` 重构出 改进版本的传感器采集器：
 
 ```flurry
+use std.prelude.*;
+
 -- 1. 声明名义接口 Reading
 trait Reading {
     -- 必需方法：只有签名，以分号结尾
@@ -122,20 +125,25 @@ test {
 3. 甚至，当我们要从张量数据源上切出一个指定长度的窗口视图时，这个关联类型本身还可以带参数（即在 Rust 中被称为**泛型关联类型 GAT** 的高级特性）。
 
 在很多语言里，“关联类型（`type Item;`）”、“关联常量（`const CAP: usize;`）”和“泛型关联类型（`type View<'a, const N: usize>;`）”是三套割裂的语法。
-而在 Flurry 中，得益于双层类型理论（2LTT）将类型 `Type` 视为编译期一等值，这三者被**良好统一到了同一个关键字 `assoc` 之下**：
+而在 Flurry 中，得益于双层类型理论（2LTT）将类型 `Type` 视为编译期一等值，这三者被**统一到了同一种 `assoc` 声明形式之下**（见 `docs/traits/declarations.md`）：
 
 ```text
-assoc_decl -> assoc id(<parameter*>)?: expr (= default)? clauses?
+assoc_decl -> assoc id: expr (= default)? clauses?
+for_type   -> for<parameter_type*> expr
 ```
+
+注意 Flurry **不存在** `assoc id<...>: expr` 或 `assoc id(...): expr` 这类特殊语法；需要按参数计算类型或值的关联项（GAT），直接把它的类型声明为纯编译时函数类型或语法糖 `for<parameter*> type_expr`（等价于 `pure comptime fn<parameter*> -> type_expr`）即可！
 
 看看 `assoc` 的统一威力：
 - **关联类型**：`assoc Element: Type;`（因为 `Type` 本身就是类型的值域。）
 - **带默认值的关联常量**：`assoc capacity: usize = 1;`
-- **带参数的关联项（天然支持 GAT）**：`assoc Batch(count: usize): Type = Array<Element, count>;`
+- **带参数的关联项（天然支持 GAT）**：`assoc Window: for<n: usize> Type = |n: usize| -> Type { Array<Element, n> };`
 
 让我们写出进阶版本的 `SampleSource` 接口与实现：
 
 ```flurry
+use std.prelude.*;
+
 trait SampleSource {
     -- 1. 关联类型：采样元素的类型
     assoc Element: Type;
@@ -143,8 +151,8 @@ trait SampleSource {
     -- 2. 带默认值的关联整数常量：默认采样深度为 1
     assoc capacity: usize = 1usize;
 
-    -- 3. 带参数的关联类型（GAT）：按给定窗口大小生成批量数组类型，默认使用 Array<Element, n>
-    assoc Window(n: usize): Type = Array<Element, n>;
+    -- 3. 带参数的关联类型（GAT）：使用 `for<n: usize> Type` 表达编译期类型函数
+    assoc Window: for<n: usize> Type = |n: usize| -> Type { Array<Element, n> };
 
     -- 必需方法：返回关联类型 Element
     fn sample(*self) -> Element;
@@ -162,7 +170,7 @@ struct Counter {
 impl SampleSource for Counter {
     assoc Element: Type = u32;
     -- capacity 未显式覆盖，自动沿用默认值 1usize
-    -- Window(n) 未显式覆盖，自动代入 Element 得到 Array<u32, n>
+    -- Window 未显式覆盖，自动代入 Element 得到 `for<n: usize> Type` -> `Array<u32, n>`
 
     fn sample(*self) -> u32 {
         self.value.*
@@ -171,10 +179,10 @@ impl SampleSource for Counter {
 
 test {
     let counter = Counter { value: 12u32 }
-    -- 通过 Type.as(Trait).Assoc 投影访问关联类型
+    -- 通过 Type.as(Trait).Assoc 投影访问关联类型与参数化关联类型
     let item: Counter.as(SampleSource).Element = counter.sample();
-    let window: Counter.as(SampleSource).Window(2usize) = [item, item];
-    println("{} {} {}", item, window[0usize], counter.declared_capacity());
+    let window: Counter.as(SampleSource).Window<2usize> = [item, item];
+    println("{} {} {}", item, window[0usize].*, counter.declared_capacity());
 }
 ```
 
@@ -183,13 +191,20 @@ test {
 在 Flurry 中，`impl Trait for Type` 并非单纯的“名字填空”，编译器会严格执行**接口契约替换检查（Contract Substitution Check）**：
 
 1. **禁止遗漏或跨相拼凑**：没有默认值的 `assoc` 项和方法必须全部提供；无法拿另一个同名 `trait` 或另一个阶段（Phase）的同名方法充数。
-2. **禁止制造循环自证**：关联项之间可以相互依赖（例如上面的 `Window(n)` 依赖 `Element`），编译器会建立有向无环依赖图（DAG）代入检查；但如果写出循环依赖的关联项定义，编译器会直接报错：
+2. **禁止制造循环自证**：关联项之间可以相互依赖（例如上面的 `Window` 依赖 `Element`），编译器会建立有向无环依赖图（DAG）代入检查；但如果写出循环依赖的关联项定义，实例化投影时编译器会直接报错：
 
 ```flurry
+-- ❌ 编译期直接拒绝：关联项 A 与 B 构成循环定义，不能充当自身成立的证明
 trait BrokenCycle {
     assoc A: Type = B;
-    -- ❌ 编译期直接报错：关联项 A 与 B 构成循环定义，禁止充当自身成立的证明。
     assoc B: Type = A;
+}
+
+struct Dummy {}
+impl BrokenCycle for Dummy {}
+
+fn probe(x: Dummy.as(BrokenCycle).A) -> Dummy.as(BrokenCycle).A {
+    x
 }
 ```
 
@@ -201,10 +216,10 @@ trait BrokenCycle {
 
 | 语法形式 | 名称与角色 | 核心语义规则 |
 | :--- | :--- | :--- |
-| `trait Name { ... }` | 名义接口声明 | 建立独立的接口身份；方法签名相同免令两个 trait 成为同一接口 |
+| `trait Name { ... }` | 名义接口声明 | 建立独立的接口身份；方法签名相同不会令两个 trait 成为同一接口 |
 | `assoc Name: Type;` | 关联类型声明 | `assoc` 统一表达关联类型与关联值；可带默认值 `= DefaultType` |
-| `assoc capacity: usize = 1;` | 关联常量声明 | 声明与主体类型绑定的并非类型关联值（`snake_case`），可通过 `Self.as(Trait).capacity` 访问 |
-| `assoc Name(p: T): Type;` | 参数化关联项 (GAT) | 返回 `Type` 的关联类型构造子使用 `PascalCase`，直接携带参数列表表达泛型关联类型 |
+| `assoc capacity: usize = 1;` | 关联常量声明 | 声明与主体类型绑定的非类型关联值（`snake_case`），可通过 `Self.as(Trait).capacity` 访问 |
+| `assoc Name: for<p: T> Type;` | 参数化关联项 (GAT) | 使用 `for<...>` 声明纯编译时类型函数关联项，调用处写作 `T.as(Trait).Name<arg>` |
 | `impl Trait for Type { ... }` | 接口实现声明 | 为允许用户实现的主体类型兑现契约；默认项自动补齐，契约不可削弱 |
 | `expr.as(Trait)` | 显式接口视角 | 当多个接口存在同名成员或需读取关联项时，明确指定成员来源 |
 

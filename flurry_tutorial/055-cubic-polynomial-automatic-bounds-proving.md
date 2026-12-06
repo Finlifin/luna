@@ -23,33 +23,32 @@ $$\text{offset} = (z \times \text{height} + y) \times \text{width} + x$$
 很多程序员在写三维数组边界检查时，第一反应是这样写的：
 “要证明 `(z * height + y) * width + x < n`，我只要在函数开头检查一下 `x < width`、`y < height`、`z < depth`，然后再检查一下 `width * height * depth <= n` 不就行了吗？”
 
-让我们画出这个直觉写法 传统的严重漏洞：
+让我们画出这个直觉写法的严重漏洞：
 
 ```flurry
 -- ❌ 编译期直接报错。
--- 错误：在证明 `width * height` 与 `plane * depth` 免于发生 usize 机器乘法溢出之前，
--- 直接执行 `width * height * depth <= n` 是非法的。
-fn read_3d_naive(
-    values: Array<i32, n>,
+-- 错误：在证明 `width * height` 与 `plane * depth` 不会发生 usize 机器乘法溢出之前，
+-- 直接执行 `width * height * depth` 是非法的。
+verified fn read_3d_naive(
+    values: Array<i32, 24>,
     width: usize,
     height: usize,
     depth: usize,
     x: usize,
     y: usize,
     z: usize,
-) -> i32
-where n: usize
-{
+) -> i32 {
     assumes x < width and y < height and z < depth;
-    -- 严重陷阱。如果 width * height 已经超出了 usize 的最大值，
-    -- 先执行机器乘法再拿溢出截断后的结果跟 n 比较，根本无法证明原乘法合法。
-    assumes width * height * depth <= n;
+    -- 严重陷阱：如果 width * height 已经超出了 usize 的最大值，
+    -- 先执行机器乘法再拿溢出截断后的结果跟 24 比较，根本无法证明原乘法合法。
+    let total = width * height * depth;
+    assumes total <= 24;
     let offset = (z * height + y) * width + x;
-    values[offset]
+    values[offset].*
 }
 ```
 
-为什么 Flurry 编译器会严苛无情地失配 `assumes width * height * depth <= n;`？
+为什么 Flurry 编译器会严苛无情地拒绝 `let total = width * height * depth;`？
 请背诵 `docs/resource-management/contracts-and-verification.md`（§默认推导的范围）里的这句警世恒言：
 
 > **“普通机器运算仍须在执行前满足溢出、除零和范围前提。把可能溢出的乘法先执行再检查结果大小，无法证明原乘法合法。”**
@@ -90,10 +89,10 @@ where n: usize
 
 现在，当我们写下：
 
-```flurry
+```text
 let row = z * height + y;
 let offset = row * width + x;
-values[offset]
+values[offset].*
 ```
 
 编译器是如何在**无需任何人工定理证明提示**的情况下，自动从上述前提推导出：
@@ -152,10 +151,10 @@ fn read_3d(
 where n: usize
 {
     -- 1. 确认三维尺寸均为正数，且各坐标位于对应维度内
-    assumes width > 0usize and height > 0usize and depth > 0usize;
+    assumes width > 0 and height > 0 and depth > 0;
     assumes x < width and y < height and z < depth;
 
-    -- 2. 先用除法证明 `width * height` 不会超过 n（因此亦免于发生 usize 乘法溢出）
+    -- 2. 先用除法证明 `width * height` 不会超过 n（因此也不会发生 usize 乘法溢出）
     assumes height <= n / width;
     let plane = width * height;
 
@@ -165,20 +164,21 @@ where n: usize
     -- 4. 此时三次多项式关系已完备：row 和 offset 的机器算术及 values[offset] 的下标访问全部静态得证。
     let row = z * height + y;
     let offset = row * width + x;
-    values[offset]
+    values[offset].*
 }
 
 test {
     let lut: Array<i32, 24> = [
-        1i32, 2i32, 3i32, 4i32, 5i32, 6i32,
-        7i32, 8i32, 9i32, 10i32, 11i32, 12i32,
-        13i32, 14i32, 15i32, 16i32, 17i32, 18i32,
-        19i32, 20i32, 21i32, 22i32, 23i32, 24i32,
+        1, 2, 3, 4, 5, 6,
+        7, 8, 9, 10, 11, 12,
+        13, 14, 15, 16, 17, 18,
+        19, 20, 21, 22, 23, 24,
     ];
     -- 查询 4(width) x 3(height) x 2(depth) 网格中坐标 (x=2, y=1, z=1) 的值：
-    -- offset = (1 * 3 + 1) * 4 + 2 = 18，对应第 19 个元素 (19i32)
-    let val = read_3d(lut, 4usize, 3usize, 2usize, 2usize, 1usize, 1usize);
+    -- offset = (1 * 3 + 1) * 4 + 2 = 18，对应第 19 个元素 (19)
+    let val = read_3d<24>(lut, 4, 3, 2, 2, 1, 1);
     println("3D LUT value: {}", val);
+    assumes val == 19;
 }
 ```
 

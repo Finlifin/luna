@@ -1,9 +1,9 @@
 # Flurry 演进手记 (118)：把代码装进盒子再拼出来——Quote `'(`、Splice `~<...>` 与阶段安全保证
 
 > **阅读指南**：在上一回（第 117 回）中，我们把 `< Ψ |- T >` 比作了带插头的电路板。今天，我们要深入研究制造电路板的操作 **`'(expr)`（Quote，代码引用）** 与焊接电路板的操作 **`~<code_expr>`（Splice，代码拼接）**。在结合 `docs/cmtt/quotation-and-stages.md` 与 `docs/comptime/quoting-and-splicing.md` 的学习中，我们将解开三个最关键的设计谜题：
-> 1. 为什么把普通编译期整数（如 `24`）放进运行时代码里省去书写 `~<...>`，而拼接一段代码值却必须写 `~<...>`？
+> 1. 为什么把普通编译期整数（如 `24`）放进运行时代码里无需书写 `~<...>`，而拼接一段代码值却必须写 `~<...>`？
 > 2. 为什么 Flurry 坚持 **两阶段（Two Stages）** 与 **Rank-1 上下文多态**，禁止无限层级的“俄罗斯套娃”式 Quote？
-> 3. 什么是 **单洞规则（Single-Hole Constraint）**？为什么每个 `'(...)` 最多只允许包含一个接入点，而这又为什么无碍于我们生成任意复杂的循环和分支程序？
+> 3. 什么是 **单洞规则（Single-Hole Constraint）**？为什么每个 `'(...)` 最多只允许包含一个接入点，而这又为什么不妨碍我们生成任意复杂的循环和分支程序？
 
 ---
 
@@ -18,7 +18,7 @@
 如果一门语言不严格区分“两阶段边界”，甚至允许在一段未定型的 Quote 里随意挖无数个洞（`'( ~<a> + ~<b> + ~<c> )`），或者允许代码值直接泄漏成运行时的动态对象：
 
 ```flurry
--- 把运行时才能决定的条件和编译期代码生成混为一谈
+-- ❌ 编译期直接报错：把运行时才能决定的条件和编译期代码生成混为一谈
 fn confused_stage(runtime_flag: bool) -> u32 {
     -- 错误幻想：在运行期根据 runtime_flag 临时挑一段编译期代码再拼接？
     -- 如果允许这样做，意味着运行时二进制文件里必须塞进一个编译器/解释器。
@@ -76,13 +76,17 @@ Flurry 用十分干净利落的 **两阶段（Two Stages）** 模型斩断了上
 use std.prelude.*;
 
 -- 情形 A：条件 first 在编译期已知。
--- 生成器在编译期直接挑中其中一份代码返回，未选中的分支完全未进入目标程序。
+-- 生成器在编译期直接挑中其中一份代码返回，未选中的分支完全不会进入目标程序。
 pure comptime fn chosen_code(first: bool) -> < |- u32 > {
     if first { '(11u32) } else { '(22u32) }
 }
 
 fn selected(comptime first: bool) -> u32 {
-    ~<chosen_code(first)>
+    inline if first {
+        ~<chosen_code(true)>
+    } else {
+        ~<chosen_code(false)>
+    }
 }
 
 -- 情形 B：条件 flag 在运行期才输入。
@@ -93,8 +97,15 @@ fn runtime_choice(flag: bool) -> u32 {
 }
 
 test {
-    println("comptime choice: {} {}", selected(true), selected(false));
-    println("runtime choice: {} {}", runtime_choice(true), runtime_choice(false));
+    let a = selected(true);
+    let b = selected(false);
+    let c = runtime_choice(true);
+    let d = runtime_choice(false);
+    if a != 11u32 or b != 22u32 or c != 11u32 or d != 22u32 {
+        std.process.panic("unexpected staged choice");
+    }
+    println("comptime choice: {} {}", a, b);
+    println("runtime choice: {} {}", c, d);
 }
 ```
 
@@ -119,16 +130,22 @@ test {
 让我们看看违反单洞规则时编译器的拦截，以及如何用**逐层单洞叠加**或**普通函数多点接入**实现多步拼接：
 
 ```flurry
--- 负例：在同一个 quote 主体内部挖了两个 splice 洞
+-- ❌ 负例：在同一个 quote 主体内部挖了两个 splice 洞
 pure comptime fn invalid_sum(
     left: < |- i32 >,
     right: < |- i32 >,
 ) -> < |- i32 > {
-    -- ❌ 编译期直接报错：(违反单洞规则 Single-Hole Rule)
+    -- ❌ 编译期直接报错：（违反单洞规则 Single-Hole Rule）
     -- 同一个 '(...) 的 runtime 主体中出现了两个显式接入点 ~<left> 与 ~<right>。
     -- 编译器线性扫描源码 quote 即可定位第二个接入点报错，无需展开后才发现。
     '(~<left> + ~<right>)
 }
+```
+
+而以下两种写法都严格遵守单洞规则，既安全又可以任意组合：
+
+```flurry
+use std.prelude.*;
 
 -- ✅ 方案 A：在普通 runtime 函数体中，允许任意多个独立接入点。
 fn valid_sum_in_fn() -> i32 {
@@ -155,7 +172,12 @@ fn chained_add(input: i32) -> i32 {
 }
 
 test {
-    println("sum: {}, chained: {}", valid_sum_in_fn(), chained_add(0i32));
+    let sum = valid_sum_in_fn();
+    let chained = chained_add(0i32);
+    if sum != 42i32 or chained != 42i32 {
+        std.process.panic("unexpected splice sum");
+    }
+    println("sum: {}, chained: {}", sum, chained);
 }
 ```
 

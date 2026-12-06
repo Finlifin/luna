@@ -4,16 +4,16 @@
 
 传感器的整数读数经过校准公式计算后，变成了 64 位浮点数 `f64`（在后文中我们也用 `typealias Float = f64;` 表示）。算法团队要求我们写两个核心函数：
 1. **归一化区间检测**：判断校准后的读数是否落在单位半开区间 `0.0..1.0`（即大于等于 `0.0` 且严格小于 `1.0`）内。
-2. **全量正负分类器**：把所有可能的 `Float` 读数分成“负数”、“非负数”以及“非法噪声（`NaN`）”，而且**最好切勿采用粗暴的 `_` 通配符掩耳盗铃**，以便让编译器帮我们证明每一个分支都严丝合缝。
+2. **全量正负分类器**：把所有可能的 `Float` 读数分成“负数”、“非负数”以及“非法噪声（`NaN`）”，而且**最好不要用粗暴的 `_` 通配符掩耳盗铃**，以便让编译器帮我们证明每一个分支都严丝合缝。
 
 听起来像是小学数学里的数轴划分？
 可一旦你把整数范围模式的直觉搬到 IEEE 754 浮点数（`f32` / `f64`）上，那个被称为 **`NaN`（Not-a-Number）** 的幽灵，马上就会给你上一堂刻骨铭心的系统编程课。
 
 ---
 
-## 一、 把浮点数当成实数数轴——为什么 `..0.0` 和 `0.0..` 漏网了？
+## 一、 `v0`：把浮点数当成实数数轴——为什么 `..0.0` 和 `0.0..` 漏网了？
 
-如果我们把 `Float` 当成高中数学里连续的实数轴 $\mathbb{R}$，最容易写出来的 传统分类器长这样：
+如果我们把 `Float` 当成高中数学里连续的实数轴 $\mathbb{R}$，最容易写出来的 `v0` 分类器长这样：
 
 ```flurry
 use std.prelude.*;
@@ -35,7 +35,9 @@ fn classify_float(value: Float) -> str {
 于是你写下了第二个尝试：
 
 ```flurry
--- ❌ 编译期依然直接报错。
+typealias Float = f64;
+
+-- ❌ 编译期依然直接报错：（Non-exhaustive match：NaN 常量模式无法覆盖 NaN！）
 fn classify_float_v0_attempt2(value: Float) -> str {
     value match {
         ..0.0 => "negative",
@@ -72,11 +74,11 @@ fn classify_float_v0_attempt2(value: Float) -> str {
    - `0.0..` 检查的是 `0.0 <= value`。
    当 `value` 是 `NaN` 时，它与任何数的 `<`、`<=`、`>`、`>=` 比较结果**统统是 `false`**。所以 `NaN` 既不进第一支，也不进第二支。
 2. **为什么 `Float.NaN => "nan"` 也抓不住 `NaN`？**
-   因为字面量/常量模式（如 `Float.NaN`）在底层定义就是“与该值做相等比较 `value == Float.NaN`”。而 IEEE 754 最著名的一条核心规则就是：**`NaN` 有别于任何值，甚至有别于它自己（`NaN != NaN`）。** 因此，`Float.NaN` 这个相等模式永远是 `false`，根本补不上 `NaN` 的缺口。
+   因为字面量/常量模式（如 `Float.NaN`）在底层定义就是“与该值做相等比较 `value == Float.NaN`”。而 IEEE 754 最著名的一条核心规则就是：**`NaN` 不等于任何值，甚至不等于它自己（`NaN != NaN`）。** 因此，`Float.NaN` 这个相等模式永远是 `false`，根本补不上 `NaN` 的缺口。
 
 ---
 
-## 二、 精确的浮点区间语义——为什么右开上界禁写成 `not (upper <= value)`？
+## 二、 `v1`：精确的浮点区间语义——为什么右开上界不能写成 `not (upper <= value)`？
 
 既然搞清了有序比较的脾气，我们先来实现第一个需求：判断读数是否落在单位半开区间 `0.0..1.0` 内。
 
@@ -110,13 +112,13 @@ test {
 }
 ```
 
-> **💡 编译器设计深水区：为什么右开上界 `value < 1.0` 无法优化成 `not (1.0 <= value)`？**
-> 在整数的世界里，“小于 10（`x < 10`）”和“小于或等于等于 10（`not (10 <= x)`）”是 100% 等价的。
+> **💡 编译器设计深水区：为什么右开上界 `value < 1.0` 不能优化成 `not (1.0 <= value)`？**
+> 在整数的世界里，“小于 10（`x < 10`）”和“不大于等于 10（`not (10 <= x)`）”是 100% 等价的。
 > 但在浮点数的世界里，如果某个糊涂的编译器把 `0.0..1.0` 的上界检查实现成了 `not (1.0 <= value)`，会发生什么？
 > 假设有人写了一个单侧右开范围 `..1.0`，并传入了 `value = Float.NaN`：
 > - 正确的 `value < 1.0`：对于 `NaN` 返回 **`false`**（失配）。
 > - 错误的 `not (1.0 <= value)`：因为 `1.0 <= NaN` 是 `false`，取反后变成了 **`true`**（把 `NaN` 当成了小于 `1.0` 的数）。
-> 因此，Flurry 明确规定：右开上界必须直接检查 `value < upper`，不与 `not (upper <= value)` 混同。
+> 因此，Flurry 明确规定：右开上界必须直接检查 `value < upper`，不能实现为 `not (upper <= value)`。
 
 ### 那如果我在模式外面套一层 `not` 呢？——范围与 `not` 的完备覆盖证明
 
@@ -126,10 +128,12 @@ test {
   在 Flurry 中，前缀模式 `not P` 的定义是**反转模式 `P` 的完整匹配结果**。既然 `NaN` 让 `0.0..1.0` 匹配失败（`false`），那么反转之后，**`not (0.0..1.0)` 就会稳稳地接纳 `NaN`。**
 
 更厉害的是：Flurry 的静态穷尽性分析器在内部专门**保留了 `NaN` 这一独立类别**。
-这意味着，如果你无须 `_`，而是把 `0.0..1.0` 和它的取反 `not (0.0..1.0)` 放在同一个 `match` 里：
+这意味着，如果你不写 `_`，而是把 `0.0..1.0` 和它的取反 `not (0.0..1.0)` 放在同一个 `match` 里：
 
 ```flurry
--- ✅ 编译期 100% 静态证明穷尽。（无需写 `_` 分支。）
+typealias Float = f64;
+
+-- ✅ 编译期 100% 静态证明穷尽！（无需写 `_` 分支）
 fn partition_unit_interval(value: Float) -> str {
     value match {
         0.0..1.0 => "inside [0.0, 1.0)",
@@ -153,10 +157,10 @@ fn partition_unit_interval(value: Float) -> str {
 
 ---
 
-## 三、 不靠 `_` 抓出 `NaN`——纯比较守卫 `number == number` 的神来之笔
+## 三、 `v2`：不靠 `_` 抓出 `NaN`——纯比较守卫 `number == number` 的神来之笔
 
 现在，让我们回到开头最棘手的挑战：
-如果我不想把 `NaN` 和区间外的正常数字混在同一个 `not (...)` 或 `_` 里，而是想**清清楚楚地把“有序浮点数（Ordered）”和“无序的 `NaN`”拆成两个分支**，且弃用兜底的 `_`，在 Flurry 里做得到吗？
+如果我不想把 `NaN` 和区间外的正常数字混在同一个 `not (...)` 或 `_` 里，而是想**清清楚楚地把“有序浮点数（Ordered）”和“无序的 `NaN`”拆成两个分支**，且不写兜底的 `_`，在 Flurry 里做得到吗？
 
 答案是：**用纯比较守卫（Pure Comparison Guard）。**
 
@@ -215,6 +219,8 @@ test {
 更酷的是，即使你在守卫里用局部布尔 `let` 变量把比较条件拆开写，穷尽性分析器依然能顺藤摸瓜保留真值证据：
 
 ```flurry
+typealias Float = f64;
+
 fn is_ordered_with_local_let(value: Float) -> bool {
     value match {
         _ as number if do {
@@ -231,15 +237,17 @@ fn is_ordered_with_local_let(value: Float) -> bool {
 
 但是，Flurry 的编译器有着严格的**诚实边界（Honesty Boundary）**：
 - **不在穷尽性分析中运行任意用户代码**：穷尽性分析只分析常量端点、纯比较（`<`, `<=`, `>`, `>=`, `==`, `!=`）及其布尔组合（包括局部布尔 `let`、完整的 `if-else` 和嵌套布尔 `match`）。
-- **未知函数调用无法伪装成覆盖证据**：如果你写了一个黑盒函数 `fn mysterious_check(x: Float) -> bool`，哪怕它在运行时碰巧对所有数都返回 `true`，编译器亦免于相信它能穷尽模式。
+- **未知函数调用无法伪装成覆盖证据**：如果你写了一个黑盒函数 `fn mysterious_check(x: Float) -> bool`，哪怕它在运行时碰巧对所有数都返回 `true`，编译器也绝不会相信它能穷尽模式。
 
 ```flurry
+typealias Float = f64;
+
 fn mysterious_check(x: Float) -> bool { true }
 
--- ❌ 编译期直接报错。
+-- ❌ 编译期直接报错：（Non-exhaustive match）
 fn bad_exhaustive_claim(value: Float) -> bool {
     value match {
-        -- 哪怕先存进局部变量，未知函数调用的结果亦无法当作静态覆盖证明。
+        -- 哪怕先存进局部变量，未知函数调用的结果也不能当作静态覆盖证明。
         _ as x if do {
             let flag = mysterious_check(x);
             flag
@@ -249,7 +257,7 @@ fn bad_exhaustive_claim(value: Float) -> bool {
 }
 ```
 
-同时，切勿试图用 `x < 0.0 or x >= 0.0` 这种条件去短路跳过 `NaN` 路径上的未知函数调用——因为编译器一清二楚地记得：**当 `x` 是 `NaN` 时，`x < 0.0` 和 `x >= 0.0` 全是 `false`。**
+同时，也不要试图用 `x < 0.0 or x >= 0.0` 这种条件去短路跳过 `NaN` 路径上的未知函数调用——因为编译器一清二楚地记得：**当 `x` 是 `NaN` 时，`x < 0.0` 和 `x >= 0.0` 全是 `false`。**
 
 ---
 
@@ -259,30 +267,44 @@ fn bad_exhaustive_claim(value: Float) -> bool {
 
 | 版本 | 尝试的写法 | 暴露的陷阱 / 揭示的机制 |
 | :--- | :--- | :--- |
-| **初版** | 仅写 `..0.0` 与 `0.0..`，或加 `Float.NaN` 分支 | `NaN` 使所有有序比较返回 `false`；且 `NaN != NaN` 导致常量相等模式永远无法匹配 `NaN` |
-| **改进版** | `0.0..1.0` 与 `not (0.0..1.0)` | 半开区间严格检查 `lower <= v and v < upper`（`-0.0` 与 `0.0` 均匹配）；`not` 反转完整匹配结果从而接纳 `NaN`，编译器可静态证明 `R` 与 `not R` 穷尽全域 |
-| **进阶版** | `..0.0` + `0.0..` + `_ as n if n != n` | 穷尽性分析器保留 `NaN` 类别与纯比较/局部布尔 `let` 的真值证据，无需执行用户代码即可静态证明 `n == n` 与 `n != n`（或全区间 + `n != n`）完备覆盖 `Float` |
+| **`v0`** | 仅写 `..0.0` 与 `0.0..`，或加 `Float.NaN` 分支 | `NaN` 使所有有序比较返回 `false`；且 `NaN != NaN` 导致常量相等模式永远无法匹配 `NaN` |
+| **`v1`** | `0.0..1.0` 与 `not (0.0..1.0)` | 半开区间严格检查 `lower <= v and v < upper`（`-0.0` 与 `0.0` 均匹配）；`not` 反转完整匹配结果从而接纳 `NaN`，编译器可静态证明 `R` 与 `not R` 穷尽全域 |
+| **`v2`** | `..0.0` + `0.0..` + `_ as n if n != n` | 穷尽性分析器保留 `NaN` 类别与纯比较/局部布尔 `let` 的真值证据，无需执行用户代码即可静态证明 `n == n` 与 `n != n`（或全区间 + `n != n`）完备覆盖 `Float` |
 
 ---
 
 ### 下一篇预告
 
 现在，我们的传感器数据既能用位向量拆解，又能用整数和浮点数区间滴水不漏地分类了。
-接下来，我们要把校准后的传感器参数组装进一个配置结构体 `Window` 或 `SensorConfig` 里，例如：
+接下来，我们要把校准后的传感器参数组装进一个配置结构体 `Window` 里，例如：
 
 ```flurry
+fn default_height() -> u32 { 480 }
+
 struct Window {
     width: u32,
     height: u32 = default_height(),
 }
 ```
 
-这时，一位写惯了 C++ 和 Rust 的同事走过来，写出了一行结构体构造代码：
+这时，一位写惯了 C++ 和 Rust 的同事走过来，写出了一段结构体构造代码：
 
 ```flurry
-let win = Window {
-    height: read_register_a(),
-    width:  read_register_b(),
+fn default_height() -> u32 { 480 }
+fn read_register_a() -> u32 { 720 }
+fn read_register_b() -> u32 { 640 }
+
+struct Window {
+    width: u32,
+    height: u32 = default_height(),
+}
+
+fn preview_window() -> Window {
+    let win = Window {
+        height: read_register_a(),
+        width: read_register_b(),
+    }
+    win
 }
 ```
 

@@ -15,13 +15,17 @@
 ### 问题 A：直接调全局系统调用（污染纯度，单测沦为难题）
 
 ```flurry
---初始写法-A：直接硬编码底层系统时钟调用
+fn os_system_time_ms() -> u64 {
+    6000u64
+}
+
+-- 初始写法 A：直接硬编码底层系统时钟调用
 fn check_elapsed_bad_a(start_ms: u64) -> bool {
-    -- ❌ 严重问题背景：
+    -- ⚠️ 架构痛点：
     -- 1. 签名上完全看不出它偷偷读取了系统时钟，破坏了纯度与可观测性。
     -- 2. 在单元测试里，为了测试“超时 5000ms”的分支，难道要让测试线程真的傻等 5 秒钟吗？
     let current = os_system_time_ms();
-    current - start_ms >= 5000u64
+    current >= start_ms and (current - start_ms) >= 5000u64
 }
 ```
 
@@ -30,8 +34,20 @@ fn check_elapsed_bad_a(start_ms: u64) -> bool {
 为了能做确定性的“虚拟时钟（Mock Clock）”测试，工程师被迫把所有环境依赖全部塞进函数签名里：
 
 ```flurry
---初始写法-B：满屏的 Context / Clock / Logger 参数层层透传。
-fn leaf_step(clock: *Clock, logger: *Logger) -> u32 { ... }
+struct Clock {
+    now: u64,
+}
+
+struct Logger {
+    level: u8,
+}
+
+-- 初始写法 B：满屏的 Context / Clock / Logger 参数层层透传。
+fn leaf_step(clock: *Clock, logger: *Logger) -> u32 {
+    let _ = (clock, logger);
+    42u32
+}
+
 fn middle_step(clock: *Clock, logger: *Logger) -> u32 {
     -- middle_step 自己根本无须 clock，却被迫当“二传手”。
     leaf_step(clock, logger)
@@ -71,7 +87,7 @@ effect_handle         -> expr# { case_arm* }
 effect next_number() -> u32;
 
 -- 2. 编写业务逻辑：只声明“我需要 #[next_number] 效应（What）”，
--- 完全漠视这个数字是从硬件寄存器读的、还是单元测试喂进来的。
+-- 完全不关心这个数字是从硬件寄存器读的、还是单元测试喂进来的。
 fn total() -> #[next_number] u32 {
     -- 使用后缀 # 发起效应请求，等待外部环境回答一个 u32
     let first = next_number()#;
@@ -107,6 +123,8 @@ fn total() -> #[next_number] u32 {
 让我们看看同一个 `total()` 函数（或者 `twice_input()`），在不同的调用环境下如何无需修改一行代码，就无缝切换不同的行为：
 
 ```flurry
+use std.prelude.*;
+
 effect read_number() -> u32;
 
 fn twice_input() -> #[read_number] u32 {
@@ -125,15 +143,23 @@ test {
         read_number() => 11u32,
     }
 
+    assumes first == 14u32 and second == 22u32;
     println("{} {}", first, second); -- 输出：14 22
 }
 ```
 
 ### ⚠️ 严密的类型安全底线：未处理的效应难以漏网
 
-如果有人调用了 `twice_input()`，却既没有在后面安装 `# { read_number() => ... }` 处理器消去该效应，也没有用后缀 `twice_input()#` 将效应继续向外传播（或者当前外层函数签名根本没有声明 `#[read_number]`），会发生什么？
+如果有人调用了 `twice_input()`，却既没有在后面安装 `# { read_number() => ... }` 处理器消去该效应，也没有在当前外层函数签名中声明 `#[read_number]` 将效应继续向外传播，会发生什么？
 
 ```flurry
+effect read_number() -> u32;
+
+fn twice_input() -> #[read_number] u32 {
+    let number = read_number()#;
+    number * 2u32
+}
+
 -- 外层函数未声明 #[read_number] 效应行
 fn forgot_to_handle_bad() -> u32 {
     -- ❌ 编译期直接报错。
@@ -154,7 +180,7 @@ fn forgot_to_handle_bad() -> u32 {
 | 语法构件 | 角色与位置 | 核心语义规则 |
 | :--- | :--- | :--- |
 | `effect name(params) -> R;` | 代数效应操作声明 | 无函数体，以分号 `;` 结尾；省略 `-> R` 时结果类型为 `void` |
-| `#Eff T` / `#[e1, e2] T` | 效应限定类型（前缀） | 标注计算在产出 `T` 的过程中可能请求的效应行；多次顺序调用同一操作免于复制标签 |
+| `#Eff T` / `#[e1, e2] T` | 效应限定类型（前缀） | 标注计算在产出 `T` 的过程中可能请求的效应行；多次顺序调用同一操作不会复制标签 |
 | `op(args)#` | 发起效应请求（后缀） | 向当前外层安装的对应 Handler 发出请求，取得操作结果 `R` 后继续执行 |
 | `expr# { pat => body, }` | 安装效应处理器（后缀） | 拦截并回答 `expr` 内部发出的效应请求，消去对应的效应层 |
 
@@ -164,7 +190,7 @@ fn forgot_to_handle_bad() -> u32 {
 
 今天我们初识了代数效应的声明与最简单的直接返回处理。
 但细心的你一定注意到了两个核心问题：
-1. 在多层函数调用链（如 `leaf() -> middle() -> root()`）中，`middle()` 自己并未打算处理 `read_number` 效应，它该如何像第二卷用 `!` 传播错误一样，用后缀 **`#`** 把内层计算的效应顺畅地向外层传播？
+1. 在多层函数调用链（如 `leaf() -> middle() -> root()`）中，`middle()` 自己并未打算处理 `read_number` 效应，它是如何在签名中保留 `#[read_number]` 并将内层计算的效应顺畅地向外层传播的（以及为什么发起原子效应操作需要后缀 `#`，而调用带效应的普通函数直接向上汇入调用者效应行）？
 2. 更关键的是：在 Handler 分支 `scale(value) => { ... }` 内部，如果我们需要在特定条件下**提前把操作结果交回给请求点**，或者对比为什么错误 `!` 是“一去难返的短路退出”，而效应 `#` 却能通过 **`resume expr`** 把值送回暂停点继续往下算——这背后的控制流机制究竟是怎样的？
 
 下一期 **《Flurry 演进手记 (142)：发起请求与就地拦截——后缀 # 传播、expr# { ... } 效应消去与 resume》**，我们将深入剖析效应传播、分支恢复关键字 `resume` 以及内层 Handler 如何安全地向外层请求同名效应。

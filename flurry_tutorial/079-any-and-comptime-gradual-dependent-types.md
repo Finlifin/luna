@@ -4,7 +4,7 @@
 1. 在 `keep_selected` 的定义时刻，`SelectType(wide)` 还无从算出具体类型，编译器凭什么允许函数体处理 `value`？
 2. 当我们在 Flurry 里写下 `fn pass_through(value: Any) -> Any { value }` 时，这个首字母大写的 **`Any`**（以及小写的值占位描述 **`any`**）到底是什么？难道 Flurry 也要像动态语言那样，在运行期给每个 `Any` 套上堆分配盒子（Box）和类型标签（Type Tag），或者像 TypeScript 的 `any` 一样关闭类型检查器吗？
 
-答案是：**既没有运行期装箱开销，亦免于关掉类型检查器。**
+答案是：**既没有运行期装箱开销，也不会关掉类型检查器。**
 这正是 Flurry 独步天下的设计——**编译期渐进依赖类型（Comptime Gradual Dependent Types）**。今天，我们就来理解为什么 Flurry 的 `Any` 只活在编译期阶段化（Staging）的推导过程里，而在进入底层代码生成前，每一个运行期值都会水落石出地坍缩为 100% 确定的静态硬件类型。
 
 ---
@@ -26,6 +26,14 @@ pure comptime fn Pick(flag: bool) -> Type {
 现在，我们要写一个高阶路由函数 `select`，它接收两个独立的编译期开关 `first` 和 `second`，以及各自对应的运行期参数：
 
 ```flurry
+pure comptime fn Pick(flag: bool) -> Type {
+    if flag {
+        u32
+    } else {
+        bool
+    }
+}
+
 fn select(
     comptime first: bool,
     unused: defer Pick(first),
@@ -81,13 +89,13 @@ Flurry 是如何解决这一问题的？靠的就是**把渐进类型（Gradual 
 
 ```flurry
 -- ❌ 编译期直接报错：仅知道 T 是一个 Type，没有任何契约保证 value 上存在 .len() 方法
-fn unspecified_length(T: Type, value: T) -> usize {
+fn unspecified_length(value: T) -> usize where T {
     value.len()
 }
 ```
 
 > **💡 核心心智模型：宽泛描述只允许通用操作，不给未知接口开绿灯。**
-> 在 `select` 或 `pass_through(value: Any) -> Any { value }` 中，我们只是把 `value` 维持原貌地搬运并返回，这无需知道 `value` 有什么特定字段，因此在定义期完全合法；但只要你敢写 `value.len()` 或 `value + 1`，没有相应的 Trait 或精化契约支撑，定义期立刻报错。
+> 在 `select` 或 `pass_through(value: Any) -> Any { value }` 中，我们只是把 `value` 原样搬运并返回，这无需知道 `value` 有什么特定字段，因此在定义期完全合法；但只要你敢写 `value.len()` 或 `value + 1`，没有相应的 Trait 或精化契约支撑，定义期立刻报错。
 
 ---
 
@@ -122,18 +130,19 @@ test {
     --    unused 的类型规约为 Pick(true) == u32
     --    value 与返回值的类型规约为 Pick(false) == bool
     let chosen = select(true, 7u32, false, true);
-    assumes chosen;
-    assumes chosen'type == bool;
+    const CHOSEN_IS_BOOL: bool = chosen'type == bool;
+    assumes chosen and CHOSEN_IS_BOOL;
 
-    -- 2. pass_through 接收 9u32 时，在当前调用点具体化为 u32 -> u32，不抹平静态类型。
-    let echoed = pass_through(9u32);
-    assumes echoed == 9u32;
-    assumes echoed'type == u32;
+    -- 2. 调用返回 Any 的函数时，由接收端的目标上下文提供具体交付域 `u32`：
+    --    编译器在编译期将 pass_through(9u32) 具体化并校验交付为 u32，零运行时装箱！
+    let echoed: u32 = pass_through(9u32);
+    const ECHOED_IS_U32: bool = echoed'type == u32;
+    assumes echoed == 9u32 and ECHOED_IS_U32;
 }
 ```
 
-注意看 `echoed'type == u32`。
-在那些用运行期装箱实现 `Any` 的语言里，`pass_through(9u32)` 返回出来的变量类型会永远丢失为 `Any`，你还必须写运行期向下转型（Downcast）才能拿回 `u32`。而在 Flurry 中，`pass_through(9u32)` 在编译期实例化后，`echoed` 的静态类型清清楚楚就是 `u32`。
+注意看 `let echoed: u32 = pass_through(9u32);` 与 `echoed'type == u32`。
+因为 `pass_through` 的返回类型是编译期渐进描述 `Any`，Flurry 要求在运行期消费它时由目标上下文（如这里的 `: u32`）给出**具体的交付域（Concrete Delivery Domain）**——而不是在运行期偷偷造一个动态装箱盒子。只要目标域匹配，编译器在实例化期就把 `pass_through(9u32)` 坍缩成纯粹的 `u32 -> u32`，零标签、零堆分配、零向下转型开销。
 
 ---
 
@@ -153,7 +162,7 @@ test {
   目标类型 ?u32 主动下推（Push Down）进每个分支：
   • then 分支的 `8`    ──► 在 ?u32 引导下直接构造为有值的 ?u32
   • else 分支的 `null` ──► 在 ?u32 引导下直接构造为空的 ?u32
-  最终良好汇合为 ?u32，根本免于退化成 Any。
+  最终良好汇合为 ?u32，根本不会退化成 Any。
 ```
 
 让我们用 进阶代码来验证分支汇合与目标下推的精妙配合：
@@ -199,7 +208,7 @@ test {
 | **`any`（值通配描述）** | 编译期描述某已知类型下的任意编译期值 | 用于依赖类型参数或模式中的未知编译期值占位 |
 | **描述兼容性 (`~`)** | 定义期检查未决类型（如 `defer Pick(flag)`）的合法性 | 兼容性**并非**传递相等性（`u32 ~ Any` 且 `bool ~ Any` $\nRightarrow u32 == bool`） |
 | **未知成员拦截** | 对 `T: Type` 或 `Any` 调用未受契约保证的方法 | 定义期直接报错，不像动态语言那样拖到运行期 |
-| **分支汇合与目标下推** | `if / match` 多分支类型合并 | 同构归一、异构无上下文归 `Any`、`never` 免于污染另一分支、有目标上下文时向下引导构造 |
+| **分支汇合与目标下推** | `if / match` 多分支类型合并 | 同构归一、异构无上下文归 `Any`、`never` 不会污染另一分支、有目标上下文时向下引导构造 |
 
 ---
 

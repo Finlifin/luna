@@ -50,6 +50,8 @@ effect_variant -> attribute* async? inline? id(parameter*) (-> result)?
 让我们用 `effect enum Report` 重构出简洁清晰的 改进代码：
 
 ```flurry
+use std.prelude.*;
+
 -- 声明一个包含两个不同签名操作的效应组 Report
 effect enum Report {
     count() -> u32,
@@ -69,8 +71,11 @@ test {
         -- 分别按各自的操作返回类型 Y 交付结果：
         -- count() 交付 u32，message(text) 交付 void。
         Report.count() => 4u32,
-        Report.message(text) => println("{}", text),
+        Report.message(text) => {
+            println("{}", text);
+        },
     }
+    assumes result == 8u32;
     println("{}", result); -- 依次输出：begin、end、8
 }
 ```
@@ -80,11 +85,13 @@ test {
 ## 三、多层嵌套与同名转发：为什么内层 Handler 调 `read_number()#` 不会死循环？
 
 在系统架构中，最强大的设计模式莫过于**中间件 / 装饰器（Middleware / Decorator）**：
-假设底层硬件或测试驱动在外层提供了一个基础的 `read_number` 处理器（返回原始值 `12u32`）。现在，我们想在中间加一层透明的“缩放适配器” `with_halved_input`：它拦截内部发出的每一次 `read_number()#` 请求，先向外层索要原始数值，除以 `2` 之后再交回给内部主体。
+假设底层硬件或测试驱动在外层提供了一个基础的 `read_number` 处理器（返回原始值 `5u32`）。现在，我们想在中间加一层透明的“偏移适配器” `with_offset_input`：它拦截内部发出的每一次 `read_number()#` 请求，先向外层索要原始数值，加 `1` 之后再交回给内部主体。
 
 让我们先看这段代码在 Flurry 中是如何写的：
 
 ```flurry
+use std.prelude.*;
+
 effect read_number() -> u32;
 
 fn twice_input() -> #[read_number] u32 {
@@ -93,50 +100,51 @@ fn twice_input() -> #[read_number] u32 {
     first + second
 }
 
--- 中间件层：拦截内层的 read_number，向更外层的 read_number 请求并折半。
-fn with_halved_input() -> #[read_number] u32 {
+-- 中间件层：拦截内层的 read_number，向更外层的 read_number 请求并加 1。
+fn with_offset_input() -> #[read_number] u32 {
     twice_input()# {
         read_number() => {
             -- ⚠️ 核心问题：这里也写了一句 read_number()#，
             -- 为什么它不会死循环跳回当前这个花括号分支自己身上？
             let original = read_number()#;
-            original / 2u32
+            original + 1u32
         },
     }
 }
 
 test {
-    let result = with_halved_input()# {
-        read_number() => 12u32,
+    let result = with_offset_input()# {
+        read_number() => 5u32,
     }
+    assumes result == 12u32;
     println("{}", result); -- 两次请求各得 6u32，相加输出：12
 }
 ```
 
 ### Deep Handler 的边界法则与重装机制
 
-为什么 `with_halved_input` 里的 `read_number()#` 不会死循环？为什么 `twice_input` 里的第二次 `read_number()#` 又能继续回到内层除二处理器？
+为什么 `with_offset_input` 里的 `read_number()#` 不会死循环？为什么 `twice_input` 里的第二次 `read_number()#` 又能继续回到内层偏移处理器？
 
 让我们用一张图看懂 Flurry **Deep Handler（深处理器）** 的黄金执行法则：
 
 ```text
-  ┌─────────────────── [ 外层 Handler H_outer: 返回 12u32 ] ───────────────────┐
+  ┌─────────────────── [ 外层 Handler H_outer: 返回 5u32 ] ────────────────────┐
   │                                                                            │
-  │   ┌─────────────── [ 内层 Handler H_inner: 除 2 转换 ] ───────────────┐    │
+  │   ┌─────────────── [ 内层 Handler H_inner: 加 1 转换 ] ───────────────┐    │
   │   │  被包裹主体 twice_input():                                        │    │
   │   │    1. 发起第 1 次请求 read_number()#  ───────┐                    │    │
   │   │    4. 恢复后【重装 H_inner】，发起第 2 次请求 ─┼───► 同样命中 H_inner!   │
   │   └──────────────────────────────────────────────┼────────────────────┘    │
   │                                                  ▼                         │
   │   2. H_inner 的处理分支在【H_inner 边界之外、H_outer 边界之内】执行        │
-  │      因此分支内的 read_number()# 直接向上命中 H_outer (拿到 12u32)，        │
-  │      算出 12 / 2 = 6u32 后，带着 H_inner 保护壳交回给主体                  │
+  │      因此分支内的 read_number()# 直接向上命中 H_outer (拿到 5u32)，         │
+  │      算出 5 + 1 = 6u32 后，带着 H_inner 保护壳交回给主体                   │
   └────────────────────────────────────────────────────────────────────────────┘
 ```
 
 请牢记这两条关键规则：
 1. **分支在当前边界外执行**：当 `H_inner` 拦截到请求并开始运行它的处理分支时，该分支本身处于 **`H_inner` 的边界之外（即 `H_outer` 的环境内）**。因此分支里发出的同名请求 `read_number()#` 天然发往外层 `H_outer`，不会自己咬自己的尾巴。
-2. **恢复时自动重装（Re-install on Resume）**：当 `H_inner` 的分支把 `6u32` 交回给 `twice_input` 的暂停点时，`twice_input` 剩余的计算依然包裹在 `H_inner` 之内。因此紧接着发出的第二次请求依然由 `H_inner` 拦截，免因处理完第一次就“卸载失效”。
+2. **恢复时自动重装（Re-install on Resume）**：当 `H_inner` 的分支把 `6u32` 交回给 `twice_input` 的暂停点时，`twice_input` 剩余的计算依然包裹在 `H_inner` 之内。因此紧接着发出的第二次请求依然由 `H_inner` 拦截，不会因为处理完第一次就“卸载失效”。
 
 ---
 
@@ -171,6 +179,11 @@ fn entry() -> bool {
         ask(value) => not value,
     }
 }
+
+test {
+    let ok = entry();
+    assumes ok;
+}
 ```
 
 看看 `entry()` 的执行轨迹：
@@ -199,13 +212,16 @@ typealias RepeatedError = ![InputErr] ![InputErr] u32;
 typealias OneLayer = #[read_number] u32;
 typealias TwoLayers = #[read_number] #[read_number] u32;
 
-comptime {
+pure comptime fn rows_distinguished() -> bool {
     -- 1. 错误行是唯一标签集合：无论经过多少层传播，同一个错误类型只是同一个返回分支。
-    assumes OneError == RepeatedError;
-
     -- 2. 效应行是带作用域层级的标签序列（Scoped Labels）：
-    -- 两层 read_number 代表需要【两层嵌套的 Handler 实例（Occurrences）】来分别消去。
-    assumes OneLayer != TwoLayers;
+    --    两层 read_number 代表需要【两层嵌套的 Handler 实例（Occurrences）】来分别消去。
+    OneError == RepeatedError and OneLayer != TwoLayers
+}
+
+test {
+    const ok = rows_distinguished();
+    assumes ok;
 }
 ```
 
@@ -233,7 +249,7 @@ comptime {
 但在真实的微型运行时工程里，一个虚拟时钟 `VirtualClock`、一个递增计数器 `Counter` 或一个协程栈池 `StackPool`，往往是一个**带有内部状态字段的结构体对象**，甚至是由第三方库预先封装好的组件。
 
 如果我们想把一个实现了特定 Trait 的结构体对象 `handler` 直接挂载为某段计算的处理器：
-- 为什么 Flurry 的设计核心规则明确规定：**“函数签名省略添加 `handles`”**？
+- 为什么 Flurry 的设计核心规则明确规定：**“函数签名不添加 `handles`”**？
 - 我们该如何用模式绑定 **`let handler handles LimitErr = ...`** 和后缀 **`expr.use(handler)`** 把对象化的处理能力优雅地注入到计算中？
 
 下一期 **《Flurry 演进手记 (144)：为什么函数签名里省略 handles——基于 Trait 的处理能力（Handling Capability）与 .use(handler)》**，我们将打通第五卷 Trait 系统与第七卷代数效应的任督二脉。

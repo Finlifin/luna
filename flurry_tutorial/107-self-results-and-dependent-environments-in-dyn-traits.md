@@ -6,7 +6,7 @@
 > **“我们的动态插件接口 `Duplicate` 需要提供一个快照复制方法 `fn duplicate(*self) -> Self`。拿到一个 `source: dyn Duplicate` 之后，我想直接调用 `let copied = source.duplicate();` 拿到一份独立的快照，然后继续在 `copied` 上调用接口方法。”**
 
 如果你是从 Rust 转过来的老手，听到这句话的第一反应一定是摇头苦笑：
-在 Rust 中，一旦一个 Trait 的方法直接返回按值的 `Self`，这个 Trait 就会立刻丧失 `dyn` 兼容性（违反 Object Safety）。因为调用者在编译期无从得知隐藏的 `Self` 具体是谁，自然难以按裸具体类型接收它。你严禁不去搞一套繁琐的 `Box<dyn DuplicateClone>` 辅助 Trait 曲线救国。
+在 Rust 中，一旦一个 Trait 的方法直接返回按值的 `Self`，这个 Trait 就会立刻丧失 `dyn` 兼容性（违反 Object Safety）。因为调用者在编译期无从得知隐藏的 `Self` 具体是谁，自然难以按裸具体类型接收它。你不得不去搞一套繁琐的辅助 Trait 曲线救国。
 
 非但如此，如果某个传感器的 `Reading` 实现还需要依赖一个外部运行时校准器或内存空间 `space: Space`，裸的两个 `usize` 根本装不下这份额外环境，怎么防止环境在跨界传递时被悄悄弄丢？
 
@@ -24,7 +24,7 @@
 |  返回 Self vs 接收 Self 参数的不对称性                         |
 |                                                                         |
 |  【情况 A：返回 Self —— `fn duplicate(*self) -> Self`】                 |
-|    • 被调用的具体实现（比如 `CodeValue::duplicate`）自己清清楚楚知道     |
+|    • 被调用的具体实现（比如 `CodeValue.duplicate`）自己清清楚楚知道     |
 |      `Self` 是 `CodeValue`                                              |
 |    • 它在内部构造出新的 `CodeValue` 后，只要连同 `CodeValue as Duplicate`|
 |      的实现证据和环境一起**重新封闭（Re-enclose）**成一个新的           |
@@ -35,7 +35,7 @@
 |      和 `b: dyn Combiner`（里面藏着 `PulseCounter`）。                 |
 |    • 它们的表面类型都叫 `dyn Combiner`，但它们的隐藏主体 `Self`         |
 |      根本不是同一个类型                                                 |
-|    • 如果允许调用 `a.combine(b)`，`Gauge::combine` 就会把               |
+|    • 如果允许调用 `a.combine(b)`，`Gauge.combine` 就会把                |
 |      `PulseCounter` 的内存当成 `Gauge` 来读，当场引爆内存安全问题  ❌   |
 +-------------------------------------------------------------------------+
 ```
@@ -71,7 +71,7 @@ impl Duplicate for CodeValue {
 }
 
 test {
-    let original = CodeValue { value: 9 }
+    let original = CodeValue { value: 9u32 }
 
     -- 1. source 是借用 original 指针封装的动态视图
     let source = original.ref.dyn(Duplicate);
@@ -80,11 +80,13 @@ test {
     -- 内部生成新的 CodeValue，并自动连同实现证据重新封闭为新的动态接口对象 copied。
     let copied = source.duplicate();
 
-    println("{} {}", source.code(), copied.code());
+    let a = source.code(); -- 9u32
+    let b = copied.code(); -- 9u32
+    let _ = a + b;
 }
 ```
 
-运行这段代码，它会稳稳输出 `9 9`。
+运行这段代码，`source.code()` 和 `copied.code()` 都稳稳返回 `9`。
 
 请仔细体会 `source` 与 `copied` 在所有权与资源责任上的精妙差别：
 1. **`source`** 是通过 `original.ref.dyn(Duplicate)` 按指针封装的，它只借用外部的 `original`，不负责清理 `original`；
@@ -117,7 +119,7 @@ fn bad_dyn_self_param(left: dyn Mergeable, right: dyn Mergeable) -> u32 {
 
 Flurry 的答案是：**不暗中丢弃环境，而是用 `%c dyn Trait` 把所需的环境闭包限定（Closure Context）显式反映在类型上。**
 
-- 当所选实现免去额外环境时，环境限定 `c` 为空，自动消去限定，化简为固定两个 `usize` 的**裸 `dyn Trait`**；
+- 当所选实现不需要额外环境时，环境限定 `c` 为空，自动消去限定，化简为固定两个 `usize` 的**裸 `dyn Trait`**；
 - 当所选实现需要额外环境时（例如需要名为 `space` 的 `Space` 环境），构造动态接口会推导出带环境限定的类型，如 **`%{space: Space = space} dyn Drop`**。
 
 ```
@@ -142,9 +144,13 @@ Flurry 的答案是：**不暗中丢弃环境，而是用 `%c dyn Trait` 把所�
 使用 `where c: Type.vars.Closure` 对环境做参数化即可。
 
 ```flurry
+trait Reading {
+    fn read(*self) -> u32;
+}
+
 -- 环境参数化的转交函数：
 -- 当 c 为空时，%c dyn Reading 就是裸 dyn Reading；
--- 当 c 并非空时，环境 c 随完整动态接口值一同安全交付。
+-- 当 c 非空时，环境 c 随完整动态接口值一同安全交付。
 fn relay_reading(reading: %c dyn Reading) -> %c dyn Reading
 where
     c: Type.vars.Closure
@@ -156,7 +162,11 @@ where
 如果你试图在转交函数里把返回类型强行改成裸 `dyn Reading`，企图把非空的依赖环境 `c` 偷偷抹掉：
 
 ```flurry
--- ❌ 编译期直接报错。
+trait Reading {
+    fn read(*self) -> u32;
+}
+
+-- ❌ 编译期直接报错：
 -- 当 c 为非空环境变量时，返回裸 `dyn Reading` 意味着丢弃了方法执行所必需的环境 `c`。
 fn bad_strip_env(reading: %c dyn Reading) -> dyn Reading
 where
@@ -172,10 +182,10 @@ where
 
 除了 `Self` 参数和环境擦除之外，`docs/traits/dynamic-interfaces.md` 还为我们划定了清晰的动态接口边界。在使用 `dyn Trait` 时，请牢记以下四条准则：
 
-1. **`comptime`-only 成员禁止充当运行时分派入口**：
-   如果一个 Trait 里包含 `comptime fn marker() -> Integer`，它可以在 `.dyn(...)` 封装之前用来计算关联常量或布局，但调用者**禁止于运行时通过 `dyn` 虚表去发起一次任意的 `comptime` 查询**（因为运行时没有编译器引擎。）。
-2. **未知的关联类型禁用 `Any` 糊弄过去**：
-   动态接口调用的方法如果涉及关联项（如 `assoc Output: Type`），该关联项必须已被具体固定、通过已有依赖交付，或者随隐藏主体一同封闭。编译器免将未知的关联类型偷偷替换成 `Any` 来掩盖调用表示缺失。
+1. **`comptime`-only 成员不能充当运行时分派入口**：
+   如果一个 Trait 里包含 `comptime fn marker() -> Integer`，它可以在 `.dyn(...)` 封装之前用来计算关联常量或布局，但调用者**不能在运行时通过 `dyn` 虚表去发起一次任意的 `comptime` 查询**（因为运行时没有编译器引擎）。
+2. **未知的关联类型不能用 `Any` 糊弄过去**：
+   动态接口调用的方法如果涉及关联项（如 `assoc Output: Type`），该关联项必须已被具体固定、通过已有依赖交付，或者随隐藏主体一同封闭。编译器不会将未知的关联类型偷偷替换成 `Any` 来掩盖调用表示缺失。
 3. **带泛型子句参数的方法需在边界兑现实例**：
    无法只在运行时虚表里放一个普通函数指针，就承诺支持未来任意未知的类型参数调用。
 4. **封装环境跨边界后仍须有效**：

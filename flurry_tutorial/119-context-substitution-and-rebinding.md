@@ -2,7 +2,7 @@
 
 > **阅读指南**：在上一回（第 118 回）中，我们掌握了 `'(...)` 与 `~<...>` 的阶段切换与单洞规则。当我们在编译期把许多独立生成的代码片段组装成一个完整的状态机时，最核心的工作就是**“接水管”**——把一段代码期望的输入端口，连接到当前作用域里的真实运行时变量上。结合 `docs/cmtt/contexts-and-substitution.md`，本篇我们将深入解析 CMTT 的 **上下文替换（Context Substitution）**：
 > 1. 构造时映射 `'[port = a](...)` 与接入时映射 `~[port = b]<...>` 的方向口诀是什么？
-> 2. 为什么 `~[left = right, right = left]<code>` 能够良好交换两个输入，而免于发生顺序覆盖？
+> 2. 为什么 `~[left = right, right = left]<code>` 能够良好交换两个输入，而不会发生顺序覆盖？
 > 3. 默认对应（Default Correspondence）、卫生性（Hygiene）与资源所有权检查在替换后是如何协同工作的？
 
 ---
@@ -18,7 +18,7 @@
 
 在传统的非卫生宏或简单的模板替换里，代码拼接完全靠“名字长的一样就自动粘在一起”：
 
-```flurry
+```text
 -- 如果代码拼接只看变量名字符串
 -- 问题 1：子模块叫 input: u8，主函数叫 packet_byte: u8，名字有所差异就接不上。
 -- 问题 2：主函数里恰好有个同名的 let input: bool = true;
@@ -66,7 +66,7 @@
 
 ### 端口重定向与无覆盖的“同时交换（Simultaneous Swap）”
 
-更棒的是，替换表 `[ left = right, right = left ]` 中的所有映射是**同时发生（Simultaneous）**的。编译器会一次性解析所有右侧标识符在当前作用域中的真实绑定身份，然后再统一赋给左侧的接口端口，免按从左到右的文本顺序互相覆盖。
+更棒的是，替换表 `[ left = right, right = left ]` 中的所有映射是**同时发生（Simultaneous）**的。编译器会一次性解析所有右侧标识符在当前作用域中的真实绑定身份，然后再统一赋给左侧的接口端口，不会按从左到右的文本顺序互相覆盖。
 
 让我们通过一段真实的 Flurry 代码，验证端口暴露、重定向与同时交换：
 
@@ -82,7 +82,7 @@ fn redirected(a: i32, b: i32, replacement: i32) -> i32 {
     ~[port = replacement]<code>
 }
 
--- 场景 2：同时交换两个上下文端口，免于发生顺序覆盖。
+-- 场景 2：同时交换两个上下文端口，不会发生顺序覆盖。
 fn swapped(left: i32, right: i32) -> i32 {
     const code: < left: i32, right: i32 |- i32 > = '(left - right);
 
@@ -93,8 +93,13 @@ fn swapped(left: i32, right: i32) -> i32 {
 }
 
 test {
-    println("redirected: {}", redirected(1i32, 2i32, 40i32));
-    println("swapped: {}", swapped(3i32, 10i32));
+    let r = redirected(1i32, 2i32, 40i32);
+    let s = swapped(3i32, 10i32);
+    if r != 42i32 or s != 7i32 {
+        std.process.panic("unexpected substitution result");
+    }
+    println("redirected: {}", r);
+    println("swapped: {}", s);
 }
 ```
 
@@ -106,7 +111,7 @@ test {
 当然无须。只要上下文对应关系是**早已确立且无歧义的**，你直接写 `~<code>` 就能享受丝滑的 **默认对应（Default Correspondence）**。
 
 哪些情况下编译器会自动建立合法的默认对应？
-1. **引用时保留的原绑定**：比如在 `fn read_original(value: i32)` 里直接写 `const code = '(value + 1i32);`，`code` 已经记住了形参 `value` 的身份，直接 `~<code>` 即可（哪怕中间又声明了一个同名的 `let value = 100i32;` 亦免于篡改它。）；
+1. **引用时保留的原绑定**：比如在 `fn read_original(value: i32)` 里直接写 `const code = '(value + 1i32);`，`code` 已经记住了形参 `value` 的身份，直接 `~<code>` 即可（哪怕中间又声明了一个同名的 `let value = 100i32;` 也不会篡改它）；
 2. **模板（`template fn`）明确授予的接口绑定**：当模板通过 `quote lambda body: < adjusted: i32 |- i32 >` 向调用者的代码块授予了 `adjusted` 绑定时，模板内部建立了 `let adjusted = ...` 后，直接写 `~<body>` 就能自动对上号。
 
 ### 用 `template fn` 体验零样板的默认对应
@@ -131,15 +136,19 @@ fn doubled use with_adjusted {
 
 test {
     -- (20 + 1) * 2 == 42
-    println("doubled: {}", doubled(20i32));
+    let v = doubled(20i32);
+    if v != 42i32 {
+        std.process.panic("unexpected template result");
+    }
+    println("doubled: {}", v);
 }
 ```
 
 与此同时，为了防止上下文替换沦为绕过类型与内存安全的后门，编译器在接线时严格把守着 **三条安全红线**（见 `docs/cmtt/contexts-and-substitution.md`）：
 
 1. **红线 1：替换表右侧只能写标识符（绑定名），无法塞入任意有副作用的表达式。**
-   为什么？因为如果允许写 `~[x = produce_side_effect()]<code>`，而 `x` 在 `code` 里出现了三次（比如 `x + x + x`），你是希望 `produce_side_effect()` 执行一次还是三次？为了避免这种C宏式的重复求值歧义，CMTT 规定**替换表右侧只能是已经存在的绑定标识符**。如果要先计算表达式，请先老老实实用 `let tmp = produce_side_effect();` 建立运行时绑定，再写 `~[x = tmp]<code>`。
-2. **红线 2：凭空捏造的虚拟端口不会仅仅因为外面有个“同名变量”就盲目粘合（除并非经由模板授权或显式映射）**，缺失供应或存在歧义时直接报错。
+   为什么？因为如果允许写 `~[x = produce_side_effect()]<code>`，而 `x` 在 `code` 里出现了三次（比如 `x + x + x`），你是希望 `produce_side_effect()` 执行一次还是三次？为了避免这种 C 宏式的重复求值歧义，CMTT 规定**替换表右侧只能是已经存在的绑定标识符**。如果要先计算表达式，请先老老实实用 `let tmp = produce_side_effect();` 建立运行时绑定，再写 `~[x = tmp]<code>`。
+2. **红线 2：凭空捏造的虚拟端口不会仅仅因为外面有个“同名变量”就盲目粘合（除非经由模板授权或显式映射）**，缺失供应或存在歧义时直接报错。
 3. **红线 3：替换成同一个对象时，必须通过真实的别名与仿射资源检查。**
    你可以把两个输入端口映射到同一个变量 `~[a = x, b = x]<code>`，但如果 `code` 内部先后两次按值移动（Move）并消费了 `a` 和 `b`，接入后的资源检查器会立刻发现同一个 `x` 被消费了两次，直接报错拦截。
 
@@ -168,7 +177,7 @@ fn broken_substitutions() -> i32 {
 | 替换机制 / 规则 | 语法形式 | 核心语义保证 |
 | :--- | :--- | :--- |
 | **构造时暴露端口** | `'[port = a](a + b)` | 将内部绑定 `a` 暴露为可替换接口 `port`，其余绑定保持原身份 |
-| **接入时同时替换** | `~[left = right, right = left]<code>` | 所有映射同时生效，免于发生按文本顺序的覆盖污染 |
+| **接入时同时替换** | `~[left = right, right = left]<code>` | 所有映射同时生效，不会发生按文本顺序的覆盖污染 |
 | **默认对应与模板授权** | `~<code>` / `fn f use tmpl { ... }` | 已锁定的原绑定身份与模板授予的上下文自动对接，免疫同名遮蔽 |
 | **右侧仅限标识符 + 资源重检** | `substitution -> id = id` | 避免宏参数重复求值副作用；接入后按真实对象身份重跑别名与移动检查 |
 
@@ -178,7 +187,7 @@ fn broken_substitutions() -> i32 {
 
 到这里，我们已经把 CMTT 的第一类代码值——**表达式代码 `< Ψ |- T >`** 玩得炉火纯青了：它站在上下文 $\Psi$ 的肩膀上，向右计算出结果 $T$。
 
-但是，在写协议解析器或状态机时，光能拼接“表达式”还远远欠缺。想一想，在 `match` 语句里，箭头 `=>` 左边的 **模式（Pattern）** 才是重头戏：
+但是，在写协议解析器或状态机时，光能拼接“表达式”还远远不够。想一想，在 `match` 语句里，箭头 `=>` 左边的 **模式（Pattern）** 才是重头戏：
 - 有时候我们要匹配一个区间 `(20u32..100u32) as number`；
 - 有时候我们要解构一个元组 `(left, right)` 或枚举变体 `.add(number)`；
 - 此外：**模式本身非但要检查输入值，它还会在匹配成功时“无中生有”地生产出一批新的局部变量（如 `number`、`left`、`right`），交给箭头 `=>` 右边的表达式代码去使用。**

@@ -11,7 +11,7 @@
 - 假设在我们的遥测引擎里，`Serialize<.json>` 有两种迥然各异的实现策略：
   1. `by_fields`：把结构体按 `{ "id": 7, "temp": 36 }` 的标准键值对象序列化（适合大多数业务日志）；
   2. `by_compact_tuple`：把结构体按 `[7, 36]` 的无键名紧凑数组序列化（适合高吞吐传感器遥测流）。
-- 在只有单一派生宏的语言里，你严禁不在结构体上挂满各种专用的辅助宏属性（如 `#[serde(serialize_with = "...")]`），甚至为了换一种策略而再去包一层代理结构体。
+- 在只有单一派生宏的语言里，你不得不在结构体上挂满各种专用的辅助宏属性（如 `#[serde(serialize_with = "...")]`），甚至为了换一种策略而再去包一层代理结构体。
 
 而在 Flurry 中，**接口（Trait）与生成该接口实现的策略（Deriver Strategy）是解耦的一对多关系**。同一个接口可以拥有任意多个具名策略，并且可以指定其中一个作为**默认策略**。
 
@@ -24,11 +24,12 @@
 ### 💡 名称解析小贴士：属性位置没有特殊机制，直接支持 `use ... as` 别名
 
 在 Flurry 的 6 个内置包（`builtin`、`meta`、`std`、`build`、`attrs`、`verification`）中，`attrs` 专门提供语言级的属性构造接口。
-需要特别注意的是：**前缀属性 `^expr` 中的 `expr` 采用与普通代码完全相同的名称解析规则**。编译器免于在 `^` 后面搞特殊作弊去优先搜索 `attrs`。因此，你既可以写完整路径 `^attrs.derivation.default`，也可以像导入普通符号一样，用 `use attrs.derivation.default as default_strategy;` 给它起一个简短的别名。
+需要特别注意的是：**前缀属性 `^expr` 中的 `expr` 采用与普通代码完全相同的名称解析规则**。编译器不会在 `^` 后面搞特殊作弊去优先搜索 `attrs`。因此，你既可以写完整路径 `^attrs.derivation.default`，也可以像导入普通符号一样，用 `use attrs.derivation.default as default_strategy;` 给它起一个简短的别名。
 
 让我们看一段同时展示**显式具名策略（`.use(...)`）**与**默认策略（`^attrs.derivation.default`）**的完整示例：
 
 ```flurry
+use std.prelude.*;
 -- 也可以取别名：use attrs.derivation.default as default_strategy;
 
 trait FormatLabel
@@ -73,6 +74,7 @@ test {
 让我们再用别名写法演示一次干净的默认策略注册：
 
 ```flurry
+use std.prelude.*;
 use attrs.derivation.default as default_strategy;
 
 trait Code {
@@ -90,6 +92,14 @@ derive fn constant_code for Code {
 
 -- 自动使用标记了 ^default_strategy 的 constant_code 策略
 derive Code for Marker;
+
+test {
+    let marker = Marker {}
+    if marker.code() != 7u32 {
+        std.process.panic("unexpected derived code");
+    }
+    println("{}", marker.code()); -- 输出：7
+}
 ```
 
 ---
@@ -123,7 +133,7 @@ derive Code for Marker;
 因此，Flurry 规定：**注册默认策略（`^attrs.derivation.default`）必须具备本地定义依据。**
 编译器会按照我们在第 099 期学过的有序观察法则，按声明头和实参次序检查 `derive fn` 所针对的完整 Trait 表达式：
 - 如果该 Trait 本身是当前包定义的本地 Trait，可以直接注册默认策略；
-- 如果该 Trait 来自外部包，则在遇到**第一个本地名义身份（比如本地定义的格式类型参数）之前，无法出现自由量化参数**。
+- 如果该 Trait 来自外部包，则在遇到**第一个本地名义身份（比如本地定义的格式类型参数）之前，不能出现自由量化参数**。
 - 至于省略 `^attrs.derivation.default` 的普通具名策略（Named Strategy），则可以公开导出供其他包通过 `.use(strategy)` 显式选用（但生成的最终产物依然要在调用包通过普通的包归属检查）。
 
 ---
@@ -190,7 +200,7 @@ derive FormatLabel<.json>.use(compact_json_label) for Record;
 | **使用默认策略派生** | `derive Trait for Type;` | 自动检索唯一适用的默认策略；若有多个默认策略竞争则报错，不按导入顺序猜 |
 | **显式指定具名策略** | `derive Trait.use(strat) for Type;` | 仅检查所指明的 `strat`；若无从适用直接报错，**不暗中回退到默认策略** |
 | **默认策略注册归属** | 本地 Trait 或首个本地身份前无自由参数 | 防止第三方包随意篡改外部接口的全局默认派生行为 |
-| **策略身份擦除核心规则** | 策略名 $\notin$ 最终接口身份 | 同一主体、同一完整接口实例、同一相上禁用两个不同策略重复 `derive` |
+| **策略身份擦除核心规则** | 策略名 $\notin$ 最终接口身份 | 同一主体、同一完整接口实例、同一相上禁止用两个不同策略重复 `derive` |
 
 ---
 
@@ -200,8 +210,8 @@ derive FormatLabel<.json>.use(compact_json_label) for Record;
 从 `trait` 与 `assoc` 声明、正负约束组合（`:-` 与 `requires not`）、统一深度结构精度、有序本地身份规则（Coherence），到跨越双层宇宙的两相 Trait、`Splice` 协议、语言运算符协议，直至纯语言级的 `derive fn` 与策略体系。
 
 但在第五卷的后半程（106–115），还有更加硬核的挑战在等待着我们的遥测与张量序列化引擎：
-- 当一个对象同时通过固有方法（Inherent Methods）、多个 Trait 实现、甚至多级指针解引用（`*T`）暴露了成员时，**编译器的成员投影（Member Projection）与接收者自动适配（Receiver Adaptation）到底遵循怎样的精确优先级？**
-- 当一个 Trait 实现本身**依赖运行时的环境对象**（比如序列化或内存池操作需要绑定一个运行时的 `Arena` 或 `CodecContext` 实例）时，Flurry 是如何通过 `where` 替换与环境交付把运行时依赖无缝注入进 Trait 实现里的？
-- 当我们在运行期需要把不同传感器放进同一个异构数组里时，如何用 `expr.dyn(Trait)` 构造**按需动态分派接口（Dynamic Interfaces）**？
+- 当我们在运行期需要把不同传感器（`Gauge`、`FixedReading`）放进同一个异构容器或按运行期条件动态切换实现时，如何用 **`expr.dyn(Trait)`** 构造**按需动态分派接口（`dyn Trait`）**，并在擦除具体类型的同时继续守住借用来源与内存安全底线？
+- 当 `dyn Trait` 的方法返回 `Self` 或者依赖运行时的标定环境对象时，类型系统如何自动交付依赖并在编译期拦截不合法的二元 `Self` 调用？
+- 随后，我们将深入关联错误/效应行、零拷贝编解码器（Zero-Copy Codec）、成员投影 `.as(Trait)` 消歧以及包与伞包（Umbrella Package）组织。
 
-下一期 **《Flurry 演进手记 (106)：方法调用的幕后侦探——成员投影、接收者自动适配与显式 .as(Trait) 消歧》**，让我们继续深入类型系统的核心腹地。
+下一期 **《Flurry 演进手记 (106)：当静态分派不够用时——动态接口 dyn Trait、类型擦除与零成本按需虚表》**，让我们正式迈入动态分派与类型擦除的世界。

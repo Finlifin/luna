@@ -23,11 +23,16 @@ pub fn adjust(value: i32) -> i32 {
 pub fn show_adjusted(value: i32) -> i32 {
     adjust(value)
 }
+
+test {
+    let out = show_adjusted(41);
+    assumes out == 42;
+}
 ```
 
 在 Flurry 中，函数的**外部接口契约（参数类型、返回类型、`where` 约束、错误与效应限定）**全部显式体现在函数签名上。
 - 当你在维护代码时，把 `adjust` 函数体里的 `value + 1` 改为 `value + 2`，它的签名 `fn(i32) -> i32` 没有任何变化；
-- 所有调用 `adjust` 的上层模块（如 `show_adjusted`）所依赖的类型与效应契约依然完全成立，免因函数体内部实现的调整而破坏上层调用点的类型正确性。
+- 所有调用 `adjust` 的上层模块（如 `show_adjusted`）所依赖的类型与效应契约依然完全成立，不会因函数体内部实现的调整而破坏上层调用点的类型正确性。
 
 ```text
   [ 函数签名作为稳定的契约防火墙 ]
@@ -48,16 +53,27 @@ pub fn show_adjusted(value: i32) -> i32 {
 在 Flurry 中，我们无需使用脆弱的 C 预处理器文本宏 `#ifdef DEBUG`，而是直接在编译期读取内置 `build` 包提供的强类型配置对象：
 
 ```flurry
-const ACTIVE_LIMIT: usize = comptime {
-    if build.mode matches .debug {
+pure comptime fn active_limit(is_debug: bool) -> usize {
+    if is_debug {
         64
     } else {
         1024
     }
 }
 
+-- 在带 --build-mode 的包构建中可传入 `build.mode matches .debug`；
+-- 增量缓存按实际读取的构建实例配置精确追踪依赖并决定是否失效。
+const ACTIVE_LIMIT: usize = active_limit(true);
+
 pub fn check_capacity(requested: usize) -> bool {
     requested <= ACTIVE_LIMIT
+}
+
+test {
+    let ok = check_capacity(32);
+    let over = check_capacity(128);
+    assumes ok;
+    assumes not over;
 }
 ```
 
@@ -81,6 +97,13 @@ fn is_even(n: u32) -> bool {
 
 fn is_odd(n: u32) -> bool {
     if n == 0 { false } else { is_even(n - 1) }
+}
+
+test {
+    let e = is_even(8);
+    let o = is_odd(7);
+    assumes e;
+    assumes o;
 }
 ```
 
@@ -116,10 +139,10 @@ const SECOND: u32 = FIRST + 1;
 ## 五、 下一篇预告
 
 在实际的业务函数中，往往会同时出现多种控制流与抽象特性：
-- 带返回值的 `loop { ... break val; }` 结构化循环；
+- 结构化 `while` 循环；
 - 捕获了外部变量的闭包 `|x| x + base`；
 - 可恢复错误返回 `!InputErr` 与代数效应 `#read_number` 的协同使用。
 
-当这些特性组合在同一个函数里时，它们的语义与执行边界是如何配合的？
+当这些特性组合在同一个函数里进入 **IIR（高级具体实例表示）** 时，为什么 IIR 刻意保留这些高级结构而不预设为 SSA？它们的语义与执行边界是如何配合的？
 
 下一篇 **[Flurry 演进手记 (188)：高阶控制流、闭包与双轨效应的协同法则——结构化循环、按需捕获与 `!Err` / `#Effect` 组合](./188-why-iir-preserves-high-level-structure-before-codegen.md)**，我们将通过具体代码示例一探究竟。

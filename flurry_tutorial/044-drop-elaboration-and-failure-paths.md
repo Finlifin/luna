@@ -13,46 +13,54 @@
 - 而在 Rust 中，局部变量虽然按逆序析构，但**结构体字段和数组元素实际上是按声明的正序（先 `first` 后 `second`）析构的**。
 
 那么，Flurry 选择了哪种顺序？当构造中途发生 `!` 错误提前退出，或者析构函数 `drop(*self)` 自己需要读取外部数据时，编译器又是如何运转的？
-让我们从一段对清理顺序和析构依赖产生误判的 初始代码开始。
+让我们从一段对清理顺序和析构依赖产生误判的初始代码开始。
 
 ---
 
-## 一、 当析构函数偷偷读取了已被改坏的缓冲区
+## 一、 当析构函数偷偷读取了已被移走或改坏的数据
 
-假设我们写了一个退出日志守卫 `PrintOnDrop`，它内部持有一个字符串切片 `text: str`，职责是在当前作用域结束、`PrintOnDrop` 被销毁的那一刻，把 `text` 打印出来。
+假设我们写了一个退出日志守卫 `PrintOnDrop`，它内部持有一个指向缓冲标签编号的指针 `tag_ptr: *u32`，职责是在当前作用域结束、`PrintOnDrop` 被销毁的那一刻，把该标签打印出来。
 
-一位工程师写下了下面这段看似平淡无奇的代码初始写法：
+一位工程师写下了下面这段看似平淡无奇的初始代码：
 
 ```flurry
 -- ❌ 编译期直接报错。
 use std.prelude.*;
 
+struct BufferTag {
+    id: u32,
+}
+
 struct PrintOnDrop {
-    text: str,
+    tag_ptr: *u32,
 }
 
 impl Drop for PrintOnDrop {
     fn drop(*self) {
-        println("audit on exit: {}", self.text.*);
+        println("audit on exit: {}", self.tag_ptr.*.*);
     }
 }
 
+fn finish_tag(tag: BufferTag) {
+    println("finished tag {}", tag.id);
+}
+
 fn bad_audit() {
-    let text = "ring_init".to_string();
-    -- observer 借用了 text 当前的字符缓冲区切片
-    let observer = PrintOnDrop { text: text.as_str() }
+    let tag = BufferTag { id: 42u32 }
+    -- observer 借用了 tag.id 的地址
+    let observer = PrintOnDrop { tag_ptr: tag.id.ref }
 
-    -- 随后工程师往 text 里追加了字符（可能触发堆缓冲区重新分配，释放旧缓冲区。）
-    text.push_str("_done");
+    -- 随后工程师把 tag 按值移交给了 finish_tag（tag 的原槽位随之失效！）
+    finish_tag(tag);
 
-    -- 工程师心想：“我在 push_str 之后再也没碰过 observer 这个变量啊。为什么会报错？”
+    -- 工程师心想：“我在 finish_tag 之后再也没碰过 observer 这个变量啊，为什么会报错？”
 }
 ```
 
 当编译器拦截掉 `bad_audit` 时，这位工程师深感困惑：
-> “在 `text.push_str("_done")` 之后，我明明没有写任何一行访问 `observer` 的代码。为什么编译器说我在作用域末尾非法读取了已失效的字符？”
+> “在 `finish_tag(tag)` 之后，我明明没有写任何一行访问 `observer` 的代码。为什么编译器说我在作用域末尾非法读取了已失效的目标？”（同理，如果 `observer` 借用的是 `String` 的字符缓冲区视图，随后对 `String` 做可能触发重分配的 `push_str`，也会面临完全相同的问题。）
 
-因为他忘了一件事：**`Drop` 并非机制，它是编译器在作用域出口为你实打实生成的一次未来函数调用。**
+因为他忘了一件事：**`Drop` 并非空气，它是编译器在作用域出口为你实打实生成的一次未来函数调用。**
 让我们先把 Flurry 自动清理（Drop Elaboration）的精密钟表拆开，看清它的每一颗齿轮（详见 `docs/resource-management/drop-elaboration.md`）。
 
 ---
@@ -127,11 +135,11 @@ test {
 仔细品味这个设计的精妙之处：
 1. **为什么父对象的 `Bundle.drop` 最先执行？**
    因为在销毁 `Bundle` 的那一刻，`Bundle.drop(*self)` 往往需要读取或操作它肚子里的字段 `self.first` 和 `self.second`（比如把未刷盘的数据刷出去）。如果先把字段销毁了才调用 `Bundle.drop`，父对象的析构函数看到的就全是一片废墟了。
-   而且，如果在 `Bundle.drop` 执行期间，你合法地把某个字段移走了，随后的自动字段清理就会聪明地**跳过那个已被移走的字段**，互异无重析构。
+   而且，如果在 `Bundle.drop` 执行期间，你合法地把某个字段移走了，随后的自动字段清理就会聪明地**跳过那个已被移走的字段**，绝不会重复析构。
 2. **为什么结构体字段、元组元素、数组元素全部采用“逆序清理”？**
    回忆我们在第 003 篇提到过的：在 Flurry 中，构造 `Bundle { first: ..., second: ... }` 时，字段是按声明顺序从前到后依次求值构造的（`first` 先诞生，`second` 后诞生，甚至后续字段的默认值可以依赖前面的字段）。既然**构造是从前到后**，那么**析构自然应该从后到前（逆序）**。这样无论是局部变量还是结构体字段，全都符合“后进先出（LIFO）”的栈式依赖法则。
 3. **最后一次读取不决定析构时机**：
-   不像某些带 GC 或激进死变量分析的语言，Flurry 的析构时机严格锚定在**词法作用域出口**（或显式移动/覆盖点），免因你在第 10 行之后没再显式读过变量，就在第 11 行偷偷把它提前析构掉。
+   不像某些带 GC 或激进死变量分析的语言，Flurry 的析构时机严格锚定在**词法作用域出口**（或显式移动/覆盖点），不会因为你在第 10 行之后没再显式读过变量，就在第 11 行偷偷把它提前析构掉。
 
 ---
 
@@ -163,6 +171,27 @@ test {
 ```flurry
 use std.prelude.*;
 
+struct Trace {
+    id: u32,
+}
+
+impl Drop for Trace {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+struct Bundle {
+    first: Trace,
+    second: Trace,
+}
+
+impl Drop for Bundle {
+    fn drop(*self) {
+        println("bundle");
+    }
+}
+
 enum BuildErr {
     Refused,
 }
@@ -178,9 +207,13 @@ fn make_bundle(fail: bool) -> !BuildErr Bundle {
     Bundle { first: first, second: second }
 }
 
+fn attempt_bundle(fail: bool) -> !BuildErr void {
+    let bundle = make_bundle(fail)!;
+}
+
 test {
-    make_bundle(true)! {
-        .Refused => println("failed cleanly"),
+    attempt_bundle(true)! {
+        .Refused => { println("failed cleanly"); },
     }
     -- 精确输出：
     -- drop 1
@@ -189,45 +222,59 @@ test {
 }
 ```
 
-哪怕你在同一个表达式里直接写 `Bundle { first: make_trace(1u32, false)!, second: make_trace(2u32, true)! }`，由于 `Bundle` 整体尚未完成构造，当第二个字段求值失败时，编译器也**只会清理已经成功构造完成的第一个字段 `first`**，免对半成品调用 `Bundle.drop`。
+哪怕你在同一个表达式里直接写 `Bundle { first: make_trace(1u32, false)!, second: make_trace(2u32, true)! }`，由于 `Bundle` 整体尚未完成构造，当第二个字段求值失败时，编译器也**只会清理已经成功构造完成的第一个字段 `first`**，不会对半成品调用 `Bundle.drop`。
 
 ---
 
-## 四、 揭开 传统报错之谜——`Drop` 的未来读取前提与不可交换核心规则
+## 四、 揭开最初报错之谜——`Drop` 的未来读取前提与不可交换核心规则
 
-现在，我们终于可以回到本篇开头的 `bad_audit`，徹底明白为什么编译器报错了它。
+现在，我们终于可以回到本篇开头的 `bad_audit`，彻底明白为什么编译器报错了它。
 
 在 Flurry 中，**自动清理（Drop）并非在低层代码生成时才塞进去的“黑盒实现细节”，而是在 Normalized IR 阶段就直接展开并参与全部安全检查的一等公民操作。**
 
-如下所示，对比正确版本 `valid_cleanup` 与错误版本 `bad_audit` 在作用域末尾的区别：
+如下所示，对比正确版本 `valid_audit` 与错误版本 `bad_audit` 在作用域末尾的区别：
 
 ```text
-  ✅ 正确版本 (`valid_cleanup`)：
-  let text = "ring_init".to_string();              ──► (1) 声明 text
-  let observer = PrintOnDrop { text: text.as_str() } ──► (2) 声明 observer (借用 text 的字符分配)
+  ✅ 正确版本 (`valid_audit`)：
+  var counter = 10u32;                              ──► (1) 声明 counter
+  counter = 42u32;                                  ──► (2) 完成普通更新（槽位保持存活）
+  let observer = PrintOnDrop { tag_ptr: counter.ref } ──► (3) 声明 observer (借用 counter)
   -- 作用域结束，按逆序展开 Drop：
-  -- [自动插入 1] observer.drop()  ──► 读取 `text` 的字符分配（此时 `text` 完好无损，✅ 合法。）
-  -- [自动插入 2] text.drop()      ──► 释放 `text` 的字符分配
+  -- [自动插入 1] observer.drop()  ──► 读取 `counter`（此时 `counter` 完好无损，✅ 合法。）
+  -- [自动插入 2] counter 离开作用域
 
   ❌ 错误版本 (`bad_audit`)：
-  let text = "ring_init".to_string();
-  let observer = PrintOnDrop { text: text.as_str() }
-  text.push_str("_done");                          ──► ⚡ 可能重新分配缓冲区，使旧字符切片失效。
+  let tag = BufferTag { id: 42u32 }
+  let observer = PrintOnDrop { tag_ptr: tag.id.ref }
+  finish_tag(tag);                                  ──► ⚡ 移出 tag，原槽位失效！
   -- 作用域结束，按逆序展开 Drop：
-  -- [自动插入 1] observer.drop()  ──► 试图解引用读取 `self.text.*`（旧字符分配已失效。💀 静态报错。）
+  -- [自动插入 1] observer.drop()  ──► 试图解引用读取 `self.tag_ptr.*.*`（目标已移出失效！💀 静态报错。）
 ```
 
-非但如此，如果有人故意把声明顺序写反了——先声明 `observer`，后声明 `text`——导致退出作用域时**先销毁被借用的 `text`，再销毁借用者 `observer`**：
+非但如此，如果有人故意把声明顺序写反了——先声明 `observer`，后声明被指向的 `local_val`——导致退出作用域时**先销毁被借用的 `local_val`，再销毁借用者 `observer`**：
 
 ```flurry
 -- ❌ 编译期直接报错。
+use std.prelude.*;
+
+struct PrintOnDrop {
+    tag_ptr: *u32,
+}
+
+impl Drop for PrintOnDrop {
+    fn drop(*self) {
+        println("audit on exit: {}", self.tag_ptr.*.*);
+    }
+}
+
 fn wrong_declaration_order() {
-    var observer = PrintOnDrop { text: "init" }
-    let text = "dynamic".to_string();
-    observer.text = text.as_str();
+    let fallback = 0u32;
+    var observer = PrintOnDrop { tag_ptr: fallback.ref }
+    let local_val = 42u32;
+    observer.tag_ptr = local_val.ref;
     -- 作用域结束。按声明逆序：
-    -- 1. 先清理后声明的 `text`（释放了 "dynamic" 的内存。）
-    -- 2. 再清理先声明的 `observer`（observer.drop() 试图读取已被释放的 `text`。报错。）
+    -- 1. 先结束后声明的 `local_val` 的生命周期！
+    -- 2. 再清理先声明的 `observer`（observer.drop() 试图读取已经失效的 `local_val`，静态拦截！）
 }
 ```
 
@@ -243,27 +290,27 @@ Flurry 在这里再次展现了它的精准：如果该类型没有会解引用�
 use std.prelude.*;
 
 struct PrintOnDrop {
-    text: str,
+    tag_ptr: *u32,
 }
 
 impl Drop for PrintOnDrop {
     fn drop(*self) {
-        println("audit on exit: {}", self.text.*);
+        println("audit on exit: {}", self.tag_ptr.*.*);
     }
 }
 
 fn valid_audit() {
-    -- 1. 先声明底层资源所有者 text（将在最后被清理）
-    let text = "ring_init".to_string();
-    -- 2. 先完成所有可能导致缓冲区重分配的修改
-    text.push_str("_done");
-    -- 3. 再声明依赖当前有效缓冲区的 observer（将在 text 之前最先被清理。）
-    let observer = PrintOnDrop { text: text.as_str() }
+    -- 1. 先声明底层资源所有者 counter（将在最后离开作用域）
+    var counter = 10u32;
+    -- 2. 先完成更新
+    counter = 42u32;
+    -- 3. 再声明依赖 counter 的 observer（将在 counter 之前最先执行 Drop！）
+    let observer = PrintOnDrop { tag_ptr: counter.ref }
 }
 
 test {
     valid_audit();
-    -- 输出：audit on exit: ring_init_done
+    -- 输出：audit on exit: 42
 }
 ```
 

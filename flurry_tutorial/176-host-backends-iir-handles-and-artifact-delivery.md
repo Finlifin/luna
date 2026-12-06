@@ -5,7 +5,7 @@
 当类型检查、编译期归一化（Normalization）、具体实例化（Instantiation）和目标能力检查全部通过后，编译器手里已经有了一份干净、确定、去除了所有未决类型变量的 **IIR（Implementation IR，实现层中间表示）**。
 
 现在，真正的跨平台交付时刻到了：
-我们在业务代码里只在函数头上贴了一句 `^cuda.pipelines.global`。**这句属性到底是如何触发宿主机上的 `cuda_compile` 编译器后端、把 IIR 变成 GPU 可执行的设备产物（Device Artifact）、并把编译错误原原本本传回给 IDE 的？**
+我们在业务代码里只在函数头上贴了一句 `^cuda.global`（其底层求值对象指向回调 `cuda.pipelines.global`）。**这句属性到底是如何触发宿主机上的 `cuda_compile` 编译器后端、把 IIR 变成 GPU 可执行的设备产物（Device Artifact）、并把编译错误原原本本传回给 IDE 的？**
 更关键的是：在大型工程的增量构建中，如果源码没变、但磁盘上的 `.cubin` 文件坏了，或者 `build.package_metadata("cuda")` 里的目标架构从 `sm_80` 改成了 `sm_90`，编译器如何保证不交付错误或残缺的产物？
 
 今天，我们就来拆解管线投射的最后一块拼图：**后端接入、IIR 受控句柄与产物状态机**。
@@ -25,7 +25,7 @@ Flurry 的答案是：**用 `comptime fn` 作为强类型的“管线粘合层�
 
 ## 二、 Pipeline 回调接口：`cuda.pipelines.global` 的工作原理
 
-让我们直接掀开 `cuda` 库的面纱，看看在第 171～175 篇里反复出现的 `^cuda.pipelines.global` 到底是怎么写出来的（源自 `docs/pipeline-projection/backends-and-artifacts.md`）：
+让我们直接掀开 `cuda` 库的面纱，看看 `^cuda.global` 背后所绑定的管线回调 `cuda.pipelines.global` 到底是怎么写出来的（源自 `docs/pipeline-projection/backends-and-artifacts.md`）：
 
 ```flurry
 use cuda_compile;
@@ -53,12 +53,12 @@ pub pure comptime fn global(ir: meta.compilation.IIR.Func) -> void {
 请注意 `global` 是一个 `pure comptime fn`，它运行在编译期环境中；而 `cuda_compile.compile_kernel` 是一个真正执行重度代码生成、调用底层设备工具链的**宿主机后端程序**。
 - `meta.compilation.IIR.access(ir)` 为当前任务申请一个受控的 IIR 只读访问视图；
 - `meta.runtime.invoke(...)` 将这个视图移交给宿主机上的 `cuda_compile.compile_kernel` 执行；
-- 如果后端在降级或编译过程中发现了硬件特有的错误（例如寄存器溢出或暂未涵盖的内联汇编约束），它会通过错误分支返回结构化的 `.diagnostic(diag)`，再由 `meta.compilation.emit_diagnostic(diag)` 精准挂载回 Flurry 的编译期诊断面板。
+- 如果后端在降级或编译过程中发现了硬件特有的错误（例如寄存器溢出或不支持的内联汇编约束），它会通过错误分支返回结构化的 `.diagnostic(diag)`，再由 `meta.compilation.emit_diagnostic(diag)` 精准挂载回 Flurry 的编译期诊断面板。
 
 ```text
   [ 被投射的源码函数 ]
-  ^cuda.pipelines.global
-  fn saxpy(...) -> void
+  ^cuda.global
+  unsafe fn saxpy(...) { ... }
          │
          │ 1. 前端 Elaboration -> Normalization -> Instantiation
          ▼
@@ -92,18 +92,55 @@ pub pure comptime fn global(ir: meta.compilation.IIR.Func) -> void {
 2. **严禁跨任务悬垂引用**：一旦当前 `global(ir)` 编译任务结束，`ir` 句柄及其派生的访问视图立即失效。
 3. **严禁将句柄存入持久化缓存**：进程内的句柄 ID 在下一次启动编译器时毫无意义。增量构建恢复必须走正规的**产物与依赖验证协议**，无法试图从缓存里“复活”一个旧的 `IIR.Func` 句柄。
 
-让我们看一个试图把 `IIR.Func` 逃逸出授权作用域的反例：
+### 3.1 真实可运行的 `meta.compilation.IIR.access` 冻结门禁验证
+
+在当前的 `meta` 标准内置包中，`meta.compilation.IIR.access(ir)` 会严格检查 IIR 句柄的冻结状态：只有已完成并冻结（`is_frozen == true`）的 `IIR.Func` 才能签发只读 `AccessToken`；尚未冻结的中间状态会被立即拒绝并返回 `CompileErr.UnfrozenIrObserved`：
 
 ```flurry
--- ❌ 编译期直接报错。
--- 试图把受任务作用域限制的 IIR 访问结果逃逸或在非法的上下文中伪造句柄：
-^attrs.compilation.pipeline
-pub pure comptime fn illegal_pipeline_escape(ir: meta.compilation.IIR.Func) -> meta.compilation.IIR.Func {
-    -- 编译期直接报错：
-    -- 1. 管线入口函数必须满足编译管线回调签名契约（返回 void）；
-    -- 2. `meta.compilation.IIR.Func` 及其 `IIR.access(ir)` 视图受限于当前编译任务生命周期，
-    --    禁止跨越任务边界驻留、逃逸为持久化值或直接作为运行时对象使用。
-    ir
+use std.prelude.*;
+
+pure comptime fn check_iir_access_gate() -> bool {
+    let frozen = meta.compilation.IIR.Func.handle(
+        1usize,
+        "add_kernel",
+        .param_count = 3usize,
+        .is_frozen = true,
+    );
+    let ok = meta.compilation.IIR.access(frozen) match {
+        token! => token.is_verified() and token.func_id() == 1usize,
+        error _ => false,
+    }
+    let unfrozen = meta.compilation.IIR.Func.handle(
+        2usize,
+        "draft_kernel",
+        .is_frozen = false,
+    );
+    let rejected = meta.compilation.IIR.access(unfrozen) match {
+        _! => false,
+        error err => err matches .UnfrozenIrObserved,
+    }
+    ok and rejected
+}
+
+const IIR_GATE_OK: bool = check_iir_access_gate();
+
+test {
+    println("iir gate ok: {}", IIR_GATE_OK);
+    assumes IIR_GATE_OK;
+}
+```
+
+让我们再看一个试图让编译期 `IIR.Func` 句柄和 `IIR.access(ir)` 逃逸到普通运行时函数中的反例（同时记住，`^attrs.compilation.pipeline` 回调本身也必须返回 `void`，不得把 `IIR.Func` 作为普通返回值带出编译任务）：
+
+```flurry
+-- ❌ 编译期直接报错：required comptime input ... is not available in this invocation
+-- `meta.compilation.IIR.Func` 与 `meta.compilation.IIR.access(ir)` 仅在编译期管线任务内有效，
+-- 禁止逃逸到普通 runtime 函数中直接调用或驻留为运行时对象。
+fn illegal_runtime_iir_access(ir: meta.compilation.IIR.Func) -> usize {
+    let token = meta.compilation.IIR.access(ir)! {
+        _ => return 0usize,
+    }
+    token.func_id()
 }
 ```
 
@@ -111,7 +148,7 @@ pub pure comptime fn illegal_pipeline_escape(ir: meta.compilation.IIR.Func) -> m
 
 ## 四、 编译任务状态机与增量缓存恢复（Cache Recovery）
 
-当一个工程里有成百上千个 CUDA 或 SIMD 投射核函数时，每次全量重新运行 `cuda_compile` 会非常耗时。因此，宿主编译器与构建系统（`anar`）共同维护了一套严密的**管线编译任务状态机**：
+当一个工程里有成百上千个 CUDA 或 SIMD 投射核函数时，每次全量重新运行 `cuda_compile` 会非常耗时。因此，`luna` 单二进制 CLI 的编译管线与构建调度层共同维护了一套严密的**管线编译任务状态机**：
 
 ```text
                      ┌──────────────────┐
@@ -155,7 +192,7 @@ pub pure comptime fn illegal_pipeline_escape(ir: meta.compilation.IIR.Func) -> m
 请牢记这套状态机守护的 **4 条工程底线**：
 
 1. **后端失败时不发布残缺产物（No Partial Publish）**：如果 `cuda_compile` 在写出一半临时文件后返回了 `.diagnostic(diag)` 或异常退出，任务进入 `Failed` 状态，临时文件被隔离清理，跳过进入 `Published`。
-2. **缓存记录存在 $\neq$ 产物可用**：就算缓存数据库里写着“上次编译成功”，在 `VerifyDependenciesAndArtifacts` 阶段，编译器依然会核对磁盘上的实际产物文件。如果 `.cubin` 文件被用户误删或损坏，状态机会自动回退（Fallback）到 `Prepared -> Running` 重新生成，免将一个空路径交给链接器。
+2. **缓存记录存在 $\neq$ 产物可用**：就算缓存数据库里写着“上次编译成功”，在 `VerifyDependenciesAndArtifacts` 阶段，编译器依然会核对磁盘上的实际产物文件。如果 `.cubin` 文件被用户误删或损坏，状态机会自动回退（Fallback）到 `Prepared -> Running` 重新生成，不会把一个空路径交给链接器。
 3. **目标配置与元数据纳入缓存指纹**：如果核函数或管线读取了 `build.package_metadata("cuda")`（比如把目标微架构从 `sm_80` 改成了 `sm_90`），即使业务 `.fl` 源码一个字符都没改，缓存指纹也会精准失效并触发重编。
 4. **跨入口独立隔离**：同一个模块里如果有两个核函数 `kernel_ok` 和 `kernel_bad`，`kernel_bad` 的后端失败只会让它自己的任务进入 `Failed` 并精准报错，免致 `kernel_ok` 的状态发生错乱或张冠李戴。
 

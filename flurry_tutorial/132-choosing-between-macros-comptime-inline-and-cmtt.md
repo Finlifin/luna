@@ -58,11 +58,11 @@
        (即：无需把“未封闭的代码片段”当成一等公民的值跨函数传递或递归变换)
                       ├── 能。(占日常元编程 80%+ 场景。)
                       │            ──► 【 第 3 层（核心主力）：Comptime 反射 + `inline` 控制流 + `derive fn` 】
-                      │                • 查结构体/枚举骨骼：`const repr = Type.repr_of(Self)`
-                      │                • 按类型结构分支：   `inline if repr is do { .`struct` => ... }`
-                      │                • 展开字段与异构元组：`inline for (i, f) in repr.fields.enumerate()`
+                      │                • 查结构体/枚举骨骼：`Type.predicates.is_struct(Self)` / `meta.struct_field_names(Self)`
+                      │                • 按类型结构分支：   `inline if Type.predicates.is_struct(Self) { ... }`
+                      │                • 展开字段与异构元组：`inline for i in 0..NAMES.length()`
                       │                                     `inline for (i, x) in tuple'tuple_enumerate`
-                      │                • 按字段名投影访问： `self'get_field(f.name)`
+                      │                • 按字段名投影访问： `self.*'get_field(field_sym)`
                       ▼ 不能（需要把开放代码 `< Ψ |- T >` 或模式 `< T -| Ψ >` 当作值传递/组合/注入）
                                    ──► 【 第 4 层：CMTT 上下文模态代码生成体系 】
                                        • 参数化表达式确定性展开（实参求值一次）──► `quote fn`
@@ -106,25 +106,25 @@ test {
 
 **诉求**：我们定义了十几个像 `SensorStudent`、`TelemetryPacket` 这样的结构体，以及各种异构元组参数包。现在我们要实现通用的 `Serialize<.json>` 自动派生器，以及异构元组的逐项处理函数。
 **为什么无须 CMTT 或宏？**
-因为在 Flurry 中，当你写一个 `derive fn` 或泛型函数时，你可以直接调用 **`Type.repr_of(Self)`** 拿到类型在编译期的结构描述，然后用 **`inline if repr is do { ... }`** 判断它是结构体还是枚举，再用 **`inline for (i, field) in repr.fields.enumerate()`** 遍历每一个字段，配合 **`self'get_field(field.name)`** 直接生成运行时的字段访问代码。
+因为在 Flurry 中，当你写一个 `derive fn` 或泛型函数时，你可以直接调用 **`Type.predicates.is_struct(Self)`** 与 **`meta.struct_field_names(Self)`**（或 `Type.repr_of(Self)` 布局反射）拿到类型在编译期的结构描述，然后用 **`inline if`** 按类型结构分支，再用 **`inline for`** 遍历每一个字段，配合 **`self.*'get_field(field_sym)`** 直接生成运行时的字段访问代码。
 
 让我们画出这套“**编译期拆骨架、运行期跑肌肉**”的黄金工作流：
 
 ```
 +-----------------------------------------------------------------------------+
-|       第 3 层主力模式：Type.repr_of(Self) + inline if/for + 'get_field       |
+|       第 3 层主力模式：结构反射 + inline if/for + 'get_field                  |
 +-----------------------------------------------------------------------------+
 |                                                                             |
 |  [ 编译期 (U_1)：观察骨骼并展开控制流 ]                                       |
-|  1. `const repr = Type.repr_of(Self);`  --> 拿到 Student { name, age } 描述 |
-|  2. `inline if repr is do { .`struct` => ... }` --> 静态选中结构体分支        |
-|  3. `inline for (i, field) in repr.fields.enumerate()` --> 循环在编译期摊平   |
+|  1. `const NAMES = meta.struct_field_names(Self);` --> 拿到 Student 字段名   |
+|  2. `inline if Type.predicates.is_struct(Self)`    --> 静态选中结构体分支    |
+|  3. `inline for i in 0..NAMES.length()`            --> 循环在编译期摊平      |
 |       │                                                                     |
-|       ├── 第 0 轮 (field.name = "name") ──► 生成 `self'get_field("name")`   |
-|       └── 第 1 轮 (field.name = "age")  ──► 生成 `self'get_field("age")`    |
+|       ├── 第 0 轮 (field_sym = .name) ──► 生成 `self.*'get_field(.name)`    |
+|       └── 第 1 轮 (field_sym = .age)  ──► 生成 `self.*'get_field(.age)`     |
 |                                                                             |
 |  [ 运行期 (U_0)：零反射开销的直线代码 ]                                       |
-|  • 展开后等价于手写的 `self.name.serialize()` 与 `self.age.serialize()`       |
+|  • 展开后等价于手写的 `self.name.*` 与 `self.age.*` 字段访问                 |
 |  • 全程无需拼装 `'(...)` 代码盒，且产物走完 100% 普通 impl 与资源检查         |
 +-----------------------------------------------------------------------------+
 ```
@@ -132,36 +132,30 @@ test {
 来看这段在 Flurry 标准库与业务工程中出镜率最高的经典实现：
 
 ```flurry
-trait Serialize
-where format: Symbol
-{
-    fn serialize(*self) -> String;
+trait Ready {
+    fn ready(*self) -> bool;
 }
 
--- [第 3 层主力 A] 用 Type.repr_of(Self) + inline if + inline for 编写 JSON 自动派生策略。
-pub derive fn by_representation_for_json for Serialize<.json> {
-    fn serialize(*self) -> String {
-        const repr = Type.repr_of(Self);
-        var buf = String.new("");
-        inline if repr is do {
-            .`struct` => {
-                buf.append("{");
-                inline for (i, field) in repr.fields.enumerate() {
-                    -- "${field.name}" 在编译期完成字段名字符串插值。
-                    buf.append("\"${field.name}\": ");
-                    -- self'get_field(field.name) 在编译期按字段名投影出对应字段并递归调用 serialize
-                    buf.append(self'get_field(field.name).serialize<.json>());
-                    if i < repr.fields.len() - 1 {
-                        buf.append(", ");
-                    }
+trait AllFieldsPositive {
+    fn all_positive(*self) -> bool;
+}
+
+-- [第 3 层主力 A] 用 Type.predicates.is_struct(Self) + meta.struct_field_names + inline for 自动派生校验逻辑
+pub derive fn by_struct_fields for AllFieldsPositive
+where
+    requires Type.predicates.is_struct(Self),
+{
+    fn all_positive(*self) -> bool {
+        const NAMES = meta.struct_field_names(Self);
+        inline for i in 0..NAMES.length() {
+            const field_sym: Symbol = NAMES[i];
+            inline if Type.predicates.has_field(Self, field_sym) {
+                if self.*'get_field(field_sym) <= 0i32 {
+                    return false;
                 }
-                buf.append("}");
-            },
-            _ => {
-                buf.append("null");
-            },
+            }
         }
-        buf
+        true
     }
 }
 
@@ -178,10 +172,10 @@ where A :- Ready, B :- Ready
 }
 ```
 
-请仔细体会这段 `by_representation_for_json` 的妙处：
-1. **写起来像普通运行时代码一样直观**：你声明了一个普通的运行时局部变量 `var buf = String.new("");`，在 `inline for` 里直接调用 `buf.append(...)`——没有任何 `'(...)` 引用或 `~[...]<...>` 拼接的心智负担。
-2. **不同格式策略按需切换**：你可以用完全相同的反射模式再写一个 `by_representation_for_toml` 或 `by_representation_for_binary`，用户在类型上只需写一行 `derive Serialize<.json>.use(by_representation_for_json) for Student;`。
-3. **100% 静态类型安全**：如果 `Student` 的某个字段没有实现 `Serialize<.json>`，编译器在对派生出的 `impl` 做普通检查时会精准报错，不会拖到运行时。
+请仔细体会这段 `by_struct_fields` 的妙处：
+1. **写起来像普通运行时代码一样直观**：你直接编写普通运行期控制流与字段检查——没有任何 `'(...)` 引用或 `~[...]<...>` 拼接的心智负担。
+2. **不同策略按需切换**：你可以用完全相同的反射模式再写一个序列化派生策略（如 `by_representation_for_json`），用户在类型上只需写一行 `derive AllFieldsPositive.use(by_struct_fields) for Metrics;`。
+3. **100% 静态类型安全**：如果某个字段不满足派生体中的操作约束，编译器在对派生出的 `impl` 做普通检查时会精准报错，不会拖到运行时。
 
 ---
 
@@ -191,7 +185,7 @@ where A :- Ready, B :- Ready
 
 答案非常明确——**只有当你遇到以下三类需求时，才动用 CMTT**：
 1. **代码本身需要作为“一等公民的值”跨函数传递、递归组合或分阶段变换**：比如你在写一个正则表达式/Mini-BPF 编译器或有限状态自动机组装器（第 124～125、136 回），需要把每一条规则编译成一段带自由上下文变量的开放代码 `< packet: Frame, cursor: usize |- bool >`，存进列表、做代数化简，最后再一次性拼接成函数体；或者需要动态生成一组匹配臂 `< Frame -> u32 >` 并通过 `match { use arms }` 注入。
-2. **需要强制在调用点源码级展开，且严格控制实参单次求值与局部 `return` 边界**：使用 **`quote fn`**（注意：`quote fn` **非属** `comptime fn`，普通实参仍求值一次。）。
+2. **需要强制在调用点源码级展开，且严格控制实参单次求值与局部 `return` 边界**：使用 **`quote fn`**（注意：`quote fn` **不属于** `comptime fn`，普通实参仍求值一次。）。
 3. **需要将一段带局部环境依赖（如 `< env: *OrionTestEnv |- void >`）的代码块注入统一的夹具外壳**：使用 **`template fn` / `template test`**。
 
 ```flurry
@@ -214,6 +208,12 @@ fn check_gateway_port(raw_port: u16) -> bool {
     const filter_code = build_port_filter(80);
     ~[port = bounded]<filter_code>
 }
+
+test {
+    let ok = check_gateway_port(80u16);
+    let no = check_gateway_port(9999u16);
+    assumes ok and not no;
+}
 ```
 
 ---
@@ -227,7 +227,7 @@ quote fn must_expand(x: u32) -> u32 {
     x + 1
 }
 
--- ❌ 编译期直接报错：quote fn 并非属 comptime fn，且必须在调用点展开，禁止充当运行期函数指针逃逸
+-- ❌ 编译期直接报错：quote fn 不属于 comptime fn，且必须在调用点展开，禁止充当运行期函数指针逃逸
 fn reject_quote_fn_as_pointer() {
     let f_ptr: fn(u32) -> u32 = must_expand;
 }
@@ -255,7 +255,7 @@ fn reject_quote_fn_as_pointer() {
 
 这时候，一个关乎运行期高效性能的问题来了：
 在日常编写传感器数据流处理代码时，我们非常喜欢写函数式风格的**高阶组合子管道（Combinator Pipelines）**，比如：
-```flurry
+```text
 stream.map(scale).filter(is_valid).fold(0, add)
 ```
 如果编译器老老实实按字面一步步执行，每调一次 `.map` 或 `.filter` 都要创建中间状态或多次遍历数据；但如果我们为了让它变快而强迫程序员去手写晦涩难懂的单层 `while` 循环，又丧失了组合子抽象的优雅。

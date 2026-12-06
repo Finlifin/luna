@@ -53,6 +53,8 @@ unsafe fn add_kernel_explicit(left: *f32, right: *f32, output: *f32) {
 }
 ```
 
+> **📌 规范提醒**：按 `docs/comptime/official-attribute-keys.md` 约定，上述 `^{ __flurry_pipeline_projection: ... }` 仅用于展示编译器的内部等价表示；用户代码始终使用具名属性 `^cuda.global` 或 `^attrs.*`，切勿手写原始 `__flurry_*` 内部键。
+
 ---
 
 ## 二、 核心机制：`LaunchConfig` 如何锁死 Kernel 与 `args` 的类型关系？
@@ -82,7 +84,7 @@ unsafe fn add_kernel_explicit(left: *f32, right: *f32, output: *f32) {
 
 注意看约束 `requires F matches cuda.Kernel<A, Any, any>` 中的精妙之处（结合我们在第 079、083 回学过的知识）：
 - 这里的 `A` 捕获了该 Kernel 要求的参数包类型；
-- 后面两个槽位的 `Any` 和 `any` 只是用来通配 Kernel 类型描述中其他与参数包无关的元数据槽位——**它们免将 `F` 变成一个可以随便乱传参的动态对象，亦免于削弱 `A` 对 `args: A` 的严格静态约束**。
+- 后面两个槽位的 `Any` 和 `any` 只是用来通配 Kernel 类型描述中其他与参数包无关的元数据槽位——**它们不会把 `F` 变成一个可以随便乱传参的动态对象，也不会削弱 `A` 对 `args: A` 的严格静态约束**。
 
 让我们写出这段教学版 `LaunchConfig`（源自 `docs/pipeline-projection/declarations-and-interfaces.md`）：
 
@@ -117,6 +119,14 @@ where
 如果调用者在构造 `LaunchConfig` 或调用 `cuda.launch_kernel` 时，传错了 `args` 的类型（比如把第 3 个参数从 `*f32` 传成了 `*i32`，或者少传了一个参数），全然无需启动 GPU 后端，宿主端的类型检查器当场就会报错拦截：
 
 ```flurry
+use cuda;
+use cuda.prelude.*;
+
+^cuda.global
+unsafe fn add_kernel(left: *f32, right: *f32, output: *f32) {
+    output.* = left.* + right.*;
+}
+
 -- ❌ 编译期直接报错：add_kernel 的参数包类型 A 为 Tuple<*f32, *f32, *f32>，
 -- 传入只含两个元素的元组 (left, right) 违反了 `F matches cuda.Kernel<A, Any, any>` 约束。
 unsafe fn reject_mismatched_launch_args(
@@ -144,7 +154,7 @@ unsafe fn reject_mismatched_launch_args(
 假设我们在编译期想知道当前目标的硬件架构。
 - **什么是 `build.target`？** `build` 内置包中的内容**永远默认描述 Host Pipeline（宿主程序编译管线）**。（顺便注意：Host Pipeline 指的是所构建的宿主程序面向的目标平台，而非“运行编译器 binary 的这台开发机”）。
 - **给函数标上 `^cuda.global`，会让它内部的 `build.target` 自动变成 GPU 架构吗？**
-  **并非如此。** 投影到 CUDA 等其他管线，不会隐式篡改 `build.target` 的含义；一个普通 Helper 函数被 Kernel 调用或内联，亦免于因此去读取另一套动态变化的全局 `build` 对象。
+  **并非如此。** 投影到 CUDA 等其他管线，不会隐式篡改 `build.target` 的含义；一个普通 Helper 函数被 Kernel 调用或内联，也不会因此去读取另一套动态变化的全局 `build` 对象。
 - **那怎么读取 CUDA 设备管线自己的目标配置（比如 SM 架构版本 `TargetArch`）？**
   必须**显式查询对应包的元数据：`build.package_metadata("cuda").features`**。
 
@@ -163,7 +173,7 @@ unsafe fn reject_mismatched_launch_args(
 use cuda;
 
 comptime {
-    -- 显式读取 "cuda" 包的编译期配置元数据，免于污染或篡改默认 build.target。
+    -- 显式读取 "cuda" 包的编译期配置元数据，不会污染或篡改默认 build.target。
     const features = build.package_metadata("cuda").features;
     const arch: ?cuda.config.TargetArch =
         features.get(.target_arch, cuda.config.TargetArch);

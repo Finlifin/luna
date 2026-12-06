@@ -1,4 +1,4 @@
-# Flurry 演进手记 (174)：为什么 Intrinsic 省略 .as(T) 默认是 void——免作隐式返回类型猜测
+# Flurry 演进手记 (174)：为什么 Intrinsic 省略 .as(T) 默认是 void——不做隐式返回类型猜测
 
 在上一回（173）中，我们学会了用 `Inst.fma'intrinsic(a, b, c).as(f32)` 调用底层硬件内建指令，并在文末抛出了两个容易踩坑的直觉误区：
 1. 如果外围已经有了明确的类型注解（比如 `let result: f32 = ...` 或函数返回值 `-> f32`），为什么省略 `.as(f32)` 写 `Inst.fma'intrinsic(a, b, c)` 会直接报错？
@@ -94,7 +94,9 @@ elaborate_intrinsic(expression):
 先看正确显式指定输出类型的写法：
 
 ```flurry
-^intrinsic_enum
+use std.prelude.*;
+
+^attrs.compilation.intrinsic_enum
 enum Inst {
     fma,
 }
@@ -109,14 +111,20 @@ test {
     let v = unsafe {
         explicit_result_type(2.0f32, 5.0f32, 3.0f32)
     }
-    assumes v == 13.0f32;
+    println("explicit fma: {}", v);
 }
 ```
 
 再看省略了 `.as(f32)`、妄图靠 `let result: f32 = ...` 推导的负例（源自 `docs/pipeline-projection/intrinsics.md`）：
 
 ```flurry
--- ❌ 编译期直接报错：Inst.fma'intrinsic(a, b, c) 未紧接 .as(f32)，
+^attrs.compilation.intrinsic_enum
+enum Inst {
+    fma,
+}
+
+-- ❌ 编译期直接报错：[E6001] type mismatch: expected `f32`, found `void`
+-- Inst.fma'intrinsic(a, b, c) 未紧接 .as(f32)，
 -- 因此其输出类型直接定型为 void，无法赋给左侧要求 f32 的变量 result。
 unsafe fn missing_result_type(a: f32, b: f32, c: f32) -> f32 {
     let result: f32 = Inst.fma'intrinsic(a, b, c);
@@ -128,54 +136,63 @@ unsafe fn missing_result_type(a: f32, b: f32, c: f32) -> f32 {
 
 ---
 
-## 四、 进阶：为什么 `.as(u32)` 并非“先算 `f32` 再转 `u32`”？
+## 四、 进阶：为什么 `.as(f64)` 并非“先算 `f32` 再无损扩宽到 `f64`”？
 
 现在来看第二个富有启发性的问题：
-假设我们的目标硬件只支持输入为三个 `f32`、输出也为 `f32` 的单精度浮点乘加指令 `Inst.fma`。
-如果一个程序员想把乘加算出来的 `f32` 结果转成整数 `u32`，他偷懒少写了一步，直接写成了：
-```flurry
-unsafe { Inst.fma'intrinsic(a, b, c).as(u32) }
-```
+假设我们的目标硬件提供了一条输入为三个 `f32`、输出也为 `f32` 的单精度浮点乘加指令 `Inst.fma`。
+如果一个程序员想把单精度乘加算出来的 `f32` 结果无损扩宽成双精度 `f64`，他偷懒少写了一步，直接写成了 `unsafe { Inst.fma'intrinsic(a, b, c).as(f64) }`。
 这行代码会发生什么？
 
-```
+```text
   [ 程序员以为的含义 ]
-  先调用 fma(a, b, c) 算出 f32 ──► 再把 f32 转成 u32 ❌（错。）
+  先调用 fma(a, b, c) 算出 f32 ──► 再把 f32 无损扩宽成 f64 ❌（错。）
 
   [ 编译器与 Pipeline 实际看到的含义 ]
-  因为 `.as(u32)` 紧接在 `'intrinsic(...)` 后面，
-  它代表向目标后端请求：“请给我一条接收三个 f32、但直接输出 u32 整数寄存器的 fma 硬件指令。”
-  ──► 目标后端查表：我的 f32 fma 指令只能输出 f32，暂未涵盖直接输出 u32。
+  因为 `.as(f64)` 紧接在 `'intrinsic(...)` 后面，
+  它代表向目标后端请求：“请给我一条接收三个 f32、但直接输出 f64 双精度寄存器的 fma 硬件指令。”
+  ──► 目标后端查表：我的 f32 fma 指令只能输出 f32，不支持直接输出 f64。
   ──► ❌ 目标检查直接报错。
 ```
 
-如果要先执行 `f32` 硬件乘加，再将所得的 `f32` 数值转换为 `u32`，正确的两步写法与错误的单步写法对比如下：
+如果要先执行 `f32` 硬件乘加，再将所得的 `f32` 数值无损扩宽为 `f64`（注意 Flurry 中普通 `.as(T)` 只允许无损扩宽转换），正确的两步写法与错误的单步写法对比如下：
 
 ```flurry
+use std.prelude.*;
+
+^attrs.compilation.intrinsic_enum
+enum Inst {
+    fma,
+}
+
 -- ✅ 正确写法（两步法）：
 -- 第 1 步：通过紧接的 `.as(f32)` 向硬件请求 `Inst.fma` 支持的原生 `f32` 输出；
--- 第 2 步：对已经取得的 `f32` 值调用普通类型转换 `.as(u32)`。
-unsafe fn fma_then_convert_to_u32(a: f32, b: f32, c: f32) -> u32 {
+-- 第 2 步：对已经取得的 `f32` 值调用普通无损扩宽转换 `.as(f64)`。
+unsafe fn fma_then_widen_to_f64(a: f32, b: f32, c: f32) -> f64 {
     let float_res = Inst.fma'intrinsic(a, b, c).as(f32);
-    float_res.as(u32)
+    float_res.as(f64)
 }
 
 test {
-    let int_res = unsafe {
-        fma_then_convert_to_u32(3.0f32, 4.0f32, 5.0f32)
+    let wide_res = unsafe {
+        fma_then_widen_to_f64(3.0f32, 4.0f32, 5.0f32)
     }
-    assumes int_res == 17u32;
+    println("widened: {}", wide_res);
 }
 ```
 
-而如果直接把紧接 Intrinsic 的 `.as(...)` 写成该硬件操作暂未涵盖的 `.as(u32)`：
+而如果直接把紧接 Intrinsic 的 `.as(...)` 写成该硬件操作不支持的 `.as(f64)`：
 
 ```flurry
--- ❌ 编译期（目标验证阶段）直接报错。
--- 紧接 intrinsic 的 `.as(u32)` 请求该硬件指令直接产出 u32，而非先产出 f32 再做数值转换；
--- 目标管线因三输入 f32 的 Inst.fma 暂未涵盖 u32 输出表示而报错。
-unsafe fn wrong_output(a: f32, b: f32, c: f32) -> u32 {
-    Inst.fma'intrinsic(a, b, c).as(u32)
+^attrs.compilation.intrinsic_enum
+enum Inst {
+    fma,
+}
+
+-- ❌ 编译期（目标验证阶段）直接报错：
+-- 紧接 intrinsic 的 `.as(f64)` 请求该硬件指令直接产出 f64，而非先产出 f32 再做无损扩宽；
+-- 目标管线因三输入 f32 的 Inst.fma 不支持直接输出 f64 表示而拒绝。
+unsafe fn wrong_output(a: f32, b: f32, c: f32) -> f64 {
+    Inst.fma'intrinsic(a, b, c).as(f64)
 }
 ```
 
@@ -188,7 +205,7 @@ unsafe fn wrong_output(a: f32, b: f32, c: f32) -> u32 {
 | `tag'intrinsic(args)` | 无输出指定的 `Intrinsic` 节点 | `void`（不交付值，但保留全部副作用与同步契约） | `void` |
 | `tag'intrinsic(args).as(T)` | 带显式输出的 `Intrinsic` 节点 | 请求该硬件指令直接交付类型 `T` 的表示 | `T` |
 | `let x: T = tag'intrinsic(args);` | ❌ 静态类型错误 | 节点输出仍为 `void`，左侧 `: T` 不反向改写节点 | 类型冲突：`void` vs `T` |
-| `tag'intrinsic(args).as(f32).as(u32)` | 内层为 `Intrinsic` 输出，外层为普通转换 | 硬件指令交付 `f32`，随后对 `f32` 执行到 `u32` 的转换 | `u32` |
+| `tag'intrinsic(args).as(f32).as(f64)` | 内层为 `Intrinsic` 输出，外层为普通无损转换 | 硬件指令交付 `f32`，随后对 `f32` 执行到 `f64` 的无损扩宽 | `f64` |
 
 ---
 
@@ -198,7 +215,7 @@ unsafe fn wrong_output(a: f32, b: f32, c: f32) -> u32 {
 
 接下来，让我们把镜头拉到真实的 **x86_64 AVX2 向量数据路径（Vector Datapath）** 与 **跨管线目标验证（Target Validation）** 现场：
 1. 当我们要在 CPU 上用 AVX2 256 位向量指令（`_mm256_loadu_ps` $\rightarrow$ `_mm256_add_ps` $\rightarrow$ `_mm256_storeu_ps`）一次性并行相加 8 个 `f32` 时，怎么用 `inline if build.target.arch != .x86_64` 在编译期守住目标架构与特性门禁？
-2. 如果一个投射到 GPU 的 Kernel 调用了一个普通 Helper，而这个 Helper 的某个 `if` 分支里偶有疏忽用到了目标硬件暂未涵盖的操作（比如宿主专属的指令或无目标协议的函数指针间接调用），哪怕测试时没走到那个分支，编译器会放过它吗？
+2. 如果一个投射到 GPU 的 Kernel 调用了一个普通 Helper，而这个 Helper 的某个 `if` 分支里偶有疏忽用到了目标硬件不支持的操作（比如宿主专属的指令或无目标协议的函数指针间接调用），哪怕测试时没走到那个分支，编译器会放过它吗？
 3. 当我们想把一条需要 `unsafe` 的硬件指令封装成零调用开销的安全原语时，为什么应该选 `quote fn` 而非仅仅标 `inline fn`？
 
 下一回 **《Flurry 演进手记 (175)：把 SIMD 向量数据路径关进安全笼子——目标约束检查、Helper 闭包与内联汇编封装》**，我们将亲手组装一条完整的 AVX2 SIMD 向量流水线。

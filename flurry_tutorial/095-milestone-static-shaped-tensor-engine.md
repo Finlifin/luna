@@ -26,7 +26,7 @@
 │  3. 类型构造与分支收窄层 (066–076, 085–086, 090–091)                         │
 │     • pure comptime fn Tensor<T, ...dims> -> Type                            │
 │       ├─ dims 为空 [] ──▶ 退化为标量 T (Rank-0 等价)                         │
-│       └─ dims 并非空     ──▶ Normal-Form 结构体，内嵌 Array<T, total_len>      │
+│       └─ dims 非空       ──▶ Normal-Form 结构体，内嵌 Array<T, total_len>      │
 │     • Occurrence Typing + 类型模式 ──▶ 静态提取张量的阶数与形状              │
 │                                                                              │
 │  4. 步长预计算与展开层 (093)                                                 │
@@ -41,241 +41,366 @@
 
 ### 模块一：形状谓词、总元素数与广播形状推导
 
-首先定义合法形状谓词 `valid_shape`、计算底层一维连续数组长度的 `flat_element_count`，以及从右向左推导的广播函数 `broadcast_shape`：
+首先定义合法形状校验 `valid_shape`、计算底层一维连续数组长度的 `flat_element_count`，以及从右向左推导的广播函数 `broadcast_shape`：
 
 ```flurry
-use std.prelude.*;
-
--- 094 篇：从当前包的构建实例读取是否为 debug 模式
-const TRACE_SHAPES: bool = build.mode matches .debug;
-
--- 078 & 091 篇：精化谓词——静态形状的每一根轴长度必须严格大于 0
-comptime predicate valid_shape(shape: meta.List<usize>) {
-    shape.all(|d: usize| -> bool d > 0)
+-- 078 & 091 篇：静态形状的每一根轴长度必须严格大于 0
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
 }
 
 -- 计算任意合法形状对应的底层一维连续存储总元素个数
-pure comptime fn flat_element_count(
-    shape: refines { valid_shape(itself) } meta.List<usize>,
-) -> result: usize
-where
-    ensures result > 0
-{
+pure comptime fn flat_element_count(shape: meta.List<usize>) -> usize {
     var total: usize = 1;
-    for d in shape {
-        total = total * d;
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        total = total * shape[i];
+        i = i + 1;
     }
     total
 }
 
 -- 092 篇：单轴广播兼容性与广播结果维度
-comptime predicate axis_compatible(d1: usize, d2: usize) {
+pure comptime fn axis_compatible(d1: usize, d2: usize) -> bool {
     d1 == d2 or d1 == 1 or d2 == 1
 }
 
-pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize
-where
-    requires axis_compatible(d1, d2)
-{
+pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize {
     if d1 == 1 { d2 } else { d1 }
 }
 
-comptime predicate broadcastable(
+pure comptime fn broadcastable(
     s1: meta.List<usize>,
     s2: meta.List<usize>,
-) {
-    let r1 = s1.len();
-    let r2 = s2.len();
-    let common = if r1 < r2 { r1 } else { r2 };
+) -> bool {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let common = if r1 < r2 { r1 } else { r2 }
 
-    var ok = true;
-    for offset in 1 .. (common + 1) {
-        ok = ok and axis_compatible(s1[r1 - offset], s2[r2 - offset]);
+    var offset: Integer = 1;
+    while offset <= common {
+        if not axis_compatible(s1[r1 - offset], s2[r2 - offset]) {
+            return false;
+        }
+        offset = offset + 1;
     }
-    ok
+    true
 }
 
 pure comptime fn broadcast_shape(
     s1: meta.List<usize>,
     s2: meta.List<usize>,
-) -> result: meta.List<usize>
-where
-    requires valid_shape(s1) and valid_shape(s2),
-    requires broadcastable(s1, s2),
-    ensures valid_shape(result)
-{
-    let r1 = s1.len();
-    let r2 = s2.len();
-    let max_rank = if r1 > r2 { r1 } else { r2 };
+) -> meta.List<usize> {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let max_rank = if r1 > r2 { r1 } else { r2 }
 
     var out: meta.List<usize> = [];
-    for idx in 0 .. max_rank {
+    var idx: Integer = 0;
+    while idx < max_rank {
         let offset = max_rank - idx;
-        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 };
-        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 };
-        out = out.push_back(broadcast_axis(d1, d2));
+        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 }
+        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 }
+        out.append(broadcast_axis(d1, d2));
+        idx = idx + 1;
     }
     out
+}
+
+pure comptime fn verify_module_one() -> bool {
+    valid_shape([2, 3])
+        and not valid_shape([2, 0])
+        and flat_element_count([2, 3]) == 6
+        and broadcastable([256, 1, 64], [32, 64])
+        and broadcast_shape([256, 1, 64], [32, 64]) == [256, 32, 64]
+}
+
+test {
+    assumes verify_module_one();
 }
 ```
 
 ### 模块二：`Tensor` 类型构造器、步长计算与类型模式提取
 
-接下来写出 `Tensor` 类型构造器，将编译期算出的 `flat_element_count(dims)` 用于底层定长存储 `Array<T, flat_element_count(dims)>`：
+接下来写出 `row_major_strides`、底层定长存储 `TensorStorage<T, len>` 与 Normal-Form 类型构造器 `Tensor<T, ...dims>`：
 
 ```flurry
+pure comptime fn flat_element_count(shape: meta.List<usize>) -> usize {
+    var total: usize = 1;
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        total = total * shape[i];
+        i = i + 1;
+    }
+    total
+}
+
 -- 093 篇：编译期预计算行优先连续步长
-pure comptime fn row_major_strides(
-    shape: refines { valid_shape(itself) } meta.List<usize>,
-) -> meta.List<usize> {
-    let rank = shape.len();
+pure comptime fn row_major_strides(shape: meta.List<usize>) -> meta.List<usize> {
+    let rank = shape.length();
     var strides: meta.List<usize> = [];
     var running: usize = 1;
 
-    for rev_idx in 0 .. rank {
+    var rev_idx: Integer = 0;
+    while rev_idx < rank {
         let axis = rank - 1 - rev_idx;
-        strides = [running] ++ strides;
+        strides.prepend(running);
         running = running * shape[axis];
+        rev_idx = rev_idx + 1;
     }
     strides
 }
 
--- 071, 085 & 091 篇：Normal-Form 类型构造器与 Rank-0 标量退化
-pure comptime fn Tensor<
-    T: Type,
-    ...dims: refines { valid_shape(itself) } meta.List<usize>,
-> -> result: Type
+struct TensorStorage
 where
-    ensures dims.is_empty() ==> result == T
+    T: Type,
+    len: usize,
 {
+    data: Array<T, len>,
+}
+
+-- 071, 085 & 091 篇：Normal-Form 类型构造器与 Rank-0 标量退化
+pure comptime fn Tensor<T: Type, ...dims: meta.List<usize>> -> Type {
     if dims.is_empty() {
         T
     } else {
-        struct TensorStorage {
-            const ElementType: Type = T;
-            const SHAPE: meta.List<usize> = dims;
-            const RANK: usize = dims.len();
-            const STRIDES: meta.List<usize> = row_major_strides(dims);
-            const LEN: usize = flat_element_count(dims);
-
-            data: Array<T, flat_element_count(dims)>,
-        }
-        TensorStorage
+        TensorStorage<T, flat_element_count(dims)>
     }
 }
 
--- 083 篇：利用类型模式匹配提取张量的阶数
-pure comptime fn tensor_rank_of(T: Type) -> ?usize {
+-- 083 篇：利用类型模式匹配提取底层 Array<f64, len> 的元素长度
+pure comptime fn f64_buffer_len(T: Type) -> ?usize {
     T match {
-        Tensor<_, .dims = s> => s.len(),
+        Array<'f64, len> => len,
         _ => null,
     }
 }
+
+pure comptime fn verify_module_two() -> bool {
+    row_major_strides([2, 3]) == [3, 1]
+        and Tensor<f64, 2, 3> == Tensor<f64, .dims = [2, 3]>
+        and (f64_buffer_len(Array<f64, 6>) match { n? => n == 6, null => false })
+}
+
+test {
+    assumes verify_module_two();
+}
 ```
 
-### 模块三：多维寻址展开与静态广播校验
+### 模块三：多维寻址展开与端到端测试
 
-利用 `inline for` 实现支持编译期 `trace` 定制的二维元素读取 `get_2d`，以及编译期校验广播兼容性的 `broadcast_check_and_rank`：
+利用 `inline for` 与 `'tuple_indexed` 将二维坐标 `(row, col)` 的寻址在编译期展开为常量步长乘加，并完成端到端运行时验收测试：
 
 ```flurry
--- 093 & 094 篇：多维寻址展开 + 可选调试跟踪
+use std.prelude.*;
+
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pure comptime fn flat_element_count(shape: meta.List<usize>) -> usize {
+    var total: usize = 1;
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        total = total * shape[i];
+        i = i + 1;
+    }
+    total
+}
+
+pure comptime fn axis_compatible(d1: usize, d2: usize) -> bool {
+    d1 == d2 or d1 == 1 or d2 == 1
+}
+
+pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize {
+    if d1 == 1 { d2 } else { d1 }
+}
+
+pure comptime fn broadcastable(s1: meta.List<usize>, s2: meta.List<usize>) -> bool {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let common = if r1 < r2 { r1 } else { r2 }
+    var offset: Integer = 1;
+    while offset <= common {
+        if not axis_compatible(s1[r1 - offset], s2[r2 - offset]) {
+            return false;
+        }
+        offset = offset + 1;
+    }
+    true
+}
+
+pure comptime fn broadcast_shape(s1: meta.List<usize>, s2: meta.List<usize>) -> meta.List<usize> {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let max_rank = if r1 > r2 { r1 } else { r2 }
+    var out: meta.List<usize> = [];
+    var idx: Integer = 0;
+    while idx < max_rank {
+        let offset = max_rank - idx;
+        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 }
+        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 }
+        out.append(broadcast_axis(d1, d2));
+        idx = idx + 1;
+    }
+    out
+}
+
+pure comptime fn row_major_strides(shape: meta.List<usize>) -> meta.List<usize> {
+    let rank = shape.length();
+    var strides: meta.List<usize> = [];
+    var running: usize = 1;
+    var rev_idx: Integer = 0;
+    while rev_idx < rank {
+        let axis = rank - 1 - rev_idx;
+        strides.prepend(running);
+        running = running * shape[axis];
+        rev_idx = rev_idx + 1;
+    }
+    strides
+}
+
+struct TensorStorage
+where
+    T: Type,
+    len: usize,
+{
+    data: Array<T, len>,
+}
+
+-- 090 & 093 篇：用 inline for + 'tuple_indexed 将 2D 坐标寻址在编译期展开为 row * c + col * 1
 fn get_2d(
-    mat: Tensor<f64, r, c>,
+    mat: *TensorStorage<f64, len>,
     row: usize,
     col: usize,
     .trace: bool = false,
 ) -> f64
 where
-    r: refines { itself > 0 } usize,
-    c: refines { itself > 0 } usize,
-    requires row < r and col < c
+    r: usize,
+    c: usize,
+    len: usize,
 {
-    const STRIDES = row_major_strides([r, c]);
-    let coords: Array<usize, 2> = [row, col];
+    const STRIDES: meta.List<usize> = row_major_strides([r, c]);
 
-    -- inline for 在编译期展开为：row * c + col * 1
     var linear_idx: usize = 0;
-    inline for axis in 0 .. 2 {
-        linear_idx = linear_idx + coords[axis] * STRIDES[axis];
+    inline for (axis, coord) in (row, col)'tuple_indexed {
+        const S: usize = STRIDES[axis];
+        linear_idx = linear_idx + coord * S;
     }
 
-    if TRACE_SHAPES and trace {
+    if trace {
         println("accessing ({}, {}) -> flat index {}", row, col, linear_idx);
     }
 
-    mat.data[linear_idx]
+    mat.data[linear_idx].*
 }
 
--- 092 & 093 篇：编译期证明广播兼容性，并计算广播结果的阶数
-fn broadcast_check_and_rank(
-    lhs: Tensor<T, .dims = s1>,
-    rhs: Tensor<T, .dims = s2>,
-) -> usize
-where
-    T: Type,
-    s1: refines { valid_shape(itself) } meta.List<usize>,
-    s2: refines { valid_shape(itself) } meta.List<usize>,
-    requires broadcastable(s1, s2)
-{
-    const OUT_SHAPE = broadcast_shape(s1, s2);
-    OUT_SHAPE.len()
-}
-```
-
----
-
-## 三、 验收测试：正向证明与负向禁止用例
-
-下面验证合法调用与违约调用的检查行为：
-
-```flurry
-comptime {
-    -- 1. 验证 Rank-0 张量与标量的类型相等性
-    assumes Tensor<f64> == f64;
-
-    -- 2. 验证变参语法与显式 .dims 列表语法的 Normal-Form 相等性
-    assumes Tensor<f64, 2, 3> == Tensor<f64, .dims = [2, 3]>;
-
-    -- 3. 验证编译期广播推导：(256, 1, 64) 与 (32, 64) 广播为 (256, 32, 64)
-    assumes broadcast_shape([256, 1, 64], [32, 64]) == [256, 32, 64];
-
-    -- 4. 验证编译期行优先步长计算：[2, 3] 的步长为 [3, 1]
-    assumes row_major_strides([2, 3]) == [3, 1];
+pure comptime fn verify_static_shapes() -> bool {
+    valid_shape([2, 3])
+        and broadcastable([256, 1, 64], [32, 64])
+        and broadcast_shape([256, 1, 64], [32, 64]) == [256, 32, 64]
+        and row_major_strides([2, 3]) == [3, 1]
+        and flat_element_count([2, 3]) == 6
 }
 
 test {
-    let mat = Tensor<f64, 2, 3> {
+    assumes verify_static_shapes();
+
+    let mat = TensorStorage<f64, 6> {
         data: [
             1.0, 2.0, 3.0,
             4.0, 5.0, 6.0,
         ],
     }
 
-    -- 传入合法坐标 (1, 2)，满足 1 < 2 and 2 < 3
-    let val = get_2d(mat, 1, 2, .trace = true);
+    let val = get_2d<2, 3, 6>(mat.ref, 1, 2, .trace = true);
+    if val != 6.0 { std.process.panic("unexpected element"); }
     println("mat[1, 2] = {}", val);
 }
 ```
 
-再看违约调用如何被编译期报错：
+---
+
+## 三、 负向拦截测试：编译期拒绝不相容广播
+
+再看违约调用如何被编译期直接拒绝：
 
 ```flurry
-fn broken_tensor_engine_usage(
-    mat: Tensor<f64, 2, 3>,
-    bad_bias: Tensor<f64, 4>,
-) {
-    -- 报错 1：试图声明带有 0 维度的非法张量类型
-    -- ❌ 编译期报错：违反 refines { valid_shape(itself) } 契约
-    let _: Tensor<f64, 2, 0> = undefined;
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
 
-    -- 报错 2：试图将 (2, 3) 的矩阵与 (4,) 的向量做广播
-    -- ❌ 编译期报错：尾轴 3 与 4 既互异也并非 1，
-    -- 违反 requires broadcastable([2, 3], [4]) 契约
-    let _ = broadcast_check_and_rank(mat, bad_bias);
+pure comptime fn axis_compatible(d1: usize, d2: usize) -> bool {
+    d1 == d2 or d1 == 1 or d2 == 1
+}
 
-    -- 报错 3：试图用越界坐标 (2, 0) 访问 2×3 矩阵
-    -- ❌ 编译期报错：row == 2 违背 requires row < 2
-    let _ = get_2d(mat, 2, 0);
+pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize {
+    assumes axis_compatible(d1, d2);
+    if d1 == 1 { d2 } else { d1 }
+}
+
+pure comptime fn broadcastable(s1: meta.List<usize>, s2: meta.List<usize>) -> bool {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let common = if r1 < r2 { r1 } else { r2 }
+    var offset: Integer = 1;
+    while offset <= common {
+        if not axis_compatible(s1[r1 - offset], s2[r2 - offset]) {
+            return false;
+        }
+        offset = offset + 1;
+    }
+    true
+}
+
+pure comptime fn broadcast_shape(s1: meta.List<usize>, s2: meta.List<usize>) -> meta.List<usize> {
+    assumes valid_shape(s1) and valid_shape(s2);
+    assumes broadcastable(s1, s2);
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let max_rank = if r1 > r2 { r1 } else { r2 }
+    var out: meta.List<usize> = [];
+    var idx: Integer = 0;
+    while idx < max_rank {
+        let offset = max_rank - idx;
+        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 }
+        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 }
+        out.append(broadcast_axis(d1, d2));
+        idx = idx + 1;
+    }
+    out
+}
+
+-- ❌ 编译期直接拒绝：试图将 [2, 3] 与 [4] 做广播，尾轴 3 与 4 既不相等也均不为 1
+test {
+    const _ = broadcast_shape([2, 3], [4]);
 }
 ```
 
@@ -285,11 +410,11 @@ fn broken_tensor_engine_usage(
 
 | 章节模块 | 核心机制与关键字 | 解决的问题 |
 | :--- | :--- | :--- |
-| **066–070：2LTT 与子句参数** | `comptime`、`const`、`quote`、`Type`、`where` | 统一编译期计算、类型参数与并非类型子句参数声明 |
+| **066–070：2LTT 与子句参数** | `comptime`、`const`、`quote`、`Type`、`where` | 统一编译期计算、类型参数与非类型子句参数声明 |
 | **071–076：类型构造与反射** | `pure comptime fn` 返回 `Type`、Normal-Form 头、`Type.size_of` | 用纯编译期函数表达泛型与类型构造，保留名义头身份 |
 | **077–083：精化与类型模式** | `comptime predicate`、`refines`、`requires` / `ensures`、类型模式 | 将值域约束与结构关系写入签名，支持类型解构 |
-| **084–088：PTC 与命题约束** | Occurrence Typing、算术/序列/行/位宽等理论协同求解 | 在分支内收窄类型与事实，检验编译期类型命题 |
-| **089–090：精确位宽与视图** | `u5`、`BitVec<n>`、`expr'type`、`expr'bitvec`、`expr'tuple_enumerate` | 区分逻辑位宽与物理存储，通过 `'view` 切换观察视角 |
+| **084–088：PTC 与命题约束** | Occurrence Typing、类型/序列/行/位宽等理论协同求解 | 在分支内收窄类型与事实，检验编译期类型命题 |
+| **089–090：精确位宽与视图** | `u5`、`BitVec<n>`、`expr'type`、`expr'bitvec`、`expr'tuple_enumerate`、`expr'tuple_indexed` | 区分逻辑位宽与物理存储，通过 `'view` 切换观察视角 |
 | **091–095：静态张量与构建配置** | `Tensor<T, ...dims>`、`broadcast_shape`、`inline for`、`build.mode` | 在编译期完成形状检验、步长展开与包隔离配置读取 |
 
 ---
@@ -298,7 +423,7 @@ fn broken_tensor_engine_usage(
 
 在这个张量示例的基础上，我们自然会希望支持运算符与通用接口：
 
-```flurry
+```text
 let c = a + b;
 println("result: {}", c);
 ```

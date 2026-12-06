@@ -4,13 +4,16 @@
 你想在代码里算一个张量缓存区的总字节数，或者一天的纳秒数，于是顺手写下：
 `uint64_t total_ns = 24 * 60 * 60 * 1000 * 1000 * 1000;`
 结果程序一跑，算出来的 `total_ns` 实际上是一个莫名其妙的负数截断值。
-为什么？因为在 C 语言里，省略后缀的整数字面量 `24`、`1000` 默认是 32 位有符号 `int`。在赋给左边 64 位的 `uint64_t` 之前，右边的乘法已经在 32 位 `int` 里溢出爆炸了。为了防坑，你严禁不像念咒一样在每个数字后面贴满 `ULL`：`24ULL * 60ULL * ...`。
+为什么？因为在 C 语言里，省略后缀的整数字面量 `24`、`1000` 默认是 32 位有符号 `int`。在赋给左边 64 位的 `uint64_t` 之前，右边的乘法已经在 32 位 `int` 里溢出爆炸了。为了防坑，你不得不像念咒一样在每个数字后面贴满 `ULL`：`24ULL * 60ULL * ...`。
 
 而在 Flurry 中，当你写下：
 ```flurry
-let total_ns: u64 = 24 * 60 * 60 * 1000 * 1000 * 1000;
+test {
+    let total_ns: u64 = 24 * 60 * 60 * 1000 * 1000 * 1000;
+    assumes total_ns == 86_400_000_000_000;
+}
 ```
-哪怕你在编译期算 $2^{256}$ 再除以 $2^{200}$，中间过程也**永免因为位宽欠缺而溢出**。
+哪怕你在编译期算 $2^{256}$ 再除以 $2^{200}$，中间过程也**绝不会因为位宽不足而溢出**。
 
 更有趣的是，如果你去查 Flurry 基础类型文档（`docs/basics/primitives.md`），你会发现一个关键事实：
 **在 Flurry 中，省略后缀的整数字面量 `42` 的类型既非 `i32` 亦非 `i64`，它的原生类型名叫 `Integer`。而省略后缀的浮点字面量 `3.14` 的原生类型名叫 `Float`。**
@@ -38,16 +41,23 @@ let total_ns: u64 = 24 * 60 * 60 * 1000 * 1000 * 1000;
 - **`Integer`**：未加后缀的整数字面量（如 `0`、`42`、`1000_000_000_000_000_000`）的类型。它是**仅存在于 $U_1$ 编译期宇宙的任意精度整数（Arbitrary-Precision Integer）**。
 - **`Float`**：未加后缀的浮点字面量（如 `0.5`、`3.14159265358979323846`）的类型。它是**仅存在于 $U_1$ 编译期宇宙的高精度浮点表示**。
 
-这意味着，只要你的字面量运算发生在编译期 `Integer` 之间，你可以做任意大小的加减乘除、幂运算或循环边界计算，全然无须担心 32 位或 64 位寄存器溢出：
+这意味着，只要你的字面量运算发生在编译期 `Integer` 之间，你可以做任意大小的加减乘与显式截断整除（`div_trunc` / `rem_trunc`——Flurry 刻意不为任意精度 `Integer` 安装隐含舍入策略的 `/` 运算符，要求显式指明向零截断，避免跨平台整数除法语义歧义），全然无须担心 32 位或 64 位寄存器溢出：
 
 ```flurry
--- 定义一个在编译期计算张量总元素数的纯编译期函数：
+-- 定义一个在编译期计算张量缩放比的纯编译期函数：
 -- 参数和返回值可以直接使用编译期任意精度类型 Integer。
 pure comptime fn giant_ratio(scale: Integer) -> Integer {
-    -- 中间乘积高达 10^24，远超 u64 上限，但在 Integer 中精确无损。
+    -- 中间乘积高达 3 * 10^24，远超 u64 上限，但在 Integer 中精确无损。
     let numerator: Integer = 1_000_000_000_000 * 1_000_000_000_000 * scale;
     let denominator: Integer = 500_000_000_000_000_000_000_000;
-    numerator / denominator
+    numerator.div_trunc(denominator)
+}
+
+-- 在编译期以精确任意精度算完后，通过 .to_u64() 显式转为固定位宽 u64 落地
+const RATIO: u64 = giant_ratio(3).to_u64();
+
+test {
+    assumes RATIO == 6;
 }
 ```
 
@@ -89,20 +99,30 @@ pure comptime fn giant_ratio(scale: Integer) -> Integer {
 当你把一个编译期的 `Integer` 表达式交给运行时变量时，编译器会先在 $U_1$ 中以无限精度算出最终的 `Integer` 结果，然后在 **Splice 落地到目标固定位宽类型（如 `u8`、`i32`、`usize`）的那一刻**，检查最终结果是否落在目标类型的表示范围内。
 
 ```flurry
-fn quantize_bias_demo() {
-    -- ✅ 1. 中间过程在 U1 的 Integer 中高达 10^18，但最终结果是 200，
-    --       Splice 到 u8 (0..=255) 时完全合法。
-    let safe_byte: u8 = (1_000_000_000_000_000_000 / 5_000_000_000_000_000);
+const SAFE_BYTE: u8 = (1_000_000_000_000_000_000).div_trunc(5_000_000_000_000_000).to_u8();
 
-    -- ✅ 2. 当上下文没有指定具体整数类型时，Integer 默认 Splice 为 i32，
-    --       Float 默认 Splice 为 f64：
+test {
+    -- ✅ 1. 中间过程在 U1 的 Integer 中高达 10^18，但最终结果是 200，
+    --       落地到 u8 (0..=255) 时完全合法。
+    let safe_byte: u8 = SAFE_BYTE;
+
+    -- ✅ 2. 当上下文没有指定具体整数类型时，Integer 默认落地为 i32，
+    --       Float 默认落地为 f64：
     let default_int = 42;       -- 落地类型为 i32
     let default_flt = 3.14;     -- 落地类型为 f64
 
+    assumes safe_byte == 200 and default_int == 42i32 and default_flt == 3.14f64;
+}
+```
+
+而如果最终结果超出了目标固定位宽类型的表示范围，编译器会在落地时静态拦截：
+
+```flurry
+fn bad_overflow_splice() {
     -- ❌ 编译期直接报错。
-    -- 编译期算出 Integer 结果为 300，在向目标类型 u8 (0..=255) 执行 Splice 时，
+    -- 字面量 Integer 值 300 在向目标类型 u8 (0..=255) 落地时，
     -- 超出 u8 表示范围，编译期静态拦截。
-    let overflow_byte: u8 = 150 + 150;
+    let overflow_byte: u8 = 300;
 }
 ```
 
@@ -143,11 +163,11 @@ fn bad_runtime_integer_param(x: Integer) -> i32 {
 
 看到这里，我们的静态形状张量库 `Tensor` 已经拥有了编译期维度、Normal-Form 类型身份、`where` 子句推导以及无限精度 `Integer` 计算。
 
-现在，我们要进入第四卷的收官之战——**在运行时张量算子的函数体内部，嵌入编译期结构生成与循环展开。**
+现在，我们要继续深入第四卷的实战核心——**在运行时张量算子的函数体内部，嵌入编译期结构生成与循环展开。**
 
 想象一下：
 1. 在一个 3x3 卷积核或小维度张量点积算子里，我们不想在运行时跑带分支跳转的 `for` 循环，而是想用 **`inline for i in 0 .. 9`** 让编译器在编译期把循环**摊平（Unroll）**成 9 条紧挨着的乘加指令。
-2. 更进一步，如果我们有一个异构张量元组 `tensors: Tuple<Tensor<f32, 4>, Tensor<i32, 8>, bool>`，普通运行时 `for` 循环根本没法遍历它（因为每个元素的类型都有所差异。）。但如果我们用 **`inline for (idx, elem) in tensors'tuple_enumerate`** 呢？
+2. 更进一步，如果我们有一个异构张量元组 `tensors: Tuple<Tensor<f32, 4>, Tensor<i32, 8>, bool>`，普通运行时 `for` 循环根本没法遍历它（因为每个元素的类型都有所差异）。但如果我们用 **`inline for elem in tensors'tuple_enumerate`** 或带编译期下标的 **`inline for (idx, elem) in tensors'tuple_indexed`** 呢？
 3. 在一个运行时函数内部，我们想用 **`comptime { ... }`** 块现场算一个常量，或者用 **`inline if`** 根据通道数选择不同的硬件加速分支——那么没被选中的分支，还会被编译器做类型检查吗？
 
-下一篇 **`075-comptime-blocks-and-inline-control-flow.md`**，我们将用 `comptime { ... }` 块、`inline if` 与 `inline for` 完成第四卷的华丽收官。
+下一篇 **`075-comptime-blocks-and-inline-control-flow.md`**，我们将用 `comptime { ... }` 块、`inline if` 与 `inline for` 把编译期计算直接织入运行时算子。

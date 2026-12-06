@@ -81,7 +81,8 @@ use std.prelude.*;
 -- 在编译期循环中，每次仅用 1 个洞 ~<previous> 逐层累积代码。
 pure comptime fn repeated_message(count: usize) -> < |- void > {
     var code: < |- void > = '(());
-    for index in 0usize..count {
+    var index = 0usize;
+    while index < count {
         -- 关键动作：先将上一轮的代码值冻结保存在 const previous 中。
         const previous = code;
         -- 新的一层 quote 里只有 ~<previous> 这 1 个洞，加上本层新增的语句。
@@ -89,6 +90,7 @@ pure comptime fn repeated_message(count: usize) -> < |- void > {
             ~<previous>;
             println("tick");
         });
+        index += 1usize;
     }
     code
 }
@@ -105,7 +107,7 @@ test {
 > **🔍 语法小贴士：为什么循环里要先写 `const previous = code;`？**
 > 在 CMTT 中，`'(...)` 内部通过 `~<previous>` 引用的是一个**在编译期已确定的不可变代码值快照**。
 > - `var code` 是生成器循环里用来迭代更新的编译期可变绑定；
-> - 每次迭代开头写一句 `const previous = code;`，就把当前这一层的代码值稳稳地冻结在了 `previous` 别名里；随后对 `code = '(...)` 的重新赋值**不会篡改 `previous` 已经保存的旧值**，亦免于造成自引用死循环。
+> - 每次迭代开头写一句 `const previous = code;`，就把当前这一层的代码值稳稳地冻结在了 `previous` 别名里；随后对 `code = '(...)` 的重新赋值**不会篡改 `previous` 已经保存的旧值**，也不会造成自引用死循环。
 
 ---
 
@@ -117,7 +119,7 @@ test {
 > **“自动机的状态数和边数在编译时有限。运行时图中存在回边，切勿求生成器沿该边无限递归展开；生成器交付有限分派体和一个 runtime 循环即可。”**
 
 换句话说：
-1. **编译期生成图（Generation Graph）是有限无环的**：我们的自动机只有 4 条转移边 `edges: Array<Transition, 4>`。编译期生成器 `build_step` 只需要把这 4 条有限边从后往前包裹成一条 4 层的 `if-else` 分派链 `< state: u32, byte: u8 |- ?u32 >`。它的代码体积严格是 $O(E)$，只取决于边的数量 $E = 4$，跟运行时的输入字符串有多长毫无关系。
+1. **编译期生成图（Generation Graph）是有限无环的**：我们的自动机只有 4 条转移边 `edges: List<Transition>`。编译期生成器 `build_step` 只需要把这 4 条有限边从后往前包裹成一条 4 层的 `if-else` 分派链 `< state: u32, byte: u8 |- ?u32 >`。它的代码体积严格是 $O(E)$，只取决于边的数量 $E = 4$，跟运行时的输入字符串有多长毫无关系。
 2. **运行期执行图（Execution Graph）承载回边循环**：在运行时的驱动函数 `matches_input` 里，用一个普通的运行期 `while position < n` 循环保存当前状态 `var state = 0u32;`，每读一个字节就调用一次生成好的单步分派器。当状态 `1` 读到 `'b'` 返回 `1` 时，运行期循环自然而然地实现了回边跳转。
 
 ```text
@@ -149,18 +151,17 @@ struct Transition {
     target: u32,
 }
 
--- 编译期生成器：将 n 条转移边组装为开放分派代码 < state: u32, byte: u8 |- ?u32 >
-pure comptime fn build_step(edges: Array<Transition, n>)
+-- 编译期生成器：将转移边列表组装为开放分派代码 < state: u32, byte: u8 |- ?u32 >
+pure comptime fn build_step(edges: List<Transition>)
     -> < state: u32, byte: u8 |- ?u32 >
-where n: usize
 {
     -- 兜底基底：没有任何边匹配时返回 null
     var code: < state: u32, byte: u8 |- ?u32 > = '(null);
-    var remaining = n;
+    var remaining: Integer = edges.length();
 
     -- 从最后一条边向前逆序包裹，使得 edges[0] 处于最外层优先判断。
-    while remaining > 0usize {
-        remaining -= 1usize;
+    while remaining > 0 {
+        remaining -= 1;
         const edge = edges[remaining];
         const previous = code;
 
@@ -178,7 +179,7 @@ where n: usize
 fn step(state: u32, byte: u8) -> ?u32 {
     -- 定义识别 a[bc]*d 的 4 条有限状态转移边：
     -- 97='a', 98='b', 99='c', 100='d'
-    const edges: Array<Transition, 4> = [
+    const edges: List<Transition> = [
         Transition { source: 0u32, byte: 97u8, target: 1u32 },
         Transition { source: 1u32, byte: 98u8, target: 1u32 },
         Transition { source: 1u32, byte: 99u8, target: 1u32 },
@@ -197,7 +198,7 @@ where n: usize
     var position = 0usize;
     var state = 0u32;
     while position < n {
-        let next? = step(state, input[position]) else { return false; }
+        let next? = step(state, input[position].*) else { return false; }
         state = next;
         position += 1usize;
     }
@@ -206,10 +207,16 @@ where n: usize
 
 test {
     -- "ad" -> true, "abcd" -> true, "abc" -> false, "add" -> false
-    println("ad: {}", matches_input([97u8, 100u8]));
-    println("abcd: {}", matches_input([97u8, 98u8, 99u8, 100u8]));
-    println("abc: {}", matches_input([97u8, 98u8, 99u8]));
-    println("add: {}", matches_input([97u8, 100u8, 100u8]));
+    let ad: Array<u8, 2> = [97u8, 100u8];
+    let abcd: Array<u8, 4> = [97u8, 98u8, 99u8, 100u8];
+    let abc: Array<u8, 3> = [97u8, 98u8, 99u8];
+    let add: Array<u8, 3> = [97u8, 100u8, 100u8];
+    let r_ad = matches_input<2usize>(ad);
+    let r_abcd = matches_input<4usize>(abcd);
+    let r_abc = matches_input<3usize>(abc);
+    let r_add = matches_input<3usize>(add);
+    assumes r_ad and r_abcd and not r_abc and not r_add;
+    println("ad: {}, abcd: {}, abc: {}, add: {}", r_ad, r_abcd, r_abc, r_add);
 }
 ```
 
@@ -235,10 +242,13 @@ test {
 
 但是，仔细观察刚才生成的 `if-else` 链：
 ```flurry
-if state == 0u32 and byte == 97u8 { 1u32 }
-else if state == 1u32 and byte == 98u8 { 1u32 }
-else if state == 1u32 and byte == 99u8 { 1u32 }
-else if state == 1u32 and byte == 100u8 { 2u32 }
+fn step_expanded(state: u32, byte: u8) -> ?u32 {
+    if state == 0u32 and byte == 97u8 { 1u32 }
+    else if state == 1u32 and byte == 98u8 { 1u32 }
+    else if state == 1u32 and byte == 99u8 { 1u32 }
+    else if state == 1u32 and byte == 100u8 { 2u32 }
+    else { null }
+}
 ```
 你发现可以继续优化的地方了吗？
 1. 当 `state == 1u32` 时，如果输入的字节是 `100u8`（`'d'`），上面这段代码却要把 **`state == 1u32` 重复判断三次**。

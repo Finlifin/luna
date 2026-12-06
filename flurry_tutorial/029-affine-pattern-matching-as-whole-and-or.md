@@ -21,9 +21,9 @@ struct Packet where T {
 
 ---
 
-## 一、 拆开了就装不回去的痛苦
+## 一、`v0`：拆开了就装不回去的痛苦
 
-如果我们无从得知整体绑定模式 `as`，或者带着“一旦在模式里写了 `{ ready: true }` 就把结构体拆散了”的旧观念去写代码，写出来的 传统要么得手动把拆散的字段重新装回一个新的 `Packet`，要么在提取字段后发现原对象已经残缺不全（Partially Moved）了：
+如果我们不知道整体绑定模式 `as`，或者带着“一旦在模式里写了 `{ ready: true }` 就把结构体拆散了”的旧观念去写代码，写出来的 `v0` 要么得手动把拆散的字段重新装回一个新的 `Packet`，要么在提取字段后发现原对象已经残缺不全（Partially Moved）了：
 
 ```flurry
 use std.prelude.*;
@@ -37,7 +37,7 @@ struct Packet where T {
 fn retain(packet: Packet<T>) -> Packet<T> where T {
     packet match {
         { ready: true, payload: p } => {
-            -- 问题背景：如果 Packet 有 10 个字段，或者包含私有字段、甚至实现了 Drop（禁止拆字段移出），
+            -- 痛点：如果 Packet 有 10 个字段，或者包含私有字段、甚至实现了 Drop（禁止拆字段移出），
             -- 这种“全拆开再重装”的做法当场就会崩溃。
             Packet<T> { ready: true, payload: p }
         },
@@ -50,7 +50,7 @@ fn retain(packet: Packet<T>) -> Packet<T> where T {
 
 ---
 
-## 二、 观察模式与 `pat as whole` 整体交付
+## 二、`v1`：观察模式与 `pat as whole` 整体交付
 
 在 Flurry 中，模式后缀 **`as name`** 允许你在匹配左侧模式的同时，将**整个被匹配的值**绑定到 `name`。
 
@@ -63,22 +63,22 @@ fn retain(packet: Packet<T>) -> Packet<T> where T {
 下面对比合法的“`Copy` 字段复制 + 整体移动”与非法的“仿射字段重叠索取”：
 
 ```text
-  Packet<T> (仿射对象，其中 ready: bool 是 Copy，payload: T 是并非 Copy 仿射资源)
+  Packet<T> (仿射对象，其中 ready: bool 是 Copy，payload: T 是非 Copy 仿射资源)
   ┌──────────────────┬─────────────────────────────┐
   │ ready: bool      │ payload: T (Once / Affine)  │
   └────────┬─────────┴──────────────┬──────────────┘
            │                        │
   [场景 A] let { ready } as whole = packet;  (✅ 完全合法。)
            ├──► 复制一份 bool 交给 `ready`
-           └──► 整個 Packet<T> 完好无损，整体 Move 交给 `whole`。
+           └──► 整个 Packet<T> 完好无损，整体 Move 交给 `whole`。
 
-  [场景 B] let { payload: item } as whole = packet;  (❌ 编译期直接报错。)
-                                    ├──► 试图把并非 Copy 的 payload 移给 `item`
+  [场景 B] let { payload: item } as whole = packet;  (❌ 编译期直接拒绝。)
+                                    ├──► 试图把非 Copy 的 payload 移给 `item`
                                     └──► 又试图把包含 payload 的完整 Packet 移给 `whole`
                                          💥 一份独占资源无法掰成两半交出两次。
 ```
 
-来看看用 `as whole` 写出的 改进代码有多么清爽：
+来看看用 `as whole` 写出的 `v1` 代码有多么清爽：
 
 ```flurry
 use std.prelude.*;
@@ -97,7 +97,7 @@ fn retain(packet: Packet<T>) -> Packet<T> where T {
 }
 
 -- 2. 复制 Copy 字段 `ready`，同时把完整的仿射对象 `Packet<T>` 移交给 `whole`。
---    注意：这里只要求 ready 的 bool 类型可 Copy，完全切勿求 T 实现 Copy。
+--    注意：这里只要求 ready 的 bool 类型可 Copy，完全不要求 T 实现 Copy。
 fn inspect_ready(packet: Packet<T>) -> Tuple<bool, Packet<T>> where T {
     let { ready } as whole = packet;
     (ready, whole)
@@ -105,8 +105,17 @@ fn inspect_ready(packet: Packet<T>) -> Tuple<bool, Packet<T>> where T {
 ```
 
 ```flurry
--- ❌ 编译期直接报错：禁止于把并非 Copy 载荷绑给 item 的同时，又用 as whole 拿走整个 Packet。
-fn bad_overlap_move(packet: Packet<T>) -> Tuple<T, Packet<T>> where T {
+struct Ticket {
+    id: u32,
+}
+
+struct Packet where T {
+    ready: bool,
+    payload: T,
+}
+
+-- ❌ 编译期直接拒绝：不能在把非 Copy 载荷绑给 item 的同时，又用 as whole 拿走整个 Packet。
+fn bad_overlap_move(packet: Packet<Ticket>) -> Tuple<Ticket, Packet<Ticket>> {
     let { payload: item } as whole = packet;
     (item, whole)
 }
@@ -114,13 +123,18 @@ fn bad_overlap_move(packet: Packet<T>) -> Tuple<T, Packet<T>> where T {
 
 ---
 
-## 三、 `or` 模式中的仿射所有权汇合与动态残余清理
+## 三、`v2`：`or` 模式中的仿射所有权汇合与动态残余清理
 
 现在，我们进入本篇关键部分：**当 `p1 or p2` 选择模式遇上仿射资源时，编译器是怎么管账的？**
 
 先看最简单的情况：两个候选分支从**同一个物理字段**移出仿射值，只是书写顺序或条件不同：
 
 ```flurry
+struct Packet where T {
+    ready: bool,
+    payload: T,
+}
+
 fn unpack(packet: Packet<T>) -> T where T {
     packet match {
         -- 无论走左边还是右边，item 都来自同一个 payload 字段，只会在成功时移出一次。
@@ -130,7 +144,7 @@ fn unpack(packet: Packet<T>) -> T where T {
 }
 ```
 
-这很容易理解。但如果两个 `or` 分支**素无同的字段位置、甚至是不同的枚举变体中**移出那张唯一无二的 `Ticket` 呢？
+这很容易理解。但如果两个 `or` 分支**从不同的字段位置、甚至是不同的枚举变体中**移出那张唯一无二的 `Ticket` 呢？
 
 来看看这段代码：
 
@@ -195,7 +209,7 @@ test {
 - 如果是通过左边候选 `(true, item, _)` 进来的，`pair` 里已经移空了的是第 1 张票，**还留在原地等着被 `Drop` 的是第 2 张票（`#2`）**；
 - 如果是通过右边候选 `(false, _, item)` 进来的，`pair` 里已经移空了的是第 2 张票，**还留在原地等着被 `Drop` 的是第 1 张票（`#1`）**。
 
-编译器是怎么保证既**免漏掉那个被 `_` 忽略的 `Ticket`（造成内存/资源泄漏）**，又**免将已经移交给 `item` 的那个 `Ticket` 重复销毁两次（Double Free）**的？
+编译器是怎么保证既**不漏掉那个被 `_` 忽略的 `Ticket`（造成内存/资源泄漏）**，又**不把已经移交给 `item` 的那个 `Ticket` 重复销毁两次（Double Free）**的？
 
 如下所示，揭秘 Flurry 所有权检查器的“动态残余清理计划（Residual Cleanup Plan）”：
 
@@ -226,6 +240,18 @@ test {
 如果在 `or` 模式里，我们把两个 `Ticket` **全都绑定了出来，但在左右两个候选里写的名字顺序刚好相反**，比如：
 
 ```flurry
+use std.prelude.*;
+
+struct Ticket {
+    id: u32,
+}
+
+impl Drop for Ticket {
+    fn drop(*self) {
+        println("Dropping ticket #{}", self.id.*);
+    }
+}
+
 fn inspect_both(value: Tuple<bool, Ticket, Ticket>) {
     value match {
         -- 第 1 候选先绑 first 再绑 second；
@@ -235,6 +261,11 @@ fn inspect_both(value: Tuple<bool, Ticket, Ticket>) {
         },
     }
 }
+
+test {
+    inspect_both((true, Ticket { id: 1u32 }, Ticket { id: 2u32 }));
+    inspect_both((false, Ticket { id: 1u32 }, Ticket { id: 2u32 }));
+}
 ```
 
 退出这个分支时，`first` 和 `second` 谁先被 `Drop`？
@@ -242,7 +273,7 @@ fn inspect_both(value: Tuple<bool, Ticket, Ticket>) {
 - 如果命中第一候选 `(true, first, second)`：绑定建立次序是 `first` $\to$ `second`，因此退出时**先清理 `second`，再清理 `first`**。
 - 如果命中第二候选 `(false, second, first)`：绑定建立次序是 `second` $\to$ `first`，因此退出时**先清理 `first`，再清理 `second`**。
 
-编译器免因把变量名合并到了同一个分支体，就篡改你每个候选真实的绑定声明次序。而且如果两个绑定之间存在析构依赖（比如其中一个的 `Drop` 需要访问另一个），编译器会强制检查**所有可能命中的候选清理次序**都必须满足内存安全依赖。
+编译器不会因为把变量名合并到了同一个分支体，就篡改你每个候选真实的绑定声明次序。而且如果两个绑定之间存在析构依赖（比如其中一个的 `Drop` 需要访问另一个），编译器会强制检查**所有可能命中的候选清理次序**都必须满足内存安全依赖。
 
 ---
 
@@ -251,7 +282,7 @@ fn inspect_both(value: Tuple<bool, Ticket, Ticket>) {
 | 模式组合场景 | 写法示例 | 所有权与清理语义 |
 | :--- | :--- | :--- |
 | **纯观察 + 整体移动** | `{ ready: true } as whole` | 内部只检查条件不拿走所有权，成功后将完整仿射对象移交给 `whole` |
-| **`Copy` 字段 + 整体移动** | `{ ready } as whole` | 复制 `Copy` 字段给 `ready`，同时将完整仿射对象移交给 `whole`（切勿求载荷 `T` 可 `Copy`） |
+| **`Copy` 字段 + 整体移动** | `{ ready } as whole` | 复制 `Copy` 字段给 `ready`，同时将完整仿射对象移交给 `whole`（不要求载荷 `T` 可 `Copy`） |
 | **`or` 跨位置提取仿射值** | `(true, item, _) or (false, _, item)` | 守卫成功后提交选中字段的移动；剩余未移出的字段按实际命中的候选精准清理 |
 | **`or` 逆序绑定汇合** | `(true, a, b) or (false, b, a)` | 保留实际成功候选的绑定取得次序，退出分支时严格按该候选的逆序执行 `Drop` |
 
@@ -262,8 +293,12 @@ fn inspect_both(value: Tuple<bool, Ticket, Ticket>) {
 到现在为止，我们在处理传感器数据时，所有的过滤条件（如 `c >= 90`、`code < limit`）都是写死在 `match` 分支里的。
 但是，如果调用方希望动态传入一个**自定义的过滤规则或变换动作**呢？比如：
 ```flurry
-let offset: u32 = 10;
-let calibration_fn = |reading: u32| reading + offset;
+test {
+    let offset: u32 = 10;
+    let calibration_fn = |reading: u32| reading + offset;
+    let adjusted = calibration_fn(1);
+    assumes adjusted == 11;
+}
 ```
 当我们写下 `|reading: u32| reading + offset` 这行 **Lambda 表达式** 的瞬间：
 1. 外部的变量 `offset` 是什么时候进入闭包的？如果下一行我把外部的 `offset` 改成了 `20`，调用 `calibration_fn(1)` 算出来的是 `11` 还是 `21`？

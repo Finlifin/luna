@@ -21,7 +21,7 @@ struct Reading {
 }
 
 impl Reading {
-    pub pure fn calibrated(*self, offset: i32) -> i32 {
+    pub fn calibrated(*self, offset: i32) -> i32 {
         self.millivolts.* + offset
     }
 }
@@ -55,18 +55,33 @@ test closure_member_inference {
               └──▶ 自动对 r 执行接收者取址适配 r.ref.calibrated(10)，返回 i32
 ```
 
-### 错误隔离：上游实参报错时，免生虚假的次生噪音
+### 错误隔离：上游实参报错时，不产生虚假的次生噪音
 
 如果我们在调用 `transform_reading(|r| r.calibrated(10), unknown_value)` 时，偶有疏忽把第二个实参的名字拼错了（写了未声明的 `unknown_value`），会发生什么？
 
 ```flurry
+struct Reading {
+    channel: u8,
+    millivolts: i32,
+}
+
+impl Reading {
+    pub fn calibrated(*self, offset: i32) -> i32 {
+        self.millivolts.* + offset
+    }
+}
+
+fn transform_reading(mapper: fn(Reading) -> i32, sample: Reading) -> i32 {
+    mapper(sample)
+}
+
 fn missing_input() -> i32 {
-    -- ❌ 编译期报错：无从寻获标识符 unknown_value
+    -- ❌ 编译期报错：[E4005] cannot find `unknown_value` in this scope
     transform_reading(|r| r.calibrated(10), unknown_value)
 }
 ```
 
-在这种情况下，根本原因是 `unknown_value` 未定义。类型检查器只会报告 `unknown_value` 未定义这一处真实错误，而免因 `r` 没拿到类型再去额外抱怨“在未知类型 `r` 上无从寻获方法 `calibrated`”——这保证了编译诊断始终指向真正需要修复的代码位置。
+在这种情况下，根本原因是 `unknown_value` 未定义。类型检查器只会报告 `unknown_value` 未定义这一处真实错误，而不会因为 `r` 没拿到类型再去额外抱怨“在未知类型 `r` 上找不到方法 `calibrated`”——这保证了编译诊断始终指向真正需要修复的代码位置。
 
 ---
 

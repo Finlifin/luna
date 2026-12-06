@@ -1,18 +1,18 @@
 # Flurry 演进手记 (026)：上下文自动注入与尾随块——implicit 参数、post do 与 tactic lambda
 
-在 [前几篇 (022–025)](./025-extended-applications-and-property-collection.md) 中，我们已经解锁了可选参数、位置变参与属性收集。今天，我们要完成函数参数拼图的最后、也关键的一块：**参数 Elaboration（`lambda` 标记、`post do`、`tactic lambda` 与 `implicit` 参数）**。
+在 [前几篇 (022–025)](./025-extended-applications-and-property-collection.md) 中，我们已经解锁了可选参数、位置变参与属性收集。今天，我们要完成函数参数拼图的最后、也是最关键的一块：**参数 Elaboration（`lambda` 标记、`post do`、`tactic lambda` 与 `implicit` 参数）**。
 
-来看看我们的传感器分析仪在编写高层业务规则时遇到的三个“手感”问题背景：
+来看看我们的传感器分析仪在编写高层业务规则时遇到的三个“手感”痛点：
 
-1. **问题一（简单回调的命名噪音）**：我们写了一个通用的双样本比较器 `compare_pair(a, b, compare)`。每次调用它只为了做个简单的小于或相等比较，却严禁不反复写 `compare_pair(2, 3, |first, second| first < second)`。为了一个 `<` 号，却要专门起两个形参名 `first` 和 `second`。
-2. **问题二（多行回调的 `})` 小尾巴）**：当回调函数是一段多行的阈值折算或事务块时，把它塞在圆括号里 `inspect_with(|val| { ... }, 7)` 并非但读起来头重脚轻，末尾还会留下一串繁琐的 `})` 小尾巴。
+1. **问题一（简单回调的命名噪音）**：我们写了一个通用的双样本比较器 `compare_pair(a, b, compare)`。每次调用它只为了做个简单的小于或相等比较，却不得不反复写 `compare_pair(2, 3, |first, second| first < second)`。为了一个 `<` 号，却要专门起两个形参名 `first` 和 `second`。
+2. **问题二（多行回调的 `})` 小尾巴）**：当回调函数是一段多行的阈值折算或事务块时，把它塞在圆括号里 `inspect_with(|val| { ... }, 7)` 不但读起来头重脚轻，末尾还会留下一串繁琐的 `})` 小尾巴。
 3. **问题三（上下文参数的显式透传与覆盖）**：校准算子 `shifted` 和编译期通道选择器 `choose_mode` 需要接收上下文输入（如校准偏移 `bias: u32` 或编译期开关 `use_first: bool`）。它们与固定默认值的 `.id = expr` 不同——我们希望将其声明为由协议供应的 `implicit` 参数，同时在需要定制或跨层转发时，依然能用 `.bias = 3` 精确接管。
 
-让我们从最传统的闭包传参 传统开始，分三步把这些接口打磨成如同语言内置语法般丝滑的形态。
+让我们从最传统的闭包传参（`v0`）开始，分三步把这些接口打磨成如同语言内置语法般丝滑的形态。
 
 ---
 
-## 一、 传统回调传参的视觉噪音与括号嵌套
+## 一、`v0`：传统回调传参的视觉噪音与括号嵌套
 
 在没有 `post do` 和 `tactic lambda` 之前，无论是只有三个字符的算术表达式，还是长达十行的业务分支，我们都只能老老实实地用竖线语法 `|p1, p2| body` 把显式 lambda 塞进函数调用的圆括号里：
 
@@ -45,7 +45,7 @@ test {
 }
 ```
 
-仔细看第 17 到 23 行的 `apply(10u32, |val| { ... });`：
+仔细看上面 `apply(10u32, |val| { ... });`：
 - 因为最外层是函数调用的右圆括号 `)` 而非 `}`，所以末尾还必须带上分号 `});`；
 - 更要命的是，如果回调参数不在最后一个位置（比如 `inspect_with(inspect_fn, value, .fallback = false)`），把一大坨 `{ ... }` 夹在圆括号正中间，后面的实参 `7` 和 `.fallback = false` 就会被淹没。
 
@@ -53,7 +53,7 @@ test {
 
 ---
 
-## 二、 后缀 `do`（`post do`）与 `lambda` 参数路由
+## 二、`v1`：后缀 `do`（`post do`）与 `lambda` 参数路由
 
 在 Flurry 中，任何调用表达式后面都可以直接跟一个 **`do`** 尾随语法（在语法表中称为 `post_lambda`）：
 
@@ -63,7 +63,7 @@ test {
 
 当你写下 **`expr(args...) do |x| { ... }`** 时，编译器是怎么知道 `do` 后面的这个闭包应该塞给函数签名里的哪一个参数呢？
 
-下面来看 Flurry 直观又无糊的 **`post do` 路由规则**（详见 `docs/functions/parameter-elaboration.md`）：
+下面来看 Flurry 直观又毫无含糊的 **`post do` 路由规则**（详见 `docs/functions/parameter-elaboration.md`）：
 
 ```text
   调用点：func(arg1, arg2) do |x| { ... }
@@ -84,9 +84,9 @@ test {
 1. **默认零侵入**：就算一个普通高阶函数 `apply_plain(value: u32, action: fn(u32) -> u32)` 的作者忘了写 `lambda` 标记，只要回调 `action` 是最后一个锚定参数，调用者依然可以直接写 `apply_plain(5) do |v| v + 2`。
 2. **标记解耦位置**：当函数作者在形参前加上 **`lambda`** 标记（如 `fn inspect_with(lambda inspect: fn(u32) -> bool, value: u32, .fallback: bool = false)`）时，`inspect` 就算放在**第 1 个参数位置**，调用者依然可以把 `value` 和 `.fallback` 干干净净地留在圆括号里，而把回调写在最后的 `do` 后面：
    `inspect_with(0, .fallback = true) do |value| value < 10`。
-3. **花括号自然收尾**：一旦你用了 `do |v| { ... }`，整条语句的最后一个 token 就变成了右花括号 `}`——根据 Flurry 的分号省略规则，末尾连 `;` 都省去书写了，长相跟原生 `if` / `while` 控制流一模一样。
+3. **花括号自然收尾**：一旦你用了 `do |v| { ... }`，整条语句的最后一个 token 就变成了右花括号 `}`——根据 Flurry 的分号省略规则，末尾连 `;` 都不用写了，长相跟原生 `if` / `while` 控制流一模一样。
 
-让我们用 `post do` 写出清爽的 改进版本：
+让我们用 `post do` 写出清爽的 `v1` 版本：
 
 ```flurry
 use std.prelude.*;
@@ -138,13 +138,13 @@ true true
 
 ---
 
-## 三、 下标占位符 `tactic lambda`（`_0`, `_1`）与 `implicit` 参数
+## 三、`v2`：下标占位符 `tactic lambda`（`_0`, `_1`）与 `implicit` 参数
 
 `post do` 解决了多行回调的小尾巴问题。但对于像 `compare_pair(2, 3, |a, b| a < b)` 这样只有几个字符的简洁回调，写 `do |a, b| a < b` 还是嫌长。
 
 这时候，刚才我们在形参上加的那个 **`lambda` 标记**，就要展现它的第二项超能力了——**`tactic lambda`（下标占位符简写闭包）**。
 
-### 1. 用 `_0`、`_1` 瞬间生成闭包：只认目标签名，互异无重求值外部实参
+### 1. 用 `_0`、`_1` 瞬间生成闭包：只认目标签名，绝不重复求值外部实参
 
 当一个形参带有 **`lambda`** 标记（如 `lambda compare: fn(u32, u32) -> bool`）时，编译器非但允许 `post do` 路由到它，还为该实参位置建立了一个**占位符作用域（Placeholder Scope）**。
 在这个位置上，你可以省掉 `|a, b|`，直接写包含 **`_0`**、**`_1`**（从 `0` 开始编号）的表达式，编译器会自动按目标签名的完整参数表把它包装成闭包。
@@ -159,7 +159,7 @@ true true
      虽然表达式里只出现了 `_0`，没出现 `_1`，但它生成的依然是二元闭包：
      `|p0: u32, p1: u32| -> bool { p0 == p0 }` （p1 只是未被使用，并不会缩成一元函数。）
 
-  法则 2：【重复写 `_0` 只是多次读取闭包形参，互异无重计算外部实参。】
+  法则 2：【重复写 `_0` 只是多次读取闭包形参，绝不重复计算外部实参。】
      调用：apply(produce(), _0 + _0)
      [第 1 步] 实参准备：`produce()` 只执行 1 次。假设打印 "produce" 并返回 6。
      [第 2 步] 进入 apply(6, |p0| p0 + p0)：读取已取得的 p0 (6) 两次，算出 6 + 6 = 12。
@@ -175,11 +175,11 @@ true true
      等价于：`apply(3, |outer| apply(outer, |inner| inner + inner))` ──► 输出 6。
 ```
 
-### 2. 编译器的两道 `tactic lambda` 防呆墙（`-- ❌ 编译期直接报错`）
+### 2. 编译器的两道 `tactic lambda` 防呆墙（`-- ❌ 编译期直接拒绝`）
 
 为了防止占位符被滥用导致类型含糊，编译器严格把守着两条红线：
 
-- **红线 A：没有 `lambda` 标记的参数，严禁使用 `_0` 占位符。**
+- **红线 A：没有 `lambda` 标记的参数，不能使用 `_0` 占位符。**
   虽然上一节的 `apply_plain(value: u32, action: fn(u32) -> u32)` 可以用 `post do`，但因为它的 `action` 参数没有写 `lambda` 标记，它就没有开启 `tactic lambda` 边界：
 
 ```flurry
@@ -218,7 +218,7 @@ fn invalid_index() -> bool {
 > 有些语言看到缺少隐式参数，就会去调用者的局部变量表里乱找一个碰巧也是 `u32` 或 `bool` 的变量塞进去——这会导致重命名一个局部变量就悄悄改变了函数行为。
 > Flurry **严禁这种退化**。`implicit` 参数要么由明确的 trait 协议供应，要么由调用者通过我们熟悉的 **`.name = expr` 显式按名提供**（直接供应该位置，绕过缺省供应协议）。而且，当外层函数收到一个 `implicit` 参数并想把它传给内层函数时，也可以直接用 `.use_first = use_first` 显式转发。
 
-让我们把 `tactic lambda`、嵌套占位符和 `implicit` 参数组合在一起，写出完整强悍的 进阶版本：
+让我们把 `tactic lambda`、嵌套占位符和 `implicit` 参数组合在一起，写出完整强悍的 `v2` 版本：
 
 ```flurry
 use std.prelude.*;
@@ -296,7 +296,7 @@ selected: 9
 | :--- | :--- | :--- |
 | **`post do` 尾随调用** | `expr(args) do \|x\| { ... }` | 优先接入带 `lambda` 标记的形参；若无标记，则接入**最后一个锚定参数** |
 | **`lambda` 形参标记** | `fn foo(lambda cb: fn(u32) -> bool)` | 既作为 `post do` 的优先路由信标（可位于任意参数位置），又开启 `tactic lambda` 占位符作用域 |
-| **`tactic lambda`** | `compare_pair(2, 3, _0 < _1)` | `_0`、`_1` 按目标签名完整参数表绑定；重复 `_0` 互异无重求值外部实参；嵌套 `lambda` 建立独立新边界 |
+| **`tactic lambda`** | `compare_pair(2, 3, _0 < _1)` | `_0`、`_1` 按目标签名完整参数表绑定；重复 `_0` 绝不重复求值外部实参；嵌套 `lambda` 建立独立新边界 |
 | **`implicit` 参数** | `fn foo(v: u32, implicit bias: u32)` | 缺省时由 elaboration 协议供应（不乱抓同名局部变量）；支持 `.bias = 3` 显式按名覆盖与转发 |
 
 ### 下一篇预告

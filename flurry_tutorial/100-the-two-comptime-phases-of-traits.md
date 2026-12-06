@@ -24,7 +24,7 @@ Flurry 是如何用一套**正交、优雅且严密**的机制解决这个难题
 在 Flurry 中，**Trait 成员所属的相（Phase）由属性 `^comptime_phase`（完整路径为 `^attrs.comptime_phase`）显式决定，而由 `impl` / `derive` 与 `comptime impl` / `comptime derive` 分别兑现两相**。
 
 ```text
-trait_def       -> trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+trait_def       -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 impl_trait_def  -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
 derive_def      -> comptime? derive expr for expr clauses?
 attr_def        -> ^expr definition
@@ -70,10 +70,20 @@ trait ConcatPatternView {
 
 ### 按需分别兑现两相：`impl` vs `comptime impl`
 
-正因为两相通过 `^comptime_phase` 清晰划分，我们可以为 `DeviceTag` 同时提供两相的互补实现，也可以为只活在编译期的 `SchemaStub` 仅提供 `comptime impl`：
+正因为两相通过 `^comptime_phase` 清晰划分，我们可以为 `DeviceTag` 同时提供两相的互补实现，让同一份 `ReadCode` 接口在运行期与编译期各司其职：
 
 ```flurry
+use std.prelude.*;
 use attrs.comptime_phase;
+
+trait ReadCode {
+    assoc Code: Type = u32;
+
+    fn read_code(*self) -> Code;
+
+    ^comptime_phase
+    comptime fn static_code(self) -> Code;
+}
 
 struct DeviceTag {
     code: u32,
@@ -87,6 +97,7 @@ impl ReadCode for DeviceTag {
 }
 
 -- comptime impl：兑现 ReadCode 的编译期相（^comptime_phase）成员
+-- 注意：comptime 中没有指针，方法接收者使用值引用 `self`（绝不使用 `*self` / `.ref` / `.*`）
 comptime impl ReadCode for DeviceTag {
     ^comptime_phase
     comptime fn static_code(self) -> u32 {
@@ -94,7 +105,35 @@ comptime impl ReadCode for DeviceTag {
     }
 }
 
--- 如果某个类型只在编译期做协议仿真，只写 comptime impl：
+pure comptime fn check_static_code() -> u32 {
+    let tag = DeviceTag { code: 42u32 }
+    tag.static_code()
+}
+
+test {
+    let runtime_tag = DeviceTag { code: 7u32 }
+    const STATIC_CODE: u32 = check_static_code();
+    if runtime_tag.read_code() != 7u32 or STATIC_CODE != 42u32 {
+        std.process.panic("unexpected code");
+    }
+    println("{} {}", runtime_tag.read_code(), STATIC_CODE);
+}
+```
+
+如果某个类型（例如只活在编译期的 `SchemaOnlyStub`）仅提供了 `comptime impl`，却在运行期尝试调用其 runtime phase 方法，编译器会直接拒绝，绝不拿另一相顶替：
+
+```flurry
+use attrs.comptime_phase;
+
+trait ReadCode {
+    assoc Code: Type = u32;
+
+    fn read_code(*self) -> Code;
+
+    ^comptime_phase
+    comptime fn static_code(self) -> Code;
+}
+
 struct SchemaOnlyStub {
     id: u32,
 }
@@ -106,17 +145,76 @@ comptime impl ReadCode for SchemaOnlyStub {
     }
 }
 
+-- ❌ 编译期直接拒绝：SchemaOnlyStub 只实现了 comptime phase，缺少 runtime phase
 fn bad_runtime_use(stub: *SchemaOnlyStub) -> u32 {
-    -- ❌ 编译期直接报错。
-    -- SchemaOnlyStub 只通过 comptime impl 实现了 ReadCode 的 comptime phase，
-    -- 缺少 runtime phase 的实现。编译器不会拿 comptime impl 跨相顶替。
     stub.read_code()
 }
 ```
 
 ---
 
-## 三、深度辨析：为什么“Phase 属性归属”与“函数执行阶段”必须正交解耦？
+## 三、两种组织策略：单 Trait 两相（`^comptime_phase`）vs `pure comptime trait`
+
+在把 `^comptime_phase` 与函数执行阶段解耦的同时，Flurry 还提供了 **`pure comptime trait`** 用于只在编译期一侧提供同名用户方法的接口（详见 `docs/comptime/the-comptime-phases-of-traits.md`）：
+
+1. **`pure comptime trait` 中的 `pure` 表示 *only*（仅含 comptime phase），不表示函数纯度！**
+   - 它的所有成员自动归入 comptime phase，无需逐项写 `^comptime_phase`，且不能添加 runtime phase 成员；
+   - 它**不隐式改写函数执行阶段**：需要在编译期执行的方法仍须显式声明 `comptime fn`，接收者遵循 comptime 值引用语义 `self`（**零 `*self` / `.ref` / `.*`**）；
+   - 实现与派生必须显式使用 `comptime impl` / `comptime derive`；
+   - **何时用 `pure comptime trait Comptime*`**：当同一个类型同时存在于 runtime 与 comptime、且**用户会直接调用同名方法**（如 `builtin.Eq`/`meta.ComptimeEq`、`builtin.Hash`/`meta.ComptimeHash`、`OptionalOps`/`ComptimeOptionalOps`）时，两套接口都使用**完全相同的方法名**（不加 `comptime_` 前缀！），编译器在 comptime 上下文的未限定成员查找中会建立优先层，优先选中 `pure comptime trait` 的合法实现来源。
+2. **何时用单 trait 两相（`^attrs.comptime_phase`）**：
+   - 对于方法不直接被用户调用、由编译器按上下文阶段自动分派的协议 trait（如 `ConcatPatternView`、`MapPatternView`、`VariadicCollector`），优先放在同一个 trait 内，用 `^attrs.comptime_phase` 区分两相，分别由 `impl` 与 `comptime impl` 兑现。
+
+下面演示 `pure comptime trait` 如何让同名方法 `is_ready()` 在运行期与编译期无缝共存：
+
+```flurry
+use std.prelude.*;
+
+trait LabelCheck {
+    fn is_ready(*self) -> bool;
+}
+
+-- `pure` 在这里表示“仅含 comptime phase”，不表示无副作用；方法名同为 `is_ready`（无需 `comptime_` 前缀）
+pure comptime trait ComptimeLabelCheck {
+    comptime fn is_ready(self) -> bool;
+}
+
+struct SensorFlag {
+    ready: bool,
+}
+
+impl LabelCheck for SensorFlag {
+    fn is_ready(*self) -> bool {
+        self.ready.*
+    }
+}
+
+comptime impl ComptimeLabelCheck for SensorFlag {
+    comptime fn is_ready(self) -> bool {
+        self.ready
+    }
+}
+
+fn runtime_ready(flag: *SensorFlag) -> bool {
+    flag.is_ready()
+}
+
+comptime fn comptime_ready(flag: SensorFlag) -> bool {
+    -- 在 comptime 上下文中，优先层自动选中 pure comptime trait ComptimeLabelCheck.is_ready
+    flag.is_ready()
+}
+
+test {
+    let flag = SensorFlag { ready: true }
+    const CT_OK: bool = comptime_ready(SensorFlag { ready: true });
+    if not runtime_ready(flag.ref) or not CT_OK {
+        std.process.panic("unexpected ready state");
+    }
+    println("{} {}", runtime_ready(flag.ref), CT_OK);
+}
+```
+
+### 深度辨析：为什么“Phase 属性归属”与“函数执行阶段”必须正交解耦？
 
 这是理解 Flurry Trait 设计精髓的核心钥匙。
 初学者常问：**“为什么要特意用 `^comptime_phase` 属性来标记 Trait 的编译期相，而非直接把所有 `comptime fn` 都当成 Comptime Phase？”**
@@ -153,7 +251,7 @@ fn bad_runtime_use(stub: *SchemaOnlyStub) -> u32 {
 
 你看。正因为把 `^comptime_phase`（相归属）和 `comptime fn`（函数执行阶段）解耦了：
 1. 在第 112 篇我们将编写的零拷贝序列化接口 `Encode` 中，如果你希望每一个普通的 `impl Encode<.binary> for T` 顺带提供一个编译期计算紧凑字节数的 `pure comptime fn wire_bytes() -> usize`，你**无需**给它贴 `^comptime_phase` 逼用户写两遍 `impl`，它直接作为默认相契约的一部分随普通 `impl` 一起交付，并在编译期求值。
-2. 而对于像 `ListPatternView`、`MapPatternView`、`VariadicCollector` 或 `Eq`/`Hash` 这样真正需要**按运行期目标 vs 编译期目标分开实现（甚至两相拥有各自独立的关联类型）**的接口，则使用 `^comptime_phase` + `comptime impl` / `comptime derive` 干净利落地分相实现。
+2. 而对于像 `ConcatPatternView`、`MapPatternView`、`VariadicCollector` 这样由编译器协议调用的接口，则采用**单 trait 两相**（`^comptime_phase` + `impl` / `comptime impl`）；对于用户直接调用同名方法的 `Eq`/`Hash` 与 `OptionalOps`，则分别由 runtime trait（`builtin.Eq`、`builtin.Hash`）与独立的 `pure comptime trait`（`meta.ComptimeEq`、`meta.ComptimeHash`，方法名同为 `eq`/`ne`/`hash`）提供。
 
 ### 关联项的分相与只读签名共享
 
@@ -267,7 +365,8 @@ where A, B
 | 概念 / 语法 | 所属机制与含义 | 核心语义边界 |
 | :--- | :--- | :--- |
 | 无 `^comptime_phase` 的成员 | 属于 Trait 的 **Runtime Phase（默认相）** | 由普通 `impl Trait for T` 或 `derive Trait for T` 兑现 |
-| `^comptime_phase` 成员 | 属于 Trait 的 **Comptime Phase（编译期相）** | 可修饰 `assoc` 或方法；由 `comptime impl` 或 `comptime derive` 兑现 |
+| `^comptime_phase` 成员 | 属于 Trait 的 **Comptime Phase（编译期相）** | 可修饰 `assoc` 或方法；由 `comptime impl` 或 `comptime derive` 兑现（适用于编译器协议 trait） |
+| `pure comptime trait` | 仅含 Comptime Phase 的独立接口（`pure` = only） | 方法名可与对应 runtime trait 相同（无 `comptime_` 前缀），comptime 上下文查找优先选中；接收者用值引用 `self` |
 | **Phase 归属 vs 函数阶段** | `^comptime_phase` $\neq$ `comptime fn` | 属性决定属于哪一相实现契约；`comptime fn` / `fn` 及参数 `comptime` 标记独立决定执行阶段 |
 | **只读签名关联依赖共享** | 默认相 `assoc` 可被 `^comptime_phase` 签名引用 | 互补的 `impl` 与 `comptime impl` 必须给出一致的关联项值 |
 | **互补实现与共享 Coherence** | 两相共用同一实现世界与结构精度排序 | 同头同条件互补合流；同精度跨相重叠报错；高精度缺相直接报错，**不回退到低精度实现** |

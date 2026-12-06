@@ -43,16 +43,16 @@ where
         invariant valid_ring(buf);
         decreases count - step;
 
-        let item = buf.slots.*[buf.head.*];
-        buf.head.* = (buf.head.* + 1usize) % 8usize;
-        buf.len.* = buf.len.* - 1usize;
+        let item = buf.slots[buf.head.*].*;
+        buf.head.* = (buf.head.* + 1) % 8;
+        buf.len.* = buf.len.* - 1;
 
         -- ⚠️ 危险时刻：调用外部传入的 callback。
         -- 如果 callback 的闭包环境里捕获了同一个 buf 的指针，
-        -- 并在里面把 buf.head 改成了 999usize 或者把 buf.len 清零了怎么办？
+        -- 并在里面把 buf.head 改成了 999 或者把 buf.len 清零了怎么办？
         callback(item);
 
-        step = step + 1usize;
+        step = step + 1;
     }
 }
 ```
@@ -96,14 +96,14 @@ fn invoke_with_preserved_local(
 ) -> result: i32
 where
     c: Type.vars.Closure,
-    requires count > 0i32,
-    ensures result > 0i32
+    requires count > 0,
+    ensures result > 0
 {
     var remaining = count;
     -- 即使 callback 是一个完全未知的外部闭包，
     -- 因为 remaining 从未暴露过地址，callback 难以触碰 remaining。
     callback();
-    -- ✅ 编译期直接得证：remaining > 0i32 跨越 callback() 自动保留。
+    -- ✅ 编译期直接得证：remaining > 0 跨越 callback() 自动保留。
     remaining
 }
 ```
@@ -119,12 +119,26 @@ where
 1. **纯函数与无捕获 Lambda（Pure / Non-capturing Callable）**：
    如果传入的 `callback` 是一个纯函数（如 `P4`/`P5` 纯度）或只读捕获外部常量的闭包，它的 `outcomes` 根本排除对 `buf` 的 `write` 效果。验证器直接根据上一期学过的 **Frame Rule** 判定：`valid_ring(buf)` 跨过 `callback(item)` 维持恒定。
 2. **捕获了外部状态的闭包（Stateful Closure）——要求内存视图分离**：
-   如果传入的 `callback` 捕获了一个外部累加器指针（例如 `acc.ref`），并在回调中累加元素，那么只要 `acc.ref` 与 `buf` 指向的内存区域**彼此分离（Disjoint）**，回调的 `write<acc>` 效果同样与 `buf` 完全正交。
+   如果传入的 `callback` 捕获了一个外部累加器指针（例如 `acc.ref`），并在回调中累加元素，那么只要 `acc.ref` 与 `buf` 指向的内存区域**彼此分离（Disjoint）**，回调的 `write(acc'cell)` 效果同样与 `buf` 完全正交。
 3. **恶意或意外捕获了同一个 `buf` 的重入闭包——编译期直接拦截。**
 
-让我们看看在第一部分中，当调用者试图把一个会篡改同一个 `buf` 的闭包传给 ` verified fn drain_with` 时，编译器是如何精准拦截的：
+让我们看看在第一部分中，当调用者试图把一个会篡改同一个 `buf` 的闭包传给 `verified fn drain_with` 时，编译器是如何精准拦截的：
 
 ```flurry
+struct RingBuffer {
+    slots: Array<i32, 8>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+predicate valid_ring(buf: *RingBuffer) {
+    buf.head.* < 8
+        and buf.tail.* < 8
+        and buf.len.* <= 8
+        and (buf.head.* + buf.len.*) % 8 == buf.tail.*
+}
+
 verified fn drain_with(
     buf: *RingBuffer,
     count: usize,
@@ -136,7 +150,7 @@ where
     ensures valid_ring(buf),
     ensures buf.len.* == (buf.len.*)'old - count
 {
-    var step = 0usize;
+    var step: usize = 0;
     while step < count {
         invariant step <= count;
         invariant count - step <= buf.len.*;
@@ -144,33 +158,33 @@ where
         invariant buf.len.* == (buf.len.*)'old - step;
         decreases count - step;
 
-        let item = buf.slots.*[buf.head.*];
-        buf.head.* = (buf.head.* + 1usize) % 8usize;
-        buf.len.* = buf.len.* - 1usize;
+        let item = buf.slots[buf.head.*].*;
+        buf.head.* = (buf.head.* + 1) % 8;
+        buf.len.* = buf.len.* - 1;
 
         callback(item);
-        step = step + 1usize;
+        step = step + 1;
     }
 }
 
 fn demo_callback_verification(buf: *RingBuffer) -> i32
 where
-    requires valid_ring(buf) and buf.len.* >= 2usize
+    requires valid_ring(buf) and buf.len.* >= 2
 {
-    var external_sum = 0i32;
+    var external_sum: i32 = 0;
 
     -- ✅ 正例：闭包只捕获了与 buf 完全分离的局部栈变量 external_sum.ref，
-    -- 它的写脚印 write<external_sum> 与 buf 互彼此分离，验证良好通过。
+    -- 它的写脚印 write(external_sum'cell) 与 buf 彼此分离，验证良好通过。
     let sum_ptr = external_sum.ref;
-    drain_with(buf, 2usize, |x: i32| {
+    drain_with(buf, 2, |x: i32| {
         sum_ptr.* = sum_ptr.* + x;
     });
 
-    -- ❌ 编译期直接报错：（重入篡改拦截）
+    -- ❌ 编译期直接报错（设计契约：重入篡改拦截）
     -- 下面这个闭包捕获了 buf 自身并在回调中篡改了 buf.len，
-    -- 其写脚印 write<buf.len> 与 drain_with 循环不变量保护的 buf 发生冲突。
-    drain_with(buf, 1usize, |x: i32| {
-        buf.len.* = 0usize;
+    -- 其写脚印 write(buf.len) 与 drain_with 循环不变量保护的 buf 发生冲突。
+    drain_with(buf, 1, |x: i32| {
+        buf.len.* = 0;
     });
 
     external_sum
@@ -200,27 +214,23 @@ where
 让我们看一段展示这一能力的真实 Flurry 代码：
 
 ```flurry
-pure fn invert(value: bool) -> bool {
+use std.prelude.*;
+
+fn invert(value: bool) -> bool {
     not value
 }
 
-pure fn keep(value: bool) -> bool {
+fn keep(value: bool) -> bool {
     value
 }
 
--- 高阶调用方：只有当传入的 op 也是纯函数时，apply_bool 整体才能维持 pure (P4)
-pure fn apply_bool(
-    op: %c fn(bool) -> bool,
-    value: bool,
-) -> bool
-where
-    c: Type.vars.Closure,
-{
+-- 普通高阶调用方：当调用点传入已知纯候选时，编译器会把真实代码身份代入完成 P4 证明
+fn apply_bool(op: fn(bool) -> bool, value: bool) -> bool {
     op(value)
 }
 
 -- 即使可调用体经过了条件分支选择，只要每个分支的目标都是纯可调用体，
--- 编译器依然能够证明合流后的 chosen 满足 pure 要求。
+-- 编译器依然能够证明合流后的 chosen 满足 pure (P4) 要求。
 pure fn apply_branch_selected(select_invert: bool, value: bool) -> bool {
     let chosen = if select_invert {
         invert
@@ -229,9 +239,15 @@ pure fn apply_branch_selected(select_invert: bool, value: bool) -> bool {
     }
     apply_bool(chosen, value)
 }
+
+test {
+    let a = apply_branch_selected(true, true);
+    let b = apply_branch_selected(false, true);
+    assumes not a and b;
+}
 ```
 
-同样地，如果一个闭包只按值捕获了不可变的外部标量（Read-only Value-Capturing Closure），编译器也会精准识别出它的调用免生任何外部 `write` 效果，从而允许它在 `pure fn` 和严格的 `verified fn` 循环不变量中自由穿梭。
+同样地，如果一个闭包只按值捕获了不可变的外部标量（Read-only Value-Capturing Closure），编译器也会精准识别出它的调用不产生任何外部 `write` 效果，从而允许它在 `pure fn` 和严格的 `verified fn` 循环不变量中自由穿梭。
 
 ---
 

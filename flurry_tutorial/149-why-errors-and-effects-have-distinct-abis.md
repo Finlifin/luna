@@ -1,6 +1,6 @@
 # Flurry 演进手记 (149)：错误 !Err 与效应 #Eff 的楚河汉界——为什么两者拥有迥然各异的 ABI 与组合规则
 
-> **系列导读**：在上一期（148）中，我们用代数效应 `#` 轻松写出了支持中途提前终止的流式生成器。看到这里，几乎所有深入思考过类型系统的读者都会提出一个灵魂之问：“在很多纯学术语言（如 Eff 或 Koka）里，异常/错误不就是一种‘永远跳过调用 `resume` 的代数效应’吗？为什么 Flurry 并非要把错误 `!Err T` 和效应 `#Eff T` 拆成两个独立的限定前缀，甚至在语言核心规则中专门强调**‘错误结果与代数效应具有不同 ABI’**？”今天，我们将从**底层机器码 ABI、行类型去重代数、以及独具匠心的前后置 `catch` 错误切面机制**三个维度，深入解析这两者之间的楚河汉界。
+> **系列导读**：在上一期（148）中，我们用代数效应 `#` 轻松写出了支持中途提前终止的流式生成器。看到这里，几乎所有深入思考过类型系统的读者都会提出一个灵魂之问：“在很多纯学术语言（如 Eff 或 Koka）里，异常/错误不就是一种‘永远不调用 `resume` 的代数效应’吗？为什么 Flurry 非要把错误 `!Err T` 和效应 `#Eff T` 拆成两个独立的限定前缀，甚至在语言核心规则中专门强调**‘错误结果与代数效应具有不同 ABI’**？”今天，我们将从**底层机器码 ABI、行类型去重代数、以及独具匠心的前后置 `catch` 错误切面机制**三个维度，深入解析这两者之间的楚河汉界。
 
 ---
 
@@ -61,6 +61,11 @@ pub fn exported_limit() -> u32 {
     limit_times_two()# {
         configured_limit() => 8u32,
     }
+}
+
+test {
+    let v = exported_limit();
+    assumes v == 16u32;
 }
 ```
 
@@ -129,6 +134,8 @@ catch_arm         -> catch pattern => (block | statement)
 3. 最后用后置 `catch` 统一返回默认安全值 `9u32`（而无需在每个普通打印分支末尾都重复写一遍 `9u32`）。
 
 ```flurry
+use std.prelude.*;
+
 enum InputErr {
     Missing,
 }
@@ -150,17 +157,18 @@ fn load_number(present: bool, valid: bool) -> ![InputErr, ParseErr] u32 {
 test {
     let value = load_number(false, true)! {
         -- 1. 前置 catch：任何错误发生时最先执行
-        catch _ => println("before"),
+        catch _ => { println("before"); },
 
         -- 2. 普通错误分支：分别观察并打印具体错误（返回值 void 随后被丢弃）
-        InputErr.Missing => println("missing"),
-        ParseErr.Invalid => println("invalid"),
+        InputErr.Missing => { println("missing"); },
+        ParseErr.Invalid => { println("invalid"); },
 
         -- 3. 后置 catch：在普通分支完成后接管，统一交付最终替代结果 9u32。
         catch _ => 9u32,
     }
     -- 依次输出：before、missing、9
-    -- （注：若传入 load_number(true, true) 成功，则直接得 42，所有分支均跳过执行。）
+    -- （注：若传入 load_number(true, true) 成功，则直接得 42，所有分支均不会执行。）
+    assumes value == 9u32;
     println("{}", value);
 }
 ```
@@ -174,6 +182,8 @@ test {
 这意味着：在后置 `catch` 里，如果重试次数还没用完，你可以直接 `continue retry_loop` 重新尝试；如果重试次数已经耗尽，你甚至无须重新构造错误，直接 **`return failure;`** 就能把刚才那个完整的原始错误结果维持原貌地向上层返回。
 
 ```flurry
+use std.prelude.*;
+
 enum RetryErr {
     Again,
     Exhausted,
@@ -192,7 +202,7 @@ fn with_retry() -> !RetryErr u32 {
     while :retry_loop true {
         let value = attempt(number)! {
             -- 第一步：普通分支记录具体错误日志
-            .Again => println("retry requested"),
+            .Again => { println("retry requested"); },
 
             -- 第二步：后置 catch 接收完整的原始错误值 failure: !RetryErr u32。
             catch failure => {
@@ -212,10 +222,12 @@ fn with_retry() -> !RetryErr u32 {
 
 test {
     -- 注意：在普通 match 中，成功模式用 value!，错误模式用 error pat
-    with_retry() match {
-        value! => println("{}", value),
-        error _ => println("failed"),
+    let got = with_retry() match {
+        value! => value,
+        error _ => 0u32,
     }
+    assumes got == 42u32;
+    println("{}", got);
     -- 输出两次 retry requested，随后在第 3 次尝试（number == 2）成功输出 42。
 }
 ```
@@ -241,11 +253,11 @@ test {
 但在真实的微型运行时和网络协议栈中，一个函数往往**既需要发出 I/O 或时钟效应请求，又可能在解析数据时返回业务错误**。
 
 比如，一个从虚拟总线读取并解析传感器帧的函数，它的返回类型同时挂着 `#` 和 `!` 两个前缀：
-```flurry
+```text
 fn read_and_parse() -> #[bus_read] !ParseErr Frame
 ```
 当我们面对这种 `#Effects !Errors T`（甚至反过来的 `!Errors #Effects T`）的多层限定组合类型时：
-- 为什么在 `#Effects !Errors T` 中，中间的 `!` 免遭语法分析器误认为是作用在 `Effects` 表达式上的后缀错误传播操作符？
+- 为什么在 `#Effects !Errors T` 中，中间的 `!` 不会被语法分析器误认为是作用在 `Effects` 表达式上的后缀错误传播操作符？
 - `#Effects !Errors T` 在语义上究竟是怎么一层套一层的？
 - 当我们在调用处先用 `#` 还是先用 `!` 时，剥洋葱的顺序是怎样的？
 

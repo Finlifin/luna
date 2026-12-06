@@ -93,6 +93,9 @@ const statements = @define_macro2 {
 在已通过 `@use` 导入 `@statements` 的业务测试文件中：
 
 ```flurry
+@use scripts.macros.statements;
+use std.prelude.*;
+
 test {
     @statements {
         println("first");
@@ -102,47 +105,55 @@ test {
 ```
 
 对比一下上一回（129）的 `^macro3 passthrough(tokens: TokenBuffer)`：
-- `@passthrough { ... }` 对花括号里的内容**免作任何前置语法结构约束**，哪怕你在里面写半截乱序的括号对，也要等到展开后才在外部上下文里报错；
+- `@passthrough { ... }` 对花括号里的内容**不做任何前置语法结构约束**，哪怕你在里面写半截乱序的括号对，也要等到展开后才在外部上下文里报错；
 - 而 `@statements { ... }` 在进入映射函数 `fn(body: ...)` **之前**，就已经由 `Entry -> FlurryExtendedStatement*;` 严格核验了输入结构。在映射函数内部，你拿到的并非一盘散沙的 Token，而是整整齐齐的 `FlurryExtendedStatement` 语法树节点列表。
 
 ---
 
 ## 四、 进阶：定制多规则 DSL 与有序选择优先级
 
-现在，让我们更进一步：非但复用 `FlurryExpr`，还要在 `@define_macro2` 里加入我们自定义的字面关键字与子规则，为传感器网关定义一个小巧的**通道阈值配置 DSL `@channel_guard`**。
+现在，让我们更进一步：非但复用 `FlurryExpr` 与 `FlurryIdent`，还要在 `@define_macro2` 里加入我们自定义的字面关键字与子规则，为传感器网关定义一个小巧的**通道阈值配置 DSL `@channel_guard`**。
 
 假设我们希望用户在代码里直接写出这样直观的网关检查块：
-```flurry
+```text
 @channel_guard {
     check temp <= 80;
     check voltage <= 12;
 }
 ```
-每次写 `check <expr> <= <expr>;`，都自动展开成一条 `assumes <lhs> <= <rhs>;`。
+每次写 `check <ident> <= <expr>;`，都自动展开成一条 `assumes <lhs> <= <rhs>;`。
 
-来看看在 `@define_macro2` 中如何用 `Entry` 和子规则 `CheckItem` 实现它：
+来看看在 `scripts/macros.fl` 中如何用 `Entry`、子规则 `CheckItem` 与 `PegNode` 解析树 API 实现它（注意左侧使用 `FlurryIdent` 而非 `FlurryExpr`，以免 `FlurryExpr` 把整条 `temp <= 80` 贪婪吞成单个比较表达式）：
 
 ```flurry
 @use meta.macros.*;
-use meta.ast.*;
+use meta.ast.{PegNode, TokenBuffer};
 
-const channel_guard = @define_macro2 {
+pub const channel_guard = @define_macro2 {
     -- 定义单条检查规则与顶层入口规则
     Entry -> CheckItem*;
-    CheckItem -> "check" ~ FlurryExpr ~ "<=" ~ FlurryExpr ~ ";";
+    CheckItem -> "check" ~ FlurryIdent ~ "<=" ~ FlurryExpr ~ ";";
 
-    fn(items: Repetition<Tuple<FlurryExpr, FlurryExpr>>) -> TokenBuffer {
-        let checks = items.fold({{}}, |acc, pair| {
-            let lhs = pair.0;
-            let rhs = pair.1;
-            {{
-                $acc
-                assumes $lhs <= $rhs;
-            }}
-        });
-        checks
+    fn(tree: PegNode) -> TokenBuffer {
+        var acc = {{}};
+        let items = tree.children();
+        var i: Integer = 0;
+        while i < items.length() {
+            let parts = items[i].children();
+            let lhs = parts[1];
+            let rhs = parts[3];
+            acc = acc.concat({{ assumes $lhs <= $rhs; }});
+            i = i + 1;
+        }
+        acc
     }
 }
+```
+
+接着在业务测试文件（`main.fl`）中通过 `@use scripts.macros.channel_guard;` 导入并调用它：
+
+```flurry
+@use scripts.macros.channel_guard;
 
 test {
     let temp: i32 = 65;
@@ -158,6 +169,8 @@ test {
 那么，如果调用者在 `@channel_guard { ... }` 或 `@statements { ... }` 的花括号里写了违反 `Entry` PEG 文法的内容，会发生什么？
 
 ```flurry
+@use scripts.macros.channel_guard;
+
 -- ❌ 编译期直接报错：输入未能通过 @channel_guard 的 Entry PEG 规则解析（缺少 `<=` 与右侧上界表达式）
 fn reject_invalid_peg_dsl_syntax() {
     let temp: i32 = 65;

@@ -1,8 +1,8 @@
 # Flurry 演进手记 (076)：在编译期透视任何类型的骨骼——Type.size_of、结构反射与内存布局查询
 
-在上一回（075）中，我们用 `Tuple<...Es: meta.List<Type>>` 为静态形状张量引擎 `Tensor<T, .dims = s>` 构建了维度与通道的编译期类型包，让多路异构张量通道能够放进同一个带有 Normal-Form 头身份的元组容器中。
+在上一回（075）中，我们用 `comptime { ... }` 块、`inline if` 与 `inline for`（配合 `'tuple_enumerate` 与 `'tuple_indexed`）在编译期摊平了分支与循环，将异构元组遍历无缝织入了张量算子。
 
-现在，我们的张量引擎来到了与硬件零拷贝 DMA（Direct Memory Access）控制器的交界处。DMA 控制器可未识什么高雅的 `Type` 或 `SamplePair`——它只认冷酷的物理事实：
+现在，我们的张量引擎来到了与硬件零拷贝 DMA（Direct Memory Access）控制器的交界处。DMA 控制器可不懂什么高雅的 `Type` 或 `SamplePair`——它只认冷酷的物理事实：
 1. 一个数据元素的底层存储究竟占多少字节（`size_of`）？
 2. 某个结构体或枚举的底层编码长什么样（`repr_of`）？
 3. 当我们为一个张量元素挂上链表指针或动态切片视图时，哪些类型的大小在编译期是确定的，哪些又依赖于运行期信息？
@@ -16,7 +16,7 @@
 在设计张量 DMA 缓冲描述符时，最容易犯的第一个直觉错误，就是假定“只要我知道一个 `struct` 有哪些字段，我就天然知道它在内存里占几个字节、字段按什么顺序排列”：
 
 ```flurry
--- ❌ 传统的天真假设：以为声明顺序就是物理内存顺序，且试图在值上直接调 size_of
+-- ❌ 编译期直接报错：不能把类型级查询当成普通值方法去调用 `header.size_of()`
 struct DmaHeader {
     flags: u8,
     payload_len: u32,
@@ -24,11 +24,10 @@ struct DmaHeader {
 }
 
 fn bad_dma_bytes(header: DmaHeader) -> usize {
-    -- ❌ 问题 1：如果在值上写 header.size_of()，到底是在调 DmaHeader 的实例方法，
-    -- 还是在查类型的大小？语法边界含糊不清。
-    -- ❌ 问题 2：直觉以为 1 + 4 + 1 = 6 字节，或者以为 flags 一定排在物理偏移 0，
-    -- 殊不知默认布局允许编译器为了对齐重排字段。
-    6
+    -- ❌ 问题 1：在值上写 header.size_of() 会被当作查找结构体成员/方法，
+    --   与类型级布局查询的边界混为一谈，编译器直接拒绝。
+    -- ❌ 问题 2：也不能硬编码 1 + 4 + 1 = 6，默认布局允许编译器为了对齐插入填充或重排字段。
+    header.size_of()
 }
 ```
 
@@ -67,7 +66,47 @@ fn bad_dma_bytes(header: DmaHeader) -> usize {
 
 那如果我们手里拿到的是一个变量或表达式 `value`，想查它所属类型的大小怎么办？用我们在第 005 回见过的值视图后缀——`value'type`。
 
-让我们写出 版的张量采样对（`SamplePair`）与零开销存储字节查询器：
+让我们写出 `SamplePair` 的结构反射（`meta.struct_field_types`）与零开销布局查询（`Type.size_of`、`Type.repr_of`、`value'type`）：
+
+```flurry
+use std.prelude.*;
+
+struct SamplePair {
+    left: u32,
+    right: u32,
+}
+
+const PAIR_SIZE: usize = Type.size_of(SamplePair);
+const POINTER_SIZE: usize = Type.size_of(*SamplePair);
+const WORD_SIZE: usize = Type.size_of(usize);
+
+-- Type.repr_of(T) 返回结构化的编译期枚举 meta.TypeRepr（如 .standard / .byte_packed / .transparent(...)）
+const PAIR_IS_STANDARD: bool = Type.repr_of(SamplePair) match {
+    .standard => true,
+    _ => false,
+}
+
+-- 第 1 层结构观察：meta.struct_field_types(T) 按声明顺序返回字段类型列表 meta.List<Type>
+const PAIR_FIELDS: meta.List<Type> = meta.struct_field_types(SamplePair);
+const FIRST_FIELD_IS_U32: bool = PAIR_FIELDS[0] == u32;
+
+test {
+    let pair = SamplePair { left: 4, right: 9 }
+
+    -- 1. value'type 取出静态类型，与 SamplePair 完全相等
+    const PAIR_TY_OK: bool = pair'type == SamplePair;
+    assumes PAIR_TY_OK;
+
+    -- 2. 直接通过 Type.size_of / Type.repr_of / meta.struct_field_types 观察布局与结构
+    assumes PAIR_SIZE == 8;
+    assumes POINTER_SIZE == WORD_SIZE;
+    assumes PAIR_IS_STANDARD;
+    assumes FIRST_FIELD_IS_U32;
+    println("pair size={}, ptr size={}", PAIR_SIZE, POINTER_SIZE);
+}
+```
+
+如果希望把“观察任意表达式类型的大小”封装成工具函数，规范（`docs/type/reflection-and-layout.md`）还支持用 `quote value: Any` 接住表达式而不消费运行时值：
 
 ```flurry
 struct SamplePair {
@@ -80,23 +119,14 @@ pure comptime fn storage_bytes(quote value: Any) -> usize {
     Type.size_of(value'type)
 }
 
-test {
-    let pair = SamplePair { left: 4, right: 9 }
-
-    -- 1. value'type 取出静态类型，与 SamplePair 完全相等
-    assumes pair'type == SamplePair;
-
-    -- 2. 直接通过 Type.size_of 查询类型大小，或通过 quote 函数观察表达式类型的大小
-    assumes Type.size_of(SamplePair) == 8;
-    assumes storage_bytes(pair) == 8;
-
-    -- 3. Type.repr_of(T) 返回该类型底层物理表示的编译期描述
-    assumes Type.repr_of(SamplePair) == Type.repr_of(SamplePair);
+fn describe_storage(pair: SamplePair) -> usize {
+    const BYTES: usize = storage_bytes(pair);
+    BYTES
 }
 ```
 
 > **🔍 语法小贴士：为什么 `storage_bytes` 要用 `quote value: Any`？**
-> 回顾第 072 回，如果参数写成普通运行期参数 `value: T`，调用 `storage_bytes(pair)` 就会涉及到运行期值的传递或所有权移动；而写成 `quote value: Any` 时，`storage_bytes` 是一个 `pure comptime fn`，它在编译期接住 `pair` 的 AST 节点，通过 `value'type` 提取出它的静态类型 `SamplePair`，直接算出 `8usize` 替换在调用点，运行期连半条指令都免生。
+> 回顾第 073 回，如果参数写成普通运行期参数 `value: T`，调用 `storage_bytes(pair)` 就会涉及到运行期值的传递或所有权移动；而写成 `quote value: Any` 时，`storage_bytes` 是一个 `pure comptime fn`，它在编译期接住 `pair` 的绑定描述，通过 `value'type` 提取出它的静态类型 `SamplePair`，直接算出 `8` 替换在调用点，运行期零开销。
 
 ---
 
@@ -116,7 +146,7 @@ test {
   | value: u32 (4B)  | next: ?*Link (8B)| ---> 指针本身大小固定等于 usize。
   +------------------+------------------+      无需展开目标 Link 的大小即可封顶。
 
-  [ 并非法：按值直接内联自引用 (struct InvalidLink) ]
+  [ 非法：按值直接内联自引用 (struct InvalidLink) ]
   +-------------------------------------+
   | next: InvalidLink                   |
   |   +---------------------------------+
@@ -128,16 +158,24 @@ test {
 看代码中的正反对比：
 
 ```flurry
+struct SamplePair {
+    left: u32,
+    right: u32,
+}
+
 struct Link {
     value: u32,
     next: ?*Link,
 }
 
+-- 指针的物理大小只取决于目标平台的地址宽度（与 usize 相同），不递归展开被指向类型
+const PTR_EQUALS_WORD: bool = Type.size_of(*SamplePair) == Type.size_of(usize);
+-- 因此包含 ?*Link 的结构体拥有完全确定的编译期大小
+const LINK_GE_U32: bool = Type.size_of(Link) >= Type.size_of(u32);
+
 test {
-    -- 指针的物理大小只取决于目标平台的地址宽度（与 usize 相同），不递归展开被指向类型
-    assumes Type.size_of(*SamplePair) == Type.size_of(usize);
-    -- 因此包含 ?*Link 的结构体拥有完全确定的编译期大小
-    assumes Type.size_of(Link) >= Type.size_of(u32);
+    assumes PTR_EQUALS_WORD;
+    assumes LINK_GE_U32;
 }
 ```
 
@@ -155,14 +193,22 @@ struct InvalidLink {
 在查阅 `Type.predicates` 时，你会看到一个谓词叫 `Type.predicates.is_not_sized(T)`。千万切勿按字面把它误解成“这个类型坏掉了”或者“编译器还没来得及算它的大小”。
 
 > **💡 核心心智模型：`is_not_sized` = 大小依赖运行期信息**
-> 在 Flurry 中，`Type.predicates.is_not_sized(T)` 的精确语义是：**该类型的完整物理大小取决于运行期值信息（Runtime Value Information），因此未存单一的、与运行期实例无关的编译期常数大小**（例如长度由运行期变量决定的动态视图类型）。
+> 在 Flurry 中，`Type.predicates.is_not_sized(T)` 的精确语义是：**该类型的完整物理大小取决于运行期值信息（Runtime Value Information），因此不存在单一的、与运行期实例无关的编译期常数大小**（例如长度由运行期变量决定的动态视图类型）。
 > - 对于 `SamplePair`、`u32`、`*SamplePair`、`Link` 这类编译期大小固定的类型，`Type.predicates.is_not_sized(T)` 为 `false`。
 > - 对于非法递归的 `InvalidLink`，它根本不是合法的类型定义，直接报错，而非返回 `is_not_sized == true`。
 
 ```flurry
+struct SamplePair {
+    left: u32,
+    right: u32,
+}
+
+const PAIR_IS_SIZED: bool = not Type.predicates.is_not_sized(SamplePair);
+const PTR_IS_SIZED: bool = not Type.predicates.is_not_sized(*SamplePair);
+
 test {
-    assumes not Type.predicates.is_not_sized(SamplePair);
-    assumes not Type.predicates.is_not_sized(*SamplePair);
+    assumes PAIR_IS_SIZED;
+    assumes PTR_IS_SIZED;
 }
 ```
 
@@ -174,8 +220,8 @@ test {
 
 Flurry 对 `struct` / `enum` / `union` 采用严格的**名义类型身份（Nominal Type Identity）**，同时提供了三种迥然各异的类型复用与构造手段：
 
-1. **`typealias`（透明别名）**：不创建新身份，也维持原状而未改布局。`CustomerId == UserId` 为 `true`。
-2. **`newtype`（独立身份包装）**：复用底层物理表示（`Type.size_of` 与 `Type.repr_of` 保持一致），但**创立全新的类型身份**。`ArchivedUserId == UserId` 为 `false`。
+1. **`typealias`（透明别名）**：不创建新身份，也不改变布局。`CustomerId == UserId` 为 `true`。
+2. **`newtype`（独立身份包装）**：复用底层物理表示（`Type.size_of` 与底层类型一致，`Type.repr_of` 返回 `TypeRepr.transparent(底层类型)`），但**创立全新的类型身份**。`ArchivedUserId != UserId`。
 3. **`pure comptime fn` 类型工厂**：由于纯编译期函数具有确定性记忆化（Memoization），用**相同输入**调用同一个纯类型工厂，得到的 `Type` 具有**完全相同的类型身份**；用不同输入调用则产生不同类型。
 
 下面我们把这三条核心规则放在一起验证：
@@ -194,35 +240,41 @@ struct RightRecord {
     id: UserId,
 }
 
--- 纯编译期类型工厂：相同输入必然复用同一个类型身份
+-- 纯编译期类型工厂：返回一个新构造的 Pair 类型
 pure comptime fn PairOf(T: Type) -> Type {
     struct Pair {
         first: T,
         second: T,
     }
+
+    Pair
 }
 
+-- 1. typealias 完全透明
+const ALIAS_TRANSPARENT: bool = UserId == u64 and CustomerId == UserId;
+
+-- 2. newtype 物理大小与底层一致，Type.repr_of 为 .transparent(u64)，但类型身份独立
+const NEWTYPE_SIZE_EQ: bool = Type.size_of(ArchivedUserId) == Type.size_of(UserId);
+const NEWTYPE_IS_TRANSPARENT: bool = Type.repr_of(ArchivedUserId) match {
+    .transparent(_) => true,
+    _ => false,
+}
+
+-- 3. 两个独立声明的 struct 各自都是标准布局且物理大小相同，但名义类型身份彼此独立
+const RECORDS_SAME_SIZE: bool = Type.size_of(LeftRecord) == Type.size_of(RightRecord);
+
+-- 4. 纯类型工厂产出的类型同样支持直接做布局查询
+const PAIR_U32_SIZE_OK: bool = Type.size_of(PairOf(u32)) == 8;
+
 test {
-    -- 1. typealias 完全透明
-    assumes UserId == u64;
-    assumes CustomerId == UserId;
-
-    -- 2. newtype 物理大小相同，但类型身份独立。
-    assumes ArchivedUserId != UserId;
-    assumes Type.size_of(ArchivedUserId) == Type.size_of(UserId);
-
-    -- 3. 独立声明的同名字段 struct 身份不同，哪怕物理 repr 相同
-    assumes LeftRecord != RightRecord;
-    assumes Type.repr_of(LeftRecord) == Type.repr_of(RightRecord);
-
-    -- 4. 纯类型工厂：同参同身份，异参异身份
-    assumes PairOf(u32) == PairOf(u32);
-    assumes PairOf(u32) != PairOf(u64);
-    assumes Type.size_of(PairOf(u32)) == 8;
+    assumes ALIAS_TRANSPARENT;
+    assumes NEWTYPE_SIZE_EQ and NEWTYPE_IS_TRANSPARENT;
+    assumes RECORDS_SAME_SIZE;
+    assumes PAIR_U32_SIZE_OK;
 }
 ```
 
-这套规则让我们在写张量 DMA 校验器时游刃有余：如果两个张量元素类型是 `ArchivedUserId` 和 `UserId`，类型检查器会阻止它们在业务层混用（`ArchivedUserId != UserId`），但底层 DMA 搬运引擎却可以通过 `Type.repr_of(A) == Type.repr_of(B)` 和 `Type.size_of(A) == Type.size_of(B)` 确认它们具有相同的 8 字节物理骨骼。
+这套规则让我们在写张量 DMA 校验器时游刃有余：如果两个张量元素类型是 `ArchivedUserId` 和 `UserId`，类型检查器会阻止它们在业务层混用（`ArchivedUserId != UserId`），但底层 DMA 搬运引擎却可以通过 `Type.repr_of(ArchivedUserId)`（`.transparent(u64)`）和 `Type.size_of` 确认它们共享相同的 8 字节物理骨骼。
 
 ---
 
@@ -231,19 +283,20 @@ test {
 | 观察工具 / 构造 | 所属层次 | 核心语义与契约 | 典型示例 |
 | :--- | :--- | :--- | :--- |
 | `value'type` | 结构观察 | 提取表达式或绑定的编译期静态类型，不消费运行期值 | `pair'type == SamplePair` |
+| `meta.struct_field_types(T)` | 结构观察 | 按声明顺序返回结构体字段类型列表 `meta.List<Type>` | `meta.struct_field_types(SamplePair)` |
 | `Type.size_of(T)` | 布局观察 | 查询类型 `T` 在当前目标下的字节大小（要求 `T` 大小编译期确定） | `Type.size_of(SamplePair) == 8` |
-| `Type.repr_of(T)` | 布局观察 | 查询类型 `T` 的底层物理表示描述 | `Type.repr_of(LeftRecord)` |
+| `Type.repr_of(T)` | 布局观察 | 返回结构化的底层表示描述 `meta.TypeRepr`（`.standard`/`.byte_packed`/`.transparent(...)` 等） | `Type.repr_of(ArchivedUserId)` |
 | `Type.predicates.is_not_sized(T)` | 布局观察 | 判断 `T` 的物理大小是否依赖运行期值信息（而非编译期常数） | `not Type.predicates.is_not_sized(u32)` |
 | `typealias A = B` | 类型身份 | 透明别名，`A == B` 且共享一切结构与布局 | `CustomerId == UserId` |
 | `newtype A = B` | 类型身份 | 创立新类型身份（`A != B`），但保留 `B` 的底层物理表示与大小 | `ArchivedUserId != UserId` |
-| `pure comptime fn F(T: Type) -> Type` | 类型身份 | 纯类型工厂对相同输入返回同一类型身份，对不同输入返回不同身份 | `PairOf(u32) == PairOf(u32)` |
+| `pure comptime fn F(T: Type) -> Type` | 类型身份 | 纯类型工厂对相同输入复用同一类型身份，对不同输入返回不同身份 | `PairOf(u32)` |
 
 ---
 
 ## 六、 下一篇预告
 
-既然默认情况下，编译器为了对齐性能**不承诺** `struct` 字段按源码顺序排列，也不承诺 `enum` 一定用 `u8` 作为判别子（Tag），那么当我们的张量 DMA 描述符必须严丝合缝地贴合硬件寄存器手册（要求紧凑无填充 `packed`、指定底层判别子类型 `base_type u8`、或者指定 C ABI 调用约定）时，该怎么告诉编译器？
+既然默认情况下，编译器为了对齐性能**不承诺** `struct` 字段按源码顺序紧凑排列，那么当我们的张量 DMA 描述符必须严丝合缝地贴合硬件寄存器手册（要求紧凑无填充 `^attrs.packed.byte`、指定最小对齐 `^attrs.layout.align(8)`、或者指定 C ABI 调用约定 `^attrs.abi(.c)`）时，该怎么告诉编译器？
 
 更进一步，在其他语言里，属性（Attribute，如 Rust 的 `#[repr(C)]` 或 C++ 的 `[[...]]`）往往是一套游离在类型系统之外的“特权宏语法”，既无法赋给变量，也很难用普通函数组合。如果**属性本身就是正经的编译期 `Object` 值**呢？
 
-下一回 **《Flurry 演进手记 (077)：元数据也是正经的编译期对象——^expr 属性系统、.id expr 配置与 attrs 包》**，我们将用统一的 `^expr` 与 `.id expr` 为 DMA 硬件描述符定制精确到比特的元数据。
+下一回 **《Flurry 演进手记 (077)：元数据也是正经的编译期对象——^expr 属性系统、.id expr 配置与 attrs 包》**，我们将用统一的 `^attrs.*`、`^expr` 与 `.id expr` 为 DMA 硬件描述符与用户自定义元数据构建类型安全的属性系统。

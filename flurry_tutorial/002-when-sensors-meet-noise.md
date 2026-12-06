@@ -30,10 +30,10 @@ enum Packet {
 
 ## 一、 用“哨兵值”充当哑巴报警器
 
-在C 语言风格里，当函数不想引入复杂的返回结构时，最常见的偷懒办法就是**借用返回类型里的某个特殊值（比如 `255` 或 `-1`）代表失败**：
+在 C 语言风格里，当函数不想引入复杂的返回结构时，最常见的偷懒办法就是**借用返回类型里的某个特殊值（比如 `255` 或 `-1`）代表失败**：
 
 ```flurry
-use std.prelude.*,
+use std.prelude.*;
 
 -- 返回 0..=15 代表正常读数，返回 255 代表空包或损坏
 fn decode_reading(raw: u8) -> u8 {
@@ -52,6 +52,13 @@ fn sum_two_readings(b1: u8, b2: u8) -> u8 {
     }
     r1 + r2
 }
+
+test {
+    let ok_sum = sum_two_readings(0xA3u8, 0xA4u8);
+    let bad_sum = sum_two_readings(0x00u8, 0xA4u8);
+    assumes ok_sum == 7u8;
+    assumes bad_sum == 255u8;
+}
 ```
 
 上面这种用哨兵值表示错误的做法存在明显缺陷：
@@ -64,7 +71,7 @@ fn sum_two_readings(b1: u8, b2: u8) -> u8 {
 
 ## 二、 可选类型 `?T` 与对偶模式 `pat?`
 
-在 Flurry 中，表示“要么是一个 `T`，要么什么都没有”无需写冗长的 `Option<T>`——直接在类型前面加上前缀 `?`，写成 **`?T`**。
+在 Flurry 中，语言没有标准库 `Option` / `Result` 枚举——表示“要么是一个 `T`，要么什么都没有”时，直接在类型前面加上前缀 `?`，写成 **`?T`**。
 
 > **🔍 语法小贴士：类型偏前缀，表达式偏后缀**
 > 还记得上一篇我们说过 Flurry 的普通表达式偏爱**后缀**（比如 `raw'bitvec`、`x.ref`、`x.*`、`x.as(u8)`）吗？
@@ -77,6 +84,17 @@ fn sum_two_readings(b1: u8, b2: u8) -> u8 {
 让我们先写一个只负责从合法 `Packet` 中提取读数的函数 `extract_reading`：如果是 `.data` 就返回读数，如果是 `.empty` 心跳包，它并非错误，只是“没有读数”，所以我们返回 **`null`**：
 
 ```flurry
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
 -- 返回 ?u8：有读数时直接返回 u8（自动注入 ?u8），空心跳包时返回 null
 fn extract_reading(packet: Packet) -> ?u8 {
     packet match {
@@ -102,6 +120,24 @@ fn extract_reading(packet: Packet) -> ?u8 {
 来看看用 `?u8`、后缀 `?` 传播、以及 `let ... else` 写出来的帧求和函数：
 
 ```flurry
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+fn extract_reading(packet: Packet) -> ?u8 {
+    packet match {
+        .empty => null,
+        .data { payload: val } => val.as(u8),
+    }
+}
+
 -- 方式 A：如果任意一个包是空包，整帧直接返回 null（用后缀 `?` 传播）
 fn sum_both_or_none(p1: Packet, p2: Packet) -> ?u8 {
     let r1 = extract_reading(p1)?;
@@ -109,13 +145,26 @@ fn sum_both_or_none(p1: Packet, p2: Packet) -> ?u8 {
     r1 + r2
 }
 
--- 方式 B：用 `if ... is pat? do` 或 `let pat? = ... else` 精确控制空包行为
+-- 方式 B：用 `let pat? = ... else` 精确控制空包行为
 fn read_with_default(p: Packet) -> u8 {
     -- `let r? = ... else`：匹配有值分支绑到 r；若为 null 则进入 else 块（必须发散退出）
     let r? = extract_reading(p) else {
-        0u8
+        return 0u8;
     }
     r
+}
+
+test {
+    let s1 = sum_both_or_none(Packet.data { payload: 3 }, Packet.data { payload: 4 });
+    let s2 = sum_both_or_none(Packet.empty, Packet.data { payload: 4 });
+    let d1 = read_with_default(Packet.empty);
+    let d2 = read_with_default(Packet.data { payload: 9 });
+    let ok1 = s1 matches 7?;
+    let ok2 = s2 matches null;
+    assumes ok1;
+    assumes ok2;
+    assumes d1 == 0u8;
+    assumes d2 == 9u8;
 }
 ```
 
@@ -143,6 +192,8 @@ fn read_with_default(p: Packet) -> u8 {
 让我们定义两个独立的错误枚举，分别代表“字节解码层面的错误”和“传感器数值层面的错误”：
 
 ```flurry
+typealias Byte = u8;
+
 enum DecodeErr {
     -- 记录下那个损坏的原始字节，方便排查硬件噪声
     BadByte(Byte),
@@ -159,6 +210,21 @@ enum SensorErr {
 现在，我们来写单字节解码函数 `decode_packet`。它的返回类型写作 `!DecodeErr Packet`（或者用错误行列表写作 `![DecodeErr] Packet`）：
 
 ```flurry
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+enum DecodeErr {
+    BadByte(Byte),
+}
+
 fn decode_packet(raw: Byte) -> !DecodeErr Packet {
     raw'bitvec match {
         0x00 => Packet.empty,
@@ -172,6 +238,21 @@ fn decode_packet(raw: Byte) -> !DecodeErr Packet {
 接着，我们写一个从 `Packet` 提取有效读数的函数 `read_valid_sensor`。如果遇到读数 `15`，它就报 `SensorErr.Overflow`：
 
 ```flurry
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+enum SensorErr {
+    Overflow,
+}
+
 fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
     packet match {
         .empty => null,
@@ -187,9 +268,9 @@ fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
 ```
 
 > **💡 实用特性：为什么条件返回写 `return ... while cond` 而非 `if`？**
-> 看到第 7 行的 `return error SensorErr.Overflow while num == 15u8;` 了吗？
+> 看到上面的 `return error SensorErr.Overflow while num == 15u8;` 了吗？
 > 在 Flurry 中，`return`、`break`、`continue` 后面都可以直接跟 `while 条件`，表示“当条件成立时才提前退出”。
-> 为什么无须 `if`？因为在 Flurry 里 `if` 是表达式前缀。如果允许写 `return a if cond { ... }`，编译器和读者都会困惑 `if` 到底是修饰 `return` 的守卫，还是返回了一个 `if` 表达式。用 `while` 作转移守卫，既读起来像自然语言（“return error while num == 15”），又在语法上消除了歧义。
+> 为什么不用 `if`？因为在 Flurry 里 `if` 是表达式前缀。如果允许写 `return a if cond { ... }`，编译器和读者都会困惑 `if` 到底是修饰 `return` 的守卫，还是返回了一个 `if` 表达式。用 `while` 作转移守卫，既读起来像自然语言（“return error while num == 15”），又在语法上消除了歧义。
 
 ### 当两种各异的错误汇合：错误行 `![DecodeErr, SensorErr]`
 
@@ -200,6 +281,44 @@ fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
 而在 Flurry 中，错误限定类型采用的是**错误行（Error Row）**机制。你只需要在类型前缀 `![...]` 里把可能发生的错误列出来，然后用后缀 **`!`** 一路畅通无阻地传播：
 
 ```flurry
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+enum DecodeErr {
+    BadByte(Byte),
+}
+
+enum SensorErr {
+    Overflow,
+}
+
+fn decode_packet(raw: Byte) -> !DecodeErr Packet {
+    raw'bitvec match {
+        0x00 => Packet.empty,
+        0xA (payload: Nibble) => Packet.data { payload: payload },
+        _ => error DecodeErr.BadByte(raw),
+    }
+}
+
+fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
+    packet match {
+        .empty => null,
+        .data { payload: val } => {
+            let num = val.as(u8);
+            return error SensorErr.Overflow while num == 15u8;
+            num
+        },
+    }
+}
+
 fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
     -- 后缀 `!`：如果成功就取出 Packet；如果失败，自动把 DecodeErr 嵌入返回值的错误行并提前返回。
     let packet = decode_packet(raw)!;
@@ -226,7 +345,7 @@ fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
 ```
 
 而且，Flurry 的错误限定类型拥有**独立的结果 ABI**：
-构造 `error ...` 和用 `!` 传播错误，本质上只是返回一个带标签的结果值——**它规避触发昂贵的 C++ 式异常栈展开（Stack Unwinding），亦免于捕获 continuation。** 它既有返回码的零开销可预测性能，又有类型系统强制检查的内存安全。
+构造 `error ...` 和用 `!` 传播错误，本质上只是返回一个带标签的结果值——**它不会触发昂贵的 C++ 式异常栈展开（Stack Unwinding），也不会捕获 continuation。** 它既有返回码的零开销可预测性能，又有类型系统强制检查的内存安全。
 
 ---
 
@@ -241,16 +360,76 @@ fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
 - **`error pat`** 匹配它的**错误分支**。
 
 ```flurry
+use std.prelude.*;
+
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+enum DecodeErr {
+    BadByte(Byte),
+}
+
+enum SensorErr {
+    Overflow,
+}
+
+fn decode_packet(raw: Byte) -> !DecodeErr Packet {
+    raw'bitvec match {
+        0x00 => Packet.empty,
+        0xA (payload: Nibble) => Packet.data { payload: payload },
+        _ => error DecodeErr.BadByte(raw),
+    }
+}
+
+fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
+    packet match {
+        .empty => null,
+        .data { payload: val } => {
+            let num = val.as(u8);
+            return error SensorErr.Overflow while num == 15u8;
+            num
+        },
+    }
+}
+
+fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
+    let packet = decode_packet(raw)!;
+    read_valid_sensor(packet)
+}
+
 fn inspect_result(raw: Byte) {
     read_byte(raw) match {
         -- 成功且有传感器读数（嵌套了 `?` 模式和 `!` 模式。）
-        (num?)! => println("Valid reading: {}", num),
+        (num?)! => {
+            println("Valid reading: {}", num);
+        },
         -- 成功但是空心跳包
-        null! => println("Heartbeat (no reading)"),
+        null! => {
+            println("Heartbeat (no reading)");
+        },
         -- 错误分支
-        error DecodeErr.BadByte(b) => println("Line noise: {}", b),
-        error SensorErr.Overflow => println("Sensor overheated!"),
+        error DecodeErr.BadByte(b) => {
+            println("Line noise: {}", b);
+        },
+        error SensorErr.Overflow => {
+            println("Sensor overheated!");
+        },
     }
+}
+
+test {
+    inspect_result(0xA5u8);
+    inspect_result(0x00u8);
+    inspect_result(0xFFu8);
+    inspect_result(0xAFu8);
 }
 ```
 
@@ -261,11 +440,63 @@ fn inspect_result(raw: Byte) {
 很多时候，成功的值我们只想直接赋值给变量，只有出错时才想特殊处理。这时省去书写 `match`，直接在表达式后面接 **`! { ... }` 错误消去块**：
 
 ```flurry
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+enum DecodeErr {
+    BadByte(Byte),
+}
+
+enum SensorErr {
+    Overflow,
+}
+
+fn decode_packet(raw: Byte) -> !DecodeErr Packet {
+    raw'bitvec match {
+        0x00 => Packet.empty,
+        0xA (payload: Nibble) => Packet.data { payload: payload },
+        _ => error DecodeErr.BadByte(raw),
+    }
+}
+
+fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
+    packet match {
+        .empty => null,
+        .data { payload: val } => {
+            let num = val.as(u8);
+            return error SensorErr.Overflow while num == 15u8;
+            num
+        },
+    }
+}
+
+fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
+    let packet = decode_packet(raw)!;
+    read_valid_sensor(packet)
+}
+
 -- 只消去 SensorErr（过热时当作读数 14 饱和处理），保留 DecodeErr 继续向外传播。
 fn read_saturated(raw: Byte) -> !DecodeErr ?u8 {
     read_byte(raw)! {
         SensorErr.Overflow => 14u8,
     }
+}
+
+test {
+    let sat = read_saturated(0xAFu8);
+    let bad = read_saturated(0xFFu8);
+    let ok_sat = sat matches (14?)!;
+    let ok_bad = bad matches error DecodeErr.BadByte(255);
+    assumes ok_sat;
+    assumes ok_bad;
 }
 ```
 
@@ -292,6 +523,57 @@ Flurry 的 `! { ... }` 错误消去块为此专门设计了 **前置 `catch`** �
 让我们用前置/后置 `catch` 和带标签的 `while :label` 循环，写出一个工业级带重试的传感器读取函数：
 
 ```flurry
+use std.prelude.*;
+
+typealias Byte = u8;
+typealias Nibble = BitVec<4>;
+
+enum Packet {
+    .base_type Byte,
+    .discrete_tag true,
+
+    empty = 0,
+    data: 0xA (payload: Nibble),
+}
+
+enum DecodeErr {
+    BadByte(Byte),
+}
+
+derive Clone for DecodeErr;
+derive Copy for DecodeErr;
+
+enum SensorErr {
+    Overflow,
+}
+
+derive Clone for SensorErr;
+derive Copy for SensorErr;
+
+fn decode_packet(raw: Byte) -> !DecodeErr Packet {
+    raw'bitvec match {
+        0x00 => Packet.empty,
+        0xA (payload: Nibble) => Packet.data { payload: payload },
+        _ => error DecodeErr.BadByte(raw),
+    }
+}
+
+fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
+    packet match {
+        .empty => null,
+        .data { payload: val } => {
+            let num = val.as(u8);
+            return error SensorErr.Overflow while num == 15u8;
+            num
+        },
+    }
+}
+
+fn read_byte(raw: Byte) -> ![DecodeErr, SensorErr] ?u8 {
+    let packet = decode_packet(raw)!;
+    read_valid_sensor(packet)
+}
+
 fn read_with_retry(port: *Byte) -> ![DecodeErr, SensorErr] ?u8 {
     var attempts = 0u8;
 
@@ -304,8 +586,12 @@ fn read_with_retry(port: *Byte) -> ![DecodeErr, SensorErr] ?u8 {
                 println("Attempt {} failed:", attempts);
             },
             -- [具体错误分支]：分别打印诊断细节
-            DecodeErr.BadByte(b) => println("  -> Corrupted byte: {}", b),
-            SensorErr.Overflow => println("  -> Sensor overflow"),
+            DecodeErr.BadByte(b) => {
+                println("  -> Corrupted byte: {}", b);
+            },
+            SensorErr.Overflow => {
+                println("  -> Sensor overflow");
+            },
             -- [后置 catch]：绑定完整的原始错误结果 `failure`，统一决定重试还是退出。
             catch failure => {
                 continue retry_loop while attempts < 3u8;
@@ -313,10 +599,23 @@ fn read_with_retry(port: *Byte) -> ![DecodeErr, SensorErr] ?u8 {
             },
         }
         -- 如果 read_byte 成功，两个 catch 和错误分支全部跳过，直接拿到成功值返回。
-        reading
+        return reading;
     }
 }
+
+test {
+    let ok_port: Byte = 0xA7u8;
+    let bad_port: Byte = 0xFFu8;
+    let ok_res = read_with_retry(ok_port.ref);
+    let bad_res = read_with_retry(bad_port.ref);
+    let ok_reading = ok_res matches (7?)!;
+    let ok_err = bad_res matches error DecodeErr.BadByte(255);
+    assumes ok_reading;
+    assumes ok_err;
+}
 ```
+
+> **ℹ️ 当前编译器说明**：单错误类型 `!Err T` 上的前后置 `catch` 均已在当前 `luna` 中跑通；多错误行 `![DecodeErr, SensorErr] ?u8` 上的前后置 `catch` 语法已通过 AST 解析并符合 `docs/algebraic-effect-and-delimited-continuation/error-handling.md` 规范，其所有权延迟约束（`[E7108]`）仍在编译器完善中。
 
 让我们顺着控制流走一遍：
 1. **如果 `read_byte(port.*)` 成功**：`! { ... }` 里的所有分支（包括两个 `catch`）全部跳过，`reading` 直接拿到 `?u8` 并 `return reading;`。
@@ -354,11 +653,11 @@ fn read_with_retry(port: *Byte) -> ![DecodeErr, SensorErr] ?u8 {
 
 ### 下一篇预告
 
-在 `read_with_retry` 的签名里，我们悄悄写了一个参数：`port: *Byte`，并且在函数体里写了 `let attempts = ...; var attempts = 0u8;` 和 `port.*`。
+在 `read_with_retry` 的签名里，我们悄悄写了一个参数：`port: *Byte`，并且在函数体里写了 `var attempts = 0u8;`、`let reading = ...` 和 `port.*`。
 
 等等：
 - 在上一篇和这一篇里，我们既用过 `let`，也用过 `var`。你可能会想：“这不就是 Rust 的 `let` 和 `let mut`，或者 JS 的 `const` 和 `let` 吗？”
 - **大错特错。** 如果我在 Flurry 里写 `let cell = Cell { value: 1 }`，我可以直接写 `cell.value = 2;`。为什么 `let` 允许修改字段？
 - 如果我们在重试循环里用一个结构体 `Monitor` 来保存传感器状态和资源句柄，当覆盖赋值 `mon = build_new_monitor()!` 发生错误时，旧的 `Monitor` 会被提前销毁吗？它的 `Drop` 顺序又是怎么决定的？
 
-在下一篇 **《Flurry 演进手记 (003)：`let` 并没有冻结你的对象——绑定、指针 `.ref`/`. *` 与失败安全的资源更替》** 中，我们将把单个传感器升级为带状态的传感器监控器，打破你对 `let`/`var` 和指针别名的固有印象。
+在下一篇 **《Flurry 演进手记 (003)：`let` 并没有冻结你的对象——绑定、字段指针与失败安全的资源更替》** 中，我们将把单个传感器升级为带状态的传感器监控器，打破你对 `let`/`var` 和指针别名的固有印象。

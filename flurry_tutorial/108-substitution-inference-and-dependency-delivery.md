@@ -3,7 +3,7 @@
 在开发工业传感器网关与底层张量库时，我们经常遇到一个让接口设计者头疼不已的两难困境：
 
 假设我们定义了一个干净利落的标准测量接口 `trait Measure { fn measure(*self) -> i32; }`。
-接口签名本身非常简单，排斥接收任何额外参数。
+接口签名本身非常简单，不接收任何额外参数。
 但是，当我们为具体的传感器读数 `Sensor` 或 `Reading` 实现 `Measure` 时，真实的工程需求来了：
 **原始硬件读数必须加上一个外部运行时校准器对象 `calibration: *Calibration` 里的偏移量 `offset`，才能算出真正的测量结果。**
 或者在张量库里，`Tensor` 的 `Clone` / `Drop` 接口签名本身未带分配器参数，但在执行时却必须访问该张量绑定的运行时内存分配器 `allocator`。
@@ -53,6 +53,8 @@ trait Measure {
 当我们为 `Sensor<calibration>` 实现 `Measure` 时，编译器会自动完成推导：
 
 ```flurry
+use std.prelude.*;
+
 struct Calibration {
     offset: i32,
 }
@@ -88,8 +90,11 @@ where quote calibration: lift *Calibration
 }
 
 test {
-    let calibration = Calibration { offset: 3 }
-    let sensor = Sensor<calibration.ref> { value: 10 }
+    let calibration = Calibration { offset: 3i32 }
+    let sensor = Sensor<calibration.ref> { value: 10i32 }
+    if sensor.measure() != 13i32 {
+        std.process.panic("unexpected sensor measure");
+    }
     show_sensor(sensor.ref);
 }
 ```
@@ -129,6 +134,14 @@ test {
 这时候，我们依然可以为 `Reading` 编写一个依赖 `calibration` 的 `Measure` 实现：
 
 ```flurry
+struct Calibration {
+    offset: i32,
+}
+
+trait Measure {
+    fn measure(*self) -> i32;
+}
+
 struct Reading {
     value: i32,
 }
@@ -150,10 +163,32 @@ where quote calibration: lift *Calibration
 使用 Flurry 的**开放实现视角语法**：**`value.as(Trait)<.dependency = object>`**。
 
 ```flurry
+use std.prelude.*;
+
+struct Calibration {
+    offset: i32,
+}
+
+trait Measure {
+    fn measure(*self) -> i32;
+}
+
+struct Reading {
+    value: i32,
+}
+
+impl Measure for Reading
+where quote calibration: lift *Calibration
+{
+    fn measure(*self) -> i32 {
+        self.value.* + calibration.offset.*
+    }
+}
+
 test {
-    let first = Calibration { offset: 3 }
-    let second = Calibration { offset: 8 }
-    let reading = Reading { value: 10 }
+    let first = Calibration { offset: 3i32 }
+    let second = Calibration { offset: 8i32 }
+    let reading = Reading { value: 10i32 }
 
     -- 1. 临时绑定 first 校准器调用 measure() ──► 输出 13
     println("{}", reading.as(Measure)<.calibration = first.ref>.measure());
@@ -166,6 +201,28 @@ test {
 甚至，你还可以把已经封闭好开放参数的接口视角保存到一个局部变量里，在依赖对象的有效期内反复调用，避免每次重复书写 `<.calibration = ...>`：
 
 ```flurry
+use std.prelude.*;
+
+struct Calibration {
+    offset: i32,
+}
+
+trait Measure {
+    fn measure(*self) -> i32;
+}
+
+struct Reading {
+    value: i32,
+}
+
+impl Measure for Reading
+where quote calibration: lift *Calibration
+{
+    fn measure(*self) -> i32 {
+        self.value.* + calibration.offset.*
+    }
+}
+
 fn show_calibrated(reading: *Reading, calibration: *Calibration) {
     -- 将封闭了 .calibration 环境的接口视角保存为 measured
     let measured = reading.as(Measure)<.calibration = calibration>;
@@ -211,11 +268,56 @@ fn show_calibrated(reading: *Reading, calibration: *Calibration) {
 来看这个被编译器编译期报错的经典负例：
 
 ```flurry
--- ❌ 编译期直接报错。
+struct Calibration {
+    offset: i32,
+}
+
+trait Measure {
+    fn measure(*self) -> i32;
+}
+
+struct Reading {
+    value: i32,
+}
+
+impl Measure for Reading
+where quote calibration: lift *Calibration
+{
+    fn measure(*self) -> i32 {
+        self.value.* + calibration.offset.*
+    }
+}
+
+-- ❌ 编译期直接报错：
 -- 哪怕当前函数的参数名就叫 `calibration`，类型也是 `*Calibration`，
--- 编译器亦免于靠“变量同名或同类型”去自动猜测开放参数绑定。
+-- 编译器也不会靠“变量同名或同类型”去自动猜测开放参数绑定。
 fn missing_binding(reading: *Reading, calibration: *Calibration) -> i32 {
+    let _ = calibration;
     reading.as(Measure).measure()
+}
+```
+
+修正方式是在接口视角上通过 `<.calibration = calibration>` 显式绑定开放参数：
+
+```flurry
+struct Calibration {
+    offset: i32,
+}
+
+trait Measure {
+    fn measure(*self) -> i32;
+}
+
+struct Reading {
+    value: i32,
+}
+
+impl Measure for Reading
+where quote calibration: lift *Calibration
+{
+    fn measure(*self) -> i32 {
+        self.value.* + calibration.offset.*
+    }
 }
 
 -- ✅ 正确写法：必须通过 `<.calibration = calibration>` 显式绑定开放参数。
@@ -225,8 +327,8 @@ fn valid_binding(reading: *Reading, calibration: *Calibration) -> i32 {
 ```
 
 此外，还要记住两条重要的生命周期与身份原则：
-1. **无法强行改绑已固定的依赖**：如果目标类型 `Sensor<cal1.ref>` 已经固定了 `cal1`，你禁用 `<.calibration = cal2.ref>` 去强行覆盖它（除并非编译器能证明两者是同一个 runtime identity）。而且两个对象哪怕字段内容一模一样，也不代表它们的 runtime identity 相同。
-2. **知道是谁 $\neq$ 当前能拿到**：跨函数返回值、闭包或动态接口边界时，操作所需的环境必须真正随边界交付；如果外部环境已经销毁失效，编译器会在边界处直接报错，免于在后续使用点随便抓一个替代品顶包。
+1. **无法强行改绑已固定的依赖**：如果目标类型 `Sensor<cal1.ref>` 已经固定了 `cal1`，你不能用 `<.calibration = cal2.ref>` 去强行覆盖它（除非编译器能证明两者是同一个 runtime identity）。而且两个对象哪怕字段内容一模一样，也不代表它们的 runtime identity 相同。
+2. **知道是谁 $\neq$ 当前能拿到**：跨函数返回值、闭包或动态接口边界时，操作所需的环境必须真正随边界交付；如果外部环境已经销毁失效，编译器会在边界处直接报错，不会在后续使用点随便抓一个替代品顶包。
 
 ---
 
@@ -247,11 +349,11 @@ fn valid_binding(reading: *Reading, calibration: *Calibration) -> i32 {
 接下来，我们要正式向第五卷的核心工程目标——**工业级零拷贝通用编解码器框架（Universal Zero-Copy Codec Framework：`Encode` / `Decode`）**发起总攻了。
 
 但在动手写 `trait Encode` 的第一行代码前，我们就遇到了一个所有序列化框架都会撞上的拦路虎：
-- 当我们把传感器报文编码写入**内存固定数组 `RingBuffer`** 时，可能只会发生 `![BufferOverflowError]`，而且是纯同步操作（没有任何代数效应 `#`）；
-- 当我们把同样的报文编码写入**网络 Socket 流 `TcpStream`** 时，非但可能发生 `![IoError, TimeoutError]`，而且每次写入还会触发异步调度效应 **`#[async_write]`**。
-- 当我们写入一个**无限增容的内存 `ByteVec`** 时，它甚至**永免报错（空错误行 `![ ]`）**，也没有任何效应。
+- 当我们把传感器报文编码写入**内存固定数组 `RingBuffer`** 时，可能只会发生 `![BufferOverflowErr]`，而且是纯同步操作（没有任何代数效应 `#`）；
+- 当我们把同样的报文编码写入**网络 Socket 流 `TcpStream`** 时，非但可能发生 `![IoErr, TimeoutErr]`，而且每次写入还会触发异步调度效应 **`#[async_write]`**。
+- 当我们写入一个**只计数的虚拟写入器 `SizeCounter`** 时，它甚至**永不报错（空错误行 `![]` 或 `InfallibleErr`）**，也没有任何效应。
 
-如果我们在 `trait Encode` 的签名里把错误类型写死成 `IoError`，内存编码器就得陪着处理断无可能发生的 `IoError`；如果写死成无错误，网络编码器又没法报错。
+如果我们在 `trait Encode` 的签名里把错误类型写死成 `IoErr`，内存编码器就得陪着处理断无可能发生的 `IoErr`；如果写死成无错误，网络编码器又没法报错。
 
 **怎么让同一个 Trait 方法，根据不同的实现者或底层写入流，优雅地多态化它的“错误行（`!Err`）”和“效应行（`#Eff`）”？**
 下一篇 **`109-associated-error-and-effect-rows-in-traits.md`**，我们将揭开关联项与**错误行/效应行多态（Row Polymorphism）**的强强联合。

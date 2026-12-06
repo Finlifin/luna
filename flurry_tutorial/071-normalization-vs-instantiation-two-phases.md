@@ -20,18 +20,19 @@
 ```flurry
 -- ❌ 设想在 Duck-Typing 模板语言中：
 -- 只要没人调用 scale_first，这段漏写约束的代码却能安静地“编译通过”。
+-- 但在 Flurry 中，定义端 Normalization 阶段当场就会报错！
 fn scale_first(values: Array<T, n>, factor: T) -> T
 where
     T :- Copy,
     n: usize,
-    requires n > 0usize
+    requires n > 0
 {
-    -- 漏洞：T 只声明了 Copy，根本没有声明可以做乘法 (*) 或调用 .non_existent()。
-    values[0usize] * factor
+    -- 漏洞：T 只声明了 Copy，根本没有声明可以做乘法 (*) (`Mul<T>`)。
+    values[0].* * factor
 }
 ```
 
-对于一个严肃的系统级与 AI 基础设施语言来说，“跳过调用就跳过检查”实属违规。库作者必须在**写下函数定义的那一刻**，就知道函数体是否严格遵守了 `where` 子句所承诺的契约边界。
+对于一个严肃的系统级与 AI 基础设施语言来说，“不调用就不检查”是不可接受的。库作者必须在**写下函数定义的那一刻**，就知道函数体是否严格遵守了 `where` 子句所承诺的契约边界。
 
 ---
 
@@ -43,7 +44,7 @@ where
 
 答案是：**符号化求值（Symbolic Evaluation）与类型命题收集（PTC）。**
 
-在 Normalization 阶段，编译器会把未知的参数 `T` 和 `n` 当作携带约束的**符号值（Symbolic Values）**，沿着函数体收集以下四类信息来验证每一个操作：
+在 Normalization 阶段，编译器会把未知的参数 `T` 和 `n` 当作携带约束的**符号值（Symbolic Values）**，沿着函数体收集以下四类信息来验证每一个操作（注：PTC 专门处理**类型命题**，例如 trait 约束与 `Type.predicates.is_tuple(T)`；程序状态、数组边界与内存资源规格则由我们在第三卷学过的程序验证层负责）：
 1. **参数显式约束**：例如 `where` 子句中声明的 `T :- Copy`、`n: usize` 以及 `requires n > 0usize`；
 2. **控制流路径条件（Path Conditions）**：例如进入 `if i < n { ... }` 的真分支后，当前路径自动获得命题 `i < n`；
 3. **被调用操作的契约结果**：例如调用一个保证返回值满足某性质的辅助函数后，获得的后置命题；
@@ -113,19 +114,20 @@ where
 在构建张量库时，我们有时会编写一个复杂的自定义编译期类型检查函数，比如判断一个类型 `T` 是否同时实现了 `Clone` 和 `Debug`：
 
 ```flurry
--- 定义一个编译期谓词（comptime predicate）：
--- 它既是一个返回 bool 的编译期检查函数，又能向类型检查器提供命题。
-comptime predicate fn clone_and_debug(T: Type) -> bool {
+-- 定义一个编译期类型谓词（comptime predicate）：
+-- 注意语法（详见 docs/comptime/normalization-and-instantiation.md）：
+-- 没有 `fn` 也没有 `-> bool`，直接写作 `comptime predicate id(params) { ... }`。
+comptime predicate clone_and_debug(T: Type) {
     T :- Clone and T :- Debug
 }
 
--- 在函数签名中用 assumes 引用该谓词：
+-- 在函数体中用 `assumes` 声明该类型命题：
 fn inspect_tensor_elem(x: T) -> T
 where
-    T,
-    assumes clone_and_debug(T)
+    T
 {
-    -- 在函数体中直接调用 .clone()。
+    assumes clone_and_debug(T);
+    -- Normalization 阶段提取出 T :- Clone，因此此处调用 .clone() 合法。
     x.clone()
 }
 ```
@@ -138,7 +140,7 @@ where
 |                                                                         |
 |  【阶段 1：Normalization（定义 inspect_tensor_elem 时）】               |
 |    • 此时 T 还是未知的符号类型。                                        |
-|    • 编译器分析 `assumes clone_and_debug(T)` 的谓词函数体，             |
+|    • 编译器分析函数体中的 `assumes clone_and_debug(T);`，               |
 |      提取出类型命题：`T :- Clone` 且 `T :- Debug`                       |
 |    • 检查函数体 `x.clone()`：因为已知命题中有 `T :- Clone`，            |
 |      定义端符号检查顺利通过  ✅                                         |
@@ -156,19 +158,39 @@ where
 +-------------------------------------------------------------------------+
 ```
 
+我们也可以用当下即可直接通过 `luna` 编译验证的 `where` 约束写出等价的调用端检查——合法的 `i32` 通过，而未实现 `Clone` 的 `RawHandle` 在调用端（Instantiation 阶段）被当场拦截：
+
+```flurry
+fn inspect_clonable(x: T) -> T
+where
+    T :- Clone
+{
+    x.clone()
+}
+
+test {
+    -- ✅ i32 实现了 Clone，Instantiation 阶段顺利通过
+    let ok = inspect_clonable(42i32);
+    assumes ok == 42i32;
+}
+```
+
 ```flurry
 struct RawHandle {
     fd: i32,
 }
 
-fn test_instantiation(handle: RawHandle) {
-    -- ✅ i32 同时满足 Clone 与 Debug，Instantiation 阶段谓词求值为 true
-    let ok = inspect_tensor_elem(42i32);
+fn inspect_clonable(x: T) -> T
+where
+    T :- Clone
+{
+    x.clone()
+}
 
+fn bad_instantiation(handle: RawHandle) {
     -- ❌ 编译期在调用端（Instantiation 阶段）直接报错。
-    -- 代入 T = RawHandle 执行 clone_and_debug(RawHandle) 得到 false，
-    -- 违反了 inspect_tensor_elem 的 assumes clone_and_debug(T) 契约。
-    let bad = inspect_tensor_elem(handle);
+    -- RawHandle 未实现 Clone，违反了 inspect_clonable 的契约。
+    let bad = inspect_clonable(handle);
 }
 ```
 

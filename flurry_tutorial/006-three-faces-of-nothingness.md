@@ -10,9 +10,9 @@
 
 在许多语言里，这四种概念常常被揉成一团（比如用 `void*`、`NULL`、`None`、`undefined` 混着使），或者在生命周期上藏着惊天暗雷（比如在 Rust 里写 `let _ = lock.lock();` 会导致锁在当前分号处瞬间释放，而写 `let _guard = lock.lock();` 却会持有到作用域结束。）。
 
-在 Flurry 中，这四个场景分别对应四个迥然各异的语法构造：**`()`**、**`null`**、**`_`** 与 **`undefined`**（详见 `docs/basics/unit-null-undefined.md`）。注意：在 Flurry 的语法分类中，它们**非寻常字面量**，而是各自拥有独立语义的构造表达式或通配符。
+在 Flurry 中，这四个场景分别对应四个迥然各异的语法构造：**`()`**、**`null`**、**`_`** 与 **`undefined`**（详见 `docs/basics/unit-null-undefined.md`）。注意：在 Flurry 的语法分类中，它们**并不是普通字面量**，而是各自拥有独立语义的构造表达式或通配符。
 
-让我们从一段把“空”用出诡异 Bug 的 初始代码开始。
+让我们从一段把“空”用出诡异 Bug 的初始代码开始。
 
 ---
 
@@ -46,10 +46,31 @@ fn start_session(id: u32) -> SessionTrace {
 现在，一位刚接手项目的程序员写了下面这段测试代码，他以为 `let _ = ...` 只是“给一个我不想起名字的变量占位，让它活到函数结束”：
 
 ```flurry
+use std.prelude.*;
+
+struct SessionTrace {
+    id: u32,
+}
+
+impl Drop for SessionTrace {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn start_session(id: u32) -> SessionTrace {
+    println("start {}", id);
+    SessionTrace { id: id }
+}
+
 fn run_measurement() {
     -- 他以为会话 1 会一直保持开启，直到 run_measurement 结束才 drop。
     let _ = start_session(1u32);
     println("=== sampling sensor data ===");
+}
+
+test {
+    run_measurement();
 }
 ```
 
@@ -65,10 +86,35 @@ drop 1
 更奇怪的是，当他又写了一段把已有变量赋给 `_` 的代码时：
 
 ```flurry
+use std.prelude.*;
+
+struct SessionTrace {
+    id: u32,
+
+    fn inspect(*self) -> u32 {
+        self.id.*
+    }
+}
+
+impl Drop for SessionTrace {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn start_session(id: u32) -> SessionTrace {
+    println("start {}", id);
+    SessionTrace { id: id }
+}
+
 fn check_existing() {
     let s = start_session(2u32);
     let _ = s; -- 他以为这行会把 s 移动并立刻销毁掉。
     println("still alive: {}", s.inspect());
+}
+
+test {
+    check_existing();
 }
 ```
 
@@ -133,14 +179,14 @@ fn poll_optional_reading(ready: bool) -> ?u8 {
 
 现在，让我们回到前面代码中那个让人困惑的谜题：**通配符 `_`**。
 
-在 Flurry 中，`_` 是一个**免于建立任何按值绑定的通配符模式（Wildcard Pattern）**（详见 `docs/resource-management/temporaries.md`）。
+在 Flurry 中，`_` 是一个**不建立任何按值绑定的通配符模式（Wildcard Pattern）**（详见 `docs/resource-management/temporaries.md`）。
 要理解为什么 `let _ = start_session(1u32);` 和 `let _ = s;` 表现大相径庭，只需要记住 Flurry 资源管理的两条黄金定则：
 
 ### 定则 1：临时值的责任边界是“所属完整表达式（Full Expression）”
 
 当你调用 `start_session(1u32)` 时，它产生了一个需要被 `Drop` 清理的临时对象。
 - 如果你写了 **`let guard = start_session(1u32);`**：临时对象的拥有权（Owner 责任）被**正式转交给了具名绑定 `guard`**。因此，它会一直活到 `guard` 所在的作用域（大括号）结束时才被清理。
-- 如果你写了 **`let _ = start_session(1u32);`**：因为 `_` **根本免于建立绑定**，没有任何具名 Owner 来接手这个新造出来的 `SessionTrace`。于是，这个值依然属于当前这条初始化语句的**未转交临时值**。一旦这条完整表达式（在 `;` 处）执行完毕，编译器就会立即兑现清理责任，当场调用 `drop`。
+- 如果你写了 **`let _ = start_session(1u32);`**：因为 `_` **根本不建立绑定**，没有任何具名 Owner 来接手这个新造出来的 `SessionTrace`。于是，这个值依然属于当前这条初始化语句的**未转交临时值**。一旦这条完整表达式（在 `;` 处）执行完毕，编译器就会立即兑现清理责任，当场调用 `drop`。
 
 ### 定则 2：`_` 作用于已有位置时，不额外移出（Move）已有值
 
@@ -159,23 +205,69 @@ fn poll_optional_reading(ready: bool) -> ?u8 {
   [调用 start_session(1)] ──( `_` 不接手责任。)──► [在当前 `;` 完整表达式结束时立即 Drop!]
 
   场景 C：通配观察已有位置 `let s = start_session(2); let _ = s;`
-  [s 持有责任] ──► `let _ = s;` (`_` 免于建立绑定，不从 s 移出值。) ──► [s 继续有效，作用域结束时 Drop!]
+  [s 持有责任] ──► `let _ = s;` (`_` 不建立绑定，不从 s 移出值。) ──► [s 继续有效，作用域结束时 Drop!]
 ```
 
-### 附带核心规则：保存临时值的指针（`.ref`）免于自动延长临时值的寿命
+### 附带核心规则：保存临时值的指针（`.ref`）不会自动延长临时值的寿命
 
 如果你写惯了 Rust 或 C++，你可能听说过“临时对象生命周期延长（Temporary Lifetime Extension）”——在 Rust 里写 `let r = &temp();` 有时候编译器会偷偷帮你在栈上把临时对象延长到和引用一样长，但在复杂表达式里又会突然失效。
 
 Flurry 未采用这种让人猜谜的隐式延长规则（详见 `docs/resource-management/temporaries.md`）：
-**保存引用或视图，免于自动延长来源临时 Owner 的寿命。**
+**保存引用或视图，不会自动延长来源临时 Owner 的寿命。**
 
 ```flurry
 -- ❌ 编译期直接报错。
+use std.prelude.*;
+
+struct SessionTrace {
+    id: u32,
+
+    fn inspect(*self) -> u32 {
+        self.id.*
+    }
+}
+
+impl Drop for SessionTrace {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn start_session(id: u32) -> SessionTrace {
+    println("start {}", id);
+    SessionTrace { id: id }
+}
+
 fn dangling_temporary() {
     -- `start_session(99u32)` 是临时值，在这条语句的分号 `;` 处就已经被 Drop 清理了。
     -- 编译器静态检查发现 `ptr` 指向了已销毁的临时对象，编译期报错。
     let ptr = start_session(99u32).ref;
     println("{}", ptr.inspect());
+}
+```
+
+正确做法是先给 Owner 建立明确的具名绑定，直接表达它需要活到哪里：
+
+```flurry
+use std.prelude.*;
+
+struct SessionTrace {
+    id: u32,
+
+    fn inspect(*self) -> u32 {
+        self.id.*
+    }
+}
+
+impl Drop for SessionTrace {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn start_session(id: u32) -> SessionTrace {
+    println("start {}", id);
+    SessionTrace { id: id }
 }
 
 -- ✅ 正确做法：先给 Owner 建立明确的具名绑定，直接表达它需要活到哪里。
@@ -184,9 +276,13 @@ fn valid_owner_lifetime() {
     let ptr = owner.ref;
     println("{}", ptr.inspect());
 }
+
+test {
+    valid_owner_lifetime();
+}
 ```
 
-唯一一个会自动保活临时主体的特殊控制流是 **`match` 与 `if ... is ... do`**：当你写 `start_session(6u32) match do { { id: 6u32 } => println("ok"), _ => () }` 时，作为匹配主体的临时值会一直保活到选中的分支臂执行完毕，然后在整个 `match` 表达式结束时立即清理。
+唯一一个会自动保活临时主体的特殊控制流是 **`match` 与 `if ... is ... do`**：当你写 `start_session(6u32) match { { id: 6u32 } => { println("ok"); }, _ => () }` 时，作为匹配主体的临时值会一直保活到选中的分支臂执行完毕，然后在整个 `match` 表达式结束时立即清理。
 
 ---
 
@@ -204,7 +300,7 @@ fn valid_owner_lifetime() {
 - 一个未初始化的槽位里面装的是随机的垃圾比特，如果允许在安全代码里随便写 `let x: SessionTrace = undefined;` 然后让作用域末尾去调用 `x.drop()`，或者把 `undefined` 当成合法的 `Packet` 去匹配，整个类型安全和资源安全大厦就会瞬间崩塌。
 - 因此，`undefined` 仅在受控的底层契约、形式化规范或特定受检上下文中作为未定义占位使用。在日常系统编程中，表示“暂时还没有值”请永远使用零成本、受编译器静态保护的 **`?T` 与 `null`**，或者在准备好初始值时再声明绑定。
 
-让我们把正确区分了 `()`、`null`、具名保活与 `_` 的传感器会话代码整合成最终的 完整版本：
+让我们把正确区分了 `()`、`null`、具名保活与 `_` 的传感器会话代码整合成最终的完整版本：
 
 ```flurry
 use std.prelude.*;
@@ -257,7 +353,9 @@ test {
     -- after ping
 
     run_guarded_sampling(true) match {
-        val? => println("got reading: {}", val),
+        val? => {
+            println("got reading: {}", val);
+        },
         -- 使用 `()` 作为 match 分支的 void 结果值
         null => (),
     }
@@ -280,12 +378,12 @@ test {
 | :--- | :--- | :--- | :--- |
 | **`()`** | `unit_expr` | `void` 的唯一实例 | 表示“正常完成但无额外信息”；零运行时内存开销 |
 | **`null`** | `null_construct` | `?T`（可选类型） | 构造 `?T` 的“无值”分支；无法赋给普通非空指针 `*T` 或 `void` |
-| **`_`** | `wildcard` | 模式 / 丢弃位置 | **免于建立按值绑定**：对已有变量免于触发移动；对新产生的临时值在当前完整表达式末尾立即清理 |
+| **`_`** | `wildcard` | 模式 / 丢弃位置 | **不建立按值绑定**：对已有变量不触发移动；对新产生的临时值在当前完整表达式末尾立即清理 |
 | **`undefined`** | `undefined_expr` | 受控未定义占位 | 并非普通字面量；禁止于安全代码中用来读取垃圾内存或跳过初始化与析构契约 |
 
 同时，我们还掌握了**临时值（Temporaries）**的三条保命法则：
 1. 无人接收的临时值在所属**完整表达式（`;`）**结束时立即清理；
-2. 用 `.ref` 取临时值的指针**免于自动延长**临时值的寿命（跨语句使用必须先建立具名 Owner 绑定）；
+2. 用 `.ref` 取临时值的指针**不会自动延长**临时值的寿命（跨语句使用必须先建立具名 Owner 绑定）；
 3. `match` 和 `if ... is ... do` 的临时匹配主体会安全保活到所选分支执行结束。
 
 ### 下一篇预告

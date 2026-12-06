@@ -11,9 +11,9 @@
 2. **属性变参（Extended Property Variadics）**：用花括号扩展调用语法 `area_of_rect { width: 2u32, height: 3u32 }` 直接收集一组命名配置项，并在函数体内通过 PTC 字段约束直接读取；
 3. **超简写回调（Tactic Lambda & Post `do`）**：在过滤或比较传感器读数时，直接写 `compare_pair(2, 3, _0 < _1)`。
 
-如果在传统的 传统语言里：
-- 变参要么像 C 语言的 `va_list` 一样完全丧失类型安全，要么像切片 `&[T]` 一样强迫所有参数必须是同一种类型；
-- 如果想传命名属性，调用方必须先手写一堆临时的 `ConfigBuilder::new().width(2).height(3).build()` 样板代码。
+如果在传统语言里：
+- 变参要么像 C 语言的 `va_list` 一样完全丧失类型安全，要么像切片那样强迫所有参数必须是同一种类型；
+- 如果想传命名属性，调用方必须先手写一堆临时的 Builder 链式样板代码（例如 `ConfigBuilder.new().width(2).height(3).build()`）。
 
 而在 Flurry 中，这一切都由编译器的 **参数 Elaboration 流水线** 配合 **参数收集与供应协议** 自动完成。
 
@@ -21,9 +21,11 @@
 
 ## 二、位置收集、属性收集与显式整包供应（`.name = expr`）
 
-让我们先看 Flurry 默认提供的两套异构收集能力，以及它们与 PTC 字段约束、显式命名供应（`.name = expr`）的精确互动：
+让我们先看 Flurry 默认提供的两套异构收集能力，以及它们与 PTC 字段谓词（`Type.predicates.has_field` / `meta.structs.FieldType`）、显式命名供应（`.name = expr`）的精确互动：
 
 ```flurry
+use std.prelude.*;
+
 -- 1. 位置变参收集：默认收集为保留逐项精确类型的 Tuple。
 fn keep_inputs(...items: T) -> T
 where T
@@ -32,17 +34,33 @@ where T
 }
 
 -- 2. 扩展属性收集：在 expr { key: val, ... } 调用中，默认收集为匿名结构体（Record），
---    配合 PTC 字段约束 `properties:: field : Type` 在函数内直接访问收集得来的字段。
+--    配合 PTC 字段谓词 Type.predicates.has_field 与 meta.structs.FieldType 在函数内安全读取字段。
 fn area_of_rect(...properties: T) -> u32
-where T,
-    requires properties:: width : u32
-        and properties:: height : u32
+where
+    T,
+    requires Type.predicates.has_field(T, .width),
+    requires Type.predicates.eq(meta.structs.FieldType(T, .width), u32),
+    requires Type.predicates.has_field(T, .height),
+    requires Type.predicates.eq(meta.structs.FieldType(T, .height), u32),
 {
-    inline if properties:: scale : u32 {
-        properties.width * properties.height * properties.scale
+    let w: u32 = properties.width;
+    let h: u32 = properties.height;
+    inline if Type.predicates.has_field(T, .scale) {
+        inline if Type.predicates.eq(meta.structs.FieldType(T, .scale), u32) {
+            let s: u32 = properties.scale;
+            w * h * s
+        } else {
+            w * h
+        }
     } else {
-        properties.width * properties.height
+        w * h
     }
+}
+
+struct RectPreset {
+    width: u32,
+    height: u32,
+    scale: u32,
 }
 
 test {
@@ -54,17 +72,20 @@ test {
     let base_area = area_of_rect {
         width: 2u32,
         height: 3u32,
-    };
+    }
 
     -- C. 显式整包供应（.name = expr）：
-    -- 直接把已经构造好的匿名结构体通过 .properties = preset 传给收集参数，
-    -- 编译器直接供应整个包，【跳过收集协议，亦免于多包一层外层结构体】。
-    let preset = {
+    -- 直接把满足字段契约的结构体值通过 .properties = preset 传给收集参数，
+    -- 编译器直接供应整个包，【跳过收集协议，也不会多包一层外层结构体】。
+    let preset = RectPreset {
         width: 2u32,
         height: 3u32,
         scale: 4u32,
-    };
+    }
     let scaled_area = area_of_rect(.properties = preset);
+    if base_area != 6u32 or scaled_area != 24u32 {
+        std.process.panic("unexpected rect area");
+    }
     println("{} {}", base_area, scaled_area); -- 输出：6 24
 }
 ```
@@ -114,39 +135,64 @@ fn invalid_volume_call() -> void {
 
 ### 通过 `VariadicCollector` 与 `ExtendedVariadicCollector` 定制收集目标类型
 
-除了默认收集为元组（`Tuple`）或匿名结构体（Record）之外，目标类型还可以通过实现 `VariadicCollector`（针对位置变参 `...args`）与 `ExtendedVariadicCollector`（针对扩展属性变参 `...properties`）来自定义两阶段收集逻辑。
-在 `ExtendedVariadicCollector.extended_variadic_collect(comptime Ps: Type, properties: Ps)` 内部，编译器传入的 `properties: Ps` 依然是收集好的匿名结构体，实现者可以直接使用 `inline if properties:: field : Type` 按需提取并消费各个属性字段：
+除了默认收集为元组（`Tuple`）或匿名结构体（Record）之外，目标类型还可以通过实现内置 prelude 提供的 **`VariadicCollector`**（针对位置变参 `...args`）与 **`ExtendedVariadicCollector`**（针对扩展属性变参 `...properties`）来自定义两相收集逻辑。
+
+作为典型的**单 Trait 两相编译器协议**，`builtin.ExtendedVariadicCollector` 的完整协议形状如下：
+- 运行期相：关联类型族 `assoc Tmp: for<Ps: Type> Type;`（为收集过程托管临时缓冲区，保证析构顺序）、`fn extended_variadic_init() -> Self.as(ExtendedVariadicCollector).Tmp<Ps> where Ps`、`fn extended_variadic_collect(tmp: *Self.as(ExtendedVariadicCollector).Tmp<Ps>, properties: Ps) -> Self where Ps`；
+- 编译期相：`^attrs.comptime_phase comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps`（无需指针与临时栈槽）。
+
+在实现 `ExtendedVariadicCollector` 时，编译器传入的 `properties: Ps` 依然是收集好的匿名结构体，实现者可以直接结合 `Type.predicates.has_field` 与 `meta.structs.FieldType` 按需提取各个属性字段：
 
 ```flurry
-trait ExtendedVariadicCollector {
-    assoc Tmp: Type;
+use std.prelude.*;
 
-    fn extended_variadic_collect(comptime Ps: Type, properties: Ps) -> Tuple<Tmp, Self>;
-
-    ^comptime_phase
-    assoc TmpComptime: Type;
-
-    ^comptime_phase
-    fn extended_variadic_collect_comptime(Ps: Type, properties: Ps) -> Tuple<TmpComptime, Self>;
+struct ComponentPropertySet {
+    width: u32,
+    height: u32,
 }
 
+-- 为自定义类型实现内置 prelude 的 ExtendedVariadicCollector 协议
 impl ExtendedVariadicCollector for ComponentPropertySet {
-    assoc Tmp = void;
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void };
 
-    -- Ps 传入的是收集所得的匿名结构体，在函数体内通过 PTC 字段约束按需读取属性
-    fn extended_variadic_collect(comptime Ps: Type, properties: Ps) -> Tuple<void, ComponentPropertySet> {
-        var prop_set = ComponentPropertySet.new();
-
-        inline if properties:: src : String {
-            prop_set.set_src(properties.src);
-        }
-
-        inline if properties:: padding : str {
-            prop_set.set_padding(properties.padding);
-        }
-
-        ((), prop_set)
+    fn extended_variadic_init() -> void where _Ps {
+        ()
     }
+
+    -- Ps 传入的是收集所得的匿名结构体，在函数体内通过 PTC 字段谓词按需读取属性
+    fn extended_variadic_collect(
+        tmp: *void,
+        properties: Ps,
+    ) -> ComponentPropertySet
+    where Ps
+    {
+        let _ = tmp;
+        var w: u32 = 0u32;
+        var h: u32 = 0u32;
+        inline if Type.predicates.has_field(Ps, .width) {
+            inline if Type.predicates.eq(meta.structs.FieldType(Ps, .width), u32) {
+                w = properties.width;
+            }
+        }
+        inline if Type.predicates.has_field(Ps, .height) {
+            inline if Type.predicates.eq(meta.structs.FieldType(Ps, .height), u32) {
+                h = properties.height;
+            }
+        }
+        ComponentPropertySet { width: w, height: h }
+    }
+}
+
+fn make_box(...props: ComponentPropertySet) -> ComponentPropertySet {
+    props
+}
+
+test {
+    let b = make_box { width: 10u32, height: 20u32 }
+    if b.width != 10u32 or b.height != 20u32 {
+        std.process.panic("unexpected collected properties");
+    }
+    println("{}x{}", b.width, b.height);
 }
 ```
 
@@ -155,6 +201,8 @@ impl ExtendedVariadicCollector for ComponentPropertySet {
 让我们看一段将位置展开包 `...do { ... }` 与命名可选参数 `.bias = ...` 穿插书写的精彩示例：
 
 ```flurry
+use std.prelude.*;
+
 fn first() -> bool {
     println("1. first");
     true
@@ -181,6 +229,9 @@ test {
     -- 中间插一个命名实参 .bias = bias()，
     -- 最后再补上 items 的后半截 ...do { (last(),) }。
     let res = choose(true, ...do { (first(),) }, .bias = bias(), ...do { (last(),) });
+    if not res {
+        std.process.panic("unexpected choose result");
+    }
     println("result: {}", res);
 }
 ```
@@ -210,6 +261,8 @@ test {
 在许多支持尾随闭包的语法设计中，尾随代码块固定对应函数的**最后一个参数**。而在 Flurry 中，尾随 `do`（`post do`）遵循**“`lambda` 标记优先，无标记时才退回最后一个锚定参数”**的智能路由规则：
 
 ```flurry
+use std.prelude.*;
+
 -- 注意：带 lambda 标记的 inspect 位于第 1 个参数，后面还有 value 和可选参数 .fallback。
 fn inspect_with(
     lambda inspect: fn(u32) -> bool,
@@ -228,6 +281,9 @@ test {
     -- 括号里的 7u32 则顺延绑定给位置参数 value。
     let accepted = inspect_with(7u32) do |value| value < 10u32;
     let absent = inspect_with(0u32, .fallback = true) do |value| value < 10u32;
+    if not accepted or not absent {
+        std.process.panic("unexpected inspect_with result");
+    }
     println("{} {}", accepted, absent); -- 输出：true true
 }
 ```
@@ -240,6 +296,8 @@ test {
 **并非如此。** 外部实参在进入被调函数前严格只求值一次，`_0 + _0` 只是在闭包体内读取了两次已经绑定好的闭包形参。
 
 ```flurry
+use std.prelude.*;
+
 fn produce() -> u32 {
     println("produce called once!");
     6u32
@@ -255,7 +313,8 @@ fn compare_pair(first: u32, second: u32, lambda compare: fn(u32, u32) -> bool) -
 
 test {
     -- 1. produce() 只打印一次 "produce called once!"，闭包内读取两次 _0 得到 12。
-    println("{}", apply(produce(), _0 + _0));
+    let doubled = apply(produce(), _0 + _0);
+    println("{}", doubled);
 
     -- 2. 二元 Tactic Lambda：完整参数表由 compare: fn(u32, u32) -> bool 决定
     let ordered = compare_pair(2u32, 3u32, _0 < _1);
@@ -266,6 +325,9 @@ test {
     -- 外层 apply 的第二个实参 apply(_0, _0 + _0) 中：
     -- 第一个 _0 属于外层闭包（值为 3），第二个位置处于内层 lambda 边界，其 _0 + _0 属于内层闭包。
     let nested = apply(3u32, apply(_0, _0 + _0));
+    if doubled != 12u32 or not ordered or not same_first or nested != 6u32 {
+        std.process.panic("unexpected tactic lambda result");
+    }
     println("{} {} {}", ordered, same_first, nested); -- 输出：true true 6
 }
 ```
@@ -277,14 +339,13 @@ fn apply_plain(value: u32, action: fn(u32) -> u32) -> u32 {
     action(value)
 }
 
-fn bad_tactic_calls() -> void {
+fn bad_tactic_call() -> u32 {
     -- ❌ 编译期直接报错：apply_plain 的 action 参数没有声明 lambda 标记，无法启用 _0 简写。
-    -- let a = apply_plain(5u32, _0 + 1u32);
-
-    -- ❌ 编译期直接报错：compare_pair 的回调只有 2 个参数（合法下标 0, 1），_2 越界。
-    -- let b = compare_pair(2u32, 3u32, _2 == 0u32);
+    apply_plain(5u32, _0 + 1u32)
 }
 ```
+
+同理，在只有两个形参的 `compare_pair(2u32, 3u32, _2 == 0u32)` 中使用越界占位符 `_2`，也会在编译期立即被拒绝。
 
 ---
 
@@ -293,8 +354,8 @@ fn bad_tactic_calls() -> void {
 | 参数机制 / 语法 | 默认行为与协议连接 | 核心安全与求值边界 |
 | :--- | :--- | :--- |
 | `...items: T` | 位置变参，默认收集为保持各项精确类型的 `Tuple` | 可由协议定制；传 `.items = val` 直接供应整包，不可混传散件与整包 |
-| `...props: T` | 拓展属性变参（`f { k: v }`），默认收集为匿名结构体 | 区分冒号属性 `k: v` 与点号命名实参 `.k = v`；暂未涵盖把属性包当位置元组 |
-| `implicit p: T` | 隐式参数，由 Elaboration 协议自动供应 | 可在调用处用 `.p = val` 显式覆盖；免于退化为“随便抓一个同名局部变量” |
+| `...props: T` | 拓展属性变参（`f { k: v }`），默认收集为匿名结构体 | 区分冒号属性 `k: v` 与点号命名实参 `.k = v`；不把属性包当位置元组 |
+| `implicit p: T` | 隐式参数，由 Elaboration 协议自动供应 | 可在调用处用 `.p = val` 显式覆盖；不会退化为“随便抓一个同名局部变量” |
 | `lambda f: fn(...)` | 优先接收尾随 `post do`，并开启 `_0`, `_1` Tactic Lambda | 参数个数由目标签名决定；`_0 + _0` 互异无重求值外部实参；嵌套边界各自独立 |
 | **源码求值顺序核心规则** | 收集项与命名项交错时按源码顺序建立准备计划 | 任何参数定制协议只能供应自身入口，**严禁重排、重复或吞噬兄弟实参** |
 

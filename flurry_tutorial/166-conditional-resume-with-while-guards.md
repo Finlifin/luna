@@ -14,15 +14,21 @@
 如果无须后缀 `while` 守卫，一个拥有三档动态策略的 Handler 分支写出来是这样的：
 
 ```flurry
--- 在 Handler 分支里堆叠多层 if { resume ...; }
-scale(value) => {
-    if value == 0u32 {
-        resume 1u32;
+effect scale(value: u32) -> u32;
+
+fn scale_v0(input: u32) -> u32 {
+    scale(input)# {
+        -- 在 Handler 分支里堆叠多层 if { resume ...; }
+        scale(value) => {
+            if value == 0u32 {
+                resume 1u32;
+            }
+            if value > 50u32 {
+                resume 100u32;
+            }
+            value * 2u32
+        },
     }
-    if value > 100u32 {
-        resume 100u32;
-    }
-    value * 2u32
 }
 ```
 
@@ -111,17 +117,16 @@ test {
 设想我们在写一个带配额限制的状态机驱动器（Quota-Guarded Driver）：
 - 受控任务在循环中每次执行一步操作，都会发出 `tick_step(step_id, catch continuation)` 请求；
 - Handler 维护着一个剩余配额计数器 `var quota: u32 = 2u32;`；
-- 每次收到请求时，Handler 写一句：
-  ```flurry
-  resume while quota > 0u32;
-  ```
+- 每次收到请求时，Handler 写一句 `resume while quota > 0u32;`；
 - 当 `quota > 0u32` 时，扣减配额并继续恢复受控任务；
 - **一旦 `quota == 0u32`，`while` 守卫为 `false`。** 此时跳过 `resume`，直接走到分支末尾结束 Handler。
 
-这时候，那个正挂在半空中的受控任务栈（以及它里面已经打开的局部 `Drop` 资源 `StepResource`）会怎么样？
-正如我们在第 161 回和 `multi-prompt-delimited-continuation.md` 中学到的：**当捕获分支退出时若尚未消费 `continuation`，编译器会自动启动“放弃清理协议（Abandonment Protocol）”**——沿着隐藏中止通道进入挂起栈，把里面存活的 `StepResource` 析构得干干净净，然后再把栈槽归还给 `pool`。
+这时候，那个正挂在半空中的受控任务栈（以及它里面已经打开的局部 `Drop` 资源 `ActiveSession`）会怎么样？
+正如我们在第 161 回和 `multi-prompt-delimited-continuation.md` 中学到的：**当捕获分支退出时若尚未消费 `continuation`，编译器会自动启动“放弃清理协议（Abandonment Protocol）”**——沿着隐藏中止通道进入挂起栈，把里面存活的 `ActiveSession` 析构得干干净净，然后再把栈槽归还给 `pool`。
 
 ### 用 `resume while quota > 0` 实现零泄漏的配额熔断器
+
+> **📌 示例说明**：下例中的 `pool` 是由调用环境预先构造并实现 `std.runtime.StackPool` 协议的显式栈池实例（与 `docs/algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md` 约定一致）。
 
 ```flurry
 use std.prelude.*;
@@ -147,7 +152,10 @@ fn worker_loop() -> #[tick_step] void {
     println("all 9 steps finished (unreachable under quota=2)");
 }
 
+struct StackPool {}
+
 test {
+    let pool = StackPool {}
     var quota: u32 = 2u32;
 
     (worker_loop()# {

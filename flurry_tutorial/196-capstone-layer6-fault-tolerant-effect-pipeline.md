@@ -28,12 +28,12 @@
 
 ## 一、 边界核心规则：为什么错误（`!Err`）与代数效应（`#Effect`）拥有迥然各异的 ABI？
 
-在动手写管线之前，我们先重温 `docs/algebraic-effect-and-delimited-continuation/error-handling.md` 与 `docs/algebraic-effect-and-delimited-continuation/error-handling.md` 中最重要的一条架构边界：
-> **错误结果（`!Err`）与代数效应（`#Effect`）具有迥然各异的 ABI，函数签名省略添加 `handles` 子句。**
+在动手写管线之前，我们先重温 `docs/algebraic-effect-and-delimited-continuation/error-handling.md` 与 `docs/algebraic-effect-and-delimited-continuation/effect-abi.md` 中最重要的一条架构边界：
+> **错误结果（`!Err`）与代数效应（`#Effect`）具有迥然各异的 ABI，函数签名不添加 `handles` 子句。**
 
-为什么 Flurry 坚严禁把错误处理塞进“可恢复代数效应（`resume`）”里？
-- **错误（`!Err`）是单向短路退出的控制流**：一旦函数通过 `return error err`（或尾位置 `error err`）返回错误，它的局部栈帧已经销毁，**未存所谓的“在抛错点原地 `resume` 恢复执行”**。这使得 `!Err` 可以直接编译为寄存器级的标记联合返回（Tagged Value Return），拥有与普通 `return` 完全相同的高效性能。
-- **如果我们需要“失败后重试”怎么办？** 在 Flurry 中，重试并非靠机制般地回到已经死掉的栈帧里去 `resume`，而是用 **`expr! { ... }` 错误消除块配合外层带标签循环（`while:retry_loop`）** 显式重新发起调用。这样既保持了零开销的值返回 ABI，又让重试的副作用边界与最大次数一目了然。
+为什么 Flurry 严禁把错误处理塞进“可恢复代数效应（`resume`）”里？
+- **错误（`!Err`）是单向短路退出的控制流**：一旦函数通过 `return error err`（或尾位置 `error err`）返回错误，它的局部栈帧已经销毁，**不存在所谓的“在抛错点原地 `resume` 恢复执行”**。这使得 `!Err` 可以直接编译为寄存器级的标记联合返回（Tagged Value Return），拥有与普通 `return` 完全相同的高效性能。
+- **如果我们需要“失败后重试”怎么办？** 在 Flurry 中，重试并非靠机制般地回到已经死掉的栈帧里去 `resume`，而是用 **`expr! { ... }` 错误消除块配合外层带标签循环（`while :retry_loop` 与 `continue retry_loop`）** 显式重新发起调用。这样既保持了零开销的值返回 ABI，又让重试的副作用边界与最大次数一目了然。
 
 ---
 
@@ -73,39 +73,50 @@ enum PipelineErr {
 ```
 
 请看第 098 篇与 `docs/algebraic-effect-and-delimited-continuation/error-handling.md` 中独具匠心的 **`!` 错误消除块三段式结构**：
-1. **前置 `catch`（Pre-Catch Observer）**：写在所有具体错误模式**之前**的 `catch err => { ... }`。它是一个**纯观察钩子（Non-consuming Tap）**——每当被包裹的表达式产生错误时，前置 `catch` 都会率先执行（比如统一上报故障遥测指标），但它**不会吞掉错误**，错误会继续向下流入后面的模式分支。
-2. **中间具体错误分支（Specific Error Arms）**：针对特定变体（如 `PipelineErr.GpuTransientBusy(wait_ticks)`）执行精确恢复或 `continue:retry_loop` 重试；
-3. **后置 `catch`（Post-Catch Fallback）**：写在具体分支**之后**的 `catch remaining_err => fallback_expr`。它负责拦截所有未被中间分支消化的剩余错误，并将其转化为正常返回值（如切换到 CPU 展开滤波核）或向上传播。
+1. **前置 `catch`（Pre-Catch Observer）**：写在所有具体错误模式**之前**的 `catch _ => { ... }`（绑定名代表完整的错误结果 `!PipelineErr f32`，遵循仿射资源契约不重复消费非 `Copy` 错误值）。它是一个**纯观察钩子（Non-consuming Tap）**——每当被包裹的表达式产生错误时，前置 `catch` 都会率先执行（比如统一上报故障遥测指标），但它**不会吞掉错误**，错误会继续向下流入后面的模式分支。
+2. **中间具体错误分支（Specific Error Arms）**：针对特定变体（如 `PipelineErr.GpuTransientBusy(wait_ticks)`）执行精确恢复、跳出重试（`continue retry_loop`）或提早向上传播（`return error ...`）；当存在后置 `catch` 时，普通分支正常结束后会汇入后置 `catch`；
+3. **后置 `catch`（Post-Catch Fallback）**：写在具体分支**之后**的 `catch _fallback => fallback_expr`。它负责统一承接未被中途 `continue`/`return` 截走的错误，并将其转化为正常返回值（如切换到 CPU 展开滤波核）或继续传播。
 
-```
+```text
 +-----------------------------------------------------------------------------+
 |            Flurry 错误消除块 `! { ... }` 的三段式流水线模型                   |
 +-----------------------------------------------------------------------------+
 |  try_gpu_filter(batch)! {                                                   |
 |      |                                                                      |
-|      +---> [1. 前置 catch e] : 统一调用 record_fault_metric(...)#，错误继续走 |
+|      +---> [1. 前置 catch _] : 统一调用 record_fault_metric(...)#，错误继续走 |
 |      |                                                                      |
 |      +---> [2. 精确匹配分支] : 命中 GpuTransientBusy?                        |
 |      |                         --> yield_pipeline_tick()#                   |
-|      |                         --> continue:retry_loop (重新发起下一轮尝试  ) |
+|      |                         --> continue retry_loop (重新发起下一轮尝试)   |
 |      |                                                                      |
-|      +---> [3. 后置 catch e] : 命中 DeviceOffline 或重试耗尽？                |
-|                                --> 无缝降级调用 eval_orion_cpu_fallback()    |
+|      +---> [3. 后置 catch _] : 命中 DeviceOffline 或重试耗尽落入后置兜底？    |
+|                                --> 无缝降级调用 run_cpu_fir_fallback()       |
 +-----------------------------------------------------------------------------+
 ```
 
-来看完整的 `Layer 6` 容错管线实现：
+来看完整的 `Layer 6` 容错管线实现与测试验证：
 
 ```flurry
+^attrs.effects.direct_passing
+effect current_node_id() -> u32;
+effect record_fault_metric(node_id: u32, fault_code: u32) -> void;
+effect yield_pipeline_tick() -> void;
+
+enum PipelineErr {
+    GpuTransientBusy(u32),
+    DeviceOffline,
+    CorruptedBatchHeader,
+}
+
 -- 模拟 GPU 滤波阶段：可能返回 PipelineErr
 fn try_gpu_filter_stage(batch_energy: f32, simulate_busy: bool) -> !PipelineErr f32 {
     return error PipelineErr.GpuTransientBusy(1) while simulate_busy;
-    batch_energy * 0.95
+    batch_energy * 0.95f32
 }
 
 -- CPU 展开滤波兜底函数（来自 Layer 4 的纯安全计算，永无因 GPU 故障失败）
 pure fn run_cpu_fir_fallback(batch_energy: f32) -> f32 {
-    batch_energy * 0.95
+    batch_energy * 0.95f32
 }
 
 -- Orion 第六层核心编排：结合直接传值效应、异步调度效应与前后置 catch 容错重试
@@ -117,18 +128,11 @@ fn process_batch_fault_tolerant(
     var attempts: u32 = 0;
     var is_busy = initial_busy;
 
-    -- 使用带标签循环承载有界重试
-    while:retry_loop true {
+    -- 使用带标签循环承载有界重试（标签语法为 while :label，跳转不带冒号：continue retry_loop）
+    while :retry_loop true {
         let result = try_gpu_filter_stage(batch_energy, is_busy)! {
-            -- 【第一段：前置 catch】观察所有错误并记录遥测，不吞掉错误。
-            catch observed_err => {
-                let code: u32 = observed_err match {
-                    .GpuTransientBusy(_) => 101,
-                    .DeviceOffline => 500,
-                    .CorruptedBatchHeader => 400,
-                }
-                record_fault_metric(node_id, code)#;
-            },
+            -- 【第一段：前置 catch】观察所有错误并记录遥测，不吞掉也不消耗非 Copy 错误值。
+            catch _ => record_fault_metric(node_id, 101u32)#,
 
             -- 【第二段：精确错误分支】如果是瞬态繁忙且未超过 3 次，异步让出时间片后重试。
             PipelineErr.GpuTransientBusy(_ticks) => {
@@ -136,30 +140,54 @@ fn process_batch_fault_tolerant(
                     attempts += 1;
                     is_busy = false; -- 第二次重试时恢复正常
                     yield_pipeline_tick()#;
-                    continue:retry_loop;
+                    continue retry_loop;
                 }
-                -- 超过最大重试次数，平滑降级到 CPU 展开卷积核
-                run_cpu_fir_fallback(batch_energy)
+                -- 超过最大重试次数，自然落入下方后置 catch 执行 CPU 降级
             },
 
-            -- 如果帧头本身已损坏，非属硬件算力故障，直接向更外层传播错误。
+            -- 如果帧头本身已损坏，不属于硬件算力故障，直接向更外层传播错误。
             PipelineErr.CorruptedBatchHeader => {
                 return error PipelineErr.CorruptedBatchHeader;
             },
 
-            -- 【第三段：后置 catch】兜底其余硬件错误（如 DeviceOffline），降级到 CPU 核
+            -- 【第三段：后置 catch】兜底其余硬件错误（如 DeviceOffline）或重试耗尽，降级到 CPU 核
             catch _fallback_err => run_cpu_fir_fallback(batch_energy),
         }
 
-        result
+        return result;
     }
+    run_cpu_fir_fallback(batch_energy)
+}
+
+test fault_tolerant_retry_pipeline {
+    var logged_node: u32 = 0;
+    var logged_code: u32 = 0;
+    var yields: u32 = 0;
+
+    let out = process_batch_fault_tolerant(100.0f32, true)# {
+        current_node_id() => 7u32,
+        record_fault_metric(n, c) => {
+            logged_node = n;
+            logged_code = c;
+        },
+        yield_pipeline_tick() => {
+            yields += 1;
+        },
+    }! {
+        catch _ => 0.0f32,
+    }
+
+    assumes out == 95.0f32;
+    assumes logged_node == 7;
+    assumes logged_code == 101;
+    assumes yields == 1;
 }
 ```
 
 看看这段代码是多么清晰：
-1. 无论是瞬态繁忙、设备离线还是帧头损坏，**前置 `catch observed_err`** 都保证了 `record_fault_metric(node_id, code)#` 100% 被执行，免因某个分支提前 `continue` 或 `return error` 而漏记监控指标；
-2. 遇到 `GpuTransientBusy` 时，通过 `#yield_pipeline_tick` 挂起等待一个调度滴答，随后 `continue:retry_loop` 重新执行；
-3. 遇到 `DeviceOffline` 时，**后置 `catch _fallback_err`** 自动接管，无缝切换到 Layer 4 生成的 `run_cpu_fir_fallback`。
+1. 无论是瞬态繁忙、设备离线还是帧头损坏，**前置 `catch _`** 都保证了 `record_fault_metric(node_id, 101u32)#` 100% 被执行，不会因某个分支提前 `continue` 或 `return error` 而漏记监控指标；
+2. 遇到 `GpuTransientBusy` 时，通过 `#yield_pipeline_tick` 挂起等待一个调度滴答，随后 `continue retry_loop` 重新执行；
+3. 遇到 `DeviceOffline` 或重试耗尽时，控制流汇入**后置 `catch _fallback_err`**，无缝切换到 Layer 4 生成的 `run_cpu_fir_fallback`。
 
 ---
 

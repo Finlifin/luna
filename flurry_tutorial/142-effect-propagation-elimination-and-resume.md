@@ -11,6 +11,8 @@
 ### 场景 A：错误限定 `!` —— 失败即中止，永远回不到乘法现场
 
 ```flurry
+use std.prelude.*;
+
 enum InputErr {
     Missing,
 }
@@ -26,7 +28,7 @@ fn require_number(present: bool) -> !InputErr u32 {
 fn doubled_err(present: bool) -> !InputErr u32 {
     -- 使用后缀 ! 传播错误：一旦失败，立即从 doubled_err 短路退出。
     let number = require_number(present)!;
-    -- ⚠️ 当 present == false 时，下面这行乘法永免执行。
+    -- ⚠️ 当 present == false 时，下面这行乘法永远不会执行。
     number * 2u32
 }
 
@@ -36,6 +38,7 @@ test {
         -- 而非交回给 let number = ... 继续去乘 2 的输入。
         .Missing => 5u32,
     }
+    assumes result == 5u32;
     println("{}", result); -- 输出：5（而非 10。）
 }
 ```
@@ -43,6 +46,8 @@ test {
 ### 场景 B：代数效应 `#` —— 回答问题后，回到暂停点继续完成乘法
 
 ```flurry
+use std.prelude.*;
+
 effect read_number() -> u32;
 
 fn doubled_eff() -> #[read_number] u32 {
@@ -57,6 +62,7 @@ test {
         -- 这里的 5u32 是回答给 read_number()# 那一次请求的【操作结果 Y】。
         read_number() => 5u32,
     }
+    assumes result == 10u32;
     println("{}", result); -- 输出：10。
 }
 ```
@@ -106,6 +112,8 @@ resume_statement -> resume expr? (while expr)?
 让我们通过 `use_scale` 的演进代码，亲眼看看 `resume` 是如何运作的：
 
 ```flurry
+use std.prelude.*;
+
 -- 声明一个带参数、返回 u32 的效应操作
 effect scale(value: u32) -> u32;
 
@@ -131,6 +139,7 @@ test {
         },
     }
     -- first 得到 1u32，second 得到 8u32，相加输出 9。
+    assumes result == 9u32;
     println("{}", result);
 }
 ```
@@ -158,6 +167,8 @@ test {
 2. **对被调主体而言**：`try_read()#` 解开的是外层的效应 `#`，拿到的返回值 `input` 类型正是 `!InputErr u32`。接下来主体是用 `input!` 继续传播错误，还是用 `input! { .Missing => 0u32 }` 就地消去错误，完全由主体自己决定。
 
 ```flurry
+use std.prelude.*;
+
 enum InputErr {
     Missing,
 }
@@ -180,6 +191,7 @@ test {
         -- 交回给 read_or_zero 里的 let input = ... 继续执行。
         try_read() => error InputErr.Missing,
     }
+    assumes result == 0u32;
     println("{}", result); -- 输出：0
 }
 ```
@@ -187,6 +199,10 @@ test {
 反过来，如果某个效应声明的是 `effect must_read() -> u32;`（返回类型里没有 `!InputErr`），而 Handler 分支里却妄图返回 `error InputErr.Missing`：
 
 ```flurry
+enum InputErr {
+    Missing,
+}
+
 effect must_read() -> u32;
 
 fn use_must_read() -> #[must_read] u32 {
@@ -210,7 +226,7 @@ fn bad_handler_error() -> u32 {
 | 特性 / 机制 | 错误限定 `!Err T` | 效应限定 `#Eff T` |
 | :--- | :--- | :--- |
 | **操作语义本质** | 已完成的**结果分支**（成功值或错误载荷） | 向外层环境发出的**操作请求**（等待回答 `Y` 后继续） |
-| **后缀 `!` vs `#`** | `expr!`：成功则解包，失败则从当前函数短路返回 | `expr#`：发起效应请求或将内层效应向外层环境传播 |
+| **后缀 `!` vs `#`** | `expr!`：成功则解包，失败则从当前函数短路返回 | `op(args)#`：发起效应操作请求；调用带效应函数自动汇入调用者允许行 |
 | **`expr! { ... }` vs `expr# { ... }`** | 匹配错误载荷并给出**整个失败表达式的替代结果 `B`** | 拦截效应请求并交付**单次操作结果 `Y`**，使主体从暂停点继续执行 |
 | **`resume expr;`** | 无从适用（错误不保存失败点之后的恢复路径） | 在 Handler 分支中提前交付操作结果 `Y` 并恢复主体执行；主体仍留在原 Handler 作用域内 |
 

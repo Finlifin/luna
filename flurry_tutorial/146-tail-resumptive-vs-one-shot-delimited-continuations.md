@@ -4,7 +4,7 @@
 
 ---
 
-## 一、代数效应的三级执行阶梯：并并非所有效应都需要“切栈”
+## 一、代数效应的三级执行阶梯：并非所有效应都需要“切栈”
 
 很多刚听说“代数效应与 Continuation”的系统程序员，往往会有一个误区：“只要用了代数效应，是否每次调用都要分配协程栈、保存寄存器？”
 
@@ -45,14 +45,16 @@ algebraic_effect -> async? inline? effect id(parameter*) (-> result)? clauses?
 
 这里有三条必须牢记的语法与调用规则：
 1. **在 `effect` 声明处加 `catch`**：使用 `catch continuation: builtin.Continuation` 声明捕获许可；
-2. **在请求处（Perform）省略传入 `continuation`**：调用者写 `yield_number(value)#` 时，**只需传入普通实参 `value`**，`continuation` 会由底层控制协议自动打包提供。
-3. **在 Handler 分支模式中互异无重写 `catch`**：在 `expr# { yield_number(value, continuation) => ... }` 的匹配模式里，直接用普通标识符 `continuation`（或通配符 `_`）绑定该恢复权即可，**切勿在模式里重复写 `catch` 关键字**。
+2. **在请求处（Perform）不传入 `continuation`**：调用者写 `yield_number(value)#` 时，**只需传入普通实参 `value`**，`continuation` 会由底层控制协议自动打包提供。
+3. **在 Handler 分支模式中无需重复写 `catch`**：在 `expr# { yield_number(value, continuation) => ... }` 的匹配模式里，直接用普通标识符 `continuation`（或通配符 `_`）绑定该恢复权即可，**切勿在模式里重复写 `catch` 关键字**。
 
 此外，因为可捕获的边界需要地址稳定的执行栈存储，我们在独立使用同步限定 Continuation 时，只需在 Handler 外层用 **`.use(pool)`** 接入栈池实例（或用 `.use(runtime)` 接入封装了栈池的运行时）。
 
 让我们看一段包含 3 次循环挂起、且带有一个 `Drop` 资源追踪器 `ProducerTrace` 的完整示例：
 
 ```flurry
+use std.prelude.*;
+
 -- 1. 声明带 catch 参数的效应：授予捕获剩余计算的许可。
 effect yield_number(value: u32, catch continuation: builtin.Continuation);
 
@@ -76,7 +78,10 @@ fn produce() -> #[yield_number] void {
 
 test {
     -- 2. 在分支模式中用普通参数名 continuation 接收恢复权，并通过 .use(pool) 供应栈池
-    (produce()# {
+    -- （此处以占位结构体示意由标准库或运行时提供的栈池句柄）
+    struct StackPool {}
+    let pool = StackPool {}
+    let _ = (produce()# {
         yield_number(value, continuation) => {
             println("{}", value);
             -- 消费当前 continuation，尾切换恢复 produce() 继续下一轮循环。
@@ -132,7 +137,7 @@ test {
 ### 1. 标准 `resume` 语句：保证零残留等待帧的“尾恢复”
 
 当你在捕获分支里写 `resume expr;`（或无返回值的 `resume;`）时，它的语义是：**立即交付操作结果 `Y`，消费当前恢复权，并直接结束当前 Handler 分支**。
-因为当前分支在 `resume` 之后没有任何后续代码需要执行，编译器保证将其编译为**尾切换（Tail Switch）**——免于在调用栈上留下一层仅仅为了等待恢复完成而存在的僵尸分支帧。
+因为当前分支在 `resume` 之后没有任何后续代码需要执行，编译器保证将其编译为**尾切换（Tail Switch）**——不会在调用栈上留下一层仅仅为了等待恢复完成而存在的僵尸分支帧。
 
 ### 2. 显式非尾恢复：等待主体算出整体结果 `B` 后，再继续加工
 
@@ -140,6 +145,8 @@ test {
 这就叫**非尾恢复（Non-Tail Resumption）**。在底层控制协议中，可以通过显式的恢复原语（如下例中演示底层契约的 `unsafe fn resume_u32`）来实现：
 
 ```flurry
+use std.prelude.*;
+
 -- 演示底层非尾恢复契约的适配声明：
 -- 消费 continuation，向暂停点交付 value: u32 (即 Y)，并等待被处理主体完成返回整体结果 u32 (即 B)。
 unsafe fn resume_u32(continuation: builtin.Continuation, value: u32) -> u32;
@@ -152,9 +159,11 @@ fn twice_answer() -> #[ask] u32 {
 }
 
 test {
+    struct StackPool {}
+    let pool = StackPool {}
     let result = (twice_answer()# {
         ask(continuation) => unsafe {
-            -- 1. 并非尾恢复：向 ask()# 交付 Y = 6u32，
+            -- 1. 非尾恢复：向 ask()# 交付 Y = 6u32，
             --    等待 twice_answer() 跑完 6 * 2 得到主体结果 B = 12u32。
             let resumed = resume_u32(continuation, 6u32);
             -- 2. 主体跑完后回到这里，继续执行后续工作 + 1u32。
@@ -175,8 +184,8 @@ test {
 | 概念 / 语法 | 写法与契约 | 核心设计价值 |
 | :--- | :--- | :--- |
 | **捕获许可声明** | `effect op(x: T, catch c: builtin.Continuation);` | 显式声明允许捕获从请求点到选定 Handler 边界之间的剩余计算 |
-| **请求与匹配写法** | 请求：`op(x)#`；匹配：`op(x, c) => { ... }` | 请求点省略传入 `c`；分支模式用普通标识符绑定 `c`，**互异无重写 `catch`** |
-| **单次恢复（One-Shot）** | `builtin.Continuation` 为并非 `Copy` 的线性资源 | 每次恢复消耗当前令牌，良好兼容栈上 `Once` 唯一资源与 `Drop`，避免双重释放 |
+| **请求与匹配写法** | 请求：`op(x)#`；匹配：`op(x, c) => { ... }` | 请求点不传入 `c`；分支模式用普通标识符绑定 `c`，**无需重复写 `catch`** |
+| **单次恢复（One-Shot）** | `builtin.Continuation` 为非 `Copy` 的线性资源 | 每次恢复消耗当前令牌，良好兼容栈上 `Once` 唯一资源与 `Drop`，避免双重释放 |
 | **尾恢复 `resume`** | `resume expr;` | 交付 `Y` 并立即结束当前分支，保证尾切换，不累积等待帧 |
 | **显式栈池接入** | `(expr# { ... }).use(pool)` | 通过处理协议供应地址稳定的有栈存储，无需污染业务函数参数列表 |
 
@@ -191,7 +200,7 @@ test {
 
 这时候，被暂停在半空中的 `produce()` 栈帧上，那个还没来得及跑完循环的局部变量 `let trace = ProducerTrace {};` 会怎么样？
 - 它会像 C 语言的 `longjmp` 或粗暴释放协程栈那样，**直接被丢弃造成严重的资源与锁泄漏**吗？
-- 如果免于泄漏，Flurry 的运行时是如何通过一条**隐藏中止通道（Hidden Abort Channel）**钻回挂起的栈帧里，把尚未完成的局部变量按逆序逐一 `Drop` 干净的？
+- 为了不发生泄漏，Flurry 的运行时是如何通过一条**隐藏中止通道（Hidden Abort Channel）**钻回挂起的栈帧里，把尚未完成的局部变量按逆序逐一 `Drop` 干净的？
 - 为什么这条隐藏中止通道**无法**伪装成普通的错误 `!Err`（否则万一被内层用户写的 `catch` 错误分支误截获就糟了）？
 
 下一期 **《Flurry 演进手记 (147)：当 Continuation 被中止（Abort）时——跨越挂起栈帧的 Drop 逆序清理保证》**，我们将揭开挂起栈帧安全清理与 C 栈帧屏障的底层奥秘。

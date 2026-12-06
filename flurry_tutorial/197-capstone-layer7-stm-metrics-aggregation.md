@@ -37,7 +37,7 @@
 - **P2（`atomic fn` / `atomic(ids) { ... }`）**：软件事务内存（STM）操作。它读写的所有共享事务位置都记录在线程本地的读写集日志（Read/Write Log）中；如果提交时检测到版本冲突，运行时会自动丢弃写日志并重新执行事务块。
 - **P0（General Impure / External I/O Effects）**：不可回滚的外部系统调用、网络发送或硬件寄存器写操作。
 
-正因为 **P4/P5 纯函数与 P2 事务函数在冲突回滚时免向外部世界泄露任何不可撤销的痕迹**，它们可以在 `atomic` 块内部自由嵌套组合。
+正因为 **P4/P5 纯函数与 P2 事务函数在冲突回滚时不会向外部世界泄露任何不可撤销的痕迹**，它们可以在 `atomic` 块内部自由嵌套组合。
 
 ```
 +-----------------------------------------------------------------------------+
@@ -53,7 +53,7 @@
 +-----------------------------------------------------------------------------+
 ```
 
-来看 Orion Layer 7 的事务状态结构与纯辅助函数实现：
+先看事务状态结构与 P4 纯阻尼平滑辅助函数（注意内部使用局部 `var` 循环并采用 `(acc / 10) * 9` 避免无界乘法溢出）：
 
 ```flurry
 struct OrionTelemetryBoard {
@@ -75,10 +75,33 @@ pure fn compute_damped_energy(raw_energy_milli: u64, damping_steps: u32) -> u64 
     var acc = raw_energy_milli;
     var step: u32 = 0;
     while step < damping_steps {
-        acc = (acc * 9) / 10;
+        acc = (acc / 10) * 9;
         step += 1;
     }
     acc
+}
+
+test damped_energy_p4 {
+    let e = compute_damped_energy(1000, 2);
+    assumes e == 810;
+}
+```
+
+在此基础上，我们定义 P2 事务函数 `update_board_peak` 来可组合地更新峰值通道与峰值能量：
+
+```flurry
+struct OrionTelemetryBoard {
+    total_frames: u64,
+    accumulated_energy_milli: u64,
+    peak_energy_milli: u64,
+    peak_channel: u8,
+    fallback_count: u64,
+}
+
+struct AlertDecision {
+    should_alert: bool,
+    channel: u8,
+    observed_peak: u64,
 }
 
 -- P2 事务函数：可组合地更新峰值通道与峰值能量，可被外层 atomic 块无缝合并调用
@@ -96,11 +119,12 @@ atomic fn update_board_peak(
             channel: candidate_ch,
             observed_peak: candidate_energy,
         }
-    }
-    AlertDecision {
-        should_alert: false,
-        channel: candidate_ch,
-        observed_peak: board.peak_energy_milli.*,
+    } else {
+        AlertDecision {
+            should_alert: false,
+            channel: candidate_ch,
+            observed_peak: board.peak_energy_milli.*,
+        }
     }
 }
 ```
@@ -109,15 +133,62 @@ atomic fn update_board_peak(
 
 ## 三、 第二步：“先提交、后行动（Commit-Then-Act）”隔离 P0 外部告警
 
-当 `update_board_peak` 判断出新的峰值能量突破了危险阈值（`should_alert == true`）时，我们需要触发外部网络告警效应 `emit_urgent_alert#(ch, peak)`。
+当 `update_board_peak` 判断出新的峰值能量突破了危险阈值（`should_alert == true`）时，我们需要触发外部网络告警效应 `emit_urgent_alert(ch, peak)#`。
 
 请牢记 Flurry STM 的核心规则：**禁止于 `atomic` 块或 `atomic fn` 内部触发 P0 外部效应。**
 正确的工业级模式是 **“先提交、后行动（Commit-Then-Act）”**：
 1. 在 `atomic(board) { ... }` 块内部，只完成纯计算（`compute_damped_energy`）与事务状态更新（`update_board_peak`），并将是否需要告警的决策打包成纯数据值 `AlertDecision` 作为 `atomic` 块的结果返回；
 2. 当控制流走出 `atomic(board)` 的右花括号时，事务已经 **100% 原子提交成功且不再回滚重试**；
-3. 此时在事务外部检查 `decision.should_alert`，安全地触发一次性外部效应 `emit_urgent_alert#`。
+3. 此时在事务外部检查 `decision.should_alert`，安全地触发一次性外部效应 `emit_urgent_alert(...)#`。
 
 ```flurry
+struct OrionTelemetryBoard {
+    total_frames: u64,
+    accumulated_energy_milli: u64,
+    peak_energy_milli: u64,
+    peak_channel: u8,
+    fallback_count: u64,
+}
+
+struct AlertDecision {
+    should_alert: bool,
+    channel: u8,
+    observed_peak: u64,
+}
+
+pure fn compute_damped_energy(raw_energy_milli: u64, damping_steps: u32) -> u64 {
+    var acc = raw_energy_milli;
+    var step: u32 = 0;
+    while step < damping_steps {
+        acc = (acc / 10) * 9;
+        step += 1;
+    }
+    acc
+}
+
+atomic fn update_board_peak(
+    board: *OrionTelemetryBoard,
+    candidate_ch: u8,
+    candidate_energy: u64,
+    alert_threshold: u64,
+) -> AlertDecision {
+    if candidate_energy > board.peak_energy_milli.* {
+        board.peak_energy_milli.* = candidate_energy;
+        board.peak_channel.* = candidate_ch;
+        AlertDecision {
+            should_alert: candidate_energy >= alert_threshold,
+            channel: candidate_ch,
+            observed_peak: candidate_energy,
+        }
+    } else {
+        AlertDecision {
+            should_alert: false,
+            channel: candidate_ch,
+            observed_peak: board.peak_energy_milli.*,
+        }
+    }
+}
+
 -- 声明不可回滚的外部网络告警效应（属于 P0 外部副作用）
 effect emit_urgent_alert(channel: u8, peak_energy_milli: u64) -> void;
 
@@ -158,9 +229,17 @@ fn commit_channel_batch_metrics(
 }
 ```
 
-同时，当监控线程想要读取一致的“平均每帧能量”快照时，只需同样用一个小巧的只读 `atomic(board)` 块包裹读取即可，保证看到的 `total_frames` 和 `accumulated_energy_milli` 永远来自同一个事务版本：
+同时，当监控线程想要读取一致的“平均每帧能量”快照时，只需同样用一个小巧的只读 `atomic fn` 读取即可，保证看到的 `total_frames` 和 `accumulated_energy_milli` 永远来自同一个事务版本：
 
 ```flurry
+struct OrionTelemetryBoard {
+    total_frames: u64,
+    accumulated_energy_milli: u64,
+    peak_energy_milli: u64,
+    peak_channel: u8,
+    fallback_count: u64,
+}
+
 atomic fn read_consistent_average_energy(board: *OrionTelemetryBoard) -> u64 {
     if board.total_frames.* == 0 {
         return 0;
@@ -173,11 +252,21 @@ atomic fn read_consistent_average_energy(board: *OrionTelemetryBoard) -> u64 {
 
 ## 四、 编译器如何拦截混入 `atomic` 块的外部 I/O 效应？（负向示例）
 
-如果某位粗心的工程师忘了 Commit-Then-Act 原则，直接在 `atomic(board)` 块里面调用了 `emit_urgent_alert#(channel, damped)`，会发生什么？
+如果某位粗心的工程师忘了 Commit-Then-Act 原则，直接在 `atomic(board)` 块里面调用了 `emit_urgent_alert(channel, raw_energy)#`，会发生什么？
 
 编译器无需等到线上高并发冲突时发出几十条重复告警，在类型与纯度检查阶段就会直接报错拦截：
 
 ```flurry
+struct OrionTelemetryBoard {
+    total_frames: u64,
+    accumulated_energy_milli: u64,
+    peak_energy_milli: u64,
+    peak_channel: u8,
+    fallback_count: u64,
+}
+
+effect emit_urgent_alert(channel: u8, peak_energy_milli: u64) -> void;
+
 -- ❌ 负例：企图在 atomic 事务块内直接执行不可回滚的外部效应
 fn broken_atomic_with_io(
     board: *OrionTelemetryBoard,

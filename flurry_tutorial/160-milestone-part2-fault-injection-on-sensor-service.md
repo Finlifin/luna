@@ -33,7 +33,7 @@
 |  │   │ 3. 容错等待：`fut1.await! { .Disconnected(_) => 0 }`       │   │ |
 |  │   │ 4. STM 事务：`atomic(sum, peak, cnt) { ... }`              │   │ |
 |  │   │              (调用 pure fn + atomic fn，返回 ?u32 告警载荷)│   │ |
-|  │   │ 5. 提交后动作：若返回 Some(peak)，触发 `emit_alarm(peak)#` │   │ |
+|  │   │ 5. 提交后动作：若匹配 peak?，触发 `emit_alarm(peak)#`      │   │ |
 |  │   └────────────────────────────────────────────────────────────┘   │ |
 |  └────────────────────────────────────────────────────────────────────┘ |
 +-------------------------------------------------------------------------+
@@ -58,7 +58,7 @@ effect emit_alarm(new_peak: u32);
 
 -- 协作式配额调度效应组
 effect enum CoopSched {
-    yield_tick(cost: u32, catch continuation: builtin.Continuation)
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
 }
 
 -- 满足 P4/P5 的值纯清洗函数：
@@ -79,10 +79,29 @@ pure fn sanitize_reading(raw: u32, max_valid: u32) -> u32 {
 接下来，我们编写共享统计面板的 STM 事务更新函数 `update_panel_tx`，以及聚合业务主函数 `aggregate_sensor_round`。
 
 请特别注意我们在 `aggregate_sensor_round` 中是如何结合：
-1. **双通道异步扇出与局部错误恢复**：用 `fut1.await! { .Disconnected(_) => 0u32, }` 将单通道故障優雅降级为 `0u32`；
+1. **双通道异步扇出与局部错误恢复**：用 `fut1.await! { .Disconnected(_) => 0u32, }` 将单通道故障优雅降级为 `0u32`；
 2. **STM 原子提交与外部效应隔离**：在 `atomic(sum, peak, count) { ... }` 中完成三个共享变量的原子更新，计算出是否突破了历史峰值 `?u32`；等事务块提交后，再在事务外调用 `emit_alarm(confirmed_peak)#`。
 
 ```flurry
+enum ProbeErr {
+    Disconnected(u32),
+}
+
+async effect probe_channel(ch: u32) -> !ProbeErr u32;
+effect emit_alarm(new_peak: u32);
+
+effect enum CoopSched {
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
+}
+
+pure fn sanitize_reading(raw: u32, max_valid: u32) -> u32 {
+    var cleaned = raw;
+    if cleaned > max_valid {
+        cleaned = max_valid;
+    }
+    cleaned
+}
+
 -- STM 原子事务辅助函数：同时更新总和、样本计数与历史峰值水位线。
 -- 若本次样本突破了历史峰值，返回 cleaned，否则返回 null
 atomic fn update_panel_tx(
@@ -153,7 +172,78 @@ fn aggregate_sensor_round(
 - **验证恢复与告警**：主通道断连降级为 `0u32`，备通道返回 `180u32`，合并值 `180u32` 突破初始峰值 `100u32`，触发唯一一次 `emit_alarm(180u32)`。
 
 ```flurry
+use std.prelude.*;
+
+enum ProbeErr {
+    Disconnected(u32),
+}
+
+async effect probe_channel(ch: u32) -> !ProbeErr u32;
+effect emit_alarm(new_peak: u32);
+
+effect enum CoopSched {
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
+}
+
+struct StackPool {}
+struct Runtime {}
+
+pure fn sanitize_reading(raw: u32, max_valid: u32) -> u32 {
+    var cleaned = raw;
+    if cleaned > max_valid {
+        cleaned = max_valid;
+    }
+    cleaned
+}
+
+atomic fn update_panel_tx(
+    sum: *u32,
+    peak: *u32,
+    count: *u32,
+    raw_sample: u32,
+) -> ?u32 {
+    let cleaned = sanitize_reading(raw_sample, 500u32);
+    sum.* += cleaned;
+    count.* += 1u32;
+
+    if cleaned > peak.* {
+        peak.* = cleaned;
+        cleaned
+    } else {
+        null
+    }
+}
+
+fn aggregate_sensor_round(
+    primary_ch: u32,
+    backup_ch: u32,
+    sum: *u32,
+    peak: *u32,
+    count: *u32,
+) -> #[probe_channel, emit_alarm, CoopSched] u32 {
+    let primary_fut = probe_channel(primary_ch)#;
+    let backup_fut = probe_channel(backup_ch)#;
+    CoopSched.yield_tick(10u32)#;
+    let val1 = (primary_fut.await)! {
+        .Disconnected(_) => 0u32,
+    }
+    let val2 = (backup_fut.await)! {
+        .Disconnected(_) => 0u32,
+    }
+    let merged = val1 + val2;
+    let maybe_new_peak: ?u32 = atomic(sum, peak, count) {
+        update_panel_tx(sum, peak, count, merged)
+    }
+    if maybe_new_peak is confirmed_peak? do {
+        emit_alarm(confirmed_peak)#;
+    }
+    merged
+}
+
 test {
+    let pool = StackPool {}
+    let runtime = Runtime {}
+
     -- 共享统计面板状态
     var total_sum: u32 = 0u32;
     var peak_watermark: u32 = 100u32;
@@ -220,16 +310,48 @@ test {
 
 让我们最后用两个负例，检验编译器是如何守护这套高并发架构的边界的：
 
+第一道防线是 STM 事务纯度边界：
+
 ```flurry
+effect emit_alarm(new_peak: u32);
+
 -- ❌ 防线 1：企图把 `emit_alarm` 或 `CoopSched.yield_tick` 塞进 STM `atomic` 块内部。
 fn bad_effect_inside_stm(peak: *u32) -> #[emit_alarm] void {
-    atomic(peak) {
+    let _ = atomic(peak) {
         peak.* += 10u32;
         -- 编译期直接报错。
         -- `emit_alarm` 是未封闭的外部效应（P0），且 `yield_tick` 涉及切栈挂起，
         -- 均严禁出现在可投机回滚重试的 `atomic` 事务块内。
         emit_alarm(peak.*)#;
     }
+}
+```
+
+第二道防线是 C ABI 外部边界：
+
+```flurry
+effect emit_alarm(new_peak: u32);
+
+effect enum CoopSched {
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
+}
+
+fn aggregate_sensor_round(
+    primary_ch: u32,
+    backup_ch: u32,
+    sum: *u32,
+    peak: *u32,
+    count: *u32,
+) -> #[emit_alarm, CoopSched] u32 {
+    let merged = primary_ch + backup_ch;
+    CoopSched.yield_tick(10u32)#;
+    sum.* += merged;
+    count.* += 1u32;
+    if merged > peak.* {
+        peak.* = merged;
+        emit_alarm(merged)#;
+    }
+    merged
 }
 
 -- ❌ 防线 2：企图将仍带有未处理效应行的函数直接作为 `^attrs.abi(.c)` 导出给 C 固件。
@@ -238,10 +360,10 @@ pub fn bad_c_firmware_entry(
     sum: *u32,
     peak: *u32,
     count: *u32,
-) -> #[probe_channel, emit_alarm, CoopSched] u32 {
+) -> #[emit_alarm, CoopSched] u32 {
     -- 编译期直接报错。
     -- C ABI 入口函数的效应行必须为空。必须在 Flurry 包装函数内消去全部效应后才能交付给 C。
-    aggregate_sensor_round(1u32, 2u32, sum, peak, count)#
+    aggregate_sensor_round(1u32, 2u32, sum, peak, count)
 }
 ```
 
@@ -254,7 +376,7 @@ pub fn bad_c_firmware_entry(
 | **代数效应与错误正交** | `effect op(...) -> Y;`、`#[Eff] !Err T`、`expr#`、`expr!` | 错误走值判别返回通道（唯一标签去重）；效应走 Handler 证据路由（保留同名嵌套层次） |
 | **多提示符限定 Continuation** | `catch continuation: builtin.Continuation`、`resume`、`.use(pool)` | 仅切片到选定 Handler 边界；Deep 恢复自动重装内层边界；单次消费（`!Copy`），放弃时沿隐藏中止通道执行 `Drop` |
 | **无染色异步与结构化并发** | `async effect`、`async pat => ...`、`.await`、`.use(runtime)` | 请求时立即登记子工作并交付 `Future`；安装范围正常退出等待全部子工作，提前退出先取消并等待全部 `Drop` 完成 |
-| **五级 ABI 与 C 边界屏障** | 直接处理 / `direct_passing` / 捕获 / `async`、`^attrs.abi(.c)` | 未捕获时免于分配协程栈；C ABI 入口效应行必须为空，挂起栈含 C 帧时可恢复但严禁跨 C 帧静默放弃 |
+| **五级 ABI 与 C 边界屏障** | 直接处理 / `direct_passing` / 捕获 / `async`、`^attrs.abi(.c)` | 未捕获时无需分配协程栈；C ABI 入口效应行必须为空，挂起栈含 C 帧时可恢复但严禁跨 C 帧静默放弃 |
 | **STM 软件事务内存** | `atomic(id*) { ... }`、`atomic fn`、纯度金字塔 P0–P5 | 乐观读写日志消除死锁并支持组合；事务内仅允许受管读写与 `pure fn`（含私有局部 `var`），外部 I/O 遵循 Commit-Then-Act |
 
 ---
@@ -270,6 +392,6 @@ pub fn bad_c_firmware_entry(
 - 在面对高度的硬件寄存器操作、SIMD 内联指令（`'intrinsic`）、位向量（`BitVec`）精确位段读写以及零开销形式化验证时：
   - Flurry 是如何区分 **PTC（编译期类型命题检查）** 与 **程序验证层（OSL 分离逻辑、状态精化与前后置契约证明）** 的？
   - 怎么用 **`refines { expr } Type` 精化类型** 和 **`BitVec`** 写出连一个比特位都不会算错的硬件驱动？
-  - 当我们严禁未进入 `unsafe` 边界时，编译器又是如何核验它的安全封装契约的？
+  - 当我们不得不进入 `unsafe` 边界时，编译器又是如何核验它的安全封装契约的？
 
 准备好踏入《Flurry 演进手记》的最终高地——**《第八卷：程序验证、精化类型与系统级底层编程》**吧。我们下一卷见。

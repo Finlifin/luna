@@ -5,7 +5,7 @@
 今天，在为我们的 `RingBuffer` 编写槽位注册与回调导出接口时，我们将直面 C 和 C++ 历史上造成最多高危安全漏洞（CVE）的头号杀手：**栈上局部地址逃逸（Stack Address Escape / Dangling Pointer Return）**。
 
 每个写过 C 语言的程序员都知道禁写 `int x = 23; return &x;`。
-但在真实的、上万行的大型系统工程里，悬垂指针素来免于这么赤裸裸地写在脸上。它们往往披着三件隐蔽的伪装外衣：
+但在真实的、上万行的大型系统工程里，悬垂指针从来不会这么赤裸裸地写在脸上。它们往往披着三件隐蔽的伪装外衣：
 1. **伪装一（通过堆容器逃逸）**：把局部变量的地址 `local.ref` 压进一个堆分配的动态数组 `Vec<*i32>` 里，然后把 `Vec` 返回出去；
 2. **伪装二（写进外部输出参数或被返回闭包捕获）**：通过一个外部传进来的容器指针 `out_list: *Vec<*i32>` 把 `local.ref` 存进去，或者返回一个捕获了 `local.ref` 的闭包；
 3. **伪装三（分支里的半吊子覆盖）**：指针变量 `saved` 一开始指向局部变量 `local.ref`，只在 `if` 分支里改指向了合法的外部参数 `outer`，而 `else` 分支里忘了改，最后把 `saved` 返回出去。
@@ -27,6 +27,15 @@ fn make_number() -> i32 {
     local
 }
 
+test {
+    let n = make_number();
+    assumes n == 23i32;
+}
+```
+
+而一旦试图直接把局部地址 `local.ref` 返回出去，编译器当场拦截：
+
+```flurry
 -- ❌ 编译期直接报错。
 fn escape_address() -> *i32 {
     let local = 23i32;
@@ -66,20 +75,36 @@ fn escape_address() -> *i32 {
 
 ```flurry
 -- ✅ 完全合法。
-fn make_values() -> Vec<i32> {
-    let values = Vec.new();
+use std.prelude.*;
+
+fn make_values() -> !std.mem.AllocErr Vec<i32> {
+    let values = Vec<i32>.new();
     let local = 23i32;
     -- 把 local 的数值 23 复制进 Vec 的堆缓冲区，与 local 的栈槽位脱钩。
-    values.push(local);
+    values.push(local)!;
     values
 }
 
--- ❌ 编译期直接报错。
-fn make_addresses() -> Vec<*i32> {
-    let values = Vec.new();
+test {
+    let v = make_values()! {
+        _ => return,
+    }
+    let len = v.len();
+    assumes len == 1usize;
+}
+```
+
+相反，如果把指向局部变量的指针塞进 `Vec<*i32>` 返回，在完整的容器元素可达性检查下必须被拒绝：
+
+```flurry
+-- ❌ 编译期直接报错（设计契约：堆中元素仍携带对即将终结的 local 的外部依赖）。
+use std.prelude.*;
+
+fn make_addresses() -> !std.mem.AllocErr Vec<*i32> {
+    let values = Vec<*i32>.new();
     let local = 23i32;
     -- 试图把指向局部栈槽的指针 `local.ref` 塞进堆上的 Vec 里泄漏出去。
-    values.push(local.ref);
+    values.push(local.ref)!;
     -- 错误：虽然 `values` 自己的堆缓冲区可以转交，但元素仍携带对即将终结的 `local` 的依赖。
     values
 }
@@ -105,7 +130,7 @@ fn make_addresses() -> Vec<*i32> {
 非但如此，根据 `docs/resource-management/reachability.md` 的规定，编译器在出口处核验的**非止是函数的返回值**，而是全面覆盖以下三个出口通道：
 1. **函数的返回值**（如上面的 `return values;`）；
 2. **写入外部对象的保留值**（比如函数参数传入了一个外部容器指针 `out_vec: *Vec<*i32>`，你在函数里写 `out_vec.push(local.ref);`——哪怕函数返回类型是 `void`，因为外部对象 `out_vec` 在函数退出后依然存活，把局部地址写进外部对象的行为同样会在出口验尸时被当场抓获。）；
-3. **返回或逃逸闭包的捕获环境**（哪怕把闭包或对象用 `dyn Trait` 擦除了具体类型，类型擦除亦免于抹去它底层背负的可达性依赖要求。）。
+3. **返回或逃逸闭包的捕获环境**（哪怕把闭包或对象用 `dyn Trait` 擦除了具体类型，类型擦除也不会抹去它底层背负的可达性依赖要求）。
 
 ---
 
@@ -142,6 +167,16 @@ fn choose_outer_safely(outer: *i32) -> *i32 {
     cursor
 }
 
+test {
+    let external = 99i32;
+    let res = choose_outer_safely(external.ref);
+    assumes res.* == 99i32;
+}
+```
+
+但如果只在某个分支里覆盖，另一条路径上仍残留局部地址，编译器会立即拦截：
+
+```flurry
 -- ❌ 编译期直接报错。
 -- 版本 B：只在条件分支中部分覆盖，另一条路径仍残留对 scratch 的依赖。
 fn uncertain_overwrite_bug(outer: *i32, use_outer: bool) -> *i32 {
@@ -178,7 +213,7 @@ fn uncertain_overwrite_bug(outer: *i32, use_outer: bool) -> *i32 {
 
 总结强更新（洗白旧依赖）的三个严格前提：
 1. 被赋值的目标必须是**单个精确的具体实例位置**（如局部变量 `cursor`）；如果是通过一个可能指向多个对象的未知别名指针去写，或者往一个汇总了多个元素的数组槽位里写，编译器无法借一次写入就盲目清空全部旧依赖。
-2. 必须是**完整覆盖（Full Overwrite）**，而无法只是修改了结构体里的某一半字段，另一半字段里还留着旧指针。
+2. 必须是**完整覆盖（Full Overwrite）**，而不能只是修改了结构体里的某一半字段，另一半字段里还留着旧指针。
 3. 在到达函数出口的所有**可达路径**上，旧的局部依赖都必须已经被替换或消费完毕。
 
 ---

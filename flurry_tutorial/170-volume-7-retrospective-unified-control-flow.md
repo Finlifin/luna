@@ -67,7 +67,7 @@ fn bad_settle_one(
     primary: *u64,
     backup: *u64,
     amount: u64
-) -> !SettleErr #[emit_settled] void {
+) -> #[emit_settled] !SettleErr void {
     return error SettleErr.ZeroAmount while amount == 0u64;
 
     atomic(primary, backup) {
@@ -137,7 +137,7 @@ fn settle_item(
 
     -- 向外层处理器汇报进度，并根据返回值决定是否中止
     let should_continue = on_settled(tid, amount)#;
-    error SettleErr.QuotaExhausted while not should_continue
+    return error SettleErr.QuotaExhausted while not should_continue;
 }
 
 -- 4. 批量编排：局部过滤 ZeroAmount 错误，保留其余错误向上传播
@@ -209,7 +209,7 @@ test {
 | 控制流类别 | 核心语法 | 类型与语义特征 | 执行模型特征 |
 | :--- | :--- | :--- | :--- |
 | **结构化分支与守卫** | `if`、`expr match`、`let ... else`、`return/break/continue/resume ... while` | 穷尽性检查、模式绑定、扁平化提前退出或恢复 | 局部基本块跳转 |
-| **恢复性错误 (`!Err`)** | `error e`、`expr!`、`expr! { ... }`、`.use(handler)` | **唯一标签行（Unique-Label Row）**，自动合并去重 | 独立值返回 ABI，函数签名省略 `handles` |
+| **恢复性错误 (`!Err`)** | `error e`、`expr!`、`expr! { ... }`、`.use(handler)` | **唯一标签行（Unique-Label Row）**，自动合并去重 | 独立值返回 ABI，函数签名不添加 `handles` |
 | **只读上下文效应** | `^attrs.effects.direct_passing effect` | 无参数、未捕获延续，安装时求值一次 | 隐式参数直传，请求点直接读取 |
 | **直接/内联处理器** | `expr# { op() => { ... resume v; } }`、`inline effect` | **保留同名层次行（Layered-Occurrence Row）**，尾部就地恢复 | 普通函数调用或协同内联，无栈切换 |
 | **定界延续** | `catch continuation: builtin.Continuation` | 一次性仿射资源（One-Shot Affine），支持放弃时自动逆序 `Drop` | 定界切片保持局部变量 `.ref` 地址稳定 |
@@ -222,7 +222,7 @@ test {
 
 到这里，我们已经掌握了 Flurry 在通用 CPU 上的核心语言机制：从资源绑定、所有权与内存视图、编译期元编程与依赖类型（PTC），一直到本卷的统一控制流。
 
-在最终卷 **第八卷（第 171 篇至第 200 篇）** 中，我们将把视野扩展到异构硬件与完整工程架构：
-1. 探索如何通过**流水线投影操作符（Pipeline Projection `~>`）**、硬件内建指令（`builtin.intrinsics`）与 GPU Kernel 映射，将计算安全地投射到 SIMD 与加速器硬件上；
-2. 掌握多包工作区（`anar.toml` / `package.fl`）、构建脚本与可见性封装；
-3. 最后通过一个跨 10 篇的 **Orion 异构实时流式信号处理引擎** 综合实战，将全书八卷的知识融会贯通。
+在最终卷 **第八卷（第 171 篇至第 200 篇）** 中，我们将把视野扩展到异构硬件、工程构建与编译器内部架构：
+1. 探索如何通过**流水线投影属性（Pipeline Projection，如 `^attrs.compilation.pipeline` 与目标投影属性）**、硬件内建指令接口（`^attrs.compilation.intrinsic_enum` 与 `expr'intrinsic(...).as(T)`）与 IIR 后端桥接，将计算安全地投射到 SIMD 与加速器硬件上；
+2. 掌握多包工作区（Umbrella、`package.fl`）、统一的 **`luna` 单二进制 CLI 构建调度** 与可见性封装；
+3. 深入 `luna` 编译器核心流水线（AST/HIR、Lisp S-expression Dump、Elaboration、Comptime 冻结、运行时依赖类型、增量查询、IIR 与 BitVec 程序合成），并通过跨 10 篇的 **Orion 异构实时流式信号处理引擎** 综合实战将全书八卷知识融会贯通。

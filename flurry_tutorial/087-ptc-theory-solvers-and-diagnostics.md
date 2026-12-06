@@ -71,10 +71,10 @@ where
 }
 
 -- 泛型运行时函数（采用 ordinary 检查）：
--- 要求 T 是 u32 或 f32，且具备固定大小表示
+-- 要求 T 满足 Copy、是 u32 或 f32，且具备固定大小表示
 fn duplicate_scalar_storage(value: T) -> Tuple<T, usize>
 where
-    T: Copy,
+    T :- Copy,
     requires T == u32 or T == f32,
     requires not Type.predicates.is_not_sized(T),
 {
@@ -84,12 +84,12 @@ where
     (cloned, Type.size_of(T))
 }
 
-test valid_scalar_storage_constraints {
+test {
     let (v1, sz1) = duplicate_scalar_storage(42u32);
     let (v2, sz2) = duplicate_scalar_storage(3.5f32);
 
-    assumes v1 == 42u32 and sz1 == 4usize;
-    assumes sz2 == 4usize;
+    if v1 != 42u32 or sz1 != 4usize { std.process.panic("unexpected u32 result"); }
+    if sz2 != 4usize { std.process.panic("unexpected f32 size"); }
 }
 ```
 
@@ -109,26 +109,33 @@ test valid_scalar_storage_constraints {
 如果在编写 `ordinary` 泛型函数体时，调用了要求 `T == u32 or T == f32` 的函数，却忘了在当前函数的 `where` 子句中声明相应前提，编译器会在**函数定义处**指出缺失的类型条件及合法反例（如 `T = bool`）：
 
 ```flurry
-pure comptime fn supported_size(T: Type) -> usize
+pure comptime fn supported_size() -> usize
 where
+    T,
     requires T == u32 or T == f32
 {
     Type.size_of(T)
 }
 
 -- ❌ 编译期（定义端 ordinary 检查）直接报错：
--- 函数体调用 supported_size(T) 要求 `T == u32 or T == f32`，
+-- 函数体调用 supported_size<T>() 要求 `T == u32 or T == f32`，
 -- 但当前签名仅声明了 `where T`，存在有效反例 `T = bool`
 fn missing_type_constraint(value: T) -> usize where T {
-    supported_size(T)
+    const SIZE: usize = supported_size<T>();
+    SIZE
 }
 ```
 
 ### 4.2 类型工厂的 `ensures` 结果保证未能成立
 
-如果类型工厂声明了 `ensures result == u32 or result == f32`，但某个分支实际返回了 `bool`，编译器免将作者写的 `ensures` 当作免检公理，而会报错该违约分支（禁止任何依赖该未兑现保证的实例交付）：
+如果类型工厂声明了 `ensures result == u32 or result == f32`，但某个分支实际返回了 `bool`，编译器不会将作者写的 `ensures` 当作免检公理，而会拒绝该违约分支（禁止任何依赖该未兑现保证的实例交付）：
 
 ```flurry
+enum StorageKind {
+    integer,
+    real,
+}
+
 -- ❌ 编译期报错：.real 分支返回了 bool，违反了 ensures result == u32 or result == f32
 pure comptime fn BrokenStorageType(kind: StorageKind) -> result: Type
 where
@@ -143,23 +150,32 @@ where
 
 ### 4.3 在运行时泛型函数中用 `inline if` 就地补充类型前提
 
-如果某个运行时泛型函数希望接收任意类型 `T`，仅当 `T` 满足 `T == u32 or T == f32` 时才调用 `supported_size(T)`，其余类型一律返回 `0usize`，则无需把 `requires` 推给调用方，只需在函数体内使用 `inline if` 进行分支类型窄化：
+如果某个运行时泛型函数希望接收任意类型 `T`，仅当 `T` 满足 `T == u32 or T == f32` 时才调用 `supported_size<T>()`，其余类型一律返回 `0usize`，则无需把 `requires` 推给调用方，只需在函数体内使用 `inline if` 进行分支类型窄化：
 
 ```flurry
+pure comptime fn supported_size() -> usize
+where
+    T,
+    requires T == u32 or T == f32
+{
+    Type.size_of(T)
+}
+
 fn size_if_supported(value: T) -> usize where T {
     inline if T == u32 or T == f32 {
         -- 在此分支内，`T == u32 or T == f32` 自动作为局部类型命题生效，
-        -- 因此 supported_size(T) 在定义期 ordinary 检查中直接通过
-        supported_size(T)
+        -- 因此 supported_size<T>() 在定义期 ordinary 检查中直接通过
+        const SIZE: usize = supported_size<T>();
+        SIZE
     } else {
         0usize
     }
 }
 
-test branch_narrowed_type_constraint {
-    assumes size_if_supported(10u32) == 4usize;
-    assumes size_if_supported(1.0f32) == 4usize;
-    assumes size_if_supported(true) == 0usize;
+test {
+    if size_if_supported(10u32) != 4usize { std.process.panic("unexpected u32 size"); }
+    if size_if_supported(1.0f32) != 4usize { std.process.panic("unexpected f32 size"); }
+    if size_if_supported(true) != 0usize { std.process.panic("unexpected bool size"); }
 }
 ```
 

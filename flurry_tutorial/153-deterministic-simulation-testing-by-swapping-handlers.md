@@ -8,7 +8,7 @@
 - 第 2 次发送失败后，调用 `sleep_ms(2000)#` 等待 2 秒；
 - 第 3 次发送失败后，调用 `sleep_ms(4000)#` 等待 4 秒，如果还失败就触发限流降级。
 
-如果在传统语言里，你在业务代码里直接调了操作系统定时器或绑定了重型异步运行时的 `sleep`，每次跑这一个单测就要真刀真枪地干等 **7 秒钟**。要是想为了 make sure 稳定性跑 10,000 次随机丢包仿真，就得等上整整两天。
+如果在传统语言里，你在业务代码里直接调了操作系统定时器或绑定了重型异步运行时的 `sleep`，每次跑这一个单测就要真刀真枪地干等 **7 秒钟**。要是想为了确保稳定性跑 10,000 次随机丢包仿真，就得等上整整两天。
 更头疼的是，在传统语言里想把时间、网络和错误处理抽成可替换的 Mock 接口，你得在每个函数的参数列表里层层传递 `clock: &mut dyn Clock, net: &mut dyn Network, err_policy: &dyn ErrorPolicy`——业务代码还没写两行，函数签名已经被依赖注入（Dependency Injection）的脚手架撑爆了。
 
 而在 Flurry 中，**代数效应（Algebraic Effects）天生就是类型安全、零样板代码的最终依赖注入与仿真引擎。**
@@ -21,9 +21,13 @@
 在没有代数效应之前，我们通常陷入两难：
 
 ```flurry
+struct SimClock {}
+struct SimNet {}
+
 -- 💭 问题 A：直接调系统真实睡眠，单测慢如蜗牛且不可复现。
 -- 💭 问题 B：把 Clock 和 Net 塞进每一层函数的普通参数里，造成严重的“参数钻孔（Prop Drilling）”。
 fn poll_with_backoff(clock: *SimClock, net: *SimNet, max_retries: u32) -> u32 {
+    let _ = (clock, net, max_retries);
     0u32
 }
 ```
@@ -95,6 +99,8 @@ fn fetch_with_backoff() -> #[sleep_ms, request_reading] u32 {
 ```
 
 ```flurry
+use std.prelude.*;
+
 trait VirtualClock {
     fn advance(*self, delta_ms: u32);
 }
@@ -110,6 +116,8 @@ impl VirtualClock for SimClock {
 }
 
 test {
+    struct Runtime {}
+    let runtime = Runtime {}
     var clock = SimClock { elapsed_ms: 0u32 }
 
     let reading = (fetch_with_backoff()# {
@@ -145,6 +153,8 @@ test {
 让我们看看它的标准写法：
 
 ```flurry
+use std.prelude.*;
+
 trait HandleError
 where E, R
 {
@@ -186,9 +196,9 @@ test {
 }
 ```
 
-> **💡 核心心智模型（来自 `handling-capability.md`）：`handles` 只出现在局部绑定模式，省略进函数签名。**
+> **💡 核心心智模型（来自 `handling-capability.md`）：`handles` 只出现在局部绑定模式，不进入函数签名。**
 > 请特别注意两条语义规则：
-> 1. **函数签名省略添加 `handles`**：函数的错误与效应需求始终写在返回类型的限定前缀上（如 `-> !LimitErr u32` 或 `-> #[next_number] u32`）。`handles` 只是局部绑定模式（`let handler handles LimitErr = ...`）中的能力注解，用来告诉 elaboration 该对象提供哪些处理入口。
+> 1. **函数签名不添加 `handles`**：函数的错误与效应需求始终写在返回类型的限定前缀上（如 `-> !LimitErr u32` 或 `-> #[next_number] u32`）。`handles` 只是局部绑定模式（`let handler handles LimitErr = ...`）中的能力注解，用来告诉 elaboration 该对象提供哪些处理入口。
 > 2. **绑定 `handles` 有别于隐式全局生效**：写下 `let handler handles LimitErr = ...` 并未像动态作用域全局变量那样自动吞掉整个函数里所有的 `LimitErr`；你仍然必须在需要处理的位置显式写 `.use(handler)` 来安装它。
 
 ---
@@ -199,6 +209,8 @@ test {
 比如内层 Handler 拦截 `next_number()` 请求，但它自己并未凭空造数，而是**向外层再发起一次 `next_number()#` 请求**，拿到外层给的基准值后加 `1` 返回。
 
 ```flurry
+use std.prelude.*;
+
 effect next_number() -> u32;
 
 fn total() -> #[next_number] u32 {
@@ -222,6 +234,7 @@ fn total_with_offset() -> #[next_number] u32 {
 test {
     -- 外层提供基准值 5u32 ──► 内层每次加 1 变成 6u32 ──► 6 + 6 = 12。
     let result = total_with_offset()# { next_number() => 5u32, }
+    assumes result == 12u32;
     println("{}", result);
 }
 ```
@@ -231,6 +244,14 @@ test {
 如果你试图在 `total_with_offset` 的函数签名上把 `#[next_number]` 删掉，谎称自己已经无需外层供应了，编译器会直接报错拦截：
 
 ```flurry
+effect next_number() -> u32;
+
+fn total() -> #[next_number] u32 {
+    let first = next_number()#;
+    let second = next_number()#;
+    first + second
+}
+
 -- ❌ 编译期直接报错。
 -- 内层处理分支自身发起了对外层 `next_number()#` 的请求，
 -- 该外层效应需求尚未被消去，函数返回类型必须保留 `#[next_number] u32`。
@@ -252,7 +273,7 @@ fn bad_swallow_outer_requirement() -> u32 {
 | :--- | :--- | :--- |
 | **有状态对象接入 Handler** | `expr# { op(x) => sim.method(x), }` | 将真实睡眠、网络 I/O 替换为内存状态机，实现纳秒级确定性仿真测试（DST） |
 | **异步效应同步仿真分支** | `async op(x) => mock_calc(x),` | 测试中可直接计算模拟值，保留 `async` 关键字以维持 `Future` 与结构化范围契约 |
-| **能力绑定与 `.use` 接入** | `let h handles Cap1 and Cap2 = ...;`<br>`comp.use(h)` | 封装可复用的错误/效应处理策略；通过 `.use(h)` 显式安装，函数签名省略添加 `handles` |
+| **能力绑定与 `.use` 接入** | `let h handles Cap1 and Cap2 = ...;`<br>`comp.use(h)` | 封装可复用的错误/效应处理策略；通过 `.use(h)` 显式安装，函数签名不添加 `handles` |
 | **内层转发与外层供应** | 分支内调用同名 `op()#` 路由至外层 Handler | 支持中间件式的偏移/日志装饰器，且编译器严格检查未消去的外层效应行 |
 
 ---

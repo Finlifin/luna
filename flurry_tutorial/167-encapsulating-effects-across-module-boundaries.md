@@ -28,7 +28,7 @@ mod engine {
 ```
 
 **核心问题**：
-并并非所有的效应都应该透传给最终用户。在良好的系统架构中，效应分为两类：
+并非所有的效应都应该透传给最终用户。在良好的系统架构中，效应分为两类：
 1. **契约级公开效应（Public Contract Effects）**：本就要求调用者提供环境或策略的效应（例如标准 I/O、用户自定义的日志接收器或异步 Runtime）；
 2. **实现级内部效应（Internal Implementation Effects）**：仅用于在模块或包内部解耦复杂算法的局部控制流（如第 161 回的回溯游标 `#Stream`、局部缓存 `#ScratchCache`）。**这类效应必须在模块公开边界内部被 100% 拦截消去（Handled Internally）。**
 
@@ -146,17 +146,24 @@ mod storage_pkg {
     -- ✅ 合法再导出：原始声明 audit_log 是 pub，可通过 pub use 绕开 private mod 暴露给包外。
     pub use defs.audit_log;
 
-    -- 负例 1：企图通过别名 + pub use 扩大并非 pub 原始声明的可见性上限
+    -- 负例 1：企图通过别名 + pub use 扩大非 pub 原始声明的可见性上限
     use defs.raw_disk_seek as internal_seek;
-    -- ❌ 编译期直接报错：(Visibility Escalation Error)
+    -- ❌ 编译期直接报错：[E4012] `pub use` cannot re-export non-public item `internal_seek`
     -- raw_disk_seek 的原始声明只有包内可见许可，增加别名层数禁止将其升级为 pub。
     pub use internal_seek as public_disk_seek;
+}
+```
+
+同样地，兄弟模块也无法跨模块访问另一个模块内的 `private effect`：
+
+```flurry
+mod protocol_codec {
+    private effect pull_byte() -> u32;
 }
 
 mod external_client {
     -- 负例 2：兄弟模块企图直接偷用 protocol_codec 内部的 private 效应
-    -- ❌ 编译期直接报错。
-    -- pull_byte 在 protocol_codec 中声明为 private，仅对其自身及子模块可见。
+    -- ❌ 编译期直接报错：pull_byte 在 protocol_codec 中声明为 private，仅对其自身及子模块可见。
     use .protocol_codec.pull_byte;
 }
 ```
@@ -178,7 +185,7 @@ mod external_client {
 
 ### 下一篇预告
 
-到现在为止，我们的效应 Handler 并非但功能强大，而且模块边界清晰。
+到现在为止，我们的效应 Handler 不仅功能强大，而且模块边界清晰。
 
 但是在高可靠系统（如金融账本、航空飞控或内核调度器）中，我们还有一个更高的追求：
 当一个效应函数（如 `fn keep(flag: bool) -> result: #poll bool`）或一个有状态的 Handler 在运行期不断拦截请求、修改状态并恢复计算时，**我们怎么用数学级别的程序契约（`requires`、`ensures`、`outcomes`）和 `verified fn` 形式化验证，去证明效应完成后的结果一定满足后置条件？**

@@ -1,6 +1,6 @@
 # Flurry 演进手记 (150)：当 #Effects !Errors T 组合在一起——限定前缀的嵌套顺序与交互法则
 
-> **系列导读**：在上一期（149）中，我们厘清了错误限定 `!Err T` 与效应限定 `#Eff T` 在底层 ABI、行去重代数以及消去控制流上的楚河汉界。但在真实的系统工程中，这两者不是老死不相往来的孤岛——恰恰相反，在我们的微型运行时中，几乎每一个网络或传感器采集函数都**既需要发出 `#Io` / `#Clock` 效应请求，又可能在校验报文时返回 `!ParseErr` 错误**。当函数的返回类型写成 `#Effects !Errors T` 时，这两层限定前缀是如何像洋葱一样层层嵌套的？为什么中间的 `!` 免遭误解析为后缀操作符？在调用端我们又该如何一层一层把它们优雅地剥开？今天，我们将打通多层限定类型的组合与消去法则。
+> **系列导读**：在上一期（149）中，我们厘清了错误限定 `!Err T` 与效应限定 `#Eff T` 在底层 ABI、行去重代数以及消去控制流上的楚河汉界。但在真实的系统工程中，这两者不是老死不相往来的孤岛——恰恰相反，在我们的微型运行时中，几乎每一个网络或传感器采集函数都**既需要发出 `#Io` / `#Clock` 效应请求，又可能在校验报文时返回 `!ParseErr` 错误**。当函数的返回类型写成 `#Effects !Errors T` 时，这两层限定前缀是如何像洋葱一样层层嵌套的？为什么中间的 `!` 不会被误解析为后缀操作符？在调用端我们又该如何一层一层把它们优雅地剥开？今天，我们将打通多层限定类型的组合与消去法则。
 
 ---
 
@@ -14,7 +14,7 @@
 | 语义维度 | 类型一侧（前缀嵌套：由外向内包裹） | 表达式一侧（后缀链式：由外向内剥壳。） |
 | :--- | :--- | :--- |
 | **指针 / 引用** | `*T` | `ptr.*` / `val.ref` |
-| **可选值（Option）** | `?T` | `opt?` |
+| **可选值（Optional）** | `?T` | `opt?` |
 | **错误结果（Error）** | `!Errors T` | `res!` / `res! { ... }` |
 | **代数效应（Effect）** | `#Effects T` | `comp#` / `comp# { ... }` |
 | **动态接口（Trait Object）** | `dyn TraitExpr` | `val.dyn(TraitExpr)` |
@@ -31,9 +31,9 @@
     │                    │                  │  u32    │   │    │
     └────────────────────┴──────────────────┴─────────┴───┴────┘
           │                      ▲                ▲
-          ▼ (第 1 步：后缀 #)     │ (第 2 步：后缀 !)│
-     comp# 剥开外层效应壳 ────────┘                │
-     comp#! 再剥开内层错误壳 ──────────────────────┘
+          ▼ (第 1 步：处理或汇入 #) │ (第 2 步：后缀 !)│
+     外层效应汇入/消去 ────────────┘                │
+     再由 `!` 或 `! { ... }` 剥开内层错误壳 ─────────┘
 ```
 
 1. **最外层是效应壳 `#read_raw`**：表示要运行这段计算，首先需要在执行过程中回答它提出的 `read_raw` 效应请求；
@@ -42,7 +42,7 @@
 
 ---
 
-## 二、语法解析揭秘：为什么 `#Effects !Errors T` 里的 `!` 免生歧义？
+## 二、语法解析揭秘：为什么 `#Effects !Errors T` 里的 `!` 不会产生歧义？
 
 很多对编译器语法分析器（Parser）感兴趣的朋友看到 `#Effects !Errors T` 时，第一反应往往是：
 “等等。既然在 Flurry 中类型本身也是编译期表达式，而 `!` 又是表达式的后缀错误传播运算符（如 `foo()!`），那编译器在解析 `#Effects !Errors T` 时，为什么免将中间的 `!` 误解析成作用在 `Effects` 身上的后缀操作符 `(#[Effects!]) Errors T` 呢？”
@@ -72,7 +72,7 @@
 - **同类错误前缀叠加**：自动合并唯一标签，即 `!ErrA !ErrB T` 等价于 `![ErrA, ErrB] T`，且 `!ErrA !ErrA T == !ErrA T`；
 - **同类效应前缀叠加**：按行连接并保留同名层级，即 `#eff_a #eff_b T` 等价于 `#[eff_a, eff_b] T`（而空限定 `#[ ] T` 或 `![ ] T` 自动消去还原为 `T`）。
 
-但是，**不同类别的限定前缀（比如 `#Eff` 与 `!Err`）之间，免于自动交换顺序。**
+但是，**不同类别的限定前缀（比如 `#Eff` 与 `!Err`）之间，不会自动交换顺序。**
 为什么 **`#Eff !Err T` 有别于 `!Err #Eff T`**？
 
 ```text
@@ -121,18 +121,35 @@ fn fetch_valid_sample() -> #[read_raw] !ParseErr u32 {
 
 当上层函数调用 `fetch_valid_sample()` 时，我们有三种十分灵活的“剥洋葱”方式：
 
-### 方式 1：一路向外传播——连写后缀 `#!`（先传 `#`，再传 `!`）
+### 方式 1：一路向外传播——效应自动汇入允许行，错误用后缀 `!` 传播
 
-如果中转函数 `double_sample()` 既不想自己处理 `read_raw` 效应，也不想自己处理 `ParseErr` 错误，它只需要按照由外向内的洋葱顺序，紧挨着写上后缀 **`#!`**。
+如果中转函数 `double_sample()` 既不想自己处理 `read_raw` 效应，也不想自己处理 `ParseErr` 错误，只需在签名上保留 `#[read_raw] !ParseErr u32`：调用 `fetch_valid_sample()` 时，`#[read_raw]` 效应自动汇入 `double_sample` 的允许行（`#` 后缀只用于发起原子效应操作或附加 `# { ... }` 处理器），再紧跟后缀 **`!`** 剥开内层 `!ParseErr` 错误壳：
 
 ```flurry
--- 保持外层 #[read_raw] !ParseErr u32 签名，用 #! 一键双传。
+enum ParseErr {
+    HardwareFault,
+    OutOfRange(u32),
+}
+
+effect read_raw() -> u32;
+
+fn fetch_valid_sample() -> #[read_raw] !ParseErr u32 {
+    let raw = read_raw()#;
+    if raw == 65535u32 {
+        return error ParseErr.HardwareFault;
+    }
+    if raw > 1000u32 {
+        return error ParseErr.OutOfRange(raw);
+    }
+    raw
+}
+
+-- 保持外层 #[read_raw] !ParseErr u32 签名：效应自动汇入允许行，错误用 ! 传播
 fn double_sample() -> #[read_raw] !ParseErr u32 {
     -- 拆解过程：
-    -- 1. fetch_valid_sample()   类型是 #[read_raw] !ParseErr u32
-    -- 2. fetch_valid_sample()#  剥开外层效应，得到 !ParseErr u32
-    -- 3. fetch_valid_sample()#! 再剥开内层错误（若错则短路退栈），得到纯净的 u32。
-    let val = fetch_valid_sample()#! ;
+    -- 1. fetch_valid_sample()   在允许 #[read_raw] 的函数内调用，外层效应自动向上传播，得到 !ParseErr u32
+    -- 2. fetch_valid_sample()!  再剥开内层错误（若错则短路退栈），得到纯净的 u32。
+    let val = fetch_valid_sample()!;
     val * 2u32
 }
 ```
@@ -145,6 +162,31 @@ fn double_sample() -> #[read_raw] !ParseErr u32 {
 2. 紧接着在这个块后面接上 **`! { ... }`**，消去内层的 `!ParseErr` 错误，最终拿到 `u32`。
 
 ```flurry
+use std.prelude.*;
+
+enum ParseErr {
+    HardwareFault,
+    OutOfRange(u32),
+}
+
+effect read_raw() -> u32;
+
+fn fetch_valid_sample() -> #[read_raw] !ParseErr u32 {
+    let raw = read_raw()#;
+    if raw == 65535u32 {
+        return error ParseErr.HardwareFault;
+    }
+    if raw > 1000u32 {
+        return error ParseErr.OutOfRange(raw);
+    }
+    raw
+}
+
+fn double_sample() -> #[read_raw] !ParseErr u32 {
+    let val = fetch_valid_sample()!;
+    val * 2u32
+}
+
 test {
     -- 场景 A：虚拟总线返回正常值 40u32
     let ok_val = (double_sample()# {
@@ -163,21 +205,42 @@ test {
         ParseErr.OutOfRange(_) => 1000u32,
     }
 
+    assumes ok_val == 80u32 and clamped_val == 1000u32;
     println("{} {}", ok_val, clamped_val); -- 输出：80 1000
 }
 ```
 
 ### 方式 3：先在内部消去错误，保留效应留给外层提供
 
-那如果我们想写一个“永零报错、遇到故障自动归零，但依然把 `read_raw` 效应留给外层测试驱动提供”的函数 `fetch_or_zero() -> #[read_raw] u32` 呢？
-同样简单十分：先用 `fetch_valid_sample()#` 把外层效应传播到当前函数环境，得到 `!ParseErr u32`，然后立刻原地接上 `! { ... }` 把错误消去。
+那如果我们想写一个“永不报错、遇到故障自动归零，但依然把 `read_raw` 效应留给外层测试驱动提供”的函数 `fetch_or_zero() -> #[read_raw] u32` 呢？
+同样十分简洁：调用 `fetch_valid_sample()` 时外层效应自动汇入 `fetch_or_zero` 的允许行，随后立刻原地接上 `! { ... }` 把内层 `!ParseErr` 消去。
 
 ```flurry
+use std.prelude.*;
+
+enum ParseErr {
+    HardwareFault,
+    OutOfRange(u32),
+}
+
+effect read_raw() -> u32;
+
+fn fetch_valid_sample() -> #[read_raw] !ParseErr u32 {
+    let raw = read_raw()#;
+    if raw == 65535u32 {
+        return error ParseErr.HardwareFault;
+    }
+    if raw > 1000u32 {
+        return error ParseErr.OutOfRange(raw);
+    }
+    raw
+}
+
 -- 消去了内层 !ParseErr，只向外暴露 #[read_raw] u32。
 fn fetch_or_zero() -> #[read_raw] u32 {
-    -- 1. 后缀 # 将 read_raw 效应向上传播到 fetch_or_zero 的允许行中；
+    -- 1. 外层 #[read_raw] 自动汇入 fetch_or_zero 的允许行中；
     -- 2. 后缀 ! { ... } 就地将 !ParseErr 消去为 u32。
-    fetch_valid_sample()#! {
+    fetch_valid_sample()! {
         ParseErr.HardwareFault => 0u32,
         ParseErr.OutOfRange(_) => 0u32,
     }
@@ -187,6 +250,7 @@ test {
     let v = fetch_or_zero()# {
         read_raw() => 65535u32,
     }
+    assumes v == 0u32;
     println("{}", v); -- 输出：0
 }
 ```
@@ -197,9 +261,9 @@ test {
 
 | 语法组合 | 解析与类型结构 | 核心消去与传播规则 |
 | :--- | :--- | :--- |
-| `#Effects !Errors T` | 外层效应限定 `#Effects`，包裹内层错误限定 `!Errors T` | `!` 免遭误解析为 `Effects` 上的后缀操作符；跨种类前缀不可随意交换 |
-| `expr#!` | 先执行 `expr#`（传播效应），再执行 `!`（传播错误） | 一步剥开外层 `#Effects` 与内层 `!Errors` 两层洋葱壳，直取核心值 `T` |
-| `expr#! { err_arms }` | 先用 `#` 将效应传至当前函数，再用 `! { ... }` 就地消去错误 | 将 `#Effects !Errors T` 转化为无错误的 `#Effects T` |
+| `#Effects !Errors T` | 外层效应限定 `#Effects`，包裹内层错误限定 `!Errors T` | `!` 不会被误解析为 `Effects` 上的后缀操作符；跨种类前缀不可随意交换 |
+| `eff_fn()!` | 在允许 `#Effects` 的函数内调用带效应函数并用 `!` 传播错误 | 外层效应自动汇入调用者允许行，后缀 `!` 剥开内层 `!Errors` 直取 `T` |
+| `eff_fn()! { err_arms }` | 效应自动汇入当前函数，再用 `! { ... }` 就地消去错误 | 将 `#Effects !Errors T` 转化为无错误的 `#Effects T` |
 | `(expr# { eff_arms })! { err_arms }` | 先用 `# { ... }` 消去外层效应，再用 `! { ... }` 消去内层错误 | 依次消去两层限定，最终得到纯净的无限定值 `T` |
 
 ---

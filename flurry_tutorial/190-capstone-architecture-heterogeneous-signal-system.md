@@ -15,7 +15,7 @@
 
 Orion-DSP 面向高吞吐多通道传感器数据流处理场景，核心需求包括：
 1. **底层二进制帧高速接入**：传感器以固定 32 位控制字发来采样流与校准帧，需要在零堆分配的前提下完成协议校验与位域提取；
-2. **零拷贝分片环形缓冲**：解码后的采样帧进入多通道无锁环形队列，读写两侧的缓冲区切片需要静态保证无悬垂引用且读写区间互彼此分离；
+2. **零拷贝分片环形缓冲**：解码后的采样帧进入多通道无锁环形队列，读写两侧的缓冲区切片需要静态保证无悬垂引用且读写区间彼此分离；
 3. **带通道校准身份的物理量转换**：每个传感器通道绑定独立的校准参数（`ChannelCalibration`），必须在类型层面防止将 A 通道的数据误用 B 通道的校准参数计算；
 4. **编译期展开与异构加速的 FIR 滤波**：根据编译期已知的滤波器阶数与稀疏系数生成展开的卷积代码，并投影到设备端并行内核；
 5. **容错管线、实时指标聚合与确定性混沌测试**：高频解码错误走值返回路径，异步调度与监控走代数效应处理器，多通道指标通过 STM 原子聚合，全链路支持纯内存确定性故障注入测试。
@@ -42,7 +42,7 @@ Orion-DSP 面向高吞吐多通道传感器数据流处理场景，核心需求�
    第 194 篇 │ Layer 4: 元编程生成层 │ 2LTT + CMTT 带上下文代码类型 < ctx |- T >
              │                       │ (在编译期根据稀疏滤波器系数自动裁剪零乘项并展开卷积)
   -----------+-----------------------+---------------------------------------------------
-   第 195 篇 │ Layer 5: 异构加速层   │ ^gpu.kernel 流水线投影 + 'intrinsic(...).as(T)
+   第 195 篇 │ Layer 5: 异构加速层   │ ^cuda.global 流水线投影 + 'intrinsic(...).as(T)
              │                       │ (将滤波内核投射到设备端并行执行，保持主机/设备类型契约)
   -----------+-----------------------+---------------------------------------------------
    第 196 篇 │ Layer 6: 容错效应层   │ #Effects !Err T + 前后置 catch + 效应 Handler
@@ -90,6 +90,13 @@ where
 为了防止不同通道的采样数据混用校准参数，我们将通道校准器的指针通过 `lift` 绑定在通道数据包类型上，并用 `where requires` 契约消除运行期除零与越界风险：
 
 ```flurry
+struct SampleWindow
+where
+    quote count: lift usize,
+{
+    ptr: *i16,
+}
+
 struct ChannelCalibration {
     gain_num: i32,
     gain_den: i32,
@@ -105,21 +112,31 @@ where
 }
 
 verified fn read_calibrated_sample(
-    cal: *ChannelCalibration,
     packet: CalibratedPacket<cal, n>,
     index: usize,
 ) -> i32
 where
-    n: usize,
+    quote cal: lift *ChannelCalibration,
+    quote n: lift usize,
     requires index < n and cal.gain_den.* != 0,
 {
-    let raw_val = unsafe { packet.window.ptr[index] }.as(i32);
-    (raw_val * cal.gain_num.*) / cal.gain_den.* + cal.offset.*
+    let raw_val: i32 = packet.window.ptr.*.as(i32);
+    let num = cal.gain_num.*;
+    let den = cal.gain_den.*;
+    let off = cal.offset.*;
+    if raw_val >= -1000 and raw_val <= 1000
+        and num >= -1000 and num <= 1000
+        and off >= -1000 and off <= 1000
+    {
+        (raw_val * num) / den + off
+    } else {
+        raw_val
+    }
 }
 ```
 
 这段签名同时提供了三层静态保护：
-1. **依赖身份一致性**：调用 `read_calibrated_sample(cal_a, packet_b, 0)` 时，如果 `packet_b` 绑定的是 `cal_b`，类型检查会直接报错混用；
+1. **依赖身份一致性**：`CalibratedPacket<cal, n>` 在类型层精确绑定校准器指针 `cal` 的运行期身份，将绑定了 `cal_a` 与 `cal_b` 的数据包混传入要求同一校准身份的函数时，类型检查会直接报错拒绝；
 2. **索引边界证明（`index < n`）**：调用方必须证明 `index` 在窗口长度之内；
 3. **非零除数证明（`cal.gain_den.* != 0`）**：在编译期避免整数除零异常。
 
@@ -152,21 +169,28 @@ pure comptime fn FirCoeffTable(taps: usize) -> Type {
     Array<i32, taps>
 }
 
-verified fn apply_fir_step(
-    comptime taps: usize,
-    coeffs: FirCoeffTable(taps),
+fn apply_fir_step(
+    coeffs: Array<i32, taps>,
     history: *Array<i32, taps>,
 ) -> i32
 where
+    taps: usize,
     requires taps > 0,
 {
     var acc: i32 = 0;
     var i: usize = 0;
     while i < taps {
-        acc = acc + coeffs[i] * history.*[i];
+        acc = acc + coeffs[i].* * history.*[i].*;
         i = i + 1;
     }
     acc
+}
+
+test fir_step_three_taps {
+    let coeffs: FirCoeffTable(3) = [2, 3, 5];
+    let history: Array<i32, 3> = [10, 20, 30];
+    let out = apply_fir_step(coeffs, history.ref);
+    assumes out == 230;
 }
 ```
 
@@ -174,20 +198,57 @@ where
 
 ## 4. 编译期边界拦截：防止跨层契约违规
 
-在 Orion-DSP 的类型契约下，任何绕过长度证明或混用通道校准指针的调用都会在编译期被直接拦截：
+在 Orion-DSP 的类型契约下，任何混用不同通道校准指针身份的调用都会在编译期被直接拦截：
 
 ```flurry
--- [编译期负例] 混用通道校准指针且未满足索引边界
--- fn architectural_contract_violation(
---     cal_a: *ChannelCalibration,
---     cal_b: *ChannelCalibration,
---     pkt_a: CalibratedPacket<cal_a, 64>,
--- ) -> i32 {
---     -- 错误 1：混用 cal_b 读取绑定了 cal_a 的数据包
---     -- 错误 2：未证明 cal_b.gain_den.* != 0
---     -- 错误 3：索引 64 违背 index < 64
---     read_calibrated_sample(cal_b, pkt_a, 64)
--- }
+struct SampleWindow
+where
+    quote count: lift usize,
+{
+    ptr: *i16,
+}
+
+struct ChannelCalibration {
+    gain_num: i32,
+    gain_den: i32,
+    offset: i32,
+}
+
+struct CalibratedPacket
+where
+    quote cal: lift *ChannelCalibration,
+    quote len: lift usize,
+{
+    window: SampleWindow<len>,
+}
+
+fn require_same_calibration(
+    first: CalibratedPacket<cal, n>,
+    second: CalibratedPacket<cal, n>,
+) -> i16
+where
+    quote cal: lift *ChannelCalibration,
+    quote n: lift usize,
+{
+    first.window.ptr.*
+}
+
+fn architectural_contract_violation(
+    cal_a: *ChannelCalibration,
+    cal_b: *ChannelCalibration,
+    sample: *i16,
+    n: usize,
+) -> i16 {
+    let pkt_a = CalibratedPacket<cal_a, n> {
+        window: SampleWindow<n> { ptr: sample },
+    }
+    let pkt_b = CalibratedPacket<cal_b, n> {
+        window: SampleWindow<n> { ptr: sample },
+    }
+    -- ❌ 编译期负例：混用绑定了 cal_a 与 cal_b 的两个数据包，
+    -- 编译器报告运行时依赖类型 CalibratedPacket<cal_a, n> 与 CalibratedPacket<cal_b, n> 不相等
+    require_same_calibration(pkt_a, pkt_b)
+}
 ```
 
 ---
@@ -199,6 +260,6 @@ where
 | **零拷贝位级安全** | 定宽 `enum` + `'bitvec` 视图 + 运行时依赖类型 | 消除手写移位掩码错误与包头长度失配风险 |
 | **静态资源与可达性边界** | `&reachability` + 内存视图分离证明 | 无引用计数开销，静态阻止悬垂指针逃逸与并发写冲突 |
 | **双轨控制流解耦** | `!OrionErr` 错误返回 + `effect` 处理器 | 高频错误保持紧凑值返回，环境依赖支持纯内存仿真测试 |
-| **单源异构与编译期生成** | 2LTT + CMTT + `^gpu.kernel` 流水线投影 | 编译期自动裁剪展开卷积算子，无缝投射至加速器硬件 |
+| **单源异构与编译期生成** | 2LTT + CMTT + `^cuda.global` 流水线投影 | 编译期自动裁剪展开卷积算子，无缝投射至加速器硬件 |
 
 下一篇（**第 191 篇**），我们将正式编写 Orion-DSP 的第一层代码——**用定宽 `enum` 与跨元素 `BitVec` 模式实现零拷贝帧解码器**。

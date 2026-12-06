@@ -26,38 +26,68 @@ where
     quote cal: lift *Calibration
 {
     raw: i32,
+
+    -- 方法直接读取依赖环境 cal，无需在每个 Sensor 实例内部存储指针字段
+    fn read_scaled(*self) -> i32 {
+        self.raw.* * cal.scale.*
+    }
 }
 
--- 在显式传入 cal: *Calibration 的函数签名中，
--- 第二个参数的类型 Sensor<cal> 直接绑定到第一个参数 cal 的运行期身份。
-unsafe fn read_scaled(
-    cal: *Calibration,
-    sensor: Sensor<cal>,
-) -> i32 {
-    sensor.raw * cal.scale.*
+-- 跨函数传递时，通过 where quote cal: lift *Calibration 声明保持同一运行期身份
+fn show_sensor(sensor: *Sensor<cal>) -> i32
+where
+    quote cal: lift *Calibration
+{
+    sensor.read_scaled()
 }
 ```
 
-让我们仔细观察 `Sensor<cal>` 与 `read_scaled` 的设计：
+让我们仔细观察 `Sensor<cal>` 在编译器内部的两层表示（源自 `docs/compilation/runtime-dependent-types.md`）：
 
 ```text
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ 1. 物理内存布局 (Value Body)                                         │
-  │    Sensor<cal> 在内存中只存储 `raw: i32` (4 字节)，不内联 8 字节指针 │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ 2. 静态类型身份 (Type Identity)                                      │
-  │    • left  的类型是 Sensor<first.ref>                                │
-  │    • right 的类型是 Sensor<second.ref>                               │
-  │    • 哪怕 first 和 second 的 scale 数值相同，两个类型也并不相等       │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ 3. 运行期环境获取 (Environment Supply)                               │
-  │    在 read_scaled(cal, sensor) 中，cal 通过函数形参显式供应并受类型校验│
-  └─────────────────────────────────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ 1. 编译器内部两层类型表示：Internable Core-with-Holes + Use-Site Subst  │
+  │    • 共享不可变 core (可 intern): Apply(SensorDecl, [H0])               │
+  │      其中洞签名 H0 : runtime dependency, lift *Calibration              │
+  │    • 引用端 TypeRef = (interned_core, substitution):                    │
+  │        left  : (core, { H0 ↦ R_first })                                 │
+  │        right : (core, { H0 ↦ R_second })                                │
+  │    ⚠️ 共享同一 interned core 绝不等于完整类型相等！                      │
+  │       比较完整类型时必须继续比较引用端 substitution 中的运行时身份。     │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 2. 物理内存布局 (Value Body) 与独立环境交付计划 (Environment Plan)      │
+  │    • Sensor<cal> 本体只存储 `raw: i32` (4 字节)，不内联 8 字节指针       │
+  │    • 环境交付计划另行记录如何从外层作用域/形参合法取得 `cal`             │
+  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-来看一个包含两个独立校准通道的测试：
+来看一个包含两个独立校准通道的可运行测试：
 
 ```flurry
+use std.prelude.*;
+
+struct Calibration {
+    scale: i32,
+}
+
+struct Sensor
+where
+    quote cal: lift *Calibration
+{
+    raw: i32,
+
+    fn read_scaled(*self) -> i32 {
+        self.raw.* * cal.scale.*
+    }
+}
+
+fn show_sensor(sensor: *Sensor<cal>) -> i32
+where
+    quote cal: lift *Calibration
+{
+    sensor.read_scaled()
+}
+
 test isolated_channel_calibrations {
     let first = Calibration { scale: 2 }
     let second = Calibration { scale: 10 }
@@ -65,16 +95,12 @@ test isolated_channel_calibrations {
     let left = Sensor<first.ref> { raw: 15 }
     let right = Sensor<second.ref> { raw: 15 }
 
-    -- 物理布局验证：每个 Sensor 只占 4 字节 (i32)
-    comptime {
-        assumes Type.size_of(left'type) == 4;
-        assumes left'type != right'type;
-    }
-
-    unsafe {
-        assumes read_scaled(first.ref, left) == 30;
-        assumes read_scaled(second.ref, right) == 150;
-    }
+    -- 两个 Sensor 共享同一个底层 interned core，但绑定到不同的运行期校准身份
+    let v1 = show_sensor(left.ref);
+    let v2 = show_sensor(right.ref);
+    println("left={}, right={}", v1, v2);
+    assumes v1 == 30;
+    assumes v2 == 150;
 }
 ```
 
@@ -85,6 +111,21 @@ test isolated_channel_calibrations {
 当我们需要在一个外层结构体或函数中同时管理两个绑定到不同校准器的 `Sensor` 时，可以通过 `where quote ...` 子句将外层环境的绑定清晰地转发给各个字段：
 
 ```flurry
+struct Calibration {
+    scale: i32,
+}
+
+struct Sensor
+where
+    quote cal: lift *Calibration
+{
+    raw: i32,
+
+    fn read_scaled(*self) -> i32 {
+        self.raw.* * cal.scale.*
+    }
+}
+
 struct DualChannelReading
 where
     quote cal_a: lift *Calibration,
@@ -92,34 +133,52 @@ where
 {
     ch_a: Sensor<cal_a>,
     ch_b: Sensor<cal_b>,
+
+    fn total_scaled(*self) -> i32 {
+        self.ch_a.read_scaled() + self.ch_b.read_scaled()
+    }
 }
 
-unsafe fn total_scaled_reading(
-    cal_a: *Calibration,
-    cal_b: *Calibration,
-    dual: DualChannelReading<cal_a, cal_b>,
-) -> i32 {
-    read_scaled(cal_a, dual.ch_a) + read_scaled(cal_b, dual.ch_b)
+test dual_channel_calibration {
+    let a = Calibration { scale: 2 }
+    let b = Calibration { scale: 10 }
+    let dual = DualChannelReading<a.ref, b.ref> {
+        ch_a: Sensor<a.ref> { raw: 15 },
+        ch_b: Sensor<b.ref> { raw: 4 },
+    }
+    let total = dual.total_scaled();
+    assumes total == 70;
 }
 ```
 
-因为 `dual.ch_a` 和 `dual.ch_b` 的类型分别锁死了 `cal_a` 和 `cal_b`，在实现 `total_scaled_reading` 时，难以误把 `dual.ch_b` 传给 `read_scaled(cal_a, ...)`。
+因为 `dual.ch_a` 和 `dual.ch_b` 的类型分别锁死了 `cal_a` 和 `cal_b`，即便两者共享完全相同的 `TypeCore`，也绝不会发生通道错配。
 
 ---
 
 ## 三、 负例：跨通道混用校准器与局部依赖逃逸
 
-### 负例 1：拿通道 A 的校准器去读取通道 B 的传感器
+### 负例 1：拿通道 B 的传感器赋给期待通道 A 的绑定
 
 ```flurry
-unsafe fn mismatched_calibration(
-    cal_a: *Calibration,
-    cal_b: *Calibration,
-    sensor_b: Sensor<cal_b>,
-) -> i32 {
-    -- ❌ 编译期报错：第一个参数传入了 cal_a，因此第二个参数要求类型为 Sensor<cal_a>，
-    -- 但实际传入的 sensor_b 类型为 Sensor<cal_b>，依赖身份失配。
-    read_scaled(cal_a, sensor_b)
+struct Calibration {
+    scale: i32,
+}
+
+struct Sensor
+where
+    quote cal: lift *Calibration
+{
+    raw: i32,
+}
+
+fn mismatched_calibration() {
+    let first = Calibration { scale: 2 }
+    let second = Calibration { scale: 10 }
+    let sensor_b = Sensor<second.ref> { raw: 15 }
+
+    -- ❌ 编译期报错：[E6001] type mismatch: expected `Sensor<rt#3>`, found `Sensor<rt#2>`
+    -- 尽管两者共享同一个 Sensor core，但引用端 substitution 绑定的运行期身份不同，类型不等。
+    let bad: Sensor<first.ref> = sensor_b;
 }
 ```
 
@@ -128,10 +187,21 @@ unsafe fn mismatched_calibration(
 运行时依赖类型所引用的对象必须在类型使用处仍然有效且可访问。如果一个函数试图返回绑定在函数局部栈变量 `local_cal.ref` 上的 `Sensor<local_cal.ref>`，在编译期会被立即拦截：
 
 ```flurry
+struct Calibration {
+    scale: i32,
+}
+
+struct Sensor
+where
+    quote cal: lift *Calibration
+{
+    raw: i32,
+}
+
 fn leaked_local_dependency() -> Sensor<local_cal.ref> {
     let local_cal = Calibration { scale: 2 }
-    -- ❌ 编译期报错：返回类型引用了函数内部的局部栈变量 local_cal，
-    -- 函数返回后 local_cal 即被销毁，调用方无法在外部合法取得该依赖环境。
+    -- ❌ 编译期报错：[E4005] 返回类型引用了函数内部的局部栈变量 local_cal，
+    -- 函数签名作用域中根本不存在该局部绑定，函数返回后调用方也无法合法取得该依赖环境。
     Sensor<local_cal.ref> { raw: 10 }
 }
 ```

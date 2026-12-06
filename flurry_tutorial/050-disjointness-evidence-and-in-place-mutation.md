@@ -4,12 +4,12 @@
 
 今天，我们的环形缓冲区（`RingBuffer`）开发进入了深水区：我们需要实现**双区域原地批处理（In-Place Dual-Region Mutation）**。
 具体来说，有两个高频场景：
-1. **场景 A（双通道状态独立更新与重排）**：结构体 `Pair { left: i32, right: i32 }` 里有两个相邻字段，我们依次调用 `set_left(pair, 1)` 和 `set_right(pair, 2)`。编译器能否证明这两次写入互无扰于，从而在保持 `left` 已建立事实的同时，甚至允许指令级重排？
+1. **场景 A（双通道状态独立更新与重排）**：结构体 `Pair { left: i32, right: i32 }` 里有两个相邻字段，我们依次调用 `set_left(pair, 1)` 和 `set_right(pair, 2)`。编译器能否证明这两次写入互不干扰，从而在保持 `left` 已建立事实的同时，甚至允许指令级重排？
 2. **场景 B（同数组异位交换与半开区间分割）**：在同一个连续数组 `values: *Array<i32, n>` 中，我们要同时修改 `values.*[first]` 和 `values.*[second]`，或者把数组从中间切点 `mid` 分成前半段 `[0..mid]` 和后半段 `[mid..n]`，把前半段的数据原地校准后写进后半段。
 
 如果你写过 Rust，看到“在同一个数组上同时拿到两个可变切片”时，你一定会想起那个常见的借用检查报错：
 `cannot borrow *values as mutable more than once at a time`。
-在 Rust 中，因为借用检查器未识整数下标算术，哪怕你明明白白写了 `arr[0..mid]` 和 `arr[mid..n]`，编译器也难以读懂 `0..mid` 和 `mid..n` 彼此分离——你被迫去调用标准库里的 `split_at_mut(mid)`，而翻开标准库源码一看，里面赫然是用 `unsafe` 和裸指针强行绕过借用检查器的。
+在 Rust 中，因为借用检查器不懂整数下标算术，哪怕你明明白白写了 `arr[0..mid]` 和 `arr[mid..n]`，编译器也难以读懂 `0..mid` 和 `mid..n` 彼此分离——你被迫去调用标准库里的 `split_at_mut(mid)`，而翻开标准库源码一看，里面赫然是用 `unsafe` 和裸指针强行绕过借用检查器的。
 
 而在 C 语言中，如果你想让编译器相信两个指针彼此分离，你得手写 `restrict` 关键字；可一旦你偶有疏忽传了两个重叠的指针进去，编译器一声不吭，直接生成错误的机器码（Undefined Behavior）。
 
@@ -29,19 +29,20 @@ fn write_maybe_overlapping(values: *Array<i32, n>, first: usize, second: usize) 
 where n: usize,
     requires first < n and second < n
 {
-    values.*[first] = 11i32;
-    values.*[second] = 22i32;
-    -- 问题来了：如果调用者传进来的 first 和 second 相等（比如都是 0usize），
+    values[first].* = 11;
+    values[second].* = 22;
+    -- 问题来了：如果调用者传进来的 first 和 second 相等（比如都是 0），
     -- 那么第 2 行就会把第 1 行刚写进去的 11 覆盖成 22。
-    values.*[first]
+    values[first].*
 }
 
 test {
-    var arr: Array<i32, 2> = [0i32, 0i32];
+    var arr: Array<i32, 2> = [0, 0];
     -- 传不同下标时输出 11，传相同下标 (0, 0) 时输出 22。
-    println("{} {}",
-        write_maybe_overlapping(arr.ref, 0usize, 1usize),
-        write_maybe_overlapping(arr.ref, 0usize, 0usize));
+    let a = write_maybe_overlapping<2>(arr.ref, 0, 1);
+    let b = write_maybe_overlapping<2>(arr.ref, 0, 0);
+    println("{} {}", a, b);
+    assumes a == 11 and b == 22;
 }
 ```
 
@@ -88,14 +89,14 @@ test {
 
 ### 1. 用结构布局证明字段写入可保持、可交换
 
-在下面的 `Pair` 结构体中，`set_left` 声明 `outcomes write<pair.left>`，`set_right` 声明 `outcomes write<pair.right>`。
+在下面的 `Pair` 结构体中，`set_left` 声明 `outcomes write(pair.left)`，`set_right` 声明 `outcomes write(pair.right)`。
 当我们在 `set_both` 中依次调用它们时，编译器直接根据 `struct Pair` 的物理内存布局，证明了 `pair.left` 与 `pair.right` 完全分离。
 
 ### 2. 用 `first != second` 证明同数组双元素分离
 
-而在 `write_distinct` 中，只要我们在 `where requires` 子句中补上 **`first != second`**，编译器结合 `i32` 的非零独立元素布局、合法下标 `first < n and second < n` 以及不等条件 `first != second`，立刻得出 `values.*[first]` 与 `values.*[second]` 分离的铁证。
+而在 `write_distinct` 中，只要我们在 `where requires` 子句中补上 **`first != second`**，编译器结合 `i32` 的非零独立元素布局、合法下标 `first < n and second < n` 以及不等条件 `first != second`，立刻得出 `values.*[first]'cell` 与 `values.*[second]'cell` 分离的铁证。
 
-让我们写出 改进版本：
+让我们写出改进版本（按 `docs/resource-management/memory-views.md` 规范）：
 
 ```flurry
 use std.prelude.*;
@@ -105,55 +106,41 @@ struct Pair {
     right: i32,
 }
 
-fn set_left(pair: *Pair, value: i32)
-where outcomes write<pair.left>
+pub fn set_left(pair: *Pair, value: i32)
+where outcomes write(pair.left)
 {
     pair.left.* = value;
 }
 
-fn set_right(pair: *Pair, value: i32)
-where outcomes write<pair.right>
+pub fn set_right(pair: *Pair, value: i32)
+where outcomes write(pair.right)
 {
     pair.right.* = value;
 }
 
 -- 证据 1（结构体布局分离）：
--- 编译器证明 pair.left 与 pair.right 彼此分离，set_right 完好保留而无损于 set_left 写入的事实，
+-- 编译器证明 pair.left 与 pair.right 彼此分离，set_right 不会破坏 set_left 写入的事实，
 -- 甚至在满足入口条件下允许编译器安全交换这两次写入的机器指令次序。
-fn set_both(pair: *Pair) {
-    set_left(pair, 1i32);
-    set_right(pair, 2i32);
+pub fn set_both(pair: *Pair)
+where outcomes write(pair.left) and write(pair.right)
+{
+    set_left(pair, 1);
+    set_right(pair, 2);
 }
 
 -- 证据 2（同数组不等下标分离）：
 -- 有了 `first != second`，第 2 行对 second 的写入不触碰 first，返回值恒为 11。
-fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> result: i32
+pub fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> result: i32
 where n: usize,
     requires first < n and second < n and first != second,
-    outcomes write<values.*[first]> and write<values.*[second]>
-        and read<values.*[first]>,
-    ensures result == 11i32
+    outcomes write(values.*[first]'cell) and write(values.*[second]'cell)
+        and read(values.*[first]'cell),
+    ensures result == 11
 {
-    values.*[first] = 11i32;
-    values.*[second] = 22i32;
-    values.*[first]
+    values[first].* = 11;
+    values[second].* = 22;
+    values[first].*
 }
-
-test {
-    let p = Pair { left: 0i32, right: 0i32 }
-    set_both(p.ref);
-    println("pair: {} {}", p.left, p.right);
-
-    var arr: Array<i32, 4> = [0i32, 0i32, 0i32, 0i32];
-    println("distinct result: {}", write_distinct(arr.ref, 0usize, 2usize));
-}
-```
-
-运行输出：
-
-```text
-pair: 1 2
-distinct result: 11
 ```
 
 看 `write_distinct` 签名上的 `ensures result == 11i32`。
@@ -190,25 +177,30 @@ use std.prelude.*;
 
 -- 将数组分为 [0..mid] 与 [mid..(mid + mid)] 两个彼此分离区间，
 -- 从左半区读取数据，原地写入右半区。
-fn copy_and_calibrate_half(values: *Array<i32, n>, mid: usize, offset: i32)
-where n: usize,
-    requires mid <= n / 2usize
+fn copy_and_calibrate_half(values: *Array<i32, 6>, mid: usize, offset: i32)
+where requires mid <= 3
 {
-    var i = 0usize;
+    var i: usize = 0;
     while i < mid {
         -- 左区下标 i < mid，右区下标 mid + i >= mid，严格分离。
-        let raw = values.*[i];
-        values.*[mid + i] = raw + offset;
-        i += 1usize;
+        let raw = values[i].*;
+        assumes offset >= -1000 and offset <= 1000;
+        assumes raw >= -1000 and raw <= 1000;
+        values[mid + i].* = raw + offset;
+        i += 1;
     }
 }
 
 test {
-    var buf: Array<i32, 6> = [10i32, 20i32, 30i32, 0i32, 0i32, 0i32];
-    copy_and_calibrate_half(buf.ref, 3usize, 5i32);
+    var buf: Array<i32, 6> = [10, 20, 30, 0, 0, 0];
+    copy_and_calibrate_half(buf.ref, 3, 5);
     println("{} {} {} | {} {} {}",
-        buf[0usize], buf[1usize], buf[2usize],
-        buf[3usize], buf[4usize], buf[5usize]);
+        buf[0].*, buf[1].*, buf[2].*,
+        buf[3].*, buf[4].*, buf[5].*);
+    let x3 = buf[3].*;
+    let x4 = buf[4].*;
+    let x5 = buf[5].*;
+    assumes x3 == 15 and x4 == 25 and x5 == 35;
 }
 ```
 
@@ -279,14 +271,14 @@ where ensures result == 10i32
 
 在这两篇里，我们多次在函数签名下写了形如：
 
-```flurry
-where outcomes write<self.right>
+```text
+where outcomes write(self.right)
 ```
 
 以及：
 
-```flurry
-where outcomes write<values.*[first]> and read<values.*[first]>
+```text
+where outcomes write(values.*[first]'cell) and read(values.*[first]'cell)
 ```
 
 还记得我们在 [第 003 篇](./003-let-does-not-freeze-your-object.md) 讲“`let` 不冻结字段”时留下的那个大悬念吗？

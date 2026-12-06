@@ -13,14 +13,14 @@
 
 ---
 
-## 一、 告别手动 `mod foo;` 与空入口文件——目录自动扫描映射
+## 一、`v0` → `v1`：告别手动 `mod foo;` 与空入口文件——目录自动扫描映射
 
 如果你写过 Rust 或 C/C++，在拆分文件时一定有过这样的烦恼：
-- 在 C/C++ 里，`#include "checksum.h"` 本质上是把头文件里的几千行源码文本维持原貌地复制粘贴进当前文件；
-- 在 Rust 里，你在目录里新建了 `utility/checksum.rs`，非但要在 `main.rs` 里写 `mod utility;`，还得专门建一个哪怕完全为空的 `utility/mod.rs`（或 `utility.rs`）写上 `pub mod checksum;`，否则编译器根本当它未存。
+- 在 C/C++ 里，`#include "checksum.h"` 本质上是把头文件里的几千行源码文本原封不动地复制粘贴进当前文件；
+- 在 Rust 里，你在目录里新建了 `utility/checksum.rs`，非但要在 `main.rs` 里写 `mod utility;`，还得专门建一个哪怕完全为空的 `utility/mod.rs`（或 `utility.rs`）写上 `pub mod checksum;`，否则编译器根本当它不存在。
 
 在 Flurry 中，**源码目录本身就是模块树的蓝图**。
-编译器默认递归扫描当前包（Package）的 `src/` 目录。只要你把 `.fl` 文件放进选定的源码根目录，它就自动成为程序源码集合的一部分（而且即便某个 `.fl` 文件暂时还没被别人调用，里面的语法错误亦免于被忽略。）。
+编译器默认递归扫描当前包（Package）的 `src/` 目录。只要你把 `.fl` 文件放进选定的源码根目录，它就自动成为程序源码集合的一部分（而且即便某个 `.fl` 文件暂时还没被别人调用，里面的语法错误也不会被忽略）。
 
 下面来看清磁盘上的文件与目录是如何一对一映射为内存中的模块树的：
 
@@ -38,19 +38,17 @@
 
 看看这张映射表有多么清爽：
 1. **目录无需空 `mod.fl` 也能存在**：比如上面的 `utility/` 目录下只有 `checksum.fl`，完全没有 `utility/mod.fl`，但 `utility` 和 `utility.checksum` 模块已经自动成立了。
-2. **`name/mod.fl` 是目录模块自身的主体**：当你需要给 `codec/` 这个目录模块写配置属性（如 `.id expr`）、写公共函数或做 `pub use` 重导出时，只需添加 `codec/mod.fl`。注意：它提供的是 `codec` 模块自己的主体，**免除**多生出一个叫 `codec.mod` 的子模块。
+2. **`name/mod.fl` 是目录模块自身的主体**：当你需要给 `codec/` 这个目录模块写配置属性（如 `.id expr`）、写公共函数或做 `pub use` 重导出时，只需添加 `codec/mod.fl`。注意：它提供的是 `codec` 模块自己的主体，**不会**多生出一个叫 `codec.mod` 的子模块。
 3. **文件内部依然可以写内联 `mod name { ... }`**：比如在一个文件内部用 `mod constants { const HEADER_SIZE: u32 = 8; }` 组织一组局部常量。
 
-来看看这套多文件工程跑起来的样子：
+来看看这套多文件工程在磁盘上拆成两个文件时的写法：
 
-```flurry
+```text
 -- [文件 1] src/utility/checksum.fl
 fn pair_sum(first: u32, second: u32) -> u32 {
     first + second
 }
-```
 
-```flurry
 -- [文件 2] src/main.fl
 use std.prelude.*;
 use utility.checksum.pair_sum;
@@ -65,7 +63,32 @@ fn main() {
 }
 ```
 
-### 编译器严防死守的边界：报错同名模块隐式合并
+而在单文件中，用内联 `mod` 表达出完全等价的模块树结构，即可直接编译运行：
+
+```flurry
+use std.prelude.*;
+
+mod utility {
+    mod checksum {
+        fn pair_sum(first: u32, second: u32) -> u32 {
+            first + second
+        }
+    }
+}
+
+use utility.checksum.pair_sum;
+
+mod constants {
+    const HEADER_SIZE: u32 = 8;
+}
+
+fn main() {
+    -- 同一个包内的模块与函数默认包内可见（无需标 pub 即可在包内协作）。
+    println("sum: {}, header: {}", pair_sum(10, 20), constants.HEADER_SIZE);
+}
+```
+
+### 编译器严防死守的边界：禁止同名模块隐式合并
 
 在 C++ 里，你可以在十个地方写 `namespace foo { ... }`，编译器会把它们悄悄合并成一个命名空间。这导致你在读代码时永远无从得知 `foo` 里到底塞了多少东西。
 在 Flurry 中，**一个模块名字只允许有一个唯一的主体来源，不隐式合并**。
@@ -81,7 +104,7 @@ fn main() {
 
 ---
 
-## 二、 在模块迷宫里指路——词法向外查找与前导点 `.path` 父容器定位
+## 二、`v2`：在模块迷宫里指路——词法向外查找与前导点 `.path` 父容器定位
 
 当我们的模块树长出了多层枝叶（甚至在 `struct` 内部还嵌套定义了子 `struct`），在深层模块里怎么引用外面的名字呢？
 
@@ -111,7 +134,7 @@ mod report {
 当我们在深层模块（比如 `codec.decoder`）或嵌套类型容器（比如 `Outer.Inner`）里写 `use` 时，可以用**前导点 `.path`** 显式指定从父静态容器开始查找：
 - **单个前导点 `.path`**：从**所属静态容器的上一级父静态容器**开始查找。（注意：普通函数体和运行时 `{ ... }` 块不计入静态容器层级；而无子句限制的 `mod`、`struct`、`enum`、`union` 都是静态容器。）
 - **连续前导点 `..path`**：每多写一个前导点 `.`，就继续向上跨越一级父静态容器（例如在 `codec.decoder` 中写 `use ..RootToken;` 会向上跨越 `decoder` $\rightarrow$ `codec` $\rightarrow$ 包根）。
-- 注意：前缀 `@` 在 Flurry 中**仅用于宏相关语法**（如 `@use` 宏导入与 `@macro` 构造宏调用），普通模块与包路径弃用 `@` 前缀。
+- 注意：前缀 `@` 在 Flurry 中**仅用于宏相关语法**（如 `@use` 宏导入与 `@macro` 构造宏调用），普通模块与包路径不使用 `@` 前缀。
 
 下面来看看 `.path` 与 `..path` 是如何在模块树和类型容器里精准定位的：
 
@@ -167,7 +190,7 @@ struct Outer {
 
 ---
 
-## 三、 统一命名空间与顺序遮蔽——为什么 `let retry` 会挡住 `:retry` 标签？
+## 三、`v3`：统一命名空间与顺序遮蔽——为什么 `let retry` 会挡住 `:retry` 标签？
 
 最后，我们来解开两个关乎编译器名称解析底层逻辑的重要设计：**顺序绑定遮蔽（Sequential Shadowing）**与**统一命名空间（Unified Namespace）**。
 
@@ -211,14 +234,14 @@ fn invalid_label() {
 
         -- 此时执行 `break retry;`：
         -- 第一步：查找名字 `retry`，在内层找到了局部变量 `retry: u32`。
-        -- 第二步：检查 `retry: u32` 能否作为 `break` 的循环标签目标？无法。
-        -- 编译器直接报错，不会跳过局部变量 `retry` 去外层偷偷找 `:retry` 标签。
+        -- 第二步：检查 `retry: u32` 能否作为 `break` 的循环标签目标？不能！
+        -- 编译器直接拒绝，不会跳过局部变量 `retry` 去外层偷偷找 `:retry` 标签。
         break retry;
     }
 }
 ```
 
-同理，如果你在函数里写了一个局部变量 `let Window: u32 = 10;`，遮蔽了外层的 `struct Window`，那么在这行之后如果你写 `let w: Window = ...;`，编译器在内层查到 `Window` 是一个 `u32` 变量而非类型，也会直接报错，免因冒号后面需要类型就跳过内层变量去外层捞 `struct Window`。
+同理，如果你在函数里写了一个局部变量 `let Window: u32 = 10;`，遮蔽了外层的 `struct Window`，那么在这行之后如果你写 `let w: Window = ...;`，编译器在内层查到 `Window` 是一个 `u32` 变量而非类型，也会直接报错，不会因为冒号后面需要类型就跳过内层变量去外层捞 `struct Window`。
 
 ---
 

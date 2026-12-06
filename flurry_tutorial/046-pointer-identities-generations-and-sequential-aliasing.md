@@ -25,10 +25,8 @@
 ```flurry
 use std.prelude.*;
 
--- 使用 where outcomes 声明该函数的内存效果契约：会写入 first 并读取 second
-fn write_then_read(first: *i32, second: *i32) -> i32
-where outcomes write<first> and read<second>
-{
+-- 包内私有函数由编译器自动推导内存效果摘要（若为 pub fn 边界，则写作 `where outcomes write(first) and read(second)`）
+fn write_then_read(first: *i32, second: *i32) -> i32 {
     first.* = 11i32;
     second.*
 }
@@ -66,7 +64,7 @@ test {
 ```
 
 看明白这背后的哲学差异了吗？
-1. **在顺序代码中，两个指针指向同一个合法对象本身免致内存存在隐患**。真正会导致 Bug 的，是编译器或程序员在**未证明两个指针分离（Disjoint）**的情况下，错误地假设“修改 `first.*` 无损于 `second.*`”。
+1. **在顺序代码中，两个指针指向同一个合法对象本身并不会导致内存不安全**。真正会导致 Bug 的，是编译器或程序员在**未证明两个指针分离（Disjoint）**的情况下，错误地假设“修改 `first.*` 不会影响 `second.*`”。
 2. 因此，Flurry 没有把“独占无别名（Disjointness / Noalias）”强加给每一次普通的 `.ref` 取址操作；相反，Flurry **默认考虑别名可能存在**，在每次通过指针写入时，精确失效掉可能重叠的旧内容事实。
 3. 只有当某个特定算法（比如并行原地修改两个切片，或者需要保持某一边不变量在写入另一边时不被破坏）**真正要求两个指针彼此分离**时，才通过显式的分离性契约（Disjointness Evidence，我们将在第 050 篇详细展开）按需证明。
 
@@ -113,7 +111,7 @@ test {
 
 记住这条核心规则：
 - 普通指针 `*T` 是可 `Copy` 的；
-- **复制指针只传播它所指向的“真实目标依赖（Target Dependency）”，既免于复制目标对象本身，也不取得目标的释放权，更免于产生对中间指针变量槽位的虚假依赖。**
+- **复制指针只传播它所指向的“真实目标依赖（Target Dependency）”，既不会复制目标对象本身，也不取得目标的释放权，更不会产生对中间指针变量槽位的虚假依赖。**
 - 同样地，当你通过指针解引用读取出一个独立的标量值（比如 `let val: i32 = second.*;`）之后，`val` 已经拿到了独立的数值字节，从此与 `number` 的存储位置脱钩，不再背负任何指针依赖。
 
 ---
@@ -122,7 +120,7 @@ test {
 
 既然 Flurry 的指针这么灵活，那编译器到底是靠什么在编译期抓出所有悬垂指针、容器扩容失效和释放后使用（Use-After-Free）的呢？
 
-答案是：在 Flurry 的静态分析器与形式化语义中，一个指针的目标身份（Target Identity）**非止是一个 64 位的物理内存地址数字**，而是由 **（对象实例 Instance，生命周期世代 Generation，内容事实版本 Content Version）** 共同构成的三维坐标。（详见 `docs/resource-management/reachability.md`）。
+答案是：在 Flurry 的静态分析器与形式化语义中，一个指针的目标身份（Target Identity）**不只是一个 64 位的物理内存地址数字**，而是由 **（对象实例 Instance，生命周期世代 Generation，路径/区间 Path/Interval）** 构成（详见 `docs/resource-management/memory-views.md` 与 `reachability.md`），内容事实另存于带版本号的事实库 $\mathcal{F}$ 中。
 
 任何一次通过指针或视图的访问，都必须同时闯过下面这**三道有效性关卡**：
 
@@ -151,24 +149,32 @@ test {
 在 Flurry 中，这种侥幸心理在编译期就将不再成立：
 
 ```flurry
--- ❌ 编译期直接报错。
-fn use_stale_generation() {
-    let text = "hello".to_string();
+-- ❌ 编译期直接报错（设计契约：push_str 可能重分配字符缓冲区，终结 Gen #1）。
+use std.prelude.*;
+
+fn use_stale_generation() -> !std.mem.AllocErr void {
+    let text = String.from_str("hello")!;
     -- old_view 绑定的是 text 当前世代（Gen #1）的字符分配。
     let old_view = text.as_str();
 
     -- push_str 可能更换底层的字符分配（终结 Gen #1，开启 Gen #2）。
-    text.push_str(" world");
+    text.push_str(" world")!;
 
     -- 错误：即使在某次运行中底层地址碰巧没变，Gen #1 的保持保证也已失效。
     -- 编译器禁止用操作后的新容量去“补证”旧视图 `old_view` 的有效性。
     println("{}", old_view);
 }
+```
 
+正确的做法是在完成修改后，从最新世代重新获取视图：
+
+```flurry
 -- ✅ 正确做法：在完成修改后，从最新世代重新获取视图。
-fn use_current_generation() {
-    let text = "hello".to_string();
-    text.push_str(" world");
+use std.prelude.*;
+
+fn use_current_generation() -> !std.mem.AllocErr void {
+    let text = String.from_str("hello")!;
+    text.push_str(" world")!;
     -- current 绑定的是更新后的当前有效世代（Gen #2）。
     let current = text.as_str();
     println("{}", current);
@@ -206,6 +212,12 @@ fn replace_target_dependency(outer: *i32) -> *i32 {
     -- 返回时，saved 只背负 outer 的有效性要求，不再背负 local 的地址。
     saved
 }
+
+test {
+    let external = 42i32;
+    let res = replace_target_dependency(external.ref);
+    assumes res.* == 42i32;
+}
 ```
 
 因为 `saved` 是一个确定的单一局部槽位，当你写下 `saved = outer;` 时，编译器清楚地知道旧的 `local.ref` 表示已经被抹去，因此执行**强更新（Strong Update）**，让 `saved` 干净利落地换上 `outer` 的目标依赖并安全返回。
@@ -225,20 +237,20 @@ fn replace_target_dependency(outer: *i32) -> *i32 {
 
 ### 下一篇预告
 
-仔细看我们在上面最后一个例子里写的函数：
+仔细看我们在上面最后一个例子里写的函数签名：
 
-```flurry
+```text
 fn replace_target_dependency(outer: *i32) -> *i32
 ```
 
 当这个函数只有一个指针参数 `outer: *i32` 时，大家都心知肚明返回的 `*i32` 指向的是 `outer`。
-但是，如果我们在写 `RingBuffer` 的双通道选择函数时，函数接收了**两个**（甚至多个）带有外部依赖的视图或指针参数：
+但是，如果我们在写 `RingBuffer` 的双通道公开选择函数时，函数接收了**两个**（甚至多个）带有外部依赖的视图或指针参数：
 
-```flurry
-fn select_longer(first: str, second: str) -> str
+```text
+pub fn select_longer(first: str, second: str) -> str
 ```
 
-在编译跨函数调用时，编译器规定**调用方只需看被调函数的签名契约，无需每次都把被调函数的函数体源码展开重查一遍**。
-既然维持未展开态函数体，而且 Flurry 里又没有像 Rust `'a`、`'b` 那样专门发明一套生命周期语法符号——**Flurry 到底是用什么类型语法，在函数签名上直接标明“返回的这个视图，可能指向 `first` 或 `second` 背后的外部资源”的？**
+在编译跨公开接口的调用时，编译器规定**调用方只需看被调函数的签名契约，不会每次都把被调函数的函数体源码展开重查一遍**。
+既然不展开函数体，而且 Flurry 里又没有像 Rust `'a`、`'b` 那样专门发明一套抽象生命周期泛型参数——**Flurry 到底是用什么类型语法，在公开函数签名上直接标明“返回的这个视图，可能指向 `first` 或 `second` 背后的外部资源”的？**
 
 在下一篇 **《Flurry 演进手记 (047)：追踪指针从哪里来、到哪里去——可达性限定类型 `&reachability_set T` 入门》** 中，我们将正式揭开 Flurry 类型前缀家族里的又一位重磅成员：`&r T`。

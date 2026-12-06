@@ -1,13 +1,13 @@
 # Flurry 演进手记 (123)：深入 `quote fn` 与 `template quote fn`——可复用的带上下文代码生成组件
 
 > **阅读指南**：在上一回（第 122 回）中，我们厘清了 CMTT 代码见证（Code Evidence）的防伪边界。今天，我们要把第一卷第 034、035 回初识的 **`quote fn`** 与 **`template fn` / `template quote fn`** 放到完整的 CMTT 显微镜下深度剖析。结合 `docs/cmtt/quote-functions-and-templates.md` 与 `docs/functions/inline-and-quote.md`，我们将理解：
-> 1. `inline fn`、`comptime fn` 与 `quote fn` 这三兄弟在编译器里到底有什么本质区别？（注意：**`quote fn` 并非属 `comptime fn`，普通实参仍求值一次。**）
+> 1. `inline fn`、`comptime fn` 与 `quote fn` 这三兄弟在编译器里到底有什么本质区别？（注意：**`quote fn` 不属于 `comptime fn`，普通实参仍求值一次。**）
 > 2. 为什么在 `quote fn` 里写 `return` 免将外层调用者函数提前退栈？它的局部 `Drop` 清理又遵循怎样的作用域边界？
 > 3. `implicit quote` 参数是如何与 `template fn` 的 `quote lambda` 良好配合，实现“上下文零样板自动接线”的？
 
 ---
 
-## 一、 问题背景：C 语言函数式宏的“三大难题”与普通 `inline` 的“不確定性”
+## 一、 问题背景：C 语言函数式宏的“三大难题”与普通 `inline` 的“不确定性”
 
 假设我们在写状态机或数值处理的热路径（Hot Path）代码，需要一个高频复用的代码组件 `clamp_and_double(x)`。为什么在传统语言里，我们总是在“C 宏”和“普通内联函数”之间左右为难？
 
@@ -43,7 +43,7 @@
 | :--- | :--- | :--- |
 | **普通 `fn` / `inline fn`** | 按函数接口类型检查；`inline` 仅提供内联优化意向 | 属于 `runtime` 函数；可保留普通机器调用指令 |
 | **`comptime fn`** | 在**编译期**直接跑完整个函数体并算出结果值 | 属于 `comptime` 函数；无法留下运行时补算调用 |
-| **`quote fn`** | **必须在编译期完成参数化代码接入（Splice）**；无法接入直接报错，不退回普通调用 | **非属 `comptime fn`。** 它描述的主体在 **`runtime` 执行**，且无法转为运行时函数指针 |
+| **`quote fn`** | **必须在编译期完成参数化代码接入（Splice）**；无法接入直接报错，不退回普通调用 | **不属于 `comptime fn`。** 它描述的主体在 **`runtime` 执行**，且无法转为运行时函数指针 |
 
 下面拆解当你调用 `quote fn` 时，编译器生成的 **“实参一次求值 + 逻辑完成边界（Logical Completion Boundary）”** 结构：
 
@@ -127,7 +127,7 @@ test {
 }
 ```
 
-而且，如果 `quote fn` 内部创建了带有 `Drop` 析构函数的局部对象（比如 `let trace = Trace { id: value };`），这个局部对象的生命周期**严格限制在该次 `quote fn` 的逻辑完成边界内**——一旦该次 `quote fn` 求值完毕，它的 `drop` 就会立即执行，免因代码被展开到了调用者函数里，就把析构推迟到整个外层函数结束时才跑。
+而且，如果 `quote fn` 内部创建了带有 `Drop` 析构函数的局部对象（比如 `let trace = Trace { id: value };`），这个局部对象的生命周期**严格限制在该次 `quote fn` 的逻辑完成边界内**——一旦该次 `quote fn` 求值完毕，它的 `drop` 就会立即执行，不会因为代码被展开到了调用者函数里，就把析构推迟到整个外层函数结束时才跑。
 
 ---
 
@@ -184,18 +184,26 @@ test {
 2. **`quote fn` 并非运行时函数实体，禁止视作普通函数指针逃逸到运行期**，亦无法在缺乏匹配的 `implicit quote` 上下文且未显式提供时凭空调用：
 
 ```flurry
+quote fn double_val(x: u32) -> u32 {
+    x + x
+}
+
+fn broken_quote_fn_ptr() -> fn(u32) -> u32 {
+    -- ❌ 编译期直接报错。
+    -- quote fn 是编译期代码模板，在运行期二进制中没有独立函数入口，无法转为运行时函数指针。
+    double_val
+}
+```
+
+以及缺少 `implicit quote` 上下文供应的裸调用：
+
+```flurry
 quote fn need_ctx(implicit quote current: u32) -> u32 {
     current
 }
 
-fn broken_quote_fn_usage() -> u32 {
-    -- 负例 1：企图把 quote fn 当作运行时函数指针赋值给变量
-    -- ❌ 编译期直接报错。
-    -- quote fn 是编译期代码模板，在运行期二进制中没有独立函数入口，无法转为函数指针。
-    let _fn_ptr: fn() -> u32 = need_ctx;
-
-    -- 负例 2：在没有任何 current 上下文授权的普通函数里裸调 need_ctx()
-    -- ❌ 编译期直接报错：缺少 implicit quote current: u32 的上下文供应。
+fn broken_missing_ctx() -> u32 {
+    -- ❌ 编译期直接报错：在没有任何 current 上下文授权的普通函数里裸调 need_ctx()。
     need_ctx()
 }
 ```
@@ -206,7 +214,7 @@ fn broken_quote_fn_usage() -> u32 {
 
 | 特性 / 机制 | `quote fn` 与 `template` 的契约 | 相比传统宏 / 普通内联的优势 |
 | :--- | :--- | :--- |
-| **函数阶段定位** | `quote fn` 并非属 `comptime fn`；代码描述在编译期接入，主体在运行期执行 | 100% 保证编译期展开，同时不在编译期误读未来的运行期实参值 |
+| **函数阶段定位** | `quote fn` 不属于 `comptime fn`；代码描述在编译期接入，主体在运行期执行 | 100% 保证编译期展开，同时不在编译期误读未来的运行期实参值 |
 | **普通实参一次求值** | 按源码顺序求值一次并绑定新鲜形参；未使用实参仍保留求值副作用 | 解决 C 宏参数重复求值与副作用丢失顽疾 |
 | **逻辑完成边界** | 内部 `return` 仅结束本次 `quote fn` 应用；局部 `Drop` 在边界退出时立即清理 | 不劫持外层调用者函数的控制流，也不延长临时对象的生命周期 |
 | **`implicit quote` + `template`** | 通过上下文对应直接绑定原运行时对象，配合 `quote lambda` 自动接线 | 无需传递冗长的上下文指针参数，保持底层对象 Identity 与别名安全 |

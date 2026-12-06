@@ -5,7 +5,7 @@
 这就引出了一个非常现实的工程问题：
 如果我想在代码里直接嵌入一段正则表达式、一段包含奇特标点的硬件配置文件、一段包含反斜杠和未配对引号的文本模板，甚至里面到处都是 Flurry 自己的敏感字符 `$`、`@`、`^`——如果先过一遍常规词法分析器，词法分析器看到孤立的 `\` 或 `$` 就会当场报词法错误。
 
-在其他语言里，设计者严禁不去给字符串字面量发明复杂的定界符语法（比如 Rust 的 `r###"..."###`）。而在 Flurry 中，依靠构造宏的第 4 级输入模式（**原始文本输入 `^macro4`**），原始字符串全然无需破坏字面量词法，它本身就是一个内置的原始文本构造宏——**`@builtin.str.raw { ... }`**。
+在其他语言里，设计者不得不给字符串字面量发明复杂的定界符语法（比如 Rust 的 `r###"..."###`）。而在 Flurry 中，依靠构造宏的第 4 级输入模式（**原始文本输入 `^macro4`**），原始字符串全然无需破坏字面量词法，它本身就是一个内置的原始文本构造宏——**`@builtin.str.raw { ... }`**（以及自动去掉公共水平缩进的 **`@builtin.str.raw_aligned { ... }`**）。
 
 今天，我们就来拆解 `@builtin.str.raw { ... }` 的底层原理，并顺着它走进 Flurry 的 **`scripts/` 构建脚本与编译期源码生成体系（`docs/code-organization/configuration-and-scripts.md`）**。
 
@@ -30,7 +30,7 @@ const BANNER: str = "Flurry $VERSION (cost \$5)";
 ## 二、 升级：`@builtin.str.raw { ... }` 为什么能绕过词法分析？
 
 来看看构造宏的第 4 种输入模式（`mode == SOURCE`，对应 `^macro4`）：
-当解析器识别到 `@builtin.str.raw { ... }` 时，它**免除**对花括号内部的区域运行常规的 Flurry 词法分词，而是直接根据平衡花括号范围提取**原始源码字符序列（`original_source_text(source_region)`）**。
+当解析器识别到 `@builtin.str.raw { ... }` 时，它**不会**对花括号内部的区域运行常规的 Flurry 词法分词，而是直接根据平衡花括号范围提取**原始源码字符序列（`original_source_text(source_region)`）**。
 
 ```
 +-------------------------------------------------------------------------+
@@ -48,31 +48,33 @@ const BANNER: str = "Flurry $VERSION (cost \$5)";
 +-------------------------------------------------------------------------+
 ```
 
-下面我们对比普通插值字符串与 `@builtin.str.raw { ... }` 的清爽体验：
+下面我们看看 `@builtin.str.raw { ... }` 与自动左对齐的 `@builtin.str.raw_aligned { ... }` 的清爽体验：
 
 ```flurry
-const VERSION: str = "0.1.0";
-const BANNER: str = "Flurry $VERSION";
+use std.prelude.*;
 
 -- 使用 @builtin.str.raw 原样保留内部的换行、空格以及 $ @ ^ 等特殊标点。
-const SAMPLE = @builtin.str.raw {
+const SAMPLE: str = (@builtin.str.raw {
     name = sample
     description = punctuation: $ @ ^
-}
+});
 
-const RINGS = @builtin.str.raw {
-    Three rings for the Elven-kings under the sky
-}
+-- 使用 @builtin.str.raw_aligned 跳过首行空白并去掉各行公共水平缩进
+const ALIGNED: str = (@builtin.str.raw_aligned {
+    line 1: $ @ ^
+      line 2 (indented)
+});
 
 test {
-    assumes BANNER == "Flurry 0.1.0";
-    assumes SAMPLE != "";
-    assumes RINGS != "";
+    let ok_sample = SAMPLE != "";
+    let ok_aligned = ALIGNED != "";
+    assumes ok_sample and ok_aligned;
+    println("{}", ALIGNED);
 }
 ```
 
 > **🔍 语法小贴士：为什么 `@builtin.str.raw` 比 `r#"..."#` 更统一？**
-> 因为在 Flurry 里，`@path { ... }` 本来就是块状构造宏的标准调用语法。把原始字符串设计成 `@builtin.str.raw { ... }`，非但复用了统一的构造宏管线，而且只要内部的花括号 `{` 与 `}` 保持配对平衡，你在里面写多少个双引号 `"`、反斜杠 `\`、美元符 `$` 都全然无须转义，亦免于改变外围 Flurry 代码的语法。
+> 因为在 Flurry 里，`@path { ... }` 本来就是块状构造宏的标准调用语法。把原始字符串设计成 `@builtin.str.raw { ... }`，非但复用了统一的构造宏管线，而且只要内部的花括号 `{` 与 `}` 保持配对平衡，你在里面写多少个双引号 `"`、反斜杠 `\`、美元符 `$` 都全然无需转义，也不会改变外围 Flurry 代码的语法。
 
 ---
 
@@ -96,10 +98,10 @@ test {
          │
          ▼
   [ 步骤 2：构建任务将文本显式注册为目标的生成源码模块 (如 generated.packet) ]
-  （由构建系统 anar 建立任务依赖边，将生成文件纳入目标源码集）
+  （由统一驱动 luna 的构建任务建立依赖边，将生成文件纳入目标源码集）
          │
          ▼
-  [ 步骤 3：编译器前端 luna 解析并检查 generated.packet 模块 ]
+  [ 步骤 3：编译器前端解析并检查 generated.packet 模块 ]
   （生成源码必须完整通过语法、模块、可见性与类型检查。包根再通过
     `pub use generated.packet.Packet;` 暴露稳定入口）
 ```
@@ -117,23 +119,26 @@ pure comptime fn buffer_limit(debug: bool) -> u32 {
 }
 
 -- 2. 生成源码文本的辅助函数：返回 str，交由构建任务注册进 generated.packet 模块
-comptime fn packet_source() -> str {
+pure comptime fn packet_source() -> str {
     @builtin.str.raw {
         pub struct Packet {
-            pub id: u32,
+            id: u32,
         }
     }
 }
 
 test {
-    assumes buffer_limit(true) == 8;
-    assumes buffer_limit(false) == 64;
-    assumes packet_source() != "";
+    const LIMIT_DBG = buffer_limit(true);
+    const LIMIT_REL = buffer_limit(false);
+    const SRC = packet_source();
+    assumes LIMIT_DBG == 8u32;
+    assumes LIMIT_REL == 64u32;
+    assumes SRC != "";
 }
 ```
 
 当构建任务将 `packet_source()` 的产物注册为 `generated.packet` 模块并通过检查后，包根就可以干净利落地导出它：
-```flurry
+```text
 pub use generated.packet.Packet;
 ```
 
@@ -159,10 +164,18 @@ pub use generated.packet.Packet;
 > 但是。如果**解析文件 A 的语法**本身就需要先执行构造宏 M，而**准备构造宏 M** 又必须先解析完整的文件 A，那么每一步都在苦等尚未发生的下一步。这种准备依赖环在逻辑上是难以完成的，构建系统会直接诊断并报错该循环依赖。
 
 ```flurry
--- ❌ 编译期直接报错：仅在脚本或局部调用返回源码文本的函数，免于自动在当前模块凭空产生 Packet 类型声明
+pure comptime fn packet_source() -> str {
+    @builtin.str.raw {
+        pub struct Packet {
+            id: u32,
+        }
+    }
+}
+
+-- ❌ 编译期直接报错：仅在脚本或局部调用返回源码文本的函数，不会自动在当前模块凭空产生 Packet 类型声明
 fn reject_unregistered_generated_type() {
     const text = packet_source();
-    let p = Packet { id: 1 }
+    let p = Packet { id: 1u32 }
 }
 ```
 

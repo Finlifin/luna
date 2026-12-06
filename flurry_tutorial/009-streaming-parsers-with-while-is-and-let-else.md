@@ -18,7 +18,7 @@
 
 ## 一、 令人窒息的“右移缩进金字塔”
 
-来看看每个系统程序员都曾饱多层嵌套的匹配写法：
+来看看每个系统程序员都曾饱受多层嵌套之苦的匹配写法：
 
 ```flurry
 use std.prelude.*;
@@ -72,7 +72,7 @@ fn drain_and_sum_initial(queue: *EventQueue, target_ch: u8) -> u32 {
 }
 ```
 
-如下所示，直观感受一下 传统的结构有多么扭曲：
+如下所示，直观感受一下传统的结构有多么扭曲：
 
 ```text
   while true {
@@ -127,13 +127,25 @@ fn drain_and_sum_initial(queue: *EventQueue, target_ch: u8) -> u32 {
 
 > **🔍 语法小贴士：千万别漏掉模式后面的 `do`。**
 > 无论是单模式的 `if expr is pat do { ... }`，还是 `while expr is pat do { ... }`，模式 `pat` 和左花括号 `{` 之间**必须写关键字 `do`**。
-> 为什么？还记得我们在第 004 篇讲过的后缀扩展应用吗？如果允许省略 `do` 直接写 `while x is Foo do { a: 1 } { ... }`，编译器和读者都会晕头转向：后面紧跟的 `{ ... }` 到底是模式的一部分，还是循环体的开始？一个短短的 `do`，就像一道坚固的防火墙，把“模式匹配区”和“执行代码块”隔开。
+> 为什么？还记得我们在第 004 篇讲过的后缀扩展应用吗？如果允许省略 `do` 直接写 `while x is Foo { a: 1 } { ... }`，编译器和读者都会晕头转向：后面紧跟的 `{ ... }` 到底是模式的一部分，还是循环体的开始？一个短短的 `do`，就像一道坚固的防火墙，把“模式匹配区”和“执行代码块”隔开。
 
 ```flurry
 -- ❌ 编译期直接报错。
+use std.prelude.*;
+
+enum RawEvent {
+    tick,
+}
+
+struct EventQueue {
+    fn pop(*self) -> ?RawEvent {
+        null
+    }
+}
+
 fn missing_do_keyword(queue: *EventQueue) {
     -- 错误：`is ev?` 后面漏写了 `do` 关键字。
-    while queue.pop() is ev? do {
+    while queue.pop() is ev? {
         println("got event");
     }
 }
@@ -141,25 +153,50 @@ fn missing_do_keyword(queue: *EventQueue) {
 
 ### 形态 2：多臂 `while expr is do { case_arm* }`
 
-非但如此。如果在某些状态机循环里，你想在每一轮直接根据不同的模式走不同的分支（只要匹配上列出的任意一个分支就继续循环，或者在某个分支里 `break`），你甚至可以把 `pattern` 留空，写成**多臂匹配循环 `while expr is do { ... }`**（同样支持挂标签 `while:loop_name expr is ... do`。）：
+非但如此。如果在某些状态机循环里，你想在每一轮直接根据不同的模式走不同的分支（只要匹配上列出的任意一个分支就继续循环，或者在某个分支里 `break`），你甚至可以把 `pattern` 留空，写成**多臂匹配循环 `while expr is do { ... }`**（同样支持挂标签 `while:loop_name expr is ... do`）：
 
 ```flurry
+enum RawEvent {
+    tick,
+    frame { channel: u8, raw_byte: u8 },
+}
+
+struct EventQueue {
+    step: u8 = 0u8,
+
+    fn pop(*self) -> ?RawEvent {
+        let cur = self.step.*;
+        return null while cur >= 3u8;
+        self.step.* = cur + 1u8;
+        when {
+            cur == 0u8 => RawEvent.tick,
+            cur == 1u8 => RawEvent.frame { channel: 1u8, raw_byte: 0xA5u8 },
+            else => RawEvent.frame { channel: 1u8, raw_byte: 0xA2u8 },
+        }
+    }
+}
+
 -- 多臂形式：直接在 while 头部完成分发。
 fn count_frames(queue: *EventQueue) -> u32 {
     var frame_count = 0u32;
 
-    -- 注意：当 `queue.pop()` 为 `ev?` 时执行对应分支并继续下一轮；
-    -- 当为 `null` 时（未匹配或显式 break），离开循环。
-    while queue.pop() is ev? do {
-        ev match {
-            .tick => (),
-            .frame { channel: _, raw_byte: _ } => {
-                frame_count += 1u32;
-            },
-        }
+    -- 注意：当 `queue.pop()` 为 `.tick?` / `.frame?` 时执行对应分支并继续下一轮；
+    -- 当为 `null` 时显式 `break` 离开循环。
+    while queue.pop() is do {
+        (.tick)? => (),
+        (.frame { channel: _, raw_byte: _ })? => {
+            frame_count += 1u32;
+        },
+        null => break,
     }
 
     frame_count
+}
+
+test {
+    var q = EventQueue {}
+    let n = count_frames(q.ref);
+    assumes n == 2u32;
 }
 ```
 
@@ -178,7 +215,10 @@ fn count_frames(queue: *EventQueue) -> u32 {
 这意味着，当模式是**不可反驳的（Irrefutable，即 100% 必定匹配成功）**时，比如拆开一个二元组或结构体，你全然无需写 `else`，直接一行拆开：
 
 ```flurry
-let (row, col) = (2i32, 3i32);
+fn unpack_coords() -> i32 {
+    let (row, col) = (2i32, 3i32);
+    row + col
+}
 ```
 
 而当模式是**可反驳的（Refutable，即有可能匹配失败）**时——比如匹配枚举的某一个变体 `.frame { ... }`，或者匹配可选类型的有值分支 `val?`，或者匹配错误限定类型的成功分支 `ok!`——你只需要在语句末尾加上 **`else { ... }`**：
@@ -203,6 +243,8 @@ let (row, col) = (2i32, 3i32);
 
 ```flurry
 -- ❌ 编译期直接报错。
+use std.prelude.*;
+
 fn non_diverging_else(maybe_val: ?u8) -> u8 {
     let val? = maybe_val else {
         println("oops, it was null!");
@@ -213,7 +255,7 @@ fn non_diverging_else(maybe_val: ?u8) -> u8 {
 }
 ```
 
-现在，让我们把 **`while ... is ... do`**、**`let ... else`** 以及我们在第 007 篇学到的 **`continue while cond;`** 组合在一起，看看原本缩进了 9 层的 `drain_and_sum_initial` 被改造成 后变成了什么样：
+现在，让我们把 **`while ... is ... do`**、**`let ... else`** 以及我们在第 007 篇学到的 **`continue while cond;`** 组合在一起，看看原本缩进了 9 层的 `drain_and_sum_initial` 被改造后变成了什么样：
 
 ```flurry
 use std.prelude.*;
@@ -224,8 +266,18 @@ enum RawEvent {
 }
 
 struct EventQueue {
+    step: u8 = 0u8,
+
     fn pop(*self) -> ?RawEvent {
-        null
+        let cur = self.step.*;
+        return null while cur >= 4u8;
+        self.step.* = cur + 1u8;
+        when {
+            cur == 0u8 => RawEvent.tick,
+            cur == 1u8 => RawEvent.frame { channel: 2u8, raw_byte: 0xA9u8 }, -- 非目标通道
+            cur == 2u8 => RawEvent.frame { channel: 1u8, raw_byte: 0x00u8 }, -- 空心跳包
+            else => RawEvent.frame { channel: 1u8, raw_byte: 0xA5u8 },       -- 目标通道有效读数 5
+        }
     }
 }
 
@@ -263,14 +315,15 @@ fn drain_and_sum(queue: *EventQueue, target_ch: u8) -> u32 {
 }
 
 test {
-    let q = EventQueue {}
-    assumes drain_and_sum(q.ref, 1u8) == 0u32;
+    var q = EventQueue {}
+    let sum = drain_and_sum(q.ref, 1u8);
+    assumes sum == 5u32;
 }
 ```
 
 请把 `drain_and_sum` 和开头的 `drain_and_sum_initial` 放在一起对比一下：
 - 在第一个示例中，代码缩进了整整 5 层大括号，末尾连着 5 个 `}`，读到里面早忘了外面的条件是什么；
-- 在第二部分中，整个函数体从头到尾**只有 `while` 循环这一层缩进**。每一步检验就像在流水线上安检：合格的数据拆出 `ch`、`raw`、`val` 大步流星地往下走，不合格的数据在旁边的 `else { continue; }` 或 `continue while ...;` 处瞬间分流。
+- 在改造后的版本中，整个函数体从头到尾**只有 `while` 循环这一层缩进**。每一步检验就像在流水线上安检：合格的数据拆出 `ch`、`raw`、`val` 大步流星地往下走，不合格的数据在旁边的 `else { continue; }` 或 `continue while ...;` 处瞬间分流。
 
 ---
 
@@ -281,7 +334,7 @@ test {
 | 构造 | 语法形态 | 适用场景 | 关键语法与语义规则 |
 | :--- | :--- | :--- | :--- |
 | **条件匹配循环** | `while expr is pat do { ... }` | 持续拉取流/迭代器直到失配 | **`do` 关键字不可省略**；支持挂循环标签 `while:lbl`；也支持多臂 `while expr is do { ... }` |
-| **单模式分支** | `if expr is pat do { ... }` | 只关心单一模式分支（可接 `else`） | **`do` 关键字不可省略**；免于强制穷尽；同样支持多臂 `if expr is do { ... }` |
+| **单模式分支** | `if expr is pat do { ... }` | 只关心单一模式分支（可接 `else`） | **`do` 关键字不可省略**；不强制穷尽；同样支持多臂 `if expr is do { ... }` |
 | **不可反驳解构** | `let (x, y) = pair;` | 拆开元组或结构体字段 | 模式 100% 匹配，无需写 `else` |
 | **可反驳解构绑定** | `let pat = expr else { ... }` | 校验枚举变体、`?T`、`!Err T` 并提取变量 | 匹配成功则绑定进入外层后续作用域；**`else` 块必须发散（类型为 `never`）**；支持 `var pat = expr else` |
 

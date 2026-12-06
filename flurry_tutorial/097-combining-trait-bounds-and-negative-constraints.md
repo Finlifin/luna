@@ -9,6 +9,8 @@
 回到我们的遥测引擎。假设我们有两个基础接口：负责读取数值的 `Reading` 和负责提供设备名称的 `Named`：
 
 ```flurry
+use std.prelude.*;
+
 trait Reading {
     fn read(*self) -> u32;
 }
@@ -39,6 +41,8 @@ trait ReadingAndNamedBad {
 让我们看看 是如何用 `Reading + Named` 一步到位解决函数约束与父接口继承的：
 
 ```flurry
+use std.prelude.*;
+
 trait Reading {
     fn read(*self) -> u32;
 }
@@ -105,8 +109,8 @@ test {
 ```
 
 请牢记这三条关于 `+` 组合的核心语义边界：
-1. **逐项独立兑现，不偷懒**：如果把上面 `impl Named for Meter` 删掉，哪怕你在 `impl Report for Meter` 里面手写了一个 `fn name(*self) -> str`，编译器也会**直接报错**。因为提供子接口里的同名方法，免于自动替你创建父接口 `Named` 的实现证据。
-2. **保留各自声明身份，不按书写顺序赋优先级**：`Reading + Named` 和 `Named + Reading` 完全等价。如果两个接口碰巧有同名方法，书写在前面的免于自动覆盖后面的，调用时使用 `.as(Trait)` 显式指明来源即可。
+1. **逐项独立兑现，不偷懒**：如果把上面 `impl Named for Meter` 删掉，哪怕你在 `impl Report for Meter` 里面手写了一个 `fn name(*self) -> str`，编译器也会**直接报错**。因为提供子接口里的同名方法，不会自动替你创建父接口 `Named` 的实现证据。
+2. **保留各自声明身份，不按书写顺序赋优先级**：`Reading + Named` 和 `Named + Reading` 完全等价。如果两个接口碰巧有同名方法，书写在前面的不会自动覆盖后面的，调用时使用 `.as(Trait)` 显式指明来源即可。
 3. **支持带实参的完整接口实例**：`+` 号两边非但可以是简单的接口名，还可以是带参数的完整接口实例，例如 `where T :- Encode<.json> + Encode<.binary> + Named`。
 
 ### 💡 语法辨析：声明并约束类型变量的两种等价写法
@@ -114,6 +118,22 @@ test {
 在 Flurry 的 `where` 子句中，声明类型变量 `T` 并约束它满足 `Reading + Named` 有两种完全合法且等价的写法：
 
 ```flurry
+use std.prelude.*;
+
+trait Reading {
+    fn read(*self) -> u32;
+}
+
+trait Named {
+    fn name(*self) -> str;
+}
+
+fn show_reading(value: *T) -> void
+where T :- Reading + Named
+{
+    println("{}: {}", value.as(Named).name(), value.as(Reading).read());
+}
+
 -- 写法 A（推荐语法糖）：在声明 T 的同时直接用 :- 绑定正向约束
 fn process_a(value: *T) -> void
 where T :- Reading + Named
@@ -129,10 +149,9 @@ where
 {
     show_reading(value);
 }
-
--- ❌ 语法错误。requires 是子句引导词，不是放在变量名和 Trait 之间的中缀运算符。
--- fn process_bad(value: *T) -> void where T requires Reading { ... }
 ```
+
+> **⚠️ 常见语法误区**：`requires` 是子句引导词，**不是**放在变量名和 Trait 之间的中缀运算符，因此写成 `where T requires Reading` 属于语法错误。
 
 理解了写法 B（`requires T :- Reading + Named`），你就瞬间明白了：`T :- Trait` 本质上就是一个交由 **PTC（证明论式类型检查器）** 验证的**类型命题（Type Proposition）**。而这也正是通向否定约束的钥匙。
 
@@ -146,34 +165,47 @@ where
 
 这时候，很多初学者会下意识地想：“既然正向约束写在 `:-` 后面，那我直接写 `where T :- Reading + Named + not Disabled` 不就行了吗？”
 
-**行之难通。** 在 Flurry 中，这是一条明确的语法与语义边界：
+**完全行不通。** 在 Flurry 中，这是一条明确的语法与语义边界：
 > **`trait D :- ...` 和 `where T :- ...` 这两个 `:-` 位置专门用于正向能力组合（提供方法与关联项来源）；任何否定要求（如要求类型未实现某接口、或两个类型互异）必须写进子句的 `requires` 中。**
 
-让我们看看 正确的写法，以及编译器是如何在编译期拦截 `BrokenSensor` 的：
+让我们看看正确的写法，先验证正常传感器 `Meter` 通过否定约束检查：
 
 ```flurry
+use std.prelude.*;
+
+trait Reading {
+    fn read(*self) -> u32;
+}
+
+trait Named {
+    fn name(*self) -> str;
+}
+
 trait Disabled {}
 
-struct BrokenSensor {
-    code: u32,
+struct Meter {
+    value: u32,
 }
 
-impl Reading for BrokenSensor {
+impl Reading for Meter {
     fn read(*self) -> u32 {
-        self.code.*
+        self.value.*
     }
 }
 
-impl Named for BrokenSensor {
+impl Named for Meter {
     fn name(*self) -> str {
-        "broken"
+        "meter"
     }
 }
 
--- BrokenSensor 被标记为 Disabled
-impl Disabled for BrokenSensor {}
+fn show_reading(value: *T) -> void
+where T :- Reading + Named
+{
+    println("{}: {}", value.as(Named).name(), value.as(Reading).read());
+}
 
--- 正向能力用 :- 组合，否定约束写进 requires 子句。
+-- 正向能力用 :- 组合，否定约束写进 requires 子句
 fn show_enabled(value: *T) -> void
 where
     T :- Reading + Named,
@@ -184,13 +216,41 @@ where
 
 test {
     let meter = Meter { value: 8u32 }
-    -- ✅ Meter 实现了 Reading 和 Named，且证明违背 Disabled，编译通过。
+    -- ✅ Meter 实现了 Reading 和 Named，且已证明未实现 Disabled，编译通过并运行
     show_enabled(meter.ref);
+}
+```
 
+而当试图把实现了 `Disabled` 的 `BrokenSensor` 传给 `show_enabled` 时，编译器会直接拒绝：
+
+```flurry
+use std.prelude.*;
+
+trait Reading { fn read(*self) -> u32; }
+trait Named { fn name(*self) -> str; }
+trait Disabled {}
+
+struct BrokenSensor { code: u32 }
+impl Reading for BrokenSensor { fn read(*self) -> u32 { self.code.* } }
+impl Named for BrokenSensor { fn name(*self) -> str { "broken" } }
+impl Disabled for BrokenSensor {}
+
+fn show_reading(value: *T) where T :- Reading + Named {
+    println("{}: {}", value.as(Named).name(), value.as(Reading).read());
+}
+
+fn show_enabled(value: *T)
+where
+    T :- Reading + Named,
+    requires not (T :- Disabled)
+{
+    show_reading(value);
+}
+
+-- ❌ 编译期直接拒绝：BrokenSensor 实现了 Disabled，违反 requires not (T :- Disabled)
+test {
     let broken = BrokenSensor { code: 404u32 }
-    -- ❌ 编译期直接报错。
-    -- BrokenSensor 实现了 Disabled，违反了 requires not (T :- Disabled)。
-    -- show_enabled(broken.ref);
+    show_enabled(broken.ref);
 }
 ```
 
@@ -201,13 +261,30 @@ test {
 想象下面这个场景：如果有一个泛型中转函数 `forward_unverified`，它只声明了 `where T :- Reading + Named`，**并没有**声明 `requires not (T :- Disabled)`，却试图在函数体内部直接调用 `show_enabled(value)`：
 
 ```flurry
+use std.prelude.*;
+
+trait Reading { fn read(*self) -> u32; }
+trait Named { fn name(*self) -> str; }
+trait Disabled {}
+
+fn show_reading(value: *T) where T :- Reading + Named {
+    println("{}: {}", value.as(Named).name(), value.as(Reading).read());
+}
+
+fn show_enabled(value: *T)
+where
+    T :- Reading + Named,
+    requires not (T :- Disabled)
+{
+    show_reading(value);
+}
+
+-- ❌ 编译期直接拒绝：
+-- 在 forward_unverified 内部，T 只是一个尚未具体化的抽象类型参数。
+-- “尚未找到 T 实现 Disabled”有别于“已证明 not (T :- Disabled)”。
 fn forward_unverified(value: *T) -> void
 where T :- Reading + Named
 {
-    -- ❌ 编译期直接报错。
-    -- 在 forward_unverified 内部，T 只是一个尚未具体化的抽象类型参数。
-    -- 虽然当前上下文中“无从寻获 T 实现 Disabled 的正向证据”，
-    -- 但“未找到 / 仍未决（Pending）”有别于“已证明 not (T :- Disabled)”。
     show_enabled(value);
 }
 ```
@@ -241,11 +318,11 @@ where T :- Reading + Named
 但是在构建高性能序列化与遥测框架时，一个新的挑战马上就会出现：**特化（Specialization）**。
 
 比如说，我们既想为任意元素类型的样本包装器提供一个通用的描述实现：
-```flurry
+```text
 impl Describe for Sample<T> where T { ... }
 ```
-又想专门针对有符号整数 `Sample<i32>` 或字节数组 `Sample<[8]u8>` 提供一个高度优化的专属实现：
-```flurry
+又想专门针对有符号整数 `Sample<i32>` 或定长数组 `Sample<Array<u8, 8>>` 提供一个高度优化的专属实现：
+```text
 impl Describe for Sample<i32> { ... }
 ```
 当编译器看到 `Sample<i32>` 同时匹配这两份 `impl` 时，它是靠什么算法选出更精确的那一份的？如果有人写出了 `impl Classify for Pair<T, T>` 和 `impl Classify for Pair<A, B>`，重复出现的类型变量 `T` 会让前者的优先级更高吗？

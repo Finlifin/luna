@@ -136,17 +136,19 @@ test {
 
 > **💡 核心心智模型：`inline` 是编译期展开意向，不是篡改语言语义的特权。**
 > 1. **实参严格求值一次，候选失败先撤销再转发**：
->    当 `ask(produce_arg())#` 被展开为局部 `match` 时，请求实参 `produce_arg()` **严格在进入分支匹配前只求值一次**。即使内层部分处理器的模式或守卫（Guard）匹配失败、需要转发给外层处理器，也直接转发已求出的载荷，**免将 `produce_arg()` 重新执行第二遍**，亦免于凭空给仿射载荷授予 `Copy`。
+>    当 `ask(produce_arg())#` 被展开为局部 `match` 时，请求实参 `produce_arg()` **严格在进入分支匹配前只求值一次**。即使内层部分处理器的模式或守卫（Guard）匹配失败、需要转发给外层处理器，也直接转发已求出的载荷，**不会把 `produce_arg()` 重新执行第二遍**，也不会凭空给仿射载荷授予 `Copy`。
 > 2. **`resume` 与 `return` / `break` / `continue` 的边界泾渭分明**：
 >    在展开后的 Handler 分支中：
 >    - 写 **`resume val;`** 只跳出当前这一个效应请求的私有结果边界，把 `val` 交回给请求点，被处理的主体继续往下跑；
 >    - 而如果在 Handler 分支里直接写 **`return`**、**`break`** 或 **`continue`**，它们保留的是**安装该 Handler 所在的外层函数或外层词法循环目标**。展开器会自动生成清理被退出的生产者与中间层局部资源的析构代码，免令 `resume` 的私有边界误吞掉外层的 `return`。
 > 3. **未覆盖的请求若无外层 Handler 兜底，编译期直接报错。**
->    部分处理器（如只写了 `ask(true) => false`）之所以合法，是因为 `filtered() -> #ask bool` 在签名上声明了还会向外抛出 `#ask`。如果你在一个宣称已经消去 `#ask` 的函数里漏掉了 `ask(false)` 分支，编译器免将“没匹配上”当成隐式成功，而是直接按非穷尽处理报错。
+>    部分处理器（如只写了 `ask(true) => false`）之所以合法，是因为 `filtered() -> #ask bool` 在签名上声明了还会向外抛出 `#ask`。如果你在一个宣称已经消去 `#ask` 的函数里漏掉了 `ask(false)` 分支，编译器不会把“没匹配上”当成隐式成功，而是直接按非穷尽处理报错。
 
 ### 验证 `resume` 与词法 `return` 的精确边界，并拦截未覆盖请求
 
 ```flurry
+use std.prelude.*;
+
 inline effect transform(val: u32) -> u32;
 
 inline fn compute_pair() -> #transform u32 {
@@ -169,18 +171,30 @@ fn run_inline_transform() -> u32 {
     }
 }
 
+test {
+    -- 1u32 + (10u32 * 2u32) == 21
+    let res = run_inline_transform();
+    println("transformed: {}", res);
+    assumes res == 21;
+}
+```
+
+如果宣称已经消去了 `#ask`，却只覆盖了部分请求，编译器会直接拒绝：
+
+```flurry
+inline effect ask(value: bool) -> bool;
+
+inline fn produce() -> #ask bool {
+    ask(true)# and ask(false)#
+}
+
 fn broken_partial_handler() -> bool {
-    -- ❌ 编译期直接报错。
+    -- ❌ 编译期直接报错：partial effect handler requires an outer entry
     -- broken_partial_handler 的返回类型是纯 bool（未声明向外抛出 #ask），
     -- 但 Handler 只覆盖了 ask(true)，当 produce() 请求 ask(false)# 时既无内层匹配也无外层入口。
     produce()# {
         ask(true) => false,
     }
-}
-
-test {
-    -- 1u32 + (10u32 * 2u32) == 21
-    println("transformed: {}", run_inline_transform());
 }
 ```
 

@@ -66,6 +66,10 @@ pub fn demo_multi_attrs() -> bool {
 看下面两段最常见的代码：
 
 ```flurry
+struct Flag {
+    enabled: bool,
+}
+
 enum Message {
     empty,
     data { value: i32 },
@@ -75,12 +79,33 @@ fn check_flag(enabled: bool) -> i32 {
     if enabled { 1 } else { 0 }
 }
 
+fn from_flag() -> i32 {
+    if (Flag { enabled: true }).enabled { 1 } else { 0 }
+}
+
 fn is_empty(message: Message) -> bool {
     if message matches .empty {
         true
     } else {
         false
     }
+}
+
+fn has_data(message: Message) -> bool {
+    if (message matches .data { value: _ }) {
+        true
+    } else {
+        false
+    }
+}
+
+test {
+    let a = from_flag();
+    let b = is_empty(Message.empty);
+    let c = has_data(Message.data { value: 7 });
+    assumes a == 1;
+    assumes b;
+    assumes c;
 }
 ```
 
@@ -116,7 +141,12 @@ fn is_empty(message: Message) -> bool {
 如果在 `if` 条件顶层省略圆括号，直接写出 `.data { value: _ }` 并紧跟 `{ true }`，第一个 `{ value: _ }` 会被视为 `if` 分支体的开始，从而导致语法错误：
 
 ```flurry
--- ❌ 编译期语法报错：未加圆括号导致花括号边界冲突
+enum Message {
+    empty,
+    data { value: i32 },
+}
+
+-- ❌ 编译期语法报错：[E2007] 未加圆括号导致花括号边界冲突
 fn broken_unparenthesized_block_in_if(message: Message) -> bool {
     if message matches .data { value: _ } {
         true
@@ -130,12 +160,21 @@ fn broken_unparenthesized_block_in_if(message: Message) -> bool {
 
 ---
 
-## 三、 链式后缀视图（`expr'id`）与左结合规则
+## 三、 链式后缀视图（`expr'id`）与 AST → HIR 专用节点降级
 
 在前面的章节里，我们已经使用过单引号后缀视图（Take View）：
 1. **`value'type`**：获取表达式 `value` 的静态类型（Type View）；
 2. **`value'bitvec`**：获取表达式 `value` 的定宽位向量视图（BitVec View）；
-3. **`tag'intrinsic`**：从 `^intrinsic_enum` 标签获取硬件原语可调用入口。
+3. **`tag'intrinsic`**：从 `^attrs.compilation.intrinsic_enum` 标签获取硬件原语可调用入口。
+
+在编译器前端的 **AST → HIR Lowering** 阶段（见 `docs/compilation/syntax-and-hir.md`），**每一种已定义的 take view 操作都会直接进入其专属的 HIR 节点种类（dedicated HIR node kind）**，而绝不会被留作通用字符串投影让后续阶段反复猜测：
+
+| AST 表面形态 | HIR 专用节点形态（内部表示示意） |
+| :--- | :--- |
+| `value'type` | `TypeOf(lower(value))` |
+| `value'bitvec` | `BitVecView(lower(value))` |
+| `value'bitvec'type` | `TypeOf(BitVecView(lower(value)))` |
+| `tag'intrinsic` | `IntrinsicView(lower(tag))` |
 
 所有的后缀操作（包括 `.field`、`[idx]`、`(args)`、`'view`、`.as(T)`）都遵循**从左到右（左结合）**的组合顺序，因此我们可以自然地链式组合多个视图：
 

@@ -70,24 +70,30 @@ async effect double(value: u32) -> u32;
 让我们把这段来自官方规范（`docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md`）的标准示例完整写出来：
 
 ```flurry
+use std.prelude.*;
+
 async effect double(value: u32) -> u32;
 
-let total = (do {
-    -- 先连续发出两个异步效应请求，各自立即登记子工作并取得 Future。
-    let first = double(20u32)#;
-    let second = double(1u32)#;
-    println("submitted");
+test {
+    struct Runtime {}
+    let runtime = Runtime {}
+    let total = (do {
+        -- 先连续发出两个异步效应请求，各自立即登记子工作并取得 Future。
+        let first = double(20u32)#;
+        let second = double(1u32)#;
+        println("submitted");
 
-    -- 需要结果时才分别 .await 等待
-    let left = first.await;
-    let right = second.await;
-    left + right
-}# {
-    -- async 分支：在子 task 的执行栈上运行
-    async double(value) => value * 2u32,
-}).use(runtime);
+        -- 需要结果时才分别 .await 等待
+        let left = first.await;
+        let right = second.await;
+        left + right
+    }# {
+        -- async 分支：在子 task 的执行栈上运行
+        async double(value) => value * 2u32,
+    }).use(runtime);
 
-println("{}", total);
+    println("{}", total);
+}
 ```
 运行这段代码，两个请求都在第一次 `.await` 之前就已经发出并打印了 `"submitted"`，最终输出 `42`。
 
@@ -104,30 +110,36 @@ println("{}", total);
 - 随后，你直接用熟悉的 `!` 错误传播或 `completed! { .Zero => ... }` 错误消去语法处理它即可。
 
 ```flurry
+use std.prelude.*;
+
 enum DivideErr { Zero, }
 
 async effect divide(numerator: u32, denominator: u32) -> !DivideErr u32;
 
-let value = (do {
-    -- 1. 发起异步除法请求，取得 Future `pending`
-    let pending = divide(12u32, 0u32)#;
+test {
+    struct Runtime {}
+    let runtime = Runtime {}
+    let value = (do {
+        -- 1. 发起异步除法请求，取得 Future `pending`
+        let pending = divide(12u32, 0u32)#;
 
-    -- 2. .await 等待子工作完成，取得结果 `completed : !DivideErr u32`
-    let completed = pending.await;
+        -- 2. .await 等待子工作完成，取得结果 `completed : !DivideErr u32`
+        let completed = pending.await;
 
-    -- 3. 使用普通错误消去语法 `! { ... }` 处理 DivideErr。
-    completed! { .Zero => 0u32, }
-}# {
-    async divide(numerator, denominator) => {
-        if denominator == 0u32 {
-            error DivideErr.Zero
-        } else {
-            numerator / denominator
-        }
-    },
-}).use(runtime);
+        -- 3. 使用普通错误消去语法 `! { ... }` 处理 DivideErr。
+        completed! { .Zero => 0u32, }
+    }# {
+        async divide(numerator, denominator) => {
+            if denominator == 0u32 {
+                error DivideErr.Zero
+            } else {
+                numerator / denominator
+            }
+        },
+    }).use(runtime);
 
-println("{}", value);
+    println("{}", value);
+}
 ```
 
 运行结果输出 `0`。你看，异步等待（`.await`）只管把子任务算出来的 `!DivideErr u32` 交到你手上，错误处理依然走纯粹的 `!` 错误通道，两者各司其职而互无干犯。
@@ -141,14 +153,16 @@ println("{}", value);
 ### 红线 1：删掉处理器分支上的 `async` 关键字，有别于“同步返回一个已完成 Future”
 有些同学在写单元测试 Mock 时可能会想：“既然我在测试里只是算个 `value * 2u32`，我能否把 Handler 分支里的 `async double(value) => ...` 前面的 `async` 删掉，写成普通同步分支？”
 
-**行之难通。** `docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md` 明确指出：
+**不行。** `docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md` 明确指出：
 > **`async` 声明与 `async` 分支相对应……删去 `async` 不表示“自动构造已完成 `Future`”，而是入口类别违背该声明。**
 即使你在测试里只做简单计算，也仍须写 `async double(value) => value * 2u32`，以保留子工作归属与 `Future` 交付契约。
 
 ```flurry
+struct Runtime {}
 async effect double(value: u32) -> u32;
 
 fn bad_missing_async_arm() {
+    let runtime = Runtime {}
     let total = (do {
         let f = double(10u32)#;
         f.await
@@ -162,7 +176,7 @@ fn bad_missing_async_arm() {
 ```
 
 ### 红线 2：无法默认复制一个只能消费一次（`Once`）的异步结果
-当 `first.await` 交付的结果类型 `Y` 是一个只允许消费一次的仿射资源（并非 `Copy` 的拥有权对象）时，第一次 `.await` 就已经把结果的所有权移交给了调用者；此时如果你试图对同一个 `first` 再次 `.await`，或者试图复制其内部的等待 continuation，编译器会依据结果交付协议与仿射所有权规则直接拦截。
+当 `first.await` 交付的结果类型 `Y` 是一个只允许消费一次的仿射资源（非 `Copy` 的拥有权对象）时，第一次 `.await` 就已经把结果的所有权移交给了调用者；此时如果你试图对同一个 `first` 再次 `.await`，或者试图复制其内部的等待 continuation，编译器会依据结果交付协议与仿射所有权规则直接拦截。
 
 ---
 

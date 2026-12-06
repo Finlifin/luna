@@ -15,7 +15,7 @@
 在没有精化类型的语言里（传统做法），如果我们想限制一个编译期函数只接受正整数或只接受元组，通常只能把检查塞进函数体内部的 `assert` 里：
 
 ```flurry
--- ❌ 传统的被动防御：签名上看不出任何约束，全靠进门后再 assert
+-- 💭 传统的被动防御写法：签名上看不出任何约束，全靠进门后再 assumes 断言
 pure comptime fn bad_checked_index(index: Integer, length: Integer) -> Integer {
     assumes 0 <= index and index < length;
     index
@@ -67,30 +67,37 @@ $$\text{refinement\_type} \rightarrow \text{\texttt{refines}}\ \{\ expr\ \}\ exp
 
 ```flurry
 -- value 的基础类型是 Any，但被 `Type.predicates.is_tuple(Itself)` 精化：
--- 只有当传入值的类型 Itself 是一个 Tuple<...> 时，才允许通过。
+-- 只有当传入值的类型 Itself 是一个 Tuple<...> 时，才允许通过（不论二元组还是三元组）。
 fn accept_tuple(
     value: refines { Type.predicates.is_tuple(Itself) } Any,
-) -> Any {
-    value
-}
-
--- 我们还可以用 `comptime predicate` 定义可复用的命名逻辑谓词
-comptime predicate is_valid_rank(rank: Integer) {
-    1 <= rank and rank <= 8
+) -> bool {
+    true
 }
 
 test {
-    let pair: Tuple<u32, bool> = (7u32, true);
-    let echoed = accept_tuple(pair);
-    assumes echoed.0 == 7u32;
-    assumes echoed.1;
-    assumes is_valid_rank(4);
+    assumes accept_tuple((7u32, true));
+    assumes accept_tuple((1u32, 2u32, 3u32));
 }
 ```
 
-如果有人试图把一个普通的标量整数 `7u32` 塞进只收元组的 `accept_tuple`：
+而在需要复用复杂编译期布尔逻辑时，语言规范（`docs/comptime/normalization-and-instantiation.md`）还支持用 `comptime predicate` 定义命名谓词：
 
 ```flurry
+-- 用 `comptime predicate` 定义可复用的命名逻辑谓词（无 `fn` 与 `-> bool`）
+comptime predicate is_valid_rank(rank: Integer) {
+    1 <= rank and rank <= 8
+}
+```
+
+如果有人试图把一个普通的标量整数 `7u32` 塞进只收元组的 `accept_tuple`，精化筛网会直接拒绝：
+
+```flurry
+fn accept_tuple(
+    value: refines { Type.predicates.is_tuple(Itself) } Any,
+) -> bool {
+    true
+}
+
 -- ❌ 编译期直接报错：7u32 的类型是 u32，令 Type.predicates.is_tuple(Itself) 为 false，无法通过精化筛网
 fn reject_non_tuple() {
     let bad = accept_tuple(7u32);
@@ -125,11 +132,29 @@ fn reject_non_tuple() {
   • 契约证明自动闭合。
 ```
 
-来看真实可运行的 进阶代码：
+先看单步 `requires` 前置契约在当前 `luna` 编译器下的实测验证：
+
+```flurry
+-- 要求传入的 index 必须处于 [0, length) 半开区间内
+pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
+where
+    requires 0 <= index and index < length
+{
+    index
+}
+
+const VALID_IDX: usize = checked_index(2, 4).to_usize();
+
+test {
+    assumes VALID_IDX == 2;
+}
+```
+
+而在完整的 `requires` + `ensures` 契约接力设计中（详见 `docs/type/refined-type.md`），命名返回值写作 `-> result: Integer`（不加圆括号），`next_index` 的后置保证会自动支撑下游 `checked_index` 的前置要求：
 
 ```flurry
 -- 第 1 棒：承诺返回值 result 严格等于 index + 1
-pure comptime fn next_index(index: Integer) -> (result: Integer)
+pure comptime fn next_index(index: Integer) -> result: Integer
 where
     ensures result == index + 1
 {
@@ -154,20 +179,26 @@ where
     checked_index(step, length)
 }
 
+const NEXT_IDX: usize = next_checked_index(2, 4).to_usize();
+
 test {
     -- 2 + 1 < 4 成立，编译期顺利通过并算出 3
-    const idx = next_checked_index(2, 4);
-    assumes idx == 3;
+    assumes NEXT_IDX == 3;
 }
 ```
 
-如果调用者在编译期传入了会导致下一步越界的 `index = 3, length = 4`（此时 `3 + 1 < 4` 为假）：
+如果调用者在编译期传入了越界参数（例如对 `checked_index` 传入 `(4, 4)`，违反 `index < length`）：
 
 ```flurry
--- ❌ 编译期直接报错：传入 (3, 4) 违反了 next_checked_index 的前置契约 `index + 1 < length`
-comptime {
-    let out_of_bounds = next_checked_index(3, 4);
+pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
+where
+    requires 0 <= index and index < length
+{
+    index
 }
+
+-- ❌ 编译期直接报错（[E7005]）：传入 (4, 4) 违反了 checked_index 的前置契约 `index < length`
+const OUT_OF_BOUNDS: Integer = checked_index(4, 4);
 ```
 
 ---
@@ -191,7 +222,7 @@ comptime {
 | `itself` | 值级自指代词 | 在值精化约束中指代当前被检查的**目标值** |
 | `comptime predicate P(...)` | 命名编译期谓词 | 封装可复用的纯编译期布尔逻辑命题 |
 | `where requires expr` | 前置契约子句 | 调用方在传入参数时必须被证明成立的命题 |
-| `where ensures expr` | 后置契约子句 | 函数返回时向调用方提供的已证事实（可绑定返回值名如 `(result: Integer)`） |
+| `where ensures expr` | 后置契约子句 | 函数返回时向调用方提供的已证事实（可绑定返回值名如 `-> result: Integer`） |
 
 ---
 

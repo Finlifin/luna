@@ -6,19 +6,26 @@
 而在 Flurry 中，当你翻开静态形状张量库 `Tensor` 的源码时，看到的却是这样清爽如诗的签名：
 
 ```flurry
+struct Tensor where T, b: usize, c: usize, h: usize, w: usize {
+    scale: T,
+}
+
 fn conv2d_first_channel(
     input: Tensor<T, b, c, h, w>,
-) -> Tensor<T, b, 1usize, h, w>
+) -> Tensor<T, b, 1, h, w>
 where
     T :- Copy,
     b: usize,
     c: usize,
     h: usize,
     w: usize,
-    requires c > 0usize
+    requires c > 0
+{
+    Tensor<T, b, 1, h, w> { scale: input.scale }
+}
 ```
 
-第一眼看到这段代码，你的注意力立刻聚焦在最核心的业务签名上：`conv2d_first_channel(input: Tensor<T, b, c, h, w>) -> Tensor<T, b, 1usize, h, w>`。至于 `T` 是类型参数、`b/c/h/w` 是编译期 `usize` 维度参数、以及 `c > 0usize` 的前置条件，全都整整齐齐地收纳在末尾的 `where` 子句里。
+第一眼看到这段代码，你的注意力立刻聚焦在最核心的业务签名上：`conv2d_first_channel(input: Tensor<T, b, c, h, w>) -> Tensor<T, b, 1, h, w>`。至于 `T` 是类型参数、`b/c/h/w` 是编译期 `usize` 维度参数、以及 `c > 0` 的前置条件，全都整整齐齐地收纳在末尾的 `where` 子句里。
 
 此外：既然 `T, b, c, h, w` 写在函数参数列表**后面**的 `where` 子句里，为什么前面的参数 `input: Tensor<T, b, c, h, w>` 却能直接引用它们？编译器到底按什么顺序解析参数阶段依赖？调用端又是怎么省去书写 `<f32, 1, 3, 224, 224>` 就能自动完成隐式推导的？
 
@@ -73,18 +80,18 @@ where
 
 ### 2. 编译期值子句参数（`n: usize`）与 `requires` 前置条件
 
-在 2LTT 体系下，`where` 子句里的参数非但可以是 `Type`，还可以是任意可出现在类型签名中的编译期参数（比如数组长度 `n: usize`、标志位 `flag: bool`、形状列表 `s: meta.List<usize>`、闭包环境 `c: Type.vars.Closure`、可达集 `r: Type.vars.ReachSet`），并且紧接着就能用 `requires` 对这个编译期参数施加约束。
+在 2LTT 体系下，`where` 子句里的参数非但可以是 `Type`，还可以是任意可出现在类型签名中的编译期参数（比如数组长度 `n: usize`、标志位 `flag: bool`、形状列表 `s: meta.List<usize>`、闭包环境 `c: Type.vars.Closure`），并且紧接着就能用 `requires` 对这个编译期参数施加约束。
 
-> **📏 子句参数命名规范**：在 `where` 子句和 `<...>` 参数列表中，**只有类型参数（`: Type` 或 `:- Trait`）和类型构造子参数（`-> Type`）使用大驼峰（`PascalCase`）命名**；所有并非类型子句参数（如 `n: usize`、`s: meta.List<usize>`、`format: Symbol`、`c: Type.vars.Closure`、`r: Type.vars.ReachSet` 等）一律使用 `snake_case` 命名。
+> **📏 子句参数命名规范**：在 `where` 子句和 `<...>` 参数列表中，**只有类型参数（`: Type` 或 `:- Trait`）和类型构造子参数（`-> Type`）使用大驼峰（`PascalCase`）命名**；所有非类型子句参数（如 `n: usize`、`s: meta.List<usize>`、`format: Symbol`、`c: Type.vars.Closure` 等）一律使用 `snake_case` 命名。
 
 ```flurry
 fn first_element(values: Array<T, n>) -> T
 where
     T :- Copy,
     n: usize,
-    requires n > 0usize
+    requires n > 0
 {
-    values[0usize]
+    values[0].*
 }
 ```
 
@@ -162,36 +169,55 @@ where
    - **默认隐式推导**：编译器会根据你传入的实参 `my_array` 的类型（比如 `Array<f32, 4usize>`），自动逆向推导出阶段 ① 的子句参数 `T = f32, n = 4usize`，并检查 `requires 4usize > 0usize`。
    - **显式 `<...>` 实参或元组展开**：当某个子句参数没有出现在普通参数类型里（或者你想覆盖可选子句参数 `.Acc` 的默认值），你可以在调用时显式传入 `<...>`，甚至用 `...` 将编译期函数返回的元组直接展开进 `<...>`。
 
-来看一段展示隐式推导、显式指定与编译期拦截的完整代码：
+来看一段展示隐式推导、显式指定与元组展开的完整可执行代码：
 
 ```flurry
 -- 一个编译期辅助函数，返回类型为 Tuple<Type, usize> 的编译期元组
 pure comptime fn f32_vec4_packet() -> Tuple<Type, usize> {
-    (f32, 4usize)
+    (f32, 4)
 }
 
 fn first_element(values: Array<T, n>) -> T
 where
     T :- Copy,
     n: usize,
-    requires n > 0usize
+    requires n > 0
 {
-    values[0usize]
+    values[0].*
 }
 
-fn demo_calls(arr4: Array<f32, 4usize>, empty: Array<f32, 0usize>) {
+test {
+    let arr4: Array<f32, 4> = [1.0, 2.0, 3.0, 4.0];
+
     -- ✅ 方式 1：隐式推导。
-    -- 编译器从 arr4: Array<f32, 4usize> 自动推导出 T = f32, n = 4usize
+    -- 编译器从 arr4: Array<f32, 4> 自动推导出 T = f32, n = 4
     let a = first_element(arr4);
 
-    -- ✅ 方式 2：显式传入子句参数 <f32, 4usize>
-    let b = first_element<f32, 4usize>(arr4);
+    -- ✅ 方式 2：显式传入子句参数 <f32, 4>
+    let b = first_element<f32, 4>(arr4);
 
-    -- ✅ 方式 3：用 ... 把编译期元组 (f32, 4usize) 展开进子句参数列表。
+    -- ✅ 方式 3：用 ... 把编译期元组 (f32, 4) 展开进子句参数列表。
     let c = first_element<...f32_vec4_packet()>(arr4);
 
+    assumes a == 1.0 and b == 1.0 and c == 1.0;
+}
+```
+
+而一旦传入空数组 `Array<f32, 0>`，编译器会在调用点当场拦截：
+
+```flurry
+fn first_element(values: Array<T, n>) -> T
+where
+    T :- Copy,
+    n: usize,
+    requires n > 0
+{
+    values[0].*
+}
+
+fn demo_bad_call(empty: Array<f32, 0>) {
     -- ❌ 编译期直接报错。
-    -- 推导得出 T = f32, n = 0usize，违反了 where 子句中的 requires n > 0usize。
+    -- 推导得出 T = f32, n = 0，违反了 where 子句中的 requires n > 0。
     let bad = first_element(empty);
 }
 ```

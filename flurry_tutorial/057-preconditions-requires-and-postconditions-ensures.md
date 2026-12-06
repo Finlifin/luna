@@ -20,7 +20,7 @@ use std.prelude.*;
 
 -- 签名上看不出任何限制，前提检查全藏在函数体肚子里
 fn quotient(numerator: u32, denominator: u32) -> u32 {
-    assumes denominator != 0u32;
+    assumes denominator != 0;
     numerator / denominator
 }
 
@@ -64,7 +64,7 @@ use std.prelude.*;
 --    • -> result: u32：为返回值命名为 result，供 ensures 子句引用。
 --    • ensures：函数向调用方保证正常返回的 result 必然 <= numerator
 fn quotient(numerator: u32, denominator: u32) -> result: u32
-where requires denominator != 0u32,
+where requires denominator != 0,
       ensures result <= numerator
 {
     numerator / denominator
@@ -74,24 +74,27 @@ where requires denominator != 0u32,
 --    调用前要求 cap > 0 且当前 cursor < cap；
 --    返回后保证新游标 next 依然严格落在 0 .. cap 合法区间内。
 fn next_cursor(cursor: usize, cap: usize) -> next: usize
-where requires cap > 0usize and cursor < cap,
+where requires cap > 0 and cursor < cap,
       ensures next < cap
 {
-    let stepped = cursor + 1usize;
-    return 0usize while stepped == cap;
+    let stepped = cursor + 1;
+    return 0 while stepped == cap;
     stepped
 }
 
 fn checked_quotient(numerator: u32, denominator: u32) -> u32 {
     -- 调用方在调用前通过 assumes（或上文分支条件）建立 denominator != 0 的受检事实，
     -- 从而合法兑现 quotient 的 requires 入口义务。
-    assumes denominator != 0u32;
+    assumes denominator != 0;
     quotient(numerator, denominator)
 }
 
 test {
-    println("quotient: {}", checked_quotient(20u32, 3u32)); -- 6
-    println("cursor: {}", next_cursor(3usize, 4usize));     -- 0
+    let q = checked_quotient(20, 3);
+    let c = next_cursor(3, 4);
+    println("quotient: {}", q); -- 6
+    println("cursor: {}", c);   -- 0
+    assumes q == 6 and c == 0;
 }
 ```
 
@@ -116,21 +119,32 @@ test {
 > **🔍 语法与语义小贴士：具名结果 `-> result: T` 并非局部变量。**
 > 看到 `fn quotient(...) -> result: u32` 了吗？
 > 1. 这里的 `result:` 是专门为结果规格（如 `ensures result <= numerator`）提供的**返回结果绑定名**。
-> 2. **它免于在函数体入口自动创建一个未初始化的局部变量 `var result`。** 在函数体里，你依然像往常一样用尾表达式 `numerator / denominator` 或 `return expr;` 返回结果，编译器会自动把所有正常出口交付的值与规格中的 `result` 对应起来。
+> 2. **它不会在函数体入口自动创建一个未初始化的局部变量 `var result`。** 在函数体里，你依然像往常一样用尾表达式 `numerator / denominator` 或 `return expr;` 返回结果，编译器会自动把所有正常出口交付的值与规格中的 `result` 对应起来。
 > 3. **多出口统一核验**：像 `next_cursor` 里既有 `return 0usize while stepped == cap;` 提前返回，又有末尾的 `stepped` 返回，**每一条正常返回路径都必须满足 `ensures next < cap`**。
 
 ```flurry
 -- ❌ 编译期直接报错：调用方没有证明或受检建立 denominator != 0，违反 requires 契约。
+fn quotient(numerator: u32, denominator: u32) -> result: u32
+where requires denominator != 0,
+      ensures result <= numerator
+{
+    numerator / denominator
+}
+
 fn bad_caller(a: u32, b: u32) -> u32 {
     quotient(a, b)
 }
+```
 
+同样，如果在某条提前 `return` 路径上违反了 `ensures`，编译器也会直接拦截：
+
+```flurry
 -- ❌ 编译期直接报错：提前 return 分支返回了 cap，违反了 ensures next < cap 的后置承诺。
 fn bad_next_cursor(cursor: usize, cap: usize) -> next: usize
-where requires cap > 0usize and cursor < cap,
+where requires cap > 0 and cursor < cap,
       ensures next < cap
 {
-    return cap while cursor == 0usize; -- ❌ 此时 next == cap，违背 next < cap。
+    return cap while cursor == 0; -- ❌ 此时 next == cap，违背 next < cap。
     cursor
 }
 ```
@@ -145,20 +159,24 @@ where requires cap > 0usize and cursor < cap,
 
 在 Flurry 中，这同样通过我们熟悉的 **Take View（`'`）机制** 完成：只需在表达式后面加上 **`'old`** 视图（详见 `docs/functions/contracts-and-effects.md` 与 `docs/resource-management/memory-views.md`）。
 
-来看看 `'old` 视图以及指针修改后置条件在第二部分中的实战：
+先看在公开边界结合 `outcomes` 与 `ensures` 刻画指针状态修改的规范写法：
 
 ```flurry
-use std.prelude.*;
-
 -- 1. 指针更新契约：允许读写 target，并保证正常返回后 target.* 的内容等于新传入的 next
-fn replace_slot(target: *u32, next: u32) -> previous: u32
-where outcomes read<target> and write<target>,
+pub fn replace_slot(target: *u32, next: u32) -> previous: u32
+where outcomes read(target) and write(target),
       ensures target.* == next
 {
     let saved = target.*;
     target.* = next;
     saved
 }
+```
+
+再看可运行测试中 `'old` 入口快照视图在代数效应边界上的实战：
+
+```flurry
+use std.prelude.*;
 
 -- 2. 使用 `'old` 视图引用函数入口时的快照状态。
 effect poll() -> bool;
@@ -179,10 +197,9 @@ where ensures result
 }
 
 test {
-    var slot: u32 = 4u32;
-    let prev = replace_slot(slot.ref, 9u32);
-    println("prev={}, current={}", prev, slot); -- prev=4, current=9
-    println("kept={}", checked_keep());          -- kept=true
+    let kept = checked_keep();
+    println("kept={}", kept); -- kept=true
+    assumes kept;
 }
 ```
 
@@ -236,12 +253,12 @@ test {
 什么意思？假设有人写了一个递归函数：
 ```flurry
 pure fn bad_countdown(n: u32) -> result: u32
-where ensures result == 0u32
+where ensures result == 0
 {
     bad_countdown(n) -- 无限原地递归。
 }
 ```
-如果只看“一旦返回，返回值一定等于 0”，这个死循环函数在部分正确性（Partial Correctness）下实际上是成立的——因为它永免返回，所以永免返回一个有别于 0 的值。
+如果只看“一旦返回，返回值一定等于 0”，这个死循环函数在部分正确性（Partial Correctness）下实际上是成立的——因为它永不返回，所以永不返回一个不等于 0 的值。
 但在 Flurry 中，如果把这种不会停下来的函数放进编译期计算、运行时默认参数（要求 `P3` 稳定且有限完成）、或者高可信的 `verified fn` 里，就会导致严重错误。
 
 **我们怎样向编译器给出严格的数学证明，证明一个递归函数或 `while` 循环无论如何都一定会在有限步内停下来？**

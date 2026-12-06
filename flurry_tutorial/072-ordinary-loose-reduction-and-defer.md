@@ -121,27 +121,18 @@ comptime fn Selected(flag: bool) -> Type {
     }
 }
 
--- ✅ 改进写法：使用 defer Selected(flag) 显式推迟并非 Normal-Form 类型的具体求值。
+-- ✅ 改进写法：使用 defer Selected(flag) 显式推迟非 Normal-Form 类型的具体求值。
+-- 在定义端 Normalization 阶段，参数与返回值类型都保持为同一个延迟类型 defer Selected(flag)，
+-- 因此直接透传 value 在不展开 Selected(flag) 的前提下即可严格通过定义端检查；
+-- 到调用端 Instantiation 代入具体 flag 后，编译器立刻算出它的真身。
 fn inspect_selected(
     comptime flag: bool,
     value: defer Selected(flag),
-) -> i32 {
-    -- 在定义端 Normalization 阶段：
-    -- value 的具体类型尚未展开，它在函数体中只暴露 Any（及显式附加的契约）。
-    -- 当我们在下面用 inline if 根据 flag 分支处理时，
-    -- 在调用端 Instantiation 代入具体 flag 后，Selected(flag) 就会立刻算出真身。
-    inline if flag {
-        value
-    } else {
-        if value {
-            1i32
-        } else {
-            0i32
-        }
-    }
+) -> defer Selected(flag) {
+    value
 }
 
-fn demo_defer() {
+test {
     -- 调用 1：flag = true
     -- Instantiation 阶段算出 Selected(true) == i32，第二个参数必须传 i32。
     let a = inspect_selected(true, 42i32);
@@ -150,6 +141,29 @@ fn demo_defer() {
     -- Instantiation 阶段算出 Selected(false) == bool，第二个参数必须传 bool。
     let b = inspect_selected(false, true);
 
+    assumes a == 42i32 and b;
+}
+```
+
+而一旦调用端传入了与 `Selected(flag)` 不匹配的值，Instantiation 阶段会立刻报错拦截：
+
+```flurry
+comptime fn Selected(flag: bool) -> Type {
+    if flag {
+        i32
+    } else {
+        bool
+    }
+}
+
+fn inspect_selected(
+    comptime flag: bool,
+    value: defer Selected(flag),
+) -> defer Selected(flag) {
+    value
+}
+
+fn bad_defer_call() {
     -- ❌ 编译期在调用端直接报错。
     -- 当 flag = true 时，defer Selected(true) 归约为 i32，传入 false (bool) 类型失配。
     let bad = inspect_selected(true, false);
@@ -191,9 +205,17 @@ where
 
 > **⚠️ 重要安全边界：在定义端，未展开的 `defer` 类型只能当 `Any` 用。**
 > 也许你会问：“既然 `value: defer Selected(flag)` 推迟到了调用端才算具体类型，那如果我在普通代码里直接对 `value` 写 `value + 1i32`（没有分支也没有约束），Normalization 会放过它吗？”
-> **并非如此。** 在定义端未展开时，`defer Selected(flag)` 对普通代码只暴露最基础的 `Any`（以及你在 `where`/`requires` 中显式补充的约束）。如果你在普通代码里直接把 `value` 当成 `i32` 做加法，定义端 Normalization 会立刻报错——因为 `Any` 暂未涵盖 `+`。
+> **绝非如此。** 在定义端未展开时，`defer Selected(flag)` 对普通代码只暴露最基础的 `Any`（以及你在 `where`/`requires` 中显式补充的约束）。如果你在普通代码里直接把 `value` 当成 `i32` 做加法，定义端 Normalization 会立刻报错——因为 `Any` 并不支持 `+`。
 
 ```flurry
+comptime fn Selected(flag: bool) -> Type {
+    if flag {
+        i32
+    } else {
+        bool
+    }
+}
+
 fn bad_defer_use(
     comptime flag: bool,
     value: defer Selected(flag),

@@ -53,20 +53,46 @@ impl Describe for Sample<i32> {
 ```
 
 有两条非常重要但容易被忽略的细节：
-1. **附加的 `requires` 约束或重复类型变量只决定“是否适用”，免增结构精度**：
+1. **附加的 `requires` 约束或重复类型变量只决定“是否适用”，不增加结构精度**：
    例如，`impl Classify for Pair<T, T> where T: Type` 与 `impl Classify for Pair<A, B> where A: Type, B: Type` 的实现头在第一层都是两个未定泛型槽 `Pair<◇, ◇>`，因此它们的**结构精度相同（都是 1）**。写成 `Pair<T, T>` 只是多了一个 `A == B` 的适用性前提，并未让它比 `Pair<A, B>` 结构精度更高。
 2. **必须等待参数类型揭晓，不提前抢跑选用宽泛实现**：
    如果在某个泛型调用点中，变量 `item` 的类型暂时是 `Sample<?M>`（其中 `?M` 稍后由兄弟参数确定为 `i32`），即使宽泛的 `impl Describe for Sample<T>` 已经能匹配任何 `Sample<?M>`，类型检查器也**不会抢先锁定宽泛实现**，而是等待 `?M` 确定为 `i32` 后，准确选中结构精度更高的 `impl Describe for Sample<i32>`。
 
 ```flurry
+trait Describe {
+    fn describe(*self) -> str;
+}
+
+struct Sample
+where T: Type
+{
+    value: T,
+}
+
+impl Describe for Sample<T>
+where T: Type
+{
+    fn describe(*self) -> str {
+        "generic sample"
+    }
+}
+
+impl Describe for Sample<i32> {
+    fn describe(*self) -> str {
+        "signed i32 sample"
+    }
+}
+
 test specificity_selection {
     let signed = Sample<i32> { value: 7 }
     let flag = Sample<bool> { value: true }
 
     -- Sample<i32> 精确命中结构精度为 2 的特化实现
-    assumes signed.describe() == "signed i32 sample";
+    let s_desc = signed.describe();
+    let f_desc = flag.describe();
+    assumes s_desc == "signed i32 sample";
     -- Sample<bool> 命中结构精度为 1 的通用实现
-    assumes flag.describe() == "generic sample";
+    assumes f_desc == "generic sample";
 }
 ```
 
@@ -76,13 +102,18 @@ test specificity_selection {
 
 在利用 `comptime` 编写条件特化逻辑时，需要注意区分：
 - **Trait 的 `where requires` 子句**：用于声明某个 `impl` 的适用前提。当 `requires` 违背时，该 `impl` 候选被安全排除，继续选择其他适用候选；
-- **显式调用的 `meta.compilation.err(...)`**：当程序员在已选定执行的 `comptime` 块中显式调用 `meta.compilation.err("...")` 时，它代表一个确定性的编译期报错，免遭当成“某个候选无从适用”而静默忽略：
+- **显式调用的 `meta.compilation.err(...)`**：当程序员在已选定执行的 `comptime` 求值中显式调用 `meta.compilation.err("...")` 时，它代表一个确定性的编译期报错，不会被当成“某个候选无从适用”而静默忽略：
 
 ```flurry
-const FAIL: i32 = comptime {
-    -- ❌ 显式触发的编译期错误会直接报告给开发者
-    meta.compilation.err("explicit configuration failure");
+comptime fn require_enabled(enabled: bool) -> i32 {
+    if not enabled {
+        -- ❌ 显式触发的编译期错误会直接报告给开发者
+        meta.compilation.err("explicit configuration failure");
+    }
+    1
 }
+
+const FAIL: i32 = require_enabled(false);
 ```
 
 ---
@@ -90,7 +121,7 @@ const FAIL: i32 = comptime {
 ## 三、 负例：同精度重叠冲突与消歧方法
 
 如果两个 `impl` 都能匹配同一个目标类型，且它们的结构精度分不出高下，会发生什么？
-Flurry 免按“谁写在前面就选谁”来掩盖冲突，而是直接在编译期报告重叠或二义性错误。
+Flurry 不会按“谁写在前面就选谁”来掩盖冲突，而是直接在编译期报告重叠或二义性错误。
 
 ### 负例 1：`Pair<T, i32>` 与 `Pair<i32, U>` 的对称重叠冲突
 
@@ -149,7 +180,7 @@ fn trigger_ambiguity(p: Pair<i32, i32>) -> i32 {
 
 ## 五、 下一篇预告
 
-在前面几篇中，我们多次用到了 `pure comptime fn Identity<T: Type>() -> Type` 和 `pure comptime fn SelectType(wide: bool) -> Type`。
+在前面几篇中，我们多次用到了 `pure comptime fn Identity<T: Type> -> Type` 和 `pure comptime fn SelectType(wide: bool) -> Type`。
 - 为什么带尖括号 `<...>` 的 `pure comptime fn Identity<T: Type> -> Type` 定义的是具有独立类型身份的 **Normal-Form 类型构造头**（使得 `Identity<i32> != i32`），而带圆括号 `(...)` 的 `pure comptime fn SelectType(wide: bool) -> Type` 却会在调用时直接归约为 `i32` 或 `i64`？
 - 当一个泛型函数在定义点完成检查后，在多个不同调用点被实例化时，如何保证各次调用互无扰于？
 

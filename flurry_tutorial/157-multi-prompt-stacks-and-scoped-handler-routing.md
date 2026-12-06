@@ -18,7 +18,7 @@
 
 ## 单层栈切换无法应对的“多层控制流叠加”
 
-在实际的物联网网关数据流管线中，控制流素非单层的：
+在实际的物联网网关数据流管线中，控制流从来不是单层的：
 比如我们有一个传感器数据流生成器 `produce()`，它在内部不断通过 `yield_number(value)#` 向外吐出采样值；而在生成器的内部，它还可能需要通过另一个效应 `read_calibration()#` 向更外层的配置中心查询校准系数，同时在栈帧上还挂着一个需要在退出时自动释放硬件句柄的 `ProducerTrace`（实现了 `Drop`）。
 
 如果运行时只能“一刀切”地挂起整个线程栈，或者在跨越内层 Handler 捕获外层 Continuation 时把内层 Handler 给弄丢了，整个多层管线就会瞬间崩溃。
@@ -67,6 +67,8 @@ effect yield_number(value: u32, catch continuation: builtin.Continuation);
 2. **跨越多次挂起的局部资源存活，以及不恢复时的自动放弃清理（Abandonment Cleanup）**：
 
 ```flurry
+use std.prelude.*;
+
 effect yield_number(value: u32, catch continuation: builtin.Continuation);
 
 struct ProducerTrace {}
@@ -74,6 +76,8 @@ struct ProducerTrace {}
 impl Drop for ProducerTrace {
     fn drop(*self) { println("cleanup producer"); }
 }
+
+struct StackPool {}
 
 fn produce() -> #[yield_number] void {
     -- trace 在进入循环前创建，跨越三次挂起与恢复一直保持存活。
@@ -85,9 +89,10 @@ fn produce() -> #[yield_number] void {
 }
 
 test {
+    let pool = StackPool {}
     -- 场景 A：每次收到值都执行 `resume;` 恢复剩余计算
     -- 依次输出：0、1、2、finished、cleanup producer
-    (produce()# {
+    let _ = (produce()# {
         yield_number(value, continuation) => {
             println("{}", value);
             resume;
@@ -99,10 +104,31 @@ test {
 如果我们在 Handler 分支里**只想要第 1 个值（`0`）**，拿到之后**故意省略 `resume;`** 直接结束分支呢？
 
 ```flurry
+use std.prelude.*;
+
+effect yield_number(value: u32, catch continuation: builtin.Continuation);
+
+struct ProducerTrace {}
+
+impl Drop for ProducerTrace {
+    fn drop(*self) { println("cleanup producer"); }
+}
+
+struct StackPool {}
+
+fn produce() -> #[yield_number] void {
+    let trace = ProducerTrace {}
+    for value in 0u32..3u32 {
+        yield_number(value)#;
+    }
+    println("finished");
+}
+
 test {
-    -- 场景 B：只接受第一个值，跳过执行 resume。
-    -- 依次输出：first: 0、cleanup producer（注意：finished 跳过执行。）
-    (produce()# {
+    let pool = StackPool {}
+    -- 场景 B：只接受第一个值，不执行 resume。
+    -- 依次输出：first: 0、cleanup producer（注意：finished 不会执行。）
+    let _ = (produce()# {
         yield_number(value, continuation) => {
             println("first: {}", value);
             -- 未恢复也未转交 continuation。
@@ -117,7 +143,7 @@ test {
 
 ---
 
-## 区分“三种结果类型（$Y, A, B$）”与“尾恢复 vs 并非尾恢复”
+## 区分“三种结果类型（$Y, A, B$）”与“尾恢复 vs 非尾恢复”
 
 在深入编写自定义调度器之前，我们还需要看懂限定 Continuation 内部最核心的三个类型角色（见 `multi-prompt-delimited-continuation.md`）：
 - **$Y$（操作结果 Operation Result）**：效应操作本身声明返回给请求点的类型（例如 `effect ask(...) -> u32;` 中的 `u32`）；
@@ -126,14 +152,18 @@ test {
 
 在大多数日常场景中，我们使用 **`resume expr;`** 语句：它把操作结果 $Y$ 交还给挂起点，同时**立即结束当前 Handler 分支**（实行**尾恢复 Tail Resumption**，不保留当前分支的栈帧）。
 
-但如果你需要在恢复被捕获的计算之后，**等整個主体算完拿到结果 $B$，再在当前 Handler 分支里对结果做进一步加工（比如 `+ 1u32`）**——这就叫做**非尾恢复（Non-Tail Resumption）**。
+但如果你需要在恢复被捕获的计算之后，**等整个主体算完拿到结果 $B$，再在当前 Handler 分支里对结果做进一步加工（比如 `+ 1u32`）**——这就叫做**非尾恢复（Non-Tail Resumption）**。
 在底层（需配合控制后端提供的 `unsafe` 原始显式恢复适配接口），非尾恢复会保留当前正在等待的分支栈帧：
 
 ```flurry
+use std.prelude.*;
+
 -- 底层控制后端提供的非尾恢复适配声明（消费恢复权、交付 u32，并等待返回整体 u32 结果）
 unsafe fn resume_u32(continuation: builtin.Continuation, value: u32) -> u32;
 
 effect ask(catch continuation: builtin.Continuation) -> u32;
+
+struct StackPool {}
 
 fn twice_answer() -> #[ask] u32 {
     let answer = ask()#;
@@ -141,9 +171,10 @@ fn twice_answer() -> #[ask] u32 {
 }
 
 test {
+    let pool = StackPool {}
     let result = (twice_answer()# {
         ask(continuation) => unsafe {
-            -- 并非尾恢复：向 ask()# 交付 6u32 ──► twice_answer 算出 6 * 2 = 12u32
+            -- 非尾恢复：向 ask()# 交付 6u32 ──► twice_answer 算出 6 * 2 = 12u32
             -- ──► 回到本分支继续执行 12u32 + 1u32 = 13u32。
             let resumed = resume_u32(continuation, 6u32);
             resumed + 1u32
@@ -169,8 +200,10 @@ test {
 ```flurry
 effect step(catch continuation: builtin.Continuation);
 
-fn bad_double_resume(work: fn() -> #[step] void) {
-    (work()# {
+struct StackPool {}
+
+fn bad_double_resume(work: fn() -> #[step] void, pool: StackPool) {
+    let _ = (work()# {
         step(continuation) => {
             resume;
             -- ❌ 编译期直接报错。
@@ -194,7 +227,7 @@ fn bad_double_resume(work: fn() -> #[step] void) {
 | **多提示符限定边界** | 捕获仅从请求点切到目标 Handler 安装边界（Prompt），不触碰更外层栈帧 | 支持多层控制流（如事务 + 超时 + 生成器）在同一个线程栈上自由嵌套 |
 | **Deep 恢复重装** | `resume` 时自动重装被捕获片段内部的嵌套 Handler，外层入口由恢复点供应 | 内外层效应各司其职，跨层捕获无伤于内层已安装的处理器 |
 | **单次恢复与自动放弃** | `builtin.Continuation` 仅可消费一次；未恢复且未转交时自动走隐藏中止通道执行 `Drop` | 避免栈帧克隆导致的 Double-Free，确保早退/中断生成器时局部资源零泄漏 |
-| **尾恢复 vs 并非尾恢复** | `resume` 语句执行尾切换（零残留等待帧）；显式非尾恢复保留后继帧等待结果 $B$ | 日常协程/生成器迭代拥有常数级栈开销，同时保留底层非尾后处理能力 |
+| **尾恢复 vs 非尾恢复** | `resume` 语句执行尾切换（零残留等待帧）；显式非尾恢复保留后继帧等待结果 $B$ | 日常协程/生成器迭代拥有常数级栈开销，同时保留底层非尾后处理能力 |
 
 ---
 

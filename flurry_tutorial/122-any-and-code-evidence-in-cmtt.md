@@ -74,7 +74,7 @@
 use std.prelude.*;
 
 -- 通用的编译期恒等转发函数，静态签名只写 Any
-pure comptime fn keep(value: Any) -> Any {
+comptime fn keep(value: Any) -> Any {
     value
 }
 
@@ -91,7 +91,9 @@ fn through_any(value: i32) -> i32 {
 }
 
 test {
-    println("through_any: {}", through_any(41i32));
+    let answer = through_any(41i32);
+    assumes answer == 42i32;
+    println("through_any: {}", answer);
 }
 ```
 
@@ -109,12 +111,12 @@ fn wrong_result() -> i32 {
 
     -- ❌ 编译期直接报错。
     -- 拆箱后发现 code 的实际见证产出的是 bool，
-    -- 免因外层标了 Any、而目标函数要求 i32，就把 true 强行交付为 i32。
+    -- 不会因为外层标了 Any、而目标函数要求 i32，就把 true 强行交付为 i32。
     ~<code>
 }
 ```
 
-### 红线 2：类别放宽免生跨类别转换（模式代码装进 `Any` 亦无法当表达式接）
+### 红线 2：类别放宽不会产生跨类别转换（模式代码装进 `Any` 也无法当表达式接）
 
 ```flurry
 fn wrong_kind() -> u32 {
@@ -156,6 +158,12 @@ fn late_choice_broken(flag: bool) -> u32 {
     const code = if flag { '(1u32) } else { '(2u32) }
     ~<code>
 }
+```
+
+正确做法是在编译期构造一份**内部包含 runtime `if`** 的单一代码值：
+
+```flurry
+use std.prelude.*;
 
 -- ✅ 正确写法：在编译期构造一份【内部包含 runtime if】的单一代码值。
 fn runtime_choice_valid(flag: bool) -> u32 {
@@ -165,7 +173,10 @@ fn runtime_choice_valid(flag: bool) -> u32 {
 }
 
 test {
-    println("{} {}", runtime_choice_valid(true), runtime_choice_valid(false));
+    let a = runtime_choice_valid(true);
+    let b = runtime_choice_valid(false);
+    assumes a == 1u32 and b == 2u32;
+    println("{} {}", a, b);
 }
 ```
 

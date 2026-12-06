@@ -18,7 +18,7 @@
 
 在 Rust 的 `macro_rules!` 或传统 AST 宏里，虽然你可以捕获一个 `$pat:pat` 片段和一个 `$body:expr` 片段，但编译器在宏定义处无从静态察觉：
 
-```flurry
+```text
 -- 假想初始写法：如果模式代码没有“导出上下文类型”
 -- 隐患 1：模式片段到底匹配什么类型的主语（是 u32 还是 Tuple<u32, u32>）？无从得知。
 -- 隐患 2：模式片段匹配成功后，到底绑定了几个变量？叫 number 还是叫 (left, right)？无从得知。
@@ -31,7 +31,7 @@
 - **表达式（Expression）是“绑定消费者”**：它要求环境先给它提供输入绑定 $\Psi$，然后它算出一个类型 $T$ 的值；
 - **模式（Pattern）是“绑定生产者”**：它接收一个类型 $T$ 的被匹配主语（Scrutinee），一旦匹配成功，它会向后续作用域**产出（Export）一组全新的运行时绑定 $\Psi$**。
 
-如果禁止将“被匹配主语类型 $T$”和“成功匹配后导出的绑定上下文 $\Psi$”一起写进模式代码的类型里，模式拼接就永远只是危险的文本赌博。
+如果不能将“被匹配主语类型 $T$”和“成功匹配后导出的绑定上下文 $\Psi$”一起写进模式代码的类型里，模式拼接就永远只是危险的文本赌博。
 
 ---
 
@@ -74,15 +74,39 @@ splice_pattern          -> ~<expr> | ~[ substitution* ] <expr>
 > - 构造**模式代码**用**尖括号**：`'<(20u32..100u32) as number>` 或 `'<number>` 或 `'<(left, right)>`。
 > - 而在**接入（Splice）**时，无论是接在表达式位置还是模式位置，都统一写作 `~<code_expr>`（或带重命名的 `~[out = new_name]<code_expr>`）。注意：`~<pat_code>` 尖括号里面写的 `pat_code` 是一个**编译期表达式**（它在编译期求值得到一份模式代码），而非直接写源码模式。
 
-### 配对定向检查（Paired Directed Checking）实战
+### 配对定向检查（Paired Directed Checking）与 `let` 解构实战
 
-当一个函数同时接收一份模式代码 `pattern: < u32 -| number: u32 >` 和一份表达式代码 `body: < number: u32 |- u32 >` 时，编译器会执行 **配对定向检查**：
-- 在 `~<pattern> => ~<body>` 这一分支中，编译器知道 `~<pattern>` 一旦匹配成功，就会在当前分支作用域里兑现 `number: u32`，因此右侧的 `~<body>` 所需的 `< number: u32 |- ... >` 得到了自动满足（无需手写替换表）。
+先看模式代码在 `let` 解构中导出多个绑定、再通过替换表交给表达式代码的实战例子：
 
 ```flurry
 use std.prelude.*;
 
--- 接收配对的模式代码与分支体代码，在编译期完成 100% 类型校验。
+-- 模式代码用于 let 解构并导出多个绑定，再显式接入表达式代码。
+fn add_pair(pair: Tuple<u32, u32>) -> u32 {
+    const pattern: < Tuple<u32, u32> -| left: u32, right: u32 > = '<(left, right)>;
+    const body: < left: u32, right: u32 |- u32 > = '(left + right);
+
+    -- 在 let 左侧接入模式代码，成功导出 left 与 right，再接入 ~[...]<body>
+    let ~<pattern> = pair;
+    ~[left = left, right = right]<body>
+}
+
+test {
+    let sum = add_pair((19u32, 23u32));
+    if sum != 42u32 {
+        std.process.panic("unexpected pattern splice pair sum");
+    }
+    println("pair: {}", sum);
+}
+```
+
+更进一步，在完整 CMTT 契约（`docs/cmtt/patterns-and-arms.md`）中，当一个函数同时接收一份模式代码 `pattern: < u32 -| number: u32 >` 和一份表达式代码 `body: < number: u32 |- u32 >` 时，编译器会执行 **配对定向检查（Paired Directed Checking）**：
+- 在 `~<pattern> => ~<body>` 这一分支中，编译器知道 `~<pattern>` 一旦匹配成功，就会在当前分支作用域里兑现 `number: u32`，因此右侧的 `~<body>` 所需的 `< number: u32 |- ... >` 自动得到满足（无需手写替换表）：
+
+```flurry
+use std.prelude.*;
+
+-- 接收配对的模式代码与分支体代码，在编译期完成配对定向检查（完整契约，见 docs/cmtt/patterns-and-arms.md）
 fn matching_value(
     value: u32,
     comptime pattern: < u32 -| number: u32 >,
@@ -96,16 +120,6 @@ fn matching_value(
     }
 }
 
--- 模式代码同样可以用于 let 解构并导出多个绑定。
-fn add_pair(pair: Tuple<u32, u32>) -> u32 {
-    const pattern: < Tuple<u32, u32> -| left: u32, right: u32 > = '<(left, right)>;
-    const body: < left: u32, right: u32 |- u32 > = '(left + right);
-
-    -- 在 let 左侧接入模式代码，成功导出 left 与 right 供后续 ~<body> 使用
-    let ~<pattern> = pair;
-    ~<body>
-}
-
 test {
     let first = matching_value(
         42u32,
@@ -117,7 +131,7 @@ test {
         '<(20u32..100u32) as number>,
         '(number + 1u32),
     );
-    println("match: {} {}, pair: {}", first, second, add_pair((19u32, 23u32)));
+    println("match: {} {}", first, second);
 }
 ```
 
@@ -128,7 +142,7 @@ test {
 如果我们把**同一份**模式代码常量 `const pattern: < u32 -| number: u32 > = '<number>;` 在同一个函数里先后 `~<...>` 接入**两次**，会发生变量冲突或者共享同一个运行时内存槽吗？
 
 **并非如此。** `docs/cmtt/patterns-and-arms.md` 明确规定：
-> **“每次 pattern splice 都产生新绑定身份。重用同一代码值免令两场匹配共享一份运行时变量。”**
+> **“每次 pattern splice 都产生新绑定身份。重用同一代码值不会让两场匹配共享一份运行时变量。”**
 
 配合我们在上一回（第 119 回）学过的替换表 `~[number = first]<pattern>`，我们可以把同一份模式代码复用任意多次，每次导出为不同的新局部变量名。
 
@@ -152,24 +166,25 @@ fn extract_twice(left: u32, right: u32) -> u32 {
 }
 
 test {
-    println("twice: {}", extract_twice(20u32, 22u32));
+    let total = extract_twice(20u32, 22u32);
+    if total != 42u32 {
+        std.process.panic("unexpected extract_twice total");
+    }
+    println("twice: {}", total);
 }
 ```
 
-相反，如果有人试图在**匹配失败的 fallback 分支**里偷用模式成功时才导出的绑定，或者试图把两场毫无瓜葛的匹配导出的变量胡乱拼凑成有依赖关系的上下文，编译器会直接报错：
+相反，如果有人试图在**匹配失败的 fallback 分支**里偷用模式成功时才导出的绑定 `number`，编译器会直接报错：
 
 ```flurry
-fn broken_pattern_splice(
-    value: u32,
-    comptime pattern: < u32 -| number: u32 >,
-    comptime body: < number: u32 |- u32 >,
-) -> u32 {
+fn broken_pattern_splice(value: u32) -> u32 {
+    const pattern: < u32 -| number: u32 > = '<(20u32..100u32) as number>;
     value match {
-        ~<pattern> => ~<body>,
-        -- ❌ 编译期直接报错。
+        ~<pattern> => number + 1u32,
+        -- ❌ 编译期直接报错：
         -- 只有 ~<pattern> 匹配成功的分支才拥有导出的绑定 number: u32。
-        -- 在失败兜底分支 `_` 中，number 全然无存，无法供应给 ~<body>。
-        _ => ~<body>,
+        -- 在失败兜底分支 `_` 中，number 根本不存在。
+        _ => number,
     }
 }
 ```
@@ -190,12 +205,12 @@ fn broken_pattern_splice(
 ### 下一篇预告
 
 看看我们在 `matching_value` 里写的代码：
-```flurry
+```text
 ~<pattern> => ~<body>,
 ```
 我们已经能够把一个模式代码 `< T -| Ψ >` 和一个表达式代码 `< Ψ |- U >` 手工配对成一条 `match` 分支了。
 
-但是，在真正的编译器或协议状态机里，一个 `match` 往往有**几十条甚至上百条规则分支（Arms）**，而且每一条分支导出的内部绑定 $\Psi_i$ 都各互异（比如第一条分支匹配 `.reset` 导出 0 个变量，第二条分支匹配 `.add(left, right)` 导出 2 个变量，第三条分支匹配 `.jump(target)` 导出 1 个变量）。
+但是，在真正的编译器或协议状态机里，一个 `match` 往往有**几十条甚至上百条规则分支（Arms）**，而且每一条分支导出的内部绑定 $\Psi_i$ 都各不相同（比如第一条分支匹配 `.reset` 导出 0 个变量，第二条分支匹配 `.add(left, right)` 导出 2 个变量，第三条分支匹配 `.jump(target)` 导出 1 个变量）。
 
 如果我们想把“模式 + 守卫 + 右侧成功主体”**打包成一个浑然一体的整体单元**，甚至把分散在不同地方定义的几十条规则一次性通过 `match { use rules, ... }` 注入进同一个 `match` 表达式里，该怎么做？
 

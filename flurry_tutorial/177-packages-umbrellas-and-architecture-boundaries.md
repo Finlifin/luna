@@ -12,7 +12,7 @@
 
 ## 一、 四层代码组织模型：`package` 与 `umbrella` 的职责核心规则
 
-在 Flurry 与构建工具 `anar` 的协作体系中，工程组织被清晰地划分为四个层次（源自 `docs/code-organization/packages-and-umbrella.md`）：
+在统一的 **`luna` 单二进制 CLI**（集语言编译、类型检查与包/工程/构建调度于一体）的协作体系中，工程组织被清晰地划分为四个层次（源自 `docs/code-organization/packages-and-umbrella.md`）：
 
 ```text
   ┌─────────────────────────────────────────────────────────────────────┐
@@ -80,6 +80,8 @@ mod worker {
 如果某个函数只供当前模块及其子模块内部使用，禁止同包的兄弟模块访问，可以标为 `private`：
 
 ```flurry
+use std.prelude.*;
+
 mod service {
     -- 仅限 service 模块及其子模块 (如 service.worker) 访问
     private fn secret_limit() -> i32 {
@@ -94,12 +96,28 @@ mod service {
     }
 }
 
--- 编译期负例：兄弟模块无权访问 private 成员
+test {
+    let limit = service.worker.read();
+    println("service limit: {}", limit);
+    assumes limit == 7;
+}
+```
+
+若同包的兄弟模块试图直接访问 `service` 内部的 `private` 成员，编译期会立即拦截：
+
+```flurry
+mod service {
+    private fn secret_limit() -> i32 {
+        7
+    }
+}
+
+-- ❌ 编译期负例：兄弟模块无权访问 private 成员
 mod sibling_client {
     use .service;
 
     pub fn try_read_secret() -> i32 {
-        -- 编译错误：`secret_limit` 在 `service` 中声明为 `private`，
+        -- ❌ 编译错误：[E4012] `secret_limit` 在 `service` 中声明为 `private`，
         -- 仅对 `service` 及其子模块可见，兄弟模块 `sibling_client` 无权访问
         service.secret_limit()
     }
@@ -135,26 +153,50 @@ pub use backend.{Packet, protocol_version}
 -- Scratch 未标 pub，仅当前包内可见
 struct Scratch {}
 
--- 试图通过别名和 pub use 将包内类型公开到包外：
+-- ❌ 试图通过别名和 pub use 将包内类型公开到包外：
 typealias LocalScratch = Scratch;
 pub use LocalScratch as PublicScratch;
--- 编译错误：`pub use` 无法超出原始声明 `Scratch` 的包内可见性上限
+-- ❌ 编译错误：[E4012] `pub use` cannot re-export non-public item `LocalScratch`
 ```
 
 ### 规则 2：公开接口签名无法泄漏未公开类型
 如果在公开函数 `pub fn make_scratch() -> Scratch` 中使用了非公开类型 `Scratch`，外部调用者无法合法访问该返回类型，编译器会在公开签名检查时报错。
 
 ### 规则 3：重导出保持类型的名义身份不变
-假设 `protocol` 包定义了 `pub struct Packet {}`，另一个模块或门面重导出了 `pub use protocol.Packet;`：
+假设 `protocol` 定义了 `pub struct Packet`，另一个模块或门面重导出了 `pub use .protocol.Packet;`：
 
 ```flurry
+use std.prelude.*;
+
+mod protocol {
+    pub struct Packet {
+        id: u32,
+    }
+}
+
+mod facade {
+    pub use .protocol.Packet;
+}
+
 use protocol.Packet as OriginalPacket;
 use facade.Packet as PublicPacket;
 
 -- 两者指向同一个原始声明：OriginalPacket == PublicPacket
+const SAME_IDENTITY: bool = OriginalPacket == PublicPacket;
+
+fn forward_packet(p: OriginalPacket) -> PublicPacket {
+    p
+}
+
+test {
+    let pkt = forward_packet(OriginalPacket { id: 7u32 });
+    println("same type: {}, id: {}", SAME_IDENTITY, pkt.id);
+    assumes SAME_IDENTITY;
+    assumes pkt.id == 7;
+}
 ```
 
-重导出只是提供了新的可达访问入口，不会创建新的名义类型，亦免于改变 `Packet` 的原始定义归属。
+重导出只是提供了新的可达访问入口，不会创建新的名义类型，也不会改变 `Packet` 的原始定义归属。
 
 ---
 
@@ -178,9 +220,9 @@ use facade.Packet as PublicPacket;
 - 需要先运行构建脚本生成源码表的 `protocol` 包；
 - 以及依赖 `protocol` 的 10 个上层业务包。
 
-当我们敲下构建命令，只要求构建其中一个子目标时，Flurry 的构建与包管理器 **`anar`** 是怎么工作的？
+当我们敲下构建命令，只要求构建其中一个子目标时，Flurry 统一的 **`luna` 单二进制 CLI 构建调度层**是怎么工作的？
 - `package.fl` 里的编译期配置函数是怎么和代码里的 `build` 上下文配合的？
 - 为什么“扫描目录发现脚本”、“编译脚本”和“执行脚本”必须是三个严格分离的阶段？
-- 如果某个模块试图一边用宏生成代码，一边又让那个宏依赖当前模块自己解析后的语法树，这种“鸡生蛋、蛋生鸡”的死锁循环是如何被 `anar` 的拓扑调度器直接检出的？
+- 如果某个模块试图一边用宏生成代码，一边又让那个宏依赖当前模块自己解析后的语法树，这种“鸡生蛋、蛋生鸡”的死锁循环是如何被 `luna` 的拓扑调度器直接检出的？
 
-下一篇 **[Flurry 演进手记 (178)：Anar 构建调度与编译期脚本——声明式依赖、宏准备与确定性构建缓存](./178-anar-build-scheduling-and-comptime-scripts.md)**，我们将深入 `anar` 与 `luna` 的跨工程协作心脏。
+下一篇 **[Flurry 演进手记 (178)：Luna 构建调度与编译期脚本——声明式依赖、宏准备与确定性构建缓存](./178-anar-build-scheduling-and-comptime-scripts.md)**，我们将深入 `luna` 统一构建调度与编译管线的协作心脏。

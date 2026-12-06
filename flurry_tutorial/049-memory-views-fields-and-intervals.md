@@ -15,7 +15,7 @@
 
 在传统语言里，函数签名只知道“我接收了一个 `*Counters` 指针”，至于这个函数在肚子里到底是只改了 `.right` 字段、还是把整个 `Counters` 掀了个底朝天，调用方如果不去翻看（甚至内联展开）函数体，根本无从知晓。
 
-为了在**维持未展开态函数实现**的前提下，精确向调用方说明“我只碰了这个结构体的哪个字段、或者这个数组的哪个下标区间”，Flurry 引入了**内存视图（Memory Views）**。
+为了在**不展开函数实现**的前提下，精确向调用方说明“我只碰了这个结构体的哪个字段、或者这个数组的哪个下标区间”，Flurry 引入了**内存视图（Memory Views）**。
 
 ---
 
@@ -71,24 +71,26 @@ test {
 
 ---
 
-## 二、 用字段视图与元素视图精确指代内存区域
+## 二、 用 `'cell`、`'refcell` 与 `AsCell` 精确指代内存区域
 
-在 Flurry 中，**内存视图（Memory View）**就是用来在契约与规格（如 `requires`、`ensures`、`outcomes`）中精确描述内存区域的语法（详见 `docs/resource-management/memory-views.md`）。
+在 Flurry 中，**内存视图（Memory View，类型为 `builtin.MemoryView`）**处于规格层，由两个基底原语（`'cell` / `'refcell`）、`AsCell` 协议以及自定义容器的 `spec fn` 统一构成（详见 `docs/resource-management/memory-views.md`）。
 
-最棒的是：内存视图**无需发明一套陌生的DSL语法**，它直接复用我们已经熟悉的字段投影、下标和解引用形态，配合 `read<...>` 和 `write<...>` 足迹构造器：
+在 `outcomes` 中，内存效果采用普通的 **`spec fn` 函数调用形态** `read(...)` 和 `write(...)`：
 
 ```text
-  projection        -> expr.id           (字段视图：如 self.right)
-  index_application -> expr[expr]        (元素/区间视图：如 values.*[first])
-  dereference       -> expr.*            (解引用目标视图)
-  read_footprint    -> read<expr>        (读取足迹规格)
-  write_footprint   -> write<expr>       (写入足迹规格)
+  cell_view         -> expr'cell                     (单个存储槽位，如 total'cell、values.*[first]'cell)
+  refcell_view      -> expr'refcell ( '(' expr ')' )? (原始指针指向的单元素或连续区间，如 data'refcell(0..len))
+  read_footprint    -> read(expr*)                   (读取足迹规格)
+  write_footprint   -> write(expr*)                  (写入足迹规格)
 ```
 
-> **💡 核心心智模型：内存视图描述的是“元层区域”，它不偷偷执行运行时读取。**
-> 当你在 `where outcomes write<self.right>` 或 `read<values.*[first]>` 里写下 `self.right` 和 `values.*[first]` 时：
-> 1. 它是在**元层（Meta-level）**为验证器指明“哪块内存区域被观察或修改了”，**免于在运行时多执行一次内存读取**。
-> 2. 反过来，单凭在规格里写出一个视图名字，也**免于自动授予你访问该内存的合法资格**——你依然需要先证明指针存活、下标未越界。
+- **指针的 `AsCell` 适配**：`*T` 实现了 `builtin.AsCell`（规约为 `self'refcell`）。因此，对于字段指针 `self.right: *i32`，直接写 `write(self.right)` 即可自动适配为 `self.right'refcell`；
+- **非 `AsCell` 类型绝不隐式退化为 `'cell`**：像 `i32` 或 `values.*[first]` 这样未实现 `AsCell` 的类型，必须显式写 `values.*[first]'cell`（或调用容器的具名 `spec fn` 视图如 `self.buffer()`），绝不把容器描述符槽位与堆缓冲区混为一谈！
+
+> **💡 核心心智模型：内存视图描述的是“规格层区域”，它不偷偷执行运行时读取。**
+> 当你在 `where outcomes write(self.right)` 或 `read(values.*[first]'cell)` 里写下视图表达式时：
+> 1. 它是在**规格层（Spec-level）**为验证器指明“哪块内存区域被观察或修改了”，**不会在运行时多执行一次内存读取**。
+> 2. 反过来，单凭在规格里写出一个视图名字，也**不会自动授予你访问该内存的合法资格**——你依然需要先证明指针存活、下标未越界。
 
 ### 核心原则 1：视图在建立时立刻锁定目标身份，不跟随索引变量“漂移”
 
@@ -117,37 +119,12 @@ test {
             ──► `selected` 依然稳稳指向 `values[0]`，读出来的值依然是 3。
 ```
 
-让我们把“精确字段视图 `write<self.right>`”与“视图目标身份锁定”写进 改进代码：
+先来看一段可以直接编译运行的测试，亲眼验证“已取得的指针不跟随索引变量漂移”：
 
 ```flurry
 use std.prelude.*;
 
-struct Counters {
-    left: i32,
-    right: i32,
-
-    -- 用 `where outcomes write<self.right>` 精确声明只修改 right 字段视图。
-    fn clear_right(*self)
-    where outcomes write<self.right>
-    {
-        self.right.* = 0i32;
-    }
-}
-
-fn preserve_left(counters: *Counters) -> i32 {
-    let left = counters.left;
-    -- 调用方根据 Counters 的字段布局和 clear_right 的精确足迹 `write<self.right>`，
-    -- 无需展开 clear_right 的函数体，就能 100% 确定 `left` 视图未被触碰。
-    counters.clear_right();
-    left.*
-}
-
 test {
-    -- 1. 验证跨调用边界保留未触碰字段视图
-    let c = Counters { left: 42i32, right: 99i32 }
-    println("preserved left: {}", preserve_left(c.ref));
-
-    -- 2. 验证已取得的指针/视图在建立时绑定目标，不跟随 index 变量漂移
     var values: Array<i32, 2> = [3i32, 5i32];
     var index = 0usize;
     let selected = values[index].ref;
@@ -157,14 +134,34 @@ test {
 
     -- 输出 3（values[0]），而非 9（values[1]）。
     println("selected is still: {}", selected.*);
+    assumes selected.* == 3i32;
 }
 ```
 
-运行输出：
+而在跨公开接口边界（`pub fn`）时，我们可以用 `where outcomes write(self.right)` 精确标明字段足迹（详见 `docs/resource-management/memory-views.md`）：
 
-```text
-preserved left: 42
-selected is still: 3
+```flurry
+use std.prelude.*;
+
+struct Counters {
+    left: i32,
+    right: i32,
+
+    -- 用 `where outcomes write(self.right)` 精确声明只修改 right 字段视图（self.right 经 *i32 的 AsCell 适配）。
+    pub fn clear_right(*self)
+    where outcomes write(self.right)
+    {
+        self.right.* = 0i32;
+    }
+}
+
+fn preserve_left(counters: *Counters) -> i32 {
+    let left = counters.left;
+    -- 调用方根据 Counters 的字段布局和 clear_right 的精确足迹 `write(self.right)`，
+    -- 无需展开 clear_right 的函数体，就能 100% 确定 `left` 视图未被触碰。
+    counters.clear_right();
+    left.*
+}
 ```
 
 ---
@@ -177,7 +174,7 @@ selected is still: 3
 - 在进入函数时（**入口状态，Entry Snapshot**），当前长度 `buf.len.*` 是 `3`；
 - 函数把新元素写在了下标 `3` 的位置（即入口时的 `buf.len.*`），然后把 `buf.len.*` 加 1 变成了 `4`（**出口状态，Exit Snapshot**）。
 
-这时，如果我们在函数的 `outcomes write<...>` 和 `ensures ...` 里引用视图，这些表达式到底是按**调用前（入口）**的值来算，还是按**调用后（出口）**的值来算？
+这时，如果我们在函数的 `outcomes write(...)` 和 `ensures ...` 里引用视图，这些表达式到底是按**调用前（入口）**的值来算，还是按**调用后（出口）**的值来算？
 
 Flurry 对快照位置（Snapshot Position）做出了清晰明确的划分（详见 `docs/resource-management/memory-views.md` §快照位置）：
 
@@ -187,7 +184,7 @@ Flurry 对快照位置（Snapshot Position）做出了清晰明确的划分（�
   [调用入口状态 (Entry Snapshot)]
      ├── `requires` 前置条件中的选择器       ──► 按【入口状态】解释。
      └── `outcomes` 效果足迹中的选择器       ──► 按【入口状态】解释。
-         (例如追加元素写的是入口长度处，免将调用后 +1 的新长度代入同一个足迹表达式。)
+         (例如追加元素写的是入口长度处，不会将调用后 +1 的新长度代入同一个足迹表达式。)
         │
         ▼ (执行函数体，状态发生演进)
         │
@@ -196,56 +193,43 @@ Flurry 对快照位置（Snapshot Position）做出了清晰明确的划分（�
          └── 若需在 ensures 中回溯入口值，使用 `'old` 视图（如 `flag'old`）。
 ```
 
-同时，当我们操作同一个数组 `values: *Array<i32, n>` 中的两个动态下标 `first` 和 `second` 时，我们可以直接在 `outcomes` 中分别写出两个元素视图：
-- `write<values.*[first]>`
-- `write<values.*[second]>`
-- `read<values.*[first]>`
+同时，当我们操作同一个数组 `values: *Array<i32, n>` 中的两个动态下标 `first` 和 `second` 时，我们可以直接在 `outcomes` 中分别写出两个元素槽位视图（注意 `i32` 未实现 `AsCell`，因此需显式写 `'cell`）：
+- `write(values.*[first]'cell)`
+- `write(values.*[second]'cell)`
+- `read(values.*[first]'cell)`
 
-来看看 进阶版本是如何精确刻画数组双下标访问足迹的：
+来看看进阶版本是如何精确刻画数组双下标访问足迹的：
 
 ```flurry
 use std.prelude.*;
 
--- 精确声明对数组内两个独立元素视图 `values.*[first]` 与 `values.*[second]` 的读写足迹
-fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> i32
+-- 精确声明对数组内两个独立元素槽位视图的读写足迹
+pub fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> i32
 where n: usize,
     requires first < n and second < n and first != second,
-    outcomes write<values.*[first]> and write<values.*[second]>
-        and read<values.*[first]>
+    outcomes write(values.*[first]'cell) and write(values.*[second]'cell)
+        and read(values.*[first]'cell)
 {
-    values.*[first] = 11i32;
-    values.*[second] = 22i32;
-    values.*[first]
-}
-
-test {
-    var arr: Array<i32, 4> = [0i32, 0i32, 0i32, 0i32];
-    let res = write_distinct(arr.ref, 1usize, 3usize);
-    println("res: {}, arr[1]: {}, arr[3]: {}", res, arr[1usize], arr[3usize]);
+    values[first].* = 11i32;
+    values[second].* = 22i32;
+    values[first].*
 }
 ```
 
-运行输出：
-
-```text
-res: 11, arr[1]: 11, arr[3]: 22
-```
-
-### 编译器防呆：试图先执行可能溢出的地址加法再检查范围？或者对空区间解引用？禁止
+### 编译器防呆：试图先执行可能溢出的地址加法再检查范围？或者越界写入未声明的视图？禁止
 
 在使用区间和下标视图时，Flurry 编译器有两条严格的安全红线：
-1. **严禁先溢出再检查**：验证索引或区间边界时，无法先执行可能溢出的整数加法 `start + count < n`，再拿溢出回绕后的结果去假装安全。
-2. **严禁在未建立分离或范围依据时宣称视图有效**：如果声明的 `outcomes` 只允许 `write<self.right>`，你却在函数体里偷偷写了 `self.left.* = 0`，编译器会直接报错：
+1. **严禁先溢出再检查**：验证索引或区间边界时，不能先执行可能溢出的整数加法 `start + count < n`，再拿溢出回绕后的结果去假装安全。
+2. **严禁在未建立分离或范围依据时宣称视图有效**：如果声明的 `outcomes` 只允许 `write(self.right)`，你却在函数体里偷偷写了 `self.left.* = 0`，编译器会直接报错：
 
 ```flurry
 struct Counters {
     left: i32,
     right: i32,
 
-    -- ❌ 编译期直接报错。
-    -- 错误：契约声明的写足迹仅为 `self.right` 视图，但函数体却越界修改了 `self.left`。
-    fn dishonest_clear(*self)
-    where outcomes write<self.right>
+    -- ❌ 编译期直接报错（设计契约：声明的写足迹仅为 `self.right`，却越界修改了 `self.left`）。
+    pub fn dishonest_clear(*self)
+    where outcomes write(self.right)
     {
         self.left.* = 0i32;
     }
@@ -260,25 +244,21 @@ struct Counters {
 
 | 概念 / 语法 | 含义与作用 | 关键契约边界 |
 | :--- | :--- | :--- |
-| **字段视图 `obj.field`** | 精确指代结构体的特定成员字段区域 | 区分容器描述符字段与底层缓冲区，修改 `.right` 不连坐 `.left` |
-| **元素/区间视图 `arr[i]`** | 精确指代数组中的特定元素或半开子区间 `[lo..hi]` | 建立时即锁定对象身份、世代与当时索引值，后续修改索引变量维持原状而未改已建视图目标 |
-| **足迹构造 `read<V>` / `write<V>`** | 在 `outcomes` 中描述允许读取或修改的视图目标 | 属于元层规格描述，**免生运行时读取动作**，也不凭空授予未验证的解引用权限 |
+| **槽位视图 `place'cell`** | 精确指代变量、静态量或字段的单个存储槽位 | 未实现 `AsCell` 的类型不隐式退化为 `'cell`，须显式标注 |
+| **引用区间视图 `ptr'refcell(b..e)`** | 精确指代指针所指分配中的单元素或半开连续子区间 | 建立时锁定对象身份、世代与当时索引值，不随索引变量漂移；`*T` 借 `AsCell` 自动适配为 `self'refcell` |
+| **足迹构造 `read(V)` / `write(V)`** | 在 `outcomes` 中通过 `spec fn` 描述允许读取或修改的视图目标 | 属于规格层描述，**不会产生运行时读取动作**，也不凭空授予未验证的解引用权限 |
 | **入口与出口快照** | `requires` 与 `outcomes` 按入口状态解释；`ensures` 按出口状态解释（可用 `'old` 指代入口值） | 避免将调用后改变的长度或游标错误代入入口足迹选择器 |
 
 ### 下一篇预告
 
-仔细看我们在 里写的那个函数 `write_distinct`：
+仔细看我们在上面写的那个函数 `write_distinct`：
 
-```flurry
-fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> i32
+```text
+pub fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> i32
 where n: usize,
     requires first < n and second < n and first != second,
-    ...
-{
-    values.*[first] = 11i32;
-    values.*[second] = 22i32;
-    values.*[first]
-}
+    outcomes write(values.*[first]'cell) and write(values.*[second]'cell)
+        and read(values.*[first]'cell)
 ```
 
 在这段代码里：

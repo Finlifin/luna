@@ -103,12 +103,17 @@ pure fn is_valid_sample(val: i32) -> bool {
 }
 
 -- 高阶组合子融合执行：对定长采样数组依次执行两层映射、一层过滤与累加折叠
-pure fn process_samples_pipeline(
+inline fn process_samples_pipeline(
     samples: Array<i32, 4>,
-    map1: pure fn(i32) -> i32,
-    map2: pure fn(i32) -> i32,
-    pred: pure fn(i32) -> bool,
-) -> i32 {
+    map1: %c1 fn(i32) -> i32,
+    map2: %c2 fn(i32) -> i32,
+    pred: %c3 fn(i32) -> bool,
+) -> i32
+where
+    c1: Type.vars.Closure,
+    c2: Type.vars.Closure,
+    c3: Type.vars.Closure,
+{
     var acc: i32 = 0;
     for raw in samples {
         -- Map-Map 融合 + Filter-Fold 融合的等价单遍执行核：
@@ -128,7 +133,12 @@ test combinator_pipeline_fusion_equivalence {
     -- raw=3 -> cal=7 -> shift=17 (>=15, 保留)
     -- raw=4 -> cal=9 -> shift=19 (>=15, 保留)
     -- 15 + 17 + 19 = 51
-    let total = process_samples_pipeline(data, calibrate, shift_up, is_valid_sample);
+    let total = process_samples_pipeline(
+        data,
+        |x| calibrate(x),
+        |x| shift_up(x),
+        |x| is_valid_sample(x),
+    );
     assumes total == 51;
 }
 ```
@@ -154,7 +164,7 @@ fn produce_source(trace: *u32) -> Array<i32, 2> {
 }
 
 fn take_zero_sum(source: Array<i32, 2>) -> i32 {
-    -- 哪怕一个元素都免于读取直接返回 0，传入的 source 实参在调用点也已完成一次求值。
+    -- 哪怕一个元素都没有读取就直接返回 0，传入的 source 实参在调用点也已完成一次求值。
     0
 }
 
@@ -172,7 +182,7 @@ test observable_input_evaluation_preserved_under_simplification {
 如果有人写了一个依赖执行顺序的有状态闭包，或者试图把一个需要运行期可变状态的非纯函数伪装成可任意重排的 `pure fn` 喂给要求纯组合子的代数接口，编译器会直接在类型与纯度检查阶段报错：
 
 ```flurry
-var global_tick: i32 = 0;
+static global_tick: i32 = 0;
 
 -- ❌ 编译期直接报错：impure_mapper 访问了外部可变状态，违背 pure fn 组合子契约，无法混入纯代数重排接口
 pure fn impure_mapper(x: i32) -> i32 {
@@ -188,10 +198,10 @@ pure fn impure_mapper(x: i32) -> i32 {
 | 组合子代数维度 | 核心规则与变换 | 必须死守的语义边界（语言规范） |
 | :--- | :--- | :--- |
 | **Map-Map 融合** | 连续两次逐元素映射合并为单次复合调用 | 保持每个元素先执行 `f` 后执行 `g` 的求值次序 |
-| **Filter-Filter 融合** | 连续两次谓词过滤合并为短路 `and` | 前一个谓词返回 `false` 时，免于触发后一个谓词的副作用 |
+| **Filter-Filter 融合** | 连续两次谓词过滤合并为短路 `and` | 前一个谓词返回 `false` 时，不会触发后一个谓词的副作用 |
 | **去森林化（Loop Fusion）** | 消除 `map / filter / fold` 之间的临时容器分配 | 被 `filter` 淘汰或提前 `break` 跳出的元素，其仿射资源必须按序清理 |
 | **常数/空流化简** | 识别 `take(0)` 或恒假过滤等边界 | 形成管道源操作数本身的必执副作用与边界检查**无法被静默删除** |
-| **未知与超时回退** | 候选等价性证明遇到 `Unknown` 或预算耗尽 | **安全回退并保留基准降码（Reference Implementation）**，免于生成未证实代码 |
+| **未知与超时回退** | 候选等价性证明遇到 `Unknown` 或预算耗尽 | **安全回退并保留基准降码（Reference Implementation）**，不会生成未证实代码 |
 
 ---
 
@@ -201,7 +211,7 @@ pure fn impure_mapper(x: i32) -> i32 {
 
 但是，让我们把目光投向更宏大的多维空间——我们在第四卷亲手打造的**静态形状张量 `Tensor<T, .dims = s>`**。
 当科学计算或深度学习工程师在代码里写下一行看似十分简洁的高维张量代数表达式：
-```flurry
+```text
 let Y = matmul(A, B) + Bias;
 ```
 或者写下一个多维张量缩并（Tensor Contraction）与逐元素激活函数的组合时：

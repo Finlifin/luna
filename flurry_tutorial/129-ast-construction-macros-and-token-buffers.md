@@ -4,12 +4,12 @@
 
 但在构建工业级网络协议栈或编译器前端时，我们常常需要一种**跨模块复用、且能看懂 Flurry 语法树（AST）结构**的宏工具。
 举个例子：在解析传感器网关的文本控制指令时，我们希望在 `if answer is do { ... }` 匹配块里写出这样优雅的分支：
-```flurry
+```text
 @alternatives("yes", "Y", "ok") println("accepted"),
 ```
-我们希望 `@alternatives(...)` 自动把任意多个模式用 `or` 串联起来，并補上尾部的 `=>` 箭头，展开为：
-```flurry
-not _ or "yes" or "Y" or "ok" => println("accepted"),
+我们希望 `@alternatives(...)` 自动把任意多个模式用 `or` 串联起来，并补上尾部的 `=>` 箭头，展开为：
+```text
+(not _) or "yes" or "Y" or "ok" => println("accepted"),
 ```
 请注意这里的两个硬核诉求：
 1. 为什么它无法是一个普通的 `quote fn`？因为 `@alternatives(...)` 生成的是**半截匹配臂（`pattern =>`）**，并非一个完整的表达式。
@@ -96,8 +96,8 @@ Flurry 的构造宏给出了一个十分体系化的解法：**统一输出为 `
 -- 使用 @define_macro1 定义接收可变长 FlurryPattern AST 节点的构造宏
 const alternatives = @define_macro1 {
     fn(...patterns: Repetition<meta.ast.FlurryPattern>) -> TokenBuffer {
-        -- 从底数 `{{ not _ }}`（永假模式）出发，用 `or` 依次折叠每个捕获到的模式 AST
-        let combined_pattern = patterns.fold({{ not _ }}, |acc, pattern_ast| {
+        -- 从底数 `{{ (not _) }}`（永假模式）出发，用 `or` 依次折叠每个捕获到的模式 AST
+        let combined_pattern = patterns.fold({{ (not _) }}, |acc, pattern_ast| {
             {{ $acc or $pattern_ast }}
         });
 
@@ -107,24 +107,27 @@ const alternatives = @define_macro1 {
 }
 ```
 
-接着，在已通过 `@use` 导入了 `alternatives` 的业务源文件中直接调用它：
+接着，在已通过 `@use` 导入了 `alternatives` 的业务源文件（如 `main.fl`）中直接调用它：
 
 ```flurry
+@use scripts.macros.alternatives;
+use std.prelude.*;
+
 test {
     let answer = "yes";
 
     if answer is do {
         -- 1. 解析器根据签名知道括号内需要 FlurryPattern
-        -- 2. @alternatives("yes", "Y") 展开为 `not _ or "yes" or "Y" =>`
-        -- 3. 紧随其后的 `println("accepted")` 自动成为该匹配臂的右侧语句。
-        @alternatives("yes", "Y") println("accepted"),
-        _ => println("unknown"),
+        -- 2. @alternatives("yes", "Y") 展开为 `(not _) or "yes" or "Y" =>`
+        -- 3. 紧随其后的 `{ println("accepted"); }` 自动成为该匹配臂的右侧语句块。
+        @alternatives("yes", "Y") { println("accepted"); },
+        _ => { println("unknown"); },
     }
 }
 ```
 
 > **🔍 语法小贴士：为什么 `@alternatives("yes", "Y")` 后面没有写 `=>`？**
-> 因为 `return {{ $combined_pattern => }};` 已经把 `=>` 装进了返回的 `TokenBuffer` 里。当编译器把这段 `TokenBuffer` 接回 `if answer is do { ... }` 的分支位置继续解析时，它与后面的 `println("accepted"),` 严丝合缝地拼成了一条完整的 `case_arm`（`pattern => statement`）。
+> 因为 `{{ $combined_pattern => }}` 已经把 `=>` 装进了返回的 `TokenBuffer` 里。当编译器把这段 `TokenBuffer` 接回 `if answer is do { ... }` 的分支位置继续解析时，它与后面的 `{ println("accepted"); },` 严丝合缝地拼成了一条完整的 `case_arm`（`pattern => statement`）。
 
 ---
 
@@ -134,14 +137,23 @@ test {
 
 这时候，我们可以使用第 3 级构造宏入口——在符合签名的 `comptime fn(tokens: TokenBuffer) -> TokenBuffer` 头顶挂上 **`^macro3`** 属性。
 
+先在 `scripts/macros.fl` 中定义 `^attrs.macros.macro3` 裸 Token 处理函数：
+
 ```flurry
--- 在宏脚本环境中定义 ^macro3 裸 Token 处理函数
-^macro3
-comptime fn passthrough(tokens: TokenBuffer) -> TokenBuffer {
+use meta.macros.*;
+
+-- 在宏脚本环境中定义 ^attrs.macros.macro3 裸 Token 处理函数
+^attrs.macros.macro3
+pub comptime fn passthrough(tokens: TokenBuffer) -> TokenBuffer {
     tokens
 }
+```
 
--- 在导入了 passthrough 的业务文件中使用块状调用 @path { ... }
+接着在导入了 `passthrough` 的业务文件中使用块状调用 `@passthrough { ... }`：
+
+```flurry
+@use scripts.macros.passthrough;
+
 @passthrough {
     const ANSWER: i32 = 42;
 }
@@ -162,6 +174,8 @@ test {
 来看一个触发防线二的编译期负例：
 
 ```flurry
+@use scripts.macros.passthrough;
+
 -- ❌ 编译期直接报错：尽管 passthrough 成功返回了 TokenBuffer，
 -- 但接回声明位置后，将字符串 "not_an_int" 赋给 i32 违反了静态类型检查。
 @passthrough {
@@ -189,7 +203,7 @@ test {
 
 `@define_macro1` 让我们能够非常优雅地接收标准的 Flurry AST 节点（如 `FlurryPattern`、`FlurryExpr`）。
 
-但是，如果我们要在传感器网关工程里内嵌一门**自定义的领域特定语言（DSL）**——比如一段自定义语法的协议状态转移表、一条路由规则或者一段受限的语句块——它的顶层结构压根就并非单个标准的 Flurry 表达式，甚至有自己独特的组合顺序和分隔规则；而我们又不想退化到 `^macro3` 去手写整个词法/语法循环解析器。
+但是，如果我们要在传感器网关工程里内嵌一门**自定义的领域特定语言（DSL）**——比如一段自定义语法的协议状态转移表、一条路由规则或者一段受限的语句块——它的顶层结构压根就不是单个标准的 Flurry 表达式，甚至有自己独特的组合顺序和分隔规则；而我们又不想退化到 `^macro3` 去手写整个词法/语法循环解析器。
 
 能否直接在宏定义里写几行 **PEG（解析表达文法，Parsing Expression Grammar）** 产生式（比如 `Entry -> ...`），让编译器前端自动按我们定制的语法树规则把 `@my_dsl { ... }` 解析好喂给处理函数？
 

@@ -20,17 +20,20 @@
 -- 手动保存和恢复游标，容易在复杂的早期返回中漏掉回滚。
 fn parse_format_a(buf: Array<u8, 3>, cursor: *usize) -> ?u8 {
     let saved = cursor.*;
-    if buf[cursor.*] != 0xA0u8 { return null; }
+    if cursor.* >= 3usize { return null; }
+    if buf[cursor.*].* != 0xA0u8 { return null; }
     cursor.* += 1usize;
 
-    if buf[cursor.*] != 0x01u8 {
+    if cursor.* >= 3usize { cursor.* = saved; return null; }
+    if buf[cursor.*].* != 0x01u8 {
         -- ⚠️ 一旦在这里忘了写 `cursor.* = saved;`，
         -- 游标就会停在半路 1usize，导致后续的 parse_format_b 读错字节全盘崩溃。
         cursor.* = saved;
         return null;
     }
     cursor.* += 1usize;
-    let payload = buf[cursor.*];
+    if cursor.* >= 3usize { cursor.* = saved; return null; }
+    let payload = buf[cursor.*].*;
     cursor.* += 1usize;
     payload
 }
@@ -55,13 +58,15 @@ fn parse_format_a(buf: Array<u8, 3>, cursor: *usize) -> ?u8 {
 ```text
   ┌─ 业务解析层 (只关心语法逻辑，完全看不到游标指针!) ──────────────────────┐
   │ fn parse_format_a() -> #Stream ?u8 {                                    │
-  │     if Stream.next_byte()# != 0xA0u8 { return null; }                   │
-  │     if Stream.next_byte()# != 0x01u8 { return null; }                   │
+  │     let b0? = Stream.next_byte()# else { return null; }                 │
+  │     if b0 != 0xA0u8 { return null; }                                    │
+  │     let b1? = Stream.next_byte()# else { return null; }                 │
+  │     if b1 != 0x01u8 { return null; }                                    │
   │     Stream.next_byte()#                                                 │
   │ }                                                                       │
   └───────────────────────────────────┬─────────────────────────────────────┘
                                       │ 发出效应请求 Stream.next_byte()#
-                                      │ 组合器自动执行 mark() 与 backtrack(saved)
+                                      │ 组合器自动执行 mark() 与 rewind(saved)
                                       ▼
   ┌─ 效应 Handler 状态层 (集中维护唯一游标 var cursor = 0usize) ────────────┐
   │   buffer: [ 0xA0,  0x02,  42 ]                                          │
@@ -91,10 +96,10 @@ effect enum Stream {
 -- 自动在执行 parser 前打下检查点，若解析返回 null 则自动将流回滚到原检查点。
 fn try_parse(parser: fn() -> #Stream ?T) -> #Stream ?T
 where
-    T: Type,
+    T: Type
 {
     let checkpoint = Stream.mark()#;
-    let outcome = parser()#;
+    let outcome = parser();
     if outcome is null do {
         Stream.rewind(checkpoint)#;
     }
@@ -125,24 +130,32 @@ fn parse_format_b() -> #Stream ?u8 {
 
 -- 顶层协议解析：先试探格式 A，若失配则自动回滚游标并尝试格式 B。
 fn parse_packet() -> #Stream ?u8 {
-    if try_parse(parse_format_a)# is val? do {
+    if try_parse(parse_format_a) is val? do {
         return val;
     }
-    try_parse(parse_format_b)#
+    try_parse(parse_format_b)
+}
+
+fn sample_packet_byte(pos: usize) -> ?u8 {
+    pos match {
+        0usize => 0xA0u8,
+        1usize => 0x02u8,
+        2usize => 42u8,
+        _ => null,
+    }
 }
 
 test {
-    let input: Array<u8, 3> = [0xA0u8, 0x02u8, 42u8];
     var cursor: usize = 0usize;
 
     let parsed = parse_packet()# {
         Stream.next_byte() => {
-            if cursor < 3usize {
-                let b = input[cursor];
-                cursor += 1usize;
-                b
-            } else {
-                null
+            sample_packet_byte(cursor) match {
+                b? => {
+                    cursor += 1usize;
+                    b
+                },
+                null => null,
             }
         },
         Stream.mark() => cursor,
@@ -151,7 +164,13 @@ test {
         },
     }
 
-    println("parsed payload: {}, final cursor: {}", parsed is u8, cursor);
+    let payload = parsed match {
+        v? => v,
+        null => 0u8,
+    }
+    println("parsed payload: {}, final cursor: {}", payload, cursor);
+    assumes payload == 42;
+    assumes cursor == 3;
 }
 ```
 
@@ -170,13 +189,18 @@ test {
 
 ### 用捕获型效应实现深层零样板回溯，并拦截二次恢复
 
+> **📌 示例说明**：下文中的 `pool` 是由外部预先构造并满足 `std.runtime.StackPool` 协议的显式栈池实例（与 `docs/algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md` 约定一致）；捕获型 Continuation 的栈池运行时与放弃清理协议将在控制后端完整接线后原生执行。
+
 ```flurry
 use std.prelude.*;
 
--- 声明一个允许捕获剩余计算以直接中止当前试探分支的效应
-effect bail_out(catch continuation: builtin.Continuation) -> never;
+-- 声明一个允许捕获剩余计算以直接中止当前试探分支的效应（NoReturn 表示永不返回请求点）
+effect bail_out(catch continuation: builtin.Continuation) -> NoReturn;
 
-struct BranchGuard { id: u32 }
+struct BranchGuard {
+    id: u32,
+}
+
 impl Drop for BranchGuard {
     fn drop(*self) {
         println("cleaned up branch {}", self.id.*);
@@ -188,12 +212,15 @@ fn try_candidate_one(first_byte: u8) -> #[bail_out] u8 {
     if first_byte != 0x01u8 {
         -- 一键跳出当前候选分支。
         -- 当 Handler 放弃 continuation 时，_guard 的 Drop 会被自动执行。
-        bail_out()#
+        bail_out()#;
     }
     42u8
 }
 
+struct StackPool {}
+
 test {
+    let pool = StackPool {}
     let result = (do {
         let v = try_candidate_one(0x02u8);
         v
@@ -209,27 +236,29 @@ test {
 }
 ```
 
-而如果有人企图在 Handler 里把捕获到的 `continuation` 当作多次（Multi-Shot）协程连续恢复两次，编译器会立刻亮起红灯：
+而如果有人企图在 Handler 里把捕获到的 `continuation` 当作多次（Multi-Shot）协程连续消费两次，编译器会立刻亮起红灯：
 
 ```flurry
-unsafe fn resume_once(k: builtin.Continuation);
-
 effect checkpoint(catch continuation: builtin.Continuation);
+
+fn consume_once(k: builtin.Continuation) {
+    let _ = k;
+}
 
 fn broken_multishot_backtrack() {
     (do {
         checkpoint()#;
-    }# {
-        checkpoint(continuation) => unsafe {
+    })# {
+        checkpoint(continuation) => {
             -- 第一次消费 continuation（合法）
-            resume_once(continuation);
+            consume_once(continuation);
 
-            -- ❌ 编译期直接报错：(Use of Moved Value: `continuation`)
+            -- ❌ 编译期直接报错：[E7103] (this value has already been moved or is unavailable)
             -- builtin.Continuation 是严格的仿射（Affine）单次恢复句柄，不可 Copy。
-            -- 第一次 resume_once 已经消费了恢复权，禁止第二次恢复同一挂起栈。
-            resume_once(continuation);
+            -- 第一次消费已经移走了恢复权，禁止第二次使用同一挂起栈。
+            consume_once(continuation);
         },
-    }).use(pool);
+    }
 }
 ```
 

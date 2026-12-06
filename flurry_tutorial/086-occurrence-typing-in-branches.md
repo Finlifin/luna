@@ -1,6 +1,6 @@
 # Flurry 演进手记 (086)：分支中的流敏感类型——Occurrence Typing 与局部类型命题窄化
 
-> **阅读指南**：在上一篇（085）中，我们梳理了 Flurry 命题类型约束（PTC）的原子命题体系。在编写泛型运行时函数（`fn`）时，它的定义体处于 **ordinary（严格）** normalization 模式——即使具体类型参数 `T` 尚未代入，函数体内的每一个分支也必须在定义期通过类型检查。当我们在泛型运行时函数中使用 `inline if T == u32 { ... }` 或 `inline if T is do { Array<'u32, length> => ... }` 根据编译期类型条件分流时，为什么进入特定分支后，原本类型为未知 `T` 的运行时值 `value` 就能直接传给只接受 `u32` 或特定容器类型的函数？而在离开分支后，这些局部类型事实又为什么免于泄漏到外部？本篇我们将介绍 **出现类型（Occurrence Typing / 流敏感类型窄化）** 在 ordinary normalization 中的作用与作用域规则。
+> **阅读指南**：在上一篇（085）中，我们梳理了 Flurry 命题类型约束（PTC）的原子命题体系。在编写泛型运行时函数（`fn`）时，它的定义体处于 **ordinary（严格）** normalization 模式——即使具体类型参数 `T` 尚未代入，函数体内的每一个分支也必须在定义期通过类型检查。当我们在泛型运行时函数中使用 `inline if T == u32 { ... }` 或 `inline if T is do { Array<'u32, length> => ... }` 根据编译期类型条件分流时，为什么进入特定分支后，原本类型为未知 `T` 的运行时值 `value` 就能直接传给只接受 `u32` 或特定容器类型的函数？而在离开分支后，这些局部类型事实又为什么不会泄漏到外部？本篇我们将介绍 **出现类型（Occurrence Typing / 流敏感类型窄化）** 在 ordinary normalization 中的作用与作用域规则。
 
 ---
 
@@ -14,7 +14,7 @@
 
 2. **PTC 只追踪类型命题，不追踪算术值问题**
    - PTC（命题类型约束）的职责是处理**类型命题**（例如类型相等 `T == u32`、类型模式匹配 `T is Array<'u32, length>`、结构分类 `Type.predicates.is_tuple(T)`、Trait 满足性等）。
-   - 普通数值上的算术大小比较非属 PTC 的类型命题追踪范畴；程序运行时的数值与内存状态规格由程序验证层负责。
+   - 普通数值上的算术大小比较不属于 PTC 的类型命题追踪范畴；程序运行时的数值与内存状态规格由程序验证层负责。
 
 ```flurry
 -- 对比 1：comptime fn 本身就在编译期执行（采用 loose 检查），直接使用普通 match / if
@@ -64,7 +64,7 @@ fn first_u32_element(arr: Array<u32, n>) -> u32
 where
     n: usize,
 {
-    arr[0usize]
+    arr[0usize].*
 }
 
 -- 运行时泛型函数：在 ordinary normalization 下检查全部分支
@@ -88,9 +88,9 @@ test {
     let arr: Array<u32, 4> = [10u32, 20u32, 30u32, 40u32];
     let pair: Tuple<u32, u32> = (15u32, 27u32);
 
-    assumes inspect_runtime_container(arr) == 4usize;
-    assumes inspect_runtime_container(pair) == 42usize;
-    assumes inspect_runtime_container(true) == 0usize;
+    if inspect_runtime_container(arr) != 4usize { std.process.panic("unexpected array result"); }
+    if inspect_runtime_container(pair) != 42usize { std.process.panic("unexpected pair result"); }
+    if inspect_runtime_container(true) != 0usize { std.process.panic("unexpected bool result"); }
 }
 ```
 
@@ -134,8 +134,8 @@ test {
 
 局部类型事实的生命周期遵循三条核心规则：
 1. **进入分支时生效**：当控制流进入 `then` 分支或匹配成功的模式臂时，提取出的类型命题（如 `T == u32` 或 `T == Tuple<u32, u32>`）加入当前分支环境；进入 `else` 分支或后续互斥分支时，已排除类型命题的否定形式（如 `T != u32`）加入当前分支环境。
-2. **离开分支时失效**：当某个分支检查结束时，仅在该分支内成立的局部类型事实和模式绑定变量（如 `Array<'u32, length>` 中的 `length`）随之退出作用域，免于泄漏到外层环境或兄弟分支。
-3. **汇合点只保留可达前驱的共同结论**：当多个分支在后续位置汇合时，只有**每一个可达前驱分支都共同满足的类型结论**才会保留在汇合后的环境 $\Gamma_{\text{after}}$ 中。如果某个分支提前 `return` 或发散（`never`），该不可达分支未参与汇合。
+2. **离开分支时失效**：当某个分支检查结束时，仅在该分支内成立的局部类型事实和模式绑定变量（如 `Array<'u32, length>` 中的 `length`）随之退出作用域，不会泄漏到外层环境或兄弟分支。
+3. **汇合点只保留可达前驱的共同结论**：当多个分支在后续位置汇合时，只有**每一个可达前驱分支都共同满足的类型结论**才会保留在汇合后的环境 $\Gamma_{\text{after}}$ 中。如果某个分支提前 `return` 或发散（`NoReturn`），该不可达分支不参与汇合。
 
 ---
 
@@ -164,27 +164,31 @@ fn broken_branch_type_assumption(value: T) -> u32 where T {
 }
 ```
 
-### 利用提前返回（Early Return）收窄后续主干环境
+### 利用 `else` 否定分支与提前返回收窄类型环境
 
-由于汇合点只考虑**可达前驱（Reachable Predecessors）**，如果我们在 `inline if T != u32` 分支中直接 `return`，那么后续主干代码唯一的可达前驱就满足 `not (T != u32)`（即 `T == u32`），从而使该类型命题在后续主干中持续有效：
+由于进入 `else` 分支时编译器会自动加入原条件的否定命题，因此当 `inline if T != u32` 分支提前 `return`、其余逻辑位于 `else` 分支中时，`else` 分支自动获得 `not (T != u32)`（即 `T == u32`），从而使 `value: T` 可直接作为 `u32` 使用：
 
 ```flurry
--- ✅ 利用卫语句（Early Return）将类型相等事实延续到后续主干
+fn accept_u32(x: u32) -> u32 {
+    x + 1u32
+}
+
+-- ✅ 利用否定分支（T != u32 的 else 分支自动确立 T == u32）完成类型窄化
 fn extract_and_double_if_u32(value: T) -> u32 where T {
     inline if T != u32 {
-        -- 当 T 并非 u32 时直接提前返回，该分支不会到达下方主干
+        -- 当 T 并非 u32 时直接提前返回
         return 0u32;
+    } else {
+        -- ✅ 进入 else 分支自动获得 not (T != u32)，即 T == u32
+        -- 因此 value: T 可直接作为 u32 使用：
+        let stepped = accept_u32(value);
+        stepped * 2u32
     }
-
-    -- ✅ 能够到达此处，唯一的可达前驱满足 T == u32
-    -- 因此在后续主干代码中，value: T 可直接作为 u32 使用：
-    let stepped = accept_u32(value);
-    stepped * 2u32
 }
 
 test {
-    assumes extract_and_double_if_u32(10u32) == 22u32;
-    assumes extract_and_double_if_u32(true) == 0u32;
+    if extract_and_double_if_u32(10u32) != 22u32 { std.process.panic("unexpected u32 result"); }
+    if extract_and_double_if_u32(true) != 0u32 { std.process.panic("unexpected bool result"); }
 }
 ```
 

@@ -2,42 +2,45 @@
 
 在[上一篇（第 187 篇）](./187-fine-grained-incremental-queries-and-cycle-recovery.md)中，我们探讨了大型工程中的接口解耦与编译期依赖边界。
 
-在真实的系统编程中，各种语言特性素非孤立出现的。一个几行的核心函数里，往往同时包含：
-1. **带值返回的结构化循环（`loop { ... break expr; }`）**；
+在真实的系统编程中，各种语言特性绝非孤立出现的。一个几行的核心函数里，往往同时包含：
+1. **结构化循环（`while`）与模式匹配**；
 2. **捕获局部上下文的高阶闭包（`|value| value + base`）**；
 3. **可恢复错误（`!Err`）与代数效应（`#[eff]`）的组合调用**。
 
-今天，我们通过三段典型的代码，梳理这些高阶特性组合使用时的语义保证与零开销边界。
+在 `luna` 编译器架构中（见 `docs/compilation/iir-and-codegen.md`），**IIR（Implementation IR，高级具体实例表示）刻意保留了所有这些高级特征，而不预设为底层 SSA 控制流图**：
+- **必须完成的边界**：IIR 中所有类型的 `comptime` 计算部分必须 100% 完成，不允许未决推断变量或待定 `SelectType(...)` 残余逃入 IIR；
+- **刻意保留的高级结构**：合法的 `runtime` 依赖类型替换、结构化控制流（`while` / `match`）、闭包捕获、错误结果与代数效应 Handler 关系全部原样保留在 IIR 中，便于高阶资源/清理规划、BitVec 有限映射提取与目标管线（如 GPU / LLVM 后端）按需验证和降码。
+
+今天，我们通过三段典型的代码，梳理这些高阶特性在 IIR 中的语义保证与零开销边界。
 
 ---
 
-## 一、 结构化循环与带值 `break` 表达式
+## 一、 结构化 `while` 循环在 IIR 中的高阶保留
 
-在 Flurry 中，`loop`、`while`、`for` 并非但是控制流语句，还可以作为表达式通过 `break expr;` 直接产生计算结果，同时严格保证循环内部局部资源的确定性析构（`Drop`）：
+在 Flurry 中，循环由 `while` / `for` 结构化表达（不预设提前拆碎成 SSA 基本块和 Phi 节点），同时严格保证循环体局部资源的确定性析构（`Drop`）：
 
 ```flurry
 fn even_by_loop(limit: u32) -> bool {
-    var index: u32 = 0;
+    var remaining: u32 = limit;
     var even = true;
-    loop {
-        if index == limit {
-            break even;
-        }
-        index += 1;
+    while remaining != 0 {
         even = not even;
+        remaining -= 1;
     }
+    even
 }
 
 test structured_loop_value {
-    assumes even_by_loop(0) == true;
-    assumes even_by_loop(3) == false;
-    assumes even_by_loop(4) == true;
+    let r0 = even_by_loop(0);
+    let r3 = even_by_loop(3);
+    let r4 = even_by_loop(4);
+    assumes r0 == true;
+    assumes r3 == false;
+    assumes r4 == true;
 }
 ```
 
-使用 `loop { ... break even; }` 的好处非常直观：
-- 无需在循环外声明未初始化的临时结果变量；
-- 编译器能够直接验证每一条 `break` 分支都提供了类型一致的 `bool` 值，并在跳出循环的精确边界按逆序清理循环体内的局部资源。
+在 IIR 中，`remaining: u32` 和 `even: bool` 的类型均已完成，`while` 条件、局部更新与结果交付仍以结构化形式保留；是否以及何时转换为 SSA 交由后续具体后端（如 LLVM 降码）决定。
 
 ---
 
@@ -72,7 +75,7 @@ test closure_capture_and_apply {
 
 ## 三、 错误返回（`!Err`）与代数效应（`#[eff]`）的双轨协同
 
-让我们再次巩固第七卷学过的核心原则：**错误结果（`!Err`）与代数效应（`#[eff]`）各司其职，拥有不同的语义与调用约定，且函数签名省略添加 `handles` 子句。**
+让我们再次巩固第七卷学过的核心原则：**错误结果（`!Err`）与代数效应（`#[eff]`）各司其职，拥有不同的语义与调用约定，且函数签名不添加 `handles` 子句。**
 
 来看一段同时使用代数效应 `#[read_number]` 读取输入、并用错误类型 `!InputErr` 拦截负数的完整示例：
 
@@ -95,6 +98,13 @@ fn demo() -> !InputErr i32 {
     read_non_negative()# {
         read_number() => -3,
     }
+}
+
+test {
+    let handled = demo()! {
+        .Negative(v) => v,
+    }
+    assumes handled == -3;
 }
 ```
 
@@ -142,7 +152,7 @@ fn bad_runtime_type_branch(x: i32) -> i32 {
 
 | 特性组合 | 推荐写法 | 语义与性能保障 |
 | :--- | :--- | :--- |
-| **结构化循环求值** | `loop { if cond { break val; } ... }` | 无需可变未初始化临时变量，跳出时自动按逆序执行局部 `Drop` |
+| **结构化循环与 IIR** | `while remaining != 0 { ... }` | IIR 保留高级结构化控制流（不预设 SSA），跳出时自动按逆序执行局部 `Drop` |
 | **栈上闭包传递** | `step: %c fn(A) -> B where c: Type.vars.Closure` | 显式保留闭包环境 `c`，零堆分配、支持就地内联 |
 | **`#Effect` + `!Err` 协同** | `-> #[eff] !Err T`，用 `# { ... }` 消效应、用 `! { ... }` 消错误 | 尾恢复效应零切栈，错误返回走高效值通道，边界清晰正交 |
 

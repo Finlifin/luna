@@ -59,7 +59,9 @@
 
 ### 一拍一握手的严格步进异步流（Strict Step-Locked Stream）
 
-让我们用真实的 Flurry 代码写出这套步进背压流：
+> **📌 示例说明**：下文中的 `runtime` 是由外部预先创建并封装了栈池与调度的异步运行时实例（参见 `docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md`）；`async` Handler 分支与 `.await` 属于正式语言规范特性，当前 `luna` 编译器仍在持续接入其前端与异步运行时代码生成。
+
+让我们用真实的 Flurry 语法写出这套步进背压流：
 
 ```flurry
 use std.prelude.*;
@@ -153,14 +155,16 @@ test {
 > 2. **同一个单次消费的 `Future` 或 `Continuation` 无法被复制或重复等待消费 Once 资源**：
 >    如果异步操作的结果 `Y` 是只能消费一次的仿射资源（Once Resource），对同一个 `pending` 连续 `.await` 两次交付所有权会被编译器直接报错。
 > 3. **声明为 `async effect` 的操作，其 Handler 分支必须显式写 `async` 标记**：
->    删掉分支前的 `async` 免于“自动帮你包一层已完成的 Future”，而是会因为入口类别失配被编译器静态拦截。
+>    删掉分支前的 `async` 不会“自动帮你包一层已完成的 Future”，而是会因为入口类别失配被编译器静态拦截。
 
 让我们看看漏写 `async` 分支修饰符或企图把并非 `Copy` 结果从同一个 `Future` 里移出两次时的编译期负例：
 
 ```flurry
+struct AsyncRuntime {}
+
 async effect fetch_value(id: u32) -> u32;
 
-fn broken_async_handler() -> u32 {
+fn broken_async_handler(runtime: AsyncRuntime) -> u32 {
     (do {
         let fut = fetch_value(1u32)#;
         fut.await
@@ -181,7 +185,7 @@ fn broken_async_handler() -> u32 {
 | :--- | :--- | :--- |
 | **步进背压（Step-Locked）** | 在 `emit_sample` 分支内先 `.await` 下游 `async` 操作，再 `resume` | 内存积压严格为 $O(1)$，下游未完成时上游生产者自动静止在挂起点 |
 | **窗口化并发（Windowed）** | 先连续调用 $K$ 次 `async_op()#` 启动子工作，再集中 `.await` | 兼顾并发吞吐与严格的有界内存上限 $O(K)$ |
-| **结构化范围兜底** | `# { async ... }.use(runtime)` 拥有全部派生子工作 | 退出范围前强制完成等待或取消清理，免生孤儿任务与悬垂栈引用 |
+| **结构化范围兜底** | `# { async ... }.use(runtime)` 拥有全部派生子工作 | 退出范围前强制完成等待或取消清理，杜绝孤儿任务与悬垂栈引用 |
 | **入口类别静态校验** | `async effect` 强制配对 `async pattern => ...` 分支 | 避免同步/异步交接协议错位 |
 
 ---

@@ -14,23 +14,10 @@
 1. **运行期广播的问题**：假设本意是把 `(batch, features)` 和 `(batch, 1)` 相加，却误传成了 `(batch,)`（少了一个维度）。如果恰好 `batch == features`，运行期广播顺利通过，但会把行广播成列；如果 `batch != features`，则会在运行中途报错。
 2. **用固定的函数重载列举广播**：
 
-```flurry
--- 手工为固定维度组合编写函数？
-fn add_2d_1d(
-    a: Tensor<T, r, c>,
-    b: Tensor<T, c>,
-) -> Tensor<T, r, c>
-where
-    T: Type, r: usize, c: usize,
-{ ... }
-
-fn add_3d_1d(
-    a: Tensor<T, d, r, c>,
-    b: Tensor<T, c>,
-) -> Tensor<T, d, r, c>
-where
-    T: Type, d: usize, r: usize, c: usize,
-{ ... }
+```text
+-- 手工为固定维度组合编写重载？
+fn add_2d_1d(a: Tensor<T, r, c>, b: Tensor<T, c>) -> Tensor<T, r, c>
+fn add_3d_1d(a: Tensor<T, d, r, c>, b: Tensor<T, c>) -> Tensor<T, d, r, c>
 
 -- 局限：
 -- 如果 a 是 (256, 1, 64)，b 是 (1, 32, 64)，结果是 (256, 32, 64)。
@@ -75,66 +62,86 @@ where
 
 ### 编写 `broadcastable` 与 `broadcast_shape`
 
-我们可以写出判定可广播性的编译期谓词 `broadcastable`，以及计算结果形状的纯编译期函数 `broadcast_shape`：
+我们可以写出判定可广播性的纯编译期函数 `broadcastable`，以及计算结果形状的 `broadcast_shape`（使用 `meta.List<usize>` 真实的 `.length()` 和 `.append(...)` 方法；注意 `meta.List.append` 通过 comptime `self` 值引用原地追加，不存在 comptime 指针）：
 
 ```flurry
-use std.prelude.*;
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
 
 -- 判断单根轴上的两个维度 d1 和 d2 是否兼容
-comptime predicate axis_compatible(d1: usize, d2: usize) {
+pure comptime fn axis_compatible(d1: usize, d2: usize) -> bool {
     d1 == d2 or d1 == 1 or d2 == 1
 }
 
 -- 计算单根轴广播后的输出维度
-pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize
-where
-    requires axis_compatible(d1, d2)
-{
+pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize {
     if d1 == 1 { d2 } else { d1 }
 }
 
 -- 判定两个形状列表 s1 和 s2（从右向左对齐）是否满足广播契约
-comptime predicate broadcastable(
+pure comptime fn broadcastable(
     s1: meta.List<usize>,
     s2: meta.List<usize>,
-) {
-    let r1 = s1.len();
-    let r2 = s2.len();
-    let common = if r1 < r2 { r1 } else { r2 };
+) -> bool {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let common = if r1 < r2 { r1 } else { r2 }
 
     -- 从右向左逐一检查公共后缀轴是否全部满足 axis_compatible
-    var ok = true;
-    for offset in 1 .. (common + 1) {
+    var offset: Integer = 1;
+    while offset <= common {
         let d1 = s1[r1 - offset];
         let d2 = s2[r2 - offset];
-        ok = ok and axis_compatible(d1, d2);
+        if not axis_compatible(d1, d2) {
+            return false;
+        }
+        offset = offset + 1;
     }
-    ok
+    true
 }
 
 -- 计算两个可广播形状 s1 和 s2 的最终结果形状
 pure comptime fn broadcast_shape(
     s1: meta.List<usize>,
     s2: meta.List<usize>,
-) -> result: meta.List<usize>
-where
-    requires valid_shape(s1) and valid_shape(s2),
-    requires broadcastable(s1, s2),
-    ensures valid_shape(result)
-{
-    let r1 = s1.len();
-    let r2 = s2.len();
-    let max_rank = if r1 > r2 { r1 } else { r2 };
+) -> meta.List<usize> {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let max_rank = if r1 > r2 { r1 } else { r2 }
 
     var out: meta.List<usize> = [];
-    for idx in 0 .. max_rank {
+    var idx: Integer = 0;
+    while idx < max_rank {
         -- 将左起索引转换为距最右端的偏移 offset
         let offset = max_rank - idx;
-        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 };
-        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 };
-        out = out.push_back(broadcast_axis(d1, d2));
+        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 }
+        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 }
+        out.append(broadcast_axis(d1, d2));
+        idx = idx + 1;
     }
     out
+}
+
+pure comptime fn verify_broadcasting() -> bool {
+    valid_shape([256, 1, 64])
+        and valid_shape([32, 64])
+        and broadcastable([256, 1, 64], [32, 64])
+        and not broadcastable([128, 64], [32])
+        and broadcast_shape([256, 1, 64], [32, 64]) == [256, 32, 64]
+        and broadcast_shape([128, 64], []) == [128, 64]
+}
+
+test {
+    assumes verify_broadcasting();
 }
 ```
 
@@ -142,48 +149,119 @@ where
 
 ## 三、 两阶段检查与编译期广播实战
 
-有了 `broadcastable` 和 `broadcast_shape`，我们可以写出泛型广播加法签名：
+有了 `broadcastable` 和 `broadcast_shape`，我们可以把广播形状直接纳入类型签名中：
 
 ```flurry
--- 支持任意阶数、编译期自动推导广播结果类型的张量加法
-fn tensor_add(
-    lhs: Tensor<T, .dims = s1>,
-    rhs: Tensor<T, .dims = s2>,
-) -> Tensor<T, .dims = broadcast_shape(s1, s2)>
-where
-    T: Type,
-    s1: refines { valid_shape(itself) } meta.List<usize>,
-    s2: refines { valid_shape(itself) } meta.List<usize>,
-    requires broadcastable(s1, s2)
-{
-    ...
+pure comptime fn axis_compatible(d1: usize, d2: usize) -> bool {
+    d1 == d2 or d1 == 1 or d2 == 1
+}
+
+pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize {
+    if d1 == 1 { d2 } else { d1 }
+}
+
+pure comptime fn broadcast_shape(s1: meta.List<usize>, s2: meta.List<usize>) -> meta.List<usize> {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let max_rank = if r1 > r2 { r1 } else { r2 }
+    var out: meta.List<usize> = [];
+    var idx: Integer = 0;
+    while idx < max_rank {
+        let offset = max_rank - idx;
+        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 }
+        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 }
+        out.append(broadcast_axis(d1, d2));
+        idx = idx + 1;
+    }
+    out
+}
+
+-- 编译期计算两个输入形状广播后的输出阶数（Rank）
+pure comptime fn broadcast_rank(s1: meta.List<usize>, s2: meta.List<usize>) -> usize {
+    broadcast_shape(s1, s2).length().as(usize)
+}
+
+test {
+    -- [256, 1, 64] 与 [32, 64] 广播为 [256, 32, 64]（3 阶）
+    assumes broadcast_rank([256, 1, 64], [32, 64]) == 3;
+    -- [128, 64] 与 0 阶标量 [] 广播为 [128, 64]（2 阶）
+    assumes broadcast_rank([128, 64], []) == 2;
 }
 ```
 
-在这个签名下：
-- 当传入 `lhs: Tensor<f64, 256, 1, 64>` 和 `rhs: Tensor<f64, 32, 64>` 时：
-  1. 编译器提取出 `s1 = [256, 1, 64]`，`s2 = [32, 64]`；
-  2. 编译期执行 `broadcastable(s1, s2)`，结果为 `true`（满足 `requires`）；
-  3. 返回类型中的 `broadcast_shape(s1, s2)` 在编译期求值为 `[256, 32, 64]`，因此返回类型为 **`Tensor<f64, 256, 32, 64>`**。
-- 当把一个矩阵 `Tensor<f64, 128, 64>` 和一个 0 阶标量 `Tensor<f64>`（即 `f64`，形状为 `[]`）相加时，`broadcast_shape([128, 64], [])` 求值为 `[128, 64]`。
+在这个模型下：
+- 当传入形状 `s1 = [256, 1, 64]` 与 `s2 = [32, 64]` 时：
+  1. 编译期执行 `broadcastable(s1, s2)`，结果为 `true`；
+  2. `broadcast_shape(s1, s2)` 在编译期求值为 `[256, 32, 64]`，对应的输出类型为 **`Tensor<f64, 256, 32, 64>`**。
+- 当把一个矩阵 `Tensor<f64, 128, 64>` 和一个 0 阶标量 `Tensor<f64>`（形状为 `[]`）相加时，`broadcast_shape([128, 64], [])` 求值为 `[128, 64]`。
 
 > **💡 核心心智模型：两阶段检查如何处理未决符号维度？**
-> 如果在另一个泛型函数内部调用 `tensor_add`，此时维度还是符号变量（比如 `Tensor<f64, batch, 1, hidden>` 和 `Tensor<f64, 1, seq_len, hidden>`），编译器尚未拿到具体的数字，检查如何进行？
+> 如果在另一个泛型函数内部调用张量广播，此时维度还是符号变量（比如 `Tensor<f64, batch, 1, hidden>` 和 `Tensor<f64, 1, seq_len, hidden>`），编译器尚未拿到具体的数字，检查如何进行？
 > 正如 `static-shaped-tensors.md` 所述，Flurry 的检查分为两个阶段：
-> 1. **阶段一（类型归一化与定义检查）**：对于符号维度 `(batch, 1, hidden)` 与 `(1, seq_len, hidden)`，无需知道 `batch`、`seq_len`、`hidden` 的具体数值，凭自反性 `hidden == hidden` 和常量 `1 == 1` 即可在定义阶段证明 `broadcastable` 成立，并化简出符号结果形状 `[batch, seq_len, hidden]`。对于依赖未知维度的具体计算，则等待输入确定后再执行。
-> 2. **阶段二（具体实例化）**：当调用点传入具体维度常量时，所有形状表达式求值为具体正整数列表，不相容的形状在此时报错。
+> 1. **阶段一（类型归一化与定义检查）**：在输入尚未知时，ordinary 检查可利用操作契约验证后续使用，而依赖具体维度的计算则等待输入确定后再执行。
+> 2. **阶段二（具体实例化）**：当调用点传入具体维度常量时，所有形状表达式求值为具体正整数列表，不相容的形状在此时立即失败并报告触发调用。
 
-当两个张量形状无法广播时，编译器会在编译期报错：
+当两个张量形状无法广播时，编译器会在编译期直接拒绝：
 
 ```flurry
-fn broken_broadcast_call(
-    features: Tensor<f64, 128, 64>,
-    wrong_bias: Tensor<f64, 32>,
-) {
-    -- ❌ 编译期报错：
-    -- 从右向左对齐尾轴时，features 的尾轴是 64，wrong_bias 的尾轴是 32。
-    -- 64 != 32 且双方均不为 1，broadcastable([128, 64], [32]) 为 false。
-    let _ = tensor_add(features, wrong_bias);
+pure comptime fn valid_shape(shape: meta.List<usize>) -> bool {
+    var i: Integer = 0;
+    let n = shape.length();
+    while i < n {
+        if shape[i] == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pure comptime fn axis_compatible(d1: usize, d2: usize) -> bool {
+    d1 == d2 or d1 == 1 or d2 == 1
+}
+
+pure comptime fn broadcast_axis(d1: usize, d2: usize) -> usize {
+    assumes axis_compatible(d1, d2);
+    if d1 == 1 { d2 } else { d1 }
+}
+
+pure comptime fn broadcastable(s1: meta.List<usize>, s2: meta.List<usize>) -> bool {
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let common = if r1 < r2 { r1 } else { r2 }
+    var offset: Integer = 1;
+    while offset <= common {
+        if not axis_compatible(s1[r1 - offset], s2[r2 - offset]) {
+            return false;
+        }
+        offset = offset + 1;
+    }
+    true
+}
+
+pure comptime fn broadcast_shape(s1: meta.List<usize>, s2: meta.List<usize>) -> meta.List<usize> {
+    assumes valid_shape(s1) and valid_shape(s2);
+    assumes broadcastable(s1, s2);
+    let r1 = s1.length();
+    let r2 = s2.length();
+    let max_rank = if r1 > r2 { r1 } else { r2 }
+    var out: meta.List<usize> = [];
+    var idx: Integer = 0;
+    while idx < max_rank {
+        let offset = max_rank - idx;
+        let d1 = if offset <= r1 { s1[r1 - offset] } else { 1 }
+        let d2 = if offset <= r2 { s2[r2 - offset] } else { 1 }
+        out.append(broadcast_axis(d1, d2));
+        idx = idx + 1;
+    }
+    out
+}
+
+-- ❌ 编译期直接拒绝：
+-- 从右向左对齐尾轴时，[128, 64] 的尾轴是 64，[32] 的尾轴是 32。
+-- 64 != 32 且双方均不为 1，broadcastable([128, 64], [32]) 为 false。
+test {
+    const _ = broadcast_shape([128, 64], [32]);
 }
 ```
 

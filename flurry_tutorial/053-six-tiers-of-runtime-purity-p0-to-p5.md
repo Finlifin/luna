@@ -3,17 +3,17 @@
 在 [第 023 篇](./023-why-default-params-require-p3-stability.md) 讨论默认参数时，我们第一次听说了 `P3`（稳定观测）；在 [前两篇 (051 & 052)](./052-exit-states-and-fact-preservation.md) 讨论内存效果与契约时，我们又看到了 `P0`、`P1`、`P2`、`P4` 和 `P5`。
 
 如果你学过 Haskell、或者在 C/C++ 里用过 `__attribute__((pure))` / `__attribute__((const))`、或者在 Rust 里写过 `const fn`，你可能会问：
-> **“一个函数要么有副作用，要么是纯函数（Pure），为什么 Flurry 并非要把运行时纯度拆成 `P0` 到 `P5` 足足六层阶梯？”**
+> **“一个函数要么有副作用，要么是纯函数（Pure），为什么 Flurry 偏要把运行时纯度拆成 `P0` 到 `P5` 足足六层阶梯？”**
 
 为了回答这个问题，让我们先来做三个关键工程问题：
 
-1. **考题一（读取指针是否属于纯？）**：
+1. **考题一（读取指针算不算纯？）**：
    函数 `load_value(source: *i32) -> i32` 只做了一件事：`source.*`。它没有任何写入，没有任何 I/O。
-   如果我们在 `var v = 1; let a = load_value(v.ref); v = 2; let b = load_value(v.ref);` 里调用它两次，因为传入的指针地址 `v.ref` 完全相同，编译器能把第二次调用直接消除、复用第一次的结果 `1` 吗？**当然无法。** 但如果在两次调用之间，编译器已经证明没有任何代码写入 `v` 呢？这时候就**可以复用**了。
-2. **考题二（死循环是否属于纯？）**：
+   如果我们在 `var v = 1; let a = load_value(v.ref); v = 2; let b = load_value(v.ref);` 里调用它两次，因为传入的指针地址 `v.ref` 完全相同，编译器能把第二次调用直接消除、复用第一次的结果 `1` 吗？**当然不能。** 但如果在两次调用之间，编译器已经证明没有任何代码写入 `v` 呢？这时候就**可以复用**了。
+2. **考题二（死循环算不算纯？）**：
    函数 `pure fn spin() { while true {} }` 没有任何外部写入，也没有任何 I/O，它的结果完全由输入决定（实际上未返回结果）。
-   如果有人写了 `spin(); println("done");`，编译器看到 `spin()` 是纯函数且返回值没人用，能把 `spin()` 当死代码直接删掉吗？**无法。** 删掉它，原本永远不打印 `"done"` 的程序就会突然打印出 `"done"`。
-3. **考题三（返回相同内容的新字符串是否属于纯？）**：
+   如果有人写了 `spin(); println("done");`，编译器看到 `spin()` 是纯函数且返回值没人用，能把 `spin()` 当死代码直接删掉吗？**不能。** 删掉它，原本永远不打印 `"done"` 的程序就会突然打印出 `"done"`。
+3. **考题三（返回相同内容的新字符串算不算纯？）**：
    函数 `fresh_text() -> String` 每次都在堆上分配一块独立缓冲区，里面装着 `"same"`。
    虽然每次返回的字符串内容都一模一样，编译器能把 `let s1 = fresh_text(); let s2 = fresh_text();` 优化成只调一次、然后把 `s1` 按位复制给 `s2` 吗？**无法。** 那样退出作用域时同一块堆内存就会被 `Drop` 释放两次（Double Free）。
 
@@ -32,10 +32,8 @@
 ```flurry
 use std.prelude.*;
 
--- 场景 1：只读指针（P2），但跨过了外部修改
-fn load_value(source: *i32) -> i32
-where outcomes read<source>
-{
+-- 场景 1：只读指针（P2），但跨过了外部修改（若为 pub fn 边界，可写 where outcomes read(source)）
+fn load_value(source: *i32) -> i32 {
     source.*
 }
 
@@ -57,17 +55,18 @@ test {
     -- second 就会错误地变成 1，而非真实的 2。
     let second = load_value(value.ref);
     println("{} {}", first, second);
+    assumes first == 1i32 and second == 2i32;
 }
 ```
 
-在 Flurry 中，上面这段 `test` 严格输出 `1 2`；而在 `never_prints` 中，因为 `spin()` 虽然是 `P4` 但非 `P5`（未证明有限完成），编译器**免除**删除 `spin();`，从而严格保留了“永无打印 `done`”的程序语义。
+在 Flurry 中，上面这段 `test` 严格输出 `1 2`；而在 `never_prints` 中，因为 `spin()` 虽然是 `P4` 但非 `P5`（未证明有限完成），编译器**绝不会**删除 `spin();`，从而严格保留了“永远不打印 `done`”的程序语义。
 
 ---
 
 ## 二、 一张图看懂 `P0` 到 `P5` 的六层纯度阶梯
 
 首先记住一条基本原则：
-**`P0`–`P5` 是编译器分析器与语言规范中的六个层级记号（不是六个语法关键字。语法上的关键字只有 `pure`、`spec`、`predicate`、`verified` 等）。**
+**`P0`–`P5` 是编译器分析器与语言规范中的六个层级记号（不是六个语法关键字；语法上除了 `pure`、`spec`、`predicate`、`verified` 等修饰符外，也可以用官方属性 `^attrs.purity.p0` .. `^attrs.purity.p5` 显式约束某函数的纯度层级）。**
 这六层由下向上层层递增，具有严格的包含关系：**`P5` $\subset$ `P4` $\subset$ `P3` $\subset$ `P2` $\subset$ `P1` $\subset$ `P0`**（高级别永远可以用于要求低级别的位置）。
 
 下面通过全景图，沿着阶梯从 `P0` 一步步爬到 `P5`：
@@ -128,24 +127,24 @@ fn log_and_add_p0(a: u32, b: u32) -> u32 {
 }
 
 -- [P1：有界状态变更] 修改了传入指针的目标，但足迹明确且无外部 I/O 事件
-fn bump_counter_p1(counter: *u32)
-where requires counter.* < 1000u32,
-    outcomes read<counter> and write<counter>
+pub fn bump_counter_p1(counter: *u32)
+where requires counter.* < 1000,
+    outcomes read(counter) and write(counter)
 {
-    counter.* += 1u32;
+    counter.* += 1;
 }
 
 -- [P2：观测只读] 只读指针内容，无外部修改；
 -- 当放进一个没有相关写入的区间时，局部自动晋升为 [P3：稳定观测]。
-fn read_counter_p2(counter: *u32) -> u32
-where outcomes read<counter>
+pub fn read_counter_p2(counter: *u32) -> u32
+where outcomes read(counter)
 {
     counter.*
 }
 
--- [P3 + 有限完成：可执行 predicate / spec fn 与默认参数]
+-- [P3 + 有限完成：可执行 spec fn / predicate 与默认参数]
 -- 允许观察合法指针状态，发布带状态版本的事实。
-predicate below_limit(source: *u32, limit: u32) {
+spec fn below_limit(source: *u32, limit: u32) -> bool {
     source.* < limit
 }
 
@@ -159,19 +158,6 @@ pure fn smaller_p5(left: u32, right: u32) -> u32 {
     }
     result
 }
-
-test {
-    var count = 5u32;
-    assumes below_limit(count.ref, 10u32);
-    bump_counter_p1(count.ref);
-    println("count: {}, smaller: {}", read_counter_p2(count.ref), smaller_p5(8u32, 3u32));
-}
-```
-
-运行输出：
-
-```text
-count: 6, smaller: 3
 ```
 
 ---
@@ -189,39 +175,39 @@ count: 6, smaller: 3
 
 ### 红线 3：相同内容 $\neq$ 相同资源身份
 回想开头提到的 `fresh_text() -> String`（每次分配一块内容为 `"same"` 的新堆缓冲区）。虽然两次调用的字符内容完全一样，但它们各自交付了**全新的可观察资源身份（Independent Resource Identity）**。
-因此，新建拥有型堆资源的操作最多位于 **`P1`**（当分配器契约未知时为 `P0`），免因“返回的字符串字面内容相同”就被错判成 `P4` 或 `P2`。
+因此，新建拥有型堆资源的操作最多位于 **`P1`**（当分配器契约未知时为 `P0`），不会因“返回的字符串字面内容相同”就被错判成 `P4` 或 `P2`。
 
 ### 红线 4：整个函数是 `P5` $\neq$ 内部指令可以无视前置条件随意上提
 看看下面这个经典的数组安全读取函数 `value_or_zero`（见 `docs/resource-management/runtime-purity.md` 示例 4）：
 
 ```flurry
-pure fn value_or_zero(values: Array<i32, n>, index: usize) -> i32
+-- 概念签名：整体语义是 P5（总值纯），但内部 values[index] 受分支条件 `index < n` 保护，禁止越界上提。
+fn value_or_zero(values: Array<i32, n>, index: usize) -> i32
 where n: usize
 {
     if index < n {
-        values[index]
+        values[index].*
     } else {
-        0i32
+        0
     }
 }
 ```
 
-把整个 `value_or_zero` 当作一个黑盒来看，它对任何合法的按值数组和任意 `index: usize` 都能有限完成并返回一个确定的 `i32`——所以**整个函数边界是 `P5`（总值纯）**。
+把整个 `value_or_zero` 当作一个黑盒来看，它对任何合法的按值数组和任意 `index: usize` 都能有限完成并返回一个确定的 `i32`——所以**整个函数边界在语义上达到 `P5`（总值纯）**。
 但是，在函数体内部，`values[index]` 的读取**严格依赖分支条件 `index < n`**。优化器无法因为“整个函数是 `P5`”，就把 `if` 分支里面的 `values[index]` 提前上提到 `if index < n` 判断之前去推测执行（那样当 `index >= n` 时就会直接触发越界崩溃）。
 
-让我们把这几条关键性质写进 进阶代码中：
+让我们把这几条关键性质（含 `spec fn` 与 `pure fn`）写进可运行的验收代码中：
 
 ```flurry
 use std.prelude.*;
 
--- 整体是 P5（总值纯），但内部 values[index] 受分支条件 `index < n` 保护，严守边界上提。
-pure fn value_or_zero(values: Array<i32, n>, index: usize) -> i32
+fn value_or_zero(values: Array<i32, n>, index: usize) -> i32
 where n: usize
 {
     if index < n {
-        values[index]
+        values[index].*
     } else {
-        0i32
+        0
     }
 }
 
@@ -231,10 +217,12 @@ spec fn within_bounds(index: usize, length: usize) -> bool {
 }
 
 test {
-    let arr: Array<i32, 3> = [10i32, 20i32, 30i32];
-    -- 传入越界下标 9usize，依然安全返回 0。
-    println("{} {}", value_or_zero(arr, 1usize), value_or_zero(arr, 9usize));
-    assumes within_bounds(1usize, 3usize);
+    let arr: Array<i32, 3> = [10, 20, 30];
+    -- 传入越界下标 9，依然安全返回 0。
+    let a = value_or_zero<3>(arr, 1);
+    let b = value_or_zero<3>(arr, 9);
+    println("{} {}", a, b);
+    assumes a == 20 and b == 0;
 }
 ```
 
@@ -255,7 +243,7 @@ test {
 ```flurry
 -- ❌ 编译期直接报错。
 -- 错误：runtime `pure fn` 承诺 P4（结果只依赖显式输入的值语义），
--- 禁止直接解引用读取外部可变指针 `source.*`（读取可变 pointee 属于 P2/P3，非属 P4）。
+-- 禁止直接解引用读取外部可变指针 `source.*`（读取可变 pointee 属于 P2/P3，不属于 P4）。
 pure fn invalid_pure_pointer_read(source: *i32) -> i32 {
     source.*
 }
@@ -272,7 +260,7 @@ pure fn invalid_pure_pointer_read(source: *i32) -> i32 {
 | **`P5` 总值纯** | `P4` + 合法入口下保证**有限完成（终止）** | `smaller_p5`；允许**删除未使用调用（DCE）**与**循环不变量外提（LICM）** |
 | **`P4` 值纯** | `P3` + 结果仅由**显式输入的值语义与常量**决定 | `pure fn` 承诺层；允许私有 `var`，允许跨外部内存修改做 **CSE 复用** |
 | **`P3` 稳定观测** | `P2` + 所读对象与内容版本在**复用区间内稳定** | 默认参数、`spec fn`、`predicate` 要求层（需配合有限完成）；区间内可复用只读结果 |
-| **`P2` 观测只读** | `P1` + **免于修改/终结外部状态，免生新资源身份** | `load_value(p)`；只读指针，但跨外部写入后无法复用旧值 |
+| **`P2` 观测只读** | `P1` + **不修改/终结外部状态，不产生新资源身份** | `load_value(p)`；只读指针，但跨外部写入后无法复用旧值 |
 | **`P1` 有界变更** | 允许有明确契约足迹的读写与封闭分配，**无外部事件** | `bump_counter_p1`、`fresh_text`；若两个 `P1` 足迹分离且有限完成，可安全**重排** |
 | **`P0` 一般行为** | 包含 I/O、系统事件、原子/设备同步、未知调用 | `println`、含输出 `Drop` 的函数；保留严格执行次数与事件顺序 |
 

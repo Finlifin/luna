@@ -11,12 +11,15 @@
 ### 同一个 `state` 被反复比较，且无法提取协议载荷
 
 ```flurry
--- 回顾 传统生成的扁平分派代码：
-if state == 0u32 and byte == 0xAAu8 { ... }
-else if state == 1u32 and byte == 0x01u8 { ... }
-else if state == 1u32 and byte == 0x02u8 { ... }
-else if state == 1u32 and byte == 0x03u8 { ... }
-else if state == 1u32 and byte == 0x04u8 { ... }
+-- 回顾传统生成的扁平分派代码：
+fn step_flat(state: u32, byte: u8) -> ?u32 {
+    if state == 0u32 and byte == 0xAAu8 { 1u32 }
+    else if state == 1u32 and byte == 0x01u8 { 1u32 }
+    else if state == 1u32 and byte == 0x02u8 { 1u32 }
+    else if state == 1u32 and byte == 0x03u8 { 1u32 }
+    else if state == 1u32 and byte == 0x04u8 { 2u32 }
+    else { null }
+}
 
 -- 短板 1（冗余的状态比较）：
 --   当处于 state == 1 时，为了匹配 0x04，CPU 却连续比较了 4 次 `state == 1u32`。
@@ -34,7 +37,7 @@ else if state == 1u32 and byte == 0x04u8 { ... }
 
 ## 二、 核心机制：两级单洞组装——外层状态树 + 内层字节分派树
 
-怎样在不违反 CMTT **单洞规则**的前提下，在编译期把一张扁平的转移表 `edges: Array<Transition, n>` 变成“外层按状态分派、内层按字节分派”的两级嵌套结构？
+怎样在不违反 CMTT **单洞规则**的前提下，在编译期把一张扁平的转移表 `edges: List<FrameEdge>` 变成按状态分组的紧凑结构？
 
 答案是：**把生成器拆成两个协同工作的 `pure comptime fn`。**
 1. **内层生成器 `build_byte_dispatch(edges, target_state)`**：遍历转移表，只挑出 `edge.source == target_state` 的那些边，用单洞链组装出只依赖 `byte` 的内层代码 **`< byte: u8 |- ?StepOutcome >`**。
@@ -74,9 +77,14 @@ else if state == 1u32 and byte == 0x04u8 { ... }
 等等。聪明的你一定马上意识到了一个关键问题：
 在外层生成器的循环里，如果我想写：
 ```flurry
--- 慢着。如果在同一个 quote 里既接入本状态的 ~<byte_code>，
--- 又在 else 分支接入后续状态的 ~<previous>，这岂不是有了【两个洞】？
-'(if state == s { ~<byte_code> } else { ~<previous> })
+pure comptime fn broken_two_holes(
+    s: u32,
+    byte_code: < state: u32, byte: u8 |- ?u32 >,
+    previous: < state: u32, byte: u8 |- ?u32 >,
+) -> < state: u32, byte: u8 |- ?u32 > {
+    -- ❌ 编译期直接拒绝：同一个 quote 的两个分支各自接入了 ~<byte_code> 与 ~<previous>，违反单洞规则！
+    '(if state == s { ~<byte_code> } else { ~<previous> })
+}
 ```
 **抓得太准了。** 正如我们在第 118 回所学，同一个 `'(...)` 的两个分支各写一个 `~<...>` 会构成 2 个洞，直接被编译器报错。
 
@@ -86,7 +94,7 @@ else if state == 1u32 and byte == 0x04u8 { ... }
 - **解法 B（为内层生成器传入一个“未命中时的回退代码洞 `fallback: < state: u32, byte: u8 |- ?StepOutcome >`”）**。
 
 看看 **解法 B（单洞延续传递，Continuation-Style Single Hole）** 有多妙：
-内层生成器在最底部省略死 `'(null)`，而是直接以传入的 `fallback` 作为初始基底。这样每一层包裹永远只有一个 `~<previous>`，从头到尾每一份 `quote` 都严格只有 **1 个洞**。
+内层生成器在最底部不再写死 `'(null)`，而是直接以传入的 `fallback` 作为初始基底。这样每一层包裹永远只有一个 `~<previous>`，从头到尾每一份 `quote` 都严格只有 **1 个洞**。
 
 ```flurry
 use std.prelude.*;
@@ -105,17 +113,16 @@ struct StepOutcome {
 
 -- 基于延续基底（fallback）的单洞状态分派生成器
 pure comptime fn compile_edges_for_state(
-    edges: Array<FrameEdge, n>,
+    edges: List<FrameEdge>,
     target_source: u32,
     fallback: < state: u32, byte: u8 |- ?StepOutcome >,
 ) -> < state: u32, byte: u8 |- ?StepOutcome >
-where n: usize
 {
     -- 从 fallback 延续开始，只为 source == target_source 的边包裹内层分支
     var inner: < state: u32, byte: u8 |- ?StepOutcome > = fallback;
-    var i = n;
-    while i > 0usize {
-        i -= 1usize;
+    var i: Integer = edges.length();
+    while i > 0 {
+        i -= 1;
         const edge = edges[i];
         if edge.source == target_source {
             const prev_inner = inner;
@@ -134,10 +141,9 @@ where n: usize
 }
 
 pure comptime fn compile_table(
-    edges: Array<FrameEdge, n>,
+    edges: List<FrameEdge>,
     num_states: u32,
 ) -> < state: u32, byte: u8 |- ?StepOutcome >
-where n: usize
 {
     var code: < state: u32, byte: u8 |- ?StepOutcome > = '(null);
     var s = num_states;
@@ -162,11 +168,65 @@ where n: usize
 - 如果中途遇到非法字节，或者输入结束时没停在接受状态 `2u32`，则立即返回 `null`，不把中途累加的半成品 `total_weight` 泄露给调用者。
 
 ```flurry
+use std.prelude.*;
+
+struct FrameEdge {
+    source: u32,
+    byte: u8,
+    target: u32,
+    weight: u32,
+}
+
+struct StepOutcome {
+    next_state: u32,
+    added_weight: u32,
+}
+
+pure comptime fn compile_edges_for_state(
+    edges: List<FrameEdge>,
+    target_source: u32,
+    fallback: < state: u32, byte: u8 |- ?StepOutcome >,
+) -> < state: u32, byte: u8 |- ?StepOutcome >
+{
+    var inner: < state: u32, byte: u8 |- ?StepOutcome > = fallback;
+    var i: Integer = edges.length();
+    while i > 0 {
+        i -= 1;
+        const edge = edges[i];
+        if edge.source == target_source {
+            const prev_inner = inner;
+            inner = '(if state == target_source and byte == edge.byte {
+                StepOutcome {
+                    next_state: edge.target,
+                    added_weight: edge.weight,
+                }
+            } else {
+                ~<prev_inner>
+            });
+        }
+    }
+    inner
+}
+
+pure comptime fn compile_table(
+    edges: List<FrameEdge>,
+    num_states: u32,
+) -> < state: u32, byte: u8 |- ?StepOutcome >
+{
+    var code: < state: u32, byte: u8 |- ?StepOutcome > = '(null);
+    var s = num_states;
+    while s > 0u32 {
+        s -= 1u32;
+        code = compile_edges_for_state(edges, s, code);
+    }
+    code
+}
+
 -- 完整的零查表开销协议状态机 + 模式代码捕获提取
 fn execute_protocol_fsm(packet: Array<u8, n>) -> ?u32
 where n: usize
 {
-    const TABLE: Array<FrameEdge, 4> = [
+    const TABLE: List<FrameEdge> = [
         FrameEdge { source: 0u32, byte: 0xAAu8, target: 1u32, weight: 0u32 },
         FrameEdge { source: 1u32, byte: 10u8,   target: 1u32, weight: 10u32 },
         FrameEdge { source: 1u32, byte: 20u8,   target: 1u32, weight: 20u32 },
@@ -179,7 +239,7 @@ where n: usize
     var captured_weight = 0u32;
 
     while pos < n {
-        let cur_byte = packet[pos];
+        let cur_byte = packet[pos].*;
         -- 接入编译期生成的零查表分派代码。
         let outcome? = ~[state = cur_state, byte = cur_byte]<STEP_CODE> else {
             -- 任何非法转移立即失败退出，不泄露半成品 captured_weight。
@@ -192,34 +252,32 @@ where n: usize
 
     -- 只有完整消费输入且停在接受状态 2u32 时，才交付捕获结果。
     if cur_state == 2u32 {
-        captured_weight
-    } else {
-        null
+        return captured_weight;
     }
+    null
 }
 
 -- 使用模式代码 `< ?u32 -| total: u32 >` 安全消费状态机捕获结果
-fn verify_frame(
-    packet: Array<u8, n>,
-    comptime accept_pat: < ?u32 -| total: u32 >,
-    comptime on_success: < total: u32 |- u32 >,
-) -> u32
+fn verify_frame(packet: Array<u8, n>) -> u32
 where n: usize
 {
-    execute_protocol_fsm(packet) match {
-        ~<accept_pat> => ~<on_success>,
+    const accept_pat: < ?u32 -| total: u32 > = '<total?>;
+    const on_success: < total: u32 |- u32 > = '(total + 2u32);
+    execute_protocol_fsm<n>(packet) match {
+        ~<accept_pat> => ~[total = total]<on_success>,
         _ => 0u32,
     }
 }
 
 test {
     -- 合法帧：[0xAA, 10, 20, 10, 0xFF]，捕获总权重 = 40，加 2 后输出 42
-    let ok_frame = [0xAAu8, 10u8, 20u8, 10u8, 0xFFu8];
+    let ok_frame: Array<u8, 5> = [0xAAu8, 10u8, 20u8, 10u8, 0xFFu8];
     -- 未闭合帧：[0xAA, 10, 20]（缺少 0xFF 帧尾），中途虽算了 30 但不泄露，输出 0
-    let incomplete_frame = [0xAAu8, 10u8, 20u8];
+    let incomplete_frame: Array<u8, 3> = [0xAAu8, 10u8, 20u8];
 
-    let r1 = verify_frame(ok_frame, '<total?>, '(total + 2u32));
-    let r2 = verify_frame(incomplete_frame, '<total?>, '(total + 2u32));
+    let r1 = verify_frame<5usize>(ok_frame);
+    let r2 = verify_frame<3usize>(incomplete_frame);
+    assumes r1 == 42u32 and r2 == 0u32;
     println("valid frame: {}, incomplete frame: {}", r1, r2);
 }
 ```
@@ -227,16 +285,16 @@ test {
 如果有人企图在编译期把宿主编译器的某个内部指针地址塞进 `FrameEdge` 带到运行期，或者在失败分支里读取未初始化的捕获绑定，编译器会在编译期立即拦截：
 
 ```flurry
-fn broken_capture_leak(packet: Array<u8, 3>) -> u32 {
+fn broken_capture_leak(outcome: ?u32) -> u32 {
     const pat: < ?u32 -| total: u32 > = '<total?>;
     const body: < total: u32 |- u32 > = '(total);
 
-    execute_protocol_fsm(packet) match {
-        ~<pat> => ~<body>,
+    outcome match {
+        ~<pat> => ~[total = total]<body>,
         -- ❌ 编译期直接报错。
-        -- 当 execute_protocol_fsm 返回 null 走入 _ 分支时，
+        -- 当 outcome 为 null 走入 _ 分支时，
         -- 模式代码 pat 并未匹配成功，捕获绑定 total 在此分支全然无存。
-        _ => ~<body>,
+        _ => ~[total = total]<body>,
     }
 }
 ```
@@ -247,7 +305,7 @@ fn broken_capture_leak(packet: Array<u8, 3>) -> u32 {
 
 | 实战模块 | CMTT 核心技术组合 | 运行期收益与安全保障 |
 | :--- | :--- | :--- |
-| **声明式状态表表示** | `const TABLE: Array<FrameEdge, 4>` | 协议规则清晰集中，在编译期完成遍历与过滤 |
+| **声明式状态表表示** | `const TABLE: List<FrameEdge>` | 协议规则清晰集中，在编译期完成遍历与过滤 |
 | **单洞延续式按组编译** | `compile_edges_for_state(..., fallback)` | 严格遵守单洞规则，将状态转移表展开为内联分派树，零运行期查表开销 |
 | **捕获隔离与事务交付** | 仅当 `cur_state == ACCEPT` 时交付 `captured_weight` | 半截帧或非法字节中途退出时返回 `null`，不泄露脏捕获数据 |
 | **模式代码对接捕获** | `< ?u32 -\| total: u32 >` (`'<total?>`) | 仅在成功匹配非空捕获时向后续处理代码暴露 `total` 绑定 |

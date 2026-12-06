@@ -9,7 +9,7 @@
 
 在这个过程中，我们将直面目标验证（Target Validation）的三大核心工程问题：
 - 当被投射的入口函数调用了普通辅助函数（Helper）时，目标管线检查的范围到底有多大？如果某个泛型辅助函数以不同的类型参数被实例化了两次，检查器是否会漏掉第二次？
-- 在 AVX2 向量数据路径中，像 `_mm256_storeu_ps` 这种没有返回值（返回 `void`）的内存写出指令，用省去书写 `.as(...)`？如果传错了向量类型表示，谁来拦截？
+- 在 AVX2 向量数据路径中，像 `_mm256_storeu_ps` 这种没有返回值（返回 `void`）的内存写出指令，可以省去书写 `.as(...)`？如果传错了向量类型表示，谁来拦截？
 - 每次调用底层指令都要写 `unsafe { X86Instructions.fma'intrinsic(a, b, c).as(f32) }` 太啰嗦了，我们该用 `quote fn` 还是 `inline fn` 把它关进安全笼子？
 
 ---
@@ -18,7 +18,7 @@
 
 假设一位习惯了传统脚本或松散宏系统的工程师来设计目标管线的合法性检查器。他很容易犯下两个不可恢复错误：
 
-### 错误假想 1：只检查带 `^pipeline` 属性的入口函数本身，或者只按“函数名”去重
+### 错误假想 1：只检查带投影属性（如 `^cuda.global`）的入口函数本身，或者只按“函数名”去重
 看下面这段完全合法的跨设备复用代码：
 
 ```flurry
@@ -28,18 +28,16 @@ fn add_values(a: i32, b: i32) -> i32 {
     a + b
 }
 
-^cuda.pipelines.global
-fn write_sum(out: *i32, a: i32, b: i32) -> void {
-    unsafe {
-        out.* = add_values(a, b);
-    }
+^cuda.global
+unsafe fn write_sum(out: *i32, a: i32, b: i32) {
+    out.* = add_values(a, b);
 }
 ```
 
-请注意：`add_values` 是一个**没有**挂载 `^cuda.pipelines.global` 属性的普通函数。
-如果编译器只检查 `write_sum` 的表面语法，而不顺着调用图把 `add_values` 納入检查范围，那么一旦有人在 `add_values` 里面偷偷写了一条宿主机专用的系统调用或 AVX2 指令，编译期就会漏网，直到 PTX 汇编器崩溃才报错。
+请注意：`add_values` 是一个**没有**挂载 `^cuda.global` 属性的普通函数。
+如果编译器只检查 `write_sum` 的表面语法，而不顺着调用图把 `add_values` 纳入检查范围，那么一旦有人在 `add_values` 里面偷偷写了一条宿主机专用的系统调用或 AVX2 指令，编译期就会漏网，直到 PTX 汇编器崩溃才报错。
 
-更隐蔽的是：**如果 `add_values<T>` 是一个泛型函数**，在同一个 Kernel 里先被调用了 `add_values<i32>`（目标支持），后被调用了 `add_values<HostOnlySocket>`（目标暂未涵盖）。如果检查器的 `visited` 集合只按函数声明的名字 `"add_values"` 去重，第二次调用就会被直接跳过。
+更隐蔽的是：**如果 `add_values<T>` 是一个泛型函数**，在同一个 Kernel 里先被调用了 `add_values<i32>`（目标支持），后被调用了 `add_values<HostOnlySocket>`（目标不支持）。如果检查器的 `visited` 集合只按函数声明的名字 `"add_values"` 去重，第二次调用就会被直接跳过。
 
 ### 错误假想 2：以为运行时 `if false` 里的非法硬件指令可以被放过
 有些工程师会写这样的代码：
@@ -56,13 +54,13 @@ fn broken_runtime_branch(flag: bool, a: f32, b: f32, c: f32) -> f32 {
 }
 ```
 
-**行之难通。** 运行期条件 `if cond` 的两个分支都会进入当前目标的执行依赖闭包（Execution Dependency Closure）。因为编译器在把函数降级为目标机器码时，必须为所有运行期可达的语法分支生成合法的目标指令；目标能力检查是一道严肃的编译期契约，独立于后端的死代码消除（DCE）来侥幸逃脱。
+**行不通。** 运行期条件 `if cond` 的两个分支都会进入当前目标的执行依赖闭包（Execution Dependency Closure）。因为编译器在把函数降级为目标机器码时，必须为所有运行期可达的语法分支生成合法的目标指令；目标能力检查是一道严肃的编译期契约，不依赖后端的死代码消除（DCE）来侥幸逃脱。
 
 ---
 
 ## 二、 升级：基于具体实例（Concrete Instance）的目标依赖闭包
 
-在 Flurry 中，当一个入口函数被投射到目标管线（如 `^cuda.pipelines.global` 或当前宿主目标）时，编译器会以该入口的**具体实例（Concrete Instance）**为起点，启动一个严密的工作列表（Worklist）算法，验证整棵**必需执行依赖闭包（Required Dependency Closure）**：
+在 Flurry 中，当一个入口函数被投射到目标管线（如 `^cuda.global` 或当前宿主目标）时，编译器会以该入口的**具体实例（Concrete Instance）**为起点，启动一个严密的工作列表（Worklist）算法，验证整棵**必需执行依赖闭包（Required Dependency Closure）**：
 
 ```text
                ┌──────────────────────────────────────────────────┐
@@ -90,7 +88,7 @@ fn broken_runtime_branch(flag: bool, a: f32, b: f32, c: f32) -> f32 {
 
 > **💡 核心心智模型：区分 `inline if`（编译期裁剪）与普通 `if`（运行期分支）**
 > - **普通 `if` / `match`**：所有分支都属于目标执行代码的一部分，里面的每一个 Helper、类型表示和 Intrinsic 都必须通过当前目标的合法性验证。
-> - **`inline if` / `inline match`**：条件在编译期求值。**未被选中的分支跳过进入目标执行代码，亦免于把其中的平台专属 Intrinsic 拉进当前目标的执行依赖闭包**（但注意：未选中的分支依然要通过前期的语法解析和基础名称/类型结构检查，无法塞入语法垃圾）。
+> - **`inline if` / `inline match`**：条件在编译期求值。**未被选中的分支不会进入目标执行代码，也不会把其中的平台专属 Intrinsic 拉进当前目标的执行依赖闭包**（但注意：未选中的分支依然要通过前期的语法解析和基础名称/类型结构检查，无法塞入语法垃圾）。
 
 ---
 
@@ -120,23 +118,21 @@ fn fused_multiply_add(a: f32, b: f32, c: f32) -> f32 {
 
 ### 2. 串联完整的 AVX2 256-bit SIMD 向量数据路径
 
-接下来是重头戏：我们要用 AVX2 的 `_mm256_loadu_ps`、`_mm256_add_ps` 和 `_mm256_storeu_ps`，把两个 `*Array<f32, 8>` 相加并写回第三个数组指针 `zs`。
+> **📌 示例说明**：下例沿用 `docs/pipeline-projection/target-validation-and-assembly.md` 中的教学指令标签枚举 `std.asm.x86.X86Instructions`（属于轻量级 `^attrs.compilation.intrinsic_enum` 指令标签声明；`builtin` 与 `std` 本身不内嵌重型 CUDA/SIMD 运行时引擎，向量表示 `Vector` 亦由目标库显式传入）。
+
+接下来是重头戏：我们要用 AVX2 的 `X86Instructions._mm256_loadu_ps`、`_mm256_add_ps` 和 `_mm256_storeu_ps`，把两个 `*Array<f32, 8>` 相加并写回第三个数组指针 `zs`。
 
 请特别观察这四条指令在**有无返回值**与**副作用保持**上的区别：
 
 ```flurry
-use std.asm.x86.{
-    _mm256_add_ps,
-    _mm256_loadu_ps,
-    _mm256_storeu_ps,
-}
+use std.asm.x86.*;
 
-fn add_arrays_avx2(
+unsafe fn add_arrays_avx2(
     comptime Vector: Type,
     xs: *Array<f32, 8>,
     ys: *Array<f32, 8>,
     zs: *Array<f32, 8>,
-) -> void {
+) {
     -- 1. 同时检查目标架构 (.x86_64) 与目标指令集特性 (.avx2)
     inline if build.target.arch != .x86_64
         or not (build.target.features.get(.avx2) matches true?)
@@ -145,15 +141,13 @@ fn add_arrays_avx2(
     }
 
     -- 2. 向量寄存器数据流：Load -> Load -> Add -> Store
-    unsafe {
-        -- 有值产出的指令：必须紧跟 .as(Vector) 固定 256-bit 向量寄存器类型
-        let left = _mm256_loadu_ps'intrinsic(xs).as(Vector);
-        let right = _mm256_loadu_ps'intrinsic(ys).as(Vector);
-        let sum = _mm256_add_ps'intrinsic(left, right).as(Vector);
+    -- 有值产出的指令：必须紧跟 .as(Vector) 固定 256-bit 向量寄存器类型
+    let left = X86Instructions._mm256_loadu_ps'intrinsic(xs).as(Vector);
+    let right = X86Instructions._mm256_loadu_ps'intrinsic(ys).as(Vector);
+    let sum = X86Instructions._mm256_add_ps'intrinsic(left, right).as(Vector);
 
-        -- 无返回值的存储指令：直接返回 void，无需也禁止写 .as(...)。
-        _mm256_storeu_ps'intrinsic(zs, sum);
-    }
+    -- 无返回值的存储指令：直接返回 void，无需也禁止写 .as(...)。
+    X86Instructions._mm256_storeu_ps'intrinsic(zs, sum);
 }
 ```
 
@@ -178,18 +172,32 @@ fn add_arrays_avx2(
                          └───────┬───────┘
                                  │
                                  ▼ _mm256_storeu_ps'intrinsic(zs, sum)
-                    内存输出 zs: *Array<f32, 8>  (返回 void，具内存写副作用，禁删。)
+                    内存输出 zs: *Array<f32, 8>  (返回 void，具内存写副作用，不可删除。)
 ```
 
 > **🔍 语法与语义小贴士：为什么 `_mm256_storeu_ps'intrinsic(zs, sum)` 无法被优化器删掉？**
 > 1. **关于 `.as(T)`**：`_mm256_loadu_ps` 和 `_mm256_add_ps` 产出硬件寄存器中的向量值，因此属于“按输出类型多态的指令”，必须跟 `.as(Vector)`；而 `_mm256_storeu_ps` 的职责是把 `sum` 写进 `zs` 指向的内存，输出类型固定为 `void`，所以直接调用即可。
-> 2. **关于副作用（Side Effects）**：虽然 `_mm256_storeu_ps` 返回 `void`，但它不是无意义的空操作。编译器会严格保留它的内存写出副作用与求值顺序，免因“没有使用返回值”而把它当成死代码删掉。
+> 2. **关于副作用（Side Effects）**：虽然 `_mm256_storeu_ps` 返回 `void`，但它不是无意义的空操作。编译器会严格保留它的内存写出副作用与求值顺序，不会因为“没有使用返回值”而把它当成死代码删掉。
 
 ### 3. 反例警告：把普通标量 `u32` 冒充为 256-bit 向量类型 `Vector`
 
 既然 `add_arrays_avx2` 把 `comptime Vector: Type` 作为参数传入，如果调用者胡乱传一个 `u32` 进去，试图把 256-bit 的加载结果塞进 32-bit 标量里，会发生什么？
 
 ```flurry
+use std.asm.x86.X86Instructions;
+
+unsafe fn add_arrays_avx2(
+    comptime Vector: Type,
+    xs: *Array<f32, 8>,
+    ys: *Array<f32, 8>,
+    zs: *Array<f32, 8>,
+) -> void {
+    let vx = X86Instructions._mm256_loadu_ps'intrinsic(xs).as(Vector);
+    let vy = X86Instructions._mm256_loadu_ps'intrinsic(ys).as(Vector);
+    let sum = X86Instructions._mm256_add_ps'intrinsic(vx, vy).as(Vector);
+    X86Instructions._mm256_storeu_ps'intrinsic(zs, sum);
+}
+
 -- ❌ 编译期直接报错。
 unsafe fn reject_invalid_avx2_vector_repr(
     xs: *Array<f32, 8>,
@@ -232,7 +240,7 @@ inline fn fused_multiply_add_inlined(a: f32, b: f32, c: f32) -> f32 {
 ```
 
 让我们回忆并巩固 目标约束与内建指令的核心规则：
-1. **`quote fn` 并非属 `comptime fn`，普通实参依然只求值一次**：当你调用 `fused_multiply_add_expanded(calc_a(), calc_b(), calc_c())` 时，三个实参表达式在调用点被正常求值一次，随后函数体确定性地在调用点展开。
+1. **`quote fn` 不属于 `comptime fn`，普通实参依然只求值一次**：当你调用 `fused_multiply_add_expanded(calc_a(), calc_b(), calc_c())` 时，三个实参表达式在调用点被正常求值一次，随后函数体确定性地在调用点展开。
 2. **`inline fn` 是带内联提示的普通函数**：它表达了向调用点内联的优化意图，但语义上依然是一个普通函数定义。
 3. **两者都禁用来“绕过”目标验证**：无论你用 `quote fn` 还是 `inline fn` 把 `unsafe` 和 `'intrinsic` 包起来，展开或调用后的指令依然处于调用者的目标执行依赖闭包中。如果当前目标并非 `x86_64`，目标验证器照样会在编译期精准拦截。
 
@@ -246,14 +254,14 @@ inline fn fused_multiply_add_inlined(a: f32, b: f32, c: f32) -> f32 {
 | **实例唯一标识 (Instance Identity)** | 包含 `(声明身份, 具体泛型替换/编译期实参, 目标配置)` | 防止泛型辅助函数在不同类型实例化下因为“同名”而跳过二次验证 |
 | **条件分支与目标验证** | 普通运行期 `if` 的所有分支都必须通过目标检查；`inline if` 裁剪掉的分支未进入执行闭包 | 严禁依赖后端死代码消除逃避架构检查，同时支持零成本跨平台条件编译 |
 | **SIMD 数据路径 (`loadu` / `add` / `storeu`)** | 产出值的指令必须接 `.as(Vector)`；返回 `void` 的 `storeu` 不接 `.as` 且严格保留内存写副作用 | 向量寄存器位宽在每一步都受静态约束，写出操作免遭优化器误删 |
-| **安全封装 (`quote fn` vs `inline fn`)** | `quote fn` 提供实参单次求值的确定性展开；`inline fn` 提供内联意图，将 `unsafe` 收敛在高层原语内部 | 上层业务享受零开销的安全函数接口，底层硬件约束丝分毫无打折 |
+| **安全封装 (`quote fn` vs `inline fn`)** | `quote fn` 提供实参单次求值的确定性展开；`inline fn` 提供内联意图，将 `unsafe` 收敛在高层原语内部 | 上层业务享受零开销的安全函数接口，底层硬件约束丝毫不打折 |
 
 ---
 
 ## 下一篇预告
 
 到现在为止，我们已经走完了管线投射的前半程：
-声明 `^cuda.pipelines.global` -> 校验跨边界类型与引用 -> 固定硬件 Intrinsic 的 `.as(T)` 输出 -> 验证整棵目标执行依赖闭包。
+声明 `^cuda.global` -> 校验跨边界类型与引用 -> 固定硬件 Intrinsic 的 `.as(T)` 输出 -> 验证整棵目标执行依赖闭包。
 
 但是，当编译器前端完成了这一系列检查、完成了类型检查与目标约束验证之后，**宿主机上的编译任务是如何通过 Pipeline 回调把待编译函数交给 `cuda_compile` 后端去生成设备代码的？**
 - 为什么 `pub pure comptime fn global(ir: meta.compilation.IIR.Func) -> void` 的返回类型是 `void`？生成的机器码去哪儿了？

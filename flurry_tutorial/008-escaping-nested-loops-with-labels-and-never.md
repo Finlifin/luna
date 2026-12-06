@@ -2,13 +2,13 @@
 
 在 [上一篇 (007)](./007-branching-with-if-when-and-while-guards.md) 中，我们用表达式化的 `if`/`when` 和后置 `while` 守卫把分支逻辑打扫得干干净净。
 
-今天，硬件团队把单个传感器升级成了一块 **$4 \times 4$ 的二维红外传感器阵列（Sensor Grid）**。我们需要编写两个核心循环函数：
+今天，硬件团队把单个传感器升级成了一块 **4 × 4 的二维红外传感器阵列（Sensor Grid）**。我们需要编写两个核心循环函数：
 1. **网格扫描器**：按行（`row`）和列（`col`）遍历二维阵列。如果遇到读数为负数的校准盲区就跳过当前单元格；如果整行第一个单元格就是睡眠标志（`-999`），就直接跳到**下一行**；一旦找到第一个超过告警阈值的过热点，就立刻停止全部扫描并记录坐标。
 2. **硬件就绪守护循环**：在系统启动时，不断轮询硬件状态寄存器，直到硬件就绪并返回 `true`。
 
 如果你写惯了 C、Java 或者 Rust，这两个需求看似简单，却常常逼出两类繁琐的代码：
-- 为了从内层循环跳出外层循环，严禁不定义一堆 `var found = false; var skip_row = false;` 布尔标志位，在每层循环末尾写 `if found { break; }`；
-- 在写 `while true { if ready() { return true; } }` 时，明明知道循环难以正常走完，某些编译器却非逼着你在循环大括号后面再写一行永远执行不到的 `return false;`（死代码）。
+- 为了从内层循环跳出外层循环，不得不定义一堆 `var found = false; var skip_row = false;` 布尔标志位，在每层循环末尾写 `if found { break; }`；
+- 在写 `while true { if ready() { return true; } }` 时，明明知道循环不可能正常走完，某些编译器却非逼着你在循环大括号后面再写一行永远执行不到的 `return false;`（死代码）。
 
 让我们从使用布尔标志位的传统写法开始，看看 Flurry 是如何用**统一命名空间的循环标签**与**保守精确的 `never` 出口分析**解决这两个问题的。
 
@@ -16,7 +16,7 @@
 
 ## 一、 繁琐的布尔标志位与讨好编译器的“假返回值”
 
-来看看没有用上循环标签、也不信任编译器出口分析时写出来的 初始代码：
+来看看没有用上循环标签、也不信任编译器出口分析时写出来的初始代码：
 
 ```flurry
 use std.prelude.*;
@@ -85,7 +85,7 @@ fn wait_hardware_ready_initial(port: *bool) -> bool {
 为什么不像 Rust 那样引入专门的 `loop { break 42; }` 让循环也返回值呢？
 原因在于**控制流职责的正交与纯粹**：
 1. 在 `if` 或 `when` 中，每一条分支都是为了计算并汇合出一个结果值；
-2. 而循环的本质是**状态迭代与重复执行**。如果允许 `while cond { break 42; }` 返回值，那当 `cond` 一开始就是 `false`、循环体一次都没跑的时候，整个 `while` 表达式该返回什么值？你严禁不为此再去发明 `while ... else` 或者强迫返回 `?T`，反而把简单的循环搞得复杂晦涩。
+2. 而循环的本质是**状态迭代与重复执行**。如果允许 `while cond { break 42; }` 返回值，那当 `cond` 一开始就是 `false`、循环体一次都没跑的时候，整个 `while` 表达式该返回什么值？你不得不为此再去发明 `while ... else` 或者强迫返回 `?T`，反而把简单的循环搞得复杂晦涩。
 3. 在 Flurry 中，如果你需要在找到目标时直接把结果交出去，要么直接用函数级的 **`return (r, c) while val >= limit;`**，要么更新明确声明在循环外的状态变量；而无限循环就是字面意义上的 **`while true`**，无需多背一个 `loop` 关键字。
 
 ### 2. 循环标签 `for:label` 与 `while:label`
@@ -213,9 +213,9 @@ fn might_break_without_return(port: *bool) -> bool {
 }
 ```
 
-- 同样地，在嵌套循环中，编译器会按 `break` 的**目标标签**精确记账：内层循环里的 `break;` 只给内层循环提供正常出口，免给外层的 `while:outer true` 提供出口；反之，内层循环里的 `break outer;` 则会直接记作外层 `outer` 循环的可达出口。
+- 同样地，在嵌套循环中，编译器会按 `break` 的**目标标签**精确记账：内层循环里的 `break;` 只给内层循环提供正常出口，不会给外层的 `while:outer true` 提供出口；反之，内层循环里的 `break outer;` 则会直接记作外层 `outer` 循环的可达出口。
 
-现在，让我们用 `for:row` / `for:col` 标签、`while` 守卫与 `never` 类型推导，写出简洁清晰的 进阶版本：
+现在，让我们用 `while:row` / `while:col` 标签、`while` 守卫与 `never` 类型推导，写出简洁清晰的进阶版本：
 
 ```flurry
 use std.prelude.*;
@@ -256,14 +256,19 @@ fn scan_hotspot(grid: *Grid4x4, limit: i32) -> ?Tuple<i32, i32> {
 -- 守护循环：无需在循环后拼接任何死代码返回值。
 fn wait_hardware_ready(port: *bool) -> bool {
     while true {
-        true while port.*
+        return true while port.*;
     }
 }
 
 test {
     let grid = Grid4x4 {}
     let pos = scan_hotspot(grid.ref, 22i32);
-    assumes pos is (2i32, 2i32)?;
+    let ok = pos matches (2, 2)?;
+    assumes ok;
+
+    let ready = true;
+    let res = wait_hardware_ready(ready.ref);
+    assumes res;
 }
 ```
 
@@ -275,7 +280,7 @@ test {
 
 | 机制 | 语法形态 | 核心语义与安全契约 |
 | :--- | :--- | :--- |
-| **语句化循环** | `while cond { ... }` / `for pat in expr { ... }` | 循环是语句而非表达式；`break` 未带值；无限循环直接写 `while true` |
+| **语句化循环** | `while cond { ... }` / `for pat in expr { ... }` | 循环是语句而非表达式；`break` 不带返回值；无限循环直接写 `while true` |
 | **循环标签与统一命名空间** | `while:label`、`for:label`、`break label`、`continue label` | 标签与普通变量共用同一命名空间；被同名局部绑定遮蔽时直接静态报错，不跨层跳跃查找 |
 | **出口可达性与 `never`** | 无可达 `break` 的 `while true` | 静态确认无正常出口时循环完成类型为 `never`，后续无需补假返回值；按目标标签精确追踪嵌套 `break` |
 

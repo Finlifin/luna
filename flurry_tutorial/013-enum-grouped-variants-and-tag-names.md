@@ -5,20 +5,20 @@
 现在，我们要为传感器监控中心构建一套完整的**高层事件与消息分发总线**。随着业务膨胀，这套事件系统遇到了三个典型的核心问题：
 
 1. **多形态载荷混合**：有的控制消息无需任何额外数据（如 `quit`），有的只需要一个位置参数（如 `repeat(3)`），有的则需要带名字的坐标字段（如 `move_to { x: 10, y: 20 }`）。
-2. **变体爆炸与分类路由**：系统里的 `enum Event` 包含了网络事件（`connected`、`received(Byte)`、甚至深层子状态 `nested.stalled`）和停机事件（`stopped`）。在路由层，我们只想快速判断“这是否一个网络事件”，却不想因为写了嵌套 `enum NetworkEvent` 而到处包两层构造器。
+2. **变体爆炸与分类路由**：系统里的 `enum Event` 包含了网络事件（`connected`、`received(Byte)`、甚至深层子状态 `nested.stalled`）和停机事件（`stopped`）。在路由层，我们只想快速判断“这是不是一个网络事件”，却不想因为写了嵌套 `enum NetworkEvent` 而到处包两层构造器。
 3. **无损审计日志与底层 `Symbol` 编码**：监控器需要在不消费、不转移枚举载荷所有权的前提下，把当前变体的完整声明路径名（如 `"network.ready"`）打印到日志里；而且有些协议枚举在底层直接用轻量级 `Symbol`（如 `.wire_ready`）编码，我们该怎么区分它的“逻辑声明名”与“底层线缆名”？
 
 让我们从基础的高层 `enum` 开始，一步步演化出 Flurry 独具匠心的**分组变体树（Grouped Variants）**与 **`'tag_name` 视图**。
 
 ---
 
-## 一、 三种基础变体与目标驱动的 `.symbol` 简写
+## 一、 `v0`：三种基础变体与目标驱动的 `.symbol` 简写
 
 在 Flurry 中，`enum` 描述一个封闭的变体集合。不同于必须指定比特位宽的底层协议包，普通的业务 `enum` 只需要直接写出变体的逻辑结构（详见 `docs/type/user-defined-types/enums.md`）：
 
 - **无载荷变体**：直接写名字，如 `quit`；
 - **位置载荷变体（Tuple Variant）**：用圆括号 **`()`** 列出载荷类型，如 `repeat(u32)`；
-- **命名字段变体（Struct Variant）**：用大括号 **`{}`** 列出具名字段（同样支持默认值。），如 `move_to { x: i32, y: i32 }`。
+- **命名字段变体（Struct Variant）**：用大括号 **`{}`** 列出具名字段（同样支持默认值），如 `move_to { x: i32, y: i32 }`。
 
 来看看我们的消息分发器 `dispatch`：
 
@@ -33,9 +33,9 @@ enum Message {
 
 fn dispatch(message: Message) {
     message match {
-        .quit => println("quit"),
-        .repeat(count) => println("repeat {} times", count),
-        .move_to { x: x, y: y } => println("move to ({}, {})", x, y),
+        .quit => { println("quit"); },
+        .repeat(count) => { println("repeat {} times", count); },
+        .move_to { x: x, y: y } => { println("move to ({}, {})", x, y); },
     }
 }
 
@@ -59,14 +59,14 @@ move to (10, 20)
 ```
 
 > **🔍 语法小贴士：`.quit` 到底是 `Symbol` 还是 `Message`？**
-> 仔细看 `dispatch(.quit);` 这一行。为什么我们省去书写 `Message.quit`？
+> 仔细看 `dispatch(.quit);` 这一行。为什么可以省略类型名、不写 `Message.quit`？
 > 在 Flurry 中（详见 `docs/basics/literals.md`），以点号开头的 `.id` 在没有目标类型上下文时，默认是一个独立的轻量级编译期/运行时字面量类型 **`Symbol`**（比如 `let tag = .ready;` 的类型就是 `Symbol`）。
 > 但是，当调用参数、返回类型或匹配主语**已经明确提供了某个 `enum` 目标上下文**（比如 `dispatch` 明确要求 `Message`）时，编译器会先取得该上下文，把 `.quit` 直接解析为 `Message.quit`。
-> 注意：这非意味着脱离了上下文的任意 `.quit` 都自动具有 `Message` 类型——这种“有目标则推导为枚举变体，无目标则保持为 `Symbol`”的机制，让你既能享受简洁的 `.quit` 语法，又能在元编程和配置中自由使用真正的 `Symbol`。
+> 注意：这并不意味着脱离了上下文的任意 `.quit` 都自动具有 `Message` 类型——这种“有目标则推导为枚举变体，无目标则保持为 `Symbol`”的机制，让你既能享受简洁的 `.quit` 语法，又能在元编程和配置中自由使用真正的 `Symbol`。
 
 ---
 
-## 二、 当变体增长到几十个——分组变体 `.network.{...}` 与整组匹配
+## 二、 `v1`：当变体增长到几十个——分组变体 `.network.{...}` 与整组匹配
 
 现在看第二个需求：我们要定义系统的事件枚举 `Event`。
 在传统语言（如 Rust）中，如果你有很多网络相关的事件，你通常只有两条路可走：
@@ -75,7 +75,7 @@ move to (10, 20)
 
 在 Flurry 中，你可以直接在**同一个 `enum`** 内部使用 **`id.{ ... }` 分组变体语法**，把变体组织成一棵层次分明的树。
 
-让我们看看 改进版本是如何用分组变体改写 `Event` 的：
+让我们看看 `v1` 版本是如何用分组变体改写 `Event` 的：
 
 ```flurry
 use std.prelude.*;
@@ -133,31 +133,40 @@ test {
 ```
 
 这里有三条必须牢记的语义边界：
-1. **整组匹配覆盖所有后代叶变体**：写 `.network` 并非但匹配直接子变体 `connected` 和 `received(_)`，连更深一层的 `nested.stalled` 也一并覆盖。同时它未绑定载荷，但会照常履行载荷原有的资源清理责任。如果你需要取出具体载荷，写具体叶路径 `.network.received(byte)` 即可。
-2. **分组名并非值，亦非独立类型**：`network` 只是 `Event` 内部的一条分组路径。你**无法**脱离叶变体单独构造一个所谓的“分组值”，也**无法**把 `Event.network` 当成类型写在函数签名上：
+1. **整组匹配覆盖所有后代叶变体**：写 `.network` 不仅匹配直接子变体 `connected` 和 `received(_)`，连更深一层的 `nested.stalled` 也一并覆盖。同时它不绑定载荷，但会照常履行载荷原有的资源清理责任。如果你需要取出具体载荷，写具体叶路径 `.network.received(byte)` 即可。
+2. **分组名并非值，亦非独立类型**：`network` 只是 `Event` 内部的一条分组路径。你**不能**脱离叶变体单独构造一个所谓的“分组值”，也**不能**把 `Event.network` 当成类型写在函数签名上：
 
 ```flurry
--- ❌ 编译期直接报错。
+enum Event {
+    network.{
+        connected,
+        received(u8),
+        nested.{ stalled },
+    },
+    stopped,
+}
+
+-- ❌ 编译期直接报错！
 fn bad_group_usage() {
-    -- 错误 1：`network` 是分组名，不是叶变体，禁止直接构造出值。
+    -- 错误 1：`network` 是分组名，不是叶变体，不能直接构造出值！
     let e = Event.network;
 }
 
--- ❌ 编译期直接报错。
--- 错误 2：`Event.network` 没有独立类型身份，禁用作参数类型。
+-- ❌ 编译期直接报错！
+-- 错误 2：`Event.network` 没有独立类型身份，不能用作参数类型！
 fn bad_group_param(sub: Event.network) {}
 ```
 
-3. **路径边界严格按层级划分**：整组匹配按完整路径计算成员集合。哪怕你在同一个 `enum` 里定义了邻组 `net` 和 `network`，匹配 `.net` 免按字符串前缀误伤 `.network`。
+3. **路径边界严格按层级划分**：整组匹配按完整路径计算成员集合。哪怕你在同一个 `enum` 里定义了邻组 `net` 和 `network`，匹配 `.net` 也不会按字符串前缀误伤 `.network`。
 
 ---
 
-## 三、 `'tag_name` 视图与 `Symbol` 编码枚举——声明名 vs 底层编码
+## 三、 `v2`：`'tag_name` 视图与 `Symbol` 编码枚举——声明名 vs 底层编码
 
 现在来到第三个需求：
 假设我们的网关状态枚举携带了泛型载荷 `Status<T>`，我们需要写一个 `describe` 函数，返回当前变体的名称字符串 `str`（比如 `"network.ready"`），用于打监控日志或作为编译期元编程（Normal-Form / Staged 参数）的键值。
 
-如果手写一个 `match` 把每个变体映射成字符串，非但繁琐，而且万一变体里有仿射资源载荷，偶有疏忽解构出来还会触发所有权移动。
+如果手写一个 `match` 把每个变体映射成字符串，不仅繁琐，而且万一变体里有仿射资源载荷，一不小心解构出来还会触发所有权移动。
 
 为此，Flurry 提供了原生的一等视图：**`expr'tag_name`**。
 
@@ -180,8 +189,10 @@ test {
     let s = Status<bool>.network.ready(true);
     -- 读取已有局部变量的 'tag_name 后，原变量 s 依然完好可用。
     assumes s'tag_name == "network.ready";
-    assumes describe(s) == "network.ready";
-    assumes describe(Status<bool>.closed) == "closed";
+    let d1 = describe(s);
+    assumes d1 == "network.ready";
+    let d2 = describe(Status<bool>.closed);
+    assumes d2 == "closed";
 }
 ```
 
@@ -221,12 +232,14 @@ fn is_ready(msg: WireMessage) -> bool {
 }
 
 test {
-    let m = WireMessage.ready,
-    assumes is_ready(m);
+    let m = WireMessage.ready;
 
-    -- 重点来了。m'tag_name 返回的是什么？
-    -- 是声明名 "ready"，而非底层 Symbol 编码名 "wire_ready"。
+    -- 重点来了！m'tag_name 返回的是什么？
+    -- 是声明名 "ready"，而非底层 Symbol 编码名 "wire_ready"；
+    -- 而且读取 'tag_name 不会移动 m，之后依然能把 m 传给 is_ready(m)。
     assumes m'tag_name == "ready";
+    let ready = is_ready(m);
+    assumes ready;
 }
 ```
 
@@ -246,19 +259,19 @@ test {
   └─────────────────────────────────────────┘
 ```
 
-而且，因为 `.discrete_tag true` 要求变体之间靠底层编码区分，如果你在定义 `WireMessage` 时偶有疏忽让两个变体指向了同一个底层 `Symbol`：
+而且，因为 `.discrete_tag true` 要求变体之间靠底层编码区分，如果你在定义 `WireMessage` 时一不小心让两个变体指向了同一个底层 `Symbol`：
 
 ```flurry
--- ❌ 编译期直接报错。
+-- ❌ 编译期直接报错！
 enum BadWireMessage {
     .base_type Symbol,
     .discrete_tag true,
     ready = .wire_same,
-    closed = .wire_same, -- 与 ready 的 Symbol 编码冲突。
+    closed = .wire_same, -- 与 ready 的 Symbol 编码冲突！
 }
 ```
 
-编译器会在定义检查阶段立刻报错，明确指出冲突的变体名与重复的 `Symbol`。同时，因为 `Symbol` 没有隐含的整数位宽，对 `.base_type Symbol` 的枚举**无法同时指定 `.width`，亦无法附加变体载荷**——语义边界干净透明。
+编译器会在定义检查阶段立刻报错，明确指出冲突的变体名与重复的 `Symbol`。同时，因为 `Symbol` 没有隐含的整数位宽，对 `.base_type Symbol` 的枚举**不能同时指定 `.width`，也不能附加变体载荷**——语义边界干净透明。
 
 ---
 

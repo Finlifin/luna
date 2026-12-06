@@ -1,6 +1,6 @@
-# Flurry 演进手记 (144)：为什么函数签名里省略 handles——基于 Trait 的处理能力（Handling Capability）与 .use(handler)
+# Flurry 演进手记 (144)：为什么函数签名里没有 handles——基于 Trait 的处理能力（Handling Capability）与 .use(handler)
 
-> **系列导读**：在上一期（143）中，我们学会了用 `effect enum` 组织系统能力，并弄清了嵌套 Handler 的转发法则。但在工程实践中，我们难以每次都在调用处手写一大坨匿名的 `expr# { ... }` 分支——比如一个有状态的递增序号生成器 `Counter`、一个超限截断器 `ClampTo`、或者一个协程栈池 `StackPool`，它们本身就是带有字段和方法的 `struct` 对象。今天，我们将探索 Flurry 是如何把**有状态结构体与 Trait 协议**接入效应与错误处理环境的，并深刻理解 Flurry 语言设计的一条核心规则：**“Capability 由 trait 协议和 elaboration 实现；函数签名省略添加 `handles`。”**
+> **系列导读**：在上一期（143）中，我们学会了用 `effect enum` 组织系统能力，并弄清了嵌套 Handler 的转发法则。但在工程实践中，我们难以每次都在调用处手写一大坨匿名的 `expr# { ... }` 分支——比如一个有状态的递增序号生成器 `Counter`、一个超限截断器 `ClampTo`、或者一个协程栈池 `StackPool`，它们本身就是带有字段和方法的 `struct` 对象。今天，我们将探索 Flurry 是如何把**有状态结构体与 Trait 协议**接入效应与错误处理环境的，并深刻理解 Flurry 语言设计的一条核心规则：**“Capability 由 trait 协议和 elaboration 实现；函数签名不添加 `handles`。”**
 
 ---
 
@@ -11,6 +11,8 @@
 在初始写法（纯手动桥接）阶段，我们可以把一个可变的 `var counter` 放进 `expr# { ... }` 的分支里：
 
 ```flurry
+use std.prelude.*;
+
 trait ProvideNumber {
     fn provide(*self) -> u32;
 }
@@ -52,14 +54,14 @@ test {
 
 ---
 
-## 二、核心设计核心规则：为什么函数签名里省略 `handles`？
+## 二、核心设计规则：为什么函数签名里没有 `handles`？
 
 在设计“把处理器对象传给函数、或者标注对象具备某种处理能力”的语法时，有些实验性语言试图在**函数签名**里发明一套全新的能力段（比如写出类似 `fn run(h: H) handles MyEffect` 的特殊函数签名）。
 
 Flurry 的语言架构师对此立下了十分明确的红线：
-> **Capability 由 trait 协议和 elaboration 实现；错误结果与代数效应具有不同 ABI，函数签名省略添加 `handles`。**
+> **Capability 由 trait 协议和 elaboration 实现；错误结果与代数效应具有不同 ABI，函数签名不添加 `handles`。**
 
-为什么 Flurry 坚断难在函数签名里引入 `handles` 子句？
+为什么 Flurry 坚决不在函数签名里引入 `handles` 子句？
 1. **避免撕裂多态体系**：我们在第五卷（096–105）已经建立了一套十分完备、拥有统一深度结构精度与全局 Coherence 保证的 **Trait 与 `where` 约束体系**。一个对象“能够处理某种错误或某种效应”，本质上就是**该对象的类型实现了对应的处理器 Trait 协议（如 `HandleError<E, R>`）**。如果在函数签名里另搞一套 `handles` 语法，就会制造出两套平行的接口约束机制。
 2. **函数签名保持纯粹**：函数的输入能力约束统一用 `where H :- HandlerTrait` 表达；函数自身执行过程中未消去的输出效应与错误，统一用返回类型上的 `#Effects` 和 `!Errors` 前缀表达。
 
@@ -84,6 +86,8 @@ handler_application -> expr.use(expr)
 让我们看一段完整可运行的 改进代码：
 
 ```flurry
+use std.prelude.*;
+
 -- 1. 定义错误处理的 Trait 协议
 trait HandleError
 where E, R
@@ -137,15 +141,15 @@ test {
                         │
                         ▼
   [ checked_count(12u32).use(handler) ]
-         ├── 若成功返回 5u32 ──► 直接交付 5u32（跳过调用 handle_error。）
+         ├── 若成功返回 5u32 ──► 直接交付 5u32（不调用 handle_error。）
          └── 若返回 TooLarge ──► 调用 handler.handle_error(...) 交付 8u32。
 ```
 
 在使用 `handles` 与 `.use(handler)` 时，请务必牢记以下四条安全边界：
 1. **绑定有别于无中生有**：`let h handles LimitErr = obj;` 只是声明启用 `obj` 已有的处理能力；如果 `obj` 的类型根本没有实现对应的处理 Trait，编译期直接报错，不会凭空替对象变出能力。
-2. **绑定有别于隐式全局拦截（No Ambient Magic）**：仅仅写下 `let handler handles LimitErr = ...;`，**免除**隐式拦截整个作用域里所有的 `LimitErr`。哪个表达式需要使用这个处理器，就必须显式写上 **`expr.use(handler)`**。这使得每一处控制流拦截在源码中都清晰可见、有迹可循。
-3. **精准消去，不乱抹其他标签**：即使 `ClampTo` 同时实现了处理 `LimitErr` 和 `ParseErr` 的方法，当它挂载到一个只请求消去 `LimitErr` 的边界，或者只覆盖了部分效应时，未覆盖的路径依然必须有合法的外层路由，免因对象上碰巧有别的方法就胡乱抹去不相关的行。
-4. **共同环境互异无重复制或双重销毁**：如果一个有状态处理器对象 `handler` 为一个 `effect enum` 提供了多个操作的入口，这几个入口共享**同一个底层对象身份**——既免于因为有 3 个操作就把 `handler` 复制 3 份，在退出 `.use(handler)` 时也严格按剩余责任清理一次，免于发生双重析构（Double Free）。
+2. **绑定有别于隐式全局拦截（No Ambient Magic）**：仅仅写下 `let handler handles LimitErr = ...;`，**不会**隐式拦截整个作用域里所有的 `LimitErr`。哪个表达式需要使用这个处理器，就必须显式写上 **`expr.use(handler)`**。这使得每一处控制流拦截在源码中都清晰可见、有迹可循。
+3. **精准消去，不乱抹其他标签**：即使 `ClampTo` 同时实现了处理 `LimitErr` 和 `ParseErr` 的方法，当它挂载到一个只请求消去 `LimitErr` 的边界，或者只覆盖了部分效应时，未覆盖的路径依然必须有合法的外层路由，不会因为对象上碰巧有别的方法就胡乱抹去不相关的行。
+4. **共同环境不重复复制或双重销毁**：如果一个有状态处理器对象 `handler` 为一个 `effect enum` 提供了多个操作的入口，这几个入口共享**同一个底层对象身份**——既不会因为有 3 个操作就把 `handler` 复制 3 份，在退出 `.use(handler)` 时也严格按剩余责任清理一次，避免发生双重析构（Double Free）。
 
 ---
 
@@ -162,7 +166,7 @@ test {
 
 | 语法 / 规则 | 正确写法 | 核心设计哲学与边界 |
 | :--- | :--- | :--- |
-| **函数签名规则** | 使用 `#Effects` / `!Errors` 与 `where T :- Trait` | **函数签名省略添加 `handles`**；能力统一由 Trait 协议与 Elaboration 兑现 |
+| **函数签名规则** | 使用 `#Effects` / `!Errors` 与 `where T :- Trait` | **函数签名不添加 `handles`**；能力统一由 Trait 协议与 Elaboration 兑现 |
 | **处理能力绑定** | `let h handles CapA and CapB = expr;` | 声明绑定对象提供的处理入口（支持嵌入元组等模式），不为未实现类型凭空造能力 |
 | **挂载处理器对象** | `computation.use(h)` | 将 `h` 的处理入口与环境显式接入 `computation`；未加 `.use(h)` 的调用不受隐式影响 |
 | **状态共享与清理** | 同一对象的多入口共享接收者 | 安装时环境只求值一次，多次请求共享状态，退出时按剩余责任唯一清理 |

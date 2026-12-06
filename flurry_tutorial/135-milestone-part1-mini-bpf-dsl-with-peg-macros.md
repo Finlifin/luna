@@ -71,7 +71,7 @@
 ```
 
 把“PEG 语法解析”与“CMTT 代码生成”通过 `FilterRule` 数据结构解耦，有三大无可比拟的优势：
-1. **构造宏高度简单**：`@define_macro2` 只需要把 DSL 翻译成 `FilterAtom` / `FilterRule` 的构造调用，无需在無类型的 `TokenBuffer` 里操心变量卫生性和上下文绑定。
+1. **构造宏高度简单**：`@define_macro2` 只需要把 DSL 翻译成 `FilterAtom` / `FilterRule` 的构造调用，无需在无类型的 `TokenBuffer` 里操心变量卫生性和上下文绑定。
 2. **免费享受静态类型检查**：如果用户在 DSL 里写了 `proto == 99999`，映射成 `FilterAtom.proto_eq(99999)` 后，因为 `proto_eq` 要求 `u8`，Flurry 类型检查器会当场报出精准的 `u8` 范围错误。
 3. **规则树可分析、可打印、可组合**：因为 `FilterRule` 是正经的编译期数据，你可以用普通的 `pure comptime fn` 统计它有几个条件、对它做否定翻转、或者传给下一回的 CMTT 编译器。
 
@@ -84,11 +84,11 @@
 ```flurry
 -- 传感器网关的数据包头结构
 pub struct Packet {
-    pub proto: u8,
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub flags: u8,
-    pub payload_len: u16,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+    flags: u8,
+    payload_len: u16,
 }
 
 -- Mini-BPF 的原子过滤谓词描述（编译期纯数据）
@@ -126,18 +126,19 @@ test {
         FilterAtom.dst_port_eq(443u16),
         FilterAtom.len_le(1500u16),
     );
-    assumes count_atoms(tcp_https) == 3usize;
+    const n = count_atoms(tcp_https);
+    assumes n == 3usize;
 }
 ```
 
 ---
 
-## 四、 进阶：用 `@define_macro2` 编写 `@mini_bpf` 的 PEG 语法前端
+## 四、 进阶：用 `@define_macro2` 编写 `@mini_bpf_clauses` 的 PEG 语法前端
 
-现在，我们要在宏准备脚本（`scripts/`）中定义 `@mini_bpf` 构造宏。
-我们希望用户在 `@mini_bpf { ... }` 里可以直接用干净利落的语法书写原子条件列表，例如：
-```flurry
-@mini_bpf {
+现在，我们要在宏准备脚本（`scripts/macros.fl`）中定义 `@mini_bpf_clauses` 与 `@bpf_all3` 构造宏。
+我们希望用户在 `@mini_bpf_clauses { ... }` 里可以直接用干净利落的语法书写原子条件列表，例如：
+```text
+@mini_bpf_clauses {
     proto == 6u8;
     dst_port == 443u16;
     max_len <= 1500u16;
@@ -146,14 +147,16 @@ test {
 我们来设计它的 PEG 产生式：
 1. **入口规则 `Entry`**：接收一序列以分号结尾的原子子句 `Clause*`；
 2. **有序选择 `Clause`**：依次识别 `"proto" ~ "==" ~ FlurryExpr ~ ";"`、`"dst_port" ~ "==" ~ FlurryExpr ~ ";"`、`"src_port" ~ "==" ~ FlurryExpr ~ ";"`、`"max_len" ~ "<=" ~ FlurryExpr ~ ";"`；
-3. **映射处理函数**：将解析出的每条子句映射为 `FilterAtom` 构造器，并组装为编译期数组 `Array<FilterAtom, n>`。
+3. **映射处理函数**：遍历 `PegNode` 解析树，按命中的子规则名（`.ProtoClause` / `.DstPortClause` / `.SrcPortClause` / `.MaxLenClause`）映射为强类型的 `FilterAtom` 构造器列表。
+
+先在 `scripts/macros.fl` 中编写这两个构造宏：
 
 ```flurry
 @use meta.macros.*;
-use meta.ast.*;
+use meta.ast.{FlurryExpr, PegNode, TokenBuffer};
 
--- 在宏脚本中定义基于 PEG 文法的 @mini_bpf 构造宏
-const mini_bpf_clauses = @define_macro2 {
+-- 在宏脚本中定义基于 PEG 文法的 @mini_bpf_clauses 构造宏
+pub const mini_bpf_clauses = @define_macro2 {
     -- 1. PEG 语法规则：有序选择匹配各类数据包过滤子句
     Entry -> Clause*;
     Clause -> ProtoClause | DstPortClause | SrcPortClause | MaxLenClause;
@@ -162,54 +165,117 @@ const mini_bpf_clauses = @define_macro2 {
     SrcPortClause -> "src_port" ~ "==" ~ FlurryExpr ~ ";";
     MaxLenClause  -> "max_len"  ~ "<=" ~ FlurryExpr ~ ";";
 
-    -- 2. 映射函数：将解析出的 AST 节点转换为强类型的 FilterAtom 构造表达式
-    fn(clauses: Repetition<FlurryExpr>) -> TokenBuffer {
-        let items = clauses.fold({{}}, |acc, clause_expr| {
-            {{ $acc $clause_expr, }}
-        });
+    -- 2. 映射函数：按命中的 PEG 子规则转换为强类型的 FilterAtom 构造表达式列表
+    fn(tree: PegNode) -> TokenBuffer {
+        var items = {{}};
+        let clauses = tree.children();
+        var i: Integer = 0;
+        while i < clauses.length() {
+            let inner = clauses[i].children()[0];
+            let val = inner.children()[2];
+            let atom_buf = if inner.rule() == .ProtoClause {
+                {{ FilterAtom.proto_eq($val), }}
+            } else if inner.rule() == .DstPortClause {
+                {{ FilterAtom.dst_port_eq($val), }}
+            } else if inner.rule() == .SrcPortClause {
+                {{ FilterAtom.src_port_eq($val), }}
+            } else {
+                {{ FilterAtom.len_le($val), }}
+            }
+            items = items.concat(atom_buf);
+            i = i + 1;
+        }
         {{ [ $items ] }}
     }
 }
 
--- 同时我们也提供一个接收单条规则表达式的 AST 构造宏辅助器
-const bpf_all3 = @define_macro1 {
+-- 同时我们也提供一个接收三条规则表达式的 AST 构造宏辅助器
+pub const bpf_all3 = @define_macro1 {
     fn(
-        a: meta.ast.FlurryExpr,
-        b: meta.ast.FlurryExpr,
-        c: meta.ast.FlurryExpr,
+        a: FlurryExpr,
+        b: FlurryExpr,
+        c: FlurryExpr,
     ) -> TokenBuffer {
         {{
             FilterRule.all3($a, $b, $c)
         }}
     }
 }
+```
+
+接着在业务源码（`main.fl`）中通过 `@use scripts.macros.{bpf_all3, mini_bpf_clauses};` 导入并调用：
+
+```flurry
+@use scripts.macros.{bpf_all3, mini_bpf_clauses};
+
+pub enum FilterAtom {
+    proto_eq(u8),
+    src_port_eq(u16),
+    dst_port_eq(u16),
+    flags_mask(u8),
+    len_le(u16),
+}
+
+pub enum FilterRule {
+    atom(FilterAtom),
+    not_rule(FilterAtom),
+    all2(FilterAtom, FilterAtom),
+    all3(FilterAtom, FilterAtom, FilterAtom),
+    any2(FilterAtom, FilterAtom),
+}
+
+pure comptime fn count_atoms(rule: FilterRule) -> usize {
+    rule match {
+        .atom(_) => 1usize,
+        .not_rule(_) => 1usize,
+        .all2(_, _) => 2usize,
+        .all3(_, _, _) => 3usize,
+        .any2(_, _) => 2usize,
+    }
+}
 
 test {
+    const clauses: List<FilterAtom> = (@mini_bpf_clauses {
+        proto == 6u8;
+        dst_port == 443u16;
+        max_len <= 1500u16;
+    });
+    const clause_count: Integer = clauses.length();
+    assumes clause_count == 3;
+
     const https_rule = @bpf_all3(
         FilterAtom.proto_eq(6u8),
         FilterAtom.dst_port_eq(443u16),
         FilterAtom.len_le(1500u16),
     );
-
-    assumes count_atoms(https_rule) == 3usize;
+    const n = count_atoms(https_rule);
+    assumes n == 3usize;
 }
 ```
 
 ### 4.1 双重静态防线：语法错拦在 PEG，类型错拦在 IR
 
-来看看这套设计在面对错误输入时有如何静态拦截错误：
+来看看这套设计在面对错误输入时如何静态拦截错误：
 - 如果运维人员在 `@mini_bpf_clauses { ... }` 里写了一个未存的协议字段名 `unknown_field == 123;`，**第 1 道防线（PEG `Entry` 解析器）** 会在语法分析阶段直接报错；
-- 如果字段名写对了，但把端口号写成了一个超出 `u16` 范围的非法值或者字符串 `"http"`，**第 2 道防线（`FilterAtom` 的静态类型检查）** 会在接回调用位置后立即报错：
+- 如果字段名写对了，但把端口号写成了一个超出 `u16` 范围的非法值或者字符串 `"https"`，宏展开为 `FilterRule.all3(...)` 后，**第 2 道防线（`FilterAtom` 的静态类型检查）** 会在接回调用位置后立即报错：
 
 ```flurry
--- ❌ 编译期直接报错：FilterAtom.dst_port_eq 要求 u16 参数，传入字符串 "https" 被类型检查器静态拦截
-comptime {
-    let invalid_rule = @bpf_all3(
-        FilterAtom.proto_eq(6u8),
-        FilterAtom.dst_port_eq("https"),
-        FilterAtom.len_le(1500u16),
-    );
+pub enum FilterAtom {
+    proto_eq(u8),
+    dst_port_eq(u16),
+    len_le(u16),
 }
+
+pub enum FilterRule {
+    all3(FilterAtom, FilterAtom, FilterAtom),
+}
+
+-- ❌ 编译期直接报错：FilterAtom.dst_port_eq 要求 u16 参数，传入字符串 "https" 被类型检查器静态拦截
+const INVALID_RULE: FilterRule = FilterRule.all3(
+    FilterAtom.proto_eq(6u8),
+    FilterAtom.dst_port_eq("https"),
+    FilterAtom.len_le(1500u16),
+);
 ```
 
 ---

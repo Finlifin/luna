@@ -21,17 +21,25 @@ struct Counter {
 
 如果每次调用方法或读取字段前，程序员都得在脑子里数清楚“我现在手里到底是几级指针？该方法要的是 `self` 还是 `*self`？我该补 `.ref` 还是补几个 `.*`？”，代码很快就会变成满屏的 `outer.*.read()` 或 `counter.ref.read()`。
 
-更进一步：当我们的结构体同时实现了两个都带有 `fn code(*self) -> u32` 方法的接口（比如 `WireCode` 和 `DisplayCode`），在泛型函数里调 `status.code()` 时，万一实例化传入的具体类型同時实现了这两个接口，是否会突然报歧义错误或者调错方法？
+更进一步：当我们的结构体同时实现了两个都带有 `fn code(*self) -> u32` 方法的接口（比如 `WireCode` 和 `DisplayCode`），在泛型函数里调 `status.code()` 时，万一实例化传入的具体类型同时实现了这两个接口，是否会突然报歧义错误或者调错方法？
 
 今天，我们将深入 `docs/type/receiver-adaptation.md` 与 `docs/type/member-projection.md`，把 Flurry 的**方法接收者适配**、**三层查找优先级**与**定义端固定成员来源**看清全貌。
 
 ---
 
-## 一、 手动解引用/取址的繁琐 vs 零拷贝自动接收者适配
+## 一、`v0` → `v1`：手动解引用/取址的繁琐 vs 零拷贝自动接收者适配
 
-如果我们没有任何自动适配（像C 语言函数调用一样），写出来的 初始代码会充满机械的样板噪音：
+如果我们没有任何自动适配（像 C 语言函数调用一样），写出来的 `v0` 代码会充满机械的样板噪音：
 
 ```flurry
+struct Counter {
+    value: u32,
+
+    fn read(*self) -> u32 {
+        self.value
+    }
+}
+
 -- 假设没有接收者适配与目标引导读取，每一步都得手工对齐指针层级
 fn manual_verbose() {
     let counter = Counter { value: 7 }
@@ -45,7 +53,7 @@ fn manual_verbose() {
 }
 ```
 
-而在 Flurry 中，当你写下 `outer.read()`、`counter.read()` 或 `pointer.value` 时，编译器的**接收者适配引擎（Receiver Adaptation）**会自动为你铺平道路，而且**不会偷偷复制整個 `Counter` 对象**。
+而在 Flurry 中，当你写下 `outer.read()`、`counter.read()` 或 `pointer.value` 时，编译器的**接收者适配引擎（Receiver Adaptation）**会自动为你铺平道路，而且**不会偷偷复制整个 `Counter` 对象**。
 
 来看看官方规范中的标准示例：
 
@@ -84,7 +92,7 @@ test {
 7 7 7
 ```
 
-### `outer.read()` 的自动寻路 结构示意
+### `outer.read()` 的自动寻路结构示意
 
 下面来看看当编译器看到 `outer.read()`（其中 `outer` 是 `**Counter`，而 `Counter.read` 需要 `*Counter`）时，内部是如何一步步走通的：
 
@@ -110,26 +118,26 @@ test {
 ```
 
 仔细体会这条核心规则（详见 `docs/type/receiver-adaptation.md`）：
-> **当已有指针能直接满足方法需求时，不先复制所指对象再取副本地址。且接收者表达式只求值一次，候选搜索过程跳过执行任何运行时动作，只有最终选中的路径才生成解引用或取址指令。**
+> **当已有指针能直接满足方法需求时，不先复制所指对象再取副本地址。且接收者表达式只求值一次，候选搜索过程不执行任何运行时动作，只有最终选中的路径才生成解引用或取址指令。**
 
-那如果 `Counter` 是一个**唯一无二（并非 `Copy`）**的仿射资源对象，而有人试图通过指针上的“目标引导读取”把它自动搬出来呢？
+那如果 `Counter` 是一个**唯一无二（非 `Copy`）**的仿射资源对象，而有人试图通过指针上的“目标引导读取”把它自动搬出来呢？
 
 ```flurry
 struct AffineSensor {
     id: u32,
 }
 
--- ❌ 编译期直接报错。
+-- ❌ 编译期直接拒绝。
 fn bad_auto_read(ptr: *AffineSensor) -> AffineSensor {
     -- 错误。目标引导读取（自动插入内建指针读取 `.*`）要求最终读出的值必须具备 `Copy` 能力。
-    -- 编译器不会利用隐式读取规则把并非 Copy 的仿射对象从指针后面偷偷搬走。
+    -- 编译器不会利用隐式读取规则把非 Copy 的仿射对象从指针后面偷偷搬走。
     ptr
 }
 ```
 
 ---
 
-## 二、 当多个候选同时存在——Flurry 的“三层查找优先级”
+## 二、`v2`：当多个候选同时存在——Flurry 的“三层查找优先级”
 
 现在你可能会问：如果一个对象外层包了指针，或者实现了自定义智能指针的 `Deref` 接口，又或者带有显式类型视角（我们下一篇会详谈），编译器到底是按什么顺序搜索方法的？
 
@@ -164,7 +172,7 @@ Flurry 制定了严格、确定、不回退掩盖错误的**三层查找顺序�
 
 ---
 
-## 三、 定义端固定成员来源——为什么泛型实例化不“临阵倒戈”？
+## 三、`v3`：定义端固定成员来源——为什么泛型实例化不“临阵倒戈”？
 
 接下来看本篇最核心的架构级特性：**成员来源稳定性（Source Stability，详见 `docs/type/member-projection.md`）**。
 
@@ -209,14 +217,15 @@ impl DisplayCode for Status {
 -- 在定义端：上下文只有 `T :- WireCode` 约束。
 -- 因此 `status.code()` 的来源在定义检查时就已经被永久锁定为 `WireCode.code`。
 fn protocol_code(status: *T) -> u32
-where T :- WireCode {
+where T :- WireCode
+{
     status.code()
 }
 
 test {
     let status = Status { value: 7 }
 
-    -- 1. 在 具体类型 Status 上直接调，用 .as(Trait) 显式指明来源：
+    -- 1. 在具体类型 Status 上直接调，用 .as(Trait) 显式指明来源：
     println("wire: {}", status.as(WireCode).code());
     println("display: {}", status.as(DisplayCode).code());
 
@@ -254,10 +263,34 @@ generic wire: 7
 那如果在 `test` 块里，我们对 `status` **省略 `.as(WireCode)` 也省略 `.as(DisplayCode)`**，直接裸写 `status.code()` 呢？
 
 ```flurry
--- ❌ 编译期直接报错。
+trait WireCode {
+    fn code(*self) -> u32;
+}
+
+trait DisplayCode {
+    fn code(*self) -> u32;
+}
+
+struct Status {
+    value: u32,
+}
+
+impl WireCode for Status {
+    fn code(*self) -> u32 {
+        self.value.*
+    }
+}
+
+impl DisplayCode for Status {
+    fn code(*self) -> u32 {
+        self.value.* + 100
+    }
+}
+
+-- ❌ 编译期直接拒绝。
 fn ambiguous_call(status: Status) -> u32 {
     -- Status 同时实现了 WireCode.code 和 DisplayCode.code，
-    -- 在同一视角、同一解引用深度下存在两个平级的不同来源，编译器报错猜测，要求显式 .as(...) 消歧。
+    -- 在同一视角、同一解引用深度下存在两个平级的不同来源，编译器拒绝猜测，要求显式 .as(...) 消歧。
     status.code()
 }
 ```
@@ -283,7 +316,7 @@ fn ambiguous_call(status: Status) -> u32 {
 但是，在刚刚讲三层查找顺序的第 1 层时，我们提到了一个神秘词：**“类型标注上的显式视角顺序”**。
 什么意思？难道在 Flurry 里，我可以写这样一个变量声明吗：
 
-```flurry
+```text
 let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7;
 ```
 

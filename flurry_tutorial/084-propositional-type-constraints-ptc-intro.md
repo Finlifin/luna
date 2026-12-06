@@ -28,7 +28,7 @@
   “在已知类型前提集合 Γ 下，能否保证对一切满足 Γ 的类型输入，目标操作所需的前提命题 Q 必然成立？”
 ```
 
-例如，在 `ordinary` normalization 中，已知一个尚未具体化的类型 `T` 满足 `Type.predicates.is_tuple(T)`，就足以满足元组遍历操作对容器种类的前置要求——这并切勿求在定义期就已经算出该元组的具体长度或每个元素的具体类型。反之，如果一个函数内部调用了要求 `T == u32 or T == f32` 的操作，而签名只写了无约束的 `where T: Type`，定义期检查就能立即发现类型前提不足。
+例如，在 `ordinary` normalization 中，已知一个尚未具体化的类型 `T` 满足 `Type.predicates.is_tuple(T)`，就足以满足元组遍历操作对容器种类的前置要求——这并不要求在定义期就已经算出该元组的具体长度或每个元素的具体类型。反之，如果一个函数内部调用了要求 `T == u32 or T == f32` 的操作，而签名只写了无约束的 `where T: Type`，定义期检查就能立即发现类型前提不足。
 
 ---
 
@@ -87,9 +87,10 @@ where
     }
 }
 
--- 2. 受约束函数要求传入的类型 T 满足 `T == u32 or T == f32`
-pure comptime fn supported_size(T: Type) -> usize
+-- 2. 受约束函数要求传入的类型参数 T 满足 `T == u32 or T == f32`
+pure comptime fn supported_size() -> usize
 where
+    T,
     requires T == u32 or T == f32
 {
     Type.size_of(T)
@@ -98,7 +99,7 @@ where
 -- 3. 调用方利用 StorageType 的结果保证满足 supported_size 的前置要求
 pure comptime fn selected_size(kind: StorageKind) -> usize {
     let Selected = StorageType(kind);
-    supported_size(Selected)
+    supported_size<Selected>()
 }
 
 test {
@@ -111,20 +112,28 @@ test {
 
 在检查 `selected_size` 时：
 - 调用 `StorageType(kind)` 后，当前环境 $\Gamma$ 获得结果契约命题：`Selected == u32 or Selected == f32`；
-- 紧接着调用 `supported_size(Selected)` 时，待证目标 $Q$ 正好是 `Selected == u32 or Selected == f32`，因此 $\Gamma \vdash Q$ 直接返回 **Entailed**，无需先知道 `kind` 具体是 `.integer` 还是 `.real`。
+- 紧接着调用 `supported_size<Selected>()` 时，待证目标 $Q$ 正好是 `Selected == u32 or Selected == f32`，因此 $\Gamma \vdash Q$ 直接返回 **Entailed**，无需先知道 `kind` 具体是 `.integer` 还是 `.real`。
 
 反之，如果一个采用 `ordinary` 检查的泛型函数漏写了类型前提：
 
 ```flurry
--- ❌ 编译期报错：当前前提 Γ 仅有 `T: Type`，尚难保证 `T == u32 or T == f32`
+pure comptime fn supported_size() -> usize
+where
+    T,
+    requires T == u32 or T == f32
+{
+    Type.size_of(T)
+}
+
+-- ❌ 编译期报错：当前前提 Γ 仅有 `T: Type`，不足以保证 `T == u32 or T == f32`
 -- （例如反例 `T = bool` 满足 `T: Type`，但违背 `supported_size` 的要求）
 fn bad_generic_caller(value: T) -> usize where T {
-    supported_size(T)
+    supported_size<T>()
 }
 ```
 
 > **说明：`NotEntailed`（存在反例） $\neq$ 证明了 $\neg Q$**
-> 对 `bad_generic_caller` 给出反例 `T = bool`，只说明当前前提 `T: Type` 过弱，尚难保证对**所有** `T` 都满足 `T == u32 or T == f32`；非代表没有任何类型能满足该条件。
+> 对 `bad_generic_caller` 给出反例 `T = bool`，只说明当前前提 `T: Type` 过弱，不足以保证对**所有** `T` 都满足 `T == u32 or T == f32`；并不代表没有任何类型能满足该条件。
 
 ---
 
@@ -132,7 +141,7 @@ fn bad_generic_caller(value: T) -> usize where T {
 
 ### 4.1 观察操作的良构域检查
 
-在 PTC 中，像 `Type.size_of(T)` 或字段类型查询这样的观察项（Observation Terms）都有明确的定义域前提。如果将一个缺乏运行期表示的纯编译期对象传给布局大小查询，或者在缺乏某字段的封闭结构上强行读取该字段类型，PTC 免随便返回一个真假值，而是直接报告 **IllFormed（良构性错误）**。
+在 PTC 中，像 `Type.size_of(T)` 或字段类型查询这样的观察项（Observation Terms）都有明确的定义域前提。如果将一个缺乏运行期表示的纯编译期对象传给布局大小查询，或者在缺乏某字段的封闭结构上强行读取该字段类型，PTC 不会随便返回一个真假值，而是直接报告 **IllFormed（良构性错误）**。
 
 ### 4.2 职责边界：PTC 只处理类型命题
 

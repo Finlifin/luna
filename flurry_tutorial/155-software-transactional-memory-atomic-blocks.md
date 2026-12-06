@@ -50,16 +50,16 @@
 
 在 Flurry 的表面语法（`docs/grammar/syntax`）中，软件事务内存通过两个核心构造呈现：
 1. **事务块表达式**：`atomic(id*) { statement* }` —— 在圆括号中列出本次事务涉及的受管共享变量标识，在花括号内编写需要原子执行的语句序列；
-2. **事务函数声明**：`atomic fn id(parameter*) (-> result)? clauses? block` —— 声明一个只能在事务上下文中调用並无缝参与外层事务组合的函数。
+2. **事务函数声明**：`atomic fn id(parameter*) (-> result)? clauses? block` —— 声明一个只能在事务上下文中调用并无缝参与外层事务组合的函数。
 
 让我们用 `atomic(...) { ... }` 来重写刚才的配额调拨逻辑：
 
 ```flurry
 -- 使用 atomic(from_quota, to_quota) { ... } 声明软件事务内存块：
--- 无论多少个工作线程同时正向或反向调拨配额，免于发生死锁，
+-- 无论多少个工作线程同时正向或反向调拨配额，都不会发生死锁，
 -- 且外部观察者永远只会看到“调拨前”或“调拨全部完成后”的一致状态。
 fn transfer_quota(from_quota: *u32, to_quota: *u32, amount: u32) -> bool {
-    atomic(from_quota, to_quota) {
+    let ok = atomic(from_quota, to_quota) {
         if from_quota.* < amount {
             -- 余额不足，直接返回 false，未发生任何修改
             return false;
@@ -68,6 +68,7 @@ fn transfer_quota(from_quota: *u32, to_quota: *u32, amount: u32) -> bool {
         to_quota.* += amount;
         true
     }
+    ok
 }
 ```
 
@@ -101,8 +102,8 @@ fn transfer_quota(from_quota: *u32, to_quota: *u32, amount: u32) -> bool {
 +-------------------------------------------------------------------------+
 ```
 
-你看。因为事务在提交前根本不会原地篡改共享内存，亦免于像传统死锁那样死抱着锁 A 去苦等锁 B，所以：
-- **没有冲突时**：多个并发事务各自在私有日志里飞速运算并順利提交；
+你看。因为事务在提交前根本不会原地篡改共享内存，也不会像传统死锁那样死抱着锁 A 去苦等锁 B，所以：
+- **没有冲突时**：多个并发事务各自在私有日志里飞速运算并顺利提交；
 - **发生冲突时**：后提交的事务只需丢弃自己的私有写集草稿本，重新算一遍即可，从根本上消除了 AB-BA 死锁的可能。
 
 ---
@@ -130,7 +131,7 @@ atomic fn deposit_quota(slot: *u32, amount: u32) {
 
 -- 将两个独立的 atomic fn 组合进同一个外层事务中。
 fn atomic_rebalance(a: *u32, b: *u32, c: *u32, step: u32) -> bool {
-    atomic(a, b, c) {
+    let ok = atomic(a, b, c) {
         -- 在同一个事务日志上下文中连续调用多个 atomic fn：
         -- 如果第二次扣减 b 失败，连第一次对 a 的扣减也会自动回滚撤销。
         let ok1 = deduct_quota(a, step);
@@ -142,6 +143,7 @@ fn atomic_rebalance(a: *u32, b: *u32, c: *u32, step: u32) -> bool {
         deposit_quota(c, step * 2u32);
         true
     }
+    ok
 }
 ```
 
@@ -160,7 +162,7 @@ fn untrackable_external_mutation(p: *u32) {
 }
 
 fn bad_atomic_call(slot: *u32) {
-    atomic(slot) {
+    let _ = atomic(slot) {
         -- ❌ 编译期直接报错。
         -- 在 `atomic` 事务块内部，无权调用会执行非事务内存写入或不可回滚副作用的普通函数。
         -- 事务内调用的辅助修改函数必须声明为 `atomic fn`（或满足纯度要求的 `pure fn`）。
@@ -177,7 +179,7 @@ fn bad_atomic_call(slot: *u32) {
 | :--- | :--- | :--- |
 | **STM 事务块** | `atomic(id*) { statement* }` | 乐观读写日志 + 提交时版本验证，消除加锁顺序引发的 AB-BA 死锁 |
 | **STM 事务函数** | `atomic fn name(params...) -> R { ... }` | 支持将多个独立的原子子操作无缝组合成更大的原子事务（Composability） |
-| **冲突自动回滚重试** | 提交验证发现读集版本变化时自动丢弃写集并重跑 | 外部观察者永免看到“扣了一半还没加上”的中间脏状态 |
+| **冲突自动回滚重试** | 提交验证发现读集版本变化时自动丢弃写集并重跑 | 外部观察者永远不会看到“扣了一半还没加上”的中间脏状态 |
 | **调用边界静态把关** | 仅允许在事务内执行受管事务读写、调用 `atomic fn` 或纯函数 | 在编译期拦截未受事务日志追踪的野指针篡改 |
 
 ---

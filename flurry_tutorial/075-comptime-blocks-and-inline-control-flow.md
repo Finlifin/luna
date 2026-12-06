@@ -1,15 +1,13 @@
 # Flurry 演进手记 (075)：把循环和分支在编译期摊平——comptime { ... } 块与 inline if / inline for
 
-欢迎来到《Flurry 演进手记》第四卷的收官之作。
-
 在前九篇中，我们学会了用 `comptime fn` 在函数外部计算类型、塑造 `Tensor<T, ...>` 和 `Tuple<...Es>`。
 但在真实的边缘端神经网络算子开发中，我们经常需要在**一个普通运行时函数的肚子里面**，直接嵌入编译期的计算、条件裁剪与循环展开：
 
 1. **内联编译期计算块（`comptime { ... }`）**：在算子内部现场计算一个复杂的分块掩码或步长常量，要求编译期直接算出结果，运行时零开销；
-2. **编译期分支裁剪（`inline if` / `inline when`）**：当张量的通道数 `c == 1usize` 时走单通道快速路径，当 `c == 4usize` 时走 SIMD 向量化路径，要求生成的目标机器码里**只包含被选中的那条分支**，没有任何运行时 `if` 跳转；
+2. **编译期分支裁剪（`inline if` / `inline when`）**：当张量的通道数 `c == 1` 时走单通道快速路径，当 `c == 4` 时走 SIMD 向量化路径，要求生成的目标机器码里**只包含被选中的那条分支**，没有任何运行时 `if` 跳转；
 3. **编译期循环摊平与异构元组遍历（`inline for`）**：
    - 把固定小维度的卷积核循环 `0 .. 3` 在编译期展开（Loop Unrolling）成顺序执行的指令；
-   - 甚至直接用 `inline for (idx, item) in pack'tuple_enumerate` 遍历一个**每个元素类型都不同**的异构元组 `Tuple<A, B, C>`。
+   - 直接用 `inline for item in pack'tuple_enumerate` 或带编译期下标的 `inline for (idx, item) in pack'tuple_indexed` 遍历一个**每个元素类型都不同**的异构元组 `Tuple<A, B, C>`。
 
 今天，我们就来看看 Flurry 是如何用 `comptime { ... }`、`inline if` 和 `inline for`，让你在运行时函数里享受丝滑的编译期代码内联展开，同时依然坚守类型安全与资源所有权底线的。
 
@@ -102,7 +100,16 @@ fn tensor_post_process(val: i32, comptime scale_opt: ?i32) -> i32 {
     out
 }
 
--- ❌ 编译期直接报错：（哪怕条件恒为 true，else 分支永免在运行时执行。）
+test {
+    assumes tensor_post_process(4i32, 3i32) == 15i32;
+    assumes tensor_post_process(4i32, null) == 5i32;
+}
+```
+
+而在 `ordinary` 模式下，哪怕 `inline if` 的条件恒为 `true`、未选中的 `else` 分支永远不会生成运行时代码，它依然要接受完整的类型检查：
+
+```flurry
+-- ❌ 编译期直接报错：（哪怕条件恒为 true，else 分支绝不会在运行时执行。）
 fn bad_inline_if_branch(x: i32) -> i32 {
     inline if true {
         x + 1i32
@@ -116,7 +123,7 @@ fn bad_inline_if_branch(x: i32) -> i32 {
 
 ---
 
-## `inline for`——编译期循环摊平与异构元组 `tuple_enumerate` 机制
+## `inline for`——编译期循环摊平与异构元组 `'tuple_enumerate` / `'tuple_indexed`
 
 如果说 `inline if` 解决了分支裁剪，那么 **`inline for`** 就是张量算子与异构元编程的核心机制。
 
@@ -125,7 +132,7 @@ fn bad_inline_if_branch(x: i32) -> i32 {
 ### 武器 1：有界编译期整数区间展开（`0 .. n` 与 `0 ..= n`）
 
 当你写下 `inline for i in 0 .. 3`（甚至带上编译期过滤守卫 `inline for i if i != 1 in 0 .. 3`）时：
-- 循环变量 **`i` 是一个真正的编译期 `Integer` 值**。这意味着你可以在循环体里面直接把 `i` 传给 `comptime` 参数、用在 `inline if` 条件里，或者做编译期边界检查；
+- 循环变量 **`i` 是一个真正的编译期 `Integer` 值**。这意味着你可以在循环体里面直接把 `i` 传给 `comptime` 参数、用在 `inline if` 条件里，或者通过 `.to_i32()` 转为固定位宽运行时常量；
 - 而循环体里的运行时语句，则会被编译器按迭代次数**一轮一轮顺序展开（Unroll）**。
 
 ```flurry
@@ -140,28 +147,35 @@ fn unrolled_tap_accumulate(base: i32) -> i32 {
     -- i 是编译期 Integer，带守卫 if is_active_tap(i)
     -- 编译期只会展开 i = 0 和 i = 2 两轮迭代。
     inline for i if is_active_tap(i) in 0 .. 3 {
-        let tap_weight: i32 = i + 10;
+        let tap_weight: i32 = (i + 10).to_i32();
         acc = acc + base * tap_weight;
     }
 
     acc
 }
+
+test {
+    -- 第 0 轮：2 * 10 = 20；第 1 轮被守卫过滤；第 2 轮：2 * 12 = 24；合计 44。
+    assumes unrolled_tap_accumulate(2i32) == 44i32;
+}
 ```
 
-### 武器 2：用 `'tuple_enumerate` 遍历异构元组（Heterogeneous Tuple Iteration）
+### 武器 2：用 `'tuple_enumerate` 与 `'tuple_indexed` 遍历异构元组
 
 还记得我们在第 069 篇提出的那个难题吗？
 假设我们的多分支神经网络头输出了一个异构元组 `pack: Tuple<A, B>`，其中第 0 个元素是类型 `A`，第 1 个元素是大相径庭的类型 `B`。
-在普通语言里，你断无可能用 `for` 循环去遍历一个元素类型各互异的元组。
+在普通语言里，你断无可能用 `for` 循环去遍历一个元素类型各异的元组。
 
-但在 Flurry 中，你只需对元组调用后缀操作 **`'tuple_enumerate`**，然后交给 **`inline for`**。
+但在 Flurry 中，语言提供了两个专用的元组静态展开视图（详见 `docs/comptime/inlining-comptime-code.md`）：
+- **`values'tuple_enumerate`**：迭代模式直接绑定当前元素 `element`（不包装下标），适合逐个处理字段的场景；
+- **`values'tuple_indexed`**：迭代模式绑定二元组 `(index, element)`，其中 `index` 是从 `0` 递增的编译期 `Integer` 常量下标，`element` 保留对应字段的静态类型与所有权。
 
 ```
 +-------------------------------------------------------------------------+
 |  inline for 遍历异构元组 values: Tuple<A, B>                   |
 |                                                                         |
 |  源码：                                                                 |
-|  inline for (index, element) in values'tuple_enumerate {                |
+|  inline for (index, element) in values'tuple_indexed {                  |
 |      consume(index, element);                                           |
 |  }                                                                      |
 |                                                                         |
@@ -170,14 +184,14 @@ fn unrolled_tap_accumulate(base: i32) -> i32 {
 |  | -- 第 0 轮展开：                                                  |  |
 |  | {                                                                 |  |
 |  |     comptime index: Integer = 0;                                  |  |
-|  |     let element: A = values.0;   -- 第 0 轮 element 类型是 A      |  |
+|  |     -- element 绑定第 0 个字段，静态类型为 A                      |  |
 |  |     consume(0, element);                                          |  |
 |  | } -- ◄── 第 0 轮局部资源在此精确清理                              |  |
 |  |                                                                   |  |
 |  | -- 第 1 轮展开：                                                  |  |
 |  | {                                                                 |  |
 |  |     comptime index: Integer = 1;                                  |  |
-|  |     let element: B = values.1;   -- 第 1 轮 element 类型是 B      |  |
+|  |     -- element 绑定第 1 个字段，静态类型为 B                      |  |
 |  |     consume(1, element);                                          |  |
 |  | } -- ◄── 第 1 轮局部资源在此精确清理                              |  |
 |  +-------------------------------------------------------------------+  |
@@ -186,16 +200,16 @@ fn unrolled_tap_accumulate(base: i32) -> i32 {
 
 请注意这里最精妙的宇宙分工：
 - **`index` 活在 $U_1$（编译期 `Integer`）**：因为每一轮是编译期展开的，`index` 在第 0 轮是编译期常数 `0`，在第 1 轮是编译期常数 `1`；
-- **`element` 活在 $U_0$（运行时值）**：在第 0 轮，它的静态类型是 `A`；在第 1 轮，它的静态类型自动变成 `B`。而且它完全并非编译期拷贝，而是真正的运行时元组字段值，**严格遵守 Flurry 的仿射所有权（Affine Ownership / Move 语义）与每轮块末尾的资源析构边界**。
+- **`element` 活在 $U_0$（运行时值）**：在第 0 轮，它的静态类型是 `A`；在第 1 轮，它的静态类型自动变成 `B`。而且它绝非编译期拷贝，而是真正的运行时元组字段值，**严格遵守 Flurry 的仿射所有权（Affine Ownership / Move 语义）与每轮块末尾的资源析构边界**。
 
-让我们写一段直接消费异构元组 `Tuple<A, B>` 的代码来验证这一特性：
+让我们写一段同时展示 `'tuple_indexed` 与 `'tuple_enumerate` 消费异构元组 `Tuple<A, B>` 的可执行代码：
 
 ```flurry
 fn consume_any(comptime idx: Integer, item: T) where T {
     -- 按元素各自的具体类型 T 安全消费 item（如果 T 实现了 Drop，会在作用域末自动清理）
 }
 
--- 遍历任意异构二元组 Tuple<A, B>，无需 A 和 B 类型相同。
+-- 用 'tuple_indexed 同时取得编译期下标与异构字段值
 fn consume_heterogeneous_pair(values: Tuple<A, B>)
 where
     A,
@@ -203,9 +217,23 @@ where
 {
     -- 第 0 轮：index = 0 (comptime Integer), element : A (runtime value)
     -- 第 1 轮：index = 1 (comptime Integer), element : B (runtime value)
-    inline for (index, element) in values'tuple_enumerate {
+    inline for (index, element) in values'tuple_indexed {
         consume_any(index, element);
     }
+}
+
+-- 不需要下标时，用 'tuple_enumerate 直接绑定每个字段元素
+fn last_bool(values: Tuple<bool, bool>) -> bool {
+    var result = false;
+    inline for value in values'tuple_enumerate {
+        result = value;
+    }
+    result
+}
+
+test {
+    consume_heterogeneous_pair((42i32, true));
+    assumes last_bool((false, true));
 }
 ```
 
@@ -225,29 +253,26 @@ fn bad_dynamic_inline_for(runtime_len: usize) {
 
 ---
 
-## 本篇小结（兼第四卷总结）
+## 本篇小结
 
 | 内联构造 | 语法示例 | 编译期（$U_1$）行为 | 运行时（$U_0$）与类型检查行为 |
 | :--- | :--- | :--- | :--- |
 | **`comptime` 块** | `comptime { 12 * 12 }` | 在编译期（`loose` 强度）直接算出结果 | 结果内联或经 `Splice` 落地为运行时常量 |
 | **`inline if` / `when`** | `inline if flag { ... } else { ... }` | 根据编译期条件裁剪未命中的分支 | `ordinary` 模式下**所有分支均做类型与契约检查**；仅选中分支生成运行时代码 |
 | **`inline for`（区间）** | `inline for i if p(i) in 0 .. 4 { ... }` | `i` 为编译期 `Integer`，按守卫展开每一轮 | 每一轮生成独立的运行时块作用域，严格维护局部资源清理顺序 |
-| **`inline for`（元组）** | `inline for (idx, el) in tup'tuple_enumerate` | `idx` 为编译期 `Integer`（`0, 1, ...`） | `el` 在每一轮绑定为对应元组字段的真实运行时类型（`A`, `B`, ...），保持完整 Move 与所有权语义 |
+| **`inline for`（元组）** | `inline for el in tup'tuple_enumerate` / `inline for (idx, el) in tup'tuple_indexed` | `'tuple_enumerate` 直接绑定元素；`'tuple_indexed` 额外提供编译期 `Integer` 下标 `idx` | `el` 在每一轮绑定为对应元组字段的真实运行时类型（`A`, `B`, ...），保持完整 Move 与所有权语义 |
 
 ---
 
-### 第四卷结语与下一卷预告
+### 下一篇预告
 
-至此，我们已经完整走完了**《第四卷：元编程即类型论——走进两级类型论 2LTT 与编译期宇宙》**的全部 10 篇旅程：
-- 我们明白了为什么 `Type` 只活在 $U_1$ 编译期宇宙，为什么无需发明第二套宏语言就能直接用 `comptime fn` 计算类型；
-- 我们掌握了 `pure comptime fn Name(...) -> Type` 的 **Normal-Form Head** 身份核心规则，看懂了连 `Tuple<...Es: meta.List<Type>>` 都是一个变参 Normal-Form 类型函数；
-- 我们学会了优雅的 `where` 子句与三阶段参数依赖，深入了 **Normalization（定义端符号检查）** 与 **Instantiation（调用端具体实例化）** 的双阶段引擎，掌握了 `ordinary`/`loose` 与 `defer`；
-- 最后，我们跨越了 **Lift、Quote、Splice** 三座宇宙大桥，认识了编译期无限精度 `Integer`/`Float` 与运行时 Proxy，并用 `comptime { ... }`、`inline if`、`inline for` 将编译期智慧无缝织入了运行时代码。
+至此，我们已经把第四卷前半段的核心地基打牢了：
+- 我们明白了为什么 `Type` 只活在 $U_1$ 编译期宇宙，为什么无需第二套宏语言就能直接用 `comptime fn` 计算类型；
+- 我们掌握了 `pure comptime fn Name<...> -> Type` 的 **Normal-Form Head** 身份规则，看懂了 `Tuple` 作为普通变参 Normal-Form 类型函数的本质；
+- 我们学会了 `where` 子句、**Normalization / Instantiation** 双阶段检查、`ordinary`/`loose` 与 `defer`，以及 **Lift / Quote / Splice**、精确 `Integer`/`Float` 与 `inline` 控制流。
 
-但是，在刚刚编写张量算子时，你一定注意到了我们在 `where` 子句里频频写下的 `T :- Copy`、`T :- Add<T, Output = T>`。
-如果我们要把静态形状张量库真正变成一个工业级的通用计算引擎：
-- 怎么定义我们自己的 **`trait`**（比如张量元素协议 `Scalar`、序列化协议 `Encode`、或者带关联类型与 GAT 的算子特征）？
-- 为什么 Flurry 的孤儿规则（Coherence）和实现消歧比传统语言更灵活又更严密？
-- 当我们需要运行时动态多态时，Flurry 的 `dyn Trait` 又是如何与存在类型（Existential Types）结合的？
+接下来，进入第四卷的下半段实战——如果我们的边缘张量库想在编译期**自动窥探任意结构体的内存大小、对齐方式、字段名和字段类型**（比如自动校验 DMA 结构体是否零填充对齐，或自动生成序列化布局表）：
+- 为什么 `Type.size_of(T)`、`Type.align_of(T)` 和 `Type.repr_of(T)` 不能盲目放进随便一个未约束的泛型体里？
+- `meta.struct_field_names(T)`、`meta.struct_field_types(T)` 与 `meta.reflect_struct(T)` 如何在编译期安全暴露结构反射，而不破坏跨模块的私有封装边界？
 
-准备好进入下一卷——**《第五卷：协议、多态与契约——Trait 系统的深度进化》**吧。下一篇 **`076-trait-basics-and-where-constraints.md`**，我们不见不散。
+下一篇 **`076-type-reflection-and-layout-queries.md`**，我们将打开 Flurry 编译期类型反射与内存布局查询的大门。

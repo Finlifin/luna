@@ -13,7 +13,10 @@ where
     step(value)
 }
 
-const RESULT: i32 = apply_first(|item| item + 1, 41i32);
+test {
+    let result: i32 = apply_first(|item| item + 1, 41i32);
+    assumes result == 42;
+}
 ```
 
 仔细观察 `apply_first(|item| item + 1, 41i32)` 这一行代码：
@@ -61,6 +64,14 @@ const RESULT: i32 = apply_first(|item| item + 1, 41i32);
 **并非如此。** 在 Flurry（见 `docs/functions/calls-and-returns.md`）中，编译期类型推导方向与运行时求值顺序是完全解耦的：
 
 ```flurry
+fn apply_first(step: fn(T) -> R, value: T) -> R
+where
+    T: Type,
+    R: Type
+{
+    step(value)
+}
+
 fn produce_arg() -> i32 {
     41i32
 }
@@ -69,6 +80,11 @@ fn demo() -> i32 {
     -- 编译期：两边共同确定 T = i32, R = i32
     -- 运行时：严格按源码从左到右的顺序，先构造第 1 个实参，再调用第 2 个实参 produce_arg()。
     apply_first(|item| item + 1, produce_arg())
+}
+
+test {
+    let res = demo();
+    assumes res == 42;
 }
 ```
 
@@ -94,7 +110,7 @@ fn demo() -> i32 {
 ```
 
 当你在函数定义头写下 `fn invalid_increment(value: T) -> T where T: Type` 时，你声明的是：**“对于调用者传入的任意类型 `T`，函数体都必须成立。”**
-在没有声明算术 Trait 约束的情况下，随意的类型 `T`（比如一个结构体或布尔值）并暂未涵盖 `+ 1` 运算。因此类型检查器免于在定义点自作主张把泛型参数 `T` 猜成 `i32`。
+在没有声明算术 Trait 约束的情况下，随意的类型 `T`（比如一个结构体或布尔值）并不支持 `+ 1` 运算。因此类型检查器不会在定义点自作主张把泛型参数 `T` 猜成 `i32`。
 
 ---
 
@@ -121,13 +137,13 @@ where
 ```flurry
 fn default_value() -> R
 where
-    R: Type
+    R :- Default
 {
-    ...
+    R.default()
 }
 
 fn ambiguous_caller() {
-    -- ❌ 编译期报错：既无输入实参决定 R，也无外层类型注解约束 R，类型推导无法唯一确定 R
+    -- ❌ 编译期报错：[E6007] 既无输入实参决定 R，也无外层类型注解约束 R，类型推导无法唯一确定 R
     let _ = default_value();
 }
 ```

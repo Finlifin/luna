@@ -10,9 +10,21 @@
 假设你在代码库里看到一位同事写下了这样一段构造代码：
 
 ```flurry
-let second = Window {
-    height: supplied_height(),
-    width: supplied_width(),
+fn default_height() -> u32 { 480 }
+fn supplied_width() -> u32 { 640 }
+fn supplied_height() -> u32 { 720 }
+
+struct Window {
+    width: u32,
+    height: u32 = default_height(),
+}
+
+fn build_second() -> Window {
+    let second = Window {
+        height: supplied_height(),
+        width: supplied_width(),
+    }
+    second
 }
 ```
 
@@ -23,7 +35,7 @@ let second = Window {
 
 ---
 
-## 一、 C / C++ / Rust 的历史纠结與隐蔽陷阱
+## 一、 C / C++ / Rust 的历史纠结与隐蔽陷阱
 
 在系统编程语言的演进史上，`struct` 的初始化一直是个充满妥协的战场：
 
@@ -42,9 +54,9 @@ let second = Window {
 ### 规则一：100% 显式指名与构造完整性
 
 在 Flurry 中，构造 `struct` **必须完整写出字段名**（`field: expr`）：
-- **暂未涵盖位置构造**（禁写 `Window { 640, 480 }`）；
-- **暂未涵盖构造侧的同名变量简写**（模式解构里可以写 `let { width, height } = win;`，但构造值时必须老老实实写 `Window { width: width, height: height }`）；
-- **非自动补零**：每个字段必须有且仅有一个初始化来源——**显式输入优先，否则使用声明默认表达式；两者都没有则直接报错。**
+- **禁止位置构造**（不能写 `Window { 640, 480 }`）；
+- **禁止构造侧的同名变量简写**（模式解构里可以写 `let { width, height } = win;`，但构造值时必须老老实实写 `Window { width: width, height: height }`）；
+- **绝不自动补零**：每个字段必须有且仅有一个初始化来源——**显式输入优先，否则使用声明默认表达式；两者都没有则直接报错。**
 
 来看看编译器是如何静态拦截三类残缺或错误的构造的：
 
@@ -55,13 +67,13 @@ struct Window {
 }
 
 test {
-    -- ❌ 编译期直接报错 1：缺少必填字段 `width`（不会悄悄帮你把 width 填成 0。）
+    -- ❌ 编译期直接报错 1：缺少必填字段 `width`（不会悄悄帮你把 width 填成 0！）
     let missing = Window {}
 
     -- ❌ 编译期直接报错 2：重复指定同一个字段 `width`
     let duplicate = Window { width: 1u32, width: 2u32 }
 
-    -- ❌ 编译期直接报错 3：提供了结构体中全然无存的未知字段 `depth`
+    -- ❌ 编译期直接报错 3：提供了结构体中根本不存在的未知字段 `depth`
     let unknown = Window { width: 1u32, depth: 2u32 }
 }
 ```
@@ -127,18 +139,22 @@ struct Window {
     }
 }
 
+fn default_window(width: u32) -> Window {
+    Window { width: width }
+}
+
 test {
     -- 第 1 次构造：只传 width，height 走默认表达式
     let first = Window { width: supplied_width() }
 
-    -- 第 2 次构造：故意把 height 写在前面、width 写在后面。
+    -- 第 2 次构造：故意把 height 写在前面、width 写在后面！
     let second = Window {
         height: supplied_height(),
         width: supplied_width(),
     }
 
-    -- 第 3 次构造：再次省略 height
-    let third = Window { width: 320 }
+    -- 第 3 次构造：再次省略 height（每次构造都会重新执行默认表达式）
+    let third = default_window(320);
 
     println("areas: {}, {}, {}", first.area(), second.area(), third.area());
 }
@@ -157,7 +173,7 @@ areas: 307200, 460800, 153600
 
 仔细核对这 6 行输出，你会发现三个尤为重要的保证：
 1. **声明序不可动摇**：在构造 `second` 时，尽管源码里 `height: supplied_height()` 写在第一行，控制台却**先打印了 `"width"`，后打印了 `"explicit height"`**。因为 `Window` 声明时 `width` 在 `height` 前面。
-2. **被覆盖的默认表达式不陪跑**：在构造 `second` 时，`default height` 根本没有打印。因为一旦某个字段提供了显式输入，它的默认表达式就被跳过，免于在后台偷偷产生副作用。
+2. **被覆盖的默认表达式不陪跑**：在构造 `second` 时，`default height` 根本没有打印。因为一旦某个字段提供了显式输入，它的默认表达式就被跳过，不会在后台偷偷产生副作用。
 3. **默认表达式每次构造独立求值**：在构造 `first` 和 `third` 时，`default height` 各自打印了一次。这证明 `height: u32 = default_height()` **并非**在定义类型时只算一次然后共享静态结果，而是在每次实际需要它的构造过程中独立求值一次。
 
 ---
@@ -199,7 +215,7 @@ struct SensorNode {
 
 1. **在时间维度（求值顺序）上**：
    无论你在构造 `SensorNode { flags: f(), reading: r(), id: i() }` 时怎么调换花括号里的顺序，编译器生成的初始化计划永远严格执行：
-   `第 1 步算 id` $\rightarrow$ `第 2 步算 reading` $\rightarrow$ `第 3 步算 flags`。你的硬件寄存器读取日志永免乱序。
+   `第 1 步算 id` $\rightarrow$ `第 2 步算 reading` $\rightarrow$ `第 3 步算 flags`。你的硬件寄存器读取日志永远不会乱序。
 2. **在空间维度（物理布局）上**：
    因为普通 `struct` **不由初始化顺序承诺物理字段顺序**，编译器在安排内存布局时，完全可以把 8 字节的 `reading` 放在最前面，后面紧挨着放 1 字节的 `id` 和 1 字节的 `flags`：
 
@@ -215,6 +231,9 @@ struct SensorNode {
   └──────────────────┴──────┴──────┴─────────────────┘
 ```
 
+> **💡 需要手动关闭重排与填充时怎么办？**
+> 当对接硬件寄存器或网络线缆格式、确实需要消除填充时，Flurry 提供官方前缀属性 `^attrs.packed.byte`（字节级紧凑，`align = 1`）与 `^attrs.packed.bit`（按位紧凑，直接映射为 `BitVec<W>`），禁止使用裸键或定义体内 `.packed` 配置。
+
 更进一步，别忘了 Flurry 的**名义类型（Nominal Typing）**原则：
 哪怕你声明了两个字段一模一样的 `struct`：
 
@@ -228,7 +247,7 @@ fn bad_mix(c: CelsiusReading) -> FahrenheitReading {
 }
 ```
 
-即便它们的字段名和类型完全相同，它们在类型系统里也是各司其职而互无干犯的两个独立类型，免令你把摄氏度当成华氏度传进控制系统。
+即便它们的字段名和类型完全相同，它们在类型系统里也是截然不同的两个独立类型，防止你把摄氏度当成华氏度传进控制系统。
 
 ---
 
@@ -238,9 +257,9 @@ fn bad_mix(c: CelsiusReading) -> FahrenheitReading {
 
 | 维度 | 决定因素 | 核心规则与工程收益 |
 | :--- | :--- | :--- |
-| **匹配哪一项** | 字段名称 (`id: expr`) | 必须 100% 显式指名；暂未涵盖位置构造、字段简写、未知字段、重复字段与无默认值的缺失字段 |
+| **匹配哪一项** | 字段名称 (`id: expr`) | 必须 100% 显式指名；禁止位置构造、构造侧字段简写、未知字段、重复字段与无默认值的缺失字段 |
 | **何时去求值** | 声明顺序 (Declaration Order) | 严格按 `struct` 定义的字段顺序求值；显式输入覆盖默认值时跳过执行默认表达式；默认表达式在每次需要的构造中独立求值一次 |
-| **存在哪块内存** | 物理布局 (Physical Layout) | 与初始化顺序解耦。编译器可独立优化对齐与缓存利用，同时无碍于副作用的可预测时机 |
+| **存在哪块内存** | 物理布局 (Physical Layout) | 与初始化顺序解耦。编译器可独立优化对齐与缓存利用，同时不影响副作用的可预测时机；确需关闭重排/填充时使用 `^attrs.packed.byte` / `^attrs.packed.bit` |
 
 ---
 

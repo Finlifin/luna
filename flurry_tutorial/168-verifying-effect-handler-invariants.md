@@ -116,7 +116,7 @@ test {
 
 ## 三、 `verified fn`、`outcomes` 与 Handler 提前退出的契约边界
 
-当我们在构建一个有状态的效应处理器（比如维护配额计数器或步进状态机）时，我们还可以结合 **`verified fn`**（在 Instantiated IR 上完成完整实现证明）与 **`outcomes read<target> and write<target>`** 显式声明状态修改的行为上界与后置不变量。
+当我们在构建一个有状态的效应处理器（比如维护配额计数器或步进状态机）时，我们还可以结合 **`verified fn`**（在 Instantiated IR 上完成完整实现证明）来严格证明状态步进函数的前后置不变量，并配合 **`outcomes read(state) and write(state)`**（或组合子 **`outcomes modify(state)`**，见 `docs/resource-management/memory-effects.md`）在公开接口边界显式声明状态修改的行为上界。
 
 ### 用 `verified fn` 证明有状态 Handler 的步进不变量
 
@@ -125,18 +125,13 @@ use std.prelude.*;
 
 -- 使用 verified fn 形式化证明状态步进函数：
 -- 1. requires 保证输入未达上限，防止无符号加法溢出；
--- 2. outcomes 明确只读写 state 指向的位置；
--- 3. ensures 保证步进后状态严格等于旧状态加 1。
-verified fn verified_step_counter(state: *u32) -> result: u32
+-- 2. ensures 保证步进结果严格等于旧状态加 1。
+verified fn verified_step_counter(value: u32) -> result: u32
 where
-    outcomes read<state> and write<state>,
-    requires state.* < 1000u32,
-    ensures state.* == state'old.* + 1u32,
-    ensures result == state.*
+    requires value < 1000,
+    ensures result == value + 1
 {
-    let next = state.* + 1u32;
-    state.* = next;
-    next
+    value + 1
 }
 
 effect next_tick() -> u32;
@@ -148,46 +143,53 @@ fn run_two_ticks() -> #[next_tick] u32 {
 }
 
 test {
-    var counter: u32 = 10u32;
+    var counter: u32 = 10;
 
     let sum = run_two_ticks()# {
         next_tick() => {
             -- 在调用 verified_step_counter 前用 assumes 建立受检前提
-            assumes counter < 1000u32;
-            verified_step_counter(counter.ref)
+            assumes counter < 1000;
+            counter = verified_step_counter(counter);
+            counter
         },
     }
 
     -- t1 (11) + t2 (12) == 23, counter == 12
     println("sum: {}, final counter: {}", sum, counter);
+    assumes sum == 23;
+    assumes counter == 12;
 }
 ```
 
-同时，请牢记 `docs/functions/contracts-and-effects.md` 中的两条核心规则：
+同时，请牢记 `docs/functions/contracts-and-effects.md` 与 `docs/resource-management/memory-effects.md` 中的两条核心规则：
 1. **Handler 提前 `return` 时，无法借用尚未完成的被调函数（Callee）的 `ensures` 保证。**
    如果 Handler 分支没有执行 `resume`，而是直接写了一句词法 `return` 退出了外层函数，此时被处理的计算（如 `keep`）根本没有正常跑完。因此，外层函数的 `return` 必须靠自己证明外层函数的后置条件，禁止将半途而废的 `keep` 的 `ensures` 当作已成立的事实。
-2. **显式声明了只读行为上界 `outcomes read<target>` 的函数，禁止在体内偷偷写入 `target.*`，亦无法在未满足 `requires` 前提或违反 `ensures` 时蒙混过关**：
+2. **`verified fn` 未能兑现 `ensures` 后置条件，或在公开签名声明了只读行为上界 `outcomes read(target)` 却偷偷写入 `target.*`，都会在编译期被直接拦截**：
 
 ```flurry
--- 负例 1：违反 outcomes 行为上界（声明只读却执行写入）
-fn broken_readonly_contract(target: *u32)
-where
-    outcomes read<target>
-{
-    -- ❌ 编译期直接报错。
-    -- outcomes 仅声明了 read<target> 上界，禁止在函数体内执行 write<target>。
-    target.* = 0u32;
-}
-
--- 负例 2：verified fn 的实现体未能兑现其声明的 ensures 后置条件
+-- 负例 1：verified fn 的实现体未能兑现其声明的 ensures 后置条件
 verified fn broken_verified_increment(value: u32) -> result: u32
 where
-    requires value < 1000u32,
-    ensures result == value + 1u32
+    requires value < 1000,
+    ensures result == value + 1
 {
-    -- ❌ 编译期在 verified 证明阶段直接报错。
-    -- 实现返回了原值 value，无法证明 result == value + 1u32。
+    -- ❌ 编译期在 verified 证明阶段直接报错：[E7006] function postcondition could not be proven
+    -- 实现返回了原值 value，无法证明 result == value + 1。
     value
+}
+```
+
+而在支持显式 `outcomes` 内存效果子句（参见 `docs/resource-management/memory-effects.md`，原子效果通过 `spec fn` `read(v)` / `write(v)` / `modify(v)` 表达）的公开接口边界上，声明只读却执行写入同样会被拒绝：
+
+```flurry
+-- 负例 2：违反 outcomes 行为上界（声明只读却执行写入）
+pub fn broken_readonly_contract(target: *u32)
+where
+    outcomes read(target)
+{
+    -- ❌ 违反显式内存效果契约：
+    -- outcomes 仅声明了 read(target) 上界，禁止在函数体内执行 write(target)。
+    target.* = 0;
 }
 ```
 

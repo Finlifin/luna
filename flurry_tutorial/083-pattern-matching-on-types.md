@@ -144,27 +144,33 @@ pure comptime fn unbox_bool(B: Type) -> bool {
     }
 }
 
--- 写法 B：使用模式合取 `(Kind and Kind is 'T)` 约束 Kind 等于传入的 T，右侧 contents 自动获得类型 T
-pure comptime fn unbox_as(T: Type, B: Type, fallback: T) -> T {
+-- 写法 B：使用模式合取 `(Kind and Kind is 'T)` 约束 Kind 等于子句类型参数 T，右侧 contents 自动获得类型 T
+pure comptime fn unbox_as(B: Type, fallback: T) -> T
+where
+    T
+{
     B match {
         Box<(Kind and Kind is 'T), contents> => contents,
         _ => fallback,
     }
 }
 
-test {
-    assumes unbox_bool(Box<bool, true>);
-    assumes not unbox_bool(Box<u32, 7>);
-
-    assumes unbox_as(u32, Box<u32, 7>, 0) == 7;
-    assumes unbox_as(u32, Box<bool, true>, 0) == 0;
-
-    -- 写法 C：在无约束的 Box<Kind, contents> 中将拆出的类型 Kind 和值 contents 重新组装
+-- 写法 C：在无约束的 Box<Kind, contents> 中将拆出的类型 Kind 和值 contents 重新组装
+pure comptime fn echo_box_matches() -> bool {
     let echoed = Box<bool, true> match {
         Box<Kind, contents> => Box<Kind, contents>,
         _ => void,
     }
-    assumes echoed == Box<bool, true>;
+    echoed == Box<bool, true>
+}
+
+test {
+    assumes unbox_bool(Box<bool, true>);
+    assumes not unbox_bool(Box<u32, 7>);
+
+    assumes unbox_as<u32>(Box<u32, 7>, 0) == 7;
+    assumes unbox_as<u32>(Box<bool, true>, 0) == 0;
+    assumes echo_box_matches();
 }
 ```
 
@@ -175,16 +181,28 @@ test {
 在使用类型模式匹配时，需要注意第 068 篇介绍过的语义边界：**类型模式 `<...>` 匹配的是保留下来的 Normal-Form 构造器头（如 `Array<...>`、`Tuple<...>`、`Box<...>`、`Identity<...>`）**。
 
 1. **普通圆括号函数不保留构造器头**：如果定义了一个普通圆括号函数 `pure comptime fn StorageFor(T: Type) -> Type { u32 }`，调用 `StorageFor(bool)` 求值后直接得到 `u32`，不会保留 `StorageFor` 调用头，因此无法经由模式匹配从 `u32` 反推 `bool`。
-2. **外层 Normal-Form 头免于自动展开**：如果把 `Box<bool, true>` 包装进 `Identity<Box<bool, true>>`，由于 `Identity<...>` 是独立的 Normal-Form 头，它免于自动剥离为 `Box<bool, true>`：
+2. **外层 Normal-Form 头不会自动展开**：如果把 `Box<bool, true>` 包装进 `Identity<Box<bool, true>>`，由于 `Identity<...>` 是独立的 Normal-Form 头，它不会自动剥离为 `Box<bool, true>`：
 
 ```flurry
+pure comptime fn Box<T, value: T> -> Type {
+    T
+}
+
 pure comptime fn Identity<T: Type> -> Type {
     T
 }
 
+pure comptime fn unbox_bool(B: Type) -> bool {
+    typealias Bool = bool;
+    B match {
+        Box<('Bool as Kind), contents> => contents,
+        _ => false,
+    }
+}
+
 test {
     -- Identity<Box<bool, true>> 的最外层头是 Identity，并非 Box
-    -- 因此 unbox_bool 会落入 _ 分支返回 false，除并非显式匹配 Identity<Box<...>>
+    -- 因此 unbox_bool 会落入 _ 分支返回 false，除非显式匹配 Identity<Box<...>>
     assumes not unbox_bool(Identity<Box<bool, true>>);
 }
 ```
@@ -192,6 +210,10 @@ test {
 此外，如果在类型模式中第 2 槽位的模式与第 1 槽位确定的类型域存在分歧，编译期会直接报错：
 
 ```flurry
+pure comptime fn Box<T, value: T> -> Type {
+    T
+}
+
 -- ❌ 编译期报错：当第 1 槽位已限定为 'bool 时，第 2 槽位属于 bool 域，无法使用整数模式 123
 pure comptime fn invalid_dependent_pattern(B: Type) -> bool {
     B match {

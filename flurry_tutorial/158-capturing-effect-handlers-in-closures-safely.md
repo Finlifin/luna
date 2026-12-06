@@ -17,7 +17,7 @@
 
 这种粗粒度模型有三个明显的盲区：
 - **看不见局部指针逃逸**：即使闭包的参数列表是空的 `|| -> u32`，如果它的环境 `%c` 里藏着一个指向即将销毁的栈变量 `local` 的指针 `source`，光看 `fn() -> u32` 的表面签名根本发现不了悬垂引用。
-- **看不见环境字段的部分消耗**：如果闭包捕获了 `first` 和 `second` 两个对象，调用时只把 `first` 按值移走（Move）了，`second` 还在环境里好好待着——谁来负责在闭包销毁时清理剩下的 `second`，同时确保互异无重清理已经移走的 `first`？
+- **看不见环境字段的部分消耗**：如果闭包捕获了 `first` 和 `second` 两个对象，调用时只把 `first` 按值移走（Move）了，`second` 还在环境里好好待着——谁来负责在闭包销毁时清理剩下的 `second`，同时确保不再重复清理已经移走的 `first`？
 - **看不见未消去的效应需求**：如果闭包体里发起了 `ask()#` 效应请求，这个效应需求必须反映在闭包主体的效应行上，或者其绑定的有状态处理器环境必须在调用时刻依然存活。
 
 ---
@@ -25,19 +25,25 @@
 ## 告别 `Fn/FnMut/FnOnce` 三分法——用 `%c` 环境与字段状态机精确制导
 
 翻开 `docs/functions/closure-environments.md`，你会发现 Flurry 做出了一个比传统 `Fn/FnMut/FnOnce` 更加精准、正交的设计：
-**Flurry 免于引入 `Fn`、`FnMut`、`FnOnce` 这套三选一的接口作为默认模型，而是直接使用“主体类型 + `%c` 环境限定（如 `%{name: T = value} F`）+ 字段级资源状态机”来刻画闭包的完整生命周期。**
+**Flurry 不引入 `Fn`、`FnMut`、`FnOnce` 这套三选一的接口作为默认模型，而是直接使用“主体类型 + `%c` 环境限定（如 `%{name: T = value} F`）+ 字段级资源状态机”来刻画闭包的完整生命周期。**
 
 让我们看看同一个 `|| ...` 语法在不同捕获行为下，编译器是如何精确推导它能否再次调用的：
 
 ### 1. 读取 `Copy` 捕获与通过指针修改状态——可安全重复调用
 
 ```flurry
+use std.prelude.*;
+
 test {
     -- 情况 A：读取 Copy 捕获 (offset: u32)，原捕获在调用后依然完好可用
     let offset: u32 = 4;
     let add_offset = |value: u32| value + offset;
-    println("{}", add_offset(1));   -- 输出 5
-    println("{}", add_offset(2));   -- 输出 6
+    let first_sum = add_offset(1);
+    let second_sum = add_offset(2);
+    assumes first_sum == 5u32;
+    assumes second_sum == 6u32;
+    println("{}", first_sum);   -- 输出 5
+    println("{}", second_sum);  -- 输出 6
 
     -- 情况 B：通过指针 remaining 修改外部状态 quota，并可多次调用。
     let quota: u32 = 2;
@@ -50,19 +56,28 @@ test {
             true
         }
     }
-    println("{}", take_one());      -- 输出 true (quota 变为 1)
-    println("{}", take_one());      -- 输出 true (quota 变为 0)
-    println("{}", take_one());      -- 输出 false
+    let r1 = take_one();
+    let r2 = take_one();
+    let r3 = take_one();
+    assumes r1;
+    assumes r2;
+    assumes not r3;
+    assumes quota == 0u32;
+    println("{}", r1);              -- 输出 true (quota 变为 1)
+    println("{}", r2);              -- 输出 true (quota 变为 0)
+    println("{}", r3);              -- 输出 false
     println("remaining {}", quota); -- 输出 remaining 0
 }
 ```
 
-### 2. 交出并非 `Copy` 捕获——第一次调用移出字段，第二次调用当场编译期拦截
+### 2. 交出非 `Copy` 捕获——第一次调用移出字段，第二次调用当场编译期拦截
 
-如果闭包把捕获的并非 `Copy` 单次资源 `ticket: Ticket` 按值交给了 `finish(ticket)`，编译器在内部环境状态机中会将 `ticket` 字段的状态从 **`持有有效值（Held）`** 推进为 **`已移出（Moved Out）`**。
-此时如果你试图调用第二次 `submit()`，编译器根本免遭“参数表是空的 `()`”骗过去，而是直接检查环境状态并报错拦截：
+如果闭包把捕获的非 `Copy` 单次资源 `ticket: Ticket` 按值交给了 `finish(ticket)`，编译器在内部环境状态机中会将 `ticket` 字段的状态从 **`持有有效值（Held）`** 推进为 **`已移出（Moved Out）`**。
+此时如果你试图调用第二次 `submit()`，编译器根本不会被“参数表是空的 `()`”骗过去，而是直接检查环境状态并报错拦截：
 
 ```flurry
+use std.prelude.*;
+
 struct Ticket {
     number: u32,
 }
@@ -91,7 +106,7 @@ fn repeated_consumption() {
 
 如果一个闭包捕获了多个带有 `Drop` 清理责任的对象（比如 `first` 和 `second`），当闭包离开作用域（或者只消费了其中一个字段）时，编译器按什么顺序析构它们？
 
-`docs/functions/closure-environments.md` 给出了毫无糊的确定性规则：
+`docs/functions/closure-environments.md` 给出了毫不含糊的确定性规则：
 1. **按首次出现的词法次序建立语义字段**：编译器扫描闭包体，对捕获去重后，按它们在闭包体中**第一次出现的先后顺序**排列语义字段；
 2. **退出时仅对尚留在环境中的责任执行逆序清理**：如果某个字段在调用过程中已经被移走（如 `consume(first)`），它就不再由闭包环境清理；而仍然留在环境里的字段（如 `second`），则在闭包生命周期结束时按**逆序**精确清理。
 
@@ -126,6 +141,8 @@ fn repeated_consumption() {
 ```
 
 ```flurry
+use std.prelude.*;
+
 struct Trace {
     id: u32,
 
@@ -144,7 +161,7 @@ fn consume(resource: Trace) -> u32 {
     resource.id
 }
 
-fn run_once() {
+fn run_once() -> u32 {
     let first = Trace { id: 1 }
     let second = Trace { id: 2 }
     let action = || {
@@ -152,9 +169,16 @@ fn run_once() {
         println("still {}", second.inspect());
         value
     }
-    println("result {}", action());
+    let result = action();
+    println("result {}", result);
+    result
 }
--- 运行 run_once() 依次输出：drop 1、still 2、result 1、drop 2。
+
+test {
+    -- 运行 run_once() 依次输出：drop 1、still 2、result 1、drop 2。
+    let got = run_once();
+    assumes got == 1u32;
+}
 ```
 
 ---
@@ -169,6 +193,8 @@ fn run_once() {
 来看 `docs/functions/closure-environments.md` 中的这组正反对比：
 
 ```flurry
+use std.prelude.*;
+
 -- ❌ 编译期直接报错。
 -- `action` 捕获了指向块内局部变量 `local` 的指针 `source`，
 -- 当 `do` 块结束时，`local` 的栈存储生命周期已经终结，闭包严禁携带悬垂指针逃逸。
@@ -180,6 +206,12 @@ test {
     }
     println("{}", action());
 }
+```
+
+而按值捕获 `Copy` 局部数值时，环境自带副本，不依赖 `do` 块内的栈槽：
+
+```flurry
+use std.prelude.*;
 
 -- ✅ 合法通过。输出 7
 -- 环境按值拥有 `u32` 的副本，未保存指向块内 `local` 栈槽的地址。
@@ -188,7 +220,9 @@ test {
         let local: u32 = 7;
         || local
     }
-    println("{}", action());
+    let got = action();
+    assumes got == 7u32;
+    println("{}", got);
 }
 ```
 

@@ -2,19 +2,19 @@
 
 在 [上一篇 (044)](./044-drop-elaboration-and-failure-paths.md) 中，我们摸清了具名局部变量和结构体字段的逆序 `Drop` 法则。只要一个值被绑定到了变量名（比如 `let bundle = ...;`），它的销毁时刻就稳稳地钉在词法作用域的右花括号 `}` 上。
 
-但在日常编写 `RingBuffer` 的操作代码时，我们并并非每次都会给中间结果起名字。
+但在日常编写 `RingBuffer` 的操作代码时，我们并不是每次都会给中间结果起名字。
 看看下面这几行常见的链式调用与控制流代码：
-1. `let len = acquire_lease(1u32).inspect();` —— 其中的 `acquire_lease(1u32)` 是一个**没有名字的匿名临时值（Temporary）**；
-2. `let ptr = acquire_lease(2u32).ref;` —— 试图把匿名临时值的指针保存到变量 `ptr` 里跨语句使用；
-3. `acquire_lease(6u32) match { { id: 6u32 } => println("matched"), _ => () }` —— 把匿名临时值直接放进 `match` 的主语位置；
-4. `if acquire_lease(7u32).is_valid() { println("inside branch"); }` —— 把匿名临时值放在普通的 `if` 布尔条件里。
+1. `let len = make_lease(1u32).inspect_once();` —— 其中的 `make_lease(1u32)` 是一个**没有名字的匿名临时值（Temporary）**；
+2. `let ptr = make_lease(2u32).ref;` —— 试图把匿名临时值的指针保存到变量 `ptr` 里跨语句使用；
+3. `make_lease(6u32) match { { id: 6u32 } => { println("matched"); }, _ => () }` —— 把匿名临时值直接放进 `match` 的主语位置；
+4. `if make_lease(7u32).is_valid_once() { println("inside branch"); }` —— 把匿名临时值放在普通的 `if` 布尔条件里。
 
 思考一个关键问题：
-**上面这四行代码里的四个匿名 `acquire_lease(...)` 临时对象，分别会在哪一瞬间执行 `Drop`？哪些合法，哪些又会在编译期被当场击毙？**
+**上面这四行代码里的四个匿名 `make_lease(...)` 临时对象，分别会在哪一瞬间执行 `Drop`？哪些合法，哪些又会在编译期被当场击毙？**
 
 如果你写过 C++ 或 Rust，你一定领教过它们在“临时对象生命周期延长（Temporary Lifetime Extension）”上的玄学——在 Rust 里，`let r = &make_temp();` 能把临时对象偷偷延长到和 `r` 一样长，但稍微改写成 `let r = make_temp().get_ref();`，临时对象就突然在分号处暴毙报错。
 
-Flurry 摒弃了这种让人猜谜的隐式延长潜规则，用四条清晰、刚性的**临时值边界定律**统治一切（详见 `docs/resource-management/temporaries.md`）。让我们从 传统的踩坑现场开始。
+Flurry 摒弃了这种让人猜谜的隐式延长潜规则，用四条清晰、刚性的**临时值边界定律**统治一切（详见 `docs/resource-management/temporaries.md`）。让我们从最初的踩坑现场开始。
 
 ---
 
@@ -32,8 +32,12 @@ struct SlotLease {
         self.id.*
     }
 
-    fn is_valid(*self) -> bool {
-        self.id.* > 0u32
+    fn inspect_once(self) -> u32 {
+        self.id
+    }
+
+    fn is_valid_once(self) -> bool {
+        self.id > 0u32
     }
 }
 
@@ -52,17 +56,37 @@ fn make_lease(id: u32) -> SlotLease {
 
 ```flurry
 -- ❌ 编译期直接报错。
+use std.prelude.*;
+
+struct SlotLease {
+    id: u32,
+
+    fn inspect(*self) -> u32 {
+        self.id.*
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn make_lease(id: u32) -> SlotLease {
+    SlotLease { id: id }
+}
+
 fn dangling_lease() {
     -- 他以为 `.ref` 取了指针赋给 `pointer`，编译器就会自动帮 `make_lease(2u32)` 续命到函数结束。
     let pointer = make_lease(2u32).ref;
 
-    -- 错误：在上一行的分号 `;` 处，临时的 `SlotLease(2)` 已经被 Drop 销毁了。
-    -- 此处解引用 `pointer.inspect()` 被编译器静态拦截。
+    -- 错误：在上一行的分号 `;` 处，临时的 `SlotLease(2)` 无法被延寿存活下来。
+    -- 此处静态拦截，不允许把临时右值的地址保存跨语句使用。
     println("{}", pointer.inspect());
 }
 ```
 
-为什么 Flurry 坚断难为 `let pointer = make_lease(2u32).ref;` 自动延长临时对象的寿命？
+为什么 Flurry 坚决拒绝为 `let pointer = make_lease(2u32).ref;` 自动延长临时对象的寿命？
 下面拆解 Flurry 的第一和第二条临时值定律。
 
 ---
@@ -76,17 +100,37 @@ fn dangling_lease() {
 - 一整条赋值语句的动作（直到末尾的 `;`）；
 - 一整条独立的表达式语句（直到末尾的 `;`）。
 
-在一条链式调用 `let number = make_lease(1u32).inspect();` 中：
+在一条链式调用 `let number = make_lease(1u32).inspect_once();` 中：
 1. `make_lease(1u32)` 产生了一个匿名临时 `SlotLease(1)`；
-2. 紧接着的 `.inspect()` 需要借用这个临时对象读取 `u32`，因此临时对象**保活支撑整条调用链完成访问**；
-3. `.inspect()` 返回了一个独立的标量 `u32` 并交给 `number`，而那个匿名的 `SlotLease(1)` 并没有交给任何具名 Owner。
+2. 紧接着的 `.inspect_once()` 在整条调用链中读取其 `id` 并返回独立的标量 `u32`；
+3. 那个匿名的 `SlotLease(1)` 并没有交给任何外层具名 Owner；
 4. 因此，在这条初始化语句的分号 `;` 处（完整表达式结束时），`SlotLease(1)` **立刻执行 `Drop`**。
 
 看看它的精确输出顺序：
 
 ```flurry
+use std.prelude.*;
+
+struct SlotLease {
+    id: u32,
+
+    fn inspect_once(self) -> u32 {
+        self.id
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn make_lease(id: u32) -> SlotLease {
+    SlotLease { id: id }
+}
+
 test {
-    let number = make_lease(1u32).inspect();
+    let number = make_lease(1u32).inspect_once();
     println("number {}", number);
 }
 -- 精确输出顺序：
@@ -148,9 +192,29 @@ test {
 来写一段测试代码，亲眼见证这两者截然相反的输出次序：
 
 ```flurry
+use std.prelude.*;
+
+struct SlotLease {
+    id: u32,
+
+    fn is_valid_once(self) -> bool {
+        self.id > 0u32
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(*self) {
+        println("drop {}", self.id.*);
+    }
+}
+
+fn make_lease(id: u32) -> SlotLease {
+    SlotLease { id: id }
+}
+
 test {
     -- 1. 普通 bool 条件：临时值在进入分支正文【前】清理。
-    if make_lease(7u32).is_valid() {
+    if make_lease(7u32).is_valid_once() {
         println("inside if branch");
     }
     -- 输出顺序：
@@ -159,7 +223,7 @@ test {
 
     -- 2. match 主体（及 if-is 主体）：临时值保活支撑所选分支，在整个 match 结束【后】清理。
     make_lease(6u32) match {
-        { id: 6u32 } => println("number 6"),
+        { id: 6u32 } => { println("number 6"); },
         _ => (),
     }
     -- 输出顺序：
@@ -174,18 +238,18 @@ test {
 
 ## 四、 重温并深挖 `_` 的两面性与编译器 IR 边界
 
-我们在第一卷第 006 篇初次认识 `_` 时就知道，`_` 是一个**免于建立按值绑定的通配符**。
+我们在第一卷第 006 篇初次认识 `_` 时就知道，`_` 是一个**不建立按值绑定的通配符**。
 现在站在第三卷资源管理与编译器实现的高度（详见 `docs/resource-management/temporaries.md`），让我们把 `_` 的两条核心规则与编译器的优化边界打通：
 
 1. **对已有变量位置使用 `let _ = existing;`**：
-   - 因为 `_` 无需建立新绑定，编译器区分了“对已有位置的观察”与“按值移动”，**免因写了 `let _ = existing;` 就把 `existing` 里的资源提前移出或销毁**。`existing` 后面依然可以正常调用 `.inspect()`，并在作用域末尾正常清理。
+   - 因为 `_` 不建立新绑定，编译器区分了“对已有位置的观察”与“按值移动”，**不会因为写了 `let _ = existing;` 就把 `existing` 里的资源提前移出或销毁**。`existing` 后面依然可以正常调用 `.inspect()`，并在作用域末尾正常清理。
 2. **对新产生的拥有值使用 `let _ = make_lease(5u32);`**：
-   - 右侧的函数调用、副作用和资源创建**必须照常执行**——编译器禁止将 `let _ = make_lease(5u32);` 错误地当成“既然左边是 `_` 切勿结果，那干脆把右边的函数调用直接当死代码删掉”。
-   - 因为右边造出了一个新的拥有值，而左边的 `_` 报错接手 Owner 责任，所以这颗新值就作为当前语句的未转交临时值，在 `;` 处**立即执行 `Drop`**。
+   - 右侧的函数调用、副作用和资源创建**必须照常执行**——编译器禁止将 `let _ = make_lease(5u32);` 错误地当成“既然左边是 `_` 不要结果，那干脆把右边的函数调用直接当死代码删掉”。
+   - 因为右边造出了一个新的拥有值，而左边的 `_` 拒绝接手 Owner 责任，所以这颗新值就作为当前语句的未转交临时值，在 `;` 处**立即执行 `Drop`**。
 
 > **💡 编译器实现视角：IR 拆解不会切碎临时值的生命期。**
 > 在编译器内部（Normalized IR），一条复杂的初始化语句 `let x = a().b().c();` 往往会被拆成好几条平铺的中间指令（`t1 = a(); t2 = b(t1); x = c(t2);`）。
-> Flurry 规范明确要求：**将一个初始化右侧拆成多条 IR 指令，免令每一条中间指令都变成提前清理的边界。** 编译器会为临时值严格保留源码级的“完整表达式范围”，确保链式调用中途的临时对象稳稳活到整条源码表达式结束。
+> Flurry 规范明确要求：**将一个初始化右侧拆成多条 IR 指令，不会让每一条中间指令都变成提前清理的边界。** 编译器会为临时值严格保留源码级的“完整表达式范围”，确保链式调用中途的临时对象稳稳活到整条源码表达式结束。
 
 让我们把这一章所有的临时值与 `_` 规则汇总成一段完整的验收代码：
 
@@ -197,6 +261,10 @@ struct Trace {
 
     fn inspect(*self) -> u32 {
         self.id.*
+    }
+
+    fn inspect_once(self) -> u32 {
+        self.id
     }
 }
 
@@ -212,7 +280,7 @@ fn make_trace(id: u32) -> Trace {
 
 fn verify_temporaries() {
     -- 1. 同一调用链读取：先 drop 1，再打印 number 1
-    let number = make_trace(1u32).inspect();
+    let number = make_trace(1u32).inspect_once();
     println("number {}", number);
 
     -- 2. 具名 Owner 保活指针：先打印 number 3，函数末尾才 drop 3
@@ -247,7 +315,7 @@ test {
 | **保存临时对象的指针** | `let p = make_trace(2).ref;` | **编译期静态报错。** | 避免脆弱的隐式续命规则；跨语句使用视图必须先建立具名 Owner |
 | **普通 `bool` 条件** | `if make_trace(7).ok() { ... }` | 在进入选定分支正文**之前**立即 `Drop` | 布尔条件求值完毕后，临时对象使命已结束 |
 | **`match` / `if-is` 主体** | `make_trace(6) match { ... }` | 保活支撑所选分支，在整个 `match` 结束时 `Drop` | 分支内部模式可能正在借用或解构该临时主体的字段 |
-| **`let _ = ...` 两种情况** | `let _ = existing;` vs `let _ = make_trace(5);` | 前者原地保留不提前销毁；后者在 `;` 处立即 `Drop` | `_` 免于建立按值绑定，也不删除右侧真实发生的调用与副作用 |
+| **`let _ = ...` 两种情况** | `let _ = existing;` vs `let _ = make_trace(5);` | 前者原地保留不提前销毁；后者在 `;` 处立即 `Drop` | `_` 不会建立按值绑定，也不删除右侧真实发生的调用与副作用 |
 
 ### 下一篇预告
 

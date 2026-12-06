@@ -12,7 +12,7 @@
 
 ---
 
-## 一、 无须到处写 `pub(crate)`——Flurry 的三档可见性设计
+## 一、`v0` → `v1`：无须到处写 `pub(crate)`——Flurry 的三档可见性设计
 
 如果你写过大型 Rust 项目，一定对满屏的 `pub(crate)` 或 `pub(super)` 印象深刻：因为 Rust 默认是模块私有（Private by default），哪怕在同一个包内部拆分两个小文件，你也得给所有内部协作函数挨个标上 `pub(crate)`。反过来，在 C++ 或 Python 里，默认又太容易把内部实现细节暴露给外部消费者。
 
@@ -65,21 +65,27 @@ fn main() {
 如果另一个兄弟模块 `client` 试图越权访问 `service` 里的 `private fn secret_limit`：
 
 ```flurry
--- ❌ 编译期直接报错。
+mod service {
+    private fn secret_limit() -> u32 {
+        8
+    }
+}
+
+-- ❌ 编译期直接拒绝。
 mod client {
-    -- 错误。secret_limit 是 service 的 private 成员，兄弟模块 client 并非属 service 的后代。
+    -- 错误。secret_limit 是 service 的 private 成员，兄弟模块 client 不属于 service 的后代。
     use .service.secret_limit;
 }
 ```
 
 ---
 
-## 二、 `use` 与 `pub use`——隐藏内部路径、原始身份去重与通配规则
+## 二、`v2`：`use` 与 `pub use`——隐藏内部路径、原始身份去重与通配规则
 
 有了三档可见性，我们怎么组织优雅的对外 API 呢？
 在大型库中，我们经常把代码按职责拆进 `private mod backend` 或多层内部子目录，然后通过 **`pub use`** 在包根建立一个干净的公开门面（Facade）。
 
-### 1. 隐藏组织路径 $\neq$ 隐藏声明本身
+### 1. 隐藏组织路径 ≠ 隐藏声明本身
 
 请看库包 `transport` 的根文件 `src/lib.fl`：
 
@@ -103,13 +109,17 @@ pub use backend.{Packet, protocol_version}
 
 当外部包依赖 `transport` 时：
 - 写 `use transport.{Packet, protocol_version};` **完全合法**。消费者通过包根的新入口访问，无需重新走一遍已经被隐藏的 `backend` 路径。
-- 但如果库作者在包根试图用别名把并非 `pub` 的 `Scratch` 泄漏出去呢？
+- 但如果库作者在包根试图用别名把非 `pub` 的 `Scratch` 泄漏出去呢？
 
 ```flurry
--- ❌ 编译期直接报错。
+mod backend {
+    struct Scratch {}
+}
+
+-- ❌ 编译期直接拒绝。
 use backend.Scratch as Workspace;
 -- 错误。再导出无法扩大原始声明本身的许可。
--- 原始声明 Scratch 只有包内许可（未标 pub），哪怕套一层别名亦无法被 pub use 公开。
+-- 原始声明 Scratch 只有包内许可（未标 pub），哪怕套一层别名也不能被 pub use 公开。
 pub use Workspace as PublicWorkspace;
 ```
 
@@ -129,9 +139,9 @@ pub use Workspace as PublicWorkspace;
   [法则 1：显式优先于通配]
   本层的直接声明与显式 `use foo.bar;` 永远优先于通配 `use other.*;`。
 
-  [法则 2：公开通配自动过滤并非 pub 项]
+  [法则 2：公开通配自动过滤非 pub 项]
   `pub use implementation.*;` 只会汇集并导出 `implementation` 中标了 `pub` 的成员，
-  自动忽略里面默认包内可见的辅助函数（如 `fn scratch_size()`），免因有内部辅助函数而报错。
+  自动忽略里面默认包内可见的辅助函数（如 `fn scratch_size()`），不会因为有内部辅助函数而报错。
 
   [法则 3：菱形同源自动合并（按原始声明身份 Origin Identity 去重）]
            mod source { pub struct Packet {} }
@@ -150,7 +160,7 @@ pub use Workspace as PublicWorkspace;
   如果 `first.Packet` 和 `second.Packet` 是两个各自独立定义的 `struct Packet {}`，
   - 在内部 `use first.*; use second.*;` 时，直到实际使用 `Packet` 时报告歧义（或者你可以加一行显式 `use first.Packet;` 消歧。）；
   - 但如果是包根对外写 `pub use first.*; pub use second.*;` 导致公开出口产生歧义，
-    **提供该出口的包在编译时就会直接报错**，免将问题留给下游用户。
+    **提供该出口的包在编译时就会直接报错**，不会把问题留给下游用户。
 ```
 
 来看看这组法则在代码中的直观体现：
@@ -178,42 +188,43 @@ test {
 
 ---
 
-## 三、 Flurry 的六大内置包全景——从 `builtin` 到 `build` 与 `verification`
+## 三、`v3`：Flurry 的六大内置包全景——从 `builtin` 到 `build` 与 `verification`
 
 现在，我们来回答那个从第 001 篇一直陪伴我们到现在的问题：
-**为什么我们在每个文件开头都会写 `use std.prelude.*;`，而 `u32`、`bool` 却无须导入？Flurry 的语言底座到底由哪些内置包组成？**
+**为什么我们在每个文件开头都会写 `use std.prelude.*;`，而 `u32`、`bool`、`str`、`math`、`meta` 等却无须导入？Flurry 的语言底座到底由哪些内置包组成？**
 
 翻开 `docs/code-organization/builtin-packages.md`，Flurry 为每个工程提供了**六个职责分明的内置包（Builtin Packages）**：
 
 ```text
-  ┌──────────────────┬──────────────────────────────────────────────────────────┐
-  │    内置包名称     │                      核心职责与代表成员                   │
-  ├──────────────────┼──────────────────────────────────────────────────────────┤
-  │ 1. builtin       │ 最基础的语言核心内容（如基本类型 u32, f64, bool, BitVec） │
-  │                  │ 👉 `builtin.prelude` 默认自动作为通配来源导入所有其他包   │
-  ├──────────────────┼──────────────────────────────────────────────────────────┤
-  │ 2. meta          │ comptime 基础设施与编译器暴露的编译期反射/类型操纵接口    │
-  │                  │ （例如 `meta.List<Type>` 等）                             │
-  ├──────────────────┼──────────────────────────────────────────────────────────┤
-  │ 3. std           │ 跨平台系统编程标准库                                      │
-  │                  │ 👉 `std.prelude` 不默认导入  需显式写 `use std.prelude.*;`│
-  ├──────────────────┼──────────────────────────────────────────────────────────┤
-  │ 4. build         │ 当前工程、构建实例信息与工程配置接口                      │
-  │                  │ （例如 `build.mode matches .debug`, `package_metadata`） │
-  ├──────────────────┼──────────────────────────────────────────────────────────┤
-  │ 5. attrs         │ 语言提供的标准属性构造接口                                │
-  │                  │ （例如 `^attrs.abi(.c)`, `^attrs.derivation.default`）   │
-  ├──────────────────┼──────────────────────────────────────────────────────────┤
-  │ 6. verification  │ 程序验证（Program Verification）所需的规格对象与操作      │
-  │                  │ （例如形式化规格中使用的逻辑集合 `Set`、映射 `Map` 等）   │
-  └──────────────────┴──────────────────────────────────────────────────────────┘
+  ┌──────────────────┬──────────────────────────────────────────────────────────────────┐
+  │    内置包名称     │                       核心职责、代表成员与 Prelude 规则            │
+  ├──────────────────┼──────────────────────────────────────────────────────────────────┤
+  │ 1. builtin       │ 最基础的语言核心内容（u32, f64, bool, str, BitVec, Once 及 math） │
+  │                  │ 👉 `builtin.prelude` 默认自动导入（并导出 `math`，非第七个内置包）  │
+  ├──────────────────┼──────────────────────────────────────────────────────────────────┤
+  │ 2. meta          │ comptime 基础设施与编译器暴露的编译期反射/类型操纵接口             │
+  │                  │ 👉 `meta.prelude` 默认自动导入（如 `meta.List<Type>`）              │
+  ├──────────────────┼──────────────────────────────────────────────────────────────────┤
+  │ 3. std           │ 跨平台系统编程标准库（含 `String`、`std.mem` 等；无 Option/Result） │
+  │                  │ 👉 唯一不默认导入的 prelude，需显式写 `use std.prelude.*;`          │
+  ├──────────────────┼──────────────────────────────────────────────────────────────────┤
+  │ 4. build         │ 当前工程、构建实例信息与工程配置接口                               │
+  │                  │ 👉 `build.prelude` 默认自动导入（如 `build.mode`, `package_metadata`）│
+  ├──────────────────┼──────────────────────────────────────────────────────────────────┤
+  │ 5. attrs         │ 语言提供的标准属性构造接口                                         │
+  │                  │ 👉 `attrs.prelude` 默认自动导入（如 `^attrs.abi(.c)`）              │
+  ├──────────────────┼──────────────────────────────────────────────────────────────────┤
+  │ 6. verification  │ 程序验证（Program Verification）所需的规格对象与操作               │
+  │                  │ 👉 `verification.prelude` 默认自动导入（如逻辑 `Set`、`Map`）       │
+  └──────────────────┴──────────────────────────────────────────────────────────────────┘
 ```
 
-仔细看这张表，你会发现三个非常精妙的设计细节：
+仔细看这张表，你会发现四个非常精妙的设计细节：
 
-### 1. `builtin.prelude` vs `std.prelude`
-- **`builtin.prelude`** 默认导入到除 `builtin` 自身之外的所有包根中，作为一份普通的通配来源参与查找。注意：它**没有高于本地声明的特权**（如果你在本地定义了一个同名项，会正常按显式优先规则遮蔽它），而且它免于自动变成你这个包的 `pub` 公开接口。
-- **`std.prelude`**（包含 `println`、`eprintln` 等系统 I/O 与常用工具）**不默认导入**。这样保证了纯内核、裸机固件或无需标准库的包保持高度纯净；需要时只需在包根写一行 `use std.prelude.*;`，包内的所有子模块就能直接通过父级查找使用 `println`。
+### 1. 五个默认导入的 Prelude vs 显式导入的 `std.prelude`
+- **五个默认 prelude（`builtin`、`meta`、`build`、`attrs`、`verification`）**：这五个内置包各自的 `prelude` 都会作为普通通配来源默认导入到包根中（每个内置包自身不会隐式导入自己的 prelude）。它们**没有高于本地声明的特权**（本地声明或显式导入正常优先遮蔽它们），同一原始声明经多个 prelude 导入时按原始声明身份去重，且它们不会自动变成你这个包的 `pub` 公开接口。
+- **唯一显式导入的 `std.prelude`**：`std.prelude`（包含 `println`、`eprintln` 等系统 I/O 与常用工具）**不默认导入**。这样保证了纯内核、裸机固件或无需标准库的包保持高度纯净；需要时只需在包根写一行 `use std.prelude.*;`，包内的所有子模块就能直接通过父级查找使用 `println`。
+- **归属边界清晰**：字符串切片 `str` 与数学模块 `math`（通过 `builtin.prelude` 导出，可写 `math.sqrt(...)` 或 `builtin.math.sqrt(...)`，它不是第七个内置包）归属 `builtin`；堆分配的 `String` 与内存模块 `mem` 归属 `std`。此外，Flurry 不在标准库里提供 `Option` / `Result` 枚举——可选类型 `?T` 与错误结果 `!E T` 直接由语言原生语义承载。
 
 ### 2. 属性 `^expr` 复用完全相同的名称解析
 在很多语言里，属性（Attribute / Decorator）住在另一个神秘的词法空间里。
@@ -252,15 +263,23 @@ fn trace_enabled() -> bool {
 
 -- 如果希望让调用者把自己的构建配置传进来，显式使用 comptime 参数：
 fn tracing_allowed(comptime requested: bool) -> bool {
-    requested
+    inline if requested { true } else { false }
 }
 
 fn local_choice() -> bool {
     tracing_allowed(build.mode matches .debug)
 }
+
+test {
+    let from_def = trace_enabled();
+    let from_caller = local_choice();
+    assumes from_def and from_caller;
+}
 ```
 
-请注意：`TRACE_ENABLED` 在它**定义所属的那个包构建实例**中就已经确定了；其他包调用、内联或使用模板接入它时，免将 `TRACE_ENABLED` 篡改成消费者自己的全局状态。需要消费者传入选择时，就像 `tracing_allowed(comptime requested: bool)` 一样显式传参——一切依赖都在阳光下透明流转。
+> **ℹ️ 运行提示**：`build.mode` 读取的是本次构建实例的模式配置。在多文件工程中它由 `luna` 的构建配置提供；单文件运行上述测试时，通过统一 CLI `luna` 显式传入构建模式即可验证：`luna test <file.fl> --sysroot library --build-mode debug`（未提供 `--build-mode` 时，`luna` 会准确报错提示当前源码包缺少构建模式）。
+
+请注意：`TRACE_ENABLED` 在它**定义所属的那个包构建实例**中就已经确定了；其他包调用、内联或使用模板接入它时，不会把 `TRACE_ENABLED` 篡改成消费者自己的全局状态。需要消费者传入选择时，就像 `tracing_allowed(comptime requested: bool)` 一样显式传参——一切依赖都在阳光下透明流转。
 
 ---
 
@@ -271,7 +290,7 @@ fn local_choice() -> bool {
 | **三档可见性** | 无修饰（默认包内）、`private`（当前模块及后代）、`pub`（全局） | 包内协作零样板噪音；`private` 对子模块可见但对兄弟模块隔离；每项至多一个可见性修饰符 |
 | **导入与重导出** | `use a.{b, c}`、`use a.*`、`use a as b`、`pub use ...` | `pub use` 可隐藏中间 `private` 模块路径，但无法扩大原始声明本身的许可 |
 | **去重与消歧** | 显式优先于通配 `*`；按原始声明身份（Origin Identity）去重 | 菱形导入同一声明自动合并；不同声明冲突时可由显式 `use` 消歧；包根禁止对外导出歧义通配 |
-| **六大内置包** | `builtin`, `meta`, `std`, `build`, `attrs`, `verification` | `builtin.prelude` 默认通配导入，`std.prelude` 显式导入；`^expr` 属性复用普通名称解析；`build` 绑定定义所在构建实例 |
+| **六大内置包** | `builtin`（含 `math` 与 `str`）、`meta`、`std`（含 `String` 与 `mem`）、`build`、`attrs`、`verification` | 除 `std` 外其余五个内置包的 prelude 默认通配导入（按身份去重，不注入自身），`std.prelude` 显式导入；`^expr` 属性复用普通名称解析；`build` 绑定定义所在构建实例 |
 
 ---
 

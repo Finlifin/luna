@@ -29,7 +29,7 @@ struct BadStorage {
 ```
 
 有人可能会说：“那我在每个 `NodeId` 结构体里面额外存一个指向所属 `NodeStorage` 的指针 `*NodeStorage` 不就行了？”
-**行之难通。** 在运行期检查指针相等非但白白消耗 CPU 分支预测，更重要的是：把一个 8 字节的指针塞进原本只有 4 字节的 `u32` 句柄里，加上对齐填充会让每个句柄瞬间膨胀到 **16 字节**（整整大出 4 倍）。我们之所以用 SOA 和 `u32` 下标，本来就是为了省内存和装进 SIMD 寄存器，怎么能为了防呆让体积暴涨 4 倍？
+**完全行不通。** 在运行期检查指针相等非但白白消耗 CPU 分支预测，更重要的是：把一个 8 字节的指针塞进原本只有 4 字节的 `u32` 句柄里，加上对齐填充会让每个句柄瞬间膨胀到 **16 字节**（整整大出 4 倍）。我们之所以用 SOA 和 `u32` 下标，本来就是为了省内存和装进 SIMD 寄存器，怎么能为了防呆让体积暴涨 4 倍？
 
 那么，能否**让 `storage` 只活在 `NodeIndex` 的“类型与操作环境”里，而零占用 `NodeIndex` 实例本身的哪怕 1 个字节内存**？
 
@@ -89,7 +89,7 @@ where
     pub unsafe fn value(*self) -> ?i32 {
         let idx = self.index.*;
         if idx < 3 {
-            storage.*.values[idx.as(usize)]
+            storage.*.values[idx.as(usize)].*
         } else {
             null
         }
@@ -98,8 +98,11 @@ where
     -- 返回左孩子：注意返回类型 `?Self` 自动保持为 `?NodeIndex<storage>`。
     pub unsafe fn left(*self) -> ?Self {
         let idx = self.index.*;
-        if idx < 3 and storage.*.left[idx.as(usize)] is (next_index: u32) do {
-            Self { index: next_index }
+        if idx < 3 {
+            storage.*.left[idx.as(usize)].* match {
+                next_index? => Self { index: next_index },
+                null => null,
+            }
         } else {
             null
         }
@@ -108,8 +111,11 @@ where
     -- 返回右孩子：同样自动保持在同一个 storage 环境下的 `?Self`
     pub unsafe fn right(*self) -> ?Self {
         let idx = self.index.*;
-        if idx < 3 and storage.*.right[idx.as(usize)] is (next_index: u32) do {
-            Self { index: next_index }
+        if idx < 3 {
+            storage.*.right[idx.as(usize)].* match {
+                next_index? => Self { index: next_index },
+                null => null,
+            }
         } else {
             null
         }
@@ -118,7 +124,7 @@ where
 ```
 
 看看 `left(*self) -> ?Self` 的返回类型设计：
-当你从一个属于 `first_storage` 的根节点调用 `.left()` 时，因为返回类型是 `?Self`，解包出来的左孩子**自动具有类型 `NodeIndex<first_storage.ref>`**。你既无需在每次调 `.left()` 时手动传一遍 `&first_storage`，也无需在每个 `NodeIndex` 结构体里浪费 8 字节存指针。
+当你从一个属于 `first_storage` 的根节点调用 `.left()` 时，因为返回类型是 `?Self`，解包出来的左孩子**自动具有类型 `NodeIndex<first_storage.ref>`**。你既无需在每次调 `.left()` 时手动传一遍 `first_storage.ref`，也无需在每个 `NodeIndex` 结构体里浪费 8 字节存指针。
 
 ---
 
@@ -145,7 +151,53 @@ where
 让我们通过测试代码验证这一性质：
 
 ```flurry
-test runtime_dependent_node_index_safety {
+struct NodeStorage {
+    values: Array<i32, 3>,
+    left: Array<?u32, 3>,
+    right: Array<?u32, 3>,
+}
+
+struct NodeIndex
+where
+    quote storage: lift *NodeStorage
+{
+    index: u32,
+
+    pub unsafe fn value(*self) -> ?i32 {
+        let idx = self.index.*;
+        if idx < 3 {
+            storage.*.values[idx.as(usize)].*
+        } else {
+            null
+        }
+    }
+
+    pub unsafe fn left(*self) -> ?Self {
+        let idx = self.index.*;
+        if idx < 3 {
+            storage.*.left[idx.as(usize)].* match {
+                next_index? => Self { index: next_index },
+                null => null,
+            }
+        } else {
+            null
+        }
+    }
+
+    pub unsafe fn right(*self) -> ?Self {
+        let idx = self.index.*;
+        if idx < 3 {
+            storage.*.right[idx.as(usize)].* match {
+                next_index? => Self { index: next_index },
+                null => null,
+            }
+        } else {
+            null
+        }
+    }
+}
+
+test {
     let first_storage = NodeStorage {
         values: [10, 20, 30],
         left: [1, null, null],
@@ -161,36 +213,60 @@ test runtime_dependent_node_index_safety {
 
     -- 创建归属于 first_storage 的根节点下标
     let root = NodeIndex<first_storage.ref> { index: 0 }
-
-    unsafe {
-        assumes root.value() == 10;
-
-        -- 顺着 left() 和 right() 游走，返回的节点自动继承 first_storage.ref 环境
-        if root.left() is (left_node: NodeIndex<first_storage.ref>) do {
-            assumes left_node.value() == 20;
-        } else {
-            assumes false;
-        }
-
-        if root.right() is (right_node: NodeIndex<first_storage.ref>) do {
-            assumes right_node.value() == 30;
-        } else {
-            assumes false;
-        }
-    }
+    let second_root = NodeIndex<second_storage.ref> { index: 0 }
 
     -- 核心验证：归属于不同运行期存储池的 NodeIndex 具有迥然各异的类型
-    let second_root = NodeIndex<second_storage.ref> { index: 0 }
     assumes root'type == NodeIndex<first_storage.ref>;
     assumes second_root'type == NodeIndex<second_storage.ref>;
     assumes root'type != second_root'type;
+
+    unsafe {
+        root.value() match {
+            v? => { if v != 10 { std.process.panic("unexpected root value"); } },
+            null => std.process.panic("missing root value"),
+        }
+
+        -- 顺着 left() 和 right() 游走，返回的节点自动继承 first_storage.ref 环境
+        root.left() match {
+            left_node? => {
+                assumes left_node'type == NodeIndex<first_storage.ref>;
+                left_node.value() match {
+                    v? => { if v != 20 { std.process.panic("unexpected left value"); } },
+                    null => std.process.panic("missing left value"),
+                }
+            },
+            null => std.process.panic("missing left child"),
+        }
+
+        root.right() match {
+            right_node? => {
+                assumes right_node'type == NodeIndex<first_storage.ref>;
+                right_node.value() match {
+                    v? => { if v != 30 { std.process.panic("unexpected right value"); } },
+                    null => std.process.panic("missing right value"),
+                }
+            },
+            null => std.process.panic("missing right child"),
+        }
+    }
 }
 ```
 
 如果有人偶有疏忽写串了池子，试图把 `second_root` 当作 `NodeIndex<first_storage.ref>` 传进去：
 
 ```flurry
--- ❌ 编译期直接报错：期望类型 NodeIndex<first_storage.ref>，实际传入 NodeIndex<second_storage.ref>
+struct NodeStorage {
+    values: Array<i32, 3>,
+}
+
+struct NodeIndex
+where
+    quote storage: lift *NodeStorage
+{
+    index: u32,
+}
+
+-- ❌ 编译期直接拒绝：期望类型 NodeIndex<first_storage>，实际传入 NodeIndex<second_storage>
 fn reject_cross_storage_mix(
     first_storage: *NodeStorage,
     second_storage: *NodeStorage,

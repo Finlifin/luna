@@ -26,7 +26,7 @@
 | :--- | :--- | :--- |
 | **1. 错误结果（Error Result）** | `-> !Err T` | **零栈切换。** 走独立的返回值成功/错误判别标签与载荷通道，无恢复权，绕开异常栈展开 |
 | **2. 普通直接处理（Direct Handling）** | `effect read_number() -> u32;` | **零协程栈分配。** 通过 **Evidence（证据入口）**直接调用 Handler 分支函数，拿到 `u32` 原地继续，开销等同于一次普通间接函数调用（甚至可内联消除） |
-| **3. 直接值传递（Direct Passing）** | `^attrs.effects.direct_passing`<br>`effect installed_number() -> u32;` | **高度零调用开销。** 在安装 Handler 时直接取得固定值并保存在上下文槽中，后续请求直接读取该值，连分支函数都互异无重执行 |
+| **3. 直接值传递（Direct Passing）** | `^attrs.effects.direct_passing`<br>`effect installed_number() -> u32;` | **高度零调用开销。** 在安装 Handler 时直接取得固定值并保存在上下文槽中，后续请求直接读取该值，连分支函数都不再重复执行 |
 | **4. 捕获处理（Captured Handling）** | `effect captured(catch k: builtin.Continuation) -> u32;` | **池化有栈切换。** 仅在此类声明下才允许捕获剩余计算，从显式供应的栈池（`pool`）领取地址稳定的执行栈 |
 | **5. 异步处理（Async Handling）** | `async effect work() -> u32;` | **子任务登记 + Future。** 请求时向 `runtime` 登记子工作并返回 `Future`，`.await` 未就绪时走捕获挂起协议 |
 
@@ -36,7 +36,7 @@
 -- 类别 2：普通直接处理（每次请求直接调用处理分支函数，无需切栈）
 effect read_number() -> u32;
 
--- 类别 3：Direct passing（安装时一次性取得值，请求处直接读值，互异无重执行分支。）
+-- 类别 3：Direct passing（安装时一次性取得值，请求处直接读值，不再重复执行分支。）
 ^attrs.effects.direct_passing
 effect installed_number() -> u32;
 
@@ -65,6 +65,8 @@ fn captured() -> #[captured_number] u32 { captured_number()# }
 - 如果你只是在写**纯粹同步的限定 Continuation**，你全然无需引入任何异步 `runtime` 或事件循环，只需通过 **`.use(pool)`** 显式接入一个轻量级的同步栈池实例。
 
 ```flurry
+use std.prelude.*;
+
 effect pause(catch continuation: builtin.Continuation);
 
 fn work() -> #[pause] u32 {
@@ -72,12 +74,16 @@ fn work() -> #[pause] u32 {
     42u32
 }
 
--- 无需安装任何 async runtime。只需 .use(pool) 供应同步执行栈池：
-let result = (work()# {
-    pause(continuation) => { resume; },
-}).use(pool);
+test {
+    struct StackPool {}
+    let pool = StackPool {}
+    -- 无需安装任何 async runtime。只需 .use(pool) 供应同步执行栈池：
+    let result = (work()# {
+        pause(continuation) => { resume; },
+    }).use(pool);
 
-println("{}", result);
+    println("{}", result);
+}
 ```
 运行这段代码，直接输出 `42`。
 
@@ -113,7 +119,7 @@ println("{}", result);
 在系统级编程中，我们的 Flurry 网关经常需要导出 C ABI 函数供底层 C 语言固件调用，或者在 Flurry 内部调用 C 语言库。
 
 首先请牢记一条语法规则（来自 `docs/` 语言规范 与 `effect-abi.md`）：
-> **在 Flurry 中，函数的外部 ABI 一律通过属性指定，即 `^attrs.abi(.c)`，免于引入 `extern "C"` 关键字。**
+> **在 Flurry 中，函数的外部 ABI 一律通过属性指定，即 `^attrs.abi(.c)`，不引入 `extern "C"` 关键字。**
 
 而在语义上，跨 C 语言边界有两条救命的安全红线：
 
@@ -128,7 +134,7 @@ fn limit_times_two() -> #[configured_limit] u32 {
     limit * 2u32
 }
 
--- ✅ 正确。使用 ^attrs.abi(.c) 指定 C ABI（省略 extern 关键字），
+-- ✅ 正确。使用 ^attrs.abi(.c) 指定 C ABI（不引入 extern 关键字），
 -- 并在包装层内部用 # { ... } 消去 configured_limit 效应，对外呈现空效应行。
 ^attrs.abi(.c)
 pub fn exported_limit() -> u32 {
@@ -137,11 +143,27 @@ pub fn exported_limit() -> u32 {
     }
 }
 
+test {
+    let v = exported_limit();
+    assumes v == 16u32;
+}
+```
+
+反过来，如果试图把一个仍然带有未处理效应行 `#[configured_limit]` 的函数导出为 C ABI，编译器会直接拒绝：
+
+```flurry
+effect configured_limit() -> u32;
+
+fn limit_times_two() -> #[configured_limit] u32 {
+    let limit = configured_limit()#;
+    limit * 2u32
+}
+
 -- ❌ 编译期直接报错。
 -- C ABI 入口函数的效应行必须为空，无法要求外部 C 调用者供应 #[configured_limit] 的 Evidence。
 ^attrs.abi(.c)
 pub fn bad_c_export() -> #[configured_limit] u32 {
-    limit_times_two()#
+    limit_times_two()
 }
 ```
 
@@ -158,7 +180,7 @@ pub fn bad_c_export() -> #[configured_limit] u32 {
 
 | 核心机制 | 语法与底层设计 | 性能与安全保障 |
 | :--- | :--- | :--- |
-| **五级 ABI 分类** | 错误返回 / 普通直接 / `direct_passing` / `catch` 捕获 / `async` | 未捕获 continuation 的效应完全免于分配协程栈，直接经 Evidence 调用或读值 |
+| **五级 ABI 分类** | 错误返回 / 普通直接 / `direct_passing` / `catch` 捕获 / `async` | 未捕获 continuation 的效应完全无需分配协程栈，直接经 Evidence 调用或读值 |
 | **Evidence Passing** | 按允许行与 occurrence 传递入口证据 | O(1) 定位直接效应入口，无需像异常展开那样逐帧搜索动态调用栈 |
 | **显式同步栈池 `.use(pool)`** | `(work()# { ... }).use(pool)` | 同步挂起/恢复与异步调度解耦；每段栈槽记录出生池并在清理后精确归还 |
 | **C ABI 边界与屏障** | `^attrs.abi(.c)`（弃用 `extern` 关键字） | C 入口效应行必须为空；挂起栈含 C 帧时可恢复但严禁跨越 C 帧屏障静默放弃 |
@@ -174,5 +196,5 @@ pub fn bad_c_export() -> #[configured_limit] u32 {
 - 如果锁的粒度太粗（整张表一把大锁），并发吞吐量直接跌入谷底；
 - 如果锁的粒度太细（每个计数器一把小锁），线程 A 先锁 X 再锁 Y，线程 B 先锁 Y 再锁 X，系统在凌晨三点当场**死锁卡死**。更糟的是，两个各自正确的使用锁的函数，根本没法组合成一个更大的原子操作。
 
-有没有一种机制，能让我们像数据库写事务（Transaction）一样，直接写一句 **`atomic(x, y) { ... }`**，无须理会加锁顺序、免于发生死锁、还能自由组合？
+有没有一种机制，能让我们像数据库写事务（Transaction）一样，直接写一句 **`atomic(x, y) { ... }`**，无需理会加锁顺序、不会发生死锁、还能自由组合？
 下一篇 **`155-software-transactional-memory-atomic-blocks.md`**，我们将正式开启 Flurry 并发编程的另一重要工具——**软件事务内存（Software Transactional Memory, STM）**。

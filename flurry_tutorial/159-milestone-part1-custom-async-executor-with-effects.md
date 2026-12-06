@@ -47,20 +47,22 @@
 ## 阶段二：用 `effect enum` 与单次恢复构建“带步数配额与超时自动清理”的协作调度器
 
 在工业边缘网关中，为了防止某个失控的传感器采集协程陷入死循环耗尽 CPU，我们需要一个**有界步数协作调度器（Bounded-Step Cooperative Scheduler）**：
-- 采集任务每完成一步采样，就调用一次协作让出效应 `Scheduler.yield_tick(cost)#` 汇报本次消耗的配额，或者调用 `Scheduler.emit_sample(val)#` 吐出采样数据；
+- 采集任务每完成一步采样，就调用一次协作让出效应 `CoopSched.yield_tick(cost)#` 汇报本次消耗的配额，或者调用 `CoopSched.record_sample(val)#` 吐出采样数据；
 - 调度器维护一个剩余配额计数器 `remaining_budget`：
   - 只要 `remaining_budget >= cost`，调度器扣除配额并执行 `resume;`（尾切换恢复任务继续运行）；
-  - 一旦 `remaining_budget < cost`（配额耗尽超时。），调度器打印超时告警，并**直接退出分支而跳过调用 `resume`**——此时 Flurry 的放弃协议自动接管，沿着挂起栈精准析构任务内部持有的硬件通道锁 `ChannelGuard`，确保零资源泄漏。
+  - 一旦 `remaining_budget < cost`（配额耗尽超时。），调度器打印超时告警，并**直接退出分支而不调用 `resume`**——此时 Flurry 的放弃协议自动接管，沿着挂起栈精准析构任务内部持有的硬件通道锁 `ChannelGuard`，确保零资源泄漏。
 
 让我们用 `effect enum`（见 `docs/grammar/syntax` 第 364 行：`effect enum id clauses? { effect_variant* }`）把这组调度操作优雅地组织起来，并写出完整的调度器：
 
 ```flurry
+use std.prelude.*;
+
 -- 使用 effect enum 组织一组协作式调度效应操作
 effect enum CoopSched {
     -- 汇报步进消耗并请求协作挂起（带 catch continuation 捕获许可）
-    yield_tick(cost: u32, catch continuation: builtin.Continuation)
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
     -- 向调度器上报一条采集到的有效样本值
-    record_sample(sample: u32)
+    record_sample(sample: u32),
 }
 
 -- 模拟采集协程内部持有的硬件 DMA 通道锁资源（实现 Drop 验证取消清理。）
@@ -90,9 +92,39 @@ fn sensor_harvest_loop(channel_id: u32, rounds: u32) -> #[CoopSched] void {
 }
 ```
 
-现在，让我们编写调度执行器函数 `run_with_budget`，把有状态的调度上下文接入 `# { ... }` 与 `.use(pool)`：
+现在，让我们编写调度执行器的运行状态 `ExecStats` 与测试入口，把有状态的调度上下文接入 `# { ... }` 与 `.use(pool)`：
 
 ```flurry
+use std.prelude.*;
+
+effect enum CoopSched {
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
+    record_sample(sample: u32),
+}
+
+struct ChannelGuard {
+    channel_id: u32,
+}
+
+impl Drop for ChannelGuard {
+    fn drop(*self) {
+        println("released channel {}", self.channel_id.*);
+    }
+}
+
+struct StackPool {}
+
+fn sensor_harvest_loop(channel_id: u32, rounds: u32) -> #[CoopSched] void {
+    let guard = ChannelGuard { channel_id: channel_id }
+
+    for step in 1u32 ..= rounds {
+        CoopSched.yield_tick(10u32)#;
+        CoopSched.record_sample(step * 100u32)#;
+    }
+
+    println("harvest finished all rounds");
+}
+
 struct ExecStats {
     remaining_budget: u32,
     sample_sum: u32,
@@ -100,6 +132,7 @@ struct ExecStats {
 }
 
 test {
+    let pool = StackPool {}
     -- 给定初始时间片配额为 25：
     -- 第 1 轮消耗 10 (剩余 15) -> 采样 100
     -- 第 2 轮消耗 10 (剩余 5)  -> 采样 200
@@ -110,14 +143,14 @@ test {
         timed_out: false,
     }
 
-    (sensor_harvest_loop(7u32, 5u32)# {
+    let _ = (sensor_harvest_loop(7u32, 5u32)# {
         CoopSched.yield_tick(cost, continuation) => {
             if stats.remaining_budget >= cost {
                 stats.remaining_budget -= cost;
                 -- 配额充足：尾切换恢复采集协程继续执行。
                 resume;
             } else {
-                -- 配额耗尽。记录超时标志，且【跳过执行 resume】。
+                -- 配额耗尽。记录超时标志，且【不执行 resume】。
                 -- 离开本分支时，continuation 自动执行放弃协议（Abandonment Protocol），
                 -- 挂起栈内的 `guard: ChannelGuard` 立即触发 Drop 输出 "released channel 7"。
                 stats.timed_out = true;
@@ -133,7 +166,7 @@ test {
     -- budget exhausted, cancelling task
     -- released channel 7
     -- sum=300, rem=5, timeout=true
-    -- （注意："harvest finished all rounds" 跳过执行，但 ChannelGuard 100% 被安全释放。）
+    -- （注意："harvest finished all rounds" 不会执行，但 ChannelGuard 100% 被安全释放。）
     println("sum={}, rem={}, timeout={}", stats.sample_sum, stats.remaining_budget, stats.timed_out);
 }
 ```
@@ -141,7 +174,7 @@ test {
 请仔细欣赏上面这段测试的执行轨迹：
 1. 在第 1 轮和第 2 轮中，`yield_tick` 扣减了 `stats.remaining_budget` 并通过 `resume;` 尾切换恢复协程，`sample_sum` 累加到了 `100 + 200 = 300`；
 2. 到第 3 轮时，剩余配额 `5 < 10`，Handler 分支直接设置 `stats.timed_out = true` 并自然结束分支（没有调用 `resume`）；
-3. 就在 `continuation` 离开分支作用域的那一瞬间，底层控制后端沿着隐藏中止通道进入挂起栈帧，精准调用了 `guard` 的 `Drop::drop` 打印出 `"released channel 7"`，然后干干净净地把栈槽归还给了 `pool`。
+3. 就在 `continuation` 离开分支作用域的那一瞬间，底层控制后端沿着隐藏中止通道进入挂起栈帧，精准调用了 `guard` 的 `Drop.drop` 打印出 `"released channel 7"`，然后干干净净地把栈槽归还给了 `pool`。
 
 ---
 
@@ -154,6 +187,11 @@ test {
 ```flurry
 enum ProbeErr {
     Disconnected(u32),
+}
+
+effect enum CoopSched {
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
+    record_sample(sample: u32),
 }
 
 async effect probe_channel(ch: u32) -> !ProbeErr u32;
@@ -185,10 +223,34 @@ fn fanout_dual_probes(ch1: u32, ch2: u32) -> #[probe_channel, CoopSched] !ProbeE
 如果我们在编写外围执行器包装函数时，只消去了 `CoopSched`，却忘了消去 `probe_channel`（或者反过来），编译器会通过效应行检查当场提醒我们：
 
 ```flurry
+enum ProbeErr {
+    Disconnected(u32),
+}
+
+effect enum CoopSched {
+    yield_tick(cost: u32, catch continuation: builtin.Continuation),
+    record_sample(sample: u32),
+}
+
+async effect probe_channel(ch: u32) -> !ProbeErr u32;
+
+struct StackPool {}
+
+fn fanout_dual_probes(ch1: u32, ch2: u32) -> #[probe_channel, CoopSched] !ProbeErr u32 {
+    let fut1 = probe_channel(ch1)#;
+    let fut2 = probe_channel(ch2)#;
+    CoopSched.yield_tick(5u32)#;
+    let val1 = fut1.await!;
+    let val2 = fut2.await!;
+    let combined = val1 + val2;
+    CoopSched.record_sample(combined)#;
+    combined
+}
+
 -- ❌ 编译期直接报错。
 -- 函数体内只用 `# { ... }` 处理了 `CoopSched`，
--- 尚未处理 `probe_channel` 异步效应，返回类型卻漏写了 `#[probe_channel]`。
-fn bad_incomplete_executor() -> !ProbeErr u32 {
+-- 尚未处理 `probe_channel` 异步效应，返回类型却漏写了 `#[probe_channel]`。
+fn bad_incomplete_executor(pool: StackPool) -> !ProbeErr u32 {
     (fanout_dual_probes(1u32, 2u32)# {
         CoopSched.yield_tick(_, continuation) => { resume; },
         CoopSched.record_sample(_) => {},
@@ -203,7 +265,7 @@ fn bad_incomplete_executor() -> !ProbeErr u32 {
 | 执行器核心能力 | Flurry 实现机制 | 工程与安全收益 |
 | :--- | :--- | :--- |
 | **协作式挂起与步进** | `effect enum CoopSched` + `catch continuation` + `resume;` | 尾切换恢复开销很低，无需将业务逻辑拆碎成手写状态机 |
-| **配额耗尽超时取消** | 分支内跳过调用 `resume` 直接退出，自动触发放弃协议（Abandonment） | 沿隐藏中止通道逐帧执行挂起栈上的 `Drop`（如释放 `ChannelGuard`），零资源泄漏 |
+| **配额耗尽超时取消** | 分支内不调用 `resume` 直接退出，自动触发放弃协议（Abandonment） | 沿隐藏中止通道逐帧执行挂起栈上的 `Drop`（如释放 `ChannelGuard`），零资源泄漏 |
 | **异步扇出与汇聚** | 连续调用 `probe_channel(ch)#` 登记子工作，随后分别 `.await!` | 请求即启动并发子工作，结构化范围兜底任务归属，错误行与效应行正交组合 |
 
 ---

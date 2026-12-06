@@ -18,16 +18,22 @@
 当看到下面这段没有写 `pending.await` 的代码时，带着其他语言习惯的开发者往往会有两种截然相反的错误猜测：
 
 ```flurry
+use std.prelude.*;
+
 async effect report(value: u32);
 
-(do {
-    let pending = report(7u32)#;
-    println("body end");
-}# {
-    async report(value) => println("report: {}", value),
-}).use(runtime);
+test {
+    struct Runtime {}
+    let runtime = Runtime {}
+    (do {
+        let pending = report(7u32)#;
+        println("body end");
+    }# {
+        async report(value) => { println("report: {}", value); },
+    }).use(runtime);
 
-println("scope end");
+    println("scope end");
+}
 ```
 
 - **错误猜测 A（Go / 传统线程派）**：“既然没写 `pending.await`，外层块会直接穿透往下走，先打印 `scope end`，至于 `report: 7` 什么时候打印、甚至主线程退出了还没打印完，那就听天由命了。”
@@ -41,8 +47,8 @@ println("scope end");
 
 让我们看看 `docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md` 对上述代码行为给出的权威定义：
 
-1. **丢弃尚未等待的 `Future` 免于自动取消工作**：
-   `let pending = report(7u32)#;` 在发起请求时就已经登记了子工作。变量 `pending` 只是一个用于按需取回结果的凭证句柄；跳过调用 `pending.await` 只是代表“我漠视它的返回值”，不代表“把我刚发出去的后台上报任务掐死”。
+1. **丢弃尚未等待的 `Future` 不会自动取消工作**：
+   `let pending = report(7u32)#;` 在发起请求时就已经登记了子工作。变量 `pending` 只是一个用于按需取回结果的凭证句柄；不调用 `pending.await` 只是代表“我不关心它的返回值”，不代表“把我刚发出去的后台上报任务掐死”。
 2. **含有 `async` 分支的安装范围（Installation Scope）拥有它派生的全部子工作**：
    当控制流正常走到 `# { async report(value) => ... }` 范围的出口时，**该安装范围会自动等待其名下所有尚未完成的子工作执行完毕，然后才允许退出该范围。**
 
@@ -73,7 +79,7 @@ println("scope end");
 
 > **💡 核心心智模型：`runtime` 存活 $\neq$ 子任务可以逃出当前安装范围。**
 > 也许你会问：“既然 `.use(runtime)` 里的 `runtime` 是我们在外层创建的运行时对象，而且在这个块结束之后 `runtime` 还活着，那子工作能否挂在 `runtime` 身上继续跑，让当前 `# { ... }` 块先退出？”
-> **行之难通。** 一个 `runtime` 实例确实可以先后或嵌套服务多个 `# { ... }` 安装范围，但 **`runtime` 对象的存活，无法代替每个安装范围对自己的子工作履行等待和清理责任。** 只有这样，子工作才能安全地借用当前安装范围外围的栈上局部对象，而免于发生生命周期逃逸。
+> **不行。** 一个 `runtime` 实例确实可以先后或嵌套服务多个 `# { ... }` 安装范围，但 **`runtime` 对象的存活，无法代替每个安装范围对自己的子工作履行等待和清理责任。** 只有这样，子工作才能安全地借用当前安装范围外围的栈上局部对象，而不发生生命周期逃逸。
 
 ---
 
@@ -123,9 +129,11 @@ println("scope end");
 因此，`docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md` 规定了一条严格的编译期资源红线：
 > **handler 的捕获可能被多个子工作访问。共享、复制、所有权转交或串行执行必须满足实际对象契约；无法因为它们来自同一个 handler，就复制 `Once` 资源或允许冲突写入。**
 
-来看一个被编译器静态拦截的负例：如果我们试图在一个 `async` 效应分支里，直接按值消费（Move）一个只能使用一次的并非 `Copy` 资源 `OnceToken`，或者在无同步保护的情况下并发写同一个可变借用：
+来看一个被编译器静态拦截的负例：如果我们试图在一个 `async` 效应分支里，直接按值消费（Move）一个只能使用一次的非 `Copy` 资源 `OnceToken`，或者在无同步保护的情况下并发写同一个可变借用：
 
 ```flurry
+struct Runtime {}
+
 struct OnceToken {
     id: u32,
 }
@@ -137,6 +145,7 @@ fn consume_token(tok: OnceToken) -> u32 {
 async effect spawn_worker(step: u32) -> u32;
 
 fn bad_concurrent_capture() {
+    let runtime = Runtime {}
     let token = OnceToken { id: 99u32 }
 
     let _ = (do {
@@ -147,7 +156,7 @@ fn bad_concurrent_capture() {
     }# {
         -- ❌ 编译期直接报错。
         -- `async spawn_worker` 分支可能被多个子工作执行，
-        -- 捕获的并非 Copy 资源 `token` 只能按值交付（Move）一次，
+        -- 捕获的非 Copy 资源 `token` 只能按值交付（Move）一次，
         -- 无法因为写在同一个 handler 分支里就被多个子工作重复消耗。
         async spawn_worker(step) => consume_token(token) + step,
     }).use(runtime);
@@ -162,7 +171,7 @@ fn bad_concurrent_capture() {
 | :--- | :--- | :--- |
 | **丢弃未 `.await` 的 `Future`** | 不取消已登记的子工作；子工作继续归属当前 Handler 安装范围管理 | 避免因未取返回值而意外中断后台上报/日志子任务 |
 | **安装范围正常退出** | 自动阻塞等待本范围派生的所有未完成子工作执行完毕 | 消除脱离父作用域生命周期的“孤儿任务（Orphan Tasks）” |
-| **安装范围提前退出** | 先向未完成子工作发起取消，并**等待其全部 `Drop` 清理完成**后再释放外层环境 | 保证异常退出时既零泄漏子任务持有的锁/文件，也免于发生悬垂环境访问 |
+| **安装范围提前退出** | 先向未完成子工作发起取消，并**等待其全部 `Drop` 清理完成**后再释放外层环境 | 保证异常退出时既零泄漏子任务持有的锁/文件，也不会发生悬垂环境访问 |
 | **Handler 分支环境捕获** | 多个子工作访问捕获变量时须遵守共享、复制或单次消费（`Once`）契约 | 在编译期拦截跨并发子任务的单次资源重复 Move 与未同步的数据竞争 |
 
 ---

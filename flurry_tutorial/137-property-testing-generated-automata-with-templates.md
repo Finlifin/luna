@@ -3,7 +3,7 @@
 在上一回（136）中，我们用 CMTT 把 Mini-BPF 过滤规则树和状态转移表编译成了零解释器开销的原生代码。
 
 然而，在把这套自动机生成引擎部署到生产环境的传感器网关之前，质量保障（QA）和形式化验证团队向我们灵魂发问：
-1. 当我们测试十几个由 CMTT 生成的不同协议匹配器时，每个测试都需要先初始化测试统计计数器 `counter: *u32`、挂载带 `Drop` 析构日志的追踪器 `RequestTrace`、准备测试夹具（Fixture），然后才跑测试主体——怎么在免于复制粘贴任何样板代码的前提下复用这套测试上下文？
+1. 当我们测试十几个由 CMTT 生成的不同协议匹配器时，每个测试都需要先初始化测试统计计数器 `counter: *u32`、挂载带 `Drop` 析构日志的追踪器 `RequestTrace`、准备测试夹具（Fixture），然后才跑测试主体——怎么在不复制粘贴任何样板代码的前提下复用这套测试上下文？
 2. 更重要的是，在复用测试上下文时，怎么从类型系统层面保证：**每个测试实例都拥有自己独立初始化的上下文状态（不跨测试串扰），且即使测试正文提前返回，夹具的资源清理（`Drop`）也 100% 自动执行**？
 
 今天，我们就来解锁 Flurry 函数与测试体系中的高阶复用利器——**`template fn` 与 `template test`（`docs/functions/templates.md`）**，为生成的自动机打造一套全覆盖性质测试（Property Testing）靶场。
@@ -16,7 +16,7 @@
 
 ```
   [ ❌ 传统方案 方案 A：面向对象的 beforeEach / afterEach 全局可变成员 ]
-  • 问题背景：测试夹具的变量严禁不声明成类成员变量（往往还要套 Option 或未初始化默认值），
+  • 问题背景：测试夹具的变量不得不声明成类成员变量（往往还要套空值包装或未初始化默认值），
           一旦并行跑测试容易发生状态污染。
 
   [ ❌ 传统方案 方案 B：用不卫生的文本宏把 setup 和 teardown 粘在测试体前后 ]
@@ -95,15 +95,13 @@ struct Transition {
 
 -- 使用 CMTT 单洞链将状态转移表编译为 < state: u32, byte: u8 |- ?u32 >
 pure comptime fn build_step(
-    edges: Array<Transition, n>,
+    edges: List<Transition>,
 ) -> < state: u32, byte: u8 |- ?u32 >
-where
-    n: usize
 {
     var code: < state: u32, byte: u8 |- ?u32 > = '(null);
-    var remaining = n;
-    while remaining > 0usize {
-        remaining -= 1usize;
+    var remaining: Integer = edges.length();
+    while remaining > 0 {
+        remaining -= 1;
         const edge = edges[remaining];
         const previous = code;
         code = '(if state == edge.source and byte == edge.byte {
@@ -116,7 +114,7 @@ where
 }
 
 fn step(state: u32, byte: u8) -> ?u32 {
-    const edges: Array<Transition, 4> = [
+    const edges: List<Transition> = [
         Transition { source: 0u32, byte: 97u8, target: 1u32 },
         Transition { source: 1u32, byte: 98u8, target: 1u32 },
         Transition { source: 1u32, byte: 99u8, target: 1u32 },
@@ -133,7 +131,7 @@ where
     var position = 0usize;
     var state = 0u32;
     while position < n {
-        let next? = step(state, input[position]) else { return false; }
+        let next? = step(state, input[position].*) else { return false; }
         state = next;
         position += 1usize;
     }
@@ -154,21 +152,29 @@ where
 -- 测试实例 1：验证正例性质（匹配 a[bc]*d 的输入必须全部接受）
 test automaton_accepts_valid_inputs use with_automaton_counter {
     -- "ad" 与 "abcd" 均应被接受
-    assumes matches_input([97u8, 100u8]);
+    let ad: Array<u8, 2> = [97u8, 100u8];
+    let abcd: Array<u8, 4> = [97u8, 98u8, 99u8, 100u8];
+    let ok1 = matches_input<2usize>(ad);
+    assumes ok1;
     counter.* += 1u32;
 
-    assumes matches_input([97u8, 98u8, 99u8, 100u8]);
+    let ok2 = matches_input<4usize>(abcd);
+    assumes ok2;
     counter.* += 1u32;
 }
 
--- 测试实例 2：验证负例性质（未到达接受状态或多余后缀必须报错）
+-- 测试实例 2：验证负例性质（未到达接受状态或多余后缀必须拒绝）
 -- 注意：它的 counter 初值依然是独立的 0，不承接前一个测试的状态。
 test automaton_rejects_invalid_inputs use with_automaton_counter {
-    -- "abc"（未以 d 结尾，停在状态 1）与 "add"（状态 2 无出边）均应报错
-    assumes not matches_input([97u8, 98u8, 99u8]);
+    -- "abc"（未以 d 结尾，停在状态 1）与 "add"（状态 2 无出边）均应拒绝
+    let abc: Array<u8, 3> = [97u8, 98u8, 99u8];
+    let add: Array<u8, 3> = [97u8, 100u8, 100u8];
+    let ok1 = not matches_input<3usize>(abc);
+    assumes ok1;
     counter.* += 1u32;
 
-    assumes not matches_input([97u8, 100u8, 100u8]);
+    let ok2 = not matches_input<3usize>(add);
+    assumes ok2;
     counter.* += 1u32;
 }
 ```
@@ -182,7 +188,7 @@ test automaton_rejects_invalid_inputs use with_automaton_counter {
 ### 4.1 规则一：清理责任靠 `Drop` 资源协议，不靠“写在 `~<body>` 后面的普通语句”
 
 很多写过宏的同学会误以为：“我在模板里把一句 `println("cleanup")` 写在 `~<body>;` 后面，那无论 `body` 怎么退出，这句 `println` 都会像 `finally` 一样执行吧？”
-**错。** 模板里的普通后续语句只是正常控制流的一部分；如果 `body` 提前 `return` 或传播了空值 `request?`，后面的普通语句自然跳过执行。
+**错。** 模板里的普通后续语句只是正常控制流的一部分；如果 `body` 提前 `return` 或传播了空值 `request?`，后面的普通语句自然不会执行。
 真正需要在**所有退出路径（包括提前返回和失败分支）**都保证执行的清理工作，必须交给实现了 **`Drop`** 的局部守护对象（如 `RequestTrace`）。
 
 ### 4.2 规则二：正文只能访问 `< Ψ |- T >` 公开声明的绑定，禁止访问模板私有变量
@@ -213,8 +219,8 @@ template fn checked_request(
     ~<body>
 }
 
-fn halve_request use checked_request {
-    number / 2u32
+fn double_request use checked_request {
+    number * 2u32
 }
 
 fn clamp_request use checked_request {
@@ -226,16 +232,32 @@ fn clamp_request use checked_request {
 }
 
 test {
-    assumes halve_request(8u32) == 4u32;
+    let a = double_request(8u32);
     -- 当传入 null 时，let number = request? 直接提前返回 null，
-    -- 正文跳过执行，但局部对象 trace 依然沿退出路径安全完成 Drop 清理。
-    assumes clamp_request(null) == null;
+    -- 正文不会执行，但局部对象 trace 依然沿退出路径安全完成 Drop 清理。
+    let b = clamp_request(null);
+    let ok1 = a matches 16u32?;
+    let ok2 = b matches null;
+    assumes ok1 and ok2;
 }
 ```
 
 如果有人试图在 `use checked_request` 的正文里访问模板私有的局部变量 `trace`：
 
 ```flurry
+struct RequestTrace {
+    id: u32,
+}
+
+template fn checked_request(
+    request: ?u32,
+    quote lambda body: < number: u32 |- u32 >,
+) -> ?u32 {
+    let trace = RequestTrace { id: 1 }
+    let number = request?;
+    ~<body>
+}
+
 -- ❌ 编译期直接报错：trace 是模板 checked_request 的内部私有变量，
 -- 并未包含在正文的公开上下文接口 < number: u32 |- u32 > 中。
 fn inspect_template_local use checked_request {
@@ -243,7 +265,7 @@ fn inspect_template_local use checked_request {
 }
 ```
 
-编译器会毫无糊地报错拦截：基于 CMTT 的模板复用不是不卫生的文本拼接，未在 `< Ψ |- T >` 接口中明确授予的绑定，任何实例正文都无权染指。
+编译器会毫不含糊地报错拦截：基于 CMTT 的模板复用不是不卫生的文本拼接，未在 `< Ψ |- T >` 接口中明确授予的绑定，任何实例正文都无权染指。
 
 ---
 

@@ -21,14 +21,14 @@ struct RingBuffer {
 -- 把所有结构不变量硬编码在函数签名里
 verified fn discard_n_initial(buf: *RingBuffer, count: usize) -> void
 where
-    requires buf.head.* < 8usize and buf.tail.* < 8usize and buf.len.* <= 8usize,
-    requires (buf.head.* + buf.len.*) % 8usize == buf.tail.*,
+    requires buf.head.* < 8 and buf.tail.* < 8 and buf.len.* <= 8,
+    requires (buf.head.* + buf.len.*) % 8 == buf.tail.*,
     requires count <= buf.len.*,
-    ensures buf.head.* < 8usize and buf.tail.* < 8usize and buf.len.* <= 8usize,
-    ensures (buf.head.* + buf.len.*) % 8usize == buf.tail.*,
+    ensures buf.head.* < 8 and buf.tail.* < 8 and buf.len.* <= 8,
+    ensures (buf.head.* + buf.len.*) % 8 == buf.tail.*,
     ensures buf.len.* == (buf.len.*)'old - count
 {
-    buf.head.* = (buf.head.* + count) % 8usize;
+    buf.head.* = (buf.head.* + count) % 8;
     buf.len.* = buf.len.* - count;
 }
 ```
@@ -55,12 +55,19 @@ predicate id(parameter*) (-> expr)? clauses? block
 如果省略返回类型 `-> expr`，`predicate` 默认返回 `bool`。让我们用 `predicate` 把 `RingBuffer` 的结构合法性提取出来，整理如下：
 
 ```flurry
+struct RingBuffer {
+    slots: Array<i32, 8>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
 -- 定义 RingBuffer 的结构合法性谓词（默认返回 bool）
 predicate valid_ring(buf: *RingBuffer) {
-    buf.head.* < 8usize
-        and buf.tail.* < 8usize
-        and buf.len.* <= 8usize
-        and (buf.head.* + buf.len.*) % 8usize == buf.tail.*
+    buf.head.* < 8
+        and buf.tail.* < 8
+        and buf.len.* <= 8
+        and (buf.head.* + buf.len.*) % 8 == buf.tail.*
 }
 
 -- 用 predicate 让契约签名如水晶般清晰
@@ -69,9 +76,9 @@ where
     requires valid_ring(buf) and count <= buf.len.*,
     ensures valid_ring(buf),
     ensures buf.len.* == (buf.len.*)'old - count,
-    ensures buf.head.* == ((buf.head.*)'old + count) % 8usize
+    ensures buf.head.* == ((buf.head.*)'old + count) % 8
 {
-    buf.head.* = (buf.head.* + count) % 8usize;
+    buf.head.* = (buf.head.* + count) % 8;
     buf.len.* = buf.len.* - count;
 }
 ```
@@ -83,9 +90,9 @@ where
 | 维度 | `comptime predicate`（PTC 层） | `predicate`（程序验证层） |
 | :--- | :--- | :--- |
 | **所属层次** | **证明论式类型检查（PTC）** | **程序验证层（Program Verification）** |
-| **处理对象** | 只处理**编译期类型命题**与编译期常量约束（如 `N > 0usize`、类型等价与 trait 约束） | 处理**运行时程序状态、内存布局、指针可达性与资源规格**（如 `buf.len.* <= 8usize`、`read<target>`） |
+| **处理对象** | 只处理**编译期类型命题**与编译期常量约束（如 `N > 0`、类型等价与 trait 约束） | 处理**运行时程序状态、内存布局、指针可达性与资源规格**（如 `buf.len.* <= 8`） |
 | **关键字前缀** | 必须带 `comptime` | **省略 `comptime`。** |
-| **运行期开销** | 零（纯类型检查期消解） | 零（纯静态验证期消解，免于生成机器码） |
+| **运行期开销** | 零（纯类型检查期消解） | 零（纯静态验证期消解，不生成机器码） |
 
 ```text
 [ 代码源码 ]
@@ -95,7 +102,7 @@ where
      └──► predicate          ──► [ 程序验证器 / OSL ] (管程序状态、内存与资源规格)
 ```
 
-> 💡 **语法贴士**：除了返回 `bool` 的状态谓词外，`predicate` 还可以返回 `MemoryEffect` 来组合复杂的内存效果子句（我们将在下一期 061 详细展开）。
+> 💡 **语法贴士**：布尔状态谓词可用 `predicate` 声明，而内存效果组合子（返回 `builtin.MemoryEffect`）则统一使用 **`spec fn`** 声明（我们将在下一期 061 详细展开）。
 
 ---
 
@@ -106,27 +113,33 @@ where
 如果我们按照平时写代码的习惯，只写函数头尾的 `requires`/`ensures` 和循环里的 `decreases`：
 
 ```flurry
+struct RingBuffer {
+    slots: Array<i32, 8>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
 -- 尝试在 verified fn 中直接写循环而不给循环不变量
 verified fn drain_and_sum_bad(buf: *RingBuffer, count: usize) -> total: i32
 where
-    requires valid_ring(buf) and count <= buf.len.*,
-    ensures valid_ring(buf),
+    requires buf.head.* < 8 and buf.len.* <= 8 and count <= buf.len.*,
     ensures buf.len.* == (buf.len.*)'old - count
 {
-    var acc = 0i32;
-    var step = 0usize;
+    var acc: i32 = 0;
+    var step: usize = 0;
     while step < count {
         decreases count - step;
 
-        let idx = (buf.head.* + step) % 8usize;
+        let idx = (buf.head.* + step) % 8;
         -- ❌ 编译期直接报错。
-        -- 在循环体第 N 次迭代中，没有循环不变量证明 buf.head.* < 8usize 或 step <= count，
-        -- 更无法在循环退出后证明 valid_ring(buf) 依然成立。
-        acc = acc + buf.slots.*[idx];
-        buf.slots.*[idx] = 0i32;
-        step = step + 1usize;
+        -- 在循环体第 N 次迭代中，没有循环不变量证明 buf.head.* < 8 或 step <= count，
+        -- 更无法在循环退出后证明后置条件依然成立。
+        acc = acc + buf.slots[idx].*;
+        buf.slots[idx].* = 0;
+        step = step + 1;
     }
-    buf.head.* = (buf.head.* + count) % 8usize;
+    buf.head.* = (buf.head.* + count) % 8;
     buf.len.* = buf.len.* - count;
     acc
 }
@@ -136,7 +149,7 @@ where
 
 ### 数学归纳法与循环不变量（Loop Invariant）
 
-在形式化验证中，编译器**免除**把循环展开一万次去检查（如果 `count` 是运行期参数，也根本无法展开）。相反，证明器把整个循环看作一次**数学归纳法证明**：
+在形式化验证中，编译器**不会**把循环展开一万次去检查（如果 `count` 是运行期参数，也根本无法展开）。相反，证明器把整个循环看作一次**数学归纳法证明**：
 
 ```text
           [ 进入循环前 (Entry) ]
@@ -169,11 +182,18 @@ where
 让我们补齐循环不变量，完成 `drain_and_sum` 的 完整数学证明版本：
 
 ```flurry
+struct RingBuffer {
+    slots: Array<i32, 8>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
 predicate valid_ring(buf: *RingBuffer) {
-    buf.head.* < 8usize
-        and buf.tail.* < 8usize
-        and buf.len.* <= 8usize
-        and (buf.head.* + buf.len.*) % 8usize == buf.tail.*
+    buf.head.* < 8
+        and buf.tail.* < 8
+        and buf.len.* <= 8
+        and (buf.head.* + buf.len.*) % 8 == buf.tail.*
 }
 
 -- 通过 predicate + invariant + decreases 实现 100% 静态数学证明
@@ -182,10 +202,10 @@ where
     requires valid_ring(buf) and count <= buf.len.*,
     ensures valid_ring(buf),
     ensures buf.len.* == (buf.len.*)'old - count,
-    ensures buf.head.* == ((buf.head.*)'old + count) % 8usize
+    ensures buf.head.* == ((buf.head.*)'old + count) % 8
 {
-    var acc = 0i32;
-    var step = 0usize;
+    var acc: i32 = 0;
+    var step: usize = 0;
 
     while step < count {
         -- 1. 归纳不变量：刻画每一次迭代前后都恒成立的状态
@@ -196,16 +216,16 @@ where
         -- 2. 终止度量：严格递减且有下界 0
         decreases count - step;
 
-        -- 证明器推导：因为 (buf.head + step) % 8usize 的除数是 8usize > 0，
-        -- 所以余数 idx 恒满足 0 <= idx < 8usize，slots[idx] 100% 静态无越界。
-        let idx = (buf.head.* + step) % 8usize;
-        acc = acc + buf.slots.*[idx];
-        buf.slots.*[idx] = 0i32;
-        step = step + 1usize;
+        -- 证明器推导：因为 (buf.head.* + step) % 8 的除数是 8 > 0，
+        -- 所以余数 idx 恒满足 0 <= idx < 8，slots[idx] 100% 静态无越界。
+        let idx = (buf.head.* + step) % 8;
+        acc = acc + buf.slots[idx].*;
+        buf.slots[idx].* = 0;
+        step = step + 1;
     }
 
-    -- 循环结束时：已知 step <= count 且 !(step < count)，必有 step == count。
-    buf.head.* = (buf.head.* + count) % 8usize;
+    -- 循环结束时：已知 step <= count 且 not (step < count)，必有 step == count。
+    buf.head.* = (buf.head.* + count) % 8;
     buf.len.* = buf.len.* - count;
     acc
 }
@@ -232,9 +252,9 @@ where
 ## 六、下一期预告
 
 在上面的 `drain_and_sum` 中，细心的你可能注意到了循环不变量里的这一行：
-```flurry
+```text
 invariant buf.head.* == (buf.head.*)'old and buf.len.* == (buf.len.*)'old;
 ```
-为什么我们在循环里明明只写了 `buf.slots[idx] = 0i32`，却还要告诉证明器 `buf.head` 和 `buf.len` 没有变？如果一个结构体有 20 个字段，或者函数同时接收了两个指针 `first: *i32` 和 `second: *i32`，我们岂不是要写满屏的 `x == x'old`（即著名的**框架问题 Frame Problem**）？更进一步，如果函数可能中途返回错误 `!RingError`，正常分支和错误分支修改的内存状态迥然各异，又该如何精确刻画？
+为什么我们在循环里明明只写了 `buf.slots[idx].* = 0`，却还要告诉证明器 `buf.head` 和 `buf.len` 没有变？如果一个结构体有 20 个字段，或者函数同时接收了两个指针 `first: *i32` 和 `second: *i32`，我们岂不是要写满屏的 `x == x'old`（即著名的**框架问题 Frame Problem**）？更进一步，如果函数可能中途返回错误 `!RingErr`，正常分支和错误分支修改的内存状态迥然各异，又该如何精确刻画？
 
 下一期 **《Flurry 演进手记 (061)：用 Outcome Separation Logic 刻画状态转移——where outcomes 子句详解》**，我们将揭开 Flurry 形式化验证引擎的皇冠明珠——**结果分离逻辑（Outcome Separation Logic）**与 `where outcomes` 内存脚印契约。

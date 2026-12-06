@@ -1,4 +1,4 @@
-# Flurry 演进手记 (116)：为什么字符串拼接宏和 AST 宏还欠缺好——带上下文类型的代码值（CMTT）登场
+# Flurry 演进手记 (116)：为什么字符串拼接宏和 AST 宏还不够好——带上下文类型的代码值（CMTT）登场
 
 > **阅读指南**：欢迎来到《Flurry 演进手记》第六卷。在第五卷中，我们用 Trait、一致性（Coherence）与 `derive fn` 构建了优雅的静态多态契约。但系统编程还有一块最硬的骨头：**编译期代码生成（Code Generation）**。比如，我们要写一个协议解析器生成器或正则表达式编译器，在编译期把一张状态转移表直接编译成零分支跳转冗余的有限状态机（FSM）原生代码。为什么 C 语言的文本宏、C++ 模板、甚至 Rust 的 `proc-macro`（过程宏）和普通的未类型化 AST 拼接，总是逃不开“定义时岁月静好，展开后报出一堆莫名其妙的变量名冲突或类型错误”的魔咒？本篇我们将正式请出 Flurry 元编程体系的基石——**上下文模态类型论（Contextual Modal Type Theory, CMTT）**。
 
@@ -12,7 +12,7 @@
 
 在传统语言中，如果你用 C 预处理器宏、或者用未类型化的语法树（Untyped AST / TokenStream，如 Rust `proc-macro` 中的 `quote!`）来拼接生成这段状态机代码，你会经历怎样的折磨？
 
-```flurry
+```text
 -- 假想初始写法：传统“无类型 AST / Token 拼接宏”的伪代码心智模型
 -- 宏作者在拼接代码片段时，编译器对这段代码需要什么变量、产出什么类型一无所知：
 --
@@ -22,7 +22,7 @@
 --
 -- 问题 1（延迟暴露问题的类型错误）：
 --   then 分支返回整数 1，else 分支返回布尔值 false。
---   但定义这颗 AST 节点时编译器完全零报错，直到别的程序员调用宏展开时才突出。
+--   但定义这颗 AST 节点时编译器完全零报错，直到别的程序员调用宏展开时才暴露。
 -- 问题 2（幽灵自由变量与命名冲突）：
 --   片段里凭空写了一个自由变量 `state` 和 `byte`。
 --   如果调用者作用域里恰好无从窥见 `byte`，或者调用者后来重定义了一个同名局部变量
@@ -94,6 +94,9 @@ fn answer() -> u32 {
 }
 
 test {
+    if answer() != 42u32 {
+        std.process.panic("unexpected spliced answer");
+    }
     println("{}", answer());
 }
 ```
@@ -130,6 +133,9 @@ fn selected(value: bool) -> bool {
 }
 
 test {
+    if not selected(true) {
+        std.process.panic("hygiene broken");
+    }
     println("selected: {}", selected(true));
 }
 ```
@@ -161,7 +167,7 @@ pure comptime fn broken_code_generator(
 | **代码片段的类型** | 无（仅为一串 Token 或未检查 AST） | `< Ψ \|- T >`（表达式）、`< T -\| Ψ >`（模式）与 `Arm` |
 | **错误发现时机** | 延迟到宏调用展开后，报错位置混乱 | 生成器定义阶段即在虚拟上下文 $\Psi$ 中完成类型与阶段检查 |
 | **自由变量与卫生性** | 容易发生同名变量意外捕获（Capture） | 显式上下文端口 + 绑定身份锁定，免疫后续同名遮蔽 |
-| **运行期开销** | 零（文本替换） | 零（`comptime` 完成接入，免于生成任何 runtime 代码对象） |
+| **运行期开销** | 零（文本替换） | 零（`comptime` 完成接入，不会生成任何 runtime 代码对象） |
 
 ---
 

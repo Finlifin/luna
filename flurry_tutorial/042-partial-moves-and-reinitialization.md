@@ -1,6 +1,6 @@
 # Flurry 演进手记 (042)：把结构体拆开搬走一半——部分移出（Partial Move）、重新初始化与合并交付
 
-在 [上一篇 (041)](./041-once-clone-and-copy-responsibilities.md) 中，我们認識了 `Once`（默认仿射移动）、`Clone` 和 `Copy`。我们知道，当一个并非 `Copy` 的值被按值移走后，它的源位置就会变成“已移出（Moved-out）”状态，禁止再被读取。
+在 [上一篇 (041)](./041-once-clone-and-copy-responsibilities.md) 中，我们认识了 `Once`（默认仿射移动）、`Clone` 和 `Copy`。我们知道，当一个非 `Copy` 的值被按值移走后，它的源位置就会变成“已移出（Moved-out）”状态，禁止再被读取。
 
 但是，在编写 `RingBuffer` 的槽位管理代码时，我们面对的往往并非单个原子值，而是由多个字段组装而成的**聚合结构体（Aggregate `struct`）**。
 
@@ -16,13 +16,13 @@
 - 在 C++ 里，把字段 `std::move` 走之后，原字段还留着一个“合法但未指定状态”的空壳，析构函数照跑不误，容易触发空指针解引用；
 - 在 Rust 里，只要一个 `struct` 实现了 `Drop`，编译器就会一刀切地报错 `cannot move out of type because it implements the Drop trait`——哪怕你的 `drop()` 函数里只读了 `self.tag_id`，根本没碰 `self.payload`。
 
-Flurry 是如何打破这个僵局的？让我们从 传统开始一探究竟。
+Flurry 是如何打破这个僵局的？让我们从最初的笨办法开始一探究竟。
 
 ---
 
 ## 一、 粗粒度整体所有权追踪的局限
 
-如果我们不敢做部分移出（Partial Move），或者沿用其他语言里为了绕过 `Drop` 限制而被迫把每个字段都包一层 `?DataBlock`（Option）的笨办法，写出来的 初始代码是这样的：
+如果我们不敢做部分移出（Partial Move），或者沿用其他语言里为了绕过 `Drop` 限制而被迫把每个字段都包一层可选类型 `?DataBlock`（类似 Rust 的 `Option` 包装）的笨办法，写出来的初始代码是这样的：
 
 ```flurry
 use std.prelude.*;
@@ -135,6 +135,12 @@ test {
 
 ```flurry
 -- ❌ 编译期直接报错。
+use std.prelude.*;
+
+struct DataBlock {
+    size: u32,
+}
+
 struct BadSlot {
     payload: DataBlock,
     tag_id: u32,
@@ -142,7 +148,7 @@ struct BadSlot {
 
 impl Drop for BadSlot {
     fn drop(*self) {
-        -- 注意：这个 Drop 却要读取 self.payload.size。
+        -- 注意：这个 Drop 需要读取 self.payload.size。
         println("Dropping slot with payload size {}", self.payload.size.*);
     }
 }
@@ -205,13 +211,13 @@ struct DoubleSlot {
     second: DataBlock,
 }
 
-fn replace_first(var pair: DoubleSlot, new_size: u32) -> DoubleSlot {
+fn replace_first(pair: DoubleSlot, new_size: u32) -> DoubleSlot {
     -- 1. 移出 pair.first，此时 pair 处于部分初始化状态
     let previous = pair.first;
     println("Consuming previous first block of size {}", previous.size);
 
-    -- 2. 重新初始化已移出的 pair.first 字段。
-    -- 编译器知道此时 pair.first 是空的，免于在此处重复触发 previous 的 Drop。
+    -- 2. 重新初始化已移出的 pair.first 字段（在 Flurry 中，普通参数仅禁止整值重绑定，允许字段写入）。
+    -- 编译器知道此时 pair.first 是空的，不会在此处重复触发 previous 的 Drop。
     pair.first = DataBlock { size: new_size }
 
     -- 3. 此时 pair 的所有字段均已恢复初始化，可以直接整体返回。
@@ -249,7 +255,7 @@ test {
 
 ### 下一篇预告
 
-在今天的代码里，结构体的两个字段 `first` 和 `second` 是完全独立的——移动整個结构体，只是把这两个字段搬到新的栈帧或寄存器里。
+在今天的代码里，结构体的两个字段 `first` 和 `second` 是完全独立的——移动整个结构体，只是把这两个字段搬到新的栈帧或寄存器里。
 
 但是，在设计高性能 `RingBuffer` 和零拷贝解析器时，我们马上就会遇到一个让无数 C++ 和 Rust 程序员棘手的核心难题：**自引用结构（Self-Referential Struct）**。
 想象一下下面这两种结构体：

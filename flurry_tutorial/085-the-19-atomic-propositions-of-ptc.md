@@ -64,7 +64,7 @@
 | 约束类别 | 核心职责与语义说明 | 对应的典型源码场景 |
 | :--- | :--- | :--- |
 | **部分信息相容** | 判断含未知部分的类型描述（如 `Any`）之间是否相容（缺乏传递性） | 定义期检查含 `Any` 或未决描述的接口相容性 |
-| **方向性子类型** | 判断类型 `A` 是否为类型 `B` 的子类型（不从一般类型转换自动推导） | `never` 转型、精化类型到基础类型的子类型关系 |
+| **方向性子类型** | 判断类型 `A` 是否为类型 `B` 的子类型（不从一般类型转换自动推导） | `NoReturn` 转型、精化类型到基础类型的子类型关系 |
 | **Trait 实现满足性** | 在合法实现环境下，判断主体是否满足指定的 Trait 实例 | 泛型 `where T :- Copy`、`T :- Clone` 等约束检查 |
 | **值相关大小判定** | 在目标配置下，判断合法表示类型 `T` 的大小是否还依赖运行期值信息 | `not Type.predicates.is_not_sized(T)`（表示具有编译期固定大小） |
 
@@ -98,11 +98,11 @@ struct InstructionOperands {
     sources: Tuple<u32, u32>,
 }
 
-comptime predicate is_word_or_float(T: Type) {
+pure comptime fn is_word_or_float(T: Type) -> bool {
     T == u32 or T == f32
 }
 
-comptime {
+test {
     -- 1. 类型相等与 newtype 名义身份区分
     assumes Word == u32;
     assumes RegisterId != u32;
@@ -115,12 +115,10 @@ comptime {
     assumes not Type.predicates.is_not_sized(InstructionOperands);
     assumes Type.size_of(*InstructionOperands) == Type.size_of(usize);
 
-    -- 4. 自定义类型谓词
+    -- 4. 自定义编译期类型查询（在语言完整设计中也可写作 `comptime predicate`）
     assumes is_word_or_float(Word);
     assumes not is_word_or_float(RegisterId);
-}
 
-test {
     let operands = InstructionOperands {
         destination: 1u32.as(RegisterId),
         sources: (2u32, 3u32),

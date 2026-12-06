@@ -6,33 +6,29 @@
 主控台收到一个传感器注册请求 `DeviceNode { gateway_id: ?u32, sensor_code: u32 }`。
 我们要判断这个设备能否接入当前告警通道，必须依次跨过三道关卡：
 1. 先检查 `node` 里的 `gateway_id` 是否非空的 `gid?`；
-2. 拿着刚拆出来的 `gid`，**调用查询函数 `find_gateway(gid)`**，检查它返回的 `?Gateway` 是否非空的 `gw?`；
-3. 再拿着 `gw.region_id`，**调用查询函数 `find_region_limit(gw.region_id)`**，检查它返回的 `?u32` 是否非空的 `limit?`；
-4. 最后检查 `node.sensor_code < limit`。如果以上任何一步为 `null` 或违背，都统统落入同一个“报错接入（Fallback）”分支。
+2. 拿着刚拆出来的 `gid`，**调用查询函数 `find_gateway_region(gid)`**，检查它返回的区域编号 `?u32` 是否非空的 `region_id?`；
+3. 再拿着 `region_id`，**调用查询函数 `find_region_limit(region_id)`**，检查它返回的 `?u32` 是否非空的 `limit?`；
+4. 最后检查 `node.sensor_code < limit`。如果以上任何一步为 `null` 或不满足，都统统落入同一个“拒绝接入（Fallback）”分支。
 
 如果只用传统的模式匹配，这三步“拆包 $\to$ 调函数计算 $\to$ 再拆包”怎么写？下面我们逐步分析。
 
 ---
 
-## 一、 层层缩进的“厄运金字塔”（Pyramid of Doom）
+## 一、`v0`：层层缩进的“厄运金字塔”（Pyramid of Doom）
 
-在没有链式顺序匹配的语言里，因为 `find_gateway(gid)` 是一个函数调用表达式而非 `node` 内部现成的字段，你根本没法把它写进外层的模式里。你只能写出这样的多层嵌套：
+在没有链式顺序匹配的语言里，因为 `find_gateway_region(gid)` 是一个函数调用表达式而非 `node` 内部现成的字段，你根本没法把它写进外层的模式里。你只能写出这样的多层嵌套：
 
 ```flurry
 use std.prelude.*;
-
-struct Gateway {
-    region_id: u32,
-}
 
 struct DeviceNode {
     gateway_id: ?u32,
     sensor_code: u32,
 }
 
-fn find_gateway(gid: u32) -> ?Gateway {
+fn find_gateway_region(gid: u32) -> ?u32 {
     return null while gid == 0u32;
-    Gateway { region_id: gid * 10u32 }
+    gid * 10u32
 }
 
 fn find_region_limit(region_id: u32) -> ?u32 {
@@ -43,8 +39,8 @@ fn find_region_limit(region_id: u32) -> ?u32 {
 -- 每次需要调函数算个中间值，模式匹配就被迫中断，缩进加一层。
 fn check_admission_initial(node: DeviceNode) -> bool {
     if node is { gateway_id: gid?, sensor_code: code } do {
-        if find_gateway(gid) is gw? do {
-            if find_region_limit(gw.region_id) is limit? do {
+        if find_gateway_region(gid) is region_id? do {
+            if find_region_limit(region_id) is limit? do {
                 if code < limit {
                     return true;
                 }
@@ -56,13 +52,13 @@ fn check_admission_initial(node: DeviceNode) -> bool {
 }
 ```
 
-而在多分支的 `match` 里，情况更糟。假设你在第一个 `match` 分支里先匹配了 `{ gateway_id: gid? }`，走进分支体后调了 `find_gateway(gid)` 发现返回了 `null`——**此时你已经进到第一个分支的 `{ ... }` 肚子里面了，根本没法反悔说“算了，我退回去试 `match` 的第二个分支吧”。**
+而在多分支的 `match` 里，情况更糟。假设你在第一个 `match` 分支里先匹配了 `{ gateway_id: gid? }`，走进分支体后调了 `find_gateway_region(gid)` 发现返回了 `null`——**此时你已经进到第一个分支的 `{ ... }` 肚子里面了，根本没法反悔说“算了，我退回去试 `match` 的第二个分支吧”。**
 
 我们需要一种机制，允许我们在**同一个模式候选（Pattern Candidate）内部**，先匹配左边的结构拿到绑定变量，紧接着用这个变量计算一个新表达式，再对新表达式的结果继续做模式匹配。
 
 ---
 
-## 二、 `pat and expr is next_pat` 链式顺序匹配
+## 二、`v1`：`pat and expr is next_pat` 链式顺序匹配
 
 在 Flurry 中，模式层提供了中缀组合算子：**`and expr is pattern`**（详见 `docs/control-flow/pattern-matching/index.md`）。
 
@@ -73,34 +69,59 @@ fn check_admission_initial(node: DeviceNode) -> bool {
    │
    ▼
   [第 1 棒: 模式] { gateway_id: gid?, sensor_code: code }
-   ├── (若失败) ───────────────────────────────────────────┐
-   ▼ (成功! 导出候选绑定 gid, code)                          │
-  [第 2 棒: 表达式 is 模式] and find_gateway(gid) is gw?    │
-   ├── (若返回 null 失配 gw?) ──► 撤销 gid, code! ────────┤
-   ▼ (成功! 追加候选绑定 gw)                                 │
-  [第 3 棒: 表达式 is 模式] and find_region_limit(...) is limit?
-   ├── (若返回 null) ────────────► 撤销 gid, code, gw! ────┤
-   ▼ (成功! 追加候选绑定 limit)                              │
-  [第 4 棒: 模式守卫] if code < limit                       │
-   ├── (若为 false) ─────────────► 撤销全部候选绑定! ────────┼──► 安全回退，尝试下一分支。
-   ▼ (全部通关  )                                            │
-  提交绑定 (gid, code, gw, limit)，执行分支体。              ▼
+   ├── (若失败) ────────────────────────────────────────────────┐
+   ▼ (成功! 导出候选绑定 gid, code)                               │
+  [第 2 棒: 表达式 is 模式] and find_gateway_region(gid) is region_id?
+   ├── (若返回 null 失配 region_id?) ──► 撤销 gid, code! ────────┤
+   ▼ (成功! 追加候选绑定 region_id)                               │
+  [第 3 棒: 表达式 is 模式] and find_region_limit(region_id) is limit?
+   ├── (若返回 null) ──────────────────► 撤销 gid, code, region! ─┤
+   ▼ (成功! 追加候选绑定 limit)                                   │
+  [第 4 棒: 模式守卫] if code < limit                             │
+   ├── (若为 false) ───────────────────► 撤销全部候选绑定! ───────┼──► 安全回退，尝试下一分支。
+   ▼ (全部通关  )                                                 │
+  提交绑定 (gid, code, region_id, limit)，执行分支体。             ▼
 ```
 
 来看看用 `and ... is ...` 重写后的 `check_admission`，四层嵌套被整理为一条清晰的顺序匹配链：
 
 ```flurry
+use std.prelude.*;
+
+struct DeviceNode {
+    gateway_id: ?u32,
+    sensor_code: u32,
+}
+
+fn find_gateway_region(gid: u32) -> ?u32 {
+    return null while gid == 0u32;
+    gid * 10u32
+}
+
+fn find_region_limit(region_id: u32) -> ?u32 {
+    return null while region_id > 100u32;
+    50u32
+}
+
 -- 用 `and expr is pat` 把“解构 -> 计算 -> 再解构 -> 守卫”串成一条线。
 fn check_admission(node: DeviceNode) -> bool {
     if node is { gateway_id: gid?, sensor_code: code }
-        and find_gateway(gid) is gw?
-        and find_region_limit(gw.region_id) is limit?
+        and find_gateway_region(gid) is region_id?
+        and find_region_limit(region_id) is limit?
         if code < limit
     do {
         true
     } else {
         false
     }
+}
+
+test {
+    let ok = check_admission(DeviceNode { gateway_id: 2u32, sensor_code: 30u32 });
+    let bad = check_admission(DeviceNode { gateway_id: 2u32, sensor_code: 80u32 });
+    let missing = check_admission(DeviceNode { gateway_id: null, sensor_code: 10u32 });
+    assumes ok and not bad and not missing;
+    println("{} {} {}", ok, bad, missing); -- true false false
 }
 ```
 
@@ -141,7 +162,7 @@ test {
 
 ---
 
-## 三、 `and expr is pat` 中的表达式约束与顺序绑定
+## 三、`v2`：`and expr is pat` 中的表达式约束与顺序绑定
 
 在 `pat1 and expr is pat2`（以及模式守卫 `pat if expr`）中，中间的 `expr` 就是一个普通的表达式位置。因此，任何合法的表达式都可以直接写在这里——既可以是函数调用、`match` 表达式，也可以是普通的 `do { ... }` 块表达式（当你需要用几步局部语句计算中间值、又不想单独抽出顶层辅助函数时）：
 
@@ -178,10 +199,14 @@ test {
 }
 ```
 
-由于 `and expr is pat` 和 `if expr` 发生在**模式候选尚未最终提交**的阶段（随时可能因为后续匹配失败而回退到下一个候选分支），此处的 `expr` 自然受到模式候选求值的约束：禁止于匹配中途修改外层变量、消费正在被匹配的候选主语所有者，或直接向外层函数 `return`：
+由于 `and expr is pat` 和 `if expr` 发生在**模式候选尚未最终提交**的阶段（随时可能因为后续匹配失败而回退到下一个候选分支），此处的 `expr` 自然受到模式候选求值的约束：不能在匹配中途修改外层变量、消费正在被匹配的候选主语所有者，或直接向外层函数 `return`：
 
 ```flurry
--- ❌ 编译期直接报错：在 `and expr is pat` 的 `expr` 中禁止修改外部变量。
+struct Packet {
+    ready: bool,
+}
+
+-- ❌ 编译期直接拒绝：在 `and expr is pat` 的 `expr` 中不能修改外部变量。
 fn bad_candidate_mutation(packet: Packet) -> bool {
     var external_counter = 0u32;
     let item and do {
@@ -217,8 +242,8 @@ test {
 ```
 
 ```flurry
--- ❌ 编译期直接报错：前向引用未能成立（禁止于第 1 个字段里引用还没绑定的第 2 个字段），
--- 且同一个完整模式内亦无法重复声明同名绑定。
+-- ❌ 编译期直接拒绝：前向引用不成立（不能在第 1 个字段里引用还没绑定的第 2 个字段），
+-- 且同一个完整模式内也不能重复声明同名绑定。
 fn bad_tuple_pattern(value: Tuple<bool, bool>) -> bool {
     value match {
         ((first if first == second), second) => true, -- ❌ 此时 second 尚未建立。
@@ -233,7 +258,7 @@ fn bad_tuple_pattern(value: Tuple<bool, bool>) -> bool {
 
 | 特性工具 | 写法形态 | 核心作用与安全边界 |
 | :--- | :--- | :--- |
-| **链式顺序匹配** | `pat1 and expr is pat2` | 在不打断外层模式的前提下，用 `pat1` 的绑定计算任意表达式 `expr`（包括函数调用或普通 `do { ... }` 块表达式）并继续解构；失败自动撤销回退，且 `expr` 严禁修改外部变量或消费候选主语 |
+| **链式顺序匹配** | `pat1 and expr is pat2` | 在不打断外层模式的前提下，用 `pat1` 的绑定计算观察表达式 `expr`（包括函数调用或普通 `do { ... }` 块表达式）并继续解构；失败自动撤销回退，且 `expr` 不能修改外部变量或消费候选主语 |
 | **元组顺序绑定** | `(first, (second if first == second))` | 按从左到右顺序建立候选绑定，后序字段守卫可直接读取前序字段绑定 |
 
 ---

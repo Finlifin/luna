@@ -7,7 +7,7 @@
 2. 允许外部模块只拿着指向某个计数字段的指针（比如只给统计模块传入 `sample_count` 的指针）来更新计数。
 3. 当主通道传感器连续故障时，支持**热切换（Hot-Swap）**到备用通道：创建新的监控器实例替换掉旧实例，并在旧实例销毁时自动释放底层硬件通道（`Drop`）。
 
-听起来像是一段再普难以通过的面向对象/结构体代码？
+听起来像是一段再普通不过的面向对象/结构体代码？
 别急。当我们动手写下第一行 `struct` 和 `let` 时，如果你脑子里装的是 Rust 的 `let` / `let mut` 或者 C++ 的 `const` / 赋值操作符，Flurry 马上就会给你带来三次认知冲击。
 
 ---
@@ -52,9 +52,9 @@ test {
 > **🔍 语法小贴士：还记得 `}` 省略分号的规则吗？**
 > 看 `let monitor = SensorMonitor { channel: 1u8 }` 这一行。因为结构体构造表达式以右花括号 `}` 结尾，所以整条 `let` 语句的最后一个 token 就是 `}`，后面的分号自动省略。
 
-现在，盯着第 20 行和第 21 行看三秒钟：
+现在，盯着上面 `test` 块里的这三行看三秒钟：
 
-```flurry
+```text
 let monitor = SensorMonitor { channel: 1u8 }
 monitor.total_sum = 10u32;   -- ✅ 完全合法。
 monitor.record_sample(5u8);  -- ✅ 完全合法。
@@ -64,7 +64,7 @@ monitor.record_sample(5u8);  -- ✅ 完全合法。
 
 ### 核心心智模型：`let` 管的是“名牌”，并非“箱子”
 
-在 Rust 中，`let x = ...` 并非但锁死了绑定名 `x`，还顺带把 `x` 整棵对象树的所有字段都冻成了只读（Deep Immutability）。
+在 Rust 中，`let x = ...` 不但锁死了绑定名 `x`，还顺带把 `x` 整棵对象树的所有字段都冻成了只读（Deep Immutability）。
 但在系统编程和形式化验证中，把“名称能否重绑定到新对象”和“对象的哪个字段允许被谁写入”绑死在一起，其实是一种过度耦合——很多时候你只是希望“这个变量名永远代表这台监控器，别在半路被手滑赋成另一台监控器”，但监控器内部的计数器当然需要正常递增。
 
 因此，Flurry 做出了一个正交的设计（详见 `docs/resource-management/bindings.md`）：
@@ -91,16 +91,31 @@ monitor.record_sample(5u8);  -- ✅ 完全合法。
   ✅ 如果想直接写 `monitor = ...` 整值替换，才需要把声明改成 `var monitor = ...`。
 ```
 
-甚至，如果你用 `let ptr = monitor.ref;` 拿到了指向 `monitor` 的指针，再通过指针解引用做整值替换 `ptr.* = SensorMonitor { channel: 2 }`，在 `let` 下也是合法的。因为你写的是 `ptr.* = ...`，而非直接拿绑定名 `monitor` 作赋值左值。
+甚至，如果你用 `let ptr = monitor.ref;` 拿到了指向 `monitor` 的指针，再通过指针解引用做整值替换 `ptr.* = SensorMonitor { channel: 2u8 }`，在 `let` 下也是合法的。因为你写的是 `ptr.* = ...`，而非直接拿绑定名 `monitor` 作赋值左值。
+
+反过来，只要你直接以 `let` 绑定的名称作为整值赋值目标，编译器就会立刻拒绝：
+
+```flurry
+-- ❌ 编译期直接报错！
+struct SensorMonitor {
+    channel: u8,
+}
+
+fn cannot_reassign_let() {
+    let monitor = SensorMonitor { channel: 1u8 }
+    -- 错误：`let` 绑定禁止直接以名称作为整值赋值目标；如需整体替换请使用 `var`。
+    monitor = SensorMonitor { channel: 2u8 }
+}
+```
 
 那么你可能会问：“如果我真的想规定某个函数禁止篡改 `monitor` 的字段，该怎么办？”
 答案是：在 Flurry 中，**读写权限属于内存效果（Memory Effects，`read` / `write`）与函数契约**，而非靠局部变量名上的 `let` 去猜。各司其职，边界分明。
 
 ---
 
-## 指针 `.ref`、解引用 `.*` 与天然的字段指针
+## 二、 指针 `.ref`、解引用 `.*` 与天然的字段指针
 
-接下来看第二个需求：我们要写一个独立的辅助函数 `bump_counter`，它漠视整个 `SensorMonitor`，只接收一个指向 `u32` 计数器的指针 `*u32`，每次帮它加 1。
+接下来看第二个需求：我们要写一个独立的辅助函数 `bump_counter`，它不关心整个 `SensorMonitor`，只接收一个指向 `u32` 计数器的指针 `*u32`，每次帮它加 1。
 
 在 Flurry 中，指针操作全部采用**后缀语法**：
 - 取地址写 **`expr.ref`**（而非前缀 `&expr`）；
@@ -113,8 +128,16 @@ monitor.record_sample(5u8);  -- ✅ 完全合法。
 来看看这段代码：
 
 ```flurry
+use std.prelude.*;
+
+struct SensorMonitor {
+    channel: u8,
+    total_sum: u32 = 0u32,
+    sample_count: u32 = 0u32,
+}
+
 fn bump_counter(counter: *u32) {
-    -- 先假设（并让编译器检查）免于发生 u32 算术溢出
+    -- 先假设（并让编译器检查）不会发生 u32 算术溢出
     assumes counter.* < 1000000u32;
     counter.* += 1u32;
 }
@@ -130,6 +153,7 @@ test {
 
     -- 而在明确要求 u32 值的位置，它又能自动完成 Copy 读取。
     let snapshot: u32 = mon_ptr.sample_count;
+    assumes snapshot == 1u32;
     println("count is now: {}", snapshot);
 }
 ```
@@ -159,6 +183,8 @@ test {
 如果你写惯了 Rust，看到下面的代码可能会条件反射地紧张起来：
 
 ```flurry
+use std.prelude.*;
+
 fn add_both(first: *u32, second: *u32) -> u32 {
     assumes first.* < 100u32 and second.* < 100u32;
     first.* = 11u32;
@@ -169,6 +195,7 @@ test {
     var num = 3u32;
     -- 把同一个变量的指针同时传给两个参数。
     let res = add_both(num.ref, num.ref);
+    assumes res == 11u32;
     println("{}", res); -- 输出 11
 }
 ```
@@ -192,7 +219,7 @@ test {
 思考一个关乎系统生死的问题：
 当我们写下赋值语句：
 
-```flurry
+```text
 monitor = open_monitor(2u8)!;
 ```
 
@@ -250,26 +277,35 @@ fn open_monitor(channel: u8, fail: bool) -> !SwitchErr SensorMonitor {
     SensorMonitor { channel: channel }
 }
 
-fn try_hot_swap(target: *SensorMonitor, new_ch: u8, fail: bool) -> !SwitchErr void {
-    target.* = open_monitor(new_ch, fail)!;
+-- 在带错误返回的上下文中直接写 `primary = open_monitor(...)!`：
+-- 若右侧失败，赋值立即退出，旧值 primary 不会被提前销毁，而是在退出作用域时正常清理。
+fn try_overwrite_in_place(new_ch: u8, fail: bool) -> !SwitchErr void {
+    var primary = SensorMonitor { channel: 1u8 }
+    primary = open_monitor(new_ch, fail)!;
+    println("Switched to channel {}", primary.channel);
 }
 
 test {
     var primary = SensorMonitor { channel: 1u8 }
     let backup  = SensorMonitor { channel: 2u8 }
 
-    -- 第一次热切换：故意让通道 9 打开失败。
-    try_hot_swap(primary.ref, 9u8, true)! {
-        .HardwareBusy => {
-            -- 看看 primary.channel 是多少？依然是 1，且通道 1 并没有被提前关闭。
+    -- 第一次热切换：故意让通道 9 打开失败，旧值 primary (通道 1) 完好保留。
+    open_monitor(9u8, true) match {
+        next! => {
+            primary = next;
+        },
+        error SwitchErr.HardwareBusy => {
             println("Swap failed! Still running on channel {}", primary.channel);
         },
     }
 
     -- 第二次热切换：成功切换到通道 3。
-    -- 此时旧的通道 1 会立刻被 Drop，primary 接管通道 3
-    try_hot_swap(primary.ref, 3u8, false)! {
-        .HardwareBusy => (),
+    -- 此时旧的通道 1 会立刻被 Drop，primary 接管通道 3。
+    open_monitor(3u8, false) match {
+        next! => {
+            primary = next;
+        },
+        error SwitchErr.HardwareBusy => (),
     }
 
     println("All running smoothly.");
@@ -277,7 +313,7 @@ test {
 }
 ```
 
-来看看这段程序的精确输出顺序：
+来看看这段 `test` 程序的精确输出顺序：
 
 ```text
 Opening channel 9...
@@ -290,8 +326,8 @@ Closing channel 3
 ```
 
 对照输出，你会发现 Flurry 的资源管理是多么滴水不漏：
-1. **失败不伤旧值**：尝试打开通道 9 失败时，`try_hot_swap` 提前返回错误，`primary` 稳稳地保留着通道 1，没有任何提前析构。
-2. **成功即时清理旧值**：打开通道 3 成功后，立刻触发 `Closing channel 1`，然后把通道 3 装进 `primary`。
+1. **失败不伤旧值**：尝试打开通道 9 失败时（无论是在 `try_overwrite_in_place` 中用 `primary = open_monitor(...)!` 传播错误，还是在 `match` 中捕获错误），`primary` 都稳稳地保留着通道 1，没有任何提前析构。
+2. **成功即时清理旧值**：打开通道 3 成功后，在覆盖赋值 `primary = next;` 的瞬间立刻触发 `Closing channel 1`，然后把通道 3 装进 `primary`。
 3. **覆盖不重排退出清理顺序**：虽然通道 3 比 `backup`（通道 2）构造得更晚，但因为它装在最先声明的 `primary` 槽位里，退出作用域时依然严格按照**变量声明位置的逆序**——先关后声明的 `backup`（通道 2），最后才关先声明的 `primary`（通道 3）。这保证了无论控制流中间经历了多少次热切换，绑定之间的析构依赖顺序永远是静态固定、可预测的。
 
 ---
@@ -305,13 +341,14 @@ Closing channel 3
 | **`struct` 构造** | `Type { field: val }` | 支持字段默认表达式（每次构造按声明顺序求值）；必须完整指名，禁止缺漏或重复 |
 | **`let` vs `var`** | `let x = ...` / `var x = ...` | `let` 只禁止以 `x` 为直接目标做整值赋值；字段修改与经指针修改由对象与内存契约管理 |
 | **指针与字段投影** | `x.ref`、`p.*`、`p.field` | 后缀取址与解引用；对结构体指针做字段投影直接得到字段指针，有明确值目标时可自动读取 Copy 值；顺序代码允许合法别名 |
-| **覆盖赋值与 `Drop`** | `x = new_val` | 先求值新值，再清理旧值，最后安装新值；右侧失败保留旧值；覆盖赋值维持原状而未改变量在作用域末尾的清理次序 |
+| **覆盖赋值与 `Drop`** | `x = new_val` | 先求值新值，再清理旧值，最后安装新值；右侧失败保留旧值；覆盖赋值不改变变量在作用域末尾的清理次序 |
 
 ### 下一篇预告
 
-现在，我们的 `SensorMonitor` 已经能安全地记录状态、通过指针更新字段、并在故障时安全热切换了。
-但是，业务方提出了一个新问题：
-> “除了温度传感器，我们现在还有湿度传感器、气压传感器。有的监控函数只需要打印日志，有的需要把多个配置项打包传给初始化函数，有的还希望参数能根据前面的参数自动算出默认值（比如分页查询历史记录时，默认读取从 `start` 到末尾的所有剩余样本 `total - start`）……”
+回头看看前三篇里我们一直遵守的几条书写习惯：
+- 写比较运算和加减法时，总是在符号两侧留空格（如 `attempts < 3u8`、`counter.* < 1000000u32`）；
+- 写 `let monitor = SensorMonitor { channel: 1u8 }` 时，末尾总是省略分号 `;`；
+- 写单行注释用 `--`，且从来不写 `extern` 关键字。
 
-在 C++ 或 Python 里，默认参数和可变参数（`*args`, `**kwargs`）要么是运行时字典开销，要么连前一个参数的值都无法引用。
-在下一篇 **《Flurry 演进手记 (004)：参数是怎么来到函数里的——依赖默认值、位置变参 `...items` 与属性收集》** 中，我们将为监控器设计一套既像脚本语言一样灵活、又保持 100% 静态类型与零开销的配置与查询接口。
+如果你带着 C++ 或 Rust 的肌肉记忆把这些空格省掉、或者在 `if` 条件里直接构造结构体，编译器为什么会当场报错？这些规则背后其实藏着消除 `>>`、`::<T>` 和花括号歧义的词法与语法哲学。
+在下一篇 **《Flurry 演进手记 (004)：为什么 `a<b` 不是小于号——词法边界、空白规则与省略分号的哲学》** 中，我们将钻进词法分析器和语法解析器的视角，彻底看懂 Flurry 表面语法背后的取舍。

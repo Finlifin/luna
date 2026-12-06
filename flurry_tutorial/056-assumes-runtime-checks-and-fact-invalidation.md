@@ -23,7 +23,7 @@
 
 在传统语言中：
 - 如果你写 `assert!(index < n)`，然后再写 `values[index]`：要是优化器稍微笨一点没看穿两者的联系，就会先跑一遍你的 `assert!`，紧接着在 `values[index]` 内部又跑一遍自带的越界检查（检查了两次。）。
-- 如果被检查的条件是一个带逻辑含义的业务规则（比如 `valid_index(index, n)` 或 `below_limit(source, 10)`），传统编译器只认得它是一个返回 `bool` 的普通函数调用，哪怕你写了 `assert!(below_limit(source, 10))`，下一行调用一个要求 `requires source.* < 10` 的函数时，编译器依然两手一摊：“我未识你上一行的 `assert!`，请重新证明。”
+- 如果被检查的条件是一个带逻辑含义的业务规则（比如 `valid_index(index, n)` 或 `below_limit(source, 10)`），传统编译器只认得它是一个返回 `bool` 的普通函数调用，哪怕你写了 `assert!(below_limit(source, 10))`，下一行调用一个要求 `requires source.* < 10` 的函数时，编译器依然两手一摊：“我不认识你上一行的 `assert!`，请重新证明。”
 
 让我们先看看在 Flurry 中，如何用 **`predicate`（程序谓词）** 配合 **`assumes`**，写出语义与证明合一的 传统-> 演进代码。
 
@@ -62,23 +62,23 @@
 ```
 
 仔细看中间那条 **`Unknown`（静态未知）** 路径。这就是为什么 Flurry 的 `assumes` 跟 LLVM 的无条件 `llvm.assume` 完全并非一回事：
-1. **不盲信未知条件**：当 `index` 是外部传进来的未知 `usize` 时，`assumes valid_index(index, n);` **免除**跳过检查直接盲信，而是会在 `values[index]` 访问之前，老老实实生成一条受检的运行时判定。
-2. **一次检查，终身（当前版本内）受益**：一旦运行时检查通过、控制流走上成功边，编译器立刻把 `index < n` 作为**静态已证事实（Proved Fact）**登记到后续代码中。紧接着下一行的 `values[index]` 看到 `index < n` 已经是 `Proved`，就**不再生成任何冗余的下标检查**。如果后面紧跟着还有 `assumes index < n;` 或者需要 `requires index < n` 的调用，也统统走最左边的 `Proved` 分支，**零开销直接消除**。
+1. **不盲信未知条件**：当 `index` 是外部传进来的未知 `usize` 时，在 debug 构建中 `assumes valid_index(index, n);` 绝不会跳过检查直接盲信，而是会在 `values[index]` 访问之前，老老实实生成一条受检的运行时判定。
+2. **一次检查，终身（当前版本内）受益**：一旦检查通过、控制流走上成功边，编译器立刻把 `index < n` 作为**静态已证事实（Proved Fact）**登记到后续代码中。紧接着下一行的 `values[index]` 看到 `index < n` 已经是 `Proved`，就**不再生成任何冗余的下标检查**。如果后面紧跟着还有 `assumes index < n;` 或者需要 `requires index < n` 的调用，也统统走最左边的 `Proved` 分支，**零开销直接消除**。
+
+> **🔍 Debug 与 Release 构建下的 `assumes` 运行时检查策略**（详见 `docs/resource-management/contracts-and-verification.md`）：
+> - 无论在 **debug** 还是 **release** 构建中，编译器都会对 `assumes` 执行**完整的静态检查**（要求合法无副作用谓词，并在静态控制流与资源分析中建立事实）；
+> - `assumes` 的**运行时检查仅存在于 debug 构建中**（显式 `--build-mode debug` 或未指定模式时的 `-O0`），在 **release / 优化构建**（`--build-mode release` 或 `-O1`/`-O2`/`-O3`）中会被省略，不生成运行时求值或 trap；
+> - 相对地，`asserts`、`requires`、`ensures` 与 `invariant` 等契约检查**不属于** debug-only `assumes`，不会因 release 构建模式而被省略。
 
 同样，通过普通的 `if` / `match` 分支判断（分支精化），也能在对应分支内自动建立路径事实。
 
-让我们在 改进代码中体验 `assumes` 与 `predicate` 的默契配合：
+让我们在可运行的验收代码中体验 `assumes` 与 `requires`/`ensures` 的默契配合：
 
 ```flurry
 use std.prelude.*;
 
--- 定义一个程序谓词（要求 P3 稳定观测 + 有限完成，无需写 comptime）
-predicate valid_index(index: usize, length: usize) {
-    index < length
-}
-
 fn quotient(numerator: u32, denominator: u32) -> result: u32
-where requires denominator != 0u32,
+where requires denominator != 0,
     ensures result <= numerator
 {
     numerator / denominator
@@ -88,17 +88,17 @@ fn read_at(values: Array<i32, n>, index: usize) -> i32
 where n: usize
 {
     -- 此时 n 已知但 index 静态未知：
-    -- 编译器在此处保留一次运行检查；检查通过后，在成功边发布事实 `index < n`。
-    assumes valid_index(index, n);
+    -- debug 构建下在此处保留一次运行检查；检查通过后，在成功边发布事实 `index < n`。
+    assumes index < n;
 
     -- 到了这一行，`index < n` 已经是静态 Proved 事实。
     -- 数组读取直接放行，不再插入第二次重复的越界检查。
-    values[index]
+    values[index].*
 }
 
 fn checked_quotient(numerator: u32, denominator: u32) -> u32 {
     -- 在调用要求 `requires denominator != 0` 的函数前，用 assumes 受检兑现前提
-    assumes denominator != 0u32;
+    assumes denominator != 0;
     let q = quotient(numerator, denominator);
 
     -- 因为 quotient 的出口契约保证了 `ensures result <= numerator`，
@@ -108,9 +108,12 @@ fn checked_quotient(numerator: u32, denominator: u32) -> u32 {
 }
 
 test {
-    let arr: Array<i32, 4> = [10i32, 20i32, 30i32, 40i32];
-    println("read_at: {}", read_at(arr, 2usize));
-    println("quotient: {}", checked_quotient(20u32, 3u32));
+    let arr: Array<i32, 4> = [10, 20, 30, 40];
+    let v = read_at<4>(arr, 2);
+    let q = checked_quotient(20, 3);
+    println("read_at: {}", v);
+    println("quotient: {}", q);
+    assumes v == 30 and q == 6;
 }
 ```
 
@@ -164,7 +167,7 @@ predicate below_limit(source: *u32, limit: u32) {
         │       ──► 命中 Fact #1 (Proved!)，直接安全放行。
         │
         ▼
-  3. 发生内存写入：`source.* = 12u32;` (或调用了含 `write<source>` 的函数)
+  3. 发生内存写入：`source.* = 12;` (或调用了含 `write(source)` 的函数)
      ──► 存储槽 S 的内容版本推进到【版本 #2】：
      ──► 💥 所有盖着旧版本印章 `@ 版本 #1` 的事实（Fact #1）瞬间全部失效作废。
         │
@@ -174,43 +177,39 @@ predicate below_limit(source: *u32, limit: u32) {
      ──► 若不重新检查，编译器编译期报错。
 ```
 
-让我们用一段 进阶代码展示“带版本事实的正常使用”以及“重新赋值后重新建立事实”：
+让我们用一段可运行的进阶代码展示“带版本事实的正常使用”以及“重新赋值后重新建立事实”（在公开接口边界可附加 `where outcomes read(source)`）：
 
 ```flurry
 use std.prelude.*;
 
-predicate below_limit(source: *u32, limit: u32) {
-    source.* < limit
-}
-
 fn read_bounded(source: *u32) -> result: u32
-where requires source.* < 10u32,
-    outcomes read<source>,
-    ensures result < 10u32
+where requires source.* < 10,
+    ensures result < 10
 {
     source.*
 }
 
 test {
-    var val = 5u32;
+    var val: u32 = 5;
     let ptr = val.ref;
 
-    -- 1. 在状态版本 下建立事实：`ptr.* < 10u32`
-    assumes below_limit(ptr, 10u32);
+    -- 1. 在状态版本 #1 下建立事实：`ptr.* < 10`
+    assumes ptr.* < 10;
 
-    -- 2. 因为 read_bounded 的效果只有 `outcomes read<source>`（只读，不推进版本。），
-    --    所以连续调用两次 read_bounded，版本 的事实始终保持有效。
+    -- 2. 因为 read_bounded 是只读的（不推进状态版本），
+    --    所以连续调用两次 read_bounded，版本 #1 的事实始终保持有效。
     let first = read_bounded(ptr);
     let second = read_bounded(ptr);
     println("first={}, second={}", first, second);
 
-    -- 3. 现在修改 val，状态版本推进到 #2。之前状态版本下的 `< 10u32` 事实自动失效。
-    val = 8u32;
+    -- 3. 现在修改 val，状态版本推进到 #2，旧版本下的 `< 10` 事实自动失效。
+    val = 8;
 
-    -- 4. 对新状态版本 重新建立事实，随后继续安全调用
-    assumes below_limit(ptr, 10u32);
+    -- 4. 对新状态版本 #2 重新建立事实，随后继续安全调用
+    assumes ptr.* < 10;
     let third = read_bounded(ptr);
     println("third={}", third);
+    assumes first == 5 and second == 5 and third == 8;
 }
 ```
 
@@ -229,24 +228,20 @@ third=8
 
 ### 铁闸 1：已修改目标导致旧事实失效后，企图直接蒙混过关？禁止
 
-如果在 `assumes below_limit(source, 10u32);` 之后，你把 `source.*` 改成了 `12u32`，却不重新建立检查就想调用要求 `requires source.* < 10u32` 的函数：
+如果在 `assumes source.* < 10;` 之后，你把 `source.*` 改成了 `12`，却不重新建立检查就想调用要求 `requires source.* < 10` 的函数：
 
 ```flurry
-predicate below_limit(source: *u32, limit: u32) {
-    source.* < limit
-}
-
 fn require_under_ten(source: *u32) -> u32
-where requires source.* < 10u32
+where requires source.* < 10
 {
     source.*
 }
 
 -- ❌ 编译期直接报错。
--- 错误：`source.* = 12u32` 产生 write 效果，使先前版本下的 `below_limit(source, 10u32)` 事实失效。
+-- 错误：`source.* = 12` 产生 write 效果，使先前版本下的 `source.* < 10` 事实失效。
 fn bug_stale_fact(source: *u32) -> u32 {
-    assumes below_limit(source, 10u32);
-    source.* = 12u32;
+    assumes source.* < 10;
+    source.* = 12;
     require_under_ten(source)
 }
 ```
@@ -282,15 +277,15 @@ fn cannot_resurrect_moved_value(ticket: Ticket) -> u32 {
 
 ```flurry
 fn need_under_ten(x: u32) -> u32
-where requires x < 10u32
+where requires x < 10
 {
     x
 }
 
 -- ❌ 编译期直接报错。
--- 错误：`a < 10u32 or b < 10u32` 只保证至少一侧成立，无法据此证明 `a < 10u32` 必然成立。
+-- 错误：`a < 10 or b < 10` 只保证至少一侧成立，无法据此证明 `a < 10` 必然成立。
 fn bug_or_fact(a: u32, b: u32) -> u32 {
-    assumes a < 10u32 or b < 10u32;
+    assumes a < 10 or b < 10;
     need_under_ten(a)
 }
 ```

@@ -28,7 +28,7 @@
 ```
 
 **核心问题**：
-对于外部的 `match` 表达式来说，它根本**无需也漠视**某一条分支内部自己解构出了几个临时变量 $\Psi$。
+对于外部的 `match` 表达式来说，它根本**无需也不关心**某一条分支内部自己解构出了几个临时变量 $\Psi$。
 外部 `match` 关心的只有三件事：
 1. 这条分支需要的**外部上下文 $\Gamma$** 是什么？
 2. 这条分支匹配的**主语类型 $T$** 是什么？
@@ -162,12 +162,30 @@ test {
 
 > **💡 核心心智模型：`use evaluate_rule` 的三项核心规则**
 > 1. **单条允许局部，整体必须穷尽**：`add_rule` 和 `multiply_rule` 各自都只处理了 `Operation` 的一个变体；但当它们通过 `use evaluate_rule` 注入到 `evaluate` 的 `match` 中后，加上手写的 `.literal(value) => value`，正好 100% 穷尽了 `Operation` 的全部三个变体。
-> 2. **在单洞规则中只算 1 个接入点**：哪怕 `use evaluate_rule` 背后聚合了 50 条规则分支，在外层 quote 的单洞计数器眼里，一次 `use evaluate_rule` **只计为 1 个接入点**，免按最终展开的分支条数惩罚你。
-> 3. **断难靠文件枚举顺序猜重叠模式的优先级**：规则集合的来源与分派契约必须明确（例如互斥模式集合），禁止将“哪个源文件先被编译器读到”当作重叠模式的匹配优先级。
+> 2. **在单洞规则中只算 1 个接入点**：哪怕 `use evaluate_rule` 背后聚合了 50 条规则分支，在外层 quote 的单洞计数器眼里，一次 `use evaluate_rule` **只计为 1 个接入点**，不会按最终展开的分支条数惩罚你。
+> 3. **不能靠文件枚举顺序猜重叠模式的优先级**：规则集合的来源与分派契约必须明确（例如互斥模式集合），禁止将“哪个源文件先被编译器读到”当作重叠模式的匹配优先级。
 
 让我们看看如果在注入 `use evaluate_rule` 后，依然漏掉了 `.literal` 变体，或者企图在一个分支里偷用另一个分支的绑定时，编译器是如何严格把关的：
 
 ```flurry
+enum Operation {
+    literal(u32),
+    add(u32, u32),
+    multiply(u32, u32),
+}
+
+^attrs.quote_fn_template.for_match_arms
+^attrs.quote_fn_template.allow_non_exhaustive_instance
+template quote fn evaluate_rule(operation: Operation) -> u32;
+
+quote fn add_rule(case .add(left, right)) use evaluate_rule {
+    left + right
+}
+
+quote fn multiply_rule(case .multiply(left, right)) use evaluate_rule {
+    left * right
+}
+
 fn broken_evaluate(operation: Operation) -> u32 {
     -- ❌ 编译期直接报错：(Non-Exhaustive Match)
     -- evaluate_rule 规则集只覆盖了 .add 和 .multiply，
@@ -201,4 +219,4 @@ fn broken_evaluate(operation: Operation) -> u32 {
 
 当一段代码值经过了 `Any` 或 `any` 的包装，编译器在最终执行 `~<code>` 接入时，是闭着眼睛随便放行，还是依然能恢复出它底层的真实“代码见证（Code Evidence）”？如果有人异想天开地直接写一句 `~<any>`，想让编译器“随便帮我生成一段能返回 `u32` 的程序”，编译器会答应吗？
 
-下一篇 **《Flurry 演进手记 (122)：当生成的代码类型还待定时——CMTT 中的 `Any` 与代码见证（Code Evidence）》**，我们将揭开静态通配描述与底层真实代码见证之间的厳密边界。
+下一篇 **《Flurry 演进手记 (122)：当生成的代码类型还待定时——CMTT 中的 `Any` 与代码见证（Code Evidence）》**，我们将揭开静态通配描述与底层真实代码见证之间的严密边界。

@@ -1,6 +1,6 @@
 # Flurry 演进手记 (126)：模式匹配背后的超优化引擎——匹配自动机（Matching Automata）与决策树合成
 
-> **阅读指南**：在上一回（第 125 回）中，我们用 CMTT 把状态转移表编译成了内联分支。而在实际系统编程中——无论是用 CMTT 生成的 `match` 分支，还是程序员手写的复杂结构体、枚举、范围与位向量分段模式（如 `0b(_: u1) 11111111 (mantissa: BitVec<23>)`）——一个 `match` 往往包含几十条彼此交织的候选规则。Flurry 编译器在把 `match` 降级为机器码时，是如何避免从上到下笨拙地重复测试相同字段与相同比特位的？本篇我们将结合 `docs/control-flow/pattern-matching/index.md`、`docs/control-flow/pattern-matching/bitvec.md` 与 `docs/program-synthesis/bitvec-algebra.md`，揭秘模式匹配背后的超优化引擎：**匹配自动机（Matching Automata）与决策树合成（Decision Tree Synthesis）**。
+> **阅读指南**：在上一回（第 125 回）中，我们用 CMTT 把状态转移表编译成了内联分支。而在实际系统编程中——无论是用 CMTT 生成的 `match` 分支，还是程序员手写的复杂结构体、枚举、范围与位向量分段模式（如 `0b(_: BitVec<1>) 11111111 (mantissa: BitVec<23>)`）——一个 `match` 往往包含几十条彼此交织的候选规则。Flurry 编译器在把 `match` 降级为机器码时，是如何避免从上到下笨拙地重复测试相同字段与相同比特位的？本篇我们将结合 `docs/control-flow/pattern-matching/index.md`、`docs/control-flow/pattern-matching/bitvec.md` 与 `docs/program-synthesis/bitvec-algebra.md`，揭秘模式匹配背后的超优化引擎：**匹配自动机（Matching Automata）与决策树合成（Decision Tree Synthesis）**。
 
 ---
 
@@ -13,13 +13,17 @@ use std.prelude.*;
 
 fn classify_f32(num: f32) -> str {
     num'bitvec match {
-        0b(_: u1) 11111111 (mantissa: BitVec<23>)
+        0b(_: BitVec<1>) 11111111 (mantissa: BitVec<23>)
             if mantissa != 0 => "NaN",
-        0b(_: u1) 11111111 00000000000000000000000 => "Infinity",
+        0b(_: BitVec<1>) 11111111 00000000000000000000000 => "Infinity",
         0b0 00000000 00000000000000000000000 => "+Zero",
         0b1 00000000 00000000000000000000000 => "-Zero",
         _ => "Finite",
     }
+}
+
+test {
+    println("{} {}", classify_f32(0.0f32), classify_f32(13.625f32));
 }
 ```
 
@@ -78,11 +82,9 @@ $$((v_1 \oplus v_2) \;\land\; (m_1 \land m_2)) \neq 0$$
 在编译期瞬间判定两条位段模式是否**互斥（Disjoint）**。如果两条分支的模式被证明互斥，合成引擎就可以在维持原状而未改语义的前提下，根据目标架构的代价模型自由选择最优的掩码合并与跳转表（Jump Table）布局。
 
 ```flurry
-use std.prelude.*;
-
 -- 利用位向量分段模式定义 UTF-8 变长编码布局
 -- 编译器自动核验每条分支的段宽总和（8, 16, 24, 32 bits）都是 base_type (u8) 的整数倍，
--- 并根據前导比特 0 / 110 / 1110 / 11110 合成零回溯的位掩码决策树。
+-- 并根据前导比特 0 / 110 / 1110 / 11110 合成零回溯的位掩码决策树。
 enum Utf8CodePoint {
     .base_type u8,
     .discrete_tag true,
@@ -93,15 +95,21 @@ enum Utf8CodePoint {
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
     four:  0b11110(ws: BitVec<3>) 10(xs: BitVec<6>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
 }
+```
+
+对单个 `f32` 的 32 比特视图直接切段并绑定变量，则可以使用 `if ... is ... do`（注意各段宽度之和 `1 + 8 + 23 == 32`）：
+
+```flurry
+use std.prelude.*;
 
 test {
-    let num: f32 = 13.625,
-    if num'bitvec matches 0b(sign: u1) (exponent: u8) (mantissa: BitVec<23>)
-        if exponent == 130 and mantissa == 0b10110100000000000000000
+    let num: f32 = 13.625;
+    if num'bitvec is 0b(sign: BitVec<1>) (exponent: u8) (mantissa: BitVec<23>)
+        if exponent == 130u8 and mantissa == 0b10110100000000000000000 do
     {
         println(
             "sign: {}, exponent: {}, mantissa: {}",
-            sign'bitvec.as(u8),
+            sign.as(u8),
             exponent,
             mantissa.as(u32),
         );
@@ -165,26 +173,33 @@ test {
     let p1 = Packet<u32> { ready: false, payload: 10u32 }
     let p2 = Packet<u32> { ready: true,  payload: 42u32 }
     let res = unpack_ready_payload((p1, p2));
-    println("unpacked: {}", res is u32);
+    let matched = res matches 42u32?;
+    assumes matched;
+    println("unpacked 42: {}", matched);
 }
 ```
 
-同时，如果我们在写位向量模式时，偶有疏忽把比特段的宽度算错了（比如对一个 8 位的 `BitVec<8>` 写了 7 个比特的模式），或者对一个还没取 `'bitvec` 视图的普通整数直接写 `0b...` 分段模式，编译器会在静态检查阶段编译期报错：
+同时，如果我们在写位向量模式时，偶有疏忽把比特段的宽度算错了（比如对一个 8 位的 `BitVec<8>` 写了 7 个比特的模式），或者对一个还没取 `'bitvec` 视图的普通整数直接写 `0b...` 分段模式，编译器会在静态检查阶段直接报错：
 
 ```flurry
-fn broken_bitvec_pattern(byte: u8) {
-    -- 负例 1：普通值匹配的被匹配主语并非 BitVec（忘记写 byte'bitvec）
-    -- ❌ 编译期直接报错。
-    -- 位向量分段模式只能直接匹配 BitVec<n>，普通整数 u8 免于自动隐式转为位视图。
-    if byte matches 0b1010 (low: BitVec<4>) {
+use std.prelude.*;
+
+fn broken_not_bitvec(byte: u8) {
+    -- ❌ 编译期直接报错：普通值匹配的被匹配主语并非 BitVec（忘记写 byte'bitvec）
+    -- 位向量分段模式只能直接匹配 BitVec<n>，普通整数 u8 不会隐式转为位视图。
+    if byte is 0b1010 (low: BitVec<4>) do {
         println("{}", low.as(u8));
     }
+}
+```
 
-    -- 负例 2：各段宽度之和与目标 BitVec<8> 宽度未对齐（4 + 3 == 7 != 8）
-    -- ❌ 编译期直接报错。
-    -- 整条 pattern 的总宽度为 4 + 3 = 7 位，有别于 byte'bitvec 的 8 位宽度。
-    if byte'bitvec matches 0b1010 (low: BitVec<3>) {
-        println("unreachable");
+```flurry
+use std.prelude.*;
+
+fn broken_bitvec_width(byte: u8) {
+    -- ❌ 编译期直接报错：各段宽度之和与目标 BitVec<8> 宽度未对齐（4 + 3 == 7 != 8）
+    if byte'bitvec is 0b1010 (low: BitVec<3>) do {
+        println("{}", low.as(u8));
     }
 }
 ```

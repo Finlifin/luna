@@ -32,12 +32,16 @@ pure comptime fn SelectType(wide: bool) -> Type {
 fn keep_selected(
     comptime wide: bool,
     value: defer SelectType(wide),
-) -> SelectType(wide) {
+) -> defer SelectType(wide) {
     value
 }
 
-const SMALL: i32 = keep_selected(false, 3i32);
-const LARGE: i64 = keep_selected(true, 7i64);
+test {
+    let small: i32 = keep_selected(false, 3i32);
+    let large: i64 = keep_selected(true, 7i64);
+    assumes small == 3;
+    assumes large == 7;
+}
 ```
 
 ### 核心规则：`Identity<T>` 保留类型构造头身份，维持未展开态为 `T`
@@ -66,31 +70,46 @@ const LARGE: i64 = keep_selected(true, 7i64);
 因此，在 Flurry 中：
 - 凡是用 **`pure comptime fn Name<...> -> Type`**（以及 `struct`、`enum`、`union`、`newtype`）定义的类型构造子，应用后的 `Name<Args>` 本身就是不可再削去的 **Normal-Form 类型头**；
 - 凡是用 **`pure comptime fn Name(...) -> Type`**（或 `typealias`）定义的透明映射，则在编译期求值后直接归约为其返回的目标类型。
+- 尤为重要的是，**`Tuple` 与 `meta.List<Type>` 不享有任何特异的语言规则**：`Tuple` 同样是通过普通绑定 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type` 声明的通用 Normal-Form 类型头；NF 参数按签名接收普通 `comptime` 值（已有完整类型列表时优先具名赋值 `Tuple<.Es = Es>`，避免先展开再重新收集），编译器不为其硬编码专用参数类别，同一套通用机制 100% 适用于所有用户自定义类型构造头。
 
 ---
 
-## 二、 泛型定义的多点独立实例化
+## 二、 交织执行、稳定冻结（Freezing）与多点独立实例化
 
-再来看 `keep_selected(comptime wide: bool, value: defer SelectType(wide)) -> SelectType(wide)`：
-1. 在定义 `keep_selected` 时，`SelectType(wide)` 因为依赖尚未给定的 `comptime wide: bool`，作为合法的编译期延迟类型表达式保存在函数签名契约中；
-2. 当第 1 个调用点 `keep_selected(false, 3i32)` 出现时，代入 `wide = false`，在本次调用的独立上下文中算出参数与返回类型为 `i32`；
-3. 当第 2 个调用点 `keep_selected(true, 7i64)` 出现时，代入 `wide = true`，在全新的调用上下文中算出参数与返回类型为 `i64`。
+再来看 `keep_selected(comptime wide: bool, value: defer SelectType(wide)) -> defer SelectType(wide)`：
+1. 在定义期检查（Normalization）中，Elaboration 与 Comptime interpretation / invocation 按需交织；定义检查结束进入**冻结（Freezing）**边界时，编译器只冻结**稳定的参数绑定、契约前提与合法的延迟残余计算**（如 `SelectType(wide)`），绝不冻结当前会话中活动（live）的推断元变量、等待者（waiters）或未提交的候选试探事务；
+2. 当第 1 个调用点 `keep_selected(false, 10i32)` 出现时，实例化在新区域代入 `wide = false`，算出参数与返回类型为 `i32`；
+3. 当第 2 个调用点 `keep_selected(true, 20i64)` 出现时，实例化在独立的新区域代入 `wide = true`，算出参数与返回类型为 `i64`。
 
-各次调用点的实例化彼此完全隔离，互无扰于：
+各次调用点的实例化彼此完全隔离，互无干扰：
 
 ```flurry
-test independent_instantiations {
-    let a = keep_selected(false, 10i32);
-    let b = keep_selected(true, 20i64);
+pure comptime fn Identity<T: Type> -> Type {
+    T
+}
 
-    comptime {
-        assumes a'type == i32;
-        assumes b'type == i64;
-        assumes Identity<i32> != i32;
-        assumes SelectType(false) == i32;
-    }
-    assumes a == 10i32;
-    assumes b == 20i64;
+pure comptime fn SelectType(wide: bool) -> Type {
+    if wide { i64 } else { i32 }
+}
+
+fn keep_selected(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+) -> defer SelectType(wide) {
+    value
+}
+
+const ID_SELF_EQ: bool = Identity<i32> == Identity<i32>;
+const SELECT_FALSE_IS_I32: bool = SelectType(false) == i32;
+
+test independent_instantiations {
+    assumes ID_SELF_EQ;
+    assumes SELECT_FALSE_IS_I32;
+
+    let a: i32 = keep_selected(false, 10i32);
+    let b: i64 = keep_selected(true, 20i64);
+    assumes a == 10;
+    assumes b == 20;
 }
 ```
 
@@ -106,26 +125,26 @@ pure comptime fn Identity<T: Type> -> Type {
 }
 
 fn reject_identity_mixing(x: i32) -> Identity<i32> {
-    -- ❌ 编译期报错：Normal-Form 头维持未展开态，Identity<i32> 与 i32 并非同一个类型。
+    -- ❌ 编译期报错：[E6001] Normal-Form 头维持未展开态，Identity<i32> 与 i32 并非同一个类型。
     x
 }
 ```
 
 ### 负例 2：函数定义内部存在既独立于形参、也无法推导出的悬空类型
 
-虽然泛型函数的签名可以保留依赖 `comptime` 形参的 `SelectType(wide)`，但函数体内部禁止留下任何既独立于形参、也没有上下文约束的未决类型变量：
+虽然泛型函数的签名可以保留依赖 `comptime` 形参的 `SelectType(wide)`，但函数体内部禁止留下任何既独立于形参、也没有上下文约束的未决类型变量（它们不能被冻结导出）：
 
 ```flurry
 fn empty_buffer() -> T
 where
-    T: Type
+    T :- Default
 {
-    ...
+    T.default()
 }
 
 fn unresolved_internal_local(x: i32) -> i32 {
-    -- ❌ 编译期报错：局部变量 y 的类型 T 既独立于 unresolved_internal_local 的形参，
-    -- 也没有显式类型注解，禁止在函数定义内保留悬空的未决类型。
+    -- ❌ 编译期报错：[E6007] 局部变量 y 的类型 T 既独立于 unresolved_internal_local 的形参，
+    -- 也没有显式类型注解，禁止在冻结的定义产物中保留悬空的活动推断变量。
     let y = empty_buffer();
     x
 }
