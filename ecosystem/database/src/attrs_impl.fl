@@ -7,13 +7,11 @@ use meta.Object;
     internal attribute keys.
 -}
 pub pure comptime fn column(name: str) -> Object {
-    let metadata = { database_column: name }
-    metadata
+    { database_column: name }
 }
 
 pub pure comptime fn table(name: str) -> Object {
-    let metadata = { database_table: name }
-    metadata
+    { database_table: name }
 }
 
 pub const primary_key: Object = { database_primary_key: true }

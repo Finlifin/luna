@@ -7,17 +7,11 @@ use builtin.{Symbol, bool, usize}
 use meta.Object;
 
 pub pure comptime fn soa_column(name: Symbol) -> Object {
-    let metadata = {
-        collections_ext_soa_column: name,
-    }
-    metadata
+    { collections_ext_soa_column: name }
 }
 
 pub pure comptime fn soa_align(bytes: usize) -> Object {
-    let metadata = {
-        collections_ext_soa_align: bytes,
-    }
-    metadata
+    { collections_ext_soa_align: bytes }
 }
 
 pub const hot_column: Object = {

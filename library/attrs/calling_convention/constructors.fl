@@ -5,6 +5,5 @@ use bindings.{Object, Symbol}
     the target and supported values before applying metadata to generated code.
 -}
 pub pure comptime fn abi(name: Symbol) -> Object {
-    let metadata = { __flurry_abi: name }
-    metadata
+    { __flurry_abi: name }
 }

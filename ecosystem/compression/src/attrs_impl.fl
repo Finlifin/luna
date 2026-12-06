@@ -9,18 +9,13 @@ use meta.Object;
     compiler-reserved internal attribute keys.
 -}
 pub pure comptime fn codec(name: Symbol) -> Object {
-    let metadata = { compression_codec: name }
-    metadata
+    { compression_codec: name }
 }
 
 pub pure comptime fn level(value: i32) -> Object {
-    let metadata = { compression_level: value }
-    metadata
+    { compression_level: value }
 }
 
 pub pure comptime fn dictionary(dict_name: str) -> Object {
-    let metadata = {
-        compression_dictionary: dict_name,
-    }
-    metadata
+    { compression_dictionary: dict_name }
 }

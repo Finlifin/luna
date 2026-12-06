@@ -9,8 +9,7 @@ use meta.Object;
     the same field/type merge cleanly without overwriting unrelated keys.
 -}
 pub pure comptime fn rename(wire_name: str) -> Object {
-    let metadata = { serialization_rename: wire_name }
-    metadata
+    { serialization_rename: wire_name }
 }
 
 pub const skip: Object = { serialization_skip: true }
@@ -21,22 +20,13 @@ pub const flatten: Object = { serialization_flatten: true }
 pub const untagged: Object = { serialization_untagged: true }
 
 pub pure comptime fn default_with(provider_name: str) -> Object {
-    let metadata = {
-        serialization_default_fn: provider_name,
-    }
-    metadata
+    { serialization_default_fn: provider_name }
 }
 
 pub pure comptime fn tag_field(tag_name: str) -> Object {
-    let metadata = {
-        serialization_tag_field: tag_name,
-    }
-    metadata
+    { serialization_tag_field: tag_name }
 }
 
 pub pure comptime fn content_field(content_name: str) -> Object {
-    let metadata = {
-        serialization_content_field: content_name,
-    }
-    metadata
+    { serialization_content_field: content_name }
 }

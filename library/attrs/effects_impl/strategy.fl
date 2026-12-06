@@ -7,6 +7,5 @@ pub const direct_passing = { __flurry_direct_passing: true }
     (`.bounded_pool`, `.guarded_pool`, or `.inline_frame`).
 -}
 pub pure comptime fn stack_strategy(mode: Symbol) -> Object {
-    let metadata = { __flurry_effect_strategy: mode }
-    metadata
+    { __flurry_effect_strategy: mode }
 }

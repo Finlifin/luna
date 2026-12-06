@@ -9,21 +9,17 @@ use meta.Object;
     internal attribute keys.
 -}
 pub pure comptime fn charset(name: Symbol) -> Object {
-    let metadata = { encoding_charset: name }
-    metadata
+    { encoding_charset: name }
 }
 
 pub pure comptime fn wire_scheme(name: Symbol) -> Object {
-    let metadata = { encoding_wire_scheme: name }
-    metadata
+    { encoding_wire_scheme: name }
 }
 
 pub pure comptime fn padding(mode: PaddingMode) -> Object {
-    let metadata = { encoding_padding: mode }
-    metadata
+    { encoding_padding: mode }
 }
 
 pub pure comptime fn unmappable(policy: UnmappablePolicy) -> Object {
-    let metadata = { encoding_unmappable: policy }
-    metadata
+    { encoding_unmappable: policy }
 }

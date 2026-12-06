@@ -8,23 +8,19 @@ use meta.Object;
     internal attribute keys.
 -}
 pub pure comptime fn title(text: str) -> Object {
-    let metadata = { schema_title: text }
-    metadata
+    { schema_title: text }
 }
 
 pub pure comptime fn description(text: str) -> Object {
-    let metadata = { schema_description: text }
-    metadata
+    { schema_description: text }
 }
 
 pub pure comptime fn format(format_name: str) -> Object {
-    let metadata = { schema_format: format_name }
-    metadata
+    { schema_format: format_name }
 }
 
 pub pure comptime fn example(text: str) -> Object {
-    let metadata = { schema_example: text }
-    metadata
+    { schema_example: text }
 }
 
 pub const deprecated: Object = { schema_deprecated: true }

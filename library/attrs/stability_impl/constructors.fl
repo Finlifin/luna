@@ -6,6 +6,5 @@ use bindings.{Object, str}
     propagation rules before relying on this metadata.
 -}
 pub pure comptime fn stable_since(version: str) -> Object {
-    let metadata = { __flurry_stable_since: version }
-    metadata
+    { __flurry_stable_since: version }
 }

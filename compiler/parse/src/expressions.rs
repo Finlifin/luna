@@ -646,6 +646,16 @@ impl Parser<'_> {
             && Self::tokens_adjacent(first, second)
     }
 
+    /// True when `{ ... }` begins an unambiguous object literal (`{ key: value, ... }`
+    /// or `{ key, ... }`) rather than a statement block or `{{ ... }}` token buffer.
+    pub(crate) fn is_object_literal_start(&self) -> bool {
+        if self.is_token_buffer_start() {
+            return false;
+        }
+        self.peek(&[TokenKind::LBrace, TokenKind::Id, TokenKind::Colon])
+            || self.peek(&[TokenKind::LBrace, TokenKind::Id, TokenKind::Comma])
+    }
+
     /// Parse a token buffer literal: `{{ token_part* }}` where `token_part` is a raw token,
     /// an escaped `$$`, or an interpolation `$id` / `$self` / `${expr}` / `$(expr)`.
     pub fn try_token_buffer(&mut self) -> ParseResult {
@@ -878,7 +888,7 @@ impl Parser<'_> {
             };
 
             // 解析函数体（块或表达式）
-            let body = match if p.is_token_buffer_start() {
+            let body = match if p.is_token_buffer_start() || p.is_object_literal_start() {
                 0
             } else {
                 p.try_block()?
@@ -2046,7 +2056,10 @@ impl Parser<'_> {
             // Try lambda first (|params| body)
             let body = if p.peek(TokenKind::Pipe.as_ref()) {
                 p.try_lambda(opt)?
-            } else if p.peek(TokenKind::LBrace.as_ref()) && !p.is_token_buffer_start() {
+            } else if p.peek(TokenKind::LBrace.as_ref())
+                && !p.is_token_buffer_start()
+                && !p.is_object_literal_start()
+            {
                 // Try block
                 p.try_block()?
             } else {

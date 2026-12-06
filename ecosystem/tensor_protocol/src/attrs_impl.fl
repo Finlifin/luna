@@ -6,18 +6,15 @@ use builtin.{Symbol, bool}
 use meta.Object;
 
 pub pure comptime fn target_device(device: Symbol) -> Object {
-    let metadata = { tensor_target_device: device }
-    metadata
+    { tensor_target_device: device }
 }
 
 pub pure comptime fn memory_order(order: Symbol) -> Object {
-    let metadata = { tensor_memory_order: order }
-    metadata
+    { tensor_memory_order: order }
 }
 
 pub const differentiable: Object = { tensor_differentiable: true }
 
 pub pure comptime fn fuse_group(group: Symbol) -> Object {
-    let metadata = { tensor_fuse_group: group }
-    metadata
+    { tensor_fuse_group: group }
 }

@@ -9,6 +9,5 @@ use meta.Object;
 pub const redact: Object = { telemetry_redact: true }
 
 pub pure comptime fn field_name(name: str) -> Object {
-    let metadata = { telemetry_field_name: name }
-    metadata
+    { telemetry_field_name: name }
 }
