@@ -7,7 +7,7 @@
    - 定义作用域内的 `configuration`（`.id expr`，如结构体内的 `.packed true`）使用的是裸键语法；因此官方属性**不再使用定义作用域 `.id expr`（configuration）或 `^{ key: value }` 裸对象形式直接定义或附着**。
    - 所有官方属性必须通过 `attrs` 包的公开常量或 `pure comptime fn` 构造器（如 `^attrs.abi(.c)`、`^attrs.layout.packed`、`^attrs.comptime_phase`、`^attrs.effects.direct_passing`、`^attrs.metadata(...)`、`^attrs.stable_since(...)`）对外暴露，避免在社区中形成直接依赖裸键名或用 `.id expr` 拼写官方属性的习惯。
    - 只有 `library/attrs/` 的内部实现模块与编译器对应的属性消费者允许引用 `__flurry_*` 内部键名。
-3. **与普通用户数据区分**：用户自定义元数据的内部载荷应通过 `^attrs.metadata({ ... })` 封装；用户自建属性对象中的非官方业务字段不使用 `__flurry_` 前缀。
+3. **与普通用户数据区分**：除 `__flurry_*` 官方保留前缀外，属性系统对用户自定义元数据与领域属性完全开放，可直接附着非 `__flurry_*` 顶层键对象并按顶层键合并保留；`^attrs.metadata({ ... })` 仅作为可选辅助包装，不强制所有自定义属性经其封装。
 
 ---
 

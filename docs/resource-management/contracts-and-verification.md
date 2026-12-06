@@ -9,16 +9,20 @@
 ## 语法
 
 ~~~text
-verification_clause -> requires expr
-    | ensures expr
-    | decreases expr
-outcome_clause -> outcomes expr
-assumes_statement -> assumes expr
+verification_clause -> requires (':' id)? expr
+    | ensures (':' id)? expr
+    | invariant (':' id)? expr
+    | decreases (':' id)? expr
+outcome_clause -> outcomes outcome_expr
+outcome_case -> case (':' id)? (expr | else) '=>' expr
+assumes_statement -> assumes (':' id)? expr
+asserts_statement -> asserts (':' id)? expr
+spec_function -> spec fn id(parameter*) (-> expr)? clauses? (block | '=' expr)
 program_predicate -> predicate id(parameter*) (-> expr)? clauses? block
 verified_function -> verified fn id(parameter*) (-> result)? clauses? block
 ~~~
 
-`parameter`、`result`、`clauses` 同全局语法；程序 predicate 不标 comptime。
+`parameter`、`result`、`clauses` 同全局语法；`spec fn` 与程序 `predicate` 均处于规格层，不标 `comptime`。为提升诊断精度，`requires`、`ensures`、`case`、`asserts`、`assumes`、`invariant`、`decreases` 均支持附加 `:label`（如 `requires:non_empty`、`case:need_realloc`、`invariant:sorted_prefix`）。在 `verified` 主体中，抽象分离谓词的展开与折叠复用全局 take view 语法（`expr'unfold` / `expr'fold`）。
 
 ## 正式定义
 
@@ -33,15 +37,18 @@ verified_function -> verified fn id(parameter*) (-> result)? clauses? block
 
 效果上界不能代替其余三项。两个未知回调的函数类型相同，也不意味着它们对旧缓冲区具有同样的保持保证。
 
-### 默认推导的范围
+### 默认推导与三次多项式约束
 
-普通操作按实际状态变化推导，不要求为每次 Copy、move 或字段写入手写标注。显式契约仍核验实现；没有主体的外部声明必须交付足够的已核验或明确可信契约。
+包内私有函数与局部闭包按实际状态变化自动推导摘要；`pub fn`、`case def`、`trait` 接口不做基于函数体的自动推导，须在签名中给出自包含契约（见[内存效果](memory-effects.md#接口边界默认规则与写法优化)与[可达依赖与有效性](reachability.md#接口边界与推导边界)）。
 
-safe 自动算术限制在总次数不超过三次的多元多项式片段，并受展开项数和步骤预算约束。总次数是单项式中指数之和：三因子乘积是三次，两个平方的乘积是四次。这一限制的目的是保证自动证明的可预测性——三次以内的多项式不等式有成熟的判定算法，超出此范围则需要用户显式提供证明策略。
+`safe` 自动算术限定在**总次数不超过三次的多元多项式确定性代数片段**，并受展开项数和推理步骤硬预算约束：
 
-该限制针对自动证明，不限制程序本身能计算什么。引入任意多的中间等式也不能绕过分析预算，不能据此宣称所有高次关系都被自动证明。
-
-普通机器运算仍须在执行前满足溢出、除零和范围前提。把可能溢出的乘法先执行再检查结果大小，不能证明原乘法合法。
+- **定位为确定性受限片段，而非完备判定器**：在整数 $\mathbb{Z}$ 上，允许多个二次方程联立即可编码任意高次丢番图方程，因而是不可判定的；实数柱形代数分解（CAD）最坏复杂度为双指数级且丢失整除性质，不适合进入 `safe` 前端。因此 `safe` 不接入黑盒 SMT 求解器，而是采用确定性、多项式时间的分层代数流水线：
+  1. **规范化与硬门禁**：将多项式展开为规范单项式和（编译期已知常量如 `sizeof(T)` 仅作系数，不增加次数；运行期维度算 1 次）。任一项总次数超过 3 或展开项数超上限时立即截断为不透明符号项并返回 `Unknown`，防止通过中间等式链把高次非线性问题偷渡给分析器。
+  2. **机器溢出前置门禁**：普通机器运算须在执行前于数学整数 $\mathbb{Z}$ 上证出溢出、除零与范围前提，不得先执行可能溢出的乘法再事后比较结果。
+  3. **线性层（1 次）**：差分约束 / Octagon / 轻量线性求解，快速覆盖日常下标、切片分割与容量关系。
+  4. **受限 2–3 次代数规则**：结合**商余还原**（由 `h <= n / w` 且 `w > 0` 推出 `h * w <= n`）与**非负单调乘积 / 因式配凑**（直接处理二维矩阵与三维张量寻址）。
+- 该限制针对 `safe` 的自动证明，不限制程序本身能计算什么。超次或超预算统一返回 `Unknown`，并在诊断中给出化简后的残余不等式，引导用户补充前置条件、`assumes` 检查或转交 `verified`。
 
 ### assumes 与运行检查
 
@@ -60,11 +67,11 @@ assumes 提供当前位置需要的条件。无论在 debug 还是 release 构�
 
 ### verified 与调用边界
 
-safe 按被调用函数的声明契约检查自己的操作，不因调用 verified 而改换模式。verified 实现需要证明兑现该契约；依赖它的程序只有在相关证明依赖成立后才能交付。
+`safe` 按被调用函数的声明契约检查自己的操作，不因调用 `verified` 而改换模式。`verified` 以 **Outcome Logic + Separation Logic（OSL）** 为形式化基底，在 **host pipeline IIR（具体实例）** 上完成实现证明；泛型 `verified fn` 按具体实例检查，库作者自行添加 test case 触发实例化验证；依赖 `verified` 的程序只有在依赖闭包内相关实例证明全部成立后才能交付。
 
-基于 outcome separation logic 的验证可以处理更强的状态和资源关系。调用方可以按前提使用已经证明的整体契约，不必重新展开完整证明。
+`verified` 仅支持 **direct passing** 风格的代数效应，不支持非 direct passing（一般可恢复）的代数效应；两者边界通过 `assumes`（配合渐进验证与运行时验证）沟通。完整构想见[程序验证与结构化程序观测构想](../program-verification/design-vision.md)。
 
-复杂高阶关系优先通过用户给出的 assumption 和显式契约表达。safe 不负责把任意回调的全局行为自动提升成一套最强接口。
+复杂高阶关系优先通过用户给出的 `assumes` 和显式契约表达。`safe` 不负责把任意回调的全局行为自动提升成一套最强接口。
 
 ### 动态证据的边界
 

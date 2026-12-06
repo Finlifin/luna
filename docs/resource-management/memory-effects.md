@@ -9,59 +9,99 @@
 ## 语法
 
 ~~~text
-outcome_clause -> outcomes expr
-memory_predicate -> predicate id(parameter*) (-> expr)? clauses? block
-requires_clause -> requires expr
-ensures_clause -> ensures expr
+outcome_clause -> outcomes outcome_expr
+outcome_expr -> outcome_case (',' outcome_case)* ','? | expr
+outcome_case -> case (':' id)? (expr | else) '=>' expr
+spec_function -> spec fn id(parameter*) (-> expr)? clauses? (block | '=' expr)
+requires_clause -> requires (':' id)? expr
+ensures_clause -> ensures (':' id)? expr
 ~~~
 
-程序 predicate 使用普通 `predicate` 声明，不加 comptime。区域参数可通过 quote 参数保留表达式及其绑定。read/write 等接受区域表达式，示例使用已有的尖括号或谓词调用形式。
+原子内存效果与组合效果统一通过 **`spec fn`** 表达，而非 `predicate`。区域参数类型为 `builtin.MemoryView`，调用处经由[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)中的 `AsCell` 规则自动规约，无需再借助 `quote id: lift Any` 特判。
+
+为提供精确的诊断定位，`case`、`requires`、`ensures`、`asserts`、`assumes`、`invariant`、`decreases` 等验证与契约关键字均支持附加 `:label`（例如 `case:need_realloc`、`requires:in_bounds`、`ensures:preserved`）。
 
 ## 正式定义
 
-### 六种效果
+### 原子效果与 `spec fn` 抽象
 
-| 效果 | 描述的行为 | 不自动提供的保证 |
-|---|---|---|
-| read | 读取指定区域 | 目标存活、初始化和类型合法仍需检查 |
-| write | 修改指定区域，撤销受影响旧内容事实 | 不自动释放对象，也不自动使所有指针失效 |
-| kill | 终结指定区域的当前世代 | 不递归析构所有保存其地址的对象 |
-| connect | 目标保留来源提供的依赖 | 不取得来源所有权，不使失效来源复活 |
-| move | 转移值、要求与可转移责任 | 不自动终结所拥有的所有外部分配 |
-| system | 外部可观察作用，如输出 | 不替代真实 read/write/kill 或逃逸契约 |
+六种原子内存效果均由 `builtin` 以 `spec fn` 提供，返回 `builtin.MemoryEffect`；常用组合子（如 `modify` 以及多参形式 `read(a, b)`、`write(a, b)`）同样以普通 `spec fn` 构造：
 
-复制视图时，connect 传播其实际目标要求，不把中间变量的存储变成来源。move 的目的位置由赋值、参数或返回动作确定。
+~~~flurry
+pub spec fn read(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_read'builtin(v)
+pub spec fn write(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_write'builtin(v)
+pub spec fn kill(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_kill'builtin(v)
+pub spec fn move(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_move'builtin(v)
+pub spec fn connect(src: builtin.MemoryView, dst: builtin.MemoryView) -> builtin.MemoryEffect = .mem_connect'builtin(src, dst)
+pub spec fn system() -> builtin.MemoryEffect = .mem_system'builtin()
 
-常量读取可以在对调用者无额外有效性负担时省略表面标注；但实际操作仍要满足值与布局条件。接收者形式不决定效果：`*self` 不自动表示读写整个对象，按值 self 也不自动表示释放全部可达资源。
+pub spec fn modify(v: builtin.MemoryView) -> builtin.MemoryEffect = read(v) and write(v)
+~~~
 
-### outcomes 是行为上界
+- `spec fn` 处于规格层，构造程序行为规格而非执行对应的 runtime 内存动作，也不受仿射资源消耗限制。
+- 粗粒度来源根（`.constant`、`.heap`、`.local`、`.global`、`.tls`、`.external`）作为 `builtin.MemoryView` 上界直接传入同一套 `spec fn` 接口。
+- 传入的表达式统一按 `AsCell` 目标引导适配转成 `builtin.MemoryView`；未实现 `AsCell` 的类型必须显式写 `e'cell` 或调用具名 `spec fn` 视图，不隐式默认 `'cell`。
 
-没有显式 outcomes 时，编译器从实际操作及已交付契约推导可用摘要。显式 outcomes 限制允许行为，编译器仍须核验实现；不能在遗漏 write 后自动扩大声明使其通过。
+### 两张图上的六种效果
 
-效果合取表达允许范围或相应规格条件，不规定执行次序。read 与 kill 同时出现在上界里，不能为"先终结，再读取"提供合法性。
+内存副作用不是孤立的标签集合，而是作用在**资源图（Resource Graph）**与**依赖图（Dependency Graph）**两张关联图上的状态操作：
 
-完整调用契约还须保存入口前提、各出口状态、结果依赖、责任转移及保持关系。无序效果集合无法表示这些全部信息。
+- **资源图 $G_R$** 维护存储/分配实例的生命周期（`Alive`/`Dead`）、包含层级（`contains`，如堆缓冲区包含其元素区间、结构体包含其字段）以及所有权/终结责任（`owns`）与槽位初始化状态。
+- **依赖图 $G_D$** 维护指针、视图与值对目标 `MemoryView` 有效性的依赖边（区分只需存活 `Alive` 与需要外层结构/标签不被覆写 `LayoutStable`）。
+
+| 效果 | 主要操作的图 | 描述的行为 | 不自动提供的保证 |
+|---|---|---|---|
+| `read` | 查两张图 | 检查依赖前提与资源存活/初始化，记录读取区域 | 不因声明读就免除存活、初始化与类型合法检查 |
+| `write` | 资源图状态 + 依赖图事实 | 修改指定区域，撤销重叠区域的旧内容事实；覆写外层 `enum`/变体槽位时同时使依赖其内部载荷的 `LayoutStable` 视图失效 | 对普通存活标量槽不自动触发 `kill`，不自动释放对象 |
+| `kill` | **资源图**（触发依赖图失效） | 终结指定资源节点及其 `contains` 子树的当前世代；依赖图中指向它们的边随之失效 | 不沿依赖图递归析构持有其地址的对象 |
+| `connect` | **依赖图** | 建立/传播目标对来源视图的依赖边 | 不取得来源 `owns` 所有权，不使已失效来源复活 |
+| `move` | **资源图**（并迁移依赖图边） | 转移 `owns` 归属与值携带的外部依赖，源槽位变为已移出 | 不自动 `kill` 所拥有的底层堆分配 |
+| `system` | 外部可观察边界 | 标识外部可观察作用（如 I/O、同步事件） | 不替代真实 `read`/`write`/`kill` 或逃逸契约 |
+
+两张图的区分直接消除了两类经典混淆：
+1. **移动容器 vs 扩容重分配**：`let v2 = v1` 在资源图上转移 `owns` 边而不 `kill` 堆分配，因此指向堆缓冲区的视图仍然有效；`v1.push(...)` 扩容则在资源图上 `kill(old_buffer)` 并建立新分配节点，指向旧世代缓冲区的视图立即失效，而扩容后重新获取的视图绑定到新世代节点。
+2. **释放分配 vs 清空元素**：`Vec.push` 扩容 `kill(self.buffer())` 终结整块堆分配；`Vec.clear` 仅 `kill(self.sub_view(0, self.length()))` 终结已初始化元素值而保留堆分配本身。
+3. **覆写 `enum` vs 覆写标量**：无论新值属于哪个变体，整体覆写枚举变量就是 `write(v'cell)`，它会使之前解构出的内部变体载荷指针（依赖 `LayoutStable`）失效；而覆写普通标量 `x = 99` 仅产生 `write(x'cell)`，不终结槽位，指向 `x` 的 `*i32` 仍可读到新值。
+
+常量读取（`read(.constant)`）在对调用者无额外有效性负担时可省略表面标注，但实际操作仍须满足值与布局条件。
+
+### 接口边界、默认规则与写法优化
+
+为兼顾日常编码负担、模块化编译与公开接口稳定性（SemVer），推导与显式声明按可见性边界严格切分：
+
+- **包内私有函数与局部闭包**：未写显式 `outcomes` 时，编译器直接从函数体与被调用契约自动推导精确的两张图摘要。
+- **接口边界（`pub fn`、`case def`、`trait` 接口）**：**绝不应用基于函数体的自动推导**，契约必须完全由签名自身确定：
+  - **显式写出 `outcomes ...`**：关闭默认上界，严格核验实现（含隐式 `Drop` 与清理路径）处于声明上界之内；不得为通过检查而自动补写遗漏的效果。
+  - **标注 `pure fn`**：直接锁定到 P4 行为契约，无需手写空 `outcomes`。
+  - **完全未写 `outcomes` 且非 `pure`**：按纯签名机械赋予固定的保守上界（允许 `system()`、读取只读视图参数、修改 `*T` 指向的可变对象及其可能重分配的拥有资源；非 `Copy` 按值参数按 `move` 处理）。一旦显式开始标注 `outcomes`，该保守默认立即失效。
+  - **`case def`**：在主声明签名上统一写一次 `outcomes` / `pure` 与返回依赖，各分派分支自动继承并受其核验，无需逐臂重复。
+  - **`trait` 接口**：核心标准库接口（如 `Clone`、`Drop`、`Iterator`）可通过带默认值的关联 `spec fn`（如 `spec fn clone_effect(self) -> builtin.MemoryEffect = modify(self);`）将各实现的精确效果透传给泛型调用方，避免 trait 颜色爆炸。
+- **签名写法减负**：
+  - 在 `*self` 方法签名中，方法调用（如 `self.length()`、`self.buffer()`、`self.at_view(...)`）沿既有[接收者适配](../type/receiver-adaptation.md)自动解引用，而 `modify(self)` 停在最浅层命中 `*T` 的 `AsCell` 指代描述符本身，无需满屏书写 `self.*.`。
+  - 利用多参组合子（`read(a, b, c)`、`modify(a, b)`）减少重复 `and` 拼接。
 
 ### 条件与出口
 
-条件摘要依据入口快照选择适用行为。条件未证真不等于已证假；当条件未知时，编译器保留所有可行路径的效果，只保留它们共同保证的性质。
+`outcomes` 效果合取表达允许足迹上界，不规定执行时序；`read` 与 `kill` 同时出现不能为“先终结、再读取”提供合法性。
 
-成功、错误、无结果等出口分别检查。容器扩容失败是否保留旧分配，是该操作的契约；不能从错误类型或函数名字推出强失败保证。
+条件 `outcomes` 分支（`case:label cond => ...`）按书写顺序依据**入口快照 $\sigma_0$** 选择适用行为；`else` 是前面条件的补集。条件未证真不等于已证假：条件未知时，编译器合并所有未被排除分支的效果（并集），且只保留它们共同保证的性质（交集）。
+
+成功、错误（`!E`）、无结果（`?T`）等出口分别检查。容器扩容失败是否保留旧分配，是该操作的显式契约，不能从错误类型或函数名猜测强失败保证。
 
 ### 规格的所属层
 
-MemoryEffect predicate 构造程序行为规格，不执行它所描述的内存动作。返回 MemoryEffect 的 predicate 中，裸 id 参数是 `quote id: lift Any` 的简写；普通 predicate 默认返回 bool，不自动采用这种 quote 参数解释。程序状态、路径、区域和内存效果由独立的程序验证体系处理，即使其表达式出现在限定类型或子句中，也不成为 PTC 的类型原子命题。
+程序状态、路径条件、两张图状态、区域关系与内存效果全部归属独立的程序验证层，即使出现在限定类型或 `where` 子句中，也不成为 PTC 的类型原子命题。
 
 ## 常见示例
 
 ### 同时声明读取与写入
 
 ~~~flurry
-predicate modify(quote target: lift Any) -> MemoryEffect {
-    read<target> and write<target>
+pub spec fn modify(target: builtin.MemoryView) -> builtin.MemoryEffect {
+    read(target) and write(target)
 }
 
-fn set_if_zero(target: *i32, value: i32)
+pub fn set_if_zero(target: *i32, value: i32)
 where outcomes modify(target)
 {
     if target.* == 0 {
@@ -70,14 +110,14 @@ where outcomes modify(target)
 }
 ~~~
 
-modify 描述目标允许被读取和修改。它不隐含 kill；对仍存活的 i32 槽位写入后，其他合法指针会读到新值。
+`target` 类型为 `*i32`，经 `AsCell` 适配为 `target'refcell`。`modify` 描述目标允许被读取和修改，不隐含 `kill`；对仍存活的 `i32` 槽位写入后，其他合法指针会读到新值。
 
 ### 显式上界不能掩盖实际写入
 
 ~~~flurry
 -- 拒绝：实际行为不被只读上界允许。
-fn wrong_read_only(target: *i32)
-where outcomes read<target>
+pub fn wrong_read_only(target: *i32)
+where outcomes read(target)
 {
     target.* = 0;
 }
@@ -89,8 +129,8 @@ where outcomes read<target>
 struct PointerBox {
     pointer: *i32,
 
-    fn pointer_value(*self) -> *i32
-    where outcomes read<self.pointer>
+    pub fn pointer_value(*self) -> &self.pointer.* *i32
+    where outcomes read(self.pointer)
     {
         self.pointer.*
     }
@@ -104,7 +144,30 @@ test {
 }
 ~~~
 
-pointer_value 读取存放指针的字段，结果继续携带 number 的依赖；输出时的解引用才读取 i32 目标。因此字段读取上界不能抹去返回指针的依赖关系。
+`self.pointer` 类型为 `**i32`，走最浅层 `AsCell` 得到 `self.pointer'refcell`（存放 `*i32` 的字段槽位本身），而不解引用到最内层的 `i32`。输出时的 `pointer.*` 才真正读取 `number`。
+
+### 条件 `outcomes` 与 `Vec` 的扩容/清空区分
+
+~~~flurry
+impl Vec<T> where T {
+    pub fn push(*self, value: T) -> !AllocErr void
+    where outcomes
+        case:within_cap self.length() < self.capacity() =>
+            modify(self) and write(self.at_view(self.length())),
+        case:need_realloc else =>
+            modify(self) and kill(self.buffer()),
+        ensures:len_inc self.length() == self.length()'old + 1
+    { ... }
+
+    pub fn clear(*self)
+    where outcomes
+        modify(self) and kill(self.sub_view(0, self.length())),
+        ensures:empty self.length() == 0
+    { ... }
+}
+~~~
+
+`modify(self)` 指代描述符本身；`self.length()` / `self.buffer()` 沿普通方法接收者适配自动解引用。`case:need_realloc` 终结整块堆分配 `buffer`，而 `clear` 仅终结元素区 `sub_view(0, length)` 并保留堆分配。
 
 ### 清理效果属于函数行为
 
@@ -124,37 +187,52 @@ fn quiet_body() {
 }
 ~~~
 
-quiet_body 的完整行为包含输出。只扫描显式函数调用而漏掉清理，会错误地把它当成无外部效果。
+`quiet_body` 的完整行为包含 `system()` 输出。只扫描显式函数调用而漏掉清理，会错误地把它当成无外部效果。
 
 ## 与 Rust / Zig / C / C++ 的关键差异
 
-这些语言的普通函数签名没有与整套六种效果及状态关系对等的通用入口。Rust 的引用和生命周期、C 的 restrict、C++ 的资源包装以及 Zig 的显式 allocator 参数，分别表达部分访问或责任约束，不能单独代替完整关系契约。
+这些语言的普通函数签名没有与整套六种效果及两张图关系对等的通用入口。Rust 的引用和生命周期、C 的 `restrict`、C++ 的资源包装以及 Zig 的显式 allocator 参数，分别表达部分访问或责任约束，不能单独代替完整关系契约。
 
 编译器内部也会区分内存读取、写入等效果；LLVM 的相关属性是后端优化契约，不能只按名称与源语言效果互换。[LLVM 函数属性](https://llvm.org/docs/LangRef.html#function-attributes)
 
 ## 运行时实现设计引导
 
-效果描述不要求每次 read/write 都进入运行时日志。静态已验证的行为直接执行；需要动态保持的条件由具体检查或协议承担。
+效果描述不要求每次 `read`/`write` 都进入运行时日志。静态已验证的行为直接执行；需要动态保持的条件由具体检查或协议承担。
 
 受检调用在取得前置依据后执行，并按实际出口交付后置状态。系统动作和 allocator 行为不能因为没有最终返回值或发生在私有实现中而自动删除。
 
 ## 编译器实现引导
 
-编译器为每个操作应用顺序转移，再生成边界摘要：
+### 两张图流敏感状态转移与摘要
+
+编译器在单函数控制流上执行前向流敏感分析，维护三元抽象状态 $\Sigma = (G_R,\ G_D,\ \mathcal{F})$，跨函数边界只实例化摘要而不展开函数体：
 
 ~~~text
-State = 位置状态、责任、区域与世代、依赖、内容事实、有效环境
-Contract = 入口要求、可能效果、各出口状态关系、结果要求、剩余责任
+G_R (资源图) = 节点(id, kind, gen, Singleton|Summary, Alive|Dead)、contains 层级、owns 边、槽位初始化状态
+G_D (依赖图) = holder -> Set<(MemoryView, Alive|LayoutStable, provenance)> + 按根节点的反向索引
+F   (事实库) = 当前路径上的符号标量关系、区间关系与带版本内存观察
+Contract     = 入口要求、条件足迹上界、各出口状态关系、结果依赖、剩余责任
 ~~~
 
-1. 应用操作前提，区分不成立与未知。
-2. 记录真实读取、写入、终结和外界动作。
-3. 更新状态、内容版本及反向依赖。
-4. 纳入所有隐式清理和被调用契约。
-5. 在边界隐藏已证明不可观察的私有动作。
-6. 核验可见行为被显式上界允许，交付其余关系。
+1. 按语句顺序检查操作前提（区分 `True`、`False` 与 `Unknown`）。
+2. 在 $G_R$ 与 $G_D$ 上同步执行转移：`read` 核验前提；`write` 先清理被覆盖旧值、对 `Singleton` 执行强更新（`Summary`/别名执行弱更新）、查反向索引失效重叠内容事实与 `LayoutStable` 变体载荷视图；`move` 转移 `owns` 与依赖边但不 `kill` 底层堆资源；`kill` 终结节点及其 `contains` 子树并延迟到后续实际使用/逃逸处按 `provenance` 报短因果链。
+3. 控制流合流时，效果足迹与 $G_D$ 依赖边取并集（may），存活/初始化与事实库 $\mathcal{F}$ 取交集（must）。
+4. 在所有出口（正常返回、错误传播、提前退出）展开剩余局部资源的逆序 `Drop`，检查返回值、写入外部的值及逃逸闭包环境在 $G_D$ 中的全部依赖目标仍为 `Alive`。
+5. 隐藏已证明不逃逸的私有局部节点，产出调用摘要；对显式 `outcomes` 或公开边界签名执行上界核验。
 
-分支合成取可能影响的并集、共同保证的交集，并保留预算内可表达的条件关联。循环和递归采用有预算的不动点；超限返回未知或保守摘要，不默认为无效果。
+### 符号化分析的五条硬边界
+
+为保证分析时间可控、诊断稳定，符号化遵循五条硬边界：
+
+1. **封装展开边界**：`spec fn` 仅在私有字段可见的模块内展开为物理 `'cell`/`'refcell`；跨私有封装或泛型 trait 边界停留在抽象符号视图，仅凭公开或自动导出的 `lemma` 推理。
+2. **值符号化边界**：仅将整数/布尔 SSA 快照、区间端点和带版本号的纯 `spec fn` 观察纳入 $\mathcal{F}$；浮点算术、外部 I/O、无契约 FFI 与未展开递归结果直接抽象为 `⊤`。
+3. **循环有限抽象**：循环内静态分配点采用 **1-step recency abstraction**（拆为“本次迭代 `Singleton`”+“历史迭代 `Summary`”），避免无限生成节点；计数循环自动提取单调区间，一般循环采用有界轮次 widening 并在超限时保守扩大。
+4. **别名不指数分拆**：不对多指针参数枚举 $2^{k^2}$ 种别名组合；未证分离默认按可能重叠保守处理，仅在需要分离前提时按需查询 `separated(V1, V2)`。
+5. **严格三值语义**：区分证伪（`False`）与超能力/超预算（`Unknown`）；`Unknown` 绝不静默当真，在普通检查处报告精确残余义务，在 `assumes` 处按规则衔接合法 runtime checker。
+
+---
+
+### 当前编译器实现接线记录
 
 局部存储的位置身份与参数所指向的位置身份必须分开。将局部字段的地址传给辅助函数后，辅助函数的读写契约仍要在实际位置上检查；只有在生成调用边界摘要时，才能隐藏已确认不逃逸的私有存储访问。不能把局部变量编号当作参数编号，也不能因为外部摘要没有记录某次写入，就跳过所有者可用性、初始化或析构检查。
 

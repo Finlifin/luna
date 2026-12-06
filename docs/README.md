@@ -112,6 +112,7 @@ Flurry 是一门面向系统级编程的语言，在正确性、性能、抽象�
 | [模板宏](macro/template-macro.md) | 文件内捕获、替换与按组展开 |
 | [构造宏](macro/construction-macro.md) | AST、PEG、token 与原始文本输入 |
 | [属性系统](comptime/attribute.md) | 属性 Object、configuration 与读取 |
+| [官方属性键集中规范](comptime/official-attribute-keys.md) | `__flurry_*` 键命名、登记表与 `attrs` 包装规范 |
 
 ### 5. 代数效应
 
@@ -135,6 +136,7 @@ Flurry 是一门面向系统级编程的语言，在正确性、性能、抽象�
 | 文档 | 内容 |
 |------|------|
 | [安全等级](program-verification/safety.md) | 三个等级的语义、调用规则、安全哲学 |
+| [程序验证与结构化程序观测构想](program-verification/design-vision.md) | OSL + host IIR、渐进验证、RV 与 SPO（自举后构想） |
 
 ### 7. 流水线映射
 
@@ -172,6 +174,8 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 | [两阶段计算与冻结](compilation/staging-and-freezing.md) | Interpretation、invocation、残余与实例状态 |
 | [运行时依赖类型的表示](compilation/runtime-dependent-types.md) | 带洞类型结构、substitution、identity 与环境 |
 | [增量查询与诊断](compilation/incremental-queries.md) | 查询粒度、失效、循环、结果与诊断恢复 |
+| [增量加速与语言约束](compilation/incremental-architecture.md) | 推拉混合、五级漏斗、`glob import`、两级孤儿规则与宏边界 |
+| [DOD 布局与并行化](compilation/dod-and-parallelism.md) | 64B 缓存行 SoA、`1+31` 句柄、同构 `mmap` 镜像与函数级并行 |
 | [IIR 与代码交付](compilation/iir-and-codegen.md) | 高级操作、类型完成条件、后续转换与目标交付 |
 
 ## 程序合成

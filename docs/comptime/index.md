@@ -293,7 +293,7 @@ comptime 参数在运行时调用约定中擦除。普通值的 `Splice` 转换�
 | 5 | [Trait 的 comptime/runtime 两相](./the-comptime-phases-of-traits.md) | 调用哪一相？开放定义如何检查？ |
 | 6 | [案例：静态形状的张量加法](./static-shaped-tensors.md) | 形状、契约和元素计算如何协作？ |
 
-[属性](./attribute.md)使用编译时表达式描述元数据。[编译流水线](../compilation/phases.md)给出编译过程的输入与输出。
+[属性](./attribute.md)使用编译时表达式描述元数据，官方属性键统一遵循[官方属性键集中规范](./official-attribute-keys.md)。[编译流水线](../compilation/phases.md)给出编译过程的输入与输出。
 
 ## 常见示例
 

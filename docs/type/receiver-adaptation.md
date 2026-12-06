@@ -55,6 +55,16 @@ normal_form_head_application -> expr<argument*>
 
 无目标上下文时保留原投影结果。`let field = pointer.value;` 得到字段指针；目标为 `u32` 的绑定可以读取其内容。目标本身尚是未知元变量时，不凭便利性把它先固定为某个更深 pointee。
 
+### `AsCell` 目标引导适配
+
+在规格上下文（如 `outcomes` 中的 `read`/`write`/`kill`、`&e T` 可达性限定及参数类型为 `builtin.MemoryView` 的 `spec fn` 调用）中，当明确目标类型为 `builtin.MemoryView` 时，触发一条独立的目标引导适配规则：
+
+1. **最浅层优先，不先执行内建指针自动读取**：若表达式类型本身已是 `builtin.MemoryView`，直接通过；否则按当前显式视角顺序在**最浅层类型**上查找 `AsCell` 实现，并插入单步 `.as_cell()` 适配。
+2. **不自动解引用也不回退 `'cell`**：不得为了寻找内层类型的 `AsCell` 而先行插入 `*T` 自动解引用；若当前类型未实现 `AsCell`，直接报类型错误并引导用户显式使用 `'cell` 或具名 `spec fn` 视图，不隐式回退为 `'cell`。
+3. **仅在明确目标为 `builtin.MemoryView` 时触发**：目标仍为未知类型元变量时不触发该适配。
+4. **与方法接收者查找正交**：在规格表达式内部调用方法（如 `*Vec<T>` 上调用 `self.length()` 或 `self.buffer()`）仍沿普通方法接收者规则自动解引用；仅当表达式本身直接交付给期望 `builtin.MemoryView` 的位置（如 `modify(self)`）时，才停在最浅层走 `AsCell`（从而 `*Slice<T>` 命中 `*T` 指代切片描述符本身，显式写 `self.*` 才命中 `Slice<T>` 指代元素区间；`**i32` 仅解一层指向指针槽位本身）。
+5. **纯规格层执行**：`AsCell.as_cell` 为 `spec fn`，该适配仅参与规格与验证层求值，不产生 runtime 动作，也不触发仿射移动或消耗。
+
 ### 执行与其他适配
 
 接收者表达式只求值一次。只执行选中路径上的转换和解引用，顺序与显式展开一致；候选搜索不执行 runtime 动作。产生的效果、依赖和临时对象清理均须保留。

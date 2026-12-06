@@ -58,15 +58,11 @@ where requires value < 4294967295u32,
 }
 ```
 
-`verified` 函数通过 `requires`（前置条件）和 `ensures`（后置条件）子句声明逻辑规范。实现的证明义务在 instantiated IR 上兑现。调用方依照声明契约检查入口及后续操作；相关实现证明失败时，不得交付依赖它的程序。
+`verified` 函数通过 `requires`（前置条件）、`ensures`（后置条件）、`outcomes`、`invariant`、`decreases` 等子句以及 `asserts` 与 `'unfold`/`'fold` 视图提示声明逻辑规范（各验证子句与语句均支持附加 `:label` 便于诊断定位）。实现证明在 **host pipeline IIR（具体实例）** 上兑现；泛型 `verified fn` 按具体实例检查，由库作者自行编写 test case 触发实例化验证。调用方依照声明契约检查入口及后续操作；相关实现证明失败时，不得交付依赖它的程序。
 
-设计目标包括与以下形式化方法的集成：
+形式化基底为 **Outcome Logic + Separation Logic（OSL）**；代数组合方面仅支持 **direct passing** 风格的代数效应，非 direct passing 代数效应与 `verified` 的边界通过 `assumes`（渐进验证 / 运行时验证）沟通。
 
-- **Outcome Separation Logic（OSL）**
-- **Reachability Logic（RL）**
-- **Matching Logic**
-
-`verified` 主要面向需要高可信度的核心组件：密码学原语、内核关键路径、金融逻辑等。
+`verified` 主要面向需要高可信度的核心组件：密码学原语、内核关键路径、金融逻辑等。完整的一般程序验证、渐进验证与结构化程序观测（SPO）规划留待自举后实施，见[程序验证与结构化程序观测构想](design-vision.md)。
 
 safe 调用 verified 不改变自己的检查载体；契约与证明依赖的交接见[契约、推导与验证](../resource-management/contracts-and-verification.md)。
 
