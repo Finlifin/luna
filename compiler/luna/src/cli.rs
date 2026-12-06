@@ -178,6 +178,13 @@ pub enum Command {
         entry: String,
         fuel: u64,
     },
+    Workspace(Box<crate::pkg::ops::WorkspaceRequest>),
+    Run(Box<crate::pkg::ops::RunRequest>),
+    PkgInit(crate::pkg::ops::InitOptions),
+    PkgTree(crate::pkg::ops::TreeOptions),
+    PkgLock(crate::pkg::ops::LockOptions),
+    PkgMetadata(crate::pkg::ops::MetadataOptions),
+    PkgAdd(crate::pkg::ops::AddOptions),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {

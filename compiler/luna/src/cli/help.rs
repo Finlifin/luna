@@ -1,11 +1,12 @@
 //! Command-scoped help for the public CLI.
 pub const USAGE: &str = "Usage: luna <command> [options]\n       luna help [command]";
 
-pub const HELP: &str = "Luna — Flurry compiler\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  test        Run tests (--engine native|reference; default native)\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, NIR, IIR, LLVM, assembly or attributes\n  comptime    Invoke a comptime function\n  interpret   Execute a runtime entry in the reference interpreter\n  analyze     Inspect resources or text regions\n  packages    Apply a command to explicit package inputs\n  serve       Serve the versioned package stream protocol\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
+pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, NIR, IIR, LLVM, assembly or attributes\n  comptime    Invoke a comptime function\n  interpret   Execute a runtime entry in the reference interpreter\n  analyze     Inspect resources or text regions\n  packages    Apply a command to explicit package inputs\n  serve       Serve the versioned package stream protocol\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
 
 const FRONTEND: &str = "
 Frontend options:
   --sysroot <path>
+  --no-sysroot
   --cache-dir <path>
   --no-cache
   -j, --jobs <count>
@@ -23,8 +24,18 @@ Targets describe build context, not cross-compiling backend selection.
 Paths need not be UTF-8. Use -- before a source path beginning with a dash.
 ";
 
+const WORKSPACE_OPTS: &str = "
+Package / umbrella options:
+  --workspace                Operate on all umbrella members in topological order
+  -p, --member <name>        Select a specific umbrella member package
+  --locked                   Verify luna.lock before executing
+  --release                  Compile in release mode
+";
+
+const TARGET_OPTS: &str = "  --bin <name>               Select a named binary target\n  --example <name>           Select a named example target (includes dev_dependencies)\n";
+
 const HOST: &str = "
-Host options (build, native tests, LLVM/assembly dumps):
+Host options (build, run, native tests, LLVM/assembly dumps):
   --opt-level 0|1|2|3
   --host-intrinsic <operation=selector> (repeatable)
   --host-fma <selector>, --host-sqrt <selector>, --host-copysign <selector>
@@ -88,25 +99,46 @@ fn command_help(name: &str) -> Result<String, String> {
     }
     let usage = match name {
         "check" => {
-            "check <input.fl> [options]\n  Type-check through NIR and run flow/resource/move verification when\n  Copy/Drop protocols are bound (e.g., via --sysroot) without emitting\n  an output artifact."
+            "check [<input.fl|dir>] [options]\n  Type-check through NIR and run flow/resource/move verification when\n  Copy/Drop protocols are bound (e.g., via --sysroot or package auto-discovery)\n  without emitting an artifact. Omit the path inside a package or umbrella."
         }
         "build" => {
-            "build <input.fl> -o <path> [--entry <name>] [--emit executable|object|bitcode]\n  Entry defaults to main; output is required."
+            "build [<input.fl|dir>] [-o <path>] [--entry <name>] [--emit executable|object|bitcode]\n  Entry defaults to main. For package manifests, output defaults to\n  <pkg_root>/target/luna/<target_name>; bare .fl inputs require -o <path>."
+        }
+        "run" => {
+            "run [<input.fl|dir>] [--bin <name>] [--example <name>] [-p <pkg>] [--release] [--locked] [options] [-- <args>...]\n  Compile a package target or source file to a native executable and run it,\n  inheriting stdio and returning its exit code."
         }
         "test" => {
-            "test <input.fl> [--engine native|reference] [--list] [--filter <text>]\n  --timeout-ms <ms> sets the native per-test deadline. --list only discovers\n  tests and cannot be combined with --engine or --timeout-ms."
+            "test [<input.fl|dir>] [--engine native|reference] [--list] [--filter <text>]\n  --timeout-ms <ms> sets the native per-test deadline. --list only discovers\n  tests and cannot be combined with --engine or --timeout-ms.\n  Includes primary package dev_dependencies."
+        }
+        "init" => {
+            "init [--lib | --bin | --umbrella] [--name <name>] [--namespace <ns>] [dir]\n  Initialize a Flurry package or umbrella workspace in an existing directory\n  (defaults to --lib in the current directory)."
+        }
+        "new" => {
+            "new <dir> [--lib | --bin | --umbrella] [--name <name>] [--namespace <ns>]\n  Create a new directory and initialize a Flurry package or umbrella workspace\n  (defaults to --lib)."
+        }
+        "add" => {
+            "add <dep_path_or_member> [--alias <name>] [--dev] [--version <req>] [--manifest-path <path>]\n  Safely add a dependency entry to package.fl and validate the resulting graph."
+        }
+        "tree" => {
+            "tree [path] [--workspace] [-p <pkg>] [--depth <n>] [--duplicates]\n  Render the resolved package dependency tree with versions, paths, and\n  repeated-node (*) markers."
+        }
+        "lock" => {
+            "lock [path] [--check]\n  Generate or update luna.lock (v1) with SHA-256 package content checksums.\n  With --check, verify the existing luna.lock and exit non-zero on drift."
+        }
+        "metadata" => {
+            "metadata [path] [--format json|text]\n  Emit resolved package and umbrella workspace metadata (defaults to json)."
         }
         "dump" => {
-            "dump <input.fl> [--emit ast|hir|nir|iir|llvm|asm|attributes|merged-attributes]\n  Defaults to nir. --entry <name> (default main) applies to iir, llvm and asm."
+            "dump [<input.fl|dir>] [--emit ast|hir|nir|iir|llvm|asm|attributes|merged-attributes]\n  Defaults to nir. --entry <name> (default main) applies to iir, llvm and asm."
         }
         "comptime" => {
-            "comptime <input.fl> --entry <name> [--definition-fuel <steps>]\n  Invoke a comptime function and print its result.\n  --fuel includes source phase preparation and execution."
+            "comptime [<input.fl|dir>] --entry <name> [--definition-fuel <steps>]\n  Invoke a comptime function and print its result.\n  --fuel includes source phase preparation and execution."
         }
         "interpret" => {
-            "interpret <input.fl> [--entry <name>]\n  Reference-execute a runtime entry (default main) and print its value."
+            "interpret [<input.fl|dir>] [--entry <name>]\n  Reference-execute a runtime entry (default main) and print its value."
         }
         "analyze" => {
-            "analyze <resources|text-regions> <input.fl> [--entry <name>]\n  Entry defaults to main. resources requires --copy-protocol; optional\n  --drop-protocol supplies cleanup planning. Analysis is not verification."
+            "analyze <resources|text-regions> [<input.fl|dir>] [--entry <name>]\n  Entry defaults to main. resources requires --copy-protocol; optional\n  --drop-protocol supplies cleanup planning. Analysis is not verification."
         }
         "packages" => {
             "packages <check|build|test|dump|comptime|interpret|analyze> [command options]\n  --package <id> <identity> <name> <entry> (repeatable)\n  --primary <id> [--dependency <requester> <alias> <provider>]\n  [--builtin <id>] [--builtin-impl-package <id>] [--with-inputs]\n  [--package-metadata-v1 <hex>]\n  No positional source path; actions and options match source commands."
@@ -120,11 +152,25 @@ fn command_help(name: &str) -> Result<String, String> {
         _ => return Err(format!("unknown command '{name}'")),
     };
     let mut text = format!("Usage: luna {usage}\n");
-    if matches!(name, "serve" | "packages" | "analyze" | "clean") {
+    if matches!(
+        name,
+        "serve"
+            | "packages"
+            | "analyze"
+            | "clean"
+            | "init"
+            | "new"
+            | "add"
+            | "tree"
+            | "lock"
+            | "metadata"
+    ) {
         return Ok(text);
     }
     if name != "check" {
-        text.push_str("\n  -o, --output <path>        Write output to a file\n");
+        if name != "run" {
+            text.push_str("\n  -o, --output <path>        Write output to a file\n");
+        }
         if name == "dump" {
             text.push_str(&format!(
                 "  --fuel <steps>             Action budget (default {}; dump: iir/llvm/asm only)\n",
@@ -137,18 +183,22 @@ fn command_help(name: &str) -> Result<String, String> {
             ));
         }
     }
-    if matches!(name, "build" | "test" | "dump") {
+    if matches!(name, "build" | "run" | "test" | "dump") {
         text.push_str(HOST);
     }
-    if matches!(name, "build" | "test" | "dump" | "interpret") {
+    if matches!(name, "build" | "run" | "test" | "dump" | "interpret") {
         text.push_str(
             "\n  --inline-functions        Requires resource bindings; not test --list\n",
         );
     }
-    if matches!(name, "build" | "dump") {
+    if matches!(name, "build" | "run" | "dump") {
         text.push_str(
             "  --discard-result          Retire result silently; requires Copy/Drop bindings\n",
         );
+    }
+    text.push_str(WORKSPACE_OPTS);
+    if matches!(name, "build" | "run" | "check" | "dump" | "interpret") {
+        text.push_str(TARGET_OPTS);
     }
     text.push_str(FRONTEND);
     Ok(text)
@@ -168,21 +218,39 @@ pub fn help(path: &[&str]) -> Result<String, String> {
                 "--inline-functions analyzes expanded bodies. Resource flags are not accepted."
             };
             Ok(format!(
-                "Usage: luna analyze {topic} <input.fl> [options]\n  --entry <name> (default main)\n  --fuel <steps>\n  -o, --output <path>\n{details}\nAnalysis is not verification.\n{FRONTEND}"
+                "Usage: luna analyze {topic} [<input.fl|dir>] [options]\n  --entry <name> (default main)\n  --fuel <steps>\n  -o, --output <path>\n{details}\nAnalysis is not verification.\n{WORKSPACE_OPTS}{FRONTEND}"
             ))
         }
         ["packages", rest @ ..]
             if !rest.is_empty()
                 && !matches!(
                     rest[0],
-                    "packages" | "serve" | "bindings" | "fmt" | "lsp" | "clean"
+                    "packages"
+                        | "serve"
+                        | "bindings"
+                        | "fmt"
+                        | "lsp"
+                        | "clean"
+                        | "run"
+                        | "init"
+                        | "new"
+                        | "add"
+                        | "tree"
+                        | "lock"
+                        | "metadata"
                 ) =>
         {
             let text = help(rest)?;
-            Ok(format!("{}{PACKAGE_INPUTS}", text.replacen("Usage: luna ", "Usage: luna packages ", 1)
-                .replace(" <input.fl>", "")
-                .replace("Paths need not be UTF-8. Use -- before a source path beginning with a dash.",
-                         "Package entry paths need not be UTF-8.")))
+            Ok(format!(
+                "{}{PACKAGE_INPUTS}",
+                text.replacen("Usage: luna ", "Usage: luna packages ", 1)
+                    .replace(" [<input.fl|dir>]", "")
+                    .replace(" <input.fl>", "")
+                    .replace(
+                        "Paths need not be UTF-8. Use -- before a source path beginning with a dash.",
+                        "Package entry paths need not be UTF-8."
+                    )
+            ))
         }
         _ => Err(format!("unknown command path '{}'", path.join(" "))),
     }

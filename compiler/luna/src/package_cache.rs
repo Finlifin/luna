@@ -1551,6 +1551,9 @@ fn hash_single_package_sources(
             if let Some(scripts_dir) = crate::macro_host::scripts_exclusion(&package.entry) {
                 exclusions.push(scripts_dir);
             }
+            if let Some(bin_dir) = crate::pkg::manifest::package_bin_dir_exclusion(&package.entry) {
+                exclusions.push(bin_dir);
+            }
             let (discovered_files, discovered_dirs) =
                 crate::frontend::discover_sources_excluding(&directory, &exclusions)?;
             files = discovered_files;

@@ -32,3 +32,4 @@ pub mod package_stream;
 pub mod host;
 
 pub mod build_context;
+pub mod pkg;

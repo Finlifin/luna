@@ -6101,6 +6101,7 @@ mod layout_budget_tests {
                     pointer_params: vec![],
                 }),
                 callsite_behaviors: vec![],
+                separated_params: vec![],
             }],
             ..Default::default()
         };

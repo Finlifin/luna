@@ -1564,6 +1564,11 @@ fn compile_packages_core(
                 if let Some(scripts_dir) = crate::macro_host::scripts_exclusion(&package.entry) {
                     exclusions.push(scripts_dir);
                 }
+                if let Some(bin_dir) =
+                    crate::pkg::manifest::package_bin_dir_exclusion(&package.entry)
+                {
+                    exclusions.push(bin_dir);
+                }
             }
             let (files, directories) = discover_sources_excluding(directory, &exclusions)?;
             let canonical_root =

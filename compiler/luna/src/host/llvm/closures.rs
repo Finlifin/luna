@@ -1109,6 +1109,7 @@ mod state_count_tests {
                 },
                 behavior: None,
                 callsite_behaviors: Vec::new(),
+                separated_params: Vec::new(),
             }],
             ..Default::default()
         };

@@ -27,6 +27,19 @@ fn main() -> ExitCode {
 
     luna::diagnostic_render::reset_emitted_diagnostic();
 
+    if let Command::Run(mut request) = command {
+        request.options.incremental.single_shot = true;
+        return match request.execute() {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(message) => {
+                if !luna::diagnostic_render::has_emitted_diagnostic() {
+                    report_error(&message);
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     match &mut command {
         Command::Check(options)
         | Command::Compile(options)
@@ -42,16 +55,41 @@ fn main() -> ExitCode {
         Command::CheckPackages(request) | Command::Packages(request) => {
             request.options.incremental.single_shot = true;
         }
-        Command::Fmt(_)
+        Command::Workspace(request) => {
+            request.options.incremental.single_shot = true;
+        }
+        Command::Run(_)
+        | Command::Fmt(_)
         | Command::Lsp(_)
         | Command::PackageStream { .. }
         | Command::Help
         | Command::HelpTopic(_)
-        | Command::Clean { .. } => {}
+        | Command::Clean { .. }
+        | Command::PkgInit(_)
+        | Command::PkgTree(_)
+        | Command::PkgLock(_)
+        | Command::PkgMetadata(_)
+        | Command::PkgAdd(_) => {}
     }
 
     let result = match command {
-        Command::Fmt(_) | Command::Lsp(_) => unreachable!(),
+        Command::Fmt(_) | Command::Lsp(_) | Command::Run(_) => unreachable!(),
+        Command::Workspace(request) => request.execute(),
+        Command::PkgInit(opts) => {
+            luna::pkg::ops::init_package(&opts).and_then(|msg| output::write_stdout(&msg))
+        }
+        Command::PkgTree(opts) => {
+            luna::pkg::ops::render_tree(&opts).and_then(|msg| output::write_stdout(&msg))
+        }
+        Command::PkgLock(opts) => {
+            luna::pkg::ops::run_lock(&opts).and_then(|msg| output::write_stdout(&msg))
+        }
+        Command::PkgMetadata(opts) => {
+            luna::pkg::ops::render_metadata(&opts).and_then(|msg| output::write_stdout(&msg))
+        }
+        Command::PkgAdd(opts) => {
+            luna::pkg::ops::add_dependency(&opts).and_then(|msg| output::write_stdout(&msg))
+        }
         Command::PackageStream { capacity } => {
             luna::package_stream::serve(&mut io::stdin().lock(), &mut io::stdout().lock(), capacity)
         }

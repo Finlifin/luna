@@ -1487,9 +1487,12 @@ fn compile_bound_for_target_with_options(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        let exclusions: Vec<_> = crate::macro_host::scripts_exclusion(&options.input)
+        let mut exclusions: Vec<_> = crate::macro_host::scripts_exclusion(&options.input)
             .into_iter()
             .collect();
+        if let Some(bin_dir) = crate::pkg::manifest::package_bin_dir_exclusion(&options.input) {
+            exclusions.push(bin_dir);
+        }
         let (files, directories) = discover_sources_excluding(directory, &exclusions)?;
         instance.vfs_mut().source_directories = directories;
         for relative in files {

@@ -1,5 +1,14 @@
 //! Public command grammar, independent of the versioned package wire format.
-use super::{Command, OsString};
+use super::{Command, HostOutput, OsString};
+use crate::pkg::manifest::{
+    ResolveOptions, TargetSelection, find_nearest_manifest, resolve_graph_for_input,
+};
+use crate::pkg::ops::{
+    AddOptions, InitKind, InitOptions, LockOptions, MetadataFormat, MetadataOptions, RunRequest,
+    TreeOptions, WorkspaceAction, WorkspaceRequest,
+};
+use crate::pkg::sysroot::{SysrootContext, resolve_sysroot};
+use std::path::{Path, PathBuf};
 
 use super::help::help;
 
@@ -27,7 +36,20 @@ fn value_allow_empty(args: &[OsString], index: &mut usize, flag: &str) -> Result
     value_with_empty(args, index, flag, true)
 }
 
+fn value_utf8(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, String> {
+    value(args, index, flag)?
+        .into_string()
+        .map_err(|_| format!("{flag} value must be UTF-8"))
+}
+
 fn once(slot: &mut Option<OsString>, value: OsString, flag: &str) -> Result<(), String> {
+    if slot.replace(value).is_some() {
+        return Err(format!("{flag} may only be specified once"));
+    }
+    Ok(())
+}
+
+fn once_string(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
     if slot.replace(value).is_some() {
         return Err(format!("{flag} may only be specified once"));
     }
@@ -125,9 +147,31 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             index += 1;
         }
         return Ok(Command::Clean {
-            cache_dir: cache_dir.map(std::path::PathBuf::from),
+            cache_dir: cache_dir.map(PathBuf::from),
         });
     }
+    if first == "init" {
+        return parse_init_or_new(&args, false);
+    }
+    if first == "new" {
+        return parse_init_or_new(&args, true);
+    }
+    if first == "tree" {
+        return parse_tree(&args);
+    }
+    if first == "lock" {
+        return parse_lock(&args);
+    }
+    if first == "metadata" {
+        return parse_metadata(&args);
+    }
+    if first == "add" {
+        return parse_add(&args);
+    }
+    if first == "run" {
+        return parse_run(&args);
+    }
+
     let packages = first == "packages";
     let mut start = if packages { 2 } else { 1 };
     let command = if packages {
@@ -141,7 +185,21 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         return Err("bindings is a help topic; use luna help bindings".into());
     }
     help(&[command])?;
-    if matches!(command, "packages" | "serve" | "fmt" | "lsp" | "clean") {
+    if matches!(
+        command,
+        "packages"
+            | "serve"
+            | "fmt"
+            | "lsp"
+            | "clean"
+            | "run"
+            | "init"
+            | "new"
+            | "add"
+            | "tree"
+            | "lock"
+            | "metadata"
+    ) {
         return Err(format!("unsupported packages action '{command}'"));
     }
     if packages && args.len() == 3 && args[2] == "--help" {
@@ -160,11 +218,20 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     } else {
         None
     };
+
     let mut forwarded = Vec::new();
     let mut flags = std::collections::BTreeSet::new();
     let (mut input, mut entry, mut emit, mut engine) = (None, None, None, None);
     let mut list = false;
     let mut timeout = false;
+    let mut workspace = false;
+    let mut member: Option<String> = None;
+    let mut locked = false;
+    let mut release = false;
+    let mut no_sysroot = false;
+    let mut bin_target: Option<String> = None;
+    let mut example_target: Option<String> = None;
+
     let mut index = start;
     while index < args.len() {
         let arg = &args[index];
@@ -190,6 +257,55 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
                 }
                 input = Some(args[index + 1].clone());
                 break;
+            }
+            "--workspace" if !packages => {
+                if std::mem::replace(&mut workspace, true) {
+                    return Err("--workspace may only be specified once".into());
+                }
+            }
+            "-p" | "--member" | "--package-name" if !packages => {
+                once_string(&mut member, value_utf8(&args, &mut index, flag)?, flag)?;
+            }
+            "--locked" if !packages => {
+                if std::mem::replace(&mut locked, true) {
+                    return Err("--locked may only be specified once".into());
+                }
+            }
+            "--release" if !packages => {
+                if std::mem::replace(&mut release, true) {
+                    return Err("--release may only be specified once".into());
+                }
+            }
+            "--no-sysroot" => {
+                if std::mem::replace(&mut no_sysroot, true) {
+                    return Err("--no-sysroot may only be specified once".into());
+                }
+            }
+            "--bin" if !packages => {
+                if !matches!(
+                    command,
+                    "build" | "check" | "dump" | "interpret" | "analyze"
+                ) {
+                    return Err(format!("--bin is not valid for {command}"));
+                }
+                once_string(
+                    &mut bin_target,
+                    value_utf8(&args, &mut index, "--bin")?,
+                    "--bin",
+                )?;
+            }
+            "--example" if !packages => {
+                if !matches!(
+                    command,
+                    "build" | "check" | "dump" | "interpret" | "analyze"
+                ) {
+                    return Err(format!("--example is not valid for {command}"));
+                }
+                once_string(
+                    &mut example_target,
+                    value_utf8(&args, &mut index, "--example")?,
+                    "--example",
+                )?;
             }
             "--entry" => {
                 if matches!(command, "check" | "test") {
@@ -258,99 +374,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
                     "--build-target" => 3,
                     "--package-build-target" => 4,
                     "--package-build-feature" => 2,
-                    "--sysroot"
-                    | "--cache-dir"
-                    | "-j"
-                    | "--jobs"
-                    | "--fuel"
-                    | "--dispatch-fuel"
-                    | "--build-mode"
-                    | "--build-feature"
-                    | "--package-build-mode"
-                    | "--copy-protocol"
-                    | "--drop-protocol"
-                    | "--splice-protocol"
-                    | "--meta-list-type"
-                    | "--tuple-type"
-                    | "--array-type"
-                    | "--maybe-uninit-storage-type"
-                    | "--manually-drop-storage-type"
-                    | "--index-protocol"
-                    | "--index-mut-protocol"
-                    | "--space-apply-protocol"
-                    | "--comptime-index-protocol"
-                    | "--ord-protocol"
-                    | "--eq-protocol"
-                    | "--comptime-ord-protocol"
-                    | "--comptime-eq-protocol"
-                    | "--list-pattern-protocol"
-                    | "--comptime-list-pattern-protocol"
-                    | "--stable-list-pattern-protocol"
-                    | "--list-pattern-endless-protocol"
-                    | "--stable-list-pattern-endless-protocol"
-                    | "--range-full-type"
-                    | "--range-from-type"
-                    | "--range-to-type"
-                    | "--range-to-inclusive-type"
-                    | "--range-type"
-                    | "--range-inclusive-type"
-                    | "--range-end-type"
-                    | "--range-pattern-protocol"
-                    | "--stable-range-pattern-protocol"
-                    | "--concat-protocol"
-                    | "--comptime-concat-protocol"
-                    | "--concat-pattern-protocol"
-                    | "--stable-concat-pattern-protocol"
-                    | "--map-pattern-protocol"
-                    | "--stable-map-pattern-protocol"
-                    | "--struct-pattern-protocol"
-                    | "--stable-struct-pattern-protocol"
-                    | "--type-pattern-protocol"
-                    | "--literal-into-protocol"
-                    | "--implies-protocol"
-                    | "--comptime-implies-protocol"
-                    | "--deref-protocol"
-                    | "--deref-mut-protocol"
-                    | "--reference-protocol"
-                    | "--implicit-passing-protocol"
-                    | "--call-context-type"
-                    | "--call-description-type"
-                    | "--source-span-type"
-                    | "--iterator-protocol"
-                    | "--into-iterator-protocol"
-                    | "--variadic-collector-protocol"
-                    | "--try-variadic-collector-protocol"
-                    | "--extended-variadic-collector-protocol"
-                    | "--add-protocol"
-                    | "--sub-protocol"
-                    | "--mul-protocol"
-                    | "--div-protocol"
-                    | "--rem-protocol"
-                    | "--neg-protocol"
-                    | "--not-protocol"
-                    | "--add-assign-protocol"
-                    | "--sub-assign-protocol"
-                    | "--mul-assign-protocol"
-                    | "--div-assign-protocol"
-                    | "--rem-assign-protocol"
-                    | "--comptime-add-assign-protocol"
-                    | "--comptime-sub-assign-protocol"
-                    | "--comptime-mul-assign-protocol"
-                    | "--comptime-div-assign-protocol"
-                    | "--comptime-rem-assign-protocol"
-                    | "--comptime-add-protocol"
-                    | "--comptime-sub-protocol"
-                    | "--comptime-mul-protocol"
-                    | "--comptime-div-protocol"
-                    | "--comptime-rem-protocol"
-                    | "--comptime-neg-protocol"
-                    | "--comptime-not-protocol"
-                    | "--comptime-intrinsic"
-                    | "--opt-level"
-                    | "--host-intrinsic"
-                    | "--host-fma"
-                    | "--host-sqrt"
-                    | "--host-copysign" => 1,
+                    _ if is_single_value_frontend_flag(flag) => 1,
                     "--definition-fuel" if command == "comptime" => 1,
                     _ => return Err(format!("unknown option '{flag}' for {command}")),
                 };
@@ -368,6 +392,17 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         }
         index += 1;
     }
+
+    if no_sysroot && flags.contains("--sysroot") {
+        return Err("--no-sysroot cannot be combined with --sysroot".into());
+    }
+    if workspace && member.is_some() {
+        return Err("--workspace cannot be combined with -p / --member".into());
+    }
+    if bin_target.is_some() && example_target.is_some() {
+        return Err("--bin cannot be combined with --example".into());
+    }
+
     let format = emit
         .as_ref()
         .map(|s| s.to_str().ok_or("format must be UTF-8"))
@@ -390,12 +425,74 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             ));
         }
     }
-    if command == "build" && !flags.contains("--output") {
-        return Err("build requires -o <path> or --output <path>".into());
-    }
     if flags.contains("--discard-result") && !(command == "build" || (command == "dump" && host)) {
         return Err("--discard-result requires build or dump --emit llvm|asm".into());
     }
+
+    let explicit_build_mode = flags.contains("--build-mode");
+    let explicit_opt_level = flags.contains("--opt-level");
+    if release {
+        if !explicit_build_mode {
+            forwarded.push("--build-mode".into());
+            forwarded.push("release".into());
+        }
+        if host && !explicit_opt_level {
+            forwarded.push("--opt-level".into());
+            forwarded.push("3".into());
+        }
+    }
+
+    // Determine whether this invocation operates in package/umbrella mode or bare-file mode.
+    let mut is_package_mode = false;
+    let mut implicit_cwd_package = false;
+    if !packages {
+        let has_pkg_flags = workspace
+            || member.is_some()
+            || locked
+            || bin_target.is_some()
+            || example_target.is_some();
+        if let Some(ref raw_input) = input {
+            let p = Path::new(raw_input);
+            if has_pkg_flags || is_package_or_umbrella_path(p)? {
+                is_package_mode = true;
+            }
+        } else {
+            let cwd = std::env::current_dir()
+                .map_err(|e| format!("cannot determine current directory: {e}"))?;
+            if find_nearest_manifest(&cwd).is_some() {
+                is_package_mode = true;
+                implicit_cwd_package = true;
+            } else if has_pkg_flags {
+                return Err(
+                    "no package.fl or umbrella.fl found in current directory or ancestors".into(),
+                );
+            } else {
+                return Err("source command requires an input path".into());
+            }
+        }
+    }
+
+    let build_omitted_output_for_package = command == "build"
+        && !flags.contains("--output")
+        && is_package_mode
+        && (implicit_cwd_package
+            || workspace
+            || member.is_some()
+            || bin_target.is_some()
+            || example_target.is_some()
+            || input.as_ref().is_some_and(|p| {
+                let path = Path::new(p);
+                path.is_dir()
+                    || path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "package.fl" || n == "umbrella.fl")
+            }));
+
+    if command == "build" && !flags.contains("--output") && !build_omitted_output_for_package {
+        return Err("build requires -o <path> or --output <path>".into());
+    }
+
     let supplied_entry = entry.is_some();
     let entry = entry.unwrap_or_else(|| "main".into());
     let mut action: Vec<OsString> = match command {
@@ -466,48 +563,797 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         _ => unreachable!(),
     };
     action.extend(forwarded);
+
+    if build_omitted_output_for_package {
+        action.push("--output".into());
+        action.push("__luna_pkg_default_output__".into());
+    }
+
     let result = if packages {
         crate::package_cli::parse(action).map(|request| Command::Packages(Box::new(request)))?
     } else {
         action.push("--".into());
-        action.push(input.ok_or("source command requires an input path")?);
+        action.push(input.clone().unwrap_or_else(|| OsString::from(".")));
         super::parse_options(action)?
     };
-    if command == "check" {
-        match result {
-            Command::Compile(mut options) => {
-                if let Some(graph) =
-                    super::manifest::resolve_package_graph_for_input(&options.input)?
-                {
-                    if !graph.dependencies.is_empty() || graph.input_was_directory {
-                        if let Some(primary_pkg) = graph
-                            .packages
-                            .iter()
-                            .find(|pkg| pkg.resolution_id == graph.primary)
-                        {
-                            options.input = primary_pkg.entry.clone();
-                        }
-                        return Ok(Command::CheckPackages(Box::new(
-                            crate::package_cli::Request {
-                                packages: graph.packages,
-                                dependencies: graph.dependencies,
-                                primary: graph.primary,
-                                builtin: None,
-                                builtin_implementation_packages: std::collections::BTreeSet::new(),
-                                options,
-                                action: crate::package_cli::Action::Compile,
-                                with_inputs: false,
-                                metadata: None,
-                            },
-                        )));
-                    }
-                }
-                Ok(Command::Check(options))
+
+    if packages {
+        return Ok(if command == "check" {
+            match result {
+                Command::Packages(request) => Command::CheckPackages(request),
+                other => other,
             }
-            Command::Packages(request) => Ok(Command::CheckPackages(request)),
+        } else {
+            result
+        });
+    }
+
+    if is_package_mode {
+        let target = if let Some(bin) = bin_target {
+            TargetSelection::Bin(bin)
+        } else if let Some(example) = example_target {
+            TargetSelection::Example(example)
+        } else {
+            TargetSelection::Default
+        };
+        let (mut options, ws_action) = match (command, result) {
+            ("check", Command::Compile(options)) => (options, WorkspaceAction::Check),
+            (
+                "build",
+                Command::Host {
+                    host_fma,
+                    host_sqrt,
+                    host_copysign,
+                    host_intrinsics,
+                    options,
+                    entry,
+                    fuel,
+                    output_kind,
+                    discard_result,
+                    inline_functions,
+                    optimization,
+                    protocols,
+                },
+            ) => (
+                options,
+                WorkspaceAction::Build {
+                    output_kind,
+                    host_fma,
+                    host_sqrt,
+                    host_copysign,
+                    host_intrinsics,
+                    discard: discard_result,
+                    entry,
+                    explicit_entry: supplied_entry,
+                    fuel,
+                    inline: inline_functions,
+                    optimization,
+                    protocols,
+                },
+            ),
+            (
+                "dump",
+                Command::Host {
+                    host_fma,
+                    host_sqrt,
+                    host_copysign,
+                    host_intrinsics,
+                    options,
+                    entry,
+                    fuel,
+                    output_kind,
+                    discard_result,
+                    inline_functions,
+                    optimization,
+                    protocols,
+                },
+            ) => (
+                options,
+                WorkspaceAction::DumpHost {
+                    assembly: output_kind == HostOutput::Assembly,
+                    host_fma,
+                    host_sqrt,
+                    host_copysign,
+                    host_intrinsics,
+                    discard: discard_result,
+                    entry,
+                    fuel,
+                    inline: inline_functions,
+                    optimization,
+                    protocols,
+                },
+            ),
+            ("dump", Command::Compile(options)) => (options, WorkspaceAction::DumpIr),
+            (
+                "dump",
+                Command::Instantiate {
+                    options,
+                    entry,
+                    fuel,
+                },
+            ) => (options, WorkspaceAction::Instantiate { entry, fuel }),
+            (
+                "test",
+                Command::Test {
+                    host_fma,
+                    host_sqrt,
+                    host_copysign,
+                    host_intrinsics,
+                    timeout,
+                    optimization,
+                    native,
+                    list_only,
+                    filter,
+                    options,
+                    inline_functions,
+                    protocols,
+                    fuel,
+                },
+            ) => (
+                options,
+                WorkspaceAction::Test {
+                    host_fma,
+                    host_sqrt,
+                    host_copysign,
+                    host_intrinsics,
+                    timeout,
+                    optimization,
+                    native,
+                    list_only,
+                    filter,
+                    fuel,
+                    inline: inline_functions,
+                    protocols,
+                },
+            ),
+            (
+                "comptime",
+                Command::Invoke {
+                    definition_fuel,
+                    protocols,
+                    options,
+                    entry,
+                    fuel,
+                },
+            ) => (
+                options,
+                WorkspaceAction::Invoke {
+                    definition_fuel,
+                    protocols,
+                    entry,
+                    fuel,
+                },
+            ),
+            (
+                "interpret",
+                Command::Interpret {
+                    options,
+                    inline_functions,
+                    entry,
+                    protocols,
+                    fuel,
+                },
+            ) => (
+                options,
+                WorkspaceAction::Interpret {
+                    entry,
+                    fuel,
+                    inline: inline_functions,
+                    protocols,
+                },
+            ),
+            (
+                "analyze",
+                Command::AnalyzeTextRegions {
+                    options,
+                    entry,
+                    fuel,
+                    inline_functions,
+                },
+            ) => (
+                options,
+                WorkspaceAction::AnalyzeTextRegions {
+                    entry,
+                    fuel,
+                    inline: inline_functions,
+                },
+            ),
+            (
+                "analyze",
+                Command::AnalyzeResources {
+                    options,
+                    entry,
+                    copy_protocol,
+                    drop_protocol,
+                    fuel,
+                },
+            ) => (
+                options,
+                WorkspaceAction::AnalyzeResources {
+                    entry,
+                    fuel,
+                    copy: copy_protocol,
+                    drop: drop_protocol,
+                },
+            ),
             _ => unreachable!(),
+        };
+        if build_omitted_output_for_package {
+            options.output = None;
+        }
+        return Ok(Command::Workspace(Box::new(WorkspaceRequest {
+            path: input.map(PathBuf::from),
+            workspace,
+            member,
+            locked,
+            release,
+            no_sysroot,
+            target,
+            options,
+            action: ws_action,
+            explicit_build_mode,
+            explicit_opt_level,
+        })));
+    }
+
+    // Bare single `.fl` source file path: keep legacy Command variants & strict
+    // bare-source sysroot rule (only explicit `--sysroot` or `LUNA_SYSROOT`).
+    let mut final_cmd = if command == "check" {
+        match result {
+            Command::Compile(options) => Command::Check(options),
+            other => other,
         }
     } else {
-        Ok(result)
+        result
+    };
+    apply_bare_sysroot(&mut final_cmd, no_sysroot)?;
+    Ok(final_cmd)
+}
+
+fn is_package_or_umbrella_path(path: &Path) -> Result<bool, String> {
+    if path.is_dir() {
+        return Ok(true);
     }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "package.fl" || n == "umbrella.fl")
+        && path.is_file()
+    {
+        return Ok(true);
+    }
+    if path.is_file() {
+        return Ok(resolve_graph_for_input(path, &ResolveOptions::default())?.is_some());
+    }
+    Ok(false)
+}
+
+fn apply_bare_sysroot(cmd: &mut Command, no_sysroot: bool) -> Result<(), String> {
+    let options = match cmd {
+        Command::Check(o)
+        | Command::Compile(o)
+        | Command::Host { options: o, .. }
+        | Command::Test { options: o, .. }
+        | Command::Invoke { options: o, .. }
+        | Command::Interpret { options: o, .. }
+        | Command::Instantiate { options: o, .. }
+        | Command::AnalyzeTextRegions { options: o, .. }
+        | Command::AnalyzeResources { options: o, .. } => o,
+        _ => return Ok(()),
+    };
+    options.sysroot = resolve_sysroot(
+        options.sysroot.as_deref(),
+        no_sysroot,
+        SysrootContext::BareSource,
+        None,
+    )?;
+    Ok(())
+}
+
+// ---------- New First-Class Package Management Subcommand Parsers ----------
+
+fn parse_init_or_new(args: &[OsString], is_new: bool) -> Result<Command, String> {
+    let cmd_name = if is_new { "new" } else { "init" };
+    let mut kind: Option<InitKind> = None;
+    let mut name: Option<String> = None;
+    let mut namespace: Option<String> = None;
+    let mut dir: Option<OsString> = None;
+
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::HelpTopic(help(&[cmd_name])?)),
+            Some("--lib") => {
+                if kind.replace(InitKind::Lib).is_some() {
+                    return Err("only one of --lib, --bin, or --umbrella may be specified".into());
+                }
+            }
+            Some("--bin") => {
+                if kind.replace(InitKind::Bin).is_some() {
+                    return Err("only one of --lib, --bin, or --umbrella may be specified".into());
+                }
+            }
+            Some("--umbrella") => {
+                if kind.replace(InitKind::Umbrella).is_some() {
+                    return Err("only one of --lib, --bin, or --umbrella may be specified".into());
+                }
+            }
+            Some("--name") => {
+                once_string(&mut name, value_utf8(args, &mut index, "--name")?, "--name")?;
+            }
+            Some("--namespace") => {
+                once_string(
+                    &mut namespace,
+                    value_utf8(args, &mut index, "--namespace")?,
+                    "--namespace",
+                )?;
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for {cmd_name}"));
+            }
+            _ => {
+                once(&mut dir, arg.clone(), "directory path")?;
+            }
+        }
+        index += 1;
+    }
+
+    let dir = match dir {
+        Some(d) => PathBuf::from(d),
+        None if is_new => return Err("new requires a target directory <dir>".into()),
+        None => PathBuf::from("."),
+    };
+
+    Ok(Command::PkgInit(InitOptions {
+        dir,
+        kind: kind.unwrap_or(InitKind::Lib),
+        name,
+        namespace,
+        create_dir: is_new,
+    }))
+}
+
+fn parse_tree(args: &[OsString]) -> Result<Command, String> {
+    let mut path: Option<OsString> = None;
+    let mut workspace = false;
+    let mut member: Option<String> = None;
+    let mut depth: Option<usize> = None;
+    let mut duplicates = false;
+
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::HelpTopic(help(&["tree"])?)),
+            Some("--workspace") => {
+                if std::mem::replace(&mut workspace, true) {
+                    return Err("--workspace may only be specified once".into());
+                }
+            }
+            Some(flag @ ("-p" | "--member" | "--package-name")) => {
+                once_string(&mut member, value_utf8(args, &mut index, flag)?, flag)?;
+            }
+            Some("--depth") => {
+                let raw = value_utf8(args, &mut index, "--depth")?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| "--depth requires a non-negative integer".to_owned())?;
+                if depth.replace(n).is_some() {
+                    return Err("--depth may only be specified once".into());
+                }
+            }
+            Some("--duplicates") => {
+                if std::mem::replace(&mut duplicates, true) {
+                    return Err("--duplicates may only be specified once".into());
+                }
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for tree"));
+            }
+            _ => {
+                once(&mut path, arg.clone(), "path")?;
+            }
+        }
+        index += 1;
+    }
+    if workspace && member.is_some() {
+        return Err("--workspace cannot be combined with -p / --member".into());
+    }
+    Ok(Command::PkgTree(TreeOptions {
+        path: path.map(PathBuf::from),
+        workspace,
+        member,
+        depth,
+        duplicates,
+    }))
+}
+
+fn parse_lock(args: &[OsString]) -> Result<Command, String> {
+    let mut path: Option<OsString> = None;
+    let mut check = false;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::HelpTopic(help(&["lock"])?)),
+            Some("--check") => {
+                if std::mem::replace(&mut check, true) {
+                    return Err("--check may only be specified once".into());
+                }
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for lock"));
+            }
+            _ => {
+                once(&mut path, arg.clone(), "path")?;
+            }
+        }
+        index += 1;
+    }
+    Ok(Command::PkgLock(LockOptions {
+        path: path.map(PathBuf::from),
+        check,
+    }))
+}
+
+fn parse_metadata(args: &[OsString]) -> Result<Command, String> {
+    let mut path: Option<OsString> = None;
+    let mut format: Option<MetadataFormat> = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::HelpTopic(help(&["metadata"])?)),
+            Some("--format") => {
+                let raw = value_utf8(args, &mut index, "--format")?;
+                let parsed = match raw.as_str() {
+                    "json" => MetadataFormat::Json,
+                    "text" => MetadataFormat::Text,
+                    _ => return Err("--format expects json or text".into()),
+                };
+                if format.replace(parsed).is_some() {
+                    return Err("--format may only be specified once".into());
+                }
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for metadata"));
+            }
+            _ => {
+                once(&mut path, arg.clone(), "path")?;
+            }
+        }
+        index += 1;
+    }
+    Ok(Command::PkgMetadata(MetadataOptions {
+        path: path.map(PathBuf::from),
+        format: format.unwrap_or(MetadataFormat::Json),
+    }))
+}
+
+fn parse_add(args: &[OsString]) -> Result<Command, String> {
+    let mut spec: Option<String> = None;
+    let mut alias: Option<String> = None;
+    let mut dev = false;
+    let mut manifest_path: Option<OsString> = None;
+    let mut version: Option<String> = None;
+
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::HelpTopic(help(&["add"])?)),
+            Some("--alias") => {
+                once_string(
+                    &mut alias,
+                    value_utf8(args, &mut index, "--alias")?,
+                    "--alias",
+                )?;
+            }
+            Some("--dev") => {
+                if std::mem::replace(&mut dev, true) {
+                    return Err("--dev may only be specified once".into());
+                }
+            }
+            Some("--manifest-path") => {
+                once(
+                    &mut manifest_path,
+                    value(args, &mut index, "--manifest-path")?,
+                    "--manifest-path",
+                )?;
+            }
+            Some("--version") => {
+                once_string(
+                    &mut version,
+                    value_utf8(args, &mut index, "--version")?,
+                    "--version",
+                )?;
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for add"));
+            }
+            _ => {
+                let s = arg
+                    .to_str()
+                    .ok_or("dependency specification must be UTF-8")?
+                    .to_owned();
+                once_string(&mut spec, s, "dependency")?;
+            }
+        }
+        index += 1;
+    }
+
+    let spec = spec.ok_or("add requires <dep_path_or_member>")?;
+    Ok(Command::PkgAdd(AddOptions {
+        spec,
+        alias,
+        dev,
+        manifest_path: manifest_path.map(PathBuf::from),
+        version,
+    }))
+}
+
+fn parse_run(args: &[OsString]) -> Result<Command, String> {
+    let mut input: Option<OsString> = None;
+    let mut member: Option<String> = None;
+    let mut bin_target: Option<String> = None;
+    let mut example_target: Option<String> = None;
+    let mut entry: Option<OsString> = None;
+    let mut locked = false;
+    let mut release = false;
+    let mut no_sysroot = false;
+    let mut forwarded = Vec::new();
+    let mut flags = std::collections::BTreeSet::new();
+    let mut program_args = Vec::new();
+
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        let flag = arg.to_str().unwrap_or("");
+        if flag == "--" {
+            program_args.extend(args[index + 1..].iter().cloned());
+            break;
+        }
+        if flag.starts_with('-') {
+            flags.insert(flag);
+        }
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["run"])?)),
+            "-p" | "--member" | "--package-name" => {
+                once_string(&mut member, value_utf8(args, &mut index, flag)?, flag)?;
+            }
+            "--bin" => {
+                once_string(
+                    &mut bin_target,
+                    value_utf8(args, &mut index, "--bin")?,
+                    "--bin",
+                )?;
+            }
+            "--example" => {
+                once_string(
+                    &mut example_target,
+                    value_utf8(args, &mut index, "--example")?,
+                    "--example",
+                )?;
+            }
+            "--entry" => {
+                once(&mut entry, value(args, &mut index, "--entry")?, "--entry")?;
+            }
+            "--locked" => {
+                if std::mem::replace(&mut locked, true) {
+                    return Err("--locked may only be specified once".into());
+                }
+            }
+            "--release" => {
+                if std::mem::replace(&mut release, true) {
+                    return Err("--release may only be specified once".into());
+                }
+            }
+            "--no-sysroot" => {
+                if std::mem::replace(&mut no_sysroot, true) {
+                    return Err("--no-sysroot may only be specified once".into());
+                }
+            }
+            _ if flag.starts_with('-') => {
+                let count = match flag {
+                    "--inline-functions" | "--discard-result" | "--no-cache" => 0,
+                    "--build-target" => 3,
+                    "--package-build-target" => 4,
+                    "--package-build-feature" => 2,
+                    _ if is_single_value_frontend_flag(flag) => 1,
+                    _ => return Err(format!("unknown option '{flag}' for run")),
+                };
+                forwarded.push(arg.clone());
+                for _ in 0..count {
+                    forwarded.push(value(args, &mut index, flag)?);
+                }
+            }
+            _ => {
+                once(&mut input, arg.clone(), "input path")?;
+            }
+        }
+        index += 1;
+    }
+
+    if no_sysroot && flags.contains("--sysroot") {
+        return Err("--no-sysroot cannot be combined with --sysroot".into());
+    }
+    if bin_target.is_some() && example_target.is_some() {
+        return Err("--bin cannot be combined with --example".into());
+    }
+
+    let explicit_build_mode = flags.contains("--build-mode");
+    let explicit_opt_level = flags.contains("--opt-level");
+    if release {
+        if !explicit_build_mode {
+            forwarded.push("--build-mode".into());
+            forwarded.push("release".into());
+        }
+        if !explicit_opt_level {
+            forwarded.push("--opt-level".into());
+            forwarded.push("3".into());
+        }
+    }
+
+    let explicit_entry = entry.is_some();
+    let entry_os = entry.unwrap_or_else(|| OsString::from("main"));
+    let mut action: Vec<OsString> = vec![
+        "--build".into(),
+        entry_os,
+        "--output".into(),
+        "__luna_run_output__".into(),
+    ];
+    action.extend(forwarded);
+    action.push("--".into());
+    action.push(input.clone().unwrap_or_else(|| OsString::from(".")));
+
+    let Command::Host {
+        host_fma,
+        host_sqrt,
+        host_copysign,
+        host_intrinsics,
+        mut options,
+        entry,
+        fuel,
+        discard_result,
+        inline_functions,
+        optimization,
+        protocols,
+        ..
+    } = super::parse_options(action)?
+    else {
+        unreachable!();
+    };
+    options.output = None;
+
+    let target = if let Some(bin) = bin_target {
+        TargetSelection::Bin(bin)
+    } else if let Some(example) = example_target {
+        TargetSelection::Example(example)
+    } else {
+        TargetSelection::Default
+    };
+
+    Ok(Command::Run(Box::new(RunRequest {
+        path: input.map(PathBuf::from),
+        member,
+        locked,
+        release,
+        no_sysroot,
+        target,
+        entry,
+        explicit_entry,
+        options,
+        host_fma,
+        host_sqrt,
+        host_copysign,
+        host_intrinsics,
+        discard: discard_result,
+        fuel,
+        inline: inline_functions,
+        optimization,
+        protocols,
+        explicit_build_mode,
+        explicit_opt_level,
+        program_args,
+    })))
+}
+
+fn is_single_value_frontend_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--sysroot"
+            | "--cache-dir"
+            | "-j"
+            | "--jobs"
+            | "--fuel"
+            | "--dispatch-fuel"
+            | "--build-mode"
+            | "--build-feature"
+            | "--package-build-mode"
+            | "--copy-protocol"
+            | "--drop-protocol"
+            | "--splice-protocol"
+            | "--meta-list-type"
+            | "--tuple-type"
+            | "--array-type"
+            | "--maybe-uninit-storage-type"
+            | "--manually-drop-storage-type"
+            | "--index-protocol"
+            | "--index-mut-protocol"
+            | "--space-apply-protocol"
+            | "--comptime-index-protocol"
+            | "--ord-protocol"
+            | "--eq-protocol"
+            | "--comptime-ord-protocol"
+            | "--comptime-eq-protocol"
+            | "--list-pattern-protocol"
+            | "--comptime-list-pattern-protocol"
+            | "--stable-list-pattern-protocol"
+            | "--list-pattern-endless-protocol"
+            | "--stable-list-pattern-endless-protocol"
+            | "--range-full-type"
+            | "--range-from-type"
+            | "--range-to-type"
+            | "--range-to-inclusive-type"
+            | "--range-type"
+            | "--range-inclusive-type"
+            | "--range-end-type"
+            | "--range-pattern-protocol"
+            | "--stable-range-pattern-protocol"
+            | "--concat-protocol"
+            | "--comptime-concat-protocol"
+            | "--concat-pattern-protocol"
+            | "--stable-concat-pattern-protocol"
+            | "--map-pattern-protocol"
+            | "--stable-map-pattern-protocol"
+            | "--struct-pattern-protocol"
+            | "--stable-struct-pattern-protocol"
+            | "--type-pattern-protocol"
+            | "--literal-into-protocol"
+            | "--implies-protocol"
+            | "--comptime-implies-protocol"
+            | "--deref-protocol"
+            | "--deref-mut-protocol"
+            | "--reference-protocol"
+            | "--implicit-passing-protocol"
+            | "--call-context-type"
+            | "--call-description-type"
+            | "--source-span-type"
+            | "--iterator-protocol"
+            | "--into-iterator-protocol"
+            | "--variadic-collector-protocol"
+            | "--try-variadic-collector-protocol"
+            | "--extended-variadic-collector-protocol"
+            | "--add-protocol"
+            | "--sub-protocol"
+            | "--mul-protocol"
+            | "--div-protocol"
+            | "--rem-protocol"
+            | "--neg-protocol"
+            | "--not-protocol"
+            | "--add-assign-protocol"
+            | "--sub-assign-protocol"
+            | "--mul-assign-protocol"
+            | "--div-assign-protocol"
+            | "--rem-assign-protocol"
+            | "--comptime-add-assign-protocol"
+            | "--comptime-sub-assign-protocol"
+            | "--comptime-mul-assign-protocol"
+            | "--comptime-div-assign-protocol"
+            | "--comptime-rem-assign-protocol"
+            | "--comptime-add-protocol"
+            | "--comptime-sub-protocol"
+            | "--comptime-mul-protocol"
+            | "--comptime-div-protocol"
+            | "--comptime-rem-protocol"
+            | "--comptime-neg-protocol"
+            | "--comptime-not-protocol"
+            | "--comptime-intrinsic"
+            | "--opt-level"
+            | "--host-intrinsic"
+            | "--host-fma"
+            | "--host-sqrt"
+            | "--host-copysign"
+    )
 }
