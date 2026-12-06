@@ -2328,3 +2328,113 @@ fn contextual_quote_fn_rejects_missing_mismatched_and_comptime_runtime_reads() {
         );
     }
 }
+
+#[test]
+fn native_sysroot_template_quote_fn_and_void_drop_cleanup() {
+    let source = r#"
+use std.prelude.*;
+
+quote fn twice(value: i32) -> i32 {
+    value + value
+}
+
+quote fn ignore_arg(unused: i32) -> i32 {
+    5i32
+}
+
+quote fn clamp(value: u32) -> u32 {
+    if value > 8u32 {
+        return 8u32;
+    }
+    value
+}
+
+fn caller(value: u32) -> u32 {
+    let bounded = clamp(value);
+    bounded + 1u32
+}
+
+quote fn add_current(value: u32, implicit quote current: u32) -> u32 {
+    value + current
+}
+
+template fn with_current(
+    value: u32,
+    quote lambda body: < current: u32 |- u32 >,
+) -> u32 {
+    let current = value;
+    ~<body>
+}
+
+fn adjusted use with_current {
+    add_current(2u32)
+}
+
+struct ScopeTrace {
+    id: u32,
+    log: *u32,
+}
+
+impl Drop for ScopeTrace {
+    fn drop(*self) {
+        self.log.*.* = self.log.*.* * 10u32 + self.id.*;
+    }
+}
+
+quote fn record_current(step: u32, implicit quote current: *u32) {
+    let _t = ScopeTrace { id: step, log: current };
+    current.* = current.* * 10u32 + 9u32;
+}
+
+template fn with_trace(
+    log: *u32,
+    quote lambda body: < current: *u32 |- u32 >,
+) -> u32 {
+    let current = log;
+    ~<body>
+}
+
+fn traced_run use with_trace {
+    record_current(1u32);
+    current.*
+}
+
+test {
+    if twice(21i32) != 42i32
+        or ignore_arg(21i32) != 5i32
+        or caller(20u32) != 9u32
+        or caller(3u32) != 4u32
+        or adjusted(40u32) != 42u32
+    {
+        std.process.panic("unexpected quote/template result");
+    }
+
+    var log = 0u32;
+    let out = traced_run(log.ref);
+    if out != 91u32 or log != 91u32 {
+        std.process.panic("unexpected staged quote drop ordering");
+    }
+}
+"#;
+    let dir = std::env::temp_dir().join(format!(
+        "luna-quote-native-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.fl"), source).unwrap();
+    let sysroot = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .current_dir(&dir)
+        .args(["test", "main.fl", "--sysroot"])
+        .arg(&sysroot)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "luna test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

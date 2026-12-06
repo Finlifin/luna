@@ -617,3 +617,100 @@ pub fn k(case .b) -> i64 { 2 }
         "expected exhaustiveness error, got: {err4}"
     );
 }
+
+#[test]
+fn native_sysroot_multi_param_case_pattern_function_and_drop_cleanup() {
+    let source = r#"
+use std.prelude.*;
+
+fn smaller_present(first: ?u32, second: ?u32) -> u32;
+
+fn smaller_present(case null, case null) -> u32 {
+    0u32
+}
+
+fn smaller_present(case first?, case null) -> u32 {
+    first
+}
+
+fn smaller_present(case null, case second?) -> u32 {
+    second
+}
+
+fn smaller_present(case first?, case second?) -> u32 {
+    if first < second {
+        first
+    } else {
+        second
+    }
+}
+
+struct OwnedToken {
+    id: u32,
+    drops: *u32,
+}
+
+impl Drop for OwnedToken {
+    fn drop(*self) {
+        self.drops.*.* = self.drops.*.* * 10u32 + self.id.*;
+    }
+}
+
+fn combine_tokens(a: ?OwnedToken, b: ?OwnedToken) -> u32;
+
+fn combine_tokens(case null, case null) -> u32 {
+    0u32
+}
+
+fn combine_tokens(case a?, case null) -> u32 {
+    a.id
+}
+
+fn combine_tokens(case null, case b?) -> u32 {
+    b.id
+}
+
+fn combine_tokens(case a?, case b?) -> u32 {
+    a.id + b.id
+}
+
+test {
+    if smaller_present(null, null) != 0u32
+        or smaller_present(7u32, null) != 7u32
+        or smaller_present(null, 9u32) != 9u32
+        or smaller_present(7u32, 9u32) != 7u32
+        or smaller_present(11u32, 9u32) != 9u32
+    {
+        std.process.panic("unexpected smaller_present result");
+    }
+
+    var log = 0u32;
+    let r1 = combine_tokens(null, null);
+    let r2 = combine_tokens(OwnedToken { id: 3u32, drops: log.ref }, null);
+    let r3 = combine_tokens(null, OwnedToken { id: 4u32, drops: log.ref });
+    let r4 = combine_tokens(
+        OwnedToken { id: 5u32, drops: log.ref },
+        OwnedToken { id: 6u32, drops: log.ref },
+    );
+    if r1 != 0u32 or r2 != 3u32 or r3 != 4u32 or r4 != 11u32 {
+        std.process.panic("unexpected combine_tokens result");
+    }
+    if log != 3465u32 and log != 3456u32 {
+        std.process.panic("unexpected combine_tokens drop log");
+    }
+}
+"#;
+    let dir = TempCaseDir::new(&[("main.fl", source)]);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .current_dir(&dir.0)
+        .args(["test", "main.fl", "--sysroot"])
+        .arg(TempCaseDir::sysroot())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "luna test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

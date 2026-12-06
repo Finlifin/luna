@@ -101,26 +101,34 @@ fn check_arm_body_with_facts<'hir>(
     }
 }
 
-fn conjoin_guards(guards: Vec<n::Expr>) -> Option<n::Expr> {
+fn conjoin_guards(
+    checker: &mut Checker<'_, '_>,
+    guards: Vec<n::Expr>,
+    arm_span: Span,
+) -> Result<Option<n::Expr>, Error> {
     let mut iter = guards.into_iter();
-    let mut acc = iter.next()?;
+    let Some(mut acc) = iter.next() else {
+        return Ok(None);
+    };
     for next in iter {
         let span = next.source;
+        let else_source = checker.generated_expression_source(span, arm_span)?;
+        let if_source = checker.generated_expression_source(span, arm_span)?;
         acc = n::Expr {
             ty: p(P::Bool),
-            source: span,
+            source: if_source,
             kind: K::If {
                 condition: Box::new(acc),
                 then_branch: Box::new(next),
                 else_branch: Some(Box::new(n::Expr {
                     ty: p(P::Bool),
-                    source: span,
+                    source: else_source,
                     kind: K::Literal(n::Literal::Bool(false)),
                 })),
             },
         };
     }
-    Some(acc)
+    Ok(Some(acc))
 }
 
 impl Checker<'_, '_> {
@@ -573,7 +581,7 @@ impl Checker<'_, '_> {
                             }
                         }
                         let tuple_pat = n::Pattern::Tuple(inner_slots);
-                        if let Some(guard_expr) = conjoin_guards(guards) {
+                        if let Some(guard_expr) = conjoin_guards(this, guards, arm_span)? {
                             n::Pattern::Guard {
                                 pattern: Box::new(tuple_pat),
                                 condition: Box::new(guard_expr),
@@ -706,24 +714,29 @@ impl Checker<'_, '_> {
             )?;
 
             let scrutinee_expr = if base_sig.params.len() == 1 {
+                let param = &base_sig.params[0];
+                let param_source =
+                    this.generated_expression_source(source(param.span), param.span)?;
                 n::Expr {
-                    source: source(base_sig.params[0].span),
+                    source: param_source,
                     ty: base_params[0].ty.clone(),
-                    kind: K::Local(local(base_sig.params[0].hir_id)),
+                    kind: K::Local(local(param.hir_id)),
                 }
             } else {
-                let elems = base_sig
-                    .params
-                    .iter()
-                    .zip(base_params.iter())
-                    .map(|(param, param_ty)| n::Expr {
-                        source: source(param.span),
+                let mut elems = Vec::with_capacity(base_sig.params.len());
+                for (param, param_ty) in base_sig.params.iter().zip(base_params.iter()) {
+                    let param_source =
+                        this.generated_expression_source(source(param.span), param.span)?;
+                    elems.push(n::Expr {
+                        source: param_source,
                         ty: param_ty.ty.clone(),
                         kind: K::Local(local(param.hir_id)),
-                    })
-                    .collect();
+                    });
+                }
+                let tuple_source =
+                    this.generated_expression_source(source(base_item.span), base_item.span)?;
                 n::Expr {
-                    source: source(base_item.span),
+                    source: tuple_source,
                     ty: scrutinee_ty.clone(),
                     kind: K::Tuple(elems),
                 }

@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 fn id(index: u32) -> LocalId {
     LocalId { owner: 1, index }
 }
+
 fn expr(kind: K) -> Expr {
     Expr {
         kind,
@@ -12,9 +13,11 @@ fn expr(kind: K) -> Expr {
         source: SourceRange { start: 10, end: 20 },
     }
 }
+
 fn local(index: u32) -> Expr {
     expr(K::Local(id(index)))
 }
+
 fn copy(body: &mut Expr, next: &mut u32, sources: &mut Vec<nir::program::ExpansionSource>) {
     nir::freshening::copied_expression(body, next, sources, &mut 10000).unwrap();
 }
@@ -257,4 +260,47 @@ fn pattern_bindings_and_refusals_preserve_the_existing_limits() {
     assert_ne!(*binding, id(4));
     assert_eq!(value.ty, runtime_ty);
     assert!(matches!(value.kind, K::Local(input) if input == id(1)));
+}
+
+#[test]
+fn independent_block_scope_does_not_leak_generated_source_to_same_span_child() {
+    let shared_span = SourceRange { start: 42, end: 58 };
+    let mut wrapped = Expr {
+        source: shared_span,
+        ty: Term::Primitive(Primitive::Bool),
+        kind: K::Block {
+            statements: vec![],
+            result: Some(Box::new(Expr {
+                source: shared_span,
+                ty: Term::Primitive(Primitive::Bool),
+                kind: K::Call {
+                    callee: Box::new(local(8)),
+                    parameter_bindings: vec![],
+                    arguments: vec![],
+                    env_arguments: vec![],
+                },
+            })),
+        },
+    };
+    let mut next = 100;
+    let mut sources = vec![];
+    nir::freshening::expression(
+        &mut wrapped,
+        BTreeMap::from([(id(8), id(8))]),
+        &mut next,
+        &mut sources,
+        SourceRange { start: 1, end: 2 },
+    )
+    .unwrap();
+    let K::Block {
+        result: Some(inner),
+        ..
+    } = &wrapped.kind
+    else {
+        panic!("expected block");
+    };
+    assert_ne!(
+        wrapped.source, inner.source,
+        "enclosing block must not leak its generated scope source into a same-span child"
+    );
 }

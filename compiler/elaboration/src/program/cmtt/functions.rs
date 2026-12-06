@@ -1208,6 +1208,19 @@ impl n::Rewriter for Expansion<'_> {
             .fuel
             .checked_sub(1)
             .ok_or_else(|| error(at(expr.source), "quote fn expansion budget exhausted"))?;
+        if let K::Discard(inner) = &mut expr.kind {
+            inner.rewrite_with(self)?;
+            if expr.source == inner.source && !expr.shares_discard_temporary_boundary() {
+                let index = u32::try_from(self.sources.len())
+                    .map_err(|_| error(at(expr.source), "quote source space exhausted"))?;
+                self.sources.push(n::ExpansionSource {
+                    original: expr.source,
+                    site: expr.source,
+                });
+                expr.source = n::SourceRange::generated(index);
+            }
+            return Ok(false);
+        }
         if let K::Closure { captures, body, .. } = &mut expr.kind {
             for capture in captures {
                 if let Some(value) = &mut capture.value {

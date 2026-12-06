@@ -108,9 +108,11 @@ impl n::Rewriter for Renamer<'_> {
                 site: self.span,
             });
             let generated = n::SourceRange::generated(index);
-            self.locations
-                .entry((original.start, original.end))
-                .or_insert(generated);
+            if !independent_scope {
+                self.locations
+                    .entry((original.start, original.end))
+                    .or_insert(generated);
+            }
             generated
         };
         expression.source = generated;
