@@ -18,7 +18,7 @@ where
     requires S :- BuildHasher,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     raw_map: HashMap<T, void, .S = S, .A = A, .allocator = allocator>,
 }
@@ -222,7 +222,7 @@ where
     T,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     raw_iter: HashMapIter<T, void, .A = A, .allocator = allocator>,
 }

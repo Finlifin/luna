@@ -65,7 +65,7 @@ pub trait Aead where alg: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     fn open(
         *self,
@@ -76,7 +76,7 @@ pub trait Aead where alg: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }
 
 {-

@@ -28,7 +28,7 @@ pub struct Example { ... }
 后文出现的带版本路径记号：
 
 ```text
-std@"1.0.0".collections.Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref>
+std@"1.0.0".collections.Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllocator.default>
 ```
 
 用于描述编译器计算 `type_id` 时构造的**规范化哈希输入表示**，而非要求用户在源码中写出 `@"1.0.0"` 这类路径语法。
@@ -54,9 +54,9 @@ std@"1.0.0".collections.Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllo
 
 补充规则如下：
 
-- **典型示例路径**：如 `std@"1.0.0".collections.Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref>`，同时编码了发布包 `std` 的有效版本 `"1.0.0"`、规范路径 `collections.Vec`、类型参数 `u32`、命名类型参数 `.A = DefaultAllocator` 与规范环境参数 `.allocator = DefaultAllocator.GLOBAL.ref`，并与当前目标下 `Vec` 的真实布局及依赖 Merkle 子树共同参与摘要。
+- **典型示例路径**：如 `std@"1.0.0".collections.Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllocator.default>`，同时编码了发布包 `std` 的有效版本 `"1.0.0"`、规范路径 `collections.Vec`、类型参数 `u32`、命名类型参数 `.A = DefaultAllocator` 与规范环境参数 `.allocator = DefaultAllocator.default`，并与当前目标下 `Vec` 的真实布局及依赖 Merkle 子树共同参与摘要。
 - **`typealias` 与 `newtype`**：`typealias` 在语义与 ABI 上均完全透明，计算 `type_id` 时消解到其目标类型（共享同一 `type_id`）；`newtype` 保留自身的完整规范路径与声明身份作为独立节点，同时将底层类型的 `type_id` 与布局作为 Merkle 子依赖纳入，因而具有独立的 `type_id`。
-- **运行时依赖参数**：全局可命名的提升（lift）来源（例如 `DefaultAllocator.GLOBAL.ref`）具有规范模块路径，可形成跨包、跨会话稳定的 `type_id`；局限于某次调用栈帧、堆对象或局部引用的运行时依赖对象仅在当前作用范围依对象身份区分（见[运行时依赖类型](runtime-dependent-type.md)），不自动授予跨编译会话的静态路径身份。
+- **运行时依赖参数**：全局可命名的提升（lift）来源（例如 `DefaultAllocator.default`）具有规范模块路径，可形成跨包、跨会话稳定的 `type_id`；局限于某次调用栈帧、堆对象或局部引用的运行时依赖对象仅在当前作用范围依对象身份区分（见[运行时依赖类型](runtime-dependent-type.md)），不自动授予跨编译会话的静态路径身份。
 - **递归类型的确定性终止**：对于指针自引用或相互递归的名义类型（例如 `struct Node { value: u32, next: ?*Node }`），按固定先序访问栈将环回边编码为规范环回深度/回指索引（遵循“指针不沿 pointee 无限展开本体”的原则，同时保留环拓扑结构），保证任意合法递归类型都在有限步内得到确定性哈希。
 
 ### `attrs.stable_since` 与 `__flurry_stable_since: str` 属性（不稳定）
@@ -102,13 +102,13 @@ pub struct Vec
 where
     T: Type,
     .A: Type = DefaultAllocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ...
 }
 ```
 
-- 在 `std@"1.0.0"` 与 `std@"1.2.0"` 之间，若 `Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref>` 的字段布局与依赖（如 `u32`、`DefaultAllocator` 布局）保持完全一致，则两者产出的 128 位 Merkle `type_id` 相同。
+- 在 `std@"1.0.0"` 与 `std@"1.2.0"` 之间，若 `Vec<u32, .A = DefaultAllocator, .allocator = DefaultAllocator.default>` 的字段布局与依赖（如 `u32`、`DefaultAllocator` 布局）保持完全一致，则两者产出的 128 位 Merkle `type_id` 相同。
 - 若后续某次改动导致 `Vec` 新增了一个字段或改变了内存对齐，即便源代码中仍留有 `^attrs.stable_since("1.0.0")`，由于布局输入与符号依赖发生变化，`type_id` 依然改变，防止错误兼容。
 
 ### Normal-Form 定义属性向实例自动传递

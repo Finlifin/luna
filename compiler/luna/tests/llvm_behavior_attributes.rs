@@ -389,7 +389,7 @@ fn pointer_params_indirect_callsites_and_dealloc_attributes_pass_llvm23_opt_o3()
 
         fn free_block(block: RawBlock) {
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(block);
+                SystemAllocator.default.as(Allocator).deallocate(block);
             }
         }
 
@@ -398,7 +398,7 @@ fn pointer_params_indirect_callsites_and_dealloc_attributes_pass_llvm23_opt_o3()
                 found? => found,
                 null => return 1,
             };
-            let block = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let block = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 b! => b,
                 error _ => return 2,
             };

@@ -101,7 +101,12 @@ Limitations:
 
 - Flurry 没有 Option 和 Result。可选类型与错误结果遵循语言自己的语义和 ABI，不引入同名标准库枚举，也不在 prelude 中导出它们。现存同名库文件与绑定属于待纠正的实现，不构成语义依据；此规则不限制编译器内部使用 Rust 的 Option/Result。
 - **错误类型与错误枚举规范**：按 `docs/grammar/index.md` 与 `docs/algebraic-effect-and-delimited-continuation/error-handling.md`，错误类型名必须为 `PascalCase` 且以 `Err` 结尾（如 `IoErr`、`AllocErr`、`ReallocErr`、`FormatErr`、`Utf8Err`），错误枚举的变体必须为 `PascalCase`（如 `OutOfMemory`、`InvalidLayout`、`WriteZero`）；普通枚举变体仍使用 `snake_case`。
-- **Allocator 设计范式**：`Box`、`Vec`、`String` 等分配型容器必须采用 Flurry 设计的运行时依赖类型 allocator 范式（通过可选默认类型参数与 `quote` 运行时依赖参数携带 allocator，例如 `where ..., .A: Type = std.mem.DefaultAllocator, quote .allocator: lift *A = std.mem.DefaultAllocator.default` / `lift A`，默认全局 allocator 不增加容器本体存储开销，自定义 allocator 按运行时身份区分类型并通过环境交付计划传递给方法与 `Drop`），禁止在容器内部硬编码全局 `SystemAllocator` 或用妥协方案替代该范式。
+- **Allocator 设计范式**：`Box`、`Vec`、`String` 等分配型容器与分配型操作必须采用 Flurry 设计的运行时依赖类型 allocator 范式（通过可选默认类型参数与 `quote` 运行时依赖参数携带 allocator，例如 `where ..., .A: Type = std.mem.DefaultAllocator, requires A :- std.mem.Allocator, quote .allocator: lift *A = std.mem.DefaultAllocator.default`，默认全局 allocator 不增加容器本体存储开销，自定义 allocator 按运行时身份区分类型并通过环境交付计划传递给方法与 `Drop`），禁止在容器内部硬编码全局 `SystemAllocator` 或用妥协方案替代该范式。默认全局分配器句柄统一通过 `std.mem.DefaultAllocator.default`（类型为 `*SystemAllocator`，指向私有静态只读常量）暴露，不再导出 `GLOBAL`。
+- **默认分配器零 `AllocErr` 范式**：带运行时依赖 allocator 参数的分配型接口（含容器操作、序列化/反序列化等），当 `Id<allocator> == Id<std.mem.DefaultAllocator.default>` 时错误行中消去 `AllocErr`（纯分配接口返回 `![] T` 即 `T`，含领域错误 `E` 的接口返回 `![] !E T` 即 `!E T`，默认全局分配器 OOM 时通过 `builtin.control.runtime_abort()` 中止），否则保留 `![AllocErr]`（纯分配接口返回 `![AllocErr] T`，含领域错误 `E` 的接口返回 `![AllocErr, E] T`）。统一复用 `std.mem` 提供的通用工具：
+  - `std.mem.Id<x>`：按运行时依赖身份构造唯一类型标识；
+  - `std.mem.is_default_allocator(allocator)`：编译期判断 `Id<allocator> == Id<DefaultAllocator.default>`；
+  - `std.mem.DecideAllocErr(allocator)`：编译期条件错误行，默认分配器返回 `[]`，其余返回 `[AllocErr]`；直接组合为 `!DecideAllocErr(allocator) T` 或 `!DecideAllocErr(allocator) !DomainErr T`；
+  - `std.mem.deliver_alloc<allocator>(res)`：将内部 `!AllocErr T` 结果按上述契约交付为 `!DecideAllocErr(allocator) T`（默认分配器路径 OOM 中止，自定义分配器路径保留 `AllocErr`）。
 - Flurry 源码、公开接口、驱动选择器和示例中的路径统一用点分隔，不使用双冒号路径。Rust 实现本身仍遵循 Rust 语法。
 - 除 std 外，builtin、meta、build、attrs、verification 的 prelude 默认导入，使用普通通配解析与声明身份去重；不向提供者自身注入自己的 prelude。std.prelude 需要显式导入。
 - str 位于 builtin，String 位于 std；内存相关模块使用 mem 命名。

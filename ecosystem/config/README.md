@@ -7,7 +7,7 @@ Official Tier 2 thin protocol package defining format-parameterized configuratio
 - **Tier**: Tier 2 Official Thin Protocol (`lang.flurry`, outside the 6 builtin packages).
 - **Dependencies**: Tier 1 `builtin`, `meta`, `std` (`std.io.IoErr`, `std.mem.{AllocErr, Allocator, DefaultAllocator}`).
 - **Allocator & Attribute Conventions**:
-  - `ConfigLoad.load_config` parameterizes over Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref`) and never hardcodes `SystemAllocator`.
+  - `ConfigLoad.load_config` parameterizes over Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`) and never hardcodes `SystemAllocator`.
   - All `config.attrs.*` constructors emit plain `config_*` top-level `meta.Object` keys and never use compiler-reserved `__flurry_*` keys.
 - **Explicitly Excluded (Tier 2 Thin-Protocol Red Line)**:
   - No TOML, YAML, JSON, INI, or `.env` lexers/parsers.
@@ -43,7 +43,7 @@ pub struct ServiceConfig
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ^config.attrs.key("service.endpoint")
     ^config.attrs.env("SERVICE_ENDPOINT")

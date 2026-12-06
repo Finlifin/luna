@@ -12,7 +12,7 @@ pub struct HeaderEntry
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     name: String<.A = A, .allocator = allocator>,
     value: String<.A = A, .allocator = allocator>,
@@ -53,7 +53,7 @@ pub struct Headers
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     entries: Vec<
         HeaderEntry<.A = A, .allocator = allocator>,

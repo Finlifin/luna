@@ -15,13 +15,13 @@ pub trait FfiMarshal where abi: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     unsafe fn from_foreign(raw: ForeignRepr) -> ![FfiMarshalErr, AllocErr] Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }
 
 {-

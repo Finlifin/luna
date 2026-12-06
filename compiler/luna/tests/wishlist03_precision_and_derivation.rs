@@ -75,19 +75,19 @@ fn concrete_assigned_precision_coexists_and_prioritizes_closed_allocator_impls()
 
         impl Allocator for LocalAlloc {
             fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate(layout)
+                DefaultAllocator.default.as(Allocator).allocate(layout)
             }
 
             fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(layout)
+                DefaultAllocator.default.as(Allocator).allocate_zeroed(layout)
             }
 
             unsafe fn deallocate(*self, block: RawBlock) {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).deallocate(block);
+                DefaultAllocator.default.as(Allocator).deallocate(block);
             }
 
             unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).reallocate(block, new_layout)
+                DefaultAllocator.default.as(Allocator).reallocate(block, new_layout)
             }
         }
 
@@ -95,7 +95,7 @@ fn concrete_assigned_precision_coexists_and_prioritizes_closed_allocator_impls()
             fn tag(self) -> u32;
         }
 
-        impl AllocTag for Vec<T, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref>
+        impl AllocTag for Vec<T, .A = DefaultAllocator, .allocator = DefaultAllocator.default>
         where
             T :- Clone,
         {
@@ -121,19 +121,19 @@ fn concrete_assigned_precision_coexists_and_prioritizes_closed_allocator_impls()
             T,
             .A: Type = DefaultAllocator,
             requires A :- Allocator,
-            quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+            quote .allocator: lift *A = DefaultAllocator.default,
         {
             value: u32,
         }
 
-        impl Clone for BoxedItem<T, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref>
+        impl Clone for BoxedItem<T, .A = DefaultAllocator, .allocator = DefaultAllocator.default>
         where
             T :- Clone,
         {
             fn clone(*self) -> Self {
                 let v = self.value.*;
                 let next = if v < 1000 { v + 100 } else { v };
-                BoxedItem<T, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref> {
+                BoxedItem<T, .A = DefaultAllocator, .allocator = DefaultAllocator.default> {
                     value: next,
                 }
             }
@@ -189,19 +189,19 @@ fn higher_precision_derive_coexists_with_lower_precision_impl_and_enforces_close
 
         impl Allocator for LocalAlloc {
             fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate(layout)
+                DefaultAllocator.default.as(Allocator).allocate(layout)
             }
 
             fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(layout)
+                DefaultAllocator.default.as(Allocator).allocate_zeroed(layout)
             }
 
             unsafe fn deallocate(*self, block: RawBlock) {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).deallocate(block);
+                DefaultAllocator.default.as(Allocator).deallocate(block);
             }
 
             unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).reallocate(block, new_layout)
+                DefaultAllocator.default.as(Allocator).reallocate(block, new_layout)
             }
         }
 
@@ -210,7 +210,7 @@ fn higher_precision_derive_coexists_with_lower_precision_impl_and_enforces_close
             T,
             .A: Type = DefaultAllocator,
             requires A :- Allocator,
-            quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+            quote .allocator: lift *A = DefaultAllocator.default,
         {
             tag: u32,
         }
@@ -245,7 +245,7 @@ fn higher_precision_derive_coexists_with_lower_precision_impl_and_enforces_close
             }
         }
 
-        derive Clone.use(buffer_default_clone<T>) for Buffer<T, .A = DefaultAllocator, .allocator = DefaultAllocator.GLOBAL.ref>
+        derive Clone.use(buffer_default_clone<T>) for Buffer<T, .A = DefaultAllocator, .allocator = DefaultAllocator.default>
         where
             T :- Clone;
 
@@ -258,13 +258,13 @@ fn higher_precision_derive_coexists_with_lower_precision_impl_and_enforces_close
 
         derive fn closed_default for Default {
             fn default() -> Self {
-                ClosedHolder<DefaultAllocator.GLOBAL.ref> {
+                ClosedHolder<DefaultAllocator.default> {
                     count: 42,
                 }
             }
         }
 
-        derive Default.use(closed_default) for ClosedHolder<DefaultAllocator.GLOBAL.ref>;
+        derive Default.use(closed_default) for ClosedHolder<DefaultAllocator.default>;
 
         fn run() -> u8 {
             let custom = LocalAlloc { id: 3 };
@@ -272,7 +272,7 @@ fn higher_precision_derive_coexists_with_lower_precision_impl_and_enforces_close
             let c_default = b_default.clone();
             let b_custom = Buffer<i32, .A = LocalAlloc, .allocator = custom.ref> { tag: 5 };
             let c_custom = b_custom.clone();
-            let held = ClosedHolder<DefaultAllocator.GLOBAL.ref>.as(Default).default();
+            let held = ClosedHolder<DefaultAllocator.default>.as(Default).default();
             if c_default.tag == 55 and c_custom.tag == 6 and held.count == 42 {
                 0
             } else {

@@ -18,7 +18,7 @@ pub trait FromArgs where style: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }
 
 {-
@@ -30,5 +30,5 @@ pub trait ArgValue where style: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }

@@ -279,7 +279,7 @@ fn std_fmt_debug_specifier_supports_mixed_heterogeneous_once_and_custom_allocato
                 found? => found,
                 null => return 97,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return 98,
             };
@@ -290,7 +290,7 @@ fn std_fmt_debug_specifier_supports_mixed_heterogeneous_once_and_custom_allocato
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             if clean { code } else { 96 }
         }

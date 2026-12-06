@@ -342,7 +342,7 @@ fn native_radix_formatting_across_machine_ints_and_custom_allocators() {
                 found? => found,
                 null => return 97,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return 98,
             };
@@ -353,7 +353,7 @@ fn native_radix_formatting_across_machine_ints_and_custom_allocators() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             if clean { code } else { 96 }
         }

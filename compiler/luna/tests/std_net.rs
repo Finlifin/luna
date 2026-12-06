@@ -252,14 +252,14 @@ fn to_socket_addrs_respects_custom_allocator_and_drops_cleanly() {
                 l? => l,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 b! => b,
                 error _ => return false,
             };
             var fba = FixedBufferAllocator.from_raw_block(backing);
             let ok = resolve_with_fba(fba.ref);
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok
         }

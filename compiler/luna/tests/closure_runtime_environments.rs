@@ -398,7 +398,7 @@ fn sysroot_box_and_vec_string_callbacks_and_debug_work_at_o0_and_o3() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -409,7 +409,7 @@ fn sysroot_box_and_vec_string_callbacks_and_debug_work_at_o0_and_o3() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             fba_ok and clean
         }

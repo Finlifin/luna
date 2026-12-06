@@ -4,7 +4,7 @@ use descriptors.{SchemaField, SchemaKind, StreamStep}
 use errors.{DeserializeErr, SchemaErr, SerializeErr}
 use meta.List;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 
 {-
     Format-parameterized runtime serialization, streaming serialization,
@@ -20,14 +20,23 @@ pub trait Serialize where format: Symbol {
         writer: *W,
     ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
 
-    fn serialize(*self) -> ![SerializeErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    fn serialize(
+        *self,
+    ) -> !DecideAllocErr(allocator) !SerializeErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
-        self.as(Serialize<format>).serialize_into(buffer.ref)!;
+        inline if Id<allocator> == Id<DefaultAllocator.default> {
+            self.as(Serialize<format>).serialize_into(buffer.ref)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            };
+        } else {
+            self.as(Serialize<format>).serialize_into(buffer.ref)!;
+        }
         buffer
     }
 }
@@ -64,11 +73,11 @@ pub trait StreamingSerialize where format: Symbol {
 }
 
 pub trait Deserialize where format: Symbol {
-    fn deserialize(input: Slice<u8>) -> ![DeserializeErr, AllocErr] Self
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }
 
 pub trait ZeroCopyDeserialize where format: Symbol {

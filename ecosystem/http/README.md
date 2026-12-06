@@ -71,7 +71,7 @@ impl HttpService for HealthService {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         HttpResponse<EmptyBody, .A = A, .allocator = allocator>.new(
             StatusCode.OK,

@@ -18,7 +18,7 @@ pub trait HttpService {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }
 
 pub trait Middleware {

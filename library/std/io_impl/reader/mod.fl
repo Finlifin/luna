@@ -159,7 +159,7 @@ pub struct Cursor
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     data: Vec<u8, .A = A, .allocator = allocator>,
     pos: usize,

@@ -10,7 +10,7 @@ use mem_impl.layout.Layout;
       exhaustion.
     - `ArenaAllocator<.Backing, quote .backing>`: intrusive chunk-linked arena
       that draws variable-sized backing slabs from any `Backing: Allocator`
-      (defaulting to `DefaultAllocator.GLOBAL.ref`) and returns every slab to
+      (defaulting to `DefaultAllocator.default`) and returns every slab to
       `backing` on `reset` or `Drop` without storing the allocator inside the
       arena header when `.Backing` is global.
 -}
@@ -260,7 +260,7 @@ pub struct ArenaAllocator
 where
     .Backing: Type = DefaultAllocator,
     requires Backing :- Allocator,
-    quote .backing: lift *Backing = DefaultAllocator.GLOBAL.ref,
+    quote .backing: lift *Backing = DefaultAllocator.default,
 {
     raw_head_addr: usize,
     raw_chunk_size: usize,

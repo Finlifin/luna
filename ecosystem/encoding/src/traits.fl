@@ -37,7 +37,7 @@ pub trait TextCodec where charset: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         let bound =
             self
@@ -58,7 +58,7 @@ pub trait TextCodec where charset: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         let _ =
@@ -89,7 +89,7 @@ pub trait WireEncode where scheme: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         self.as(WireEncode<scheme>).encode_wire(input, buffer.ref)!;
@@ -103,7 +103,7 @@ pub trait WireEncode where scheme: Symbol {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         self.as(WireEncode<scheme>).decode_wire(input, buffer.ref)!;

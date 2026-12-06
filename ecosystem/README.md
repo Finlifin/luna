@@ -126,14 +126,14 @@ All Tier 2 packages are written in **final-design Flurry** (never compromised fo
 3. **Zero Compiler Internals**: No `.symbol'builtin` anywhere in `ecosystem/`; all primitives and facilities come through Tier 1 public exports.
 4. **Open Domain Attributes (Zero `__flurry_*`)**: Domain metadata modules (`<pkg>.attrs`) emit plain domain-prefixed keys (e.g., `{ serialization_rename: name }`, `{ validation_min_len: n }`, `{ regex_protocol_flavor: tag }`) so stacked attributes coexist cleanly without occupying the compiler-reserved `__flurry_*` namespace. Official compiler attributes (`^attrs.abi(...)`, `^attrs.stable_since(...)`) are imported from Tier 1 `attrs`.
 5. **Dual-Phase Comptime Semantics**: `pure comptime trait Comptime*` duals use `self` value-reference semantics (zero `*self`, `.ref`, or `.*`) and share exact method names with their runtime counterparts (zero `comptime_` method prefixes).
-6. **Runtime-Dependent Allocator Paradigm**: Every allocator-bearing struct or method accepts Flurry's runtime-dependent allocator clause:
+6. **Runtime-Dependent Allocator & Default-Allocator Zero-`AllocErr` Paradigm**: Every allocator-bearing struct or method accepts Flurry's runtime-dependent allocator clause:
    ```flurry
    where
        .A: Type = DefaultAllocator,
        requires A :- Allocator,
-       quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+       quote .allocator: lift *A = DefaultAllocator.default,
    ```
-   No Tier 2 package hardcodes `SystemAllocator` or hides heap allocation.
+   Allocating APIs eliminate `AllocErr` when `Id<allocator> == Id<DefaultAllocator.default>` and keep `![AllocErr]` otherwise via `std.mem.{DecideAllocErr, is_default_allocator, deliver_alloc}` (e.g. `-> !DecideAllocErr(allocator) T` or `-> !DecideAllocErr(allocator) !DomainErr T`). No Tier 2 package hardcodes `SystemAllocator`, exposes `GLOBAL`, or hides heap allocation.
 7. **Unified `builtin.Slice`**: Slices use `builtin.Slice<T>` (re-exported by `std.collections.Slice`); there is no separate `MutSlice` type.
 8. **Coherence & Explicit Derivation**: Open `Symbol`-parameterized traits never register global `^attrs.derivation.default` strategies; Tier 3 packages export named strategies invoked via `derive Trait<.tag>.use(provider.strategy) for MyType;` and adapt foreign types through transparent `newtype` views with `.as(View)`.
 9. **Naming & Syntax Hygiene**: Error enums use `PascalCaseErr` with `PascalCase` variants; ordinary enums use `snake_case` variants; `Type`-returning functions use `PascalCase`; logical operators are `and`/`or`/`not`; comments use `--` and `{- -}`; no `extern` keyword; no trailing `};`.

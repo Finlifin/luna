@@ -117,7 +117,7 @@ fn fixed_buffer_allocator_backs_box_vec_string_and_enforces_oom() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -128,7 +128,7 @@ fn fixed_buffer_allocator_backs_box_vec_string_and_enforces_oom() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -187,7 +187,7 @@ fn arena_allocator_composes_backing_allocator_and_drops_chunks() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -198,7 +198,7 @@ fn arena_allocator_composes_backing_allocator_and_drops_chunks() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -318,7 +318,7 @@ fn vec_deque_ring_wrap_custom_allocator_zst_and_early_break_drop() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -329,7 +329,7 @@ fn vec_deque_ring_wrap_custom_allocator_zst_and_early_break_drop() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -478,7 +478,7 @@ fn hash_map_probing_tombstones_rehash_affine_values_and_custom_allocator() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -489,7 +489,7 @@ fn hash_map_probing_tombstones_rehash_affine_values_and_custom_allocator() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -571,7 +571,7 @@ fn hash_set_operations_cross_allocator_subset_disjoint_and_iteration() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -582,7 +582,7 @@ fn hash_set_operations_cross_allocator_subset_disjoint_and_iteration() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -696,7 +696,7 @@ fn buf_writer_and_buf_reader_roundtrip_file_and_custom_allocator() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -708,7 +708,7 @@ fn buf_writer_and_buf_reader_roundtrip_file_and_custom_allocator() {
             let _ = remove_file("stage1c_roundtrip.txt");
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -874,7 +874,7 @@ fn cursor_reader_buffered_utf8_errors_and_vec_buf_writer() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -885,7 +885,7 @@ fn cursor_reader_buffered_utf8_errors_and_vec_buf_writer() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }

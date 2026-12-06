@@ -24,7 +24,7 @@ where
     B,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     method: Method,
     uri: OwnedUri<.A = A, .allocator = allocator>,
@@ -86,7 +86,7 @@ where
     B,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     status: StatusCode,
     version: Version,

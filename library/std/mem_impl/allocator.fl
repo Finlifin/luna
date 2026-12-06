@@ -107,7 +107,8 @@ pub trait Allocator {
 }
 
 pub struct SystemAllocator {
-    pub const GLOBAL: SystemAllocator = SystemAllocator {};
+    const GLOBAL: SystemAllocator = SystemAllocator {};
+    pub const default: *SystemAllocator = GLOBAL.ref;
 }
 
 derive Clone, Copy for SystemAllocator;
@@ -127,11 +128,30 @@ where
     quote value: lift Type.vars.Any,
 {}
 
-pub pure comptime fn DecideAllocErr(comptime A: Type, quote allocator: lift *A) -> meta.List<Type> {
-    if A == DefaultAllocator and Id<allocator> == Id<DefaultAllocator.GLOBAL.ref> {
+pub pure comptime fn is_default_allocator(quote allocator: lift Type.vars.Any) -> bool {
+    Id<allocator> == Id<DefaultAllocator.default>
+}
+
+pub pure comptime fn DecideAllocErr(quote allocator: lift Type.vars.Any) -> meta.List<Type> {
+    if Id<allocator> == Id<DefaultAllocator.default> {
         []
     } else {
         [AllocErr]
+    }
+}
+
+pub fn deliver_alloc(result: !AllocErr T) -> !DecideAllocErr(allocator) T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result match {
+            value! => value,
+            error _ => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
     }
 }
 

@@ -362,7 +362,7 @@ fn sysroot_collections_index_index_mut_and_slice_space_apply_execute_natively() 
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -373,7 +373,7 @@ fn sysroot_collections_index_index_mut_and_slice_space_apply_execute_natively() 
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }

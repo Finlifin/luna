@@ -8,7 +8,7 @@ Official Tier 2 thin protocol package defining keyed cryptographic primitives, s
 - **Dependencies**: Tier 1 `builtin`, `attrs`, `std`; Tier 2 `digest`.
 - **Slice & Allocator Conventions**:
   - Uses Flurry's unified `builtin.Slice<u8>` view for both read-only and in-place writable buffers (per `10-official-protocol-packages-and-boundary.md` §5 Q3: `Slice` is in `builtin` and `MutSlice` does not exist).
-  - All allocating methods (`Aead.seal`, `Aead.open`) parameterize over Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref`) and never hardcode `SystemAllocator`.
+  - All allocating methods (`Aead.seal`, `Aead.open`) parameterize over Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`) and never hardcode `SystemAllocator`.
 - **Explicitly Excluded (Tier 2 Thin-Protocol Red Line)**:
   - No concrete cipher, AEAD, MAC, KDF, signature, or key-exchange implementations (no AES-GCM, ChaCha20-Poly1305, HMAC, HKDF, Argon2, Ed25519, X25519, RSA, ECDSA, S-boxes, or curve arithmetic).
   - No TLS/Noise/SSH protocol state machines or X.509/ASN.1 certificate parsers.
@@ -63,7 +63,7 @@ where
     C :- Aead<.chacha20_poly1305>,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     var nonce: Array<u8, 12usize> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
     csprng_fill(nonce.as_slice())#!;

@@ -99,7 +99,7 @@ pub fn read(
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     var file = File.open<path>()!;
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
@@ -114,7 +114,7 @@ pub fn read_to_string(
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     let bytes = read<.A = A, .allocator = allocator>(path)!;
     String<.A = A, .allocator = allocator>.from_utf8(bytes)!

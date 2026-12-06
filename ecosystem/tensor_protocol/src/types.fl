@@ -113,7 +113,7 @@ pub struct TensorLayout
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     dtype: DTypeTag,
     order: MemoryOrder,

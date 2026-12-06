@@ -146,7 +146,7 @@ pub struct CancelToken
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     state_addr: usize,
 }
@@ -272,7 +272,7 @@ where
     T: Type,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     state_addr: usize,
 }
@@ -465,7 +465,7 @@ where
     T: Type,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     task_id: TaskId,
     future: Future<T, .A = A, .allocator = allocator>,
@@ -534,7 +534,7 @@ pub struct TaskScope
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     cancel_tok: CancelToken<.A = A, .allocator = allocator>,
     pending_tasks: Vec<TaskId, .A = A, .allocator = allocator>,
@@ -614,7 +614,7 @@ where
     c: Type.vars.Closure,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     var scope = TaskScope<.A = A, .allocator = allocator>.new() match {
         s! => s,
@@ -658,10 +658,10 @@ where
     R: Type,
     .AL: Type = DefaultAllocator,
     requires AL :- Allocator + Sync,
-    quote .alloc_l: lift *AL = DefaultAllocator.GLOBAL.ref,
+    quote .alloc_l: lift *AL = DefaultAllocator.default,
     .AR: Type = DefaultAllocator,
     requires AR :- Allocator + Sync,
-    quote .alloc_r: lift *AR = DefaultAllocator.GLOBAL.ref,
+    quote .alloc_r: lift *AR = DefaultAllocator.default,
 {
     first(!TaskErr L, Future<R, .A = AR, .allocator = alloc_r>),
     second(Future<L, .A = AL, .allocator = alloc_l>, !TaskErr R),

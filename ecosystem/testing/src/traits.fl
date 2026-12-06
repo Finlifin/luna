@@ -23,7 +23,7 @@ pub trait AllocArbitrary where strategy: Symbol {
         R :- RngCore,
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 }
 
 {-

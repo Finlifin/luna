@@ -347,6 +347,8 @@ fn concat_default_and_custom_allocator_with_decide_alloc_err_and_comptime_concat
             Id,
             Layout,
             SystemAllocator,
+            deliver_alloc,
+            is_default_allocator,
         };
         use std.string.String;
 
@@ -358,9 +360,11 @@ fn concat_default_and_custom_allocator_with_decide_alloc_err_and_comptime_concat
         struct CustomAlloc {}
         const CUSTOM_GLOBAL: CustomAlloc = CustomAlloc {};
 
-        const CT_ID_SAME: bool = Id<DefaultAllocator.GLOBAL.ref> == Id<DefaultAllocator.GLOBAL.ref>;
-        const CT_ERR_DEFAULT_LIST: meta.List<Type> = DecideAllocErr(DefaultAllocator, DefaultAllocator.GLOBAL.ref);
-        const CT_ERR_CUSTOM_LIST: meta.List<Type> = DecideAllocErr(CustomAlloc, CUSTOM_GLOBAL.ref);
+        const CT_ID_SAME: bool = Id<DefaultAllocator.default> == Id<DefaultAllocator.default>;
+        const CT_IS_DEFAULT_TRUE: bool = is_default_allocator(DefaultAllocator.default);
+        const CT_IS_DEFAULT_FALSE: bool = not is_default_allocator(CUSTOM_GLOBAL.ref);
+        const CT_ERR_DEFAULT_LIST: meta.List<Type> = DecideAllocErr(DefaultAllocator.default);
+        const CT_ERR_CUSTOM_LIST: meta.List<Type> = DecideAllocErr(CUSTOM_GLOBAL.ref);
         const CT_ERR_DEFAULT_EMPTY: bool = CT_ERR_DEFAULT_LIST.length() == 0;
         const CT_ERR_CUSTOM_ALLOC_ERR: bool =
             CT_ERR_CUSTOM_LIST.length() == 1 and CT_ERR_CUSTOM_LIST[0] == AllocErr;
@@ -368,13 +372,36 @@ fn concat_default_and_custom_allocator_with_decide_alloc_err_and_comptime_concat
         fn append_bang(
             s: String<.A = A, .allocator = a>,
             suffix: str,
-        ) -> !DecideAllocErr(A, a) String<.A = A, .allocator = a>
+        ) -> !DecideAllocErr(a) String<.A = A, .allocator = a>
         where
             A: Type,
             requires A :- Allocator,
             quote a: lift *A,
         {
             s ++ suffix
+        }
+
+        enum DecodeErr {
+            BadInput,
+        }
+
+        fn decode_demo(ok: bool) -> !DecideAllocErr(allocator) !DecodeErr usize
+        where
+            .A: Type = DefaultAllocator,
+            requires A :- Allocator,
+            quote .allocator: lift *A = DefaultAllocator.default,
+        {
+            if not ok {
+                return error DecodeErr.BadInput;
+            }
+            let s = String<.A = A, .allocator = allocator>.from_str("ok");
+            inline if Id<allocator> == Id<DefaultAllocator.default> {
+                let kept = deliver_alloc<allocator>(s);
+                kept.ref.len()
+            } else {
+                let kept = s!;
+                kept.ref.len()
+            }
         }
 
         fn test_custom_allocator(fba: *FixedBufferAllocator) -> !AllocErr bool {
@@ -433,38 +460,55 @@ fn concat_default_and_custom_allocator_with_decide_alloc_err_and_comptime_concat
             let ct_ok = CT_STR == "flurry-lang"
                 and CT_LIST_OK
                 and CT_ID_SAME
+                and CT_IS_DEFAULT_TRUE
+                and CT_IS_DEFAULT_FALSE
                 and CT_ERR_DEFAULT_EMPTY
                 and CT_ERR_CUSTOM_ALLOC_ERR;
 
+            let decode_default_ok = (decode_demo(true) match {
+                n! => n == 2,
+                error DecodeErr.BadInput => false,
+            }) and (decode_demo(false) match {
+                _! => false,
+                error DecodeErr.BadInput => true,
+            });
+
+            let ct_ok = ct_ok and decode_default_ok;
             let layout_big = Layout.new(512, 16) match {
                 found? => found,
                 null => return 4u8,
             };
-            let backing_big = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout_big) match {
+            let backing_big = SystemAllocator.default.as(Allocator).allocate(layout_big) match {
                 block! => block,
                 error _ => return 5u8,
             };
             var fba_big = FixedBufferAllocator.from_raw_block(backing_big);
-            let custom_ok = test_custom_allocator(fba_big.ref) match {
+            let custom_decode_ok = decode_demo<.A = FixedBufferAllocator, .allocator = fba_big.ref>(true) match {
+                n! => n == 2,
+                error DecodeErr.BadInput => false,
+                error AllocErr.OutOfMemory => false,
+                error AllocErr.InvalidLayout => false,
+            };
+            let custom_ok = custom_decode_ok and (test_custom_allocator(fba_big.ref) match {
                 ok! => ok,
                 error _ => false,
-            };
+            });
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing_big);
+                SystemAllocator.default.as(Allocator).deallocate(backing_big);
             }
 
             let layout_tiny = Layout.new(16, 8) match {
                 found? => found,
                 null => return 6u8,
             };
-            let backing_tiny = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout_tiny) match {
+            let backing_tiny = SystemAllocator.default.as(Allocator).allocate(layout_tiny) match {
                 block! => block,
                 error _ => return 7u8,
             };
             var fba_tiny = FixedBufferAllocator.from_raw_block(backing_tiny);
             let oom_ok = test_custom_allocator_oom(fba_tiny.ref);
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing_tiny);
+                SystemAllocator.default.as(Allocator).deallocate(backing_tiny);
             }
 
             if default_ok
@@ -534,6 +578,34 @@ fn concat_default_and_custom_allocator_with_decide_alloc_err_and_comptime_concat
     assert!(
         support::compile(runtime_str_concat).is_err(),
         "runtime str ++ str should be rejected"
+    );
+
+    // SystemAllocator.GLOBAL is private and must not be accessible externally.
+    let private_global = r#"
+        use std.mem.DefaultAllocator;
+
+        fn bad() -> *DefaultAllocator {
+            DefaultAllocator.GLOBAL.ref
+        }
+    "#;
+    assert!(
+        support::compile(private_global).is_err(),
+        "DefaultAllocator.GLOBAL must not be exported"
+    );
+
+    // DefaultAllocator.default is a runtime constant address and must not be usable in comptime evaluation.
+    let comptime_default_ptr = r#"
+        use std.mem.DefaultAllocator;
+
+        pure comptime fn bad() -> *DefaultAllocator {
+            DefaultAllocator.default
+        }
+
+        const BAD = bad();
+    "#;
+    assert!(
+        support::compile(comptime_default_ptr).is_err(),
+        "DefaultAllocator.default must remain rejected in comptime evaluation"
     );
 }
 

@@ -40,7 +40,7 @@ pub struct UserRecord
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ^serialization.attrs.rename("user_id")
     id: u64,

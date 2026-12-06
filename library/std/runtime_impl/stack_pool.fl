@@ -204,7 +204,7 @@ where
     slot_bytes: usize,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     pool_uid: u64,
     free_list_head: usize,
@@ -418,7 +418,7 @@ pub struct GuardedStackPool
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     pool_uid: u64,
     default_stack_bytes: usize,

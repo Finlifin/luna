@@ -532,7 +532,7 @@ fn std_fs_helpers_with_default_and_custom_allocators_run_natively() {
                 found? => found,
                 null => return 97,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return 98,
             };
@@ -543,7 +543,7 @@ fn std_fs_helpers_with_default_and_custom_allocators_run_natively() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             if clean { code } else { 96 }
         }
@@ -683,7 +683,7 @@ fn std_collections_debug_impls_preserve_once_elements_and_custom_allocators() {
                 found? => found,
                 null => return 97,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return 98,
             };
@@ -694,7 +694,7 @@ fn std_collections_debug_impls_preserve_once_elements_and_custom_allocators() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             if clean { code } else { 96 }
         }

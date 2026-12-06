@@ -36,7 +36,7 @@ pub struct SignupForm
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ^validation.attrs.non_empty
     ^validation.attrs.min_len(3usize)

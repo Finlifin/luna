@@ -530,7 +530,7 @@ fn std_vec_try_variadic_collector_and_meta_list_collector_work_with_real_sysroot
                     return error AllocErr.OutOfMemory;
                 }
                 self.allocs.* = count + 1;
-                std.mem.DefaultAllocator.GLOBAL.ref.as(Allocator).allocate(layout)
+                std.mem.DefaultAllocator.default.as(Allocator).allocate(layout)
             }
 
             fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
@@ -539,7 +539,7 @@ fn std_vec_try_variadic_collector_and_meta_list_collector_work_with_real_sysroot
                     return error AllocErr.OutOfMemory;
                 }
                 self.allocs.* = count + 1;
-                std.mem.DefaultAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(layout)
+                std.mem.DefaultAllocator.default.as(Allocator).allocate_zeroed(layout)
             }
 
             unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
@@ -549,7 +549,7 @@ fn std_vec_try_variadic_collector_and_meta_list_collector_work_with_real_sysroot
                 }
                 self.allocs.* = count + 1;
                 let next = unsafe {
-                    std.mem.DefaultAllocator.GLOBAL.ref.as(Allocator).reallocate(block, new_layout)
+                    std.mem.DefaultAllocator.default.as(Allocator).reallocate(block, new_layout)
                 }!;
                 let frees = self.frees.*;
                 if frees < 1000000 {
@@ -564,7 +564,7 @@ fn std_vec_try_variadic_collector_and_meta_list_collector_work_with_real_sysroot
                     self.frees.* = frees + 1;
                 }
                 unsafe {
-                    std.mem.DefaultAllocator.GLOBAL.ref.as(Allocator).deallocate(block);
+                    std.mem.DefaultAllocator.default.as(Allocator).deallocate(block);
                 }
             }
         }

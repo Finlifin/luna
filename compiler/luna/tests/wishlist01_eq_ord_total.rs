@@ -201,9 +201,9 @@ fn non_copy_eq_ord_and_containers_borrow_without_consuming() {
                 v? => v,
                 null => return false,
             };
-            let vec_block = SystemAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(counter_layout)!;
+            let vec_block = SystemAllocator.default.as(Allocator).allocate_zeroed(counter_layout)!;
             let vec_drops_addr = vec_block.address();
-            let dq_block = SystemAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(counter_layout)!;
+            let dq_block = SystemAllocator.default.as(Allocator).allocate_zeroed(counter_layout)!;
             let dq_drops_addr = dq_block.address();
 
             -- 2. Vec<TrackedItem> == borrows elements and handles self-aliasing v == v.
@@ -230,11 +230,11 @@ fn non_copy_eq_ord_and_containers_borrow_without_consuming() {
             };
             let vec_drop_count = read_u32(vec_drops_addr);
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(vec_block);
+                SystemAllocator.default.as(Allocator).deallocate(vec_block);
             }
             if not vec_ok or vec_drop_count != 6 {
                 unsafe {
-                    SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(dq_block);
+                    SystemAllocator.default.as(Allocator).deallocate(dq_block);
                 }
                 return false;
             }
@@ -259,7 +259,7 @@ fn non_copy_eq_ord_and_containers_borrow_without_consuming() {
             };
             let dq_drop_count = read_u32(dq_drops_addr);
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(dq_block);
+                SystemAllocator.default.as(Allocator).deallocate(dq_block);
             }
             if not dq_ok or dq_drop_count != 6 {
                 return false;

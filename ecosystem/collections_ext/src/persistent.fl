@@ -27,19 +27,19 @@ pub trait PersistentSeq {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     fn pop_back_persistent(*self) -> !AllocErr ?Tuple<Self, Element>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     fn update_persistent(*self, index: usize, value: Element) -> ![GraphErr, AllocErr] Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     inline fn iter_elements(*self) -> #emit_item<*Element> void;
 }
@@ -60,13 +60,13 @@ pub trait PersistentMap {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     fn remove_persistent(*self, key: *Key) -> !AllocErr Tuple<Self, ?Value>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     inline fn iter_entries(*self) -> #emit_item<Tuple<*Key, *Value>> void;
 }
@@ -86,13 +86,13 @@ pub trait PersistentSet {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     fn remove_persistent(*self, elem: *Element) -> !AllocErr Tuple<Self, bool>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+        quote .allocator: lift *A = DefaultAllocator.default;
 
     inline fn iter_elements(*self) -> #emit_item<*Element> void;
 }

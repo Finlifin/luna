@@ -39,7 +39,7 @@ pub struct Account
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ^schema.attrs.read_only
     id: u64,

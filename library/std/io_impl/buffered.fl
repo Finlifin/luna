@@ -16,7 +16,7 @@ where
     requires R :- Reader,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     inner: R,
     buf: Vec<u8, .A = A, .allocator = allocator>,
@@ -302,7 +302,7 @@ where
     requires W :- Write,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     inner: W,
     buf: Vec<u8, .A = A, .allocator = allocator>,

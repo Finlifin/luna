@@ -320,7 +320,7 @@ fn native_batched_byte_writer_bulk_writes_and_buffered_io() {
                 found? => found,
                 null => return 90,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return 91,
             };
@@ -333,7 +333,7 @@ fn native_batched_byte_writer_bulk_writes_and_buffered_io() {
             let _ = remove_file("stage2e_bulk_buffered.txt");
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             if code != 0 {
                 return code;

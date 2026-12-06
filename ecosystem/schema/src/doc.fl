@@ -26,7 +26,7 @@ pub struct SchemaProperty
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     name: String<.A = A, .allocator = allocator>,
     required: bool,
@@ -66,7 +66,7 @@ pub struct SchemaDoc
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     title: String<.A = A, .allocator = allocator>,
     kind: SchemaPrimitiveKind,

@@ -196,7 +196,7 @@ fn builtin_debug_formats_primitives_strings_vecs_boxes_and_errors_without_consum
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -207,7 +207,7 @@ fn builtin_debug_formats_primitives_strings_vecs_boxes_and_errors_without_consum
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }
@@ -233,7 +233,7 @@ fn iterator_enumerate_step_by_count_position_and_min_max_support_once_items() {
         where
             .A: Type = DefaultAllocator,
             requires A :- Allocator,
-            quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+            quote .allocator: lift *A = DefaultAllocator.default,
         {
             tag: u64,
             payload: Box<u64, .A = A, .allocator = allocator>,
@@ -423,7 +423,7 @@ fn iterator_enumerate_step_by_count_position_and_min_max_support_once_items() {
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -434,7 +434,7 @@ fn iterator_enumerate_step_by_count_position_and_min_max_support_once_items() {
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }

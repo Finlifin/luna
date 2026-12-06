@@ -357,19 +357,19 @@ fn wl10_04_allocator_env_propagation_and_identity_isolation() {
 
         impl Allocator for LocalAlloc {
             fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate(layout)
+                DefaultAllocator.default.as(Allocator).allocate(layout)
             }
 
             fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(layout)
+                DefaultAllocator.default.as(Allocator).allocate_zeroed(layout)
             }
 
             unsafe fn deallocate(*self, block: RawBlock) {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).deallocate(block);
+                DefaultAllocator.default.as(Allocator).deallocate(block);
             }
 
             unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).reallocate(block, new_layout)
+                DefaultAllocator.default.as(Allocator).reallocate(block, new_layout)
             }
         }
 
@@ -379,14 +379,14 @@ fn wl10_04_allocator_env_propagation_and_identity_isolation() {
             where
                 .A: Type = DefaultAllocator,
                 requires A :- Allocator,
-                quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+                quote .allocator: lift *A = DefaultAllocator.default;
         }
 
         pub struct Packet
         where
             .A: Type = DefaultAllocator,
             requires A :- Allocator,
-            quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+            quote .allocator: lift *A = DefaultAllocator.default,
         {
             bytes: Vec<u8, .A = A, .allocator = allocator>,
         }
@@ -400,7 +400,7 @@ fn wl10_04_allocator_env_propagation_and_identity_isolation() {
             where
                 .A: Type = DefaultAllocator,
                 requires A :- Allocator,
-                quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+                quote .allocator: lift *A = DefaultAllocator.default,
             {
                 Vec<u8, .A = A, .allocator = allocator>.new()
             }
@@ -443,19 +443,19 @@ fn wl10_04_allocator_env_propagation_and_identity_isolation() {
 
         impl Allocator for LocalAlloc {
             fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate(layout)
+                DefaultAllocator.default.as(Allocator).allocate(layout)
             }
 
             fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).allocate_zeroed(layout)
+                DefaultAllocator.default.as(Allocator).allocate_zeroed(layout)
             }
 
             unsafe fn deallocate(*self, block: RawBlock) {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).deallocate(block);
+                DefaultAllocator.default.as(Allocator).deallocate(block);
             }
 
             unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
-                DefaultAllocator.GLOBAL.ref.as(Allocator).reallocate(block, new_layout)
+                DefaultAllocator.default.as(Allocator).reallocate(block, new_layout)
             }
         }
 

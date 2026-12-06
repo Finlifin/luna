@@ -254,6 +254,8 @@ pub mod mem {
         RawBlock,
         ReallocErr,
         SystemAllocator,
+        deliver_alloc,
+        is_default_allocator,
     };
     pub use arena.{ArenaAllocator, FixedBufferAllocator}
     pub use boxed.Box;

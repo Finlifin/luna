@@ -519,7 +519,7 @@ fn std_sync_channels_with_custom_allocator_are_leak_free() {
                 l? => l,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 b! => b,
                 error _ => return false,
             };
@@ -529,7 +529,7 @@ fn std_sync_channels_with_custom_allocator_are_leak_free() {
                 error _ => false,
             };
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok
         }
@@ -777,14 +777,14 @@ fn std_runtime_stack_pools_tasks_and_thread_execute_natively() {
                 l? => l,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 b! => b,
                 error _ => return false,
             };
             var fba = SyncFba.from_raw_block(backing);
             let ok = exercise_runtime(fba.ref);
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok
         }
@@ -1055,14 +1055,14 @@ fn std_process_sync_and_runtime_check_cleanly() {
                 l? => l,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 b! => b,
                 error _ => return false,
             };
             var fba = SyncFba.from_raw_block(backing);
             let ok = exercise(fba.ref);
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok
         }

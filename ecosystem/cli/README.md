@@ -7,7 +7,7 @@ Official Tier 2 thin protocol package defining style-parameterized command-line 
 - **Tier**: Tier 2 Official Thin Protocol (`lang.flurry`, outside the 6 builtin packages).
 - **Dependencies**: Tier 1 `builtin`, `meta`, `std` (`std.mem.{AllocErr, Allocator, DefaultAllocator}`).
 - **Allocator & Attribute Conventions**:
-  - `FromArgs.from_args` and `ArgValue.parse_arg_value` use Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref`) and never hardcode `SystemAllocator`.
+  - `FromArgs.from_args` and `ArgValue.parse_arg_value` use Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`) and never hardcode `SystemAllocator`.
   - All `cli.attrs.*` constructors emit plain `cli_*` top-level `meta.Object` keys and never use compiler-reserved `__flurry_*` keys, allowing multiple field attributes (`^cli.attrs.short('v')`, `^cli.attrs.long("verbose")`, `^cli.attrs.help("...")`) to merge cleanly without overwriting one another.
 - **Explicitly Excluded (Tier 2 Thin-Protocol Red Line)**:
   - No POSIX/GNU/getopt flag lexers or argument-parsing state machines.
@@ -44,7 +44,7 @@ pub struct AppOptions
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ^cli.attrs.short('v')
     ^cli.attrs.long("verbose")
@@ -66,7 +66,7 @@ fn parse_app_options(args: Slice<str>) -> ![CliErr, AllocErr] AppOptions<.A = A,
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     AppOptions<.A = A, .allocator = allocator>
         .as(FromArgs<.gnu>)

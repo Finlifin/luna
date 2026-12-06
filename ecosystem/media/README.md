@@ -8,7 +8,7 @@
 - **Audio & Container Protocols**: `AudioCodec<fmt: Symbol>`, `MediaContainerProbe`.
 - **Descriptors**: `ImageDescriptor` (integrating `color.PixelLayout` and optional `?color.ColorSpaceDescriptor`), `AudioDescriptor`, `AudioSampleFormat`, `ChannelLayout`, `FrameTimestamp`, `MediaKind`.
 - **Domain Error**: `MediaErr` (bridging `color.ColorErr` and `std.io.IoErr`).
-- **Slice & Allocator Conventions**: uses `builtin.Slice` (`*Slice<u8>` for caller-owned mutable output buffers; Flurry has no `MutSlice`), zero-allocation `ByteWriter` sinks for encoding, and Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref`) for `decode_vec` / `decode_frames_vec`.
+- **Slice & Allocator Conventions**: uses `builtin.Slice` (`*Slice<u8>` for caller-owned mutable output buffers; Flurry has no `MutSlice`), zero-allocation `ByteWriter` sinks for encoding, and Flurry's runtime-dependent allocator clause (`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`) for `decode_vec` / `decode_frames_vec`.
 
 ## Explicitly Excluded (Tier 1 / Tier 3 Boundary)
 
@@ -80,7 +80,7 @@ impl ImageDecode<.qoi> for QoiCodec {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+        quote .allocator: lift *A = DefaultAllocator.default,
     {
         let desc = self.probe_header(input)!;
         let pixels = Vec<u8, .A = A, .allocator = allocator>.new();

@@ -285,7 +285,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -296,7 +296,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -365,7 +365,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     mpsc_create<T, A, allocator>(0)
 }
@@ -378,7 +378,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     let eff_bound: usize = if bound == 0 { 1 } else { bound }
     mpsc_create<T, A, allocator>(eff_bound)
@@ -721,7 +721,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -732,7 +732,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -745,7 +745,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     let cap: usize = if capacity == 0 { 1 } else { capacity }
     let buf = alloc_ring_buffer<T, A>(allocator, cap)!;
@@ -1071,7 +1071,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -1082,7 +1082,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -1093,7 +1093,7 @@ where
     requires T :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     let layout = Layout.of<OneshotShared<T>>() match {
         l? => l,
@@ -1358,7 +1358,7 @@ where
     requires T :- Send + Clone,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
 }
@@ -1369,7 +1369,7 @@ where
     requires T :- Send + Clone,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     shared_addr: usize,
     cursor: u64,
@@ -1383,7 +1383,7 @@ where
     requires T :- Send + Clone,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     let cap: usize = if capacity == 0 { 1 } else { capacity }
     let buf = alloc_ring_buffer<BroadcastSlot<T>, A>(allocator, cap)!;

@@ -134,7 +134,7 @@ where
     T: Type,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     raw_handle: usize,
     state_addr: usize,
@@ -212,7 +212,7 @@ where
     T: Type,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     raw_handle: usize,
     state_addr: usize,
@@ -289,7 +289,7 @@ pub struct ThreadBuilder
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     thread_name: ?String<.A = A, .allocator = allocator>,
     thread_stack_size: ?usize,
@@ -370,7 +370,7 @@ pub struct ThreadScope
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     active_threads: AtomicUsize,
     children: Vec<usize, .A = A, .allocator = allocator>,
@@ -442,7 +442,7 @@ where
     c: Type.vars.Closure,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn(body)
 }
@@ -453,7 +453,7 @@ where
     c: Type.vars.Closure,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     var s = ThreadScope<.A = A, .allocator = allocator>.new();
     f(s.ref)

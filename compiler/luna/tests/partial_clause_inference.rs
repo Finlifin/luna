@@ -496,7 +496,7 @@ fn native_sysroot_receiver_and_static_methods_partial_named_allocator_o0_and_o3(
                 T :- Debug,
                 .A: Type = DefaultAllocator,
                 requires A :- Allocator,
-                quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+                quote .allocator: lift *A = DefaultAllocator.default,
             {
                 var out = String<.A = A, .allocator = allocator>.from_str(self.prefix.*)!;
                 let rendered = format_debug<.A = A, .allocator = allocator>(value)!;
@@ -511,7 +511,7 @@ fn native_sysroot_receiver_and_static_methods_partial_named_allocator_o0_and_o3(
                 T :- Debug,
                 .A: Type = DefaultAllocator,
                 requires A :- Allocator,
-                quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+                quote .allocator: lift *A = DefaultAllocator.default,
             {
                 format_debug<.A = A, .allocator = allocator>(value)
             }
@@ -526,7 +526,7 @@ fn native_sysroot_receiver_and_static_methods_partial_named_allocator_o0_and_o3(
                 T :- Debug,
                 .A: Type = DefaultAllocator,
                 requires A :- Allocator,
-                quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref;
+                quote .allocator: lift *A = DefaultAllocator.default;
         }
 
         impl Render for Formatter {
@@ -538,7 +538,7 @@ fn native_sysroot_receiver_and_static_methods_partial_named_allocator_o0_and_o3(
                 T :- Debug,
                 .A: Type = DefaultAllocator,
                 requires A :- Allocator,
-                quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+                quote .allocator: lift *A = DefaultAllocator.default,
             {
                 self.render_debug<.A = A, .allocator = allocator>(value)
             }
@@ -562,7 +562,7 @@ fn native_sysroot_receiver_and_static_methods_partial_named_allocator_o0_and_o3(
                 found? => found,
                 null => return false,
             };
-            let backing = SystemAllocator.GLOBAL.ref.as(Allocator).allocate(layout) match {
+            let backing = SystemAllocator.default.as(Allocator).allocate(layout) match {
                 block! => block,
                 error _ => return false,
             };
@@ -573,7 +573,7 @@ fn native_sysroot_receiver_and_static_methods_partial_named_allocator_o0_and_o3(
             };
             let clean = fba.ref.live_allocations() == 0;
             unsafe {
-                SystemAllocator.GLOBAL.ref.as(Allocator).deallocate(backing);
+                SystemAllocator.default.as(Allocator).deallocate(backing);
             }
             ok and clean
         }

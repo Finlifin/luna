@@ -356,7 +356,7 @@ where
     requires S :- BuildHasher,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     raw_addr: usize,
     raw_len: usize,
@@ -1085,7 +1085,7 @@ where
     V,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     raw_addr: usize,
     raw_cursor: usize,

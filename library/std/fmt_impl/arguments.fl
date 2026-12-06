@@ -154,7 +154,7 @@ pub fn format(
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     write_fmt_tuple(bytes.ref, format, varargs)!;
@@ -211,7 +211,7 @@ where
     T :- Debug,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     value.as(Debug).write_debug(bytes.ref)!;

@@ -25,7 +25,7 @@
 
 1. **没有 `Option` / `Result` 枚举**：可选值使用语言原生 `?T`（`null`、`x?`）与 `OptionalOps<T>`，错误结果使用独立 ABI 的原生 `!E T` / `![...] T`（`error e`、`x!`、`catch`）与 `ErrorResultOps<T, E>`，不引入包装枚举。
 2. **错误类型命名规范**：错误类型采用 `PascalCase` 并以 `Err` 结尾（如 `IoErr`、`AllocErr`、`ReallocErr`、`Utf8Err`、`NetErr`），错误枚举变体采用 `PascalCase`；普通枚举变体保持 `snake_case`。
-3. **运行时依赖分配器范式**：`Box`、`Vec`、`VecDeque`、`HashMap`、`HashSet`、`String` 与 `std.fmt.format` 等均通过可选类型参数与运行时依赖参数接收分配器（`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.GLOBAL.ref`），默认全局分配器零存储开销，自定义分配器按身份静态区分并在方法与 `Drop` 间安全传递。
+3. **运行时依赖分配器范式**：`Box`、`Vec`、`VecDeque`、`HashMap`、`HashSet`、`String` 与 `std.fmt.format` 等均通过可选类型参数与运行时依赖参数接收分配器（`where .A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`），默认全局分配器零存储开销，自定义分配器按身份静态区分并在方法与 `Drop` 间安全传递。
 4. **Trait 两相与编译期值引用**：
    - 仅用户不会直接调用方法的协议 trait（如模式视图、变参收集器）优先采用单 trait 两相（`^attrs.comptime_phase` + `comptime impl`）。
    - 同时存在 runtime 与 comptime 同名方法且由用户直接调用的协议（如 `Eq`/`ComptimeEq`、`Hash`/`ComptimeHash`、`Display`/`ComptimeDisplay`）分别提供普通 trait 与 `pure comptime trait`，不加 `comptime_` 方法名前缀。
