@@ -195,7 +195,7 @@ where
         self.inner
     }
 
-    pub fn get_mut(*self) -> *T {
+    pub fn get_mut(*self) -> &self.inner *T {
         self.inner
     }
 

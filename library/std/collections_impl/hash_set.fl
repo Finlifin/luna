@@ -81,7 +81,7 @@ where
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: map }
     }
 
-    pub fn hasher(*self) -> *S {
+    pub fn hasher(*self) -> &self *S {
         self.raw_map.hasher()
     }
 
@@ -207,7 +207,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_clone(*self) -> !AllocErr Self {
+    pub spec fn try_clone_view(*self) -> MemoryView {
+        self.raw_map.try_clone_view()
+    }
+
+    pub fn try_clone(*self) -> &self.try_clone_view() !AllocErr Self {
         let cloned = self.raw_map.try_clone()!;
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: cloned }
     }

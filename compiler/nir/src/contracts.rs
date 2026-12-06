@@ -355,9 +355,23 @@ pub fn remap_predicate_metered(
             // bindings. Type/input substitution is handled before this remap.
             K::OptionalAbsent
             | K::AssociatedValue { .. }
+            | K::Function(_)
+            | K::FunctionInstance { .. }
+            | K::TraitMethod { .. }
+            | K::ComptimeFunctionInstance { .. }
+            | K::PlannedFunctionInstance { .. }
+            | K::StaticAddress(_)
             | K::Literal(_)
             | K::TypeValue(_)
             | K::Unit => {}
+            K::Call {
+                callee, arguments, ..
+            } => {
+                pending.push(callee);
+                for arg in arguments {
+                    pending.push(&mut arg.value);
+                }
+            }
             K::ReadPointer(v)
             | K::AddressOf(v)
             | K::ConstAddress { value: v, .. }

@@ -371,6 +371,16 @@ impl Checker<'_, '_> {
                 }
             }
         }
+        let mut safety_contracts = self.safety_contracts.clone();
+        for &id in std::iter::once(&region.owner).chain(imports.keys()) {
+            if self
+                .source_declarations
+                .owner(id)
+                .is_some_and(|owner| self.is_spec_function(owner))
+            {
+                safety_contracts.levels.insert(id, n::SafetyLevel::Spec);
+            }
+        }
         let package = n::Package {
             target: self.target,
             normal_forms,
@@ -380,6 +390,7 @@ impl Checker<'_, '_> {
             alias_contracts: self.alias_contracts.values_snapshot(),
             enums: self.enums.values_snapshot(),
             traits,
+            safety_contracts,
             ..Default::default()
         };
         if arithmetic {
@@ -467,6 +478,20 @@ impl Checker<'_, '_> {
                     .preconditions
                     .iter()
                     .chain(&method.program.postconditions)
+                    .chain(
+                        method
+                            .program
+                            .outcomes
+                            .iter()
+                            .flat_map(|outcomes| outcomes.expressions()),
+                    )
+                    .chain(
+                        method
+                            .program
+                            .result_reachability
+                            .iter()
+                            .map(|target| &target.view),
+                    )
                     .cloned()
                     .collect();
                 for expr in &contract_exprs {
@@ -519,6 +544,18 @@ impl Checker<'_, '_> {
                     .preconditions
                     .iter()
                     .chain(&declaration.postconditions)
+                    .chain(
+                        declaration
+                            .outcomes
+                            .iter()
+                            .flat_map(|outcomes| outcomes.expressions()),
+                    )
+                    .chain(
+                        declaration
+                            .result_reachability
+                            .iter()
+                            .map(|target| &target.view),
+                    )
                     .chain(declaration.defaults.iter().map(|(_, expr)| expr))
                 {
                     let deps = required::Discovery::Declarations

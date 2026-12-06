@@ -147,7 +147,11 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn thread(*self) -> *Thread {
+    pub spec fn state_view(*self) -> MemoryView {
+        ptr_from_addr<ThreadPacket<T>>(self.state_addr.*)'refcell
+    }
+
+    pub fn thread(*self) -> &self.state_view() *Thread {
         let pkt = unsafe { builtin.mem.raw_ptr<ThreadPacket<T>>(self.state_addr.*) }
         pkt.thread_info
     }
@@ -221,7 +225,11 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn thread(*self) -> *Thread {
+    pub spec fn state_view(*self) -> MemoryView {
+        ptr_from_addr<ThreadPacket<T>>(self.state_addr.*)'refcell
+    }
+
+    pub fn thread(*self) -> &self.state_view() *Thread {
         let pkt = unsafe { builtin.mem.raw_ptr<ThreadPacket<T>>(self.state_addr.*) }
         pkt.thread_info
     }

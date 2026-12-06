@@ -212,7 +212,7 @@ where
     W,
     requires W :- ByteWriter,
 {
-    pub fn new(output: *W) -> Self {
+    pub fn new(output: *W) -> &output Self {
         let opts: FormatOptions = default_format_options();
         Formatter<W> {
             output: output,
@@ -228,7 +228,7 @@ where
         }
     }
 
-    pub fn with_options(output: *W, options: FormatOptions) -> Self {
+    pub fn with_options(output: *W, options: FormatOptions) -> &output Self {
         let width: ?usize = if options.has_len {
             try_u32_to_usize(options.len)
         } else {
@@ -415,7 +415,7 @@ where
         }
     }
 
-    pub fn debug_struct(*self, name: str) -> DebugStruct<W> {
+    pub fn debug_struct(*self, name: str) -> &self DebugStruct<W> {
         let ok = self.write_str(name) match {
             _! => true,
             error _ => false,
@@ -427,7 +427,7 @@ where
         }
     }
 
-    pub fn debug_tuple(*self, name: str) -> DebugTuple<W> {
+    pub fn debug_tuple(*self, name: str) -> &self DebugTuple<W> {
         let is_empty_name = str_byte_length(name) == 0;
         let ok = if is_empty_name {
             true
@@ -445,7 +445,7 @@ where
         }
     }
 
-    pub fn debug_list(*self) -> DebugList<W> {
+    pub fn debug_list(*self) -> &self DebugList<W> {
         let ok = self.write_str("[") match {
             _! => true,
             error _ => false,
@@ -457,7 +457,7 @@ where
         }
     }
 
-    pub fn debug_set(*self) -> DebugSet<W> {
+    pub fn debug_set(*self) -> &self DebugSet<W> {
         let ok = self.write_str("{") match {
             _! => true,
             error _ => false,
@@ -469,7 +469,7 @@ where
         }
     }
 
-    pub fn debug_map(*self) -> DebugMap<W> {
+    pub fn debug_map(*self) -> &self DebugMap<W> {
         let ok = self.write_str("{") match {
             _! => true,
             error _ => false,
@@ -534,7 +534,7 @@ where
         }
     }
 
-    pub fn field(*self, name: str, value: *V) -> *Self
+    pub fn field(*self, name: str, value: *V) -> &self *Self
     where
         V,
         requires V :- Debug,
@@ -553,7 +553,7 @@ where
         *self,
         name: str,
         value_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> *Self
+    ) -> &self *Self
     where
         c: Type.vars.Closure,
     {
@@ -656,7 +656,7 @@ where
         }
     }
 
-    pub fn field(*self, value: *V) -> *Self
+    pub fn field(*self, value: *V) -> &self *Self
     where
         V,
         requires V :- Debug,
@@ -674,7 +674,7 @@ where
     pub fn field_with(
         *self,
         value_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> *Self
+    ) -> &self *Self
     where
         c: Type.vars.Closure,
     {
@@ -758,7 +758,7 @@ where
         }
     }
 
-    pub fn entry(*self, entry: *V) -> *Self
+    pub fn entry(*self, entry: *V) -> &self *Self
     where
         V,
         requires V :- Debug,
@@ -776,7 +776,7 @@ where
     pub fn entry_with(
         *self,
         entry_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> *Self
+    ) -> &self *Self
     where
         c: Type.vars.Closure,
     {
@@ -790,7 +790,7 @@ where
         self
     }
 
-    pub fn entries(*self, entries: I) -> *Self
+    pub fn entries(*self, entries: I) -> &self *Self
     where
         I :- StepIterator,
         requires I.as(Iterator).Item :- Debug,
@@ -866,7 +866,7 @@ where
         }
     }
 
-    pub fn entry(*self, entry: *V) -> *Self
+    pub fn entry(*self, entry: *V) -> &self *Self
     where
         V,
         requires V :- Debug,
@@ -884,7 +884,7 @@ where
     pub fn entry_with(
         *self,
         entry_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> *Self
+    ) -> &self *Self
     where
         c: Type.vars.Closure,
     {
@@ -898,7 +898,7 @@ where
         self
     }
 
-    pub fn entries(*self, entries: I) -> *Self
+    pub fn entries(*self, entries: I) -> &self *Self
     where
         I :- StepIterator,
         requires I.as(Iterator).Item :- Debug,
@@ -956,7 +956,7 @@ where
         }
     }
 
-    pub fn key(*self, key: *K) -> *Self
+    pub fn key(*self, key: *K) -> &self *Self
     where
         K,
         requires K :- Debug,
@@ -987,7 +987,7 @@ where
         self
     }
 
-    pub fn value(*self, value: *V) -> *Self
+    pub fn value(*self, value: *V) -> &self *Self
     where
         V,
         requires V :- Debug,
@@ -1004,7 +1004,7 @@ where
         self
     }
 
-    pub fn entry(*self, key: *K, value: *V) -> *Self
+    pub fn entry(*self, key: *K, value: *V) -> &self *Self
     where
         K,
         V,
@@ -1014,7 +1014,7 @@ where
         self.key(key).value(value)
     }
 
-    pub fn entries(*self, entries: I) -> *Self
+    pub fn entries(*self, entries: I) -> &self *Self
     where
         I :- StepIterator,
         K :- Debug,

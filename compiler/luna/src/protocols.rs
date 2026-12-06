@@ -399,6 +399,43 @@ fn analyze_cleanup_with_session_provenance(
     items: &LangItems,
     function: &nir::program::Function,
     text_region_target: Option<(nir::DeclarationId, &[nir::Term])>,
+    fuel: usize,
+    query_budget: Budget,
+    borrows: &[(usize, nir::Term)],
+    callables: &[elaboration::verification::moves::CallableParameter],
+    enums: &[elaboration::verification::moves::EnumParameter],
+    effects: Vec<elaboration::verification::moves::EffectResultInput>,
+    fields: &[elaboration::verification::moves::BorrowedField],
+    borrowed: &[elaboration::verification::moves::BorrowedCode],
+) -> Result<elaboration::verification::moves::Report, elaboration::verification::moves::Error> {
+    let catalog = elaboration::materialization::BorrowedCatalog::new(package);
+    let source = elaboration::materialization::DeclarationSource::Prepared(&catalog);
+    analyze_cleanup_with_source_provenance(
+        package,
+        source,
+        world,
+        items,
+        function,
+        text_region_target,
+        fuel,
+        query_budget,
+        borrows,
+        callables,
+        enums,
+        effects,
+        fields,
+        borrowed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_cleanup_with_source_provenance<'a>(
+    package: &'a nir::program::Package,
+    source: elaboration::materialization::DeclarationSource<'a>,
+    world: &World<'_>,
+    items: &LangItems,
+    function: &nir::program::Function,
+    text_region_target: Option<(nir::DeclarationId, &[nir::Term])>,
     mut fuel: usize,
     query_budget: Budget,
     borrows: &[(usize, nir::Term)],
@@ -415,7 +452,10 @@ fn analyze_cleanup_with_session_provenance(
             reason: "Drop language item is not bound to a source trait".into(),
         });
     };
-    let mut verification_session = PackageSession::new(package);
+    let mut verification_session = PackageSession::new(package).with_source(source);
+    if !package.dispatch_instances.is_empty() {
+        verification_session = verification_session.with_dispatch(&package.dispatch_instances);
+    }
     let has_unmodeled_context = !borrows.is_empty()
         || !enums.is_empty()
         || !effects.is_empty()
@@ -596,7 +636,12 @@ pub fn infer_borrowed_callable_memory(
     let Some(LangItemDef::UserDef(protocol)) = items.get(LangItem::Drop) else {
         return Err("Drop language item is not bound to a source trait".into());
     };
-    let mut verification_session = PackageSession::new(package);
+    let catalog = elaboration::materialization::BorrowedCatalog::new(package);
+    let decl_source = elaboration::materialization::DeclarationSource::Prepared(&catalog);
+    let mut verification_session = PackageSession::new(package).with_source(decl_source);
+    if !package.dispatch_instances.is_empty() {
+        verification_session = verification_session.with_dispatch(&package.dispatch_instances);
+    }
     let has_unmodeled_context = !enums.is_empty() || !effects.is_empty() || !borrowed.is_empty();
     let text_provenance = verify_text_provenance_for_session(
         &mut verification_session,
@@ -727,14 +772,18 @@ pub fn analyze_method_cleanup_with_context(
     fields: &[elaboration::verification::moves::BorrowedField],
     borrowed: &[elaboration::verification::moves::BorrowedCode],
 ) -> Result<MethodCleanup, elaboration::verification::moves::Error> {
-    let invocation =
-        elaboration::verification::memory::prepare_method_invocation(package, callee, &mut fuel)
-            .map_err(|reason| elaboration::verification::moves::Error {
-                source: callee.source,
-                reason,
-            })?;
-    let report = analyze_cleanup_with_session_provenance(
+    let catalog = elaboration::materialization::BorrowedCatalog::new(package);
+    let source = elaboration::materialization::DeclarationSource::Prepared(&catalog);
+    let invocation = elaboration::verification::memory::prepare_method_invocation_in_source(
+        source, callee, &mut fuel,
+    )
+    .map_err(|reason| elaboration::verification::moves::Error {
+        source: callee.source,
+        reason,
+    })?;
+    let report = analyze_cleanup_with_source_provenance(
         package,
+        source,
         world,
         items,
         &invocation.function,

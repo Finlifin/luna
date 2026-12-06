@@ -459,6 +459,14 @@ impl ReachabilityState {
                 for post in &method.program.postconditions {
                     self.scan_expr(post);
                 }
+                if let Some(outcomes) = &method.program.outcomes {
+                    for expr in outcomes.expressions() {
+                        self.scan_expr(expr);
+                    }
+                }
+                for target in &method.program.result_reachability {
+                    self.scan_expr(&target.view);
+                }
                 self.scan_method_signature(&method.signature);
             }
         }
@@ -1294,7 +1302,13 @@ impl ReachabilityState {
             std::iter::once(&func.body)
                 .chain(func.defaults.iter().map(|(_, d)| d))
                 .chain(&func.preconditions)
-                .chain(&func.postconditions),
+                .chain(&func.postconditions)
+                .chain(
+                    func.outcomes
+                        .iter()
+                        .flat_map(|outcomes| outcomes.expressions()),
+                )
+                .chain(func.result_reachability.iter().map(|target| &target.view)),
             &mut fuel,
             |node, _| -> Result<(), nir::visit::Error> {
                 self.visit_expr_node(node);

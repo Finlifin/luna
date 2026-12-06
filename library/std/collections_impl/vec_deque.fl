@@ -776,7 +776,7 @@ impl VecDequeSlice<T> where T {
         self.first_part.is_empty() and self.second_part.is_empty()
     }
 
-    pub fn subslice_from(*self, start: usize) -> ?VecDequeSlice<T> {
+    pub fn subslice_from(*self, start: usize) -> &(self.first_part.*, self.second_part.*) ?VecDequeSlice<T> {
         let n1 = self.first_part.len();
         if start <= n1 {
             let first = self.first_part.subslice_from(start) match {
@@ -832,6 +832,10 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
     assoc Element: Type = T;
     assoc Rest: Type = VecDequeSlice<T>;
 
+    spec fn rest_view(*self) -> MemoryView {
+        union_view(self.first_part.*, self.second_part.*)
+    }
+
     fn list_pattern_view_get_len(*self) -> usize {
         self.len()
     }
@@ -866,7 +870,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn as_slices(*self) -> VecDequeSlice<T> {
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell
+    }
+
+    pub fn as_slices(*self) -> &self.buffer() VecDequeSlice<T> {
         let len = self.raw_len.*;
         if len == 0 {
             return VecDequeSlice<T>.empty();
@@ -908,6 +916,10 @@ where
 {
     assoc Element: Type = T;
     assoc Rest: Type = VecDequeSlice<T>;
+
+    spec fn rest_view(*self) -> MemoryView {
+        self.buffer()
+    }
 
     fn list_pattern_view_get_len(*self) -> usize {
         self.raw_len.*
@@ -953,6 +965,10 @@ where
     quote alloc: lift *A,
 {
     assoc Output: Type = T;
+
+    spec fn index_view(*self) -> MemoryView {
+        self.buffer()
+    }
 
     fn index(*self, idx: usize) -> *T {
         let len = self.raw_len.*;

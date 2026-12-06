@@ -210,6 +210,18 @@ impl Discovery<'_> {
             std::iter::once(&function.body)
                 .chain(&function.preconditions)
                 .chain(&function.postconditions)
+                .chain(
+                    function
+                        .outcomes
+                        .iter()
+                        .flat_map(|outcomes| outcomes.expressions()),
+                )
+                .chain(
+                    function
+                        .result_reachability
+                        .iter()
+                        .map(|target| &target.view),
+                )
                 .chain(function.defaults.iter().map(|(_, value)| value)),
             steps,
         )

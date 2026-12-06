@@ -127,6 +127,33 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn length(*self) -> usize {
+        self.raw_len.*
+    }
+
+    pub spec fn cap(*self) -> usize {
+        self.raw_cap.*
+    }
+
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell
+    }
+
+    pub spec fn at_view(*self, idx: usize) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell(idx)
+    }
+
+    pub spec fn sub_view(*self, start: usize, end: usize) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell(start..end)
+    }
+
+    unsafe fn slot_ptr(*self, index: usize) -> &self.at_view(index) *T
+    where
+        outcomes read(self),
+    {
+        builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, index))
+    }
+
     pub pure fn new() -> Self {
         Vec<T, .A = A, .allocator = alloc> {
             raw_addr: 0,
@@ -180,7 +207,7 @@ where
         self.raw_addr.*
     }
 
-    pub fn as_slice(*self) -> Slice<T> {
+    pub fn as_slice(*self) -> &self.buffer() Slice<T> {
         let addr = self.as_addr();
         let len = self.raw_len.*;
         unsafe { Slice<T>.from_raw_parts(addr, len) }
@@ -190,8 +217,27 @@ where
         self.raw_len.* = new_len;
     }
 
-    pub fn reserve(*self, additional: usize) -> !AllocErr void {
+    pub fn reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            case:within_cap self.length() + additional <= self.cap() =>
+                read(self),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap),
+    {
         let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len <= cap and additional <= cap - len {
+            return;
+        }
+        self.reserve_slow(len, cap, additional)!;
+    }
+
+    fn reserve_slow(*self, len: usize, cap: usize, additional: usize) -> !AllocErr void {
         let required = builtin.mem.checked_add_usize(len, additional) match {
             value? => value,
             null => return error AllocErr.InvalidLayout,
@@ -203,7 +249,6 @@ where
             }
             return;
         }
-        let cap = self.raw_cap.*;
         if required <= cap {
             return;
         }
@@ -285,16 +330,27 @@ where
         self.raw_cap.* = len;
     }
 
-    pub fn push(*self, value: T) -> !AllocErr void {
+    pub fn push(*self, value: T) -> !AllocErr void
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap),
+    {
         let len = self.raw_len.*;
         let next_len = builtin.mem.checked_add_usize(len, 1) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
         }
         self.reserve(1)!;
-        let addr = self.raw_addr.*;
         unsafe {
-            builtin.mem.raw_write<T>(slot_address<T>(addr, len), value);
+            let dst = self.slot_ptr(len);
+            builtin.mem.write<T>(dst, value);
         }
         self.raw_len.* = next_len;
     }
@@ -463,8 +519,22 @@ where
         }
     }
 
-    pub fn clear(*self) {
-        self.truncate(0);
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())),
+    {
+        let len = self.raw_len.*;
+        if len == 0 {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        self.raw_len.* = 0;
+        var i: usize = 0;
+        while i < len {
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, i)) }
+            retire_value(elem);
+            i = i + 1;
+        }
     }
 
     pub fn reverse(*self) {
@@ -893,6 +963,10 @@ where
     assoc Element: Type = T;
     assoc Rest: Type = Slice<T>;
 
+    spec fn rest_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
     fn list_pattern_view_get_len(*self) -> usize {
         self.raw_len.*
     }
@@ -930,6 +1004,10 @@ where
 {
     assoc Output: Type = T;
 
+    spec fn index_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
     fn index(*self, idx: usize) -> *T {
         assumes idx < self.raw_len.*;
         unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, idx)) }
@@ -958,6 +1036,10 @@ where
 {
     assoc CollectTo: Type = SliceBounds;
     assoc Target: Type = Slice<T>;
+
+    spec fn target_view(*self) -> MemoryView {
+        self.buffer()
+    }
 
     fn space_apply(*self, index: SliceBounds) -> Slice<T> {
         var slice = self.as_slice();

@@ -260,6 +260,9 @@ pub struct FunctionInstance {
     pub behavior: Option<BehaviorAttributes>,
     /// Certified callsite behavior for indirect calls and direct effect handlers.
     pub callsite_behaviors: Vec<CallsiteBehavior>,
+    /// Certified pairwise `separated(param_i, param_j)` parameter slot pairs
+    /// preserved across spec erasure for LLVM `noalias` certification.
+    pub separated_params: Vec<(usize, usize)>,
 }
 
 impl FunctionInstance {
@@ -270,6 +273,7 @@ impl FunctionInstance {
             function,
             behavior: None,
             callsite_behaviors: Vec::new(),
+            separated_params: Vec::new(),
         }
     }
 }
@@ -284,6 +288,13 @@ impl fmt::Display for FunctionInstance {
             f.write_str(" (callsite-behaviors")?;
             for entry in &self.callsite_behaviors {
                 write!(f, " {entry}")?;
+            }
+            f.write_str(")")?;
+        }
+        if !self.separated_params.is_empty() {
+            f.write_str(" (separated-params")?;
+            for (a, b) in &self.separated_params {
+                write!(f, " ({a} {b})")?;
             }
             f.write_str(")")?;
         }

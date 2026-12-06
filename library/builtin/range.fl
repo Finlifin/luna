@@ -2,6 +2,7 @@ use bindings;
 use mem_impl.raw as raw_mem;
 use numeric.comparison.{Eq, Ord}
 use primitives.{
+    MemoryView,
     Type,
     bool,
     i128,
@@ -21,6 +22,7 @@ use primitives.{
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, emit_item}
+use protocols.memory.union_view;
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -111,6 +113,10 @@ where
 }
 
 impl Clone for RangeFrom<Idx> where Idx :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        Idx.as(Clone).clone_view(self.start)
+    }
+
     fn clone(*self) -> Self {
         RangeFrom<Idx> {
             start: Idx.as(Clone).clone(self.start),
@@ -142,6 +148,10 @@ where
 }
 
 impl Clone for RangeTo<Idx> where Idx :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        Idx.as(Clone).clone_view(self.end)
+    }
+
     fn clone(*self) -> Self {
         RangeTo<Idx> {
             end: Idx.as(Clone).clone(self.end),
@@ -173,6 +183,10 @@ where
 }
 
 impl Clone for RangeToInclusive<Idx> where Idx :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        Idx.as(Clone).clone_view(self.end)
+    }
+
     fn clone(*self) -> Self {
         RangeToInclusive<Idx> {
             end: Idx.as(Clone).clone(self.end),
@@ -221,6 +235,13 @@ impl Range<Idx> where Idx: Type {
 }
 
 impl Clone for Range<Idx> where Idx :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(
+            Idx.as(Clone).clone_view(self.start),
+            Idx.as(Clone).clone_view(self.end),
+        )
+    }
+
     fn clone(*self) -> Self {
         Range<Idx> {
             start: Idx.as(Clone).clone(self.start),
@@ -264,11 +285,11 @@ impl RangeInclusive<Idx> where Idx: Type {
         }
     }
 
-    pub fn start(*self) -> *Idx {
+    pub fn start(*self) -> &self.start *Idx {
         self.start
     }
 
-    pub fn end(*self) -> *Idx {
+    pub fn end(*self) -> &self.end *Idx {
         self.end
     }
 
@@ -299,6 +320,13 @@ impl RangeInclusive<Idx> where Idx: Type {
 }
 
 impl Clone for RangeInclusive<Idx> where Idx :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(
+            Idx.as(Clone).clone_view(self.start),
+            Idx.as(Clone).clone_view(self.end),
+        )
+    }
+
     fn clone(*self) -> Self {
         RangeInclusive<Idx> {
             start: Idx.as(Clone).clone(self.start),
@@ -329,8 +357,8 @@ impl Debug for RangeInclusive<Idx> where Idx :- Debug {
 
 {- Query interface over the lower and upper bounds of all range forms. -}
 pub trait RangeBounds where T: Type {
-    fn start_bound(*self) -> Bound<*T>;
-    fn end_bound(*self) -> Bound<*T>;
+    fn start_bound(*self) -> &self Bound<*T>;
+    fn end_bound(*self) -> &self Bound<*T>;
 
     fn contains(*self, item: *T) -> bool
     where

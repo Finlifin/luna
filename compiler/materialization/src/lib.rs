@@ -2185,6 +2185,26 @@ impl Builder<'_, '_> {
             )?;
         }
         let comptime = function.phase == n::FunctionPhase::Comptime;
+        let separated_params = if !comptime {
+            extract_separated_param_pairs(&function)
+        } else {
+            Vec::new()
+        };
+        if !comptime {
+            // Zero-cost erasure of specification-only constructs before IIR emission.
+            function.interface.outcomes = None;
+            function.interface.result_reachability.clear();
+            function.interface.preconditions.retain(|e| {
+                !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+            });
+            function.interface.postconditions.retain(|e| {
+                !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+            });
+            erase_spec_artifacts_in_expr(&mut function.body, &mut self.fuel)?;
+            for (_, default_expr) in &mut function.interface.defaults {
+                erase_spec_artifacts_in_expr(default_expr, &mut self.fuel)?;
+            }
+        }
         self.expr(&function.body, 0, comptime)?;
         for expression in function
             .interface
@@ -2198,16 +2218,18 @@ impl Builder<'_, '_> {
         for expression in function.runtime_deliveries.values() {
             self.expr(expression, 0, false)?;
         }
+        let mut instance = iir::FunctionInstance::new(
+            iir::InstanceKey {
+                declaration: id,
+                arguments: arguments.into(),
+            },
+            function,
+        );
+        instance.separated_params = separated_params;
         self.instances
             .as_mut()
             .ok_or("missing IIR function collection")?
-            .push(iir::FunctionInstance::new(
-                iir::InstanceKey {
-                    declaration: id,
-                    arguments: arguments.into(),
-                },
-                function,
-            ));
+            .push(instance);
         Ok(())
     }
 
@@ -2393,6 +2415,7 @@ impl Builder<'_, '_> {
                 // trait phase's signatures or its associated values. A type
                 // can implement this phase without a comptime contribution.
                 if template.phase != n::TraitPhase::Runtime
+                    || template.is_spec
                     || template.signature.is_comptime_callable()
                     || !template.type_parameters.is_empty()
                     || !template.requirements.is_empty()
@@ -2423,6 +2446,14 @@ impl Builder<'_, '_> {
                     )
                     .map_err(|e| e.to_string())?;
                 self.normalize_method_contract(&mut method)?;
+                method.program.outcomes = None;
+                method.program.result_reachability.clear();
+                method.program.preconditions.retain(|e| {
+                    !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+                });
+                method.program.postconditions.retain(|e| {
+                    !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+                });
                 self.queue.push_back(Task::Type(
                     method
                         .signature
@@ -2674,6 +2705,16 @@ impl Builder<'_, '_> {
                 retained.methods.push(specialized.clone());
             }
         }
+        specialized.program.outcomes = None;
+        specialized.program.result_reachability.clear();
+        specialized
+            .program
+            .preconditions
+            .retain(|e| !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false));
+        specialized
+            .program
+            .postconditions
+            .retain(|e| !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false));
         for expression in specialized
             .program
             .preconditions
@@ -6900,6 +6941,112 @@ fn validate_materialized_bit_convert_safety(
         })?;
     }
     Ok(())
+}
+
+/// Extract certified pairwise `separated(param_a, param_b)` parameter slot pairs
+/// from runtime function preconditions before specification erasure so downstream
+/// LLVM behavior certification can attach sound `noalias` attributes.
+fn extract_separated_param_pairs(function: &n::Function) -> Vec<(usize, usize)> {
+    use nir::program::ExprKind as K;
+    fn param_slot(expr: &n::Expr, params: &[n::LocalId], depth: usize) -> Option<usize> {
+        if depth >= 16 {
+            return None;
+        }
+        match &expr.kind {
+            K::Local(id) => params.iter().position(|p| p == id),
+            K::MemoryRefCellView {
+                target,
+                range: None,
+            } => param_slot(target, params, depth + 1),
+            K::Call { arguments, .. } if arguments.len() == 1 => {
+                // `AsCell.as_cell(param)` wrapper on `*T`.
+                param_slot(&arguments[0].value, params, depth + 1)
+            }
+            K::UnsafeScope(inner)
+            | K::NewtypeConvert(inner)
+            | K::AssertReachability { value: inner, .. } => param_slot(inner, params, depth + 1),
+            _ => None,
+        }
+    }
+    fn collect(expr: &n::Expr, params: &[n::LocalId], out: &mut Vec<(usize, usize)>, depth: usize) {
+        if depth >= 32 {
+            return;
+        }
+        match &expr.kind {
+            K::And(a, b) => {
+                collect(a, params, out, depth + 1);
+                collect(b, params, out, depth + 1);
+            }
+            K::MemorySeparated(a, b) => {
+                if let (Some(i), Some(j)) = (param_slot(a, params, 0), param_slot(b, params, 0))
+                    && i != j
+                {
+                    let pair = if i < j { (i, j) } else { (j, i) };
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+            K::Call { arguments, .. } if arguments.len() == 2 => {
+                // Builtin `separated(a, b)` call wrapping `MemorySeparated`.
+                if let (Some(i), Some(j)) = (
+                    param_slot(&arguments[0].value, params, 0),
+                    param_slot(&arguments[1].value, params, 0),
+                ) && i != j
+                {
+                    let pair = if i < j { (i, j) } else { (j, i) };
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                collect(inner, params, out, depth + 1);
+            }
+            _ => {}
+        }
+    }
+    let mut pairs = Vec::new();
+    for pre in &function.interface.preconditions {
+        collect(pre, &function.interface.parameters, &mut pairs, 0);
+    }
+    pairs
+}
+
+/// Zero-cost erasure of specification-only nodes (`AssertReachability` and
+/// spec-only `CheckPredicate`/`RequirePredicate`/`EnsurePredicate`) in concrete
+/// runtime IIR expressions.
+fn erase_spec_artifacts_in_expr(root: &mut n::Expr, fuel: &mut usize) -> Result<(), String> {
+    use nir::program::ExprKind as K;
+    nir::visit::expression_mut(root, fuel, |expr, fuel| {
+        loop {
+            match &mut expr.kind {
+                K::AssertReachability { value, .. } => {
+                    let placeholder = n::Expr {
+                        ty: Term::Primitive(nir::Primitive::Void),
+                        source: expr.source,
+                        kind: K::Unit,
+                    };
+                    let inner = std::mem::replace(value.as_mut(), placeholder);
+                    *expr = inner;
+                }
+                K::CheckPredicate(inner)
+                | K::RequirePredicate(inner)
+                | K::EnsurePredicate(inner) => {
+                    let mut check_fuel = (*fuel).min(100_000);
+                    let spec_only = nir::program::is_spec_only_predicate(inner, &mut check_fuel)
+                        .unwrap_or(false);
+                    if spec_only {
+                        expr.ty = Term::Primitive(nir::Primitive::Void);
+                        expr.kind = K::Unit;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

@@ -213,6 +213,38 @@ impl ResourceGraph {
         generation
     }
 
+    /// Register an external entry resource discovered lazily during body
+    /// analysis using its initial entry generation (`GenId(0)`), matching
+    /// `entry_state.resources.current_gen(&id)`.
+    pub fn insert_preexisting_alive(
+        &mut self,
+        id: ResourceInstanceId,
+        kind: MemoryRootKind,
+        cardinality: Cardinality,
+        is_enum: bool,
+        alloc_source: SourceRange,
+        label: impl Into<String>,
+    ) -> GenId {
+        let generation = GenId(0);
+        self.nodes.insert(
+            id,
+            ResourceNode {
+                kind,
+                generation,
+                cardinality,
+                liveness: Liveness::Alive,
+                init: InitState::Initialized,
+                is_enum,
+                owns: BTreeSet::new(),
+                contains: BTreeSet::new(),
+                content_version: 0,
+                alloc_source,
+                label: label.into(),
+            },
+        );
+        generation
+    }
+
     pub fn current_gen(&self, id: &ResourceInstanceId) -> GenId {
         self.nodes.get(id).map_or(GenId(0), |n| n.generation)
     }
@@ -900,8 +932,13 @@ pub struct TwoGraphState {
     pub local_int_values: BTreeMap<LocalId, IndexTerm>,
     pub local_views: BTreeMap<LocalId, Vec<ViewRecord>>,
     pub local_types: BTreeMap<LocalId, Term>,
+    /// Pattern bindings aliasing a variant payload slot inside an enclosing enum;
+    /// taking their address (`n.ref`) yields a `LayoutStable` pointer into that enum,
+    /// whereas moving/copying the binding by value does not retain a stack pointer.
+    pub variant_payload_origins: BTreeMap<LocalId, DepEdge>,
     pub param_by_local: BTreeMap<LocalId, u32>,
     pub param_labels: BTreeMap<u32, String>,
+    pub env_param_locals: Vec<LocalId>,
     pub scope_stack: Vec<Vec<LocalId>>,
     pub footprint: EffectFootprint,
     pub return_deps: Vec<DepEdge>,
@@ -984,6 +1021,12 @@ impl TwoGraphState {
         for (k, t) in &other.local_types {
             local_types.entry(*k).or_insert_with(|| t.clone());
         }
+        let mut variant_payload_origins = self.variant_payload_origins.clone();
+        for (k, e) in &other.variant_payload_origins {
+            variant_payload_origins
+                .entry(*k)
+                .or_insert_with(|| e.clone());
+        }
         Self {
             resources: self.resources.join(&other.resources),
             deps: self.deps.join(&other.deps),
@@ -993,8 +1036,10 @@ impl TwoGraphState {
             local_int_values,
             local_views,
             local_types,
+            variant_payload_origins,
             param_by_local: self.param_by_local.clone(),
             param_labels: self.param_labels.clone(),
+            env_param_locals: self.env_param_locals.clone(),
             scope_stack: self.scope_stack.clone(),
             footprint,
             return_deps: dedup_edges(
@@ -1043,7 +1088,11 @@ pub struct Analyzer<'a> {
     enum_decls: BTreeSet<DeclarationId>,
     drop_trait: Option<DeclarationId>,
     as_cell_trait: Option<DeclarationId>,
+    as_cell_nominals: BTreeSet<DeclarationId>,
     functions_by_id: BTreeMap<DeclarationId, &'a Function>,
+    trait_methods_by_id: BTreeMap<(DeclarationId, DeclarationId), &'a nir::program::MethodContract>,
+    active_impl: Option<(&'a nir::program::Implementation, DeclarationId)>,
+    call_self_subst: std::cell::RefCell<Option<(DeclarationId, Term)>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -1063,11 +1112,27 @@ impl<'a> Analyzer<'a> {
             .iter()
             .find(|t| t.name == "AsCell")
             .map(|t| t.declaration);
+        let mut as_cell_nominals = BTreeSet::new();
+        if let Some(as_cell_id) = as_cell_trait {
+            for imp in &package.implementations {
+                if imp.interface == Some(as_cell_id)
+                    && let Term::Nominal { declaration, .. } = &imp.subject
+                {
+                    as_cell_nominals.insert(*declaration);
+                }
+            }
+        }
         let functions_by_id = package
             .functions
             .iter()
             .map(|f| (f.declaration, f))
             .collect();
+        let mut trait_methods_by_id = BTreeMap::new();
+        for tr in &package.traits {
+            for method in &tr.methods {
+                trait_methods_by_id.insert((tr.declaration, method.declaration), method);
+            }
+        }
         Self {
             package,
             oracle,
@@ -1075,7 +1140,162 @@ impl<'a> Analyzer<'a> {
             enum_decls,
             drop_trait,
             as_cell_trait,
+            as_cell_nominals,
             functions_by_id,
+            trait_methods_by_id,
+            active_impl: None,
+            call_self_subst: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub fn with_active_impl(
+        mut self,
+        imp: &'a nir::program::Implementation,
+        self_param: DeclarationId,
+    ) -> Self {
+        self.active_impl = Some((imp, self_param));
+        self
+    }
+
+    fn resolve_concrete_trait_spec_method(
+        &self,
+        interface: DeclarationId,
+        member: DeclarationId,
+        subject: &Term,
+        interface_arguments: &[Term],
+    ) -> Option<(&'a Function, bool)> {
+        let trait_method = self
+            .trait_methods_by_id
+            .get(&(interface, member))
+            .copied()?;
+        // First apply any active call-site `K::TraitMethod` `Self -> subject` binding
+        // (e.g., calling `self.next()` on `OnceWithIter<T, c>` from `DoubleEndedIterator`).
+        let call_subst_owned: Option<Term> = {
+            let guard = self.call_self_subst.borrow();
+            match (guard.as_ref(), subject) {
+                (Some((call_self_param, call_subject)), Term::Rigid { declaration, .. })
+                    if declaration == call_self_param =>
+                {
+                    Some(call_subject.clone())
+                }
+                _ => None,
+            }
+        };
+        let effective_subject = call_subst_owned.as_ref().unwrap_or(subject);
+        // Second: if we are currently verifying a method of `active_impl`, and this
+        // `TraitMethod` targets the active impl itself (including blanket impls such
+        // as `impl AsRef<T> for T where T`), resolve directly against `active_impl`.
+        if let Some((imp, self_param)) = self.active_impl
+            && imp.interface == Some(interface)
+        {
+            let is_trait_self = matches!(
+                effective_subject,
+                Term::Rigid { declaration, .. } if *declaration == self_param
+            );
+            let is_impl_self = effective_subject == &imp.subject
+                && (interface_arguments.is_empty()
+                    || interface_arguments == imp.interface_arguments.as_slice());
+            if is_trait_self || is_impl_self {
+                if let Some((_, body_id)) = imp
+                    .methods
+                    .iter()
+                    .find(|(name, _)| *name == trait_method.name)
+                {
+                    return self
+                        .functions_by_id
+                        .get(body_id)
+                        .copied()
+                        .map(|func| (func, trait_method.default == Some(*body_id)));
+                }
+                if let Some(default_id) = trait_method.default
+                    && let Some(func) = self.functions_by_id.get(&default_id).copied()
+                {
+                    return Some((func, true));
+                }
+                return None;
+            }
+        }
+        let resolved_subject = match (self.active_impl, effective_subject) {
+            (Some((imp, self_param)), Term::Rigid { declaration, .. })
+                if *declaration == self_param =>
+            {
+                &imp.subject
+            }
+            _ => effective_subject,
+        };
+        // Never resolve a concrete implementation for an unresolved generic `Rigid` subject.
+        if matches!(resolved_subject, Term::Rigid { .. }) {
+            return None;
+        }
+        for imp in &self.package.implementations {
+            if imp.interface != Some(interface) {
+                continue;
+            }
+            if terms_same_concrete_head(&imp.subject, resolved_subject)
+                && let Some((_, body_id)) = imp
+                    .methods
+                    .iter()
+                    .find(|(name, _)| *name == trait_method.name)
+            {
+                if let Some(func) = self.functions_by_id.get(body_id).copied() {
+                    let is_default = trait_method.default == Some(*body_id);
+                    return Some((func, is_default));
+                }
+                // Concrete impl overrode this method, so never fall back to the trait default.
+                return None;
+            }
+        }
+        if let Some(default_id) = trait_method.default
+            && let Some(func) = self.functions_by_id.get(&default_id).copied()
+        {
+            return Some((func, true));
+        }
+        None
+    }
+
+    fn can_unfold_trait_spec_fn(&self, callee_fn: &Function, is_default: bool) -> bool {
+        is_default
+            || callee_fn.declaration.package == self.current_package_id
+            || spec_body_is_encapsulation_safe(&callee_fn.body, 0)
+    }
+
+    fn trait_spec_default_is_empty_view(
+        &self,
+        interface: DeclarationId,
+        member: DeclarationId,
+    ) -> bool {
+        let Some(method) = self.trait_methods_by_id.get(&(interface, member)).copied() else {
+            return false;
+        };
+        let Some(default_id) = method.default else {
+            return false;
+        };
+        let Some(func) = self.functions_by_id.get(&default_id).copied() else {
+            return false;
+        };
+        let body = match &func.body.kind {
+            K::Block {
+                statements,
+                result: Some(r),
+            } if statements.is_empty() => r.as_ref(),
+            _ => &func.body,
+        };
+        match &body.kind {
+            K::MemoryViewEmpty => true,
+            K::Call { callee, .. } => self.is_named_builtin_spec(callee, "empty_view"),
+            _ => false,
+        }
+    }
+
+    fn trait_method_provenance_name(
+        &self,
+        interface: DeclarationId,
+        member: DeclarationId,
+    ) -> String {
+        if let Some(method) = self.trait_methods_by_id.get(&(interface, member)) {
+            format!("{}(...)", method.name)
+        } else {
+            format!("trait_spec#{member}")
         }
     }
 
@@ -1088,6 +1308,13 @@ impl<'a> Analyzer<'a> {
     }
 
     pub fn is_pointer_or_view_type(&self, ty: &Term) -> bool {
+        self.is_pointer_or_view_type_inner(ty, 0)
+    }
+
+    fn is_pointer_or_view_type_inner(&self, ty: &Term, depth: usize) -> bool {
+        if depth >= 4 {
+            return false;
+        }
         match ty {
             Term::Pointer(_) => true,
             Term::Primitive(P::Str | P::MemoryView) => true,
@@ -1095,33 +1322,61 @@ impl<'a> Analyzer<'a> {
                 declaration,
                 arguments,
             } => {
-                // Structs like Slice<T>, NonNull<T>, or structs carrying pointer/str fields.
+                if self.as_cell_nominals.contains(declaration) {
+                    return true;
+                }
                 if let Some(st) = self
                     .package
                     .structs
                     .iter()
                     .find(|s| s.declaration == *declaration)
                 {
-                    if st.name == "Slice" || st.name == "NonNull" {
-                        return true;
-                    }
                     if st.fields.iter().any(|(_, field_ty)| {
-                        matches!(field_ty, Term::Pointer(_) | Term::Primitive(P::Str))
+                        self.is_pointer_or_view_type_inner(field_ty, depth + 1)
                     }) {
                         return true;
                     }
                 }
+                if let Some(en) = self
+                    .package
+                    .enums
+                    .iter()
+                    .find(|e| e.declaration == *declaration)
+                {
+                    if en.variants.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|field_ty| self.is_pointer_or_view_type_inner(field_ty, depth + 1))
+                    }) {
+                        return true;
+                    }
+                }
+                if let Some(nt) = self
+                    .package
+                    .newtypes
+                    .iter()
+                    .find(|n| n.declaration == *declaration)
+                    && self.is_pointer_or_view_type_inner(&nt.representation, depth + 1)
+                {
+                    return true;
+                }
                 arguments
                     .iter()
-                    .any(|arg| matches!(arg, Term::Pointer(_) | Term::Primitive(P::Str)))
+                    .any(|arg| self.is_pointer_or_view_type_inner(arg, depth + 1))
             }
-            Term::Optional(inner) => self.is_pointer_or_view_type(inner),
-            Term::ErrorResult { result, .. } => self.is_pointer_or_view_type(result),
+            Term::Optional(inner) => self.is_pointer_or_view_type_inner(inner, depth + 1),
+            Term::ErrorResult { result, .. } => {
+                self.is_pointer_or_view_type_inner(result, depth + 1)
+            }
             Term::Record(fields) => fields
                 .iter()
-                .any(|(_, ty)| self.is_pointer_or_view_type(ty)),
-            Term::Tuple(items) => items.iter().any(|ty| self.is_pointer_or_view_type(ty)),
-            Term::Function { .. } | Term::Closure { .. } | Term::TraitObject { .. } => true,
+                .any(|(_, ty)| self.is_pointer_or_view_type_inner(ty, depth + 1)),
+            Term::Tuple(items) => items
+                .iter()
+                .any(|ty| self.is_pointer_or_view_type_inner(ty, depth + 1)),
+            Term::Closure { environment, .. } => environment
+                .iter()
+                .any(|ty| self.is_pointer_or_view_type_inner(ty, depth + 1)),
             _ => false,
         }
     }
@@ -1129,6 +1384,87 @@ impl<'a> Analyzer<'a> {
     pub fn is_pure_scalar_type(&self, ty: &Term) -> bool {
         match ty {
             Term::Primitive(p) => !matches!(p, P::Str | P::MemoryView | P::MemoryEffect),
+            _ => false,
+        }
+    }
+
+    /// Returns true if a container/object of type `container_ty` can store a value
+    /// of type `value_ty` (matching directly, via type arguments such as `Vec<*i32>`,
+    /// or inside struct/enum/newtype/tuple/record fields). Used so mutating methods
+    /// like `Vec<*i32>.push(local.ref)` propagate dependencies onto the container,
+    /// while read-only consumers like `Formatter<W>.write_str(name)` or
+    /// `String.push_str(text)` do not spuriously bind the container to `str`.
+    fn type_can_store_value_type(
+        &self,
+        container_ty: &Term,
+        value_ty: &Term,
+        depth: usize,
+    ) -> bool {
+        if depth >= 4 {
+            return false;
+        }
+        if container_ty == value_ty {
+            return true;
+        }
+        match container_ty {
+            Term::Nominal {
+                declaration,
+                arguments,
+            } => {
+                if arguments
+                    .iter()
+                    .any(|arg| self.type_can_store_value_type(arg, value_ty, depth + 1))
+                {
+                    return true;
+                }
+                if let Some(st) = self
+                    .package
+                    .structs
+                    .iter()
+                    .find(|s| s.declaration == *declaration)
+                    && st.fields.iter().any(|(_, field_ty)| {
+                        !matches!(field_ty, Term::Rigid { .. })
+                            && self.type_can_store_value_type(field_ty, value_ty, depth + 1)
+                    })
+                {
+                    return true;
+                }
+                if let Some(en) = self
+                    .package
+                    .enums
+                    .iter()
+                    .find(|e| e.declaration == *declaration)
+                    && en.variants.iter().any(|v| {
+                        v.fields.iter().any(|field_ty| {
+                            !matches!(field_ty, Term::Rigid { .. })
+                                && self.type_can_store_value_type(field_ty, value_ty, depth + 1)
+                        })
+                    })
+                {
+                    return true;
+                }
+                if let Some(nt) = self
+                    .package
+                    .newtypes
+                    .iter()
+                    .find(|n| n.declaration == *declaration)
+                    && !matches!(nt.representation, Term::Rigid { .. })
+                    && self.type_can_store_value_type(&nt.representation, value_ty, depth + 1)
+                {
+                    return true;
+                }
+                false
+            }
+            Term::Optional(inner) => self.type_can_store_value_type(inner, value_ty, depth + 1),
+            Term::ErrorResult { result, .. } => {
+                self.type_can_store_value_type(result, value_ty, depth + 1)
+            }
+            Term::Tuple(items) => items
+                .iter()
+                .any(|item| self.type_can_store_value_type(item, value_ty, depth + 1)),
+            Term::Record(fields) => fields
+                .iter()
+                .any(|(_, ty)| self.type_can_store_value_type(ty, value_ty, depth + 1)),
             _ => false,
         }
     }
@@ -1141,9 +1477,12 @@ impl<'a> Analyzer<'a> {
         limits: &mut Limits,
     ) -> Result<(TwoGraphState, Vec<(ViewIdentity, ViewIdentity)>), Error> {
         let mut state = TwoGraphState::default();
+        state.facts.view_containments = self.oracle.exported_containments().clone();
         state.scope_stack.push(Vec::new());
-        let param_types: Vec<Term> = match function.signature.callable_signature() {
-            Term::Function { parameters, .. } => parameters.iter().map(|p| p.ty.clone()).collect(),
+        let param_specs: Vec<(nir::Sort, Term)> = match function.signature.callable_signature() {
+            Term::Function { parameters, .. } => {
+                parameters.iter().map(|p| (p.sort, p.ty.clone())).collect()
+            }
             _ => vec![],
         };
         let is_method = self
@@ -1159,10 +1498,10 @@ impl<'a> Analyzer<'a> {
 
         for (idx, &local) in function.parameters.iter().enumerate() {
             let idx_u32 = idx as u32;
-            let ty = param_types
+            let (sort, ty) = param_specs
                 .get(idx)
                 .cloned()
-                .unwrap_or(Term::Primitive(P::Void));
+                .unwrap_or((nir::Sort::Runtime, Term::Primitive(P::Void)));
             let label = if idx == 0 && is_method {
                 "self".to_string()
             } else {
@@ -1171,6 +1510,12 @@ impl<'a> Analyzer<'a> {
             state.param_by_local.insert(local, idx_u32);
             state.param_labels.insert(idx_u32, label.clone());
             state.local_types.insert(local, ty.clone());
+            if is_unsigned_int_type(&ty) {
+                state.facts.add_relation(IntRelation::Le(
+                    IndexTerm::Const(0),
+                    IndexTerm::Param(idx_u32),
+                ));
+            }
             state
                 .local_int_values
                 .insert(local, IndexTerm::Param(idx_u32));
@@ -1184,6 +1529,20 @@ impl<'a> Analyzer<'a> {
                 function.source,
                 label.clone(),
             );
+
+            // Staged `comptime` parameters (e.g. `comptime data: str` in `Splice`) live
+            // in static `.constant` storage, not mutable runtime memory.
+            if sort != nir::Sort::Runtime {
+                if self.is_pointer_or_view_type(&ty) {
+                    let view = ViewRecord::new(
+                        ViewIdentity::RootTop(MemoryRootKind::Constant),
+                        Cardinality::Singleton,
+                        ViewProvenance::new(function.source, ".constant"),
+                    );
+                    state.local_views.insert(local, vec![view]);
+                }
+                continue;
+            }
 
             // Establish pointee/view nodes for `*T`, `**T`, `str`, `Slice<T>`, and
             // struct parameters containing pointer/str fields.
@@ -1217,8 +1576,9 @@ impl<'a> Analyzer<'a> {
                 state.local_views.insert(local, vec![view]);
                 state.deps.set_strong(HolderKey::Local(local), vec![dep]);
 
-                // Double-pointer parameter (`**T`): also seed depth-2 pointee for `p.*`.
-                if matches!(inner.as_ref(), Term::Pointer(_)) {
+                // Double-pointer or pointer-to-view parameter (`**T`, `*Slice<T>`, `*Iter`):
+                // also seed depth-2 pointee for `p.*` / `p.field.*`.
+                if self.is_pointer_or_view_type(inner) {
                     let depth2 = ResourceInstanceId::ParamPointee {
                         param: idx_u32,
                         deref_depth: 2,
@@ -1267,6 +1627,7 @@ impl<'a> Analyzer<'a> {
         // Install `env_parameters` (e.g., runtime-dependent `quote .allocator: lift *A`).
         for (env_idx, env) in function.env_parameters.iter().enumerate() {
             let slot_id = (function.parameters.len() + env_idx) as u32;
+            state.env_param_locals.push(env.binding);
             state.param_by_local.insert(env.binding, slot_id);
             state.param_labels.insert(slot_id, format!("env{env_idx}"));
             state.local_types.insert(env.binding, env.ty.clone());
@@ -1443,6 +1804,19 @@ impl<'a> Analyzer<'a> {
             K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
                 self.assume_predicate(state, inner, truth, separations_out, limits, depth + 1)?;
             }
+            K::Block {
+                statements,
+                result: Some(res),
+            }
+            | K::CallPreparation {
+                statements,
+                result: Some(res),
+            } => {
+                for stmt in statements {
+                    self.exec_spec_view_stmt(state, stmt, limits, depth + 1)?;
+                }
+                self.assume_predicate(state, res, truth, separations_out, limits, depth + 1)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1532,6 +1906,20 @@ impl<'a> Analyzer<'a> {
             K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
                 self.eval_bool_condition(state, inner, limits, depth + 1)?
             }
+            K::Block {
+                statements,
+                result: Some(res),
+            }
+            | K::CallPreparation {
+                statements,
+                result: Some(res),
+            } => {
+                let mut block_state = state.clone();
+                for stmt in statements {
+                    self.exec_spec_view_stmt(&mut block_state, stmt, limits, depth + 1)?;
+                }
+                self.eval_bool_condition(&block_state, res, limits, depth + 1)?
+            }
             _ => TriBool::Unknown,
         })
     }
@@ -1542,12 +1930,22 @@ impl<'a> Analyzer<'a> {
             return IndexTerm::Opaque(expr.source.start as u64);
         }
         match &expr.kind {
-            K::Literal(Literal::Integer(s)) => s.parse::<i128>().map_or_else(
-                |_| IndexTerm::Opaque(expr.source.start as u64),
+            K::Literal(Literal::Integer(s)) => parse_int_literal(s, false).map_or_else(
+                || IndexTerm::Opaque(expr.source.start as u64),
                 IndexTerm::Const,
             ),
+            K::Literal(Literal::PendingInteger { spelling, negative }) => {
+                parse_int_literal(spelling, *negative).map_or_else(
+                    || IndexTerm::Opaque(expr.source.start as u64),
+                    IndexTerm::Const,
+                )
+            }
             K::Literal(Literal::SignedInteger(n)) => IndexTerm::Const(*n),
             K::Literal(Literal::UnsignedInteger(n)) => IndexTerm::Const(*n as i128),
+            K::ComptimeValue(Term::Integer(int)) => int.to_signed(128).ok().map_or_else(
+                || IndexTerm::Opaque(expr.source.start as u64),
+                IndexTerm::Const,
+            ),
             K::Local(id) => {
                 if let Some(term) = state.local_int_values.get(id) {
                     term.clone()
@@ -1576,7 +1974,59 @@ impl<'a> Analyzer<'a> {
             K::Call {
                 callee, arguments, ..
             } => {
+                // Suffixed integer literals (`0usize`, `1u32`, etc.) lower to `LiteralInto.literal_into`.
+                if let K::TraitMethod {
+                    interface, member, ..
+                } = &callee.kind
+                    && arguments.len() == 1
+                    && is_int_primitive_type(&expr.ty)
+                    && self
+                        .trait_methods_by_id
+                        .get(&(*interface, *member))
+                        .is_some_and(|m| {
+                            m.name == "literal_into" || m.name == "comptime_literal_into"
+                        })
+                {
+                    return self.eval_index_term(state, &arguments[0].value, depth + 1);
+                }
                 if let Some(decl) = self.callee_decl_id(callee) {
+                    // Unfold same-package `spec fn -> int` (e.g. `self.length()` -> `self.raw_len.*`)
+                    // while keeping cross-package calls symbolic (Hard Boundary 1).
+                    if decl.package == self.current_package_id
+                        && let Some(callee_fn) = self.functions_by_id.get(&decl).copied()
+                        && self.package.safety_contracts.is_spec(decl)
+                        && arguments.len() == callee_fn.parameters.len()
+                    {
+                        let mut sub_state = state.clone();
+                        for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                            sub_state.param_by_local.remove(&param_local);
+                            if let Ok(v) = self.eval_pointer_target_view(
+                                state,
+                                &arg.value,
+                                expr.source,
+                                depth + 1,
+                            ) {
+                                sub_state.local_views.insert(param_local, vec![v]);
+                            }
+                            if let K::Local(arg_id) = &arg.value.kind
+                                && let Some(&p) = state.param_by_local.get(arg_id)
+                            {
+                                sub_state.param_by_local.insert(param_local, p);
+                            }
+                            sub_state.local_int_values.insert(
+                                param_local,
+                                self.eval_index_term(state, &arg.value, depth + 1),
+                            );
+                        }
+                        let body = match &callee_fn.body.kind {
+                            K::Block {
+                                statements,
+                                result: Some(r),
+                            } if statements.is_empty() => r.as_ref(),
+                            _ => &callee_fn.body,
+                        };
+                        return self.eval_index_term(&sub_state, body, depth + 1);
+                    }
                     let recv = arguments
                         .first()
                         .map(|a| Box::new(self.eval_symbolic_arg(state, &a.value, depth + 1)));
@@ -1587,12 +2037,8 @@ impl<'a> Analyzer<'a> {
                         .collect();
                     let snap_ver = recv
                         .as_deref()
-                        .and_then(|r| match r {
-                            SymbolicArg::Instance(inst, _) => {
-                                state.resources.nodes.get(inst).map(|n| n.content_version)
-                            }
-                            _ => None,
-                        })
+                        .and_then(SymbolicArg::instance)
+                        .and_then(|inst| state.resources.nodes.get(inst).map(|n| n.content_version))
                         .unwrap_or(0);
                     IndexTerm::SpecCall {
                         decl,
@@ -1604,13 +2050,78 @@ impl<'a> Analyzer<'a> {
                     IndexTerm::Opaque(expr.source.start as u64)
                 }
             }
+            K::ReadPointer(ptr) => {
+                if let Ok(view) = self.eval_pointer_target_view(state, ptr, expr.source, depth + 1)
+                    && let Some(target) = Self::symbolic_arg_from_view(&view.identity)
+                {
+                    let content_ver = target
+                        .instance()
+                        .and_then(|inst| state.resources.nodes.get(inst).map(|n| n.content_version))
+                        .unwrap_or(0);
+                    return IndexTerm::FieldRead {
+                        target: Box::new(target),
+                        content_ver,
+                    };
+                }
+                IndexTerm::Opaque(expr.source.start as u64)
+            }
+            K::Field { .. } | K::AnonymousField { .. } => {
+                if let Ok(view) = self.eval_pointer_target_view(state, expr, expr.source, depth + 1)
+                    && let Some(target) = Self::symbolic_arg_from_view(&view.identity)
+                {
+                    let content_ver = target
+                        .instance()
+                        .and_then(|inst| state.resources.nodes.get(inst).map(|n| n.content_version))
+                        .unwrap_or(0);
+                    return IndexTerm::FieldRead {
+                        target: Box::new(target),
+                        content_ver,
+                    };
+                }
+                IndexTerm::Opaque(expr.source.start as u64)
+            }
             K::NewtypeConvert(inner)
             | K::PrimitiveConvert(inner)
             | K::UnsafeScope(inner)
             | K::AssertReachability { value: inner, .. } => {
                 self.eval_index_term(state, inner, depth + 1)
             }
+            K::Block {
+                statements,
+                result: Some(res),
+            }
+            | K::CallPreparation {
+                statements,
+                result: Some(res),
+            } => {
+                let mut block_state = state.clone();
+                let mut limits = Limits::default();
+                for stmt in statements {
+                    let _ =
+                        self.exec_spec_view_stmt(&mut block_state, stmt, &mut limits, depth + 1);
+                }
+                self.eval_index_term(&block_state, res, depth + 1)
+            }
             _ => IndexTerm::Opaque(expr.source.start as u64),
+        }
+    }
+
+    fn symbolic_arg_from_view(view: &ViewIdentity) -> Option<SymbolicArg> {
+        match view {
+            ViewIdentity::Grounded {
+                instance,
+                generation,
+                path,
+            } => {
+                match path {
+                    ViewPath::Whole => Some(SymbolicArg::Instance(instance.clone(), *generation)),
+                    ViewPath::Fields(steps) if !steps.is_empty() => Some(
+                        SymbolicArg::InstancePath(instance.clone(), *generation, steps.clone()),
+                    ),
+                    _ => Some(SymbolicArg::Instance(instance.clone(), *generation)),
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1618,13 +2129,11 @@ impl<'a> Analyzer<'a> {
         match &expr.kind {
             K::Local(id) => {
                 if let Some(views) = state.local_views.get(id)
-                    && let Some(ViewIdentity::Grounded {
-                        instance,
-                        generation,
-                        ..
-                    }) = views.first().map(|v| &v.identity)
+                    && let Some(sym) = views
+                        .first()
+                        .and_then(|v| Self::symbolic_arg_from_view(&v.identity))
                 {
-                    return SymbolicArg::Instance(instance.clone(), *generation);
+                    return sym;
                 }
                 if let Some(&p) = state.param_by_local.get(id) {
                     let inst = ResourceInstanceId::ParamSlot(p);
@@ -1635,6 +2144,39 @@ impl<'a> Analyzer<'a> {
                     return SymbolicArg::Instance(inst.clone(), state.resources.current_gen(&inst));
                 }
                 SymbolicArg::Int(self.eval_index_term(state, expr, depth + 1))
+            }
+            K::PointerField { .. }
+            | K::PointerAnonymousField { .. }
+            | K::Field { .. }
+            | K::AnonymousField { .. }
+            | K::ReadPointer(_)
+            | K::MemoryAddrPtr(_)
+            | K::Call { .. } => {
+                if let Ok(view) = self.eval_pointer_target_view(state, expr, expr.source, depth + 1)
+                    && let Some(sym) = Self::symbolic_arg_from_view(&view.identity)
+                {
+                    return sym;
+                }
+                SymbolicArg::Int(self.eval_index_term(state, expr, depth + 1))
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                self.eval_symbolic_arg(state, inner, depth + 1)
+            }
+            K::Block {
+                statements,
+                result: Some(res),
+            }
+            | K::CallPreparation {
+                statements,
+                result: Some(res),
+            } => {
+                let mut block_state = state.clone();
+                let mut limits = Limits::default();
+                for stmt in statements {
+                    let _ =
+                        self.exec_spec_view_stmt(&mut block_state, stmt, &mut limits, depth + 1);
+                }
+                self.eval_symbolic_arg(&block_state, res, depth + 1)
             }
             K::Literal(Literal::Bool(b)) => SymbolicArg::Bool(*b),
             K::Literal(
@@ -1698,7 +2240,10 @@ impl<'a> Analyzer<'a> {
                 self.eval_pointer_target_view(state, str_expr, expr.source, depth + 1)
             }
             K::Call {
-                callee, arguments, ..
+                callee,
+                arguments,
+                env_arguments,
+                ..
             } => {
                 // Builtin `union_view` / `empty_view` / `AsCell.as_cell` / user `spec fn`.
                 if self.is_named_builtin_spec(callee, "empty_view") {
@@ -1711,24 +2256,15 @@ impl<'a> Analyzer<'a> {
                     }
                     return Ok(ViewRecord::union(recs, expr.source));
                 }
-                // Unwrap `AsCell.as_cell(x)` directly to `x`'s pointer/str/view representation
-                // when `x` is a known pointer, `str`, or `MemoryView`.
+                // Unwrap `AsCell.as_cell(x)` directly to `x`'s pointer/str/view target
+                // representation (including `ReadPointer` dereferences of `*Slice<T>`,
+                // `*NonNull<T>`, or any user `AsCell` view value).
                 if self.is_as_cell_call(callee) && arguments.len() == 1 {
                     let arg = &arguments[0].value;
                     if arg.ty == Term::Primitive(P::MemoryView) {
                         return self.eval_view_expr(state, arg, limits, depth + 1);
                     }
-                    if matches!(arg.ty, Term::Pointer(_) | Term::Primitive(P::Str)) {
-                        return self.eval_pointer_target_view(state, arg, expr.source, depth + 1);
-                    }
-                    // For `Slice<T>` or other structs implementing `AsCell`: if local/param has
-                    // a tracked view, return it; otherwise unfold same-package or stay symbolic.
-                    if let K::Local(id) = &arg.kind
-                        && let Some(views) = state.local_views.get(id)
-                        && !views.is_empty()
-                    {
-                        return Ok(ViewRecord::union(views.clone(), expr.source));
-                    }
+                    return self.eval_pointer_target_view(state, arg, expr.source, depth + 1);
                 }
                 // Hard Boundary 1: unfold `spec fn` ONLY if defined in the same package
                 // (private fields visible); cross-package or trait `spec fn` stays Symbolic!
@@ -1742,6 +2278,7 @@ impl<'a> Analyzer<'a> {
                             state,
                             callee_fn,
                             arguments,
+                            env_arguments,
                             limits,
                             depth + 1,
                         )? {
@@ -1758,12 +2295,8 @@ impl<'a> Analyzer<'a> {
                         .collect();
                     let snap_ver = recv
                         .as_ref()
-                        .and_then(|r| match r {
-                            SymbolicArg::Instance(inst, _) => {
-                                state.resources.nodes.get(inst).map(|n| n.content_version)
-                            }
-                            _ => None,
-                        })
+                        .and_then(SymbolicArg::instance)
+                        .and_then(|inst| state.resources.nodes.get(inst).map(|n| n.content_version))
                         .unwrap_or(0);
                     let name = self
                         .functions_by_id
@@ -1781,15 +2314,88 @@ impl<'a> Analyzer<'a> {
                         ViewProvenance::new(expr.source, format!("{name}(...)")),
                     ));
                 }
-                if let K::TraitMethod { member, .. } = &callee.kind {
+                if let K::TraitMethod {
+                    interface,
+                    interface_arguments,
+                    member,
+                    subject,
+                    ..
+                } = &callee.kind
+                {
+                    if let Some((callee_fn, is_default)) = self.resolve_concrete_trait_spec_method(
+                        *interface,
+                        *member,
+                        subject,
+                        interface_arguments,
+                    ) && self.can_unfold_trait_spec_fn(callee_fn, is_default)
+                        && arguments.len() == callee_fn.parameters.len()
+                        && let Some(unfolded) = self.try_unfold_spec_view(
+                            state,
+                            callee_fn,
+                            arguments,
+                            env_arguments,
+                            limits,
+                            depth + 1,
+                        )?
+                    {
+                        return Ok(unfolded);
+                    }
                     let recv = arguments
                         .first()
                         .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1));
+                    // Non-lending trait view protocols whose default is `empty_view()`
+                    // (e.g. `Clone.clone_view`, `StepIterator.item_view`, `IntoIterator.iter_view`)
+                    // never borrow a local variable's own stack slot; when invoked on a local
+                    // slot `val.ref` for an opaque generic `T`, propagate only the views/deps
+                    // already carried inside `val` (`docs/resource-management/reachability.md:56`).
+                    if self.trait_spec_default_is_empty_view(*interface, *member) {
+                        if let Some(ResourceInstanceId::LocalSlot(slot_local)) =
+                            recv.as_ref().and_then(SymbolicArg::instance)
+                        {
+                            let mut contained = Vec::new();
+                            if let Some(views) = state.local_views.get(slot_local) {
+                                for v in views {
+                                    if v.identity != ViewIdentity::Empty {
+                                        contained.push(v.clone());
+                                    }
+                                }
+                            }
+                            for dep in state.deps.deps_of(&HolderKey::Local(*slot_local)) {
+                                if dep.target != ViewIdentity::Empty {
+                                    contained.push(ViewRecord::new(
+                                        dep.target,
+                                        Cardinality::Summary,
+                                        dep.provenance,
+                                    ));
+                                }
+                            }
+                            if contained.is_empty() {
+                                return Ok(ViewRecord::empty(expr.source));
+                            }
+                            return Ok(ViewRecord::union(contained, expr.source));
+                        }
+                        if let Some(arg0) = arguments.first()
+                            && let K::Local(id) = &arg0.value.kind
+                            && let Some(views) = state.local_views.get(id)
+                            && !views.is_empty()
+                        {
+                            if views.iter().all(|v| v.identity == ViewIdentity::Empty) {
+                                return Ok(ViewRecord::empty(expr.source));
+                            }
+                            if views
+                                .iter()
+                                .all(|v| matches!(v.identity, ViewIdentity::Symbolic { .. }))
+                            {
+                                return Ok(ViewRecord::union(views.clone(), expr.source));
+                            }
+                        }
+                    }
                     let rest = arguments
                         .iter()
                         .skip(1)
                         .map(|a| self.eval_symbolic_arg(state, &a.value, depth + 1))
                         .collect();
+                    let prov_name = self.trait_method_provenance_name(*interface, *member);
                     return Ok(ViewRecord::new(
                         ViewIdentity::Symbolic {
                             spec_fn: *member,
@@ -1798,7 +2404,7 @@ impl<'a> Analyzer<'a> {
                             snapshot_ver: 0,
                         },
                         Cardinality::Summary,
-                        ViewProvenance::new(expr.source, format!("trait_spec#{member}")),
+                        ViewProvenance::new(expr.source, prov_name),
                     ));
                 }
                 Ok(ViewRecord::new(
@@ -1820,8 +2426,98 @@ impl<'a> Analyzer<'a> {
             | K::AssertReachability { value: inner, .. } => {
                 self.eval_view_expr(state, inner, limits, depth + 1)
             }
+            K::Block { statements, result } | K::CallPreparation { statements, result } => {
+                let mut block_state = state.clone();
+                for stmt in statements {
+                    self.exec_spec_view_stmt(&mut block_state, stmt, limits, depth + 1)?;
+                }
+                if let Some(res) = result {
+                    self.eval_view_expr(&block_state, res, limits, depth + 1)
+                } else {
+                    Ok(ViewRecord::empty(expr.source))
+                }
+            }
+            K::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut views = vec![self.eval_view_expr(state, then_branch, limits, depth + 1)?];
+                if let Some(el) = else_branch {
+                    views.push(self.eval_view_expr(state, el, limits, depth + 1)?);
+                }
+                Ok(ViewRecord::union(views, expr.source))
+            }
+            K::Match { value, arms } => {
+                let scrutinee_view =
+                    self.eval_pointer_target_view(state, value, expr.source, depth + 1)?;
+                let scrutinee = ExprValue {
+                    views: vec![scrutinee_view],
+                    ..Default::default()
+                };
+                let mut views = Vec::new();
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    self.bind_pattern(
+                        &mut arm_state,
+                        &arm.pattern,
+                        &scrutinee,
+                        &value.ty,
+                        arm.body.source,
+                        false,
+                    )?;
+                    views.push(self.eval_view_expr(&arm_state, &arm.body, limits, depth + 1)?);
+                }
+                Ok(ViewRecord::union(views, expr.source))
+            }
             _ => self.eval_pointer_target_view(state, expr, expr.source, depth + 1),
         }
+    }
+
+    fn exec_spec_view_stmt(
+        &self,
+        state: &mut TwoGraphState,
+        stmt: &Expr,
+        limits: &mut Limits,
+        depth: usize,
+    ) -> Result<(), Error> {
+        self.charge(limits, stmt.source)?;
+        if depth >= MAX_EVAL_DEPTH {
+            return Ok(());
+        }
+        match &stmt.kind {
+            K::Let { binding, value } => {
+                if let Ok(view) = self.eval_view_expr(state, value, limits, depth + 1) {
+                    state.local_views.insert(*binding, vec![view]);
+                }
+                if let K::Local(src_local) = &value.kind
+                    && let Some(&param) = state.param_by_local.get(src_local)
+                {
+                    state.param_by_local.insert(*binding, param);
+                }
+                state
+                    .local_int_values
+                    .insert(*binding, self.eval_index_term(state, value, depth + 1));
+            }
+            K::Assign { place, value } if place.fields.is_empty() => {
+                if let Ok(view) = self.eval_view_expr(state, value, limits, depth + 1) {
+                    state.local_views.insert(place.root, vec![view]);
+                }
+                state
+                    .local_int_values
+                    .insert(place.root, self.eval_index_term(state, value, depth + 1));
+            }
+            K::Block { statements, result } | K::CallPreparation { statements, result } => {
+                for inner in statements {
+                    self.exec_spec_view_stmt(state, inner, limits, depth + 1)?;
+                }
+                if let Some(res) = result {
+                    self.exec_spec_view_stmt(state, res, limits, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn try_unfold_spec_view(
@@ -1829,6 +2525,7 @@ impl<'a> Analyzer<'a> {
         caller_state: &TwoGraphState,
         callee: &Function,
         arguments: &[nir::program::CallArgument],
+        env_arguments: &[Expr],
         limits: &mut Limits,
         depth: usize,
     ) -> Result<Option<ViewRecord>, Error> {
@@ -1840,10 +2537,66 @@ impl<'a> Analyzer<'a> {
             if let Ok(view) = self.eval_view_expr(caller_state, &arg.value, limits, depth + 1) {
                 sub_state.local_views.insert(param_local, vec![view]);
             }
+            if let K::Local(src_local) = &arg.value.kind {
+                if let Some(&caller_param) = caller_state.param_by_local.get(src_local) {
+                    sub_state.param_by_local.insert(param_local, caller_param);
+                }
+                let src_deps = caller_state.deps.deps_of(&HolderKey::Local(*src_local));
+                if !src_deps.is_empty() {
+                    sub_state
+                        .deps
+                        .set_strong(HolderKey::Local(param_local), src_deps);
+                }
+            }
             sub_state.local_int_values.insert(
                 param_local,
                 self.eval_index_term(caller_state, &arg.value, depth + 1),
             );
+        }
+        if !env_arguments.is_empty() {
+            for (env_expr, callee_env) in env_arguments.iter().zip(&callee.env_parameters) {
+                if let Ok(view) = self.eval_view_expr(caller_state, env_expr, limits, depth + 1) {
+                    sub_state.local_views.insert(callee_env.binding, vec![view]);
+                }
+                if let K::Local(src_local) = &env_expr.kind {
+                    if let Some(&caller_param) = caller_state.param_by_local.get(src_local) {
+                        sub_state
+                            .param_by_local
+                            .insert(callee_env.binding, caller_param);
+                    }
+                    let src_deps = caller_state.deps.deps_of(&HolderKey::Local(*src_local));
+                    if !src_deps.is_empty() {
+                        sub_state
+                            .deps
+                            .set_strong(HolderKey::Local(callee_env.binding), src_deps);
+                    }
+                }
+            }
+        } else if !callee.env_parameters.is_empty() {
+            for (&caller_env_local, callee_env) in caller_state
+                .env_param_locals
+                .iter()
+                .zip(&callee.env_parameters)
+            {
+                if let Some(views) = caller_state.local_views.get(&caller_env_local) {
+                    sub_state
+                        .local_views
+                        .insert(callee_env.binding, views.clone());
+                }
+                if let Some(&caller_param) = caller_state.param_by_local.get(&caller_env_local) {
+                    sub_state
+                        .param_by_local
+                        .insert(callee_env.binding, caller_param);
+                }
+                let src_deps = caller_state
+                    .deps
+                    .deps_of(&HolderKey::Local(caller_env_local));
+                if !src_deps.is_empty() {
+                    sub_state
+                        .deps
+                        .set_strong(HolderKey::Local(callee_env.binding), src_deps);
+                }
+            }
         }
         // Unfold straight-line body expression.
         let body_expr = match &callee.body.kind {
@@ -1987,6 +2740,14 @@ impl<'a> Analyzer<'a> {
                 {
                     return Ok(ViewRecord::union(views.clone(), site));
                 }
+                let local_deps = state.deps.deps_of(&HolderKey::Local(*id));
+                if !local_deps.is_empty() {
+                    let recs = local_deps
+                        .into_iter()
+                        .map(|d| ViewRecord::new(d.target, Cardinality::Summary, d.provenance))
+                        .collect();
+                    return Ok(ViewRecord::union(recs, site));
+                }
                 if let Some(&p) = state.param_by_local.get(id) {
                     let inst = ResourceInstanceId::ParamPointee {
                         param: p,
@@ -2066,29 +2827,10 @@ impl<'a> Analyzer<'a> {
                 ))
             }
             K::ReadPointer(inner) => {
-                // E.g. `self.pointer.*` (where `self.pointer: **i32`) or `target_ptr` static.
+                // E.g. `self.pointer.*` (where `self.pointer: **i32`), `s.subslice_from(...)`
+                // (`AsCell.as_cell((s.ref).*)` -> reads `LocalSlot(s)`'s tracked views), or `target_ptr`.
                 let base = self.eval_pointer_target_view(state, inner, site, depth + 1)?;
-                if let ViewIdentity::Grounded {
-                    instance: ResourceInstanceId::ParamPointee { param, deref_depth },
-                    ..
-                } = &base.identity
-                {
-                    let deeper = ResourceInstanceId::ParamPointee {
-                        param: *param,
-                        deref_depth: deref_depth.saturating_add(1),
-                    };
-                    let generation = state.resources.current_gen(&deeper);
-                    return Ok(ViewRecord::new(
-                        ViewIdentity::Grounded {
-                            instance: deeper,
-                            generation,
-                            path: ViewPath::Whole,
-                        },
-                        Cardinality::Summary,
-                        ViewProvenance::new(site, format!("{}.*", base.provenance.description)),
-                    ));
-                }
-                Ok(base)
+                Ok(deref_view_record(state, &base, site, 0))
             }
             K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
                 let base = self.eval_pointer_target_view(state, value, site, depth + 1)?;
@@ -2103,13 +2845,136 @@ impl<'a> Analyzer<'a> {
                 ))
             }
             K::MemoryAddrPtr(addr_expr) => {
-                // `ptr_from_addr<T>(self.raw_addr.*)` -> track container's owned heap if grounded on param/local.
-                self.eval_addr_origin_view(state, addr_expr, site, depth + 1)
+                // Spec pointer cast (`spec_ptr_cast<From, To>(ptr)`) preserves pointer target view;
+                // address-to-pointer (`ptr_from_addr<T>(self.raw_addr.*)`) tracks container owned heap.
+                if matches!(addr_expr.ty, Term::Pointer(_)) {
+                    self.eval_pointer_target_view(state, addr_expr, site, depth + 1)
+                } else {
+                    self.eval_addr_origin_view(state, addr_expr, site, depth + 1)
+                }
+            }
+            K::Call {
+                callee, arguments, ..
+            } => {
+                if let Some(decl_id) = self.callee_decl_id(callee)
+                    && let Some(callee_fn) = self.functions_by_id.get(&decl_id).copied()
+                {
+                    let body = match &callee_fn.body.kind {
+                        K::Block {
+                            statements,
+                            result: Some(r),
+                        } if statements.is_empty() => r.as_ref(),
+                        _ => &callee_fn.body,
+                    };
+                    // Unfold spec pointer helper functions (e.g. `spec_ptr_cast`, `ptr_from_addr`).
+                    if self.package.safety_contracts.is_spec(decl_id)
+                        && arguments.len() == callee_fn.parameters.len()
+                    {
+                        if let K::MemoryAddrPtr(inner_arg) = &body.kind
+                            && let K::Local(param_id) = &inner_arg.kind
+                            && callee_fn.parameters.first() == Some(param_id)
+                            && arguments.len() == 1
+                        {
+                            let arg = &arguments[0].value;
+                            return if matches!(arg.ty, Term::Pointer(_)) {
+                                self.eval_pointer_target_view(state, arg, site, depth + 1)
+                            } else {
+                                self.eval_addr_origin_view(state, arg, site, depth + 1)
+                            };
+                        }
+                        let mut sub_state = state.clone();
+                        for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                            sub_state.param_by_local.remove(&param_local);
+                            if let Ok(v) =
+                                self.eval_pointer_target_view(state, &arg.value, site, depth + 1)
+                            {
+                                sub_state.local_views.insert(param_local, vec![v]);
+                            }
+                            if let K::Local(arg_id) = &arg.value.kind
+                                && let Some(&p) = state.param_by_local.get(arg_id)
+                            {
+                                sub_state.param_by_local.insert(param_local, p);
+                            }
+                        }
+                        return self.eval_pointer_target_view(&sub_state, body, site, depth + 1);
+                    }
+                    // Check if callee directly wraps `MemRawPtr` (e.g. `builtin.mem.raw_ptr(addr)`).
+                    let inner_body = match &body.kind {
+                        K::UnsafeScope(inner) => inner.as_ref(),
+                        _ => body,
+                    };
+                    if matches!(
+                        &inner_body.kind,
+                        K::Intrinsic {
+                            binding: Some(b),
+                            ..
+                        } if matches!(b.operation(), IntrinsicOp::MemRawPtr)
+                    ) && arguments.len() == 1
+                    {
+                        return self.eval_addr_origin_view(
+                            state,
+                            &arguments[0].value,
+                            site,
+                            depth + 1,
+                        );
+                    }
+                    // Otherwise, if callee declares `&r T` return reachability (e.g. `ManuallyDrop.get(*self) -> &self *T`),
+                    // evaluate its declared reachability targets in the argument snapshot.
+                    if !callee_fn.result_reachability.is_empty()
+                        && arguments.len() == callee_fn.parameters.len()
+                    {
+                        let mut sub_state = state.clone();
+                        for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                            sub_state.param_by_local.remove(&param_local);
+                            if let Ok(v) =
+                                self.eval_pointer_target_view(state, &arg.value, site, depth + 1)
+                            {
+                                sub_state.local_views.insert(param_local, vec![v]);
+                            }
+                        }
+                        let mut mapped = Vec::new();
+                        let mut limits = Limits::default();
+                        for target in &callee_fn.result_reachability {
+                            if let Ok(v) = self.eval_view_expr(
+                                &sub_state,
+                                &target.view,
+                                &mut limits,
+                                depth + 1,
+                            ) {
+                                mapped.push(v);
+                            }
+                        }
+                        if !mapped.is_empty() {
+                            return Ok(ViewRecord::union(mapped, site));
+                        }
+                    }
+                }
+                Ok(ViewRecord::new(
+                    ViewIdentity::RootTop(MemoryRootKind::External),
+                    Cardinality::Summary,
+                    ViewProvenance::new(site, "external"),
+                ))
             }
             K::UnsafeScope(inner)
             | K::NewtypeConvert(inner)
             | K::AssertReachability { value: inner, .. } => {
                 self.eval_pointer_target_view(state, inner, site, depth + 1)
+            }
+            K::Block {
+                statements,
+                result: Some(res),
+            }
+            | K::CallPreparation {
+                statements,
+                result: Some(res),
+            } => {
+                let mut block_state = state.clone();
+                let mut limits = Limits::default();
+                for stmt in statements {
+                    let _ =
+                        self.exec_spec_view_stmt(&mut block_state, stmt, &mut limits, depth + 1);
+                }
+                self.eval_pointer_target_view(&block_state, res, site, depth + 1)
             }
             _ => Ok(ViewRecord::new(
                 ViewIdentity::RootTop(MemoryRootKind::External),
@@ -2159,25 +3024,36 @@ impl<'a> Analyzer<'a> {
             }
             K::ReadPointer(ptr) => self.eval_addr_origin_view(state, ptr, site, depth + 1),
             K::PointerField { pointer, .. } | K::PointerAnonymousField { pointer, .. } => {
-                if let K::Local(id) = &pointer.kind
-                    && let Some(&param) = state.param_by_local.get(id)
-                {
-                    let inst = ResourceInstanceId::ParamOwnedHeap { param, tag: 0 };
-                    let generation = state.resources.current_gen(&inst);
-                    let label = state
-                        .param_labels
-                        .get(&param)
-                        .cloned()
-                        .unwrap_or_else(|| format!("arg{param}"));
-                    return Ok(ViewRecord::new(
-                        ViewIdentity::Grounded {
-                            instance: inst,
-                            generation,
-                            path: ViewPath::Whole,
-                        },
-                        Cardinality::Summary,
-                        ViewProvenance::new(site, format!("{label}.buffer()")),
-                    ));
+                if let K::Local(id) = &pointer.kind {
+                    let param_opt = state.param_by_local.get(id).copied().or_else(|| {
+                        state.local_views.get(id).and_then(|views| {
+                            views.iter().find_map(|v| match &v.identity {
+                                ViewIdentity::Grounded {
+                                    instance: ResourceInstanceId::ParamPointee { param, .. },
+                                    ..
+                                } => Some(*param),
+                                _ => None,
+                            })
+                        })
+                    });
+                    if let Some(param) = param_opt {
+                        let inst = ResourceInstanceId::ParamOwnedHeap { param, tag: 0 };
+                        let generation = state.resources.current_gen(&inst);
+                        let label = state
+                            .param_labels
+                            .get(&param)
+                            .cloned()
+                            .unwrap_or_else(|| format!("arg{param}"));
+                        return Ok(ViewRecord::new(
+                            ViewIdentity::Grounded {
+                                instance: inst,
+                                generation,
+                                path: ViewPath::Whole,
+                            },
+                            Cardinality::Summary,
+                            ViewProvenance::new(site, format!("{label}.buffer()")),
+                        ));
+                    }
                 }
                 self.eval_addr_origin_view(state, pointer, site, depth + 1)
             }
@@ -2366,13 +3242,56 @@ impl<'a> Analyzer<'a> {
                     };
                     let sub_eff = self.eval_effect_expr(&sub_state, body, limits, depth + 1)?;
                     out.union_with(&sub_eff);
+                } else if let K::TraitMethod {
+                    interface,
+                    interface_arguments,
+                    member,
+                    subject,
+                    ..
+                } = &callee.kind
+                    && let Some((callee_fn, is_default)) = self.resolve_concrete_trait_spec_method(
+                        *interface,
+                        *member,
+                        subject,
+                        interface_arguments,
+                    )
+                    && self.can_unfold_trait_spec_fn(callee_fn, is_default)
+                    && arguments.len() == callee_fn.parameters.len()
+                {
+                    let mut sub_state = state.clone();
+                    for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                        if let Ok(v) = self.eval_view_expr(state, &arg.value, limits, depth + 1) {
+                            sub_state.local_views.insert(param_local, vec![v]);
+                        }
+                        sub_state.local_int_values.insert(
+                            param_local,
+                            self.eval_index_term(state, &arg.value, depth + 1),
+                        );
+                    }
+                    let body = match &callee_fn.body.kind {
+                        K::Block {
+                            statements,
+                            result: Some(res),
+                        } if statements.is_empty() => res.as_ref(),
+                        _ => &callee_fn.body,
+                    };
+                    let sub_eff = self.eval_effect_expr(&sub_state, body, limits, depth + 1)?;
+                    out.union_with(&sub_eff);
                 }
             }
             K::Block {
                 statements,
                 result: Some(res),
-            } if statements.is_empty() => {
-                let inner = self.eval_effect_expr(state, res, limits, depth + 1)?;
+            }
+            | K::CallPreparation {
+                statements,
+                result: Some(res),
+            } => {
+                let mut block_state = state.clone();
+                for stmt in statements {
+                    self.exec_spec_view_stmt(&mut block_state, stmt, limits, depth + 1)?;
+                }
+                let inner = self.eval_effect_expr(&block_state, res, limits, depth + 1)?;
                 out.union_with(&inner);
             }
             K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
@@ -2445,7 +3364,7 @@ impl<'a> Analyzer<'a> {
             K::StaticAddress(decl) => {
                 let inst = ResourceInstanceId::StaticSlot(*decl);
                 if !state.resources.nodes.contains_key(&inst) {
-                    state.resources.insert_alive(
+                    state.resources.insert_preexisting_alive(
                         inst.clone(),
                         MemoryRootKind::Global,
                         Cardinality::Singleton,
@@ -2500,40 +3419,23 @@ impl<'a> Analyzer<'a> {
                 // When `inner` is a pattern binding into an enum variant payload, taking
                 // its address targets the enclosing enum's payload (`LayoutStable`), NOT
                 // a transient arm-local binding slot!
-                if let K::Local(id) = &inner.kind {
-                    let payload_edges: Vec<DepEdge> = state
-                        .deps
-                        .deps_of(&HolderKey::Local(*id))
-                        .into_iter()
-                        .filter(|e| e.kind == DepKind::LayoutStable)
-                        .collect();
-                    if !payload_edges.is_empty() {
-                        let views = payload_edges
-                            .iter()
-                            .map(|e| {
-                                ViewRecord::new(
-                                    e.target.clone(),
-                                    Cardinality::Singleton,
-                                    ViewProvenance::new(
-                                        expr.source,
-                                        e.provenance.description.clone(),
-                                    ),
-                                )
-                            })
-                            .collect();
-                        let deps = payload_edges
-                            .into_iter()
-                            .map(|mut e| {
-                                e.provenance.source = expr.source;
-                                e
-                            })
-                            .collect();
-                        return Ok(ExprValue {
-                            views,
-                            deps: dedup_edges(deps),
-                            ..Default::default()
-                        });
-                    }
+                if let K::Local(id) = &inner.kind
+                    && let Some(mut payload_edge) = state.variant_payload_origins.get(id).cloned()
+                {
+                    let view = ViewRecord::new(
+                        payload_edge.target.clone(),
+                        Cardinality::Singleton,
+                        ViewProvenance::new(
+                            expr.source,
+                            payload_edge.provenance.description.clone(),
+                        ),
+                    );
+                    payload_edge.provenance.source = expr.source;
+                    return Ok(ExprValue {
+                        views: vec![view],
+                        deps: vec![payload_edge],
+                        ..Default::default()
+                    });
                 }
                 let view = self.eval_cell_place_view(state, inner, expr.source, depth + 1)?;
                 let dep_kind = if self.expr_is_variant_payload_place(state, inner) {
@@ -2641,10 +3543,20 @@ impl<'a> Analyzer<'a> {
                 for v in &ptr_val.views {
                     state.footprint.record_read(v.clone());
                 }
-                // Reading an independent scalar detaches from source storage
-                // ("数值已经交付，不需要让原来的存储继续存在").
-                if self.is_pure_scalar_type(&expr.ty) {
-                    return Ok(ExprValue::default());
+                // Reading an independent non-pointer/non-view value detaches from source storage
+                // ("数值已经交付，不需要让原来的存储继续存在"), while preserving its integer
+                // snapshot term so field reads like `let len = self.raw_len.*` connect to specs.
+                if !self.is_pointer_or_view_type(&expr.ty) {
+                    let int_term = self.eval_index_term(state, expr, depth + 1);
+                    if is_unsigned_int_type(&expr.ty) {
+                        state
+                            .facts
+                            .add_relation(IntRelation::Le(IndexTerm::Const(0), int_term.clone()));
+                    }
+                    return Ok(ExprValue {
+                        int_term: Some(int_term),
+                        ..Default::default()
+                    });
                 }
                 // Reading a pointer/view through a pointer (e.g., `self.pointer.*`
                 // on `self.pointer: **i32`): compute the loaded pointer's target view!
@@ -2663,7 +3575,7 @@ impl<'a> Analyzer<'a> {
                         let generation = if state.resources.nodes.contains_key(&deeper) {
                             state.resources.current_gen(&deeper)
                         } else {
-                            state.resources.insert_alive(
+                            state.resources.insert_preexisting_alive(
                                 deeper.clone(),
                                 MemoryRootKind::External,
                                 Cardinality::Summary,
@@ -3272,7 +4184,7 @@ impl<'a> Analyzer<'a> {
             }
             K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => {
                 let base = self.eval_expr(state, value, limits, depth + 1)?;
-                if self.is_pure_scalar_type(&expr.ty) {
+                if !self.is_pointer_or_view_type(&expr.ty) {
                     return Ok(ExprValue::default());
                 }
                 let step = FieldStep::StructField(*index as u32);
@@ -3499,8 +4411,11 @@ impl<'a> Analyzer<'a> {
                 }
                 Ok(ExprValue::default())
             }
+            IntrinsicOp::MemPtrAddr => {
+                // Pointer-to-integer conversion yields an independent scalar `usize`.
+                Ok(ExprValue::default())
+            }
             IntrinsicOp::MemRawPtr
-            | IntrinsicOp::MemPtrAddr
             | IntrinsicOp::MemUninit
             | IntrinsicOp::MemZeroed
             | IntrinsicOp::MemManuallyDropWrap
@@ -3539,8 +4454,9 @@ impl<'a> Analyzer<'a> {
         for arg in arguments {
             arg_vals.push(self.eval_expr(state, &arg.value, limits, depth + 1)?);
         }
+        let mut env_vals = Vec::with_capacity(env_arguments.len());
         for env in env_arguments {
-            let _ = self.eval_expr(state, env, limits, depth + 1)?;
+            env_vals.push(self.eval_expr(state, env, limits, depth + 1)?);
         }
 
         // Check if any pointer/view argument is already invalidated before passing to callee.
@@ -3552,8 +4468,11 @@ impl<'a> Analyzer<'a> {
         }
 
         let Some(contract) = self.oracle.resolve_call_contract(callee, limits)? else {
-            // Unknown indirect function pointer call -> conservative `system()`.
-            state.footprint.record_system(call_expr.source);
+            // Indirect call through a `pure fn` value guarantees zero external
+            // write/kill/system effects (P4); non-pure indirect calls default to `system()`.
+            if !callee.ty.is_pure_callable() {
+                state.footprint.record_system(call_expr.source);
+            }
             return Ok(ExprValue::default());
         };
 
@@ -3561,9 +4480,26 @@ impl<'a> Analyzer<'a> {
         let mut call_state = state.clone();
         for (idx, (arg, val)) in arguments.iter().zip(&arg_vals).enumerate() {
             if let Some(&param_local) = contract.parameter_locals.get(idx) {
-                call_state
-                    .local_views
-                    .insert(param_local, val.views.clone());
+                call_state.param_by_local.remove(&param_local);
+                let mapped_views = if !val.views.is_empty() {
+                    val.views.clone()
+                } else if !val.deps.is_empty() {
+                    val.deps
+                        .iter()
+                        .map(|d| {
+                            ViewRecord::new(
+                                d.target.clone(),
+                                Cardinality::Summary,
+                                d.provenance.clone(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    // Never leave an empty vec here, or `eval_pointer_target_view` would fall
+                    // through and treat the callee's parameter LocalId as a caller stack slot!
+                    vec![ViewRecord::empty(arg.value.source)]
+                };
+                call_state.local_views.insert(param_local, mapped_views);
                 call_state
                     .deps
                     .set_strong(HolderKey::Local(param_local), val.deps.clone());
@@ -3586,20 +4522,47 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        call_state.env_param_locals = contract.env_parameter_locals.clone();
+        for (env_expr, env_val) in env_arguments.iter().zip(&env_vals) {
+            // Map runtime-dependent `quote` environment arguments (e.g. `.allocator`) onto
+            // callee `env_parameters` in `call_state` so `modify(self, alloc)` resolves cleanly.
+            let idx = env_arguments
+                .iter()
+                .position(|e| std::ptr::eq(e, env_expr))
+                .unwrap_or(0);
+            if let Some(&env_local) = contract.env_parameter_locals.get(idx) {
+                call_state.param_by_local.remove(&env_local);
+                let mapped_views = if !env_val.views.is_empty() {
+                    env_val.views.clone()
+                } else {
+                    vec![ViewRecord::empty(env_expr.source)]
+                };
+                call_state.local_views.insert(env_local, mapped_views);
+                call_state
+                    .deps
+                    .set_strong(HolderKey::Local(env_local), env_val.deps.clone());
+            }
+        }
 
-        // 1. Check callee `requires` `separated(a, b)` obligations at call site!
-        for pre in &contract.preconditions {
-            if nir::program::is_spec_only_predicate(pre, &mut 10_000).unwrap_or(false) {
-                let verdict = self.eval_bool_condition(&call_state, pre, limits, depth + 1)?;
-                if verdict != TriBool::True {
-                    let label = self
-                        .package
-                        .safety_contracts
-                        .predicate_labels
-                        .get(&pre.source)
-                        .map(|l| format!(" (:{l})"))
-                        .unwrap_or_default();
-                    return Err(Error::new(
+        // Bind call-site `K::TraitMethod` `Self -> subject` while evaluating callee
+        // preconditions, outcomes, and return reachability, then restore previous binding.
+        let prev_call_self_subst = self
+            .call_self_subst
+            .replace(contract.trait_self_binding.clone());
+        let call_result = (|| -> Result<ExprValue, Error> {
+            // 1. Check callee `requires` `separated(a, b)` obligations at call site!
+            for pre in &contract.preconditions {
+                if nir::program::is_spec_only_predicate(pre, &mut 10_000).unwrap_or(false) {
+                    let verdict = self.eval_bool_condition(&call_state, pre, limits, depth + 1)?;
+                    if verdict != TriBool::True {
+                        let label = self
+                            .package
+                            .safety_contracts
+                            .predicate_labels
+                            .get(&pre.source)
+                            .map(|l| format!(" (:{l})"))
+                            .unwrap_or_default();
+                        return Err(Error::new(
                         ErrorKind::SeparatedUnproven,
                         call_expr.source,
                         format!(
@@ -3608,135 +4571,177 @@ impl<'a> Analyzer<'a> {
                         ),
                     )
                     .with_note(pre.source, "required by callee precondition here"));
+                    }
                 }
             }
-        }
 
-        // 2. Evaluate callee effects (explicit outcomes / pure / inferred private / conservative default).
-        let (call_footprint, kill_label) = self.evaluate_call_footprint(
-            &call_state,
-            &contract,
-            &arg_vals,
-            call_expr.source,
-            limits,
-            depth + 1,
-        )?;
-
-        // 3. Apply instantiated effects onto caller's two graphs ($G_R$, $G_D$, $\mathcal{F}$).
-        for r in &call_footprint.reads {
-            state.footprint.record_read(r.clone());
-        }
-        for w in &call_footprint.writes {
-            state.footprint.record_write(w.clone());
-            let mut roots = BTreeSet::new();
-            w.identity.root_instances(&mut roots);
-            for root in roots {
-                state.resources.bump_content_version(&root);
-                if state.resources.nodes.get(&root).is_some_and(|n| n.is_enum)
-                    && matches!(
-                        &w.identity,
-                        ViewIdentity::Grounded {
-                            path: ViewPath::Whole,
-                            ..
-                        }
-                    )
-                {
-                    state.deps.invalidate_layout_stable(
-                        &root,
-                        call_expr.source,
-                        format!("call to `{}`", contract.name),
-                    );
-                }
-            }
-        }
-        for k in &call_footprint.kills {
-            let prov = KillProvenance::new(
+            // 2. Evaluate callee effects (explicit outcomes / pure / inferred private / conservative default).
+            let all_arg_vals: Vec<ExprValue> = arg_vals.iter().chain(&env_vals).cloned().collect();
+            let (call_footprint, kill_label) = self.evaluate_call_footprint(
+                &call_state,
+                &contract,
+                &all_arg_vals,
                 call_expr.source,
-                format!("call to `{}`", contract.name),
-                kill_label.clone(),
-            );
-            self.apply_kill(state, k, &prov);
-        }
-        for m in &call_footprint.moves {
-            state.footprint.record_move(m.clone());
-        }
-        for (h, t) in &call_footprint.connects {
-            state.footprint.record_connect(h.clone(), t.clone());
-        }
-        if call_footprint.has_system {
-            state.footprint.record_system(call_expr.source);
-        }
+                limits,
+                depth + 1,
+            )?;
 
-        // 4. Propagate return reachability dependencies strictly from contract!
-        //    For `Public`/`CaseDef`/`TraitMethod`, ONLY declared `result_reachability`
-        //    is used (never inferred body deps). For `Private`, use inferred `return_deps`.
-        let mut return_views = Vec::new();
-        let mut return_deps = Vec::new();
-        if !contract.result_reachability.is_empty() {
-            for target in &contract.result_reachability {
-                let view = self.eval_view_expr(&call_state, &target.view, limits, depth + 1)?;
-                // Refresh generation on grounded instances (e.g., `vec.at(0)` after realloc gets g1!).
-                let refreshed = refresh_view_gen(view, &state.resources);
-                return_deps.push(DepEdge {
-                    target: refreshed.identity.clone(),
-                    kind: DepKind::Alive,
-                    provenance: ViewProvenance::new(
-                        call_expr.source,
-                        format!(
-                            "result of `{}` ({})",
-                            contract.name, refreshed.provenance.description
-                        ),
-                    ),
-                });
-                return_views.push(refreshed);
+            // 3. Apply instantiated effects onto caller's two graphs ($G_R$, $G_D$, $\mathcal{F}$).
+            for r in &call_footprint.reads {
+                state.footprint.record_read(r.clone());
             }
-        } else if contract.boundary == ContractBoundary::Private {
-            for dep in &contract.inferred_return_deps {
-                let mapped = map_dep_to_caller(dep, &arg_vals, call_expr.source);
-                for edge in mapped {
-                    return_views.push(ViewRecord::new(
-                        edge.target.clone(),
-                        Cardinality::Summary,
-                        edge.provenance.clone(),
-                    ));
-                    return_deps.push(edge);
+            for w in &call_footprint.writes {
+                state.footprint.record_write(w.clone());
+                let mut roots = BTreeSet::new();
+                w.identity.root_instances(&mut roots);
+                for root in roots {
+                    state.resources.bump_content_version(&root);
+                    if state.resources.nodes.get(&root).is_some_and(|n| n.is_enum)
+                        && matches!(
+                            &w.identity,
+                            ViewIdentity::Grounded {
+                                path: ViewPath::Whole,
+                                ..
+                            }
+                        )
+                    {
+                        state.deps.invalidate_layout_stable(
+                            &root,
+                            call_expr.source,
+                            format!("call to `{}`", contract.name),
+                        );
+                    }
                 }
             }
-        }
-        // Check if pushing a pointer/view into a container (`Vec.push(local.ref)`):
-        // if an argument carries local dependencies and another argument is a mutable
-        // receiver (`*Container`), propagate the pushed element's deps onto the container!
-        if arguments.len() >= 2
-            && matches!(arguments[0].value.ty, Term::Pointer(_))
-            && !contract.pure
-        {
-            for arg_val in arg_vals.iter().skip(1) {
-                if !arg_val.deps.is_empty() {
-                    if let Some(recv_local) = arg_vals[0].source_local {
-                        state
-                            .deps
-                            .add_weak(HolderKey::Local(recv_local), arg_val.deps.clone());
+            for k in &call_footprint.kills {
+                let prov = KillProvenance::new(
+                    call_expr.source,
+                    format!("call to `{}`", contract.name),
+                    kill_label.clone(),
+                );
+                self.apply_kill(state, k, &prov);
+            }
+            for m in &call_footprint.moves {
+                state.footprint.record_move(m.clone());
+            }
+            for (h, t) in &call_footprint.connects {
+                state.footprint.record_connect(h.clone(), t.clone());
+                // Apply explicit/inferred `connect(h, t)` onto the dependency graph $G_D$.
+                let edge = DepEdge {
+                    target: t.identity.clone(),
+                    kind: DepKind::Alive,
+                    provenance: t.provenance.clone(),
+                };
+                let mut holder_roots = BTreeSet::new();
+                h.identity.root_instances(&mut holder_roots);
+                for inst in holder_roots {
+                    let key = match inst {
+                        ResourceInstanceId::LocalSlot(slot_id) => HolderKey::Local(slot_id),
+                        _ => HolderKey::External,
+                    };
+                    state.deps.add_weak(key, vec![edge.clone()]);
+                }
+            }
+            if call_footprint.has_system {
+                state.footprint.record_system(call_expr.source);
+            }
+
+            // 4. Propagate return reachability dependencies strictly from contract!
+            //    For `Public`/`CaseDef`/`TraitMethod`, ONLY declared `result_reachability`
+            //    is used (never inferred body deps). For `Private`, use inferred `return_deps`.
+            let mut return_views = Vec::new();
+            let mut return_deps = Vec::new();
+            if !contract.result_reachability.is_empty() {
+                for target in &contract.result_reachability {
+                    let view = self.eval_view_expr(&call_state, &target.view, limits, depth + 1)?;
+                    // Refresh generation on grounded instances (e.g., `vec.at(0)` after realloc gets g1!).
+                    let refreshed = refresh_view_gen(view, &state.resources);
+                    if refreshed.identity != ViewIdentity::Empty {
+                        return_deps.push(DepEdge {
+                            target: refreshed.identity.clone(),
+                            kind: DepKind::Alive,
+                            provenance: ViewProvenance::new(
+                                call_expr.source,
+                                format!(
+                                    "result of `{}` ({})",
+                                    contract.name, refreshed.provenance.description
+                                ),
+                            ),
+                        });
+                        return_views.push(refreshed);
+                    }
+                }
+            } else if contract.boundary == ContractBoundary::Private {
+                for dep in &contract.inferred_return_deps {
+                    let mapped = map_dep_to_caller(dep, &all_arg_vals, call_expr.source);
+                    for edge in mapped {
+                        return_views.push(ViewRecord::new(
+                            edge.target.clone(),
+                            Cardinality::Summary,
+                            edge.provenance.clone(),
+                        ));
+                        return_deps.push(edge);
+                    }
+                }
+            } else {
+                // Parametricity for polymorphic containers/constructors (e.g. `Box.new(local.ref)`,
+                // `once(local.ref)`, `once_with(|| local.ref)`): when a generic parameter `T` or
+                // closure `%c fn(...)` is instantiated with a pointer/view or capturing closure,
+                // and the return type can hold it, preserve the element's reachability deps so
+                // local addresses cannot escape through polymorphic wrappers.
+                for (idx, (arg, arg_val)) in arguments.iter().zip(&arg_vals).enumerate() {
+                    if arg_val.deps.is_empty() {
+                        continue;
+                    }
+                    let param_is_polymorphic = contract
+                        .parameter_types
+                        .get(idx)
+                        .is_some_and(|pty| term_is_polymorphic_value_param(pty, 0));
+                    if param_is_polymorphic
+                        && (self.type_can_store_value_type(&call_expr.ty, &arg.value.ty, 0)
+                            || matches!(arg.value.ty, Term::Closure { .. }))
+                    {
+                        return_deps.extend(arg_val.deps.clone());
+                    }
+                }
+            }
+            // When calling a mutating method `recv.method(arg, ...)` (e.g. `Vec<*i32>.push(local.ref)`),
+            // if the pointed-to container storage `*recv` can hold values of `arg`'s type (either
+            // via its type arguments or struct/enum fields), propagate `arg`'s reachability deps onto
+            // the pointed-to container slot (NEVER onto the pointer variable `recv` itself!).
+            if arguments.len() >= 2
+                && let Term::Pointer(recv_pointee_ty) = &arguments[0].value.ty
+                && !contract.pure
+            {
+                for (arg, arg_val) in arguments.iter().zip(&arg_vals).skip(1) {
+                    if arg_val.deps.is_empty() {
+                        continue;
+                    }
+                    if !self.type_can_store_value_type(recv_pointee_ty, &arg.value.ty, 0) {
+                        continue;
                     }
                     for recv_view in &arg_vals[0].views {
-                        if let ViewIdentity::Grounded {
-                            instance: ResourceInstanceId::LocalSlot(slot_id),
-                            ..
-                        } = &recv_view.identity
-                        {
-                            state
-                                .deps
-                                .add_weak(HolderKey::Local(*slot_id), arg_val.deps.clone());
+                        let mut roots = BTreeSet::new();
+                        recv_view.identity.root_instances(&mut roots);
+                        for inst in roots {
+                            let key = match inst {
+                                ResourceInstanceId::LocalSlot(slot_id) => HolderKey::Local(slot_id),
+                                _ => HolderKey::External,
+                            };
+                            state.deps.add_weak(key, arg_val.deps.clone());
                         }
                     }
                 }
             }
-        }
 
-        Ok(ExprValue {
-            views: return_views,
-            deps: dedup_edges(return_deps),
-            ..Default::default()
-        })
+            Ok(ExprValue {
+                views: return_views,
+                deps: dedup_edges(return_deps),
+                ..Default::default()
+            })
+        })();
+        self.call_self_subst.replace(prev_call_self_subst);
+        call_result
     }
 
     fn evaluate_call_footprint(
@@ -4126,32 +5131,37 @@ impl<'a> Analyzer<'a> {
                 if let Some(scope) = state.scope_stack.last_mut() {
                     scope.push(*binding);
                 }
-                let mut deps = scrutinee.deps.clone();
                 // If binding came from matching an enum variant on a local/param enum,
-                // attach a `LayoutStable` edge to the enclosing enum's storage slot!
+                // record its storage origin so taking its address (`n.ref`) attaches a
+                // `LayoutStable` edge to the enclosing enum's storage slot — while moving
+                // or copying the binding by value carries only `scrutinee.deps`.
                 if inside_variant && let Some(src_local) = scrutinee.source_local {
                     let enum_slot = self.slot_for_local(state, src_local);
                     let generation = state.resources.current_gen(&enum_slot);
-                    deps.push(DepEdge {
-                        target: ViewIdentity::Grounded {
-                            instance: enum_slot,
-                            generation,
-                            path: ViewPath::Fields(vec![FieldStep::VariantPayload {
-                                variant: 0,
-                                field: 0,
-                            }]),
+                    state.variant_payload_origins.insert(
+                        *binding,
+                        DepEdge {
+                            target: ViewIdentity::Grounded {
+                                instance: enum_slot,
+                                generation,
+                                path: ViewPath::Fields(vec![FieldStep::VariantPayload {
+                                    variant: 0,
+                                    field: 0,
+                                }]),
+                            },
+                            kind: DepKind::LayoutStable,
+                            provenance: ViewProvenance::new(
+                                site,
+                                format!("variant payload of local#{}", src_local.index),
+                            ),
                         },
-                        kind: DepKind::LayoutStable,
-                        provenance: ViewProvenance::new(
-                            site,
-                            format!("variant payload of local#{}", src_local.index),
-                        ),
-                    });
+                    );
                 }
                 state.local_views.insert(*binding, scrutinee.views.clone());
-                state
-                    .deps
-                    .set_strong(HolderKey::Local(*binding), dedup_edges(deps));
+                state.deps.set_strong(
+                    HolderKey::Local(*binding),
+                    dedup_edges(scrutinee.deps.clone()),
+                );
                 self.bind_pattern(state, inner, scrutinee, scrutinee_ty, site, inside_variant)
             }
             Pattern::Variant { fields, .. } => {
@@ -4208,11 +5218,7 @@ impl<'a> Analyzer<'a> {
     fn expr_is_variant_payload_place(&self, state: &TwoGraphState, expr: &Expr) -> bool {
         match &expr.kind {
             K::EnumVariantFieldPtr { .. } => true,
-            K::Local(id) => state
-                .deps
-                .deps_of(&HolderKey::Local(*id))
-                .iter()
-                .any(|e| e.kind == DepKind::LayoutStable),
+            K::Local(id) => state.variant_payload_origins.contains_key(id),
             K::Field { value, .. } | K::AnonymousField { value, .. } => {
                 self.expr_is_variant_payload_place(state, value)
             }
@@ -4225,6 +5231,9 @@ impl<'a> Analyzer<'a> {
             K::Function(id)
             | K::FunctionInstance {
                 declaration: id, ..
+            }
+            | K::PlannedFunctionInstance {
+                declaration: id, ..
             } => Some(*id),
             _ => None,
         }
@@ -4234,9 +5243,16 @@ impl<'a> Analyzer<'a> {
         let Some(decl) = self.callee_decl_id(callee) else {
             return false;
         };
-        self.functions_by_id
+        if !self.package.safety_contracts.is_spec(decl) {
+            return false;
+        }
+        if let Some(f) = self.functions_by_id.get(&decl) {
+            return f.name == name;
+        }
+        self.package
+            .declaration_paths
             .get(&decl)
-            .is_some_and(|f| f.name == name && self.package.safety_contracts.is_spec(decl))
+            .is_some_and(|p| p.name == name)
     }
 
     fn is_as_cell_call(&self, callee: &Expr) -> bool {
@@ -4251,6 +5267,125 @@ impl<'a> Analyzer<'a> {
                 .is_some_and(|f| f.name == "as_cell" && self.package.safety_contracts.is_spec(*id)),
             _ => false,
         }
+    }
+}
+
+fn terms_same_concrete_head(a: &Term, b: &Term) -> bool {
+    match (a, b) {
+        (
+            Term::Nominal {
+                declaration: d1, ..
+            },
+            Term::Nominal {
+                declaration: d2, ..
+            },
+        ) => d1 == d2,
+        (Term::Primitive(p1), Term::Primitive(p2)) => p1 == p2,
+        (Term::Pointer(_), Term::Pointer(_)) => true,
+        (Term::Tuple(t1), Term::Tuple(t2)) => t1.len() == t2.len(),
+        _ => a == b,
+    }
+}
+
+fn deref_view_record(
+    state: &TwoGraphState,
+    base: &ViewRecord,
+    site: SourceRange,
+    depth: usize,
+) -> ViewRecord {
+    if depth >= 6 {
+        return base.clone();
+    }
+    match &base.identity {
+        ViewIdentity::Grounded {
+            instance: ResourceInstanceId::ParamPointee { param, deref_depth },
+            ..
+        } => {
+            let deeper = ResourceInstanceId::ParamPointee {
+                param: *param,
+                deref_depth: deref_depth.saturating_add(1),
+            };
+            let generation = state.resources.current_gen(&deeper);
+            ViewRecord::new(
+                ViewIdentity::Grounded {
+                    instance: deeper,
+                    generation,
+                    path: ViewPath::Whole,
+                },
+                Cardinality::Summary,
+                ViewProvenance::new(site, format!("{}.*", base.provenance.description)),
+            )
+        }
+        ViewIdentity::Grounded {
+            instance: ResourceInstanceId::LocalSlot(local_id),
+            path,
+            ..
+        } => {
+            if let ViewPath::Fields(steps) = path
+                && !steps.is_empty()
+            {
+                let field_deps = state
+                    .deps
+                    .deps_of(&HolderKey::Field(*local_id, steps.clone()));
+                if !field_deps.is_empty() {
+                    let recs = field_deps
+                        .into_iter()
+                        .map(|d| ViewRecord::new(d.target, Cardinality::Summary, d.provenance))
+                        .collect();
+                    return ViewRecord::union(recs, site);
+                }
+            }
+            if let Some(views) = state.local_views.get(local_id)
+                && !views.is_empty()
+            {
+                return ViewRecord::union(views.clone(), site);
+            }
+            let local_deps = state.deps.deps_of(&HolderKey::Local(*local_id));
+            if !local_deps.is_empty() {
+                let recs = local_deps
+                    .into_iter()
+                    .map(|d| ViewRecord::new(d.target, Cardinality::Summary, d.provenance))
+                    .collect();
+                return ViewRecord::union(recs, site);
+            }
+            base.clone()
+        }
+        ViewIdentity::Grounded {
+            instance: ResourceInstanceId::ParamSlot(param),
+            ..
+        } => {
+            let inst = ResourceInstanceId::ParamPointee {
+                param: *param,
+                deref_depth: 1,
+            };
+            let generation = state.resources.current_gen(&inst);
+            let label = state
+                .param_labels
+                .get(param)
+                .cloned()
+                .unwrap_or_else(|| format!("arg{param}"));
+            ViewRecord::new(
+                ViewIdentity::Grounded {
+                    instance: inst,
+                    generation,
+                    path: ViewPath::Whole,
+                },
+                Cardinality::Summary,
+                ViewProvenance::new(site, label),
+            )
+        }
+        ViewIdentity::Union(parts) => {
+            let derefed: Vec<ViewRecord> = parts
+                .iter()
+                .map(|part| {
+                    let sub =
+                        ViewRecord::new(part.clone(), base.cardinality, base.provenance.clone());
+                    deref_view_record(state, &sub, site, depth + 1)
+                })
+                .collect();
+            ViewRecord::union(derefed, site)
+        }
+        _ => base.clone(),
     }
 }
 
@@ -4430,6 +5565,117 @@ fn map_view_to_caller(
             }
             vec![view.clone()]
         }
+        ViewIdentity::Grounded {
+            instance: ResourceInstanceId::ParamOwnedHeap { param, tag },
+            generation,
+            path,
+        } => {
+            if let Some(arg) = arg_vals.get(*param as usize)
+                && !arg.views.is_empty()
+            {
+                let mut out = Vec::new();
+                for av in &arg.views {
+                    if let ViewIdentity::Grounded {
+                        instance:
+                            ResourceInstanceId::ParamPointee {
+                                param: caller_param,
+                                ..
+                            }
+                            | ResourceInstanceId::ParamSlot(caller_param),
+                        ..
+                    } = &av.identity
+                    {
+                        out.push(ViewRecord::new(
+                            ViewIdentity::Grounded {
+                                instance: ResourceInstanceId::ParamOwnedHeap {
+                                    param: *caller_param,
+                                    tag: *tag,
+                                },
+                                generation: *generation,
+                                path: path.clone(),
+                            },
+                            view.cardinality,
+                            ViewProvenance::new(call_source, view.provenance.description.clone()),
+                        ));
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+            vec![view.clone()]
+        }
+        ViewIdentity::Symbolic {
+            spec_fn,
+            receiver,
+            args,
+            snapshot_ver,
+        } => {
+            let map_sym_arg = |sym: &SymbolicArg| -> SymbolicArg {
+                match sym {
+                    SymbolicArg::Instance(
+                        ResourceInstanceId::ParamPointee { param, .. }
+                        | ResourceInstanceId::ParamSlot(param),
+                        _,
+                    ) => arg_vals
+                        .get(*param as usize)
+                        .and_then(|av| av.views.first())
+                        .and_then(|v| Analyzer::symbolic_arg_from_view(&v.identity))
+                        .unwrap_or_else(|| sym.clone()),
+                    SymbolicArg::InstancePath(
+                        ResourceInstanceId::ParamPointee { param, .. }
+                        | ResourceInstanceId::ParamSlot(param),
+                        _,
+                        steps,
+                    ) => {
+                        if let Some(av) = arg_vals
+                            .get(*param as usize)
+                            .and_then(|av| av.views.first())
+                            && let ViewIdentity::Grounded {
+                                instance,
+                                generation,
+                                path,
+                            } = &av.identity
+                        {
+                            let mut combined = match path {
+                                ViewPath::Fields(base) => base.clone(),
+                                _ => Vec::new(),
+                            };
+                            combined.extend(steps.iter().cloned());
+                            return SymbolicArg::InstancePath(
+                                instance.clone(),
+                                *generation,
+                                combined,
+                            );
+                        }
+                        sym.clone()
+                    }
+                    other => other.clone(),
+                }
+            };
+            vec![ViewRecord::new(
+                ViewIdentity::Symbolic {
+                    spec_fn: *spec_fn,
+                    receiver: receiver.as_ref().map(map_sym_arg),
+                    args: args.iter().map(map_sym_arg).collect(),
+                    snapshot_ver: *snapshot_ver,
+                },
+                view.cardinality,
+                ViewProvenance::new(call_source, view.provenance.description.clone()),
+            )]
+        }
+        ViewIdentity::Union(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let sub = ViewRecord::new(item.clone(), view.cardinality, view.provenance.clone());
+                out.extend(map_view_to_caller(&sub, arg_vals, call_source));
+            }
+            if out.is_empty() {
+                vec![view.clone()]
+            } else {
+                out
+            }
+        }
         _ => vec![view.clone()],
     }
 }
@@ -4484,4 +5730,149 @@ fn map_footprint_to_caller(
         out.record_system(call_source);
     }
     out
+}
+
+/// Returns true if a `spec fn` body touches NO struct fields or raw memory
+/// intrinsics, so unfolding it across a package boundary cannot leak internal
+/// representation details (e.g., forwarding `self.*`, `self'refcell`,
+/// `empty_view()`, `empty_effect()`, or calling an encapsulated `self.buffer()`).
+fn spec_body_is_encapsulation_safe(expr: &Expr, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    match &expr.kind {
+        K::Field { .. }
+        | K::PointerField { .. }
+        | K::AnonymousField { .. }
+        | K::PointerAnonymousField { .. }
+        | K::Intrinsic { .. } => false,
+        K::Block { statements, result } | K::CallPreparation { statements, result } => {
+            statements
+                .iter()
+                .all(|s| spec_body_is_encapsulation_safe(s, depth + 1))
+                && result
+                    .as_ref()
+                    .is_none_or(|r| spec_body_is_encapsulation_safe(r, depth + 1))
+        }
+        K::Return(Some(inner))
+        | K::UnsafeScope(inner)
+        | K::ReadPointer(inner)
+        | K::AddressOf(inner)
+        | K::MemoryCellView(inner) => spec_body_is_encapsulation_safe(inner, depth + 1),
+        K::MemoryRefCellView { target, range } => {
+            spec_body_is_encapsulation_safe(target, depth + 1)
+                && range
+                    .as_ref()
+                    .is_none_or(|r| spec_body_is_encapsulation_safe(r, depth + 1))
+        }
+        K::Call {
+            callee, arguments, ..
+        } => {
+            spec_body_is_encapsulation_safe(callee, depth + 1)
+                && arguments
+                    .iter()
+                    .all(|a| spec_body_is_encapsulation_safe(&a.value, depth + 1))
+        }
+        K::Local(_)
+        | K::Literal(_)
+        | K::Unit
+        | K::MemoryViewRoot(_)
+        | K::Function(_)
+        | K::FunctionInstance { .. }
+        | K::TraitMethod { .. }
+        | K::StaticAddress(_)
+        | K::Return(None) => true,
+        _ => false,
+    }
+}
+
+/// Parse an integer literal spelling (possibly with underscores, radix prefix,
+/// or trailing integer type suffix such as `0usize`, `1u32`, `0x10_usize`).
+fn parse_int_literal(raw: &str, negative: bool) -> Option<i128> {
+    let trimmed = raw.trim();
+    let (neg, rest) = if let Some(stripped) = trimmed.strip_prefix('-') {
+        (!negative, stripped)
+    } else if let Some(stripped) = trimmed.strip_prefix('+') {
+        (negative, stripped)
+    } else {
+        (negative, trimmed)
+    };
+    let clean: String = rest.chars().filter(|&c| c != '_').collect();
+    let (radix, body) = if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        (16, hex)
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        (2, bin)
+    } else if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        (8, oct)
+    } else {
+        (10, clean.as_str())
+    };
+    let digits = [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ]
+    .iter()
+    .find_map(|suffix| body.strip_suffix(suffix))
+    .unwrap_or(body);
+    let val = i128::from_str_radix(digits, radix).ok()?;
+    if neg { val.checked_neg() } else { Some(val) }
+}
+
+/// Returns true if `ty` is an unsigned primitive integer type (`u8`..`u128`, `usize`),
+/// whose values are always non-negative (`0 <= x`).
+fn is_unsigned_int_type(ty: &Term) -> bool {
+    matches!(
+        ty,
+        Term::Primitive(P::U8 | P::U16 | P::U32 | P::U64 | P::U128 | P::Usize)
+    )
+}
+
+fn is_int_primitive_type(ty: &Term) -> bool {
+    matches!(
+        ty,
+        Term::Primitive(
+            P::U8
+                | P::U16
+                | P::U32
+                | P::U64
+                | P::U128
+                | P::Usize
+                | P::I8
+                | P::I16
+                | P::I32
+                | P::I64
+                | P::I128
+                | P::Isize
+                | P::Integer
+        )
+    )
+}
+
+/// Returns true if a formal parameter type represents a polymorphic by-value
+/// slot (`T`, `?T`, `!E T`, `(T, U)`) or closure parameter (`%c fn(...)`), as
+/// opposed to a concrete pointer/view (`*T`, `str`, `Slice<T>`).
+fn term_is_polymorphic_value_param(ty: &Term, depth: usize) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    match ty {
+        Term::Rigid { .. } | Term::Closure { .. } => true,
+        Term::Optional(inner) => term_is_polymorphic_value_param(inner, depth + 1),
+        Term::ErrorResult { result, .. } => term_is_polymorphic_value_param(result, depth + 1),
+        Term::Tuple(items) => items
+            .iter()
+            .any(|item| term_is_polymorphic_value_param(item, depth + 1)),
+        Term::Record(fields) => fields
+            .iter()
+            .any(|(_, field_ty)| term_is_polymorphic_value_param(field_ty, depth + 1)),
+        _ => false,
+    }
 }

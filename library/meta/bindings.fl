@@ -448,7 +448,7 @@ pub pure comptime fn TupleAppend(comptime T: Type, comptime E: Type) -> Type {
 pub pure fn field_ptr(
     ptr: *S,
     comptime name: Symbol,
-) -> *FieldType(S, name)
+) -> &ptr *FieldType(S, name)
 where
     S: Type,
     requires Type.predicates.has_field(S, name),
@@ -509,7 +509,7 @@ pub fn enum_variant_field_ptr(
     ptr: *E,
     comptime v: usize,
     comptime f: usize,
-) -> ?*VariantFieldType(E, v, f) {
+) -> &ptr ?*VariantFieldType(E, v, f) {
     .enum_variant_field_ptr'builtin(E, ptr, v, f)
 }
 

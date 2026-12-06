@@ -1,5 +1,5 @@
 use bindings.{str_byte, str_byte_length, str_slice, try_u64_to_usize}
-use primitives.{Type, bool, char, str, u64, u8, usize, void}
+use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize, void}
 use protocols.iterator.{
     DoubleEndedIterator,
     ExactSizeIterator,
@@ -8,6 +8,7 @@ use protocols.iterator.{
     StepIterator,
     emit_item,
 }
+use protocols.memory.union_view;
 use protocols.resources.{Clone, Copy}
 use text_impl.utf8.{
     decode_utf8_char,
@@ -113,6 +114,10 @@ pub struct BytesIter {
 }
 
 impl Clone for BytesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn clone(*self) -> Self {
         BytesIter {
             text: self.text.*,
@@ -125,7 +130,7 @@ impl Clone for BytesIter {
 impl Copy for BytesIter {}
 
 impl BytesIter {
-    pub pure fn new(text: str) -> Self {
+    pub pure fn new(text: str) -> &text Self {
         BytesIter {
             text: text,
             start: 0,
@@ -192,6 +197,10 @@ pub struct CharsIter {
 }
 
 impl Clone for CharsIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn clone(*self) -> Self {
         CharsIter {
             text: self.text.*,
@@ -204,7 +213,7 @@ impl Clone for CharsIter {
 impl Copy for CharsIter {}
 
 impl CharsIter {
-    pub pure fn new(text: str) -> Self {
+    pub pure fn new(text: str) -> &text Self {
         CharsIter {
             text: text,
             start: 0,
@@ -212,7 +221,7 @@ impl CharsIter {
         }
     }
 
-    pub fn as_str(*self) -> str {
+    pub fn as_str(*self) -> &self.text.* str {
         slice_or_empty(self.text.*, self.start.*, self.end.*)
     }
 }
@@ -278,6 +287,10 @@ pub struct CharIndicesIter {
 }
 
 impl Clone for CharIndicesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn clone(*self) -> Self {
         CharIndicesIter {
             text: self.text.*,
@@ -290,7 +303,7 @@ impl Clone for CharIndicesIter {
 impl Copy for CharIndicesIter {}
 
 impl CharIndicesIter {
-    pub pure fn new(text: str) -> Self {
+    pub pure fn new(text: str) -> &text Self {
         CharIndicesIter {
             text: text,
             start: 0,
@@ -298,7 +311,7 @@ impl CharIndicesIter {
         }
     }
 
-    pub fn as_str(*self) -> str {
+    pub fn as_str(*self) -> &self.text.* str {
         slice_or_empty(self.text.*, self.start.*, self.end.*)
     }
 }
@@ -365,6 +378,10 @@ pub struct LinesIter {
 }
 
 impl Clone for LinesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn clone(*self) -> Self {
         LinesIter {
             text: self.text.*,
@@ -377,7 +394,7 @@ impl Clone for LinesIter {
 impl Copy for LinesIter {}
 
 impl LinesIter {
-    pub pure fn new(text: str) -> Self {
+    pub pure fn new(text: str) -> &text Self {
         LinesIter {
             text: text,
             pos: 0,
@@ -401,6 +418,10 @@ impl Iterator for LinesIter {
 }
 
 impl StepIterator for LinesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         let len = self.len.*;
         let start = self.pos.*;
@@ -445,6 +466,10 @@ pub struct SplitWhitespaceIter {
 }
 
 impl Clone for SplitWhitespaceIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn clone(*self) -> Self {
         SplitWhitespaceIter {
             text: self.text.*,
@@ -457,7 +482,7 @@ impl Clone for SplitWhitespaceIter {
 impl Copy for SplitWhitespaceIter {}
 
 impl SplitWhitespaceIter {
-    pub pure fn new(text: str) -> Self {
+    pub pure fn new(text: str) -> &text Self {
         SplitWhitespaceIter {
             text: text,
             pos: 0,
@@ -481,6 +506,10 @@ impl Iterator for SplitWhitespaceIter {
 }
 
 impl StepIterator for SplitWhitespaceIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         let text = self.text.*;
         let len = self.len.*;
@@ -526,6 +555,10 @@ pub struct SplitAsciiWhitespaceIter {
 }
 
 impl Clone for SplitAsciiWhitespaceIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn clone(*self) -> Self {
         SplitAsciiWhitespaceIter {
             text: self.text.*,
@@ -538,7 +571,7 @@ impl Clone for SplitAsciiWhitespaceIter {
 impl Copy for SplitAsciiWhitespaceIter {}
 
 impl SplitAsciiWhitespaceIter {
-    pub pure fn new(text: str) -> Self {
+    pub pure fn new(text: str) -> &text Self {
         SplitAsciiWhitespaceIter {
             text: text,
             pos: 0,
@@ -562,6 +595,10 @@ impl Iterator for SplitAsciiWhitespaceIter {
 }
 
 impl StepIterator for SplitAsciiWhitespaceIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         let text = self.text.*;
         let len = self.len.*;
@@ -609,6 +646,10 @@ pub struct SplitIter {
 }
 
 impl Clone for SplitIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         SplitIter {
             text: self.text.*,
@@ -623,7 +664,7 @@ impl Clone for SplitIter {
 impl Copy for SplitIter {}
 
 impl SplitIter {
-    pub pure fn new(text: str, sep: str) -> Self {
+    pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         SplitIter {
             text: text,
             sep: sep,
@@ -649,6 +690,10 @@ impl Iterator for SplitIter {
 }
 
 impl StepIterator for SplitIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         if self.finished.* {
             return null;
@@ -711,6 +756,10 @@ pub struct RSplitIter {
 }
 
 impl Clone for RSplitIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         RSplitIter {
             text: self.text.*,
@@ -724,7 +773,7 @@ impl Clone for RSplitIter {
 impl Copy for RSplitIter {}
 
 impl RSplitIter {
-    pub pure fn new(text: str, sep: str) -> Self {
+    pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         RSplitIter {
             text: text,
             sep: sep,
@@ -749,6 +798,10 @@ impl Iterator for RSplitIter {
 }
 
 impl StepIterator for RSplitIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         if self.finished.* {
             return null;
@@ -797,6 +850,10 @@ pub struct SplitInclusiveIter {
 }
 
 impl Clone for SplitInclusiveIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         SplitInclusiveIter {
             text: self.text.*,
@@ -810,7 +867,7 @@ impl Clone for SplitInclusiveIter {
 impl Copy for SplitInclusiveIter {}
 
 impl SplitInclusiveIter {
-    pub pure fn new(text: str, sep: str) -> Self {
+    pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         SplitInclusiveIter {
             text: text,
             sep: sep,
@@ -835,6 +892,10 @@ impl Iterator for SplitInclusiveIter {
 }
 
 impl StepIterator for SplitInclusiveIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         let len = self.len.*;
         let start = self.pos.*;
@@ -882,6 +943,10 @@ pub struct SplitNIter {
 }
 
 impl Clone for SplitNIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         SplitNIter {
             text: self.text.*,
@@ -897,7 +962,7 @@ impl Clone for SplitNIter {
 impl Copy for SplitNIter {}
 
 impl SplitNIter {
-    pub pure fn new(text: str, n: usize, sep: str) -> Self {
+    pub pure fn new(text: str, n: usize, sep: str) -> &(text, sep) Self {
         SplitNIter {
             text: text,
             sep: sep,
@@ -924,6 +989,10 @@ impl Iterator for SplitNIter {
 }
 
 impl StepIterator for SplitNIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         if self.finished.* or self.remaining.* == 0 {
             self.finished.* = true;
@@ -978,6 +1047,10 @@ pub struct RSplitNIter {
 }
 
 impl Clone for RSplitNIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         RSplitNIter {
             text: self.text.*,
@@ -992,7 +1065,7 @@ impl Clone for RSplitNIter {
 impl Copy for RSplitNIter {}
 
 impl RSplitNIter {
-    pub pure fn new(text: str, n: usize, sep: str) -> Self {
+    pub pure fn new(text: str, n: usize, sep: str) -> &(text, sep) Self {
         RSplitNIter {
             text: text,
             sep: sep,
@@ -1018,6 +1091,10 @@ impl Iterator for RSplitNIter {
 }
 
 impl StepIterator for RSplitNIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         if self.finished.* or self.remaining.* == 0 {
             self.finished.* = true;
@@ -1072,6 +1149,10 @@ pub struct SplitTerminatorIter {
 }
 
 impl Clone for SplitTerminatorIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         SplitTerminatorIter {
             text: self.text.*,
@@ -1085,7 +1166,7 @@ impl Clone for SplitTerminatorIter {
 impl Copy for SplitTerminatorIter {}
 
 impl SplitTerminatorIter {
-    pub pure fn new(text: str, sep: str) -> Self {
+    pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         SplitTerminatorIter {
             text: text,
             sep: sep,
@@ -1110,6 +1191,10 @@ impl Iterator for SplitTerminatorIter {
 }
 
 impl StepIterator for SplitTerminatorIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         let len = self.len.*;
         let start = self.pos.*;
@@ -1154,6 +1239,10 @@ pub struct RSplitTerminatorIter {
 }
 
 impl Clone for RSplitTerminatorIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.sep.*)
+    }
+
     fn clone(*self) -> Self {
         RSplitTerminatorIter {
             text: self.text.*,
@@ -1167,7 +1256,7 @@ impl Clone for RSplitTerminatorIter {
 impl Copy for RSplitTerminatorIter {}
 
 impl RSplitTerminatorIter {
-    pub pure fn new(text: str, sep: str) -> Self {
+    pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         let len = str_byte_length(text);
         let sep_len = str_byte_length(sep);
         let adj_end = if sep_len > 0 and sep_len <= len and match_at(text, sep, len - sep_len, sep_len) {
@@ -1199,6 +1288,10 @@ impl Iterator for RSplitTerminatorIter {
 }
 
 impl StepIterator for RSplitTerminatorIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?str {
         if self.finished.* {
             return null;
@@ -1250,6 +1343,10 @@ pub struct MatchIndicesIter {
 }
 
 impl Clone for MatchIndicesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.pat.*)
+    }
+
     fn clone(*self) -> Self {
         MatchIndicesIter {
             text: self.text.*,
@@ -1264,7 +1361,7 @@ impl Clone for MatchIndicesIter {
 impl Copy for MatchIndicesIter {}
 
 impl MatchIndicesIter {
-    pub pure fn new(text: str, pat: str) -> Self {
+    pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         MatchIndicesIter {
             text: text,
             pat: pat,
@@ -1290,6 +1387,10 @@ impl Iterator for MatchIndicesIter {
 }
 
 impl StepIterator for MatchIndicesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?Tuple<u64, str> {
         if self.finished.* {
             return null;
@@ -1338,6 +1439,10 @@ pub struct RMatchIndicesIter {
 }
 
 impl Clone for RMatchIndicesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.text.*, self.pat.*)
+    }
+
     fn clone(*self) -> Self {
         RMatchIndicesIter {
             text: self.text.*,
@@ -1351,7 +1456,7 @@ impl Clone for RMatchIndicesIter {
 impl Copy for RMatchIndicesIter {}
 
 impl RMatchIndicesIter {
-    pub pure fn new(text: str, pat: str) -> Self {
+    pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         RMatchIndicesIter {
             text: text,
             pat: pat,
@@ -1376,6 +1481,10 @@ impl Iterator for RMatchIndicesIter {
 }
 
 impl StepIterator for RMatchIndicesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.text.*
+    }
+
     fn next(*self) -> ?Tuple<u64, str> {
         if self.finished.* {
             return null;
@@ -1420,6 +1529,10 @@ pub struct MatchesIter {
 }
 
 impl Clone for MatchesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.inner.text.*, self.inner.pat.*)
+    }
+
     fn clone(*self) -> Self {
         MatchesIter { inner: MatchIndicesIter.as(Clone).clone(self.inner) }
     }
@@ -1428,7 +1541,7 @@ impl Clone for MatchesIter {
 impl Copy for MatchesIter {}
 
 impl MatchesIter {
-    pub pure fn new(text: str, pat: str) -> Self {
+    pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         MatchesIter { inner: MatchIndicesIter.new(text, pat) }
     }
 }
@@ -1448,6 +1561,10 @@ impl Iterator for MatchesIter {
 }
 
 impl StepIterator for MatchesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.inner.text.*
+    }
+
     fn next(*self) -> ?str {
         self.inner.as(StepIterator).next() match {
             (_, s)? => s,
@@ -1463,6 +1580,10 @@ pub struct RMatchesIter {
 }
 
 impl Clone for RMatchesIter {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.inner.text.*, self.inner.pat.*)
+    }
+
     fn clone(*self) -> Self {
         RMatchesIter { inner: RMatchIndicesIter.as(Clone).clone(self.inner) }
     }
@@ -1471,7 +1592,7 @@ impl Clone for RMatchesIter {
 impl Copy for RMatchesIter {}
 
 impl RMatchesIter {
-    pub pure fn new(text: str, pat: str) -> Self {
+    pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
         RMatchesIter { inner: RMatchIndicesIter.new(text, pat) }
     }
 }
@@ -1491,6 +1612,10 @@ impl Iterator for RMatchesIter {
 }
 
 impl StepIterator for RMatchesIter {
+    spec fn item_view(*self) -> MemoryView {
+        self.inner.text.*
+    }
+
     fn next(*self) -> ?str {
         self.inner.as(StepIterator).next() match {
             (_, s)? => s,

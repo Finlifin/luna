@@ -500,6 +500,10 @@ where
     requires Backing :- Allocator,
     quote backing: lift *Backing,
 {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        union_view(self, Backing.as(Allocator).alloc_state_view(backing))
+    }
+
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         self.alloc_raw(layout)
     }

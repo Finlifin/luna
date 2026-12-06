@@ -25,6 +25,7 @@ pub struct EffectiveCallContract {
     pub boundary: ContractBoundary,
     pub pure: bool,
     pub parameter_locals: Vec<LocalId>,
+    pub env_parameter_locals: Vec<LocalId>,
     pub parameter_types: Vec<Term>,
     pub preconditions: Vec<Expr>,
     pub outcomes: Option<OutcomeContract>,
@@ -33,6 +34,10 @@ pub struct EffectiveCallContract {
     /// used to bypass `Public`/`CaseDef`/`TraitMethod` boundaries.
     pub inferred_footprint: EffectFootprint,
     pub inferred_return_deps: Vec<DepEdge>,
+    /// When calling a `K::TraitMethod`, maps the trait's `self_parameter` to the
+    /// call-site `subject` term so associated `spec fn`s (`Self.as(Trait).xxx_view`)
+    /// resolve against the concrete receiver type.
+    pub trait_self_binding: Option<(DeclarationId, Term)>,
 }
 
 /// Oracle resolving callee contracts during two-graph analysis.
@@ -48,12 +53,17 @@ pub trait ContractOracle {
         declaration: DeclarationId,
         limits: &mut Limits,
     ) -> Result<Option<EffectiveCallContract>, Error>;
+
+    fn exported_containments(&self) -> &BTreeSet<ExportedViewContainment>;
 }
 
 struct PackageOracle<'a> {
     package: &'a Package,
     functions_by_id: BTreeMap<DeclarationId, &'a Function>,
     trait_methods_by_id: BTreeMap<(DeclarationId, DeclarationId), &'a MethodContract>,
+    trait_self_params: BTreeMap<DeclarationId, DeclarationId>,
+    method_impls: BTreeMap<DeclarationId, (&'a nir::program::Implementation, DeclarationId)>,
+    exported_containments: BTreeSet<ExportedViewContainment>,
     summaries: RefCell<BTreeMap<DeclarationId, FunctionSummary>>,
     in_progress: RefCell<BTreeSet<DeclarationId>>,
 }
@@ -66,15 +76,39 @@ impl<'a> PackageOracle<'a> {
             .map(|f| (f.declaration, f))
             .collect();
         let mut trait_methods_by_id = BTreeMap::new();
+        let mut traits_by_id = BTreeMap::new();
+        let mut trait_self_params = BTreeMap::new();
         for tr in &package.traits {
+            traits_by_id.insert(tr.declaration, tr);
+            trait_self_params.insert(tr.declaration, tr.self_parameter);
             for m in &tr.methods {
                 trait_methods_by_id.insert((tr.declaration, m.declaration), m);
+            }
+        }
+        let mut method_impls = BTreeMap::new();
+        for imp in &package.implementations {
+            if let Some(interface) = imp.interface
+                && let Some(tr) = traits_by_id.get(&interface).copied()
+            {
+                for (method_name, body_decl) in &imp.methods {
+                    if tr
+                        .methods
+                        .iter()
+                        .find(|m| m.name == *method_name)
+                        .is_some_and(|m| m.default != Some(*body_decl))
+                    {
+                        method_impls.insert(*body_decl, (imp, tr.self_parameter));
+                    }
+                }
             }
         }
         Self {
             package,
             functions_by_id,
             trait_methods_by_id,
+            trait_self_params,
+            method_impls,
+            exported_containments: BTreeSet::new(),
             summaries: RefCell::new(BTreeMap::new()),
             in_progress: RefCell::new(BTreeSet::new()),
         }
@@ -130,7 +164,10 @@ impl ContractOracle for PackageOracle<'_> {
                 declaration: decl, ..
             } => self.resolve_decl_contract(*decl, limits),
             K::TraitMethod {
-                interface, member, ..
+                interface,
+                member,
+                subject,
+                ..
             } => {
                 let Some(method) = self
                     .trait_methods_by_id
@@ -145,18 +182,24 @@ impl ContractOracle for PackageOracle<'_> {
                     }
                     _ => vec![],
                 };
+                let trait_self_binding = self
+                    .trait_self_params
+                    .get(interface)
+                    .map(|&self_param| (self_param, subject.clone()));
                 Ok(Some(EffectiveCallContract {
                     declaration: method.declaration,
                     name: method.name.clone(),
                     boundary: ContractBoundary::TraitMethod,
                     pure: method.pure,
                     parameter_locals: method.parameter_bindings.clone(),
+                    env_parameter_locals: Vec::new(),
                     parameter_types: param_types,
                     preconditions: method.program.preconditions.clone(),
                     outcomes: method.program.outcomes.clone(),
                     result_reachability: method.program.result_reachability.clone(),
                     inferred_footprint: EffectFootprint::default(),
                     inferred_return_deps: Vec::new(),
+                    trait_self_binding,
                 }))
             }
             _ => Ok(None),
@@ -202,13 +245,19 @@ impl ContractOracle for PackageOracle<'_> {
             boundary,
             pure: func.pure,
             parameter_locals: func.parameters.clone(),
+            env_parameter_locals: func.env_parameters.iter().map(|e| e.binding).collect(),
             parameter_types: param_types,
             preconditions: func.preconditions.clone(),
             outcomes: func.outcomes.clone(),
             result_reachability: func.result_reachability.clone(),
             inferred_footprint,
             inferred_return_deps,
+            trait_self_binding: None,
         }))
+    }
+
+    fn exported_containments(&self) -> &BTreeSet<ExportedViewContainment> {
+        &self.exported_containments
     }
 }
 
@@ -224,11 +273,14 @@ pub fn verify_package_incremental(
     verified_packages: &BTreeSet<u64>,
     limits: &mut Limits,
 ) -> Result<PackageReport, Error> {
-    let oracle = PackageOracle::new(package);
+    let mut oracle = PackageOracle::new(package);
     let mut report = PackageReport::default();
 
-    // 1. Pre-derive exported `spec fn` containment summaries within this package.
-    report.exported_containments = derive_spec_view_containments(package, &oracle, limits)?;
+    // 1. Pre-derive exported `spec fn` containment summaries within this package
+    //    and make them available to all functions verified in this pass.
+    let containments = derive_spec_view_containments(package, &oracle, limits)?;
+    oracle.exported_containments = containments.clone();
+    report.exported_containments = containments;
 
     // 2. Verify every runtime non-`spec` function body not in `verified_packages`.
     for function in &package.functions {
@@ -272,7 +324,10 @@ fn verify_function_inner(
     limits: &mut Limits,
 ) -> Result<FunctionSummary, Error> {
     let boundary = oracle.boundary_of(function.declaration);
-    let analyzer = Analyzer::new(package, oracle, function.declaration.package);
+    let mut analyzer = Analyzer::new(package, oracle, function.declaration.package);
+    if let Some(&(imp, self_param)) = oracle.method_impls.get(&function.declaration) {
+        analyzer = analyzer.with_active_impl(imp, self_param);
+    }
     let (entry_state, required_separations) = analyzer.build_entry_state(function, limits)?;
 
     // Analyze body against explicit `outcomes` (unconditional or per-case conditional).
@@ -408,6 +463,7 @@ fn verify_function_inner(
         }
         if !uncovered.is_empty() {
             let fix_it = format_reachability_fix_it(
+                package,
                 &entry_state,
                 &primary_body.return_deps,
                 &function.signature,
@@ -433,6 +489,17 @@ fn verify_function_inner(
                         "returned dependency `{}` originates here",
                         dep.provenance.description
                     ),
+                );
+            }
+            if !declared_views.is_empty() {
+                let declared_desc = declared_views
+                    .iter()
+                    .map(|v| format!("`{}`", v.provenance.description))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                err = err.with_note(
+                    function.source,
+                    format!("declared return reachability covers: {declared_desc}"),
                 );
             }
             return Err(err);
@@ -608,9 +675,33 @@ fn check_pure_no_external_mutation(
     Ok(())
 }
 
+struct PackageSurfaceNames<'a>(&'a Package);
+
+impl nir::surface_fmt::SurfaceNames for PackageSurfaceNames<'_> {
+    fn declaration_name(&self, id: DeclarationId) -> Option<String> {
+        if let Some(p) = self.0.declaration_paths.get(&id) {
+            return Some(p.name.clone());
+        }
+        if let Some(s) = self.0.structs.iter().find(|s| s.declaration == id) {
+            return Some(s.name.clone());
+        }
+        if let Some(e) = self.0.enums.iter().find(|e| e.declaration == id) {
+            return Some(e.name.clone());
+        }
+        if let Some(t) = self.0.traits.iter().find(|t| t.declaration == id) {
+            return Some(t.name.clone());
+        }
+        if let Some(n) = self.0.newtypes.iter().find(|n| n.declaration == id) {
+            return Some(n.name.clone());
+        }
+        None
+    }
+}
+
 /// Compute an actionable fix-it suggestion from the function body's inferred
 /// return dependencies (e.g., `consider annotating the return type with -> &a &b ...`).
 fn format_reachability_fix_it(
+    package: &Package,
     entry_state: &TwoGraphState,
     return_deps: &[DepEdge],
     signature: &Term,
@@ -631,9 +722,10 @@ fn format_reachability_fix_it(
         .map(|q| format!("&{q}"))
         .collect::<Vec<_>>()
         .join(" ");
+    let names = PackageSurfaceNames(package);
     let ret_ty = match signature.callable_signature() {
-        Term::Function { result, .. } => format!("{result}"),
-        other => format!("{other}"),
+        Term::Function { result, .. } => nir::surface_fmt::fmt_term(result, &names),
+        other => nir::surface_fmt::fmt_term(other, &names),
     };
     if prefix.is_empty() {
         format!("add explicit `&...` reachability qualifiers to the return type `{ret_ty}`")
@@ -720,7 +812,8 @@ fn verify_trait_impl_conformance(
             if impl_fn.phase != FunctionPhase::Runtime {
                 continue;
             }
-            let analyzer = Analyzer::new(package, oracle, impl_fn.declaration.package);
+            let analyzer = Analyzer::new(package, oracle, impl_fn.declaration.package)
+                .with_active_impl(imp, tr.self_parameter);
             let (entry_state, _) = analyzer.build_entry_state(impl_fn, limits)?;
             // Map trait parameter bindings onto impl parameter locals in a snapshot state.
             let mut trait_state = entry_state.clone();

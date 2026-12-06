@@ -506,7 +506,11 @@ where
         }
     }
 
-    pub fn hasher(*self) -> *S {
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<u8>(self.raw_addr.*)'refcell
+    }
+
+    pub fn hasher(*self) -> &self.raw_build_hasher *S {
         self.raw_build_hasher
     }
 
@@ -1008,7 +1012,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_clone(*self) -> !AllocErr Self {
+    pub spec fn try_clone_view(*self) -> MemoryView {
+        S.as(Clone).clone_view(self.raw_build_hasher)
+    }
+
+    pub fn try_clone(*self) -> &self.try_clone_view() !AllocErr Self {
         let src_addr = self.raw_addr.*;
         let src_cap = self.raw_cap.*;
         let src_len = self.raw_len.*;
@@ -1521,6 +1529,10 @@ where
     quote alloc: lift *A,
 {
     assoc Output: Type = V;
+
+    spec fn index_view(*self) -> MemoryView {
+        self.buffer()
+    }
 
     fn index(*self, idx: K) -> *V {
         var needle = idx;

@@ -458,7 +458,18 @@ impl Checker<'_, '_> {
             }
             "mem_addr_ptr" => {
                 let inputs = positional(args, 1)?;
-                let addr = self.expr(inputs[0], Some(&p(P::Usize)))?;
+                let addr = self.expr(inputs[0], None)?;
+                let addr_shape = self.structural_type(&addr.ty, inputs[0].span)?;
+                if addr_shape != p(P::Usize) && !matches!(addr_shape, Term::Pointer(_)) {
+                    return Err(error(
+                        inputs[0].span,
+                        format!(
+                            "`mem_addr_ptr` requires `usize` or pointer `*U`, found `{}`",
+                            self.fmt_term(&addr.ty)
+                        ),
+                    )
+                    .with_code(codes::TYPE_MISMATCH));
+                }
                 let target_ty = expected.cloned().ok_or_else(|| {
                     error(
                         expr.span,

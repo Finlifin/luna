@@ -451,6 +451,7 @@ struct Analyzer<'a, 'b> {
     in_cycle: bool,
     fuel: &'b mut usize,
     is_ptr_slot: Vec<bool>,
+    separated_params: &'a [(usize, usize)],
     written: Vec<bool>,
     escaped: Vec<bool>,
     local_origins: BTreeMap<LocalId, PtrOrigin>,
@@ -652,6 +653,7 @@ fn analyze_instance(
         in_cycle,
         fuel,
         is_ptr_slot: slots.is_ptr_slot,
+        separated_params: &instance.separated_params,
         written: vec![false; slot_count],
         escaped: vec![false; slot_count],
         local_origins: slots.local_origins,
@@ -664,10 +666,19 @@ fn analyze_instance(
         callsites: Vec::new(),
     };
 
-    // Soundness Red Lines 2 & 4: preconditions, postconditions, effects, or Never exits
-    // may transfer control, trap, or diverge.
-    if !func.preconditions.is_empty()
-        || !func.postconditions.is_empty()
+    // Soundness Red Lines 2 & 4: runtime preconditions, postconditions, effects, or
+    // Never exits may transfer control, trap, or diverge. Spec-only predicates
+    // (`requires separated(a, b)`) are erased at zero cost and never trap.
+    let has_runtime_preconditions = func
+        .preconditions
+        .iter()
+        .any(|p| !nir::program::is_spec_only_predicate(p, &mut 100_000).unwrap_or(false));
+    let has_runtime_postconditions = func
+        .postconditions
+        .iter()
+        .any(|p| !nir::program::is_spec_only_predicate(p, &mut 100_000).unwrap_or(false));
+    if has_runtime_preconditions
+        || has_runtime_postconditions
         || !effect_row.is_empty()
         || *logical_result == Term::Primitive(P::Never)
     {
@@ -1244,6 +1255,9 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             }
 
             K::CheckPredicate(cond) | K::RequirePredicate(cond) | K::EnsurePredicate(cond) => {
+                if nir::program::is_spec_only_predicate(cond, &mut 100_000).unwrap_or(false) {
+                    return Some(PtrOrigin::default());
+                }
                 let _ = self.visit_expr(cond, next)?;
                 // A failing runtime check transfers control or traps.
                 self.mark_trap();
@@ -1504,6 +1518,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             in_cycle: self.in_cycle,
             fuel: self.fuel,
             is_ptr_slot: vec![false; parameters.len()],
+            separated_params: &[],
             written: vec![false; parameters.len()],
             escaped: vec![false; parameters.len()],
             local_origins: BTreeMap::new(),
@@ -1817,11 +1832,27 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             self.memory
         };
         let ptr_param_count = self.is_ptr_slot.iter().filter(|is| **is).count();
-        let single_argmem_ptr = ptr_param_count == 1
-            && matches!(
-                memory,
-                MemoryEffect::ArgMemRead | MemoryEffect::ArgMemReadWrite
-            );
+        let argmem_only = matches!(
+            memory,
+            MemoryEffect::ArgMemRead | MemoryEffect::ArgMemReadWrite
+        );
+        let is_separated_from_all_other_ptrs = |slot: usize| -> bool {
+            if ptr_param_count <= 1 {
+                return ptr_param_count == 1;
+            }
+            self.is_ptr_slot
+                .iter()
+                .enumerate()
+                .filter(|&(other, &is_ptr)| is_ptr && other != slot)
+                .all(|(other, _)| {
+                    let pair = if slot < other {
+                        (slot, other)
+                    } else {
+                        (other, slot)
+                    };
+                    self.separated_params.contains(&pair)
+                })
+        };
         let pointer_params = self
             .is_ptr_slot
             .iter()
@@ -1832,7 +1863,9 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 } else {
                     PointerParamAttrs {
                         readonly: !self.written[slot] && !self.escaped[slot],
-                        noalias: single_argmem_ptr && !self.escaped[slot],
+                        noalias: argmem_only
+                            && !self.escaped[slot]
+                            && is_separated_from_all_other_ptrs(slot),
                         captures_none: !self.escaped[slot],
                         nonnull: true,
                     }
@@ -2460,5 +2493,83 @@ mod tests {
         for pos in 1..sccs.len() {
             assert_eq!(sccs[pos].as_slice(), &[10_000 - pos]);
         }
+    }
+
+    #[test]
+    fn separated_params_certifies_noalias_and_spec_preconditions_preserve_argmem() {
+        let u32_ty = Term::Primitive(P::U32);
+        let ptr_u32_ty = Term::Pointer(Box::new(u32_ty.clone()));
+        let p0 = lid(0);
+        let p1 = lid(1);
+        let copy_body = || {
+            expr(
+                Term::Primitive(P::Void),
+                K::WritePointer {
+                    pointer: Box::new(expr(ptr_u32_ty.clone(), K::Local(p0))),
+                    value: Box::new(expr(
+                        u32_ty.clone(),
+                        K::ReadPointer(Box::new(expr(ptr_u32_ty.clone(), K::Local(p1)))),
+                    )),
+                },
+            )
+        };
+
+        let mut with_separated = runtime_fn(
+            1,
+            "copy_separated",
+            vec![(p0, ptr_u32_ty.clone()), (p1, ptr_u32_ty.clone())],
+            Term::Primitive(P::Void),
+            copy_body(),
+        );
+        with_separated.separated_params = vec![(0, 1)];
+        with_separated.function.interface.preconditions.push(expr(
+            Term::Primitive(P::Bool),
+            K::MemorySeparated(
+                Box::new(expr(
+                    Term::Primitive(P::MemoryView),
+                    K::MemoryRefCellView {
+                        target: Box::new(expr(ptr_u32_ty.clone(), K::Local(p0))),
+                        range: None,
+                    },
+                )),
+                Box::new(expr(
+                    Term::Primitive(P::MemoryView),
+                    K::MemoryRefCellView {
+                        target: Box::new(expr(ptr_u32_ty.clone(), K::Local(p1))),
+                        range: None,
+                    },
+                )),
+            ),
+        ));
+
+        let without_separated = runtime_fn(
+            2,
+            "copy_aliasing",
+            vec![(p0, ptr_u32_ty.clone()), (p1, ptr_u32_ty.clone())],
+            Term::Primitive(P::Void),
+            copy_body(),
+        );
+
+        let mut pkg = iir::Package {
+            functions: vec![with_separated, without_separated],
+            ..Default::default()
+        };
+        certify_iir_package(&mut pkg, None, &mut 100_000);
+
+        let sep = pkg.functions[0].behavior.as_ref().unwrap();
+        assert!(
+            sep.no_trap_or_unwind,
+            "spec-only `requires separated(a, b)` must not taint no_trap_or_unwind"
+        );
+        assert_eq!(sep.memory, MemoryEffect::ArgMemReadWrite);
+        assert!(sep.pointer_params[0].noalias);
+        assert!(sep.pointer_params[1].noalias);
+        assert!(!sep.pointer_params[0].readonly);
+        assert!(sep.pointer_params[1].readonly);
+
+        let aliased = pkg.functions[1].behavior.as_ref().unwrap();
+        assert_eq!(aliased.memory, MemoryEffect::ArgMemReadWrite);
+        assert!(!aliased.pointer_params[0].noalias);
+        assert!(!aliased.pointer_params[1].noalias);
     }
 }

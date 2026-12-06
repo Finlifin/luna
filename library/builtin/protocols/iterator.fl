@@ -9,6 +9,7 @@ use mem_impl.raw.checked_add_usize;
 use mem_impl.slice.Slice;
 use numeric.comparison.{Eq, Ord, Order}
 use primitives.{
+    MemoryView,
     Type as IterationType,
     bf16,
     bool,
@@ -29,6 +30,7 @@ use primitives.{
     usize as IterationIndex,
     void as IterationUnit,
 }
+use protocols.memory.{empty_view, union_view};
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 use types.tuple.Tuple;
@@ -913,7 +915,11 @@ pub trait Iterator {
 -- ── Pull / Step / Double-Ended / Exact-Size / Fused subtraits ──────────────
 
 pub trait StepIterator :- Iterator {
-    fn next(*self) -> ?Self.as(Iterator).Item;
+    spec fn item_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn next(*self) -> &Self.as(StepIterator).item_view(self) ?Self.as(Iterator).Item;
 
     fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
         (0, null)
@@ -921,7 +927,7 @@ pub trait StepIterator :- Iterator {
 }
 
 pub trait DoubleEndedIterator :- StepIterator {
-    fn next_back(*self) -> ?Self.as(Iterator).Item;
+    fn next_back(*self) -> &Self.as(StepIterator).item_view(self) ?Self.as(Iterator).Item;
 
     inline fn rev_iterate(self) -> #emit_item<Self.as(Iterator).Item> IterationUnit {
         var iter = self;
@@ -946,7 +952,11 @@ pub trait FusedIterator :- StepIterator {}
 pub trait IntoIterator {
     assoc Iter: IterationType;
 
-    fn into_iter(self) -> Iter;
+    spec fn iter_view(self) -> MemoryView {
+        empty_view()
+    }
+
+    fn into_iter(self) -> &Self.as(IntoIterator).iter_view(self) Iter;
 }
 
 pub trait FromIterator where T {
@@ -995,6 +1005,10 @@ pub struct SliceIter where T {
 }
 
 impl Clone for SliceIter<T> where T {
+    spec fn clone_view(*self) -> MemoryView {
+        self.slice.*
+    }
+
     fn clone(*self) -> Self {
         SliceIter<T> {
             slice: self.slice.*,
@@ -1023,6 +1037,10 @@ impl Iterator for SliceIter<T> where T {
 }
 
 impl StepIterator for SliceIter<T> where T {
+    spec fn item_view(*self) -> MemoryView {
+        self.slice.*
+    }
+
     fn next(*self) -> ?*T {
         let f = self.front.*;
         let b = self.back.*;
@@ -1062,7 +1080,7 @@ impl ExactSizeIterator for SliceIter<T> where T {
 
 impl FusedIterator for SliceIter<T> where T {}
 
-pub fn slice_iter(slice: Slice<T>) -> SliceIter<T> where T {
+pub fn slice_iter(slice: Slice<T>) -> &slice SliceIter<T> where T {
     SliceIter<T> {
         slice: slice,
         front: 0,
@@ -1072,6 +1090,10 @@ pub fn slice_iter(slice: Slice<T>) -> SliceIter<T> where T {
 
 impl IntoIterator for Slice<T> where T {
     assoc Iter: IterationType = SliceIter<T>;
+
+    spec fn iter_view(self) -> MemoryView {
+        self
+    }
 
     fn into_iter(self) -> SliceIter<T> {
         slice_iter<T>(self)
@@ -1128,11 +1150,19 @@ pub struct OnceIter where T {
     item: ?T,
 }
 
-fn clone_ptr(ptr: *T) -> T where T :- Clone {
+spec fn clone_ptr_view(ptr: *T) -> MemoryView where T :- Clone {
+    T.as(Clone).clone_view(ptr)
+}
+
+fn clone_ptr(ptr: *T) -> &clone_ptr_view<T>(ptr) T where T :- Clone {
     T.as(Clone).clone(ptr)
 }
 
 impl Clone for OnceIter<T> where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        clone_ptr_view<?T>(self.item)
+    }
+
     fn clone(*self) -> Self {
         OnceIter<T> {
             item: clone_ptr<?T>(self.item),
@@ -1253,6 +1283,10 @@ pub struct RepeatIter where T :- Clone {
 }
 
 impl Clone for RepeatIter<T> where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        T.as(Clone).clone_view(self.value)
+    }
+
     fn clone(*self) -> Self {
         RepeatIter<T> {
             value: T.as(Clone).clone(self.value),
@@ -1272,6 +1306,10 @@ impl Iterator for RepeatIter<T> where T :- Clone {
 }
 
 impl StepIterator for RepeatIter<T> where T :- Clone {
+    spec fn item_view(*self) -> MemoryView {
+        T.as(Clone).clone_view(self.value)
+    }
+
     fn next(*self) -> ?T {
         T.as(Clone).clone(self.value)
     }
@@ -1334,6 +1372,10 @@ pub struct RepeatNIter where T :- Clone {
 }
 
 impl Clone for RepeatNIter<T> where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        clone_ptr_view<?T>(self.value)
+    }
+
     fn clone(*self) -> Self {
         RepeatNIter<T> {
             value: clone_ptr<?T>(self.value),
@@ -1547,6 +1589,13 @@ where
     J :- Iterator + StepIterator,
     requires I.as(Iterator).Item == J.as(Iterator).Item,
 {
+    spec fn item_view(*self) -> MemoryView {
+        union_view(
+            I.as(StepIterator).item_view(self.first),
+            J.as(StepIterator).item_view(self.second),
+        )
+    }
+
     fn next(*self) -> ?I.as(Iterator).Item {
         if not self.first_done.* {
             I.as(StepIterator).next(self.first) match {
@@ -1738,6 +1787,10 @@ where
     I :- StepIterator,
     c: IterationType.vars.Closure,
 {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?I.as(Iterator).Item {
         while true {
             self.iter.as(StepIterator).next() match {
@@ -1905,6 +1958,10 @@ impl Iterator for TakeIterator<I> where I :- Iterator {
 }
 
 impl StepIterator for TakeIterator<I> where I :- StepIterator {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?I.as(Iterator).Item {
         let rem = self.count.*;
         if rem == 0 {
@@ -1940,6 +1997,10 @@ impl Iterator for SkipIterator<I> where I :- Iterator {
 }
 
 impl StepIterator for SkipIterator<I> where I :- StepIterator {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?I.as(Iterator).Item {
         while self.count.* > 0 {
             self.count.* = self.count.* - 1;
@@ -2110,6 +2171,10 @@ impl Iterator for EnumerateIterator<I> where I :- Iterator {
 }
 
 impl StepIterator for EnumerateIterator<I> where I :- StepIterator {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?Tuple<IterationIndex, I.as(Iterator).Item> {
         self.iter.as(StepIterator).next() match {
             val? => {
@@ -2221,6 +2286,10 @@ where
     requires I.as(Iterator).Item == *Inner,
     requires Inner :- Copy,
 {
+    spec fn clone_view(*self) -> MemoryView {
+        I.as(Clone).clone_view(self.iter)
+    }
+
     fn clone(*self) -> Self {
         CopiedIterator<I, Inner> {
             iter: I.as(Clone).clone(self.iter),
@@ -2324,6 +2393,10 @@ where
     requires I.as(Iterator).Item == *Inner,
     requires Inner :- Clone,
 {
+    spec fn clone_view(*self) -> MemoryView {
+        I.as(Clone).clone_view(self.iter)
+    }
+
     fn clone(*self) -> Self {
         ClonedIterator<I, Inner> {
             iter: I.as(Clone).clone(self.iter),
@@ -2357,6 +2430,10 @@ where
     requires I.as(Iterator).Item == *Inner,
     requires Inner :- Clone,
 {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?Inner {
         self.iter.as(StepIterator).next() match {
             ptr? => {
@@ -2427,6 +2504,10 @@ impl Iterator for FuseIterator<I> where I :- Iterator {
 }
 
 impl StepIterator for FuseIterator<I> where I :- StepIterator {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?I.as(Iterator).Item {
         if self.done.* {
             return null;
@@ -2481,6 +2562,13 @@ where
     A :- StepIterator,
     B :- StepIterator,
 {
+    spec fn item_view(*self) -> MemoryView {
+        union_view(
+            A.as(StepIterator).item_view(self.first),
+            B.as(StepIterator).item_view(self.second),
+        )
+    }
+
     fn next(*self) -> ?Tuple<A.as(Iterator).Item, B.as(Iterator).Item> {
         self.first.as(StepIterator).next() match {
             a? =>
@@ -2570,7 +2658,7 @@ where
         self.peek_with(|p| p.*)
     }
 
-    pub fn next_if(*self, pred: %c fn(*T) -> bool) -> ?T
+    pub fn next_if(*self, pred: %c fn(*T) -> bool) -> &I.as(StepIterator).item_view(self.iter) ?T
     where
         c: IterationType.vars.Closure,
     {
@@ -2624,6 +2712,10 @@ where
     T,
     requires I.as(Iterator).Item == T,
 {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?T {
         let cur = unsafe { raw.replace<?(?T)>(self.peeked, null) };
         cur match {
@@ -2653,6 +2745,10 @@ impl Iterator for RevIterator<I> where I :- DoubleEndedIterator {
 }
 
 impl StepIterator for RevIterator<I> where I :- DoubleEndedIterator {
+    spec fn item_view(*self) -> MemoryView {
+        I.as(StepIterator).item_view(self.iter)
+    }
+
     fn next(*self) -> ?I.as(Iterator).Item {
         self.iter.as(DoubleEndedIterator).next_back()
     }

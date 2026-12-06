@@ -1,5 +1,6 @@
 use meta;
-use primitives.{Any, Symbol, Type, usize};
+use primitives.{Any, MemoryView, Symbol, Type, usize};
+use protocols.memory.{empty_view, union_view};
 use protocols.resources.Clone;
 
 ^{__flurry_derivation_default: true}
@@ -7,6 +8,26 @@ pub derive fn by_fields for Clone
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
 {
+    spec fn clone_view(*self) -> MemoryView {
+        inline if Type.predicates.is_struct(Self) {
+            const NAMES = meta.reflection.struct_field_names(Self);
+            var acc: MemoryView = empty_view();
+            inline for i in 0..NAMES.length() {
+                const sym: Symbol = NAMES[i];
+                inline if Type.predicates.has_field(Self, sym) {
+                    const fty = meta.structs.FieldType(Self, sym);
+                    acc = union_view(
+                        acc,
+                        fty.as(Clone).clone_view(meta.structs.field_ptr(self, sym)),
+                    );
+                }
+            }
+            acc
+        } else {
+            empty_view()
+        }
+    }
+
     fn clone(*self) -> Self {
         inline if Type.predicates.is_struct(Self) {
             const CODE: < src: *Self |- Any > = do {

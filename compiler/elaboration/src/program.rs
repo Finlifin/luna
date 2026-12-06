@@ -3691,6 +3691,47 @@ fn elaborate_candidate<'a, 'h>(
             incompatible_context: false,
         }
     })?;
+    if !inspect_attributes {
+        let mut memory_limits = crate::verification::Limits::default();
+        memory_limits.arithmetic.steps = 2_000_000;
+        crate::verification::memory_effects::verify_package_incremental(
+            &output,
+            &verified_upstream.packages,
+            &mut memory_limits,
+        )
+        .map_err(|failure| {
+            let src = failure
+                .source
+                .original(&output.expansion_sources)
+                .unwrap_or(failure.source);
+            let code = failure.error_code();
+            let primary_label = failure.primary_label();
+            let message = format!("{}: {}", failure.headline(), primary_label);
+            let notes = failure
+                .notes
+                .into_iter()
+                .map(|(note_src, message)| DiagnosticNote {
+                    source: note_src
+                        .original(&output.expansion_sources)
+                        .unwrap_or(note_src),
+                    message,
+                })
+                .collect();
+            let helps = failure.fix_it.into_iter().collect();
+            Error {
+                code: Some(code),
+                source: src,
+                message,
+                primary_label: Some(primary_label),
+                notes,
+                helps,
+                needs_context: false,
+                needs_tactic: false,
+                retry_after_capability_progress: false,
+                incompatible_context: false,
+            }
+        })?;
+    }
     delivered_types::admit(
         &checker.delivered_types,
         &output,

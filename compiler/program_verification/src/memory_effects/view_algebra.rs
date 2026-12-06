@@ -132,9 +132,15 @@ pub struct ViewProvenance {
 
 impl ViewProvenance {
     pub fn new(source: SourceRange, description: impl Into<String>) -> Self {
+        let mut description = description.into();
+        if description.len() > 160 {
+            let cut = description.floor_char_boundary(157);
+            description.truncate(cut);
+            description.push_str("...");
+        }
         Self {
             source,
-            description: description.into(),
+            description,
         }
     }
 
@@ -258,15 +264,32 @@ impl fmt::Display for FieldStep {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SymbolicArg {
     Instance(ResourceInstanceId, GenId),
+    InstancePath(ResourceInstanceId, GenId, Vec<FieldStep>),
     Int(IndexTerm),
     Bool(bool),
     Opaque(u64),
+}
+
+impl SymbolicArg {
+    pub fn instance(&self) -> Option<&ResourceInstanceId> {
+        match self {
+            Self::Instance(inst, _) | Self::InstancePath(inst, _, _) => Some(inst),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SymbolicArg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Instance(inst, generation) => write!(f, "(sym-instance {inst} {generation})"),
+            Self::InstancePath(inst, generation, path) => {
+                write!(f, "(sym-instance-path {inst} {generation}")?;
+                for step in path {
+                    write!(f, " {step}")?;
+                }
+                f.write_str(")")
+            }
             Self::Int(term) => write!(f, "(sym-int {term})"),
             Self::Bool(b) => write!(f, "(sym-bool {b})"),
             Self::Opaque(id) => write!(f, "(sym-opaque {id})"),
@@ -290,6 +313,11 @@ pub enum IndexTerm {
         receiver: Option<Box<SymbolicArg>>,
         args: Vec<SymbolicArg>,
         snapshot_ver: u64,
+    },
+    /// Snapshot scalar field read (`self.raw_len.*` at `content_ver`).
+    FieldRead {
+        target: Box<SymbolicArg>,
+        content_ver: u64,
     },
     Add(Box<IndexTerm>, Box<IndexTerm>),
     Sub(Box<IndexTerm>, Box<IndexTerm>),
@@ -352,6 +380,10 @@ impl fmt::Display for IndexTerm {
                 }
                 f.write_str(")")
             }
+            Self::FieldRead {
+                target,
+                content_ver,
+            } => write!(f, "(idx-field {target} (v {content_ver}))"),
             Self::Add(a, b) => write!(f, "(+ {a} {b})"),
             Self::Sub(a, b) => write!(f, "(- {a} {b})"),
             Self::Opaque(id) => write!(f, "(idx-opaque {id})"),
@@ -381,6 +413,10 @@ impl ViewPath {
         match self {
             Self::Whole => Self::Fields(vec![step]),
             Self::Fields(steps) => {
+                // Hard Boundary 5: bound field path depth so loop fixpoints widen cleanly.
+                if steps.len() >= 8 {
+                    return Self::Whole;
+                }
                 let mut next = steps.clone();
                 next.push(step);
                 Self::Fields(next)
@@ -468,11 +504,11 @@ impl ViewIdentity {
                 out.insert(instance.clone());
             }
             Self::Symbolic { receiver, args, .. } => {
-                if let Some(SymbolicArg::Instance(inst, _)) = receiver {
+                if let Some(inst) = receiver.as_ref().and_then(SymbolicArg::instance) {
                     out.insert(inst.clone());
                 }
                 for arg in args {
-                    if let SymbolicArg::Instance(inst, _) = arg {
+                    if let Some(inst) = arg.instance() {
                         out.insert(inst.clone());
                     }
                 }
@@ -786,6 +822,58 @@ impl AlgebraFacts {
         if self.prove_lt(&b, &a) == TriBool::True {
             return TriBool::False;
         }
+        // Discrete integer step: `x + 1 <= y` follows from `x < y`.
+        if let IndexTerm::Add(lhs, rhs) = &a {
+            if **rhs == IndexTerm::Const(1) && self.prove_lt(lhs, &b) == TriBool::True {
+                return TriBool::True;
+            }
+            if **lhs == IndexTerm::Const(1) && self.prove_lt(rhs, &b) == TriBool::True {
+                return TriBool::True;
+            }
+        }
+        // Linear rearrangement: `a <= cap - x` follows from `x + a <= cap` or `a + x <= cap`.
+        if let IndexTerm::Sub(cap, x) = &b {
+            let sum1 = IndexTerm::Add(x.clone(), Box::new(a.clone())).simplify();
+            if self.int_relations.iter().any(|rel| {
+                matches!(rel, IntRelation::Le(l, r) | IntRelation::Lt(l, r) if l == &sum1 && r == cap.as_ref())
+            }) {
+                return TriBool::True;
+            }
+            let sum2 = IndexTerm::Add(Box::new(a.clone()), x.clone()).simplify();
+            if self.int_relations.iter().any(|rel| {
+                matches!(rel, IntRelation::Le(l, r) | IntRelation::Lt(l, r) if l == &sum2 && r == cap.as_ref())
+            }) {
+                return TriBool::True;
+            }
+            if **x == IndexTerm::Const(1) && self.prove_lt(&a, cap) == TriBool::True {
+                return TriBool::True;
+            }
+            if a == IndexTerm::Const(1) && self.prove_lt(x, cap) == TriBool::True {
+                return TriBool::True;
+            }
+        }
+        // Monotonicity of addition with a non-negative summand:
+        // if `x + y <= b` (or `< b`) and `0 <= y`, then `x <= b` (and symmetrically for `0 <= x`).
+        let is_non_negative = |t: &IndexTerm| -> bool {
+            matches!(t, IndexTerm::Const(c) if *c >= 0)
+                || self.int_relations.iter().any(|rel| match rel {
+                    IntRelation::Le(IndexTerm::Const(c), rhs) if *c >= 0 && rhs == t => true,
+                    IntRelation::Lt(IndexTerm::Const(c), rhs) if *c >= -1 && rhs == t => true,
+                    _ => false,
+                })
+        };
+        for rel in &self.int_relations {
+            if let IntRelation::Le(IndexTerm::Add(x, y), rhs)
+            | IntRelation::Lt(IndexTerm::Add(x, y), rhs) = rel
+                && rhs == &b
+            {
+                if (x.as_ref() == &a && is_non_negative(y))
+                    || (y.as_ref() == &a && is_non_negative(x))
+                {
+                    return TriBool::True;
+                }
+            }
+        }
         for rel in &self.int_relations {
             match rel {
                 IntRelation::Le(x, y) if x == &a && y == &b => return TriBool::True,
@@ -901,12 +989,11 @@ fn view_subset_bounded(
             ViewIdentity::Symbolic { receiver, .. } => {
                 if *sup_root == MemoryRootKind::Heap
                     && matches!(
-                        receiver,
-                        Some(SymbolicArg::Instance(
+                        receiver.as_ref().and_then(SymbolicArg::instance),
+                        Some(
                             ResourceInstanceId::ParamOwnedHeap { .. }
-                                | ResourceInstanceId::AllocSite { .. },
-                            _
-                        ))
+                                | ResourceInstanceId::AllocSite { .. }
+                        )
                     )
                 {
                     TriBool::True

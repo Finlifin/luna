@@ -1,4 +1,5 @@
 use primitives.*;
+use protocols.memory.empty_view;
 
 -- ==========================================================================
 -- builtin/ops – operator traits
@@ -64,18 +65,26 @@ pub trait Concat where .Rhs: Type = Self {
 pub trait Index where Idx {
     assoc Output: Type;
 
-    fn index(*self, idx: Idx) -> *Output;
+    spec fn index_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn index(*self, idx: Idx) -> &Self.as(Index<Idx>).index_view(self) *Output;
 }
 
 pub trait IndexMut :- Index<Idx> where Idx {
-    fn index_mut(*self, idx: Idx) -> *Self.as(Index<Idx>).Output;
+    fn index_mut(*self, idx: Idx) -> &Self.as(Index<Idx>).index_view(self) *Self.as(Index<Idx>).Output;
 }
 
 pub trait SpaceApply {
     assoc CollectTo: Type;
     assoc Target: Type;
 
-    fn space_apply(*self, index: CollectTo) -> Target;
+    spec fn target_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn space_apply(*self, index: CollectTo) -> &Self.as(SpaceApply).target_view(self) Target;
 }
 
 -- ── Compound Assignment ────────────────────────────────────────────────────
@@ -103,8 +112,12 @@ pub trait RemAssign where .Rhs: Type = Self {
 pub trait VariadicCollector {
     assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
 
+    spec fn collect_view(tmp: *Tmp<S>) -> MemoryView where S {
+        empty_view()
+    }
+
     fn variadic_init() -> Tmp<S> where S;
-    fn variadic_collect(tmp: *Tmp<S>, args: S) -> Self where S;
+    fn variadic_collect(tmp: *Tmp<S>, args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) Self where S;
 
     ^attrs.comptime_phase
     comptime fn comptime_variadic_collect(args: S) -> Self where S;
@@ -135,15 +148,23 @@ pub trait TryVariadicCollector {
 pub trait Deref {
     assoc Target: Type;
 
-    fn deref(*self) -> *Target;
+    spec fn deref_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn deref(*self) -> &Self.as(Deref).deref_view(self) *Target;
 }
 
 pub trait DerefMut :- Deref {
-    fn deref_mut(*self) -> *Self.as(Deref).Target;
+    fn deref_mut(*self) -> &Self.as(Deref).deref_view(self) *Self.as(Deref).Target;
 }
 
 pub trait Reference {
     assoc Target: Type;
 
-    fn reference(*self) -> *Target;
+    spec fn ref_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn reference(*self) -> &Self.as(Reference).ref_view(self) *Target;
 }

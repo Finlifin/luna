@@ -127,8 +127,14 @@ pub fn infer_with_borrowed_callable_inputs_and_cleanup(
     cleanup: Option<&mut dyn super::super::moves::CleanupPolicy>,
     fuel: &mut usize,
 ) -> Result<Summary, String> {
+    let catalog = ::materialization::BorrowedCatalog::new(package);
+    let source = ::materialization::DeclarationSource::Prepared(&catalog);
     let declarations = crate::declarations::Metadata::new(Some(package));
-    let mut methods = MethodCallees::default();
+    let mut methods = if package.dispatch_instances.is_empty() {
+        MethodCallees::default()
+    } else {
+        MethodCallees::with_dispatch(&package.dispatch_instances)
+    };
     let mut layout_cache = TypeLayoutCache::default();
     let mut provenance = TextProvenance::Unchecked;
     if effects.is_empty()
@@ -145,7 +151,7 @@ pub fn infer_with_borrowed_callable_inputs_and_cleanup(
     {
         text_regions::infer_text_regions_with_callbacks_and_context(
             package,
-            None,
+            Some(source),
             &declarations,
             &mut methods,
             Some(&mut layout_cache),
@@ -166,7 +172,7 @@ pub fn infer_with_borrowed_callable_inputs_and_cleanup(
         effects,
         borrowed,
         cleanup,
-        None,
+        Some(source),
         Some(&mut methods),
         Some(&declarations),
         provenance,

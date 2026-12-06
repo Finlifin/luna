@@ -325,7 +325,8 @@ pub fn inspect_definition_region_obligations(
     let mut declaration_fuel = 1_000_000;
     let mut inspection_fuel = 1_000_000;
     let declarations = declarations::Declarations::new(package, &mut declaration_fuel)?;
-    let program = CallableProgram::definition_region(region);
+    let mut program = CallableProgram::definition_region(region);
+    program.parts.is_spec = package.safety_contracts.is_spec(region.owner);
     crate::callable_source::validate_frame(program, false, &mut declaration_fuel)?;
     let mut context = PhaseContext::new(package, &declarations);
     context

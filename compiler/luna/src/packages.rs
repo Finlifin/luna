@@ -1365,6 +1365,7 @@ fn all_resolved_protocols_in(
         protocols.array,
         protocols.maybe_uninit_storage,
         protocols.manually_drop_storage,
+        protocols.as_cell,
     ]
     .into_iter()
     .all(decl_ok)

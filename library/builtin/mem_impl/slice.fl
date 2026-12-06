@@ -19,7 +19,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
-use protocols.memory.{AsCell, ptr_from_addr}
+use protocols.memory.{AsCell, ptr_from_addr, union_view}
 use protocols.ops.{Index, IndexMut, SpaceApply, VariadicCollector}
 use protocols.patterns.{
     ConcatPatternView,
@@ -74,6 +74,10 @@ fn slot_address(base: usize, index: usize) -> usize where T {
 }
 
 impl Clone for Slice<T> where T {
+    spec fn clone_view(*self) -> SpecMemoryView {
+        self.*
+    }
+
     fn clone(*self) -> Self {
         Slice<T> {
             raw_addr: self.raw_addr.*,
@@ -165,6 +169,10 @@ where
 }
 
 impl Clone for ChunksIter<T> where T {
+    spec fn clone_view(*self) -> SpecMemoryView {
+        self.slice.*
+    }
+
     fn clone(*self) -> Self {
         ChunksIter<T> {
             slice: self.slice.*,
@@ -206,6 +214,10 @@ where
 }
 
 impl Clone for ChunksExactIter<T> where T {
+    spec fn clone_view(*self) -> SpecMemoryView {
+        union_view(self.slice.*, self.rem.*)
+    }
+
     fn clone(*self) -> Self {
         ChunksExactIter<T> {
             slice: self.slice.*,
@@ -218,7 +230,7 @@ impl Clone for ChunksExactIter<T> where T {
 impl Copy for ChunksExactIter<T> where T {}
 
 impl ChunksExactIter<T> where T {
-    pub fn remainder(*self) -> Slice<T> {
+    pub fn remainder(*self) -> &self.rem.* Slice<T> {
         self.rem.*
     }
 }
@@ -251,6 +263,10 @@ where
 }
 
 impl Clone for RChunksIter<T> where T {
+    spec fn clone_view(*self) -> SpecMemoryView {
+        self.slice.*
+    }
+
     fn clone(*self) -> Self {
         RChunksIter<T> {
             slice: self.slice.*,
@@ -291,6 +307,10 @@ where
 }
 
 impl Clone for RChunksExactIter<T> where T {
+    spec fn clone_view(*self) -> SpecMemoryView {
+        union_view(self.slice.*, self.rem.*)
+    }
+
     fn clone(*self) -> Self {
         RChunksExactIter<T> {
             slice: self.slice.*,
@@ -303,7 +323,7 @@ impl Clone for RChunksExactIter<T> where T {
 impl Copy for RChunksExactIter<T> where T {}
 
 impl RChunksExactIter<T> where T {
-    pub fn remainder(*self) -> Slice<T> {
+    pub fn remainder(*self) -> &self.rem.* Slice<T> {
         self.rem.*
     }
 }
@@ -336,6 +356,10 @@ where
 }
 
 impl Clone for WindowsIter<T> where T {
+    spec fn clone_view(*self) -> SpecMemoryView {
+        self.slice.*
+    }
+
     fn clone(*self) -> Self {
         WindowsIter<T> {
             slice: self.slice.*,
@@ -422,7 +446,7 @@ impl Slice<T> where T {
         self.raw_addr.*
     }
 
-    pub fn get_ref(*self, index: usize) -> ?*T {
+    pub fn get_ref(*self, index: usize) -> &self.* ?*T {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if index >= len {
@@ -431,7 +455,7 @@ impl Slice<T> where T {
         unsafe { raw_ptr<T>(slot_address<T>(base, index)) }
     }
 
-    pub fn slice(*self, start: usize, end: usize) -> ?Slice<T> {
+    pub fn slice(*self, start: usize, end: usize) -> &self.* ?Slice<T> {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if start > end {
@@ -447,7 +471,7 @@ impl Slice<T> where T {
         unsafe { Slice<T>.from_raw_parts(slot_address<T>(base, start), sub_len) }
     }
 
-    pub fn subslice_from(*self, start: usize) -> ?Slice<T> {
+    pub fn subslice_from(*self, start: usize) -> &self.* ?Slice<T> {
         let len = self.raw_len.*;
         if start > len {
             return null;
@@ -455,7 +479,7 @@ impl Slice<T> where T {
         self.slice(start, len)
     }
 
-    pub fn split_at(*self, mid: usize) -> ?Tuple<Slice<T>, Slice<T>> {
+    pub fn split_at(*self, mid: usize) -> &self.* ?Tuple<Slice<T>, Slice<T>> {
         let len = self.raw_len.*;
         if mid > len {
             return null;
@@ -471,26 +495,26 @@ impl Slice<T> where T {
         (left, right)
     }
 
-    pub fn as_ptr(*self) -> *T {
+    pub fn as_ptr(*self) -> &self.* *T {
         unsafe { raw_ptr<T>(self.as_addr()) }
     }
 
-    pub fn as_ptr_range(*self) -> Tuple<*T, *T> {
+    pub fn as_ptr_range(*self) -> &self.* Tuple<*T, *T> {
         let base = self.as_addr();
         let start = unsafe { raw_ptr<T>(base) };
         let end = unsafe { raw_ptr<T>(slot_address<T>(base, self.raw_len.*)) };
         (start, end)
     }
 
-    pub fn get_ptr(*self, index: usize) -> ?*T {
+    pub fn get_ptr(*self, index: usize) -> &self.* ?*T {
         self.get_ref(index)
     }
 
-    pub fn first_ptr(*self) -> ?*T {
+    pub fn first_ptr(*self) -> &self.* ?*T {
         self.get_ref(0)
     }
 
-    pub fn last_ptr(*self) -> ?*T {
+    pub fn last_ptr(*self) -> &self.* ?*T {
         let len = self.raw_len.*;
         if len == 0 {
             return null;
@@ -498,7 +522,7 @@ impl Slice<T> where T {
         self.get_ref(len - 1)
     }
 
-    pub fn split_first(*self) -> ?Tuple<*T, Slice<T>> {
+    pub fn split_first(*self) -> &self.* ?Tuple<*T, Slice<T>> {
         let len = self.raw_len.*;
         if len == 0 {
             return null;
@@ -514,7 +538,7 @@ impl Slice<T> where T {
         (head, tail)
     }
 
-    pub fn split_last(*self) -> ?Tuple<*T, Slice<T>> {
+    pub fn split_last(*self) -> &self.* ?Tuple<*T, Slice<T>> {
         let len = self.raw_len.*;
         if len == 0 {
             return null;
@@ -531,11 +555,11 @@ impl Slice<T> where T {
         (tail, init)
     }
 
-    pub fn iter(*self) -> SliceIter<T> {
+    pub fn iter(*self) -> &self.* SliceIter<T> {
         slice_iter<T>(self.*)
     }
 
-    pub fn chunks(*self, chunk_size: usize) -> ?ChunksIter<T> {
+    pub fn chunks(*self, chunk_size: usize) -> &self.* ?ChunksIter<T> {
         if chunk_size == 0 {
             return null;
         }
@@ -545,7 +569,7 @@ impl Slice<T> where T {
         }
     }
 
-    pub fn chunks_exact(*self, chunk_size: usize) -> ?ChunksExactIter<T> {
+    pub fn chunks_exact(*self, chunk_size: usize) -> &self.* ?ChunksExactIter<T> {
         if chunk_size > 0 {
             let len = self.raw_len.*;
             let rem_len = len % chunk_size;
@@ -568,7 +592,7 @@ impl Slice<T> where T {
         }
     }
 
-    pub fn rchunks(*self, chunk_size: usize) -> ?RChunksIter<T> {
+    pub fn rchunks(*self, chunk_size: usize) -> &self.* ?RChunksIter<T> {
         if chunk_size == 0 {
             return null;
         }
@@ -578,7 +602,7 @@ impl Slice<T> where T {
         }
     }
 
-    pub fn rchunks_exact(*self, chunk_size: usize) -> ?RChunksExactIter<T> {
+    pub fn rchunks_exact(*self, chunk_size: usize) -> &self.* ?RChunksExactIter<T> {
         if chunk_size > 0 {
             let len = self.raw_len.*;
             let rem_len = len % chunk_size;
@@ -600,7 +624,7 @@ impl Slice<T> where T {
         }
     }
 
-    pub fn windows(*self, size: usize) -> ?WindowsIter<T> {
+    pub fn windows(*self, size: usize) -> &self.* ?WindowsIter<T> {
         if size == 0 {
             return null;
         }
@@ -1037,7 +1061,7 @@ impl Slice<T> where T {
         });
     }
 
-    pub fn select_nth_unstable(*self, index: usize) -> ?Tuple<Slice<T>, *T, Slice<T>>
+    pub fn select_nth_unstable(*self, index: usize) -> &self.* ?Tuple<Slice<T>, *T, Slice<T>>
     where
         requires T :- Ord,
     {
@@ -1185,6 +1209,10 @@ impl ListPatternView for Slice<T> where T :- Copy {
     assoc Element: Type = T;
     assoc Rest: Type = Slice<T>;
 
+    spec fn rest_view(*self) -> SpecMemoryView {
+        self.*
+    }
+
     fn list_pattern_view_get_len(*self) -> usize {
         self.raw_len.*
     }
@@ -1210,6 +1238,10 @@ impl StableListPatternView for Slice<T> where T :- Copy {}
 impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
     assoc Part: Type = Slice<T>;
     assoc Rest: Type = Slice<T>;
+
+    spec fn rest_view(*self) -> SpecMemoryView {
+        self.*
+    }
 
     fn concat_pattern_view_strip_prefix(*self, part: Slice<T>) -> ?Slice<T> {
         let slen = self.len();
@@ -1374,6 +1406,10 @@ impl VariadicCollector for SliceBounds {
 impl Index<usize> for Slice<T> where T {
     assoc Output: Type = T;
 
+    spec fn index_view(*self) -> SpecMemoryView {
+        self.*
+    }
+
     fn index(*self, idx: usize) -> *T {
         assumes idx < self.len();
         unsafe { raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
@@ -1390,6 +1426,10 @@ impl IndexMut<usize> for Slice<T> where T {
 impl SpaceApply for Slice<T> where T {
     assoc CollectTo: Type = SliceBounds;
     assoc Target: Type = Slice<T>;
+
+    spec fn target_view(*self) -> SpecMemoryView {
+        self.*
+    }
 
     fn space_apply(*self, index: SliceBounds) -> Slice<T> {
         let start = index.start;
@@ -1411,6 +1451,10 @@ impl VariadicCollector for Slice<T> where T {
     assoc Tmp: for<S: Type> Type = |_s: Type| -> Type {
         VariadicArrayBuffer<T, tuple_len_or_zero(_s)>
     };
+
+    spec fn collect_view(tmp: *Tmp<S>) -> SpecMemoryView where S {
+        tmp
+    }
 
     fn variadic_init() -> Tmp<S> where S {
         VariadicArrayBuffer<T, tuple_len_or_zero(S)>.uninit()

@@ -2088,6 +2088,7 @@ fn hash_scoped_protocols(
         protocols.array,
         protocols.maybe_uninit_storage,
         protocols.manually_drop_storage,
+        protocols.as_cell,
     ] {
         hash_decl(hasher, decl);
     }
@@ -3103,7 +3104,7 @@ pub struct CachedUpstreamProtocols {
 }
 
 impl CachedUpstreamProtocols {
-    const SINGLE_DECL_COUNT: usize = 57;
+    const SINGLE_DECL_COUNT: usize = 58;
 
     pub fn from_protocols(p: &elaboration::program::Protocols) -> Self {
         let single_decls = vec![
@@ -3164,6 +3165,7 @@ impl CachedUpstreamProtocols {
             p.array,
             p.maybe_uninit_storage,
             p.manually_drop_storage,
+            p.as_cell,
         ];
         debug_assert_eq!(single_decls.len(), Self::SINGLE_DECL_COUNT);
         Self {
@@ -3250,6 +3252,7 @@ impl CachedUpstreamProtocols {
         p.array = next();
         p.maybe_uninit_storage = next();
         p.manually_drop_storage = next();
+        p.as_cell = next();
         p.arithmetic = self.arithmetic;
         p.compound_arithmetic = self.compound_arithmetic;
         p.comptime_compound_arithmetic = self.comptime_compound_arithmetic;

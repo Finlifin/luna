@@ -340,6 +340,11 @@ impl Checker<'_, '_> {
                                 && signatures::text_query(name.as_str()).is_some()
                                 && expected.as_ref().is_some_and(|expected| {
                                     actual == Term::ComptimeFunction(Box::new(expected.clone()))
+                                        || actual == Term::PureFunction(Box::new(expected.clone()))
+                                        || actual
+                                            == Term::PureFunction(Box::new(Term::ComptimeFunction(
+                                                Box::new(expected.clone()),
+                                            )))
                                 })
                             {
                                 expected = Some(actual.clone());

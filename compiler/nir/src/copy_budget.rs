@@ -591,6 +591,18 @@ pub(crate) fn check_retained_body(
     let expressions = std::iter::once(&function.body)
         .chain(&function.preconditions)
         .chain(&function.postconditions)
+        .chain(
+            function
+                .outcomes
+                .iter()
+                .flat_map(|outcomes| outcomes.expressions()),
+        )
+        .chain(
+            function
+                .result_reachability
+                .iter()
+                .map(|target| &target.view),
+        )
         .chain(function.defaults.iter().map(|(_, value)| value));
     let mut roots = function
         .requirements
@@ -751,6 +763,11 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                 0
             }
             Node::FunctionDeclaration(function) => {
+                let outcome_exprs: Vec<&n::Expr> = function
+                    .outcomes
+                    .as_ref()
+                    .map(|outcomes| outcomes.expressions())
+                    .unwrap_or_default();
                 for width in [
                     function.name.len(),
                     function.parameters.len(),
@@ -759,6 +776,8 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     function.entry_snapshots.len(),
                     function.preconditions.len(),
                     function.postconditions.len(),
+                    outcome_exprs.len(),
+                    function.result_reachability.len(),
                     function.defaults.len(),
                     function.requirements.len(),
                     function.result_guarantees.len(),
@@ -778,6 +797,13 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                         .preconditions
                         .iter()
                         .chain(&function.postconditions)
+                        .chain(outcome_exprs)
+                        .chain(
+                            function
+                                .result_reachability
+                                .iter()
+                                .map(|target| &target.view),
+                        )
                         .chain(function.defaults.iter().map(|(_, expr)| expr))
                         .map(|expr| (Node::Expr(expr), depth)),
                 );

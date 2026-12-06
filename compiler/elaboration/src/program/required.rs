@@ -2046,6 +2046,17 @@ impl Checker<'_, '_> {
             }
             let function_parameters =
                 self.function_parameter_metadata_for(&keep_param_decls, &extra_param_owners);
+            let mut safety_contracts = self.safety_contracts.clone();
+            for func in &functions {
+                let id = func.interface.declaration;
+                if self
+                    .source_declarations
+                    .owner(id)
+                    .is_some_and(|owner| self.is_spec_function(owner))
+                {
+                    safety_contracts.levels.insert(id, n::SafetyLevel::Spec);
+                }
+            }
             let mut package = n::Package {
                 formed_nullary_nominals: self.declared_theory.formed_nullary_nominals().clone(),
                 builtin_implementation_packages: self
@@ -2073,6 +2084,7 @@ impl Checker<'_, '_> {
                 volatile_storage: self.volatile_storage.clone(),
                 layout_alignments: self.layout_alignments.clone(),
                 runtime_domains: self.runtime_domains.clone(),
+                safety_contracts,
                 global_runtime_deliveries: self
                     .global_runtime_deliveries
                     .iter()

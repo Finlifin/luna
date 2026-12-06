@@ -52,11 +52,17 @@ pub fn getpid() -> i64 {
     unsafe { target.System.getpid'intrinsic().as(i64) }
 }
 
-pub unsafe fn alloc(size: u64, align: u64) -> usize {
+pub unsafe fn alloc(size: u64, align: u64) -> usize
+where
+    outcomes builtin.write(.heap),
+{
     target.System.alloc'intrinsic(size, align).as(usize)
 }
 
-pub unsafe fn dealloc(addr: usize, size: u64, align: u64) {
+pub unsafe fn dealloc(addr: usize, size: u64, align: u64)
+where
+    outcomes builtin.kill(.heap),
+{
     target.System.dealloc'intrinsic(addr, size, align)
 }
 

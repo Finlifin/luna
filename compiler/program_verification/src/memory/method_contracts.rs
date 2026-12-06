@@ -113,6 +113,19 @@ pub fn prepare_method_invocation(
     callee: &Expr,
     fuel: &mut usize,
 ) -> Result<MethodInvocation, String> {
+    prepare_method_invocation_in_source(
+        ::materialization::DeclarationSource::Borrowed(package),
+        callee,
+        fuel,
+    )
+}
+
+pub fn prepare_method_invocation_in_source(
+    source: ::materialization::DeclarationSource<'_>,
+    callee: &Expr,
+    fuel: &mut usize,
+) -> Result<MethodInvocation, String> {
+    let package = source.package();
     let K::TraitMethod {
         interface,
         interface_arguments,
@@ -138,7 +151,12 @@ pub fn prepare_method_invocation(
     }
     // Identity-only selection is kept inside this transaction. Its result is
     // never published as a replacement for the interface invocation.
-    let selected = selected_method_callee(package, callee, fuel, true)?;
+    let mut methods = if package.dispatch_instances.is_empty() {
+        MethodCallees::default()
+    } else {
+        MethodCallees::with_dispatch(&package.dispatch_instances)
+    };
+    let selected = methods.select_for(package, Some(source), callee, fuel, true)?;
     let K::FunctionInstance {
         declaration,
         arguments,

@@ -1,6 +1,6 @@
 -- Explicit conversion protocols, independent of formatting and allocation.
 use numeric.comparison.Eq;
-use primitives.{Symbol, Type, bool, void}
+use primitives.{MemoryView, Symbol, Type, bool, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.resources.{Clone, Copy}
@@ -85,11 +85,19 @@ pub trait TryFrom where Source {
 }
 
 pub trait AsRef where Target: Type {
-    fn as_ref(*self) -> *Target;
+    spec fn ref_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn as_ref(*self) -> &Self.as(AsRef<Target>).ref_view(self) *Target;
 }
 
 pub trait AsMut where Target: Type {
-    fn as_mut(*self) -> *Target;
+    spec fn mut_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn as_mut(*self) -> &Self.as(AsMut<Target>).mut_view(self) *Target;
 }
 
 impl From<T> for T where T {

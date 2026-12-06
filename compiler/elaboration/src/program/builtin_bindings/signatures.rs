@@ -472,10 +472,7 @@ pub(super) fn publishes_definition(name: &str) -> bool {
 /// Concrete operation bindings select a machine domain without granting a
 /// coercion, a host-sized interpretation, or a new generic language rule.
 pub(super) fn integer_representation(ty: &Term) -> bool {
-    let signature = match ty {
-        Term::ComptimeFunction(signature) => signature.as_ref(),
-        ty => ty,
-    };
+    let signature = ty.callable_signature();
     let Term::Function { parameters, result } = signature else {
         return false;
     };
@@ -487,10 +484,7 @@ pub(super) fn integer_representation(ty: &Term) -> bool {
 
 /// Checked runtime/comptime machine-integer conversion returns `?Dst`.
 pub(super) fn try_integer_convert(ty: &Term) -> bool {
-    let signature = match ty {
-        Term::ComptimeFunction(signature) => signature.as_ref(),
-        ty => ty,
-    };
+    let signature = ty.callable_signature();
     let Term::Function { parameters, result } = signature else {
         return false;
     };

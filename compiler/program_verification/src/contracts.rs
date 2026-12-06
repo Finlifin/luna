@@ -425,8 +425,6 @@ fn prepare(
             if runtime_identities.contains(body)
                 && !method.signature.is_comptime_callable()
                 && (method.program.preconditions.is_empty()
-                    && method.program.outcomes.is_none()
-                    && method.program.result_reachability.is_empty()
                     || matches!(method.signature.callable_signature(), Ok(Term::Function { parameters, .. })
                         if parameters.iter().any(|p| p.sort != nir::Sort::Runtime)))
             {

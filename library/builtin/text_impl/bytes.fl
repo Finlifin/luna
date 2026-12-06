@@ -4,7 +4,8 @@ use bindings.{
     str_slice as text_str_slice,
     try_u64_to_usize,
 }
-use primitives.{Type, bool, char, str, u64, u8, usize}
+use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize}
+use protocols.memory.AsCell;
 use text_impl.iter.{
     BytesIter,
     CharIndicesIter,
@@ -39,7 +40,7 @@ use types.tuple.Tuple;
     Lengths and byte offsets preserve target-independent `u64` alongside
     `len() -> usize` for target-sized interop.
 -}
-pub trait TextBytes {
+pub trait TextBytes :- AsCell {
     pure fn byte_length(self) -> u64;
     fn len(self) -> usize;
     pure fn byte(self, index: u64) -> ?u8;
@@ -50,44 +51,44 @@ pub trait TextBytes {
     pure fn ceil_char_boundary(self, index: u64) -> u64;
     pure fn starts_with(self, prefix: str) -> bool;
     pure fn ends_with(self, suffix: str) -> bool;
-    pure fn strip_prefix(self, prefix: str) -> ?str;
-    pure fn strip_suffix(self, suffix: str) -> ?str;
+    pure fn strip_prefix(self, prefix: str) -> &self ?str;
+    pure fn strip_suffix(self, suffix: str) -> &self ?str;
     pure fn find(self, needle: str) -> ?u64;
     pure fn rfind(self, needle: str) -> ?u64;
     pure fn contains(self, needle: str) -> bool;
-    pure fn slice(self, start: u64, end: u64) -> ?str;
-    pure fn get(self, start: u64, end: u64) -> ?str;
-    fn split_at(self, mid: u64) -> ?Tuple<str, str>;
-    fn split_at_checked(self, mid: u64) -> ?Tuple<str, str>;
-    fn split_once(self, sep: str) -> ?Tuple<str, str>;
-    fn rsplit_once(self, sep: str) -> ?Tuple<str, str>;
+    pure fn slice(self, start: u64, end: u64) -> &self ?str;
+    pure fn get(self, start: u64, end: u64) -> &self ?str;
+    fn split_at(self, mid: u64) -> &self ?Tuple<str, str>;
+    fn split_at_checked(self, mid: u64) -> &self ?Tuple<str, str>;
+    fn split_once(self, sep: str) -> &self ?Tuple<str, str>;
+    fn rsplit_once(self, sep: str) -> &self ?Tuple<str, str>;
     pure fn eq_ignore_ascii_case(self, other: str) -> bool;
-    fn trim(self) -> str;
-    fn trim_start(self) -> str;
-    fn trim_end(self) -> str;
-    fn trim_ascii(self) -> str;
-    fn trim_ascii_start(self) -> str;
-    fn trim_ascii_end(self) -> str;
-    fn trim_matches(self, pred: %c fn(char) -> bool) -> str where c: Type.vars.Closure;
-    fn trim_start_matches(self, pred: %c fn(char) -> bool) -> str where c: Type.vars.Closure;
-    fn trim_end_matches(self, pred: %c fn(char) -> bool) -> str where c: Type.vars.Closure;
-    pure fn bytes(self) -> BytesIter;
-    pure fn chars(self) -> CharsIter;
-    pure fn char_indices(self) -> CharIndicesIter;
-    pure fn lines(self) -> LinesIter;
-    pure fn split_whitespace(self) -> SplitWhitespaceIter;
-    pure fn split_ascii_whitespace(self) -> SplitAsciiWhitespaceIter;
-    pure fn split(self, sep: str) -> SplitIter;
-    pure fn rsplit(self, sep: str) -> RSplitIter;
-    pure fn split_inclusive(self, sep: str) -> SplitInclusiveIter;
-    pure fn splitn(self, n: usize, sep: str) -> SplitNIter;
-    pure fn rsplitn(self, n: usize, sep: str) -> RSplitNIter;
-    pure fn split_terminator(self, sep: str) -> SplitTerminatorIter;
-    pure fn rsplit_terminator(self, sep: str) -> RSplitTerminatorIter;
-    pure fn find_matches(self, pat: str) -> MatchesIter;
-    pure fn rmatches(self, pat: str) -> RMatchesIter;
-    pure fn match_indices(self, pat: str) -> MatchIndicesIter;
-    pure fn rmatch_indices(self, pat: str) -> RMatchIndicesIter;
+    fn trim(self) -> &self str;
+    fn trim_start(self) -> &self str;
+    fn trim_end(self) -> &self str;
+    fn trim_ascii(self) -> &self str;
+    fn trim_ascii_start(self) -> &self str;
+    fn trim_ascii_end(self) -> &self str;
+    fn trim_matches(self, pred: %c fn(char) -> bool) -> &self str where c: Type.vars.Closure;
+    fn trim_start_matches(self, pred: %c fn(char) -> bool) -> &self str where c: Type.vars.Closure;
+    fn trim_end_matches(self, pred: %c fn(char) -> bool) -> &self str where c: Type.vars.Closure;
+    pure fn bytes(self) -> &self BytesIter;
+    pure fn chars(self) -> &self CharsIter;
+    pure fn char_indices(self) -> &self CharIndicesIter;
+    pure fn lines(self) -> &self LinesIter;
+    pure fn split_whitespace(self) -> &self SplitWhitespaceIter;
+    pure fn split_ascii_whitespace(self) -> &self SplitAsciiWhitespaceIter;
+    pure fn split(self, sep: str) -> &(self, sep) SplitIter;
+    pure fn rsplit(self, sep: str) -> &(self, sep) RSplitIter;
+    pure fn split_inclusive(self, sep: str) -> &(self, sep) SplitInclusiveIter;
+    pure fn splitn(self, n: usize, sep: str) -> &(self, sep) SplitNIter;
+    pure fn rsplitn(self, n: usize, sep: str) -> &(self, sep) RSplitNIter;
+    pure fn split_terminator(self, sep: str) -> &(self, sep) SplitTerminatorIter;
+    pure fn rsplit_terminator(self, sep: str) -> &(self, sep) RSplitTerminatorIter;
+    pure fn find_matches(self, pat: str) -> &(self, pat) MatchesIter;
+    pure fn rmatches(self, pat: str) -> &(self, pat) RMatchesIter;
+    pure fn match_indices(self, pat: str) -> &(self, pat) MatchIndicesIter;
+    pure fn rmatch_indices(self, pat: str) -> &(self, pat) RMatchIndicesIter;
     fn parse(self) -> !T.as(FromStr).Err T
     where
         T,

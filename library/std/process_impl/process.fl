@@ -67,8 +67,21 @@ pub struct CallerLocation {
     raw_column: u32,
 }
 
+impl AsCell for CallerLocation {
+    spec fn as_cell(self) -> MemoryView {
+        self.raw_file
+    }
+}
+
+pub spec fn opt_caller_location_view(loc: ?CallerLocation) -> MemoryView {
+    loc match {
+        l? => l,
+        null => empty_view(),
+    }
+}
+
 impl CallerLocation {
-    pub pure fn new(file: str, line: u32, column: u32) -> Self {
+    pub pure fn new(file: str, line: u32, column: u32) -> &file Self {
         CallerLocation {
             raw_file: file,
             raw_line: line,
@@ -76,7 +89,7 @@ impl CallerLocation {
         }
     }
 
-    pub pure fn file(self) -> str {
+    pub pure fn file(self) -> &self str {
         self.raw_file
     }
 
@@ -114,8 +127,18 @@ pub struct PanicInfo {
     raw_is_unwind: bool,
 }
 
+impl AsCell for PanicInfo {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.raw_message, opt_caller_location_view(self.raw_location))
+    }
+}
+
 impl PanicInfo {
-    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> Self {
+    pub pure fn new(
+        message: str,
+        location: ?CallerLocation,
+        is_unwind: bool,
+    ) -> &(message, opt_caller_location_view(location)) Self {
         PanicInfo {
             raw_message: message,
             raw_location: location,
@@ -123,11 +146,11 @@ impl PanicInfo {
         }
     }
 
-    pub pure fn message(self) -> str {
+    pub pure fn message(self) -> &self str {
         self.raw_message
     }
 
-    pub pure fn location(self) -> ?CallerLocation {
+    pub pure fn location(self) -> &self ?CallerLocation {
         self.raw_location
     }
 

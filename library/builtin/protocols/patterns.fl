@@ -5,7 +5,7 @@ use bindings.{
     str_slice,
     str_slice_comptime,
 }
-use primitives.{Type, bool, str, u64}
+use primitives.{MemoryView, Type, bool, str, u64}
 use text_impl.bytes.TextBytes;
 
 {-
@@ -17,10 +17,14 @@ pub trait ListPatternView {
     assoc Element: Type;
     assoc Rest: Type = Self;
 
+    spec fn rest_view(*self) -> MemoryView {
+        self'refcell
+    }
+
     fn list_pattern_view_get_len(*self) -> usize;
     fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> Rest;
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternView).rest_view(self) Rest;
 
     ^attrs.comptime_phase
     assoc ElementComptime: Type;
@@ -52,9 +56,13 @@ pub trait ListPatternViewEndless {
     assoc Element: Type;
     assoc Rest: Type = Self;
 
+    spec fn rest_view(*self) -> MemoryView {
+        self'refcell
+    }
+
     fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> Rest;
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternViewEndless).rest_view(self) Rest;
 
     ^attrs.comptime_phase
     assoc ElementComptime: Type;
@@ -129,8 +137,12 @@ pub trait ConcatPatternView {
     assoc Part: Type;
     assoc Rest: Type = Self;
 
-    fn concat_pattern_view_strip_prefix(*self, part: Part) -> ?Rest;
-    fn concat_pattern_view_strip_suffix(*self, part: Part) -> ?Rest;
+    spec fn rest_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn concat_pattern_view_strip_prefix(*self, part: Part) -> &Self.as(ConcatPatternView).rest_view(self) ?Rest;
+    fn concat_pattern_view_strip_suffix(*self, part: Part) -> &Self.as(ConcatPatternView).rest_view(self) ?Rest;
 
     ^attrs.comptime_phase
     assoc PartComptime: Type;
@@ -185,6 +197,10 @@ pure comptime fn comptime_matches_bytes_at(
 impl ConcatPatternView for str {
     assoc Part: Type = str;
     assoc Rest: Type = str;
+
+    spec fn rest_view(*self) -> MemoryView {
+        self.*
+    }
 
     fn concat_pattern_view_strip_prefix(*self, part: str) -> ?str {
         let s = self.*;

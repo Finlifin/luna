@@ -589,7 +589,7 @@ impl char {
         }
     }
 
-    pub fn encode_utf8(self, dst: Slice<u8>) -> !EncodeUtf8Err str {
+    pub fn encode_utf8(self, dst: Slice<u8>) -> &dst !EncodeUtf8Err str {
         let code = self.as_u32();
         let needed = self.len_utf8();
         if dst.len() < needed {
@@ -626,10 +626,10 @@ impl char {
                 raw.raw_write<u8>(base + 3, b3);
             }
         }
-        unsafe { raw.borrow_str<u8>(raw.raw_ptr<u8>(base), base, needed) }
+        unsafe { raw.borrow_str<u8>(dst.as_ptr(), base, needed) }
     }
 
-    pub fn encode_utf16(self, dst: Slice<u16>) -> !EncodeUtf16Err Slice<u16> {
+    pub fn encode_utf16(self, dst: Slice<u16>) -> &dst !EncodeUtf16Err Slice<u16> {
         let code = self.as_u32();
         let needed = self.len_utf16();
         if dst.len() < needed {

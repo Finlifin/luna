@@ -81,7 +81,7 @@ impl VariadicArrayBuffer<T, N> where T, N: usize {
         self.initialized.* = idx + 1;
     }
 
-    pub fn as_slice(*self) -> Slice<T> {
+    pub fn as_slice(*self) -> &self Slice<T> {
         let base = unsafe { raw.ptr_cast<Array<T, N>, T>(self.storage.as_ptr()) };
         let addr = unsafe { raw.ptr_addr<T>(base) };
         unsafe { Slice<T>.from_raw_parts(addr, self.initialized.*) }
@@ -157,15 +157,15 @@ impl Array<T, N> where T, N: usize {
         N == 0
     }
 
-    pub unsafe fn as_ptr(*self) -> *T {
+    pub unsafe fn as_ptr(*self) -> &self *T {
         raw.ptr_cast<Array<T, N>, T>(self)
     }
 
-    pub unsafe fn as_mut_ptr(*self) -> *T {
+    pub unsafe fn as_mut_ptr(*self) -> &self *T {
         raw.ptr_cast<Array<T, N>, T>(self)
     }
 
-    pub fn as_slice(*self) -> Slice<T> {
+    pub fn as_slice(*self) -> &self Slice<T> {
         let base = unsafe { self.as_ptr() };
         let addr = unsafe { raw.ptr_addr<T>(base) };
         unsafe { Slice<T>.from_raw_parts(addr, N) }
@@ -179,7 +179,7 @@ impl Array<T, N> where T, N: usize {
         }
     }
 
-    pub fn get_ref(*self, index: usize) -> ?*T {
+    pub fn get_ref(*self, index: usize) -> &self ?*T {
         if index < N {
             unsafe { raw.ptr_add<T>(self.as_ptr(), index) }
         } else {
@@ -187,11 +187,11 @@ impl Array<T, N> where T, N: usize {
         }
     }
 
-    pub fn first(*self) -> ?*T {
+    pub fn first(*self) -> &self ?*T {
         self.get_ref(0)
     }
 
-    pub fn last(*self) -> ?*T {
+    pub fn last(*self) -> &self ?*T {
         if N == 0 {
             null
         } else {
@@ -352,7 +352,7 @@ impl Array<T, N> where T, N: usize {
         out.into_array()
     }
 
-    pub fn each_ref(*self) -> Array<*T, N> {
+    pub fn each_ref(*self) -> &self Array<*T, N> {
         let base = unsafe { self.as_ptr() };
         var out = VariadicArrayBuffer<*T, N>.uninit();
         var i: usize = 0;

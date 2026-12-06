@@ -89,6 +89,20 @@ impl Checker<'_, '_> {
                         .preconditions
                         .iter()
                         .chain(&contract.program.postconditions)
+                        .chain(
+                            contract
+                                .program
+                                .outcomes
+                                .iter()
+                                .flat_map(|outcomes| outcomes.expressions()),
+                        )
+                        .chain(
+                            contract
+                                .program
+                                .result_reachability
+                                .iter()
+                                .map(|target| &target.view),
+                        )
                     {
                         let found =
                             Discovery::Required(&self.implementation_index, &self.member_sources)

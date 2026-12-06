@@ -30,7 +30,7 @@ pub struct RawBlock {
 derive Clone, Copy for RawBlock;
 
 impl RawBlock {
-    pub fn dangling(layout: Layout) -> ?Self {
+    pub pure fn dangling(layout: Layout) -> ?Self {
         let align = layout.byte_alignment_usize() match {
             found? => found,
             null => return null,
@@ -44,7 +44,7 @@ impl RawBlock {
         }
     }
 
-    pub fn from_raw_parts(addr: usize, layout: Layout) -> Self {
+    pub pure fn from_raw_parts(addr: usize, layout: Layout) -> Self {
         RawBlock {
             raw_addr: addr,
             raw_layout: layout,
@@ -69,10 +69,41 @@ impl RawBlock {
 }
 
 pub trait Allocator {
-    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock;
-    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock;
-    unsafe fn deallocate(*self, block: RawBlock);
-    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock;
+    spec fn alloc_state_view(*self) -> MemoryView {
+        self
+    }
+
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap);
+
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap);
+
+    unsafe fn deallocate(*self, block: RawBlock)
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap);
+
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap);
 }
 
 pub struct SystemAllocator {

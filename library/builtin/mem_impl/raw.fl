@@ -4,6 +4,12 @@ use mem_impl.maybe_uninit.MaybeUninitStorage;
 use numeric.math_ext;
 use numeric.math_intrinsics;
 use primitives.{Type, bool, i32, isize, str, u128, u32, u8, usize, void}
+use protocols.memory.{
+    empty_effect,
+    ptr_from_addr,
+    read as mem_read_eff,
+    write as mem_write_eff,
+}
 use types.tuple.Tuple;
 
 {-
@@ -36,15 +42,27 @@ pub mod target {
     }
 }
 
-pub unsafe fn raw_read(addr: usize) -> T where T {
+pub unsafe fn raw_read(addr: usize) -> T
+where
+    T,
+    outcomes mem_read_eff(ptr_from_addr<T>(addr)),
+{
     target.Memory.raw_read'intrinsic(addr).as(T)
 }
 
-pub unsafe fn raw_ptr(addr: usize) -> *T where T {
+pub unsafe fn raw_ptr(addr: usize) -> *T
+where
+    T,
+    outcomes empty_effect(),
+{
     target.Memory.raw_ptr'intrinsic(addr).as(*T)
 }
 
-pub unsafe fn raw_write(addr: usize, value: T) where T {
+pub unsafe fn raw_write(addr: usize, value: T)
+where
+    T,
+    outcomes mem_write_eff(ptr_from_addr<T>(addr)),
+{
     target.Memory.raw_write'intrinsic(addr, value)
 }
 
@@ -64,33 +82,49 @@ pub unsafe fn raw_write_unaligned(addr: usize, value: T) where T {
     target.Memory.write_unaligned'intrinsic(addr, value)
 }
 
-pub unsafe fn copy_bytes(dst: usize, src: usize, count: usize) {
+pub unsafe fn copy_bytes(dst: usize, src: usize, count: usize)
+where
+    outcomes mem_read_eff(ptr_from_addr<u8>(src)) and mem_write_eff(ptr_from_addr<u8>(dst)),
+{
     target.Memory.copy'intrinsic(dst, src, count)
 }
 
-pub unsafe fn copy_bytes_nonoverlapping(dst: usize, src: usize, count: usize) {
+pub unsafe fn copy_bytes_nonoverlapping(dst: usize, src: usize, count: usize)
+where
+    outcomes mem_read_eff(ptr_from_addr<u8>(src)) and mem_write_eff(ptr_from_addr<u8>(dst)),
+{
     target.Memory.copy_nonoverlapping'intrinsic(dst, src, count)
 }
 
-pub unsafe fn set_bytes(dst: usize, byte: u8, count: usize) {
+pub unsafe fn set_bytes(dst: usize, byte: u8, count: usize)
+where
+    outcomes mem_write_eff(ptr_from_addr<u8>(dst)),
+{
     target.Memory.set_bytes'intrinsic(dst, byte, count)
 }
 
-pub unsafe fn compare_bytes(lhs: usize, rhs: usize, count: usize) -> i32 {
+pub unsafe fn compare_bytes(lhs: usize, rhs: usize, count: usize) -> i32
+where
+    outcomes mem_read_eff(ptr_from_addr<u8>(lhs)) and mem_read_eff(ptr_from_addr<u8>(rhs)),
+{
     target
         .Memory
         .compare_bytes'intrinsic(lhs, rhs, count)
         .as(i32)
 }
 
-pub unsafe fn borrow_str(owner: *T, addr: usize, len: usize) -> str where T {
+pub unsafe fn borrow_str(owner: *T, addr: usize, len: usize) -> &owner str where T {
     target
         .Memory
         .borrow_str'intrinsic(owner, addr, len)
         .as(str)
 }
 
-pub unsafe fn ptr_addr(ptr: *T) -> usize where T {
+pub unsafe fn ptr_addr(ptr: *T) -> usize
+where
+    T,
+    outcomes empty_effect(),
+{
     target.Memory.ptr_addr'intrinsic(ptr).as(usize)
 }
 
@@ -101,7 +135,7 @@ pub pure fn usize_max() -> usize {
     math_intrinsics.bit_or(msb, low_ones)
 }
 
-pub fn checked_add_usize(a: usize, b: usize) -> ?usize {
+pub pure fn checked_add_usize(a: usize, b: usize) -> ?usize {
     let raw_a = usize_representation(a);
     let raw_b = usize_representation(b);
     let u128_max: u128 = 340282366920938463463374607431768211455;
@@ -118,7 +152,7 @@ pub pure fn checked_sub_usize(a: usize, b: usize) -> ?usize {
     a - b
 }
 
-pub fn checked_mul_usize(a: usize, b: usize) -> ?usize {
+pub pure fn checked_mul_usize(a: usize, b: usize) -> ?usize {
     let raw_a = usize_representation(a);
     let raw_b = usize_representation(b);
     let zero: usize = 0;
@@ -157,7 +191,7 @@ pub fn checked_mul_usize(a: usize, b: usize) -> ?usize {
     try_u128_to_usize(high_shifted + low_prod)
 }
 
-pub fn align_up_usize(value: usize, align: usize) -> ?usize {
+pub pure fn align_up_usize(value: usize, align: usize) -> ?usize {
     if align == 0 {
         return null;
     }
@@ -189,11 +223,19 @@ pub unsafe fn unwrap_manually_drop(storage: ManuallyDropStorage<T>) -> T where T
     target.Memory.manually_drop_unwrap'intrinsic(storage).as(T)
 }
 
-pub unsafe fn read(ptr: *T) -> T where T {
+pub unsafe fn read(ptr: *T) -> T
+where
+    T,
+    outcomes mem_read_eff(ptr),
+{
     target.Memory.ptr_read'intrinsic(ptr).as(T)
 }
 
-pub unsafe fn write(ptr: *T, value: T) where T {
+pub unsafe fn write(ptr: *T, value: T)
+where
+    T,
+    outcomes mem_write_eff(ptr),
+{
     target.Memory.ptr_write'intrinsic(ptr, value)
 }
 
@@ -202,7 +244,7 @@ pub unsafe fn zeroed() -> T where T {
     raw_read<T>(ptr_addr<MaybeUninitStorage<T>>(storage.ref))
 }
 
-pub unsafe fn ptr_add(ptr: *T, count: usize) -> *T where T {
+pub unsafe fn ptr_add(ptr: *T, count: usize) -> &ptr *T where T {
     let elem = Type.size_of(T);
     let byte_offset = checked_mul_usize(count, elem) match {
         value? => value,
@@ -215,7 +257,7 @@ pub unsafe fn ptr_add(ptr: *T, count: usize) -> *T where T {
     raw_ptr<T>(next)
 }
 
-pub unsafe fn ptr_sub(ptr: *T, count: usize) -> *T where T {
+pub unsafe fn ptr_sub(ptr: *T, count: usize) -> &ptr *T where T {
     let elem = Type.size_of(T);
     let byte_offset = checked_mul_usize(count, elem) match {
         value? => value,
@@ -228,7 +270,7 @@ pub unsafe fn ptr_sub(ptr: *T, count: usize) -> *T where T {
     raw_ptr<T>(next)
 }
 
-pub unsafe fn ptr_cast(ptr: *From) -> *To where From, To {
+pub unsafe fn ptr_cast(ptr: *From) -> &ptr *To where From, To {
     raw_ptr<To>(ptr_addr<From>(ptr))
 }
 
@@ -345,11 +387,11 @@ where
     raw_read<Dst>(ptr_addr<MaybeUninitStorage<Dst>>(dst.ref))
 }
 
-pub unsafe fn ptr_with_addr(_ptr: *T, addr: usize) -> *T where T {
+pub unsafe fn ptr_with_addr(ptr: *T, addr: usize) -> &ptr *T where T {
     raw_ptr<T>(addr)
 }
 
-pub unsafe fn ptr_map_addr(ptr: *T, f: %c fn(usize) -> usize) -> *T
+pub unsafe fn ptr_map_addr(ptr: *T, f: %c fn(usize) -> usize) -> &ptr *T
 where
     T,
     c: Type.vars.Closure,
@@ -369,39 +411,39 @@ pub unsafe fn ptr_is_aligned(ptr: *T) -> bool where T {
     (ptr_addr<T>(ptr) % align) == 0
 }
 
-pub unsafe fn ptr_wrapping_add(ptr: *T, count: usize) -> *T where T {
+pub unsafe fn ptr_wrapping_add(ptr: *T, count: usize) -> &ptr *T where T {
     let byte_off = math_ext.wrapping_mul<usize>(count, Type.size_of(T));
     raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_off))
 }
 
-pub unsafe fn ptr_wrapping_sub(ptr: *T, count: usize) -> *T where T {
+pub unsafe fn ptr_wrapping_sub(ptr: *T, count: usize) -> &ptr *T where T {
     let byte_off = math_ext.wrapping_mul<usize>(count, Type.size_of(T));
     raw_ptr<T>(math_ext.wrapping_sub<usize>(ptr_addr<T>(ptr), byte_off))
 }
 
-pub unsafe fn ptr_wrapping_offset(ptr: *T, count: isize) -> *T where T {
+pub unsafe fn ptr_wrapping_offset(ptr: *T, count: isize) -> &ptr *T where T {
     let count_u = count'bitvec.as(usize);
     let byte_off = math_ext.wrapping_mul<usize>(count_u, Type.size_of(T));
     raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_off))
 }
 
-pub unsafe fn ptr_offset(ptr: *T, count: isize) -> *T where T {
+pub unsafe fn ptr_offset(ptr: *T, count: isize) -> &ptr *T where T {
     ptr_wrapping_offset<T>(ptr, count)
 }
 
-pub unsafe fn ptr_byte_add(ptr: *T, count: usize) -> *T where T {
+pub unsafe fn ptr_byte_add(ptr: *T, count: usize) -> &ptr *T where T {
     ptr_cast<u8, T>(ptr_add<u8>(ptr_cast<T, u8>(ptr), count))
 }
 
-pub unsafe fn ptr_byte_sub(ptr: *T, count: usize) -> *T where T {
+pub unsafe fn ptr_byte_sub(ptr: *T, count: usize) -> &ptr *T where T {
     ptr_cast<u8, T>(ptr_sub<u8>(ptr_cast<T, u8>(ptr), count))
 }
 
-pub unsafe fn ptr_byte_offset(ptr: *T, count: isize) -> *T where T {
+pub unsafe fn ptr_byte_offset(ptr: *T, count: isize) -> &ptr *T where T {
     ptr_cast<u8, T>(ptr_offset<u8>(ptr_cast<T, u8>(ptr), count))
 }
 
-pub unsafe fn ptr_wrapping_byte_offset(ptr: *T, count: isize) -> *T where T {
+pub unsafe fn ptr_wrapping_byte_offset(ptr: *T, count: isize) -> &ptr *T where T {
     ptr_cast<u8, T>(ptr_wrapping_offset<u8>(ptr_cast<T, u8>(ptr), count))
 }
 

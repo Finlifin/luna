@@ -53,6 +53,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn pointee(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell
+    }
+
     fn take_raw(*self) -> RawBlock {
         let addr = self.raw_addr.*;
         let layout = self.raw_layout.*;

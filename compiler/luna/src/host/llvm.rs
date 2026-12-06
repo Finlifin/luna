@@ -1759,12 +1759,18 @@ impl Emitter<'_> {
     ) -> Result<(), String> {
         if let Some(function) = self.function {
             let origin = return_source.unwrap_or(function.body.source);
+            let has_runtime_postconditions = function.postconditions.iter().any(|condition| {
+                !nir::program::is_spec_only_predicate(condition, &mut 100_000).unwrap_or(false)
+            });
             if let Some(binding) = function.result_binding {
                 self.bind(binding, value)?;
-            } else if !function.postconditions.is_empty() {
+            } else if has_runtime_postconditions {
                 self.retain_prepared_field(origin, 0, origin, value)?;
             }
             for condition in &function.postconditions {
+                if nir::program::is_spec_only_predicate(condition, &mut 100_000).unwrap_or(false) {
+                    continue;
+                }
                 let checked = self.expr(condition, 0)?;
                 let origin = return_source.unwrap_or(function.body.source);
                 self.guard_with_diagnostic(
@@ -1776,7 +1782,7 @@ impl Emitter<'_> {
                     Some(condition.source),
                 )?;
             }
-            if function.result_binding.is_none() && !function.postconditions.is_empty() {
+            if function.result_binding.is_none() && has_runtime_postconditions {
                 self.finish_prepared_construction(origin)?;
             }
         }
@@ -4797,6 +4803,9 @@ fn emit_graph_unit(
                 e.bind(snapshot.binding, &value)?;
             }
             for predicate in &f.preconditions {
+                if nir::program::is_spec_only_predicate(predicate, &mut 100_000).unwrap_or(false) {
+                    continue;
+                }
                 let value = e.expr(predicate, 0)?;
                 e.guard_with_diagnostic(
                     &value,

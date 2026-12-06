@@ -1,11 +1,19 @@
 {- Ordinary runtime construction from comptime data. Implementations do not
    authorize pointers, managed storage, or arbitrary compile-time objects. -}
+use primitives.MemoryEffect;
+use protocols.memory.empty_effect;
 use ..types.tuple.Tuple;
 
 pub trait Splice {
     assoc RuntimeTarget: Type;
 
-    fn splice(comptime data: Self) -> RuntimeTarget;
+    spec fn splice_effect() -> MemoryEffect {
+        empty_effect()
+    }
+
+    fn splice(comptime data: Self) -> RuntimeTarget
+    where
+        outcomes Self.as(Splice).splice_effect();
 }
 
 impl Splice for bool {

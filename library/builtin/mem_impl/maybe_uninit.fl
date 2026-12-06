@@ -38,15 +38,15 @@ impl MaybeUninit<T> where T {
         slot
     }
 
-    pub unsafe fn as_ptr(*self) -> *T {
+    pub unsafe fn as_ptr(*self) -> &self *T {
         ptr_cast<MaybeUninitStorage<T>, T>(self.raw)
     }
 
-    pub unsafe fn as_mut_ptr(*self) -> *T {
+    pub unsafe fn as_mut_ptr(*self) -> &self *T {
         ptr_cast<MaybeUninitStorage<T>, T>(self.raw)
     }
 
-    pub unsafe fn write(*self, value: T) -> *T {
+    pub unsafe fn write(*self, value: T) -> &self *T {
         let ptr = self.as_mut_ptr();
         raw_write<T>(ptr, value);
         ptr

@@ -60,11 +60,11 @@ impl Layout {
         self.alignment
     }
 
-    pub fn byte_size_usize(self) -> ?usize {
+    pub pure fn byte_size_usize(self) -> ?usize {
         try_u64_to_usize(self.size)
     }
 
-    pub fn byte_alignment_usize(self) -> ?usize {
+    pub pure fn byte_alignment_usize(self) -> ?usize {
         try_u64_to_usize(self.alignment)
     }
 
@@ -94,7 +94,7 @@ impl Layout {
         Layout.new(total'bitvec[0..64].as(u64), self.alignment)
     }
 
-    pub fn of() -> ?Self where T {
+    pub pure fn of() -> ?Self where T {
         let size = usize_to_u64(Type.size_of(T)) match {
             value? => value,
             null => return null,
@@ -106,7 +106,7 @@ impl Layout {
         Layout.new(size, alignment)
     }
 
-    pub fn array(count: u64) -> ?Self where T {
+    pub pure fn array(count: u64) -> ?Self where T {
         let element = Layout.of<T>() match {
             value? => value,
             null => return null,
@@ -160,7 +160,7 @@ impl Layout {
     }
 }
 
-fn usize_to_u64(value: usize) -> ?u64 {
+pure fn usize_to_u64(value: usize) -> ?u64 {
     try_usize_to_u64(value)
 }
 

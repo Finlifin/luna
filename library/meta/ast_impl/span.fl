@@ -97,7 +97,17 @@ comptime impl ComptimeEq for SourceSpan {
     }
 }
 
+impl AsCell for SourceSpan {
+    spec fn as_cell(self) -> MemoryView {
+        self.file
+    }
+}
+
 impl Clone for SourceSpan {
+    spec fn clone_view(*self) -> MemoryView {
+        self.file.*
+    }
+
     fn clone(*self) -> Self {
         SourceSpan {
             file: self.file.*,
@@ -111,13 +121,21 @@ impl Clone for SourceSpan {
 impl Copy for SourceSpan {}
 
 pub trait SourceSpanOps {
-    pure fn file(self) -> str;
+    spec fn file_view(self) -> MemoryView {
+        empty_view()
+    }
+
+    pure fn file(self) -> &Self.as(SourceSpanOps).file_view(self) str;
     pure fn start(self) -> usize;
     pure fn end(self) -> usize;
     pure fn expansion_id(self) -> isize;
 }
 
 impl SourceSpanOps for SourceSpan {
+    spec fn file_view(self) -> MemoryView {
+        self
+    }
+
     pure fn file(self) -> str {
         self.file
     }

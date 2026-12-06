@@ -344,6 +344,22 @@ where
     requires A :- Allocator,
     quote a: lift *A,
 {
+    pub spec fn length(*self) -> usize {
+        self.bytes.length()
+    }
+
+    pub spec fn cap(*self) -> usize {
+        self.bytes.cap()
+    }
+
+    pub spec fn buffer(*self) -> MemoryView {
+        self.bytes.buffer()
+    }
+
+    pub spec fn sub_view(*self, start: usize, end: usize) -> MemoryView {
+        self.bytes.sub_view(start, end)
+    }
+
     pub pure fn new() -> Self {
         String<.A = A, .allocator = a> {
             bytes: Vec<u8, .A = A, .allocator = a>.new(),
@@ -423,6 +439,14 @@ where
         self.bytes.as_addr()
     }
 
+    pub fn as_str(*self) -> &self.buffer() str {
+        let slice = self.bytes.as_slice();
+        if slice.is_empty() {
+            return "";
+        }
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), slice.len()) }
+    }
+
     pub fn is_char_boundary(*self, index: usize) -> bool {
         let len = self.bytes.len();
         if index == 0 or index == len {
@@ -457,12 +481,38 @@ where
         self.bytes.shrink_to_fit()
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())),
+    {
         self.bytes.clear();
     }
 
-    pub fn push_str(*self, text: str) -> !AllocErr void {
-        self.bytes.write_str(text)
+    pub fn push_str(*self, text: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap),
+    {
+        let len = builtin.compiler.str_byte_length(text);
+        let len_usize = builtin.compiler.try_u64_to_usize(len) match {
+            value? => value,
+            null => return error AllocErr.InvalidLayout,
+        }
+        self.bytes.reserve(len_usize)!;
+        var index: u64 = 0;
+        while index < len {
+            let byte = builtin.compiler.str_byte(text, index) match {
+                found? => found,
+                null => break,
+            }
+            self.bytes.push(byte)!;
+            index = index + 1;
+        }
     }
 
     pub fn push_string(
@@ -984,6 +1034,10 @@ where
     assoc Part: Type = str;
     assoc Rest: Type = str;
 
+    spec fn rest_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
     fn concat_pattern_view_strip_prefix(*self, part: str) -> ?str {
         if not self.starts_with(part) {
             return null;
@@ -1002,11 +1056,12 @@ where
         if rem == 0 {
             return "";
         }
-        let start_addr = builtin.mem.checked_add_usize(self.as_bytes_addr(), p_len) match {
+        let slice = self.bytes.as_slice();
+        let start_addr = builtin.mem.checked_add_usize(slice.as_addr(), p_len) match {
             addr? => addr,
             null => return null,
         }
-        unsafe { builtin.mem.borrow_str(self, start_addr, rem) }
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), start_addr, rem) }
     }
 
     fn concat_pattern_view_strip_suffix(*self, part: str) -> ?str {
@@ -1027,7 +1082,8 @@ where
         if rem == 0 {
             return "";
         }
-        unsafe { builtin.mem.borrow_str(self, self.as_bytes_addr(), rem) }
+        let slice = self.bytes.as_slice();
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), rem) }
     }
 }
 

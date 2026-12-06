@@ -165,7 +165,7 @@ impl TcpListener {
         error net_enosys()
     }
 
-    pub fn incoming(*self) -> Incoming {
+    pub fn incoming(*self) -> &self Incoming {
         Incoming { listener: self }
     }
 

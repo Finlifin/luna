@@ -2390,7 +2390,7 @@ impl Checker<'_, '_> {
                     .map(|(sort, _)| *sort)
                     .collect(),
             ];
-            if !sig.modifiers.is_comptime {
+            if !sig.modifiers.is_comptime && !sig.modifiers.is_spec {
                 for (_, annotation) in definition
                     .parameters
                     .iter()
@@ -2737,7 +2737,11 @@ impl Checker<'_, '_> {
                     let decl_id =
                         declaration(this.package, &this.package_identities, owner);
                     let decreases = this.program_decreases(owner)?;
-                    if sig.modifiers.is_verified {
+                    if sig.modifiers.is_spec {
+                        this.safety_contracts
+                            .levels
+                            .insert(decl_id, n::SafetyLevel::Spec);
+                    } else if sig.modifiers.is_verified {
                         this.safety_contracts
                             .levels
                             .insert(decl_id, n::SafetyLevel::Verified);
@@ -2795,10 +2799,17 @@ impl Checker<'_, '_> {
                 }
                 Ok(())
             };
-            if let Some(result) = template_result {
-                this.with_function_template_body(owner, &result, check_body)?;
+            let run_check = |this: &mut Self| -> Result<(), Error> {
+                if let Some(result) = template_result {
+                    this.with_function_template_body(owner, &result, check_body)
+                } else {
+                    check_body(this)
+                }
+            };
+            if sig.modifiers.is_spec {
+                this.with_program_predicate(run_check)?;
             } else {
-                check_body(this)?;
+                run_check(this)?;
             }
             Ok((
                 default_types,
@@ -7466,6 +7477,10 @@ impl Checker<'_, '_> {
             };
             if route.is_collected() {
                 let fields = match &expected {
+                    D::Known(ty) if *ty == p(P::MemoryView) => {
+                        route.require_collection_type(self, ty, expr.span)?;
+                        Some(vec![p(P::MemoryView); route.source_inputs().count()])
+                    }
                     D::Known(ty) => {
                         route.require_collection_type(self, ty, expr.span)?;
                         let Term::Tuple(fields) = self.structural_type(ty, expr.span)? else {
@@ -11011,9 +11026,17 @@ impl Checker<'_, '_> {
                         )
                     })
                 });
-            let body = this.function_body(owner, body.value, result)?;
+            let body = if sig.modifiers.is_spec {
+                this.with_program_predicate(|this| this.function_body(owner, body.value, result))?
+            } else {
+                this.function_body(owner, body.value, result)?
+            };
             let decreases = this.program_decreases(owner)?;
-            if sig.modifiers.is_verified {
+            if sig.modifiers.is_spec {
+                this.safety_contracts
+                    .levels
+                    .insert(id, n::SafetyLevel::Spec);
+            } else if sig.modifiers.is_verified {
                 this.safety_contracts
                     .levels
                     .insert(id, n::SafetyLevel::Verified);

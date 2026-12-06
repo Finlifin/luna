@@ -17,7 +17,7 @@ pub use borrowed_layout::{
 };
 pub use method_contracts::{
     MethodInvocation, MethodSummary, infer_method_in_package, infer_method_with_code_inputs,
-    prepare_method_invocation,
+    prepare_method_invocation, prepare_method_invocation_in_source,
 };
 use nir::normal_forms::tuple_fields;
 use nir::program::{
