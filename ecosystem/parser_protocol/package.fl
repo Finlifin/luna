@@ -1,22 +1,18 @@
-use builtin.{Symbol, str}
-use meta.{List, Object}
-
-pub const NAMESPACE: str = "lang.flurry";
-pub const NAME: str = "parser_protocol";
-pub const VERSION: str = "0.1.0";
-pub const TIER: Symbol = .tier2_protocol;
-pub const ENTRY: str = "src/lib.fl";
-
-pub const TIER1_DEPENDENCIES: List<str> = ["builtin", "meta", "std"];
-
-pub const TIER2_DEPENDENCIES: List<str> = [];
-
-pub const MANIFEST: Object = {
-    namespace: NAMESPACE,
-    name: NAME,
-    version: VERSION,
-    tier: TIER,
-    entry: ENTRY,
-    tier1_dependencies: TIER1_DEPENDENCIES,
-    tier2_dependencies: TIER2_DEPENDENCIES,
+{-
+    Package manifest for `lang.flurry.parser_protocol`.
+    Defines grammar-parameterized parser, token source, cursor, diagnostic,
+    and compile-time parser compiler protocols without bundling a parser engine.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "parser_protocol",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Thin grammar-parameterized parsing, cursor, and diagnostic protocols for Flurry",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
 }

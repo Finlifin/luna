@@ -110,7 +110,7 @@ Every package in `ecosystem/<pkg>/` follows the standard Flurry package layout:
 
 ```text
 ecosystem/<pkg>/
-├── package.fl      -- Comptime Flurry manifest (namespace "lang.flurry", version "0.1.0", tier .tier2_protocol, entry "src/lib.fl", dependencies)
+├── package.fl      -- Comptime Flurry manifest (`pub const PACKAGE = { namespace, name, version, entry, implicit_prelude, description, dependencies }`; implicit built-in packages are omitted, only `std` and external/sibling packages are declared)
 ├── README.md       -- Package boundary, excluded Tier 3 responsibilities, exported APIs, usage sketch
 └── src/
     ├── lib.fl      -- Package root + clean `pub use` re-exports (no name collision with child files)

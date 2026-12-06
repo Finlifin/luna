@@ -8,7 +8,9 @@ use rustc_span::source_map::SourceMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const SYSROOT_PACKAGES: &[&str] = &["builtin", "std", "meta", "build", "attrs", "verification"];
+const IMPLICIT_BUILTIN_PACKAGES: &[&str] = &["builtin", "meta", "build", "attrs", "verification"];
+
+const EXPLICIT_SYSROOT_PACKAGES: &[&str] = &["std"];
 
 #[derive(Debug, Clone)]
 pub(super) struct DiscoveredPackageGraph {
@@ -151,7 +153,7 @@ fn register_manifest_package(
     visited.insert(key.clone(), res_id);
 
     for dep in &parsed.dependencies {
-        if SYSROOT_PACKAGES.contains(&dep.name.as_str()) {
+        if EXPLICIT_SYSROOT_PACKAGES.contains(&dep.name.as_str()) {
             continue;
         }
         let dep_dir = resolve_dependency_dir(manifest_dir, dep)?;
@@ -283,10 +285,25 @@ fn parse_manifest(manifest_path: &Path) -> Result<ParsedManifest, String> {
     let ast = parser.finalize();
 
     let consts = collect_top_level_consts(&ast, &sess.source_map);
-    let manifest_object = consts
-        .get("PACKAGE")
-        .or_else(|| consts.get("MANIFEST"))
-        .copied();
+    let Some(&package_node) = consts.get("PACKAGE") else {
+        return Err(format!(
+            "package manifest '{}' must define `pub const PACKAGE = {{ ... }}`",
+            manifest_path.display()
+        ));
+    };
+    let package_object = resolve_expr_ref(&ast, &sess.source_map, &consts, package_node, 0);
+    if ast.get_node_kind(package_object) != Some(NodeKind::Object) {
+        return Err(format!(
+            "package manifest '{}' `PACKAGE` must be an object literal",
+            manifest_path.display()
+        ));
+    }
+    if object_property(&ast, &sess.source_map, &consts, package_object, "tier").is_some() {
+        return Err(format!(
+            "package manifest '{}' must not specify `tier`",
+            manifest_path.display()
+        ));
+    }
 
     let default_name = manifest_path
         .parent()
@@ -295,47 +312,33 @@ fn parse_manifest(manifest_path: &Path) -> Result<ParsedManifest, String> {
         .unwrap_or("package")
         .to_string();
 
-    let name = consts
-        .get("NAME")
-        .and_then(|&node| eval_string(&ast, &sess.source_map, &consts, node, 0))
-        .or_else(|| {
-            manifest_object.and_then(|obj| {
-                object_property(&ast, &sess.source_map, &consts, obj, "name")
-                    .and_then(|val| eval_string(&ast, &sess.source_map, &consts, val, 0))
-            })
-        })
+    let name = object_property(&ast, &sess.source_map, &consts, package_object, "name")
+        .and_then(|val| eval_string(&ast, &sess.source_map, &consts, val, 0))
         .unwrap_or(default_name);
 
-    let entry = consts
-        .get("ENTRY")
-        .and_then(|&node| eval_string(&ast, &sess.source_map, &consts, node, 0))
-        .or_else(|| {
-            manifest_object.and_then(|obj| {
-                object_property(&ast, &sess.source_map, &consts, obj, "entry")
-                    .and_then(|val| eval_string(&ast, &sess.source_map, &consts, val, 0))
-            })
-        })
+    let entry = object_property(&ast, &sess.source_map, &consts, package_object, "entry")
+        .and_then(|val| eval_string(&ast, &sess.source_map, &consts, val, 0))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("src/lib.fl"));
 
     let mut deps = Vec::new();
     let mut seen = BTreeSet::new();
-
-    if let Some(&node) = consts.get("TIER2_DEPENDENCIES") {
-        collect_string_list_deps(&ast, &sess.source_map, &consts, node, &mut deps, &mut seen);
-    }
-    if let Some(&node) = consts.get("DEPENDENCIES") {
-        collect_dependency_expr(&ast, &sess.source_map, &consts, node, &mut deps, &mut seen);
-    }
-    if let Some(obj) = manifest_object {
-        if let Some(node) =
-            object_property(&ast, &sess.source_map, &consts, obj, "tier2_dependencies")
-        {
-            collect_string_list_deps(&ast, &sess.source_map, &consts, node, &mut deps, &mut seen);
-        }
-        if let Some(node) = object_property(&ast, &sess.source_map, &consts, obj, "dependencies") {
-            collect_dependency_expr(&ast, &sess.source_map, &consts, node, &mut deps, &mut seen);
-        }
+    if let Some(node) = object_property(
+        &ast,
+        &sess.source_map,
+        &consts,
+        package_object,
+        "dependencies",
+    ) {
+        collect_dependency_object(
+            manifest_path,
+            &ast,
+            &sess.source_map,
+            &consts,
+            node,
+            &mut deps,
+            &mut seen,
+        )?;
     }
 
     Ok(ParsedManifest {
@@ -417,21 +420,6 @@ fn eval_string(
     unquote_flurry_string(&raw)
 }
 
-fn eval_symbol(
-    ast: &Ast,
-    source_map: &SourceMap,
-    consts: &BTreeMap<String, NodeIndex>,
-    node: NodeIndex,
-    depth: usize,
-) -> Option<String> {
-    let node = resolve_expr_ref(ast, source_map, consts, node, depth);
-    if ast.get_node_kind(node) != Some(NodeKind::Symbol) {
-        return None;
-    }
-    let raw = ast.source_content(node, source_map)?;
-    Some(raw.trim_start_matches('.').to_string())
-}
-
 fn unquote_flurry_string(raw: &str) -> Option<String> {
     let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::with_capacity(inner.len());
@@ -477,112 +465,262 @@ fn object_property(
     None
 }
 
-fn collect_string_list_deps(
+fn collect_dependency_object(
+    manifest_path: &Path,
     ast: &Ast,
     source_map: &SourceMap,
     consts: &BTreeMap<String, NodeIndex>,
     node: NodeIndex,
     out: &mut Vec<ManifestDep>,
     seen: &mut BTreeSet<String>,
-) {
+) -> Result<(), String> {
     let node = resolve_expr_ref(ast, source_map, consts, node, 0);
-    if ast.get_node_kind(node) != Some(NodeKind::ListOf) {
-        return;
+    if ast.get_node_kind(node) != Some(NodeKind::Object) {
+        return Err(format!(
+            "package manifest '{}' `dependencies` must be an object literal",
+            manifest_path.display()
+        ));
     }
-    for &elem in multi_children(ast, node) {
-        if let Some(name) = eval_string(ast, source_map, consts, elem, 0)
-            && !SYSROOT_PACKAGES.contains(&name.as_str())
-            && seen.insert(name.clone())
-        {
-            out.push(ManifestDep { name, path: None });
+    for &prop in multi_children(ast, node) {
+        if ast.get_node_kind(prop) != Some(NodeKind::Property) {
+            continue;
+        }
+        let children = ast.get_children(prop);
+        if children.len() < 2 {
+            continue;
+        }
+        let Some(name) = ident_text(ast, source_map, children[0]) else {
+            continue;
+        };
+        if IMPLICIT_BUILTIN_PACKAGES.contains(&name.as_str()) {
+            return Err(format!(
+                "package manifest '{}' must not declare implicit built-in dependency '{}' (only `std` is declared explicitly)",
+                manifest_path.display(),
+                name
+            ));
+        }
+        let value = resolve_expr_ref(ast, source_map, consts, children[1], 0);
+        if ast.get_node_kind(value) != Some(NodeKind::Object) {
+            return Err(format!(
+                "package manifest '{}' dependency '{}' must be an object literal",
+                manifest_path.display(),
+                name
+            ));
+        }
+        if object_property(ast, source_map, consts, value, "tier").is_some() {
+            return Err(format!(
+                "package manifest '{}' dependency '{}' must not specify `tier`",
+                manifest_path.display(),
+                name
+            ));
+        }
+        if EXPLICIT_SYSROOT_PACKAGES.contains(&name.as_str()) {
+            continue;
+        }
+        let path = object_property(ast, source_map, consts, value, "path")
+            .and_then(|v| eval_string(ast, source_map, consts, v, 0))
+            .map(PathBuf::from);
+        if seen.insert(name.clone()) {
+            out.push(ManifestDep { name, path });
         }
     }
+    Ok(())
 }
 
-fn collect_dependency_expr(
-    ast: &Ast,
-    source_map: &SourceMap,
-    consts: &BTreeMap<String, NodeIndex>,
-    node: NodeIndex,
-    out: &mut Vec<ManifestDep>,
-    seen: &mut BTreeSet<String>,
-) {
-    let node = resolve_expr_ref(ast, source_map, consts, node, 0);
-    match ast.get_node_kind(node) {
-        Some(NodeKind::ListOf) => {
-            for &elem in multi_children(ast, node) {
-                let elem = resolve_expr_ref(ast, source_map, consts, elem, 0);
-                match ast.get_node_kind(elem) {
-                    Some(NodeKind::Str) => {
-                        if let Some(name) = eval_string(ast, source_map, consts, elem, 0)
-                            && !SYSROOT_PACKAGES.contains(&name.as_str())
-                            && seen.insert(name.clone())
-                        {
-                            out.push(ManifestDep { name, path: None });
-                        }
-                    }
-                    Some(NodeKind::Object) => {
-                        let tier = object_property(ast, source_map, consts, elem, "tier")
-                            .and_then(|v| eval_symbol(ast, source_map, consts, v, 0));
-                        if tier.as_deref() == Some("tier1_builtin") {
-                            continue;
-                        }
-                        if let Some(name) = object_property(ast, source_map, consts, elem, "name")
-                            .and_then(|v| eval_string(ast, source_map, consts, v, 0))
-                        {
-                            if SYSROOT_PACKAGES.contains(&name.as_str()) {
-                                continue;
-                            }
-                            let path = object_property(ast, source_map, consts, elem, "path")
-                                .and_then(|v| eval_string(ast, source_map, consts, v, 0))
-                                .map(PathBuf::from);
-                            if seen.insert(name.clone()) {
-                                out.push(ManifestDep { name, path });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_manifest(name: &str, content: &str) -> (PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "luna-manifest-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("package.fl");
+        fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn parses_canonical_package_manifest_with_std_and_path_deps() {
+        let (dir, path) = temp_manifest(
+            "canonical",
+            r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "http",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "HTTP protocols",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        wire: {
+            namespace: "lang.flurry",
+            version: "0.1.0",
+            path: "../wire",
+        },
+    },
+}
+"#,
+        );
+        let parsed = parse_manifest(&path).expect("canonical manifest must parse");
+        assert_eq!(parsed.name, "http");
+        assert_eq!(parsed.entry, PathBuf::from("src/lib.fl"));
+        assert_eq!(parsed.dependencies.len(), 1);
+        assert_eq!(parsed.dependencies[0].name, "wire");
+        assert_eq!(parsed.dependencies[0].path, Some(PathBuf::from("../wire")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_empty_dependencies_object() {
+        let (dir, path) = temp_manifest(
+            "empty-deps",
+            r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "color",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Color protocols",
+    dependencies: {},
+}
+"#,
+        );
+        let parsed = parse_manifest(&path).expect("empty dependencies must parse");
+        assert_eq!(parsed.name, "color");
+        assert!(parsed.dependencies.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_tier_and_implicit_builtin_dependencies() {
+        let (dir1, path1) = temp_manifest(
+            "reject-tier",
+            r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "demo",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    dependencies: {},
+}
+"#,
+        );
+        let err1 = parse_manifest(&path1).unwrap_err();
+        assert!(err1.contains("tier"), "unexpected error: {err1}");
+        let _ = fs::remove_dir_all(&dir1);
+
+        let (dir2, path2) = temp_manifest(
+            "reject-dep-tier",
+            r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "demo",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+            tier: .tier1_builtin,
+        },
+    },
+}
+"#,
+        );
+        let err2 = parse_manifest(&path2).unwrap_err();
+        assert!(err2.contains("tier"), "unexpected error: {err2}");
+        let _ = fs::remove_dir_all(&dir2);
+
+        for implicit in IMPLICIT_BUILTIN_PACKAGES {
+            let (dir3, path3) = temp_manifest(
+                implicit,
+                &format!(
+                    r#"
+pub const PACKAGE = {{
+    namespace: "lang.flurry",
+    name: "demo",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {{
+        {implicit}: {{
+            namespace: "lang.flurry",
+        }},
+    }},
+}}
+"#
+                ),
+            );
+            let err3 = parse_manifest(&path3).unwrap_err();
+            assert!(
+                err3.contains("implicit built-in"),
+                "expected implicit builtin rejection for {implicit}, got: {err3}"
+            );
+            let _ = fs::remove_dir_all(&dir3);
         }
-        Some(NodeKind::Object) => {
-            for &prop in multi_children(ast, node) {
-                if ast.get_node_kind(prop) != Some(NodeKind::Property) {
-                    continue;
-                }
-                let children = ast.get_children(prop);
-                if children.len() < 2 {
-                    continue;
-                }
-                let Some(name) = ident_text(ast, source_map, children[0]) else {
-                    continue;
-                };
-                if SYSROOT_PACKAGES.contains(&name.as_str()) {
-                    continue;
-                }
-                let value = resolve_expr_ref(ast, source_map, consts, children[1], 0);
-                let (tier, path) = match ast.get_node_kind(value) {
-                    Some(NodeKind::Object) => (
-                        object_property(ast, source_map, consts, value, "tier")
-                            .and_then(|v| eval_symbol(ast, source_map, consts, v, 0)),
-                        object_property(ast, source_map, consts, value, "path")
-                            .and_then(|v| eval_string(ast, source_map, consts, v, 0))
-                            .map(PathBuf::from),
-                    ),
-                    Some(NodeKind::Str) => (
-                        None,
-                        eval_string(ast, source_map, consts, value, 0).map(PathBuf::from),
-                    ),
-                    _ => (None, None),
-                };
-                if tier.as_deref() == Some("tier1_builtin") {
-                    continue;
-                }
-                if seen.insert(name.clone()) {
-                    out.push(ManifestDep { name, path });
-                }
+    }
+
+    #[test]
+    fn rejects_legacy_manifest_without_package_const() {
+        let (dir, path) = temp_manifest(
+            "reject-legacy",
+            r#"
+pub const MANIFEST = {
+    name: "legacy",
+    entry: "src/lib.fl",
+}
+"#,
+        );
+        let err = parse_manifest(&path).unwrap_err();
+        assert!(err.contains("PACKAGE"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_ecosystem_package_manifests_conform_to_canonical_contract() {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let ecosystem_dir = workspace_root.join("ecosystem");
+        let mut count = 0usize;
+        for entry in fs::read_dir(&ecosystem_dir).expect("read ecosystem/") {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
             }
+            let manifest_path = path.join("package.fl");
+            assert!(
+                manifest_path.is_file(),
+                "missing package.fl in {}",
+                path.display()
+            );
+            let parsed = parse_manifest(&manifest_path)
+                .unwrap_or_else(|err| panic!("failed to parse {}: {err}", manifest_path.display()));
+            assert_eq!(
+                parsed.name,
+                path.file_name().unwrap().to_str().unwrap(),
+                "package name mismatch in {}",
+                manifest_path.display()
+            );
+            assert_eq!(parsed.entry, PathBuf::from("src/lib.fl"));
+            count += 1;
         }
-        _ => {}
+        assert_eq!(count, 27, "expected all 27 ecosystem packages");
     }
 }

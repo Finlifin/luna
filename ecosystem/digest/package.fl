@@ -1,37 +1,14 @@
-use builtin.{Symbol, str}
-use meta.{List, Object}
-
 {-
-    Package manifest for the official Tier 2 `digest` thin protocol package.
-    Defines keyless cryptographic digest and extendable-output (XOF) contracts
-    only; concrete hash algorithms belong in Tier 3 packages.
+    Package manifest for `lang.flurry.digest`.
+    Defines keyless cryptographic digest and extendable-output (XOF)
+    protocols without bundling concrete hash algorithms.
 -}
-pub const NAME: str = "digest";
-pub const NAMESPACE: str = "lang.flurry";
-pub const VERSION: str = "0.1.0";
-pub const TIER: Symbol = .tier2_protocol;
-pub const ENTRY: str = "src/lib.fl";
-
-pub const DEPENDENCIES: List<Object> =
-    [
-        {
-            name: "builtin",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-        {
-            name: "meta",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-    ];
-
-pub const MANIFEST: Object = {
-    name: NAME,
-    namespace: NAMESPACE,
-    version: VERSION,
-    tier: TIER,
-    entry: ENTRY,
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "digest",
+    version: "0.1.0",
+    entry: "src/lib.fl",
     implicit_prelude: false,
-    dependencies: DEPENDENCIES,
+    description: "Thin keyless cryptographic digest and extendable-output (XOF) protocols for Flurry",
+    dependencies: {},
 }

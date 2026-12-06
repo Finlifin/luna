@@ -1,43 +1,19 @@
-use builtin.{Symbol, str}
-use meta.{List, Object}
-
 {-
-    Package manifest for the official Tier 2 `cli` thin protocol package.
-    Defines style-parameterized CLI argument deserialization (`FromArgs`),
-    argument metadata descriptors, `CliErr`, and domain-prefixed `cli.attrs`
-    constructors; concrete flag/subcommand parsers belong in Tier 3.
+    Package manifest for `lang.flurry.cli`.
+    Defines style-parameterized CLI argument deserialization, argument
+    metadata descriptors, errors, and domain attributes without bundling
+    a concrete flag or subcommand parser.
 -}
-pub const NAME: str = "cli";
-pub const NAMESPACE: str = "lang.flurry";
-pub const VERSION: str = "0.1.0";
-pub const TIER: Symbol = .tier2_protocol;
-pub const ENTRY: str = "src/lib.fl";
-
-pub const DEPENDENCIES: List<Object> =
-    [
-        {
-            name: "builtin",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-        {
-            name: "meta",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-        {
-            name: "std",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-    ];
-
-pub const MANIFEST: Object = {
-    name: NAME,
-    namespace: NAMESPACE,
-    version: VERSION,
-    tier: TIER,
-    entry: ENTRY,
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "cli",
+    version: "0.1.0",
+    entry: "src/lib.fl",
     implicit_prelude: false,
-    dependencies: DEPENDENCIES,
+    description: "Thin style-parameterized CLI argument parsing and metadata protocols for Flurry",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
 }

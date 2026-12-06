@@ -1,29 +1,19 @@
 {-
     Package manifest for `lang.flurry.compression`.
-    Tier 2 official thin protocol package — defines streaming and one-shot
-    compression/decompression traits, comptime duals, errors, pure value
-    descriptors, and domain attributes without bundling any concrete codec.
+    Defines streaming and one-shot compression/decompression traits,
+    comptime duals, errors, pure value descriptors, and domain attributes
+    without bundling any concrete codec.
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry",
     name: "compression",
     version: "0.1.0",
-    tier: .tier2_protocol,
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin codec-parameterized streaming compression and decompression protocols for Flurry",
     dependencies: {
-        builtin: {
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-        meta: {
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
         std: {
             namespace: "lang.flurry",
-            tier: .tier1_builtin,
         },
     },
 }

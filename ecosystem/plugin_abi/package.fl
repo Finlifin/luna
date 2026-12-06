@@ -1,22 +1,20 @@
-use builtin.{Symbol, str}
-use meta.{List, Object}
-
-pub const NAMESPACE: str = "lang.flurry";
-pub const NAME: str = "plugin_abi";
-pub const VERSION: str = "0.1.0";
-pub const TIER: Symbol = .tier2_protocol;
-pub const ENTRY: str = "src/lib.fl";
-
-pub const TIER1_DEPENDENCIES: List<str> = ["builtin", "meta", "attrs", "std"];
-
-pub const TIER2_DEPENDENCIES: List<str> = ["ffi_bridge"];
-
-pub const MANIFEST: Object = {
-    namespace: NAMESPACE,
-    name: NAME,
-    version: VERSION,
-    tier: TIER,
-    entry: ENTRY,
-    tier1_dependencies: TIER1_DEPENDENCIES,
-    tier2_dependencies: TIER2_DEPENDENCIES,
+{-
+    Package manifest for `lang.flurry.plugin_abi`.
+    Defines stable ABI markers, plugin headers, handshake verification,
+    and plugin lifecycle protocols without bundling dynamic loaders.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "plugin_abi",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Thin stable plugin ABI, header handshake, and lifecycle protocols for Flurry",
+    dependencies: {
+        ffi_bridge: {
+            namespace: "lang.flurry",
+            version: "0.1.0",
+            path: "../ffi_bridge",
+        },
+    },
 }

@@ -896,9 +896,21 @@ fn wl10_cli_package_fl_dependency_resolution_and_sysroot_without_target() {
     fs::write(
         dir.join("beta/package.fl"),
         r#"
-            pub const DEPENDENCIES = [
-                { name: "alpha", path: "../alpha" },
-            ]
+            pub const PACKAGE = {
+                namespace: "lang.flurry",
+                name: "beta",
+                version: "0.1.0",
+                entry: "src/lib.fl",
+                implicit_prelude: false,
+                description: "Test package depending on alpha",
+                dependencies: {
+                    alpha: {
+                        namespace: "lang.flurry",
+                        version: "0.1.0",
+                        path: "../alpha",
+                    },
+                },
+            }
         "#,
     )
     .unwrap();

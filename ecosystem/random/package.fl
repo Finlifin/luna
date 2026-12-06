@@ -1,38 +1,15 @@
-use builtin.{Symbol, str}
-use meta.{List, Object}
-
 {-
-    Package manifest for the official Tier 2 `random` thin protocol package.
-    Defines core RNG traits, cryptographic-strength marker, seedable/distribution
-    contracts, compile-time dual `ComptimeRngCore`, and injectable randomness
-    effects; concrete PRNG/CSPRNG engines live in Tier 3 packages.
+    Package manifest for `lang.flurry.random`.
+    Defines core RNG traits, cryptographic-strength markers, seedable and
+    distribution contracts, compile-time duals, and injectable randomness
+    effects without bundling concrete PRNG/CSPRNG engines.
 -}
-pub const NAME: str = "random";
-pub const NAMESPACE: str = "lang.flurry";
-pub const VERSION: str = "0.1.0";
-pub const TIER: Symbol = .tier2_protocol;
-pub const ENTRY: str = "src/lib.fl";
-
-pub const DEPENDENCIES: List<Object> =
-    [
-        {
-            name: "builtin",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-        {
-            name: "meta",
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-    ];
-
-pub const MANIFEST: Object = {
-    name: NAME,
-    namespace: NAMESPACE,
-    version: VERSION,
-    tier: TIER,
-    entry: ENTRY,
+pub const PACKAGE = {
+    namespace: "lang.flurry",
+    name: "random",
+    version: "0.1.0",
+    entry: "src/lib.fl",
     implicit_prelude: false,
-    dependencies: DEPENDENCIES,
+    description: "Thin RNG, distribution, and injectable randomness protocols for Flurry",
+    dependencies: {},
 }

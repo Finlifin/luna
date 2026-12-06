@@ -1,29 +1,19 @@
 {-
     Package manifest for `lang.flurry.validation`.
-    Tier 2 official thin protocol package — defines declarative runtime data
-    validation traits, multi-issue report descriptors, comptime duals, errors,
-    and domain attributes without bundling any rule engine or regex matcher.
+    Defines declarative runtime data validation traits, multi-issue report
+    descriptors, comptime duals, errors, and domain attributes without
+    bundling any rule engine or regex matcher.
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry",
     name: "validation",
     version: "0.1.0",
-    tier: .tier2_protocol,
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin profile-parameterized domain input validation protocols for Flurry",
     dependencies: {
-        builtin: {
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
-        meta: {
-            namespace: "lang.flurry",
-            tier: .tier1_builtin,
-        },
         std: {
             namespace: "lang.flurry",
-            tier: .tier1_builtin,
         },
     },
 }
