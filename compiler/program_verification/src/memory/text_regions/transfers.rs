@@ -2,6 +2,13 @@
 //! Depth and fuel are charged by `Query::expr`, before dispatch.
 use super::*;
 
+fn resolve_constant_usize(expr: &Expr, locals: &Locals) -> Option<usize> {
+    mem_constant_usize(expr).or_else(|| match &expr.kind {
+        K::Local(id) => locals.const_usizes.get(id).copied(),
+        _ => None,
+    })
+}
+
 impl Query<'_, '_, '_, '_, '_, '_> {
     #[inline(never)]
     pub(super) fn transfer_function(
@@ -126,6 +133,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 if !locals.contains_key(root) {
                     return Err("text descriptor address root is unavailable".into());
                 }
+                locals.const_usizes.remove(root);
                 path.reverse();
                 regions.places.insert(
                     vec![],
@@ -250,6 +258,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             return Err("text descriptor pointer target is unknown".into());
         };
         for (root, path) in targets {
+            if let DescriptorRoot::Local(id) = root {
+                locals.const_usizes.remove(id);
+            }
             charge_regions(&value_regions, self.fuel)?;
             let replacement = prefix(value_regions.clone(), path, self.fuel)?;
             let target = locals
@@ -260,9 +271,13 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 target.text.retain(|fields, _| !fields.starts_with(path));
                 target.code.retain(|fields, _| !fields.starts_with(path));
                 target.places.retain(|fields, _| !fields.starts_with(path));
+                target
+                    .variants
+                    .retain(|fields, _| !fields.starts_with(path));
                 target.text.extend(replacement.text);
                 target.code.extend(replacement.code);
                 target.places.extend(replacement.places);
+                target.variants.extend(replacement.variants);
             } else {
                 // Only one candidate is written at runtime. Keep each
                 // candidate's old value for executions selecting another.
@@ -282,7 +297,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         returned: &mut Option<Regions>,
         next: usize,
     ) -> Result<Option<Regions>, String> {
-        let (K::SymbolName(value) | K::EnumName(value)) = &expr.kind else {
+        let (K::SymbolName(value) | K::EnumName(value) | K::TypeName(value)) = &expr.kind else {
             unreachable!("checked text transfer variant")
         };
         if self.expr(value, locals, returned, next)?.is_none() {
@@ -309,18 +324,14 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         else {
             unreachable!("checked text transfer variant")
         };
-        let mut empty = Some(Regions::new());
+        let mut output = Regions::new();
         for (index, field) in fields.iter().enumerate() {
             let Some(value) = self.expr(field, locals, returned, next)? else {
                 return Ok(None);
             };
-            merge(
-                &mut empty,
-                Some(prefix(value, &[index], self.fuel)?),
-                self.fuel,
-            )?;
+            extend_disjoint(&mut output, prefix(value, &[index], self.fuel)?, self.fuel)?;
         }
-        Ok(empty)
+        Ok(Some(output))
     }
 
     #[inline(never)]
@@ -334,18 +345,24 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         let K::Variant { index, fields, .. } = &expr.kind else {
             unreachable!("checked text transfer variant")
         };
-        let mut empty = Some(Regions::new());
+        let track_variants = self.type_may_hold_text_or_callable(&expr.ty)?;
+        let mut output = Regions::new();
         for (field, value) in fields.iter().enumerate() {
             let Some(value) = self.expr(value, locals, returned, next)? else {
                 return Ok(None);
             };
-            merge(
-                &mut empty,
-                Some(prefix(value, &[VARIANT_FIELD, *index, field], self.fuel)?),
-                self.fuel,
-            )?;
+            if track_variants {
+                extend_disjoint(
+                    &mut output,
+                    prefix(value, &[VARIANT_FIELD, *index, field], self.fuel)?,
+                    self.fuel,
+                )?;
+            }
         }
-        Ok(empty)
+        if track_variants {
+            output.variants.insert(vec![], BTreeSet::from([*index]));
+        }
+        Ok(Some(output))
     }
 
     #[inline(never)]
@@ -360,10 +377,15 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             unreachable!("checked text transfer variant")
         };
         let empty = Some(Regions::new());
-        let Some(value) = self.expr(value, locals, returned, next)? else {
+        let Some(regions) = self.expr(value, locals, returned, next)? else {
             return Ok(None);
         };
-        locals.insert(*binding, value);
+        if let Some(constant) = resolve_constant_usize(value, locals) {
+            locals.const_usizes.insert(*binding, constant);
+        } else {
+            locals.const_usizes.remove(binding);
+        }
+        locals.insert(*binding, regions);
         Ok(empty)
     }
 
@@ -447,12 +469,19 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             unreachable!("checked text transfer variant")
         };
         let empty = Some(Regions::new());
-        let Some(value) = self.expr(value, locals, returned, next)? else {
+        let Some(regions) = self.expr(value, locals, returned, next)? else {
             return Ok(None);
         };
+        if place.fields.is_empty()
+            && let Some(constant) = resolve_constant_usize(value, locals)
+        {
+            locals.const_usizes.insert(place.root, constant);
+        } else {
+            locals.const_usizes.remove(&place.root);
+        }
         charge(self.fuel, place.fields.len())?;
         let path: Vec<_> = place.fields.iter().map(|(_, index)| *index).collect();
-        let replacement = prefix(value, &path, self.fuel)?;
+        let replacement = prefix(regions, &path, self.fuel)?;
         let target = locals
             .get_mut(&place.root)
             .ok_or("text region assignment root is unavailable")?;
@@ -462,9 +491,13 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         target.retain(|fields, _| !fields.starts_with(&path));
         target.code.retain(|fields, _| !fields.starts_with(&path));
         target.places.retain(|fields, _| !fields.starts_with(&path));
+        target
+            .variants
+            .retain(|fields, _| !fields.starts_with(&path));
         target.places.extend(replacement.places);
         target.code.extend(replacement.code);
         target.text.extend(replacement.text);
+        target.variants.extend(replacement.variants);
         Ok(empty)
     }
 
@@ -507,8 +540,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 }
             }
             locals.frames = std::mem::take(&mut scope.frames);
-            for (id, value) in locals.iter_mut() {
+            locals.const_usizes.clear();
+            for (id, value) in locals.bindings.iter_mut() {
                 *value = scope.remove(id).ok_or("text region scope lost a local")?;
+                if let Some(&constant) = scope.const_usizes.get(id) {
+                    locals.const_usizes.insert(*id, constant);
+                }
             }
         }
         Ok(result)
@@ -560,7 +597,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 *value = joined;
             }
         }
-        for (id, value) in locals.iter_mut() {
+        for (id, value) in locals.bindings.iter_mut() {
             let mut joined = None;
             if result.is_some() {
                 merge(&mut joined, left.remove(id), self.fuel)?;
@@ -570,6 +607,22 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             }
             if let Some(joined) = joined {
                 *value = joined;
+            }
+        }
+        locals.const_usizes.clear();
+        for id in locals.bindings.keys() {
+            let constant = match (result.is_some(), otherwise.is_some()) {
+                (true, true) => {
+                    let l = left.const_usizes.get(id).copied();
+                    let r = right.const_usizes.get(id).copied();
+                    if l.is_some() && l == r { l } else { None }
+                }
+                (true, false) => left.const_usizes.get(id).copied(),
+                (false, true) => right.const_usizes.get(id).copied(),
+                (false, false) => None,
+            };
+            if let Some(constant) = constant {
+                locals.const_usizes.insert(*id, constant);
             }
         }
         merge(&mut result, otherwise, self.fuel)?;
@@ -1011,6 +1064,33 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             remap_error_path(&mut path, &mapping, self.fuel)?;
             transported.entry(path).or_default().extend(origins);
         }
+        let mut collided_variant_paths = BTreeSet::new();
+        for (mut path, tags) in regions.variants {
+            if path.is_empty() {
+                let mut remapped = BTreeSet::new();
+                for tag in tags {
+                    let mut probe = [VARIANT_FIELD, tag, 0];
+                    remap_error_path(&mut probe, &mapping, self.fuel)?;
+                    remapped.insert(probe[1]);
+                }
+                transported
+                    .variants
+                    .entry(vec![])
+                    .or_default()
+                    .extend(remapped);
+            } else {
+                remap_error_path(&mut path, &mapping, self.fuel)?;
+                if collided_variant_paths.contains(&path) {
+                    continue;
+                }
+                if transported.variants.contains_key(&path) {
+                    transported.variants.remove(&path);
+                    collided_variant_paths.insert(path);
+                } else {
+                    transported.variants.insert(path, tags);
+                }
+            }
+        }
         Ok(Some(transported))
     }
 
@@ -1032,9 +1112,15 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         let Some(tag) = tag else {
             return Err("text error constructor requires an explicit variant tag".into());
         };
-        self.expr(value, locals, returned, next)?
-            .map(|value| prefix(value, &[VARIANT_FIELD, tag, 0], self.fuel))
-            .transpose()
+        let Some(value) = self.expr(value, locals, returned, next)? else {
+            return Ok(None);
+        };
+        if !self.type_may_hold_text_or_callable(&expr.ty)? {
+            return Ok(Some(Regions::new()));
+        }
+        let mut regions = prefix(value, &[VARIANT_FIELD, tag, 0], self.fuel)?;
+        regions.variants.insert(vec![], BTreeSet::from([tag]));
+        Ok(Some(regions))
     }
 
     #[inline(never)]
@@ -1048,7 +1134,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         let K::Closure { captures, .. } = &expr.kind else {
             unreachable!("checked text transfer variant")
         };
-        let mut empty = Some(Regions::new());
+        let mut regions = Regions::new();
         let mut captured_code = Vec::new();
         for (index, capture) in captures.iter().enumerate() {
             let value = if let Some(value) = &capture.value {
@@ -1074,11 +1160,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 },
             )?;
             captured_code.push((capture.binding, code));
-            merge(
-                &mut empty,
-                Some(prefix(value, &[index], self.fuel)?),
-                self.fuel,
-            )?;
+            extend_disjoint(&mut regions, prefix(value, &[index], self.fuel)?, self.fuel)?;
         }
         for (binding, code) in &mut captured_code {
             *code = match code.take() {
@@ -1093,7 +1175,6 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 self.local_callables.insert(binding, previous);
             }
         }
-        let mut regions = empty.ok_or("text closure region state is unavailable")?;
         regions
             .code
             .insert(vec![], code?.and_then(|code| code.key()));
@@ -1359,6 +1440,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             return Err("text descriptor pointer target is unknown".into());
         };
         for (root, path) in targets {
+            if let DescriptorRoot::Local(id) = root {
+                locals.const_usizes.remove(id);
+            }
             charge_regions(&value_regions, self.fuel)?;
             let replacement = prefix(value_regions.clone(), path, self.fuel)?;
             let target = locals
@@ -1369,9 +1453,13 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 target.text.retain(|fields, _| !fields.starts_with(path));
                 target.code.retain(|fields, _| !fields.starts_with(path));
                 target.places.retain(|fields, _| !fields.starts_with(path));
+                target
+                    .variants
+                    .retain(|fields, _| !fields.starts_with(path));
                 target.text.extend(replacement.text);
                 target.code.extend(replacement.code);
                 target.places.extend(replacement.places);
+                target.variants.extend(replacement.variants);
             } else {
                 let mut joined = Some(target.clone());
                 merge(&mut joined, Some(replacement), self.fuel)?;
@@ -1836,13 +1924,13 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 tuple.ty
             ));
         };
-        let mut merged = Some(regions);
-        merge(
+        let mut merged = regions;
+        extend_disjoint(
             &mut merged,
-            Some(prefix(elem_regions, &[prefix_len], self.fuel)?),
+            prefix(elem_regions, &[prefix_len], self.fuel)?,
             self.fuel,
         )?;
-        Ok(merged)
+        Ok(Some(merged))
     }
 
     #[inline(never)]
@@ -1862,38 +1950,27 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         let Some(fields_regions) = self.expr(fields, locals, returned, next)? else {
             return Ok(None);
         };
-        if let Some(index) = mem_constant_usize(variant) {
-            return Ok(Some(prefix(
-                fields_regions,
-                &[VARIANT_FIELD, index],
-                self.fuel,
-            )?));
-        }
-        if fields_regions.text.is_empty()
-            && fields_regions.code.is_empty()
-            && fields_regions.places.is_empty()
-        {
+        if !self.type_may_hold_text_or_callable(&expr.ty)? {
             return Ok(Some(Regions::new()));
+        }
+        if let Some(index) = resolve_constant_usize(variant, locals) {
+            let mut result = prefix(fields_regions, &[VARIANT_FIELD, index], self.fuel)?;
+            result.variants.insert(vec![], BTreeSet::from([index]));
+            return Ok(Some(result));
         }
         let variants = owned_variant_fields(Some(self.package), &expr.ty, self.fuel)?;
         let field_count =
             mem_resolve_tuple_length(Some(self.package), strip_computation(&fields.ty));
-        let mut merged = Some(Regions::new());
+        let mut merged = None;
         for (index, variant_fields) in variants.iter().enumerate() {
             if field_count.is_some_and(|count| variant_fields.len() != count) {
                 continue;
             }
-            merge(
-                &mut merged,
-                Some(prefix(
-                    fields_regions.clone(),
-                    &[VARIANT_FIELD, index],
-                    self.fuel,
-                )?),
-                self.fuel,
-            )?;
+            let mut candidate = prefix(fields_regions.clone(), &[VARIANT_FIELD, index], self.fuel)?;
+            candidate.variants.insert(vec![], BTreeSet::from([index]));
+            merge(&mut merged, Some(candidate), self.fuel)?;
         }
-        Ok(merged)
+        Ok(Some(merged.unwrap_or_else(Regions::new)))
     }
 
     #[inline(never)]
@@ -1932,11 +2009,20 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             }
             return Err("text descriptor pointer target is unknown".into());
         };
-        let const_v = mem_constant_usize(variant);
-        let const_f = mem_constant_usize(field);
+        let const_v = resolve_constant_usize(variant, locals);
+        let const_f = resolve_constant_usize(field, locals);
         let mut out_targets = BTreeSet::new();
+        let target_allows_variant = |root: &DescriptorRoot, path: &[usize], v_idx: usize| -> bool {
+            locals
+                .get_storage(root)
+                .and_then(|storage| storage.variants.get(path))
+                .is_none_or(|allowed| allowed.contains(&v_idx))
+        };
         if let (Some(v_idx), Some(f_idx)) = (const_v, const_f) {
             for (root, path) in targets {
+                if !target_allows_variant(root, path, v_idx) {
+                    continue;
+                }
                 charge(self.fuel, path.len().saturating_add(3))?;
                 let mut next_path = path.clone();
                 next_path.extend([VARIANT_FIELD, v_idx, f_idx]);
@@ -1961,6 +2047,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                         continue;
                     }
                     for (root, path) in targets {
+                        if !target_allows_variant(root, path, v_idx) {
+                            continue;
+                        }
                         charge(self.fuel, path.len().saturating_add(3))?;
                         let mut next_path = path.clone();
                         next_path.extend([VARIANT_FIELD, v_idx, f_idx]);
@@ -1970,7 +2059,9 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             }
         }
         if out_targets.is_empty() {
-            return Ok(Some(Regions::new()));
+            let mut absent = Regions::new();
+            absent.variants.insert(vec![], BTreeSet::from([0]));
+            return Ok(Some(absent));
         }
         let mut ptr_regions = Regions::new();
         ptr_regions.places.insert(vec![], Some(out_targets));
@@ -2202,6 +2293,15 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                     .ok_or("text region indirect call pointer storage is no longer live")?;
                 storage.places.insert(slot, None);
             }
+        }
+        for (target_root, target_prefix) in visited_pointees {
+            charge(self.fuel, target_prefix.len().saturating_add(1))?;
+            let storage = locals
+                .get_storage_mut(&target_root)
+                .ok_or("text region indirect call pointer storage is no longer live")?;
+            storage
+                .variants
+                .retain(|fields, _| !fields.starts_with(&target_prefix));
         }
 
         if matches!(

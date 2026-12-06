@@ -3121,6 +3121,7 @@ impl Checker<'_, '_> {
                         },
                     );
                 }
+                self.generator_cells.remove(binding);
                 self.generator_data.insert(
                     *binding,
                     if self.checking_code_generator {
@@ -3188,6 +3189,7 @@ impl Checker<'_, '_> {
         self.validate_generator_data(&root, decl.span)?;
         if self.checking_code_generator {
             for (id, _) in bindings {
+                self.generator_cells.remove(&id);
                 self.generator_data.insert(id, known_types.remove(&id));
             }
             return Ok(());
@@ -3211,6 +3213,7 @@ impl Checker<'_, '_> {
             } else {
                 self.materialize_generator_data(value, ty, decl.span)?
             };
+            self.generator_cells.remove(&id);
             self.generator_data.insert(id, Some(value));
         }
         Ok(())

@@ -21,9 +21,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Current wire format version for the NIR binary codec.
-pub const NIR_CODEC_VERSION: u32 = 1;
+pub const NIR_CODEC_VERSION: u32 = 2;
 
 const MAX_DEPTH: usize = 512;
+
 const MAX_COLLECTION_LEN: usize = 1 << 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -873,6 +873,20 @@ impl Encoder {
                 self.write_u8(32);
                 self.write_expr(e)
             }
+            ExprKind::TypeName(e) => {
+                self.write_u8(150);
+                self.write_expr(e)
+            }
+            ExprKind::VariantFieldType {
+                subject,
+                variant,
+                field,
+            } => {
+                self.write_u8(151);
+                self.write_expr(subject)?;
+                self.write_expr(variant)?;
+                self.write_expr(field)
+            }
             ExprKind::ImplicitQuery { kind, operand } => {
                 self.write_u8(33);
                 self.write_u8(match kind {
@@ -2605,6 +2619,12 @@ impl<'a> Decoder<'a> {
                 captures: self.read_vec(3, |dec| Ok((dec.read_local_id()?, dec.read_expr()?)))?,
             },
             149 => ExprKind::ComptimeFloatConvert(Box::new(self.read_expr()?)),
+            150 => ExprKind::TypeName(Box::new(self.read_expr()?)),
+            151 => ExprKind::VariantFieldType {
+                subject: Box::new(self.read_expr()?),
+                variant: Box::new(self.read_expr()?),
+                field: Box::new(self.read_expr()?),
+            },
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         })
     }

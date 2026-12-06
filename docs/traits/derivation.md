@@ -10,12 +10,12 @@
 
 ~~~text
 deriver_def -> derive fn id (parameter*)? for expr clauses? { (assoc_decl | definition | statement)* }
-derive_def -> comptime? derive expr for expr clauses?
+derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 handler_application -> expr.use(expr)
 attr_def -> ^expr definition
 ~~~
 
-用 `^attrs.derivation.default` 标记默认策略。显式选择写成 `derive TraitExpr.use(strategy) for TypeExpr`；该形式复用 `.use(...)`，不在成员投影中引入特殊参数位置。需要分别派生多个接口时可以写多条 derive。
+用 `^attrs.derivation.default` 标记默认策略。显式选择写成 `derive TraitExpr.use(strategy) for TypeExpr`；该形式复用 `.use(...)`，不在成员投影中引入特殊参数位置。单条匿名 `derive` 可以用逗号列出多个接口表达式（支持可选尾逗号），例如 `derive Copy, Eq, Clone, Debug for DeserializeErr;`，其中每一项均可独立使用默认策略或 `.use(strategy)`，且共享同一目标类型与 `where` 子句，按独立派生实现依次展开；带具名标识的 `derive:name` 对应单个具名实现，只接受单个接口表达式。
 
 ## 正式定义
 

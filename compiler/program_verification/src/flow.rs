@@ -7266,6 +7266,7 @@ impl Walker<'_> {
             | K::TypeHasField { .. }
             | K::TypeFieldType { .. }
             | K::StructFieldType { .. }
+            | K::VariantFieldType { .. }
             | K::FieldPtr { .. }
             | K::FieldValue { .. }
             | K::ComptimeFieldEntry { .. }

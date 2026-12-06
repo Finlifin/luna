@@ -12,10 +12,66 @@ pub struct HasFieldQuery {
 
 impl HasFieldQuery {
     pub fn evaluate_in(&self, theory: &DeclarationTheory) -> Option<bool> {
-        let Term::Symbol(name) = &self.field else {
-            return None;
-        };
-        has_field_known(theory, &self.ty, name.as_ref())
+        if let Term::Symbol(name) = &self.field {
+            return has_field_known(theory, &self.ty, name.as_ref());
+        }
+        has_no_fields(theory, &self.ty).then_some(false)
+    }
+}
+
+pub(crate) fn has_no_fields(theory: &DeclarationTheory, ty: &Term) -> bool {
+    match ty {
+        Term::Record(fields) => fields.is_empty(),
+        Term::Nominal { declaration, .. } => {
+            if let Some(summary) = theory.struct_fields.get(declaration) {
+                summary.fields.is_empty()
+            } else {
+                matches!(
+                    theory.constructors.nominal_constructors.get(declaration),
+                    Some(Some(NominalKind::Enum | NominalKind::Newtype))
+                )
+            }
+        }
+        Term::NormalForm {
+            head,
+            sort: nir::Sort::Type,
+            ..
+        } if theory.constructors.tuple_heads.contains(head)
+            || theory.list_inference_heads.contains(head)
+            || theory.constructors.array_heads.contains(head)
+            || theory.constructors.storage_heads.contains(head) =>
+        {
+            true
+        }
+        Term::ErrorResult { errors, result } if errors.is_empty() => has_no_fields(theory, result),
+        Term::Computation { effects, result } if effects.is_empty() => {
+            has_no_fields(theory, result)
+        }
+        Term::Closure {
+            environment,
+            signature,
+        } if environment.is_empty() => has_no_fields(theory, signature),
+        Term::Primitive(_)
+        | Term::Tuple(_)
+        | Term::Function { .. }
+        | Term::ComptimeFunction(_)
+        | Term::NormalFormFunction(..)
+        | Term::UnsafeFunction(_)
+        | Term::PureFunction(_)
+        | Term::Pointer(_)
+        | Term::Optional(_)
+        | Term::Lift(_)
+        | Term::TraitObject { .. }
+        | Term::Closure { .. }
+        | Term::ClosureContextType
+        | Term::AnyType
+        | Term::EffectRowType
+        | Term::ErrorRowType
+        | Term::ReachabilityType
+        | Term::ErrorResult { .. }
+        | Term::Computation { .. }
+        | Term::Unit => true,
+        _ => false,
     }
 }
 

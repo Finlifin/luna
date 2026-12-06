@@ -84,12 +84,17 @@ type DescriptorTargets = BTreeSet<(DescriptorRoot, Vec<usize>)>;
 
 type DescriptorPlaces = BTreeMap<Vec<usize>, Option<DescriptorTargets>>;
 
+type VariantTags = BTreeMap<Vec<usize>, BTreeSet<usize>>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Regions {
     text: TextFields,
     // None is unknown code or incompatible closure environments, not absence.
     code: CodeFields,
     places: DescriptorPlaces,
+    // Absent means any variant of a sum type may be active (Top).
+    // Present means only the listed variant indices can be active at that path.
+    variants: VariantTags,
 }
 
 impl Regions {
@@ -118,6 +123,7 @@ impl From<TextFields> for Regions {
             text,
             code: BTreeMap::new(),
             places: BTreeMap::new(),
+            variants: BTreeMap::new(),
         }
     }
 }
@@ -134,6 +140,10 @@ struct Summary {
 struct Locals {
     bindings: BTreeMap<LocalId, Regions>,
     frames: BTreeMap<usize, Regions>,
+    /// Intra-procedural known constant `usize` values for locals (for example,
+    /// specialized `comptime v: usize` parameter bindings emitted by
+    /// materialization). Absent means unknown (Top).
+    const_usizes: BTreeMap<LocalId, usize>,
 }
 
 impl Locals {
@@ -598,6 +608,7 @@ fn join_locals(
     bindings: &[LocalId],
     fuel: &mut usize,
 ) -> Result<(), String> {
+    let is_first = target.is_none();
     let target = target.get_or_insert_with(Locals::new);
     for (id, value) in &source.frames {
         charge_regions(value, fuel)?;
@@ -620,6 +631,17 @@ fn join_locals(
             *binding,
             joined.ok_or("text region local join produced no state")?,
         );
+    }
+    if is_first {
+        for binding in bindings {
+            if let Some(&constant) = source.const_usizes.get(binding) {
+                target.const_usizes.insert(*binding, constant);
+            }
+        }
+    } else {
+        target
+            .const_usizes
+            .retain(|id, constant| source.const_usizes.get(id) == Some(constant));
     }
     Ok(())
 }
@@ -734,6 +756,12 @@ fn charge_regions(regions: &Regions, fuel: &mut usize) -> Result<(), String> {
             )?;
         }
     }
+    for (path, tags) in &regions.variants {
+        charge(
+            fuel,
+            path.len().saturating_add(tags.len()).saturating_add(1),
+        )?;
+    }
     Ok(())
 }
 
@@ -813,20 +841,92 @@ fn merge_places(target: &mut DescriptorPlaces, source: DescriptorPlaces) {
     }
 }
 
+fn path_excluded_by_variants(path: &[usize], variants: &VariantTags) -> bool {
+    let mut i = 0;
+    while i + 1 < path.len() {
+        if path[i] == VARIANT_FIELD {
+            let tag = path[i + 1];
+            if let Some(allowed) = variants.get(&path[..i])
+                && !allowed.contains(&tag)
+            {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn merge_variants(
+    target: &mut VariantTags,
+    source: VariantTags,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    let target_snapshot = target.clone();
+    let mut joined = VariantTags::new();
+    for (path, mut tags) in std::mem::take(target) {
+        charge(
+            fuel,
+            path.len().saturating_add(tags.len()).saturating_add(1),
+        )?;
+        if let Some(other) = source.get(&path) {
+            charge(fuel, other.len())?;
+            tags.extend(other.iter().copied());
+            joined.insert(path, tags);
+        } else if path_excluded_by_variants(&path, &source) {
+            joined.insert(path, tags);
+        }
+    }
+    for (path, tags) in source {
+        if joined.contains_key(&path) || target_snapshot.contains_key(&path) {
+            continue;
+        }
+        charge(
+            fuel,
+            path.len().saturating_add(tags.len()).saturating_add(1),
+        )?;
+        if path_excluded_by_variants(&path, &target_snapshot) {
+            joined.insert(path, tags);
+        }
+    }
+    *target = joined;
+    Ok(())
+}
+
+fn extend_disjoint(target: &mut Regions, source: Regions, fuel: &mut usize) -> Result<(), String> {
+    charge_regions(&source, fuel)?;
+    merge_known(&mut target.code, source.code, fuel)?;
+    merge_places(&mut target.places, source.places);
+    for (path, origins) in source.text {
+        target.text.entry(path).or_default().extend(origins);
+    }
+    for (path, tags) in source.variants {
+        target.variants.entry(path).or_default().extend(tags);
+    }
+    Ok(())
+}
+
 fn merge(
     target: &mut Option<Regions>,
     source: Option<Regions>,
     fuel: &mut usize,
 ) -> Result<(), String> {
-    if let Some(source) = source {
-        charge_regions(&source, fuel)?;
-        let target = target.get_or_insert_with(Regions::new);
-        merge_known(&mut target.code, source.code, fuel)?;
-        merge_places(&mut target.places, source.places);
-        for (path, origins) in source.text {
-            target.text.entry(path).or_default().extend(origins);
-        }
+    let Some(source) = source else {
+        return Ok(());
+    };
+    charge_regions(&source, fuel)?;
+    let Some(target) = target.as_mut() else {
+        *target = Some(source);
+        return Ok(());
+    };
+    merge_known(&mut target.code, source.code, fuel)?;
+    merge_places(&mut target.places, source.places);
+    for (path, origins) in source.text {
+        target.text.entry(path).or_default().extend(origins);
     }
+    merge_variants(&mut target.variants, source.variants, fuel)?;
     Ok(())
 }
 
@@ -854,6 +954,13 @@ fn project(regions: Regions, prefix: &[usize], fuel: &mut usize) -> Result<Regio
                 path.strip_prefix(prefix).map(|rest| (rest.to_vec(), value))
             })
             .collect(),
+        variants: regions
+            .variants
+            .into_iter()
+            .filter_map(|(path, value)| {
+                path.strip_prefix(prefix).map(|rest| (rest.to_vec(), value))
+            })
+            .collect(),
     })
 }
 
@@ -876,6 +983,12 @@ fn prefix(regions: Regions, prefix: &[usize], fuel: &mut usize) -> Result<Region
         charge(fuel, prefix.len())?;
         output
             .code
+            .insert(prefix.iter().copied().chain(path).collect(), value);
+    }
+    for (path, value) in regions.variants {
+        charge(fuel, prefix.len())?;
+        output
+            .variants
             .insert(prefix.iter().copied().chain(path).collect(), value);
     }
     Ok(output)
@@ -1489,6 +1602,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 let matched = self.bind_pattern(inner, ty, regions, value, locals, depth + 1)?;
                 if matched != Some(false) {
                     charge_regions(regions, self.fuel)?;
+                    locals.const_usizes.remove(binding);
                     locals.insert(*binding, regions.clone());
                 }
                 Ok(matched)
@@ -1560,7 +1674,17 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 {
                     return Ok(Some(false));
                 }
-                let mut matched = constructor.as_ref().map(|_| true);
+                let known_tags = regions.variants.get(&vec![]);
+                if known_tags.is_some_and(|tags| !tags.contains(&tag)) {
+                    return Ok(Some(false));
+                }
+                let mut matched = if constructor.is_some()
+                    || known_tags.is_some_and(|tags| tags.len() == 1 && tags.contains(&tag))
+                {
+                    Some(true)
+                } else {
+                    None
+                };
                 for (index, (pattern, ty)) in patterns.iter().zip(fields).enumerate() {
                     charge_regions(regions, self.fuel)?;
                     let nested = project(regions.clone(), &[VARIANT_FIELD, tag, index], self.fuel)?;
@@ -2789,6 +2913,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         let mut scope = Locals {
             bindings: BTreeMap::new(),
             frames: key.storage.clone(),
+            const_usizes: BTreeMap::new(),
         };
         // Fresh closure frames must never collide with canonical input roots.
         self.next_storage_frame = self.next_storage_frame.max(scope.frames.len());
@@ -2942,7 +3067,13 @@ impl Query<'_, '_, '_, '_, '_, '_> {
     }
 
     fn locals_copy(&mut self, locals: &Locals) -> Result<Locals, String> {
-        charge(self.fuel, locals.len().saturating_add(locals.frames.len()))?;
+        charge(
+            self.fuel,
+            locals
+                .len()
+                .saturating_add(locals.frames.len())
+                .saturating_add(locals.const_usizes.len()),
+        )?;
         for regions in locals.values().chain(locals.frames.values()) {
             charge_regions(regions, self.fuel)?;
         }
@@ -2973,6 +3104,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         };
         output.as_mut().unwrap().places = result.places;
         output.as_mut().unwrap().code = result.code;
+        output.as_mut().unwrap().variants = result.variants;
         for (path, origins) in result.text {
             let translated = self.translate(&origins, &actual)?;
             output.as_mut().unwrap().insert(path, translated);
@@ -3464,7 +3596,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             }
             K::ReadPointer { .. } => self.transfer_read_pointer(expr, locals, returned, next),
             K::WritePointer { .. } => self.transfer_write_pointer(expr, locals, returned, next),
-            K::SymbolName { .. } | K::EnumName { .. } => {
+            K::SymbolName { .. } | K::EnumName { .. } | K::TypeName { .. } => {
                 self.transfer_symbol_name(expr, locals, returned, next)
             }
             K::Tuple { .. } | K::Array { .. } | K::Record { .. } | K::AnonymousRecord { .. } => {
@@ -3474,11 +3606,25 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             K::ConstructStruct { fields } => self.expr(fields, locals, returned, next),
             K::ConstructEnum { .. } => self.transfer_construct_enum(expr, locals, returned, next),
             K::Variant { .. } => self.transfer_variant(expr, locals, returned, next),
-            K::OptionalAbsent => Ok(empty),
-            K::OptionalPresent(value) => self
-                .expr(value, locals, returned, next)?
-                .map(|value| prefix(value, &[VARIANT_FIELD, 1, 0], self.fuel))
-                .transpose(),
+            K::OptionalAbsent => {
+                if !self.type_may_hold_text_or_callable(&expr.ty)? {
+                    return Ok(empty);
+                }
+                let mut regions = Regions::new();
+                regions.variants.insert(vec![], BTreeSet::from([0]));
+                Ok(Some(regions))
+            }
+            K::OptionalPresent(value) => {
+                let Some(value) = self.expr(value, locals, returned, next)? else {
+                    return Ok(None);
+                };
+                if !self.type_may_hold_text_or_callable(&expr.ty)? {
+                    return Ok(empty);
+                }
+                let mut regions = prefix(value, &[VARIANT_FIELD, 1, 0], self.fuel)?;
+                regions.variants.insert(vec![], BTreeSet::from([1]));
+                Ok(Some(regions))
+            }
             K::Field { value, index, .. } | K::AnonymousField { value, index, .. } => self
                 .expr(value, locals, returned, next)?
                 .map(|value| project(value, &[*index], self.fuel))

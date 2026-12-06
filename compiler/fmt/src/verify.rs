@@ -503,6 +503,7 @@ fn list_slots_for(nt: NodeType) -> &'static [usize] {
         | NamedImplDefChildren
         | ExtendTraitDefChildren => &[2],
         TripleWithMultiChildren | NamedImplTraitDefChildren => &[3],
+        DeriveDefChildren => &[0, 2],
         FunctionDefChildren | NormalFormHeadDefChildren | AlgebraicEffectChildren => &[1, 3],
         AssocDeclChildren => &[1, 4],
         _ => &[],

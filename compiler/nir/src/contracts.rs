@@ -409,6 +409,11 @@ pub fn remap_predicate_metered(
                 variant: start,
                 field: end,
             }
+            | K::VariantFieldType {
+                subject: value,
+                variant: start,
+                field: end,
+            }
             | K::ComptimeFieldEntry {
                 value,
                 field: start,

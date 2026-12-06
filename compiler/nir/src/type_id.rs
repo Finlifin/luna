@@ -630,6 +630,50 @@ pub fn compute_type_id_with_world(
     Ok(digest_to_non_zero_u128(digest))
 }
 
+/// Minimal read-only world interface required for canonical diagnostic type
+/// name formatting (`Type.type_name`). Automatically implemented for every
+/// [`TypeIdWorld`].
+pub trait TypeNameWorld {
+    fn package_name(&self, package: u64) -> Option<&str>;
+
+    fn declaration_path(&self, declaration: DeclarationId) -> Option<&CanonicalDeclarationPath>;
+
+    fn nominal_name_fallback(&self, declaration: DeclarationId) -> Option<&str>;
+
+    fn normal_form_name_fallback(&self, head: DeclarationId) -> Option<&str>;
+
+    fn is_tuple_head(&self, head: DeclarationId) -> bool;
+
+    fn is_list_head(&self, head: DeclarationId) -> bool;
+}
+
+impl<W: TypeIdWorld + ?Sized> TypeNameWorld for W {
+    fn package_name(&self, package: u64) -> Option<&str> {
+        self.package_metadata(package)
+            .map(|meta| meta.name.as_str())
+    }
+
+    fn declaration_path(&self, declaration: DeclarationId) -> Option<&CanonicalDeclarationPath> {
+        TypeIdWorld::declaration_path(self, declaration)
+    }
+
+    fn nominal_name_fallback(&self, declaration: DeclarationId) -> Option<&str> {
+        TypeIdWorld::nominal_name_fallback(self, declaration)
+    }
+
+    fn normal_form_name_fallback(&self, head: DeclarationId) -> Option<&str> {
+        TypeIdWorld::normal_form_name_fallback(self, head)
+    }
+
+    fn is_tuple_head(&self, head: DeclarationId) -> bool {
+        LayoutWorld::is_tuple_head(self, head)
+    }
+
+    fn is_list_head(&self, head: DeclarationId) -> bool {
+        LayoutWorld::is_list_head(self, head)
+    }
+}
+
 /// Format a human-readable diagnostic type name (`Type.type_name`) using canonical
 /// dot-separated paths from `package`. Never use this as an ABI key or identity test.
 pub fn format_package_type_name(
@@ -642,7 +686,7 @@ pub fn format_package_type_name(
 
 /// Format a human-readable diagnostic type name (`Type.type_name`) using `world`.
 pub fn format_canonical_type_name(
-    world: &impl TypeIdWorld,
+    world: &impl TypeNameWorld,
     ty: &Term,
     fuel: &mut usize,
 ) -> Result<String, TypeIdError> {
@@ -654,12 +698,12 @@ pub fn format_canonical_type_name(
     Ok(out)
 }
 
-fn format_decl_name(world: &impl TypeIdWorld, declaration: DeclarationId, out: &mut String) {
+fn format_decl_name(world: &impl TypeNameWorld, declaration: DeclarationId, out: &mut String) {
     if let Some(path) = world.declaration_path(declaration) {
-        if let Some(meta) = world.package_metadata(path.package)
-            && !meta.name.is_empty()
+        if let Some(pkg_name) = world.package_name(path.package)
+            && !pkg_name.is_empty()
         {
-            out.push_str(&meta.name);
+            out.push_str(pkg_name);
             out.push('.');
         }
         for seg in &path.modules {
@@ -679,7 +723,7 @@ fn format_decl_name(world: &impl TypeIdWorld, declaration: DeclarationId, out: &
 }
 
 fn format_type_name_at(
-    world: &impl TypeIdWorld,
+    world: &impl TypeNameWorld,
     ty: &Term,
     depth: usize,
     fuel: &mut usize,

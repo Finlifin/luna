@@ -1580,8 +1580,8 @@ impl Parser<'_> {
                 return p.finish_deriver_definition();
             }
 
-            let trait_expr = p.try_expr_without_extended_call()?;
-            if trait_expr == 0 {
+            let first_trait = p.try_expr_without_extended_call()?;
+            if first_trait == 0 {
                 return Err(ParseError::invalid_syntax(
                     "expected a trait expression after `derive`".to_string(),
                     p.peek_next_token().kind,
@@ -1589,9 +1589,38 @@ impl Parser<'_> {
                 ));
             }
             if let Some(err) =
-                p.check_non_block_extended_call_conflict(trait_expr, "a `derive` trait", None)
+                p.check_non_block_extended_call_conflict(first_trait, "a `derive` trait", None)
             {
                 return Err(err);
+            }
+
+            let mut traits = vec![first_trait];
+            while p.eat_token(TokenKind::Comma) {
+                if derive_name != 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "named derive cannot list multiple traits; write separate `derive:name` declarations"
+                            .to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                if p.peek(TokenKind::For.as_ref()) {
+                    break;
+                }
+                let next_trait = p.try_expr_without_extended_call()?;
+                if next_trait == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "expected a trait expression after `,` in `derive`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
+                if let Some(err) =
+                    p.check_non_block_extended_call_conflict(next_trait, "a `derive` trait", None)
+                {
+                    return Err(err);
+                }
+                traits.push(next_trait);
             }
 
             if !p.eat_token(TokenKind::For) {
@@ -1616,13 +1645,13 @@ impl Parser<'_> {
             if derive_name != 0 {
                 Ok(NodeBuilder::new(NodeKind::NamedDeriveDef, p.current_span())
                     .add_single_child(derive_name)
-                    .add_single_child(trait_expr)
+                    .add_single_child(traits[0])
                     .add_single_child(target)
                     .add_multiple_children(clauses)
                     .build(&mut p.ast))
             } else {
                 Ok(NodeBuilder::new(NodeKind::DeriveDef, p.current_span())
-                    .add_single_child(trait_expr)
+                    .add_multiple_children(traits)
                     .add_single_child(target)
                     .add_multiple_children(clauses)
                     .build(&mut p.ast))

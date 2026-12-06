@@ -461,6 +461,11 @@ fn loop_may_transfer(
                     variant,
                     field,
                 }
+                | K::VariantFieldType {
+                    subject: pointer,
+                    variant,
+                    field,
+                }
                 | K::ComptimeFieldEntry {
                     value: pointer,
                     field: variant,

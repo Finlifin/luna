@@ -517,10 +517,10 @@ fn tier1_comptime_by_fields_derivers_are_pointer_free_and_cover_to_tokens() {
                 and m1.as(ComptimeEq).eq(m1c)
                 and not m0.as(ComptimeEq).eq(m1)
                 and (m0.as(ComptimeOrd).cmp(m1) matches .less)
-                and c1.as(ComptimeDebug).fmt() == "{port: 8080, retries: 3}"
-                and c1.as(ComptimeDisplay).fmt() == "{port: 8080, retries: 3}"
-                and m1.as(ComptimeDebug).fmt() == ".port(8080)"
-                and m1.as(ComptimeDisplay).fmt() == ".port(8080)"
+                and c1.as(ComptimeDebug).fmt() == "Config { port: 8080, retries: 3 }"
+                and c1.as(ComptimeDisplay).fmt() == "Config { port: 8080, retries: 3 }"
+                and m1.as(ComptimeDebug).fmt() == "Mode.port(8080)"
+                and m1.as(ComptimeDisplay).fmt() == "Mode.port(8080)"
                 and tok_ok
         }
     "#;
@@ -579,4 +579,296 @@ fn tactic_lambda_rejects_non_copy_duplicate_consumption_and_routes_post_do_with_
         }
     "#;
     assert!(support::compile(dup_non_copy).is_err());
+}
+
+#[test]
+fn multi_trait_derive_empty_non_copy_nested_enum_and_warm_cache_roundtrip() {
+    let source = r#"
+        use builtin.Slice;
+        use meta.ast.ToTokens;
+        use std.io.ByteWriter;
+        use std.prelude.*;
+
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        -- Order-independent: Copy before Clone.
+        derive Copy, Eq, Clone, Ord, Hash, Debug for Point;
+        comptime derive ComptimeEq, ComptimeOrd, ComptimeClone, ComptimeDebug, ComptimeDisplay, ToTokens for Point;
+
+        struct Pair {
+            a: i32,
+            b: bool,
+        }
+
+        -- Optional trailing comma before `for`.
+        derive Clone, Copy, Eq, for Pair;
+
+        struct Empty {}
+
+        derive Clone, Copy, Eq, Ord, Hash, Debug for Empty;
+        comptime derive ComptimeEq, ComptimeOrd, ComptimeClone, ComptimeDebug, ComptimeDisplay, ToTokens for Empty;
+
+        struct NonCopy {
+            val: i32,
+        }
+
+        impl Clone for NonCopy {
+            fn clone(*self) -> Self {
+                NonCopy { val: self.val.* }
+            }
+        }
+
+        impl Eq for NonCopy {
+            fn eq(*self, other: *Self) -> bool {
+                self.val.* == other.val.*
+            }
+        }
+
+        impl Debug for NonCopy {
+            fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void
+            where
+                W: Type,
+                requires W :- ByteWriter,
+            {
+                output.write_str("NonCopy(")!;
+                self.val.write_debug(output)!;
+                output.write_str(")")
+            }
+        }
+
+        struct WrapNonCopy {
+            inner: NonCopy,
+            tag: i32,
+        }
+
+        derive Clone, Eq, Debug for WrapNonCopy;
+
+        -- Multi-level enum exercising full-path variant names, VariantFieldType,
+        -- inline-for generator_cells isolation, and text_regions const_usizes.
+        enum ApiErr {
+            net.{
+                Timeout,
+                Refused(u16),
+                Tls { code: i32, detail: str },
+            },
+            parse.{
+                Eof,
+                syntax.{
+                    Unexpected(i32),
+                },
+            },
+        }
+
+        derive Copy, Eq, Clone, Debug for ApiErr;
+        comptime derive ComptimeEq, ComptimeClone, ComptimeDebug, ComptimeDisplay, ToTokens for ApiErr;
+
+        -- Non-str struct wrapping derived-Clone enum (dispatch_instances in reachable_contains_str)
+        -- and multi-variant enum with Slice<u8> (memory.rs const_usizes tracking).
+        enum FieldScalar {
+            flag(bool),
+            bytes(Slice<u8>),
+        }
+        derive Clone, Copy for FieldScalar;
+
+        struct LogField {
+            key: str,
+            value: FieldScalar,
+        }
+        derive Clone, Copy for LogField;
+
+        enum Level {
+            low,
+            high,
+        }
+        derive Clone, Copy, Eq for Level;
+
+        struct Options {
+            level: Level,
+            enabled: bool,
+        }
+        derive Clone, Copy, Eq for Options;
+
+        struct GenericBox where T {
+            value: T,
+        }
+
+        derive Copy, Clone, Eq, Debug for GenericBox<T> where T :- Copy + Clone + Eq + Debug;
+
+        trait CustomTag {
+            fn tag(*self) -> i32;
+        }
+
+        derive fn tag_42 for CustomTag {
+            fn tag(*self) -> i32 {
+                42
+            }
+        }
+
+        struct Mixed {
+            n: i32,
+        }
+
+        derive Copy, CustomTag.use(tag_42), Eq, Clone, Debug for Mixed;
+
+        pure comptime fn check_comptime() -> bool {
+            let e = Empty {};
+            let e_clone = e.clone();
+            if not (e == e_clone) {
+                return false;
+            }
+            if e.as(ComptimeDebug).fmt() != "Empty {}" {
+                return false;
+            }
+            if e.as(ComptimeDisplay).fmt() != "Empty {}" {
+                return false;
+            }
+            if e.to_tokens().is_empty() {
+                return false;
+            }
+            let p = Point { x: 10, y: 20 };
+            if p.as(ComptimeDebug).fmt() != "Point { x: 10, y: 20 }" {
+                return false;
+            }
+            let e1 = ApiErr.net.Timeout;
+            if e1.as(ComptimeDebug).fmt() != "ApiErr.net.Timeout" {
+                return false;
+            }
+            let e2 = ApiErr.net.Refused(443);
+            if e2.as(ComptimeDebug).fmt() != "ApiErr.net.Refused(443)" {
+                return false;
+            }
+            let e3 = ApiErr.net.Tls { code: 7, detail: "eof" };
+            if e3.as(ComptimeDebug).fmt() != "ApiErr.net.Tls { code: 7, detail: \"eof\" }" {
+                return false;
+            }
+            let e4 = ApiErr.parse.syntax.Unexpected(9);
+            if e4.as(ComptimeDebug).fmt() != "ApiErr.parse.syntax.Unexpected(9)" {
+                return false;
+            }
+            if e4.to_tokens().is_empty() {
+                return false;
+            }
+            meta.reflection.type_short_name(ApiErr) == "ApiErr"
+        }
+
+        fn check_debug(val: *T, expected: str) -> bool where T :- Debug {
+            format_debug(val) match {
+                formatted! => formatted.ref.equals_str(expected),
+                _ => false,
+            }
+        }
+
+        fn check_local_derive() -> bool {
+            struct LocalItem {
+                k: i32,
+            }
+            derive Copy, Clone, Eq, Debug for LocalItem;
+            let a = LocalItem { k: 5 };
+            let b = a.clone();
+            a == b and check_debug(a.ref, "LocalItem { k: 5 }")
+        }
+
+        pub fn run() -> i32 {
+            const CT_OK: bool = check_comptime();
+            if not CT_OK {
+                return 1;
+            }
+            let p = Point { x: 3, y: 4 };
+            if not (p == p.clone()) or not check_debug(p.ref, "Point { x: 3, y: 4 }") {
+                return 2;
+            }
+            let e = Empty {};
+            if not (e == e.clone()) or not check_debug(e.ref, "Empty {}") {
+                return 3;
+            }
+            let w = WrapNonCopy { inner: NonCopy { val: 9 }, tag: 2 };
+            let w2 = w.clone();
+            if not (w == w2) or not check_debug(w.ref, "WrapNonCopy { inner: NonCopy(9), tag: 2 }") {
+                return 4;
+            }
+            let e_timeout = ApiErr.net.Timeout;
+            let e_refused = ApiErr.net.Refused(443);
+            let e_tls = ApiErr.net.Tls { code: 7, detail: "eof" };
+            let e_tls2 = e_tls.clone();
+            let e_deep = ApiErr.parse.syntax.Unexpected(9);
+            if not check_debug(e_timeout.ref, "ApiErr.net.Timeout")
+                or not check_debug(e_refused.ref, "ApiErr.net.Refused(443)")
+                or not check_debug(e_tls2.ref, "ApiErr.net.Tls { code: 7, detail: \"eof\" }")
+                or not check_debug(e_deep.ref, "ApiErr.parse.syntax.Unexpected(9)")
+            {
+                return 5;
+            }
+            let gb = GenericBox<i32> { value: 77 };
+            if not (gb == gb.clone()) or not check_debug(gb.ref, "GenericBox { value: 77 }") {
+                return 6;
+            }
+            let m = Mixed { n: 1 };
+            if m.tag() != 42 or not check_debug(m.ref, "Mixed { n: 1 }") {
+                return 7;
+            }
+            let opts = Options { level: Level.high, enabled: true };
+            if not (opts == opts.clone()) {
+                return 8;
+            }
+            let lf = LogField { key: "k", value: FieldScalar.flag(true) };
+            let _lf2 = lf.clone();
+            let io_err = std.io.IoErr.WriteZero;
+            if not (io_err == io_err.clone()) or not check_debug(io_err.ref, "IoErr.WriteZero") {
+                return 9;
+            }
+            if not check_local_derive() {
+                return 10;
+            }
+            0
+        }
+    "#;
+    let case = NativeCase::new(source);
+    let cache_dir = case.0.join("cache");
+    let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    // Run twice against the same cache directory to cover both cold-cache write
+    // and warm-cache replay (including upstream std derives and shared
+    // `<compiler-operation.*>` generated functions).
+    for pass in ["cold", "warm"] {
+        let build = ProcessCommand::new(env!("CARGO_BIN_EXE_luna"))
+            .current_dir(&case.0)
+            .args([
+                "build",
+                "main.fl",
+                "--entry",
+                "run",
+                "--output",
+                "program",
+                "--opt-level",
+                "0",
+                "--fuel",
+                "10000000",
+                "--cache-dir",
+            ])
+            .arg(&cache_dir)
+            .arg("--sysroot")
+            .arg(&lib)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{pass} build failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let out = case.run();
+        assert_success(&out);
+        assert_eq!(
+            out.stdout, b"(signed-integer 0)\n",
+            "{pass} output mismatch"
+        );
+    }
+
+    // Named derive cannot list multiple traits.
+    assert!(
+        support::compile("struct P { x: i32 }\nderive:bad Copy, Clone for P;").is_err(),
+        "named multi-trait derive must fail"
+    );
 }

@@ -975,10 +975,12 @@ impl ReachabilityState {
             | K::RecordFieldNames(_)
             | K::ReflectCallable(_)
             | K::TypeId(_)
+            | K::TypeName(_)
             | K::ImplicitQuery { .. }
             | K::TypeHasField { .. }
             | K::TypeFieldType { .. }
             | K::StructFieldType { .. }
+            | K::VariantFieldType { .. }
             | K::FieldPtr { .. }
             | K::FieldValue { .. }
             | K::ComptimeFieldEntry { .. }

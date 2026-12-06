@@ -10,8 +10,8 @@ fn contains(span: rustc_span::Span, range: nir::program::SourceRange) -> bool {
         && range.end <= outer.end
 }
 
-fn selected(source: &Package<'_>, request: &hir::item::DeriveRequest<'_>) -> Option<OwnerId> {
-    let selection = request.strategy?;
+fn selected_target(source: &Package<'_>, target: &hir::item::DeriveTarget<'_>) -> Option<OwnerId> {
+    let selection = target.strategy?;
     let callee = match selection.kind {
         E::Application(head, _) | E::ExtendedApplication(head, _) => head,
         _ => selection,
@@ -25,6 +25,14 @@ fn selected(source: &Package<'_>, request: &hir::item::DeriveRequest<'_>) -> Opt
     };
     let owner = source.definition_owner(def_id)?;
     matches!(source.item(owner)?.kind, ItemKind::Deriver(_)).then_some(owner)
+}
+
+fn selected(source: &Package<'_>, request: &hir::item::DeriveRequest<'_>) -> Vec<OwnerId> {
+    request
+        .targets
+        .iter()
+        .filter_map(|target| selected_target(source, target))
+        .collect()
 }
 
 pub(in crate::program) fn with_context(package: &Package<'_>, mut failure: Error) -> Error {
@@ -45,9 +53,7 @@ pub(in crate::program) fn with_context(package: &Package<'_>, mut failure: Error
                 strategies.insert(owner);
             }
             ItemKind::Derive(request) => {
-                if let Some(strategy) = selected(package, request) {
-                    strategies.insert(strategy);
-                }
+                strategies.extend(selected(package, request));
             }
             _ => {}
         }
@@ -87,17 +93,18 @@ pub(in crate::program) fn with_context(package: &Package<'_>, mut failure: Error
                 message: format!("generated member `{}` originates here", item.ident.name),
             });
         }
-        if let ItemKind::Derive(request) = &item.kind
-            && let Some(strategy) = selected(package, request)
-            && strategies.contains(&strategy)
-        {
-            notes.push(DiagnosticNote {
-                source: source(item.span),
-                message: format!(
-                    "derive use site of strategy `{}`",
-                    package.item(strategy).unwrap().ident.name
-                ),
-            });
+        if let ItemKind::Derive(request) = &item.kind {
+            for strategy in selected(package, request) {
+                if strategies.contains(&strategy) {
+                    notes.push(DiagnosticNote {
+                        source: source(item.span),
+                        message: format!(
+                            "derive use site of strategy `{}`",
+                            package.item(strategy).unwrap().ident.name
+                        ),
+                    });
+                }
+            }
         }
     }
     failure.notes.extend(notes);

@@ -9,6 +9,19 @@ use diagnostic::DiagnosticContext;
 use resolve::{ModuleTree, ScopeId};
 use rustc_span::SourceMap;
 
+/// Hook invoked on the closed-upstream HIR prefix right before `FLHB` encoding
+/// and downstream lowering so upstream `derive` requests expand into stable
+/// `OwnerId`s strictly below `upstream_owner_end` while preserving `Deriver`s.
+pub type UpstreamDeriveExpander<'session> = Arc<
+    dyn for<'hir> Fn(
+            &hir::Package<'hir>,
+            &'hir hir::HirArena,
+        ) -> Result<Option<hir::Package<'hir>>, String>
+        + Send
+        + Sync
+        + 'session,
+>;
+
 /// All inputs required to lower one file's AST to HIR.
 pub struct HirQueryInput<'session> {
     /// Parsed AST of the source file.
@@ -33,8 +46,17 @@ pub struct HirQueryInput<'session> {
     pub materialize_hir_base_bodies: bool,
     /// Exact `SourceMap` end byte position of upstream files for span checks.
     pub upstream_source_end_pos: u32,
+    /// Exact resolver `DefId` frontier of the closed-upstream prefix so
+    /// upstream derivation expansion and `FLHB` encoding never depend on
+    /// downstream definition counts.
+    pub upstream_def_count: Option<u32>,
     /// Resolution IDs of packages belonging to the closed-upstream prefix.
     pub upstream_package_ids: Vec<u32>,
+    /// Optional hook to expand upstream `ItemKind::Derive` items into the
+    /// closed-upstream HIR prefix before `captured_hir_base` encoding.
+    pub upstream_derive_expander: Option<UpstreamDeriveExpander<'session>>,
+    /// Receives any error returned by `upstream_derive_expander`.
+    pub upstream_derive_error: Arc<Mutex<Option<String>>>,
     /// When set on cold fill, receives the encoded `FLHB` upstream HIR prefix
     /// captured right after lowering `prefix_files` and upstream directory modules.
     pub captured_hir_base: Option<Arc<Mutex<Option<Vec<u8>>>>>,
@@ -62,7 +84,10 @@ impl<'session> HirQueryInput<'session> {
             predecoded_hir_base: Mutex::new(None),
             materialize_hir_base_bodies: false,
             upstream_source_end_pos: 0,
+            upstream_def_count: None,
             upstream_package_ids: Vec::new(),
+            upstream_derive_expander: None,
+            upstream_derive_error: Arc::new(Mutex::new(None)),
             captured_hir_base: None,
             source_map,
             diagnostics,

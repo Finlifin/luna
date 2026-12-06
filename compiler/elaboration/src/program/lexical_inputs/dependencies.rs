@@ -782,9 +782,11 @@ impl<'a, 'h> Reads<'a, 'h> {
                 self.push(Node::Body(def.body))?;
             }
             ItemKind::Derive(def) => {
-                self.expression(def.trait_ref)?;
+                for target in def.targets {
+                    self.expression(target.trait_ref)?;
+                    self.optional(target.strategy)?;
+                }
                 self.expression(def.self_ty)?;
-                self.optional(def.strategy)?;
                 self.clauses(def.clause_params, def.clause_constraints)?;
             }
             ItemKind::FunctionTemplateInstance { .. } | ItemKind::TestTemplateInstance { .. } => {

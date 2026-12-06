@@ -378,6 +378,9 @@ impl Ordinary {
     pub(super) fn leave_arm(&mut self, checker: &mut Checker<'_, '_>) {
         if let Some(data) = self.data.take() {
             checker.generator_data = data;
+            checker
+                .generator_cells
+                .retain(|id, _| checker.generator_data.contains_key(id));
         }
     }
 

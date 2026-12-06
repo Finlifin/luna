@@ -377,7 +377,7 @@ trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | defin
 assoc_decl -> assoc id: expr (= expr)? clauses?
 impl_def -> comptime? impl expr clauses? { (definition | statement)* }
 impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
-derive_def -> comptime? derive expr for expr clauses?
+derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 deriver_def -> derive fn id (parameter*)? for expr clauses? { (assoc_decl | definition | statement)* }
 test_def -> test id? block
 module_def -> mod id { (configuration | definition | statement)* }

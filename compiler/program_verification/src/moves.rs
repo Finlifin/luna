@@ -13463,6 +13463,71 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         origins::bind_input_origins(&layout, origins, domains, &mut self.fuel, source)
     }
 
+    fn is_enum_storage_type(&self, ty: &Term) -> bool {
+        matches!(ty, Term::Optional(_) | Term::ErrorResult { .. })
+            || matches!(
+                ty,
+                Term::Nominal { declaration, .. }
+                    if self.package.is_some_and(|pkg| {
+                        pkg.enums.iter().any(|e| e.declaration == *declaration)
+                    })
+            )
+    }
+
+    /// Resolve all storage types reachable from `root_ty` along an unqualified
+    /// physical `path` (which may cross one or more enums whose active variant
+    /// is tracked separately via guards). Returns `(candidate_types, first_enum_depth)`.
+    fn physical_field_types(
+        &mut self,
+        root_ty: &Term,
+        path: &[usize],
+        source: SourceRange,
+    ) -> Result<(Vec<Term>, Option<usize>), Error> {
+        let mut current_types = vec![completion_type(root_ty).clone()];
+        let mut first_enum_depth = None;
+        for (depth, &index) in path.iter().enumerate() {
+            let mut next_types = Vec::new();
+            for current in &current_types {
+                if self.fuel == 0 {
+                    return Err(error(source, "temporary field type budget exhausted"));
+                }
+                self.fuel -= 1;
+                if self.is_enum_storage_type(current) {
+                    first_enum_depth.get_or_insert(depth);
+                    let variants = self.owned_variant_fields(current, source)?;
+                    for variant in variants {
+                        if let Some(field_ty) = variant.get(index) {
+                            let next = completion_type(field_ty).clone();
+                            if !next_types.contains(&next) {
+                                next_types.push(next);
+                            }
+                        }
+                    }
+                } else {
+                    match owned_field_type(self.package, current, &[index], &mut self.fuel, source)
+                    {
+                        Ok(next) => {
+                            let next = completion_type(&next).clone();
+                            if !next_types.contains(&next) {
+                                next_types.push(next);
+                            }
+                        }
+                        Err(err) => {
+                            if first_enum_depth.is_none() {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            current_types = next_types;
+            if current_types.is_empty() {
+                break;
+            }
+        }
+        Ok((current_types, first_enum_depth))
+    }
+
     fn guarded_memory_projection(
         &mut self,
         base: &Place,
@@ -13474,8 +13539,69 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         let root = flow
             .types
             .get(&base.root)
-            .ok_or_else(|| error(source, "conditional memory root type missing"))?;
-        let ty = self.field_type(root, &base.fields, source)?;
+            .ok_or_else(|| error(source, "conditional memory root type missing"))?
+            .clone();
+        let (candidates, first_enum_depth) =
+            self.physical_field_types(&root, &base.fields, source)?;
+        if let Some(enum_depth) = first_enum_depth {
+            let outer_owner = Place {
+                root: base.root,
+                fields: base.fields[..enum_depth].to_vec(),
+            };
+            flow.state.require_present(&outer_owner).map_err(|reason| {
+                error(
+                    source,
+                    format!("conditional memory owner unavailable: {reason:?}"),
+                )
+            })?;
+            let mut resolved_ty: Option<Term> = None;
+            let mut last_error: Option<String> = None;
+            for candidate in candidates {
+                let mut traversal = match super::memory::StorageTraversal::new(
+                    self.package,
+                    &candidate,
+                    &[],
+                    &mut self.fuel,
+                ) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        last_error = Some(reason);
+                        continue;
+                    }
+                };
+                if let Err(reason) =
+                    traversal.then_guarded(self.package, fields, guards, &mut self.fuel)
+                {
+                    last_error = Some(reason);
+                    continue;
+                }
+                if let Some(existing) = &resolved_ty {
+                    if *existing != traversal.target.ty {
+                        return Err(error(
+                            source,
+                            "nested conditional memory projection has ambiguous target type",
+                        ));
+                    }
+                } else {
+                    resolved_ty = Some(traversal.target.ty);
+                }
+            }
+            let Some(target_ty) = resolved_ty else {
+                return Err(error(
+                    source,
+                    last_error.unwrap_or_else(|| {
+                        "nested conditional memory projection has no matching variant".to_string()
+                    }),
+                ));
+            };
+            let mut place = base.clone();
+            place.fields.extend(fields.iter().map(|(_, index)| *index));
+            return Ok(Some((place, target_ty)));
+        }
+        let ty = candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| error(source, "conditional memory base type missing"))?;
         let mut traversal =
             super::memory::StorageTraversal::new(self.package, &ty, &[], &mut self.fuel)
                 .map_err(|reason| error(source, reason))?;
@@ -13688,59 +13814,24 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         let Some(root_ty) = flow.types.get(&target.root).cloned() else {
             return Ok(initial);
         };
-        let mut current = completion_type(&root_ty).clone();
-        for (depth, &index) in target.fields.iter().enumerate() {
-            let is_enum = matches!(current, Term::Optional(_) | Term::ErrorResult { .. })
-                || matches!(
-                    &current,
-                    Term::Nominal { declaration, .. }
-                        if self.package.is_some_and(|pkg| {
-                            pkg.enums.iter().any(|e| e.declaration == *declaration)
-                        })
-                );
-            if is_enum {
-                let owner = Place {
-                    root: target.root,
-                    fields: target.fields[..depth].to_vec(),
-                };
-                let owner_check = flow.state.require_present(&owner);
-                if owner_check.is_err() {
-                    return Ok(owner_check);
-                }
-                let variants = self.owned_variant_fields(&current, source)?;
-                let mut valid = false;
-                for variant in variants {
-                    if let Some(field_ty) = variant.get(index) {
-                        let tail = &target.fields[depth + 1..];
-                        if tail.is_empty()
-                            || owned_field_type(
-                                self.package,
-                                field_ty,
-                                tail,
-                                &mut self.fuel,
-                                source,
-                            )
-                            .is_ok()
-                        {
-                            valid = true;
-                            break;
-                        }
-                    }
-                }
-                return Ok(if valid {
-                    Ok(())
-                } else {
-                    Err(crate::ownership::Error::MissingPlace)
-                });
-            }
-            let Ok(next) =
-                owned_field_type(self.package, &current, &[index], &mut self.fuel, source)
-            else {
-                return Ok(initial);
-            };
-            current = completion_type(&next).clone();
+        let Ok((candidates, Some(enum_depth))) =
+            self.physical_field_types(&root_ty, &target.fields, source)
+        else {
+            return Ok(initial);
+        };
+        let owner = Place {
+            root: target.root,
+            fields: target.fields[..enum_depth].to_vec(),
+        };
+        let owner_check = flow.state.require_present(&owner);
+        if owner_check.is_err() {
+            return Ok(owner_check);
         }
-        Ok(initial)
+        Ok(if !candidates.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::ownership::Error::MissingPlace)
+        })
     }
 
     fn memory_accesses(
@@ -15340,6 +15431,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 | K::OptionalAbsent
                 | K::Variant { .. }
                 | K::EnumVariantFieldPtr { .. }
+                | K::VariantFieldType { .. }
                 | K::ComptimeFieldEntry { .. }
                 | K::ConstructStruct { .. }
                 | K::ConstructEnum { .. }
@@ -16134,6 +16226,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 | K::OptionalAbsent
                 | K::Variant { .. }
                 | K::EnumVariantFieldPtr { .. }
+                | K::VariantFieldType { .. }
                 | K::ComptimeFieldEntry { .. }
                 | K::ConstructStruct { .. }
                 | K::ConstructEnum { .. }

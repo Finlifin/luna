@@ -291,6 +291,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::RecordFieldTypes(_)
         | K::ReflectCallable(_)
         | K::TypeId(_)
+        | K::TypeName(_)
         | K::BuildStruct(_)
         | K::BuildNewtype(_)
         | K::BuildEnum(_)
@@ -306,6 +307,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::TypeHasField { .. }
         | K::TypeFieldType { .. }
         | K::StructFieldType { .. }
+        | K::VariantFieldType { .. }
         | K::FieldPtr { .. }
         | K::FieldValue { .. }
         | K::ComptimeFieldEntry { .. }

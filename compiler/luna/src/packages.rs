@@ -2732,6 +2732,7 @@ fn compile_packages_core(
     }
 
     let mut references: Vec<_> = inputs.iter_mut().map(|(id, vfs)| (*id, vfs)).collect();
+    let mut upstream_def_count = None;
     let resolved = if let Some(upstream_key) = early_upstream_key
         && !any_upstream_used_macros
     {
@@ -2768,6 +2769,7 @@ fn compile_packages_core(
             }
             base
         };
+        upstream_def_count = Some(base.tree.def_count);
         resolve::extend_package_set_with_downstream(
             base,
             &session.source_map,
@@ -2842,8 +2844,10 @@ fn compile_packages_core(
     };
     if reordered_packages && upstream_count > 0 {
         input.upstream_source_end_pos = upstream_source_end_pos;
+        input.upstream_def_count = upstream_def_count;
         input.upstream_package_ids = partition.upstream.clone();
     }
+    let upstream_derive_error = Arc::clone(&input.upstream_derive_error);
     let using_hir_base = if let Some(hir_bytes) = preloaded_hir_base.take()
         && !any_upstream_used_macros
     {
@@ -2859,6 +2863,61 @@ fn compile_packages_core(
     } else {
         false
     };
+    if reordered_packages && upstream_count > 0 && !using_hir_base && emit != Emit::Hir {
+        let up_pkg_meta: Vec<(u32, u64, String)> = packages
+            .iter()
+            .filter(|p| upstream_set.contains(&p.resolution_id))
+            .map(|p| (p.resolution_id, p.identity, p.name.clone()))
+            .collect();
+        let up_identities: BTreeMap<u32, u64> = up_pkg_meta
+            .iter()
+            .map(|(res_id, ident, _)| (*res_id, *ident))
+            .collect();
+        let up_selectors = selectors;
+        let up_base_protocols = protocols.clone();
+        let up_target = target.clone();
+        let up_builtin_identity = builtin.and_then(|selected| {
+            up_pkg_meta
+                .iter()
+                .find(|(res_id, _, _)| *res_id == selected)
+                .map(|(_, ident, _)| *ident)
+        });
+        input.upstream_derive_expander = Some(Arc::new(move |upstream_pkg, arena| {
+            let has_derive = upstream_pkg
+                .owners()
+                .any(|(_, info)| matches!(info.node.expect_item().kind, hir::ItemKind::Derive(_)));
+            if !has_derive {
+                return Ok(None);
+            }
+            let pkg_refs: Vec<(u32, u64, &str)> = up_pkg_meta
+                .iter()
+                .map(|(res_id, ident, name)| (*res_id, *ident, name.as_str()))
+                .collect();
+            let mut up_protocols = crate::protocols::type_constructors::resolve_source(
+                upstream_pkg,
+                &pkg_refs,
+                up_selectors,
+                &up_base_protocols,
+            )?;
+            for (_, ident, name) in &up_pkg_meta {
+                up_protocols
+                    .package_names
+                    .entry(*ident)
+                    .or_insert_with(|| name.clone());
+            }
+            if let Some(ident) = up_builtin_identity {
+                up_protocols.builtin_implementation_packages.insert(ident);
+            }
+            elaboration::program::expand_upstream_derivations(
+                upstream_pkg,
+                arena,
+                &up_identities,
+                &up_protocols,
+                up_target.clone(),
+            )
+            .map_err(|error| format!("upstream derivation expansion failed: {error}"))
+        }));
+    }
     for (id, vfs) in &inputs {
         if using_hir_base && upstream_set.contains(id) {
             continue;
@@ -2889,6 +2948,13 @@ fn compile_packages_core(
     let hir = instance
         .enter(|compiler| compiler.try_hir_package())
         .map_err(|err| format!("HIR lowering query failed: {err}"))?;
+    if let Some(err) = upstream_derive_error
+        .lock()
+        .expect("upstream_derive_error lock")
+        .take()
+    {
+        return Err(err);
+    }
     if instance.diag_ctx.has_errors() {
         return Err(crate::diagnostic_render::failure_summary(
             &instance.diag_ctx,

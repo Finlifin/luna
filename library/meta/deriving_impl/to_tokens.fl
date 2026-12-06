@@ -4,7 +4,13 @@ use ast_impl.token.Token;
 use ast_impl.token_buffer.TokenBuffer;
 use builtin.{Symbol, Type, usize};
 use enums_impl as enums;
-use reflection_impl.structure.{enum_variant_field_types, enum_variant_paths, struct_field_names};
+use reflection_impl.structure.{
+    enum_variant_field_names,
+    enum_variant_field_types,
+    enum_variant_paths,
+    enum_variant_shapes,
+    struct_field_names,
+};
 use structs_impl as structs;
 
 ^{__flurry_derivation_default: true}
@@ -38,6 +44,8 @@ where
             TokenBuffer.concat_all(parts)
         } else {
             const V_PATHS = enum_variant_paths(Self);
+            const V_SHAPES = enum_variant_shapes(Self);
+            const VF_NAMES = enum_variant_field_names(Self);
             const VF_TYPES = enum_variant_field_types(Self);
             let v_idx = enums.comptime_enum_variant_index(self);
             let fvals = enums.comptime_enum_variant_field_values(self);
@@ -45,28 +53,55 @@ where
                 if v_idx == v {
                     const V_USIZE: usize = enums.to_usize(v);
                     const V_PATH = V_PATHS[v];
-                    const V_NAME: Symbol = V_PATH[V_PATH.length() - 1];
-                    parts.append(TokenBuffer.from_tokens([
-                        Token.punct(.dot, ".").with_spacing(.joint),
-                        Token.ident(V_NAME'tag_name),
-                    ]));
+                    inline for seg_i in 0..V_PATH.length() {
+                        const SEG: Symbol = V_PATH[seg_i];
+                        parts.append(TokenBuffer.from_tokens([
+                            Token.punct(.dot, ".").with_spacing(.joint),
+                            Token.ident(SEG'tag_name),
+                        ]));
+                    }
                     const FIELD_COUNT = VF_TYPES[v].length();
                     inline if FIELD_COUNT > 0 {
-                        parts.append(TokenBuffer.from_token(Token.punct(.lparen, "(")));
-                        inline for f in 0..FIELD_COUNT {
-                            const F_USIZE: usize = enums.to_usize(f);
-                            const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
-                            inline if f > 0 {
-                                parts.append(TokenBuffer.from_token(Token.punct(.comma, ",")));
+                        const V_SHAPE: Symbol = V_SHAPES[v];
+                        inline if V_SHAPE == .named {
+                            const F_NAMES = VF_NAMES[v];
+                            parts.append(TokenBuffer.from_token(Token.punct(.lbrace, "{")));
+                            inline for f in 0..FIELD_COUNT {
+                                const F_USIZE: usize = enums.to_usize(f);
+                                const F_NAME: Symbol = F_NAMES[f];
+                                const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                                inline if f > 0 {
+                                    parts.append(TokenBuffer.from_token(Token.punct(.comma, ",")));
+                                }
+                                parts.append(TokenBuffer.from_tokens([
+                                    Token.ident(F_NAME'tag_name).with_spacing(.joint),
+                                    Token.punct(.colon, ":"),
+                                ]));
+                                fvals.value<fty>(f) match {
+                                    fv? => {
+                                        parts.append(fv.as(ToTokens).to_tokens());
+                                    },
+                                    null => {},
+                                }
                             }
-                            fvals.value<fty>(f) match {
-                                fv? => {
-                                    parts.append(fv.as(ToTokens).to_tokens());
-                                },
-                                null => {},
+                            parts.append(TokenBuffer.from_token(Token.punct(.rbrace, "}")));
+                        } else {
+                            parts.append(TokenBuffer.from_token(Token.punct(.lparen, "(")));
+                            inline for f in 0..FIELD_COUNT {
+                                const F_USIZE: usize = enums.to_usize(f);
+                                const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                                inline if f > 0 {
+                                    parts.append(TokenBuffer.from_token(Token.punct(.comma, ",")));
+                                }
+                                fvals.value<fty>(f) match {
+                                    fv? => {
+                                        parts.append(fv.as(ToTokens).to_tokens());
+                                    },
+                                    null => {},
+                                }
                             }
+                            parts.append(TokenBuffer.from_token(Token.punct(.rparen, ")")));
                         }
-                        parts.append(TokenBuffer.from_token(Token.punct(.rparen, ")")));
                     }
                     return TokenBuffer.concat_all(parts);
                 }

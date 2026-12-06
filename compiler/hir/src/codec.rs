@@ -41,10 +41,10 @@ use crate::expr::{
 use crate::hir_id::{HirId, ItemLocalId, LocalDefId, OwnerId};
 use crate::idx::IndexVec;
 use crate::item::{
-    AssociatedDecl, Configuration, DeriveRequest, DeriverDef, EffectGroupDef, EffectModifiers,
-    EnumDef, FieldDef, FnModifiers, FnSig, FunctionTemplateApplication, FunctionTemplateBody,
-    FunctionTemplateClause, FunctionTemplateInput, FunctionTemplateInterface, ImplDef,
-    ImplementationPhase, Item, ItemKind, ModDef, PatternFnArm, QuoteFnArm, StructDef,
+    AssociatedDecl, Configuration, DeriveRequest, DeriveTarget, DeriverDef, EffectGroupDef,
+    EffectModifiers, EnumDef, FieldDef, FnModifiers, FnSig, FunctionTemplateApplication,
+    FunctionTemplateBody, FunctionTemplateClause, FunctionTemplateInput, FunctionTemplateInterface,
+    ImplDef, ImplementationPhase, Item, ItemKind, ModDef, PatternFnArm, QuoteFnArm, StructDef,
     TestTemplateInterface, TestTemplatePort, TraitDef, UseKind, UsePath, Variant, VariantKind,
 };
 use crate::node::Node;
@@ -57,8 +57,11 @@ use crate::trait_sources::{TraitSourceName, TraitSourcePlan};
 use crate::{AttributeTarget, DeferredDefinitionAttribute, Package};
 
 const MAGIC: [u8; 4] = *b"FLHB";
-const VERSION: u32 = 2;
+
+const VERSION: u32 = 4;
+
 const MAX_COLLECTION_LEN: usize = 16 * 1024 * 1024;
+
 const PARALLEL_DECODE_MIN_BYTES: usize = 32 * 1024;
 
 /// On-demand decoder for lazy upstream HIR [`Body`] payloads.
@@ -1651,9 +1654,12 @@ impl HirWriter {
                     ImplementationPhase::Runtime => 0,
                     ImplementationPhase::Comptime => 1,
                 });
-                self.write_expr(req.trait_ref)?;
+                self.enc.write_var_u32(req.targets.len() as u32);
+                for target in req.targets {
+                    self.write_expr(target.trait_ref)?;
+                    self.write_opt_expr(target.strategy)?;
+                }
                 self.write_expr(req.self_ty)?;
-                self.write_opt_expr(req.strategy)?;
                 self.write_clause_params(req.clause_params)?;
                 self.write_clause_constraints(req.clause_constraints)?;
             }
@@ -3481,11 +3487,20 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                         ));
                     }
                 };
+                let target_count = self.read_len("DeriveRequest.targets")?;
+                let mut targets = Vec::with_capacity(target_count);
+                for _ in 0..target_count {
+                    let trait_ref = self.read_expr_alloc()?;
+                    let strategy = self.read_opt_expr_alloc()?;
+                    targets.push(DeriveTarget {
+                        trait_ref,
+                        strategy,
+                    });
+                }
                 Ok(ItemKind::Derive(DeriveRequest {
                     phase,
-                    trait_ref: self.read_expr_alloc()?,
+                    targets: self.arena.alloc_derive_target_slice(targets),
                     self_ty: self.read_expr_alloc()?,
-                    strategy: self.read_opt_expr_alloc()?,
                     clause_params: self.read_clause_params()?,
                     clause_constraints: self.read_clause_constraints()?,
                 }))

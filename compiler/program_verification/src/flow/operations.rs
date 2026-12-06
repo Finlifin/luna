@@ -164,6 +164,7 @@ impl Walker<'_> {
             | K::RecordFieldNames(subject)
             | K::ReflectCallable(subject)
             | K::TypeId(subject)
+            | K::TypeName(subject)
             | K::TupleLen(subject)
             | K::TupleElem(subject)
             | K::CompileError(subject)
@@ -684,6 +685,11 @@ impl Walker<'_> {
             }
             K::EnumVariantFieldPtr {
                 pointer,
+                variant,
+                field,
+            }
+            | K::VariantFieldType {
+                subject: pointer,
                 variant,
                 field,
             }

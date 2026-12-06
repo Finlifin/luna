@@ -778,6 +778,7 @@ fn walk_mut(
                     | K::RecordFieldTypes(value)
                     | K::ReflectCallable(value)
                     | K::TypeId(value)
+                    | K::TypeName(value)
                     | K::BuildStruct(value)
                     | K::BuildNewtype(value)
                     | K::BuildMetadata {
@@ -859,6 +860,11 @@ fn walk_mut(
                     K::BitWindow { value, start, end }
                     | K::EnumVariantFieldPtr {
                         pointer: value,
+                        variant: start,
+                        field: end,
+                    }
+                    | K::VariantFieldType {
+                        subject: value,
                         variant: start,
                         field: end,
                     }

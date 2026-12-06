@@ -220,11 +220,7 @@ impl<'h> Frame<'h> {
                 }
                 let prune_type_dead = checker.is_type_assumption(source_condition)
                     && (checker.dependent_signature_instantiation
-                        || (!checker.checking_open_behavior
-                            && self
-                                .ambient
-                                .as_ref()
-                                .is_none_or(|ambient| !ambient.suppressed)));
+                        || !checker.checking_open_behavior);
                 if self.selection == Some(usize::from(true)) && prune_type_dead {
                     let dead_yes = CheckedBlock::Ordinary(n::Expr {
                         ty: p(P::Never),
@@ -308,11 +304,7 @@ impl<'h> Frame<'h> {
                 if self.selection == Some(usize::from(false))
                     && checker.is_type_assumption(source_condition)
                     && (checker.dependent_signature_instantiation
-                        || (!checker.checking_open_behavior
-                            && self
-                                .ambient
-                                .as_ref()
-                                .is_none_or(|ambient| !ambient.suppressed)))
+                        || !checker.checking_open_behavior)
                 {
                     self.join_selected_exits(&condition, value.selected_exit(), false);
                     let dead_no = n::Expr {

@@ -8274,7 +8274,7 @@ impl Checker<'_, '_> {
         self.resolve_ptc_associated_calls_inner(ty, span, 0)
     }
 
-    fn resolve_variant_field_type(
+    pub(super) fn resolve_variant_field_type(
         &self,
         subject: &Term,
         variant: &Term,

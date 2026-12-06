@@ -246,6 +246,7 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             | K::RecordFieldTypes(value)
             | K::ReflectCallable(value)
             | K::TypeId(value)
+            | K::TypeName(value)
             | K::BuildStruct(value)
             | K::BuildNewtype(value)
             | K::BuildMetadata {
@@ -327,6 +328,11 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             K::BitWindow { value, start, end }
             | K::EnumVariantFieldPtr {
                 pointer: value,
+                variant: start,
+                field: end,
+            }
+            | K::VariantFieldType {
+                subject: value,
                 variant: start,
                 field: end,
             }

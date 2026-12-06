@@ -442,6 +442,65 @@ impl Interpreter<'_> {
                 };
                 Ok(Value::Type(ft))
             }
+            F::VariantFieldType => {
+                let [subject, variant_val, field_val] = operands.as_slice() else {
+                    return Err(self.failure(ErrorKind::Type, Some(source)));
+                };
+                let Value::Type(ty) = subject else {
+                    return Err(self.failure(ErrorKind::Type, Some(source)));
+                };
+                let to_index = |val: &Value| -> Result<usize, Error> {
+                    match val {
+                        Value::UnsignedInteger(v) => usize::try_from(*v)
+                            .map_err(|_| self.failure(ErrorKind::IndexOutOfBounds, Some(source))),
+                        Value::Integer(int) => int
+                            .to_unsigned(64)
+                            .map_err(|_| self.failure(ErrorKind::IndexOutOfBounds, Some(source)))
+                            .and_then(|v| {
+                                usize::try_from(v).map_err(|_| {
+                                    self.failure(ErrorKind::IndexOutOfBounds, Some(source))
+                                })
+                            }),
+                        _ => Err(self.failure(ErrorKind::Type, Some(source))),
+                    }
+                };
+                let v_idx = to_index(variant_val)?;
+                let f_idx = to_index(field_val)?;
+                let Term::Nominal {
+                    declaration,
+                    arguments,
+                } = ty
+                else {
+                    return Err(self.failure(ErrorKind::Type, Some(source)));
+                };
+                let world = self
+                    .declaration_world
+                    .ok_or_else(|| self.failure(ErrorKind::Type, Some(source)))?;
+                let enum_def = world
+                    .enums
+                    .iter()
+                    .find(|e| e.declaration == *declaration)
+                    .ok_or_else(|| self.failure(ErrorKind::Type, Some(source)))?;
+                let variant = enum_def
+                    .variants
+                    .get(v_idx)
+                    .ok_or_else(|| self.failure(ErrorKind::IndexOutOfBounds, Some(source)))?;
+                let raw_ty = variant
+                    .fields
+                    .get(f_idx)
+                    .ok_or_else(|| self.failure(ErrorKind::IndexOutOfBounds, Some(source)))?;
+                let field_ty = if enum_def.type_parameters.is_empty() {
+                    raw_ty.clone()
+                } else {
+                    let binders = enum_def
+                        .parameter_binders()
+                        .map_err(|_| self.failure(ErrorKind::Type, Some(source)))?;
+                    raw_ty
+                        .instantiate_parameters(&binders, arguments)
+                        .map_err(|_| self.failure(ErrorKind::Type, Some(source)))?
+                };
+                Ok(Value::Type(field_ty))
+            }
             F::FieldValue => {
                 let mut iter = operands.into_iter();
                 let target = iter
@@ -748,6 +807,11 @@ impl Interpreter<'_> {
             K::TypeHasField { subject, field } => (F::TypeHasField, vec![subject, field]),
             K::TypeFieldType { subject, field } => (F::TypeFieldType, vec![subject, field]),
             K::StructFieldType { subject, field } => (F::StructFieldType, vec![subject, field]),
+            K::VariantFieldType {
+                subject,
+                variant,
+                field,
+            } => (F::VariantFieldType, vec![subject, variant, field]),
             K::FieldValue { value, field } => (F::FieldValue, vec![value, field]),
             K::ComptimeFieldEntry { value, field, ty } => {
                 (F::ComptimeFieldEntry, vec![value, field, ty])

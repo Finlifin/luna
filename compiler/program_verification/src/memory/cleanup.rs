@@ -8,9 +8,13 @@ pub(super) fn charge_read(read: &Access, fuel: &mut usize) -> Result<(), String>
     bound_type(&read.ty, fuel)
 }
 
-fn private_storage_roots(body: &Expr, fuel: &mut usize) -> Result<BTreeSet<LocalId>, String> {
+fn private_storage_roots(
+    body: &Expr,
+    fuel: &mut usize,
+) -> Result<(BTreeSet<LocalId>, bool), String> {
     let mut candidates = BTreeSet::new();
     let mut exposed = BTreeSet::new();
+    let mut has_enum_index_ops = false;
     nir::visit::expression_pruned(body, fuel, |node, fuel| {
         let mut expose = |expr: &Expr, fuel: &mut usize| {
             nir::visit::expression_pruned(expr, fuel, |node, _| {
@@ -21,6 +25,9 @@ fn private_storage_roots(body: &Expr, fuel: &mut usize) -> Result<BTreeSet<Local
             })
         };
         match &node.kind {
+            K::EnumVariantFieldPtr { .. } | K::ConstructEnum { .. } => {
+                has_enum_index_ops = true;
+            }
             K::Let { binding, .. } => {
                 candidates.insert(*binding);
             }
@@ -54,7 +61,7 @@ fn private_storage_roots(body: &Expr, fuel: &mut usize) -> Result<BTreeSet<Local
             .ok_or("private pointer exclusion budget exhausted")?;
         candidates.remove(&binding);
     }
-    Ok(candidates)
+    Ok((candidates, has_enum_index_ops))
 }
 
 fn collect_pattern_storage(
@@ -159,7 +166,11 @@ fn collect_pattern_storage(
 impl Infer<'_, '_, '_, '_, '_> {
     pub(super) fn prepare_private_storage_roots(&mut self, body: &Expr) -> Result<(), String> {
         if self.round.cleanup.is_some() {
-            self.private_storage_roots = private_storage_roots(body, self.fuel)?;
+            let (roots, has_enum_ops) = private_storage_roots(body, self.fuel)?;
+            self.private_storage_roots = roots;
+            self.track_const_usizes = has_enum_ops;
+        } else {
+            self.track_const_usizes = true;
         }
         Ok(())
     }
@@ -549,7 +560,7 @@ mod private_storage_tests {
         ] {
             assert_eq!(
                 private_storage_roots(&block(statements), &mut 1000).unwrap(),
-                BTreeSet::from([id(2)])
+                (BTreeSet::from([id(2)]), false)
             );
         }
     }
@@ -569,7 +580,7 @@ mod private_storage_tests {
             assert_eq!(
                 private_storage_roots(&block(vec![binding(1), binding(2), closure]), &mut 1000)
                     .unwrap(),
-                BTreeSet::from([id(2)])
+                (BTreeSet::from([id(2)]), false)
             );
         }
     }
@@ -653,7 +664,7 @@ mod private_storage_tests {
         assert!(private_storage_roots(&body, &mut 0).is_err());
         assert_eq!(
             private_storage_roots(&body, &mut 1000).unwrap(),
-            BTreeSet::from([id(1), id(2)])
+            (BTreeSet::from([id(1), id(2)]), false)
         );
     }
 }

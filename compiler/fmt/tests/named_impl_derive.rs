@@ -102,3 +102,41 @@ enum Flag {
         "`impl use` formatting must be idempotent"
     );
 }
+
+#[test]
+fn formats_multi_trait_derive_cleanly_and_idempotently() {
+    let src = "\
+derive Copy, Eq, Clone, Debug for DeserializeErr;
+comptime derive ComptimeEq, ComptimeClone, ComptimeDebug for DeserializeErr;
+derive Copy, CustomTag.use(tag_42), Eq for GenericBox<T> where T :- Copy + Eq;
+";
+
+    let cfg = FormatConfig::default();
+    let formatted = format_source(src, "multi_derive.fl", &cfg, false)
+        .expect("formatting multi-trait derive should succeed")
+        .formatted;
+    assert!(
+        formatted.contains("derive Copy, Eq, Clone, Debug for DeserializeErr;"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "comptime derive ComptimeEq, ComptimeClone, ComptimeDebug for DeserializeErr;"
+        ),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "derive Copy, CustomTag.use(tag_42), Eq for GenericBox<T> where T :- Copy + Eq;"
+        ),
+        "{formatted}"
+    );
+
+    let second = format_source(&formatted, "multi_derive.fl", &cfg, false)
+        .expect("second format pass for multi-trait derive should succeed")
+        .formatted;
+    assert_eq!(
+        formatted, second,
+        "multi-trait derive formatting must be idempotent"
+    );
+}

@@ -214,7 +214,9 @@ impl Checker<'_, '_> {
             // behavior witness models runtime bodies, not boundary invocation.
             if !self.checking_open_behavior {
                 for boundary in [start, end] {
-                    let checked = self.expr(boundary, Some(&p(P::Integer)))?;
+                    let checked = self.with_staged_input(true, |this| {
+                        this.expr(boundary, Some(&p(P::Integer)))
+                    })?;
                     self.check_inline_input_availability(
                         &checked,
                         &BTreeSet::new(),
@@ -266,6 +268,10 @@ impl Checker<'_, '_> {
         let saved_locals = self.locals.clone();
         let input_boundary = self.input_facts.lexical_boundary();
         let saved_data = self.generator_data.clone();
+        let saved_cells = self.generator_cells.clone();
+        let saved_code_values = self.code_values.clone();
+        let saved_pattern_codes = self.pattern_codes.clone();
+        let saved_any_result = self.any_result_code_locals.clone();
         let saved_immutable = self.immutable.clone();
         let saved_context = self.context.clone();
         let saved_selection = self.inline_selection;
@@ -281,6 +287,10 @@ impl Checker<'_, '_> {
                 self.locals = saved_locals.clone();
                 self.input_facts.leave_lexical(&input_boundary);
                 self.generator_data = saved_data.clone();
+                self.generator_cells = saved_cells.clone();
+                self.code_values = saved_code_values.clone();
+                self.pattern_codes = saved_pattern_codes.clone();
+                self.any_result_code_locals = saved_any_result.clone();
                 self.immutable = saved_immutable.clone();
                 self.context = saved_context.clone();
                 self.local_runtime_origins = saved_runtime_origins.clone();
@@ -451,20 +461,7 @@ impl Checker<'_, '_> {
                     current = next.map_err(|e| error(iter.span, e.to_string()))?;
                 }
             }
-            iterations.push(n::Expr {
-                source: source(expr.span),
-                ty: p(P::Never),
-                kind: K::Break(identity),
-            });
-            let body = n::Expr {
-                source: source(expr.span),
-                ty: p(P::Never),
-                kind: K::Block {
-                    statements: iterations,
-                    result: None,
-                },
-            };
-            let result = self.expanded_loop(body, identity, expr.span)?;
+            let result = self.finish_inline_loop(iterations, identity, expr.span)?;
             if let Some(expected) = expected {
                 self.require_expression(&result.ty, expected, expr.span)?;
             }
@@ -474,6 +471,10 @@ impl Checker<'_, '_> {
         self.locals = saved_locals;
         self.input_facts.leave_lexical(&input_boundary);
         self.generator_data = saved_data;
+        self.generator_cells = saved_cells;
+        self.code_values = saved_code_values;
+        self.pattern_codes = saved_pattern_codes;
+        self.any_result_code_locals = saved_any_result;
         self.immutable = saved_immutable;
         self.context = saved_context;
         self.inline_selection = saved_selection;
@@ -545,6 +546,10 @@ impl Checker<'_, '_> {
         let saved_locals = self.locals.clone();
         let input_boundary = self.input_facts.lexical_boundary();
         let saved_data = self.generator_data.clone();
+        let saved_cells = self.generator_cells.clone();
+        let saved_code_values = self.code_values.clone();
+        let saved_pattern_codes = self.pattern_codes.clone();
+        let saved_any_result = self.any_result_code_locals.clone();
         let saved_immutable = self.immutable.clone();
         let saved_context = self.context.clone();
         let saved_selection = self.inline_selection;
@@ -595,6 +600,10 @@ impl Checker<'_, '_> {
                 self.locals = saved_locals.clone();
                 self.input_facts.leave_lexical(&input_boundary);
                 self.generator_data = saved_data.clone();
+                self.generator_cells = saved_cells.clone();
+                self.code_values = saved_code_values.clone();
+                self.pattern_codes = saved_pattern_codes.clone();
+                self.any_result_code_locals = saved_any_result.clone();
                 self.immutable = saved_immutable.clone();
                 self.context = saved_context.clone();
                 self.local_runtime_origins = saved_runtime_origins.clone();
@@ -656,6 +665,10 @@ impl Checker<'_, '_> {
                 self.locals = saved_locals.clone();
                 self.input_facts.leave_lexical(&input_boundary);
                 self.generator_data = saved_data.clone();
+                self.generator_cells = saved_cells.clone();
+                self.code_values = saved_code_values.clone();
+                self.pattern_codes = saved_pattern_codes.clone();
+                self.any_result_code_locals = saved_any_result.clone();
                 self.immutable = saved_immutable.clone();
                 self.context = saved_context.clone();
                 self.local_runtime_origins = saved_runtime_origins.clone();
@@ -861,20 +874,7 @@ impl Checker<'_, '_> {
                     &saved_delivery_ids,
                 )?);
             }
-            iterations.push(n::Expr {
-                source: source(expr.span),
-                ty: p(P::Never),
-                kind: K::Break(identity),
-            });
-            let loop_body = n::Expr {
-                source: source(expr.span),
-                ty: p(P::Never),
-                kind: K::Block {
-                    statements: iterations,
-                    result: None,
-                },
-            };
-            let expanded = self.expanded_loop(loop_body, identity, expr.span)?;
+            let expanded = self.finish_inline_loop(iterations, identity, expr.span)?;
             let fresh = u32::try_from(self.expansion_sources.len())
                 .map_err(|_| error(expr.span, "tuple iteration source space exhausted"))?;
             self.expansion_sources.push(n::ExpansionSource {
@@ -920,6 +920,10 @@ impl Checker<'_, '_> {
         self.locals = saved_locals;
         self.input_facts.leave_lexical(&input_boundary);
         self.generator_data = saved_data;
+        self.generator_cells = saved_cells;
+        self.code_values = saved_code_values;
+        self.pattern_codes = saved_pattern_codes;
+        self.any_result_code_locals = saved_any_result;
         self.immutable = saved_immutable;
         self.context = saved_context;
         self.inline_selection = saved_selection;
@@ -953,6 +957,7 @@ impl Checker<'_, '_> {
             .ok_or_else(|| error(loop_span, "inline loop identity space exhausted"))?;
         let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
         let mut fuel = before;
+        let mut has_continue = false;
         let rewritten = (|| {
             // Element-pattern failure lives in the prefix and must skip only
             // this unrolled iteration, just like a source-body continue.
@@ -960,6 +965,7 @@ impl Checker<'_, '_> {
                 nir::visit::expression_mut(expression, &mut fuel, |node, _| {
                     if matches!(node.kind, K::Continue(target) if target == loop_identity) {
                         node.kind = K::Break(iteration);
+                        has_continue = true;
                     }
                     Ok(())
                 })?;
@@ -969,21 +975,35 @@ impl Checker<'_, '_> {
         self.required_steps -= (before - fuel) as u64;
         rewritten.map_err(|e| error(body_span, e))?;
         statements.push(checked);
-        statements.push(n::Expr {
-            source: source(body_span),
-            ty: p(P::Never),
-            kind: K::Break(iteration),
-        });
-        let iteration_body = n::Expr {
-            // The wrapper and source body have distinct cleanup boundaries.
-            source: source(loop_span),
-            ty: p(P::Never),
-            kind: K::Block {
-                statements,
-                result: None,
-            },
+        let mut expanded = if has_continue {
+            statements.push(n::Expr {
+                source: source(body_span),
+                ty: p(P::Never),
+                kind: K::Break(iteration),
+            });
+            let iteration_body = n::Expr {
+                // The wrapper and source body have distinct cleanup boundaries.
+                source: source(loop_span),
+                ty: p(P::Never),
+                kind: K::Block {
+                    statements,
+                    result: None,
+                },
+            };
+            self.expanded_loop(iteration_body, iteration, body_span)?
+        } else {
+            let diverges = statements.iter().any(|stmt| is_never(&stmt.ty));
+            n::Expr {
+                // The wrapper and source body still have distinct cleanup
+                // boundaries once freshened, without a synthetic loop header.
+                source: source(loop_span),
+                ty: p(if diverges { P::Never } else { P::Void }),
+                kind: K::Block {
+                    statements,
+                    result: None,
+                },
+            }
         };
-        let mut expanded = self.expanded_loop(iteration_body, iteration, body_span)?;
         constants::charge_copy(&expanded, &mut self.required_steps, loop_span)?;
         let renaming = cmtt::freshen_with_renaming(
             &mut expanded,
@@ -1015,6 +1035,67 @@ impl Checker<'_, '_> {
             self.local_runtime_deliveries.insert(rt_id, entry);
         }
         Ok(expanded)
+    }
+
+    /// Emit a plain sequential block for unrolled inline iterations when none
+    /// of them transfer control to `identity`, avoiding synthetic loop headers
+    /// and unnecessary fixpoint passes in downstream flow/resource verifiers.
+    fn finish_inline_loop(
+        &mut self,
+        mut iterations: Vec<n::Expr>,
+        identity: n::LocalId,
+        span: Span,
+    ) -> Result<n::Expr, Error> {
+        let before = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+        let mut fuel = before;
+        let mut targets_loop = false;
+        let scan = (|| {
+            for iteration in &iterations {
+                if targets_loop {
+                    break;
+                }
+                nir::visit::expression_pruned(iteration, &mut fuel, |node, _| {
+                    if targets_loop {
+                        return Ok(false);
+                    }
+                    if matches!(node.kind, K::Break(target) | K::Continue(target) if target == identity)
+                    {
+                        targets_loop = true;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+            }
+            Ok::<_, String>(())
+        })();
+        self.required_steps -= (before - fuel) as u64;
+        scan.map_err(|e| error(span, e))?;
+        if targets_loop {
+            iterations.push(n::Expr {
+                source: source(span),
+                ty: p(P::Never),
+                kind: K::Break(identity),
+            });
+            let body = n::Expr {
+                source: source(span),
+                ty: p(P::Never),
+                kind: K::Block {
+                    statements: iterations,
+                    result: None,
+                },
+            };
+            self.expanded_loop(body, identity, span)
+        } else {
+            let diverges = iterations.iter().any(|stmt| is_never(&stmt.ty));
+            Ok(n::Expr {
+                source: source(span),
+                ty: p(if diverges { P::Never } else { P::Void }),
+                kind: K::Block {
+                    statements: iterations,
+                    result: None,
+                },
+            })
+        }
     }
 
     /// Both the outer exit and each iteration use the caller's compilation

@@ -98,9 +98,11 @@ fn fixture<'h>(arena: &'h HirArena, target_package: u32) -> Package<'h> {
             DefId::new(0, 13),
             ItemKind::Derive(hir::item::DeriveRequest {
                 phase: hir::ImplementationPhase::Runtime,
-                trait_ref: requested,
+                targets: arena.alloc_derive_target_slice([hir::item::DeriveTarget {
+                    trait_ref: requested,
+                    strategy: Some(selected),
+                }]),
                 self_ty: target,
-                strategy: Some(selected),
                 clause_params: &[],
                 clause_constraints: &[],
             }),

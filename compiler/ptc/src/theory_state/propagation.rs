@@ -330,6 +330,13 @@ impl Search<'_> {
                     let mut inferred = has_fields.get(&(ty_root, field_root)).copied();
                     if inferred.is_none() {
                         for ty_id in state.classes.ordered_members(ty_root, fuel).ok()? {
+                            if crate::has_field::has_no_fields(
+                                &self.context.theory,
+                                &self.terms.nodes[ty_id],
+                            ) {
+                                inferred = Some(false);
+                                break;
+                            }
                             for f_id in state.classes.ordered_members(field_root, fuel).ok()? {
                                 charge(fuel, 1)?;
                                 if let nir::Term::Symbol(name) = &self.terms.nodes[f_id]

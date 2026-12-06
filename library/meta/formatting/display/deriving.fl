@@ -2,7 +2,15 @@ use builtin.{Symbol, Type, str, usize};
 use data.text.ComptimeTextBytes;
 use enums_impl as enums;
 use formatting.display.ComptimeDisplay;
-use reflection_impl.structure.{enum_variant_field_types, enum_variant_paths, struct_field_names};
+use reflection_impl.structure.{
+    enum_variant_field_names,
+    enum_variant_field_types,
+    enum_variant_paths,
+    enum_variant_shapes,
+    short_name_from_type_name,
+    struct_field_names,
+    type_name,
+};
 use structs_impl as structs;
 
 ^{__flurry_derivation_default: true}
@@ -11,62 +19,105 @@ where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
 {
     comptime fn fmt(self, .format: str = "") -> str {
+        const FULL_TYPE_NAME: str = type_name(Self);
+        const TYPE_NAME: str = short_name_from_type_name(FULL_TYPE_NAME);
         inline if Type.predicates.is_struct(Self) {
             const NAMES = struct_field_names(Self);
-            var out = "{";
-            var wrote = false;
-            inline for i in 0..NAMES.length() {
-                const sym: Symbol = NAMES[i];
-                inline if Type.predicates.has_field(Self, sym) {
-                    if wrote {
-                        out = out.as(ComptimeTextBytes).concat(", ");
+            inline if NAMES.length() == 0 {
+                TYPE_NAME.as(ComptimeTextBytes).concat(" {}")
+            } else {
+                var out = TYPE_NAME.as(ComptimeTextBytes).concat(" { ");
+                var wrote = false;
+                inline for i in 0..NAMES.length() {
+                    const sym: Symbol = NAMES[i];
+                    inline if Type.predicates.has_field(Self, sym) {
+                        if wrote {
+                            out = out.as(ComptimeTextBytes).concat(", ");
+                        }
+                        wrote = true;
+                        out = out
+                            .as(ComptimeTextBytes)
+                            .concat(sym'tag_name)
+                            .as(ComptimeTextBytes)
+                            .concat(": ")
+                            .as(ComptimeTextBytes)
+                            .concat(structs.field_value(self, sym).as(ComptimeDisplay).fmt());
                     }
-                    wrote = true;
-                    out = out
-                        .as(ComptimeTextBytes)
-                        .concat(sym'tag_name)
-                        .as(ComptimeTextBytes)
-                        .concat(": ")
-                        .as(ComptimeTextBytes)
-                        .concat(structs.field_value(self, sym).as(ComptimeDisplay).fmt());
                 }
+                out.as(ComptimeTextBytes).concat(" }")
             }
-            out.as(ComptimeTextBytes).concat("}")
         } else {
             const V_PATHS = enum_variant_paths(Self);
+            const V_SHAPES = enum_variant_shapes(Self);
+            const VF_NAMES = enum_variant_field_names(Self);
             const VF_TYPES = enum_variant_field_types(Self);
             let v_idx = enums.comptime_enum_variant_index(self);
             let fvals = enums.comptime_enum_variant_field_values(self);
             inline for v in 0..VF_TYPES.length() {
                 if v_idx == v {
                     const V_USIZE: usize = enums.to_usize(v);
+                    var out = TYPE_NAME;
                     const V_PATH = V_PATHS[v];
-                    const V_NAME: Symbol = V_PATH[V_PATH.length() - 1];
-                    var out = ".".as(ComptimeTextBytes).concat(V_NAME'tag_name);
+                    inline for seg_i in 0..V_PATH.length() {
+                        const SEG: Symbol = V_PATH[seg_i];
+                        out = out
+                            .as(ComptimeTextBytes)
+                            .concat(".")
+                            .as(ComptimeTextBytes)
+                            .concat(SEG'tag_name);
+                    }
                     const FIELD_COUNT = VF_TYPES[v].length();
                     inline if FIELD_COUNT > 0 {
-                        out = out.as(ComptimeTextBytes).concat("(");
-                        inline for f in 0..FIELD_COUNT {
-                            const F_USIZE: usize = enums.to_usize(f);
-                            const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
-                            inline if f > 0 {
-                                out = out.as(ComptimeTextBytes).concat(", ");
+                        const V_SHAPE: Symbol = V_SHAPES[v];
+                        inline if V_SHAPE == .named {
+                            const F_NAMES = VF_NAMES[v];
+                            out = out.as(ComptimeTextBytes).concat(" { ");
+                            inline for f in 0..FIELD_COUNT {
+                                const F_USIZE: usize = enums.to_usize(f);
+                                const F_NAME: Symbol = F_NAMES[f];
+                                const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                                inline if f > 0 {
+                                    out = out.as(ComptimeTextBytes).concat(", ");
+                                }
+                                out = out
+                                    .as(ComptimeTextBytes)
+                                    .concat(F_NAME'tag_name)
+                                    .as(ComptimeTextBytes)
+                                    .concat(": ");
+                                fvals.value<fty>(f) match {
+                                    fv? => {
+                                        out = out
+                                            .as(ComptimeTextBytes)
+                                            .concat(fv.as(ComptimeDisplay).fmt());
+                                    },
+                                    null => {},
+                                }
                             }
-                            fvals.value<fty>(f) match {
-                                fv? => {
-                                    out = out
-                                        .as(ComptimeTextBytes)
-                                        .concat(fv.as(ComptimeDisplay).fmt());
-                                },
-                                null => {},
+                            out = out.as(ComptimeTextBytes).concat(" }");
+                        } else {
+                            out = out.as(ComptimeTextBytes).concat("(");
+                            inline for f in 0..FIELD_COUNT {
+                                const F_USIZE: usize = enums.to_usize(f);
+                                const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                                inline if f > 0 {
+                                    out = out.as(ComptimeTextBytes).concat(", ");
+                                }
+                                fvals.value<fty>(f) match {
+                                    fv? => {
+                                        out = out
+                                            .as(ComptimeTextBytes)
+                                            .concat(fv.as(ComptimeDisplay).fmt());
+                                    },
+                                    null => {},
+                                }
                             }
+                            out = out.as(ComptimeTextBytes).concat(")");
                         }
-                        out = out.as(ComptimeTextBytes).concat(")");
                     }
                     return out;
                 }
             }
-            "."
+            TYPE_NAME
         }
     }
 }

@@ -126,9 +126,27 @@ fn members<'h>(
 pub(super) fn expand<'h>(
     source: &Package<'h>,
     arena: &'h HirArena,
-    resolved_defaults: &BTreeMap<OwnerId, OwnerId>,
+    resolved_defaults: &BTreeMap<(OwnerId, u32), OwnerId>,
     validated_deriver_attrs: &BTreeSet<OwnerId>,
     fuel: &mut usize,
+) -> Result<Package<'h>, Error> {
+    expand_with_options(
+        source,
+        arena,
+        resolved_defaults,
+        validated_deriver_attrs,
+        fuel,
+        false,
+    )
+}
+
+pub(super) fn expand_with_options<'h>(
+    source: &Package<'h>,
+    arena: &'h HirArena,
+    resolved_defaults: &BTreeMap<(OwnerId, u32), OwnerId>,
+    validated_deriver_attrs: &BTreeSet<OwnerId>,
+    fuel: &mut usize,
+    preserve_derivers: bool,
 ) -> Result<Package<'h>, Error> {
     let mut requests = Vec::new();
     let mut selected = BTreeSet::new();
@@ -143,86 +161,102 @@ pub(super) fn expand<'h>(
         charge(fuel, item.span)?;
         if let ItemKind::Derive(request) = &item.kind {
             fallback_span = item.span;
-            let selection_span = request.strategy.map_or(item.span, |expr| expr.span);
-            let (strategy, clause_arguments, arguments, extended) =
-                if let Some(selection) = request.strategy {
-                    let (callee, arguments, extended) = match selection.kind {
-                        E::Application(head, arguments) => (head, arguments, false),
-                        E::ExtendedApplication(head, arguments) => (head, arguments, true),
-                        _ => (selection, &[] as &[_], false),
-                    };
-                    let (head, clause_arguments) = match callee.kind {
-                        E::NFApplication(head, clause_args) => (head, clause_args),
-                        _ => (callee, &[] as &[_]),
-                    };
-                    let E::ResolvedDef { def_id, .. } = head.kind else {
-                        return Err(unsupported(selection.span, "computed strategy selection"));
-                    };
-                    let strategy = source
-                        .definition_owner(def_id)
-                        .ok_or_else(|| error(selection.span, "missing derivation strategy"))?;
-                    (strategy, clause_arguments, arguments, extended)
-                } else {
-                    let strategy = resolved_defaults.get(&owner).copied().ok_or_else(|| {
-                        error(item.span, "no applicable default derivation strategy found")
-                    })?;
-                    (strategy, &[] as &[_], &[] as &[_], false)
-                };
-            if !strategies.contains_key(&strategy) {
-                strategies.insert(strategy, members(source, strategy, fuel)?);
-            }
-            let ItemKind::Deriver(generator) = &source.item(strategy).unwrap().kind else {
-                unreachable!()
-            };
-            validate_strategy_parameters(generator.parameters, fuel)?;
-            *fuel = fuel
-                .checked_sub(arguments.len().saturating_add(generator.parameters.len()))
-                .ok_or_else(|| error(selection_span, "strategy input routing budget exhausted"))?;
-            // Nonempty signatures use ordinary invocation preparation, including
-            // expansion and extended collections. No execution group is built
-            // for a declaration-only zero-input strategy, so check that case here.
-            if generator.parameters.is_empty() {
-                super::arguments::route_arguments(
-                    arguments,
-                    Some(generator.parameters),
-                    0,
-                    selection_span,
-                )?;
-            }
-            let resolved_clauses = clauses::resolve_strategy_clauses(
-                generator,
-                request,
-                clause_arguments,
-                selection_span,
-                fuel,
-            )?;
-            selected.insert(strategy);
             omitted.insert(owner);
-            requests.push((
-                owner,
-                request,
-                strategy,
-                arguments,
-                extended,
-                resolved_clauses,
-            ));
+            for (target_index, target) in request.targets.iter().enumerate() {
+                charge(fuel, target.trait_ref.span)?;
+                let selection_span = target
+                    .strategy
+                    .map_or(target.trait_ref.span, |expr| expr.span);
+                let (strategy, clause_arguments, arguments, extended) =
+                    if let Some(selection) = target.strategy {
+                        let (callee, arguments, extended) = match selection.kind {
+                            E::Application(head, arguments) => (head, arguments, false),
+                            E::ExtendedApplication(head, arguments) => (head, arguments, true),
+                            _ => (selection, &[] as &[_], false),
+                        };
+                        let (head, clause_arguments) = match callee.kind {
+                            E::NFApplication(head, clause_args) => (head, clause_args),
+                            _ => (callee, &[] as &[_]),
+                        };
+                        let E::ResolvedDef { def_id, .. } = head.kind else {
+                            return Err(unsupported(selection.span, "computed strategy selection"));
+                        };
+                        let strategy = source
+                            .definition_owner(def_id)
+                            .ok_or_else(|| error(selection.span, "missing derivation strategy"))?;
+                        (strategy, clause_arguments, arguments, extended)
+                    } else {
+                        let strategy = resolved_defaults
+                            .get(&(owner, target_index as u32))
+                            .copied()
+                            .ok_or_else(|| {
+                                error(
+                                    target.trait_ref.span,
+                                    "no applicable default derivation strategy found",
+                                )
+                            })?;
+                        (strategy, &[] as &[_], &[] as &[_], false)
+                    };
+                if !strategies.contains_key(&strategy) {
+                    strategies.insert(strategy, members(source, strategy, fuel)?);
+                }
+                let ItemKind::Deriver(generator) = &source.item(strategy).unwrap().kind else {
+                    unreachable!()
+                };
+                validate_strategy_parameters(generator.parameters, fuel)?;
+                *fuel = fuel
+                    .checked_sub(arguments.len().saturating_add(generator.parameters.len()))
+                    .ok_or_else(|| {
+                        error(selection_span, "strategy input routing budget exhausted")
+                    })?;
+                // Nonempty signatures use ordinary invocation preparation, including
+                // expansion and extended collections. No execution group is built
+                // for a declaration-only zero-input strategy, so check that case here.
+                if generator.parameters.is_empty() {
+                    super::arguments::route_arguments(
+                        arguments,
+                        Some(generator.parameters),
+                        0,
+                        selection_span,
+                    )?;
+                }
+                let resolved_clauses = clauses::resolve_strategy_clauses(
+                    generator,
+                    target.trait_ref,
+                    clause_arguments,
+                    selection_span,
+                    fuel,
+                )?;
+                selected.insert(strategy);
+                requests.push((
+                    owner,
+                    request,
+                    target,
+                    strategy,
+                    arguments,
+                    extended,
+                    resolved_clauses,
+                ));
+            }
         }
     }
-    for (owner, info) in source.owners() {
-        let item = info.node.expect_item();
-        charge(fuel, item.span)?;
-        if let ItemKind::Deriver(generator) = &item.kind {
-            fallback_span = item.span;
-            if !selected.contains(&owner) {
-                validate_strategy_parameters(generator.parameters, fuel)?;
-                let body = members(source, owner, fuel)?;
-                omitted.extend(body.members.iter().copied());
-                strategies.insert(owner, body);
-                unused_strategies.push(owner);
-            } else {
-                omitted.extend(strategies[&owner].members.iter().copied());
+    if !preserve_derivers {
+        for (owner, info) in source.owners() {
+            let item = info.node.expect_item();
+            charge(fuel, item.span)?;
+            if let ItemKind::Deriver(generator) = &item.kind {
+                fallback_span = item.span;
+                if !selected.contains(&owner) {
+                    validate_strategy_parameters(generator.parameters, fuel)?;
+                    let body = members(source, owner, fuel)?;
+                    omitted.extend(body.members.iter().copied());
+                    strategies.insert(owner, body);
+                    unused_strategies.push(owner);
+                } else {
+                    omitted.extend(strategies[&owner].members.iter().copied());
+                }
+                omitted.insert(owner);
             }
-            omitted.insert(owner);
         }
     }
     // All nested source definitions must be accounted for before pruning.
@@ -258,30 +292,43 @@ pub(super) fn expand<'h>(
     let mut candidate = hir::definitions::omit_generation_sources(source, arena, &omitted, fuel)
         .map_err(|e| error(fallback_span, e.to_string()))?;
     let mut batch = DefinitionBatch::new(&mut candidate);
-    let mut replacements = BTreeMap::new();
-    let mut block_replacements = BTreeMap::new();
+    let mut replacements: BTreeMap<OwnerId, Vec<OwnerId>> = BTreeMap::new();
+    let mut block_replacements: BTreeMap<OwnerId, Vec<OwnerId>> = BTreeMap::new();
     let mut block_parent_owners = BTreeSet::new();
     let mut impl_lexical_parents = BTreeMap::new();
     let mut resolution = Vec::new();
     let mut attributes = Vec::new();
     let mut staged = Vec::new();
     let mut extra_module_items: Vec<(OwnerId, OwnerId)> = Vec::new();
-    for (request_owner, request, strategy, arguments, extended, resolved_clauses) in requests {
+    for (request_owner, request, target, strategy, arguments, extended, resolved_clauses) in
+        requests
+    {
         let ItemKind::Deriver(generator) = &source.item(strategy).unwrap().kind else {
             unreachable!()
         };
         let span = source.item(request_owner).unwrap().span;
         let mut reserve_owner = || batch.reserve().map_err(|e| error(span, e.to_string()));
         let impl_owner = reserve_owner()?;
-        replacements.insert(request_owner, impl_owner);
+        replacements
+            .entry(request_owner)
+            .or_default()
+            .push(impl_owner);
         if let Some(&parent) = source.lexical_parents.get(&request_owner)
             && !matches!(
                 source.item(parent).map(|item| &item.kind),
                 Some(ItemKind::Mod(_))
             )
         {
-            block_replacements.insert(request_owner, impl_owner);
-            block_parent_owners.insert(parent);
+            if !matches!(
+                source.item(parent).map(|item| &item.kind),
+                Some(ItemKind::Struct(_) | ItemKind::Enum(_))
+            ) {
+                block_replacements
+                    .entry(request_owner)
+                    .or_default()
+                    .push(impl_owner);
+                block_parent_owners.insert(parent);
+            }
             impl_lexical_parents.insert(impl_owner, parent);
         }
         let request_def = source
@@ -292,13 +339,14 @@ pub(super) fn expand<'h>(
         // request DefId on the generated `impl` so explicit `.as(name)` and
         // `pub use some_mod.name;` references resolve directly to the generated
         // named implementation.
-        let impl_identity = if source.derive_name(request_owner).is_some() {
-            request_def
-        } else {
-            batch
-                .reserve_identity(pkg, fuel)
-                .map_err(|e| error(span, e.to_string()))?
-        };
+        let impl_identity =
+            if source.derive_name(request_owner).is_some() && request.targets.len() == 1 {
+                request_def
+            } else {
+                batch
+                    .reserve_identity(pkg, fuel)
+                    .map_err(|e| error(span, e.to_string()))?
+            };
         let mut mapping = BTreeMap::<DefId, DefId>::new();
         mapping.insert(source.owner_definition(strategy).unwrap(), impl_identity);
         for parameter in request.clause_params {
@@ -561,6 +609,7 @@ pub(super) fn expand<'h>(
             request_owner,
             impl_owner,
             request,
+            target.trait_ref,
             generator.trait_ref,
             group
                 .iter()
@@ -964,15 +1013,19 @@ pub(super) fn expand<'h>(
     // Preserve module provenance, visibility, and explicit `derive:name`
     // naming on generated implementations so two-tier orphan rules and
     // `.as(name)` dispatch see the original request's provenance.
-    for (&request_owner, &impl_owner) in &replacements {
-        if let Some(&mod_id) = source.owner_modules.get(&request_owner) {
-            candidate.owner_modules.insert(impl_owner, mod_id);
-        }
-        if source.is_public(request_owner) {
-            candidate.mark_public(impl_owner);
-        }
-        if let Some(name) = source.derive_name(request_owner) {
-            candidate.set_impl_name(impl_owner, name);
+    for (&request_owner, impl_owners) in &replacements {
+        for &impl_owner in impl_owners {
+            if let Some(&mod_id) = source.owner_modules.get(&request_owner) {
+                candidate.owner_modules.insert(impl_owner, mod_id);
+            }
+            if source.is_public(request_owner) {
+                candidate.mark_public(impl_owner);
+            }
+            if impl_owners.len() == 1
+                && let Some(name) = source.derive_name(request_owner)
+            {
+                candidate.set_impl_name(impl_owner, name);
+            }
         }
     }
     clauses::rewrite_body_item_owners(
@@ -985,25 +1038,44 @@ pub(super) fn expand<'h>(
     )?;
     for (owner, original) in source.owners() {
         charge(fuel, original.node.expect_item().span)?;
-        let ItemKind::Mod(module) = &original.node.expect_item().kind else {
-            continue;
+        let original_children = match &original.node.expect_item().kind {
+            ItemKind::Mod(module) => &module.items,
+            ItemKind::Struct(def) => &def.nested_items,
+            ItemKind::Enum(def) => &def.nested_items,
+            _ => continue,
         };
+        let has_replacement = original_children
+            .iter()
+            .any(|child| replacements.contains_key(child));
+        let has_extra = matches!(original.node.expect_item().kind, ItemKind::Mod(_))
+            && extra_module_items
+                .iter()
+                .any(|&(target_mod, _)| target_mod == owner);
+        if !has_replacement && !has_extra {
+            continue;
+        }
         let Some(info) = candidate.owner(owner).cloned() else {
             continue;
         };
         let mut item = info.node.expect_item().clone();
-        let ItemKind::Mod(current) = &mut item.kind else {
-            unreachable!()
+        let is_mod = matches!(item.kind, ItemKind::Mod(_));
+        let current_children = match &mut item.kind {
+            ItemKind::Mod(current) => &mut current.items,
+            ItemKind::Struct(current) => &mut current.nested_items,
+            ItemKind::Enum(current) => &mut current.nested_items,
+            _ => unreachable!(),
         };
-        for child in &module.items {
+        for child in original_children {
             charge(fuel, original.node.expect_item().span)?;
-            if let Some(replacement) = replacements.get(child) {
-                current.items.push(*replacement);
+            if let Some(replacement_list) = replacements.get(child) {
+                current_children.extend(replacement_list.iter().copied());
             }
         }
-        for &(target_mod, extra_owner) in &extra_module_items {
-            if target_mod == owner {
-                current.items.push(extra_owner);
+        if is_mod {
+            for &(target_mod, extra_owner) in &extra_module_items {
+                if target_mod == owner {
+                    current_children.push(extra_owner);
+                }
             }
         }
         let item = arena.alloc_item(item);
@@ -1020,8 +1092,12 @@ pub(super) fn expand<'h>(
     }
     let cleared_all_attributes =
         !source.definition_attributes.is_empty() && candidate.definition_attributes.is_empty();
+    let has_remaining_derivers = preserve_derivers
+        && candidate
+            .owners()
+            .any(|(_, info)| matches!(info.node.expect_item().kind, ItemKind::Deriver(_)));
     candidate.pending_semantics.retain(|(_, feature)| {
-        feature != "derivation expansion"
+        (has_remaining_derivers || feature != "derivation expansion")
             && (!cleared_all_attributes
                 || !matches!(
                     feature.as_str(),

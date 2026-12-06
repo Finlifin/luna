@@ -30,13 +30,19 @@ impl PairAssessment {
     }
 }
 
-// Only admitted rigid outer constructors can bypass the full query. Replay
-// recomputes this same theory decision from the indexed heads.
-fn distinct_type_heads(left: &ImplementationHead, right: &ImplementationHead) -> bool {
+// Only admitted outer constructors in the active theory context can bypass the
+// full solver query. Replay recomputes this same theory decision from the
+// indexed heads.
+fn distinct_type_heads(
+    left: &ImplementationHead,
+    right: &ImplementationHead,
+    context: &Context,
+) -> bool {
     if left.interface_arguments.len() != right.interface_arguments.len() {
         return false;
     }
-    crate::ptc::distinct_outer_type_heads(&left.subject, &right.subject)
+    let theory = context.theory_context();
+    theory.distinct_outer_types(&left.subject, &right.subject)
         || left
             .interface_arguments
             .iter()
@@ -44,23 +50,39 @@ fn distinct_type_heads(left: &ImplementationHead, right: &ImplementationHead) ->
             .any(|(left_arg, right_arg)| {
                 left_arg.sort() == Sort::Type
                     && right_arg.sort() == Sort::Type
-                    && crate::ptc::distinct_outer_type_heads(left_arg, right_arg)
+                    && theory.distinct_outer_types(left_arg, right_arg)
             })
 }
 
 fn interface_group_allowances(
     entries: &[&Entry],
+    context: &Context,
+    verified_packages: &BTreeSet<u64>,
     budget: Budget,
 ) -> Option<(usize, std::collections::BTreeMap<(usize, usize), usize>)> {
     let count = entries.len();
-    let pairs = count.checked_mul(count.saturating_sub(1))? / 2;
+    let all_pairs = count.checked_mul(count.saturating_sub(1))? / 2;
+    let verified_count = if verified_packages.is_empty() {
+        0
+    } else {
+        entries
+            .iter()
+            .filter(|entry| verified_packages.contains(&entry.head.declaration.package))
+            .count()
+    };
+    let skipped = verified_count * verified_count.saturating_sub(1) / 2;
+    let pairs = all_pairs.saturating_sub(skipped);
     let remaining = budget
         .steps
         .checked_sub(count.checked_mul(2)?.checked_add(pairs.checked_mul(2)?)?)?;
     let mut groups = std::collections::BTreeMap::new();
     for (i, a) in entries.iter().enumerate() {
+        let a_verified = verified_packages.contains(&a.head.declaration.package);
         for b in &entries[i + 1..] {
-            if a.precision == b.precision && !distinct_type_heads(&a.head, &b.head) {
+            if a_verified && verified_packages.contains(&b.head.declaration.package) {
+                continue;
+            }
+            if a.precision == b.precision && !distinct_type_heads(&a.head, &b.head, context) {
                 *groups.entry(a.precision).or_insert(0usize) += 1;
             }
         }
@@ -85,7 +107,7 @@ fn assess_same_interface_pair(
             left: a.precision,
             right: b.precision,
         }
-    } else if distinct_type_heads(&a.head, &b.head) {
+    } else if distinct_type_heads(&a.head, &b.head, context) {
         PairAssessment::DistinctTypeHeads
     } else {
         a.head.assess_type_overlap(
@@ -113,7 +135,7 @@ fn verify_same_interface_pair(
             PairAssessment::OrderedPrecision { left, right }
                 if *left == a.precision && *right == b.precision
         )
-    } else if distinct_type_heads(&a.head, &b.head) {
+    } else if distinct_type_heads(&a.head, &b.head, context) {
         matches!(assessment, PairAssessment::DistinctTypeHeads)
     } else if let PairAssessment::Disjoint(proof) = assessment {
         a.head.verify_disjointness(
@@ -676,6 +698,7 @@ impl Index {
     // must not starve a small number of actual solver queries.
     fn coherence_allowance(
         &self,
+        context: &Context,
         budget: Budget,
     ) -> Option<(
         usize,
@@ -696,7 +719,7 @@ impl Index {
             for b in &entries[i + 1..] {
                 if b.head.interface == Some(interface)
                     && a.precision == b.precision
-                    && !distinct_type_heads(&a.head, &b.head)
+                    && !distinct_type_heads(&a.head, &b.head, context)
                 {
                     *groups.entry((interface, a.precision)).or_insert(0usize) += 1;
                 }
@@ -723,7 +746,7 @@ impl Index {
         if !self.type_coherence_is_current(report) || !report.is_proved() {
             return false;
         }
-        let Some((pairs, allowances)) = self.coherence_allowance(budget) else {
+        let Some((pairs, allowances)) = self.coherence_allowance(context, budget) else {
             return false;
         };
         if report.pairs.len() != pairs {
@@ -772,7 +795,7 @@ impl Index {
             open_interfaces: Vec::new(),
             complete: true,
         };
-        let Some((_, allowances)) = self.coherence_allowance(budget) else {
+        let Some((_, allowances)) = self.coherence_allowance(context, budget) else {
             report.complete = false;
             return report;
         };
@@ -845,7 +868,9 @@ impl Index {
             {
                 continue;
             }
-            let Some((_, allowances)) = interface_group_allowances(entries, budget) else {
+            let Some((_, allowances)) =
+                interface_group_allowances(entries, context, verified_packages, budget)
+            else {
                 report.complete = false;
                 return report;
             };
@@ -905,18 +930,10 @@ impl Index {
             {
                 continue;
             }
-            let Some((all_pairs, allowances)) = interface_group_allowances(entries, budget) else {
+            let Some((pairs, allowances)) =
+                interface_group_allowances(entries, context, verified_packages, budget)
+            else {
                 return false;
-            };
-            let pairs = if verified_packages.is_empty() {
-                all_pairs
-            } else {
-                let verified_count = entries
-                    .iter()
-                    .filter(|entry| verified_packages.contains(&entry.head.declaration.package))
-                    .count();
-                let skipped = verified_count * verified_count.saturating_sub(1) / 2;
-                all_pairs.saturating_sub(skipped)
             };
             total_pairs = match total_pairs.checked_add(pairs) {
                 Some(total) => total,

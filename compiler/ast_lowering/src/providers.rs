@@ -235,17 +235,46 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
         };
 
         if !loaded_from_base {
-            for (file_id, ast, scope) in &input.prefix_files {
-                crate::lower_to_hir(
-                    ast,
-                    *file_id,
-                    arena,
-                    source_map,
-                    diag_ctx,
-                    &mut package,
-                    &mut resolver,
-                    *scope,
+            if !upstream_pkgs.is_empty() {
+                // Keep the closed-upstream prefix strictly independent of any
+                // downstream package's scopes or resolver DefId count so that
+                // upstream derivation expansion and cached `FLHB` artifacts are
+                // bit-for-bit deterministic across all downstream consumers.
+                package.reserve_definition_prefix(
+                    input
+                        .upstream_def_count
+                        .unwrap_or_else(|| resolver.next_definition_index()),
                 );
+                crate::populate_module_provenance_for_pkgs(
+                    &mut package,
+                    resolver.scope_tree(),
+                    &upstream_pkgs,
+                );
+                for (file_id, ast, scope) in &input.prefix_files {
+                    crate::lower_file_only_to_hir(
+                        ast,
+                        *file_id,
+                        arena,
+                        source_map,
+                        diag_ctx,
+                        &mut package,
+                        &mut resolver,
+                        *scope,
+                    );
+                }
+            } else {
+                for (file_id, ast, scope) in &input.prefix_files {
+                    crate::lower_to_hir(
+                        ast,
+                        *file_id,
+                        arena,
+                        source_map,
+                        diag_ctx,
+                        &mut package,
+                        &mut resolver,
+                        *scope,
+                    );
+                }
             }
             if !upstream_pkgs.is_empty() {
                 let upstream_scopes: Vec<_> = all_mod_scopes
@@ -259,27 +288,46 @@ fn lower_package_ast(db: &Db) -> Arc<HirPackageBox> {
                     &input.module_tree,
                     &upstream_scopes,
                 );
-                if let Some(slot) = &input.captured_hir_base
-                    && !diag_ctx.has_errors()
-                {
+                if !diag_ctx.has_errors() {
                     crate::test_templates::link(&mut package, arena, diag_ctx);
                     crate::function_templates::link(&mut package, arena, diag_ctx);
-                    if !diag_ctx.has_errors()
-                        && let Ok(encoded) =
-                            hir::codec::encode_hir_base(&package, input.upstream_source_end_pos)
-                    {
-                        *slot.lock().expect("hir_base capture lock") = Some(encoded);
+                }
+                let mut derive_failed = false;
+                if !diag_ctx.has_errors()
+                    && let Some(expander) = &input.upstream_derive_expander
+                {
+                    match expander(&package, arena) {
+                        Ok(Some(expanded)) => {
+                            package = expanded;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            *input
+                                .upstream_derive_error
+                                .lock()
+                                .expect("upstream_derive_error lock") = Some(err);
+                            derive_failed = true;
+                        }
                     }
+                }
+                if !derive_failed
+                    && let Some(slot) = &input.captured_hir_base
+                    && !diag_ctx.has_errors()
+                    && let Ok(encoded) =
+                        hir::codec::encode_hir_base(&package, input.upstream_source_end_pos)
+                {
+                    *slot.lock().expect("hir_base capture lock") = Some(encoded);
                 }
             }
         }
+        let upstream_templates_linked = loaded_from_base || !upstream_pkgs.is_empty();
         finish_downstream(
             &input,
             &upstream_pkgs,
             &all_mod_scopes,
             &mut package,
             arena,
-            loaded_from_base,
+            upstream_templates_linked,
         );
         package
     }))

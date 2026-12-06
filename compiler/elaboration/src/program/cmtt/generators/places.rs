@@ -708,7 +708,11 @@ impl Checker<'_, '_> {
             let indirect = self
                 .generator_cells
                 .iter()
-                .filter(|(id, _)| !cells.contains_key(id))
+                .filter(|(id, _)| {
+                    !cells.contains_key(id)
+                        && previous.contains_key(id)
+                        && !self.immutable.contains(id)
+                })
                 .map(|(id, (snapshot, cell))| (*id, snapshot.ty.clone(), cell.clone()))
                 .collect::<Vec<_>>();
             for (id, ty, cell) in indirect {

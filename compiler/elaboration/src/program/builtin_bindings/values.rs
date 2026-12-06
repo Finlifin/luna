@@ -229,6 +229,7 @@ fn operation_body(name: &str, mut inputs: Vec<n::Expr>, source: n::SourceRange) 
         "enum_variant_field_spans" => K::EnumVariantFieldSpans(subject),
         "reflect_callable" => K::ReflectCallable(subject),
         "type_id" => K::TypeId(subject),
+        "type_name" => K::TypeName(subject),
         "implicit_caller" => K::ImplicitQuery {
             kind: n::ImplicitQueryKind::Caller,
             operand: subject,

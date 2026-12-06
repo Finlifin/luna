@@ -14,7 +14,7 @@ Trait 是一种名义接口抽象，借鉴了 Haskell 类型类和 Rust trait �
 trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_def -> comptime? impl expr clauses? { (definition | statement)* }
-derive_def -> comptime? derive expr for expr clauses?
+derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 trait_bound_decl_clause -> id :- expr
 type_cast -> expr.as(expr)
 dyn_cast -> expr.dyn(expr)

@@ -1981,6 +1981,7 @@ fn compile_root<'a>(
                     | K::RecordFieldNames(_)
                     | K::ReflectCallable(_)
                     | K::TypeId(_)
+                    | K::TypeName(_)
                     | K::TupleLen(_)
                     | K::TupleElem(_)
                     | K::BoundedStackBytes(_)
@@ -2020,6 +2021,7 @@ fn compile_root<'a>(
                                 (O::CallableReflection, operand.as_ref())
                             }
                             K::TypeId(operand) => (O::TypeId, operand.as_ref()),
+                            K::TypeName(operand) => (O::TypeName, operand.as_ref()),
                             K::EnumStructure { subject, query } => {
                                 (O::EnumStructure(*query), subject.as_ref())
                             }
@@ -2826,6 +2828,28 @@ fn compile_root<'a>(
                             },
                         );
                         work.push(Work::Expression(field, f_slot));
+                        emit(&mut work, Op::TypeIdentity(s_slot));
+                        work.push(Work::Expression(subject, s_slot));
+                    }
+                    K::VariantFieldType {
+                        subject,
+                        variant,
+                        field,
+                    } => {
+                        let s_slot = fresh();
+                        let v_slot = fresh();
+                        let f_slot = fresh();
+                        emit(
+                            &mut work,
+                            Op::FieldOperation {
+                                destination: dst,
+                                op: observations::FieldOp::VariantFieldType,
+                                operands: vec![s_slot, v_slot, f_slot],
+                                ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
+                            },
+                        );
+                        work.push(Work::Expression(field, f_slot));
+                        work.push(Work::Expression(variant, v_slot));
                         emit(&mut work, Op::TypeIdentity(s_slot));
                         work.push(Work::Expression(subject, s_slot));
                     }

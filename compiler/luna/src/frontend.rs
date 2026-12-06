@@ -630,6 +630,7 @@ fn check_borrowed_or_higher_order_function(
                 cleanup_accesses: Vec::new(),
             })
             .collect();
+        view.dispatch_instances = graph.dispatch.clone().into();
 
         let graph_roots: Vec<(&nir::program::Function, &[nir::Term])> = graph
             .functions

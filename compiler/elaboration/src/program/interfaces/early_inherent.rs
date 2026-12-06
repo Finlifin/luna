@@ -223,8 +223,23 @@ impl Checker<'_, '_> {
         index
             .check_coherence(&self.nominal_context(), Budget::default())
             .map_err(|message| error(span, message))?;
+        let query_context = if self.in_unselected_inline
+            && matches!(
+                context.prove(
+                    crate::ptc::Formula::Not(Box::new(crate::ptc::Formula::equal(
+                        p(P::Bool),
+                        p(P::Bool),
+                    ))),
+                    Budget::default(),
+                ),
+                crate::ptc::Outcome::Entailed(_)
+            ) {
+            &self.declared_theory
+        } else {
+            &context
+        };
         let resolution = index
-            .resolve_types(name, &subject, &context, Budget::default())
+            .resolve_types(name, &subject, query_context, Budget::default())
             .map_err(|e| error(span, format!("inherent method query failed: {e:?}")))?;
         // Assess every possible receiver first. Trait evidence can only
         // restrict a head that already matches; it cannot revive a head
@@ -257,7 +272,7 @@ impl Checker<'_, '_> {
             ));
         };
         index
-            .verify_evidence(name, evidence, &subject, &context, Budget::default())
+            .verify_evidence(name, evidence, &subject, query_context, Budget::default())
             .map_err(|e| error(span, format!("inherent method evidence replay failed: {e}")))?;
         let method = members[&selected];
         if comptime_only_impls.contains(&selected) && !self.comptime_member_context() {

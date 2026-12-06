@@ -260,13 +260,19 @@ pub struct DeriverDef<'hir> {
     pub body: BodyId,
 }
 
+/// A single trait target (with optional explicit strategy) inside a `derive` request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeriveTarget<'hir> {
+    pub trait_ref: &'hir Expr<'hir>,
+    pub strategy: Option<&'hir Expr<'hir>>,
+}
+
 /// An unevaluated generation request; it supplies no implementation evidence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeriveRequest<'hir> {
     pub phase: ImplementationPhase,
-    pub trait_ref: &'hir Expr<'hir>,
+    pub targets: &'hir [DeriveTarget<'hir>],
     pub self_ty: &'hir Expr<'hir>,
-    pub strategy: Option<&'hir Expr<'hir>>,
     pub clause_params: &'hir [ClauseParam<'hir>],
     pub clause_constraints: &'hir [ClauseConstraint<'hir>],
 }

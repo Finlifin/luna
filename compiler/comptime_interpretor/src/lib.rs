@@ -3204,6 +3204,7 @@ impl<'a> Interpreter<'a> {
             | K::RecordFieldNames(_)
             | K::ReflectCallable(_)
             | K::TypeId(_)
+            | K::TypeName(_)
             | K::TypeLayout { .. }
             | K::ImplicitQuery { .. }
             | K::StructFieldSpans(_)
@@ -3221,6 +3222,7 @@ impl<'a> Interpreter<'a> {
             K::TypeHasField { .. }
             | K::TypeFieldType { .. }
             | K::StructFieldType { .. }
+            | K::VariantFieldType { .. }
             | K::FieldValue { .. }
             | K::ComptimeFieldEntry { .. }
             | K::NamedField { .. }

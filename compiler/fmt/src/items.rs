@@ -1320,12 +1320,12 @@ impl<'a> Formatter<'a> {
 
     fn format_derive_def(&mut self, node: NodeIndex, kind: NodeKind, slot: TokenSlot) -> Doc {
         let ch = self.parsed.ast.get_children(node);
-        let (prefix_doc, trait_expr, target_ty, clauses, tr_start) =
+        let (prefix_doc, trait_nodes, target_ty, clauses, tr_start) =
             if kind == NodeKind::NamedDeriveDef {
                 let name_str = self.decode_id(ch[0], slot.first + 2);
                 (
                     Doc::concat([Doc::str("derive:"), Doc::text(name_str), Doc::space()]),
-                    ch[1],
+                    vec![ch[1]],
                     ch[2],
                     self.parsed.ast.get_multi_child_slice(ch[3]).unwrap_or(&[]),
                     slot.first + 3,
@@ -1333,20 +1333,77 @@ impl<'a> Formatter<'a> {
             } else {
                 (
                     Doc::str("derive "),
-                    ch[0],
+                    self.parsed
+                        .ast
+                        .get_multi_child_slice(ch[0])
+                        .unwrap_or(&[])
+                        .to_vec(),
                     ch[1],
                     self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]),
                     slot.first + 1,
                 )
             };
 
-        let tr_slot = slot.child_slot_from(self.parsed, tr_start, trait_expr);
+        let mut cursor = tr_start;
+        let mut last_tr_end = tr_start;
+        let mut prev_end_byte = self
+            .parsed
+            .sig_tokens
+            .get(tr_start.saturating_sub(1))
+            .map_or(0, |t| t.to);
+        let mut trait_parts: Vec<Doc> = Vec::with_capacity(trait_nodes.len() * 3);
+        let tab = self.tab_spaces();
+        for (idx, &trait_expr) in trait_nodes.iter().enumerate() {
+            let tr_slot = slot.child_slot_from(self.parsed, cursor, trait_expr);
+            let lo_byte = self
+                .parsed
+                .sig_tokens
+                .get(tr_slot.first)
+                .map_or(prev_end_byte, |t| t.from);
+            if idx > 0 {
+                let (lead, _, _) = self.comments.take_leading_before(
+                    prev_end_byte,
+                    lo_byte,
+                    self.indent_spaces + tab,
+                    self.brace_depth,
+                    true,
+                    &mut self.cfg_stack,
+                );
+                trait_parts.push(Doc::str(","));
+                trait_parts.push(Doc::Line);
+                if !matches!(lead, Doc::Nil) {
+                    trait_parts.push(lead);
+                }
+            }
+            let tr_doc = self.format_expr(trait_expr, tr_slot);
+            trait_parts.push(tr_doc);
+            last_tr_end = tr_slot.last;
+            prev_end_byte = self
+                .parsed
+                .sig_tokens
+                .get(tr_slot.last)
+                .map_or(prev_end_byte, |t| t.to);
+            cursor = tr_slot.last + 1;
+            if self
+                .parsed
+                .sig_tokens
+                .get(cursor)
+                .is_some_and(|t| t.kind == TokenKind::Comma)
+            {
+                prev_end_byte = self.parsed.sig_tokens[cursor].to;
+                cursor += 1;
+            }
+        }
         let for_tok = self
             .parsed
-            .find_depth_zero_token(tr_slot.last + 1, slot.last, |k| k == TokenKind::For, false)
-            .unwrap_or(tr_slot.last + 1);
+            .find_depth_zero_token(last_tr_end + 1, slot.last, |k| k == TokenKind::For, false)
+            .unwrap_or(last_tr_end + 1);
         let ty_slot = slot.child_slot_from(self.parsed, for_tok + 1, target_ty);
-        let tr_doc = self.format_expr(trait_expr, tr_slot);
+        let tr_doc = if trait_nodes.len() <= 1 {
+            Doc::concat(trait_parts)
+        } else {
+            Doc::group(Doc::indent(tab, Doc::concat(trait_parts)))
+        };
         let ty_doc = self.format_expr(target_ty, ty_slot);
         let where_doc = self.format_where_clauses(clauses, ty_slot.last + 1, slot.last, false);
         Doc::concat([prefix_doc, tr_doc, Doc::str(" for "), ty_doc, where_doc])

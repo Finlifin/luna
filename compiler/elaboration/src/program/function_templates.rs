@@ -1046,6 +1046,7 @@ pub(super) fn implementation_draft<'h>(
     request_owner: OwnerId,
     owner: OwnerId,
     request: &hir::item::DeriveRequest<'h>,
+    request_trait_ref: &'h Expr<'h>,
     strategy_trait: &'h Expr<'h>,
     members: Vec<OwnerId>,
     definitions: &BTreeMap<hir::common::DefId, hir::common::DefId>,
@@ -1078,7 +1079,7 @@ pub(super) fn implementation_draft<'h>(
         let clause_params = rebind.clauses(request.clause_params)?;
         let clause_constraints = rebind.constraints(request.clause_constraints)?;
         let self_ty = rebind.expr(request.self_ty, 0)?;
-        let trait_ref = rebind.expr(request.trait_ref, 0)?;
+        let trait_ref = rebind.expr(request_trait_ref, 0)?;
         let generation_trait = rebind.expr(strategy_trait, 0)?;
         let resolution = rebind.resolution(request.self_ty.span)?;
         let original = source.item(request_owner).ok_or_else(|| {

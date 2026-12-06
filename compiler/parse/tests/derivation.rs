@@ -142,3 +142,43 @@ fn invalid_import_alias_forms_remain_rejected() {
         assert!(declaration(text).is_err(), "accepted: {text}");
     }
 }
+
+#[test]
+fn multi_trait_derive_parses_traits_trailing_comma_and_per_trait_strategies() {
+    for (text, expected_traits, expected_clauses) in [
+        ("derive Copy, Eq, Clone, Debug for DeserializeErr;", 4, 0),
+        ("derive Copy, Eq, Clone, for DeserializeErr;", 3, 0),
+        (
+            "derive Copy, Hash.use(fields), Format<.json>.use(label) for Record<T> where T :- Eq;",
+            3,
+            1,
+        ),
+        (
+            "comptime derive ComptimeEq, ComptimeClone, ComptimeDebug for Record;",
+            3,
+            0,
+        ),
+    ] {
+        let (ast, mut root) = declaration(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        if text.starts_with("comptime") {
+            assert_eq!(ast.get_node_kind(root), Some(NodeKind::AttributeSetTrue));
+            root = ast.get_children(root)[1];
+        }
+        assert_eq!(ast.get_node_kind(root), Some(NodeKind::DeriveDef));
+        let children = ast.get_children(root);
+        assert_eq!(children.len(), 3, "{text}");
+        let traits = ast.get_multi_child_slice(children[0]).unwrap();
+        assert_eq!(traits.len(), expected_traits, "{text}");
+        let clauses = ast.get_multi_child_slice(children[2]).unwrap();
+        assert_eq!(clauses.len(), expected_clauses, "{text}");
+    }
+
+    // Named derive cannot list multiple traits.
+    assert!(
+        declaration("derive:multi Copy, Clone for Record;").is_err(),
+        "named derive must reject multiple traits"
+    );
+    // Missing trait expression before `for` or double comma must be rejected.
+    assert!(declaration("derive for Record;").is_err());
+    assert!(declaration("derive Copy, , Clone for Record;").is_err());
+}

@@ -548,8 +548,8 @@ pub enum NodeKind {
     ExtendDef, // a, N, b
     // extend expr for expr clauses? { (assoc_decl | definition | statement)* }
     ExtendTraitDef, // a, b, N, c
-    // derive expr for expr clauses?
-    DeriveDef, // a, b, N
+    // derive expr (',' expr)* ','? for expr clauses?
+    DeriveDef, // N, a, N (traits, type, clauses)
     // derive:id expr for expr clauses?
     NamedDeriveDef, // a, b, c, N (name, trait, type, clauses)
     // derive fn id (parameter*)? for expr clauses? block
@@ -792,6 +792,8 @@ pub enum NodeType {
     NamedImplTraitDefChildren,
     // Extend trait definitions: a, b, N, c (trait, type, clauses, body)
     ExtendTraitDefChildren,
+    // Derive definitions: N, a, N (traits, type, clauses)
+    DeriveDefChildren,
     // Type alias/newtype/const_def: a, N, b (id, type_params, type) or (id, type, init)
     TypeAliasChildren,
     // Assoc decl: a, N, b, c, N (id, params, type, default, clauses)
@@ -1292,7 +1294,7 @@ impl NodeKind {
             NamedImplDef => NodeType::NamedImplDefChildren,                     // a, b, N, c
             NamedImplTraitDef => NodeType::NamedImplTraitDefChildren,           // a, b, c, N, d
             ExtendTraitDef => NodeType::ExtendTraitDefChildren,                 // a, b, N, c
-            DeriveDef => NodeType::DoubleWithMultiChildren,                     // a, b, N
+            DeriveDef => NodeType::DeriveDefChildren,                           // N, a, N
             NamedDeriveDef => NodeType::TripleWithMultiChildren,                // a, b, c, N
             TypealiasDef | NewtypeDef => NodeType::TypeAliasChildren,           // a, N, b
             AssocDecl => NodeType::AssocDeclChildren,                           // a, N, b, c, N
@@ -1756,6 +1758,36 @@ impl Ast {
                     } else {
                         format!("(FnType [{}])", params_str)
                     }
+                }
+
+                NodeType::DeriveDefChildren => {
+                    // N, a, N (traits, type, clauses)
+                    let children = self.get_children(node_index);
+                    let traits_node = children[0];
+                    let type_expr = children[1];
+                    let clauses_node = children[2];
+
+                    let traits = self.get_multi_child_slice(traits_node).unwrap();
+                    let traits_str = traits
+                        .iter()
+                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+
+                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses_str = clauses
+                        .iter()
+                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+
+                    format!(
+                        "({} [{}] {} [{}])",
+                        kind,
+                        traits_str,
+                        self.dump_to_s_expression(type_expr, source_map),
+                        clauses_str
+                    )
                 }
 
                 NodeType::AssocDeclChildren => {

@@ -44,6 +44,7 @@ fn operation(name: &str) -> bool {
             | "enum_variant_field_spans"
             | "reflect_callable"
             | "type_id"
+            | "type_name"
             | "enum_group_paths"
             | "enum_variant_paths"
             | "enum_variant_shapes"

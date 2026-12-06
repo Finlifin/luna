@@ -336,7 +336,8 @@ impl Checker<'_, '_> {
         let before = budget.steps;
         let result = (|| {
             let selected = merge(&attributes, 1024, &mut budget)?;
-            let phases = member_phases(self.package, &selected, &mut budget)?;
+            let phases =
+                phases::member_phases_in_range(self.package, &selected, range, &mut budget)?;
             let packed = packed_structs(self.package, &selected, &mut budget)?;
             let packed_owners: BTreeSet<OwnerId> = packed
                 .iter()

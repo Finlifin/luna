@@ -246,3 +246,9 @@ enum Choice {
         .unwrap();
     assert_eq!(ast.get_node_kind(enum_members[1]), Some(NodeKind::ImplUse));
 }
+
+#[test]
+fn named_derive_rejects_multiple_traits() {
+    let (_ast, _sm, ok) = parse_file("derive:bad Copy, Clone for Point;");
+    assert!(!ok, "named derive must reject multiple traits");
+}

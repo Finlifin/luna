@@ -147,9 +147,11 @@ mod tests {
             arena,
             ItemKind::Derive(hir::item::DeriveRequest {
                 phase: hir::item::ImplementationPhase::Runtime,
-                trait_ref: ty,
+                targets: arena.alloc_derive_target_slice([hir::item::DeriveTarget {
+                    trait_ref: ty,
+                    strategy: None,
+                }]),
                 self_ty: ty,
-                strategy: None,
                 clause_params: &[],
                 clause_constraints: &[],
             }),

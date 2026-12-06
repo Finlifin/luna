@@ -19,7 +19,7 @@ use crate::clause::{ClauseConstraint, ClauseParam};
 use crate::common::{Arg, FnParam, PathSegment, TyParam};
 use crate::decl::LetDecl;
 use crate::expr::{Block, ClosureEnvironmentBinding, ClosureParam, CondictionArm, Expr, FieldExpr};
-use crate::item::{FieldDef, Item, UsePath, Variant};
+use crate::item::{DeriveTarget, FieldDef, Item, UsePath, Variant};
 use crate::pattern::{FieldPat, Pattern, PatternArm};
 
 /// The HIR arena – owns the memory for all `&'hir` HIR nodes.
@@ -34,6 +34,7 @@ pub struct HirArena {
     blocks: TypedArena<Block<'static>>,
     arms: TypedArena<PatternArm<'static>>,
     items: TypedArena<Item<'static>>,
+    derive_targets: TypedArena<DeriveTarget<'static>>,
     field_defs: TypedArena<FieldDef<'static>>,
     variants: TypedArena<Variant<'static>>,
     clauses: TypedArena<ClauseConstraint<'static>>,
@@ -73,6 +74,7 @@ impl HirArena {
             blocks: TypedArena::new(),
             arms: TypedArena::new(),
             items: TypedArena::new(),
+            derive_targets: TypedArena::new(),
             field_defs: TypedArena::new(),
             variants: TypedArena::new(),
             clauses: TypedArena::new(),
@@ -136,61 +138,90 @@ macro_rules! impl_arena_alloc {
 
 impl HirArena {
     impl_arena_alloc!(alloc_use_path, alloc_use_path_slice, use_paths, UsePath);
+
     impl_arena_alloc!(alloc_expr, alloc_expr_slice, exprs, Expr);
+
     impl_arena_alloc!(
         alloc_closure_environment_binding,
         alloc_closure_environment_binding_slice,
         closure_environment_bindings,
         ClosureEnvironmentBinding
     );
+
     impl_arena_alloc!(alloc_pattern, alloc_pattern_slice, patterns, Pattern);
+
     impl_arena_alloc!(alloc_block, alloc_block_slice, blocks, Block);
+
     impl_arena_alloc!(alloc_arm, alloc_arm_slice, arms, PatternArm);
+
     impl_arena_alloc!(alloc_item, alloc_item_slice, items, Item);
+
+    impl_arena_alloc!(
+        alloc_derive_target,
+        alloc_derive_target_slice,
+        derive_targets,
+        DeriveTarget
+    );
+
     impl_arena_alloc!(alloc_field_def, alloc_field_def_slice, field_defs, FieldDef);
+
     impl_arena_alloc!(alloc_variant, alloc_variant_slice, variants, Variant);
+
     impl_arena_alloc!(alloc_clause, alloc_clause_slice, clauses, ClauseConstraint);
+
     impl_arena_alloc!(alloc_param, alloc_param_slice, params, BodyParam);
+
     impl_arena_alloc!(alloc_let_decl, alloc_let_decl_slice, let_decls, LetDecl);
+
     impl_arena_alloc!(
         alloc_closure_param,
         alloc_closure_param_slice,
         closure_params,
         ClosureParam
     );
+
     impl_arena_alloc!(
         alloc_field_expr,
         alloc_field_expr_slice,
         field_exprs,
         FieldExpr
     );
+
     impl_arena_alloc!(
         alloc_type_pattern_arg,
         alloc_type_pattern_arg_slice,
         type_pattern_args,
         TypePatternArg
     );
+
     impl_arena_alloc!(alloc_field_pat, alloc_field_pat_slice, field_pats, FieldPat);
+
     impl_arena_alloc!(
         alloc_clause_param,
         alloc_clause_param_slice,
         clause_params,
         ClauseParam
     );
+
     impl_arena_alloc!(
         alloc_path_segment,
         alloc_path_segment_slice,
         path_segments,
         PathSegment
     );
+
     impl_arena_alloc!(alloc_arg, alloc_arg_slice, args, Arg);
+
     impl_arena_alloc!(alloc_ty_param, alloc_ty_param_slice, ty_params, TyParam);
+
     impl_arena_alloc!(alloc_fn_param, alloc_fn_param_slice, fn_params, FnParam);
+
     impl_arena_alloc!(
         alloc_cond_arm,
         alloc_cond_arm_slice,
         cond_arms,
         CondictionArm
     );
+
     impl_arena_alloc!(alloc_body, alloc_body_slice, bodies, Body);
 }

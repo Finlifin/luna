@@ -222,6 +222,18 @@ pub trait AstVisitor {
         )
     }
 
+    /// 访问 derive 定义节点 (traits, type_expr, clauses)
+    fn visit_derive_def(
+        &mut self,
+        ast: &Ast,
+        node_index: NodeIndex,
+        kind: NodeKind,
+        traits: &[NodeIndex],
+        type_expr: NodeIndex,
+        clauses: &[NodeIndex],
+        source_map: &SourceMap,
+    ) -> Self::Output;
+
     /// 访问类型别名节点 (id, type_params, type_expr) - 用于 typealias/newtype
     fn visit_type_alias(
         &mut self,
@@ -506,6 +518,20 @@ pub trait AstVisitor {
                     self.visit_named_impl_trait_def(
                         ast, node_index, kind, name, trait_expr, type_expr, clauses, body,
                         source_map,
+                    )
+                }
+
+                NodeType::DeriveDefChildren => {
+                    let children = ast.get_children(node_index);
+                    let traits_node = children[0];
+                    let type_expr = children[1];
+                    let clauses_node = children[2];
+
+                    let traits = ast.get_multi_child_slice(traits_node).unwrap();
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+
+                    self.visit_derive_def(
+                        ast, node_index, kind, traits, type_expr, clauses, source_map,
                     )
                 }
 
@@ -1037,6 +1063,35 @@ impl AstVisitor for SExpressionVisitor {
         )
     }
 
+    fn visit_derive_def(
+        &mut self,
+        ast: &Ast,
+        _node_index: NodeIndex,
+        kind: NodeKind,
+        traits: &[NodeIndex],
+        type_expr: NodeIndex,
+        clauses: &[NodeIndex],
+        source_map: &SourceMap,
+    ) -> Self::Output {
+        let traits_str = traits
+            .iter()
+            .map(|&child_index| self.visit_node(ast, child_index, source_map))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clauses_str = clauses
+            .iter()
+            .map(|&child_index| self.visit_node(ast, child_index, source_map))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "({} [{}] {} [{}])",
+            kind,
+            traits_str,
+            self.visit_node(ast, type_expr, source_map),
+            clauses_str
+        )
+    }
+
     fn visit_fn_type(
         &mut self,
         ast: &Ast,
@@ -1382,6 +1437,25 @@ impl AstVisitor for NodeCountVisitor {
         }
         self.visit_node(ast, type_expr, source_map);
         self.visit_node(ast, default_expr, source_map);
+        for &clause in clauses {
+            self.visit_node(ast, clause, source_map);
+        }
+    }
+
+    fn visit_derive_def(
+        &mut self,
+        ast: &Ast,
+        _node_index: NodeIndex,
+        _kind: NodeKind,
+        traits: &[NodeIndex],
+        type_expr: NodeIndex,
+        clauses: &[NodeIndex],
+        source_map: &SourceMap,
+    ) -> Self::Output {
+        for &trait_expr in traits {
+            self.visit_node(ast, trait_expr, source_map);
+        }
+        self.visit_node(ast, type_expr, source_map);
         for &clause in clauses {
             self.visit_node(ast, clause, source_map);
         }

@@ -1126,9 +1126,11 @@ fn named_derive_generates_named_impl_excluded_from_global_slot_and_callable_via_
         ident: ident("my_hash"),
         kind: ItemKind::Derive(DeriveRequest {
             phase: ImplementationPhase::Runtime,
-            trait_ref: r_trait_ref,
+            targets: arena.alloc_derive_target_slice([hir::item::DeriveTarget {
+                trait_ref: r_trait_ref,
+                strategy: Some(r_strategy),
+            }]),
             self_ty: r_self_ty,
-            strategy: Some(r_strategy),
             clause_params: &[],
             clause_constraints: &[],
         }),

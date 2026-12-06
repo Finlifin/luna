@@ -111,6 +111,7 @@ pub enum ItemKindSummary {
     },
     Derive {
         is_comptime: bool,
+        target_count: usize,
         clause_param_count: usize,
         has_strategy: bool,
     },
@@ -217,8 +218,9 @@ impl ItemKindSummary {
             },
             ItemKind::Derive(req) => Self::Derive {
                 is_comptime: matches!(req.phase, ImplementationPhase::Comptime),
+                target_count: req.targets.len(),
                 clause_param_count: req.clause_params.len(),
-                has_strategy: req.strategy.is_some(),
+                has_strategy: req.targets.iter().any(|t| t.strategy.is_some()),
             },
             ItemKind::TypeAlias(_, clause_params, _) => Self::TypeAlias {
                 clause_param_count: clause_params.len(),
@@ -354,11 +356,12 @@ impl fmt::Display for ItemKindSummary {
             ),
             Self::Derive {
                 is_comptime,
+                target_count,
                 clause_param_count,
                 has_strategy,
             } => write!(
                 f,
-                "(derive (comptime {is_comptime}) (clauses {clause_param_count}) (has-strategy {has_strategy}))"
+                "(derive (comptime {is_comptime}) (targets {target_count}) (clauses {clause_param_count}) (has-strategy {has_strategy}))"
             ),
             Self::TypeAlias { clause_param_count } => {
                 write!(f, "(typealias (clauses {clause_param_count}))")

@@ -49,11 +49,15 @@ pub(super) fn compute_upstream_owner_end(
         return None;
     }
     for (owner, _) in package.owners() {
-        if owner.def_id.raw() < end
-            && let Some(def) = package.owner_definition(owner)
-        {
+        if let Some(def) = package.owner_definition(owner) {
             let pkg = semantic_package(package_identities, def.pkg);
-            if !upstream_packages.contains(&pkg) {
+            if owner.def_id.raw() < end {
+                if !upstream_packages.contains(&pkg) {
+                    return None;
+                }
+            } else if upstream_packages.contains(&pkg) {
+                // An upstream item lives past `upstream_owner_end` (for example an
+                // un-pre-expanded upstream `derive`), so `[0..end)` is not closed.
                 return None;
             }
         }
@@ -139,7 +143,7 @@ pub struct WorldMatchMeta {
     pub def_identity_base: u32,
     pub def_identity_delta: u32,
     pub def_identity_escapes: bool,
-    pub(super) derivation_defaults: BTreeMap<OwnerId, OwnerId>,
+    pub(super) derivation_defaults: BTreeMap<(OwnerId, u32), OwnerId>,
     pub(super) validated_deriver_attrs: BTreeSet<OwnerId>,
 }
 
@@ -274,7 +278,7 @@ pub struct UpstreamDeclarationWorld {
     /// Upstream `ResolveDerivationDefaults` results (owners strictly `< upstream_owner_end`),
     /// enabling downstream-only compiles with no downstream derivation defaults/attrs to
     /// skip the full pre-expansion `ResolveDerivationDefaults` pass.
-    pub(super) derivation_defaults: BTreeMap<OwnerId, OwnerId>,
+    pub(super) derivation_defaults: BTreeMap<(OwnerId, u32), OwnerId>,
     pub(super) validated_deriver_attrs: BTreeSet<OwnerId>,
     /// Inputs needed to prebake `CheckedTraits`, `implementation_index`, and
     /// `inherent_index` standalone on a background worker thread.
@@ -545,6 +549,56 @@ impl UpstreamDeclarationWorld {
             .iter()
             .map(|(&owner, func)| (owner, (**func).clone()))
             .collect();
+
+        debug_assert!(
+            checker
+                .member_phases
+                .keys()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world member_phases"
+        );
+        debug_assert!(
+            checker
+                .packed_structs
+                .keys()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world packed_structs"
+        );
+        debug_assert!(
+            checker
+                .direct_passing_effects
+                .keys()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world direct_passing_effects"
+        );
+        debug_assert!(
+            checker
+                .quote_fn_template_flags
+                .keys()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world quote_fn_template_flags"
+        );
+        debug_assert!(
+            checker
+                .pattern_stable_cases
+                .iter()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world pattern_stable_cases"
+        );
+        debug_assert!(
+            checker
+                .intrinsic_enums
+                .iter()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world intrinsic_enums"
+        );
+        debug_assert!(
+            checker
+                .inherited_pure_methods
+                .iter()
+                .all(|owner| owner.def_id.raw() < upstream_owner_end),
+            "downstream owner leaked into upstream world inherited_pure_methods"
+        );
 
         let mut world = Self {
             upstream_owner_end,
@@ -1772,10 +1826,12 @@ impl UpstreamDeclarationWorld {
         for key in &self.tracked_build_keys {
             enc.write_str(key);
         }
-        write_owner_map(enc, &self.derivation_defaults, |enc, target| {
-            enc.write_var_u32(target.def_id.raw());
-            Ok(())
-        })?;
+        enc.write_usize(self.derivation_defaults.len());
+        for (&(request_owner, target_index), &strategy_owner) in &self.derivation_defaults {
+            enc.write_var_u32(request_owner.def_id.raw());
+            enc.write_var_u32(target_index);
+            enc.write_var_u32(strategy_owner.def_id.raw());
+        }
         write_owner_set(enc, &self.validated_deriver_attrs);
         enc.write_usize(self.builtin_implementation_packages.len());
         for &pkg in &self.builtin_implementation_packages {
@@ -2253,9 +2309,14 @@ impl UpstreamDeclarationWorld {
         for _ in 0..tbk_len {
             tracked_build_keys.insert(dec.read_string()?);
         }
-        let derivation_defaults = read_owner_map(dec, 2, |dec| {
-            Ok(OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?)))
-        })?;
+        let dd_len = dec.read_bounded_len(3)?;
+        let mut derivation_defaults = BTreeMap::new();
+        for _ in 0..dd_len {
+            let request_owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+            let target_index = dec.read_var_u32()?;
+            let strategy_owner = OwnerId::new(hir::LocalDefId::new(dec.read_var_u32()?));
+            derivation_defaults.insert((request_owner, target_index), strategy_owner);
+        }
         let validated_deriver_attrs = read_owner_set(dec)?;
         let bip_len = dec.read_bounded_len(8)?;
         let mut builtin_implementation_packages = BTreeSet::new();

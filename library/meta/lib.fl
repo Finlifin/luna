@@ -273,10 +273,13 @@ pub use structure.{
     reflect_record,
     reflect_struct,
     reflect_symbol_enum,
+    short_name_from_type_name,
     struct_field_names,
     struct_field_spans,
     struct_field_types,
     type_id,
+    type_name,
+    type_short_name,
 };
 pub use reflection_items.{
     AssocItemInfo,
@@ -384,10 +387,13 @@ pub mod reflection {
         reflect_record,
         reflect_struct,
         reflect_symbol_enum,
+        short_name_from_type_name,
         struct_field_names,
         struct_field_spans,
         struct_field_types,
         type_id,
+        type_name,
+        type_short_name,
     };
     pub use reflection_items.{
         AssocItemInfo,

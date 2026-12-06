@@ -3413,6 +3413,7 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::RecordFieldNames(value)
             | K::ReflectCallable(value)
             | K::TypeId(value)
+            | K::TypeName(value)
             | K::EnumStructure { subject: value, .. }
             | K::ObjectQuery { subject: value, .. }
             | K::ObjectEdit { subject: value, .. }
@@ -3465,6 +3466,11 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             }
             | K::EnumVariantFieldPtr {
                 pointer: value,
+                variant: start,
+                field: end,
+            }
+            | K::VariantFieldType {
+                subject: value,
                 variant: start,
                 field: end,
             }

@@ -43,6 +43,7 @@ use crate::pattern::{
 use crate::{AttributeTarget, DeferredDefinitionAttribute, Package};
 
 const HEADER_DOMAIN: &[u8] = b"flurry:hir:stage5:header:v1\0";
+
 const BODY_DOMAIN: &[u8] = b"flurry:hir:stage5:body:v1\0";
 
 /// Whether changes to an item's body may affect downstream typechecking/evaluation.
@@ -1127,9 +1128,12 @@ impl<'a> HashCtx<'a> {
         self.hash_impl_phase(req.phase);
         self.hash_clause_params(req.clause_params);
         self.hash_clause_constraints(req.clause_constraints);
-        self.hash_expr(req.trait_ref);
+        self.u64(req.targets.len() as u64);
+        for target in req.targets {
+            self.hash_expr(target.trait_ref);
+            self.opt(target.strategy, HashCtx::hash_expr);
+        }
         self.hash_expr(req.self_ty);
-        self.opt(req.strategy, HashCtx::hash_expr);
     }
 
     fn hash_effect_group(

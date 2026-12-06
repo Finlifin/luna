@@ -1278,6 +1278,7 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     | K::RecordFieldTypes(value)
                     | K::ReflectCallable(value)
                     | K::TypeId(value)
+                    | K::TypeName(value)
                     | K::BuildStruct(value)
                     | K::BuildNewtype(value)
                     | K::BuildEnum(value)
@@ -1396,6 +1397,11 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     }
                     K::EnumVariantFieldPtr {
                         pointer,
+                        variant,
+                        field,
+                    }
+                    | K::VariantFieldType {
+                        subject: pointer,
                         variant,
                         field,
                     }

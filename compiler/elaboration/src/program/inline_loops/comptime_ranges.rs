@@ -185,6 +185,8 @@ impl Checker<'_, '_> {
         self.immutable = saved_immutable;
         self.context = saved_context;
         self.generator_data = saved_data;
+        self.generator_cells
+            .retain(|id, _| self.generator_data.contains_key(id));
         self.local_runtime_origins = saved_runtime_origins;
         self.input_facts.leave_lexical(&input_boundary);
         result

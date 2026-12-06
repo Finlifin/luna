@@ -879,7 +879,7 @@ enum ElaborationMode<'r> {
     Full,
     InspectAttributes,
     ResolveDerivationDefaults {
-        resolved_defaults: &'r mut BTreeMap<OwnerId, OwnerId>,
+        resolved_defaults: &'r mut BTreeMap<(OwnerId, u32), OwnerId>,
         validated_deriver_attrs: &'r mut BTreeSet<OwnerId>,
     },
 }
@@ -902,6 +902,80 @@ fn elaborate_with_attributes(
         &IncrementalOptions::default(),
     )
     .map(|(program, attrs, _, _, _)| (program, attrs))
+}
+
+/// Expand `ItemKind::Derive` items inside a closed-upstream HIR package prefix
+/// while preserving all `ItemKind::Deriver` strategies so downstream packages
+/// can still derive from them. Returns `Ok(None)` when the upstream prefix
+/// contains no `ItemKind::Derive` items (or contains unexpanded function
+/// templates that must expand against the full package).
+pub fn expand_upstream_derivations<'h>(
+    package: &hir::Package<'h>,
+    arena: &'h hir::HirArena,
+    package_identities: &BTreeMap<u32, u64>,
+    protocols: &Protocols,
+    target: Option<nir::target::TargetData>,
+) -> Result<Option<hir::Package<'h>>, Error> {
+    let has_derive = package
+        .owners()
+        .any(|(_, info)| matches!(info.node.expect_item().kind, ItemKind::Derive(_)));
+    if !has_derive {
+        return Ok(None);
+    }
+    if package
+        .pending_semantics
+        .iter()
+        .any(|(_, feature)| feature == "function template expansion")
+    {
+        return Ok(None);
+    }
+    let mut steps = default_elaboration_steps(package_identities.len());
+    let invocation_steps = &mut steps;
+    let has_unselected_derive = package.owners().any(|(_, info)| {
+        matches!(
+            &info.node.expect_item().kind,
+            ItemKind::Derive(request) if request.targets.iter().any(|t| t.strategy.is_none())
+        )
+    });
+    let has_derivation_attrs = package.definition_attributes.iter().any(|attribute| {
+        let target_owner = match attribute.target {
+            hir::AttributeTarget::Definition(owner) => owner,
+            hir::AttributeTarget::Member(id) => id.owner,
+        };
+        matches!(
+            package.item(target_owner).map(|item| &item.kind),
+            Some(ItemKind::Deriver(_) | ItemKind::Derive(_))
+        )
+    });
+    let mut resolved_defaults = BTreeMap::new();
+    let mut validated_deriver_attrs = BTreeSet::new();
+    if has_unselected_derive || has_derivation_attrs {
+        elaborate_in_mode(
+            package,
+            package_identities,
+            protocols,
+            target,
+            ElaborationMode::ResolveDerivationDefaults {
+                resolved_defaults: &mut resolved_defaults,
+                validated_deriver_attrs: &mut validated_deriver_attrs,
+            },
+            invocation_steps,
+            &IncrementalOptions::default(),
+        )?;
+    }
+    let mut expand_fuel = usize::try_from(*invocation_steps)
+        .unwrap_or(usize::MAX)
+        .min(4_000_000);
+    let expanded = derivation::expand_with_options(
+        package,
+        arena,
+        &resolved_defaults,
+        &validated_deriver_attrs,
+        &mut expand_fuel,
+        true,
+    )
+    .map_err(|failure| derivation::with_context(package, failure))?;
+    Ok(Some(expanded))
 }
 
 fn elaborate_with_attributes_incremental(
@@ -1025,7 +1099,7 @@ fn elaborate_in_mode(
             let has_unselected_derive = package.owners().any(|(_, info)| {
                 matches!(
                     &info.node.expect_item().kind,
-                    ItemKind::Derive(request) if request.strategy.is_none()
+                    ItemKind::Derive(request) if request.targets.iter().any(|t| t.strategy.is_none())
                 )
             });
             let has_derivation_attrs = package.definition_attributes.iter().any(|attribute| {
@@ -1050,7 +1124,7 @@ fn elaborate_in_mode(
                     owner.def_id.raw() >= end
                         && matches!(
                             &info.node.expect_item().kind,
-                            ItemKind::Derive(request) if request.strategy.is_none()
+                            ItemKind::Derive(request) if request.targets.iter().any(|t| t.strategy.is_none())
                         )
                 });
                 let has_downstream_derivation_attrs =
@@ -1118,7 +1192,7 @@ fn elaborate_in_mode(
                 let world = std::sync::Arc::make_mut(world_arc);
                 world.derivation_defaults = resolved_defaults
                     .into_iter()
-                    .filter(|(k, _)| k.def_id.raw() < end)
+                    .filter(|((owner, _), _)| owner.def_id.raw() < end)
                     .collect();
                 world.validated_deriver_attrs = validated_deriver_attrs
                     .into_iter()
@@ -3620,7 +3694,7 @@ fn elaborate_candidate<'a, 'h>(
 impl Checker<'_, '_> {
     fn resolve_derivation_defaults(
         &mut self,
-        resolved_defaults: &mut BTreeMap<OwnerId, OwnerId>,
+        resolved_defaults: &mut BTreeMap<(OwnerId, u32), OwnerId>,
         validated_deriver_attrs: &mut BTreeSet<OwnerId>,
     ) -> Result<(), Error> {
         let (evaluated, _) = self.evaluate_attributes_filtered(false, |attribute| {
@@ -3921,14 +3995,17 @@ impl Checker<'_, '_> {
             let ItemKind::Derive(request) = &item.kind else {
                 continue;
             };
-            if request.strategy.is_some() {
+            if request
+                .targets
+                .iter()
+                .all(|target| target.strategy.is_some())
+            {
                 continue;
             }
             self.ensure_contract(request_owner, item.span)?;
             self.signature_owner = Some(request_owner);
             self.context = self.definition_context(request_owner);
             let subject = self.type_expr(request.self_ty)?;
-            let requested = self.interface_expr_for(request.trait_ref, &subject)?;
             let visible: BTreeSet<DeclarationId> = self
                 .package
                 .derive_visible_strategies
@@ -3938,129 +4015,137 @@ impl Checker<'_, '_> {
                 .filter_map(|def_id| self.package.definition_owner(*def_id))
                 .map(|owner| declaration(self.package, &self.package_identities, owner))
                 .collect();
-            let selection = registry
-                .select(
-                    requested.declaration,
-                    &visible,
-                    &mut select_fuel,
-                    |candidate, fuel| {
-                        if candidate.interface_arguments.len() != requested.arguments.len() {
-                            return Ok(crate::derivation::Applicability::Rejected);
-                        }
-                        let params = strategy_params
-                            .get(&candidate.declaration)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        let mut bindings = BTreeMap::new();
-                        let matched = if params.is_empty() {
-                            match_default_strategy_pairs(
-                                &candidate.interface_arguments,
-                                &requested.arguments,
-                                &[],
-                                &mut bindings,
-                                fuel,
-                            )?
-                        } else {
-                            match_default_strategy_pairs(
-                                &candidate.interface_arguments,
-                                &requested.arguments,
-                                params,
-                                &mut bindings,
-                                fuel,
-                            )?
-                        };
-                        if !matched {
-                            return Ok(crate::derivation::Applicability::Rejected);
-                        }
-                        let reqs = strategy_requirements
-                            .get(&candidate.declaration)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        if !reqs.is_empty() {
-                            let param_types = strategy_param_types
+            for (target_index, target) in request.targets.iter().enumerate() {
+                if target.strategy.is_some() {
+                    continue;
+                }
+                let requested = self.interface_expr_for(target.trait_ref, &subject)?;
+                let selection = registry
+                    .select(
+                        requested.declaration,
+                        &visible,
+                        &mut select_fuel,
+                        |candidate, fuel| {
+                            if candidate.interface_arguments.len() != requested.arguments.len() {
+                                return Ok(crate::derivation::Applicability::Rejected);
+                            }
+                            let params = strategy_params
                                 .get(&candidate.declaration)
                                 .map(Vec::as_slice)
                                 .unwrap_or(&[]);
-                            let mut binders = Vec::new();
-                            let mut replacements = Vec::new();
-                            binders.push(nir::DeclarationParameter::comptime(
-                                candidate.declaration,
-                                &Term::Primitive(P::Type),
-                            ));
-                            replacements.push(subject.clone());
-                            for (index, param) in params.iter().enumerate() {
-                                if *param == candidate.declaration {
-                                    continue;
-                                }
-                                if let Some(bound) = bindings.get(param) {
-                                    let domain = param_types
-                                        .get(index)
-                                        .cloned()
-                                        .unwrap_or_else(|| Term::Primitive(P::Type));
-                                    binders
-                                        .push(nir::DeclarationParameter::comptime(*param, &domain));
-                                    replacements.push(bound.clone());
-                                }
+                            let mut bindings = BTreeMap::new();
+                            let matched = if params.is_empty() {
+                                match_default_strategy_pairs(
+                                    &candidate.interface_arguments,
+                                    &requested.arguments,
+                                    &[],
+                                    &mut bindings,
+                                    fuel,
+                                )?
+                            } else {
+                                match_default_strategy_pairs(
+                                    &candidate.interface_arguments,
+                                    &requested.arguments,
+                                    params,
+                                    &mut bindings,
+                                    fuel,
+                                )?
+                            };
+                            if !matched {
+                                return Ok(crate::derivation::Applicability::Rejected);
                             }
-                            let mut pending = false;
-                            for req in reqs {
-                                if default_strategy_predicate_has_trait(req) {
-                                    continue;
+                            let reqs = strategy_requirements
+                                .get(&candidate.declaration)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if !reqs.is_empty() {
+                                let param_types = strategy_param_types
+                                    .get(&candidate.declaration)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let mut binders = Vec::new();
+                                let mut replacements = Vec::new();
+                                binders.push(nir::DeclarationParameter::comptime(
+                                    candidate.declaration,
+                                    &Term::Primitive(P::Type),
+                                ));
+                                replacements.push(subject.clone());
+                                for (index, param) in params.iter().enumerate() {
+                                    if *param == candidate.declaration {
+                                        continue;
+                                    }
+                                    if let Some(bound) = bindings.get(param) {
+                                        let domain = param_types
+                                            .get(index)
+                                            .cloned()
+                                            .unwrap_or_else(|| Term::Primitive(P::Type));
+                                        binders.push(nir::DeclarationParameter::comptime(
+                                            *param, &domain,
+                                        ));
+                                        replacements.push(bound.clone());
+                                    }
                                 }
-                                let Ok(instantiated) =
-                                    req.instantiate_parameters(&binders, &replacements)
-                                else {
-                                    return Ok(crate::derivation::Applicability::Rejected);
-                                };
-                                let goal = crate::ptc::Formula::from_predicate(&instantiated);
-                                match self.context.prove(goal, crate::ptc::Budget::default()) {
-                                    crate::ptc::Outcome::Entailed(_) => {}
-                                    crate::ptc::Outcome::NotEntailed(_)
-                                    | crate::ptc::Outcome::IllFormed(_) => {
+                                let mut pending = false;
+                                for req in reqs {
+                                    if default_strategy_predicate_has_trait(req) {
+                                        continue;
+                                    }
+                                    let Ok(instantiated) =
+                                        req.instantiate_parameters(&binders, &replacements)
+                                    else {
                                         return Ok(crate::derivation::Applicability::Rejected);
-                                    }
-                                    crate::ptc::Outcome::Unknown { .. } => {
-                                        pending = true;
+                                    };
+                                    let goal = crate::ptc::Formula::from_predicate(&instantiated);
+                                    match self.context.prove(goal, crate::ptc::Budget::default()) {
+                                        crate::ptc::Outcome::Entailed(_) => {}
+                                        crate::ptc::Outcome::NotEntailed(_)
+                                        | crate::ptc::Outcome::IllFormed(_) => {
+                                            return Ok(crate::derivation::Applicability::Rejected);
+                                        }
+                                        crate::ptc::Outcome::Unknown { .. } => {
+                                            pending = true;
+                                        }
                                     }
                                 }
+                                if pending {
+                                    return Ok(crate::derivation::Applicability::Pending);
+                                }
                             }
-                            if pending {
-                                return Ok(crate::derivation::Applicability::Pending);
+                            Ok(crate::derivation::Applicability::Applicable)
+                        },
+                    )
+                    .map_err(|failure| {
+                        let message = match failure {
+                            crate::implementation::Error::BudgetExhausted => {
+                                "default derivation strategy selection budget exhausted"
                             }
-                        }
-                        Ok(crate::derivation::Applicability::Applicable)
-                    },
-                )
-                .map_err(|failure| {
-                    let message = match failure {
-                        crate::implementation::Error::BudgetExhausted => {
-                            "default derivation strategy selection budget exhausted"
-                        }
-                        _ => "default derivation strategy selection failed",
-                    };
-                    error(item.span, message)
-                })?;
-            match selection {
-                crate::derivation::Selection::Unique(decl) => {
-                    resolved_defaults.insert(request_owner, strategy_owners[&decl]);
-                }
-                crate::derivation::Selection::Missing => {
-                    return Err(error(
-                        item.span,
-                        "no applicable default derivation strategy found",
-                    ));
-                }
-                crate::derivation::Selection::Ambiguous(_) => {
-                    return Err(error(
-                        item.span,
-                        "ambiguous default derivation strategies for trait",
-                    ));
-                }
-                crate::derivation::Selection::Pending { .. } => {
-                    return Err(error(
-                        item.span,
-                        "default derivation strategy applicability could not be resolved",
-                    ));
+                            _ => "default derivation strategy selection failed",
+                        };
+                        error(target.trait_ref.span, message)
+                    })?;
+                match selection {
+                    crate::derivation::Selection::Unique(decl) => {
+                        resolved_defaults
+                            .insert((request_owner, target_index as u32), strategy_owners[&decl]);
+                    }
+                    crate::derivation::Selection::Missing => {
+                        return Err(error(
+                            target.trait_ref.span,
+                            "no applicable default derivation strategy found",
+                        ));
+                    }
+                    crate::derivation::Selection::Ambiguous(_) => {
+                        return Err(error(
+                            target.trait_ref.span,
+                            "ambiguous default derivation strategies for trait",
+                        ));
+                    }
+                    crate::derivation::Selection::Pending { .. } => {
+                        return Err(error(
+                            target.trait_ref.span,
+                            "default derivation strategy applicability could not be resolved",
+                        ));
+                    }
                 }
             }
         }

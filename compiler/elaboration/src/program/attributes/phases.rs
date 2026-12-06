@@ -26,11 +26,32 @@ pub fn member_phases(
     merged: &[MergedTarget<'_>],
     budget: &mut comptime_runtime::Budget,
 ) -> Result<Vec<MemberPhase>, MergeFailure> {
+    member_phases_in_range(
+        package,
+        merged,
+        crate::program::world_cache::OwnerRange::All,
+        budget,
+    )
+}
+
+/// Range-restricted version of [`member_phases`] so closed-upstream Phase A
+/// (`OwnerRange::Prefix(end)`) never pulls downstream `pure comptime trait`
+/// members into `Checker::member_phases` and leaks them into the shared
+/// `UpstreamDeclarationWorld` cache.
+pub(crate) fn member_phases_in_range(
+    package: &hir::Package<'_>,
+    merged: &[MergedTarget<'_>],
+    range: crate::program::world_cache::OwnerRange,
+    budget: &mut comptime_runtime::Budget,
+) -> Result<Vec<MemberPhase>, MergeFailure> {
     let failure = |source, message: String| MergeFailure { source, message };
     let mut containers = BTreeMap::new();
     let mut output = Vec::new();
     let mut slots = BTreeMap::new();
     for (container, info) in package.owners() {
+        if !range.contains(container) {
+            continue;
+        }
         let item = info.node.expect_item();
         let location = source(item.span);
         budget
@@ -42,7 +63,9 @@ pub fn member_phases(
             _ => continue,
         };
         for owner in members {
-            if matches!(&item.kind, ItemKind::Trait(def) if def.comptime_only) {
+            if range.contains(*owner)
+                && matches!(&item.kind, ItemKind::Trait(def) if def.comptime_only)
+            {
                 slots.insert(*owner, output.len());
                 output.push(MemberPhase {
                     owner: *owner,

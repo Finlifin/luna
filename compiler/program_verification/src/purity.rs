@@ -3745,6 +3745,11 @@ impl<'a> Analysis<'a> {
                 variant,
                 field,
             }
+            | K::VariantFieldType {
+                subject: pointer,
+                variant,
+                field,
+            }
             | K::ComptimeFieldEntry {
                 value: pointer,
                 field: variant,

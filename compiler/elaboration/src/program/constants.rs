@@ -2112,7 +2112,7 @@ impl Checker<'_, '_> {
         // Only an ordinary staged operand becomes a required root. Environment
         // operands stay on the runtime call with their acquisition bindings.
         let staged_bindings = self.visible_staged_locals(
-            self.describing_open_call || self.checking_open_behavior,
+            self.describing_open_call || self.checking_open_behavior || self.in_unselected_inline,
             false,
             source.span,
         )?;
@@ -2417,6 +2417,23 @@ impl Checker<'_, '_> {
                 | K::ComptimeFloatConvert(value)
                 | K::SymbolName(value)
                 | K::EnumName(value)
+                | K::ListLength(value)
+                | K::TupleLen(value)
+                | K::TupleElem(value)
+                | K::NewtypeRepresentation(value)
+                | K::DefinitionAttributes(value)
+                | K::StructFieldTypes(value)
+                | K::StructFieldNames(value)
+                | K::RecordFieldTypes(value)
+                | K::RecordFieldNames(value)
+                | K::ReflectCallable(value)
+                | K::TypeId(value)
+                | K::TypeName(value)
+                | K::ImplicitQuery { operand: value, .. }
+                | K::EnumStructure { subject: value, .. }
+                | K::ObjectQuery { subject: value, .. }
+                | K::ObjectEdit { subject: value, .. }
+                | K::BitVecType(value)
                 | K::TypeKind { operand: value, .. }
                 | K::TypeNotSized { operand: value }
                 | K::TypeLayout { operand: value, .. }
@@ -2458,6 +2475,9 @@ impl Checker<'_, '_> {
                 K::BitEqual(left, right)
                 | K::BitConcat(left, right)
                 | K::BitIndex(left, right)
+                | K::TypeListIndex(left, right)
+                | K::ListConcat(left, right)
+                | K::TypeEqual(left, right)
                 | K::TypeHasField {
                     subject: left,
                     field: right,
@@ -2491,6 +2511,11 @@ impl Checker<'_, '_> {
                 }
                 K::EnumVariantFieldPtr {
                     pointer,
+                    variant,
+                    field,
+                }
+                | K::VariantFieldType {
+                    subject: pointer,
                     variant,
                     field,
                 }

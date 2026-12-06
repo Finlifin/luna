@@ -289,6 +289,7 @@ pub(super) fn check(
             | K::TypeHasField { .. }
             | K::TypeFieldType { .. }
             | K::StructFieldType { .. }
+            | K::VariantFieldType { .. }
             | K::FieldPtr { .. }
             | K::FieldValue { .. }
             | K::ComptimeFieldEntry { .. }

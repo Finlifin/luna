@@ -87,6 +87,7 @@ impl Interpreter<'_> {
             K::RecordFieldNames(operand) => (O::RecordFields { names: true }, operand.as_ref()),
             K::ReflectCallable(operand) => (O::CallableReflection, operand.as_ref()),
             K::TypeId(operand) => (O::TypeId, operand.as_ref()),
+            K::TypeName(operand) => (O::TypeName, operand.as_ref()),
             K::EnumStructure { subject, query } => (O::EnumStructure(*query), subject.as_ref()),
             K::StructFieldSpans(operand) => (O::StructFieldSpans, operand.as_ref()),
             K::RecordFieldSpans(operand) => (O::RecordFieldSpans, operand.as_ref()),
@@ -203,6 +204,22 @@ impl Interpreter<'_> {
                     never.clone()
                 } else {
                     Term::Primitive(Primitive::U128)
+                };
+                if *output != expected
+                    || (*input != never && *input != Term::Primitive(Primitive::Type))
+                {
+                    return Err(self.failure(ErrorKind::Type, Some(source)));
+                }
+            }
+            O::TypeName => {
+                if !self.comptime_only {
+                    return Err(self.failure(ErrorKind::PhaseMismatch, Some(source)));
+                }
+                let never = Term::Primitive(Primitive::Never);
+                let expected = if *input == never {
+                    never.clone()
+                } else {
+                    Term::Primitive(Primitive::Str)
                 };
                 if *output != expected
                     || (*input != never && *input != Term::Primitive(Primitive::Type))
@@ -544,6 +561,7 @@ impl Interpreter<'_> {
             O::RecordFields { names } => self.observe_record_fields(value, output, names, source),
             O::CallableReflection => self.observe_callable(value, source),
             O::TypeId => self.observe_type_id(value, source),
+            O::TypeName => self.observe_type_name(value, source),
             O::EnumStructure(query) => self.observe_enum_structure(value, output, query, source),
             O::StructFieldSpans
             | O::RecordFieldSpans

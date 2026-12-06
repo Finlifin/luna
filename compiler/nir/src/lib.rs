@@ -110,7 +110,8 @@ pub use layout::{
 };
 pub use type_id::{
     CanonicalDigest, ConcreteEnumInfo, ConcreteStructInfo, ConcreteVariantInfo, PackageTypeIdWorld,
-    Sha256, TypeIdError, TypeIdWorld, compute_type_id, compute_type_id_with_world,
+    Sha256, TypeIdError, TypeIdWorld, TypeNameWorld, compute_type_id, compute_type_id_with_world,
+    format_canonical_type_name, format_package_type_name,
 };
 
 pub mod type_budget;

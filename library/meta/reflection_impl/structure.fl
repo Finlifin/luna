@@ -2,7 +2,7 @@ use List;
 use ast_impl.span.SourceSpan;
 use bindings;
 use bindings.Object;
-use builtin.{Integer, Symbol, Type, bool, str, u128, usize}
+use builtin.{Integer, Symbol, Type, bool, str, u128, u64, u8, usize}
 
 {-
     Observe declaration order through the checked Type value. Reflection grants
@@ -30,6 +30,50 @@ pub use bindings.struct_field_names;
 pub use bindings.struct_field_spans;
 pub use bindings.struct_field_types;
 pub use bindings.type_id;
+pub use bindings.type_name;
+
+{-
+    Extract the unqualified head declaration name from a canonical `type_name`
+    string (stripping package/module prefixes and trailing `<...>` arguments).
+-}
+pub pure comptime fn short_name_from_type_name(full: str) -> str {
+    let len = builtin.compiler.str_byte_length_comptime(full);
+    var end: u64 = len;
+    var i: u64 = 0u64;
+    while i < len {
+        builtin.compiler.str_byte_comptime(full, i) match {
+            b? => {
+                if b == 60u8 {
+                    end = i;
+                    break;
+                }
+            },
+            null => break,
+        }
+        i = i + 1u64;
+    }
+    var start: u64 = 0u64;
+    var j: u64 = 0u64;
+    while j < end {
+        builtin.compiler.str_byte_comptime(full, j) match {
+            b? => {
+                if b == 46u8 {
+                    start = j + 1u64;
+                }
+            },
+            null => break,
+        }
+        j = j + 1u64;
+    }
+    builtin.compiler.str_slice_comptime(full, start, end) match {
+        short? => short,
+        null => full,
+    }
+}
+
+pub pure comptime fn type_short_name(subject: Type) -> str {
+    short_name_from_type_name(bindings.type_name(subject))
+}
 
 {- Structured layout representation descriptor returned by Type.repr_of. -}
 pub enum TypeRepr {
@@ -916,6 +960,14 @@ impl Type {
 
     pub pure comptime fn type_id(self) -> u128 {
         bindings.type_id(self)
+    }
+
+    pub pure comptime fn type_name(self) -> str {
+        bindings.type_name(self)
+    }
+
+    pub pure comptime fn type_short_name(self) -> str {
+        short_name_from_type_name(bindings.type_name(self))
     }
 
     {-

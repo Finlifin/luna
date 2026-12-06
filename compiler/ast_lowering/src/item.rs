@@ -2426,7 +2426,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let owner_id = self.lower_derive_request_inner(node, phase);
         if matches!(
             self.package.item(owner_id).map(|item| &item.kind),
-            Some(ItemKind::Derive(request)) if request.strategy.is_none()
+            Some(ItemKind::Derive(request)) if request.targets.iter().any(|t| t.strategy.is_none())
         ) {
             self.package.derive_visible_strategies.insert(
                 owner_id,
@@ -2442,23 +2442,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         phase: ImplementationPhase,
     ) -> OwnerId {
         let (kind, span, children) = self.ast.get_node(node).expect("derive node");
-        let (explicit_name, trait_arg, type_node, clauses_node) =
-            if kind == NodeKind::NamedDeriveDef {
-                let name_node = children[0];
-                let name_span = self.ast.get_span(name_node).unwrap_or(span);
-                let name_sym = self
-                    .ast
-                    .decode_id_symbol(name_node)
-                    .unwrap_or_else(|| self.node_to_symbol(name_node));
-                (
-                    Some(Ident::new(name_sym, name_span)),
-                    children[1],
-                    children[2],
-                    children[3],
-                )
-            } else {
-                (None, children[0], children[1], children[2])
-            };
+        let (explicit_name, trait_nodes, type_node, clauses_node): (
+            Option<Ident>,
+            Vec<NodeIndex>,
+            NodeIndex,
+            NodeIndex,
+        ) = if kind == NodeKind::NamedDeriveDef {
+            let name_node = children[0];
+            let name_span = self.ast.get_span(name_node).unwrap_or(span);
+            let name_sym = self
+                .ast
+                .decode_id_symbol(name_node)
+                .unwrap_or_else(|| self.node_to_symbol(name_node));
+            (
+                Some(Ident::new(name_sym, name_span)),
+                vec![children[1]],
+                children[2],
+                children[3],
+            )
+        } else {
+            let traits = self
+                .ast
+                .get_multi_child_slice(children[0])
+                .unwrap_or(&[])
+                .to_vec();
+            (None, traits, children[1], children[2])
+        };
         let owner_id = self.package.alloc_owner_id();
         let previous_owner = self.current_owner;
         let previous_scope = self.file_scope;
@@ -2471,15 +2480,22 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         self.package
             .pending_semantics
             .push((span, "derivation expansion".into()));
-        let (trait_node, strategy) =
-            if self.ast.get_node_kind(trait_arg) == Some(NodeKind::HandlerApplication) {
-                let selection = self.ast.get_children(trait_arg);
-                let strategy = self.lower_expr(ExprContext::ComptimeArgument, selection[1]);
-                (selection[0], Some(self.arena.alloc_expr(strategy) as &_))
-            } else {
-                (trait_arg, None)
-            };
-        let trait_ref = self.lower_expr(ExprContext::Trait, trait_node);
+        let mut targets = Vec::with_capacity(trait_nodes.len());
+        for trait_arg in trait_nodes {
+            let (trait_node, strategy) =
+                if self.ast.get_node_kind(trait_arg) == Some(NodeKind::HandlerApplication) {
+                    let selection = self.ast.get_children(trait_arg);
+                    let strategy = self.lower_expr(ExprContext::ComptimeArgument, selection[1]);
+                    (selection[0], Some(self.arena.alloc_expr(strategy) as &_))
+                } else {
+                    (trait_arg, None)
+                };
+            let trait_ref = self.lower_expr(ExprContext::Trait, trait_node);
+            targets.push(hir::item::DeriveTarget {
+                trait_ref: self.arena.alloc_expr(trait_ref),
+                strategy,
+            });
+        }
         let self_ty = self.lower_expr(ExprContext::Type, type_node);
         let clauses = self.ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
         let lowered = self.lower_clauses(clauses);
@@ -2489,8 +2505,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             span,
             kind: ItemKind::Derive(hir::item::DeriveRequest {
                 phase,
-                strategy,
-                trait_ref: self.arena.alloc_expr(trait_ref),
+                targets: self.arena.alloc_derive_target_slice(targets),
                 self_ty: self.arena.alloc_expr(self_ty),
                 clause_params: self.arena.alloc_clause_param_slice(lowered.params),
                 clause_constraints: self.arena.alloc_clause_slice(lowered.constraints),

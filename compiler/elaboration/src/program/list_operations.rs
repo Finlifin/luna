@@ -181,7 +181,9 @@ impl Checker<'_, '_> {
         let Some(head) = self.protocols.meta_list else {
             return;
         };
-        if self.context.is_list_inference_head(head) {
+        if self.context.is_list_inference_head(head)
+            && self.declared_theory.is_list_inference_head(head)
+        {
             return;
         }
         if let Some(owner) = self.source_declarations.owner(head)
@@ -190,6 +192,7 @@ impl Checker<'_, '_> {
                 .is_some_and(|(_, role)| role == nir::normal_forms::Role::TypeList)
         {
             self.context.admit_list_inference_head(head);
+            self.declared_theory.admit_list_inference_head(head);
         }
     }
 
@@ -862,39 +865,21 @@ impl Checker<'_, '_> {
                         "variant_field_type requires (Type, usize, usize)",
                     ));
                 };
-                let e_ty = self.type_expr(e_arg)?;
+                let subject = self.type_observation_operand(e_arg)?;
                 let variant = self.expr(v_arg, Some(&p(P::Usize)))?;
                 let field = self.expr(f_arg, Some(&p(P::Usize)))?;
-                let v_term = self.usize_type_term(v_arg, &variant)?;
-                let f_term = self.usize_type_term(f_arg, &field)?;
-                let resolved = if let (
-                    Term::Nominal {
-                        declaration,
-                        arguments,
+                (
+                    if is_never(&subject.ty) || is_never(&variant.ty) || is_never(&field.ty) {
+                        p(P::Never)
+                    } else {
+                        p(P::Type)
                     },
-                    Term::Integer(vi),
-                    Term::Integer(fi),
-                ) = (&e_ty, &v_term, &f_term)
-                    && let Some(v_idx) = vi.to_u128().ok().and_then(|v| usize::try_from(v).ok())
-                    && let Some(f_idx) = fi.to_u128().ok().and_then(|v| usize::try_from(v).ok())
-                    && let Some(enum_def) = self.enums.get(declaration)
-                    && let Some(raw_field) = enum_def
-                        .variants
-                        .get(v_idx)
-                        .and_then(|v| v.fields.get(f_idx))
-                {
-                    let instantiated = self.instantiate_declaration_type(
-                        raw_field,
-                        &enum_def.type_parameters,
-                        &enum_def.parameter_types,
-                        arguments,
-                        expr.span,
-                    )?;
-                    instantiated
-                } else {
-                    Term::variant_field_type(e_ty, v_term, f_term)
-                };
-                (p(P::Type), K::TypeValue(resolved))
+                    K::VariantFieldType {
+                        subject: Box::new(subject),
+                        variant: Box::new(variant),
+                        field: Box::new(field),
+                    },
+                )
             }
             "tuple_append_type" => {
                 let [t_arg, e_arg] = positional.as_slice() else {
@@ -1035,7 +1020,9 @@ impl Checker<'_, '_> {
                 let field = self.expr(f_arg, Some(&p(P::Usize)))?;
                 let v_term = self.usize_type_term(v_arg, &variant)?;
                 let f_term = self.usize_type_term(f_arg, &field)?;
-                let field_ty = Term::variant_field_type(e_ty, v_term, f_term);
+                let field_ty = self
+                    .resolve_variant_field_type(&e_ty, &v_term, &f_term, expr.span)?
+                    .unwrap_or_else(|| Term::variant_field_type(e_ty, v_term, f_term));
                 (
                     Term::Optional(Box::new(Term::Pointer(Box::new(field_ty)))),
                     K::EnumVariantFieldPtr {

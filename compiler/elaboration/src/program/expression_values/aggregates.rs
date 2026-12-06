@@ -61,12 +61,37 @@ impl Checker<'_, '_> {
                 if self.checking_open_behavior {
                     return self.ordinary_inline_branches(value, expected);
                 }
+                let H::If(condition, _, _) = value.kind else {
+                    unreachable!()
+                };
                 if self.in_unselected_inline
                     && self
                         .inline_selection
                         .is_some_and(|(id, _)| id.owner == expr.hir_id.owner)
                 {
-                    let previous = self.inline_selection.replace((value.hir_id, usize::MAX));
+                    let mut selection = usize::MAX;
+                    if self.is_type_assumption(condition)
+                        && let Ok(predicate) = self.type_predicate(condition)
+                    {
+                        let fact = crate::ptc::Formula::from_predicate(&predicate);
+                        let mut budget = crate::ptc::Budget::default();
+                        if self.context.validate_formula(&fact, &mut budget).is_ok() {
+                            let pos = matches!(
+                                self.context.prove(fact.clone(), budget),
+                                crate::ptc::Outcome::Entailed(_)
+                            );
+                            let neg = matches!(
+                                self.context.prove(fact.negate(), budget),
+                                crate::ptc::Outcome::Entailed(_)
+                            );
+                            if pos && !neg {
+                                selection = usize::from(false);
+                            } else if neg && !pos {
+                                selection = usize::from(true);
+                            }
+                        }
+                    }
+                    let previous = self.inline_selection.replace((value.hir_id, selection));
                     let checked = self.expr(value, expected);
                     self.inline_selection = previous;
                     let checked = checked?;
@@ -76,9 +101,6 @@ impl Checker<'_, '_> {
                 // Check the complete ordinary definition before publishing its
                 // runtime residual. Unselected nested controls are checked but
                 // their conditions are not invoked.
-                let H::If(condition, _, _) = value.kind else {
-                    unreachable!()
-                };
                 let mut ptc_selected = None;
                 if self.is_type_assumption(condition) {
                     let predicate = self.type_predicate(condition)?;

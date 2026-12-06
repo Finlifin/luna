@@ -1597,6 +1597,7 @@ pub enum ExprKind {
     RecordFieldNames(Box<Expr>),
     ReflectCallable(Box<Expr>),
     TypeId(Box<Expr>),
+    TypeName(Box<Expr>),
     ImplicitQuery {
         kind: ImplicitQueryKind,
         operand: Box<Expr>,
@@ -1611,6 +1612,11 @@ pub enum ExprKind {
     },
     StructFieldType {
         subject: Box<Expr>,
+        field: Box<Expr>,
+    },
+    VariantFieldType {
+        subject: Box<Expr>,
+        variant: Box<Expr>,
         field: Box<Expr>,
     },
     FieldPtr {
@@ -4331,6 +4337,7 @@ impl fmt::Display for ExprKind {
             Self::RecordFieldTypes(subject) => write!(f, "(record-field-types {subject})"),
             Self::ReflectCallable(subject) => write!(f, "(reflect-callable {subject})"),
             Self::TypeId(subject) => write!(f, "(type-id {subject})"),
+            Self::TypeName(subject) => write!(f, "(type-name {subject})"),
             Self::BuildStruct(request) => write!(f, "(build-struct {request})"),
             Self::BuildNewtype(request) => write!(f, "(build-newtype {request})"),
             Self::BuildEnum(request) => write!(f, "(build-enum {request})"),
@@ -4365,6 +4372,13 @@ impl fmt::Display for ExprKind {
             }
             Self::StructFieldType { subject, field } => {
                 write!(f, "(struct-field-type {subject} {field})")
+            }
+            Self::VariantFieldType {
+                subject,
+                variant,
+                field,
+            } => {
+                write!(f, "(variant-field-type {subject} {variant} {field})")
             }
             Self::FieldPtr { pointer, field } => {
                 write!(f, "(field-ptr {pointer} {field})")
@@ -4900,6 +4914,7 @@ impl Expr {
                     | ExprKind::RecordFieldTypes(_)
                     | ExprKind::ReflectCallable(_)
                     | ExprKind::TypeId(_)
+                    | ExprKind::TypeName(_)
                     | ExprKind::BuildStruct(_)
                     | ExprKind::BuildNewtype(_)
                     | ExprKind::BuildEnum(_)
@@ -4913,6 +4928,7 @@ impl Expr {
                     | ExprKind::TypeHasField { .. }
                     | ExprKind::TypeFieldType { .. }
                     | ExprKind::StructFieldType { .. }
+                    | ExprKind::VariantFieldType { .. }
                     | ExprKind::FieldPtr { .. }
                     | ExprKind::FieldValue { .. }
                     | ExprKind::ComptimeFieldEntry { .. }
@@ -5050,6 +5066,7 @@ impl Expr {
                 | ExprKind::RecordFieldTypes(value)
                 | ExprKind::ReflectCallable(value)
                 | ExprKind::TypeId(value)
+                | ExprKind::TypeName(value)
                 | ExprKind::BuildStruct(value)
                 | ExprKind::BuildNewtype(value)
                 | ExprKind::BuildEnum(value)
@@ -5158,6 +5175,15 @@ impl Expr {
                     work.push(Work::Expr(field));
                     work.push(Work::Expr(variant));
                     work.push(Work::Expr(pointer));
+                }
+                ExprKind::VariantFieldType {
+                    subject,
+                    variant,
+                    field,
+                } => {
+                    work.push(Work::Expr(field));
+                    work.push(Work::Expr(variant));
+                    work.push(Work::Expr(subject));
                 }
                 ExprKind::ComptimeFieldEntry { value, field, ty } => {
                     work.push(Work::Expr(ty));
@@ -5628,6 +5654,7 @@ impl Expr {
             | ExprKind::RecordFieldTypes(value)
             | ExprKind::ReflectCallable(value)
             | ExprKind::TypeId(value)
+            | ExprKind::TypeName(value)
             | ExprKind::BuildStruct(value)
             | ExprKind::BuildNewtype(value)
             | ExprKind::BuildEnum(value)
@@ -5725,6 +5752,11 @@ impl Expr {
             }
             ExprKind::EnumVariantFieldPtr {
                 pointer,
+                variant,
+                field,
+            }
+            | ExprKind::VariantFieldType {
+                subject: pointer,
                 variant,
                 field,
             }

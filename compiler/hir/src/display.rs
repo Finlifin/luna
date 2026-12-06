@@ -468,7 +468,7 @@ impl Display for ItemKind<'_> {
             Self::Impl(def) => form!(f, "impl", "definition" => def),
             Self::Trait(def) => form!(f, "trait", "definition" => def),
             Self::Derive(def) => form!(f, "derive-request", "phase" => def.phase,
-                "trait" => def.trait_ref, "self-type" => def.self_ty, "strategy" => Maybe(def.strategy),
+                "targets" => List(def.targets), "self-type" => def.self_ty,
                 "clause-params" => List(def.clause_params), "constraints" => List(def.clause_constraints)),
             Self::Deriver(def) => form!(f, "deriver", "parameters" => List(def.parameters),
                 "trait" => def.trait_ref, "clause-params" => List(def.clause_params),
@@ -500,6 +500,12 @@ impl Display for ItemKind<'_> {
 impl Display for TestTemplatePort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         form!(f, "test-template-port", "name" => Name(self.name), "binding" => Id(self.binding), "formal" => Maybe(self.formal.map(Id)))
+    }
+}
+
+impl Display for crate::item::DeriveTarget<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        form!(f, "derive-target", "trait" => self.trait_ref, "strategy" => Maybe(self.strategy))
     }
 }
 

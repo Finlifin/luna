@@ -1594,6 +1594,7 @@ struct Environment {
     callees: BTreeMap<CallablePlace, CallableResult>,
     upper_bounds: BTreeMap<LocalId, u128>,
     symbols: BTreeMap<LocalId, String>,
+    const_usizes: BTreeMap<LocalId, usize>,
 }
 
 // Invocation-local evidence; unlike a named Summary it has no declaration identity.
@@ -2025,6 +2026,8 @@ struct Infer<'scope, 'a, 'cleanup, 'ctx, 'pkg> {
     locals: BTreeMap<LocalId, Term>,
     // Local bindings whose storage is neither addressed nor captured.
     private_storage_roots: BTreeSet<LocalId>,
+    // Track constant `usize` locals only when dynamic enum ops may query them.
+    track_const_usizes: bool,
     // Stable layout evidence survives temporary default-parameter environments.
     local_storage: Vec<(LocalId, Term)>,
     loop_states: Vec<Environment>,
@@ -3339,6 +3342,10 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             .fuel
             .checked_sub(environment.symbols.len())
             .ok_or("memory symbol budget exhausted")?;
+        *self.fuel = self
+            .fuel
+            .checked_sub(environment.const_usizes.len())
+            .ok_or("memory constant index budget exhausted")?;
         Ok(Environment {
             pointers,
             field_pointers: environment.field_pointers.clone(),
@@ -3346,6 +3353,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             callees: environment.callees.clone(),
             upper_bounds: environment.upper_bounds.clone(),
             symbols: environment.symbols.clone(),
+            const_usizes: environment.const_usizes.clone(),
         })
     }
 
@@ -3432,6 +3440,8 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
         });
         left.symbols
             .retain(|binding, name| right.symbols.get(binding) == Some(name));
+        left.const_usizes
+            .retain(|binding, val| right.const_usizes.get(binding) == Some(val));
         Ok(left)
     }
 
@@ -5085,6 +5095,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
         self.step(depth)?;
         let target = match &value.kind {
             K::Local(binding) => {
+                self.environment.const_usizes.remove(binding);
                 let ty = self.ty(&value.ty)?;
                 if self.locals.get(binding) != Some(&ty) {
                     return Err("local address type is not established".into());
@@ -7764,6 +7775,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                             callees: prepared_callees.clone(),
                             upper_bounds: BTreeMap::new(),
                             symbols: BTreeMap::new(),
+                            const_usizes: BTreeMap::new(),
                         };
                         for ty in prepared_types.values() {
                             bound_type(ty, self.fuel)?;
@@ -8239,6 +8251,17 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 } else {
                     self.environment.symbols.remove(binding);
                 }
+                if self.track_const_usizes {
+                    let usize_val = mem_constant_usize(value).or_else(|| match &value.kind {
+                        K::Local(src) => self.environment.const_usizes.get(src).copied(),
+                        _ => None,
+                    });
+                    if let Some(val) = usize_val {
+                        self.environment.const_usizes.insert(*binding, val);
+                    } else {
+                        self.environment.const_usizes.remove(binding);
+                    }
+                }
                 self.replace_local_fields(CallablePlace::root(*binding), local_fields)?;
                 if self.local_pointer_value(&value.ty)? {
                     let targets = self.optional_target(value, depth + 1)?;
@@ -8396,6 +8419,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
             K::Assign { place, value } => {
                 self.environment.upper_bounds.remove(&place.root);
                 self.environment.symbols.remove(&place.root);
+                self.environment.const_usizes.remove(&place.root);
                 self.walk(value, depth + 1)?;
                 let path: Vec<_> = place.fields.iter().map(|(_, index)| *index).collect();
                 let root_ty = self
@@ -8633,8 +8657,14 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 };
                 let base_targets = self.optional_target(pointer, depth + 1)?;
                 let out_targets = if let Some(base_targets) = base_targets {
-                    let const_v = mem_constant_usize(variant);
-                    let const_f = mem_constant_usize(field);
+                    let const_v = mem_constant_usize(variant).or_else(|| match &variant.kind {
+                        K::Local(id) => self.environment.const_usizes.get(id).copied(),
+                        _ => None,
+                    });
+                    let const_f = mem_constant_usize(field).or_else(|| match &field.kind {
+                        K::Local(id) => self.environment.const_usizes.get(id).copied(),
+                        _ => None,
+                    });
                     let variants = self.owned_variant_fields(pointee)?;
                     let mut collected = BTreeSet::new();
                     for (v_idx, variant_fields) in variants.iter().enumerate() {
@@ -8737,7 +8767,10 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 let mut pointers = BTreeMap::new();
                 let mut callees = BTreeMap::new();
                 let mut local_fields = BTreeMap::new();
-                let const_v = mem_constant_usize(variant);
+                let const_v = mem_constant_usize(variant).or_else(|| match &variant.kind {
+                    K::Local(id) => self.environment.const_usizes.get(id).copied(),
+                    _ => None,
+                });
                 let variants = self.owned_variant_fields(&ty)?;
                 let fields_ty = self.ty(&fields.ty)?;
                 let field_count = mem_resolve_tuple_length(self.package, &fields_ty);
@@ -9182,7 +9215,11 @@ pub fn reachable_contains_str(
     }
     let mut visited = BTreeSet::new();
     let mut queue: Vec<iir::InstanceKey> = extra_instances.to_vec();
-    let mut methods = MethodCallees::default();
+    let mut methods = if package.dispatch_instances.is_empty() {
+        MethodCallees::default()
+    } else {
+        MethodCallees::with_dispatch(&package.dispatch_instances)
+    };
 
     let mut scan_fn = |function: &Function,
                        args: &[Term],
@@ -11733,6 +11770,7 @@ fn infer_body(
         environment: Environment::default(),
         locals: BTreeMap::new(),
         private_storage_roots: BTreeSet::new(),
+        track_const_usizes: false,
         local_storage: vec![],
         loop_states: vec![],
         accesses: vec![],
@@ -12207,6 +12245,7 @@ pub(crate) fn infer_argument_full_context<'a>(
         environment: Environment::default(),
         locals: BTreeMap::new(),
         private_storage_roots: BTreeSet::new(),
+        track_const_usizes: false,
         local_storage: vec![],
         loop_states: vec![],
         accesses: vec![],
@@ -13311,6 +13350,7 @@ fn infer_closure_pass(
         environment: Environment::default(),
         locals: BTreeMap::new(),
         private_storage_roots: BTreeSet::new(),
+        track_const_usizes: false,
         local_storage: vec![],
         loop_states: vec![],
         accesses: vec![],

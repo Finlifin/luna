@@ -15,11 +15,12 @@ where
                 inline for i in 0..NAMES.length() {
                     const sym: Symbol = NAMES[i];
                     inline if Type.predicates.has_field(Self, sym) {
+                        const fty = meta.structs.FieldType(Self, sym);
                         let prev: < src: *Self |- Any > = acc;
                         acc = '(
                             meta.structs.tuple_append(
                                 ~[src = src]<prev>,
-                                meta.structs.field_ptr(src, sym).*.as(Clone).clone(),
+                                fty.as(Clone).clone(meta.structs.field_ptr(src, sym)),
                             )
                         );
                     }
@@ -41,6 +42,7 @@ where
                         inline if FIELD_COUNT > 0 {
                             inline for f in 0..FIELD_COUNT {
                                 const F_U: usize = meta.enums.to_usize(f);
+                                const fty = meta.enums.VariantFieldType(Self, V_U, F_U);
                                 let prev: < src: *Self |- Any > = acc;
                                 acc = '(
                                     meta.structs.tuple_append(
@@ -52,7 +54,7 @@ where
                                                 V_U,
                                                 F_U,
                                             ) match {
-                                                fp? => fp.*.as(Clone).clone(),
+                                                fp? => fty.as(Clone).clone(fp),
                                                 null => while true {},
                                             }
                                         ),

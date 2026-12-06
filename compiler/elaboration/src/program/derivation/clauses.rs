@@ -27,7 +27,7 @@ fn check_depth(depth: usize, span: rustc_span::Span) -> Result<(), Error> {
 /// `request_trait_ref`, and optional clause defaults.
 pub(super) fn resolve_strategy_clauses<'h>(
     generator: &hir::item::DeriverDef<'h>,
-    request: &hir::item::DeriveRequest<'h>,
+    request_trait_ref: &'h Expr<'h>,
     clause_arguments: &[Arg<'h>],
     selection_span: rustc_span::Span,
     fuel: &mut usize,
@@ -113,11 +113,11 @@ pub(super) fn resolve_strategy_clauses<'h>(
         }
     }
 
-    // 2. Match `generator.trait_ref` against `request.trait_ref` (including
+    // 2. Match `generator.trait_ref` against `request_trait_ref` (including
     // unordered error label chains and named trait clause arguments).
     match_hir_expr(
         generator.trait_ref,
-        request.trait_ref,
+        request_trait_ref,
         &strategy_defs,
         &mut bound,
         fuel,
@@ -702,7 +702,7 @@ pub(super) struct DraftSubst<'s, 'h> {
     strategy_to_temp: &'s BTreeMap<DefId, DefId>,
     request_mapping: &'s BTreeMap<DefId, DefId>,
     self_replacement: Option<&'h Expr<'h>>,
-    owner_replacements: &'s BTreeMap<OwnerId, OwnerId>,
+    owner_replacements: &'s BTreeMap<OwnerId, Vec<OwnerId>>,
     resolution: Vec<(HirId, hir::definitions::ResolutionEvidence)>,
     bodies: Vec<(BodyId, Body<'h>)>,
     body_map: BTreeMap<HirId, Body<'h>>,
@@ -804,7 +804,7 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
             E::Item(owner) => E::Item(
                 self.owner_replacements
                     .get(owner)
-                    .copied()
+                    .and_then(|owners| owners.first().copied())
                     .unwrap_or(*owner),
             ),
             E::Application(head, args)
@@ -920,7 +920,7 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
             E::Item(owner) => E::Item(
                 self.owner_replacements
                     .get(owner)
-                    .copied()
+                    .and_then(|owners| owners.first().copied())
                     .unwrap_or(*owner),
             ),
             E::Application(head, args)
@@ -1245,9 +1245,80 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
         let d = depth + 1;
         let mut stmts = Vec::with_capacity(block.stmts.len());
         for stmt in block.stmts {
+            match stmt.kind {
+                E::Item(owner) => {
+                    if let Some(owners) = self.owner_replacements.get(&owner)
+                        && !owners.is_empty()
+                    {
+                        for (idx, &new_owner) in owners.iter().enumerate() {
+                            let hir_id = if idx == 0 {
+                                stmt.hir_id
+                            } else {
+                                self.alloc_id(stmt.span)?
+                            };
+                            stmts.push(Expr {
+                                hir_id,
+                                kind: E::Item(new_owner),
+                                span: stmt.span,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                E::Semi(inner) => {
+                    if let E::Item(owner) = inner.kind
+                        && let Some(owners) = self.owner_replacements.get(&owner)
+                        && !owners.is_empty()
+                    {
+                        for (idx, &new_owner) in owners.iter().enumerate() {
+                            let (outer_id, inner_id) = if idx == 0 {
+                                (stmt.hir_id, inner.hir_id)
+                            } else {
+                                (self.alloc_id(stmt.span)?, self.alloc_id(inner.span)?)
+                            };
+                            let inner_expr = self.arena.alloc_expr(Expr {
+                                hir_id: inner_id,
+                                kind: E::Item(new_owner),
+                                span: inner.span,
+                            });
+                            stmts.push(Expr {
+                                hir_id: outer_id,
+                                kind: E::Semi(inner_expr),
+                                span: stmt.span,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
             stmts.push(self.rewrite_expr(stmt, d)?.clone());
         }
-        let expr = block.expr.map(|e| self.rewrite_expr(e, d)).transpose()?;
+        let expr = match block.expr {
+            Some(tail) => {
+                if let E::Item(owner) = tail.kind
+                    && let Some(owners) = self.owner_replacements.get(&owner)
+                    && owners.len() > 1
+                {
+                    for &new_owner in &owners[..owners.len() - 1] {
+                        let hir_id = self.alloc_id(tail.span)?;
+                        stmts.push(Expr {
+                            hir_id,
+                            kind: E::Item(new_owner),
+                            span: tail.span,
+                        });
+                    }
+                    Some(self.arena.alloc_expr(Expr {
+                        hir_id: tail.hir_id,
+                        kind: E::Item(*owners.last().unwrap()),
+                        span: tail.span,
+                    }) as &_)
+                } else {
+                    Some(self.rewrite_expr(tail, d)?)
+                }
+            }
+            None => None,
+        };
         Ok(self.arena.alloc_block(Block {
             hir_id: block.hir_id,
             stmts: self.arena.alloc_expr_slice(stmts),
@@ -1608,7 +1679,7 @@ pub(super) fn rewrite_body_item_owners<'h>(
     candidate: &mut Package<'h>,
     arena: &'h HirArena,
     parent_owners: &BTreeSet<OwnerId>,
-    replacements: &BTreeMap<OwnerId, OwnerId>,
+    replacements: &BTreeMap<OwnerId, Vec<OwnerId>>,
     fuel: &mut usize,
 ) -> Result<(), Error> {
     if parent_owners.is_empty() || replacements.is_empty() {
@@ -1625,13 +1696,18 @@ pub(super) fn rewrite_body_item_owners<'h>(
         let Some(body) = candidate.body(body_id).cloned() else {
             continue;
         };
+        let next_local = candidate
+            .owner(body_id.hir_id.owner)
+            .map_or(1, |info| info.nodes.len() as u32)
+            .max(body_id.hir_id.local_id.raw())
+            .saturating_add(1_000_000);
         let mut body_map = BTreeMap::new();
         body_map.insert(body_id.hir_id, body);
         let mut subst = DraftSubst {
             source,
             arena,
             owner: body_id.hir_id.owner,
-            next_local: 1,
+            next_local,
             temp_to_expr: &empty_exprs,
             strategy_to_temp: &empty_defs,
             request_mapping: &empty_defs,

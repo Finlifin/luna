@@ -84,15 +84,32 @@ pub(super) struct PendingProjection {
 }
 
 impl Checker<'_, '_> {
+    pub(super) fn is_contradictory_unselected_inline(&self) -> bool {
+        self.in_unselected_inline
+            && matches!(
+                self.context.prove(
+                    crate::ptc::Formula::Not(Box::new(crate::ptc::Formula::equal(
+                        p(P::Bool),
+                        p(P::Bool),
+                    ))),
+                    Budget::default(),
+                ),
+                crate::ptc::Outcome::Entailed(_)
+            )
+    }
+
     // Member selection can use the declared subject without proving a storage
     // shape. Unknown structural evidence is not evidence of a different type;
     // the implementation resolver must still prove its own applicability.
     pub(super) fn method_subject_view(&self, ty: &Term, span: Span) -> Result<Term, Error> {
+        let query_ctx = if self.is_contradictory_unselected_inline() {
+            &self.declared_theory
+        } else {
+            &self.context
+        };
         if let Term::FieldType { subject, field } = ty
             && let Term::Symbol(name) = field.as_ref()
-            && let Some(resolved) = self
-                .context
-                .resolve_struct_field_type(subject, name.as_ref())
+            && let Some(resolved) = query_ctx.resolve_struct_field_type(subject, name.as_ref())
         {
             return self.method_subject_view(&resolved, span);
         }
@@ -111,8 +128,7 @@ impl Checker<'_, '_> {
         {
             return Ok(ty.clone());
         }
-        match self
-            .context
+        match query_ctx
             .structural_view_with_heads_metered(ty, Budget::default(), |head| {
                 Some(head) == self.protocols.tuple
             })
@@ -1280,16 +1296,24 @@ impl Checker<'_, '_> {
         inherent_index.set_normal_form_metadata(normal_forms);
         inherent_index.set_normal_form_results(normal_form_results);
         let coherence_context = self.nominal_context();
+        let mut coherence_budget = Budget::default();
+        let max_pairs = headers
+            .len()
+            .saturating_mul(headers.len().saturating_sub(1))
+            / 2;
+        coherence_budget.steps = coherence_budget
+            .steps
+            .max(max_pairs.saturating_mul(2).saturating_add(100_000));
         let coherence = index.check_type_coherence_by_interface_skipping(
             &coherence_context,
             verified_upstream,
-            Budget::default(),
+            coherence_budget,
         );
         if !index.verify_type_coherence_by_interface_skipping(
             &coherence,
             &coherence_context,
             verified_upstream,
-            Budget::default(),
+            coherence_budget,
         ) {
             let pair = coherence
                 .pairs
@@ -3334,8 +3358,8 @@ impl Checker<'_, '_> {
             self.enums.values_snapshot(),
             self.newtypes.values_snapshot(),
         );
-        let resolution = self
-            .resolve_inherent_capability(name, subject, Budget::default())
+        let (resolution, used_declared_theory) = self
+            .resolve_inherent_capability_with_context(name, subject, Budget::default())
             .map_err(|e| {
                 error(span, format!("inherent method query failed: {e}"))
                     .with_code(codes::METHOD_RESOLUTION)
@@ -3351,12 +3375,17 @@ impl Checker<'_, '_> {
                     ));
                 };
                 let assumptions = self.capability_assumptions();
+                let replay_context = if used_declared_theory {
+                    &self.declared_theory
+                } else {
+                    &self.context
+                };
                 crate::capabilities::World {
                     index: &self.implementation_index,
                     implementations: &self.checked_implementations,
                     traits: &self.checked_traits,
                     assumptions: &assumptions,
-                    context: &self.context,
+                    context: replay_context,
                 }
                 .verify_inherent_evidence(
                     &self.inherent_index,
@@ -5186,21 +5215,10 @@ impl Checker<'_, '_> {
         }
         .resolve_instance_metered(interface, subject, budget)
         .map(|r| r.types)?;
-        if self.in_unselected_inline
-            && !matches!(
-                resolved.selection,
-                crate::implementation::Selection::Selected(_)
-            )
-            && matches!(
-                self.context.prove(
-                    crate::ptc::Formula::Not(Box::new(crate::ptc::Formula::equal(
-                        p(P::Bool),
-                        p(P::Bool),
-                    ))),
-                    Budget::default(),
-                ),
-                crate::ptc::Outcome::Entailed(_)
-            )
+        if !matches!(
+            resolved.selection,
+            crate::implementation::Selection::Selected(_)
+        ) && self.is_contradictory_unselected_inline()
         {
             return crate::capabilities::World {
                 index: &self.implementation_index,
@@ -5221,15 +5239,38 @@ impl Checker<'_, '_> {
         subject: &Term,
         budget: Budget,
     ) -> Result<crate::capabilities::Resolution, nir::NominalAdmissionError> {
+        self.resolve_inherent_capability_with_context(name, subject, budget)
+            .map(|(resolved, _)| resolved)
+    }
+
+    fn resolve_inherent_capability_with_context(
+        &self,
+        name: &str,
+        subject: &Term,
+        budget: Budget,
+    ) -> Result<(crate::capabilities::Resolution, bool), nir::NominalAdmissionError> {
         let assumptions = self.capability_assumptions();
-        crate::capabilities::World {
+        let contradictory_dead_branch = self.is_contradictory_unselected_inline();
+        if contradictory_dead_branch {
+            let resolved = crate::capabilities::World {
+                index: &self.implementation_index,
+                implementations: &self.checked_implementations,
+                traits: &self.checked_traits,
+                assumptions: &assumptions,
+                context: &self.declared_theory,
+            }
+            .resolve_inherent(&self.inherent_index, name, subject, budget)?;
+            return Ok((resolved, true));
+        }
+        let resolved = crate::capabilities::World {
             index: &self.implementation_index,
             implementations: &self.checked_implementations,
             traits: &self.checked_traits,
             assumptions: &assumptions,
             context: &self.context,
         }
-        .resolve_inherent(&self.inherent_index, name, subject, budget)
+        .resolve_inherent(&self.inherent_index, name, subject, budget)?;
+        Ok((resolved, false))
     }
 }
 

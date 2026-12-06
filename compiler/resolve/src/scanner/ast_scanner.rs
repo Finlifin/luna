@@ -686,7 +686,7 @@ impl<'a> AstScanner<'a> {
     /// - `NamedImplDef`:      `[name_id, type_expr, clauses_N, body]`
     /// - `ImplTraitDef`:      `[trait_expr, type_expr, clauses_N, body]`
     /// - `NamedImplTraitDef`: `[name_id, trait_expr, type_expr, clauses_N, body]`
-    /// - `DeriveDef`:         `[trait_expr, type_expr, clauses_N]`
+    /// - `DeriveDef`:         `[traits_N, type_expr, clauses_N]`
     /// - `NamedDeriveDef`:    `[name_id, trait_expr, type_expr, clauses_N]`
     ///
     /// Creates a body scope, scans clauses and body items into it, registers

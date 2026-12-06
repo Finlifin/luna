@@ -248,6 +248,42 @@ impl Interpreter<'_> {
         Ok(Value::UnsignedInteger(id))
     }
 
+    pub(super) fn observe_type_name(
+        &mut self,
+        subject: Value,
+        source: SourceRange,
+    ) -> Result<Value, Error> {
+        if !self.comptime_only {
+            return Err(self.failure(ErrorKind::PhaseMismatch, Some(source)));
+        }
+        let Value::Type(subject) = subject else {
+            return Err(self.failure(ErrorKind::Type, Some(source)));
+        };
+        let ty = self.reflection_type(&subject).map_err(|mut error| {
+            if error.source.is_none() {
+                error.source = Some(source);
+            }
+            error
+        })?;
+        let before = usize::try_from(self.budget.steps).unwrap_or(usize::MAX);
+        let mut fuel = before;
+        let result = nir::format_canonical_type_name(&InterpreterTypeIdWorld(self), &ty, &mut fuel);
+        self.budget.steps = self.budget.steps.saturating_sub((before - fuel) as u64);
+        let name = result.map_err(|err| match err {
+            nir::TypeIdError::BudgetExhausted => {
+                self.failure(ErrorKind::StepsExhausted, Some(source))
+            }
+            nir::TypeIdError::PendingDefinitionAttributes(decl) => {
+                self.failure(ErrorKind::PendingDefinitionAttributes(decl), Some(source))
+            }
+            other => self.failure(
+                ErrorKind::InvalidTypeContract(other.to_string()),
+                Some(source),
+            ),
+        })?;
+        Ok(Value::String(name.into()))
+    }
+
     pub(super) fn reflection_type(&mut self, ty: &Term) -> Result<Term, Error> {
         let ty = self.selected_type_view(ty, None)?;
         self.check_type_description(&ty, None)?;

@@ -2093,6 +2093,7 @@ impl<'a> PhaseContext<'a> {
                         | K::RecordFieldNames(value)
                         | K::ReflectCallable(value)
                         | K::TypeId(value)
+                        | K::TypeName(value)
                         | K::ImplicitQuery { operand: value, .. }
                         | K::NamedField { value, .. }
                         | K::StructFieldSpans(value)
@@ -2287,6 +2288,11 @@ impl<'a> PhaseContext<'a> {
                         }
                         K::EnumVariantFieldPtr {
                             pointer,
+                            variant,
+                            field,
+                        }
+                        | K::VariantFieldType {
+                            subject: pointer,
                             variant,
                             field,
                         }

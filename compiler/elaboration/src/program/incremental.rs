@@ -117,6 +117,7 @@ pub struct ColdFnEntry {
     pub is_template_behavior: bool,
     pub is_spec: bool,
     pub def_identity_escapes: bool,
+    pub has_generated_functions: bool,
     pub expansion_sources_base: u32,
     pub expansion_sources_len: u32,
     pub temp_binding_base: u32,
@@ -137,6 +138,7 @@ impl ColdFnEntry {
             is_template_behavior: cached.is_template_behavior,
             is_spec: cached.is_spec,
             def_identity_escapes: cached.def_identity_escapes,
+            has_generated_functions: !cached.added_generated_functions.is_empty(),
             expansion_sources_base: cached.expansion_sources_base as u32,
             expansion_sources_len: cached.added_expansion_sources.len() as u32,
             temp_binding_base: cached.temp_binding_base,
@@ -354,7 +356,7 @@ impl CachedUpstreamBodies {
     ) -> Option<(
         u32,
         &BTreeSet<u64>,
-        &BTreeMap<OwnerId, OwnerId>,
+        &BTreeMap<(OwnerId, u32), OwnerId>,
         &BTreeSet<OwnerId>,
     )> {
         if let Some(meta) = self.world_meta.as_ref() {
@@ -1942,7 +1944,11 @@ pub(super) fn try_defer_upstream_function(
     let Some(entry) = cache.cold_entry(decl_id) else {
         return false;
     };
-    if entry.is_template_behavior || entry.is_spec != is_spec {
+    // Functions that published generated helpers (such as shared
+    // `<compiler-operation.*>` wrappers referenced by other upstream functions)
+    // must be replayed eagerly so their generated declarations stay live even
+    // when only a sibling caller is reachable.
+    if entry.is_template_behavior || entry.is_spec != is_spec || entry.has_generated_functions {
         return false;
     }
     if entry.expansion_sources_len != 0
@@ -2300,7 +2306,8 @@ pub(super) fn try_reuse_function(
 }
 
 const CACHED_UPSTREAM_BODIES_MAGIC: [u8; 4] = *b"FLUB";
-const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 8;
+
+const CACHED_UPSTREAM_BODIES_CODEC_VERSION: u32 = 12;
 
 fn encode_cached_function_entry(
     enc: &mut nir::codec::Encoder,
@@ -2857,7 +2864,8 @@ pub fn encode_cached_upstream_bodies(
         enc.write_var_u32(entry.byte_len);
         let flags = u8::from(entry.is_template_behavior)
             | (u8::from(entry.is_spec) << 1)
-            | (u8::from(entry.def_identity_escapes) << 2);
+            | (u8::from(entry.def_identity_escapes) << 2)
+            | (u8::from(entry.has_generated_functions) << 3);
         enc.write_u8(flags);
         enc.write_var_u32(entry.expansion_sources_base);
         enc.write_var_u32(entry.expansion_sources_len);
@@ -3102,7 +3110,7 @@ pub fn decode_cached_upstream_bodies_lazy_with_options(
             let rel_offset = dec.read_var_u32()?;
             let byte_len = dec.read_var_u32()?;
             let flags = dec.read_u8()?;
-            if (flags & !0x07) != 0 {
+            if (flags & !0x0f) != 0 {
                 return Err(nir::codec::CodecError::InvalidValue("ColdFnEntry flags"));
             }
             let expansion_sources_base = dec.read_var_u32()?;
@@ -3123,6 +3131,7 @@ pub fn decode_cached_upstream_bodies_lazy_with_options(
                     is_template_behavior: (flags & 0x01) != 0,
                     is_spec: (flags & 0x02) != 0,
                     def_identity_escapes: (flags & 0x04) != 0,
+                    has_generated_functions: (flags & 0x08) != 0,
                     expansion_sources_base,
                     expansion_sources_len,
                     temp_binding_base,

@@ -3261,6 +3261,11 @@ impl Search<'_> {
             let ty_root = classes.root(self.terms.ids[&query.ty]);
             let field_root = classes.root(self.terms.ids[&query.field]);
             for ty_id in classes.ordered_members(ty_root, &mut self.steps)? {
+                if *value
+                    && has_field::has_no_fields(&self.context.theory, &self.terms.nodes[ty_id])
+                {
+                    return Ok(None);
+                }
                 for f_id in classes.ordered_members(field_root, &mut self.steps)? {
                     self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
                     if let Term::Symbol(name) = &self.terms.nodes[f_id]
@@ -3696,10 +3701,11 @@ fn model_atom(
         },
         Atom::HasField(query) => {
             let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
-            let Term::Symbol(name) = &query.field else {
-                return None;
-            };
-            has_field::has_field_known(theory, &ty, name.as_ref())
+            if let Term::Symbol(name) = &query.field {
+                has_field::has_field_known(theory, &ty, name.as_ref())
+            } else {
+                has_field::has_no_fields(theory, &ty).then_some(false)
+            }
         }
         Atom::RowContains(query) => {
             let row = substitute_types(&query.row, types, bound_types, applications, fuel, theory)?;

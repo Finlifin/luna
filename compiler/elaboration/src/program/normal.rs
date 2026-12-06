@@ -2283,6 +2283,22 @@ impl Checker<'_, '_> {
                 }
                 Ok(Term::field_type(subject, field))
             }
+            K::VariantFieldType {
+                subject,
+                variant,
+                field,
+            } => {
+                let subject = self.observe_normal_input_in(subject, depth + 1, budget, bindings)?;
+                let variant = self.observe_normal_input_in(variant, depth + 1, budget, bindings)?;
+                let field = self.observe_normal_input_in(field, depth + 1, budget, bindings)?;
+                if subject.sort() != Sort::Type
+                    || variant.sort() != Sort::ComptimeValue
+                    || field.sort() != Sort::ComptimeValue
+                {
+                    return Err(Failure::Unavailable);
+                }
+                Ok(Term::variant_field_type(subject, variant, field))
+            }
             K::ListLength(list) => {
                 let frozen = self.observe_normal_input_in(list, depth + 1, budget, bindings)?;
                 let element = self
@@ -2304,6 +2320,10 @@ impl Checker<'_, '_> {
             K::EnumStructure { subject, query } => {
                 let subject = self.observe_normal_input_in(subject, depth + 1, budget, bindings)?;
                 self.observe_enum_structure(&subject, *query, &expr.ty, budget)
+            }
+            K::TypeName(subject) => {
+                let subject = self.observe_normal_input_in(subject, depth + 1, budget, bindings)?;
+                self.observe_type_name(&subject, budget)
             }
             K::ComptimeIntegerConvert(value) => {
                 let Term::Integer(int) =
@@ -2476,6 +2496,13 @@ impl Checker<'_, '_> {
                             &expr.ty,
                             budget,
                         ),
+                    ("enum_variant_shapes", [subject]) if subject.sort() == Sort::Type => self
+                        .observe_enum_structure(
+                            subject,
+                            n::EnumStructureQuery::Shapes,
+                            &expr.ty,
+                            budget,
+                        ),
                     ("enum_variant_field_names", [subject]) if subject.sort() == Sort::Type => self
                         .observe_enum_structure(
                             subject,
@@ -2490,6 +2517,9 @@ impl Checker<'_, '_> {
                             &expr.ty,
                             budget,
                         ),
+                    ("type_name", [subject]) if subject.sort() == Sort::Type => {
+                        self.observe_type_name(subject, budget)
+                    }
                     ("comptime_integer_convert", [Term::Integer(int)]) => {
                         self.observe_comptime_integer_convert(int, &expr.ty)
                     }
@@ -2924,6 +2954,33 @@ impl Checker<'_, '_> {
                 }
                 freeze_known_list(output, inner, paths, budget)
             }
+            n::EnumStructureQuery::Shapes => {
+                let mut shapes = Vec::with_capacity(def.variants.len());
+                for variant in &def.variants {
+                    let sym = match &variant.shape {
+                        n::VariantShape::Unit => "unit",
+                        n::VariantShape::Tuple => "tuple",
+                        n::VariantShape::Named(_) => "named",
+                    };
+                    shapes.push(Term::Symbol(sym.into()));
+                }
+                freeze_known_list(output, &p(P::Symbol), shapes, budget)
+            }
+            n::EnumStructureQuery::FieldNames => {
+                let mut variant_lists = Vec::with_capacity(def.variants.len());
+                for variant in &def.variants {
+                    let names = match &variant.shape {
+                        n::VariantShape::Named(names) => names
+                            .iter()
+                            .map(|name| Term::Symbol(name.as_str().into()))
+                            .collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    };
+                    budget.consume(names.len().saturating_add(1))?;
+                    variant_lists.push(freeze_known_list(inner, &p(P::Symbol), names, budget)?);
+                }
+                freeze_known_list(output, inner, variant_lists, budget)
+            }
             n::EnumStructureQuery::FieldTypes => {
                 let mut variant_lists = Vec::with_capacity(def.variants.len());
                 for variant in &def.variants {
@@ -2946,6 +3003,76 @@ impl Checker<'_, '_> {
             }
             _ => Err(Failure::Unavailable),
         }
+    }
+
+    fn observe_type_name(
+        &self,
+        subject: &Term,
+        budget: &mut comptime_runtime::Budget,
+    ) -> Result<Term, Failure> {
+        if subject.sort() != Sort::Type {
+            return Err(Failure::Unavailable);
+        }
+        struct CheckerTypeNameWorld<'c, 'a, 'h> {
+            checker: &'c Checker<'a, 'h>,
+            declaration_paths: &'c BTreeMap<DeclarationId, n::CanonicalDeclarationPath>,
+        }
+        impl nir::TypeNameWorld for CheckerTypeNameWorld<'_, '_, '_> {
+            fn package_name(&self, package: u64) -> Option<&str> {
+                self.checker
+                    .protocols
+                    .package_names
+                    .get(&package)
+                    .map(String::as_str)
+            }
+
+            fn declaration_path(
+                &self,
+                declaration: DeclarationId,
+            ) -> Option<&n::CanonicalDeclarationPath> {
+                self.declaration_paths.get(&declaration)
+            }
+
+            fn nominal_name_fallback(&self, declaration: DeclarationId) -> Option<&str> {
+                if let Some(def) = self.checker.structs.get(&declaration) {
+                    return Some(def.name.as_str());
+                }
+                if let Some(def) = self.checker.enums.get(&declaration) {
+                    return Some(def.name.as_str());
+                }
+                if let Some(def) = self.checker.newtypes.get(&declaration) {
+                    return Some(def.name.as_str());
+                }
+                None
+            }
+
+            fn normal_form_name_fallback(&self, _head: DeclarationId) -> Option<&str> {
+                None
+            }
+
+            fn is_tuple_head(&self, head: DeclarationId) -> bool {
+                self.checker.protocols.tuple == Some(head)
+            }
+
+            fn is_list_head(&self, head: DeclarationId) -> bool {
+                self.checker.protocols.meta_list == Some(head)
+            }
+        }
+        let declaration_paths = self.declaration_paths();
+        let world = CheckerTypeNameWorld {
+            checker: self,
+            declaration_paths: declaration_paths.as_ref(),
+        };
+        let mut fuel = budget.steps;
+        let name =
+            nir::format_canonical_type_name(&world, subject, &mut fuel).map_err(
+                |err| match err {
+                    nir::TypeIdError::BudgetExhausted => Failure::Steps,
+                    _ => Failure::Unavailable,
+                },
+            )?;
+        budget.steps = fuel;
+        Ok(Term::String(name.into()))
     }
 
     fn observe_comptime_integer_convert(
@@ -3148,8 +3275,10 @@ impl Checker<'_, '_> {
                 Some("struct_field_names") => Some("struct_field_names"),
                 Some("record_field_names") => Some("record_field_names"),
                 Some("enum_variant_paths") => Some("enum_variant_paths"),
+                Some("enum_variant_shapes") => Some("enum_variant_shapes"),
                 Some("enum_variant_field_names") => Some("enum_variant_field_names"),
                 Some("enum_variant_field_types") => Some("enum_variant_field_types"),
+                Some("type_name") => Some("type_name"),
                 Some("comptime_integer_convert") => Some("comptime_integer_convert"),
                 Some("comptime_float_convert") => Some("comptime_float_convert"),
                 _ => None,

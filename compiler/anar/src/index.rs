@@ -1390,11 +1390,13 @@ impl<'a> IndexBuilder<'a> {
                     }
                 }
                 ItemKind::Derive(dreq) => {
-                    self.walk_expr(&ctx, dreq.trait_ref, false);
-                    self.walk_expr(&ctx, dreq.self_ty, false);
-                    if let Some(s) = dreq.strategy {
-                        self.walk_expr(&ctx, s, false);
+                    for target in dreq.targets {
+                        self.walk_expr(&ctx, target.trait_ref, false);
+                        if let Some(s) = target.strategy {
+                            self.walk_expr(&ctx, s, false);
+                        }
                     }
+                    self.walk_expr(&ctx, dreq.self_ty, false);
                     for c in dreq.clause_constraints {
                         self.walk_clause_constraint(&ctx, c);
                     }
@@ -2963,9 +2965,14 @@ impl<'a> IndexBuilder<'a> {
                 }
             }
             ItemKind::Derive(dreq) => {
+                let traits = dreq
+                    .targets
+                    .iter()
+                    .map(|t| format_expr_compact(t.trait_ref, self.source_map))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 format!(
-                    "derive {} for {}",
-                    format_expr_compact(dreq.trait_ref, self.source_map),
+                    "derive {traits} for {}",
                     format_expr_compact(dreq.self_ty, self.source_map)
                 )
             }
@@ -3179,14 +3186,21 @@ pub fn format_item_signature(
             ),
             Vec::new(),
         ),
-        ItemKind::Derive(dreq) => (
-            format!(
-                "derive {} for {}",
-                format_expr_compact(dreq.trait_ref, source_map),
-                format_expr_compact(dreq.self_ty, source_map)
-            ),
-            Vec::new(),
-        ),
+        ItemKind::Derive(dreq) => {
+            let traits = dreq
+                .targets
+                .iter()
+                .map(|t| format_expr_compact(t.trait_ref, source_map))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "derive {traits} for {}",
+                    format_expr_compact(dreq.self_ty, source_map)
+                ),
+                Vec::new(),
+            )
+        }
         ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Invalid => {
             (name.to_owned(), Vec::new())
         }
