@@ -318,6 +318,12 @@ impl Checker<'_, '_> {
                         return self.splice_constant(expr, owner, expected);
                     }
                     let mut value = self.constant_value(owner, expr.span)?;
+                    if matches!(value.kind, K::ConstAddress { .. }) {
+                        return Err(error(
+                            expr.span,
+                            "constant address is a runtime pointer and cannot be used in comptime evaluation",
+                        ));
+                    }
                     value.source = source(expr.span);
                     if let Some(expected) = expected {
                         self.require(&value.ty, expected, expr.span)?;

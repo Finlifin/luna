@@ -310,19 +310,38 @@ impl Checker<'_, '_> {
         result
     }
 
+    pub(in crate::program) fn has_deferred_error_result(ty: &Term) -> bool {
+        let mut cursor = ty;
+        for _ in 0..64 {
+            match cursor {
+                Term::DeferredErrorResult { .. } => return true,
+                Term::ErrorResult { result, .. } => cursor = result,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub(in crate::program) fn simplify_deferred_error_result(
         &mut self,
         ty: &Term,
         span: Span,
     ) -> Result<Term, Error> {
-        let Term::DeferredErrorResult { errors, result } = ty else {
-            return Ok(ty.clone());
-        };
-        if let Term::ComptimeCall(call) = errors.as_ref()
-            && let Some(labels) = self.simplify_comptime_call_under_context(call, span)?
-        {
-            return Ok(Term::error_result(labels, (**result).clone()));
+        match ty {
+            Term::DeferredErrorResult { errors, result } => {
+                let inner = self.simplify_deferred_error_result(result, span)?;
+                if let Term::ComptimeCall(call) = errors.as_ref()
+                    && let Some(labels) = self.simplify_comptime_call_under_context(call, span)?
+                {
+                    return Ok(Term::error_result(labels, inner));
+                }
+                Ok(Term::deferred_error_result((**errors).clone(), inner))
+            }
+            Term::ErrorResult { errors, result } => {
+                let inner = self.simplify_deferred_error_result(result, span)?;
+                Ok(Term::error_result(errors.clone(), inner))
+            }
+            _ => Ok(ty.clone()),
         }
-        Ok(ty.clone())
     }
 }

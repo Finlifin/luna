@@ -7575,7 +7575,8 @@ impl Checker<'_, '_> {
         let result = match substitute_description(&result, &symbols, expr.span)? {
             D::Known(ty) => {
                 let ty = self.resolve_ptc_associated_calls(&ty, expr.span)?;
-                D::Known(self.observe_call_type(&ty, expr)?)
+                let ty = self.observe_call_type(&ty, expr)?;
+                D::Known(self.simplify_deferred_error_result(&ty, expr.span)?)
             }
             D::Unknown => D::Unknown,
         };
@@ -7970,10 +7971,15 @@ impl Checker<'_, '_> {
                 return if diverges {
                     Ok(D::Known(p(P::Never)))
                 } else {
-                    initial
+                    match initial
                         .result_type()
-                        .map(|ty| ty.map_or(D::Unknown, D::Known))
-                        .map_err(|e| call_inference_error(expr.span, e))
+                        .map_err(|e| call_inference_error(expr.span, e))?
+                    {
+                        Some(ty) => Ok(D::Known(
+                            self.simplify_deferred_error_result(&ty, expr.span)?,
+                        )),
+                        None => Ok(D::Unknown),
+                    }
                 };
             }
         }
@@ -7993,7 +7999,7 @@ impl Checker<'_, '_> {
         Ok(D::Known(if diverges {
             p(P::Never)
         } else {
-            instance.result
+            self.simplify_deferred_error_result(&instance.result, expr.span)?
         }))
     }
 
@@ -10238,11 +10244,15 @@ impl Checker<'_, '_> {
                 expr.span, "gradual result requires a concrete delivery domain; no result context was supplied",
             )))?;
         let result = self.resolve_ptc_associated_calls(&result, expr.span)?;
-        let result = self.observe_call_type(&result, expr)?;
-        let result = self.simplify_deferred_error_result(&result, expr.span)?;
+        let observed = self.observe_call_type(&result, expr)?;
+        let result = self.simplify_deferred_error_result(&observed, expr.span)?;
+        // Keep the callee's own un-narrowed result in the instantiated
+        // signature: caller-local branch assumptions (e.g. `inline if`) may
+        // simplify the call expression's type at the call site, but are not
+        // part of the callee's independent body context.
         let signature = Term::Function {
             parameters: parameters.clone(),
-            result: Box::new(result.clone()),
+            result: Box::new(observed),
         };
         let mut residuals = self.prepare_open_live_suffix(
             owner,

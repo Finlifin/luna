@@ -33,7 +33,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn try_const_address(
+    pub(in crate::program) fn try_const_address(
         &mut self,
         inner: &Expr<'_>,
         ref_span: Span,

@@ -198,6 +198,7 @@ impl Checker<'_, '_> {
         let saved_immutable = std::mem::take(&mut self.immutable);
         let saved_required = std::mem::replace(&mut self.in_required_comptime, false);
         let saved_staged = std::mem::replace(&mut self.in_staged_input, false);
+        let saved_code_body = std::mem::replace(&mut self.in_code_body, true);
         let result = (|| {
             let mut inputs = BTreeMap::new();
             for id in reads {
@@ -228,6 +229,7 @@ impl Checker<'_, '_> {
         self.locals = saved_locals;
         self.immutable = saved_immutable;
         self.normal_default_bindings = saved_defaults;
+        self.in_code_body = saved_code_body;
         self.in_staged_input = saved_staged;
         self.in_required_comptime = saved_required;
         result
@@ -343,6 +345,12 @@ impl Checker<'_, '_> {
             return Ok(identity);
         }
         let expected_inner = self.callable_input_view(expected_inner, value.span)?;
+        if !self.interfaces_ready
+            && let Some(identity) =
+                self.try_pending_const_address_expr(value, Some(&expected_inner))?
+        {
+            return Ok(identity);
+        }
         let provider = self.runtime_default_provider(owner, value, Some(&expected_inner))?;
         if let Some(identity) = self.provider_identity(&provider, value.span)? {
             return Ok(identity);

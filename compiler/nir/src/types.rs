@@ -715,7 +715,9 @@ impl Term {
     }
 
     /// Construct an error-qualified type from an open `meta.List<Type>` row.
-    /// Reduces immediately to `error_result` when the row is a closed list.
+    /// Reduces immediately to `error_result` when the row is a closed list,
+    /// and floats known error layers outside deferred rows so `!E_open !E_known T`
+    /// and `!E_known !E_open T` share one canonical representation.
     pub fn deferred_error_result(errors: Term, result: Term) -> Self {
         if let Self::NominalValue {
             variant: None,
@@ -724,6 +726,13 @@ impl Term {
         } = errors
         {
             return Self::error_result(fields, result);
+        }
+        if let Self::ErrorResult {
+            errors: known,
+            result: inner,
+        } = result
+        {
+            return Self::error_result(known, Self::deferred_error_result(errors, *inner));
         }
         Self::DeferredErrorResult {
             errors: Box::new(errors),

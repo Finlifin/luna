@@ -607,7 +607,7 @@ impl<'h> Frame<'h> {
         )?);
         if self.selection.is_some()
             && let Some(target) = checker.control.result.clone()
-            && matches!(target, Term::DeferredErrorResult { .. })
+            && Checker::has_deferred_error_result(&target)
         {
             checker.control.result =
                 Some(checker.simplify_deferred_error_result(&target, self.source.span)?);
@@ -634,7 +634,7 @@ impl<'h> Frame<'h> {
         let Some(expected) = destination.expected().cloned() else {
             return Ok(destination);
         };
-        if !matches!(expected, Term::DeferredErrorResult { .. }) {
+        if !Checker::has_deferred_error_result(&expected) {
             return Ok(destination);
         }
         let simplified = checker.simplify_deferred_error_result(&expected, span)?;

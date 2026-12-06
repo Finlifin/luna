@@ -736,12 +736,8 @@ impl Checker<'_, '_> {
                     .map(Term::Runtime);
             }
             if !self.interfaces_ready
-                && let H::Ref(inner) = &value.kind
-                && let Some(identity) = self.try_pending_const_address_operand(
-                    value.span,
-                    inner,
-                    expected_view.as_ref(),
-                )?
+                && let Some(identity) =
+                    self.try_pending_const_address_expr(value, expected_view.as_ref())?
             {
                 return Ok(identity);
             }
@@ -771,6 +767,66 @@ impl Checker<'_, '_> {
             .sources
             .insert(value.hir_id, root.clone());
         Ok(identity)
+    }
+
+    pub(super) fn try_pending_const_address_expr(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+    ) -> Result<Option<Term>, Error> {
+        let mut current = expr;
+        for _ in 0..16 {
+            if let H::Ref(inner) = &current.kind {
+                return self.try_pending_const_address_operand(expr.span, inner, expected);
+            }
+            let owner = match current.kind {
+                H::ResolvedDef { def_id, .. } => {
+                    let Some(owner) = self.package.definition_owner(def_id) else {
+                        return Ok(None);
+                    };
+                    if !self
+                        .package
+                        .item(owner)
+                        .is_some_and(|item| matches!(item.kind, ItemKind::Const(..)))
+                        || self.is_build_context(owner)
+                    {
+                        return Ok(None);
+                    }
+                    owner
+                }
+                H::Projection(..) => {
+                    let Some(owner) = self.projected_constant_owner(current)? else {
+                        return Ok(None);
+                    };
+                    if self.is_build_context(owner) {
+                        return Ok(None);
+                    }
+                    owner
+                }
+                _ => return Ok(None),
+            };
+            if let Some(existing) = self.constants.get(&owner).cloned()
+                && let K::ConstAddress { declaration, .. } = &existing.kind
+            {
+                let declaration = *declaration;
+                if let Some(expected_ty) = expected {
+                    self.require(&existing.ty, expected_ty, expr.span)?;
+                }
+                let ty = self.copy_alias_type(&existing.ty, expr.span)?;
+                let id = self.intern_global_runtime_operand(
+                    GlobalRuntimeOrigin::ConstAddress { declaration, ty },
+                    existing,
+                    expr.span,
+                )?;
+                return Ok(Some(Term::Runtime(id)));
+            }
+            let Some(ItemKind::Const(_, init)) = self.package.item(owner).map(|item| &item.kind)
+            else {
+                return Ok(None);
+            };
+            current = *init;
+        }
+        Ok(None)
     }
 
     fn try_pending_const_address_operand(

@@ -282,6 +282,11 @@ impl Checker<'_, '_> {
         } else {
             Some(self.type_expr(annotation)?)
         };
+        if let Some(const_address) =
+            self.try_materialize_const_address_initializer(initializer, expected.as_ref())?
+        {
+            return Ok(const_address);
+        }
         let (value, ty) = self.required_typed_expression(initializer, expected.as_ref())?;
         let mut snapshot = Materialization::default();
         let result = self.constant_expression(&value, ty, initializer.span, 0, &mut snapshot)?;
@@ -323,5 +328,68 @@ impl Checker<'_, '_> {
                 },
             })
         }
+    }
+
+    fn try_materialize_const_address_initializer(
+        &mut self,
+        initializer: &Expr<'_>,
+        expected: Option<&Term>,
+    ) -> Result<Option<n::Expr>, Error> {
+        let saved_required = std::mem::replace(&mut self.in_required_comptime, false);
+        let saved_staged = std::mem::replace(&mut self.in_staged_input, false);
+        let saved_observing = std::mem::replace(&mut self.observing_type, false);
+        let saved_code_body = std::mem::replace(&mut self.in_code_body, true);
+        let saved_captures = std::mem::take(&mut self.captures);
+        let result = (|| -> Result<Option<n::Expr>, Error> {
+            match initializer.kind {
+                H::Ref(inner) => self.try_const_address(inner, initializer.span, expected),
+                H::ResolvedDef { def_id, .. } => {
+                    let Some(owner) = self.package.definition_owner(def_id) else {
+                        return Ok(None);
+                    };
+                    if !self
+                        .package
+                        .item(owner)
+                        .is_some_and(|item| matches!(item.kind, ItemKind::Const(..)))
+                        || self.is_build_context(owner)
+                    {
+                        return Ok(None);
+                    }
+                    let mut value = self.constant_value(owner, initializer.span)?;
+                    if !matches!(value.kind, K::ConstAddress { .. }) {
+                        return Ok(None);
+                    }
+                    value.source = source(initializer.span);
+                    if let Some(expected) = expected {
+                        self.require(&value.ty, expected, initializer.span)?;
+                    }
+                    Ok(Some(value))
+                }
+                H::Projection(..) => {
+                    let Some(owner) = self.projected_constant_owner(initializer)? else {
+                        return Ok(None);
+                    };
+                    if self.is_build_context(owner) {
+                        return Ok(None);
+                    }
+                    let mut value = self.constant_value(owner, initializer.span)?;
+                    if !matches!(value.kind, K::ConstAddress { .. }) {
+                        return Ok(None);
+                    }
+                    value.source = source(initializer.span);
+                    if let Some(expected) = expected {
+                        self.require(&value.ty, expected, initializer.span)?;
+                    }
+                    Ok(Some(value))
+                }
+                _ => Ok(None),
+            }
+        })();
+        self.captures = saved_captures;
+        self.in_code_body = saved_code_body;
+        self.observing_type = saved_observing;
+        self.in_staged_input = saved_staged;
+        self.in_required_comptime = saved_required;
+        result
     }
 }

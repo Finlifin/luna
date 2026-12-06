@@ -607,6 +607,25 @@ fn validate_conversion_with_tuple(
     }
     type_input_in_scope(input, frames, fuel)?;
     type_input_in_scope(output, frames, fuel)?;
+    fn peel_deferred_success(mut ty: &Term) -> &Term {
+        while let Term::DeferredErrorResult { result, .. } = ty {
+            ty = result;
+        }
+        ty
+    }
+    if conversion == Conversion::Success && matches!(output, Term::DeferredErrorResult { .. }) {
+        if matches!(
+            input,
+            Term::ErrorResult { .. } | Term::DeferredErrorResult { .. }
+        ) {
+            return Err(Error::InvalidType);
+        }
+        let tail = peel_deferred_success(output);
+        if input != tail && !equal(input, tail) {
+            return Err(Error::IncompatibleSuccess);
+        }
+        return Ok(());
+    }
     let Term::ErrorResult { errors, result } = output else {
         return Err(Error::InvalidType);
     };
@@ -633,6 +652,7 @@ fn validate_conversion_with_tuple(
         }
         Ok(false)
     };
+    let success_tail = peel_deferred_success(result);
     match conversion {
         Conversion::Product => unreachable!(),
         Conversion::Failure => {
@@ -644,7 +664,11 @@ fn validate_conversion_with_tuple(
             if matches!(input, Term::ErrorResult { .. }) {
                 return Err(Error::InvalidType);
             }
-            if input != result.as_ref() && !equal(input, result) {
+            if input != result.as_ref()
+                && !equal(input, result)
+                && input != success_tail
+                && !equal(input, success_tail)
+            {
                 return Err(Error::IncompatibleSuccess);
             }
         }
@@ -664,6 +688,8 @@ fn validate_conversion_with_tuple(
             if success.as_ref() != &Term::Primitive(crate::Primitive::Never)
                 && success != result
                 && !equal(success, result)
+                && success.as_ref() != success_tail
+                && !equal(success, success_tail)
             {
                 return Err(Error::IncompatibleSuccess);
             }

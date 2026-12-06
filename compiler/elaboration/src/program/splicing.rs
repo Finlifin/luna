@@ -64,6 +64,9 @@ impl Checker<'_, '_> {
                     self.constant_value(owner, expr.span)?
                 };
                 value.source = source(expr.span);
+                if matches!(value.kind, K::ConstAddress { .. }) {
+                    return Ok(Operand::Value(value));
+                }
                 return Ok(Operand::Source(value));
             }
             if matches!(expr.kind, H::Application(..) | H::ExtendedApplication(..))
@@ -156,6 +159,12 @@ impl Checker<'_, '_> {
     ) -> Result<n::Expr, Error> {
         let mut value = self.constant_value(owner, expr.span)?;
         value.source = source(expr.span);
+        if matches!(value.kind, K::ConstAddress { .. }) {
+            if let Some(expected) = expected {
+                self.require(&value.ty, expected, expr.span)?;
+            }
+            return Ok(value);
+        }
         self.splice_value(expr, value, expected)
     }
 

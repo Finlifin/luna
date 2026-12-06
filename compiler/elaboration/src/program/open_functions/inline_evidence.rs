@@ -79,9 +79,9 @@ impl Checker<'_, '_> {
         let simplify_opt =
             |this: &mut Self, value: Option<&D>, span: Span| -> Result<Option<D>, Error> {
                 match value {
-                    Some(D::Known(ty)) if matches!(ty, Term::DeferredErrorResult { .. }) => Ok(
-                        Some(D::Known(this.simplify_deferred_error_result(ty, span)?)),
-                    ),
+                    Some(D::Known(ty)) if Self::has_deferred_error_result(ty) => Ok(Some(
+                        D::Known(this.simplify_deferred_error_result(ty, span)?),
+                    )),
                     Some(other) => Ok(Some(other.clone())),
                     None => Ok(None),
                 }
@@ -109,7 +109,7 @@ impl Checker<'_, '_> {
                 None
             };
             if let Some(target) = saved_control_result.as_ref()
-                && matches!(target, Term::DeferredErrorResult { .. })
+                && Self::has_deferred_error_result(target)
             {
                 this.control.result = Some(this.simplify_deferred_error_result(target, expr.span)?);
             }
@@ -143,7 +143,7 @@ impl Checker<'_, '_> {
             let no_returns = simplify_opt(this, returns, expr.span)?;
             let no_expected = simplify_opt(this, expected, expr.span)?;
             if let Some(target) = saved_control_result.as_ref()
-                && matches!(target, Term::DeferredErrorResult { .. })
+                && Self::has_deferred_error_result(target)
             {
                 this.control.result = Some(this.simplify_deferred_error_result(target, expr.span)?);
             }
