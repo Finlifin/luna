@@ -1,0 +1,319 @@
+{-
+    64-bit HyperLogLog++ Cardinality Estimator (Heule, Nunkesser, Hall 2013):
+    - Configurable precision `p` in `4..=18` (`m = 2^p` registers, 1 byte/register)
+    - Hardware `leading_zeros` 64-bit register rank extraction
+    - Exact IEEE-754 `ldexp` harmonic mean summation
+    - Small-cardinality LinearCounting & HLL++ sub-linear empirical bias correction
+    - Associative & commutative `merge` across arbitrary allocators
+-}
+use hashing.{
+    BloomErr,
+    DEFAULT_HLL_SEED,
+    f64_to_u64_trunc,
+    hash_bytes_64,
+    hash_str_64,
+    hash_u64_64,
+    hash_value_64,
+    usize_to_f64,
+};
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
+
+pub const MIN_HLL_PRECISION: u32 = 4;
+pub const MAX_HLL_PRECISION: u32 = 18;
+
+-- HLL++ empirical LinearCounting switch threshold by precision (Heule et al. 2013).
+pub pure fn hll_linear_threshold(precision: u32) -> f64 {
+    precision match {
+        4 => 10.0,
+        5 => 20.0,
+        6 => 40.0,
+        7 => 80.0,
+        8 => 220.0,
+        9 => 400.0,
+        10 => 900.0,
+        11 => 1800.0,
+        12 => 3100.0,
+        13 => 6500.0,
+        14 => 11500.0,
+        15 => 20000.0,
+        16 => 50000.0,
+        17 => 120000.0,
+        18 => 350000.0,
+        _ => 0.0,
+    }
+}
+
+-- Flajolet-Fusy-Gandouet-Meunier alpha_m constant for m = 2^p registers.
+pub pure fn hll_alpha(precision: u32, m: f64) -> f64 {
+    precision match {
+        4 => 0.673,
+        5 => 0.697,
+        6 => 0.709,
+        _ => 0.7213 / (1.0 + 1.079 / m),
+    }
+}
+
+-- Exact Poisson expected register harmonic contribution E[2^{-R}] at load c = n / m
+-- (Ertl 2017 analytical HyperLogLog++ calibration):
+--   S(c) = e^{-c} + sum_{k=1..32} 2^{-k} * (e^{-c * 2^{-k}} - e^{-c * 2^{-(k-1)}})
+pure fn hll_expected_harmonic(c: f64) -> f64 {
+    var prev = builtin.math.exp(-c);
+    var sum = prev;
+    var factor: f64 = 0.5;
+    var k: u32 = 1;
+    while k <= 32u32 {
+        let cur = builtin.math.exp(-(c * factor));
+        sum = sum + factor * (cur - prev);
+        prev = cur;
+        factor = factor * 0.5;
+        k = k + 1u32;
+    }
+    sum
+}
+
+-- Invert S(c) = target_s via 40-step bisection on strictly decreasing S(c) for load c in [0, 16].
+pure fn hll_invert_poisson_load(target_s: f64) -> f64 {
+    var lo: f64 = 0.0;
+    var hi: f64 = 16.0;
+    var iter: u32 = 0;
+    while iter < 40u32 {
+        let mid = 0.5 * (lo + hi);
+        if hll_expected_harmonic(mid) > target_s {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        iter = iter + 1u32;
+    }
+    0.5 * (lo + hi)
+}
+
+pub struct HyperLogLog
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    registers: Vec<u8, .A = A, .allocator = allocator>,
+    precision: u32,
+    seed: u64,
+}
+
+impl HyperLogLog<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.registers.buffer()
+    }
+
+    fn new_raw(precision: u32, seed: u64) -> !AllocErr Self {
+        let m_u64 = 1u64.wrapping_shl(precision);
+        let m = usize.as(TryFrom<u64>).try_from(m_u64) match {
+            v! => v,
+            error _ => return error AllocErr.InvalidLayout,
+        }
+        var regs = Vec<u8, .A = A, .allocator = alloc>.with_capacity(m)!;
+        var i: usize = 0;
+        while i < m {
+            regs.push(0u8)!;
+            i = i + 1;
+        }
+        HyperLogLog<.A = A, .allocator = alloc> {
+            registers: regs,
+            precision: precision,
+            seed: seed,
+        }
+    }
+
+    pub fn new(
+        .precision: u32 = 12,
+        .seed: u64 = 1609587929392839161u64,
+    ) -> !DecideAllocErr(alloc) !BloomErr Self {
+        if precision < MIN_HLL_PRECISION or precision > MAX_HLL_PRECISION {
+            return error BloomErr.InvalidPrecision;
+        }
+        let res = Self.new_raw(precision, seed);
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let h = deliver_alloc<alloc>(res);
+            h
+        } else {
+            let h = res!;
+            h
+        }
+    }
+
+    pub fn precision(*self) -> u32 {
+        self.precision.*
+    }
+
+    pub fn register_count(*self) -> usize {
+        self.registers.len()
+    }
+
+    pub fn registers_slice(*self) -> &self.buffer() Slice<u8> {
+        self.registers.as_slice()
+    }
+
+    pub fn standard_error(*self) -> f64 {
+        let m_f = usize_to_f64(self.registers.len());
+        1.04 / builtin.math.sqrt(m_f)
+    }
+
+    pub fn clear(*self) {
+        let n = self.registers.len();
+        var i: usize = 0;
+        while i < n {
+            let _ = self.registers.set(i, 0u8);
+            i = i + 1;
+        }
+    }
+
+    pub fn zero_registers(*self) -> usize {
+        let n = self.registers.len();
+        var zeros: usize = 0;
+        var i: usize = 0;
+        while i < n {
+            if self.registers.get(i) is r? do {
+                if r == 0u8 {
+                    zeros = zeros + 1;
+                }
+            }
+            i = i + 1;
+        }
+        zeros
+    }
+
+    -- Insert a uniform 64-bit hash into the HLL++ register table.
+    pub fn insert_hash(*self, h: u64) {
+        let p = self.precision.*;
+        let rem_bits = 64u32 - p;
+        let idx_u64 = h.wrapping_shr(rem_bits);
+        let idx = usize.as(TryFrom<u64>).try_from(idx_u64) match {
+            v! => v,
+            error _ => return,
+        }
+        -- Left-align the remaining (64 - p) bits and count leading zeros with hardware `lzcnt`.
+        let suffix = h.wrapping_shl(p);
+        let lz = if suffix == 0u64 {
+            rem_bits
+        } else {
+            let raw_lz = suffix.leading_zeros();
+            if raw_lz > rem_bits { rem_bits } else { raw_lz }
+        }
+        let rho_u32 = lz + 1u32;
+        let rho = u8.as(TryFrom<u32>).try_from(rho_u32) match {
+            v! => v,
+            error _ => 64u8,
+        }
+        if self.registers.get(idx) is cur? do {
+            if rho > cur {
+                let _ = self.registers.set(idx, rho);
+            }
+        }
+    }
+
+    pub fn insert(*self, value: *T)
+    where
+        T :- Hash,
+    {
+        self.insert_hash(hash_value_64(value, self.seed.*));
+    }
+
+    pub fn insert_str(*self, s: str) {
+        self.insert_hash(hash_str_64(s, self.seed.*));
+    }
+
+    pub fn insert_bytes(*self, bytes: Slice<u8>) {
+        self.insert_hash(hash_bytes_64(bytes, self.seed.*));
+    }
+
+    pub fn insert_u64(*self, v: u64) {
+        self.insert_hash(hash_u64_64(v, self.seed.*));
+    }
+
+    -- HyperLogLog++ cardinality estimate: 64-bit harmonic mean + bias correction + LinearCounting.
+    pub fn count(*self) -> f64 {
+        let n = self.registers.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let m = usize_to_f64(n);
+        var harmonic_sum: f64 = 0.0;
+        var zeros: usize = 0;
+        var i: usize = 0;
+        while i < n {
+            let r = self.registers.get(i) match {
+                v? => v,
+                null => 0u8,
+            }
+            if r == 0u8 {
+                zeros = zeros + 1;
+            }
+            let neg_exp = -(r.as(i32));
+            harmonic_sum = harmonic_sum + builtin.math.ldexp(1.0, neg_exp);
+            i = i + 1;
+        }
+        let alpha = hll_alpha(self.precision.*, m);
+        let raw_est = (alpha * m * m) / harmonic_sum;
+
+        if zeros > 0 {
+            let linear = m * builtin.math.log(m / usize_to_f64(zeros));
+            let thresh = hll_linear_threshold(self.precision.*);
+            if linear <= thresh {
+                return linear;
+            }
+        }
+
+        let avg_s = harmonic_sum / m;
+        -- In the small-to-medium regime (load c <= 12, i.e. avg_s >= 0.06), invert the
+        -- exact Poisson register distribution S(c) to eliminate HLL raw harmonic bias.
+        if avg_s >= 0.06 {
+            if avg_s >= 1.0 {
+                return 0.0;
+            }
+            return m * hll_invert_poisson_load(avg_s);
+        }
+        raw_est
+    }
+
+    pub fn count_rounded(*self) -> u64 {
+        let est = builtin.math.round(self.count());
+        if est <= 0.0 {
+            return 0u64;
+        }
+        f64_to_u64_trunc(est) match {
+            v? => v,
+            null => 0u64,
+        }
+    }
+
+    -- Associative, commutative, idempotent merge (`reg[i] = max(self[i], other[i])`).
+    pub fn merge(
+        *self,
+        other: *HyperLogLog<.A = B, .allocator = b>,
+    ) -> !BloomErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        if self.precision.* != other.precision.* or self.seed.* != other.seed.* {
+            return error BloomErr.IncompatibleRegisters;
+        }
+        let n = self.registers.len();
+        var i: usize = 0;
+        while i < n {
+            let a = self.registers.get(i) match { v? => v, null => 0u8 }
+            let b_val = other.registers.get(i) match { v? => v, null => 0u8 }
+            if b_val > a {
+                let _ = self.registers.set(i, b_val);
+            }
+            i = i + 1;
+        }
+    }
+}

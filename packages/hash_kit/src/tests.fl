@@ -1,0 +1,215 @@
+use std.prelude.*;
+use adler.{Adler32, adler32, adler32_str};
+use crc32.{Crc32, crc32_ieee, crc32_ieee_str, crc32c, crc32c_str};
+use fnv.{Fnv1a64, fnv1a_64, fnv1a_64_str};
+use murmur3.{Murmur3_32, murmur3_32, murmur3_32_str};
+use xxhash.{XXH_PRIME64_1, XxHash64, xxh64, xxh64_str};
+
+const XXH_SANITY_SEED: u64 = 2654435761;
+
+fn make_sanity_buffer(len: usize) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    var byte_gen: u64 = XXH_SANITY_SEED;
+    var i: usize = 0;
+    while i < len {
+        let b = byte_gen'bitvec[56..64].as(u8);
+        out.ref.push(b) ! { _ => { assumes false; } };
+        byte_gen = byte_gen.wrapping_mul(XXH_PRIME64_1);
+        i = i + 1;
+    }
+    out
+}
+
+test xxh64_official_sanity_vectors {
+    let empty = Slice<u8>.empty();
+    let h0_0 = xxh64(empty, .seed = 0);
+    assumes h0_0 == 0xEF46DB3751D8E999;
+    let h0_p = xxh64(empty, .seed = XXH_SANITY_SEED);
+    assumes h0_p == 0xAC75FDA2929B17EF;
+
+    let buf1 = make_sanity_buffer(1);
+    let h1_0 = xxh64(buf1.ref.as_slice(), .seed = 0);
+    assumes h1_0 == 0xE934A84ADB052768;
+    let h1_p = xxh64(buf1.ref.as_slice(), .seed = XXH_SANITY_SEED);
+    assumes h1_p == 0x5014607643A9B4C3;
+
+    let buf4 = make_sanity_buffer(4);
+    let h4_0 = xxh64(buf4.ref.as_slice(), .seed = 0);
+    assumes h4_0 == 0xE244DDBCF81E29E4;
+    let h4_p = xxh64(buf4.ref.as_slice(), .seed = XXH_SANITY_SEED);
+    assumes h4_p == 0x9C2A66164D52EBC2;
+
+    let buf14 = make_sanity_buffer(14);
+    let h14_0 = xxh64(buf14.ref.as_slice(), .seed = 0);
+    assumes h14_0 == 0xB89B3598E0BD0A0A;
+    let h14_p = xxh64(buf14.ref.as_slice(), .seed = XXH_SANITY_SEED);
+    assumes h14_p == 0x9BB5720D90B3D7F1;
+
+    let buf222 = make_sanity_buffer(222);
+    let h222_0 = xxh64(buf222.ref.as_slice(), .seed = 0);
+    assumes h222_0 == 0x06CC5BD930BCEC3A;
+    let h222_p = xxh64(buf222.ref.as_slice(), .seed = XXH_SANITY_SEED);
+    assumes h222_p == 0x0B105469DF89AF66;
+
+    let hs1 = xxh64_str("Nobody inspects the spammish repetition", .seed = 0);
+    assumes hs1 == 0xFBCEA83C8A378BF1;
+    let hs2 = xxh64_str("123456789", .seed = 0);
+    assumes hs2 == 0x8CB841DB40E6AE83;
+    let hs3 = xxh64_str("The quick brown fox jumps over the lazy dog", .seed = 0);
+    assumes hs3 == 0x0B242D361FDA71BC;
+}
+
+test xxh64_streaming_matches_oneshot {
+    let buf = make_sanity_buffer(222);
+    let expected = xxh64(buf.ref.as_slice(), .seed = XXH_SANITY_SEED);
+    assumes expected == 0x0B105469DF89AF66;
+
+    var h1 = XxHash64.new(.seed = XXH_SANITY_SEED);
+    var i: usize = 0;
+    while i < buf.ref.len() {
+        let b = buf.ref.get(i) match { v? => v, null => 0 };
+        h1.ref.update_byte(b);
+        i = i + 1;
+    }
+    let len1 = h1.ref.total_len();
+    let d1 = h1.ref.finalize();
+    assumes len1 == 222;
+    assumes d1 == expected;
+
+    var h2 = XxHash64.new(.seed = XXH_SANITY_SEED);
+    let s = buf.ref.as_slice();
+    s.ref.slice(0, 7) match { c? => h2.ref.update(c), null => assumes false };
+    s.ref.slice(7, 20) match { c? => h2.ref.update(c), null => assumes false };
+    s.ref.slice(20, 51) match { c? => h2.ref.update(c), null => assumes false };
+    s.ref.slice(51, 84) match { c? => h2.ref.update(c), null => assumes false };
+    s.ref.slice(84, 222) match { c? => h2.ref.update(c), null => assumes false };
+    let d2 = h2.ref.finalize();
+    assumes d2 == expected;
+
+    h2.ref.reset(.seed = 0);
+    h2.ref.update_str("Nobody inspects the spammish repetition");
+    let d3 = h2.ref.finalize();
+    assumes d3 == 0xFBCEA83C8A378BF1;
+}
+
+test fnv1a_64_official_vectors {
+    let f0 = fnv1a_64_str("");
+    assumes f0 == 0xCBF29CE484222325;
+    let fa = fnv1a_64_str("a");
+    assumes fa == 0xAF63DC4C8601EC8C;
+    let ffb = fnv1a_64_str("foobar");
+    assumes ffb == 0x85944171F73967E8;
+
+    var h = Fnv1a64.new();
+    h.ref.update_str("foo");
+    h.ref.update_str("bar");
+    let fs = h.ref.finalize();
+    assumes fs == 0x85944171F73967E8;
+    h.ref.reset();
+    let fr = h.ref.finalize();
+    assumes fr == 0xCBF29CE484222325;
+}
+
+test murmur3_32_official_vectors {
+    let m0 = murmur3_32_str("", .seed = 0);
+    assumes m0 == 0x00000000;
+    let m1 = murmur3_32_str("", .seed = 1);
+    assumes m1 == 0x514E28B7;
+    let mff = murmur3_32_str("", .seed = 0xFFFFFFFF);
+    assumes mff == 0x81F16F39;
+    let mh = murmur3_32_str("hello", .seed = 0);
+    assumes mh == 0x248BFA47;
+    let mhw = murmur3_32_str("hello, world", .seed = 0);
+    assumes mhw == 0x149BBB7F;
+    let mfox0 = murmur3_32_str("The quick brown fox jumps over the lazy dog", .seed = 0);
+    assumes mfox0 == 0x2E4FF723;
+    let mfox1 = murmur3_32_str("The quick brown fox jumps over the lazy dog", .seed = 0x9747B28C);
+    assumes mfox1 == 0x2FA826CD;
+    let mnum = murmur3_32_str("123456789", .seed = 0);
+    assumes mnum == 0xB4FEF382;
+
+    var m = Murmur3_32.new(.seed = 0x9747B28C);
+    m.ref.update_str("The quick ");
+    m.ref.update_str("b");
+    m.ref.update_str("rown fox jumps over ");
+    m.ref.update_str("the lazy dog");
+    let ms = m.ref.finalize();
+    assumes ms == 0x2FA826CD;
+}
+
+test crc32_ieee_and_castagnoli_vectors {
+    let ie0 = crc32_ieee_str("");
+    assumes ie0 == 0x00000000;
+    let c0 = crc32c_str("");
+    assumes c0 == 0x00000000;
+    let ie9 = crc32_ieee_str("123456789");
+    assumes ie9 == 0xCBF43926;
+    let c9 = crc32c_str("123456789");
+    assumes c9 == 0xE3069283;
+    let iefox = crc32_ieee_str("The quick brown fox jumps over the lazy dog");
+    assumes iefox == 0x414FA339;
+    let cfox = crc32c_str("The quick brown fox jumps over the lazy dog");
+    assumes cfox == 0x22620404;
+
+    var ieee = Crc32.ieee();
+    let te0 = ieee.ref.table_entry(0);
+    let te1 = ieee.ref.table_entry(1);
+    assumes te0 == 0x00000000;
+    assumes te1 == 0x77073096;
+    ieee.ref.update_str("1234");
+    ieee.ref.update_str("56789");
+    let ies = ieee.ref.finalize();
+    assumes ies == 0xCBF43926;
+
+    var c32c = Crc32.castagnoli();
+    let ce0 = c32c.ref.table_entry(0);
+    let ce1 = c32c.ref.table_entry(1);
+    assumes ce0 == 0x00000000;
+    assumes ce1 == 0xF26B8303;
+    c32c.ref.update_str("123");
+    c32c.ref.update_str("456");
+    c32c.ref.update_str("789");
+    let cs = c32c.ref.finalize();
+    assumes cs == 0xE3069283;
+}
+
+test adler32_official_vectors_and_large_buffer {
+    let a0 = adler32_str("");
+    assumes a0 == 0x00000001;
+    let aw = adler32_str("Wikipedia");
+    assumes aw == 0x11E60398;
+    let a9 = adler32_str("123456789");
+    assumes a9 == 0x091E01DE;
+
+    var a = Adler32.new();
+    a.ref.update_str("Wiki");
+    a.ref.update_str("pedia");
+    let as_val = a.ref.finalize();
+    assumes as_val == 0x11E60398;
+
+    var ones = Vec<u8>.new();
+    var i: usize = 0;
+    while i < 6000 {
+        ones.ref.push(1) ! { _ => { assumes false; } };
+        i = i + 1;
+    }
+    var streamed = Adler32.new();
+    streamed.ref.update(ones.ref.as_slice());
+    let large_val = streamed.ref.finalize();
+    let expected = (56246u32).wrapping_shl(16) + 6001;
+    assumes large_val == expected;
+}
+
+test hasher_trait_interop {
+    var xxh = XxHash64.new(.seed = 0);
+    let data: Array<u8, 9> = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+    xxh.ref.as(Hasher).write(data.as_slice());
+    let xh = xxh.ref.as(Hasher).finish();
+    assumes xh == 0x8CB841DB40E6AE83;
+
+    var fnv = Fnv1a64.new();
+    let a_bytes: Array<u8, 1> = [97];
+    fnv.ref.as(Hasher).write(a_bytes.as_slice());
+    let fh = fnv.ref.as(Hasher).finish();
+    assumes fh == 0xAF63DC4C8601EC8C;
+}

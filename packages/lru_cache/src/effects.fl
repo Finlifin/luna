@@ -1,0 +1,26 @@
+{-
+    Error types, eviction reason tags, and the algebraic eviction effect `on_evict`.
+-}
+use std.prelude.*;
+
+pub enum CacheErr {
+    ZeroCapacity,
+    InvalidSmallRatio,
+}
+
+derive Copy, Clone, Eq, Debug for CacheErr;
+
+-- Reason why a cache entry was evicted.
+pub enum EvictionReason {
+    lru_capacity,
+    s3_small_evict,
+    s3_main_evict,
+}
+
+derive Copy, Clone, Eq, Debug for EvictionReason;
+
+-- Algebraic effect raised whenever a cache evicts an entry due to capacity pressure.
+pub effect on_evict(key: K, value: V, reason: EvictionReason) -> void
+where
+    K,
+    V;

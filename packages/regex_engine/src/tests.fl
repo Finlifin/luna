@@ -1,0 +1,296 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use errors.RegexErr;
+use vm.{Captures, MatchSpan, Regex};
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn must_compile(pat: str, .dot_matches_newline: bool = false) -> Regex {
+    Regex.compile(pat, .dot_matches_newline = dot_matches_newline) match {
+        r! => r,
+        error _ => {
+            assumes false;
+            builtin.control.runtime_abort()
+        },
+    }
+}
+
+test regex_literals_dot_and_anchors {
+    let r = must_compile("hello.world");
+    check(r.ref.is_match("hello world"));
+    check(r.ref.is_match("xxx hello-world yyy"));
+    check(not r.ref.is_match("hello\nworld"));
+
+    let r_nl = must_compile("hello.world", .dot_matches_newline = true);
+    check(r_nl.ref.is_match("hello\nworld"));
+
+    let anchored = must_compile("^foo$");
+    check(anchored.ref.is_match("foo"));
+    check(not anchored.ref.is_match(" foo"));
+    check(not anchored.ref.is_match("foo "));
+
+    let wb = must_compile("\\bcat\\b");
+    check(wb.ref.is_match("the cat sat"));
+    check(not wb.ref.is_match("concatenate"));
+    let found = wb.ref.find_str("a cat!");
+    check(found match {
+        s? => s == "cat",
+        null => false,
+    });
+}
+
+test regex_char_classes_negation_and_escapes {
+    let ident = must_compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
+    check(ident.ref.is_match("flurry_2026"));
+    check(ident.ref.is_match("_tmp"));
+    check(not ident.ref.is_match("9lives"));
+    check(not ident.ref.is_match("a-b"));
+
+    let non_digits = must_compile("^[^0-9]+$");
+    check(non_digits.ref.is_match("abc!@#"));
+    check(not non_digits.ref.is_match("abc3def"));
+
+    let escapes = must_compile("^\\d+\\s+\\w+\\.\\D$");
+    check(escapes.ref.is_match("42   hello_9.X"));
+    check(not escapes.ref.is_match("42   hello_9.7"));
+    check(not escapes.ref.is_match("42hello.X"));
+
+    -- Negated shorthand classes \D \W \S
+    let non_ws = must_compile("\\S+");
+    let m = non_ws.ref.find_str("   \t\nalpha_1  beta");
+    check(m match {
+        s? => s == "alpha_1",
+        null => false,
+    });
+}
+
+test regex_quantifiers_greedy_lazy_and_braces {
+    let q_exact = must_compile("^a{3}$");
+    check(not q_exact.ref.is_match("aa"));
+    check(q_exact.ref.is_match("aaa"));
+    check(not q_exact.ref.is_match("aaaa"));
+
+    let q_min = must_compile("^a{2,}$");
+    check(not q_min.ref.is_match("a"));
+    check(q_min.ref.is_match("aa"));
+    check(q_min.ref.is_match("aaaaa"));
+
+    let q_range = must_compile("^ab{2,4}c$");
+    check(not q_range.ref.is_match("abc"));
+    check(q_range.ref.is_match("abbc"));
+    check(q_range.ref.is_match("abbbc"));
+    check(q_range.ref.is_match("abbbbc"));
+    check(not q_range.ref.is_match("abbbbbc"));
+
+    -- Greedy vs non-greedy (lazy)
+    let greedy = must_compile("<.+>");
+    let gm = greedy.ref.find_str("<a><b>");
+    check(gm match {
+        s? => s == "<a><b>",
+        null => false,
+    });
+
+    let lazy = must_compile("<.+?>");
+    let lm = lazy.ref.find_str("<a><b>");
+    check(lm match {
+        s? => s == "<a>",
+        null => false,
+    });
+}
+
+test regex_alternation_captures_and_non_capturing {
+    -- Non-capturing (?:...) does not increment capture group index
+    let date_re = must_compile("(?:date:\\s*)?(\\d{4})-(\\d{2})-(\\d{2})");
+    check(date_re.ref.group_count() == 4);
+    let input = "released date: 2026-12-07 today";
+    let caps_opt = date_re.ref.captures(input);
+    caps_opt match {
+        caps? => {
+            check(caps.ref.full_str(input) == "date: 2026-12-07");
+            check(caps.ref.get_str(1, input) match {
+                s? => s == "2026",
+                null => false,
+            });
+            check(caps.ref.get_str(2, input) match {
+                s? => s == "12",
+                null => false,
+            });
+            check(caps.ref.get_str(3, input) match {
+                s? => s == "07",
+                null => false,
+            });
+        },
+        null => check(false),
+    }
+
+    -- Alternation leftmost-first priority
+    let alt = must_compile("cat|catalog|dog");
+    let am = alt.ref.find_str("catalog");
+    check(am match {
+        s? => s == "cat",
+        null => false,
+    });
+
+    -- Optional unmatched capture group returns null
+    let opt_cap = must_compile("(foo)|(bar)");
+    let txt = "bar";
+    opt_cap.ref.captures(txt) match {
+        caps? => {
+            check(caps.ref.span(1) match {
+                null => true,
+                _? => false,
+            });
+            check(caps.ref.get_str(2, txt) match {
+                s? => s == "bar",
+                null => false,
+            });
+        },
+        null => check(false),
+    }
+}
+
+test regex_find_all_replace_all_and_split {
+    let num_re = must_compile("\\d+");
+    let text = "x=10, y=250, z=7";
+    let spans = num_re.ref.find_all(text);
+    check(spans.ref.len() == 3);
+    check(spans.ref.get(0) match {
+        sp? => sp.as_str(text) == "10",
+        null => false,
+    });
+    check(spans.ref.get(1) match {
+        sp? => sp.as_str(text) == "250",
+        null => false,
+    });
+    check(spans.ref.get(2) match {
+        sp? => sp.as_str(text) == "7",
+        null => false,
+    });
+
+    -- replace_all with capture group expansion ($1, $2, $$)
+    let kv_re = must_compile("(\\w+)=(\\d+)");
+    let replaced = kv_re.ref.replace_all("a=1 b=22", "[$2:$1]$$");
+    check(replaced.ref.as_str() == "[1:a]$ [22:b]$");
+
+    -- replace_all literal mode (.expand_captures = false)
+    let lit_rep = kv_re.ref.replace_all("a=1", "$1", .expand_captures = false);
+    check(lit_rep.ref.as_str() == "$1");
+
+    -- split by regex delimiter
+    let sep_re = must_compile("[,;\\s]+");
+    let parts = sep_re.ref.split("alpha, beta;  gamma\tdelta");
+    check(parts.ref.len() == 4);
+    let ps = parts.ref.as_slice();
+    check(ps.ref.get_ref(0) match {
+        p? => p.as_str() == "alpha",
+        null => false,
+    });
+    check(ps.ref.get_ref(1) match {
+        p? => p.as_str() == "beta",
+        null => false,
+    });
+    check(ps.ref.get_ref(2) match {
+        p? => p.as_str() == "gamma",
+        null => false,
+    });
+    check(ps.ref.get_ref(3) match {
+        p? => p.as_str() == "delta",
+        null => false,
+    });
+}
+
+test regex_redos_immunity_pathological_patterns {
+    -- Classic Cox ReDoS benchmark: (a?){25}a{25} on 25 'a's
+    -- Backtracking engines take 2^25 (~33M) steps; PikeVM is strictly O(n*m)!
+    let redos1 = must_compile("(a?){25}a{25}");
+    let a25 = "aaaaaaaaaaaaaaaaaaaaaaaaa";
+    let a24b = "aaaaaaaaaaaaaaaaaaaaaaaab";
+    check(redos1.ref.is_match(a25));
+    check(not redos1.ref.is_match(a24b));
+    let span25 = redos1.ref.find(a25);
+    check(span25 match {
+        sp? => sp.start() == 0 and sp.end() == 25,
+        null => false,
+    });
+
+    -- Even larger: (a?){35}a{35} (2^35 = 34 billion steps for backtrackers!)
+    let redos2 = must_compile("(a?){35}a{35}");
+    let a35 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let a34b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+    check(redos2.ref.is_match(a35));
+    check(not redos2.ref.is_match(a34b));
+
+    -- Nested star/plus ReDoS: ^(a+)+b$ on 30 'a's + 'c'
+    let redos3 = must_compile("^(a+)+b$");
+    check(not redos3.ref.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"));
+    check(redos3.ref.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"));
+
+    -- Epsilon loop (a*)* must terminate cleanly without hanging
+    let eps = must_compile("(a*)*b");
+    check(eps.ref.is_match("aaab"));
+    check(not eps.ref.is_match("aaaa"));
+}
+
+test regex_syntax_errors_and_custom_arena_allocator {
+    let e1 = Regex.compile("(abc");
+    check(e1 match {
+        error .UnclosedGroup => true,
+        _ => false,
+    });
+
+    let e2 = Regex.compile("abc)");
+    check(e2 match {
+        error .UnmatchedRightParen => true,
+        _ => false,
+    });
+
+    let e3 = Regex.compile("[a-z");
+    check(e3 match {
+        error .UnclosedCharClass => true,
+        _ => false,
+    });
+
+    let e4 = Regex.compile("[z-a]");
+    check(e4 match {
+        error .InvalidCharRange => true,
+        _ => false,
+    });
+
+    let e5 = Regex.compile("*abc");
+    check(e5 match {
+        error .NothingToRepeat => true,
+        _ => false,
+    });
+
+    let e6 = Regex.compile("a{5,2}");
+    check(e6 match {
+        error .QuantifierRangeReversed => true,
+        _ => false,
+    });
+
+    -- Custom ArenaAllocator end-to-end execution
+    var arena = ArenaAllocator.new();
+    let re_arena = Regex<.A = ArenaAllocator, .allocator = arena.ref>.compile("(\\w+)-(\\d+)") match {
+        r! => r,
+        error _ => {
+            assumes false;
+            builtin.control.runtime_abort()
+        },
+    }
+    let matched = re_arena.ref.is_match("pkg-42") match {
+        ok! => ok,
+        error _ => false,
+    }
+    check(matched);
+    let rep = re_arena.ref.replace_all("pkg-42", "$1#$2") match {
+        s! => s,
+        error _ => {
+            assumes false;
+            String<.A = ArenaAllocator, .allocator = arena.ref>.new()
+        },
+    }
+    check(rep.ref.as_str() == "pkg#42");
+    check(arena.ref.total_allocated() > 0);
+}

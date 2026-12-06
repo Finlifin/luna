@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "diff_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Myers O(ND) minimal edit script diff, unified diff hunk formatter, patch applier, and string similarity suite",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

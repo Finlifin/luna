@@ -1,0 +1,12 @@
+{-
+    `lang.flurry.packages.lru_cache` — O(1) intrusive-index LRU Cache and
+    SOSP-2023 S3-FIFO (Small/Main/Ghost) Cache with algebraic eviction effects.
+-}
+use effects;
+use lru;
+use s3_fifo;
+use tests;
+
+pub use effects.{CacheErr, EvictionReason, on_evict};
+pub use lru.LruCache;
+pub use s3_fifo.S3FifoCache;

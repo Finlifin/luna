@@ -1,0 +1,339 @@
+use std.prelude.*;
+use builtin.math;
+use std.collections.Vec;
+use std.mem.ArenaAllocator;
+use numerics.{EuclideanDomain, Field, Group, Monoid, NumericErr, OrderedField, Ring};
+use bigint.BigInt;
+use rational.Rational;
+use complex.Complex;
+use matrix.Matrix;
+use spectral.{TAU, fft, fft_real, ifft, magnitude_spectrum, mean, median, std_dev, variance};
+
+fn assert_true(cond: bool) {
+    assumes cond;
+}
+
+-- Generic algorithm over any Tier 2 `numerics.Field` demonstrating protocol polymorphism!
+fn quadratic_discriminant_ratio(a: *F, b: *F, c: *F) -> !NumericErr F where F :- Field {
+    -- Computes (b^2 - (1+1+1+1)*a*c) / (a + a)
+    let b2 = b.ring_mul(b);
+    let one = F.one();
+    let two = one.ref.ring_add(one.ref);
+    let four = two.ref.ring_add(two.ref);
+    let ac = a.ring_mul(c);
+    let four_ac = four.ref.ring_mul(ac.ref);
+    let num = b2.ref.ring_sub(four_ac.ref);
+    let denom = a.ring_add(a);
+    num.ref.field_div(denom.ref)
+}
+
+test bigint_2_to_200_50_factorial_div_gcd_and_pow_mod {
+    -- Exact 2^200 = 1606938044258990275541962092341162602522202993782792835301376
+    let two = BigInt.from_u64(2u64)! { _ => { assumes false; return; } };
+    let pow200 = two.ref.pow(200u32)! { _ => { assumes false; return; } };
+    let pow200_str = pow200.ref.to_dec_str()! { _ => { assumes false; return; } };
+    assert_true(pow200_str.ref.equals_str("1606938044258990275541962092341162602522202993782792835301376"));
+    assert_true(pow200.ref.bit_len() == 201usize);
+
+    -- Roundtrip decimal parse of 2^200
+    let parsed_pow200 = BigInt.from_dec_str(
+        "1606938044258990275541962092341162602522202993782792835301376",
+    )! { _ => { assumes false; return; } };
+    assert_true(parsed_pow200.ref.equals(pow200.ref));
+
+    -- Exact 50! = 30414093201713378043612608166064768844377641568960512000000000000
+    var fact50 = BigInt.one()! { _ => { assumes false; return; } };
+    var k: u64 = 2u64;
+    while k <= 50u64 {
+        let factor = BigInt.from_u64(k)! { _ => { assumes false; return; } };
+        fact50 = fact50.ref.mul(factor.ref)! { _ => { assumes false; return; } };
+        k = k + 1u64;
+    }
+    let fact50_str = fact50.ref.to_dec_str()! { _ => { assumes false; return; } };
+    assert_true(fact50_str.ref.equals_str("30414093201713378043612608166064768844377641568960512000000000000"));
+
+    -- Multi-limb division & EuclideanDomain verification: fact50 / 2^100
+    let pow100 = two.ref.pow(100u32)! { _ => { assumes false; return; } };
+    let (q, r) = fact50.ref.as(EuclideanDomain).try_div_rem(pow100.ref)! {
+        _ => { assumes false; return; },
+    };
+    let recomposed = q.ref.as(Ring).ring_mul(pow100.ref);
+    let check_sum = recomposed.ref.as(Ring).ring_add(r.ref);
+    assert_true(check_sum.ref.equals(fact50.ref));
+
+    -- Exact GCD of two large multiples
+    let g_base = BigInt.from_dec_str("12345678901234567890123456789")! { _ => { assumes false; return; } };
+    let m1 = BigInt.from_u64(97u64)! { _ => { assumes false; return; } };
+    let m2 = BigInt.from_u64(101u64)! { _ => { assumes false; return; } };
+    let a_mul = g_base.ref.mul(m1.ref)! { _ => { assumes false; return; } };
+    let b_mul = g_base.ref.mul(m2.ref)! { _ => { assumes false; return; } };
+    let g_res = a_mul.ref.gcd(b_mul.ref)! { _ => { assumes false; return; } };
+    assert_true(g_res.ref.equals(g_base.ref));
+
+    -- Modular exponentiation (Fermat's Little Theorem: 3^(p-1) mod p == 1 for prime p = 2^61 - 1)
+    let base3 = BigInt.from_u64(3u64)! { _ => { assumes false; return; } };
+    let p_mersenne = BigInt.from_u64(2305843009213693951u64)! { _ => { assumes false; return; } }; -- 2^61 - 1 (Mersenne prime!)
+    let exp_pm1 = BigInt.from_u64(2305843009213693950u64)! { _ => { assumes false; return; } };
+    let flt = base3.ref.pow_mod(exp_pm1.ref, p_mersenne.ref)! { _ => { assumes false; return; } };
+    let one = BigInt.one()! { _ => { assumes false; return; } };
+    assert_true(flt.ref.equals(one.ref));
+
+    -- Signed arithmetic with custom ArenaAllocator
+    var arena = ArenaAllocator.new();
+    let neg_a = BigInt<.A = ArenaAllocator, .allocator = arena.ref>.from_dec_str("-999999999999999999999999999999")! {
+        _ => { assumes false; return; },
+    };
+    let pos_b = BigInt<.A = ArenaAllocator, .allocator = arena.ref>.from_dec_str("1000000000000000000000000000000")! {
+        _ => { assumes false; return; },
+    };
+    let sum_ab = neg_a.ref.add(pos_b.ref)! { _ => { assumes false; return; } };
+    let sum_str = sum_ab.ref.to_dec_str()! { _ => { assumes false; return; } };
+    assert_true(sum_str.ref.equals_str("1"));
+}
+
+test rational_gcd_reduction_and_numerics_field_protocols {
+    let r1 = Rational.new(6i128, -9i128)! { _ => { assumes false; return; } };
+    assumes r1.num() == -2i128;
+    assumes r1.den() == 3i128;
+
+    let r2 = Rational.new(5i128, 6i128)! { _ => { assumes false; return; } };
+    -- -2/3 + 5/6 = 1/6
+    let sum = r1.ref.as(Monoid).op_combine(r2.ref);
+    assumes sum.num() == 1i128;
+    assumes sum.den() == 6i128;
+
+    -- Group inverse: r1 + (-r1) == 0
+    let inv = r1.ref.as(Group).inverse();
+    let zero_chk = r1.ref.as(Monoid).op_combine(inv.ref);
+    assumes zero_chk.is_zero();
+
+    -- Field division: (5/6) / (-2/3) = -5/4
+    let quot = r2.ref.as(Field).field_div(r1.ref)! { _ => { assumes false; return; } };
+    assumes quot.num() == -5i128;
+    assumes quot.den() == 4i128;
+
+    -- OrderedField abs & signum
+    let abs_q = quot.ref.as(OrderedField).field_abs();
+    let sgn_q = quot.ref.as(OrderedField).field_signum();
+    assumes abs_q.num() == 5i128 and abs_q.den() == 4i128;
+    assumes sgn_q.num() == -1i128 and sgn_q.den() == 1i128;
+
+    -- Generic Field algorithm test: a = 1, b = 5, c = 6 -> (25 - 24) / 2 = 1/2
+    let a = Rational.from_int(1i128);
+    let b = Rational.from_int(5i128);
+    let c = Rational.from_int(6i128);
+    let disc = quadratic_discriminant_ratio(a.ref, b.ref, c.ref)! { _ => { assumes false; return; } };
+    assumes disc.num() == 1i128 and disc.den() == 2i128;
+
+    -- Division by zero rejected
+    let dz = Rational.new(1i128, 0i128) match {
+        error NumericErr.DivisionByZero => true,
+        _ => false,
+    };
+    assert_true(dz);
+}
+
+test complex_euler_polar_and_numerics_field_protocols {
+    -- Euler's identity: e^(i * pi) + 1 == 0
+    let pi = 3.14159265358979323846f64;
+    let e_ipi = Complex.from_polar(1.0f64, pi);
+    let c_one = Complex.one();
+    let sum = e_ipi.ref.as(Ring).ring_add(c_one.ref);
+    assert_true(sum.abs() < 0.000000000001f64);
+
+    -- Complex field division: (3 + 4i) / (1 - 2i) = (-5 + 10i) / 5 = -1 + 2i
+    let z1 = Complex.new(3.0f64, 4.0f64);
+    let z2 = Complex.new(1.0f64, -2.0f64);
+    assert_true(math.abs(z1.abs() - 5.0f64) < 0.000000000001f64);
+
+    let q = z1.ref.as(Field).field_div(z2.ref)! { _ => { assumes false; return; } };
+    assert_true(q.approx_eq(Complex.new(-1.0f64, 2.0f64)));
+
+    -- Generic Field algorithm over Complex! a = 1, b = 0, c = 1 -> (0 - 4) / 2 = -2
+    let ca = Complex.one();
+    let cb = Complex.zero();
+    let cc = Complex.one();
+    let cdisc = quadratic_discriminant_ratio(ca.ref, cb.ref, cc.ref)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(cdisc.approx_eq(Complex.new(-2.0f64, 0.0f64)));
+}
+
+test dense_matrix_lu_partial_pivoting_det_solve_and_inverse {
+    -- Test system requiring partial pivoting (A[0,0] == 0.0!):
+    -- [ 0   2   1  -1 ] [x0]   [  5 ]
+    -- [ 3  -1   2   4 ] [x1] = [ 19 ]
+    -- [ 1   4  -3   2 ] [x2]   [  8 ]
+    -- [ 2   1   5  -2 ] [x3]   [ 11 ]
+    -- True solution: x = [1, 2, 3, 2]
+    -- Check:
+    --   0*1 + 2*2 + 1*3 - 1*2 = 0 + 4 + 3 - 2 = 5
+    --   3*1 - 1*2 + 2*3 + 4*2 = 3 - 2 + 6 + 8 = 15 (let's use b = [5, 15, 4, 15]!)
+    --   1*1 + 4*2 - 3*3 + 2*2 = 1 + 8 - 9 + 4 = 4
+    --   2*1 + 1*2 + 5*3 - 2*2 = 2 + 2 + 15 - 4 = 15
+    var a_vals = Vec<f64>.new();
+    a_vals.ref.push(0.0f64)! { _ => assumes false };
+    a_vals.ref.push(2.0f64)! { _ => assumes false };
+    a_vals.ref.push(1.0f64)! { _ => assumes false };
+    a_vals.ref.push(-1.0f64)! { _ => assumes false };
+
+    a_vals.ref.push(3.0f64)! { _ => assumes false };
+    a_vals.ref.push(-1.0f64)! { _ => assumes false };
+    a_vals.ref.push(2.0f64)! { _ => assumes false };
+    a_vals.ref.push(4.0f64)! { _ => assumes false };
+
+    a_vals.ref.push(1.0f64)! { _ => assumes false };
+    a_vals.ref.push(4.0f64)! { _ => assumes false };
+    a_vals.ref.push(-3.0f64)! { _ => assumes false };
+    a_vals.ref.push(2.0f64)! { _ => assumes false };
+
+    a_vals.ref.push(2.0f64)! { _ => assumes false };
+    a_vals.ref.push(1.0f64)! { _ => assumes false };
+    a_vals.ref.push(5.0f64)! { _ => assumes false };
+    a_vals.ref.push(-2.0f64)! { _ => assumes false };
+
+    let mat = Matrix.from_slice(4usize, 4usize, a_vals.ref.as_slice())! {
+        _ => { assumes false; return; },
+    };
+
+    var b = Vec<f64>.new();
+    b.ref.push(5.0f64)! { _ => assumes false };
+    b.ref.push(15.0f64)! { _ => assumes false };
+    b.ref.push(4.0f64)! { _ => assumes false };
+    b.ref.push(15.0f64)! { _ => assumes false };
+
+    let x = mat.ref.solve(b.ref.as_slice())! { _ => { assumes false; return; } };
+    let x0 = x.ref.get(0usize) match { v? => v, null => 0.0f64 };
+    let x1 = x.ref.get(1usize) match { v? => v, null => 0.0f64 };
+    let x2 = x.ref.get(2usize) match { v? => v, null => 0.0f64 };
+    let x3 = x.ref.get(3usize) match { v? => v, null => 0.0f64 };
+    assert_true(math.abs(x0 - 1.0f64) < 0.0000000001f64);
+    assert_true(math.abs(x1 - 2.0f64) < 0.0000000001f64);
+    assert_true(math.abs(x2 - 3.0f64) < 0.0000000001f64);
+    assert_true(math.abs(x3 - 2.0f64) < 0.0000000001f64);
+
+    -- Verify residual ||Ax - b||_2 < 1e-10
+    let res = mat.ref.residual_norm(x.ref.as_slice(), b.ref.as_slice())! {
+        _ => { assumes false; 1.0f64 },
+    };
+    assert_true(res < 0.0000000001f64);
+
+    -- Verify matrix inverse: A * A^-1 == I
+    let inv = mat.ref.inverse()! { _ => { assumes false; return; } };
+    let prod = mat.ref.matmul(inv.ref)! { _ => { assumes false; return; } };
+    var r: usize = 0usize;
+    while r < 4usize {
+        var c: usize = 0usize;
+        while c < 4usize {
+            let v = prod.ref.get(r, c) match { x? => x, null => 99.0f64 };
+            let target = if r == c { 1.0f64 } else { 0.0f64 };
+            assert_true(math.abs(v - target) < 0.0000000001f64);
+            c = c + 1usize;
+        }
+        r = r + 1usize;
+    }
+
+    -- Verify det(A) * det(A^-1) == 1.0 and transpose(transpose(A)) == A
+    let d_a = mat.ref.det()! { _ => { assumes false; 0.0f64 } };
+    let d_inv = inv.ref.det()! { _ => { assumes false; 0.0f64 } };
+    assert_true(math.abs(d_a * d_inv - 1.0f64) < 0.0000000001f64);
+
+    let tr = mat.ref.transpose()! { _ => { assumes false; return; } };
+    let tr_v = tr.ref.get(2usize, 3usize) match { v? => v, null => 0.0f64 };
+    assert_true(math.abs(tr_v - 5.0f64) < 0.0000000001f64);
+
+    -- Singular matrix detection
+    var sing_vals = Vec<f64>.new();
+    sing_vals.ref.push(1.0f64)! { _ => assumes false };
+    sing_vals.ref.push(2.0f64)! { _ => assumes false };
+    sing_vals.ref.push(2.0f64)! { _ => assumes false };
+    sing_vals.ref.push(4.0f64)! { _ => assumes false };
+    let sing = Matrix.from_slice(2usize, 2usize, sing_vals.ref.as_slice())! {
+        _ => { assumes false; return; },
+    };
+    let d_sing = sing.ref.det()! { _ => { assumes false; 99.0f64 } };
+    assert_true(math.abs(d_sing) < 0.0000000001f64);
+    let inv_sing_err = sing.ref.inverse() match {
+        error NumericErr.SingularMatrix => true,
+        _ => false,
+    };
+    assert_true(inv_sing_err);
+}
+
+test radix2_fft_sine_peak_ifft_roundtrip_and_statistics {
+    -- Generate N = 64 sample signal: x[n] = 3.0 * cos(2*pi*5*n/64) + 1.5 * sin(2*pi*13*n/64)
+    let n: usize = 64usize;
+    let n_f = 64.0f64;
+    var samples = Vec<f64>.new();
+    var i: usize = 0usize;
+    while i < n {
+        let i_f = i'bitvec[0..32].as(u32).as(f64);
+        let t = i_f / n_f;
+        let val = 3.0f64 * math.cos(TAU * 5.0f64 * t) + 1.5f64 * math.sin(TAU * 13.0f64 * t);
+        samples.ref.push(val)! { _ => assumes false };
+        i = i + 1usize;
+    }
+
+    let spectrum = fft_real(samples.ref.as_slice())! { _ => { assumes false; return; } };
+    let mags = magnitude_spectrum(spectrum.ref.as_slice())! { _ => { assumes false; return; } };
+
+    -- Expected peaks:
+    --   Bin 5 and Bin 59 (N - 5): magnitude = 3.0 * 64 / 2 = 96.0
+    --   Bin 13 and Bin 51 (N - 13): magnitude = 1.5 * 64 / 2 = 48.0
+    --   All other bins: magnitude ~ 0.0
+    let m5 = mags.ref.get(5usize) match { v? => v, null => 0.0f64 };
+    let m59 = mags.ref.get(59usize) match { v? => v, null => 0.0f64 };
+    let m13 = mags.ref.get(13usize) match { v? => v, null => 0.0f64 };
+    let m51 = mags.ref.get(51usize) match { v? => v, null => 0.0f64 };
+    let m0 = mags.ref.get(0usize) match { v? => v, null => 99.0f64 };
+    let m7 = mags.ref.get(7usize) match { v? => v, null => 99.0f64 };
+    assert_true(math.abs(m5 - 96.0f64) < 0.000000001f64);
+    assert_true(math.abs(m59 - 96.0f64) < 0.000000001f64);
+    assert_true(math.abs(m13 - 48.0f64) < 0.000000001f64);
+    assert_true(math.abs(m51 - 48.0f64) < 0.000000001f64);
+    assert_true(m0 < 0.000000001f64);
+    assert_true(m7 < 0.000000001f64);
+
+    -- Verify exact IFFT(FFT(x)) == x across all 64 samples!
+    let recovered = ifft(spectrum.ref.as_slice())! { _ => { assumes false; return; } };
+    var ri: usize = 0usize;
+    while ri < n {
+        let orig = samples.ref.get(ri) match { v? => v, null => 0.0f64 };
+        let rec = recovered.ref.get(ri) match { c? => c, null => Complex.zero() };
+        assert_true(math.abs(rec.re() - orig) < 0.0000000001f64);
+        assert_true(math.abs(rec.im()) < 0.0000000001f64);
+        ri = ri + 1usize;
+    }
+
+    -- Non-power-of-two rejected cleanly
+    var bad_fft = Vec<Complex>.new();
+    bad_fft.ref.push(Complex.one())! { _ => assumes false };
+    bad_fft.ref.push(Complex.one())! { _ => assumes false };
+    bad_fft.ref.push(Complex.one())! { _ => assumes false };
+    let fft_err = fft(bad_fft.ref.as_slice()) match {
+        error NumericErr.DimensionMismatch => true,
+        _ => false,
+    };
+    assert_true(fft_err);
+
+    -- Statistics verification: [10, 2, 38, 23, 38, 23, 21] -> sorted [2, 10, 21, 23, 23, 38, 38]
+    -- Mean = 155 / 7 = 22.142857142857142, Median = 23.0
+    var stat_v = Vec<f64>.new();
+    stat_v.ref.push(2.0f64)! { _ => assumes false };
+    stat_v.ref.push(4.0f64)! { _ => assumes false };
+    stat_v.ref.push(4.0f64)! { _ => assumes false };
+    stat_v.ref.push(4.0f64)! { _ => assumes false };
+    stat_v.ref.push(5.0f64)! { _ => assumes false };
+    stat_v.ref.push(5.0f64)! { _ => assumes false };
+    stat_v.ref.push(7.0f64)! { _ => assumes false };
+    stat_v.ref.push(9.0f64)! { _ => assumes false };
+    -- Classic textbook vector [2, 4, 4, 4, 5, 5, 7, 9]: mean = 5.0, pop variance = 4.0, pop std_dev = 2.0, median = 4.5
+    let mu = mean(stat_v.ref.as_slice())! { _ => { assumes false; 0.0f64 } };
+    let pop_var = variance(stat_v.ref.as_slice())! { _ => { assumes false; 0.0f64 } };
+    let pop_sd = std_dev(stat_v.ref.as_slice())! { _ => { assumes false; 0.0f64 } };
+    let med = median(stat_v.ref.as_slice())! { _ => { assumes false; 0.0f64 } };
+    assert_true(math.abs(mu - 5.0f64) < 0.0000000001f64);
+    assert_true(math.abs(pop_var - 4.0f64) < 0.0000000001f64);
+    assert_true(math.abs(pop_sd - 2.0f64) < 0.0000000001f64);
+    assert_true(math.abs(med - 4.5f64) < 0.0000000001f64);
+}

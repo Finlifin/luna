@@ -1,0 +1,371 @@
+{-
+    Kirsch-Mitzenmacher enhanced double-hashing Bloom Filter built on `bitset.BitSet`,
+    with optimal bit-width / hash-count calculation, union/intersection, empirical &
+    theoretical FPR estimators, Swamidass-Baldi cardinality estimation, and
+    runtime-dependent allocator support.
+-}
+use bitset.BitSet;
+use hashing.{
+    BloomErr,
+    DEFAULT_SEED_1,
+    DEFAULT_SEED_2,
+    double_hash_bytes,
+    double_hash_str,
+    double_hash_u64,
+    double_hash_value,
+    f64_to_u64_trunc,
+    usize_to_f64,
+};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
+
+const LN2: f64 = 0.6931471805599453;
+const LN2_SQ: f64 = 0.4804530139182014;
+
+-- Optimal bit-array length: m = ceil(-(n * ln(p)) / (ln(2)^2)).
+pub fn optimal_num_bits(expected_items: usize, fpr: f64) -> !BloomErr usize {
+    if expected_items == 0 {
+        return error BloomErr.InvalidCapacity;
+    }
+    if builtin.math.isnan(fpr) or fpr <= 0.0 or fpr >= 1.0 {
+        return error BloomErr.InvalidFalsePositiveRate;
+    }
+    let n_f = usize_to_f64(expected_items);
+    let raw = builtin.math.ceil(-(n_f * builtin.math.log(fpr)) / LN2_SQ);
+    if raw < 1.0 {
+        return 1usize;
+    }
+    let bits_u64 = f64_to_u64_trunc(raw) match {
+        v? => v,
+        null => return error BloomErr.InvalidBitCount,
+    }
+    let bits = usize.as(TryFrom<u64>).try_from(bits_u64) match {
+        v! => v,
+        error _ => return error BloomErr.InvalidBitCount,
+    }
+    if bits == 0 { 1usize } else { bits }
+}
+
+-- Optimal hash count: k = max(1, round((m / n) * ln(2))).
+pub fn optimal_num_hashes(num_bits: usize, expected_items: usize) -> !BloomErr u32 {
+    if num_bits == 0 {
+        return error BloomErr.InvalidBitCount;
+    }
+    if expected_items == 0 {
+        return error BloomErr.InvalidCapacity;
+    }
+    let m_f = usize_to_f64(num_bits);
+    let n_f = usize_to_f64(expected_items);
+    let raw = builtin.math.round((m_f / n_f) * LN2);
+    if raw < 1.0 {
+        return 1u32;
+    }
+    let clamped = if raw > 64.0 { 64.0 } else { raw }
+    let k_u64 = f64_to_u64_trunc(clamped) match {
+        v? => v,
+        null => 1u64,
+    }
+    u32.as(TryFrom<u64>).try_from(k_u64) match {
+        v! => if v == 0 { 1u32 } else { v },
+        error _ => 1u32,
+    }
+}
+
+-- Enhanced Kirsch-Mitzenmacher probe index: (h1 + i*h2 + i*i) mod m.
+fn km_bit_index(h1: u64, h2: u64, i: u32, num_bits: usize) -> usize {
+    let m_u64 = num_bits.as(u64);
+    if m_u64 == 0 {
+        return 0;
+    }
+    let i64 = i.as(u64);
+    let mixed = h1
+        .wrapping_add(i64.wrapping_mul(h2))
+        .wrapping_add(i64.wrapping_mul(i64));
+    let pos_u64 = mixed % m_u64;
+    usize.as(TryFrom<u64>).try_from(pos_u64) match {
+        v! => v,
+        error _ => 0,
+    }
+}
+
+pub struct BloomFilter
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bits: BitSet<.A = A, .allocator = allocator>,
+    num_bits: usize,
+    num_hashes: u32,
+    seed1: u64,
+    seed2: u64,
+    inserted: usize,
+}
+
+impl BloomFilter<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.bits.buffer()
+    }
+
+    pub fn with_params(
+        num_bits: usize,
+        num_hashes: u32,
+        .seed1: u64 = 11400714819323198485u64,
+        .seed2: u64 = 14029467366897019727u64,
+    ) -> !DecideAllocErr(alloc) !BloomErr Self {
+        if num_bits == 0 {
+            return error BloomErr.InvalidBitCount;
+        }
+        if num_hashes == 0 {
+            return error BloomErr.InvalidHashCount;
+        }
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let bits = BitSet<.A = A, .allocator = alloc>.with_bits(num_bits);
+            BloomFilter<.A = A, .allocator = alloc> {
+                bits: bits,
+                num_bits: num_bits,
+                num_hashes: num_hashes,
+                seed1: seed1,
+                seed2: seed2,
+                inserted: 0,
+            }
+        } else {
+            let bits = BitSet<.A = A, .allocator = alloc>.with_bits(num_bits)!;
+            BloomFilter<.A = A, .allocator = alloc> {
+                bits: bits,
+                num_bits: num_bits,
+                num_hashes: num_hashes,
+                seed1: seed1,
+                seed2: seed2,
+                inserted: 0,
+            }
+        }
+    }
+
+    pub fn with_rate(
+        expected_items: usize,
+        .fpr: f64 = 0.01,
+        .seed1: u64 = 11400714819323198485u64,
+        .seed2: u64 = 14029467366897019727u64,
+    ) -> !DecideAllocErr(alloc) !BloomErr Self {
+        let m = optimal_num_bits(expected_items, fpr)!;
+        let k = optimal_num_hashes(m, expected_items)!;
+        Self.with_params(m, k, .seed1 = seed1, .seed2 = seed2)
+    }
+
+    pub fn num_bits(*self) -> usize {
+        self.num_bits.*
+    }
+
+    pub fn num_hashes(*self) -> u32 {
+        self.num_hashes.*
+    }
+
+    pub fn insert_count(*self) -> usize {
+        self.inserted.*
+    }
+
+    pub fn ones_count(*self) -> usize {
+        self.bits.count()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.bits.is_empty()
+    }
+
+    pub fn clear(*self) {
+        self.bits.clear_all();
+        self.inserted.* = 0;
+    }
+
+    pub fn as_bitset(*self) -> &self.bits *BitSet<.A = A, .allocator = alloc> {
+        self.bits
+    }
+
+    -- Inserts precomputed double-hash pair `(h1, h2)`. Returns `true` if all k bits were already set.
+    pub fn insert_hash(*self, h1: u64, h2: u64) -> bool {
+        let m = self.num_bits.*;
+        let k = self.num_hashes.*;
+        var all_set = true;
+        var i: u32 = 0;
+        while i < k {
+            let idx = km_bit_index(h1, h2, i, m);
+            -- BitSet is pre-allocated to `num_bits`, so `set` never reallocates;
+            -- handle custom allocator return type cleanly with `inline if`.
+            let was_set = inline if Id<alloc> == Id<DefaultAllocator.default> {
+                self.bits.set(idx)
+            } else {
+                self.bits.set(idx) match {
+                    prev! => prev,
+                    error _ => false,
+                }
+            }
+            if not was_set {
+                all_set = false;
+            }
+            i = i + 1;
+        }
+        self.inserted.* = self.inserted.* + 1;
+        all_set
+    }
+
+    pub fn contains_hash(*self, h1: u64, h2: u64) -> bool {
+        let m = self.num_bits.*;
+        let k = self.num_hashes.*;
+        var i: u32 = 0;
+        while i < k {
+            let idx = km_bit_index(h1, h2, i, m);
+            if not self.bits.contains(idx) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    pub fn insert(*self, value: *T) -> bool
+    where
+        T :- Hash,
+    {
+        let (h1, h2) = double_hash_value(value, self.seed1.*, self.seed2.*);
+        self.insert_hash(h1, h2)
+    }
+
+    pub fn contains(*self, value: *T) -> bool
+    where
+        T :- Hash,
+    {
+        let (h1, h2) = double_hash_value(value, self.seed1.*, self.seed2.*);
+        self.contains_hash(h1, h2)
+    }
+
+    pub fn insert_str(*self, s: str) -> bool {
+        let (h1, h2) = double_hash_str(s, self.seed1.*, self.seed2.*);
+        self.insert_hash(h1, h2)
+    }
+
+    pub fn contains_str(*self, s: str) -> bool {
+        let (h1, h2) = double_hash_str(s, self.seed1.*, self.seed2.*);
+        self.contains_hash(h1, h2)
+    }
+
+    pub fn insert_bytes(*self, bytes: Slice<u8>) -> bool {
+        let (h1, h2) = double_hash_bytes(bytes, self.seed1.*, self.seed2.*);
+        self.insert_hash(h1, h2)
+    }
+
+    pub fn contains_bytes(*self, bytes: Slice<u8>) -> bool {
+        let (h1, h2) = double_hash_bytes(bytes, self.seed1.*, self.seed2.*);
+        self.contains_hash(h1, h2)
+    }
+
+    pub fn insert_u64(*self, v: u64) -> bool {
+        let (h1, h2) = double_hash_u64(v, self.seed1.*, self.seed2.*);
+        self.insert_hash(h1, h2)
+    }
+
+    pub fn contains_u64(*self, v: u64) -> bool {
+        let (h1, h2) = double_hash_u64(v, self.seed1.*, self.seed2.*);
+        self.contains_hash(h1, h2)
+    }
+
+    fn merge_word(*self, idx: usize, other_word: u64) {
+        let combined = builtin.math.bit_or(self.bits.word(idx), other_word);
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.bits.set_word_from_bitvec(idx, combined'bitvec);
+        } else {
+            let _ = self.bits.set_word_from_bitvec(idx, combined'bitvec);
+        }
+    }
+
+    -- Bitwise union of two compatible Bloom filters (works across different allocators!).
+    pub fn union_with(
+        *self,
+        other: *BloomFilter<.A = B, .allocator = b>,
+    ) -> !BloomErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        if self.num_bits.* != other.num_bits.*
+            or self.num_hashes.* != other.num_hashes.*
+            or self.seed1.* != other.seed1.*
+            or self.seed2.* != other.seed2.*
+        {
+            return error BloomErr.IncompatibleFilters;
+        }
+        let words = self.bits.word_len();
+        var i: usize = 0;
+        while i < words {
+            self.merge_word(i, other.bits.word(i));
+            i = i + 1;
+        }
+        self.inserted.* = self.inserted.* + other.inserted.*;
+    }
+
+    -- Bitwise intersection of two compatible Bloom filters.
+    pub fn intersect_with(
+        *self,
+        other: *BloomFilter<.A = B, .allocator = b>,
+    ) -> !BloomErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        if self.num_bits.* != other.num_bits.*
+            or self.num_hashes.* != other.num_hashes.*
+            or self.seed1.* != other.seed1.*
+            or self.seed2.* != other.seed2.*
+        {
+            return error BloomErr.IncompatibleFilters;
+        }
+        self.bits.intersect_with(other.bits);
+    }
+
+    -- Current fraction of set bits: ones / m.
+    pub fn fill_ratio(*self) -> f64 {
+        let m = self.num_bits.*;
+        if m == 0 {
+            return 0.0;
+        }
+        usize_to_f64(self.ones_count()) / usize_to_f64(m)
+    }
+
+    -- Empirical false-positive probability given current bit density: (ones / m)^k.
+    pub fn estimated_fpr(*self) -> f64 {
+        let ratio = self.fill_ratio();
+        builtin.math.pow(ratio, self.num_hashes.*.as(f64))
+    }
+
+    -- Theoretical false-positive probability for `inserted` items: (1 - exp(-k * n / m))^k.
+    pub fn theoretical_fpr(*self) -> f64 {
+        let m = self.num_bits.*;
+        if m == 0 {
+            return 1.0;
+        }
+        let k_f = self.num_hashes.*.as(f64);
+        let n_f = usize_to_f64(self.inserted.*);
+        let m_f = usize_to_f64(m);
+        let p_one = 1.0 - builtin.math.exp(-(k_f * n_f) / m_f);
+        builtin.math.pow(p_one, k_f)
+    }
+
+    -- Swamidass-Baldi approximate distinct item count: -(m / k) * ln(1 - ones / m).
+    pub fn estimated_cardinality(*self) -> f64 {
+        let ratio = self.fill_ratio();
+        if ratio <= 0.0 {
+            return 0.0;
+        }
+        let clamped = if ratio >= 0.999999 { 0.999999 } else { ratio }
+        let m_f = usize_to_f64(self.num_bits.*);
+        let k_f = self.num_hashes.*.as(f64);
+        -(m_f / k_f) * builtin.math.log(1.0 - clamped)
+    }
+}

@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+pub enum SemVerErr {
+    EmptyInput,
+    MissingMinor,
+    MissingPatch,
+    InvalidNumber,
+    LeadingZero,
+    NumericOverflow,
+    InvalidPrerelease,
+    InvalidBuildMetadata,
+    UnexpectedTrailing,
+    EmptyRequirement,
+    InvalidComparator,
+    InvalidWildcard,
+}
+
+derive Copy, Clone, Eq, Debug for SemVerErr;

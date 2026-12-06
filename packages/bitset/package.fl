@@ -1,0 +1,19 @@
+{-
+    Package manifest for `lang.flurry.packages.bitset`.
+    Dynamic 64-bit word-packed BitSet with hardware bit intrinsics,
+    succinct rank/select, BitVec bit-field interop, and run-length
+    compressed RunBitmap with runtime-dependent allocator support.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "bitset",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Dynamic 64-bit word-packed BitSet, rank/select, BitVec interop, and run-length compressed RunBitmap",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

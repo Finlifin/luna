@@ -1,0 +1,303 @@
+use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode}
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+
+{-
+    LZSS Sliding-Window Lossless Codec:
+    - 8-item flag byte (`bit k == 0` -> literal byte, `bit k == 1` -> 16-bit LE back-reference)
+    - 12-bit distance (`1..=4096`, stored as `distance - 1`) + 4-bit match length
+      (`3..=18`, stored as `length - 3`)
+    - Greedy longest-match search across the 4096-byte sliding window
+    - Overlapping match copy + strict out-of-bounds / truncation checks
+    - Tier 2 `compression.{Compress, Decompress, BoundedCompress}<'.lzss>` bindings
+-}
+
+const LZSS_WINDOW: usize = 4096usize;
+const LZSS_MIN_MATCH: usize = 3usize;
+const LZSS_MAX_MATCH: usize = 18usize;
+
+fn slice_write_byte(out: Slice<u8>, pos: usize, b: u8) -> !CompressErr void {
+    out.get_ref(pos) match {
+        p? => { p.* = b; },
+        null => error CompressErr.BufferTooSmall,
+    }
+}
+
+pub pure fn lzss_compress_bound(input_len: usize) -> ?usize {
+    let flags = input_len.wrapping_shr(3u32).checked_add(2usize) match {
+        v? => v,
+        null => return null,
+    };
+    input_len.checked_add(flags)
+}
+
+fn lzss_compress_alloc(
+    input: Slice<u8>,
+) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let len = input.len();
+    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.saturating_add(16usize))!;
+    if len == 0usize {
+        return out;
+    }
+
+    var pos: usize = 0usize;
+    while pos < len {
+        let flag_idx = out.ref.len();
+        out.ref.push(0u8)!;
+        var flags: u8 = 0u8;
+        var bit: u32 = 0u32;
+
+        while bit < 8u32 and pos < len {
+            var best_len: usize = 0usize;
+            var best_dist: usize = 0usize;
+
+            let rem = len.wrapping_sub(pos);
+            if rem >= LZSS_MIN_MATCH and pos > 0usize {
+                let win_start = if pos > LZSS_WINDOW { pos.wrapping_sub(LZSS_WINDOW) } else { 0usize };
+                let max_ml = if rem < LZSS_MAX_MATCH { rem } else { LZSS_MAX_MATCH };
+                let first_b = input.get(pos) match { v? => v, null => 0u8 };
+
+                var cand = pos;
+                var probes: usize = 0usize;
+                while cand > win_start and probes < 256usize {
+                    cand = cand.wrapping_sub(1usize);
+                    let cb = input.get(cand) match { v? => v, null => 0u8 };
+                    if cb != first_b {
+                        continue;
+                    }
+                    probes = probes.wrapping_add(1usize);
+                    var ml: usize = 1usize;
+                    while ml < max_ml {
+                        let a = input.get(cand.wrapping_add(ml)) match { v? => v, null => break };
+                        let b = input.get(pos.wrapping_add(ml)) match { v? => v, null => break };
+                        if a != b {
+                            break;
+                        }
+                        ml = ml.wrapping_add(1usize);
+                    }
+                    if ml >= LZSS_MIN_MATCH and ml > best_len {
+                        best_len = ml;
+                        best_dist = pos.wrapping_sub(cand);
+                        if best_len == max_ml {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if best_len >= LZSS_MIN_MATCH {
+                flags = flags.wrapping_add(1u8.wrapping_shl(bit));
+                let dist_code = best_dist.wrapping_sub(1usize).as(u64)'bitvec[0..12].as(u16);
+                let len_code = best_len.wrapping_sub(LZSS_MIN_MATCH).as(u64)'bitvec[0..4].as(u16);
+                let packed = dist_code.wrapping_add(len_code.wrapping_shl(12u32));
+                out.ref.push(packed'bitvec[0..8].as(u8))!;
+                out.ref.push(packed'bitvec[8..16].as(u8))!;
+                pos = pos.wrapping_add(best_len);
+            } else {
+                let lit = input.get(pos) match { v? => v, null => 0u8 };
+                out.ref.push(lit)!;
+                pos = pos.wrapping_add(1usize);
+            }
+            bit = bit.wrapping_add(1u32);
+        }
+
+        let _ = out.ref.set(flag_idx, flags);
+    }
+
+    out
+}
+
+pub fn lzss_compress(
+    input: Slice<u8>,
+) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let res: !AllocErr Vec<u8, .A = A, .allocator = allocator> =
+        lzss_compress_alloc<.A = A, .allocator = allocator>(input)! {
+            CompressErr.BufferTooSmall => builtin.control.runtime_abort(),
+            CompressErr.CorruptStream => builtin.control.runtime_abort(),
+            CompressErr.UnsupportedCodec => builtin.control.runtime_abort(),
+            CompressErr.InvalidDictionary => builtin.control.runtime_abort(),
+            CompressErr.UnexpectedEof => builtin.control.runtime_abort(),
+            CompressErr.AllocFailed => builtin.control.runtime_abort(),
+        };
+    deliver_alloc<allocator>(res)
+}
+
+fn lzss_decompress_alloc(
+    input: Slice<u8>,
+    max_output_len: usize,
+) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let in_len = input.len();
+    var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    var ip: usize = 0usize;
+
+    while ip < in_len {
+        let flags = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        ip = ip.wrapping_add(1usize);
+
+        var bit: u32 = 0u32;
+        while bit < 8u32 and ip < in_len {
+            let is_match = flags.wrapping_shr(bit)'bitvec[0..1].as(u8) == 1u8;
+            if is_match {
+                if in_len.wrapping_sub(ip) < 2usize {
+                    return error CompressErr.UnexpectedEof;
+                }
+                let lo = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
+                let hi = input.get(ip.wrapping_add(1usize)) match { v? => v, null => return error CompressErr.UnexpectedEof };
+                ip = ip.wrapping_add(2usize);
+
+                let packed = lo.as(u16).wrapping_add(hi.as(u16).wrapping_shl(8u32));
+                let dist = packed'bitvec[0..12].as(u16).as(usize).wrapping_add(1usize);
+                let mlen = packed'bitvec[12..16].as(u8).as(usize).wrapping_add(LZSS_MIN_MATCH);
+
+                if dist > out.ref.len() {
+                    return error CompressErr.CorruptStream;
+                }
+                if max_output_len.wrapping_sub(out.ref.len()) < mlen {
+                    return error CompressErr.BufferTooSmall;
+                }
+                var k: usize = 0usize;
+                while k < mlen {
+                    let b = out.ref.get(out.ref.len().wrapping_sub(dist)) match {
+                        v? => v,
+                        null => return error CompressErr.CorruptStream,
+                    };
+                    out.ref.push(b)!;
+                    k = k.wrapping_add(1usize);
+                }
+            } else {
+                let lit = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
+                ip = ip.wrapping_add(1usize);
+                if out.ref.len() >= max_output_len {
+                    return error CompressErr.BufferTooSmall;
+                }
+                out.ref.push(lit)!;
+            }
+            bit = bit.wrapping_add(1u32);
+        }
+    }
+
+    out
+}
+
+pub fn lzss_decompress(
+    input: Slice<u8>,
+    .max_output_len: usize = 16777216usize,
+) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        lzss_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        lzss_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)
+    }
+}
+
+pub struct LzssCodec {
+    max_output_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for LzssCodec;
+
+impl LzssCodec {
+    pub pure fn new(.max_output_len: usize = 16777216usize) -> Self {
+        LzssCodec { max_output_len: max_output_len }
+    }
+}
+
+impl BoundedCompress<.lzss> for LzssCodec {
+    fn max_compressed_len(*self, input_len: usize) -> ?usize {
+        lzss_compress_bound(input_len)
+    }
+}
+
+impl Compress<.lzss> for LzssCodec {
+    fn compress_chunk(
+        *self,
+        input: Slice<u8>,
+        output: Slice<u8>,
+        _flush: FlushMode,
+    ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
+        let compressed = lzss_compress(input);
+        let clen = compressed.ref.len();
+        if clen > output.len() {
+            return error CompressErr.BufferTooSmall;
+        }
+        var i: usize = 0usize;
+        while i < clen {
+            let b = compressed.ref.get(i) match { v? => v, null => 0u8 };
+            slice_write_byte(output, i, b)!;
+            i = i.wrapping_add(1usize);
+        }
+        (input.len(), clen, CompressStatus.finished)
+    }
+
+    fn compress_to_vec(
+        *self,
+        input: Slice<u8>,
+    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        lzss_compress_alloc<.A = A, .allocator = allocator>(input)
+    }
+
+    fn reset(*self) {}
+}
+
+impl Decompress<.lzss> for LzssCodec {
+    fn decompress_chunk(
+        *self,
+        input: Slice<u8>,
+        output: Slice<u8>,
+    ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
+        let decoded = lzss_decompress(input, .max_output_len = output.len())!;
+        let dlen = decoded.ref.len();
+        if dlen > output.len() {
+            return error CompressErr.BufferTooSmall;
+        }
+        var i: usize = 0usize;
+        while i < dlen {
+            let b = decoded.ref.get(i) match { v? => v, null => 0u8 };
+            slice_write_byte(output, i, b)!;
+            i = i.wrapping_add(1usize);
+        }
+        (input.len(), dlen, CompressStatus.finished)
+    }
+
+    fn decompress_to_vec(
+        *self,
+        input: Slice<u8>,
+    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        lzss_decompress_alloc<.A = A, .allocator = allocator>(input, self.max_output_len.*)
+    }
+
+    fn reset(*self) {}
+}

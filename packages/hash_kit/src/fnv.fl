@@ -1,0 +1,86 @@
+use std.prelude.*;
+use bits.bit_xor64;
+
+pub const FNV64_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
+pub const FNV64_PRIME: u64 = 0x00000100000001B3;
+
+pub struct Fnv1a64 {
+    state: u64,
+}
+
+derive Clone, Copy, Eq, Debug for Fnv1a64;
+
+impl Fnv1a64 {
+    pub fn new(.offset_basis: u64 = 0xCBF29CE484222325) -> Self {
+        Fnv1a64 { state: offset_basis }
+    }
+
+    pub fn reset(*self, .offset_basis: u64 = 0xCBF29CE484222325) {
+        self.state.* = offset_basis;
+    }
+
+    pub fn update_byte(*self, byte: u8) {
+        let mixed = bit_xor64(self.state.*, byte.as(u64));
+        self.state.* = mixed.wrapping_mul(FNV64_PRIME);
+    }
+
+    pub fn update(*self, data: Slice<u8>) {
+        let len = data.len();
+        var i: usize = 0;
+        var h = self.state.*;
+        while i < len {
+            let b = data.get(i) match { v? => v.as(u64), null => 0 };
+            h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
+            i = i + 1;
+        }
+        self.state.* = h;
+    }
+
+    pub fn update_str(*self, text: str) {
+        let len = text.byte_length();
+        var i: u64 = 0;
+        var h = self.state.*;
+        while i < len {
+            let b = text.byte(i) match { v? => v.as(u64), null => 0 };
+            h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
+            i = i + 1;
+        }
+        self.state.* = h;
+    }
+
+    pub fn finalize(*self) -> u64 {
+        self.state.*
+    }
+}
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Fnv1a64.new()
+    }
+}
+
+impl Hasher for Fnv1a64 {
+    fn finish(*self) -> u64 {
+        self.finalize()
+    }
+
+    fn write(*self, bytes: Slice<u8>) {
+        self.update(bytes);
+    }
+
+    fn write_u8(*self, value: u8) {
+        self.update_byte(value);
+    }
+}
+
+pub fn fnv1a_64(data: Slice<u8>) -> u64 {
+    var h = Fnv1a64.new();
+    h.ref.update(data);
+    h.ref.finalize()
+}
+
+pub fn fnv1a_64_str(text: str) -> u64 {
+    var h = Fnv1a64.new();
+    h.ref.update_str(text);
+    h.ref.finalize()
+}

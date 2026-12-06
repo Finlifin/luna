@@ -1,0 +1,9 @@
+{-
+    `lang.flurry.packages.btree` — Cache-friendly configurable-order B-Tree Map and Set.
+-}
+use btree_map;
+use btree_set;
+use tests;
+
+pub use btree_map.{BTreeErr, BTreeMap, DEFAULT_MIN_DEGREE, KeyValue};
+pub use btree_set.BTreeSet;

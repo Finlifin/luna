@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "hash_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Fast non-cryptographic hashing and checksums (xxHash64, FNV-1a 64, Murmur3-32, CRC32 IEEE/C, Adler-32)",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

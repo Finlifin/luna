@@ -1,0 +1,250 @@
+use std.prelude.*;
+use builtin.math;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use numerics.NumericErr;
+use complex.Complex;
+
+{-
+    Iterative Radix-2 Cooley-Tukey Fast Fourier Transform (FFT & IFFT) powered
+    by hardware `builtin.math.{sin, cos, sqrt}` intrinsics, plus descriptive
+    statistics (`mean`, `variance`, `std_dev`, `median`).
+-}
+
+pub const PI: f64 = 3.14159265358979323846f64;
+pub const TAU: f64 = 6.28318530717958647692f64;
+
+pure fn usize_to_f64(v: usize) -> f64 {
+    let v64: u64 = v.as(u64);
+    let hi: u32 = v64.wrapping_shr(32)'bitvec[0..32].as(u32);
+    let lo: u32 = v64'bitvec[0..32].as(u32);
+    hi.as(f64) * 4294967296.0f64 + lo.as(f64)
+}
+
+fn fft_core(
+    input: Slice<Complex>,
+    inverse: bool,
+) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = input.len();
+    if n == 0usize or (not n.is_power_of_two()) {
+        return error NumericErr.DimensionMismatch;
+    }
+    var buf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
+    var ci: usize = 0usize;
+    while ci < n {
+        let v = input.get(ci) match { x? => x, null => Complex.zero() };
+        buf.ref.push(v)!;
+        ci = ci + 1usize;
+    }
+    if n == 1usize {
+        return buf;
+    }
+
+    -- In-place bit-reversal permutation
+    var j: usize = 0usize;
+    var i: usize = 1usize;
+    while i < n {
+        var bit = n / 2;
+        while j >= bit and bit > 0usize {
+            j = j - bit;
+            bit = bit / 2;
+        }
+        j = j + bit;
+        if i < j {
+            let _ = buf.ref.swap(i, j);
+        }
+        i = i + 1usize;
+    }
+
+    -- Iterative Cooley-Tukey butterfly stages
+    let sign: f64 = if inverse { 1.0f64 } else { -1.0f64 };
+    var len: usize = 2usize;
+    while len <= n {
+        let half = len / 2;
+        let angle = sign * TAU / usize_to_f64(len);
+        let w_len = Complex.new(math.cos(angle), math.sin(angle));
+
+        var start: usize = 0usize;
+        while start < n {
+            var w = Complex.one();
+            var k: usize = 0usize;
+            while k < half {
+                let u = buf.ref.get(start + k) match { x? => x, null => Complex.zero() };
+                let t = buf.ref.get(start + k + half) match { x? => x, null => Complex.zero() };
+                let wt = w.mul(t);
+                let _ = buf.ref.set(start + k, u.add(wt));
+                let _ = buf.ref.set(start + k + half, u.sub(wt));
+                w = w.mul(w_len);
+                k = k + 1usize;
+            }
+            start = start + len;
+        }
+        len = len * 2usize;
+    }
+
+    if inverse {
+        let inv_n = 1.0f64 / usize_to_f64(n);
+        var si: usize = 0usize;
+        while si < n {
+            let v = buf.ref.get(si) match { x? => x, null => Complex.zero() };
+            let _ = buf.ref.set(si, v.scale(inv_n));
+            si = si + 1usize;
+        }
+    }
+    buf
+}
+
+pub fn fft(
+    input: Slice<Complex>,
+) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    fft_core<.A = A, .allocator = allocator>(input, false)
+}
+
+pub fn ifft(
+    input: Slice<Complex>,
+) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    fft_core<.A = A, .allocator = allocator>(input, true)
+}
+
+pub fn fft_real(
+    samples: Slice<f64>,
+) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = samples.len();
+    var cbuf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
+    var i: usize = 0usize;
+    while i < n {
+        let s = samples.get(i) match { v? => v, null => 0.0f64 };
+        cbuf.ref.push(Complex.from_real(s))!;
+        i = i + 1usize;
+    }
+    fft<.A = A, .allocator = allocator>(cbuf.ref.as_slice())
+}
+
+pub fn magnitude_spectrum(
+    bins: Slice<Complex>,
+) -> !AllocErr Vec<f64, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = bins.len();
+    var mags = Vec<f64, .A = A, .allocator = allocator>.with_capacity(n)!;
+    var i: usize = 0usize;
+    while i < n {
+        let c = bins.get(i) match { v? => v, null => Complex.zero() };
+        mags.ref.push(c.abs())!;
+        i = i + 1usize;
+    }
+    mags
+}
+
+{-
+    Descriptive statistics over `Slice<f64>`.
+-}
+pub fn mean(data: Slice<f64>) -> !NumericErr f64 {
+    let n = data.len();
+    if n == 0usize {
+        return error NumericErr.DomainError;
+    }
+    var sum = 0.0f64;
+    var i: usize = 0usize;
+    while i < n {
+        let v = data.get(i) match { x? => x, null => 0.0f64 };
+        sum = sum + v;
+        i = i + 1usize;
+    }
+    sum / usize_to_f64(n)
+}
+
+pub fn variance(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
+    let n = data.len();
+    if n == 0usize or (sample and n < 2usize) {
+        return error NumericErr.DomainError;
+    }
+    let mu = mean(data)!;
+    var acc = 0.0f64;
+    var i: usize = 0usize;
+    while i < n {
+        let v = data.get(i) match { x? => x, null => 0.0f64 };
+        let d = v - mu;
+        acc = acc + d * d;
+        i = i + 1usize;
+    }
+    let denom = if sample { usize_to_f64(n - 1usize) } else { usize_to_f64(n) };
+    acc / denom
+}
+
+pub fn std_dev(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
+    let v = variance(data, .sample = sample)!;
+    math.sqrt(v)
+}
+
+pub fn median(
+    data: Slice<f64>,
+) -> ![NumericErr, AllocErr] f64
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = data.len();
+    if n == 0usize {
+        return error NumericErr.DomainError;
+    }
+    var sorted = Vec<f64, .A = A, .allocator = allocator>.with_capacity(n)!;
+    var i: usize = 0usize;
+    while i < n {
+        let v = data.get(i) match { x? => x, null => 0.0f64 };
+        if math.isnan(v) {
+            return error NumericErr.DomainError;
+        }
+        sorted.ref.push(v)!;
+        i = i + 1usize;
+    }
+    -- Insertion sort for exact deterministic median (O(n log n) or O(n^2) for stats arrays)
+    var k: usize = 1usize;
+    while k < n {
+        let key = sorted.ref.get(k) match { x? => x, null => 0.0f64 };
+        var j = k;
+        while j > 0usize {
+            let prev = sorted.ref.get(j - 1usize) match { x? => x, null => 0.0f64 };
+            if prev > key {
+                let _ = sorted.ref.set(j, prev);
+                j = j - 1usize;
+            } else {
+                break;
+            }
+        }
+        let _ = sorted.ref.set(j, key);
+        k = k + 1usize;
+    }
+    let mid = n / 2;
+    if (n % 2) == 1usize {
+        sorted.ref.get(mid) match { x? => x, null => 0.0f64 }
+    } else {
+        let a = sorted.ref.get(mid - 1usize) match { x? => x, null => 0.0f64 };
+        let b = sorted.ref.get(mid) match { x? => x, null => 0.0f64 };
+        (a + b) * 0.5f64
+    }
+}

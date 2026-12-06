@@ -1,0 +1,387 @@
+use std.prelude.*;
+use std.mem.{AllocErr, ArenaAllocator};
+use errors.SemVerErr;
+use req.VersionReq;
+use solver.{
+    ConflictKind,
+    ConflictReport,
+    resolve_best,
+    resolve_best_all,
+    resolve_best_owned,
+    satisfies_all,
+};
+use version.{Version, VersionRef};
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn expect_vref(s: str) -> &s VersionRef {
+    VersionRef.parse(s) match {
+        v! => v,
+        error _ => {
+            assumes false;
+            VersionRef.new(0, 0, 0)
+        },
+    }
+}
+
+fn expect_req(s: str) -> VersionReq {
+    VersionReq.parse(s) match {
+        r! => r,
+        error _ => {
+            assumes false;
+            VersionReq.parse("*") match {
+                fallback! => fallback,
+                error _ => builtin.control.runtime_abort(),
+            }
+        },
+    }
+}
+
+test semver_parse_valid_and_components {
+    let v = expect_vref("1.2.3-alpha.1.0+build.007.sha-abc");
+    check(v.major() == 1);
+    check(v.minor() == 2);
+    check(v.patch() == 3);
+    check(v.is_prerelease());
+    check(v.prerelease() == "alpha.1.0");
+    check(v.build() == "build.007.sha-abc");
+
+    let v0 = expect_vref("0.0.0");
+    check(v0.major() == 0);
+    check(v0.minor() == 0);
+    check(v0.patch() == 0);
+    check(not v0.is_prerelease());
+
+    -- Leading zeros allowed in alphanumeric pre-release and in build metadata
+    let v_alnum = expect_vref("1.0.0-01a+001");
+    check(v_alnum.prerelease() == "01a");
+    check(v_alnum.build() == "001");
+
+    -- Optional v prefix when explicitly requested
+    let vp = VersionRef.parse("v2.4.6", .allow_v_prefix = true) match {
+        v! => v,
+        error _ => {
+            assumes false;
+            VersionRef.new(0, 0, 0)
+        },
+    }
+    check(vp.major() == 2 and vp.minor() == 4 and vp.patch() == 6);
+}
+
+test semver_reject_invalid_and_leading_zeros {
+    let r1 = VersionRef.parse("");
+    check(r1 match {
+        error .EmptyInput => true,
+        _ => false,
+    });
+
+    let r2 = VersionRef.parse("01.2.3");
+    check(r2 match {
+        error .LeadingZero => true,
+        _ => false,
+    });
+
+    let r3 = VersionRef.parse("1.02.3");
+    check(r3 match {
+        error .LeadingZero => true,
+        _ => false,
+    });
+
+    let r4 = VersionRef.parse("1.2.03");
+    check(r4 match {
+        error .LeadingZero => true,
+        _ => false,
+    });
+
+    let r5 = VersionRef.parse("1.2.3-01");
+    check(r5 match {
+        error .LeadingZero => true,
+        _ => false,
+    });
+
+    let r6 = VersionRef.parse("1.2");
+    check(r6 match {
+        error .MissingPatch => true,
+        _ => false,
+    });
+
+    let r7 = VersionRef.parse("1.2.3-");
+    check(r7 match {
+        error .InvalidPrerelease => true,
+        _ => false,
+    });
+
+    let r8 = VersionRef.parse("1.2.3-alpha..1");
+    check(r8 match {
+        error .InvalidPrerelease => true,
+        _ => false,
+    });
+
+    let r9 = VersionRef.parse("1.2.3+");
+    check(r9 match {
+        error .InvalidBuildMetadata => true,
+        _ => false,
+    });
+
+    let r10 = VersionRef.parse("v1.2.3");
+    check(r10 match {
+        error .InvalidNumber => true,
+        _ => false,
+    });
+
+    -- Overflow check
+    let r11 = VersionRef.parse("99999999999999999999999.0.0");
+    check(r11 match {
+        error .NumericOverflow => true,
+        _ => false,
+    });
+}
+
+fn expect_ver(s: str) -> Version {
+    Version.parse(s) match {
+        v! => v,
+        error _ => {
+            assumes false;
+            Version.new(0, 0, 0)
+        },
+    }
+}
+
+test semver_spec_precedence_chain {
+    -- SemVer 2.0.0 Section 11 canonical precedence order:
+    -- 1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-alpha.beta < 1.0.0-beta
+    -- < 1.0.0-beta.2 < 1.0.0-beta.11 < 1.0.0-rc.1 < 1.0.0
+    var chain = Vec<Version>.new();
+    let _ = chain.ref.push(expect_ver("1.0.0-alpha"));
+    let _ = chain.ref.push(expect_ver("1.0.0-alpha.1"));
+    let _ = chain.ref.push(expect_ver("1.0.0-alpha.beta"));
+    let _ = chain.ref.push(expect_ver("1.0.0-beta"));
+    let _ = chain.ref.push(expect_ver("1.0.0-beta.2"));
+    let _ = chain.ref.push(expect_ver("1.0.0-beta.11"));
+    let _ = chain.ref.push(expect_ver("1.0.0-rc.1"));
+    let _ = chain.ref.push(expect_ver("1.0.0"));
+    let _ = chain.ref.push(expect_ver("1.0.1"));
+    let _ = chain.ref.push(expect_ver("1.1.0"));
+    let _ = chain.ref.push(expect_ver("2.0.0"));
+
+    let slice = chain.ref.as_slice();
+    var i: usize = 0;
+    let n = slice.ref.len();
+    while i + 1 < n {
+        let a = slice.ref.get_ref(i) match {
+            v? => v,
+            null => break,
+        }
+        let b = slice.ref.get_ref(i + 1) match {
+            v? => v,
+            null => break,
+        }
+        check(a.as(Ord).lt(b));
+        check(b.as(Ord).gt(a));
+        check(not a.as(Eq).eq(b));
+        i = i + 1;
+    }
+
+    -- Build metadata ignored in Eq and Ord, preserved in exact_eq
+    let b1 = expect_vref("1.0.0-alpha+001");
+    let b2 = expect_vref("1.0.0-alpha+20130313144700");
+    check(b1.ref.as(Eq).eq(b2.ref));
+    check(b1.ref.as(Ord).cmp(b2.ref) match {
+        .equal => true,
+        _ => false,
+    });
+    check(not b1.exact_eq(b2));
+}
+
+test semver_caret_rules_exact {
+    let r1 = expect_req("^1.2.3");
+    check(not r1.ref.matches_ref(expect_vref("1.2.2")));
+    check(r1.ref.matches_ref(expect_vref("1.2.3")));
+    check(r1.ref.matches_ref(expect_vref("1.9.9")));
+    check(not r1.ref.matches_ref(expect_vref("2.0.0")));
+    check(not r1.ref.matches_ref(expect_vref("2.0.0-alpha.1")));
+    check(not r1.ref.matches_ref(expect_vref("2.0.0-alpha.1"), .include_prerelease = true));
+
+    -- 0.x caret locks minor
+    let r0x = expect_req("^0.2.3");
+    check(not r0x.ref.matches_ref(expect_vref("0.2.2")));
+    check(r0x.ref.matches_ref(expect_vref("0.2.3")));
+    check(r0x.ref.matches_ref(expect_vref("0.2.99")));
+    check(not r0x.ref.matches_ref(expect_vref("0.3.0")));
+
+    -- 0.0.x caret locks patch
+    let r00x = expect_req("^0.0.3");
+    check(not r00x.ref.matches_ref(expect_vref("0.0.2")));
+    check(r00x.ref.matches_ref(expect_vref("0.0.3")));
+    check(not r00x.ref.matches_ref(expect_vref("0.0.4")));
+
+    -- Partial carets
+    let r00 = expect_req("^0.0");
+    check(r00.ref.matches_ref(expect_vref("0.0.0")));
+    check(r00.ref.matches_ref(expect_vref("0.0.5")));
+    check(not r00.ref.matches_ref(expect_vref("0.1.0")));
+
+    let r0 = expect_req("^0");
+    check(r0.ref.matches_ref(expect_vref("0.9.9")));
+    check(not r0.ref.matches_ref(expect_vref("1.0.0")));
+}
+
+test semver_tilde_wildcard_and_or_ranges {
+    let rt = expect_req("~1.2.3");
+    check(not rt.ref.matches_ref(expect_vref("1.2.2")));
+    check(rt.ref.matches_ref(expect_vref("1.2.3")));
+    check(rt.ref.matches_ref(expect_vref("1.2.9")));
+    check(not rt.ref.matches_ref(expect_vref("1.3.0")));
+
+    let rt1 = expect_req("~1");
+    check(rt1.ref.matches_ref(expect_vref("1.0.0")));
+    check(rt1.ref.matches_ref(expect_vref("1.9.0")));
+    check(not rt1.ref.matches_ref(expect_vref("2.0.0")));
+
+    let rw_any = expect_req("*");
+    check(rw_any.ref.matches_ref(expect_vref("0.0.1")));
+    check(rw_any.ref.matches_ref(expect_vref("9.8.7")));
+    check(not rw_any.ref.matches_ref(expect_vref("1.0.0-alpha")));
+
+    let rw_maj = expect_req("1.*");
+    check(rw_maj.ref.matches_ref(expect_vref("1.0.0")));
+    check(rw_maj.ref.matches_ref(expect_vref("1.5.2")));
+    check(not rw_maj.ref.matches_ref(expect_vref("2.0.0")));
+
+    let rw_min = expect_req("1.2.*");
+    check(rw_min.ref.matches_ref(expect_vref("1.2.0")));
+    check(rw_min.ref.matches_ref(expect_vref("1.2.99")));
+    check(not rw_min.ref.matches_ref(expect_vref("1.3.0")));
+
+    -- Compound AND (,) + OR (||)
+    let rc = expect_req(">=1.2.0, <1.5.0 || >=2.0.0, <=2.1.0");
+    check(rc.ref.clause_count() == 2);
+    check(not rc.ref.matches_ref(expect_vref("1.1.9")));
+    check(rc.ref.matches_ref(expect_vref("1.2.0")));
+    check(rc.ref.matches_ref(expect_vref("1.4.9")));
+    check(not rc.ref.matches_ref(expect_vref("1.5.0")));
+    check(not rc.ref.matches_ref(expect_vref("1.9.9")));
+    check(rc.ref.matches_ref(expect_vref("2.0.0")));
+    check(rc.ref.matches_ref(expect_vref("2.1.0")));
+    check(not rc.ref.matches_ref(expect_vref("2.1.1")));
+
+    -- Pre-release matching policy
+    let rpre = expect_req("^1.2.3-alpha.1");
+    check(not rpre.ref.matches_ref(expect_vref("1.2.3-alpha.0")));
+    check(rpre.ref.matches_ref(expect_vref("1.2.3-alpha.2")));
+    check(rpre.ref.matches_ref(expect_vref("1.2.3")));
+    check(rpre.ref.matches_ref(expect_vref("1.3.0")));
+    check(not rpre.ref.matches_ref(expect_vref("1.2.4-alpha.1")));
+    check(rpre.ref.matches_ref(expect_vref("1.2.4-alpha.1"), .include_prerelease = true));
+}
+
+test semver_solver_resolve_and_conflicts {
+    var versions = Vec<Version>.new();
+    let _ = versions.ref.push(expect_ver("1.0.0"));
+    let _ = versions.ref.push(expect_ver("1.2.0"));
+    let _ = versions.ref.push(expect_ver("1.5.0"));
+    let _ = versions.ref.push(expect_ver("2.0.0-rc.1"));
+    let _ = versions.ref.push(expect_ver("2.0.0"));
+    let _ = versions.ref.push(expect_ver("2.3.1"));
+
+    let req1 = expect_req("^1.1.0");
+    let best1 = resolve_best(versions.ref.as_slice(), req1.ref);
+    check(best1 match {
+        idx? => idx == 2,
+        null => false,
+    });
+
+    -- Multi-requirement resolution
+    var reqs_ok = Vec<VersionReq>.new();
+    let _ = reqs_ok.ref.push(expect_req(">=1.2.0"));
+    let _ = reqs_ok.ref.push(expect_req("<2.1.0"));
+    check(satisfies_all(expect_vref("2.0.0"), reqs_ok.ref.as_slice()));
+    let best_all = resolve_best_all(versions.ref.as_slice(), reqs_ok.ref.as_slice());
+    check(best_all match {
+        idx? => idx == 4,
+        null => false,
+    });
+
+    -- Mutually incompatible requirements (each individually satisfiable)
+    var reqs_conflict = Vec<VersionReq>.new();
+    let _ = reqs_conflict.ref.push(expect_req("^1.0.0"));
+    let _ = reqs_conflict.ref.push(expect_req("^2.0.0"));
+    let rep1 = ConflictReport.diagnose(versions.ref.as_slice(), reqs_conflict.ref.as_slice());
+    check(rep1.ref.kind() == ConflictKind.mutually_incompatible);
+    let unsat1 = rep1.ref.unsatisfiable_reqs();
+    check(unsat1.ref.len() == 0);
+    check(rep1.ref.best_partial_satisfied() == 1);
+    check(rep1.ref.best_partial_index() match {
+        idx? => idx == 5,
+        null => false,
+    });
+
+    -- Individually unsatisfiable requirement
+    var reqs_unsat = Vec<VersionReq>.new();
+    let _ = reqs_unsat.ref.push(expect_req("^1.0.0"));
+    let _ = reqs_unsat.ref.push(expect_req("^9.0.0"));
+    let rep2 = ConflictReport.diagnose(versions.ref.as_slice(), reqs_unsat.ref.as_slice());
+    check(rep2.ref.kind() == ConflictKind.no_candidate_for_req);
+    let unsat2 = rep2.ref.unsatisfiable_reqs();
+    check(unsat2.ref.len() == 1);
+    check(unsat2.ref.get(0) match {
+        idx? => idx == 1,
+        null => false,
+    });
+}
+
+test semver_owned_upgrades_and_custom_arena_allocator {
+    let v = Version.parse("1.2.3-rc.1+sha.99") match {
+        ok! => ok,
+        error _ => {
+            assumes false;
+            Version.new(0, 0, 0)
+        },
+    }
+    let s = v.ref.to_string();
+    check(s.ref.as_str() == "1.2.3-rc.1+sha.99");
+
+    let nm = v.ref.next_major();
+    check(nm.ref.major() == 2 and nm.ref.minor() == 0 and nm.ref.patch() == 0);
+    check(not nm.ref.is_prerelease());
+
+    let nmin = v.ref.next_minor();
+    check(nmin.ref.major() == 1 and nmin.ref.minor() == 3 and nmin.ref.patch() == 0);
+
+    let npat = v.ref.next_patch();
+    check(npat.ref.major() == 1 and npat.ref.minor() == 2 and npat.ref.patch() == 3);
+    check(not npat.ref.is_prerelease());
+
+    let stable = Version.new(1, 2, 3);
+    let npat2 = stable.ref.next_patch();
+    check(npat2.ref.patch() == 4);
+
+    -- Custom ArenaAllocator test (runtime-dependent allocator paradigm!)
+    var arena = ArenaAllocator.new();
+    let v_arena = Version<.A = ArenaAllocator, .allocator = arena.ref>.parse("3.4.5-beta.2+meta") match {
+        ok! => ok,
+        error _ => {
+            assumes false;
+            Version<.A = ArenaAllocator, .allocator = arena.ref>.new(0, 0, 0)
+        },
+    }
+    let req_arena = VersionReq<.A = ArenaAllocator, .allocator = arena.ref>.parse(">=3.4.5-beta.1, <4.0.0") match {
+        ok! => ok,
+        error _ => {
+            assumes false;
+            builtin.control.runtime_abort()
+        },
+    }
+    check(req_arena.ref.matches_version(v_arena.ref));
+    check(arena.ref.total_allocated() > 0);
+
+    var owned_list = Vec<Version<.A = ArenaAllocator, .allocator = arena.ref>, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    let _ = owned_list.ref.push(v_arena);
+    let found = resolve_best_owned(owned_list.ref.as_slice(), req_arena.ref);
+    check(found match {
+        idx? => idx == 0,
+        null => false,
+    });
+}

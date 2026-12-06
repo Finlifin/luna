@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "expr_parser",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Zero-copy SourceCursor, generic Pratt operator-precedence parser, expression AST, constant folding, evaluator, and algebraic-effect diagnostic stream",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

@@ -1,0 +1,488 @@
+use builtin.fmt.ByteWriter;
+use encoding.{CodecErr, PaddingMode, WireEncode}
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+
+{-
+    RFC 4648 Base32 and Douglas Crockford Base32 encodings.
+    - RFC 4648: `A-Z2-7`, canonical `=` padding to 8-character quanta.
+    - Crockford: `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, case-insensitive decode,
+      optional `-` separator stripping, and canonical aliases (`I`/`L` -> `1`,
+      `O` -> `0`).
+-}
+
+pub enum Base32Alphabet {
+    rfc4648,
+    crockford,
+}
+
+derive Clone, Copy, Eq, Debug for Base32Alphabet;
+
+pub struct Base32Config {
+    alphabet: Base32Alphabet,
+    padding: PaddingMode,
+    strict_trailing_bits: bool,
+    allow_hyphens: bool,
+    pub const RFC4648: Base32Config = Base32Config {
+        alphabet: Base32Alphabet.rfc4648,
+        padding: PaddingMode.required,
+        strict_trailing_bits: true,
+        allow_hyphens: false,
+    };
+    pub const RFC4648_NO_PAD: Base32Config = Base32Config {
+        alphabet: Base32Alphabet.rfc4648,
+        padding: PaddingMode.forbidden,
+        strict_trailing_bits: true,
+        allow_hyphens: false,
+    };
+    pub const CROCKFORD: Base32Config = Base32Config {
+        alphabet: Base32Alphabet.crockford,
+        padding: PaddingMode.forbidden,
+        strict_trailing_bits: true,
+        allow_hyphens: true,
+    };
+}
+
+derive Clone, Copy, Eq, Debug for Base32Config;
+
+impl Base32Config {
+    pub pure fn new(
+        .alphabet: Base32Alphabet = Base32Alphabet.rfc4648,
+        .padding: PaddingMode = PaddingMode.required,
+        .strict_trailing_bits: bool = true,
+        .allow_hyphens: bool = false,
+    ) -> Self {
+        Base32Config {
+            alphabet: alphabet,
+            padding: padding,
+            strict_trailing_bits: strict_trailing_bits,
+            allow_hyphens: allow_hyphens,
+        }
+    }
+}
+
+const B32_INVALID: u8 = 255u8;
+
+const B32_RFC_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B32_CROCKFORD_STR: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn encode_quintet(q: u8, alphabet: Base32Alphabet) -> u8 {
+    let idx = q'bitvec[0..5].as(u8).as(u64);
+    let table = alphabet match {
+        .rfc4648 => B32_RFC_STR,
+        .crockford => B32_CROCKFORD_STR,
+    };
+    table.byte(idx) match {
+        b? => b,
+        null => 65u8,
+    }
+}
+
+pure fn decode_quintet(ch: u8, alphabet: Base32Alphabet) -> u8 {
+    alphabet match {
+        .rfc4648 => {
+            if ch >= 65u8 and ch <= 90u8 {
+                ch - 65u8
+            } else if ch >= 50u8 and ch <= 55u8 {
+                (ch - 50u8) + 26u8
+            } else {
+                B32_INVALID
+            }
+        },
+        .crockford => {
+            let up = if ch >= 97u8 and ch <= 122u8 { ch - 32u8 } else { ch };
+            if up >= 48u8 and up <= 57u8 {
+                up - 48u8
+            } else if up == 79u8 {
+                0u8
+            } else if up == 73u8 or up == 76u8 {
+                1u8
+            } else if up >= 65u8 and up <= 72u8 {
+                (up - 65u8) + 10u8
+            } else if up == 74u8 or up == 75u8 {
+                (up - 74u8) + 18u8
+            } else if up == 77u8 or up == 78u8 {
+                (up - 77u8) + 20u8
+            } else if up >= 80u8 and up <= 84u8 {
+                (up - 80u8) + 22u8
+            } else if up >= 86u8 and up <= 90u8 {
+                (up - 86u8) + 27u8
+            } else {
+                B32_INVALID
+            }
+        },
+    }
+}
+
+pub fn encode_base32_into(
+    input: Slice<u8>,
+    out: *W,
+    .config: Base32Config = Base32Config.new(),
+) -> ![CodecErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    let len = input.len();
+    let emit_pad = config.padding match {
+        .required => true,
+        .optional => true,
+        .forbidden => false,
+    };
+
+    var i: usize = 0usize;
+    while i < len {
+        let rem = len - i;
+        let b0 = input.get(i) match { v? => v, null => 0u8 };
+        let b1 = if rem > 1usize { input.get(i.wrapping_add(1usize)) match { v? => v, null => 0u8 } } else { 0u8 };
+        let b2 = if rem > 2usize { input.get(i.wrapping_add(2usize)) match { v? => v, null => 0u8 } } else { 0u8 };
+        let b3 = if rem > 3usize { input.get(i.wrapping_add(3usize)) match { v? => v, null => 0u8 } } else { 0u8 };
+        let b4 = if rem > 4usize { input.get(i.wrapping_add(4usize)) match { v? => v, null => 0u8 } } else { 0u8 };
+
+        let q0 = b0'bitvec[3..8].as(u8);
+        let q1 = b0'bitvec[0..3].as(u8).wrapping_shl(2u32).wrapping_add(b1'bitvec[6..8].as(u8));
+        let q2 = b1'bitvec[1..6].as(u8);
+        let q3 = b1'bitvec[0..1].as(u8).wrapping_shl(4u32).wrapping_add(b2'bitvec[4..8].as(u8));
+        let q4 = b2'bitvec[0..4].as(u8).wrapping_shl(1u32).wrapping_add(b3'bitvec[7..8].as(u8));
+        let q5 = b3'bitvec[2..7].as(u8);
+        let q6 = b3'bitvec[0..2].as(u8).wrapping_shl(3u32).wrapping_add(b4'bitvec[5..8].as(u8));
+        let q7 = b4'bitvec[0..5].as(u8);
+
+        let chars_to_write: usize = if rem >= 5usize {
+            8usize
+        } else if rem == 4usize {
+            7usize
+        } else if rem == 3usize {
+            5usize
+        } else if rem == 2usize {
+            4usize
+        } else {
+            2usize
+        };
+
+        out.write_byte(encode_quintet(q0, config.alphabet))!;
+        out.write_byte(encode_quintet(q1, config.alphabet))!;
+        if chars_to_write >= 4usize {
+            out.write_byte(encode_quintet(q2, config.alphabet))!;
+            out.write_byte(encode_quintet(q3, config.alphabet))!;
+        }
+        if chars_to_write >= 5usize {
+            out.write_byte(encode_quintet(q4, config.alphabet))!;
+        }
+        if chars_to_write >= 7usize {
+            out.write_byte(encode_quintet(q5, config.alphabet))!;
+            out.write_byte(encode_quintet(q6, config.alphabet))!;
+        }
+        if chars_to_write >= 8usize {
+            out.write_byte(encode_quintet(q7, config.alphabet))!;
+        }
+
+        if emit_pad and chars_to_write < 8usize {
+            var p: usize = chars_to_write;
+            while p < 8usize {
+                out.write_byte(61u8)!;
+                p = p.wrapping_add(1usize);
+            }
+        }
+
+        if rem >= 5usize {
+            i = i.wrapping_add(5usize);
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn decode_base32_into(
+    input: str,
+    out: *W,
+    .config: Base32Config = Base32Config.new(),
+) -> ![CodecErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    let total_u64 = input.byte_length();
+    if total_u64 == 0u64 {
+        return;
+    }
+
+    var chunk: Array<u8, 8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    var chunk_len: usize = 0usize;
+    var pad_seen: usize = 0usize;
+    var total_symbols: usize = 0usize;
+
+    var idx: u64 = 0u64;
+    while idx < total_u64 {
+        let ch = input.byte(idx) match { b? => b, null => return error CodecErr.MalformedInput };
+        idx = idx.wrapping_add(1u64);
+
+        if config.allow_hyphens and ch == 45u8 {
+            continue;
+        }
+        total_symbols = total_symbols.wrapping_add(1usize);
+
+        if ch == 61u8 {
+            pad_seen = pad_seen.wrapping_add(1usize);
+            continue;
+        }
+        if pad_seen > 0usize {
+            return error CodecErr.InvalidPadding;
+        }
+
+        let q = decode_quintet(ch, config.alphabet);
+        if q == B32_INVALID {
+            return error CodecErr.MalformedInput;
+        }
+
+        chunk[chunk_len].* = q;
+        chunk_len = chunk_len.wrapping_add(1usize);
+
+        if chunk_len == 8usize {
+            let q0 = chunk[0].*;
+            let q1 = chunk[1].*;
+            let q2 = chunk[2].*;
+            let q3 = chunk[3].*;
+            let q4 = chunk[4].*;
+            let q5 = chunk[5].*;
+            let q6 = chunk[6].*;
+            let q7 = chunk[7].*;
+
+            let b0 = q0.wrapping_shl(3u32).wrapping_add(q1'bitvec[2..5].as(u8));
+            let b1 = q1'bitvec[0..2].as(u8).wrapping_shl(6u32).wrapping_add(q2.wrapping_shl(1u32)).wrapping_add(q3'bitvec[4..5].as(u8));
+            let b2 = q3'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(q4'bitvec[1..5].as(u8));
+            let b3 = q4'bitvec[0..1].as(u8).wrapping_shl(7u32).wrapping_add(q5.wrapping_shl(2u32)).wrapping_add(q6'bitvec[3..5].as(u8));
+            let b4 = q6'bitvec[0..3].as(u8).wrapping_shl(5u32).wrapping_add(q7);
+
+            out.write_byte(b0)!;
+            out.write_byte(b1)!;
+            out.write_byte(b2)!;
+            out.write_byte(b3)!;
+            out.write_byte(b4)!;
+            chunk_len = 0usize;
+        }
+    }
+
+    if total_symbols == 0usize {
+        return;
+    }
+
+    let sym_rem = total_symbols.as(u64)'bitvec[0..3].as(u8);
+    config.padding match {
+        .required => {
+            if sym_rem != 0u8 {
+                return error CodecErr.InvalidPadding;
+            }
+        },
+        .forbidden => {
+            if pad_seen > 0usize {
+                return error CodecErr.InvalidPadding;
+            }
+        },
+        .optional => {
+            if pad_seen > 0usize and sym_rem != 0u8 {
+                return error CodecErr.InvalidPadding;
+            }
+        },
+    }
+
+    if chunk_len == 0usize {
+        if pad_seen > 0usize {
+            return error CodecErr.InvalidPadding;
+        }
+        return;
+    }
+
+    if chunk_len == 1usize or chunk_len == 3usize or chunk_len == 6usize {
+        return error CodecErr.MalformedInput;
+    }
+
+    if pad_seen > 0usize and chunk_len.wrapping_add(pad_seen) != 8usize {
+        return error CodecErr.InvalidPadding;
+    }
+
+    let q0 = chunk[0].*;
+    let q1 = chunk[1].*;
+    if chunk_len == 2usize {
+        if config.strict_trailing_bits and q1'bitvec[0..2].as(u8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        let b0 = q0.wrapping_shl(3u32).wrapping_add(q1'bitvec[2..5].as(u8));
+        out.write_byte(b0)!;
+    } else if chunk_len == 4usize {
+        let q2 = chunk[2].*;
+        let q3 = chunk[3].*;
+        if config.strict_trailing_bits and q3'bitvec[0..4].as(u8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        let b0 = q0.wrapping_shl(3u32).wrapping_add(q1'bitvec[2..5].as(u8));
+        let b1 = q1'bitvec[0..2].as(u8).wrapping_shl(6u32).wrapping_add(q2.wrapping_shl(1u32)).wrapping_add(q3'bitvec[4..5].as(u8));
+        out.write_byte(b0)!;
+        out.write_byte(b1)!;
+    } else if chunk_len == 5usize {
+        let q2 = chunk[2].*;
+        let q3 = chunk[3].*;
+        let q4 = chunk[4].*;
+        if config.strict_trailing_bits and q4'bitvec[0..1].as(u8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        let b0 = q0.wrapping_shl(3u32).wrapping_add(q1'bitvec[2..5].as(u8));
+        let b1 = q1'bitvec[0..2].as(u8).wrapping_shl(6u32).wrapping_add(q2.wrapping_shl(1u32)).wrapping_add(q3'bitvec[4..5].as(u8));
+        let b2 = q3'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(q4'bitvec[1..5].as(u8));
+        out.write_byte(b0)!;
+        out.write_byte(b1)!;
+        out.write_byte(b2)!;
+    } else if chunk_len == 7usize {
+        let q2 = chunk[2].*;
+        let q3 = chunk[3].*;
+        let q4 = chunk[4].*;
+        let q5 = chunk[5].*;
+        let q6 = chunk[6].*;
+        if config.strict_trailing_bits and q6'bitvec[0..3].as(u8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        let b0 = q0.wrapping_shl(3u32).wrapping_add(q1'bitvec[2..5].as(u8));
+        let b1 = q1'bitvec[0..2].as(u8).wrapping_shl(6u32).wrapping_add(q2.wrapping_shl(1u32)).wrapping_add(q3'bitvec[4..5].as(u8));
+        let b2 = q3'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(q4'bitvec[1..5].as(u8));
+        let b3 = q4'bitvec[0..1].as(u8).wrapping_shl(7u32).wrapping_add(q5.wrapping_shl(2u32)).wrapping_add(q6'bitvec[3..5].as(u8));
+        out.write_byte(b0)!;
+        out.write_byte(b1)!;
+        out.write_byte(b2)!;
+        out.write_byte(b3)!;
+    }
+}
+
+fn encode_base32_alloc(
+    input: Slice<u8>,
+    config: Base32Config,
+) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len().saturating_mul(2usize))!;
+    encode_base32_into(input, buf.ref, .config = config)! {
+        CodecErr.MalformedInput => {},
+        CodecErr.UnmappableCharacter => {},
+        CodecErr.InvalidPadding => {},
+        CodecErr.OutputTooSmall => {},
+        CodecErr.UnsupportedCharset => {},
+        CodecErr.AllocFailed => {},
+    };
+    String<.A = A, .allocator = allocator>.from_utf8(buf) match {
+        s! => s,
+        error _ => String<.A = A, .allocator = allocator>.new(),
+    }
+}
+
+pub fn encode_base32(
+    input: Slice<u8>,
+    .config: Base32Config = Base32Config.new(),
+) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(encode_base32_alloc<.A = A, .allocator = allocator>(input, config))
+}
+
+fn decode_base32_alloc(
+    input: str,
+    config: Base32Config,
+) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len())!;
+    decode_base32_into(input, buf.ref, .config = config)!;
+    buf
+}
+
+pub fn decode_base32(
+    input: str,
+    .config: Base32Config = Base32Config.new(),
+) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        decode_base32_alloc<.A = A, .allocator = allocator>(input, config)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        decode_base32_alloc<.A = A, .allocator = allocator>(input, config)
+    }
+}
+
+pub struct Base32StdCodec {
+    config: Base32Config,
+}
+
+derive Clone, Copy, Eq, Debug for Base32StdCodec;
+
+impl Base32StdCodec {
+    pub pure fn new(.padding: PaddingMode = PaddingMode.required) -> Self {
+        Base32StdCodec {
+            config: Base32Config.new(.alphabet = Base32Alphabet.rfc4648, .padding = padding),
+        }
+    }
+}
+
+impl WireEncode<.base32_std> for Base32StdCodec {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        encode_base32_into(input, out, .config = self.config.*)
+    }
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        decode_base32_into(input, out, .config = self.config.*)
+    }
+}
+
+pub struct Base32CrockfordCodec {
+    config: Base32Config,
+}
+
+derive Clone, Copy, Eq, Debug for Base32CrockfordCodec;
+
+impl Base32CrockfordCodec {
+    pub pure fn new(.allow_hyphens: bool = true) -> Self {
+        Base32CrockfordCodec {
+            config: Base32Config.new(
+                .alphabet = Base32Alphabet.crockford,
+                .padding = PaddingMode.forbidden,
+                .allow_hyphens = allow_hyphens,
+            ),
+        }
+    }
+}
+
+impl WireEncode<.base32_crockford> for Base32CrockfordCodec {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        encode_base32_into(input, out, .config = self.config.*)
+    }
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        decode_base32_into(input, out, .config = self.config.*)
+    }
+}

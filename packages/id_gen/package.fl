@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "id_gen",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Distributed unique identifiers (RFC 9562 UUID v4/v7, Crockford Base32 ULID + MonotonicUlid, configurable 64-bit Snowflake)",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        prng: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../prng",
+        },
+    },
+}

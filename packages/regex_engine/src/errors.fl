@@ -1,0 +1,17 @@
+use std.prelude.*;
+
+pub enum RegexErr {
+    UnclosedGroup,
+    UnmatchedRightParen,
+    UnclosedCharClass,
+    InvalidCharRange,
+    InvalidEscape,
+    InvalidQuantifier,
+    NothingToRepeat,
+    QuantifierRangeReversed,
+    QuantifierTooLarge,
+    CompiledTooBig,
+    UnexpectedEnd,
+}
+
+derive Copy, Clone, Eq, Debug for RegexErr;

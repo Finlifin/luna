@@ -1,0 +1,319 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use req.VersionReq;
+use version.{Version, VersionRef};
+
+pub fn resolve_best(
+    versions: Slice<Version<.A = B, .allocator = b>>,
+    req: *VersionReq<.A = A, .allocator = a>,
+    .include_prerelease: bool = false,
+) -> ?usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    let n = versions.len();
+    var best_idx: ?usize = null;
+    var i: usize = 0;
+    while i < n {
+        let cand_ptr = versions.get_ref(i) match {
+            p? => p,
+            null => break,
+        }
+        let cand = cand_ptr.to_ref();
+        if req.matches_ref(cand, .include_prerelease = include_prerelease) {
+            best_idx match {
+                null => {
+                    best_idx = i;
+                },
+                prev_i? => {
+                    let prev_ptr = versions.get_ref(prev_i) match {
+                        p? => p,
+                        null => break,
+                    }
+                    cand.cmp_version(prev_ptr.to_ref()) match {
+                        .greater => {
+                            best_idx = i;
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        i = i + 1;
+    }
+    best_idx
+}
+
+pub fn resolve_best_owned(
+    versions: Slice<Version<.A = B, .allocator = b>>,
+    req: *VersionReq<.A = A, .allocator = a>,
+    .include_prerelease: bool = false,
+) -> ?usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    resolve_best(versions, req, .include_prerelease = include_prerelease)
+}
+
+pub fn satisfies_all(
+    version: VersionRef,
+    reqs: Slice<VersionReq<.A = A, .allocator = a>>,
+    .include_prerelease: bool = false,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    let n = reqs.len();
+    var i: usize = 0;
+    while i < n {
+        let req = reqs.get_ref(i) match {
+            p? => p,
+            null => return false,
+        }
+        if not req.matches_ref(version, .include_prerelease = include_prerelease) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn resolve_best_all(
+    versions: Slice<Version<.A = B, .allocator = b>>,
+    reqs: Slice<VersionReq<.A = A, .allocator = a>>,
+    .include_prerelease: bool = false,
+) -> ?usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    let n = versions.len();
+    var best_idx: ?usize = null;
+    var i: usize = 0;
+    while i < n {
+        let cand_ptr = versions.get_ref(i) match {
+            p? => p,
+            null => break,
+        }
+        let cand = cand_ptr.to_ref();
+        if satisfies_all(cand, reqs, .include_prerelease = include_prerelease) {
+            best_idx match {
+                null => {
+                    best_idx = i;
+                },
+                prev_i? => {
+                    let prev_ptr = versions.get_ref(prev_i) match {
+                        p? => p,
+                        null => break,
+                    }
+                    cand.cmp_version(prev_ptr.to_ref()) match {
+                        .greater => {
+                            best_idx = i;
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        i = i + 1;
+    }
+    best_idx
+}
+
+pub enum ConflictKind {
+    resolved,
+    no_candidate_for_req,
+    mutually_incompatible,
+}
+
+derive Copy, Clone, Eq, Debug for ConflictKind;
+
+pub struct ConflictReport
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    kind: ConflictKind,
+    resolved_index: ?usize,
+    unsatisfiable_reqs: Vec<usize, .A = A, .allocator = allocator>,
+    best_partial_index: ?usize,
+    best_partial_satisfied: usize,
+    total_reqs: usize,
+}
+
+impl ConflictReport<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn kind(*self) -> ConflictKind {
+        self.kind.*
+    }
+
+    pub fn resolved_index(*self) -> ?usize {
+        self.resolved_index.*
+    }
+
+    pub fn unsatisfiable_reqs(*self) -> &self.unsatisfiable_reqs.buffer() Slice<usize> {
+        self.unsatisfiable_reqs.as_slice()
+    }
+
+    pub fn best_partial_index(*self) -> ?usize {
+        self.best_partial_index.*
+    }
+
+    pub fn best_partial_satisfied(*self) -> usize {
+        self.best_partial_satisfied.*
+    }
+
+    pub fn total_reqs(*self) -> usize {
+        self.total_reqs.*
+    }
+
+    fn diagnose_raw(
+        versions: Slice<Version<.A = C, .allocator = c>>,
+        reqs: Slice<VersionReq<.A = B, .allocator = b>>,
+        .include_prerelease: bool = false,
+    ) -> !AllocErr Self
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+        C: Type,
+        requires C :- Allocator,
+        quote c: lift *C,
+    {
+        let total = reqs.len();
+        let best = resolve_best_all(versions, reqs, .include_prerelease = include_prerelease);
+        best match {
+            idx? => {
+                let empty_unsat = Vec<usize, .A = A, .allocator = alloc>.new();
+                return ConflictReport<.A = A, .allocator = alloc> {
+                    kind: ConflictKind.resolved,
+                    resolved_index: idx,
+                    unsatisfiable_reqs: empty_unsat,
+                    best_partial_index: idx,
+                    best_partial_satisfied: total,
+                    total_reqs: total,
+                };
+            },
+            null => {},
+        }
+
+        var unsat = Vec<usize, .A = A, .allocator = alloc>.new();
+        var r: usize = 0;
+        while r < total {
+            let req_ptr = reqs.get_ref(r) match {
+                p? => p,
+                null => break,
+            }
+            resolve_best(versions, req_ptr, .include_prerelease = include_prerelease) match {
+                null => {
+                    unsat.ref.push(r)!;
+                },
+                _? => {},
+            }
+            r = r + 1;
+        }
+
+        -- Find version satisfying the maximum number of requirements (tie-break by highest version)
+        let vlen = versions.len();
+        var best_p_idx: ?usize = null;
+        var best_p_cnt: usize = 0;
+        var vi: usize = 0;
+        while vi < vlen {
+            let cand_ptr = versions.get_ref(vi) match {
+                p? => p,
+                null => break,
+            }
+            let cand = cand_ptr.to_ref();
+            var sat_cnt: usize = 0;
+            var ri: usize = 0;
+            while ri < total {
+                let req_ptr = reqs.get_ref(ri) match {
+                    p? => p,
+                    null => break,
+                }
+                if req_ptr.matches_ref(cand, .include_prerelease = include_prerelease) {
+                    sat_cnt = sat_cnt + 1;
+                }
+                ri = ri + 1;
+            }
+            if sat_cnt > best_p_cnt {
+                best_p_cnt = sat_cnt;
+                best_p_idx = vi;
+            } else if sat_cnt == best_p_cnt and sat_cnt > 0 {
+                let better = best_p_idx match {
+                    null => true,
+                    prev_i? => {
+                        let prev_ptr = versions.get_ref(prev_i) match {
+                            p? => p,
+                            null => break,
+                        }
+                        cand.cmp_version(prev_ptr.to_ref()) match {
+                            .greater => true,
+                            _ => false,
+                        }
+                    },
+                }
+                if better {
+                    best_p_idx = vi;
+                }
+            }
+            vi = vi + 1;
+        }
+
+        let kind = if unsat.ref.len() > 0 {
+            ConflictKind.no_candidate_for_req
+        } else {
+            ConflictKind.mutually_incompatible
+        }
+
+        ConflictReport<.A = A, .allocator = alloc> {
+            kind: kind,
+            resolved_index: null,
+            unsatisfiable_reqs: unsat,
+            best_partial_index: best_p_idx,
+            best_partial_satisfied: best_p_cnt,
+            total_reqs: total,
+        }
+    }
+
+    pub fn diagnose(
+        versions: Slice<Version<.A = C, .allocator = c>>,
+        reqs: Slice<VersionReq<.A = B, .allocator = b>>,
+        .include_prerelease: bool = false,
+    ) -> !DecideAllocErr(alloc) Self
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+        C: Type,
+        requires C :- Allocator,
+        quote c: lift *C,
+    {
+        deliver_alloc<alloc>(Self.diagnose_raw(
+            versions,
+            reqs,
+            .include_prerelease = include_prerelease,
+        ))
+    }
+}

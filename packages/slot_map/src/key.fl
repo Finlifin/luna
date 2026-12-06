@@ -1,0 +1,167 @@
+{-
+    Error types, 64-bit ABA-safe `SlotKey(index, generation)` with BitVec packing,
+    cache-friendly `DenseEntry<V>`, and borrowed `DenseView<V>` (`AsCell`) memory view.
+-}
+use std.prelude.*;
+
+pub const FREE_LIST_END: u32 = 4294967295u32;
+pub const MAX_LIVE_GENERATION: u32 = 4294967295u32;
+
+pub enum SlotMapErr {
+    CapacityOverflow,
+    KeyStaleOrInvalid,
+    GenerationExhausted,
+}
+
+derive Copy, Clone, Eq, Debug for SlotMapErr;
+
+-- 64-bit ABA-safe generational handle: `(index: u32, generation: u32)`.
+-- Live handles always have odd generation >= 1; null handle has generation 0.
+pub struct SlotKey {
+    index: u32,
+    generation: u32,
+}
+
+derive Copy, Clone, Eq, Ord, Hash, Debug for SlotKey;
+
+impl SlotKey {
+    pub pure fn from_parts(index: u32, generation: u32) -> SlotKey {
+        SlotKey {
+            index: index,
+            generation: generation,
+        }
+    }
+
+    pub pure fn null_key() -> SlotKey {
+        SlotKey {
+            index: FREE_LIST_END,
+            generation: 0u32,
+        }
+    }
+
+    pub pure fn is_null(self) -> bool {
+        self.generation == 0u32
+    }
+
+    pub pure fn is_valid_parity(self) -> bool {
+        self.generation != 0u32 and builtin.math.bit_and(self.generation, 1u32) == 1u32
+    }
+
+    pub pure fn index(self) -> u32 {
+        self.index
+    }
+
+    pub pure fn generation(self) -> u32 {
+        self.generation
+    }
+
+    -- Lossless 64-bit packing via BitVec concatenation: high 32 bits = generation, low 32 bits = index.
+    pub pure fn to_bits(self) -> u64 {
+        (self.generation'bitvec ++ self.index'bitvec).as(u64)
+    }
+
+    -- Unpacks a 64-bit representation back into `SlotKey`.
+    pub pure fn from_bits(raw: u64) -> SlotKey {
+        let bits = raw'bitvec;
+        SlotKey {
+            index: bits[0..32].as(u32),
+            generation: bits[32..64].as(u32),
+        }
+    }
+}
+
+-- Co-located `(SlotKey, V)` entry stored in dense contiguous memory.
+pub struct DenseEntry
+where
+    V,
+{
+    key: SlotKey,
+    value: V,
+}
+
+derive Copy, Clone for DenseEntry<V> where V :- Copy;
+
+impl DenseEntry<V> where V {
+    pub fn new(key: SlotKey, value: V) -> Self {
+        DenseEntry<V> {
+            key: key,
+            value: value,
+        }
+    }
+
+    pub fn key(*self) -> SlotKey {
+        self.key.*
+    }
+
+    pub fn value_ptr(*self) -> &self.value *V {
+        self.value
+    }
+
+    pub fn into_value(self) -> V {
+        self.value
+    }
+}
+
+impl DenseEntry<V> where V :- Copy {
+    pub fn get_key(self) -> SlotKey {
+        self.key
+    }
+
+    pub fn get_value(self) -> V {
+        self.value
+    }
+}
+
+-- Zero-copy borrowed dense view over contiguous `Slice<DenseEntry<V>>`, implementing `AsCell`.
+pub struct DenseView
+where
+    V,
+{
+    entries: Slice<DenseEntry<V>>,
+}
+
+derive Copy, Clone for DenseView<V> where V;
+
+impl AsCell for DenseView<V> where V {
+    spec fn as_cell(self) -> MemoryView {
+        self.entries
+    }
+}
+
+impl DenseView<V> where V {
+    pub fn from_slice(entries: Slice<DenseEntry<V>>) -> &entries Self {
+        DenseView<V> { entries: entries }
+    }
+
+    pub fn len(self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn as_slice(self) -> &self Slice<DenseEntry<V>> {
+        self.entries
+    }
+}
+
+impl DenseView<V> where V :- Copy {
+    pub fn entry_at(self, dense_idx: usize) -> ?DenseEntry<V> {
+        self.entries.get(dense_idx)
+    }
+
+    pub fn key_at(self, dense_idx: usize) -> ?SlotKey {
+        self.entries.get(dense_idx) match {
+            e? => e.get_key(),
+            null => null,
+        }
+    }
+
+    pub fn value_at(self, dense_idx: usize) -> ?V {
+        self.entries.get(dense_idx) match {
+            e? => e.get_value(),
+            null => null,
+        }
+    }
+}

@@ -1,0 +1,420 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use telemetry.{LogField, SpanId, TelemetryErr};
+use effects.{InlineBytes32, RingTraceOpKind, TraceRing, WireField, WireFieldBatch};
+use logger.{
+    FieldBag,
+    OwnedField,
+    clone_fields_slice,
+    clone_wire_field_batch,
+    write_owned_field_logfmt,
+    write_string_bytes,
+    write_u64_dec,
+};
+
+{-
+    Distributed span tracer with automatic parent-child stack linking,
+    per-span structured attributes (`record_field`), active/completed
+    lifecycle tracking, and tree snapshot rendering.
+    Backs `telemetry.Trace` algebraic effect handlers.
+-}
+
+pub struct SpanRecord
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    id: SpanId,
+    parent_id: ?SpanId,
+    name: String<.A = A, .allocator = allocator>,
+    target: String<.A = A, .allocator = allocator>,
+    fields: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    closed: bool,
+    depth: usize,
+}
+
+pub struct SpanTracer
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    next_id: u64,
+    active_stack: Vec<SpanId, .A = A, .allocator = allocator>,
+    spans: Vec<SpanRecord<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl SpanTracer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        SpanTracer<.A = A, .allocator = alloc> {
+            next_id: 1u64,
+            active_stack: Vec<SpanId, .A = A, .allocator = alloc>.new(),
+            spans: Vec<SpanRecord<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn current_span(*self) -> ?SpanId {
+        let len = self.active_stack.len();
+        if len == 0usize {
+            return null;
+        }
+        self.active_stack.get(len - 1usize)
+    }
+
+    pub fn active_count(*self) -> usize {
+        self.active_stack.len()
+    }
+
+    pub fn total_spans(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn completed_count(*self) -> usize {
+        let n = self.spans.len();
+        var count: usize = 0usize;
+        var i: usize = 0usize;
+        while i < n {
+            let is_closed = self.spans.with_ref(i, |s| s.closed.*) match {
+                b? => b,
+                null => false,
+            };
+            if is_closed {
+                count = count + 1usize;
+            }
+            i = i + 1usize;
+        }
+        count
+    }
+
+    fn find_span_idx(*self, id: SpanId) -> ?usize {
+        let target_raw = id.as_u64();
+        let n = self.spans.len();
+        var i: usize = 0usize;
+        while i < n {
+            let hit = self.spans.with_ref(i, |s| s.id.*.as_u64() == target_raw) match {
+                b? => b,
+                null => false,
+            };
+            if hit {
+                return i;
+            }
+            i = i + 1usize;
+        }
+        null
+    }
+
+    pub fn enter_span(
+        *self,
+        name: str,
+        target: str,
+        fields: Slice<LogField>,
+    ) -> !AllocErr SpanId {
+        let raw_id = self.next_id.*;
+        self.next_id.* = raw_id + 1u64;
+        let span_id = SpanId.new(raw_id);
+        let parent = self.current_span();
+        let depth = self.active_stack.len();
+
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        let owned_target = String<.A = A, .allocator = alloc>.from_str(target)!;
+        let owned_fields = clone_fields_slice<.A = A, .allocator = alloc>(fields)!;
+
+        self.spans.push(SpanRecord<.A = A, .allocator = alloc> {
+            id: span_id,
+            parent_id: parent,
+            name: owned_name,
+            target: owned_target,
+            fields: owned_fields,
+            closed: false,
+            depth: depth,
+        })!;
+        self.active_stack.push(span_id)!;
+        span_id
+    }
+
+    pub fn enter_span_with_bag(
+        *self,
+        name: str,
+        target: str,
+        bag: FieldBag<.A = A, .allocator = alloc>,
+    ) -> !AllocErr SpanId {
+        let raw_id = self.next_id.*;
+        self.next_id.* = raw_id + 1u64;
+        let span_id = SpanId.new(raw_id);
+        let parent = self.current_span();
+        let depth = self.active_stack.len();
+
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        let owned_target = String<.A = A, .allocator = alloc>.from_str(target)!;
+
+        self.spans.push(SpanRecord<.A = A, .allocator = alloc> {
+            id: span_id,
+            parent_id: parent,
+            name: owned_name,
+            target: owned_target,
+            fields: bag.fields,
+            closed: false,
+            depth: depth,
+        })!;
+        self.active_stack.push(span_id)!;
+        span_id
+    }
+
+    pub fn enter_wire_span(
+        *self,
+        name: InlineBytes32,
+        target: InlineBytes32,
+        fields: WireFieldBatch,
+    ) -> !AllocErr SpanId {
+        let raw_id = self.next_id.*;
+        self.next_id.* = raw_id + 1u64;
+        let span_id = SpanId.new(raw_id);
+        let parent = self.current_span();
+        let depth = self.active_stack.len();
+
+        let owned_name = name.to_string<.A = A, .allocator = alloc>()!;
+        let owned_target = target.to_string<.A = A, .allocator = alloc>()!;
+        let owned_fields = clone_wire_field_batch<.A = A, .allocator = alloc>(fields)!;
+
+        self.spans.push(SpanRecord<.A = A, .allocator = alloc> {
+            id: span_id,
+            parent_id: parent,
+            name: owned_name,
+            target: owned_target,
+            fields: owned_fields,
+            closed: false,
+            depth: depth,
+        })!;
+        self.active_stack.push(span_id)!;
+        span_id
+    }
+
+    pub fn flush_ring(*self, ring: TraceRing) -> ![TelemetryErr, AllocErr] void {
+        let n = ring.len();
+        var i: usize = 0usize;
+        while i < n {
+            let op = ring.at(i);
+            op.kind() match {
+                .enter => {
+                    let _ = self.enter_wire_span(op.name, op.target, op.fields)!;
+                },
+                .exit => {
+                    self.exit_span(SpanId.new(op.span_id))!;
+                },
+                .record_field => {
+                    self.record_wire_field(SpanId.new(op.span_id), op.attr)!;
+                },
+            };
+            i = i + 1usize;
+        }
+    }
+
+    pub fn exit_span(*self, id: SpanId) -> !TelemetryErr void {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return error TelemetryErr.InvalidSpan,
+        };
+        let already_closed = self.spans.with_ref(idx, |s| {
+            if s.closed.* {
+                true
+            } else {
+                s.closed.* = true;
+                false
+            }
+        }) match {
+            b? => b,
+            null => true,
+        };
+        if already_closed {
+            return error TelemetryErr.InvalidSpan;
+        }
+
+        -- Pop matching span from active_stack (supports LIFO and out-of-order close)
+        let target_raw = id.as_u64();
+        var pos = self.active_stack.len();
+        while pos > 0usize {
+            pos = pos - 1usize;
+            let cur = self.active_stack.get(pos) match { v? => v, null => break };
+            if cur.as_u64() == target_raw {
+                -- Shift tail down cleanly (avoiding Vec.remove)
+                let slen = self.active_stack.len();
+                var k = pos;
+                while k + 1usize < slen {
+                    let next_v = self.active_stack.get(k + 1usize) match {
+                        v? => v,
+                        null => break,
+                    };
+                    let _ = self.active_stack.set(k, next_v);
+                    k = k + 1usize;
+                }
+                self.active_stack.truncate(slen - 1usize);
+                break;
+            }
+        }
+    }
+
+    pub fn record_field(*self, id: SpanId, field: LogField) -> ![TelemetryErr, AllocErr] void {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return error TelemetryErr.InvalidSpan,
+        };
+        let owned = OwnedField<.A = A, .allocator = alloc>.from_scalar(field.key(), field.value())!;
+        let push_err: ?AllocErr = self.spans.with_ref(idx, |s| {
+            var pe: ?AllocErr = null;
+            s.fields.push(owned) match {
+                _! => {},
+                error e => { pe = e; },
+            };
+            pe
+        }) match { opt? => opt, null => null };
+        push_err match {
+            e? => error e,
+            null => {},
+        }
+    }
+
+    pub fn record_wire_field(*self, id: SpanId, field: WireField) -> ![TelemetryErr, AllocErr] void {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return error TelemetryErr.InvalidSpan,
+        };
+        let owned = OwnedField<.A = A, .allocator = alloc>.from_wire(field)!;
+        let push_err: ?AllocErr = self.spans.with_ref(idx, |s| {
+            var pe: ?AllocErr = null;
+            s.fields.push(owned) match {
+                _! => {},
+                error e => { pe = e; },
+            };
+            pe
+        }) match { opt? => opt, null => null };
+        push_err match {
+            e? => error e,
+            null => {},
+        }
+    }
+
+    pub fn span_parent(*self, id: SpanId) -> ?SpanId {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return null,
+        };
+        self.spans.with_ref(idx, |s| s.parent_id.*) match {
+            opt? => opt,
+            null => null,
+        }
+    }
+
+    pub fn span_depth(*self, id: SpanId) -> ?usize {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return null,
+        };
+        self.spans.with_ref(idx, |s| s.depth.*)
+    }
+
+    pub fn span_is_closed(*self, id: SpanId) -> bool {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return false,
+        };
+        self.spans.with_ref(idx, |s| s.closed.*) match {
+            b? => b,
+            null => false,
+        }
+    }
+
+    pub fn span_field_count(*self, id: SpanId) -> usize {
+        let idx = self.find_span_idx(id) match {
+            i? => i,
+            null => return 0usize,
+        };
+        self.spans.with_ref(idx, |s| s.fields.len()) match {
+            n? => n,
+            null => 0usize,
+        }
+    }
+
+    fn format_tree_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void {
+        let n = self.spans.len();
+        var i: usize = 0usize;
+        while i < n {
+            let span_err: ?AllocErr = self.spans.with_ref(i, |s| {
+                var serr: ?AllocErr = null;
+                var d: usize = 0usize;
+                while d < s.depth.* {
+                    out.write_str("  ") match { _! => {}, error e => { serr = e; return serr; } };
+                    d = d + 1usize;
+                }
+                out.write_str("span#") match { _! => {}, error e => { serr = e; return serr; } };
+                write_u64_dec(s.id.*.as_u64(), out) match { _! => {}, error e => { serr = e; return serr; } };
+                s.parent_id.* match {
+                    pid? => {
+                        out.write_str("(parent=#") match { _! => {}, error e => { serr = e; return serr; } };
+                        write_u64_dec(pid.as_u64(), out) match { _! => {}, error e => { serr = e; return serr; } };
+                        out.write_byte(41) match { _! => {}, error e => { serr = e; return serr; } };
+                    },
+                    null => {},
+                };
+                out.write_byte(32) match { _! => {}, error e => { serr = e; return serr; } };
+                write_string_bytes(s.target, out) match { _! => {}, error e => { serr = e; return serr; } };
+                out.write_str(".") match { _! => {}, error e => { serr = e; return serr; } };
+                write_string_bytes(s.name, out) match { _! => {}, error e => { serr = e; return serr; } };
+                let state_s = if s.closed.* { " [closed]" } else { " [active]" };
+                out.write_str(state_s) match { _! => {}, error e => { serr = e; return serr; } };
+                let flen = s.fields.len();
+                var fi: usize = 0usize;
+                while fi < flen {
+                    out.write_byte(32) match { _! => {}, error e => { serr = e; return serr; } };
+                    let ferr: ?AllocErr = s.fields.with_ref(fi, |fld| {
+                        var fe: ?AllocErr = null;
+                        write_owned_field_logfmt(fld, out) match {
+                            _! => {},
+                            error e => { fe = e; },
+                        };
+                        fe
+                    }) match { opt? => opt, null => null };
+                    ferr match {
+                        e? => { serr = e; return serr; },
+                        null => {},
+                    };
+                    fi = fi + 1usize;
+                }
+                out.write_byte(10) match { _! => {}, error e => { serr = e; return serr; } };
+                serr
+            }) match { opt? => opt, null => null };
+            span_err match {
+                e? => return error e,
+                null => {},
+            };
+            i = i + 1usize;
+        }
+    }
+
+    pub fn format_tree(*self, out: *W) -> ![AllocErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
+        self.format_tree_buf(buf.ref)!;
+        var i: usize = 0usize;
+        while i < buf.ref.len() {
+            let b = buf.ref.get(i) match { v? => v, null => break };
+            out.write_byte(b)!;
+            i = i + 1usize;
+        }
+    }
+
+    pub fn to_tree_string(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
+        self.format_tree_buf(buf.ref)!;
+        String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+            _ => String<.A = A, .allocator = alloc>.new(),
+        }
+    }
+}

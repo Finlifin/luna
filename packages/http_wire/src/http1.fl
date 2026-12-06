@@ -1,0 +1,898 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use wire.WireErr;
+
+{-
+    Zero-copy HTTP/1.1 request and response head parser & CRLF-safe serializer.
+
+    Headers are indexed by byte offsets into the caller's original `input: str`
+    buffer so zero header strings are copied onto the heap, while the span index
+    respects Flurry's runtime-dependent `Allocator` paradigm.
+-}
+
+pub enum Method {
+    get,
+    head,
+    post,
+    put,
+    delete,
+    connect,
+    options,
+    trace,
+    patch,
+}
+
+impl Method {
+    pub fn from_str(raw: str) -> !WireErr Self {
+        if raw == "GET" {
+            Method.get
+        } else if raw == "HEAD" {
+            Method.head
+        } else if raw == "POST" {
+            Method.post
+        } else if raw == "PUT" {
+            Method.put
+        } else if raw == "DELETE" {
+            Method.delete
+        } else if raw == "CONNECT" {
+            Method.connect
+        } else if raw == "OPTIONS" {
+            Method.options
+        } else if raw == "TRACE" {
+            Method.trace
+        } else if raw == "PATCH" {
+            Method.patch
+        } else {
+            error WireErr.ProtocolViolation
+        }
+    }
+
+    pub pure fn as_str(self) -> str {
+        self match {
+            .get => "GET",
+            .head => "HEAD",
+            .post => "POST",
+            .put => "PUT",
+            .delete => "DELETE",
+            .connect => "CONNECT",
+            .options => "OPTIONS",
+            .trace => "TRACE",
+            .patch => "PATCH",
+        }
+    }
+}
+
+derive Copy, Clone, Eq, Debug for Method;
+
+pub enum HttpVersion {
+    http10,
+    http11,
+}
+
+impl HttpVersion {
+    pub fn from_str(raw: str) -> !WireErr Self {
+        if raw == "HTTP/1.1" {
+            HttpVersion.http11
+        } else if raw == "HTTP/1.0" {
+            HttpVersion.http10
+        } else {
+            error WireErr.ProtocolViolation
+        }
+    }
+
+    pub pure fn as_str(self) -> str {
+        self match {
+            .http10 => "HTTP/1.0",
+            .http11 => "HTTP/1.1",
+        }
+    }
+}
+
+derive Copy, Clone, Eq, Debug for HttpVersion;
+
+pub struct StatusCode {
+    code: u16,
+}
+
+impl StatusCode {
+    pub pure fn new(code: u16) -> !WireErr Self {
+        if code < 100 or code > 599 {
+            return error WireErr.ProtocolViolation;
+        }
+        StatusCode { code: code }
+    }
+
+    pub pure fn as_u16(self) -> u16 {
+        self.code
+    }
+
+    pub pure fn is_informational(self) -> bool {
+        self.code >= 100 and self.code < 200
+    }
+
+    pub pure fn is_success(self) -> bool {
+        self.code >= 200 and self.code < 300
+    }
+
+    pub pure fn is_redirection(self) -> bool {
+        self.code >= 300 and self.code < 400
+    }
+
+    pub pure fn is_client_error(self) -> bool {
+        self.code >= 400 and self.code < 500
+    }
+
+    pub pure fn is_server_error(self) -> bool {
+        self.code >= 500 and self.code < 600
+    }
+
+    pub pure fn canonical_reason(self) -> str {
+        if self.code == 200 { "OK" }
+        else if self.code == 201 { "Created" }
+        else if self.code == 204 { "No Content" }
+        else if self.code == 301 { "Moved Permanently" }
+        else if self.code == 302 { "Found" }
+        else if self.code == 304 { "Not Modified" }
+        else if self.code == 400 { "Bad Request" }
+        else if self.code == 401 { "Unauthorized" }
+        else if self.code == 403 { "Forbidden" }
+        else if self.code == 404 { "Not Found" }
+        else if self.code == 405 { "Method Not Allowed" }
+        else if self.code == 413 { "Payload Too Large" }
+        else if self.code == 500 { "Internal Server Error" }
+        else if self.code == 502 { "Bad Gateway" }
+        else if self.code == 503 { "Service Unavailable" }
+        else { "" }
+    }
+}
+
+derive Copy, Clone, Eq, Debug for StatusCode;
+
+pub struct HeaderView {
+    name: str,
+    value: str,
+}
+
+impl AsCell for HeaderView {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.name, self.value)
+    }
+}
+
+impl HeaderView {
+    pub pure fn new(name: str, value: str) -> &(name, value) Self {
+        HeaderView { name: name, value: value }
+    }
+
+    pub pure fn name(self) -> &self str {
+        self.name
+    }
+
+    pub pure fn value(self) -> &self str {
+        self.value
+    }
+}
+
+derive Copy, Clone, Eq, Debug for HeaderView;
+
+pub struct HeaderSpan {
+    name_start: u64,
+    name_end: u64,
+    value_start: u64,
+    value_end: u64,
+}
+
+derive Copy, Clone, Eq, Debug for HeaderSpan;
+
+{-
+    RFC 9110 §5.6.2 token character (`tchar`) check for HTTP header field names.
+    Strictly rejects whitespace, colons, CR, LF, CTLs, and non-ASCII bytes.
+-}
+pub pure fn is_tchar(b: u8) -> bool {
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) {
+        return true;
+    }
+    b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42
+        or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+}
+
+pub fn validate_header_name(name: str) -> !WireErr void {
+    let len = name.byte_length();
+    if len == 0 {
+        return error WireErr.ProtocolViolation;
+    }
+    var i: u64 = 0;
+    while i < len {
+        let b = name.byte(i) match {
+            v? => v,
+            null => return error WireErr.ProtocolViolation,
+        };
+        if not is_tchar(b) {
+            return error WireErr.ProtocolViolation;
+        }
+        i = i + 1;
+    }
+}
+
+{-
+    Validates an HTTP header field value against CRLF injection (`\r`, `\n`),
+    NUL bytes, and illegal ASCII control characters (RFC 9110 §5.5).
+-}
+pub fn validate_header_value(value: str) -> !WireErr void {
+    let len = value.byte_length();
+    var i: u64 = 0;
+    while i < len {
+        let b = value.byte(i) match {
+            v? => v,
+            null => return error WireErr.ProtocolViolation,
+        };
+        -- Allow HTAB (9), SP..~ (32..=126), obs-text (128..=255). Reject CR (13), LF (10), NUL (0), DEL (127).
+        if b == 13 or b == 10 or b == 0 or b == 127 or (b < 32 and b != 9) {
+            return error WireErr.ProtocolViolation;
+        }
+        i = i + 1;
+    }
+}
+
+pub fn validate_request_target(target: str) -> !WireErr void {
+    let len = target.byte_length();
+    if len == 0 {
+        return error WireErr.ProtocolViolation;
+    }
+    var i: u64 = 0;
+    while i < len {
+        let b = target.byte(i) match {
+            v? => v,
+            null => return error WireErr.ProtocolViolation,
+        };
+        if b <= 32 or b >= 127 {
+            return error WireErr.ProtocolViolation;
+        }
+        i = i + 1;
+    }
+}
+
+pub struct HeadersView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    spans: Vec<HeaderSpan, .A = A, .allocator = allocator>,
+}
+
+impl HeadersView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn len(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn get_at(*self, raw: str, index: usize) -> &raw ?HeaderView {
+        let span = self.spans.get(index) match {
+            s? => s,
+            null => return null,
+        };
+        let name = raw.slice(span.name_start, span.name_end) match {
+            s? => s,
+            null => return null,
+        };
+        let value = raw.slice(span.value_start, span.value_end) match {
+            s? => s,
+            null => return null,
+        };
+        HeaderView { name: name, value: value }
+    }
+
+    -- Case-insensitive header lookup (RFC 9110 §5.1).
+    pub fn get(*self, raw: str, target_name: str) -> &raw ?str {
+        let n = self.spans.len();
+        var i: usize = 0usize;
+        while i < n {
+            let hdr = self.get_at(raw, i) match {
+                h? => h,
+                null => break,
+            };
+            if hdr.name.eq_ignore_ascii_case(target_name) {
+                return hdr.value;
+            }
+            i = i + 1usize;
+        }
+        null
+    }
+
+    pub fn contains(*self, raw: str, target_name: str) -> bool {
+        self.get(raw, target_name) match {
+            _? => true,
+            null => false,
+        }
+    }
+
+    pub fn count_name(*self, raw: str, target_name: str) -> usize {
+        let n = self.spans.len();
+        var count: usize = 0usize;
+        var i: usize = 0usize;
+        while i < n {
+            let hdr = self.get_at(raw, i) match {
+                h? => h,
+                null => break,
+            };
+            if hdr.name.eq_ignore_ascii_case(target_name) {
+                count = count + 1usize;
+            }
+            i = i + 1usize;
+        }
+        count
+    }
+}
+
+{-
+    Allocator-parameterized owned header list for CRLF-validated HTTP/1.1
+    serialization. Stores header strings in a single contiguous `String`
+    buffer plus compact `HeaderSpan` offsets (zero per-header allocations).
+-}
+pub struct HeaderList
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    storage: String<.A = A, .allocator = allocator>,
+    spans: Vec<HeaderSpan, .A = A, .allocator = allocator>,
+}
+
+impl HeaderList<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        HeaderList<.A = A, .allocator = alloc> {
+            storage: String<.A = A, .allocator = alloc>.new(),
+            spans: Vec<HeaderSpan, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn append(*self, name: str, value: str) -> !AllocErr void {
+        let ns: u64 = self.storage.len().as(u64);
+        self.storage.push_str(name)!;
+        let ne: u64 = self.storage.len().as(u64);
+        self.storage.push_str(value)!;
+        let ve: u64 = self.storage.len().as(u64);
+        self.spans.push(HeaderSpan {
+            name_start: ns,
+            name_end: ne,
+            value_start: ne,
+            value_end: ve,
+        })
+    }
+
+    pub fn storage_str(*self) -> &self.storage.buffer() str {
+        self.storage.as_str()
+    }
+
+    pub fn span_at(*self, index: usize) -> ?HeaderSpan {
+        self.spans.get(index)
+    }
+}
+
+pub struct RequestView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    method: Method,
+    target_start: u64,
+    target_end: u64,
+    version: HttpVersion,
+    headers: HeadersView<.A = A, .allocator = allocator>,
+    body_offset: usize,
+}
+
+impl RequestView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn method(*self) -> Method {
+        self.method.*
+    }
+
+    pub fn target(*self, raw: str) -> &raw str {
+        raw.slice(self.target_start.*, self.target_end.*) match {
+            s? => s,
+            null => "",
+        }
+    }
+
+    pub fn version(*self) -> HttpVersion {
+        self.version.*
+    }
+
+    pub fn headers(*self) -> &self *HeadersView<.A = A, .allocator = alloc> {
+        self.headers
+    }
+
+    pub fn body_offset(*self) -> usize {
+        self.body_offset.*
+    }
+
+    pub fn body(*self, raw: str) -> &raw str {
+        let start = self.body_offset.*.as(u64);
+        let len = raw.byte_length();
+        raw.slice(start, len) match {
+            s? => s,
+            null => "",
+        }
+    }
+}
+
+pub struct ResponseView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    version: HttpVersion,
+    status: StatusCode,
+    reason_start: u64,
+    reason_end: u64,
+    headers: HeadersView<.A = A, .allocator = allocator>,
+    body_offset: usize,
+}
+
+impl ResponseView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn version(*self) -> HttpVersion {
+        self.version.*
+    }
+
+    pub fn status(*self) -> StatusCode {
+        self.status.*
+    }
+
+    pub fn reason(*self, raw: str) -> &raw str {
+        raw.slice(self.reason_start.*, self.reason_end.*) match {
+            s? => s,
+            null => "",
+        }
+    }
+
+    pub fn headers(*self) -> &self *HeadersView<.A = A, .allocator = alloc> {
+        self.headers
+    }
+
+    pub fn body_offset(*self) -> usize {
+        self.body_offset.*
+    }
+
+    pub fn body(*self, raw: str) -> &raw str {
+        let start = self.body_offset.*.as(u64);
+        let len = raw.byte_length();
+        raw.slice(start, len) match {
+            s? => s,
+            null => "",
+        }
+    }
+}
+
+fn find_crlf(input: str, start: u64, len: u64) -> ?u64 {
+    if start + 1 >= len {
+        return null;
+    }
+    var i = start;
+    while i + 1 < len {
+        let b0 = input.byte(i) match { v? => v, null => return null };
+        let b1 = input.byte(i + 1) match { v? => v, null => return null };
+        if b0 == 13 and b1 == 10 {
+            return i;
+        }
+        -- Reject bare LF or bare CR inside HTTP/1.1 head lines (CRLF smuggling defense)
+        if b0 == 10 or b0 == 13 {
+            return null;
+        }
+        i = i + 1;
+    }
+    null
+}
+
+fn find_byte_range(input: str, start: u64, end: u64, needle: u8) -> ?u64 {
+    var i = start;
+    while i < end {
+        let b = input.byte(i) match { v? => v, null => return null };
+        if b == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    null
+}
+
+fn trim_ows_range(input: str, start: u64, end: u64) -> Tuple<u64, u64> {
+    var s = start;
+    var e = end;
+    while s < e {
+        let b = input.byte(s) match { v? => v, null => break };
+        if b == 32 or b == 9 {
+            s = s + 1;
+        } else {
+            break;
+        }
+    }
+    while e > s {
+        let b = input.byte(e - 1) match { v? => v, null => break };
+        if b == 32 or b == 9 {
+            e = e - 1;
+        } else {
+            break;
+        }
+    }
+    (s, e)
+}
+
+fn parse_headers_block(
+    input: str,
+    start: u64,
+    len: u64,
+    max_headers: usize,
+) -> ![WireErr, AllocErr] Tuple<Vec<HeaderSpan, .A = A, .allocator = allocator>, usize>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var spans = Vec<HeaderSpan, .A = A, .allocator = allocator>.new();
+    var pos = start;
+    while true {
+        if pos + 1 >= len {
+            return error WireErr.IncompleteFrame;
+        }
+        let line_end = find_crlf(input, pos, len) match {
+            idx? => idx,
+            null => {
+                -- Distinguish incomplete frame vs bare CR/LF protocol violation
+                var k = pos;
+                while k < len {
+                    let b = input.byte(k) match { v? => v, null => break };
+                    if b == 10 or b == 13 {
+                        return error WireErr.ProtocolViolation;
+                    }
+                    k = k + 1;
+                }
+                return error WireErr.IncompleteFrame;
+            },
+        };
+        if line_end == pos {
+            -- Empty CRLF terminates the header section!
+            let body_off = (pos + 2)'bitvec[0..64].as(usize);
+            return (spans, body_off);
+        }
+        if spans.ref.len() >= max_headers {
+            return error WireErr.FrameTooLarge;
+        }
+        let colon = find_byte_range(input, pos, line_end, 58) match {
+            idx? => idx,
+            null => return error WireErr.MalformedFrame,
+        };
+        let name_str = input.slice(pos, colon) match {
+            s? => s,
+            null => return error WireErr.MalformedFrame,
+        };
+        validate_header_name(name_str)!;
+        let (vs, ve) = trim_ows_range(input, colon + 1, line_end);
+        let val_str = input.slice(vs, ve) match {
+            s? => s,
+            null => return error WireErr.MalformedFrame,
+        };
+        validate_header_value(val_str)!;
+        spans.ref.push(HeaderSpan {
+            name_start: pos,
+            name_end: colon,
+            value_start: vs,
+            value_end: ve,
+        })!;
+        pos = line_end + 2;
+    }
+    error WireErr.IncompleteFrame
+}
+
+{-
+    Zero-copy HTTP/1.1 request parser (`METHOD SP request-target SP HTTP/1.x CRLF ... CRLF`).
+-}
+pub fn parse_request(
+    input: str,
+    .max_headers: usize = 128usize,
+) -> ![WireErr, AllocErr] RequestView<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let len = input.byte_length();
+    if len == 0 {
+        return error WireErr.IncompleteFrame;
+    }
+    let line_end = find_crlf(input, 0, len) match {
+        idx? => idx,
+        null => return error WireErr.IncompleteFrame,
+    };
+    let sp1 = find_byte_range(input, 0, line_end, 32) match {
+        idx? => idx,
+        null => return error WireErr.MalformedFrame,
+    };
+    let sp2 = find_byte_range(input, sp1 + 1, line_end, 32) match {
+        idx? => idx,
+        null => return error WireErr.MalformedFrame,
+    };
+    -- Reject extra spaces in request line
+    let extra_sp = find_byte_range(input, sp2 + 1, line_end, 32);
+    let has_extra_sp = extra_sp match { _? => true, null => false };
+    if has_extra_sp {
+        return error WireErr.ProtocolViolation;
+    }
+    let method_str = input.slice(0, sp1) match {
+        s? => s,
+        null => return error WireErr.MalformedFrame,
+    };
+    let target_str = input.slice(sp1 + 1, sp2) match {
+        s? => s,
+        null => return error WireErr.MalformedFrame,
+    };
+    let ver_str = input.slice(sp2 + 1, line_end) match {
+        s? => s,
+        null => return error WireErr.MalformedFrame,
+    };
+
+    let method = Method.from_str(method_str)!;
+    validate_request_target(target_str)!;
+    let version = HttpVersion.from_str(ver_str)!;
+
+    let (spans, body_off) = parse_headers_block<.A = A, .allocator = allocator>(
+        input,
+        line_end + 2,
+        len,
+        max_headers,
+    )!;
+
+    RequestView<.A = A, .allocator = allocator> {
+        method: method,
+        target_start: sp1 + 1,
+        target_end: sp2,
+        version: version,
+        headers: HeadersView<.A = A, .allocator = allocator> {
+            spans: spans,
+        },
+        body_offset: body_off,
+    }
+}
+
+fn parse_status_code_str(raw: str) -> !WireErr StatusCode {
+    if raw.byte_length() != 3 {
+        return error WireErr.ProtocolViolation;
+    }
+    let b0 = raw.byte(0) match { v? => v, null => return error WireErr.ProtocolViolation };
+    let b1 = raw.byte(1) match { v? => v, null => return error WireErr.ProtocolViolation };
+    let b2 = raw.byte(2) match { v? => v, null => return error WireErr.ProtocolViolation };
+    if b0 < 48 or b0 > 57 or b1 < 48 or b1 > 57 or b2 < 48 or b2 > 57 {
+        return error WireErr.ProtocolViolation;
+    }
+    let code: u16 = (b0 - 48).as(u16) * 100 + (b1 - 48).as(u16) * 10 + (b2 - 48).as(u16);
+    StatusCode.new(code)
+}
+
+{-
+    Zero-copy HTTP/1.1 response parser (`HTTP/1.x SP status-code SP reason-phrase CRLF ... CRLF`).
+-}
+pub fn parse_response(
+    input: str,
+    .max_headers: usize = 128usize,
+) -> ![WireErr, AllocErr] ResponseView<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let len = input.byte_length();
+    if len == 0 {
+        return error WireErr.IncompleteFrame;
+    }
+    let line_end = find_crlf(input, 0, len) match {
+        idx? => idx,
+        null => return error WireErr.IncompleteFrame,
+    };
+    let sp1 = find_byte_range(input, 0, line_end, 32) match {
+        idx? => idx,
+        null => return error WireErr.MalformedFrame,
+    };
+    let ver_str = input.slice(0, sp1) match {
+        s? => s,
+        null => return error WireErr.MalformedFrame,
+    };
+    let version = HttpVersion.from_str(ver_str)!;
+
+    let status_start = sp1 + 1;
+    let status_end = find_byte_range(input, status_start, line_end, 32) match {
+        idx? => idx,
+        null => line_end,
+    };
+    let status_str = input.slice(status_start, status_end) match {
+        s? => s,
+        null => return error WireErr.MalformedFrame,
+    };
+    let status = parse_status_code_str(status_str)!;
+    let reason_start = if status_end < line_end { status_end + 1 } else { line_end };
+    let reason_str = input.slice(reason_start, line_end) match {
+        s? => s,
+        null => return error WireErr.MalformedFrame,
+    };
+    validate_header_value(reason_str)!;
+
+    let (spans, body_off) = parse_headers_block<.A = A, .allocator = allocator>(
+        input,
+        line_end + 2,
+        len,
+        max_headers,
+    )!;
+
+    ResponseView<.A = A, .allocator = allocator> {
+        version: version,
+        status: status,
+        reason_start: reason_start,
+        reason_end: line_end,
+        headers: HeadersView<.A = A, .allocator = allocator> {
+            spans: spans,
+        },
+        body_offset: body_off,
+    }
+}
+
+fn write_u16_3digits(val: u16, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    let d0: u8 = ((val / 100) % 10)'bitvec[0..8].as(u8) + 48;
+    let d1: u8 = ((val / 10) % 10)'bitvec[0..8].as(u8) + 48;
+    let d2: u8 = (val % 10)'bitvec[0..8].as(u8) + 48;
+    out.write_byte(d0)!;
+    out.write_byte(d1)!;
+    out.write_byte(d2)
+}
+
+{-
+    Zero-allocation HTTP/1.1 request head serializer with strict CRLF injection prevention.
+-}
+pub fn write_request_head(
+    method: Method,
+    target: str,
+    headers: *HeaderList<.A = A, .allocator = alloc>,
+    out: *W,
+    .version: HttpVersion = HttpVersion.http11,
+) -> ![WireErr, W.as(ByteWriter).Err] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    validate_request_target(target)!;
+    let buf = headers.storage_str();
+    let hcount = headers.len();
+    var hi: usize = 0usize;
+    while hi < hcount {
+        let sp = headers.span_at(hi) match {
+            s? => s,
+            null => break,
+        };
+        let hname = buf.slice(sp.name_start, sp.name_end) match { s? => s, null => return error WireErr.ProtocolViolation };
+        let hval = buf.slice(sp.value_start, sp.value_end) match { s? => s, null => return error WireErr.ProtocolViolation };
+        validate_header_name(hname)!;
+        validate_header_value(hval)!;
+        hi = hi + 1usize;
+    }
+
+    out.write_str(method.as_str())!;
+    out.write_byte(32)!;
+    out.write_str(target)!;
+    out.write_byte(32)!;
+    out.write_str(version.as_str())!;
+    out.write_str("\r\n")!;
+
+    var i: usize = 0usize;
+    while i < hcount {
+        let sp = headers.span_at(i) match {
+            s? => s,
+            null => break,
+        };
+        let hname = buf.slice(sp.name_start, sp.name_end) match { s? => s, null => "" };
+        let hval = buf.slice(sp.value_start, sp.value_end) match { s? => s, null => "" };
+        out.write_str(hname)!;
+        out.write_str(": ")!;
+        out.write_str(hval)!;
+        out.write_str("\r\n")!;
+        i = i + 1usize;
+    }
+    out.write_str("\r\n")
+}
+
+{-
+    Zero-allocation HTTP/1.1 response head serializer with strict CRLF injection prevention.
+-}
+pub fn write_response_head(
+    status: StatusCode,
+    headers: *HeaderList<.A = A, .allocator = alloc>,
+    out: *W,
+    .version: HttpVersion = HttpVersion.http11,
+    .reason: ?str = null,
+) -> ![WireErr, W.as(ByteWriter).Err] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    let reason_text = reason match {
+        r? => r,
+        null => status.canonical_reason(),
+    };
+    validate_header_value(reason_text)!;
+
+    let buf = headers.storage_str();
+    let hcount = headers.len();
+    var hi: usize = 0usize;
+    while hi < hcount {
+        let sp = headers.span_at(hi) match {
+            s? => s,
+            null => break,
+        };
+        let hname = buf.slice(sp.name_start, sp.name_end) match { s? => s, null => return error WireErr.ProtocolViolation };
+        let hval = buf.slice(sp.value_start, sp.value_end) match { s? => s, null => return error WireErr.ProtocolViolation };
+        validate_header_name(hname)!;
+        validate_header_value(hval)!;
+        hi = hi + 1usize;
+    }
+
+    out.write_str(version.as_str())!;
+    out.write_byte(32)!;
+    write_u16_3digits(status.as_u16(), out)!;
+    out.write_byte(32)!;
+    out.write_str(reason_text)!;
+    out.write_str("\r\n")!;
+
+    var i: usize = 0usize;
+    while i < hcount {
+        let sp = headers.span_at(i) match {
+            s? => s,
+            null => break,
+        };
+        let hname = buf.slice(sp.name_start, sp.name_end) match { s? => s, null => "" };
+        let hval = buf.slice(sp.value_start, sp.value_end) match { s? => s, null => "" };
+        out.write_str(hname)!;
+        out.write_str(": ")!;
+        out.write_str(hval)!;
+        out.write_str("\r\n")!;
+        i = i + 1usize;
+    }
+    out.write_str("\r\n")
+}

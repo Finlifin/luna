@@ -1,0 +1,28 @@
+{-
+    `lang.flurry.packages.bloom_filter` — Kirsch-Mitzenmacher enhanced double-hashing
+    Bloom Filter (built on `bitset`) and 64-bit HyperLogLog++ cardinality estimator.
+-}
+use bloom;
+use hashing;
+use hll;
+use tests;
+
+pub use bloom.{BloomFilter, optimal_num_bits, optimal_num_hashes};
+pub use hashing.{
+    BloomErr,
+    DEFAULT_HLL_SEED,
+    DEFAULT_SEED_1,
+    DEFAULT_SEED_2,
+    MixHasher,
+    double_hash_bytes,
+    double_hash_str,
+    double_hash_u64,
+    double_hash_value,
+    fmix64,
+    hash_bytes_64,
+    hash_str_64,
+    hash_u64_64,
+    hash_value_64,
+    splitmix64,
+};
+pub use hll.{HyperLogLog, MAX_HLL_PRECISION, MIN_HLL_PRECISION, hll_alpha, hll_linear_threshold};

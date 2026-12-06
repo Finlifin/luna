@@ -1,0 +1,230 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use cli.{ArgDescriptor, ArgValue, CliErr};
+use schema.{ArgSpec, CliBool, CliI64, CliU64, CommandSpec};
+use parser.{ArgvList, parse_argv, parse_cmdline};
+use help.render_help_string;
+
+fn assert_true(cond: bool) {
+    assumes cond;
+}
+
+test gnu_posix_flags_combined_short_repeatable_and_double_dash {
+    var cmd = CommandSpec.new("cc-tool", .version = "1.2.0", .about = "Flurry compiler frontend")! {
+        _ => { assumes false; return; },
+    };
+    cmd.ref.add_arg(ArgSpec.flag("all", .short = 'a', .help = "Enable all passes"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.flag("brief", .short = 'b', .help = "Brief output"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.flag("verbose", .short = 'v', .long = "verbose", .countable = true, .help = "Increase verbosity"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.option("output", .short = 'o', .long = "output", .value_name = "PATH", .default_value = "a.out", .help = "Output binary path"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.option("include", .short = 'I', .long = "include", .value_name = "DIR", .multiple = true, .help = "Include search dir"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.option("opt_level", .short = 'O', .long = "opt", .value_name = "N", .default_value = "2", .help = "Optimization level"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.option("delta", .long = "delta", .value_name = "SIGNED", .help = "Signed offset"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.positional("inputs", 0usize, .value_name = "FILE", .required = true, .multiple = true, .help = "Input source files"))! { _ => assumes false };
+
+    -- Exercise combined short switches `-abvv`, `--output=build/app`, repeatable `-I`, `--delta=-42`, `--` terminator + positional starting with `-`!
+    var argv = ArgvList.new();
+    argv.ref.push("-abvv")! { _ => assumes false };
+    argv.ref.push("--output=build/app")! { _ => assumes false };
+    argv.ref.push("-I")! { _ => assumes false };
+    argv.ref.push("include/core")! { _ => assumes false };
+    argv.ref.push("-Iinclude/extra")! { _ => assumes false };
+    argv.ref.push("--include=include/vendor")! { _ => assumes false };
+    argv.ref.push("--delta=-42")! { _ => assumes false };
+    argv.ref.push("--")! { _ => assumes false };
+    argv.ref.push("-weird-filename.fl")! { _ => assumes false };
+    argv.ref.push("main.fl")! { _ => assumes false };
+
+    let m = parse_argv(cmd.ref, argv.ref)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(m.ref.get_bool("all"));
+    assert_true(m.ref.get_bool("brief"));
+    assert_true(m.ref.get_bool("verbose"));
+    assert_true(m.ref.count("verbose") == 2usize);
+    assert_true(m.ref.get_str_equals("output", "build/app"));
+
+    -- Default value applied when `--opt` omitted
+    let opt_lvl = m.ref.get_u64("opt_level")! { _ => { assumes false; null } };
+    let opt_ok = opt_lvl match { v? => v == 2u64, null => false };
+    assert_true(opt_ok);
+
+    -- Signed negative i64 extraction
+    let delta_val = m.ref.get_i64("delta")! { _ => { assumes false; null } };
+    let delta_ok = delta_val match { v? => v == -42i64, null => false };
+    assert_true(delta_ok);
+
+    -- Repeatable option values (`-I`)
+    let includes = m.ref.get_many("include")! { _ => { assumes false; return; } };
+    assert_true(includes.ref.len() == 3usize);
+    let i0_ok = includes.ref.with_ref(0usize, |s| s.equals_str("include/core")) match { v? => v, null => false };
+    let i1_ok = includes.ref.with_ref(1usize, |s| s.equals_str("include/extra")) match { v? => v, null => false };
+    let i2_ok = includes.ref.with_ref(2usize, |s| s.equals_str("include/vendor")) match { v? => v, null => false };
+    assert_true(i0_ok);
+    assert_true(i1_ok);
+    assert_true(i2_ok);
+
+    -- Positionals after `--` include `-weird-filename.fl`!
+    assert_true(m.ref.active_positionals_len() == 2usize);
+    assert_true(m.ref.active_positional_equals(0usize, "-weird-filename.fl"));
+    assert_true(m.ref.active_positional_equals(1usize, "main.fl"));
+
+    -- Also verify POSIX shell command-line quoting & escaping via `parse_cmdline`
+    let m2 = parse_cmdline(
+        cmd.ref,
+        "-av --output \"build/my app\" -I 'path with spaces' -- -dash.fl",
+    )! {
+        _ => { assumes false; return; },
+    };
+    assert_true(m2.ref.get_str_equals("output", "build/my app"));
+    assert_true(m2.ref.active_positional_equals(0usize, "-dash.fl"));
+}
+
+test nested_subcommand_dispatch_and_arena_allocator {
+    var arena = ArenaAllocator.new();
+    var cmd = CommandSpec<.A = ArenaAllocator, .allocator = arena.ref>.new(
+        "gitx",
+        .version = "2.0.0",
+        .about = "Distributed VCS",
+        .subcommand_required = true,
+    )! { _ => { assumes false; return; } };
+    cmd.ref.add_arg(ArgSpec.flag("quiet", .short = 'q', .long = "quiet", .help = "Suppress output"))! { _ => assumes false };
+
+    let remote_idx = cmd.ref.add_subcommand(
+        "remote",
+        .about = "Manage tracked repositories",
+        .subcommand_required = true,
+    )! { _ => { assumes false; 0usize } };
+    cmd.ref.add_arg_to(remote_idx, ArgSpec.flag("verbose", .short = 'v', .long = "verbose", .help = "Show URLs"))! { _ => assumes false };
+
+    let add_idx = cmd.ref.add_subcommand(
+        "add",
+        .about = "Add a new remote",
+        .parent_idx = remote_idx,
+    )! { _ => { assumes false; 0usize } };
+    cmd.ref.add_arg_to(add_idx, ArgSpec.option("branch", .short = 't', .long = "track", .value_name = "BRANCH", .default_value = "main", .help = "Branch to track"))! { _ => assumes false };
+    cmd.ref.add_arg_to(add_idx, ArgSpec.positional("name", 0usize, .value_name = "NAME", .required = true, .help = "Remote name"))! { _ => assumes false };
+    cmd.ref.add_arg_to(add_idx, ArgSpec.positional("url", 1usize, .value_name = "URL", .required = true, .help = "Remote URL"))! { _ => assumes false };
+
+    -- Nested invocation: `gitx -q remote -v add --track dev origin https://example.com/repo.git`
+    let m = parse_cmdline(
+        cmd.ref,
+        "-q remote -v add --track dev origin https://example.com/repo.git",
+    )! {
+        _ => { assumes false; return; },
+    };
+    assert_true(m.ref.depth() == 3usize);
+    assert_true(m.ref.subcommand_equals(0usize, "gitx"));
+    assert_true(m.ref.subcommand_equals(1usize, "remote"));
+    assert_true(m.ref.subcommand_equals(2usize, "add"));
+    assert_true(m.ref.level_get_bool(0usize, "quiet"));
+    assert_true(m.ref.level_get_bool(1usize, "verbose"));
+    assert_true(m.ref.get_str_equals("branch", "dev"));
+    assert_true(m.ref.get_str_equals("name", "origin"));
+    assert_true(m.ref.get_str_equals("url", "https://example.com/repo.git"));
+
+    -- Missing required nested subcommand (`gitx remote`) returns MissingSubcommand
+    let miss_sub = parse_cmdline(cmd.ref, "remote") match {
+        error CliErr.MissingSubcommand => true,
+        _ => false,
+    };
+    assert_true(miss_sub);
+}
+
+test cli_error_cases_and_tier2_protocols {
+    var cmd = CommandSpec.new("tool", .version = "0.1.0")! { _ => { assumes false; return; } };
+    -- Register directly using Tier 2 `cli.ArgDescriptor`!
+    let port_desc = ArgDescriptor {
+        long_name: "port",
+        short_name: 'p',
+        positional_index: null,
+        takes_value: true,
+        required: true,
+        help_text: "TCP listen port",
+    };
+    assert_true(port_desc.is_flag());
+    assert_true(not port_desc.is_positional());
+    cmd.ref.add_descriptor("port", port_desc, .value_name = "PORT")! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.flag("debug", .short = 'd', .long = "debug"))! { _ => assumes false };
+
+    -- Missing required option
+    let e_miss = parse_cmdline(cmd.ref, "") match {
+        error CliErr.MissingArgument => true,
+        _ => false,
+    };
+    assert_true(e_miss);
+
+    -- Unknown flag
+    let e_unk = parse_cmdline(cmd.ref, "--bogus") match {
+        error CliErr.UnknownFlag => true,
+        _ => false,
+    };
+    assert_true(e_unk);
+
+    -- Duplicate non-repeatable option
+    let e_dup = parse_cmdline(cmd.ref, "-p 80 --port=443") match {
+        error CliErr.DuplicateFlag => true,
+        _ => false,
+    };
+    assert_true(e_dup);
+
+    -- Help and version requests
+    let e_help = parse_cmdline(cmd.ref, "--help") match {
+        error CliErr.HelpRequested => true,
+        _ => false,
+    };
+    assert_true(e_help);
+
+    let e_ver = parse_cmdline(cmd.ref, "-V") match {
+        error CliErr.VersionRequested => true,
+        _ => false,
+    };
+    assert_true(e_ver);
+
+    -- Invalid integer value
+    let m_bad = parse_cmdline(cmd.ref, "-p notanumber")! { _ => { assumes false; return; } };
+    let bad_u64 = m_bad.ref.get_u64("port") match {
+        error CliErr.InvalidValue => true,
+        _ => false,
+    };
+    assert_true(bad_u64);
+
+    -- Verify Tier 2 `cli.ArgValue<.gnu>` decoders
+    let iv = CliI64.as(ArgValue<.gnu>).parse_arg_value("-12345")! { _ => { assumes false; 0i64.as(CliI64) } };
+    let uv = CliU64.as(ArgValue<.gnu>).parse_arg_value("9001")! { _ => { assumes false; 0u64.as(CliU64) } };
+    let bv = CliBool.as(ArgValue<.gnu>).parse_arg_value("yes")! { _ => { assumes false; false.as(CliBool) } };
+    assert_true(iv.as(i64) == -12345i64);
+    assert_true(uv.as(u64) == 9001u64);
+    assert_true(bv.as(bool));
+}
+
+test auto_help_renderer_alignment_and_sections {
+    var cmd = CommandSpec.new("luna-pkg", .version = "0.9.0", .about = "Flurry package manager")! {
+        _ => { assumes false; return; },
+    };
+    cmd.ref.add_arg(ArgSpec.flag("verbose", .short = 'v', .long = "verbose", .help = "Verbose output"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.option("target", .short = 't', .long = "target", .value_name = "TRIPLE", .default_value = "native", .help = "Compilation target"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.option("feature", .short = 'F', .long = "feature", .value_name = "NAME", .multiple = true, .help = "Enable feature"))! { _ => assumes false };
+    cmd.ref.add_arg(ArgSpec.positional("manifest", 0usize, .value_name = "MANIFEST", .required = true, .help = "Path to package.fl"))! { _ => assumes false };
+    let _ = cmd.ref.add_subcommand("build", .about = "Compile the workspace")! { _ => { assumes false; 0usize } };
+    let _ = cmd.ref.add_subcommand("test", .about = "Execute native test suite")! { _ => { assumes false; 0usize } };
+
+    let help_txt = render_help_string(cmd.ref)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(help_txt.ref.contains("luna-pkg 0.9.0"));
+    assert_true(help_txt.ref.contains("Flurry package manager"));
+    assert_true(help_txt.ref.contains("Usage: luna-pkg [OPTIONS] <MANIFEST> [COMMAND]"));
+    assert_true(help_txt.ref.contains("Arguments:"));
+    assert_true(help_txt.ref.contains("<MANIFEST>"));
+    assert_true(help_txt.ref.contains("Options:"));
+    assert_true(help_txt.ref.contains("-v, --verbose"));
+    assert_true(help_txt.ref.contains("-t, --target <TRIPLE>"));
+    assert_true(help_txt.ref.contains("[default: native]"));
+    assert_true(help_txt.ref.contains("[multiple]"));
+    assert_true(help_txt.ref.contains("-h, --help"));
+    assert_true(help_txt.ref.contains("-V, --version"));
+    assert_true(help_txt.ref.contains("Commands:"));
+    assert_true(help_txt.ref.contains("build"));
+    assert_true(help_txt.ref.contains("Execute native test suite"));
+}

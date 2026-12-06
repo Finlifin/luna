@@ -1,0 +1,24 @@
+{-
+    Package manifest for `lang.flurry.packages.bloom_filter`.
+    Kirsch-Mitzenmacher enhanced double-hashing Bloom Filter (built on `bitset`)
+    and 64-bit HyperLogLog++ cardinality estimator with LinearCounting and
+    bias correction, supporting runtime-dependent allocators.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "bloom_filter",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Kirsch-Mitzenmacher Double-Hashing Bloom Filter and 64-bit HyperLogLog++ cardinality estimator",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        bitset: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../bitset",
+        },
+    },
+}

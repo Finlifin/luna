@@ -1,0 +1,441 @@
+use builtin.fmt.ByteWriter;
+use encoding.{CodecErr, PaddingMode, WireEncode}
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.string.Utf8Err;
+
+{-
+    RFC 4648 Base64 encoding and decoding (Standard and URL-safe alphabets)
+    with configurable padding policies, strict trailing-bit verification,
+    compile-time alphabet helpers, and `encoding.WireEncode` protocol bindings.
+-}
+
+pub enum Base64Alphabet {
+    standard,
+    url_safe,
+}
+
+derive Clone, Copy, Eq, Debug for Base64Alphabet;
+
+pub struct Base64Config {
+    alphabet: Base64Alphabet,
+    padding: PaddingMode,
+    strict_trailing_bits: bool,
+    pub const STANDARD: Base64Config = Base64Config {
+        alphabet: Base64Alphabet.standard,
+        padding: PaddingMode.required,
+        strict_trailing_bits: true,
+    };
+    pub const STANDARD_NO_PAD: Base64Config = Base64Config {
+        alphabet: Base64Alphabet.standard,
+        padding: PaddingMode.forbidden,
+        strict_trailing_bits: true,
+    };
+    pub const URL_SAFE: Base64Config = Base64Config {
+        alphabet: Base64Alphabet.url_safe,
+        padding: PaddingMode.required,
+        strict_trailing_bits: true,
+    };
+    pub const URL_SAFE_NO_PAD: Base64Config = Base64Config {
+        alphabet: Base64Alphabet.url_safe,
+        padding: PaddingMode.forbidden,
+        strict_trailing_bits: true,
+    };
+}
+
+derive Clone, Copy, Eq, Debug for Base64Config;
+
+impl Base64Config {
+    pub pure fn new(
+        .alphabet: Base64Alphabet = Base64Alphabet.standard,
+        .padding: PaddingMode = PaddingMode.required,
+        .strict_trailing_bits: bool = true,
+    ) -> Self {
+        Base64Config {
+            alphabet: alphabet,
+            padding: padding,
+            strict_trailing_bits: strict_trailing_bits,
+        }
+    }
+}
+
+const B64_INVALID: u8 = 255u8;
+
+pub pure comptime fn base64_alphabet_byte(index: u8, url_safe: bool) -> u8 {
+    if index < 26u8 {
+        65u8 + index
+    } else if index < 52u8 {
+        97u8 + (index - 26u8)
+    } else if index < 62u8 {
+        48u8 + (index - 52u8)
+    } else if index == 62u8 {
+        if url_safe { 45u8 } else { 43u8 }
+    } else {
+        if url_safe { 95u8 } else { 47u8 }
+    }
+}
+
+const B64_STD_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub pure comptime fn validate_base64_alphabet(table: str, url_safe: bool) -> bool {
+    if table.byte_length() != 64u64 {
+        return false;
+    }
+    var i: u64 = 0u64;
+    while i < 64u64 {
+        let expected = base64_alphabet_byte(i'bitvec[0..8].as(u8), url_safe);
+        let actual = table.byte(i) match { b? => b, null => return false };
+        if actual != expected {
+            return false;
+        }
+        i = i + 1u64;
+    }
+    true
+}
+
+pub const B64_STD_VERIFIED: bool = validate_base64_alphabet(B64_STD_STR, false);
+pub const B64_URL_VERIFIED: bool = validate_base64_alphabet(B64_URL_STR, true);
+
+fn encode_sextet(sextet: u8, alphabet: Base64Alphabet) -> u8 {
+    let idx = sextet'bitvec[0..6].as(u8).as(u64);
+    let table = alphabet match {
+        .standard => B64_STD_STR,
+        .url_safe => B64_URL_STR,
+    };
+    table.byte(idx) match {
+        b? => b,
+        null => 65u8,
+    }
+}
+
+pure fn decode_sextet(ch: u8, alphabet: Base64Alphabet) -> u8 {
+    if ch >= 65u8 and ch <= 90u8 {
+        ch - 65u8
+    } else if ch >= 97u8 and ch <= 122u8 {
+        (ch - 97u8) + 26u8
+    } else if ch >= 48u8 and ch <= 57u8 {
+        (ch - 48u8) + 52u8
+    } else {
+        alphabet match {
+            .standard => if ch == 43u8 { 62u8 } else if ch == 47u8 { 63u8 } else { B64_INVALID },
+            .url_safe => if ch == 45u8 { 62u8 } else if ch == 95u8 { 63u8 } else { B64_INVALID },
+        }
+    }
+}
+
+pub fn encode_base64_into(
+    input: Slice<u8>,
+    out: *W,
+    .config: Base64Config = Base64Config.new(),
+) -> ![CodecErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    let len = input.len();
+    let emit_pad = config.padding match {
+        .required => true,
+        .optional => true,
+        .forbidden => false,
+    };
+    var i: usize = 0usize;
+    while len >= 3usize and i <= len - 3usize {
+        let b0 = input.get(i) match { v? => v, null => 0u8 };
+        let b1 = input.get(i.wrapping_add(1usize)) match { v? => v, null => 0u8 };
+        let b2 = input.get(i.wrapping_add(2usize)) match { v? => v, null => 0u8 };
+
+        let s0 = b0'bitvec[2..8].as(u8);
+        let s1 = b0'bitvec[0..2].as(u8).wrapping_shl(4u32).wrapping_add(b1'bitvec[4..8].as(u8));
+        let s2 = b1'bitvec[0..4].as(u8).wrapping_shl(2u32).wrapping_add(b2'bitvec[6..8].as(u8));
+        let s3 = b2'bitvec[0..6].as(u8);
+
+        out.write_byte(encode_sextet(s0, config.alphabet))!;
+        out.write_byte(encode_sextet(s1, config.alphabet))!;
+        out.write_byte(encode_sextet(s2, config.alphabet))!;
+        out.write_byte(encode_sextet(s3, config.alphabet))!;
+        i = i.wrapping_add(3usize);
+    }
+
+    let rem = len.wrapping_sub(i);
+    if rem == 1usize {
+        let b0 = input.get(i) match { v? => v, null => 0u8 };
+        let s0 = b0'bitvec[2..8].as(u8);
+        let s1 = b0'bitvec[0..2].as(u8).wrapping_shl(4u32);
+        out.write_byte(encode_sextet(s0, config.alphabet))!;
+        out.write_byte(encode_sextet(s1, config.alphabet))!;
+        if emit_pad {
+            out.write_byte(61u8)!;
+            out.write_byte(61u8)!;
+        }
+    } else if rem == 2usize {
+        let b0 = input.get(i) match { v? => v, null => 0u8 };
+        let b1 = input.get(i.wrapping_add(1usize)) match { v? => v, null => 0u8 };
+        let s0 = b0'bitvec[2..8].as(u8);
+        let s1 = b0'bitvec[0..2].as(u8).wrapping_shl(4u32).wrapping_add(b1'bitvec[4..8].as(u8));
+        let s2 = b1'bitvec[0..4].as(u8).wrapping_shl(2u32);
+        out.write_byte(encode_sextet(s0, config.alphabet))!;
+        out.write_byte(encode_sextet(s1, config.alphabet))!;
+        out.write_byte(encode_sextet(s2, config.alphabet))!;
+        if emit_pad {
+            out.write_byte(61u8)!;
+        }
+    }
+}
+
+pub fn decode_base64_into(
+    input: str,
+    out: *W,
+    .config: Base64Config = Base64Config.new(),
+) -> ![CodecErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    let total_u64 = input.byte_length();
+    if total_u64 == 0u64 {
+        return;
+    }
+
+    var pad_count: u64 = 0u64;
+    if total_u64 >= 1u64 {
+        let last = input.byte(total_u64 - 1u64) match { b? => b, null => 0u8 };
+        if last == 61u8 {
+            pad_count = 1u64;
+            if total_u64 >= 2u64 {
+                let prev = input.byte(total_u64 - 2u64) match { b? => b, null => 0u8 };
+                if prev == 61u8 {
+                    pad_count = 2u64;
+                }
+            }
+        }
+    }
+
+    let total_mod4 = total_u64'bitvec[0..2].as(u8);
+    config.padding match {
+        .required => {
+            if total_mod4 != 0u8 {
+                return error CodecErr.InvalidPadding;
+            }
+        },
+        .forbidden => {
+            if pad_count > 0u64 {
+                return error CodecErr.InvalidPadding;
+            }
+        },
+        .optional => {
+            if pad_count > 0u64 and total_mod4 != 0u8 {
+                return error CodecErr.InvalidPadding;
+            }
+        },
+    }
+
+    let data_len = total_u64.wrapping_sub(pad_count);
+    let rem = data_len'bitvec[0..2].as(u8);
+    if rem == 1u8 {
+        return error CodecErr.MalformedInput;
+    }
+    if pad_count == 1u64 and rem != 3u8 {
+        return error CodecErr.InvalidPadding;
+    }
+    if pad_count == 2u64 and rem != 2u8 {
+        return error CodecErr.InvalidPadding;
+    }
+
+    var i: u64 = 0u64;
+    while data_len >= 4u64 and i <= data_len - 4u64 {
+        let c0 = input.byte(i) match { b? => b, null => return error CodecErr.MalformedInput };
+        let c1 = input.byte(i.wrapping_add(1u64)) match { b? => b, null => return error CodecErr.MalformedInput };
+        let c2 = input.byte(i.wrapping_add(2u64)) match { b? => b, null => return error CodecErr.MalformedInput };
+        let c3 = input.byte(i.wrapping_add(3u64)) match { b? => b, null => return error CodecErr.MalformedInput };
+
+        if c0 == 61u8 or c1 == 61u8 or c2 == 61u8 or c3 == 61u8 {
+            return error CodecErr.InvalidPadding;
+        }
+        let s0 = decode_sextet(c0, config.alphabet);
+        let s1 = decode_sextet(c1, config.alphabet);
+        let s2 = decode_sextet(c2, config.alphabet);
+        let s3 = decode_sextet(c3, config.alphabet);
+        if s0 == B64_INVALID or s1 == B64_INVALID or s2 == B64_INVALID or s3 == B64_INVALID {
+            return error CodecErr.MalformedInput;
+        }
+
+        let b0 = s0.wrapping_shl(2u32).wrapping_add(s1'bitvec[4..6].as(u8));
+        let b1 = s1'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(s2'bitvec[2..6].as(u8));
+        let b2 = s2'bitvec[0..2].as(u8).wrapping_shl(6u32).wrapping_add(s3);
+
+        out.write_byte(b0)!;
+        out.write_byte(b1)!;
+        out.write_byte(b2)!;
+        i = i.wrapping_add(4u64);
+    }
+
+    if rem == 2u8 {
+        let c0 = input.byte(i) match { b? => b, null => return error CodecErr.MalformedInput };
+        let c1 = input.byte(i.wrapping_add(1u64)) match { b? => b, null => return error CodecErr.MalformedInput };
+        if c0 == 61u8 or c1 == 61u8 {
+            return error CodecErr.InvalidPadding;
+        }
+        let s0 = decode_sextet(c0, config.alphabet);
+        let s1 = decode_sextet(c1, config.alphabet);
+        if s0 == B64_INVALID or s1 == B64_INVALID {
+            return error CodecErr.MalformedInput;
+        }
+        if config.strict_trailing_bits and s1'bitvec[0..4].as(u8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        let b0 = s0.wrapping_shl(2u32).wrapping_add(s1'bitvec[4..6].as(u8));
+        out.write_byte(b0)!;
+    } else if rem == 3u8 {
+        let c0 = input.byte(i) match { b? => b, null => return error CodecErr.MalformedInput };
+        let c1 = input.byte(i.wrapping_add(1u64)) match { b? => b, null => return error CodecErr.MalformedInput };
+        let c2 = input.byte(i.wrapping_add(2u64)) match { b? => b, null => return error CodecErr.MalformedInput };
+        if c0 == 61u8 or c1 == 61u8 or c2 == 61u8 {
+            return error CodecErr.InvalidPadding;
+        }
+        let s0 = decode_sextet(c0, config.alphabet);
+        let s1 = decode_sextet(c1, config.alphabet);
+        let s2 = decode_sextet(c2, config.alphabet);
+        if s0 == B64_INVALID or s1 == B64_INVALID or s2 == B64_INVALID {
+            return error CodecErr.MalformedInput;
+        }
+        if config.strict_trailing_bits and s2'bitvec[0..2].as(u8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        let b0 = s0.wrapping_shl(2u32).wrapping_add(s1'bitvec[4..6].as(u8));
+        let b1 = s1'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(s2'bitvec[2..6].as(u8));
+        out.write_byte(b0)!;
+        out.write_byte(b1)!;
+    }
+}
+
+fn encode_base64_alloc(
+    input: Slice<u8>,
+    config: Base64Config,
+) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len().saturating_mul(2usize))!;
+    encode_base64_into(input, buf.ref, .config = config)! {
+        CodecErr.MalformedInput => {},
+        CodecErr.UnmappableCharacter => {},
+        CodecErr.InvalidPadding => {},
+        CodecErr.OutputTooSmall => {},
+        CodecErr.UnsupportedCharset => {},
+        CodecErr.AllocFailed => {},
+    };
+    String<.A = A, .allocator = allocator>.from_utf8(buf) match {
+        s! => s,
+        error _ => String<.A = A, .allocator = allocator>.new(),
+    }
+}
+
+pub fn encode_base64(
+    input: Slice<u8>,
+    .config: Base64Config = Base64Config.new(),
+) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(encode_base64_alloc<.A = A, .allocator = allocator>(input, config))
+}
+
+fn decode_base64_alloc(
+    input: str,
+    config: Base64Config,
+) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len())!;
+    decode_base64_into(input, buf.ref, .config = config)!;
+    buf
+}
+
+pub fn decode_base64(
+    input: str,
+    .config: Base64Config = Base64Config.new(),
+) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        decode_base64_alloc<.A = A, .allocator = allocator>(input, config)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        decode_base64_alloc<.A = A, .allocator = allocator>(input, config)
+    }
+}
+
+pub struct Base64StdCodec {
+    config: Base64Config,
+}
+
+derive Clone, Copy, Eq, Debug for Base64StdCodec;
+
+impl Base64StdCodec {
+    pub pure fn new(.padding: PaddingMode = PaddingMode.required) -> Self {
+        Base64StdCodec {
+            config: Base64Config.new(.alphabet = Base64Alphabet.standard, .padding = padding),
+        }
+    }
+}
+
+impl WireEncode<.base64_std> for Base64StdCodec {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        encode_base64_into(input, out, .config = self.config.*)
+    }
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        decode_base64_into(input, out, .config = self.config.*)
+    }
+}
+
+pub struct Base64UrlCodec {
+    config: Base64Config,
+}
+
+derive Clone, Copy, Eq, Debug for Base64UrlCodec;
+
+impl Base64UrlCodec {
+    pub pure fn new(.padding: PaddingMode = PaddingMode.forbidden) -> Self {
+        Base64UrlCodec {
+            config: Base64Config.new(.alphabet = Base64Alphabet.url_safe, .padding = padding),
+        }
+    }
+}
+
+impl WireEncode<.base64_url> for Base64UrlCodec {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        encode_base64_into(input, out, .config = self.config.*)
+    }
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        decode_base64_into(input, out, .config = self.config.*)
+    }
+}

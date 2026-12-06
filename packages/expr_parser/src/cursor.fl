@@ -1,0 +1,268 @@
+use std.prelude.*;
+
+pub struct Span {
+    start: usize,
+    end: usize,
+    line: usize,
+    col: usize,
+}
+
+derive Copy, Clone, Eq, Debug for Span;
+
+impl Span {
+    pub pure fn new(start: usize, end: usize, line: usize, col: usize) -> Self {
+        Span {
+            start: start,
+            end: end,
+            line: line,
+            col: col,
+        }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn end(self) -> usize {
+        self.end
+    }
+
+    pub pure fn line(self) -> usize {
+        self.line
+    }
+
+    pub pure fn col(self) -> usize {
+        self.col
+    }
+
+    pub pure fn len(self) -> usize {
+        if self.end >= self.start {
+            self.end - self.start
+        } else {
+            0usize
+        }
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    pub pure fn merge(self, other: Self) -> Self {
+        let s = if self.start <= other.start { self.start } else { other.start };
+        let e = if self.end >= other.end { self.end } else { other.end };
+        let (ln, cl) = if self.start <= other.start {
+            (self.line, self.col)
+        } else {
+            (other.line, other.col)
+        };
+        Span {
+            start: s,
+            end: e,
+            line: ln,
+            col: cl,
+        }
+    }
+
+    pub pure fn slice_of(self, source: str) -> &source str {
+        source.slice(self.start.as(u64), self.end.as(u64)) match {
+            s? => s,
+            null => "",
+        }
+    }
+}
+
+pub struct Checkpoint {
+    offset: usize,
+    line: usize,
+    col: usize,
+}
+
+derive Copy, Clone, Eq, Debug for Checkpoint;
+
+impl Checkpoint {
+    pub pure fn offset(self) -> usize {
+        self.offset
+    }
+
+    pub pure fn line(self) -> usize {
+        self.line
+    }
+
+    pub pure fn col(self) -> usize {
+        self.col
+    }
+}
+
+pub struct SourceCursor {
+    input: str,
+    offset: usize,
+    len: usize,
+    line: usize,
+    col: usize,
+}
+
+derive Clone, Copy for SourceCursor;
+
+impl AsCell for SourceCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl SourceCursor {
+    pub fn new(input: str) -> &input Self {
+        SourceCursor {
+            input: input,
+            offset: 0,
+            len: input.len(),
+            line: 1,
+            col: 1,
+        }
+    }
+
+    pub pure fn source(self) -> &self str {
+        self.input
+    }
+
+    pub pure fn remaining(self) -> &self str {
+        self.input.slice(self.offset.as(u64), self.input.byte_length()) match {
+            s? => s,
+            null => "",
+        }
+    }
+
+    pub fn offset(*self) -> usize {
+        self.offset.*
+    }
+
+    pub fn line(*self) -> usize {
+        self.line.*
+    }
+
+    pub fn col(*self) -> usize {
+        self.col.*
+    }
+
+    pub fn is_eof(*self) -> bool {
+        self.offset.* >= self.len.*
+    }
+
+    pub fn checkpoint(*self) -> Checkpoint {
+        Checkpoint {
+            offset: self.offset.*,
+            line: self.line.*,
+            col: self.col.*,
+        }
+    }
+
+    pub fn restore(*self, cp: Checkpoint) {
+        self.offset.* = cp.offset;
+        self.line.* = cp.line;
+        self.col.* = cp.col;
+    }
+
+    pub fn span_from(*self, cp: Checkpoint) -> Span {
+        Span {
+            start: cp.offset,
+            end: self.offset.*,
+            line: cp.line,
+            col: cp.col,
+        }
+    }
+
+    pub fn peek(*self) -> ?u8 {
+        let pos = self.offset.*;
+        if pos >= self.len.* {
+            return null;
+        }
+        self.input.*.byte(pos.as(u64))
+    }
+
+    pub fn peek_at(*self, lookahead: usize) -> ?u8 {
+        let pos = self.offset.* + lookahead;
+        if pos >= self.len.* {
+            return null;
+        }
+        self.input.*.byte(pos.as(u64))
+    }
+
+    pub fn bump(*self) -> ?u8 {
+        let b = self.peek() match {
+            v? => v,
+            null => return null,
+        }
+        self.offset.* = self.offset.* + 1;
+        if b == 10 {
+            self.line.* = self.line.* + 1;
+            self.col.* = 1;
+        } else {
+            self.col.* = self.col.* + 1;
+        }
+        b
+    }
+
+    pub fn skip_whitespace(*self) {
+        while true {
+            let is_ws = self.peek() match {
+                b? => b == 32 or b == 9 or b == 10 or b == 13,
+                null => false,
+            }
+            if not is_ws {
+                break;
+            }
+            let _ = self.bump();
+        }
+    }
+
+    pub fn eat_byte(*self, expected: u8) -> bool {
+        self.peek() match {
+            b? => {
+                if b == expected {
+                    let _ = self.bump();
+                    true
+                } else {
+                    false
+                }
+            },
+            null => false,
+        }
+    }
+
+    pub fn eat_str(*self, expected: str) -> bool {
+        let elen = expected.len();
+        let pos = self.offset.*;
+        if pos + elen > self.len.* {
+            return false;
+        }
+        var i: usize = 0;
+        while i < elen {
+            let eb = expected.byte(i.as(u64)) match { v? => v, null => return false };
+            let ab = self.input.*.byte((pos + i).as(u64)) match { v? => v, null => return false };
+            if eb != ab {
+                return false;
+            }
+            i = i + 1;
+        }
+        var k: usize = 0;
+        while k < elen {
+            let _ = self.bump();
+            k = k + 1;
+        }
+        true
+    }
+
+    pub fn take_while(*self, pred: %c fn(u8) -> bool) -> Span where c: Type.vars.Closure {
+        let cp = self.checkpoint();
+        while true {
+            let ok = self.peek() match {
+                b? => pred(b),
+                null => false,
+            }
+            if not ok {
+                break;
+            }
+            let _ = self.bump();
+        }
+        self.span_from(cp)
+    }
+}

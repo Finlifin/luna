@@ -1,0 +1,214 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+
+pub enum Assoc {
+    left,
+    right,
+}
+
+derive Copy, Clone, Eq, Debug for Assoc;
+
+pub enum OpFixity {
+    prefix,
+    infix,
+    postfix,
+}
+
+derive Copy, Clone, Eq, Debug for OpFixity;
+
+pub struct OpRule {
+    tag: u32,
+    fixity: OpFixity,
+    precedence: u16,
+    associativity: Assoc,
+}
+
+derive Copy, Clone, Eq, Debug for OpRule;
+
+-- Standard operator tags shared with the expression lexer/parser
+pub const OP_OR: u32 = 1;
+pub const OP_AND: u32 = 2;
+pub const OP_EQ: u32 = 3;
+pub const OP_NE: u32 = 4;
+pub const OP_LT: u32 = 5;
+pub const OP_LE: u32 = 6;
+pub const OP_GT: u32 = 7;
+pub const OP_GE: u32 = 8;
+pub const OP_ADD: u32 = 9;
+pub const OP_SUB: u32 = 10;
+pub const OP_MUL: u32 = 11;
+pub const OP_DIV: u32 = 12;
+pub const OP_REM: u32 = 13;
+pub const OP_POW: u32 = 14;
+pub const OP_NOT: u32 = 15;
+pub const OP_BANG: u32 = 16;
+pub const OP_QUESTION: u32 = 17;
+
+{-
+    Generic operator-precedence table for Pratt parsing.
+    Supports user-registered prefix, infix (left or right associative),
+    and postfix operators with arbitrary precedence levels.
+-}
+pub struct PrattTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rules: Vec<OpRule, .A = A, .allocator = allocator>,
+}
+
+impl PrattTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        PrattTable<.A = A, .allocator = alloc> {
+            rules: Vec<OpRule, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.rules.len()
+    }
+
+    fn upsert_raw(*self, rule: OpRule) -> !AllocErr void {
+        let len = self.rules.len();
+        var i: usize = 0;
+        while i < len {
+            let existing = self.rules.get(i) match {
+                r? => r,
+                null => break,
+            }
+            if existing.tag == rule.tag and existing.fixity == rule.fixity {
+                let _ = self.rules.set(i, rule);
+                return;
+            }
+            i = i + 1;
+        }
+        self.rules.push(rule)!;
+    }
+
+    pub fn register_prefix(*self, tag: u32, precedence: u16) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.upsert_raw(OpRule {
+            tag: tag,
+            fixity: OpFixity.prefix,
+            precedence: precedence,
+            associativity: Assoc.right,
+        }))
+    }
+
+    pub fn register_infix(
+        *self,
+        tag: u32,
+        precedence: u16,
+        associativity: Assoc,
+    ) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.upsert_raw(OpRule {
+            tag: tag,
+            fixity: OpFixity.infix,
+            precedence: precedence,
+            associativity: associativity,
+        }))
+    }
+
+    pub fn register_postfix(*self, tag: u32, precedence: u16) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.upsert_raw(OpRule {
+            tag: tag,
+            fixity: OpFixity.postfix,
+            precedence: precedence,
+            associativity: Assoc.left,
+        }))
+    }
+
+    pub fn prefix_bp(*self, tag: u32) -> ?u16 {
+        let len = self.rules.len();
+        var i: usize = 0;
+        while i < len {
+            let r = self.rules.get(i) match {
+                v? => v,
+                null => break,
+            }
+            if r.tag == tag and r.fixity == OpFixity.prefix {
+                return r.precedence * 2 + 1;
+            }
+            i = i + 1;
+        }
+        null
+    }
+
+    pub fn infix_bp(*self, tag: u32) -> ?Tuple<u16, u16> {
+        let len = self.rules.len();
+        var i: usize = 0;
+        while i < len {
+            let r = self.rules.get(i) match {
+                v? => v,
+                null => break,
+            }
+            if r.tag == tag and r.fixity == OpFixity.infix {
+                let base = r.precedence * 2;
+                return r.associativity match {
+                    .left => (base, base + 1),
+                    .right => (base + 1, base),
+                };
+            }
+            i = i + 1;
+        }
+        null
+    }
+
+    pub fn postfix_bp(*self, tag: u32) -> ?u16 {
+        let len = self.rules.len();
+        var i: usize = 0;
+        while i < len {
+            let r = self.rules.get(i) match {
+                v? => v,
+                null => break,
+            }
+            if r.tag == tag and r.fixity == OpFixity.postfix {
+                return r.precedence * 2;
+            }
+            i = i + 1;
+        }
+        null
+    }
+
+    pub fn default_expr_table_raw() -> !AllocErr Self {
+        var t = Self.new();
+        -- Precedence 1: ternary ? : (right associative)
+        t.ref.upsert_raw(OpRule { tag: OP_QUESTION, fixity: OpFixity.infix, precedence: 1, associativity: Assoc.right })!;
+        -- Precedence 2: logical or
+        t.ref.upsert_raw(OpRule { tag: OP_OR, fixity: OpFixity.infix, precedence: 2, associativity: Assoc.left })!;
+        -- Precedence 3: logical and
+        t.ref.upsert_raw(OpRule { tag: OP_AND, fixity: OpFixity.infix, precedence: 3, associativity: Assoc.left })!;
+        -- Precedence 4: equality == !=
+        t.ref.upsert_raw(OpRule { tag: OP_EQ, fixity: OpFixity.infix, precedence: 4, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_NE, fixity: OpFixity.infix, precedence: 4, associativity: Assoc.left })!;
+        -- Precedence 5: relational < <= > >=
+        t.ref.upsert_raw(OpRule { tag: OP_LT, fixity: OpFixity.infix, precedence: 5, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_LE, fixity: OpFixity.infix, precedence: 5, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_GT, fixity: OpFixity.infix, precedence: 5, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_GE, fixity: OpFixity.infix, precedence: 5, associativity: Assoc.left })!;
+        -- Precedence 6: additive + -
+        t.ref.upsert_raw(OpRule { tag: OP_ADD, fixity: OpFixity.infix, precedence: 6, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_SUB, fixity: OpFixity.infix, precedence: 6, associativity: Assoc.left })!;
+        -- Precedence 7: multiplicative * / %
+        t.ref.upsert_raw(OpRule { tag: OP_MUL, fixity: OpFixity.infix, precedence: 7, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_DIV, fixity: OpFixity.infix, precedence: 7, associativity: Assoc.left })!;
+        t.ref.upsert_raw(OpRule { tag: OP_REM, fixity: OpFixity.infix, precedence: 7, associativity: Assoc.left })!;
+        -- Precedence 8: exponentiation ** (RIGHT associative: 2 ** 3 ** 2 == 512)
+        t.ref.upsert_raw(OpRule { tag: OP_POW, fixity: OpFixity.infix, precedence: 8, associativity: Assoc.right })!;
+        -- Precedence 9: unary prefix - + not !
+        t.ref.upsert_raw(OpRule { tag: OP_SUB, fixity: OpFixity.prefix, precedence: 9, associativity: Assoc.right })!;
+        t.ref.upsert_raw(OpRule { tag: OP_ADD, fixity: OpFixity.prefix, precedence: 9, associativity: Assoc.right })!;
+        t.ref.upsert_raw(OpRule { tag: OP_NOT, fixity: OpFixity.prefix, precedence: 9, associativity: Assoc.right })!;
+        t.ref.upsert_raw(OpRule { tag: OP_BANG, fixity: OpFixity.prefix, precedence: 9, associativity: Assoc.right })!;
+        t
+    }
+
+    pub fn default_expr_table() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.default_expr_table_raw())
+    }
+}

@@ -1,0 +1,34 @@
+{-
+    `cli_kit` — SOTA declarative POSIX/GNU CLI argument & nested subcommand
+    parser, typed `ArgValue` decoders, and aligned `--help` renderer built
+    atop `lang.flurry.cli`.
+-}
+
+pub use schema.{
+    ArgSpec,
+    CliBool,
+    CliI64,
+    CliU64,
+    CommandNode,
+    CommandSpec,
+    OwnedArgSpec,
+    SubcommandSpec,
+    parse_bool_strict,
+    parse_i64_strict,
+    parse_u64_strict,
+};
+pub use parser.{
+    ArgBinding,
+    ArgSpan,
+    ArgvList,
+    CommandMatch,
+    ParsedMatches,
+    parse_argv,
+    parse_cmdline,
+};
+pub use help.{
+    render_help,
+    render_help_string,
+};
+
+use tests;

@@ -1,0 +1,427 @@
+use errors.JsonErr;
+use std.prelude.*;
+
+{-
+    Zero-copy streaming RFC 8259 JSON lexical scanner (`JsonScanner`) and
+    algebraic-effect token stream (`on_json_token`).
+    Borrows directly from the source `str` with zero heap allocations.
+-}
+
+pub enum JsonToken {
+    lbrace,
+    rbrace,
+    lbracket,
+    rbracket,
+    colon,
+    comma,
+    null_lit,
+    bool_lit(bool),
+    number_raw(str),
+    string_raw(str),
+    eof,
+}
+
+impl AsCell for JsonToken {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .number_raw(s) => s,
+            .string_raw(s) => s,
+            _ => empty_view(),
+        }
+    }
+}
+
+derive Clone, Copy, Eq for JsonToken;
+
+pub enum JsonTokenKind {
+    lbrace,
+    rbrace,
+    lbracket,
+    rbracket,
+    colon,
+    comma,
+    null_lit,
+    bool_true,
+    bool_false,
+    number_raw,
+    string_raw,
+    eof,
+}
+
+derive Clone, Copy, Eq for JsonTokenKind;
+
+pub struct JsonTokenSpan {
+    kind: JsonTokenKind,
+    start: u64,
+    len: u64,
+}
+
+derive Clone, Copy, Eq for JsonTokenSpan;
+
+impl JsonTokenSpan {
+    pub pure fn new(kind: JsonTokenKind, start: u64, len: u64) -> Self {
+        JsonTokenSpan { kind: kind, start: start, len: len }
+    }
+
+    pub pure fn kind(self) -> JsonTokenKind {
+        self.kind
+    }
+
+    pub pure fn start(self) -> u64 {
+        self.start
+    }
+
+    pub pure fn len(self) -> u64 {
+        self.len
+    }
+
+    pub fn slice_from(self, input: str) -> &input ?str {
+        input.slice(self.start, self.start.wrapping_add(self.len))
+    }
+}
+
+pub effect on_json_token(tok: JsonTokenSpan) -> void;
+
+pub pure fn is_json_ws(b: u8) -> bool {
+    b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+}
+
+pub pure fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 and b <= 57u8
+}
+
+pub pure fn decode_hex4_digit(b: u8) -> ?u32 {
+    if b >= 48u8 and b <= 57u8 {
+        (b - 48u8).as(u32)
+    } else if b >= 97u8 and b <= 102u8 {
+        ((b - 97u8) + 10u8).as(u32)
+    } else if b >= 65u8 and b <= 70u8 {
+        ((b - 65u8) + 10u8).as(u32)
+    } else {
+        null
+    }
+}
+
+pub struct JsonScanner {
+    input: str,
+    pos: u64,
+    len: u64,
+}
+
+impl AsCell for JsonScanner {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl JsonScanner {
+    pub fn new(input: str) -> &input Self {
+        JsonScanner {
+            input: input,
+            pos: 0u64,
+            len: input.byte_length(),
+        }
+    }
+
+    pub spec fn source(*self) -> MemoryView {
+        self.input.*
+    }
+
+    pub fn position(*self) -> u64 {
+        self.pos.*
+    }
+
+    pub fn remaining_len(*self) -> u64 {
+        self.len.*.wrapping_sub(self.pos.*)
+    }
+
+    pub fn skip_ws(*self) {
+        let len = self.len.*;
+        var p = self.pos.*;
+        while p < len {
+            let b = self.input.*.byte(p) match { v? => v, null => break };
+            if not is_json_ws(b) {
+                break;
+            }
+            p = p.wrapping_add(1u64);
+        }
+        self.pos.* = p;
+    }
+
+    pub fn peek_byte(*self) -> ?u8 {
+        let p = self.pos.*;
+        if p >= self.len.* {
+            return null;
+        }
+        self.input.*.byte(p)
+    }
+
+    fn match_literal(*self, lit: str) -> bool {
+        let lit_len = lit.byte_length();
+        let p = self.pos.*;
+        if self.len.*.wrapping_sub(p) < lit_len {
+            return false;
+        }
+        var i: u64 = 0u64;
+        while i < lit_len {
+            let a = self.input.*.byte(p.wrapping_add(i)) match { v? => v, null => return false };
+            let b = lit.byte(i) match { v? => v, null => return false };
+            if a != b {
+                return false;
+            }
+            i = i.wrapping_add(1u64);
+        }
+        self.pos.* = p.wrapping_add(lit_len);
+        true
+    }
+
+    fn scan_string_raw(*self) -> &self.input.* !JsonErr str {
+        -- Assumes current byte is '"' (34).
+        let len = self.len.*;
+        var p = self.pos.*.wrapping_add(1u64);
+        let content_start = p;
+        while p < len {
+            let b = self.input.*.byte(p) match { v? => v, null => return error JsonErr.UnexpectedEof };
+            if b == 34u8 {
+                let raw = self.input.*.slice(content_start, p) match {
+                    s? => s,
+                    null => return error JsonErr.InvalidString,
+                };
+                self.pos.* = p.wrapping_add(1u64);
+                return raw;
+            }
+            if b < 32u8 {
+                return error JsonErr.ControlCharInString;
+            }
+            if b == 92u8 {
+                p = p.wrapping_add(1u64);
+                if p >= len {
+                    return error JsonErr.UnexpectedEof;
+                }
+                let esc = self.input.*.byte(p) match { v? => v, null => return error JsonErr.UnexpectedEof };
+                if esc == 34u8 or esc == 92u8 or esc == 47u8 or esc == 98u8 or esc == 102u8 or esc == 110u8 or esc == 114u8 or esc == 116u8 {
+                    p = p.wrapping_add(1u64);
+                } else if esc == 117u8 {
+                    if len.wrapping_sub(p) < 5u64 {
+                        return error JsonErr.InvalidEscape;
+                    }
+                    var h: u64 = 1u64;
+                    while h <= 4u64 {
+                        let hb = self.input.*.byte(p.wrapping_add(h)) match {
+                            v? => v,
+                            null => return error JsonErr.InvalidEscape,
+                        };
+                        decode_hex4_digit(hb) match {
+                            _? => {},
+                            null => return error JsonErr.InvalidEscape,
+                        };
+                        h = h.wrapping_add(1u64);
+                    }
+                    p = p.wrapping_add(5u64);
+                } else {
+                    return error JsonErr.InvalidEscape;
+                }
+            } else {
+                p = p.wrapping_add(1u64);
+            }
+        }
+        error JsonErr.UnexpectedEof
+    }
+
+    fn scan_number_raw(*self) -> &self.input.* !JsonErr str {
+        let len = self.len.*;
+        let start = self.pos.*;
+        var p = start;
+
+        -- Optional leading minus (leading '+' is forbidden by RFC 8259).
+        if p < len {
+            let b = self.input.*.byte(p) match { v? => v, null => 0u8 };
+            if b == 45u8 {
+                p = p.wrapping_add(1u64);
+            }
+        }
+        if p >= len {
+            return error JsonErr.InvalidNumber;
+        }
+
+        -- Integer part: either single '0' (no leading zeros) or [1-9][0-9]*.
+        let first = self.input.*.byte(p) match { v? => v, null => return error JsonErr.InvalidNumber };
+        if first == 48u8 {
+            p = p.wrapping_add(1u64);
+            if p < len {
+                let next_b = self.input.*.byte(p) match { v? => v, null => 0u8 };
+                if is_ascii_digit(next_b) {
+                    return error JsonErr.InvalidNumber;
+                }
+            }
+        } else if first >= 49u8 and first <= 57u8 {
+            p = p.wrapping_add(1u64);
+            while p < len {
+                let d = self.input.*.byte(p) match { v? => v, null => break };
+                if not is_ascii_digit(d) {
+                    break;
+                }
+                p = p.wrapping_add(1u64);
+            }
+        } else {
+            return error JsonErr.InvalidNumber;
+        }
+
+        -- Optional fractional part: '.' followed by at least one digit.
+        if p < len {
+            let b = self.input.*.byte(p) match { v? => v, null => 0u8 };
+            if b == 46u8 {
+                p = p.wrapping_add(1u64);
+                if p >= len {
+                    return error JsonErr.InvalidNumber;
+                }
+                let d0 = self.input.*.byte(p) match { v? => v, null => return error JsonErr.InvalidNumber };
+                if not is_ascii_digit(d0) {
+                    return error JsonErr.InvalidNumber;
+                }
+                p = p.wrapping_add(1u64);
+                while p < len {
+                    let d = self.input.*.byte(p) match { v? => v, null => break };
+                    if not is_ascii_digit(d) {
+                        break;
+                    }
+                    p = p.wrapping_add(1u64);
+                }
+            }
+        }
+
+        -- Optional exponent part: ('e'|'E') ['+'|'-'] [0-9]+.
+        if p < len {
+            let b = self.input.*.byte(p) match { v? => v, null => 0u8 };
+            if b == 101u8 or b == 69u8 {
+                p = p.wrapping_add(1u64);
+                if p < len {
+                    let s = self.input.*.byte(p) match { v? => v, null => 0u8 };
+                    if s == 43u8 or s == 45u8 {
+                        p = p.wrapping_add(1u64);
+                    }
+                }
+                if p >= len {
+                    return error JsonErr.InvalidNumber;
+                }
+                let e0 = self.input.*.byte(p) match { v? => v, null => return error JsonErr.InvalidNumber };
+                if not is_ascii_digit(e0) {
+                    return error JsonErr.InvalidNumber;
+                }
+                p = p.wrapping_add(1u64);
+                while p < len {
+                    let d = self.input.*.byte(p) match { v? => v, null => break };
+                    if not is_ascii_digit(d) {
+                        break;
+                    }
+                    p = p.wrapping_add(1u64);
+                }
+            }
+        }
+
+        let raw = self.input.*.slice(start, p) match {
+            s? => s,
+            null => return error JsonErr.InvalidNumber,
+        };
+        self.pos.* = p;
+        raw
+    }
+
+    pub fn next_token(*self) -> &self.input.* !JsonErr JsonToken {
+        self.skip_ws();
+        let b = self.peek_byte() match {
+            v? => v,
+            null => return JsonToken.eof,
+        };
+        if b == 123u8 {
+            self.pos.* = self.pos.*.wrapping_add(1u64);
+            return JsonToken.lbrace;
+        }
+        if b == 125u8 {
+            self.pos.* = self.pos.*.wrapping_add(1u64);
+            return JsonToken.rbrace;
+        }
+        if b == 91u8 {
+            self.pos.* = self.pos.*.wrapping_add(1u64);
+            return JsonToken.lbracket;
+        }
+        if b == 93u8 {
+            self.pos.* = self.pos.*.wrapping_add(1u64);
+            return JsonToken.rbracket;
+        }
+        if b == 58u8 {
+            self.pos.* = self.pos.*.wrapping_add(1u64);
+            return JsonToken.colon;
+        }
+        if b == 44u8 {
+            self.pos.* = self.pos.*.wrapping_add(1u64);
+            return JsonToken.comma;
+        }
+        if b == 34u8 {
+            let s = self.scan_string_raw()!;
+            return JsonToken.string_raw(s);
+        }
+        if b == 116u8 {
+            if self.match_literal("true") {
+                return JsonToken.bool_lit(true);
+            }
+            return error JsonErr.UnexpectedToken;
+        }
+        if b == 102u8 {
+            if self.match_literal("false") {
+                return JsonToken.bool_lit(false);
+            }
+            return error JsonErr.UnexpectedToken;
+        }
+        if b == 110u8 {
+            if self.match_literal("null") {
+                return JsonToken.null_lit;
+            }
+            return error JsonErr.UnexpectedToken;
+        }
+        if b == 45u8 or is_ascii_digit(b) {
+            let n = self.scan_number_raw()!;
+            return JsonToken.number_raw(n);
+        }
+        error JsonErr.UnexpectedToken
+    }
+    pub fn next_token_span(*self) -> !JsonErr JsonTokenSpan {
+        self.skip_ws();
+        let start = self.pos.*;
+        let tok = self.next_token()!;
+        let end = self.pos.*;
+        tok match {
+            .lbrace => JsonTokenSpan.new(JsonTokenKind.lbrace, start, 1u64),
+            .rbrace => JsonTokenSpan.new(JsonTokenKind.rbrace, start, 1u64),
+            .lbracket => JsonTokenSpan.new(JsonTokenKind.lbracket, start, 1u64),
+            .rbracket => JsonTokenSpan.new(JsonTokenKind.rbracket, start, 1u64),
+            .colon => JsonTokenSpan.new(JsonTokenKind.colon, start, 1u64),
+            .comma => JsonTokenSpan.new(JsonTokenKind.comma, start, 1u64),
+            .null_lit => JsonTokenSpan.new(JsonTokenKind.null_lit, start, 4u64),
+            .bool_lit(v) => if v {
+                JsonTokenSpan.new(JsonTokenKind.bool_true, start, 4u64)
+            } else {
+                JsonTokenSpan.new(JsonTokenKind.bool_false, start, 5u64)
+            },
+            .number_raw(_) => JsonTokenSpan.new(JsonTokenKind.number_raw, start, end.wrapping_sub(start)),
+            .string_raw(_) => JsonTokenSpan.new(
+                JsonTokenKind.string_raw,
+                start.wrapping_add(1u64),
+                end.wrapping_sub(start).wrapping_sub(2u64),
+            ),
+            .eof => JsonTokenSpan.new(JsonTokenKind.eof, start, 0u64),
+        }
+    }
+}
+
+pub fn scan_json_stream(input: str) -> #on_json_token !JsonErr void {
+    var scanner = JsonScanner.new(input);
+    while true {
+        let span = scanner.ref.next_token_span()!;
+        let done = span.kind() matches JsonTokenKind.eof;
+        on_json_token(span)#;
+        if done {
+            break;
+        }
+    }
+}

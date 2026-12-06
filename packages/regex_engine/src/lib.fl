@@ -1,0 +1,10 @@
+use charset;
+use compiler;
+use errors;
+use tests;
+use vm;
+
+pub use charset.CharClass;
+pub use compiler.{Inst, MAX_COMPILED_INSTS, MAX_QUANTIFIER};
+pub use errors.RegexErr;
+pub use vm.{Captures, MatchSpan, Regex};

@@ -1,0 +1,901 @@
+use builtin.fmt.ByteWriter;
+use errors.CsvErr;
+use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+
+{-
+    RFC 4180 CSV/TSV zero-DOM streaming parser (`effect on_row` / `on_field`),
+    arena-backed `CsvTable<.A, .allocator>` with header-name indexing, minimal
+    auto-quoting `CsvWriter`, and Tier 2 `Serialize<.csv>` / `Deserialize<.csv>`.
+-}
+
+pub struct CsvOptions {
+    delimiter: u8,
+    quote_char: u8,
+    has_header: bool,
+    trim_whitespace: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvOptions;
+
+impl CsvOptions {
+    pub pure fn new(
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .has_header: bool = true,
+        .trim_whitespace: bool = false,
+    ) -> Self {
+        CsvOptions {
+            delimiter: delimiter,
+            quote_char: quote_char,
+            has_header: has_header,
+            trim_whitespace: trim_whitespace,
+        }
+    }
+
+    pub pure fn tsv(.has_header: bool = true, .trim_whitespace: bool = false) -> Self {
+        CsvOptions {
+            delimiter: 9u8,
+            quote_char: 34u8,
+            has_header: has_header,
+            trim_whitespace: trim_whitespace,
+        }
+    }
+}
+
+pub struct CsvSpan {
+    start: usize,
+    len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for CsvSpan;
+
+impl CsvSpan {
+    pub pure fn new(start: usize, len: usize) -> Self {
+        CsvSpan { start: start, len: len }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn len(self) -> usize {
+        self.len
+    }
+}
+
+pub struct CsvRowSlice {
+    start_cell: usize,
+    cell_count: usize,
+}
+
+derive Clone, Copy, Eq, Debug for CsvRowSlice;
+
+pub struct CsvRowEvent {
+    row_index: usize,
+    line_number: usize,
+    start_offset: u64,
+    end_offset: u64,
+    field_count: usize,
+    is_header: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvRowEvent;
+
+impl CsvRowEvent {
+    pub pure fn row_index(self) -> usize {
+        self.row_index
+    }
+
+    pub pure fn line_number(self) -> usize {
+        self.line_number
+    }
+
+    pub pure fn field_count(self) -> usize {
+        self.field_count
+    }
+
+    pub pure fn is_header(self) -> bool {
+        self.is_header
+    }
+
+    pub fn raw_slice(self, input: str) -> &input ?str {
+        input.slice(self.start_offset, self.end_offset)
+    }
+}
+
+pub struct CsvFieldEvent {
+    row_index: usize,
+    col_index: usize,
+    start_offset: u64,
+    end_offset: u64,
+    quoted: bool,
+    has_escaped_quote: bool,
+    is_header: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvFieldEvent;
+
+impl CsvFieldEvent {
+    pub pure fn row_index(self) -> usize {
+        self.row_index
+    }
+
+    pub pure fn col_index(self) -> usize {
+        self.col_index
+    }
+
+    pub pure fn is_quoted(self) -> bool {
+        self.quoted
+    }
+
+    pub pure fn has_escaped_quote(self) -> bool {
+        self.has_escaped_quote
+    }
+
+    pub pure fn is_header(self) -> bool {
+        self.is_header
+    }
+
+    pub fn raw_slice(self, input: str) -> &input ?str {
+        input.slice(self.start_offset, self.end_offset)
+    }
+
+    pub fn write_unescaped(
+        self,
+        input: str,
+        out: *W,
+        .quote_char: u8 = 34u8,
+    ) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        if not self.has_escaped_quote {
+            input.slice(self.start_offset, self.end_offset) match {
+                s? => return out.write_str(s),
+                null => return,
+            }
+        }
+        var p = self.start_offset;
+        while p < self.end_offset {
+            let b = input.byte(p) match { v? => v, null => break };
+            if b == quote_char and p.wrapping_add(1u64) < self.end_offset {
+                let nb = input.byte(p.wrapping_add(1u64)) match { v? => v, null => 0u8 };
+                if nb == quote_char {
+                    out.write_byte(quote_char)!;
+                    p = p.wrapping_add(2u64);
+                    continue;
+                }
+            }
+            out.write_byte(b)!;
+            p = p.wrapping_add(1u64);
+        }
+    }
+}
+
+pub effect on_row(row: CsvRowEvent) -> void;
+pub effect on_field(field: CsvFieldEvent) -> void;
+
+pub enum CsvStep {
+    field(CsvFieldEvent),
+    row(CsvRowEvent),
+    eof,
+}
+
+derive Clone, Copy, Eq for CsvStep;
+
+pure fn is_trim_ws(b: u8, delimiter: u8) -> bool {
+    (b == 32u8 or b == 9u8) and b != delimiter
+}
+
+fn trim_span_bounds(input: str, start: u64, end: u64, delimiter: u8) -> Tuple<u64, u64> {
+    var s = start;
+    var e = end;
+    while s < e {
+        let b = input.byte(s) match { v? => v, null => break };
+        if not is_trim_ws(b, delimiter) {
+            break;
+        }
+        s = s.wrapping_add(1u64);
+    }
+    while e > s {
+        let b = input.byte(e.wrapping_sub(1u64)) match { v? => v, null => break };
+        if not is_trim_ws(b, delimiter) {
+            break;
+        }
+        e = e.wrapping_sub(1u64);
+    }
+    (s, e)
+}
+
+pub struct CsvCursor {
+    input: str,
+    len: u64,
+    pos: u64,
+    line: usize,
+    record_idx: usize,
+    row_start: u64,
+    row_line: usize,
+    col: usize,
+    in_row: bool,
+    pending_row: ?CsvRowEvent,
+    delimiter: u8,
+    quote_char: u8,
+    has_header: bool,
+    trim_whitespace: bool,
+}
+
+impl AsCell for CsvCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl CsvCursor {
+    pub fn new(
+        input: str,
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .has_header: bool = true,
+        .trim_whitespace: bool = false,
+    ) -> &input Self {
+        CsvCursor {
+            input: input,
+            len: input.byte_length(),
+            pos: 0u64,
+            line: 1usize,
+            record_idx: 0usize,
+            row_start: 0u64,
+            row_line: 1usize,
+            col: 0usize,
+            in_row: false,
+            pending_row: null,
+            delimiter: delimiter,
+            quote_char: quote_char,
+            has_header: has_header,
+            trim_whitespace: trim_whitespace,
+        }
+    }
+
+    pub fn next_step(*self) -> !CsvErr CsvStep {
+        self.pending_row.* match {
+            ev? => {
+                self.pending_row.* = null;
+                self.in_row.* = false;
+                self.record_idx.* = self.record_idx.*.wrapping_add(1usize);
+                self.col.* = 0usize;
+                return CsvStep.row(ev);
+            },
+            null => {},
+        }
+
+        let input = self.input.*;
+        let len = self.len.*;
+        var pos = self.pos.*;
+
+        if not self.in_row.* {
+            if pos >= len {
+                return CsvStep.eof;
+            }
+            self.in_row.* = true;
+            self.row_start.* = pos;
+            self.row_line.* = self.line.*;
+            self.col.* = 0usize;
+        }
+
+        let delimiter = self.delimiter.*;
+        let qch = self.quote_char.*;
+        let trim_ws = self.trim_whitespace.*;
+        let record_idx = self.record_idx.*;
+        let is_header = self.has_header.* and record_idx == 0usize;
+        let col = self.col.*;
+        var line = self.line.*;
+
+        let field_raw_start = pos;
+        if trim_ws {
+            while pos < len {
+                let wb = input.byte(pos) match { v? => v, null => break };
+                if not is_trim_ws(wb, delimiter) {
+                    break;
+                }
+                pos = pos.wrapping_add(1u64);
+            }
+        }
+
+        let cur_b = if pos < len { input.byte(pos) } else { null };
+        let is_quoted = cur_b match {
+            b? => b == qch,
+            null => false,
+        };
+
+        var field_ev = CsvFieldEvent {
+            row_index: record_idx,
+            col_index: col,
+            start_offset: pos,
+            end_offset: pos,
+            quoted: false,
+            has_escaped_quote: false,
+            is_header: is_header,
+        };
+
+        if is_quoted {
+            let quote_open_line = line;
+            pos = pos.wrapping_add(1u64);
+            let content_start = pos;
+            var content_end = pos;
+            var has_escaped = false;
+            var closed = false;
+
+            while pos < len {
+                let b = input.byte(pos) match { v? => v, null => break };
+                if b == qch {
+                    if pos.wrapping_add(1u64) < len {
+                        let nb = input.byte(pos.wrapping_add(1u64)) match { v? => v, null => 0u8 };
+                        if nb == qch {
+                            has_escaped = true;
+                            pos = pos.wrapping_add(2u64);
+                            continue;
+                        }
+                    }
+                    content_end = pos;
+                    pos = pos.wrapping_add(1u64);
+                    closed = true;
+                    break;
+                }
+                if b == 10u8 {
+                    line = line.wrapping_add(1usize);
+                }
+                pos = pos.wrapping_add(1u64);
+            }
+
+            if not closed {
+                return error CsvErr.UnclosedQuote(quote_open_line);
+            }
+
+            if trim_ws {
+                while pos < len {
+                    let wb = input.byte(pos) match { v? => v, null => break };
+                    if not is_trim_ws(wb, delimiter) {
+                        break;
+                    }
+                    pos = pos.wrapping_add(1u64);
+                }
+            }
+
+            field_ev = CsvFieldEvent {
+                row_index: record_idx,
+                col_index: col,
+                start_offset: content_start,
+                end_offset: content_end,
+                quoted: true,
+                has_escaped_quote: has_escaped,
+                is_header: is_header,
+            };
+        } else {
+            pos = field_raw_start;
+            let unq_start = pos;
+            while pos < len {
+                let b = input.byte(pos) match { v? => v, null => break };
+                if b == delimiter or b == 10u8 or b == 13u8 {
+                    break;
+                }
+                if b == qch {
+                    return error CsvErr.InvalidQuote(line);
+                }
+                pos = pos.wrapping_add(1u64);
+            }
+            let unq_end = pos;
+            let (fs, fe) = if trim_ws {
+                trim_span_bounds(input, unq_start, unq_end, delimiter)
+            } else {
+                (unq_start, unq_end)
+            };
+            field_ev = CsvFieldEvent {
+                row_index: record_idx,
+                col_index: col,
+                start_offset: fs,
+                end_offset: fe,
+                quoted: false,
+                has_escaped_quote: false,
+                is_header: is_header,
+            };
+        }
+
+        let next_col = col.wrapping_add(1usize);
+        self.col.* = next_col;
+
+        if pos >= len {
+            self.pos.* = pos;
+            self.line.* = line;
+            self.pending_row.* = CsvRowEvent {
+                row_index: record_idx,
+                line_number: self.row_line.*,
+                start_offset: self.row_start.*,
+                end_offset: pos,
+                field_count: next_col,
+                is_header: is_header,
+            };
+            return CsvStep.field(field_ev);
+        }
+
+        let after = input.byte(pos) match { v? => v, null => 0u8 };
+        if after == delimiter {
+            self.pos.* = pos.wrapping_add(1u64);
+            self.line.* = line;
+            return CsvStep.field(field_ev);
+        } else if after == 10u8 {
+            let row_end = pos;
+            self.pos.* = pos.wrapping_add(1u64);
+            self.line.* = line.wrapping_add(1usize);
+            self.pending_row.* = CsvRowEvent {
+                row_index: record_idx,
+                line_number: self.row_line.*,
+                start_offset: self.row_start.*,
+                end_offset: row_end,
+                field_count: next_col,
+                is_header: is_header,
+            };
+            return CsvStep.field(field_ev);
+        } else if after == 13u8 {
+            let row_end = pos;
+            pos = pos.wrapping_add(1u64);
+            if pos < len and (input.byte(pos) matches 10u8?) {
+                pos = pos.wrapping_add(1u64);
+            }
+            self.pos.* = pos;
+            self.line.* = line.wrapping_add(1usize);
+            self.pending_row.* = CsvRowEvent {
+                row_index: record_idx,
+                line_number: self.row_line.*,
+                start_offset: self.row_start.*,
+                end_offset: row_end,
+                field_count: next_col,
+                is_header: is_header,
+            };
+            return CsvStep.field(field_ev);
+        } else {
+            return error CsvErr.InvalidQuote(line);
+        }
+    }
+}
+
+{-
+    Zero-allocation RFC 4180 streaming parser emitting `on_field` for each field
+    and `on_row` at the completion of each record.
+-}
+pub fn stream_csv(
+    input: str,
+    .delimiter: u8 = 44u8,
+    .quote_char: u8 = 34u8,
+    .has_header: bool = true,
+    .trim_whitespace: bool = false,
+) -> #on_row #on_field !CsvErr void {
+    var cursor = CsvCursor.new(
+        input,
+        .delimiter = delimiter,
+        .quote_char = quote_char,
+        .has_header = has_header,
+        .trim_whitespace = trim_whitespace,
+    );
+    while true {
+        let step = cursor.ref.next_step()!;
+        step match {
+            .field(ev) => on_field(ev)#,
+            .row(ev) => on_row(ev)#,
+            .eof => break,
+        }
+    }
+}
+
+-- ── Minimal-Quoting RFC 4180 CsvWriter ───────────────────────────────────────
+
+pub pure fn field_needs_quoting(text: str, delimiter: u8, quote_char: u8) -> bool {
+    let len = text.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = text.byte(i) match { v? => v, null => break };
+        if b == delimiter or b == quote_char or b == 10u8 or b == 13u8 {
+            return true;
+        }
+        i = i.wrapping_add(1u64);
+    }
+    false
+}
+
+pub struct CsvWriter {
+    delimiter: u8,
+    quote_char: u8,
+    crlf: bool,
+    at_row_start: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvWriter;
+
+impl CsvWriter {
+    pub pure fn new(
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .crlf: bool = false,
+    ) -> Self {
+        CsvWriter {
+            delimiter: delimiter,
+            quote_char: quote_char,
+            crlf: crlf,
+            at_row_start: true,
+        }
+    }
+
+    pub fn write_field(*self, text: str, out: *W) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        if not self.at_row_start.* {
+            out.write_byte(self.delimiter.*)!;
+        }
+        self.at_row_start.* = false;
+
+        let delim = self.delimiter.*;
+        let q = self.quote_char.*;
+        if not field_needs_quoting(text, delim, q) {
+            return out.write_str(text);
+        }
+
+        out.write_byte(q)!;
+        let len = text.byte_length();
+        var i: u64 = 0u64;
+        while i < len {
+            let b = text.byte(i) match { v? => v, null => break };
+            if b == q {
+                out.write_byte(q)!;
+                out.write_byte(q)!;
+            } else {
+                out.write_byte(b)!;
+            }
+            i = i.wrapping_add(1u64);
+        }
+        out.write_byte(q)
+    }
+
+    pub fn end_record(*self, out: *W) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        if self.crlf.* {
+            out.write_byte(13u8)!;
+        }
+        out.write_byte(10u8)!;
+        self.at_row_start.* = true;
+    }
+}
+
+-- ── Owned Arena-Backed CsvTable<.A, .allocator> ──────────────────────────────
+
+pub struct CsvTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    text_slab: String<.A = A, .allocator = allocator>,
+    headers: Vec<CsvSpan, .A = A, .allocator = allocator>,
+    rows: Vec<CsvRowSlice, .A = A, .allocator = allocator>,
+    cells: Vec<CsvSpan, .A = A, .allocator = allocator>,
+    has_header: bool,
+}
+
+impl CsvTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.text_slab.buffer()
+    }
+
+    pub fn new(.has_header: bool = true) -> Self {
+        CsvTable<.A = A, .allocator = alloc> {
+            text_slab: String<.A = A, .allocator = alloc>.new(),
+            headers: Vec<CsvSpan, .A = A, .allocator = alloc>.new(),
+            rows: Vec<CsvRowSlice, .A = A, .allocator = alloc>.new(),
+            cells: Vec<CsvSpan, .A = A, .allocator = alloc>.new(),
+            has_header: has_header,
+        }
+    }
+
+    pub fn has_header(*self) -> bool {
+        self.has_header.*
+    }
+
+    pub fn header_count(*self) -> usize {
+        self.headers.len()
+    }
+
+    pub fn row_count(*self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn row_len(*self, row: usize) -> ?usize {
+        self.rows.get(row) match {
+            r? => r.cell_count,
+            null => null,
+        }
+    }
+
+    pub fn header(*self, col: usize) -> &self.text_slab.buffer() ?str {
+        let slab = self.text_slab.as_str();
+        let sp = self.headers.get(col) match { s? => s, null => return null };
+        let start = sp.start().as(u64);
+        let end = sp.start().wrapping_add(sp.len()).as(u64);
+        slab.slice(start, end)
+    }
+
+    pub fn column_index(*self, name: str) -> ?usize {
+        let slab = self.text_slab.as_str();
+        let count = self.headers.len();
+        var i: usize = 0usize;
+        while i < count {
+            let sp = self.headers.get(i) match { s? => s, null => break };
+            let start = sp.start().as(u64);
+            let end = sp.start().wrapping_add(sp.len()).as(u64);
+            let h = slab.slice(start, end) match { s? => s, null => "" };
+            if h == name {
+                return i;
+            }
+            i = i.wrapping_add(1usize);
+        }
+        null
+    }
+
+    pub fn get(*self, row: usize, col: usize) -> &self.text_slab.buffer() ?str {
+        let slab = self.text_slab.as_str();
+        let r = self.rows.get(row) match { v? => v, null => return null };
+        if col >= r.cell_count {
+            return null;
+        }
+        let sp = self.cells.get(r.start_cell.wrapping_add(col)) match {
+            s? => s,
+            null => return null,
+        };
+        let start = sp.start().as(u64);
+        let end = sp.start().wrapping_add(sp.len()).as(u64);
+        slab.slice(start, end)
+    }
+
+    pub fn get_by_name(*self, row: usize, col_name: str) -> &self.text_slab.buffer() ?str {
+        let slab = self.text_slab.as_str();
+        let col = self.column_index(col_name) match { idx? => idx, null => return null };
+        let r = self.rows.get(row) match { v? => v, null => return null };
+        if col >= r.cell_count {
+            return null;
+        }
+        let sp = self.cells.get(r.start_cell.wrapping_add(col)) match {
+            s? => s,
+            null => return null,
+        };
+        let start = sp.start().as(u64);
+        let end = sp.start().wrapping_add(sp.len()).as(u64);
+        slab.slice(start, end)
+    }
+
+    fn push_field_event(*self, input: str, ev: CsvFieldEvent, quote_char: u8) -> !AllocErr CsvSpan {
+        let start = self.text_slab.len();
+        if not ev.has_escaped_quote() {
+            let raw = ev.raw_slice(input) match { s? => s, null => "" };
+            self.text_slab.push_str(raw)!;
+        } else {
+            var tmp = Vec<u8, .A = A, .allocator = alloc>.new();
+            ev.write_unescaped(input, tmp.ref, .quote_char = quote_char)!;
+            let unesc = String<.A = A, .allocator = alloc>.from_utf8(tmp) match {
+                s! => s,
+                error _ => String<.A = A, .allocator = alloc>.new(),
+            };
+            self.text_slab.push_str(unesc.ref.as_str())!;
+        }
+        let len = self.text_slab.len().wrapping_sub(start);
+        CsvSpan.new(start, len)
+    }
+
+    pub fn write_csv_into(
+        *self,
+        out: *W,
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .crlf: bool = false,
+    ) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        var writer = CsvWriter.new(.delimiter = delimiter, .quote_char = quote_char, .crlf = crlf);
+        let slab = self.text_slab.as_str();
+
+        if self.has_header.* and self.headers.len() > 0usize {
+            var c: usize = 0usize;
+            while c < self.headers.len() {
+                let sp = self.headers.get(c) match { s? => s, null => break };
+                let s = slab.slice(sp.start().as(u64), sp.start().wrapping_add(sp.len()).as(u64)) match {
+                    v? => v,
+                    null => "",
+                };
+                writer.ref.write_field(s, out)!;
+                c = c.wrapping_add(1usize);
+            }
+            writer.ref.end_record(out)!;
+        }
+
+        var r: usize = 0usize;
+        while r < self.rows.len() {
+            let row = self.rows.get(r) match { v? => v, null => break };
+            var c: usize = 0usize;
+            while c < row.cell_count {
+                let sp = self.cells.get(row.start_cell.wrapping_add(c)) match { s? => s, null => break };
+                let s = slab.slice(sp.start().as(u64), sp.start().wrapping_add(sp.len()).as(u64)) match {
+                    v? => v,
+                    null => "",
+                };
+                writer.ref.write_field(s, out)!;
+                c = c.wrapping_add(1usize);
+            }
+            writer.ref.end_record(out)!;
+            r = r.wrapping_add(1usize);
+        }
+    }
+
+    fn to_csv_string_alloc(
+        *self,
+        delimiter: u8,
+        quote_char: u8,
+        crlf: bool,
+    ) -> !AllocErr String<.A = A, .allocator = alloc> {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+        self.write_csv_into(buf.ref, .delimiter = delimiter, .quote_char = quote_char, .crlf = crlf)!;
+        String<.A = A, .allocator = alloc>.from_utf8(buf) match {
+            s! => s,
+            error _ => String<.A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn to_csv_string(
+        *self,
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .crlf: bool = false,
+    ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.to_csv_string_alloc(delimiter, quote_char, crlf)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.to_csv_string_alloc(delimiter, quote_char, crlf)
+        }
+    }
+}
+
+fn parse_csv_alloc(
+    input: str,
+    delimiter: u8,
+    quote_char: u8,
+    has_header: bool,
+    trim_whitespace: bool,
+) -> ![AllocErr, CsvErr] CsvTable<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var table = CsvTable<.A = A, .allocator = allocator>.new(.has_header = has_header);
+    var cursor = CsvCursor.new(
+        input,
+        .delimiter = delimiter,
+        .quote_char = quote_char,
+        .has_header = has_header,
+        .trim_whitespace = trim_whitespace,
+    );
+    var row_start_cell: usize = 0usize;
+
+    while true {
+        let step = cursor.ref.next_step()!;
+        step match {
+            .field(ev) => {
+                let sp = table.ref.push_field_event(input, ev, quote_char)!;
+                if ev.is_header() {
+                    table.ref.headers.push(sp)!;
+                } else {
+                    table.ref.cells.push(sp)!;
+                }
+            },
+            .row(row_ev) => {
+                if not row_ev.is_header() {
+                    let count = table.ref.cells.len().wrapping_sub(row_start_cell);
+                    table.ref.rows.push(CsvRowSlice {
+                        start_cell: row_start_cell,
+                        cell_count: count,
+                    })!;
+                    row_start_cell = table.ref.cells.len();
+                }
+            },
+            .eof => break,
+        }
+    }
+
+    table
+}
+
+pub fn parse_csv(
+    input: str,
+    .delimiter: u8 = 44u8,
+    .quote_char: u8 = 34u8,
+    .has_header: bool = true,
+    .trim_whitespace: bool = false,
+) -> !DecideAllocErr(allocator) !CsvErr CsvTable<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        parse_csv_alloc<.A = A, .allocator = allocator>(
+            input,
+            delimiter,
+            quote_char,
+            has_header,
+            trim_whitespace,
+        )! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        parse_csv_alloc<.A = A, .allocator = allocator>(
+            input,
+            delimiter,
+            quote_char,
+            has_header,
+            trim_whitespace,
+        )
+    }
+}
+
+impl Serialize<.csv> for CsvTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn serialize_into(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        self.write_csv_into(writer, .delimiter = 44u8, .quote_char = 34u8, .crlf = false)
+    }
+}
+
+impl Deserialize<.csv> for CsvTable {
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var raw = Vec<u8>.with_capacity(input.len())! {
+            _ => builtin.control.runtime_abort(),
+        };
+        var i: usize = 0usize;
+        while i < input.len() {
+            let b = input.get(i) match { v? => v, null => break };
+            raw.ref.push(b)! {
+                _ => builtin.control.runtime_abort(),
+            };
+            i = i.wrapping_add(1usize);
+        }
+        let text = String.from_utf8(raw) match {
+            s! => s,
+            error _ => return error DeserializeErr.InvalidUtf8,
+        };
+        parse_csv(text.ref.as_str()) match {
+            tbl! => tbl,
+            error e => error e.to_deserialize_err(),
+        }
+    }
+}

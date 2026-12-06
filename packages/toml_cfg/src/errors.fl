@@ -1,0 +1,48 @@
+use builtin.fmt.{ByteWriter, Debug}
+use config.ConfigErr;
+use std.prelude.*;
+
+{-
+    TOML v1.0 parsing and schema error enumeration with lossless projection
+    into Tier 2 `config.ConfigErr`.
+-}
+pub enum TomlErr {
+    UnexpectedEof,
+    SyntaxError,
+    InvalidKey,
+    DuplicateKey,
+    InvalidString,
+    InvalidEscape,
+    InvalidNumber,
+    TypeConflict,
+    DepthLimitExceeded,
+    InvalidUtf8,
+}
+
+derive Clone, Copy, Eq for TomlErr;
+
+impl Debug for TomlErr {
+    fn write_debug(*self, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnexpectedEof => out.write_str("TomlErr.UnexpectedEof"),
+            .SyntaxError => out.write_str("TomlErr.SyntaxError"),
+            .InvalidKey => out.write_str("TomlErr.InvalidKey"),
+            .DuplicateKey => out.write_str("TomlErr.DuplicateKey"),
+            .InvalidString => out.write_str("TomlErr.InvalidString"),
+            .InvalidEscape => out.write_str("TomlErr.InvalidEscape"),
+            .InvalidNumber => out.write_str("TomlErr.InvalidNumber"),
+            .TypeConflict => out.write_str("TomlErr.TypeConflict"),
+            .DepthLimitExceeded => out.write_str("TomlErr.DepthLimitExceeded"),
+            .InvalidUtf8 => out.write_str("TomlErr.InvalidUtf8"),
+        }
+    }
+}
+
+impl TomlErr {
+    pub pure fn to_config_err(self) -> ConfigErr {
+        self match {
+            .TypeConflict => ConfigErr.TypeMismatch,
+            _ => ConfigErr.ParseFailed,
+        }
+    }
+}

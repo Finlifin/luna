@@ -1,0 +1,224 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use errors.DiffErr;
+use myers.{EditOp, diff_bytes, diff_lines, diff_slice};
+use patch.{apply_patch, unified_diff};
+use similarity.{
+    damerau_levenshtein,
+    jaro_similarity,
+    jaro_winkler_similarity,
+    lcs_length,
+    levenshtein,
+};
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn check_near(actual: f64, expected: f64, tol: f64) {
+    let diff = if actual >= expected { actual - expected } else { expected - actual };
+    assumes diff <= tol;
+}
+
+test diff_myers_classic_paper_example_and_reconstruction {
+    -- Eugene Myers (1986) canonical example: "ABCABBA" -> "CBABAC" has edit distance D = 5
+    let old_s = "ABCABBA";
+    let new_s = "CBABAC";
+    let ops = diff_bytes(old_s, new_s);
+
+    var edits: usize = 0;
+    var reconstructed_new = String.new();
+    var reconstructed_old = String.new();
+    let cnt = ops.ref.len();
+    var i: usize = 0;
+    while i < cnt {
+        let op = ops.ref.get(i) match {
+            v? => v,
+            null => break,
+        }
+        op match {
+            .equal(oi, ni) => {
+                let s_o = old_s.slice(oi.as(u64), (oi + 1).as(u64)) match { s? => s, null => "" };
+                let s_n = new_s.slice(ni.as(u64), (ni + 1).as(u64)) match { s? => s, null => "" };
+                check(s_o == s_n);
+                let _ = reconstructed_old.ref.push_str(s_o);
+                let _ = reconstructed_new.ref.push_str(s_n);
+            },
+            .delete(oi) => {
+                edits = edits + 1;
+                let s_o = old_s.slice(oi.as(u64), (oi + 1).as(u64)) match { s? => s, null => "" };
+                let _ = reconstructed_old.ref.push_str(s_o);
+            },
+            .insert(ni) => {
+                edits = edits + 1;
+                let s_n = new_s.slice(ni.as(u64), (ni + 1).as(u64)) match { s? => s, null => "" };
+                let _ = reconstructed_new.ref.push_str(s_n);
+            },
+        }
+        i = i + 1;
+    }
+    check(edits == 5);
+    check(reconstructed_old.ref.as_str() == old_s);
+    check(reconstructed_new.ref.as_str() == new_s);
+
+    -- Generic slice diff
+    var a_vec = Vec<i32>.new();
+    let _ = a_vec.ref.push(1);
+    let _ = a_vec.ref.push(2);
+    let _ = a_vec.ref.push(3);
+    let _ = a_vec.ref.push(4);
+    var b_vec = Vec<i32>.new();
+    let _ = b_vec.ref.push(1);
+    let _ = b_vec.ref.push(9);
+    let _ = b_vec.ref.push(3);
+    let _ = b_vec.ref.push(4);
+    let _ = b_vec.ref.push(5);
+    let s_ops = diff_slice(a_vec.ref.as_slice(), b_vec.ref.as_slice());
+    var s_edits: usize = 0;
+    var k: usize = 0;
+    while k < s_ops.ref.len() {
+        let op = s_ops.ref.get(k) match { v? => v, null => break };
+        op match {
+            .equal(_, _) => {},
+            _ => { s_edits = s_edits + 1; },
+        }
+        k = k + 1;
+    }
+    check(s_edits == 3);
+}
+
+test diff_unified_patch_roundtrip_multi_hunk {
+    let old_doc = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n";
+    let new_doc = "line 1\nline TWO\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline ELEVEN\ninserted 11.5\nline 12\n";
+
+    -- Default context = 3 splits distant edits into 2 separate hunks
+    let patch_text = unified_diff(old_doc, new_doc, .old_label = "old.fl", .new_label = "new.fl");
+    check(patch_text.ref.as_str().contains("--- old.fl\n+++ new.fl\n"));
+    check(patch_text.ref.as_str().contains("-line 2\n+line TWO\n"));
+    check(patch_text.ref.as_str().contains("+inserted 11.5\n"));
+
+    let restored = apply_patch(old_doc, patch_text.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(restored.ref.as_str() == new_doc);
+
+    -- Also verify context = 0 and context = 1 round-trips
+    let p0 = unified_diff(old_doc, new_doc, .context = 0);
+    let r0 = apply_patch(old_doc, p0.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(r0.ref.as_str() == new_doc);
+
+    let p1 = unified_diff(old_doc, new_doc, .context = 1);
+    let r1 = apply_patch(old_doc, p1.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(r1.ref.as_str() == new_doc);
+}
+
+test diff_unified_patch_edge_cases_and_errors {
+    -- Identical documents produce empty patch and round-trip identically
+    let same = "alpha\nbeta\n";
+    let empty_p = unified_diff(same, same);
+    check(empty_p.ref.is_empty());
+    let same_out = apply_patch(same, empty_p.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(same_out.ref.as_str() == same);
+
+    -- Empty -> non-empty and non-empty -> empty
+    let p_add = unified_diff("", "hello\nworld\n");
+    let r_add = apply_patch("", p_add.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(r_add.ref.as_str() == "hello\nworld\n");
+
+    let p_del = unified_diff("hello\nworld\n", "");
+    let r_del = apply_patch("hello\nworld\n", p_del.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(r_del.ref.as_str() == "");
+
+    -- Trailing newline presence difference preserved losslessly
+    let p_nl = unified_diff("no-nl", "no-nl\n");
+    let r_nl = apply_patch("no-nl", p_nl.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(r_nl.ref.as_str() == "no-nl\n");
+
+    let p_rm_nl = unified_diff("a\nb\n", "a\nb");
+    let r_rm_nl = apply_patch("a\nb\n", p_rm_nl.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    }
+    check(r_rm_nl.ref.as_str() == "a\nb");
+
+    -- Corrupted context produces DiffErr.ContextMismatch
+    let bad = apply_patch("wrong\ncontent\n", p_rm_nl.ref.as_str());
+    check(bad match {
+        error .ContextMismatch => true,
+        _ => false,
+    });
+}
+
+test diff_string_similarity_suite {
+    -- Levenshtein
+    check(levenshtein("kitten", "sitting") == 3);
+    check(levenshtein("flaw", "lawn") == 2);
+    check(levenshtein("", "abc") == 3);
+    check(levenshtein("same", "same") == 0);
+
+    -- True unrestricted Damerau-Levenshtein (including adjacent swaps & edit-after-swap)
+    check(damerau_levenshtein("ab", "ba") == 1);
+    check(damerau_levenshtein("ca", "abc") == 2);
+    check(damerau_levenshtein("algorithm", "altruistic") == 6);
+    check(damerau_levenshtein("kitten", "sitting") == 3);
+
+    -- Jaro & Jaro-Winkler reference test vectors
+    let j1 = jaro_similarity("MARTHA", "MARHTA");
+    check_near(j1, 0.944444, 0.001);
+    let jw1 = jaro_winkler_similarity("MARTHA", "MARHTA");
+    check_near(jw1, 0.961111, 0.001);
+    let jw2 = jaro_winkler_similarity("DWAYNE", "DUANE");
+    check_near(jw2, 0.840, 0.002);
+    let jw3 = jaro_winkler_similarity("DIXON", "DICKSONX");
+    check_near(jw3, 0.8133, 0.002);
+    let jw_eq = jaro_winkler_similarity("identical", "identical");
+    check_near(jw_eq, 1.0, 0.0001);
+    let jw_zero = jaro_winkler_similarity("abc", "xyz");
+    check_near(jw_zero, 0.0, 0.0001);
+
+    -- LCS length
+    check(lcs_length("ABCBDAB", "BDCABA") == 4);
+    check(lcs_length("AGGTAB", "GXTXAYB") == 4);
+    check(lcs_length("flurry", "flurry") == 6);
+    check(lcs_length("abc", "def") == 0);
+}
+
+test diff_custom_arena_allocator {
+    var arena = ArenaAllocator.new();
+    let old_t = "alpha\nbeta\ngamma\n";
+    let new_t = "alpha\nBETA\ngamma\ndelta\n";
+    let ops = diff_lines<.A = ArenaAllocator, .allocator = arena.ref>(old_t, new_t) match {
+        v! => v,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    check(ops.ref.len() == 5);
+    let patch_s = unified_diff<.A = ArenaAllocator, .allocator = arena.ref>(old_t, new_t) match {
+        s! => s,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    let applied = apply_patch<.A = ArenaAllocator, .allocator = arena.ref>(old_t, patch_s.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    check(applied.ref.as_str() == new_t);
+    check(arena.ref.total_allocated() > 0);
+}

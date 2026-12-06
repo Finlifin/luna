@@ -1,0 +1,623 @@
+{-
+    Modern S3-FIFO Cache (Yang et al., SOSP 2023 — "FIFO Queues are All You Need
+    for Cache Eviction") with three O(1) queues:
+    - Small FIFO queue `S` (~10% capacity, configurable via `.small_percent`)
+    - Main FIFO queue `M` (~90% capacity, second-chance FIFO with 2-bit freq cap = 3)
+    - Ghost FIFO queue `G` (tracks recently evicted cold keys from `S` for instant
+      re-admission into `M`)
+
+    Properties:
+    - O(1) amortized `get`/`peek`/`put`/`put_with_evict`/`remove`/`contains`/`clear`
+    - Zero list mutation on cache hits (only saturating 2-bit frequency increment!)
+    - Scan-resistant: cold sequential scans cycle through `S` without evicting hot `M` items
+    - Raises algebraic effect `on_evict<K, V>(key, value, reason)#` on eviction,
+      plus zero-effect `put` convenience wrapper
+    - Runtime-dependent allocator support (`DefaultAllocator.default` + `DecideAllocErr`/`deliver_alloc`)
+-}
+use effects.{CacheErr, EvictionReason, on_evict};
+use std.collections.{HashMap, Vec, VecDeque};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
+
+const NONE_IDX: usize = 18446744073709551615usize;
+const MAX_FREQ: u8 = 3u8;
+
+enum QueueKind {
+    none,
+    small,
+    main,
+}
+
+derive Copy, Clone, Eq, Debug for QueueKind;
+
+struct S3Payload
+where
+    K,
+    V,
+{
+    key: K,
+    value: V,
+}
+
+struct S3Evicted
+where
+    K,
+    V,
+{
+    key: K,
+    value: V,
+    reason: EvictionReason,
+}
+
+struct S3Node
+where
+    K,
+    V,
+{
+    payload: ?S3Payload<K, V>,
+    freq: u8,
+    queue: QueueKind,
+    prev: usize,
+    next: usize,
+}
+
+impl S3Node<K, V>
+where
+    K,
+    V,
+{
+    fn vacant(next_free: usize) -> Self {
+        S3Node<K, V> {
+            payload: null,
+            freq: 0u8,
+            queue: QueueKind.none,
+            prev: NONE_IDX,
+            next: next_free,
+        }
+    }
+
+    fn occupied(key: K, value: V, queue: QueueKind) -> Self {
+        S3Node<K, V> {
+            payload: S3Payload<K, V> {
+                key: key,
+                value: value,
+            },
+            freq: 0u8,
+            queue: queue,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+        }
+    }
+}
+
+pub struct S3FifoCache
+where
+    K,
+    V,
+    .A: Type = DefaultAllocator,
+    requires K :- Eq + Hash + Clone,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<S3Node<K, V>, .A = A, .allocator = allocator>,
+    index: HashMap<K, usize, .A = A, .allocator = allocator>,
+    ghost_queue: VecDeque<K, .A = A, .allocator = allocator>,
+    ghost_index: HashMap<K, usize, .A = A, .allocator = allocator>,
+    cap: usize,
+    small_cap: usize,
+    main_cap: usize,
+    ghost_cap: usize,
+    small_head: usize,
+    small_tail: usize,
+    small_len: usize,
+    main_head: usize,
+    main_tail: usize,
+    main_len: usize,
+    free_head: usize,
+}
+
+impl S3FifoCache<K, V, .A = A, .allocator = alloc>
+where
+    K :- Eq + Hash + Clone,
+    V,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- Creates an S3-FIFO cache with total `capacity` and Small-queue share `small_percent` (1..=50, default 10%).
+    pub fn new(capacity: usize, .small_percent: usize = 10usize) -> !CacheErr Self {
+        if capacity == 0 {
+            return error CacheErr.ZeroCapacity;
+        }
+        if small_percent == 0 or small_percent > 50 {
+            return error CacheErr.InvalidSmallRatio;
+        }
+        let small_cap = if capacity == 1 {
+            0usize
+        } else {
+            let denom: usize = 100;
+            let scaled = if denom > 0 {
+                capacity.wrapping_mul(small_percent) / denom
+            } else {
+                0usize
+            };
+            let clamped_lo = if scaled == 0 { 1usize } else { scaled };
+            if clamped_lo >= capacity { capacity - 1 } else { clamped_lo }
+        }
+        let main_cap = capacity - small_cap;
+        let ghost_cap = if main_cap > 0 { main_cap } else { capacity };
+
+        S3FifoCache<K, V, .A = A, .allocator = alloc> {
+            nodes: Vec<S3Node<K, V>, .A = A, .allocator = alloc>.new(),
+            index: HashMap<K, usize, .A = A, .allocator = alloc>.new(),
+            ghost_queue: VecDeque<K, .A = A, .allocator = alloc>.new(),
+            ghost_index: HashMap<K, usize, .A = A, .allocator = alloc>.new(),
+            cap: capacity,
+            small_cap: small_cap,
+            main_cap: main_cap,
+            ghost_cap: ghost_cap,
+            small_head: NONE_IDX,
+            small_tail: NONE_IDX,
+            small_len: 0,
+            main_head: NONE_IDX,
+            main_tail: NONE_IDX,
+            main_len: 0,
+            free_head: NONE_IDX,
+        }
+    }
+
+    pub fn capacity(*self) -> usize {
+        self.cap.*
+    }
+
+    pub fn small_capacity(*self) -> usize {
+        self.small_cap.*
+    }
+
+    pub fn main_capacity(*self) -> usize {
+        self.main_cap.*
+    }
+
+    pub fn len(*self) -> usize {
+        self.small_len.* + self.main_len.*
+    }
+
+    pub fn small_len(*self) -> usize {
+        self.small_len.*
+    }
+
+    pub fn main_len(*self) -> usize {
+        self.main_len.*
+    }
+
+    pub fn ghost_len(*self) -> usize {
+        self.ghost_index.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains(*self, key: *K) -> bool {
+        self.index.contains_key_ref(key)
+    }
+
+    pub fn ghost_contains(*self, key: *K) -> bool {
+        self.ghost_index.contains_key_ref(key)
+    }
+
+    -- ── Intrusive queue helpers for Small & Main FIFOs ─────────────────────
+
+    fn set_prev(*self, idx: usize, prev: usize) {
+        let _ = self.nodes.with_ref(idx, |np| {
+            np.prev.* = prev;
+        });
+    }
+
+    fn set_next(*self, idx: usize, next: usize) {
+        let _ = self.nodes.with_ref(idx, |np| {
+            np.next.* = next;
+        });
+    }
+
+    fn node_meta(*self, idx: usize) -> Tuple<QueueKind, u8, usize, usize> {
+        self.nodes.with_ref(idx, |np| (np.queue.*, np.freq.*, np.prev.*, np.next.*)) match {
+            m? => m,
+            null => (QueueKind.none, 0u8, NONE_IDX, NONE_IDX),
+        }
+    }
+
+    fn set_node_queue_and_freq(*self, idx: usize, queue: QueueKind, freq: u8) {
+        let _ = self.nodes.with_ref(idx, |np| {
+            np.queue.* = queue;
+            np.freq.* = freq;
+        });
+    }
+
+    fn bump_freq(*self, idx: usize) {
+        let _ = self.nodes.with_ref(idx, |np| {
+            let cur = np.freq.*;
+            if cur < MAX_FREQ {
+                np.freq.* = cur + 1u8;
+            }
+        });
+    }
+
+    fn push_small_head(*self, idx: usize) {
+        let old = self.small_head.*;
+        self.set_prev(idx, NONE_IDX);
+        self.set_next(idx, old);
+        if old != NONE_IDX {
+            self.set_prev(old, idx);
+        } else {
+            self.small_tail.* = idx;
+        }
+        self.small_head.* = idx;
+        self.small_len.* = self.small_len.* + 1;
+    }
+
+    fn push_main_head(*self, idx: usize) {
+        let old = self.main_head.*;
+        self.set_prev(idx, NONE_IDX);
+        self.set_next(idx, old);
+        if old != NONE_IDX {
+            self.set_prev(old, idx);
+        } else {
+            self.main_tail.* = idx;
+        }
+        self.main_head.* = idx;
+        self.main_len.* = self.main_len.* + 1;
+    }
+
+    fn detach_from_queue(*self, idx: usize) {
+        let (q, _freq, prev, next) = self.node_meta(idx);
+        q match {
+            .none => return,
+            .small => {
+                if prev != NONE_IDX {
+                    self.set_next(prev, next);
+                } else {
+                    self.small_head.* = next;
+                }
+                if next != NONE_IDX {
+                    self.set_prev(next, prev);
+                } else {
+                    self.small_tail.* = prev;
+                }
+                if self.small_len.* > 0 {
+                    self.small_len.* = self.small_len.* - 1;
+                }
+            },
+            .main => {
+                if prev != NONE_IDX {
+                    self.set_next(prev, next);
+                } else {
+                    self.main_head.* = next;
+                }
+                if next != NONE_IDX {
+                    self.set_prev(next, prev);
+                } else {
+                    self.main_tail.* = prev;
+                }
+                if self.main_len.* > 0 {
+                    self.main_len.* = self.main_len.* - 1;
+                }
+            },
+        }
+        self.set_prev(idx, NONE_IDX);
+        self.set_next(idx, NONE_IDX);
+    }
+
+    -- ── Ghost Queue `G` management ─────────────────────────────────────────
+
+    fn ghost_insert_raw(*self, key: K) -> !AllocErr void {
+        if self.ghost_cap.* == 0 {
+            return;
+        }
+        if self.ghost_index.contains_key_ref(key.ref) {
+            return;
+        }
+        -- Evict oldest ghost keys until below ghost_cap
+        while self.ghost_index.len() >= self.ghost_cap.* {
+            let popped = self.ghost_queue.pop_front() match {
+                k? => k,
+                null => break,
+            }
+            let _ = self.ghost_index.remove(popped);
+        }
+        let k_copy = K.as(Clone).clone(key.ref);
+        self.ghost_queue.push_back(k_copy)!;
+        let _ = self.ghost_index.insert(key, 1usize)!;
+    }
+
+    fn ghost_consume(*self, key: *K) -> bool {
+        self.ghost_index.remove(K.as(Clone).clone(key)) matches _?
+    }
+
+    -- ── S3-FIFO Eviction Policies ──────────────────────────────────────────
+
+    -- Evict one entry from Main queue `M` using second-chance 2-bit frequency decay.
+    fn evict_main_raw(*self) -> ?S3Evicted<K, V> {
+        while self.main_tail.* != NONE_IDX {
+            let tail_idx = self.main_tail.*;
+            let (_q, freq, _p, _n) = self.node_meta(tail_idx);
+            self.detach_from_queue(tail_idx);
+            if freq > 0u8 {
+                -- Second chance: decrement frequency and re-insert at head of Main!
+                self.set_node_queue_and_freq(tail_idx, QueueKind.main, freq - 1u8);
+                self.push_main_head(tail_idx);
+            } else {
+                let old_node = self.nodes.replace(tail_idx, S3Node<K, V>.vacant(self.free_head.*)) match {
+                    n? => n,
+                    null => return null,
+                }
+                self.free_head.* = tail_idx;
+                if old_node.payload is p? do {
+                    let _ = self.index.remove(K.as(Clone).clone(p.key.ref));
+                    return S3Evicted<K, V> {
+                        key: p.key,
+                        value: p.value,
+                        reason: EvictionReason.s3_main_evict,
+                    };
+                }
+                return null;
+            }
+        }
+        null
+    }
+
+    -- Evict from Small queue `S`:
+    --   - Hot items (`freq > 0`) are promoted to `M` (resetting freq to 0, evicting from `M` if full)
+    --   - Cold items (`freq == 0`) are evicted and their key recorded in Ghost queue `G`!
+    fn evict_small_raw(*self) -> !AllocErr ?S3Evicted<K, V> {
+        while self.small_tail.* != NONE_IDX {
+            let tail_idx = self.small_tail.*;
+            let (_q, freq, _p, _n) = self.node_meta(tail_idx);
+            self.detach_from_queue(tail_idx);
+            if freq > 0u8 {
+                -- Promote hot entry from Small -> Main!
+                var promoted_eviction: ?S3Evicted<K, V> = null;
+                if self.main_len.* >= self.main_cap.* and self.main_cap.* > 0 {
+                    promoted_eviction = self.evict_main_raw();
+                }
+                self.set_node_queue_and_freq(tail_idx, QueueKind.main, 0u8);
+                self.push_main_head(tail_idx);
+                if promoted_eviction is ev? do {
+                    return ev;
+                }
+            } else {
+                -- Evict cold one-hit wonder from Small and record key in Ghost queue!
+                let old_node = self.nodes.replace(tail_idx, S3Node<K, V>.vacant(self.free_head.*)) match {
+                    n? => n,
+                    null => return null,
+                }
+                self.free_head.* = tail_idx;
+                if old_node.payload is p? do {
+                    let _ = self.index.remove(K.as(Clone).clone(p.key.ref));
+                    let ghost_key = K.as(Clone).clone(p.key.ref);
+                    self.ghost_insert_raw(ghost_key)!;
+                    return S3Evicted<K, V> {
+                        key: p.key,
+                        value: p.value,
+                        reason: EvictionReason.s3_small_evict,
+                    };
+                }
+                return null;
+            }
+        }
+        null
+    }
+
+    fn alloc_slot_raw(*self, key: K, value: V, queue: QueueKind) -> !AllocErr usize {
+        let key_copy = K.as(Clone).clone(key.ref);
+        let free_idx = self.free_head.*;
+        if free_idx != NONE_IDX {
+            let (_q, _f, _p, next_free) = self.node_meta(free_idx);
+            let _ = self.index.insert(key, free_idx)!;
+            self.free_head.* = next_free;
+            let _ = self.nodes.set(free_idx, S3Node<K, V>.occupied(key_copy, value, queue));
+            return free_idx;
+        }
+        let new_idx = self.nodes.len();
+        self.nodes.reserve(1)!;
+        let _ = self.index.insert(key, new_idx)!;
+        self.nodes.push(S3Node<K, V>.occupied(key_copy, value, queue))!;
+        new_idx
+    }
+
+    -- ── Public O(1) Cache API ──────────────────────────────────────────────
+
+    -- O(1) lookup with saturating 2-bit frequency bump (zero list mutations on hit!).
+    pub fn get_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        let idx = self.index.get_ref(key) match {
+            i? => i,
+            null => return null,
+        }
+        self.bump_freq(idx);
+        self.peek_with(key, f)
+    }
+
+    -- O(1) non-mutating peek (does NOT modify frequency counters).
+    pub fn peek_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        let idx = self.index.get_ref(key) match {
+            i? => i,
+            null => return null,
+        }
+        let node = self.nodes.replace(idx, S3Node<K, V>.vacant(NONE_IDX)) match {
+            n? => n,
+            null => return null,
+        }
+        let freq = node.freq;
+        let queue = node.queue;
+        let prev = node.prev;
+        let next = node.next;
+        let (restored, out): Tuple<?S3Payload<K, V>, ?R> = node.payload match {
+            p? => {
+                var payload = p;
+                let r = f(payload.value.ref);
+                (payload, r)
+            },
+            null => (null, null),
+        };
+        let _ = self.nodes.set(
+            idx,
+            S3Node<K, V> {
+                payload: restored,
+                freq: freq,
+                queue: queue,
+                prev: prev,
+                next: next,
+            },
+        );
+        out
+    }
+
+    fn put_internal_raw(
+        *self,
+        key: K,
+        value: V,
+    ) -> !AllocErr Tuple<?V, ?S3Evicted<K, V>> {
+        -- Fast path: key already cached -> update value & bump freq.
+        if self.index.get_ref(key.ref) is existing_idx? do {
+            let node = self.nodes.replace(existing_idx, S3Node<K, V>.vacant(NONE_IDX)) match {
+                n? => n,
+                null => return error AllocErr.InvalidLayout,
+            }
+            let next_freq = if node.freq < MAX_FREQ { node.freq + 1u8 } else { node.freq };
+            let queue = node.queue;
+            let prev = node.prev;
+            let next = node.next;
+            let old_val: ?V = node.payload match {
+                p? => p.value,
+                null => null,
+            };
+            let _ = self.nodes.set(
+                existing_idx,
+                S3Node<K, V> {
+                    payload: S3Payload<K, V> {
+                        key: key,
+                        value: value,
+                    },
+                    freq: next_freq,
+                    queue: queue,
+                    prev: prev,
+                    next: next,
+                },
+            );
+            return (old_val, null);
+        }
+
+        -- Check Ghost queue `G` for previously evicted cold item returning quickly!
+        let in_ghost = self.ghost_consume(key.ref);
+        var evicted: ?S3Evicted<K, V> = null;
+
+        if in_ghost or self.small_cap.* == 0 {
+            -- Insert into Main queue `M`!
+            if self.len() >= self.cap.* or (self.main_cap.* > 0 and self.main_len.* >= self.main_cap.*) {
+                if self.main_len.* > 0 {
+                    evicted = self.evict_main_raw();
+                } else {
+                    evicted = self.evict_small_raw()!;
+                }
+            }
+            let slot = self.alloc_slot_raw(key, value, QueueKind.main)!;
+            self.push_main_head(slot);
+            return (null, evicted);
+        }
+
+        -- Cold miss: insert into Small queue `S`, evicting if S or total capacity is full!
+        if self.small_len.* >= self.small_cap.* or self.len() >= self.cap.* {
+            if self.small_len.* > 0 {
+                evicted = self.evict_small_raw()!;
+            } else {
+                evicted = self.evict_main_raw();
+            }
+            -- If `evict_small` promoted everything to Main without yet freeing a slot, evict Main.
+            if self.len() >= self.cap.* {
+                evicted = evicted match {
+                    e? => e,
+                    null => self.evict_main_raw(),
+                };
+            }
+        }
+        let slot = self.alloc_slot_raw(key, value, QueueKind.small)!;
+        self.push_small_head(slot);
+        (null, evicted)
+    }
+
+    fn put_with_evict_raw(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V {
+        let (replaced, evicted) = self.put_internal_raw(key, value)!;
+        if evicted is ev? do {
+            on_evict<K, V>(ev.key, ev.value, ev.reason)#;
+        }
+        replaced
+    }
+
+    -- O(1) amortized put raising algebraic effect `#on_evict<K, V>` whenever an entry is evicted.
+    pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V {
+        deliver_alloc<alloc>(self.put_with_evict_raw(key, value))
+    }
+
+    -- Zero-effect convenience wrapper absorbing `on_evict` internally.
+    pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
+        (self.put_with_evict(key, value))# {
+            on_evict<K, V>(_k, _v, _reason) => {},
+        }
+    }
+
+    pub fn remove(*self, key: *K) -> ?V {
+        let idx = self.index.remove(K.as(Clone).clone(key)) match {
+            i? => i,
+            null => return null,
+        }
+        self.detach_from_queue(idx);
+        let old_node = self.nodes.replace(idx, S3Node<K, V>.vacant(self.free_head.*)) match {
+            n? => n,
+            null => return null,
+        }
+        self.free_head.* = idx;
+        old_node.payload match {
+            p? => p.value,
+            null => null,
+        }
+    }
+
+    pub fn clear(*self) {
+        self.nodes.clear();
+        self.index.clear();
+        self.ghost_queue.clear();
+        self.ghost_index.clear();
+        self.small_head.* = NONE_IDX;
+        self.small_tail.* = NONE_IDX;
+        self.small_len.* = 0;
+        self.main_head.* = NONE_IDX;
+        self.main_tail.* = NONE_IDX;
+        self.main_len.* = 0;
+        self.free_head.* = NONE_IDX;
+    }
+}
+
+impl S3FifoCache<K, V, .A = A, .allocator = alloc>
+where
+    K :- Eq + Hash + Clone,
+    V :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn get(*self, key: *K) -> ?V {
+        self.get_with(key, |vp| vp.*)
+    }
+
+    pub fn peek(*self, key: *K) -> ?V {
+        self.peek_with(key, |vp| vp.*)
+    }
+}

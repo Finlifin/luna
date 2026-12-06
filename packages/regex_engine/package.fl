@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "regex_engine",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Linear-time O(n*m) Thompson NFA and PikeVM regular expression engine immune to ReDoS",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

@@ -1,0 +1,20 @@
+{-
+    Package manifest for `lang.flurry.packages.btree`.
+    Cache-friendly, configurable-order B-Tree Map and B-Tree Set with
+    O(log n) insert/get/contains/remove/min/max/range_collect, node splitting,
+    sibling borrowing, merging, full structural invariant verification, and
+    runtime-dependent allocator support.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "btree",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Cache-friendly configurable-order BTreeMap and BTreeSet with runtime-dependent allocators",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

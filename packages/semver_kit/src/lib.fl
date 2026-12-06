@@ -1,0 +1,17 @@
+use errors;
+use req;
+use solver;
+use tests;
+use version;
+
+pub use errors.SemVerErr;
+pub use req.{CompOp, Comparator, ComparatorSet, VersionReq};
+pub use solver.{
+    ConflictKind,
+    ConflictReport,
+    resolve_best,
+    resolve_best_all,
+    resolve_best_owned,
+    satisfies_all,
+};
+pub use version.{Version, VersionRef, compare_prerelease, compare_semver_parts};

@@ -1,0 +1,382 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+
+pure fn min2(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+pure fn min3(a: usize, b: usize, c: usize) -> usize {
+    min2(min2(a, b), c)
+}
+
+pure fn min4(a: usize, b: usize, c: usize, d: usize) -> usize {
+    min2(min2(a, b), min2(c, d))
+}
+
+pure fn usize_to_f64(n: usize) -> f64 {
+    let v = n.as(u64);
+    let hi = v'bitvec[32..64].as(u32);
+    let lo = v'bitvec[0..32].as(u32);
+    hi.as(f64) * 4294967296.0 + lo.as(f64)
+}
+
+pure fn max2(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+{-
+    Levenshtein edit distance in O(n*m) time and O(min(n, m)) space.
+-}
+pub fn levenshtein_raw(a: str, b: str) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    var prev = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
+    var curr = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
+    var j: usize = 0;
+    while j <= m {
+        prev.ref.push(j)!;
+        curr.ref.push(0usize)!;
+        j = j + 1;
+    }
+    var i: usize = 1;
+    while i <= n {
+        let ca = a.byte((i - 1).as(u64)) match { v? => v, null => 0u8 };
+        let _ = curr.ref.set(0, i);
+        j = 1;
+        while j <= m {
+            let cb = b.byte((j - 1).as(u64)) match { v? => v, null => 0u8 };
+            let cost: usize = if ca == cb { 0 } else { 1 };
+            let del = (prev.ref.get(j) match { v? => v, null => 0usize }) + 1;
+            let ins = (curr.ref.get(j - 1) match { v? => v, null => 0usize }) + 1;
+            let sub = (prev.ref.get(j - 1) match { v? => v, null => 0usize }) + cost;
+            let _ = curr.ref.set(j, min3(del, ins, sub));
+            j = j + 1;
+        }
+        let tmp = prev;
+        prev = curr;
+        curr = tmp;
+        i = i + 1;
+    }
+    prev.ref.get(m) match { v? => v, null => 0usize }
+}
+
+pub fn levenshtein(a: str, b: str) -> !DecideAllocErr(allocator) usize
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(levenshtein_raw<A, allocator>(a, b))
+}
+
+{-
+    True unrestricted Damerau-Levenshtein distance (Lowrance-Wagner algorithm),
+    supporting insertions, deletions, substitutions, and adjacent transpositions.
+-}
+pub fn damerau_levenshtein_raw(a: str, b: str) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+
+    let max_dist = n + m;
+    let rows = n + 2;
+    let cols = m + 2;
+    let total = rows * cols;
+    var dp = Vec<usize, .A = A, .allocator = alloc>.with_capacity(total)!;
+    var k: usize = 0;
+    while k < total {
+        dp.ref.push(0usize)!;
+        k = k + 1;
+    }
+
+    let _ = dp.ref.set(0, max_dist);
+    var i: usize = 0;
+    while i <= n {
+        let _ = dp.ref.set((i + 1) * cols + 0, max_dist);
+        let _ = dp.ref.set((i + 1) * cols + 1, i);
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while j <= m {
+        let _ = dp.ref.set(0 * cols + (j + 1), max_dist);
+        let _ = dp.ref.set(1 * cols + (j + 1), j);
+        j = j + 1;
+    }
+
+    var da = Vec<usize, .A = A, .allocator = alloc>.with_capacity(256)!;
+    var c: usize = 0;
+    while c < 256 {
+        da.ref.push(0usize)!;
+        c = c + 1;
+    }
+
+    i = 1;
+    while i <= n {
+        let ca = a.byte((i - 1).as(u64)) match { v? => v, null => 0u8 };
+        var db: usize = 0;
+        j = 1;
+        while j <= m {
+            let cb = b.byte((j - 1).as(u64)) match { v? => v, null => 0u8 };
+            let i1 = da.ref.get(cb.as(usize)) match { v? => v, null => 0usize };
+            let j1 = db;
+            var cost: usize = 1;
+            if ca == cb {
+                cost = 0;
+                db = j;
+            }
+            let sub = (dp.ref.get(i * cols + j) match { v? => v, null => 0usize }) + cost;
+            let ins = (dp.ref.get((i + 1) * cols + j) match { v? => v, null => 0usize }) + 1;
+            let del = (dp.ref.get(i * cols + (j + 1)) match { v? => v, null => 0usize }) + 1;
+            let base_tr = dp.ref.get(i1 * cols + j1) match { v? => v, null => max_dist };
+            let tr = base_tr + (i - i1 - 1) + 1 + (j - j1 - 1);
+            let _ = dp.ref.set((i + 1) * cols + (j + 1), min4(sub, ins, del, tr));
+            j = j + 1;
+        }
+        let _ = da.ref.set(ca.as(usize), i);
+        i = i + 1;
+    }
+
+    dp.ref.get((n + 1) * cols + (m + 1)) match { v? => v, null => 0usize }
+}
+
+pub fn damerau_levenshtein(a: str, b: str) -> !DecideAllocErr(allocator) usize
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(damerau_levenshtein_raw<A, allocator>(a, b))
+}
+
+{-
+    Jaro similarity in [0.0, 1.0].
+-}
+pub fn jaro_similarity_raw(a: str, b: str) -> !AllocErr f64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = a.len();
+    let m = b.len();
+    if n == 0 and m == 0 {
+        return 1.0;
+    }
+    if n == 0 or m == 0 {
+        return 0.0;
+    }
+
+    let max_len = max2(n, m);
+    let match_dist = if max_len >= 2 { max_len / 2 - 1 } else { 0usize };
+
+    var a_matched = Vec<bool, .A = A, .allocator = alloc>.with_capacity(n)!;
+    var b_matched = Vec<bool, .A = A, .allocator = alloc>.with_capacity(m)!;
+    var i: usize = 0;
+    while i < n {
+        a_matched.ref.push(false)!;
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while j < m {
+        b_matched.ref.push(false)!;
+        j = j + 1;
+    }
+
+    var match_count: usize = 0;
+    i = 0;
+    while i < n {
+        let ca = a.byte(i.as(u64)) match { v? => v, null => 0u8 };
+        let lo = if i > match_dist { i - match_dist } else { 0usize };
+        let hi_raw = i + match_dist + 1;
+        let hi = if hi_raw < m { hi_raw } else { m };
+        j = lo;
+        while j < hi {
+            let already = b_matched.ref.get(j) match { v? => v, null => true };
+            if not already {
+                let cb = b.byte(j.as(u64)) match { v? => v, null => 1u8 };
+                if ca == cb {
+                    let _ = a_matched.ref.set(i, true);
+                    let _ = b_matched.ref.set(j, true);
+                    match_count = match_count + 1;
+                    break;
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    if match_count == 0 {
+        return 0.0;
+    }
+
+    var transpositions: usize = 0;
+    var bk: usize = 0;
+    i = 0;
+    while i < n {
+        let am = a_matched.ref.get(i) match { v? => v, null => false };
+        if am {
+            while bk < m {
+                let bm = b_matched.ref.get(bk) match { v? => v, null => false };
+                if bm {
+                    break;
+                }
+                bk = bk + 1;
+            }
+            let ca = a.byte(i.as(u64)) match { v? => v, null => 0u8 };
+            let cb = b.byte(bk.as(u64)) match { v? => v, null => 1u8 };
+            if ca != cb {
+                transpositions = transpositions + 1;
+            }
+            bk = bk + 1;
+        }
+        i = i + 1;
+    }
+
+    let mf = usize_to_f64(match_count);
+    let nf = usize_to_f64(n);
+    let mbf = usize_to_f64(m);
+    let tf = usize_to_f64(transpositions) / 2.0;
+    (mf / nf + mf / mbf + (mf - tf) / mf) / 3.0
+}
+
+pub fn jaro_similarity(a: str, b: str) -> !DecideAllocErr(allocator) f64
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(jaro_similarity_raw<A, allocator>(a, b))
+}
+
+{-
+    Jaro-Winkler similarity in [0.0, 1.0] with configurable prefix scaling
+    factor (default 0.1, up to 4-byte common prefix).
+-}
+pub fn jaro_winkler_similarity_raw(
+    a: str,
+    b: str,
+    prefix_scale: f64,
+) -> !AllocErr f64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let jaro = jaro_similarity_raw<A, alloc>(a, b)!;
+    let max_prefix = min3(4, a.len(), b.len());
+    var prefix_len: usize = 0;
+    while prefix_len < max_prefix {
+        let ca = a.byte(prefix_len.as(u64)) match { v? => v, null => break };
+        let cb = b.byte(prefix_len.as(u64)) match { v? => v, null => break };
+        if ca != cb {
+            break;
+        }
+        prefix_len = prefix_len + 1;
+    }
+    let eff_scale = if prefix_scale > 0.25 {
+        0.25
+    } else if prefix_scale < 0.0 {
+        0.0
+    } else {
+        prefix_scale
+    };
+    let boosted = jaro + usize_to_f64(prefix_len) * eff_scale * (1.0 - jaro);
+    if boosted > 1.0 {
+        1.0
+    } else if boosted < 0.0 {
+        0.0
+    } else {
+        boosted
+    }
+}
+
+pub fn jaro_winkler_similarity(
+    a: str,
+    b: str,
+    .prefix_scale: f64 = 0.1,
+) -> !DecideAllocErr(allocator) f64
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(jaro_winkler_similarity_raw<A, allocator>(a, b, prefix_scale))
+}
+
+{-
+    Longest Common Subsequence (LCS) length in O(n*m) time and O(m) space.
+-}
+pub fn lcs_length_raw(a: str, b: str) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = a.len();
+    let m = b.len();
+    if n == 0 or m == 0 {
+        return 0;
+    }
+    var prev = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
+    var curr = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
+    var j: usize = 0;
+    while j <= m {
+        prev.ref.push(0usize)!;
+        curr.ref.push(0usize)!;
+        j = j + 1;
+    }
+    var i: usize = 1;
+    while i <= n {
+        let ca = a.byte((i - 1).as(u64)) match { v? => v, null => 0u8 };
+        let _ = curr.ref.set(0, 0);
+        j = 1;
+        while j <= m {
+            let cb = b.byte((j - 1).as(u64)) match { v? => v, null => 1u8 };
+            let val = if ca == cb {
+                (prev.ref.get(j - 1) match { v? => v, null => 0usize }) + 1
+            } else {
+                let up = prev.ref.get(j) match { v? => v, null => 0usize };
+                let left = curr.ref.get(j - 1) match { v? => v, null => 0usize };
+                max2(up, left)
+            };
+            let _ = curr.ref.set(j, val);
+            j = j + 1;
+        }
+        let tmp = prev;
+        prev = curr;
+        curr = tmp;
+        i = i + 1;
+    }
+    prev.ref.get(m) match { v? => v, null => 0usize }
+}
+
+pub fn lcs_length(a: str, b: str) -> !DecideAllocErr(allocator) usize
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(lcs_length_raw<A, allocator>(a, b))
+}

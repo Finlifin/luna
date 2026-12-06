@@ -1,0 +1,24 @@
+{-
+    `math_linalg` — SOTA arbitrary-precision BigInt, exact Rational, Complex,
+    dense Matrix with partial-pivoting LU solver/inverse, Radix-2 Cooley-Tukey
+    FFT/IFFT, and descriptive statistics built atop `lang.flurry.numerics`.
+-}
+
+pub use bigint.BigInt;
+pub use rational.Rational;
+pub use complex.Complex;
+pub use matrix.{LuDecomposition, Matrix};
+pub use spectral.{
+    PI,
+    TAU,
+    fft,
+    fft_real,
+    ifft,
+    magnitude_spectrum,
+    mean,
+    median,
+    std_dev,
+    variance,
+};
+
+use tests;

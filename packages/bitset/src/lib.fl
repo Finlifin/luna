@@ -1,0 +1,13 @@
+{-
+    `lang.flurry.packages.bitset` — High-performance dynamic 64-bit word-packed
+    BitSet, hardware popcount/ctz/clz scans, succinct rank/select, BitVec
+    bit-field interop, and run-length compressed RunBitmap.
+-}
+use bit_set;
+use bit_types;
+use run_bitmap;
+use tests;
+
+pub use bit_set.{BitSet, bit_not_u64, low_mask_u64, range_mask_u64, words_for_bits};
+pub use bit_types.{BitRange, BitSetErr, WordSpan};
+pub use run_bitmap.RunBitmap;

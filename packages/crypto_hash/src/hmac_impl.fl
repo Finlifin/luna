@@ -1,0 +1,85 @@
+use std.prelude.*;
+use errors.CryptoHashErr;
+use sha256_impl.{SHA256_BLOCK_SIZE, Sha256, sha256};
+use util.{ct_eq, xor8};
+
+pub struct HmacSha256 {
+    inner: Sha256,
+    outer_pad: Array<u8, 64>,
+}
+
+derive Clone, Copy, Eq, Debug for HmacSha256;
+
+impl HmacSha256 {
+    pub fn new(key: Slice<u8>) -> Self {
+        var key_block = Array<u8, 64>.from_repeat(0);
+        let klen = key.len();
+        if klen > SHA256_BLOCK_SIZE {
+            let hashed = sha256(key);
+            var i: usize = 0;
+            while i < 32 {
+                key_block[i].* = hashed[i].*;
+                i = i + 1;
+            }
+        } else {
+            var i: usize = 0;
+            while i < klen and i < 64 {
+                let b = key.get(i) match { v? => v, null => 0 };
+                key_block[i].* = b;
+                i = i + 1;
+            }
+        }
+
+        var ipad = Array<u8, 64>.from_repeat(0);
+        var opad = Array<u8, 64>.from_repeat(0);
+        var i: usize = 0;
+        while i < 64 {
+            let kb = key_block[i].*;
+            ipad[i].* = xor8(kb, 0x36);
+            opad[i].* = xor8(kb, 0x5C);
+            i = i + 1;
+        }
+
+        var inner = Sha256.new();
+        inner.ref.update(ipad.as_slice());
+        HmacSha256 {
+            inner: inner,
+            outer_pad: opad,
+        }
+    }
+
+    pub fn update(*self, data: Slice<u8>) {
+        self.inner.update(data);
+    }
+
+    pub fn update_str(*self, text: str) {
+        self.inner.update_str(text);
+    }
+
+    pub fn finalize(*self) -> Array<u8, 32> {
+        let inner_digest = self.inner.finalize();
+        var outer = Sha256.new();
+        outer.ref.update(self.outer_pad.as_slice());
+        outer.ref.update(inner_digest.as_slice());
+        outer.ref.finalize()
+    }
+
+    pub fn verify(*self, expected: Slice<u8>) -> !CryptoHashErr void {
+        let computed = self.finalize();
+        if not ct_eq(computed.as_slice(), expected) {
+            return error CryptoHashErr.TagMismatch;
+        }
+    }
+}
+
+pub fn hmac_sha256(key: Slice<u8>, data: Slice<u8>) -> Array<u8, 32> {
+    var mac = HmacSha256.new(key);
+    mac.ref.update(data);
+    mac.ref.finalize()
+}
+
+pub fn hmac_sha256_verify(key: Slice<u8>, data: Slice<u8>, expected: Slice<u8>) -> !CryptoHashErr void {
+    var mac = HmacSha256.new(key);
+    mac.ref.update(data);
+    mac.ref.verify(expected)
+}

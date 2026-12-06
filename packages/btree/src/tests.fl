@@ -1,0 +1,384 @@
+{-
+    Comprehensive native test suite for `btree`:
+    - Configurable min_degree (2-3-4 tree t=2, t=3, default t=6) and InvalidMinDegree error
+    - 400-key ascending sequential insert & delete with full invariant verification
+    - 400-key descending reverse insert & mixed delete (borrowing, merging, root shrink)
+    - 512-key pseudo-random permutation insert, overwrite, range_collect, scrambled delete, pop_min/max
+    - Non-Copy affine `String` values (Drop-safe insert, overwrite, with_ref, remove, clear)
+    - `BTreeSet` full API and sorted range collection
+    - Custom `ArenaAllocator` backing `BTreeMap` and `BTreeSet`
+-}
+use btree_map.{BTreeErr, BTreeMap};
+use btree_set.BTreeSet;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use std.string.String;
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn expect_i64(opt: ?i64, expected: i64) {
+    opt match {
+        v? => assumes v == expected,
+        null => assumes false,
+    }
+}
+
+fn expect_u64(opt: ?u64, expected: u64) {
+    opt match {
+        v? => assumes v == expected,
+        null => assumes false,
+    }
+}
+
+test btree_config_order_and_basic_ops {
+    check(BTreeMap<i64, i64>.new(.min_degree = 0) matches error BTreeErr.InvalidMinDegree);
+    check(BTreeMap<i64, i64>.new(.min_degree = 1) matches error BTreeErr.InvalidMinDegree);
+
+    -- Classic 2-3-4 tree (t = 2, max 3 keys per node) forces deep multi-level splits & merges!
+    var map = BTreeMap<i64, i64>.new(.min_degree = 2) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    check(map.min_degree() == 2);
+    check(map.max_keys_per_node() == 3);
+    check(map.is_empty());
+    check(map.height() == 0);
+    check(map.min() matches null);
+    check(map.max() matches null);
+    check(map.verify_invariants());
+
+    let k10 = 10i64;
+    let k20 = 20i64;
+    let k5 = 5i64;
+    check(map.insert(10i64, 100i64) matches null);
+    check(map.insert(20i64, 200i64) matches null);
+    check(map.insert(5i64, 50i64) matches null);
+    expect_i64(map.insert(10i64, 111i64), 100i64);
+    check(map.len() == 3);
+    expect_i64(map.get(k10.ref), 111i64);
+    expect_i64(map.get(k20.ref), 200i64);
+    expect_i64(map.get(k5.ref), 50i64);
+    expect_i64(map.min_key(), 5i64);
+    expect_i64(map.max_key(), 20i64);
+    check(map.verify_invariants());
+
+    expect_i64(map.remove(k10.ref), 111i64);
+    check(map.remove(k10.ref) matches null);
+    check(not map.contains(k10.ref));
+    check(map.len() == 2);
+    check(map.verify_invariants());
+
+    map.clear();
+    check(map.is_empty());
+    check(map.height() == 0);
+    check(map.verify_invariants());
+}
+
+test btree_400_keys_ascending_insert_range_and_delete {
+    -- t = 3 (max 5 keys/node): 400 keys builds a 4-level B-Tree!
+    var map = BTreeMap<i64, i64>.new(.min_degree = 3) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+
+    var i: i64 = 0;
+    while i < 400i64 {
+        check(map.insert(i, i * 10i64) matches null);
+        i = i + 1i64;
+    }
+    check(map.len() == 400);
+    check(map.height() >= 3);
+    check(map.verify_invariants());
+    expect_i64(map.min_key(), 0i64);
+    expect_i64(map.max_key(), 399i64);
+
+    -- Verify every single key is retrievable
+    i = 0;
+    while i < 400i64 {
+        expect_i64(map.get(i.ref), i * 10i64);
+        i = i + 1i64;
+    }
+
+    -- Range queries: inclusive [120, 150] (31 items) and half-open [120, 150) (30 items)
+    let lo = 120i64;
+    let hi = 150i64;
+    let inc = map.range_collect(lo.ref, hi.ref, .inclusive_end = true);
+    check(inc.len() == 31);
+    var idx: usize = 0;
+    while idx < inc.len() {
+        let kv = inc.get(idx) match { p? => p, null => { check(false); return; } }
+        let idx_i64 = i64.as(TryFrom<usize>).try_from(idx) match {
+            v! => v,
+            error _ => 0i64,
+        }
+        let exp = 120i64 + idx_i64;
+        check(kv.key() == exp and kv.value() == exp * 10i64);
+        idx = idx + 1;
+    }
+    let exc = map.range_collect(lo.ref, hi.ref, .inclusive_end = false);
+    check(exc.len() == 30);
+
+    -- Delete all 400 keys in ascending order, checking B-Tree invariants every 16 removals!
+    i = 0;
+    while i < 400i64 {
+        expect_i64(map.remove(i.ref), i * 10i64);
+        if builtin.math.bit_and(i, 15i64) == 0i64 {
+            check(map.verify_invariants());
+        }
+        i = i + 1i64;
+    }
+    check(map.is_empty());
+    check(map.height() == 0);
+    check(map.verify_invariants());
+}
+
+test btree_400_keys_descending_insert_and_mixed_delete {
+    -- t = 2 (2-3-4 tree) stresses maximum splits, borrows, merges, and root shrinks!
+    var map = BTreeMap<i64, i64>.new(.min_degree = 2) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+
+    var i: i64 = 399;
+    while i >= 0i64 {
+        check(map.insert(i, i + 1000i64) matches null);
+        i = i - 1i64;
+    }
+    check(map.len() == 400);
+    check(map.height() >= 4);
+    check(map.verify_invariants());
+
+    -- Delete middle band [100..300) first (triggers deep internal-node pred/succ swaps & merges)
+    i = 100i64;
+    while i < 300i64 {
+        expect_i64(map.remove(i.ref), i + 1000i64);
+        if builtin.math.bit_and(i, 15i64) == 0i64 {
+            check(map.verify_invariants());
+        }
+        i = i + 1i64;
+    }
+    check(map.len() == 200);
+    check(map.verify_invariants());
+
+    -- Verify remaining keys [0..100) and [300..400)
+    i = 0i64;
+    while i < 400i64 {
+        let expected_present = i < 100i64 or i >= 300i64;
+        check(map.contains(i.ref) == expected_present);
+        i = i + 1i64;
+    }
+
+    -- Delete remaining in descending order
+    i = 399i64;
+    while i >= 300i64 {
+        expect_i64(map.remove(i.ref), i + 1000i64);
+        i = i - 1i64;
+    }
+    check(map.verify_invariants());
+    i = 99i64;
+    while i >= 0i64 {
+        expect_i64(map.remove(i.ref), i + 1000i64);
+        i = i - 1i64;
+    }
+    check(map.is_empty());
+    check(map.height() == 0);
+    check(map.verify_invariants());
+}
+
+test btree_512_keys_pseudorandom_permutation_and_pop_min_max {
+    -- Default order (t = 6, max 11 keys/node) with bijective scrambled permutation over 0..512
+    var map = BTreeMap<u64, u64>.with_default_order();
+
+    -- Bijection mod 512: (i * 197 + 73) & 511 visits EVERY integer 0..512 exactly once!
+    var step: u64 = 0;
+    while step < 512u64 {
+        let k = builtin.math.bit_and(step.wrapping_mul(197u64).wrapping_add(73u64), 511u64);
+        check(map.insert(k, k * 3u64) matches null);
+        step = step + 1u64;
+    }
+    check(map.len() == 512);
+    check(map.verify_invariants());
+
+    -- Overwrite 128 keys in another scrambled order
+    step = 0;
+    while step < 128u64 {
+        let k = builtin.math.bit_and(step.wrapping_mul(311u64).wrapping_add(19u64), 511u64);
+        expect_u64(map.insert(k, k * 7u64), k * 3u64);
+        step = step + 1u64;
+    }
+    check(map.len() == 512);
+    check(map.verify_invariants());
+
+    -- Verify strict in-order traversal visits 0, 1, 2, ..., 511 in exact order!
+    var expected_next: u64 = 0;
+    var ok_order = true;
+    let exp_ptr = expected_next.ref;
+    let ok_ptr = ok_order.ref;
+    map.for_each_in_order(|kp, _vp| {
+        if kp.* != exp_ptr.* {
+            ok_ptr.* = false;
+        }
+        exp_ptr.* = exp_ptr.* + 1u64;
+    });
+    check(ok_order);
+    check(expected_next == 512u64);
+
+    -- Delete 412 keys in a third scrambled bijection: (step * 277 + 41) & 511
+    step = 0;
+    while step < 412u64 {
+        let k = builtin.math.bit_and(step.wrapping_mul(277u64).wrapping_add(41u64), 511u64);
+        check(map.remove(k.ref) matches _?);
+        if builtin.math.bit_and(step, 31u64) == 0u64 {
+            check(map.verify_invariants());
+        }
+        step = step + 1u64;
+    }
+    check(map.len() == 100);
+    check(map.verify_invariants());
+
+    -- Drain the remaining 100 keys alternating pop_min and pop_max, verifying monotone convergence!
+    var prev_lo: u64 = 0;
+    var has_lo = false;
+    var prev_hi: u64 = 1000;
+    var drained: usize = 0;
+    while not map.is_empty() {
+        if map.pop_min() is (lo_k, _)? do {
+            if has_lo {
+                check(lo_k > prev_lo);
+            }
+            prev_lo = lo_k;
+            has_lo = true;
+            drained = drained + 1;
+        }
+        if map.pop_max() is (hi_k, _)? do {
+            check(hi_k < prev_hi);
+            check(hi_k > prev_lo);
+            prev_hi = hi_k;
+            drained = drained + 1;
+        }
+    }
+    check(drained == 100);
+    check(map.verify_invariants());
+}
+
+test btree_affine_drop_strings {
+    var map = BTreeMap<i64, String>.new(.min_degree = 2) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var i: i64 = 0;
+    while i < 30i64 {
+        let s = String.from_str("value") ! { _ => { check(false); return; } };
+        let _ = map.insert(i, s);
+        i = i + 1i64;
+    }
+    check(map.len() == 30);
+    check(map.verify_invariants());
+
+    -- Mutate affine String in-place via with_ref
+    let k15 = 15i64;
+    let new_len = map.with_ref(k15.ref, |sp| {
+        let _ = sp.push_str("-mut");
+        sp.len()
+    });
+    check(new_len matches 9usize?);
+
+    -- Remove half (triggers splits/merges with non-Copy Drop values!)
+    i = 0i64;
+    while i < 30i64 {
+        if builtin.math.bit_and(i, 1i64) == 0i64 {
+            let removed = map.remove(i.ref);
+            check(removed matches _?);
+        }
+        i = i + 1i64;
+    }
+    check(map.len() == 15);
+    check(map.verify_invariants());
+    check(map.with_ref(k15.ref, |sp| sp.equals_str("value-mut")) matches true?);
+}
+
+test btree_set_and_custom_arena_allocator {
+    -- Default allocator BTreeSet
+    var set = BTreeSet<i64>.new(.min_degree = 3) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var i: i64 = 0;
+    while i < 120i64 {
+        let key = (i * 37i64) - 2000i64;
+        check(set.insert(key));
+        check(not set.insert(key));
+        i = i + 1i64;
+    }
+    check(set.len() == 120);
+    check(set.verify_invariants());
+    expect_i64(set.min(), -2000i64);
+
+    let lo = -1000i64;
+    let hi = 0i64;
+    let band = set.range_collect(lo.ref, hi.ref);
+    check(band.len() > 0);
+    var prev_set_val: i64 = -1001i64;
+    var bi: usize = 0;
+    while bi < band.len() {
+        let v = band.get(bi) match { x? => x, null => 0i64 }
+        check(v > prev_set_val and v <= 0i64);
+        prev_set_val = v;
+        bi = bi + 1;
+    }
+
+    -- Custom ArenaAllocator backing BTreeMap!
+    var arena = ArenaAllocator.new();
+    {
+        var amap = BTreeMap<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(
+            .min_degree = 3,
+        ) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var k: i64 = 0;
+        while k < 200i64 {
+            let _ = amap.insert(k, k * k) ! {
+                _ => {
+                    check(false);
+                    return;
+                },
+            };
+            k = k + 1i64;
+        }
+        check(amap.len() == 200);
+        check(amap.verify_invariants());
+        let q10 = 10i64;
+        let q25 = 25i64;
+        let slice_vec = amap.range_collect(q10.ref, q25.ref) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        check(slice_vec.len() == 16);
+
+        k = 0i64;
+        while k < 150i64 {
+            expect_i64(amap.remove(k.ref), k * k);
+            k = k + 1i64;
+        }
+        check(amap.len() == 50);
+        check(amap.verify_invariants());
+        check(arena.total_allocated() > 0);
+    }
+}

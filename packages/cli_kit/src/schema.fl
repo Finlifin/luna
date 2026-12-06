@@ -1,0 +1,670 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use cli.{ArgDescriptor, ArgValue, CliErr};
+
+{-
+    Declarative CLI specification built around Tier 2 `cli.ArgDescriptor` and
+    `cli.CliErr`, supporting short/long flags, repeatable options, defaults,
+    required validation, positional arguments, and arbitrarily nested
+    subcommands via an index-addressed command tree.
+-}
+
+pub struct ArgSpec {
+    id: str,
+    descriptor: ArgDescriptor,
+    value_name: str,
+    default_value: ?str,
+    multiple: bool,
+    is_flag_counter: bool,
+}
+
+impl AsCell for ArgSpec {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(
+            self.id,
+            self.descriptor.long_name,
+            self.descriptor.help_text,
+            self.value_name,
+            self.default_value,
+        )
+    }
+}
+
+impl ArgSpec {
+    pub pure fn flag(
+        id: str,
+        .short: ?char = null,
+        .long: ?str = null,
+        .help: str = "",
+        .countable: bool = false,
+    ) -> &(id, long, help) Self {
+        ArgSpec {
+            id: id,
+            descriptor: ArgDescriptor {
+                long_name: long,
+                short_name: short,
+                positional_index: null,
+                takes_value: false,
+                required: false,
+                help_text: help,
+            },
+            value_name: "",
+            default_value: null,
+            multiple: countable,
+            is_flag_counter: countable,
+        }
+    }
+
+    pub pure fn option(
+        id: str,
+        .short: ?char = null,
+        .long: ?str = null,
+        .value_name: str = "VALUE",
+        .default_value: ?str = null,
+        .required: bool = false,
+        .multiple: bool = false,
+        .help: str = "",
+    ) -> &(id, long, value_name, default_value, help) Self {
+        ArgSpec {
+            id: id,
+            descriptor: ArgDescriptor {
+                long_name: long,
+                short_name: short,
+                positional_index: null,
+                takes_value: true,
+                required: required,
+                help_text: help,
+            },
+            value_name: value_name,
+            default_value: default_value,
+            multiple: multiple,
+            is_flag_counter: false,
+        }
+    }
+
+    pub pure fn positional(
+        id: str,
+        index: usize,
+        .value_name: str = "ARG",
+        .default_value: ?str = null,
+        .required: bool = false,
+        .multiple: bool = false,
+        .help: str = "",
+    ) -> &(id, value_name, default_value, help) Self {
+        ArgSpec {
+            id: id,
+            descriptor: ArgDescriptor {
+                long_name: null,
+                short_name: null,
+                positional_index: index,
+                takes_value: true,
+                required: required,
+                help_text: help,
+            },
+            value_name: value_name,
+            default_value: default_value,
+            multiple: multiple,
+            is_flag_counter: false,
+        }
+    }
+
+    pub pure fn id(self) -> &self str {
+        self.id
+    }
+
+    pub pure fn descriptor(self) -> &self ArgDescriptor {
+        self.descriptor
+    }
+
+    pub pure fn value_name(self) -> &self str {
+        self.value_name
+    }
+
+    pub pure fn default_value(self) -> &self ?str {
+        self.default_value
+    }
+
+    pub pure fn is_multiple(self) -> bool {
+        self.multiple
+    }
+}
+
+derive Copy, Clone, Eq, Debug for ArgSpec;
+
+pub struct SubcommandSpec {
+    name: str,
+    about: str,
+    parent_idx: usize,
+    node_idx: usize,
+    subcommand_required: bool,
+}
+
+impl AsCell for SubcommandSpec {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.name, self.about)
+    }
+}
+
+impl SubcommandSpec {
+    pub pure fn name(self) -> &self str {
+        self.name
+    }
+
+    pub pure fn about(self) -> &self str {
+        self.about
+    }
+
+    pub pure fn node_index(self) -> usize {
+        self.node_idx
+    }
+}
+
+derive Copy, Clone, Eq, Debug for SubcommandSpec;
+
+{-
+    Internal stored node for a command or nested subcommand.
+    All string metadata are owned via `String` so `CommandSpec` is completely
+    self-contained and obeys Flurry's runtime-dependent `Allocator` paradigm.
+-}
+pub struct OwnedArgSpec
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    id: String<.A = A, .allocator = allocator>,
+    has_long: bool,
+    long_name: String<.A = A, .allocator = allocator>,
+    short_name: ?char,
+    positional_index: ?usize,
+    takes_value: bool,
+    required: bool,
+    multiple: bool,
+    is_flag_counter: bool,
+    value_name: String<.A = A, .allocator = allocator>,
+    has_default: bool,
+    default_value: String<.A = A, .allocator = allocator>,
+    help_text: String<.A = A, .allocator = allocator>,
+}
+
+impl OwnedArgSpec<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn from_spec(cmd_spec: ArgSpec) -> !AllocErr Self {
+        let id = String<.A = A, .allocator = alloc>.from_str(cmd_spec.id)!;
+        let has_long = cmd_spec.descriptor.long_name matches _?;
+        let long_raw: str = cmd_spec.descriptor.long_name match {
+            l? => l,
+            null => "",
+        };
+        let long_name = if has_long {
+            String<.A = A, .allocator = alloc>.from_str(long_raw)!
+        } else {
+            String<.A = A, .allocator = alloc>.new()
+        };
+        let value_name = String<.A = A, .allocator = alloc>.from_str(cmd_spec.value_name)!;
+        let has_default = cmd_spec.default_value matches _?;
+        let def_raw: str = cmd_spec.default_value match {
+            d? => d,
+            null => "",
+        };
+        let default_value = if has_default {
+            String<.A = A, .allocator = alloc>.from_str(def_raw)!
+        } else {
+            String<.A = A, .allocator = alloc>.new()
+        };
+        let help_text = String<.A = A, .allocator = alloc>.from_str(cmd_spec.descriptor.help_text)!;
+        OwnedArgSpec<.A = A, .allocator = alloc> {
+            id: id,
+            has_long: has_long,
+            long_name: long_name,
+            short_name: cmd_spec.descriptor.short_name,
+            positional_index: cmd_spec.descriptor.positional_index,
+            takes_value: cmd_spec.descriptor.takes_value,
+            required: cmd_spec.descriptor.required,
+            multiple: cmd_spec.multiple,
+            is_flag_counter: cmd_spec.is_flag_counter,
+            value_name: value_name,
+            has_default: has_default,
+            default_value: default_value,
+            help_text: help_text,
+        }
+    }
+
+    pub fn is_positional(*self) -> bool {
+        self.positional_index.* matches _?
+    }
+
+    pub fn is_flag_or_option(*self) -> bool {
+        self.has_long.* or (self.short_name.* matches _?)
+    }
+
+    pub fn long_name_str(*self) -> &self.long_name.buffer() ?str {
+        if self.has_long.* {
+            self.long_name.as_str()
+        } else {
+            null
+        }
+    }
+
+    pub fn help_str(*self) -> &self.help_text.buffer() str {
+        self.help_text.as_str()
+    }
+}
+
+pub struct CommandNode
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    name: String<.A = A, .allocator = allocator>,
+    version: String<.A = A, .allocator = allocator>,
+    about: String<.A = A, .allocator = allocator>,
+    parent_idx: ?usize,
+    subcommand_required: bool,
+    args: Vec<OwnedArgSpec<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    children: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl CommandNode<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        name: str,
+        version: str,
+        about: str,
+        parent_idx: ?usize,
+        subcommand_required: bool,
+    ) -> !AllocErr Self {
+        let n = String<.A = A, .allocator = alloc>.from_str(name)!;
+        let v = String<.A = A, .allocator = alloc>.from_str(version)!;
+        let a = String<.A = A, .allocator = alloc>.from_str(about)!;
+        CommandNode<.A = A, .allocator = alloc> {
+            name: n,
+            version: v,
+            about: a,
+            parent_idx: parent_idx,
+            subcommand_required: subcommand_required,
+            args: Vec<OwnedArgSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            children: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+}
+
+{-
+    Declarative CLI command specification supporting options, flags,
+    positionals, repeatable arguments, defaults, required checks, and
+    arbitrarily nested subcommands.
+-}
+pub struct CommandSpec
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<CommandNode<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl CommandSpec<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        name: str,
+        .version: str = "",
+        .about: str = "",
+        .subcommand_required: bool = false,
+    ) -> !AllocErr Self {
+        var nodes = Vec<CommandNode<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        let root = CommandNode<.A = A, .allocator = alloc>.new(
+            name,
+            version,
+            about,
+            null,
+            subcommand_required,
+        )!;
+        nodes.ref.push(root)!;
+        CommandSpec<.A = A, .allocator = alloc> { nodes: nodes }
+    }
+
+    pub fn node_count(*self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn add_arg(*self, cmd_spec: ArgSpec) -> !AllocErr void {
+        self.add_arg_to(0usize, cmd_spec)
+    }
+
+    pub fn add_descriptor(
+        *self,
+        id: str,
+        descriptor: ArgDescriptor,
+        .value_name: str = "VALUE",
+        .default_value: ?str = null,
+        .multiple: bool = false,
+    ) -> !AllocErr void {
+        self.add_descriptor_to(
+            0usize,
+            id,
+            descriptor,
+            .value_name = value_name,
+            .default_value = default_value,
+            .multiple = multiple,
+        )
+    }
+
+    pub fn add_descriptor_to(
+        *self,
+        node_idx: usize,
+        id: str,
+        descriptor: ArgDescriptor,
+        .value_name: str = "VALUE",
+        .default_value: ?str = null,
+        .multiple: bool = false,
+    ) -> !AllocErr void {
+        let id_s = String<.A = A, .allocator = alloc>.from_str(id)!;
+        let has_long = descriptor.long_name matches _?;
+        let long_raw: str = descriptor.long_name match {
+            l? => l,
+            null => "",
+        };
+        let long_name = if has_long {
+            String<.A = A, .allocator = alloc>.from_str(long_raw)!
+        } else {
+            String<.A = A, .allocator = alloc>.new()
+        };
+        let vn_s = String<.A = A, .allocator = alloc>.from_str(value_name)!;
+        let has_default = default_value matches _?;
+        let def_raw: str = default_value match {
+            d? => d,
+            null => "",
+        };
+        let def_s = if has_default {
+            String<.A = A, .allocator = alloc>.from_str(def_raw)!
+        } else {
+            String<.A = A, .allocator = alloc>.new()
+        };
+        let help_s = String<.A = A, .allocator = alloc>.from_str(descriptor.help_text)!;
+        let owned = OwnedArgSpec<.A = A, .allocator = alloc> {
+            id: id_s,
+            has_long: has_long,
+            long_name: long_name,
+            short_name: descriptor.short_name,
+            positional_index: descriptor.positional_index,
+            takes_value: descriptor.takes_value,
+            required: descriptor.required,
+            multiple: multiple,
+            is_flag_counter: false,
+            value_name: vn_s,
+            has_default: has_default,
+            default_value: def_s,
+            help_text: help_s,
+        };
+        let res = self.nodes.with_ref(node_idx, |node| {
+            var e_out: ?AllocErr = null;
+            node.args.push(owned) match {
+                _! => {},
+                error e => { e_out = e; },
+            };
+            e_out
+        });
+        let err_opt: ?AllocErr = res match {
+            inner? => inner,
+            null => null,
+        };
+        err_opt match {
+            e? => error e,
+            null => {},
+        }
+    }
+
+    pub fn add_arg_to(*self, node_idx: usize, cmd_spec: ArgSpec) -> !AllocErr void {
+        let owned = OwnedArgSpec<.A = A, .allocator = alloc>.from_spec(cmd_spec)!;
+        let res = self.nodes.with_ref(node_idx, |node| {
+            var e_out: ?AllocErr = null;
+            node.args.push(owned) match {
+                _! => {},
+                error e => { e_out = e; },
+            };
+            e_out
+        });
+        let err_opt: ?AllocErr = res match {
+            inner? => inner,
+            null => null,
+        };
+        err_opt match {
+            e? => error e,
+            null => {},
+        }
+    }
+
+    pub fn add_subcommand(
+        *self,
+        name: str,
+        .about: str = "",
+        .parent_idx: usize = 0usize,
+        .subcommand_required: bool = false,
+    ) -> !AllocErr usize {
+        let child_idx = self.nodes.len();
+        let child = CommandNode<.A = A, .allocator = alloc>.new(
+            name,
+            "",
+            about,
+            parent_idx,
+            subcommand_required,
+        )!;
+        self.nodes.push(child)!;
+        let res = self.nodes.with_ref(parent_idx, |parent| {
+            var e_out: ?AllocErr = null;
+            parent.children.push(child_idx) match {
+                _! => {},
+                error e => { e_out = e; },
+            };
+            e_out
+        });
+        let err_opt: ?AllocErr = res match {
+            inner? => inner,
+            null => null,
+        };
+        err_opt match {
+            e? => return error e,
+            null => {},
+        };
+        child_idx
+    }
+
+    pub fn find_subcommand(*self, parent_idx: usize, name: str) -> ?usize {
+        let child_count = self.nodes.with_ref(parent_idx, |p| p.children.len()) match {
+            n? => n,
+            null => return null,
+        };
+        var i: usize = 0usize;
+        while i < child_count {
+            let child_idx = self.nodes.with_ref(parent_idx, |p| p.children.get(i)) match {
+                opt? => opt match {
+                    idx? => idx,
+                    null => return null,
+                },
+                null => return null,
+            };
+            let matched = self.nodes.with_ref(child_idx, |c| c.name.equals_str(name)) match {
+                b? => b,
+                null => false,
+            };
+            if matched {
+                return child_idx;
+            }
+            i = i + 1usize;
+        }
+        null
+    }
+
+    pub fn find_subcommand_bytes(*self, parent_idx: usize, name_bytes: Slice<u8>) -> ?usize {
+        let child_count = self.nodes.with_ref(parent_idx, |p| p.children.len()) match {
+            n? => n,
+            null => return null,
+        };
+        var i: usize = 0usize;
+        while i < child_count {
+            let child_idx = self.nodes.with_ref(parent_idx, |p| p.children.get(i)) match {
+                opt? => opt match {
+                    idx? => idx,
+                    null => return null,
+                },
+                null => return null,
+            };
+            let matched = self.nodes.with_ref(child_idx, |c| {
+                let slen = c.name.len();
+                if slen != name_bytes.len() {
+                    return false;
+                }
+                var k: usize = 0usize;
+                while k < slen {
+                    let a = c.name.byte(k) match { v? => v, null => return false };
+                    let b = name_bytes.get(k) match { v? => v, null => return false };
+                    if a != b {
+                        return false;
+                    }
+                    k = k + 1usize;
+                }
+                true
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if matched {
+                return child_idx;
+            }
+            i = i + 1usize;
+        }
+        null
+    }
+}
+
+{-
+    Strict scalar parsers implementing Tier 2 `cli.ArgValue<.gnu>` for common
+    types (`i64`, `u64`, `bool`).
+-}
+pub fn parse_i64_strict(raw: str) -> !CliErr i64 {
+    let len = raw.byte_length();
+    if len == 0 {
+        return error CliErr.InvalidValue;
+    }
+    var i: u64 = 0;
+    var neg = false;
+    let first = raw.byte(0) match { v? => v, null => return error CliErr.InvalidValue };
+    if first == 45 { -- '-'
+        neg = true;
+        i = 1;
+    } else if first == 43 { -- '+'
+        i = 1;
+    }
+    if i >= len {
+        return error CliErr.InvalidValue;
+    }
+    var acc: u64 = 0;
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => return error CliErr.InvalidValue };
+        if b < 48 or b > 57 {
+            return error CliErr.InvalidValue;
+        }
+        let digit = (b - 48).as(u64);
+        let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 };
+        if acc > (limit - digit) / 10 {
+            return error CliErr.InvalidValue;
+        }
+        acc = acc * 10 + digit;
+        i = i + 1;
+    }
+    if neg {
+        if acc == 9223372036854775808 {
+            return -9223372036854775807 - 1;
+        }
+        -(acc'bitvec.as(i64))
+    } else {
+        acc'bitvec.as(i64)
+    }
+}
+
+pub fn parse_u64_strict(raw: str) -> !CliErr u64 {
+    let len = raw.byte_length();
+    if len == 0 {
+        return error CliErr.InvalidValue;
+    }
+    var acc: u64 = 0;
+    var i: u64 = 0;
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => return error CliErr.InvalidValue };
+        if b < 48 or b > 57 {
+            return error CliErr.InvalidValue;
+        }
+        let digit = (b - 48).as(u64);
+        if acc > (18446744073709551615 - digit) / 10 {
+            return error CliErr.InvalidValue;
+        }
+        acc = acc * 10 + digit;
+        i = i + 1;
+    }
+    acc
+}
+
+pub fn parse_bool_strict(raw: str) -> !CliErr bool {
+    if raw == "true" or raw == "1" or raw == "yes" or raw == "on" {
+        true
+    } else if raw == "false" or raw == "0" or raw == "no" or raw == "off" {
+        false
+    } else {
+        error CliErr.InvalidValue
+    }
+}
+
+pub newtype CliI64 = i64;
+pub newtype CliU64 = u64;
+pub newtype CliBool = bool;
+
+impl ArgValue<.gnu> for CliI64 {
+    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let v = parse_i64_strict(raw)!;
+        v.as(CliI64)
+    }
+}
+
+impl ArgValue<.gnu> for CliU64 {
+    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let v = parse_u64_strict(raw)!;
+        v.as(CliU64)
+    }
+}
+
+impl ArgValue<.gnu> for CliBool {
+    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let v = parse_bool_strict(raw)!;
+        v.as(CliBool)
+    }
+}

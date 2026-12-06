@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "cli_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Declarative POSIX/GNU CLI argument & nested subcommand parser, typed ArgValue codecs, and aligned auto-help renderer",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        cli: {
+            namespace: "lang.flurry",
+            version: "^0.1.0",
+            path: "../../ecosystem/cli",
+        },
+    },
+}

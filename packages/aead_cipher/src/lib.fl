@@ -1,0 +1,25 @@
+{-
+    Authenticated Encryption with Associated Data (RFC 8439 & XChaCha20-Poly1305)
+    for Flurry: ChaCha20, HChaCha20, Poly1305, ChaCha20-Poly1305, XChaCha20-Poly1305,
+    and affine Zeroize-on-Drop SecretKey with HKDF subkey derivation.
+-}
+pub use aead.{
+    AEAD_TAG_LEN,
+    CHACHA20_POLY1305_NONCE_LEN,
+    ChaCha20Poly1305,
+    XCHACHA20_POLY1305_NONCE_LEN,
+    XChaCha20Poly1305,
+};
+pub use chacha20.{
+    CHACHA20_BLOCK_LEN,
+    CHACHA20_NONCE_LEN,
+    ChaCha20,
+    HCHACHA20_NONCE_LEN,
+    chacha20_apply_keystream,
+    chacha20_block,
+    hchacha20,
+};
+pub use errors.AeadErr;
+pub use poly1305.{POLY1305_KEY_LEN, POLY1305_TAG_LEN, Poly1305, poly1305_mac};
+pub use secret.{KEY_LEN, SecretKey, zeroize_array, zeroize_slice};
+use tests;

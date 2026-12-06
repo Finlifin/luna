@@ -1,0 +1,309 @@
+{-
+    Comprehensive native test suite for `bloom_filter`:
+    - Optimal bit width / hash count calculation and error validation
+    - Zero false negatives over 1,500 inserted items + measured FPR accuracy (< 2.5% for 1% target)
+    - Generic `Hash` trait keys, `str` keys, `u64` keys, byte slices
+    - Filter union & intersection + incompatibility error detection
+    - HyperLogLog++ 64-bit cardinality estimation across small (LinearCounting),
+      medium (2,000), and large (10,000) distinct sets with heavy duplication
+    - HyperLogLog++ associative/idempotent merge across disjoint & overlapping shards
+    - Custom `ArenaAllocator` backing both BloomFilter and HyperLogLog
+-}
+use bloom.{BloomFilter, optimal_num_bits, optimal_num_hashes};
+use hashing.BloomErr;
+use hll.HyperLogLog;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+test bloom_optimal_parameters_and_validation {
+    -- Standard formula check: n = 1000, p = 0.01 -> m = 9586 bits, k = 7 hashes
+    let m = optimal_num_bits(1000, 0.01) match {
+        v! => v,
+        error _ => {
+            check(false);
+            0usize
+        },
+    }
+    check(m >= 9580 and m <= 9590);
+    let k = optimal_num_hashes(m, 1000) match {
+        v! => v,
+        error _ => {
+            check(false);
+            0u32
+        },
+    }
+    check(k == 7u32);
+
+    -- Error paths
+    check(optimal_num_bits(0, 0.01) matches error BloomErr.InvalidCapacity);
+    check(optimal_num_bits(100, 0.0) matches error BloomErr.InvalidFalsePositiveRate);
+    check(optimal_num_bits(100, 1.0) matches error BloomErr.InvalidFalsePositiveRate);
+    check(optimal_num_bits(100, -0.5) matches error BloomErr.InvalidFalsePositiveRate);
+    check(optimal_num_hashes(0, 100) matches error BloomErr.InvalidBitCount);
+    check(optimal_num_hashes(100, 0) matches error BloomErr.InvalidCapacity);
+
+    let bad_bits = BloomFilter.with_params(0, 4);
+    check(bad_bits matches error BloomErr.InvalidBitCount);
+    let bad_k = BloomFilter.with_params(128, 0);
+    check(bad_k matches error BloomErr.InvalidHashCount);
+}
+
+test bloom_zero_false_negatives_and_empirical_fpr {
+    var bf = BloomFilter.with_rate(1000, .fpr = 0.01) match {
+        v! => v,
+        error _ => {
+            check(false);
+            return;
+        },
+    }
+    check(bf.is_empty());
+    check(bf.ones_count() == 0);
+    check(bf.num_hashes() == 7u32);
+
+    -- Insert 1000 distinct u64 items
+    var i: u64 = 0;
+    while i < 1000u64 {
+        let _ = bf.insert_u64(i);
+        i = i + 1u64;
+    }
+    check(bf.insert_count() == 1000);
+    check(not bf.is_empty());
+
+    -- STRICT ZERO FALSE NEGATIVES invariant over all 1000 inserted items!
+    i = 0;
+    while i < 1000u64 {
+        check(bf.contains_u64(i));
+        i = i + 1u64;
+    }
+
+    -- Probe 2000 disjoint items to verify empirical FPR is tightly bounded near 1%
+    var false_positives: usize = 0;
+    var j: u64 = 1000000u64;
+    while j < 1002000u64 {
+        if bf.contains_u64(j) {
+            false_positives = false_positives + 1;
+        }
+        j = j + 1u64;
+    }
+    -- Expected ~20 false positives out of 2000 (1%); assert < 60 (3%)
+    check(false_positives < 60);
+
+    -- Check estimators are sensible
+    let est_fpr = bf.estimated_fpr();
+    check(est_fpr > 0.002 and est_fpr < 0.04);
+    let theo_fpr = bf.theoretical_fpr();
+    check(theo_fpr > 0.005 and theo_fpr < 0.02);
+    let est_card = bf.estimated_cardinality();
+    check(est_card > 850.0 and est_card < 1150.0);
+
+    -- Borrowed BitSet view
+    let bits_view = bf.as_bitset();
+    check(bits_view.count() == bf.ones_count());
+}
+
+test bloom_str_generic_hash_and_union_intersect {
+    var bf_a = BloomFilter.with_rate(256, .fpr = 0.01) match {
+        v! => v,
+        error _ => {
+            check(false);
+            return;
+        },
+    }
+    var bf_b = BloomFilter.with_rate(256, .fpr = 0.01) match {
+        v! => v,
+        error _ => {
+            check(false);
+            return;
+        },
+    }
+
+    let _ = bf_a.insert_str("flurry");
+    let _ = bf_a.insert_str("bitset");
+    let _ = bf_a.insert_str("shared");
+    let k1: i64 = -42;
+    let _ = bf_a.insert(k1.ref);
+
+    let _ = bf_b.insert_str("bloom");
+    let _ = bf_b.insert_str("hyperloglog");
+    let _ = bf_b.insert_str("shared");
+
+    -- Check union preserves all items from both filters
+    var bf_union = BloomFilter.with_rate(256, .fpr = 0.01) match {
+        v! => v,
+        error _ => {
+            check(false);
+            return;
+        },
+    }
+    bf_union.union_with(bf_a.ref) ! { _ => { check(false); } };
+    bf_union.union_with(bf_b.ref) ! { _ => { check(false); } };
+    check(bf_union.contains_str("flurry"));
+    check(bf_union.contains_str("bitset"));
+    check(bf_union.contains_str("bloom"));
+    check(bf_union.contains_str("hyperloglog"));
+    check(bf_union.contains_str("shared"));
+    check(bf_union.contains(k1.ref));
+
+    -- Check intersection preserves common element `"shared"`
+    bf_a.intersect_with(bf_b.ref) ! { _ => { check(false); } };
+    check(bf_a.contains_str("shared"));
+
+    -- Incompatible filter union error
+    var incompatible = BloomFilter.with_params(512, 5) match {
+        v! => v,
+        error _ => {
+            check(false);
+            return;
+        },
+    }
+    let bad_union = bf_union.union_with(incompatible.ref);
+    check(bad_union matches error BloomErr.IncompatibleFilters);
+
+    bf_union.clear();
+    check(bf_union.is_empty());
+    check(bf_union.insert_count() == 0);
+}
+
+test hll_small_medium_large_cardinality_and_duplicates {
+    -- Precision validation
+    check(HyperLogLog.new(.precision = 3) matches error BloomErr.InvalidPrecision);
+    check(HyperLogLog.new(.precision = 19) matches error BloomErr.InvalidPrecision);
+
+    -- Precision 12 -> 4096 registers, standard error ~1.625%
+    var hll = HyperLogLog.new(.precision = 12) match {
+        v! => v,
+        error _ => {
+            check(false);
+            return;
+        },
+    }
+    check(hll.precision() == 12u32);
+    check(hll.register_count() == 4096);
+    check(hll.zero_registers() == 4096);
+    check(hll.count_rounded() == 0u64);
+
+    -- 1. Small cardinality (LinearCounting regime): 100 distinct items inserted 5x each!
+    var rep: u64 = 0;
+    while rep < 5u64 {
+        var i: u64 = 0;
+        while i < 100u64 {
+            hll.insert_u64(i);
+            i = i + 1u64;
+        }
+        rep = rep + 1u64;
+    }
+    let est_100 = hll.count();
+    -- LinearCounting with m=4096 for n=100 is extremely accurate (within +/- 5%)
+    check(est_100 > 92.0 and est_100 < 108.0);
+
+    -- 2. Medium cardinality (transition regime): 2,500 distinct items with duplicates
+    var i: u64 = 0;
+    while i < 2500u64 {
+        hll.insert_u64(i);
+        hll.insert_u64(i); -- duplicate must not inflate cardinality
+        i = i + 1u64;
+    }
+    let est_2500 = hll.count();
+    check(est_2500 > 2250.0 and est_2500 < 2750.0);
+
+    -- 3. Large cardinality (harmonic mean regime): 12,000 distinct items
+    while i < 12000u64 {
+        hll.insert_u64(i);
+        i = i + 1u64;
+    }
+    let est_12k = hll.count();
+    -- Within +/- 7% of 12,000 (4+ sigma margin for SE = 1.625%)
+    check(est_12k > 11100.0 and est_12k < 12900.0);
+
+    -- Idempotence: re-inserting 1000 existing keys does NOT change estimate at all!
+    var j: u64 = 0;
+    while j < 1000u64 {
+        hll.insert_u64(j);
+        j = j + 1u64;
+    }
+    check(hll.count_rounded() == hll.count_rounded());
+    let est_after = hll.count();
+    check(est_after == est_12k);
+}
+
+test hll_merge_associativity_and_custom_arena_allocator {
+    var arena = ArenaAllocator.new();
+    {
+        -- Shard A backed by ArenaAllocator: [0..4000)
+        var shard_a = HyperLogLog<.A = ArenaAllocator, .allocator = arena.ref>.new(.precision = 12) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        -- Shard B backed by DefaultAllocator: [2000..6000) (2000 overlap -> union = 6000 distinct!)
+        var shard_b = HyperLogLog.new(.precision = 12) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var i: u64 = 0;
+        while i < 4000u64 {
+            shard_a.insert_u64(i);
+            i = i + 1u64;
+        }
+        i = 2000u64;
+        while i < 6000u64 {
+            shard_b.insert_u64(i);
+            i = i + 1u64;
+        }
+
+        let est_a = shard_a.count();
+        let est_b = shard_b.count();
+        assumes est_a > 3400.0 and est_a < 4600.0;
+        assumes est_b > 3400.0 and est_b < 4600.0;
+
+        -- Cross-allocator merge: Arena-backed shard_a merged into default shard_b!
+        shard_b.merge(shard_a.ref) ! { _ => { check(false); } };
+        let merged_est = shard_b.count();
+        assumes merged_est > 5400.0 and merged_est < 6600.0;
+
+        -- Incompatible precision merge fails with IncompatibleRegisters
+        var p10 = HyperLogLog.new(.precision = 10) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        let bad_merge = shard_b.merge(p10.ref) matches error BloomErr.IncompatibleRegisters;
+        assumes bad_merge;
+    }
+}
+
+test bloom_custom_arena_allocator {
+    var arena = ArenaAllocator.new();
+    {
+        var arena_bf = BloomFilter<.A = ArenaAllocator, .allocator = arena.ref>.with_rate(
+            200,
+            .fpr = 0.01,
+        ) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var k: u64 = 0;
+        while k < 200u64 {
+            let _ = arena_bf.insert_u64(k * 17u64);
+            k = k + 1u64;
+        }
+        k = 0;
+        while k < 200u64 {
+            let present = arena_bf.contains_u64(k * 17u64);
+            assumes present;
+            k = k + 1u64;
+        }
+        let alloc_bytes = arena.total_allocated();
+        assumes alloc_bytes > 0;
+    }
+}

@@ -1,0 +1,183 @@
+use std.prelude.*;
+use builtin.math;
+use numerics.{
+    AbelianGroup,
+    CommutativeRing,
+    Field,
+    Group,
+    Monoid,
+    NumericErr,
+    Ring,
+    Semigroup,
+};
+
+{-
+    Double-precision complex number (`Complex = re + i * im`) powered by
+    hardware `builtin.math.{sin, cos, sqrt, exp, abs}` LLVM intrinsics.
+
+    Implements the Tier 2 `numerics` algebraic protocols:
+    `Semigroup`, `Monoid`, `Group`, `AbelianGroup`, `Ring`, `CommutativeRing`,
+    and `Field`.
+-}
+
+pub struct Complex {
+    re: f64,
+    im: f64,
+}
+
+derive Copy, Clone, Debug for Complex;
+
+impl Complex {
+    pub pure fn new(re: f64, im: f64) -> Self {
+        Complex { re: re, im: im }
+    }
+
+    pub pure fn zero() -> Self {
+        Complex { re: 0.0f64, im: 0.0f64 }
+    }
+
+    pub pure fn one() -> Self {
+        Complex { re: 1.0f64, im: 0.0f64 }
+    }
+
+    pub pure fn i() -> Self {
+        Complex { re: 0.0f64, im: 1.0f64 }
+    }
+
+    pub pure fn from_real(re: f64) -> Self {
+        Complex { re: re, im: 0.0f64 }
+    }
+
+    -- Euler's formula: `r * (cos(theta) + i * sin(theta))` via hardware intrinsics.
+    pub pure fn from_polar(r: f64, theta: f64) -> Self {
+        Complex {
+            re: r * math.cos(theta),
+            im: r * math.sin(theta),
+        }
+    }
+
+    pub pure fn re(self) -> f64 {
+        self.re
+    }
+
+    pub pure fn im(self) -> f64 {
+        self.im
+    }
+
+    pub pure fn conj(self) -> Self {
+        Complex { re: self.re, im: -self.im }
+    }
+
+    pub pure fn norm_sq(self) -> f64 {
+        self.re * self.re + self.im * self.im
+    }
+
+    pub pure fn abs(self) -> f64 {
+        math.sqrt(self.norm_sq())
+    }
+
+    pub pure fn add(self, rhs: Self) -> Self {
+        Complex { re: self.re + rhs.re, im: self.im + rhs.im }
+    }
+
+    pub pure fn sub(self, rhs: Self) -> Self {
+        Complex { re: self.re - rhs.re, im: self.im - rhs.im }
+    }
+
+    pub pure fn neg(self) -> Self {
+        Complex { re: -self.re, im: -self.im }
+    }
+
+    pub pure fn scale(self, s: f64) -> Self {
+        Complex { re: self.re * s, im: self.im * s }
+    }
+
+    pub pure fn mul(self, rhs: Self) -> Self {
+        Complex {
+            re: self.re * rhs.re - self.im * rhs.im,
+            im: self.re * rhs.im + self.im * rhs.re,
+        }
+    }
+
+    pub pure fn try_recip(self) -> !NumericErr Self {
+        let n2 = self.norm_sq();
+        if n2 == 0.0f64 {
+            return error NumericErr.DivisionByZero;
+        }
+        Complex { re: self.re / n2, im: -self.im / n2 }
+    }
+
+    pub pure fn try_div(self, rhs: Self) -> !NumericErr Self {
+        let n2 = rhs.norm_sq();
+        if n2 == 0.0f64 {
+            return error NumericErr.DivisionByZero;
+        }
+        Complex {
+            re: (self.re * rhs.re + self.im * rhs.im) / n2,
+            im: (self.im * rhs.re - self.re * rhs.im) / n2,
+        }
+    }
+
+    pub pure fn exp(self) -> Self {
+        let er = math.exp(self.re);
+        Complex {
+            re: er * math.cos(self.im),
+            im: er * math.sin(self.im),
+        }
+    }
+
+    pub pure fn approx_eq(self, other: Self, .tol: f64 = 0.0000000001f64) -> bool {
+        let diff = self.sub(other);
+        diff.abs() <= tol
+    }
+}
+
+impl Semigroup for Complex {
+    fn op_combine(*self, rhs: *Self) -> Self {
+        self.*.add(rhs.*)
+    }
+}
+
+impl Monoid for Complex {
+    fn identity() -> Self {
+        Complex.zero()
+    }
+}
+
+impl Group for Complex {
+    fn inverse(*self) -> Self {
+        self.*.neg()
+    }
+}
+
+impl AbelianGroup for Complex {}
+
+impl Ring for Complex {
+    fn zero() -> Self {
+        Complex.zero()
+    }
+
+    fn one() -> Self {
+        Complex.one()
+    }
+
+    fn ring_add(*self, rhs: *Self) -> Self {
+        self.*.add(rhs.*)
+    }
+
+    fn ring_neg(*self) -> Self {
+        self.*.neg()
+    }
+
+    fn ring_mul(*self, rhs: *Self) -> Self {
+        self.*.mul(rhs.*)
+    }
+}
+
+impl CommutativeRing for Complex {}
+
+impl Field for Complex {
+    fn try_recip(*self) -> !NumericErr Self {
+        self.*.try_recip()
+    }
+}

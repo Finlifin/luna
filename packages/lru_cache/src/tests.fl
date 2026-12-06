@@ -1,0 +1,375 @@
+{-
+    Comprehensive native test suite for `lru_cache`:
+    - O(1) LruCache recency ordering, peek vs get, overwrite, remove, free-list reuse, clear
+    - Algebraic effect `on_evict<K, V>(key, value, reason)` tracking & zero-effect `put` wrapper
+    - Non-Copy affine `String` values with `get_with` mutation and effectful eviction
+    - S3-FIFO Small -> Main promotion, Small -> Ghost cold eviction, Ghost -> Main re-admission,
+      and Main 2-bit second-chance eviction
+    - Head-to-head Scan Resistance proof: S3-FIFO retains 15/15 hot keys under 100-key cold scan
+      while classic LRU thrashes to 0/15!
+    - Custom `ArenaAllocator` backing both `LruCache` and `S3FifoCache`
+-}
+use effects.{CacheErr, EvictionReason, on_evict};
+use lru.LruCache;
+use s3_fifo.S3FifoCache;
+use std.collections.Vec;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use std.string.String;
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn expect_i64(opt: ?i64, expected: i64) {
+    opt match {
+        v? => assumes v == expected,
+        null => assumes false,
+    }
+}
+
+test lru_basic_recency_peek_remove_and_clear {
+    check(LruCache<i64, i64>.new(0) matches error CacheErr.ZeroCapacity);
+
+    var cache = LruCache<i64, i64>.new(3) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    check(cache.capacity() == 3);
+    check(cache.is_empty());
+    check(cache.len() == 0);
+
+    check(cache.put(1i64, 10i64) matches null);
+    check(cache.put(2i64, 20i64) matches null);
+    check(cache.put(3i64, 30i64) matches null);
+    check(cache.len() == 3);
+
+    -- MRU = 3, LRU = 1
+    if cache.peek_mru() is (mk, mv)? do {
+        check(mk == 3i64 and mv == 30i64);
+    } else {
+        check(false);
+    }
+    if cache.peek_lru() is (lk, lv)? do {
+        check(lk == 1i64 and lv == 10i64);
+    } else {
+        check(false);
+    }
+
+    -- `peek(1)` must NOT promote key 1!
+    let k1 = 1i64;
+    let k2 = 2i64;
+    let k3 = 3i64;
+    let k4 = 4i64;
+    expect_i64(cache.peek(k1.ref), 10i64);
+    if cache.peek_lru() is (lk, _)? do {
+        check(lk == 1i64);
+    }
+
+    -- `get(1)` DOES promote key 1 to MRU; now LRU is key 2!
+    expect_i64(cache.get(k1.ref), 10i64);
+    if cache.peek_mru() is (mk, _)? do {
+        check(mk == 1i64);
+    }
+    if cache.peek_lru() is (lk, _)? do {
+        check(lk == 2i64);
+    }
+
+    -- Inserting key 4 evicts LRU (key 2)!
+    check(cache.put(4i64, 40i64) matches null);
+    check(cache.len() == 3);
+    check(not cache.contains(k2.ref));
+    check(cache.contains(k1.ref));
+    check(cache.contains(k3.ref));
+    check(cache.contains(k4.ref));
+
+    -- Overwrite existing key 3 returns old value 30 and promotes 3 to MRU
+    expect_i64(cache.put(3i64, 300i64), 30i64);
+    expect_i64(cache.peek(k3.ref), 300i64);
+    if cache.peek_mru() is (mk, _)? do {
+        check(mk == 3i64);
+    }
+
+    -- Remove key 1 and re-insert key 5 reusing vacated node slot
+    expect_i64(cache.remove(k1.ref), 10i64);
+    check(cache.len() == 2);
+    check(cache.remove(k1.ref) matches null);
+    check(cache.put(5i64, 50i64) matches null);
+    check(cache.len() == 3);
+
+    cache.clear();
+    check(cache.is_empty());
+    check(cache.len() == 0);
+    check(cache.peek_lru() matches null);
+}
+
+test lru_algebraic_effect_on_evict_telemetry {
+    var cache = LruCache<i64, i64>.new(2) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var count: usize = 0;
+    var k0: i64 = 0;
+    var v0: i64 = 0;
+    var k1: i64 = 0;
+    var v1: i64 = 0;
+    var reason_ok = true;
+
+    let cnt_ptr = count.ref;
+    let k0_ptr = k0.ref;
+    let v0_ptr = v0.ref;
+    let k1_ptr = k1.ref;
+    let v1_ptr = v1.ref;
+    let ok_ptr = reason_ok.ref;
+
+    let _ = (do {
+        let _ = cache.put_with_evict(10i64, 100i64);
+        let _ = cache.put_with_evict(20i64, 200i64);
+        -- Touch 10 so 20 becomes LRU
+        let k10 = 10i64;
+        let _ = cache.get(k10.ref);
+        -- Put 30 -> evicts (20, 200, lru_capacity)
+        let _ = cache.put_with_evict(30i64, 300i64);
+        -- Put 40 -> evicts (10, 100, lru_capacity)
+        let _ = cache.put_with_evict(40i64, 400i64);
+    })# {
+        on_evict<i64, i64>(k, v, reason) => {
+            if cnt_ptr.* == 0 {
+                k0_ptr.* = k;
+                v0_ptr.* = v;
+            } else if cnt_ptr.* == 1 {
+                k1_ptr.* = k;
+                v1_ptr.* = v;
+            }
+            cnt_ptr.* = cnt_ptr.* + 1;
+            if not (reason matches EvictionReason.lru_capacity) {
+                ok_ptr.* = false;
+            }
+        },
+    };
+
+    check(reason_ok);
+    check(count == 2);
+    check(k0 == 20i64 and v0 == 200i64);
+    check(k1 == 10i64 and v1 == 100i64);
+}
+
+test lru_affine_drop_strings_and_effectful_evict {
+    var cache = LruCache<i64, String>.new(2) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    let s1 = String.from_str("first") ! { _ => { check(false); return; } };
+    let s2 = String.from_str("second") ! { _ => { check(false); return; } };
+    let s3 = String.from_str("third") ! { _ => { check(false); return; } };
+
+    let _ = cache.put(1i64, s1);
+    let _ = cache.put(2i64, s2);
+
+    -- Mutate key 1 in-place via `get_with` (promotes 1 to MRU; key 2 is now LRU)
+    let k1 = 1i64;
+    let len1 = cache.get_with(k1.ref, |sp| {
+        let _ = sp.push_str("!");
+        sp.len()
+    });
+    check(len1 matches 6usize?);
+
+    -- Insert key 3 with `on_evict` effect handler receiving owned evicted affine `String` ("second")!
+    var evicted_len: usize = 0;
+    var evicted_matched = false;
+    let el_ptr = evicted_len.ref;
+    let em_ptr = evicted_matched.ref;
+
+    let _ = (cache.put_with_evict(3i64, s3))# {
+        on_evict<i64, String>(ek, ev, _reason) => {
+            el_ptr.* = ev.len();
+            if ek == 2i64 and ev.equals_str("second") {
+                em_ptr.* = true;
+            }
+        },
+    };
+
+    check(evicted_len == 6);
+    check(evicted_matched);
+    check(cache.peek_with(k1.ref, |sp| sp.equals_str("first!")) matches true?);
+}
+
+test s3_fifo_promotion_ghost_readmission_and_evict_effect {
+    check(S3FifoCache<i64, i64>.new(0) matches error CacheErr.ZeroCapacity);
+    check(S3FifoCache<i64, i64>.new(10, .small_percent = 0) matches error CacheErr.InvalidSmallRatio);
+    check(S3FifoCache<i64, i64>.new(10, .small_percent = 60) matches error CacheErr.InvalidSmallRatio);
+
+    -- Capacity 10 with small_percent = 20 -> Small cap = 2, Main cap = 8, Ghost cap = 8
+    var cache = S3FifoCache<i64, i64>.new(10, .small_percent = 20) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    check(cache.capacity() == 10);
+    check(cache.small_capacity() == 2);
+    check(cache.main_capacity() == 8);
+
+    var small_evicts: usize = 0;
+    var main_evicts: usize = 0;
+    let se_ptr = small_evicts.ref;
+    let me_ptr = main_evicts.ref;
+
+    -- Insert key 1 (cold) and key 2 (will be accessed -> hot!) into Small queue
+    let _ = cache.put(1i64, 10i64);
+    let _ = cache.put(2i64, 20i64);
+    check(cache.small_len() == 2);
+    check(cache.main_len() == 0);
+
+    -- Access key 2 so freq(2) == 1; leave key 1 at freq == 0
+    let k1 = 1i64;
+    let k2 = 2i64;
+    expect_i64(cache.get(k2.ref), 20i64);
+
+    -- Insert key 3 -> Small is full (cap 2):
+    -- Tail of Small is key 1 (freq == 0) -> evicted to Ghost queue with `s3_small_evict`!
+    let _ = (cache.put_with_evict(3i64, 30i64))# {
+        on_evict<i64, i64>(ek, ev, reason) => {
+            check(ek == 1i64 and ev == 10i64);
+            if reason matches EvictionReason.s3_small_evict {
+                se_ptr.* = se_ptr.* + 1;
+            }
+        },
+    };
+    check(small_evicts == 1);
+    check(not cache.contains(k1.ref));
+    check(cache.ghost_contains(k1.ref));
+
+    -- Insert key 4 -> Small tail is key 2 (freq == 1) -> PROMOTED to Main!
+    -- Then Small has room (len 1 < 2), or next cold tail key 3 (freq == 0) gets evicted!
+    let _ = cache.put(4i64, 40i64);
+    check(cache.contains(k2.ref));
+    check(cache.main_len() == 1);
+
+    -- Re-insert key 1 (which is in Ghost queue!) -> Ghost HIT inserts directly into Main queue!
+    let _ = cache.put(1i64, 100i64);
+    check(cache.contains(k1.ref));
+    check(not cache.ghost_contains(k1.ref));
+    check(cache.main_len() == 2);
+
+    -- Fill Main queue beyond capacity 8 to verify `s3_main_evict` second-chance eviction
+    var i: i64 = 10;
+    while i < 30i64 {
+        let _ = (cache.put_with_evict(i, i * 10i64))# {
+            on_evict<i64, i64>(_ek, _ev, reason) => {
+                reason match {
+                    .s3_small_evict => { se_ptr.* = se_ptr.* + 1; },
+                    .s3_main_evict => { me_ptr.* = me_ptr.* + 1; },
+                    .lru_capacity => {},
+                }
+            },
+        };
+        -- Touch every key once so it promotes to Main and puts pressure on Main!
+        let _ = cache.get(i.ref);
+        i = i + 1i64;
+    }
+    check(main_evicts > 0);
+    check(cache.len() <= 10);
+}
+
+test s3_fifo_scan_resistance_beats_classic_lru {
+    -- Head-to-head workload: capacity = 20, 15 hot working-set keys + 100-key cold sequential scan!
+    var lru = LruCache<i64, i64>.new(20) ! { _ => { check(false); return; } };
+    var s3 = S3FifoCache<i64, i64>.new(20, .small_percent = 10) ! { _ => { check(false); return; } };
+
+    -- Step 1: Load 15 hot keys [0..15) and touch each twice so S3-FIFO promotes all 15 into Main!
+    var i: i64 = 0;
+    while i < 15i64 {
+        let _ = lru.put(i, i * 100i64);
+        let _ = s3.put(i, i * 100i64);
+        let _ = lru.get(i.ref);
+        let _ = s3.get(i.ref);
+        let _ = s3.get(i.ref);
+        i = i + 1i64;
+    }
+    -- Trigger promotion of the final 2 hot keys sitting in Small (cap 2) by pushing 2 cold keys
+    let _ = s3.put(500i64, 0i64);
+    let _ = s3.put(501i64, 0i64);
+    check(s3.main_len() == 15);
+
+    -- Step 2: Stream a 100-key one-hit-wonder cold scan [1000..1100) through BOTH caches!
+    var scan: i64 = 1000;
+    while scan < 1100i64 {
+        let _ = lru.put(scan, scan);
+        let _ = s3.put(scan, scan);
+        scan = scan + 1i64;
+    }
+
+    -- Step 3: Count surviving hot working-set keys [0..15) in each cache!
+    var lru_hits: usize = 0;
+    var s3_hits: usize = 0;
+    i = 0;
+    while i < 15i64 {
+        if lru.contains(i.ref) {
+            lru_hits = lru_hits + 1;
+        }
+        if s3.contains(i.ref) {
+            s3_hits = s3_hits + 1;
+        }
+        i = i + 1i64;
+    }
+    -- Classic LRU is completely thrashed by the sequential scan (0/15 retained)!
+    check(lru_hits == 0);
+    -- S3-FIFO protects 100% of the hot working set (15/15 retained!) in Main while scan cycles in Small!
+    check(s3_hits == 15);
+}
+
+test lru_and_s3_fifo_custom_arena_allocator {
+    var arena = ArenaAllocator.new();
+    {
+        var lru = LruCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(8) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var s3 = S3FifoCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(10) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+
+        var evict_count: usize = 0;
+        let ec_ptr = evict_count.ref;
+        var i: i64 = 0;
+        while i < 32i64 {
+            let _ = (lru.put_with_evict(i, i * 2i64))# {
+                on_evict<i64, i64>(_k, _v, _r) => {
+                    ec_ptr.* = ec_ptr.* + 1;
+                },
+            } ! {
+                _ => {
+                    check(false);
+                    return;
+                },
+            };
+            let _ = s3.put(i, i * 3i64) ! {
+                _ => {
+                    check(false);
+                    return;
+                },
+            };
+            i = i + 1i64;
+        }
+
+        check(lru.len() == 8);
+        check(evict_count == 24);
+        check(s3.len() <= 10);
+        let k31 = 31i64;
+        expect_i64(lru.get(k31.ref), 62i64);
+        check(s3.contains(k31.ref));
+        check(arena.total_allocated() > 0);
+    }
+}

@@ -1,0 +1,43 @@
+use cursor;
+use diagnostics;
+use expr;
+use pratt;
+use tests;
+
+pub use cursor.{Checkpoint, SourceCursor, Span};
+pub use diagnostics.{Diagnostic, DiagnosticKind, ParseErr, emit_diagnostic};
+pub use expr.{
+    BinaryOp,
+    Env,
+    ExprNode,
+    ExprTree,
+    UnaryOp,
+    Value,
+    parse_expr,
+    parse_expr_recovering,
+    parse_expr_recovering_with_table,
+    parse_expr_with_table,
+};
+pub use pratt.{
+    Assoc,
+    OP_ADD,
+    OP_AND,
+    OP_BANG,
+    OP_DIV,
+    OP_EQ,
+    OP_GE,
+    OP_GT,
+    OP_LE,
+    OP_LT,
+    OP_MUL,
+    OP_NE,
+    OP_NOT,
+    OP_OR,
+    OP_POW,
+    OP_QUESTION,
+    OP_REM,
+    OP_SUB,
+    OpFixity,
+    OpRule,
+    PrattTable,
+};

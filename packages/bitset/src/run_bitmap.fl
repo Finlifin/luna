@@ -1,0 +1,535 @@
+{-
+    Run-length compressed bitmap (`RunBitmap`) storing sorted, non-overlapping,
+    non-adjacent half-open intervals `[start, end)` with O(log R) membership,
+    O(R1 + R2) sweep-line set algebra, rank/select, and fast bidirectional
+    conversion with `BitSet`.
+-}
+use bit_set.BitSet;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
+use bit_types.{BitRange, BitSetErr};
+
+pub struct RunBitmap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    runs: Vec<BitRange, .A = A, .allocator = allocator>,
+}
+
+impl RunBitmap<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.runs.buffer()
+    }
+
+    pub pure fn new() -> Self {
+        RunBitmap<.A = A, .allocator = alloc> {
+            runs: Vec<BitRange, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn run_count(*self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub fn clear_all(*self) {
+        self.runs.clear();
+    }
+
+    pub fn runs_slice(*self) -> &self.buffer() Slice<BitRange> {
+        self.runs.as_slice()
+    }
+
+    pub fn count(*self) -> usize {
+        let n = self.runs.len();
+        var total: usize = 0;
+        var i: usize = 0;
+        while i < n {
+            if self.runs.get(i) is r? do {
+                total = total + r.len();
+            }
+            i = i + 1;
+        }
+        total
+    }
+
+    -- O(log R) binary search for the first run whose `end > bit`.
+    fn lower_bound_by_end(*self, bit: usize) -> usize {
+        var lo: usize = 0;
+        var hi = self.runs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let r = self.runs.get(mid) match {
+                v? => v,
+                null => break,
+            }
+            if r.end <= bit {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    -- O(log R) membership query.
+    pub fn contains(*self, bit: usize) -> bool {
+        let idx = self.lower_bound_by_end(bit);
+        self.runs.get(idx) match {
+            r? => bit >= r.start and bit < r.end,
+            null => false,
+        }
+    }
+
+    pub fn is_set(*self, bit: usize) -> bool {
+        self.contains(bit)
+    }
+
+    pub fn get(*self, bit: usize) -> bool {
+        self.contains(bit)
+    }
+
+    pub fn first_set(*self) -> ?usize {
+        self.runs.first() match {
+            r? => r.start,
+            null => null,
+        }
+    }
+
+    pub fn last_set(*self) -> ?usize {
+        self.runs.last() match {
+            r? => r.end - 1,
+            null => null,
+        }
+    }
+
+    -- O(log R) successor query: smallest set bit >= `from`.
+    pub fn next_set(*self, from: usize) -> ?usize {
+        let idx = self.lower_bound_by_end(from);
+        self.runs.get(idx) match {
+            r? => if from >= r.start { from } else { r.start },
+            null => null,
+        }
+    }
+
+    -- Number of set bits strictly below `pos`.
+    pub fn rank(*self, pos: usize) -> usize {
+        let n = self.runs.len();
+        var total: usize = 0;
+        var i: usize = 0;
+        while i < n {
+            let r = self.runs.get(i) match {
+                v? => v,
+                null => break,
+            }
+            if r.end <= pos {
+                total = total + r.len();
+            } else if r.start < pos {
+                total = total + (pos - r.start);
+                break;
+            } else {
+                break;
+            }
+            i = i + 1;
+        }
+        total
+    }
+
+    -- 0-based `k`-th set bit index.
+    pub fn select(*self, k: usize) -> ?usize {
+        let n = self.runs.len();
+        var rem = k;
+        var i: usize = 0;
+        while i < n {
+            let r = self.runs.get(i) match {
+                v? => v,
+                null => break,
+            }
+            let rlen = r.len();
+            if rem < rlen {
+                return r.start + rem;
+            }
+            rem = rem - rlen;
+            i = i + 1;
+        }
+        null
+    }
+
+    fn insert_range_raw(*self, start: usize, end: usize) -> !AllocErr void {
+        let n = self.runs.len();
+        var next = Vec<BitRange, .A = A, .allocator = alloc>.with_capacity(n + 1)!;
+        var cur_start = start;
+        var cur_end = end;
+        var inserted = false;
+        var i: usize = 0;
+        while i < n {
+            let r = self.runs.get(i) match {
+                v? => v,
+                null => break,
+            }
+            if r.end < cur_start {
+                -- Strictly before and non-adjacent.
+                next.push(r)!;
+            } else if r.start > cur_end {
+                -- Strictly after and non-adjacent.
+                if not inserted {
+                    next.push(BitRange { start: cur_start, end: cur_end })!;
+                    inserted = true;
+                }
+                next.push(r)!;
+            } else {
+                -- Overlapping or adjacent: coalesce!
+                if r.start < cur_start {
+                    cur_start = r.start;
+                }
+                if r.end > cur_end {
+                    cur_end = r.end;
+                }
+            }
+            i = i + 1;
+        }
+        if not inserted {
+            next.push(BitRange { start: cur_start, end: cur_end })!;
+        }
+        self.runs.clear();
+        self.runs.append(next.ref)!;
+    }
+
+    -- Inserts half-open run `[start, end)`, coalescing any overlapping or adjacent runs.
+    pub fn insert_range(
+        *self,
+        start: usize,
+        end: usize,
+    ) -> !DecideAllocErr(alloc) !BitSetErr void {
+        if start >= end {
+            return error BitSetErr.InvalidRunRange;
+        }
+        let res = self.insert_range_raw(start, end);
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            deliver_alloc<alloc>(res);
+        } else {
+            res!;
+        }
+    }
+
+    fn remove_range_raw(*self, start: usize, end: usize) -> !AllocErr void {
+        let n = self.runs.len();
+        var next = Vec<BitRange, .A = A, .allocator = alloc>.with_capacity(n + 1)!;
+        var i: usize = 0;
+        while i < n {
+            let r = self.runs.get(i) match {
+                v? => v,
+                null => break,
+            }
+            if r.end <= start or r.start >= end {
+                next.push(r)!;
+            } else {
+                if r.start < start {
+                    next.push(BitRange { start: r.start, end: start })!;
+                }
+                if r.end > end {
+                    next.push(BitRange { start: end, end: r.end })!;
+                }
+            }
+            i = i + 1;
+        }
+        self.runs.clear();
+        self.runs.append(next.ref)!;
+    }
+
+    -- Clears half-open range `[start, end)`, splitting or trimming affected runs.
+    pub fn remove_range(
+        *self,
+        start: usize,
+        end: usize,
+    ) -> !DecideAllocErr(alloc) !BitSetErr void {
+        if start >= end {
+            return error BitSetErr.InvalidRunRange;
+        }
+        let res = self.remove_range_raw(start, end);
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            deliver_alloc<alloc>(res);
+        } else {
+            res!;
+        }
+    }
+
+    fn set_raw(*self, bit: usize) -> !AllocErr bool {
+        if self.contains(bit) {
+            return true;
+        }
+        self.insert_range_raw(bit, bit + 1)!;
+        false
+    }
+
+    pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.set_raw(bit))
+    }
+
+    fn clear_raw(*self, bit: usize) -> !AllocErr bool {
+        if not self.contains(bit) {
+            return false;
+        }
+        self.remove_range_raw(bit, bit + 1)!;
+        true
+    }
+
+    pub fn clear(*self, bit: usize) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.clear_raw(bit))
+    }
+
+    -- O(R1 + R2) sweep-line union of two RunBitmaps.
+    fn union_with_raw(
+        *self,
+        other: *RunBitmap<.A = B, .allocator = b>,
+    ) -> !AllocErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let na = self.runs.len();
+        let nb = other.runs.len();
+        var merged = Vec<BitRange, .A = A, .allocator = alloc>.with_capacity(na + nb)!;
+        var ia: usize = 0;
+        var ib: usize = 0;
+        var has_cur = false;
+        var cur_start: usize = 0;
+        var cur_end: usize = 0;
+        while ia < na or ib < nb {
+            let pick_a = if ia < na and ib < nb {
+                let ra = self.runs.get(ia) match { v? => v, null => BitRange { start: 0, end: 0 } }
+                let rb = other.runs.get(ib) match { v? => v, null => BitRange { start: 0, end: 0 } }
+                ra.start <= rb.start
+            } else {
+                ia < na
+            }
+            let next_r = if pick_a {
+                let r = self.runs.get(ia) match { v? => v, null => BitRange { start: 0, end: 0 } }
+                ia = ia + 1;
+                r
+            } else {
+                let r = other.runs.get(ib) match { v? => v, null => BitRange { start: 0, end: 0 } }
+                ib = ib + 1;
+                r
+            }
+            if not has_cur {
+                cur_start = next_r.start;
+                cur_end = next_r.end;
+                has_cur = true;
+            } else if next_r.start <= cur_end {
+                if next_r.end > cur_end {
+                    cur_end = next_r.end;
+                }
+            } else {
+                merged.push(BitRange { start: cur_start, end: cur_end })!;
+                cur_start = next_r.start;
+                cur_end = next_r.end;
+            }
+        }
+        if has_cur {
+            merged.push(BitRange { start: cur_start, end: cur_end })!;
+        }
+        self.runs.clear();
+        self.runs.append(merged.ref)!;
+    }
+
+    pub fn union_with(
+        *self,
+        other: *RunBitmap<.A = B, .allocator = b>,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<alloc>(self.union_with_raw(other))
+    }
+
+    -- O(R1 + R2) sweep-line intersection of two RunBitmaps.
+    fn intersect_with_raw(
+        *self,
+        other: *RunBitmap<.A = B, .allocator = b>,
+    ) -> !AllocErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let na = self.runs.len();
+        let nb = other.runs.len();
+        let cap = if na < nb { na } else { nb }
+        var out = Vec<BitRange, .A = A, .allocator = alloc>.with_capacity(cap)!;
+        var ia: usize = 0;
+        var ib: usize = 0;
+        while ia < na and ib < nb {
+            let ra = self.runs.get(ia) match { v? => v, null => break }
+            let rb = other.runs.get(ib) match { v? => v, null => break }
+            let lo = if ra.start > rb.start { ra.start } else { rb.start }
+            let hi = if ra.end < rb.end { ra.end } else { rb.end }
+            if lo < hi {
+                out.push(BitRange { start: lo, end: hi })!;
+            }
+            if ra.end < rb.end {
+                ia = ia + 1;
+            } else {
+                ib = ib + 1;
+            }
+        }
+        self.runs.clear();
+        self.runs.append(out.ref)!;
+    }
+
+    pub fn intersect_with(
+        *self,
+        other: *RunBitmap<.A = B, .allocator = b>,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<alloc>(self.intersect_with_raw(other))
+    }
+
+    -- O(R1 + R2) sweep-line difference (`self \ other`).
+    fn difference_with_raw(
+        *self,
+        other: *RunBitmap<.A = B, .allocator = b>,
+    ) -> !AllocErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let na = self.runs.len();
+        let nb = other.runs.len();
+        var out = Vec<BitRange, .A = A, .allocator = alloc>.with_capacity(na)!;
+        var ia: usize = 0;
+        var ib: usize = 0;
+        while ia < na {
+            let ra = self.runs.get(ia) match { v? => v, null => break }
+            var cur_start = ra.start;
+            let cur_end = ra.end;
+            while ib < nb {
+                let rb = other.runs.get(ib) match { v? => v, null => break }
+                if rb.end <= cur_start {
+                    ib = ib + 1;
+                } else {
+                    break;
+                }
+            }
+            var jb = ib;
+            while jb < nb and cur_start < cur_end {
+                let rb = other.runs.get(jb) match { v? => v, null => break }
+                if rb.start >= cur_end {
+                    break;
+                }
+                if rb.start > cur_start {
+                    out.push(BitRange { start: cur_start, end: rb.start })!;
+                }
+                if rb.end >= cur_end {
+                    cur_start = cur_end;
+                    break;
+                } else {
+                    cur_start = rb.end;
+                    jb = jb + 1;
+                }
+            }
+            if cur_start < cur_end {
+                out.push(BitRange { start: cur_start, end: cur_end })!;
+            }
+            ia = ia + 1;
+        }
+        self.runs.clear();
+        self.runs.append(out.ref)!;
+    }
+
+    pub fn difference_with(
+        *self,
+        other: *RunBitmap<.A = B, .allocator = b>,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<alloc>(self.difference_with_raw(other))
+    }
+
+    -- Bidirectional conversion: builds a `RunBitmap` from any `BitSet` using hardware ctz/word-skipping.
+    fn from_bitset_raw(
+        bs: *BitSet<.A = B, .allocator = b>,
+    ) -> !AllocErr Self
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        var runs = Vec<BitRange, .A = A, .allocator = alloc>.new();
+        var cursor: usize = 0;
+        while true {
+            let start = bs.next_set(cursor) match {
+                s? => s,
+                null => break,
+            }
+            let end = bs.next_clear(start);
+            runs.push(BitRange { start: start, end: end })!;
+            cursor = end;
+        }
+        RunBitmap<.A = A, .allocator = alloc> { runs: runs }
+    }
+
+    pub fn from_bitset(
+        bs: *BitSet<.A = B, .allocator = b>,
+    ) -> !DecideAllocErr(alloc) Self
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<alloc>(Self.from_bitset_raw(bs))
+    }
+
+    -- Bidirectional conversion: expands this `RunBitmap` into a packed 64-bit `BitSet`.
+    pub fn to_bitset(*self) -> !DecideAllocErr(alloc) BitSet<.A = A, .allocator = alloc> {
+        let max_end = self.runs.last() match {
+            r? => r.end,
+            null => 0usize,
+        }
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            var bs = BitSet<.A = A, .allocator = alloc>.with_bits(max_end);
+            let n = self.runs.len();
+            var i: usize = 0;
+            while i < n {
+                if self.runs.get(i) is r? do {
+                    bs.set_range(r.start, r.end);
+                }
+                i = i + 1;
+            }
+            bs
+        } else {
+            var bs = BitSet<.A = A, .allocator = alloc>.with_bits(max_end)!;
+            let n = self.runs.len();
+            var i: usize = 0;
+            while i < n {
+                if self.runs.get(i) is r? do {
+                    bs.set_range(r.start, r.end)!;
+                }
+                i = i + 1;
+            }
+            bs
+        }
+    }
+}

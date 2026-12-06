@@ -1,0 +1,33 @@
+{-
+    Modern statistical and cryptographic PRNGs, unbiased distributions,
+    and injectable `Random` algebraic effect for Flurry.
+-}
+pub use distributions.{
+    next_bernoulli,
+    next_bounded_u64,
+    next_exponential,
+    next_f64,
+    next_normal,
+    next_normal_pair,
+    next_range_i64,
+    shuffle,
+    u64_to_unit_f64,
+    weighted_index,
+};
+pub use effects.{
+    Random,
+    random_bernoulli,
+    random_bounded_u64,
+    random_exponential,
+    random_f64,
+    random_fill_bytes,
+    random_normal,
+    random_range_i64,
+    random_shuffle,
+    random_u32,
+    random_u64,
+};
+pub use engines.{ChaCha20Drbg, Pcg32, SplitMix64, Xoshiro256PlusPlus};
+pub use errors.PrngErr;
+pub use traits.RngCore;
+use tests;

@@ -1,0 +1,123 @@
+{-
+    Ordered `BTreeSet<T, .A, .allocator>` backed by `BTreeMap<T, void, .A, .allocator>`.
+-}
+use btree_map.{BTreeErr, BTreeMap};
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
+
+pub struct BTreeSet
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires T :- Ord,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inner: BTreeMap<T, void, .A = A, .allocator = allocator>,
+}
+
+impl BTreeSet<T, .A = A, .allocator = alloc>
+where
+    T :- Ord,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn with_default_order() -> Self {
+        BTreeSet<T, .A = A, .allocator = alloc> {
+            inner: BTreeMap<T, void, .A = A, .allocator = alloc>.with_default_order(),
+        }
+    }
+
+    pub fn new(.min_degree: usize = 6usize) -> !BTreeErr Self {
+        let inner = BTreeMap<T, void, .A = A, .allocator = alloc>.new(.min_degree = min_degree)!;
+        BTreeSet<T, .A = A, .allocator = alloc> { inner: inner }
+    }
+
+    pub fn len(*self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn height(*self) -> usize {
+        self.inner.height()
+    }
+
+    pub fn min_degree(*self) -> usize {
+        self.inner.min_degree()
+    }
+
+    pub fn contains(*self, value: *T) -> bool {
+        self.inner.contains(value)
+    }
+
+    fn insert_raw(*self, value: T) -> !AllocErr bool {
+        inline if std.mem.Id<alloc> == std.mem.Id<DefaultAllocator.default> {
+            let prev = self.inner.insert(value, ());
+            prev matches null
+        } else {
+            let prev = self.inner.insert(value, ())!;
+            prev matches null
+        }
+    }
+
+    -- Inserts `value` into the set; returns `true` if newly inserted, `false` if already present.
+    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.insert_raw(value))
+    }
+
+    pub fn remove(*self, value: *T) -> bool {
+        self.inner.remove(value) matches _?
+    }
+
+    pub fn pop_min(*self) -> ?T {
+        self.inner.pop_min() match {
+            (k, _)? => k,
+            null => null,
+        }
+    }
+
+    pub fn pop_max(*self) -> ?T {
+        self.inner.pop_max() match {
+            (k, _)? => k,
+            null => null,
+        }
+    }
+
+    pub fn clear(*self) {
+        self.inner.clear();
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        self.inner.verify_invariants()
+    }
+}
+
+impl BTreeSet<T, .A = A, .allocator = alloc>
+where
+    T :- Ord + Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn min(*self) -> ?T {
+        self.inner.min_key()
+    }
+
+    pub fn max(*self) -> ?T {
+        self.inner.max_key()
+    }
+
+    pub fn range_collect(
+        *self,
+        lo: *T,
+        hi: *T,
+        .inclusive_end: bool = true,
+    ) -> !DecideAllocErr(alloc) Vec<T, .A = A, .allocator = alloc> {
+        self.inner.range_collect_keys(lo, hi, .inclusive_end = inclusive_end)
+    }
+}

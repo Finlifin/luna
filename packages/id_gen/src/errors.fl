@@ -1,0 +1,14 @@
+use std.prelude.*;
+
+pub enum IdErr {
+    InvalidLength,
+    InvalidFormat,
+    InvalidCharacter,
+    TimestampOverflow,
+    ClockMovedBackwards,
+    SequenceOverflow,
+    InvalidNodeConfig,
+    MonotonicRandomOverflow,
+}
+
+derive Clone, Copy, Eq, Debug for IdErr;

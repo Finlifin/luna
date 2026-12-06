@@ -1,0 +1,20 @@
+{-
+    Package manifest for `lang.flurry.packages.lru_cache`.
+    O(1) intrusive-index doubly-linked LRU Cache and SOSP-2023 S3-FIFO
+    (Small/Main/Ghost) Cache with zero pointer-chasing overhead, algebraic
+    eviction effect `on_evict`, zero-effect wrappers, and runtime-dependent
+    allocator support.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "lru_cache",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "O(1) intrusive-index LRU Cache and S3-FIFO (Small/Main/Ghost) Cache with algebraic on_evict effect",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

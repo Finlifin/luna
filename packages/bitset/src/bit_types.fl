@@ -1,0 +1,153 @@
+{-
+    Error types, half-open run intervals, and borrowed word-span memory views
+    for the `bitset` package.
+-}
+use std.prelude.*;
+
+pub fn usize_to_u32(v: usize) -> u32 {
+    u32.as(TryFrom<usize>).try_from(v) match {
+        n! => n,
+        error _ => 0u32,
+    }
+}
+
+pub fn u32_to_usize(v: u32) -> usize {
+    usize.as(TryFrom<u32>).try_from(v) match {
+        n! => n,
+        error _ => 0usize,
+    }
+}
+
+pub enum BitSetErr {
+    IndexOutOfRange,
+    WidthOutOfRange,
+    InvalidRunRange,
+}
+
+derive Copy, Clone, Eq, Debug for BitSetErr;
+
+-- Half-open bit interval [start, end) used by RunBitmap.
+pub struct BitRange {
+    start: usize,
+    end: usize,
+}
+
+derive Copy, Clone, Eq, Debug for BitRange;
+
+impl BitRange {
+    pub pure fn new(start: usize, end: usize) -> !BitSetErr BitRange {
+        if start >= end {
+            return error BitSetErr.InvalidRunRange;
+        }
+        BitRange {
+            start: start,
+            end: end,
+        }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn end(self) -> usize {
+        self.end
+    }
+
+    pub pure fn len(self) -> usize {
+        if self.end > self.start {
+            self.end - self.start
+        } else {
+            0
+        }
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    pub pure fn contains(self, bit: usize) -> bool {
+        bit >= self.start and bit < self.end
+    }
+}
+
+-- Zero-copy borrowed view over packed 64-bit words.
+pub struct WordSpan {
+    words: Slice<u64>,
+}
+
+derive Copy, Clone for WordSpan;
+
+impl AsCell for WordSpan {
+    spec fn as_cell(self) -> MemoryView {
+        self.words
+    }
+}
+
+impl WordSpan {
+    pub pure fn from_slice(words: Slice<u64>) -> &words WordSpan {
+        WordSpan { words: words }
+    }
+
+    pub fn word_len(self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.count_ones() == 0
+    }
+
+    pub fn word(self, index: usize) -> ?u64 {
+        self.words.get(index)
+    }
+
+    pub fn contains(self, bit: usize) -> bool {
+        let word_idx = bit / 64;
+        let bit_off = usize_to_u32(bit % 64);
+        self.words.get(word_idx) match {
+            w? => builtin.math.bit_and(w, 1u64.wrapping_shl(bit_off)) != 0,
+            null => false,
+        }
+    }
+
+    pub fn count_ones(self) -> usize {
+        let n = self.words.len();
+        var total: usize = 0;
+        var i: usize = 0;
+        while i < n {
+            if self.words.get(i) is w? do {
+                total = total + u32_to_usize(w.count_ones());
+            }
+            i = i + 1;
+        }
+        total
+    }
+
+    pub fn first_set(self) -> ?usize {
+        let n = self.words.len();
+        var i: usize = 0;
+        while i < n {
+            if self.words.get(i) is w? do {
+                if w != 0 {
+                    return i * 64 + u32_to_usize(w.trailing_zeros());
+                }
+            }
+            i = i + 1;
+        }
+        null
+    }
+
+    pub fn last_set(self) -> ?usize {
+        let n = self.words.len();
+        var i = n;
+        while i > 0 {
+            i = i - 1;
+            if self.words.get(i) is w? do {
+                if w != 0 {
+                    let top = 63u32 - w.leading_zeros();
+                    return i * 64 + u32_to_usize(top);
+                }
+            }
+        }
+        null
+    }
+}

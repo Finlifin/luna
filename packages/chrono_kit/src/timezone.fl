@@ -1,0 +1,335 @@
+use std.prelude.*;
+use std.time.SystemTime;
+use datetime.{
+    CivilDate,
+    CivilTime,
+    DateTimeErr,
+    TimeZone,
+    UtcOffset,
+    Weekday,
+    local_timezone,
+    system_clock,
+};
+use calendar.{
+    NANOS_PER_DAY,
+    NANOS_PER_SECOND,
+    SECONDS_PER_DAY,
+    SECONDS_PER_HOUR,
+    SECONDS_PER_MINUTE,
+    civil_from_days,
+    days_from_civil,
+    is_valid_civil_date,
+    is_valid_civil_time,
+    iso_week,
+    ordinal_day,
+    weekday_of_date,
+    IsoWeek,
+};
+
+{-
+    Fixed-offset `TimeZone` implementation and instant-anchored `CivilDateTime`
+    arithmetic supporting negative pre-1970 timestamps, offset conversion, and
+    injectable `datetime.system_clock` / `datetime.local_timezone` effects.
+-}
+
+pure fn div_rem_euclid_day_nanos(lhs: i128) -> Tuple<i128, i128> {
+    let q0 = lhs / 86400000000000;
+    let r0 = lhs % 86400000000000;
+    if r0 < 0 {
+        (q0 - 1, r0 + 86400000000000)
+    } else {
+        (q0, r0)
+    }
+}
+
+pub pure fn civil_to_epoch_nanos(
+    date: CivilDate,
+    time: CivilTime,
+    offset: UtcOffset,
+) -> !DateTimeErr i128 {
+    if not is_valid_civil_date(date) {
+        return error DateTimeErr.InvalidDate;
+    }
+    if not is_valid_civil_time(time) {
+        return error DateTimeErr.InvalidTime;
+    }
+    let days: i64 = days_from_civil(date)!;
+    let sec_of_day: i64 = time.hour().as(i64) * SECONDS_PER_HOUR
+        + time.minute().as(i64) * SECONDS_PER_MINUTE
+        + time.second().as(i64);
+    let local_secs: i128 = days.as(i128) * SECONDS_PER_DAY.as(i128) + sec_of_day.as(i128);
+    let utc_secs: i128 = local_secs - offset.total_seconds().as(i128);
+    let utc_sec_nanos = utc_secs.checked_mul(NANOS_PER_SECOND) match {
+        v? => v,
+        null => return error DateTimeErr.Overflow,
+    };
+    utc_sec_nanos.checked_add(time.nanosecond().as(i128)) match {
+        v? => v,
+        null => error DateTimeErr.Overflow,
+    }
+}
+
+pub pure fn utc_nanos_to_civil_parts(
+    utc_epoch_nanos: i128,
+    offset: UtcOffset,
+) -> !DateTimeErr Tuple<CivilDate, CivilTime> {
+    let offset_nanos: i128 = offset.total_seconds().as(i128) * NANOS_PER_SECOND;
+    let local_nanos = utc_epoch_nanos.checked_add(offset_nanos) match {
+        v? => v,
+        null => return error DateTimeErr.Overflow,
+    };
+    let (days_i128, day_nanos_i128) = div_rem_euclid_day_nanos(local_nanos);
+    if days_i128 < -784353015833 or days_i128 > 784351576777 {
+        return error DateTimeErr.Overflow;
+    }
+    let days_i64: i64 = days_i128'bitvec[0..64].as(i64);
+    let date = civil_from_days(days_i64)!;
+    let sec_of_day: i64 = (day_nanos_i128 / 1000000000)'bitvec[0..64].as(i64);
+    let subsec_nanos: u32 = (day_nanos_i128 % 1000000000)'bitvec[0..32].as(u32);
+    let hour: u8 = (sec_of_day / 3600)'bitvec[0..8].as(u8);
+    let rem_min: i64 = sec_of_day % 3600;
+    let minute: u8 = (rem_min / 60)'bitvec[0..8].as(u8);
+    let second: u8 = (rem_min % 60)'bitvec[0..8].as(u8);
+    let time = CivilTime {
+        hour: hour,
+        minute: minute,
+        second: second,
+        nanosecond: subsec_nanos,
+    };
+    (date, time)
+}
+
+pub enum ZoneTag {
+    utc,
+    asia_shanghai,
+    asia_tokyo,
+    america_new_york,
+    europe_london,
+    europe_berlin,
+    fixed_offset,
+}
+
+derive Copy, Clone, Eq, Debug for ZoneTag;
+
+fn classify_zone_tag(name: str, offset_secs: i32) -> ZoneTag {
+    if name == "UTC" or name == "Etc/UTC" {
+        ZoneTag.utc
+    } else if name == "Asia/Shanghai" {
+        ZoneTag.asia_shanghai
+    } else if name == "Asia/Tokyo" {
+        ZoneTag.asia_tokyo
+    } else if name == "America/New_York" {
+        ZoneTag.america_new_york
+    } else if name == "Europe/London" {
+        ZoneTag.europe_london
+    } else if name == "Europe/Berlin" {
+        ZoneTag.europe_berlin
+    } else if offset_secs == 0 {
+        ZoneTag.utc
+    } else {
+        ZoneTag.fixed_offset
+    }
+}
+
+pub struct FixedTimeZone {
+    name: str,
+    tag: ZoneTag,
+    offset: UtcOffset,
+}
+
+impl FixedTimeZone {
+    pub pure fn utc() -> Self {
+        FixedTimeZone {
+            name: "UTC",
+            tag: ZoneTag.utc,
+            offset: UtcOffset { total_seconds: 0i32 },
+        }
+    }
+
+    pub fn new(name: str, offset: UtcOffset) -> &name Self {
+        let tag = classify_zone_tag(name, offset.total_seconds());
+        FixedTimeZone { name: name, tag: tag, offset: offset }
+    }
+
+    pub fn from_hours_minutes(
+        name: str,
+        hours: i32,
+        .minutes: i32 = 0i32,
+    ) -> &name !DateTimeErr Self {
+        if hours < -23i32 or hours > 23i32 or minutes < 0i32 or minutes > 59i32 {
+            return error DateTimeErr.Overflow;
+        }
+        let sign: i32 = if hours < 0i32 { -1i32 } else { 1i32 };
+        let abs_h: i32 = if hours < 0i32 { -hours } else { hours };
+        let total = sign * (abs_h * 3600i32 + minutes * 60i32);
+        let offset = UtcOffset.from_whole_seconds(total)!;
+        let tag = classify_zone_tag(name, total);
+        FixedTimeZone { name: name, tag: tag, offset: offset }
+    }
+
+    pub fn label(*self) -> &self.* str {
+        self.name.*
+    }
+
+    pub pure fn offset(self) -> UtcOffset {
+        self.offset
+    }
+}
+
+impl AsCell for FixedTimeZone {
+    spec fn as_cell(self) -> MemoryView {
+        self.name
+    }
+}
+
+derive Copy, Clone, Eq, Debug for FixedTimeZone;
+
+impl TimeZone for FixedTimeZone {
+    fn zone_name(*self) -> str {
+        self.tag.* match {
+            .utc => "UTC",
+            .asia_shanghai => "Asia/Shanghai",
+            .asia_tokyo => "Asia/Tokyo",
+            .america_new_york => "America/New_York",
+            .europe_london => "Europe/London",
+            .europe_berlin => "Europe/Berlin",
+            .fixed_offset => "FixedOffset",
+        }
+    }
+
+    fn offset_at_utc(*self, _utc_epoch_nanos: i128) -> !DateTimeErr UtcOffset {
+        self.offset.*
+    }
+
+    fn resolve_local(*self, date: CivilDate, time: CivilTime) -> !DateTimeErr i128 {
+        civil_to_epoch_nanos(date, time, self.offset.*)
+    }
+}
+
+pub struct CivilDateTime {
+    date: CivilDate,
+    time: CivilTime,
+    offset: UtcOffset,
+}
+
+impl CivilDateTime {
+    pub pure fn new(
+        date: CivilDate,
+        time: CivilTime,
+        .offset: UtcOffset = UtcOffset { total_seconds: 0i32 },
+    ) -> !DateTimeErr Self {
+        if not is_valid_civil_date(date) {
+            return error DateTimeErr.InvalidDate;
+        }
+        if not is_valid_civil_time(time) {
+            return error DateTimeErr.InvalidTime;
+        }
+        CivilDateTime { date: date, time: time, offset: offset }
+    }
+
+    pub pure fn from_utc_nanos(
+        utc_epoch_nanos: i128,
+        .offset: UtcOffset = UtcOffset { total_seconds: 0i32 },
+    ) -> !DateTimeErr Self {
+        let (date, time) = utc_nanos_to_civil_parts(utc_epoch_nanos, offset)!;
+        CivilDateTime { date: date, time: time, offset: offset }
+    }
+
+    pub pure fn date(self) -> CivilDate {
+        self.date
+    }
+
+    pub pure fn time(self) -> CivilTime {
+        self.time
+    }
+
+    pub pure fn offset(self) -> UtcOffset {
+        self.offset
+    }
+
+    pub pure fn to_utc_nanos(self) -> !DateTimeErr i128 {
+        civil_to_epoch_nanos(self.date, self.time, self.offset)
+    }
+
+    pub pure fn weekday(self) -> !DateTimeErr Weekday {
+        weekday_of_date(self.date)
+    }
+
+    pub pure fn ordinal_day(self) -> !DateTimeErr u16 {
+        calendar.ordinal_day(self.date)
+    }
+
+    pub pure fn iso_week(self) -> !DateTimeErr IsoWeek {
+        calendar.iso_week(self.date)
+    }
+
+    pub pure fn with_offset(self, target_offset: UtcOffset) -> !DateTimeErr Self {
+        let nanos = self.to_utc_nanos()!;
+        Self.from_utc_nanos(nanos, .offset = target_offset)
+    }
+
+    pub fn in_timezone(self, tz: *Z) -> !DateTimeErr Self where Z :- TimeZone {
+        let nanos = self.to_utc_nanos()!;
+        let target_offset = tz.offset_at_utc(nanos)!;
+        Self.from_utc_nanos(nanos, .offset = target_offset)
+    }
+
+    pub pure fn add_nanos(self, delta_nanos: i128) -> !DateTimeErr Self {
+        let nanos = self.to_utc_nanos()!;
+        let next = nanos.checked_add(delta_nanos) match {
+            v? => v,
+            null => return error DateTimeErr.Overflow,
+        };
+        Self.from_utc_nanos(next, .offset = self.offset)
+    }
+
+    pub pure fn add_seconds(self, delta_seconds: i64) -> !DateTimeErr Self {
+        let delta_nanos = delta_seconds.as(i128) * NANOS_PER_SECOND;
+        self.add_nanos(delta_nanos)
+    }
+
+    pub pure fn add_days(self, delta_days: i64) -> !DateTimeErr Self {
+        let delta_nanos = delta_days.as(i128) * NANOS_PER_DAY;
+        self.add_nanos(delta_nanos)
+    }
+
+    pub pure fn diff_nanos(self, earlier: Self) -> !DateTimeErr i128 {
+        let a = self.to_utc_nanos()!;
+        let b = earlier.to_utc_nanos()!;
+        a.checked_sub(b) match {
+            v? => v,
+            null => error DateTimeErr.Overflow,
+        }
+    }
+}
+
+derive Copy, Clone, Eq, Debug for CivilDateTime;
+
+{-
+    Reads the injectable `datetime.system_clock` effect and converts it to
+    UTC nanoseconds since 1970-01-01T00:00:00Z.
+-}
+pub fn current_utc_nanos() -> #[system_clock] !DateTimeErr i128 {
+    let now: SystemTime = system_clock()#;
+    let dur = now.duration_since(SystemTime.UNIX_EPOCH)! {
+        _ => return error DateTimeErr.Overflow,
+    };
+    let nanos_u128 = dur.as_nanos();
+    if nanos_u128 > 170141183460469231731687303715884105727u128 {
+        return error DateTimeErr.Overflow;
+    }
+    nanos_u128'bitvec.as(i128)
+}
+
+{-
+    Queries `datetime.system_clock` effect and materializes a `CivilDateTime`
+    using the supplied `TimeZone`.
+-}
+pub fn current_civil_datetime(tz: *Z) -> #[system_clock] !DateTimeErr CivilDateTime
+where
+    Z :- TimeZone,
+{
+    let utc_nanos = current_utc_nanos()!;
+    let offset = tz.offset_at_utc(utc_nanos)!;
+    CivilDateTime.from_utc_nanos(utc_nanos, .offset = offset)
+}

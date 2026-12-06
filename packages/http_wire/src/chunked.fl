@@ -1,0 +1,438 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use wire.{Codec, WireErr};
+
+{-
+    RFC 9112 §7.1 Chunked Transfer-Encoding streaming decoder and encoder.
+    Implements `wire.Codec<.http1_chunked>` alongside incremental streaming
+    (`ChunkedStreamDecoder`) supporting multi-chunk payloads, hex chunk sizes,
+    chunk extensions (`;name=val`), optional trailer fields, and strict
+    `0\r\n\r\n` terminator validation.
+-}
+
+pub enum ChunkErr {
+    InvalidChunkSize,
+    MissingCrlf,
+    UnexpectedTrailingData,
+    ChunkTooLarge,
+}
+
+derive Copy, Clone, Eq, Debug for ChunkErr;
+
+pub struct ChunkedFrame {
+    data_start: usize,
+    data_len: usize,
+    is_final: bool,
+}
+
+impl ChunkedFrame {
+    pub pure fn data_start(self) -> usize {
+        self.data_start
+    }
+
+    pub pure fn data_len(self) -> usize {
+        self.data_len
+    }
+
+    pub pure fn is_final(self) -> bool {
+        self.is_final
+    }
+}
+
+derive Copy, Clone, Eq, Debug for ChunkedFrame;
+
+pure fn hex_digit_val(b: u8) -> ?u64 {
+    if b >= 48 and b <= 57 {
+        (b - 48).as(u64)
+    } else if b >= 65 and b <= 70 {
+        (b - 65 + 10).as(u64)
+    } else if b >= 97 and b <= 102 {
+        (b - 97 + 10).as(u64)
+    } else {
+        null
+    }
+}
+
+pure fn upper_hex_byte(nibble: u8) -> u8 {
+    if nibble < 10 {
+        48 + nibble
+    } else {
+        65 + (nibble - 10)
+    }
+}
+
+fn find_slice_crlf(src: Slice<u8>, start: usize) -> !WireErr ?usize {
+    let len = src.len();
+    var i = start;
+    while i + 1usize < len {
+        let b0 = src.get(i) match { v? => v, null => return null };
+        let b1 = src.get(i + 1usize) match { v? => v, null => return null };
+        if b0 == 13 and b1 == 10 {
+            return i;
+        }
+        if b0 == 13 or b0 == 10 {
+            return error WireErr.MalformedFrame;
+        }
+        i = i + 1usize;
+    }
+    -- Check trailing lone LF at very end of slice
+    if len > start {
+        let last = src.get(len - 1usize) match { v? => v, null => 0 };
+        if last == 10 {
+            return error WireErr.MalformedFrame;
+        }
+    }
+    null
+}
+
+fn parse_chunk_size_line(
+    src: Slice<u8>,
+    start: usize,
+    line_end: usize,
+    max_chunk_size: usize,
+) -> ![ChunkErr, WireErr] usize {
+    if start >= line_end {
+        return error ChunkErr.InvalidChunkSize;
+    }
+    var i = start;
+    var digits: usize = 0usize;
+    var acc: u64 = 0;
+    while i < line_end {
+        let b = src.get(i) match { v? => v, null => return error ChunkErr.InvalidChunkSize };
+        -- Chunk extension starts at ';' (59) or optional whitespace (SP/HTAB) before ';'
+        if b == 59 or b == 32 or b == 9 {
+            break;
+        }
+        let d = hex_digit_val(b) match {
+            v? => v,
+            null => return error ChunkErr.InvalidChunkSize,
+        };
+        if acc > 1152921504606846975 { -- prevent u64 overflow on << 4
+            return error ChunkErr.ChunkTooLarge;
+        }
+        acc = acc * 16 + d;
+        digits = digits + 1usize;
+        i = i + 1usize;
+    }
+    if digits == 0usize {
+        return error ChunkErr.InvalidChunkSize;
+    }
+    -- Skip optional whitespace before extension ';'
+    while i < line_end {
+        let b = src.get(i) match { v? => v, null => break };
+        if b == 32 or b == 9 {
+            i = i + 1usize;
+        } else {
+            break;
+        }
+    }
+    if i < line_end {
+        let b = src.get(i) match { v? => v, null => 0 };
+        if b != 59 { -- Must be ';' chunk-ext delimiter
+            return error ChunkErr.InvalidChunkSize;
+        }
+        -- Validate extension bytes (no bare CR/LF/NUL)
+        var ei = i + 1usize;
+        while ei < line_end {
+            let eb = src.get(ei) match { v? => v, null => break };
+            if eb == 0 or eb == 10 or eb == 13 {
+                return error WireErr.MalformedFrame;
+            }
+            ei = ei + 1usize;
+        }
+    }
+    if acc > max_chunk_size.as(u64) {
+        return error ChunkErr.ChunkTooLarge;
+    }
+    acc'bitvec[0..64].as(usize)
+}
+
+{-
+    Zero-copy single-chunk framing codec implementing `wire.Codec<.http1_chunked>`.
+    - `decode` parses one chunk frame (either a data chunk or the final `0\r\n...\r\n`
+      terminator including any optional trailer lines), returning `null` if incomplete.
+    - `encode` writes a single chunk (`<hex-len>\r\n<bytes>\r\n`, or `0\r\n\r\n` when empty).
+-}
+pub struct ChunkedCodec {
+    max_chunk_size: usize,
+}
+
+impl ChunkedCodec {
+    pub pure fn new(.max_chunk_size: usize = 16777216usize) -> Self {
+        ChunkedCodec { max_chunk_size: max_chunk_size }
+    }
+}
+
+derive Copy, Clone, Eq, Debug for ChunkedCodec;
+
+pub fn write_hex_usize(val: usize, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    if val == 0usize {
+        return out.write_byte(48); -- '0'
+    }
+    var digits = Array<u8, 16usize>.from_repeat(0u8);
+    var n: u64 = val.as(u64);
+    var count: usize = 0usize;
+    while n > 0 and count < 16usize {
+        let nib: u8 = (n % 16)'bitvec[0..8].as(u8);
+        digits.ref.get_ref(count) match {
+            slot? => { slot.* = upper_hex_byte(nib); },
+            null => {},
+        };
+        n = n / 16;
+        count = count + 1usize;
+    }
+    var idx = count;
+    while idx > 0usize {
+        idx = idx - 1usize;
+        let ch = digits.ref.get(idx) match { v? => v, null => 48 };
+        out.write_byte(ch)!;
+    }
+}
+
+pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    let len = data.len();
+    write_hex_usize(len, out)!;
+    out.write_str("\r\n")!;
+    var i: usize = 0usize;
+    while i < len {
+        let b = data.get(i) match { v? => v, null => break };
+        out.write_byte(b)!;
+        i = i + 1usize;
+    }
+    out.write_str("\r\n")
+}
+
+pub fn encode_final_chunk(out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    out.write_str("0\r\n\r\n")
+}
+
+pub fn encode_chunked_stream(
+    payload: Slice<u8>,
+    out: *W,
+    .chunk_size: usize = 4096usize,
+) -> ![ChunkErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    if chunk_size == 0usize {
+        return error ChunkErr.InvalidChunkSize;
+    }
+    let total = payload.len();
+    var pos: usize = 0usize;
+    while pos < total {
+        let rem = total - pos;
+        let step = if rem < chunk_size { rem } else { chunk_size };
+        let piece = payload.slice(pos, pos + step) match {
+            s? => s,
+            null => break,
+        };
+        encode_chunk(piece, out)!;
+        pos = pos + step;
+    }
+    encode_final_chunk(out)!;
+}
+
+fn write_crlf(out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    out.write_str("\r\n")
+}
+
+impl Codec<.http1_chunked> for ChunkedCodec {
+    assoc Item: Type = ChunkedFrame;
+    assoc FrameErr: Type = ChunkErr;
+
+    fn decode(*self, src: Slice<u8>) -> ![ChunkErr, WireErr] ?Tuple<ChunkedFrame, usize> {
+        let len = src.len();
+        if len == 0usize {
+            return null;
+        }
+        let line_end = find_slice_crlf(src, 0usize)! match {
+            idx? => idx,
+            null => return null,
+        };
+        let chunk_len = parse_chunk_size_line(src, 0usize, line_end, self.max_chunk_size.*)!;
+        let data_start = line_end + 2usize;
+
+        if chunk_len == 0usize {
+            -- Parse optional trailer lines until empty CRLF terminator (`\r\n`)
+            var tpos = data_start;
+            while true {
+                if tpos + 1usize >= len {
+                    return null; -- incomplete terminator / trailers
+                }
+                let t_end = find_slice_crlf(src, tpos)! match {
+                    idx? => idx,
+                    null => return null,
+                };
+                if t_end == tpos {
+                    let frame = ChunkedFrame {
+                        data_start: data_start,
+                        data_len: 0usize,
+                        is_final: true,
+                    };
+                    return (frame, tpos + 2usize);
+                }
+                tpos = t_end + 2usize;
+            }
+        }
+
+        let after_data = data_start + chunk_len;
+        if after_data + 2usize > len {
+            return null; -- incomplete chunk body or trailing CRLF
+        }
+        let cr = src.get(after_data) match { v? => v, null => return null };
+        let lf = src.get(after_data + 1usize) match { v? => v, null => return null };
+        if cr != 13 or lf != 10 {
+            return error ChunkErr.MissingCrlf;
+        }
+        let frame = ChunkedFrame {
+            data_start: data_start,
+            data_len: chunk_len,
+            is_final: false,
+        };
+        (frame, after_data + 2usize)
+    }
+
+    fn encode(
+        *self,
+        item: *ChunkedFrame,
+        dst: *W,
+    ) -> ![ChunkErr, WireErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        let _ = self;
+        if item.is_final.* {
+            encode_final_chunk(dst)!;
+        } else {
+            write_hex_usize(item.data_len.*, dst)!;
+            write_crlf(dst)!;
+        }
+    }
+}
+
+{-
+    Stateful streaming RFC 9112 §7.1 chunked decoder accepting arbitrary byte
+    fragments across multiple `feed` calls. Allocates internal staging and
+    decoded buffers via Flurry's runtime-dependent `Allocator`.
+-}
+pub struct ChunkedStreamDecoder
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    codec: ChunkedCodec,
+    pending: Vec<u8, .A = A, .allocator = allocator>,
+    decoded: Vec<u8, .A = A, .allocator = allocator>,
+    finished: bool,
+    chunks_seen: usize,
+}
+
+impl ChunkedStreamDecoder<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(.max_chunk_size: usize = 16777216usize) -> Self {
+        ChunkedStreamDecoder<.A = A, .allocator = alloc> {
+            codec: ChunkedCodec.new(.max_chunk_size = max_chunk_size),
+            pending: Vec<u8, .A = A, .allocator = alloc>.new(),
+            decoded: Vec<u8, .A = A, .allocator = alloc>.new(),
+            finished: false,
+            chunks_seen: 0usize,
+        }
+    }
+
+    pub fn is_finished(*self) -> bool {
+        self.finished.*
+    }
+
+    pub fn chunks_seen(*self) -> usize {
+        self.chunks_seen.*
+    }
+
+    pub fn decoded_bytes(*self) -> &self.decoded.buffer() Slice<u8> {
+        self.decoded.as_slice()
+    }
+
+    pub fn unconsumed_len(*self) -> usize {
+        self.pending.len()
+    }
+
+    {-
+        Feeds an arbitrary byte slice into the streaming chunked decoder.
+        Returns `true` once the final `0\r\n...\r\n` terminator is decoded.
+    -}
+    pub fn feed(*self, input: Slice<u8>) -> ![ChunkErr, WireErr, AllocErr] bool {
+        let in_len = input.len();
+        var k: usize = 0usize;
+        while k < in_len {
+            let b = input.get(k) match { v? => v, null => break };
+            self.pending.push(b)!;
+            k = k + 1usize;
+        }
+
+        while not self.finished.* {
+            let step = do {
+                let slice = self.pending.as_slice();
+                self.codec.as(Codec<.http1_chunked>).decode(slice)!
+            };
+            step match {
+                pair? => {
+                    let (frame, consumed) = pair;
+                    if frame.is_final {
+                        self.finished.* = true;
+                    } else {
+                        var di: usize = 0usize;
+                        while di < frame.data_len {
+                            let db = self.pending.get(frame.data_start + di) match {
+                                v? => v,
+                                null => return error WireErr.MalformedFrame,
+                            };
+                            self.decoded.push(db)!;
+                            di = di + 1usize;
+                        }
+                        self.chunks_seen.* = self.chunks_seen.* + 1usize;
+                    }
+                    -- Compact unconsumed tail in pending buffer
+                    let total_pending = self.pending.len();
+                    let rem = total_pending - consumed;
+                    var ci: usize = 0usize;
+                    while ci < rem {
+                        let b = self.pending.get(consumed + ci) match { v? => v, null => 0 };
+                        let _ = self.pending.set(ci, b);
+                        ci = ci + 1usize;
+                    }
+                    self.pending.truncate(rem);
+                },
+                null => break,
+            };
+        }
+        self.finished.*
+    }
+
+    pub fn finish(*self) -> !WireErr void {
+        if not self.finished.* {
+            return error WireErr.IncompleteFrame;
+        }
+    }
+}
+
+{-
+    One-shot helper decoding a complete chunked transfer-encoded buffer.
+-}
+pub fn decode_chunked_all(
+    src: Slice<u8>,
+    .max_chunk_size: usize = 16777216usize,
+) -> ![ChunkErr, WireErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var dec = ChunkedStreamDecoder<.A = A, .allocator = allocator>.new(
+        .max_chunk_size = max_chunk_size,
+    );
+    let done = dec.ref.feed(src)!;
+    if not done {
+        return error WireErr.IncompleteFrame;
+    }
+    dec.decoded
+}

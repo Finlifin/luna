@@ -1,0 +1,16 @@
+use errors;
+use myers;
+use patch;
+use similarity;
+use tests;
+
+pub use errors.DiffErr;
+pub use myers.{EditOp, LineSpan, diff_bytes, diff_lines, diff_slice};
+pub use patch.{apply_patch, unified_diff};
+pub use similarity.{
+    damerau_levenshtein,
+    jaro_similarity,
+    jaro_winkler_similarity,
+    lcs_length,
+    levenshtein,
+};

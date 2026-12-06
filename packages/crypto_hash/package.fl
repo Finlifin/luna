@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "crypto_hash",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Cryptographic digests and KDFs (SHA-256, SHA-512, BLAKE3 + XOF, HMAC-SHA256, HKDF-SHA256, constant-time eq & hex)",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

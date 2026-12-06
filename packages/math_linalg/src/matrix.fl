@@ -1,0 +1,428 @@
+use std.prelude.*;
+use builtin.math;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use numerics.NumericErr;
+
+{-
+    Dense row-major `f64` matrix (`Matrix<.A, .allocator>`), Doolittle LU
+    factorization with partial pivoting (`PA = LU`), determinant `det`, linear
+    system solver `solve(A, b)`, matrix inverse, and Euclidean residual norms.
+-}
+
+pub struct Matrix
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: usize,
+    cols: usize,
+    data: Vec<f64, .A = A, .allocator = allocator>,
+}
+
+pub struct LuDecomposition
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    n: usize,
+    lu: Vec<f64, .A = A, .allocator = allocator>,
+    piv: Vec<usize, .A = A, .allocator = allocator>,
+    sign: f64,
+}
+
+impl Matrix<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn zeros(rows: usize, cols: usize) -> !AllocErr Self {
+        let total = rows * cols;
+        var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
+        var i: usize = 0usize;
+        while i < total {
+            data.ref.push(0.0f64)!;
+            i = i + 1usize;
+        }
+        Matrix<.A = A, .allocator = alloc> { rows: rows, cols: cols, data: data }
+    }
+
+    pub fn identity(n: usize) -> !AllocErr Self {
+        var m = Self.zeros(n, n)!;
+        var i: usize = 0usize;
+        while i < n {
+            let _ = m.ref.set(i, i, 1.0f64);
+            i = i + 1usize;
+        }
+        m
+    }
+
+    pub fn from_slice(rows: usize, cols: usize, values: Slice<f64>) -> ![NumericErr, AllocErr] Self {
+        let total = rows * cols;
+        if values.len() != total {
+            return error NumericErr.DimensionMismatch;
+        }
+        var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
+        var i: usize = 0usize;
+        while i < total {
+            let v = values.get(i) match { x? => x, null => 0.0f64 };
+            data.ref.push(v)!;
+            i = i + 1usize;
+        }
+        Matrix<.A = A, .allocator = alloc> { rows: rows, cols: cols, data: data }
+    }
+
+    pub fn rows(*self) -> usize {
+        self.rows.*
+    }
+
+    pub fn cols(*self) -> usize {
+        self.cols.*
+    }
+
+    pub fn get(*self, r: usize, c: usize) -> ?f64 {
+        if r >= self.rows.* or c >= self.cols.* {
+            return null;
+        }
+        self.data.get(r * self.cols.* + c)
+    }
+
+    pub fn set(*self, r: usize, c: usize, val: f64) -> bool {
+        if r >= self.rows.* or c >= self.cols.* {
+            return false;
+        }
+        self.data.set(r * self.cols.* + c, val)
+    }
+
+    pub fn try_clone(*self) -> !AllocErr Self {
+        let cloned = self.data.try_clone()!;
+        Matrix<.A = A, .allocator = alloc> {
+            rows: self.rows.*,
+            cols: self.cols.*,
+            data: cloned,
+        }
+    }
+
+    pub fn transpose(*self) -> !AllocErr Self {
+        let r = self.rows.*;
+        let c = self.cols.*;
+        var out = Self.zeros(c, r)!;
+        var i: usize = 0usize;
+        while i < r {
+            var j: usize = 0usize;
+            while j < c {
+                let v = self.get(i, j) match { x? => x, null => 0.0f64 };
+                let _ = out.ref.set(j, i, v);
+                j = j + 1usize;
+            }
+            i = i + 1usize;
+        }
+        out
+    }
+
+    pub fn add(*self, rhs: *Self) -> ![NumericErr, AllocErr] Self {
+        if self.rows.* != rhs.rows.* or self.cols.* != rhs.cols.* {
+            return error NumericErr.DimensionMismatch;
+        }
+        let total = self.rows.* * self.cols.*;
+        var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
+        var i: usize = 0usize;
+        while i < total {
+            let a = self.data.get(i) match { x? => x, null => 0.0f64 };
+            let b = rhs.data.get(i) match { x? => x, null => 0.0f64 };
+            data.ref.push(a + b)!;
+            i = i + 1usize;
+        }
+        Matrix<.A = A, .allocator = alloc> {
+            rows: self.rows.*,
+            cols: self.cols.*,
+            data: data,
+        }
+    }
+
+    pub fn scale(*self, factor: f64) -> !AllocErr Self {
+        let total = self.rows.* * self.cols.*;
+        var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
+        var i: usize = 0usize;
+        while i < total {
+            let a = self.data.get(i) match { x? => x, null => 0.0f64 };
+            data.ref.push(a * factor)!;
+            i = i + 1usize;
+        }
+        Matrix<.A = A, .allocator = alloc> {
+            rows: self.rows.*,
+            cols: self.cols.*,
+            data: data,
+        }
+    }
+
+    -- Cache-friendly i-k-j dense matrix multiplication.
+    pub fn matmul(*self, rhs: *Self) -> ![NumericErr, AllocErr] Self {
+        let m = self.rows.*;
+        let k_dim = self.cols.*;
+        let n = rhs.cols.*;
+        if k_dim != rhs.rows.* {
+            return error NumericErr.DimensionMismatch;
+        }
+        var out = Self.zeros(m, n)!;
+        var i: usize = 0usize;
+        while i < m {
+            var k: usize = 0usize;
+            while k < k_dim {
+                let aik = self.data.get(i * k_dim + k) match { x? => x, null => 0.0f64 };
+                var j: usize = 0usize;
+                while j < n {
+                    let bkj = rhs.data.get(k * n + j) match { x? => x, null => 0.0f64 };
+                    let cur = out.ref.data.get(i * n + j) match { x? => x, null => 0.0f64 };
+                    let _ = out.ref.data.set(i * n + j, cur + aik * bkj);
+                    j = j + 1usize;
+                }
+                k = k + 1usize;
+            }
+            i = i + 1usize;
+        }
+        out
+    }
+
+    pub fn matvec(*self, x: Slice<f64>) -> ![NumericErr, AllocErr] Vec<f64, .A = A, .allocator = alloc> {
+        let m = self.rows.*;
+        let n = self.cols.*;
+        if x.len() != n {
+            return error NumericErr.DimensionMismatch;
+        }
+        var out = Vec<f64, .A = A, .allocator = alloc>.with_capacity(m)!;
+        var i: usize = 0usize;
+        while i < m {
+            var acc = 0.0f64;
+            var j: usize = 0usize;
+            while j < n {
+                let aij = self.data.get(i * n + j) match { v? => v, null => 0.0f64 };
+                let xj = x.get(j) match { v? => v, null => 0.0f64 };
+                acc = acc + aij * xj;
+                j = j + 1usize;
+            }
+            out.ref.push(acc)!;
+            i = i + 1usize;
+        }
+        out
+    }
+
+    {-
+        Doolittle LU decomposition with partial pivoting (`PA = LU`).
+        Stores strict lower triangular multipliers `L` below the diagonal and
+        upper triangular `U` on and above the diagonal inside a single flat buffer.
+    -}
+    pub fn lu_decompose(
+        *self,
+        .pivot_tol: f64 = 0.000000000001f64,
+    ) -> ![NumericErr, AllocErr] LuDecomposition<.A = A, .allocator = alloc> {
+        let n = self.rows.*;
+        if n != self.cols.* or n == 0usize {
+            return error NumericErr.DimensionMismatch;
+        }
+        var lu = self.data.try_clone()!;
+        var piv = Vec<usize, .A = A, .allocator = alloc>.with_capacity(n)!;
+        var init_i: usize = 0usize;
+        while init_i < n {
+            piv.ref.push(init_i)!;
+            init_i = init_i + 1usize;
+        }
+        var sign = 1.0f64;
+
+        var k: usize = 0usize;
+        while k < n {
+            -- Partial pivoting: find row `p >= k` maximizing `|lu[p, k]|`
+            var pivot_row = k;
+            var max_abs = math.abs(lu.ref.get(k * n + k) match { v? => v, null => 0.0f64 });
+            var r = k + 1usize;
+            while r < n {
+                let cand = math.abs(lu.ref.get(r * n + k) match { v? => v, null => 0.0f64 });
+                if cand > max_abs {
+                    max_abs = cand;
+                    pivot_row = r;
+                }
+                r = r + 1usize;
+            }
+            if max_abs <= pivot_tol {
+                return error NumericErr.SingularMatrix;
+            }
+            if pivot_row != k {
+                let _ = piv.ref.swap(k, pivot_row);
+                var col: usize = 0usize;
+                while col < n {
+                    let _ = lu.ref.swap(k * n + col, pivot_row * n + col);
+                    col = col + 1usize;
+                }
+                sign = -sign;
+            }
+            let pivot_val = lu.ref.get(k * n + k) match { v? => v, null => 0.0f64 };
+            var i = k + 1usize;
+            while i < n {
+                let lik = (lu.ref.get(i * n + k) match { v? => v, null => 0.0f64 }) / pivot_val;
+                let _ = lu.ref.set(i * n + k, lik);
+                var j = k + 1usize;
+                while j < n {
+                    let u_kj = lu.ref.get(k * n + j) match { v? => v, null => 0.0f64 };
+                    let a_ij = lu.ref.get(i * n + j) match { v? => v, null => 0.0f64 };
+                    let _ = lu.ref.set(i * n + j, a_ij - lik * u_kj);
+                    j = j + 1usize;
+                }
+                i = i + 1usize;
+            }
+            k = k + 1usize;
+        }
+        LuDecomposition<.A = A, .allocator = alloc> {
+            n: n,
+            lu: lu,
+            piv: piv,
+            sign: sign,
+        }
+    }
+
+    pub fn det(*self) -> ![NumericErr, AllocErr] f64 {
+        if self.rows.* != self.cols.* {
+            return error NumericErr.DimensionMismatch;
+        }
+        if self.rows.* == 0usize {
+            return 1.0f64;
+        }
+        self.lu_decompose() match {
+            decomp! => decomp.ref.det(),
+            error NumericErr.SingularMatrix => 0.0f64,
+            error NumericErr.DimensionMismatch => error NumericErr.DimensionMismatch,
+            error NumericErr.DivisionByZero => error NumericErr.DivisionByZero,
+            error NumericErr.DomainError => error NumericErr.DomainError,
+            error NumericErr.Overflow => error NumericErr.Overflow,
+            error NumericErr.NotInvertible => error NumericErr.NotInvertible,
+            error NumericErr.ConvergenceFailed => error NumericErr.ConvergenceFailed,
+            error AllocErr.OutOfMemory => error AllocErr.OutOfMemory,
+            error AllocErr.InvalidLayout => error AllocErr.InvalidLayout,
+        }
+    }
+
+    pub fn solve(*self, b: Slice<f64>) -> ![NumericErr, AllocErr] Vec<f64, .A = A, .allocator = alloc> {
+        let decomp = self.lu_decompose()!;
+        decomp.ref.solve(b)
+    }
+
+    pub fn inverse(*self) -> ![NumericErr, AllocErr] Self {
+        let decomp = self.lu_decompose()!;
+        decomp.ref.inverse()
+    }
+
+    -- Computes Euclidean residual norm `||A*x - b||_2`.
+    pub fn residual_norm(*self, x: Slice<f64>, b: Slice<f64>) -> ![NumericErr, AllocErr] f64 {
+        if b.len() != self.rows.* {
+            return error NumericErr.DimensionMismatch;
+        }
+        let ax = self.matvec(x)!;
+        var sum_sq = 0.0f64;
+        var i: usize = 0usize;
+        while i < self.rows.* {
+            let v_ax = ax.ref.get(i) match { v? => v, null => 0.0f64 };
+            let v_b = b.get(i) match { v? => v, null => 0.0f64 };
+            let d = v_ax - v_b;
+            sum_sq = sum_sq + d * d;
+            i = i + 1usize;
+        }
+        math.sqrt(sum_sq)
+    }
+}
+
+impl LuDecomposition<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn det(*self) -> f64 {
+        let n = self.n.*;
+        var prod = self.sign.*;
+        var i: usize = 0usize;
+        while i < n {
+            let diag = self.lu.get(i * n + i) match { v? => v, null => 0.0f64 };
+            prod = prod * diag;
+            i = i + 1usize;
+        }
+        prod
+    }
+
+    -- Forward substitution (`Ly = Pb`) followed by backward substitution (`Ux = y`).
+    pub fn solve(*self, b: Slice<f64>) -> ![NumericErr, AllocErr] Vec<f64, .A = A, .allocator = alloc> {
+        let n = self.n.*;
+        if b.len() != n {
+            return error NumericErr.DimensionMismatch;
+        }
+        var y = Vec<f64, .A = A, .allocator = alloc>.with_capacity(n)!;
+        var i: usize = 0usize;
+        while i < n {
+            let p_idx = self.piv.get(i) match { v? => v, null => i };
+            var sum = b.get(p_idx) match { v? => v, null => 0.0f64 };
+            var j: usize = 0usize;
+            while j < i {
+                let lij = self.lu.get(i * n + j) match { v? => v, null => 0.0f64 };
+                let yj = y.ref.get(j) match { v? => v, null => 0.0f64 };
+                sum = sum - lij * yj;
+                j = j + 1usize;
+            }
+            y.ref.push(sum)!;
+            i = i + 1usize;
+        }
+
+        var x = Vec<f64, .A = A, .allocator = alloc>.with_capacity(n)!;
+        var zi: usize = 0usize;
+        while zi < n {
+            x.ref.push(0.0f64)!;
+            zi = zi + 1usize;
+        }
+        var r = n;
+        while r > 0usize {
+            r = r - 1usize;
+            var sum = y.ref.get(r) match { v? => v, null => 0.0f64 };
+            var j = r + 1usize;
+            while j < n {
+                let urj = self.lu.get(r * n + j) match { v? => v, null => 0.0f64 };
+                let xj = x.ref.get(j) match { v? => v, null => 0.0f64 };
+                sum = sum - urj * xj;
+                j = j + 1usize;
+            }
+            let urr = self.lu.get(r * n + r) match { v? => v, null => 0.0f64 };
+            if urr == 0.0f64 {
+                return error NumericErr.SingularMatrix;
+            }
+            let _ = x.ref.set(r, sum / urr);
+        }
+        x
+    }
+
+    -- Solves `A * X = I` column-by-column reusing this LU factorization.
+    pub fn inverse(*self) -> ![NumericErr, AllocErr] Matrix<.A = A, .allocator = alloc> {
+        let n = self.n.*;
+        var inv = Matrix<.A = A, .allocator = alloc>.zeros(n, n)!;
+        var e_col = Vec<f64, .A = A, .allocator = alloc>.with_capacity(n)!;
+        var k: usize = 0usize;
+        while k < n {
+            e_col.ref.push(0.0f64)!;
+            k = k + 1usize;
+        }
+        var col: usize = 0usize;
+        while col < n {
+            if col > 0usize {
+                let _ = e_col.ref.set(col - 1usize, 0.0f64);
+            }
+            let _ = e_col.ref.set(col, 1.0f64);
+            let x_col = self.solve(e_col.ref.as_slice())!;
+            var row: usize = 0usize;
+            while row < n {
+                let v = x_col.ref.get(row) match { val? => val, null => 0.0f64 };
+                let _ = inv.ref.set(row, col, v);
+                row = row + 1usize;
+            }
+            col = col + 1usize;
+        }
+        inv
+    }
+}

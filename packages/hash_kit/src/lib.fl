@@ -1,0 +1,28 @@
+{-
+    Fast non-cryptographic hashing and checksums for Flurry:
+    xxHash64, FNV-1a 64, Murmur3-32, compile-time table CRC32 IEEE / CRC32C, and Adler-32.
+-}
+pub use adler.{Adler32, adler32, adler32_str};
+pub use crc32.{
+    CRC32C_POLY,
+    CRC32_IEEE_POLY,
+    Crc32,
+    Crc32Variant,
+    crc32_ieee,
+    crc32_ieee_str,
+    crc32c,
+    crc32c_str,
+};
+pub use fnv.{FNV64_OFFSET_BASIS, FNV64_PRIME, Fnv1a64, fnv1a_64, fnv1a_64_str};
+pub use murmur3.{Murmur3_32, murmur3_32, murmur3_32_str};
+pub use xxhash.{
+    XXH_PRIME64_1,
+    XXH_PRIME64_2,
+    XXH_PRIME64_3,
+    XXH_PRIME64_4,
+    XXH_PRIME64_5,
+    XxHash64,
+    xxh64,
+    xxh64_str,
+};
+use tests;

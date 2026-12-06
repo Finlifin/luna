@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "codec_base",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Binary-to-text wire encodings (Base64, Base32/Crockford, Hex, Percent/URL) and LEB128/ZigZag varints.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        encoding: {
+            namespace: "lang.flurry",
+            version: "^0.1.0",
+            path: "../../ecosystem/encoding",
+        },
+    },
+}

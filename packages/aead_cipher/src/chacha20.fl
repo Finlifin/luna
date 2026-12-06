@@ -1,0 +1,219 @@
+use std.prelude.*;
+use secret.{SecretKey, zeroize_array};
+
+pub const CHACHA20_BLOCK_LEN: usize = 64;
+pub const CHACHA20_NONCE_LEN: usize = 12;
+pub const HCHACHA20_NONCE_LEN: usize = 16;
+
+const SIGMA_0: u32 = 0x61707865;
+const SIGMA_1: u32 = 0x3320646E;
+const SIGMA_2: u32 = 0x79622D32;
+const SIGMA_3: u32 = 0x6B206574;
+
+pure fn xor32(a: u32, b: u32) -> u32 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u32)
+}
+
+pure fn or32(a: u32, b: u32) -> u32 {
+    (a'bitvec or b'bitvec).as(u32)
+}
+
+pure fn xor8(a: u8, b: u8) -> u8 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u8)
+}
+
+fn load_u32_le(data: Slice<u8>, off: usize) -> u32 {
+    let b0 = data.get(off) match { v? => v.as(u32), null => 0 };
+    let b1 = data.get(off + 1) match { v? => v.as(u32), null => 0 };
+    let b2 = data.get(off + 2) match { v? => v.as(u32), null => 0 };
+    let b3 = data.get(off + 3) match { v? => v.as(u32), null => 0 };
+    or32(
+        or32(b0, b1.wrapping_shl(8)),
+        or32(b2.wrapping_shl(16), b3.wrapping_shl(24)),
+    )
+}
+
+fn store_u32_le(dst: Slice<u8>, off: usize, val: u32) {
+    let b = val'bitvec;
+    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
+    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
+    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
+    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+}
+
+fn quarter_round(s: *Array<u32, 16>, a: usize, b: usize, c: usize, d: usize) {
+    s[a].* = s[a].*.wrapping_add(s[b].*);
+    s[d].* = xor32(s[d].*, s[a].*).rotate_left(16);
+    s[c].* = s[c].*.wrapping_add(s[d].*);
+    s[b].* = xor32(s[b].*, s[c].*).rotate_left(12);
+    s[a].* = s[a].*.wrapping_add(s[b].*);
+    s[d].* = xor32(s[d].*, s[a].*).rotate_left(8);
+    s[c].* = s[c].*.wrapping_add(s[d].*);
+    s[b].* = xor32(s[b].*, s[c].*).rotate_left(7);
+}
+
+fn chacha20_double_round(s: *Array<u32, 16>) {
+    quarter_round(s, 0, 4, 8, 12);
+    quarter_round(s, 1, 5, 9, 13);
+    quarter_round(s, 2, 6, 10, 14);
+    quarter_round(s, 3, 7, 11, 15);
+    quarter_round(s, 0, 5, 10, 15);
+    quarter_round(s, 1, 6, 11, 12);
+    quarter_round(s, 2, 7, 8, 13);
+    quarter_round(s, 3, 4, 9, 14);
+}
+
+{- RFC 8439 §2.3 ChaCha20 block function producing 64 keystream bytes. -}
+pub fn chacha20_block(key: Slice<u8>, counter: u32, nonce: Array<u8, 12>) -> Array<u8, 64> {
+    var init = Array<u32, 16>.from_repeat(0);
+    init[0].* = SIGMA_0;
+    init[1].* = SIGMA_1;
+    init[2].* = SIGMA_2;
+    init[3].* = SIGMA_3;
+    var i: usize = 0;
+    while i < 8 {
+        init[4 + i].* = load_u32_le(key, i * 4);
+        i = i + 1;
+    }
+    init[12].* = counter;
+    let ns = nonce.as_slice();
+    init[13].* = load_u32_le(ns, 0);
+    init[14].* = load_u32_le(ns, 4);
+    init[15].* = load_u32_le(ns, 8);
+
+    var working = init;
+    var r: usize = 0;
+    while r < 10 {
+        chacha20_double_round(working.ref);
+        r = r + 1;
+    }
+
+    var out = Array<u8, 64>.from_repeat(0);
+    let out_s = out.as_slice();
+    var w: usize = 0;
+    while w < 16 {
+        let word = working[w].*.wrapping_add(init[w].*);
+        store_u32_le(out_s, w * 4, word);
+        w = w + 1;
+    }
+    out
+}
+
+{- draft-irtf-cfrg-xchacha §2.2 HChaCha20 subkey derivation. -}
+pub fn hchacha20(key: Slice<u8>, nonce16: Array<u8, 16>) -> Array<u8, 32> {
+    var state = Array<u32, 16>.from_repeat(0);
+    state[0].* = SIGMA_0;
+    state[1].* = SIGMA_1;
+    state[2].* = SIGMA_2;
+    state[3].* = SIGMA_3;
+    var i: usize = 0;
+    while i < 8 {
+        state[4 + i].* = load_u32_le(key, i * 4);
+        i = i + 1;
+    }
+    let ns = nonce16.as_slice();
+    state[12].* = load_u32_le(ns, 0);
+    state[13].* = load_u32_le(ns, 4);
+    state[14].* = load_u32_le(ns, 8);
+    state[15].* = load_u32_le(ns, 12);
+
+    var r: usize = 0;
+    while r < 10 {
+        chacha20_double_round(state.ref);
+        r = r + 1;
+    }
+
+    var out = Array<u8, 32>.from_repeat(0);
+    let out_s = out.as_slice();
+    store_u32_le(out_s, 0, state[0].*);
+    store_u32_le(out_s, 4, state[1].*);
+    store_u32_le(out_s, 8, state[2].*);
+    store_u32_le(out_s, 12, state[3].*);
+    store_u32_le(out_s, 16, state[12].*);
+    store_u32_le(out_s, 20, state[13].*);
+    store_u32_le(out_s, 24, state[14].*);
+    store_u32_le(out_s, 28, state[15].*);
+    out
+}
+
+{- XOR buffer in-place with ChaCha20 keystream starting at `initial_counter`. -}
+pub fn chacha20_apply_keystream(
+    key: Slice<u8>,
+    initial_counter: u32,
+    nonce: Array<u8, 12>,
+    buffer: Slice<u8>,
+) {
+    let total = buffer.len();
+    var pos: usize = 0;
+    var counter = initial_counter;
+    while pos < total {
+        var block = chacha20_block(key, counter, nonce);
+        let rem = total - pos;
+        let take = if rem < 64 { rem } else { 64 };
+        var i: usize = 0;
+        while i < take {
+            let ks = block[i].*;
+            buffer.ref.get_ref(pos + i) match {
+                p? => p.* = xor8(p.*, ks),
+                null => {},
+            };
+            i = i + 1;
+        }
+        zeroize_array(block.ref);
+        pos = pos + take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
+pub struct ChaCha20 {
+    key: SecretKey,
+    nonce: Array<u8, 12>,
+    counter: u32,
+    block_buf: Array<u8, 64>,
+    block_pos: usize,
+}
+
+impl ChaCha20 {
+    pub fn new(key: SecretKey, nonce: Array<u8, 12>, .initial_counter: u32 = 0) -> Self {
+        ChaCha20 {
+            key: key,
+            nonce: nonce,
+            counter: initial_counter,
+            block_buf: Array<u8, 64>.from_repeat(0),
+            block_pos: 64,
+        }
+    }
+
+    pub fn apply_keystream(*self, buffer: Slice<u8>) {
+        let total = buffer.len();
+        var written: usize = 0;
+        while written < total {
+            if self.block_pos.* >= 64 {
+                self.block_buf.* = chacha20_block(self.key.as_bytes(), self.counter.*, self.nonce.*);
+                self.counter.* = self.counter.*.wrapping_add(1);
+                self.block_pos.* = 0;
+            }
+            let pos = self.block_pos.*;
+            let avail = 64 - pos;
+            let rem = total - written;
+            let take = if avail < rem { avail } else { rem };
+            var i: usize = 0;
+            while i < take {
+                let ks = self.block_buf[pos + i].*;
+                buffer.ref.get_ref(written + i) match {
+                    p? => p.* = xor8(p.*, ks),
+                    null => {},
+                };
+                i = i + 1;
+            }
+            self.block_pos.* = pos + take;
+            written = written + take;
+        }
+    }
+}
+
+impl Drop for ChaCha20 {
+    fn drop(*self) {
+        zeroize_array(self.block_buf);
+    }
+}

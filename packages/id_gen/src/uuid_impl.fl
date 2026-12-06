@@ -1,0 +1,258 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use prng.{Random, RngCore};
+use errors.IdErr;
+
+pub const UUID_MAX_TIMESTAMP_MS: u64 = 0x0000FFFFFFFFFFFF;
+
+pure fn and8(a: u8, b: u8) -> u8 {
+    (a'bitvec and b'bitvec).as(u8)
+}
+
+pure fn or8(a: u8, b: u8) -> u8 {
+    (a'bitvec or b'bitvec).as(u8)
+}
+
+pure fn and128(a: u128, b: u128) -> u128 {
+    (a'bitvec and b'bitvec).as(u128)
+}
+
+pure fn or128(a: u128, b: u128) -> u128 {
+    (a'bitvec or b'bitvec).as(u128)
+}
+
+pure fn nibble_hex_lower(n: u8) -> u8 {
+    if n < 10 {
+        48u8.wrapping_add(n)
+    } else {
+        87u8.wrapping_add(n)
+    }
+}
+
+pure fn parse_hex_nibble(ch: u8) -> ?u8 {
+    if ch >= 48 and ch <= 57 {
+        return ch.wrapping_sub(48);
+    }
+    if ch >= 97 and ch <= 102 {
+        return ch.wrapping_sub(87);
+    }
+    if ch >= 65 and ch <= 70 {
+        return ch.wrapping_sub(55);
+    }
+    null
+}
+
+pub enum UuidVariant {
+    ncs,
+    rfc9562,
+    microsoft,
+    future,
+}
+
+derive Clone, Copy, Eq, Debug for UuidVariant;
+
+{-
+    RFC 9562 128-bit Universally Unique Identifier (UUID v4 & v7).
+    Stored in canonical network (big-endian) bit order in `u128`, ensuring
+    natural lexicographical `Ord` sorting for time-ordered UUID v7 values
+    and pure data-only delivery across algebraic effect boundaries.
+-}
+pub struct Uuid {
+    raw: u128,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Uuid;
+
+impl Uuid {
+    pub pure fn nil() -> Self {
+        Uuid { raw: 0 }
+    }
+
+    pub pure fn max() -> Self {
+        Uuid { raw: 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF }
+    }
+
+    pub pure fn from_u128(value: u128) -> Self {
+        Uuid { raw: value }
+    }
+
+    pub fn to_u128(*self) -> u128 {
+        self.raw.*
+    }
+
+    pub fn from_bytes(bytes: Array<u8, 16>) -> Self {
+        var acc: u128 = 0;
+        var i: usize = 0;
+        while i < 16 {
+            acc = or128(acc.wrapping_shl(8), bytes[i].*.as(u128));
+            i = i + 1;
+        }
+        Uuid { raw: acc }
+    }
+
+    pub fn as_bytes(*self) -> Array<u8, 16> {
+        var bytes = Array<u8, 16>.from_repeat(0);
+        let value = self.raw.*;
+        var i: usize = 0;
+        while i < 16 {
+            let shift = u32.as(TryFrom<usize>).try_from((15 - i) * 8) ! { _ => 0 };
+            bytes[i].* = value.wrapping_shr(shift)'bitvec[0..8].as(u8);
+            i = i + 1;
+        }
+        bytes
+    }
+
+    pure fn build_v4_from_u64s(hi: u64, lo: u64) -> Self {
+        -- Clear version nibble (bits 79..76) and set 0x4; clear variant (bits 63..62) and set 0b10.
+        let hi_masked = (hi'bitvec and (0xFFFFFFFFFFFF0FFFu64)'bitvec).as(u64);
+        let hi_v4 = (hi_masked'bitvec or (0x0000000000004000u64)'bitvec).as(u64);
+        let lo_masked = (lo'bitvec and (0x3FFFFFFFFFFFFFFFu64)'bitvec).as(u64);
+        let lo_rfc = (lo_masked'bitvec or (0x8000000000000000u64)'bitvec).as(u64);
+        Uuid {
+            raw: or128(hi_v4.as(u128).wrapping_shl(64), lo_rfc.as(u128)),
+        }
+    }
+
+    {- RFC 9562 §5.4 UUIDv4 generated from any `prng.RngCore` engine. -}
+    pub fn new_v4(rng: *R) -> Self where R :- RngCore {
+        let hi = rng.as(RngCore).next_u64();
+        let lo = rng.as(RngCore).next_u64();
+        Uuid.build_v4_from_u64s(hi, lo)
+    }
+
+    {- RFC 9562 §5.4 UUIDv4 generated via the `prng.Random` algebraic effect. -}
+    pub fn random_v4() -> #Random Self {
+        let hi = Random()#;
+        let lo = Random()#;
+        Uuid.build_v4_from_u64s(hi, lo)
+    }
+
+    {-
+        Construct an exact RFC 9562 §5.7 UUIDv7 from its 48-bit Unix millisecond
+        timestamp, 12-bit `rand_a`, and 62-bit `rand_b`.
+    -}
+    pub pure fn from_v7_parts(timestamp_ms: u64, rand_a: u16, rand_b: u64) -> !IdErr Self {
+        if timestamp_ms > UUID_MAX_TIMESTAMP_MS {
+            return error IdErr.TimestampOverflow;
+        }
+        let ra12 = (rand_a'bitvec and (0x0FFFu16)'bitvec).as(u64);
+        let hi = (timestamp_ms.wrapping_shl(16)'bitvec
+            or (0x7000u64)'bitvec
+            or ra12'bitvec)
+            .as(u64);
+        let rb62 = (rand_b'bitvec and (0x3FFFFFFFFFFFFFFFu64)'bitvec).as(u64);
+        let lo = (rb62'bitvec or (0x8000000000000000u64)'bitvec).as(u64);
+        Uuid {
+            raw: or128(hi.as(u128).wrapping_shl(64), lo.as(u128)),
+        }
+    }
+
+    {- RFC 9562 §5.7 time-ordered UUIDv7 generated from any `prng.RngCore`. -}
+    pub fn new_v7(timestamp_ms: u64, rng: *R) -> !IdErr Self where R :- RngCore {
+        let rand_a = rng.as(RngCore).next_u32()'bitvec[0..12].as(u16);
+        let rand_b = rng.as(RngCore).next_u64();
+        Uuid.from_v7_parts(timestamp_ms, rand_a, rand_b)
+    }
+
+    {- RFC 9562 §5.7 time-ordered UUIDv7 generated via `prng.Random` effect. -}
+    pub fn random_v7(timestamp_ms: u64) -> #Random !IdErr Self {
+        let rand_a = Random()#'bitvec[32..44].as(u16);
+        let rand_b = Random()#;
+        Uuid.from_v7_parts(timestamp_ms, rand_a, rand_b)
+    }
+
+    pub fn version(*self) -> u8 {
+        self.raw.*.wrapping_shr(76)'bitvec[0..4].as(u8)
+    }
+
+    pub fn variant(*self) -> UuidVariant {
+        let b = self.raw.*.wrapping_shr(56)'bitvec[0..8].as(u8);
+        if and8(b, 0x80) == 0 {
+            .ncs
+        } else if and8(b, 0xC0) == 0x80 {
+            .rfc9562
+        } else if and8(b, 0xE0) == 0xC0 {
+            .microsoft
+        } else {
+            .future
+        }
+    }
+
+    pub fn timestamp_ms(*self) -> ?u64 {
+        if self.version() != 7 {
+            return null;
+        }
+        self.raw.*.wrapping_shr(80)'bitvec[0..64].as(u64)
+    }
+
+    {- Parse standard 36-character hyphenated UUID `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. -}
+    pub fn parse(text: str) -> !IdErr Self {
+        if text.byte_length() != 36 {
+            return error IdErr.InvalidLength;
+        }
+        let h8 = text.byte(8) match { v? => v, null => 0 };
+        let h13 = text.byte(13) match { v? => v, null => 0 };
+        let h18 = text.byte(18) match { v? => v, null => 0 };
+        let h23 = text.byte(23) match { v? => v, null => 0 };
+        if h8 != 45 or h13 != 45 or h18 != 45 or h23 != 45 {
+            return error IdErr.InvalidFormat;
+        }
+
+        var acc: u128 = 0;
+        var pos: u64 = 0;
+        var byte_idx: usize = 0;
+        while byte_idx < 16 {
+            if pos == 8 or pos == 13 or pos == 18 or pos == 23 {
+                pos = pos + 1;
+            }
+            let c0 = text.byte(pos) match { v? => v, null => return error IdErr.InvalidFormat };
+            let c1 = text.byte(pos + 1) match { v? => v, null => return error IdErr.InvalidFormat };
+            let hi = parse_hex_nibble(c0) match { v? => v, null => return error IdErr.InvalidCharacter };
+            let lo = parse_hex_nibble(c1) match { v? => v, null => return error IdErr.InvalidCharacter };
+            let byte = or8(hi.wrapping_shl(4), lo);
+            acc = or128(acc.wrapping_shl(8), byte.as(u128));
+            byte_idx = byte_idx + 1;
+            pos = pos + 2;
+        }
+        Uuid { raw: acc }
+    }
+
+    fn to_string_inner(
+        *self,
+    ) -> !AllocErr String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(36)!;
+        let val = self.raw.*;
+        var i: usize = 0;
+        while i < 16 {
+            if i == 4 or i == 6 or i == 8 or i == 10 {
+                raw_chars.ref.push(45)!;
+            }
+            let shift = u32.as(TryFrom<usize>).try_from((15 - i) * 8) ! { _ => 0 };
+            let b = val.wrapping_shr(shift)'bitvec[0..8].as(u8);
+            let hi = b'bitvec[4..8].as(u8);
+            let lo = b'bitvec[0..4].as(u8);
+            raw_chars.ref.push(nibble_hex_lower(hi))!;
+            raw_chars.ref.push(nibble_hex_lower(lo))!;
+            i = i + 1;
+        }
+        String<.A = A, .allocator = allocator>.from_utf8(raw_chars) ! {
+            _ => return error AllocErr.InvalidLayout,
+        }
+    }
+
+    pub fn to_string(
+        *self,
+    ) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(self.to_string_inner<.A = A, .allocator = allocator>())
+    }
+}

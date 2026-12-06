@@ -1,0 +1,360 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.ArenaAllocator;
+use std.string.String;
+use wire.{Codec, UriView, WireErr};
+use uri.{
+    ParsedUri,
+    parse_owned_uri,
+    parse_query_params,
+    parse_uri,
+    parse_uri_view,
+    percent_decode,
+    percent_encode,
+};
+use http1.{
+    HeaderList,
+    HeaderView,
+    HttpVersion,
+    Method,
+    StatusCode,
+    parse_request,
+    parse_response,
+    write_request_head,
+    write_response_head,
+};
+use chunked.{
+    ChunkErr,
+    ChunkedCodec,
+    ChunkedStreamDecoder,
+    decode_chunked_all,
+    encode_chunked_stream,
+};
+
+fn assert_true(cond: bool) {
+    assumes cond;
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let len = s.byte_length();
+    var i: u64 = 0;
+    while i < len {
+        let b = s.byte(i) match { v? => v, null => break };
+        out.ref.push(b)! { _ => assumes false };
+        i = i + 1;
+    }
+    out
+}
+
+fn slice_equals_str(slice: Slice<u8>, expected: str) -> bool {
+    if slice.len().as(u64) != expected.byte_length() {
+        return false;
+    }
+    var i: usize = 0usize;
+    while i < slice.len() {
+        let a = slice.get(i) match { v? => v, null => return false };
+        let b = expected.byte(i.as(u64)) match { v? => v, null => return false };
+        if a != b {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+test rfc3986_uri_full_and_ipv6_parsing {
+    -- Full RFC 3986 URI with userinfo, host, port, path, query, and fragment
+    let raw = "https://alice:secret@api.flurry.dev:8443/v2/items?sort=asc&limit=25#top";
+    let parsed = parse_uri(raw)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    };
+    let scheme_ok = parsed.scheme() match { s? => s == "https", null => false };
+    let user_ok = parsed.userinfo() match { u? => u == "alice:secret", null => false };
+    let host_ok = parsed.host() match { h? => h == "api.flurry.dev", null => false };
+    let port_ok = parsed.port() match { p? => p == 8443u16, null => false };
+    let path_ok = parsed.path() == "/v2/items";
+    let query_ok = parsed.query() match { q? => q == "sort=asc&limit=25", null => false };
+    let frag_ok = parsed.fragment() match { f? => f == "top", null => false };
+    assert_true(scheme_ok);
+    assert_true(user_ok);
+    assert_true(host_ok);
+    assert_true(port_ok);
+    assert_true(not parsed.is_ipv6_host());
+    assert_true(path_ok);
+    assert_true(query_ok);
+    assert_true(frag_ok);
+
+    -- Bridge into Tier 2 `wire.UriView` and `wire.OwnedUri`
+    let view: UriView = parse_uri_view(raw)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(view.is_absolute());
+    let view_path_ok = view.path() == "/v2/items";
+    assert_true(view_path_ok);
+
+    var arena = ArenaAllocator.new();
+    let owned = parse_owned_uri<.A = ArenaAllocator, .allocator = arena.ref>(raw)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(owned.ref.has_scheme());
+    assert_true(owned.ref.has_authority());
+    assert_true(owned.ref.has_query());
+    assert_true(owned.ref.has_fragment());
+
+    -- IPv6 literal authority `[::1]:9000`
+    let v6_uri = parse_uri("http://[::1]:9000/health?verbose=1")! {
+        _ => { assumes false; return; },
+    };
+    let v6_host_ok = v6_uri.host() match { h? => h == "[::1]", null => false };
+    let v6_port_ok = v6_uri.port() match { p? => p == 9000u16, null => false };
+    assert_true(v6_uri.is_ipv6_host());
+    assert_true(v6_host_ok);
+    assert_true(v6_port_ok);
+
+    -- IPv6 without port
+    let v6_noport = parse_uri("ws://[2001:db8::42]/stream")! {
+        _ => { assumes false; return; },
+    };
+    let v6_np_host = v6_noport.host() match { h? => h == "[2001:db8::42]", null => false };
+    let v6_np_port = v6_noport.port() match { _? => false, null => true };
+    assert_true(v6_noport.is_ipv6_host());
+    assert_true(v6_np_host);
+    assert_true(v6_np_port);
+
+    -- Reject malformed URIs (unclosed IPv6, out-of-range port, whitespace/CRLF injection)
+    let bad_v6 = parse_uri("http://[::1/bad") match {
+        error WireErr.InvalidUri => true,
+        _ => false,
+    };
+    let bad_port = parse_uri("http://example.com:70000/x") match {
+        error WireErr.InvalidUri => true,
+        _ => false,
+    };
+    let bad_crlf = parse_uri("http://example.com/a\r\nX-Inject: 1") match {
+        error WireErr.InvalidUri => true,
+        _ => false,
+    };
+    assert_true(bad_v6);
+    assert_true(bad_port);
+    assert_true(bad_crlf);
+}
+
+test url_query_params_and_percent_codec {
+    let qs = "lang=flurry&q=hello%20world&debug&empty=";
+    let params = parse_query_params(qs)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(params.ref.len() == 4usize);
+
+    let p0 = params.ref.get_at(qs, 0usize) match { p? => p, null => { assumes false; return; } };
+    let p1 = params.ref.get_at(qs, 1usize) match { p? => p, null => { assumes false; return; } };
+    let p2 = params.ref.get_at(qs, 2usize) match { p? => p, null => { assumes false; return; } };
+    let p3 = params.ref.get_at(qs, 3usize) match { p? => p, null => { assumes false; return; } };
+    assert_true(p0.key() == "lang" and p0.value() == "flurry");
+    assert_true(p1.key() == "q" and p1.value() == "hello%20world");
+    assert_true(p2.key() == "debug" and p2.value() == "");
+    assert_true(p3.key() == "empty" and p3.value() == "");
+    let lookup_ok = params.ref.get(qs, "lang") match { v? => v == "flurry", null => false };
+    assert_true(lookup_ok);
+
+    -- Percent encode & decode roundtrip including UTF-8 and reserved chars
+    let enc = percent_encode("a b+c/d?e=1~_.-")! {
+        _ => { assumes false; return; },
+    };
+    assert_true(enc.ref.equals_str("a%20b%2Bc%2Fd%3Fe%3D1~_.-"));
+
+    let dec = percent_decode(enc.ref.as_str())! {
+        _ => { assumes false; return; },
+    };
+    assert_true(dec.ref.equals_str("a b+c/d?e=1~_.-"));
+
+    -- Form mode (`+` <-> space)
+    let enc_form = percent_encode("hello world+more", .space_as_plus = true)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(enc_form.ref.equals_str("hello+world%2Bmore"));
+    let dec_form = percent_decode(enc_form.ref.as_str(), .plus_as_space = true)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(dec_form.ref.equals_str("hello world+more"));
+
+    -- Reject malformed percent escape
+    let bad_pct = percent_decode("abc%2G") match {
+        error WireErr.InvalidUri => true,
+        _ => false,
+    };
+    let trunc_pct = percent_decode("abc%2") match {
+        error WireErr.InvalidUri => true,
+        _ => false,
+    };
+    assert_true(bad_pct);
+    assert_true(trunc_pct);
+}
+
+test http1_request_response_zero_copy_parse_and_serialize {
+    let raw_req = "POST /api/v1/orders?dry_run=1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nX-Trace-Id:  trace-99  \r\n\r\n{\"ok\":true}";
+    let req = parse_request(raw_req)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(req.ref.method() == Method.post);
+    assert_true(req.ref.version() == HttpVersion.http11);
+    assert_true(req.ref.target(raw_req) == "/api/v1/orders?dry_run=1");
+    assert_true(req.ref.headers().len() == 3usize);
+
+    -- Case-insensitive header lookup and OWS trimming
+    let host_ok = req.ref.headers().get(raw_req, "host") match { v? => v == "api.example.com", null => false };
+    let ct_ok = req.ref.headers().get(raw_req, "CONTENT-TYPE") match { v? => v == "application/json", null => false };
+    let trace_ok = req.ref.headers().get(raw_req, "x-trace-id") match { v? => v == "trace-99", null => false };
+    let missing_ok = req.ref.headers().get(raw_req, "Authorization") match { _? => false, null => true };
+    assert_true(host_ok);
+    assert_true(ct_ok);
+    assert_true(trace_ok);
+    assert_true(missing_ok);
+    assert_true(req.ref.body(raw_req) == "{\"ok\":true}");
+
+    -- Serialize HTTP/1.1 request head into ByteWriter (Vec<u8>) and round-trip parse
+    var out_headers = HeaderList.new();
+    out_headers.ref.append("Host", "api.example.com")! { _ => assumes false };
+    out_headers.ref.append("Accept", "application/json")! { _ => assumes false };
+    var wire_buf = Vec<u8>.new();
+    write_request_head(Method.get, "/v2/status", out_headers.ref, wire_buf.ref)! {
+        _ => assumes false,
+    };
+    assert_true(slice_equals_str(
+        wire_buf.ref.as_slice(),
+        "GET /v2/status HTTP/1.1\r\nHost: api.example.com\r\nAccept: application/json\r\n\r\n",
+    ));
+
+    -- Response serialize + zero-copy parse roundtrip
+    var resp_hdrs = HeaderList.new();
+    resp_hdrs.ref.append("Transfer-Encoding", "chunked")! { _ => assumes false };
+    resp_hdrs.ref.append("X-Server", "flurry-http")! { _ => assumes false };
+    var resp_buf = Vec<u8>.new();
+    let st200 = StatusCode.new(200u16)! { _ => { assumes false; return; } };
+    assert_true(st200.is_success());
+    write_response_head(st200, resp_hdrs.ref, resp_buf.ref)! {
+        _ => assumes false,
+    };
+    let resp_str = String.from_utf8(resp_buf)! { _ => { assumes false; return; } };
+    let resp_raw = resp_str.ref.as_str();
+    let parsed_resp = parse_response(resp_raw)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(parsed_resp.ref.version() == HttpVersion.http11);
+    assert_true(parsed_resp.ref.status() == st200);
+    assert_true(parsed_resp.ref.reason(resp_raw) == "OK");
+    let te_ok = parsed_resp.ref.headers().get(resp_raw, "transfer-encoding") match {
+        v? => v == "chunked",
+        null => false,
+    };
+    assert_true(te_ok);
+}
+
+test http1_crlf_injection_and_smuggling_defense {
+    var bad_hdrs = HeaderList.new();
+    bad_hdrs.ref.append("X-Good", "ok\r\nSet-Cookie: evil=1")! {
+        _ => assumes false,
+    };
+    var sink = Vec<u8>.new();
+    let blocked_val = write_request_head(Method.get, "/", bad_hdrs.ref, sink.ref) match {
+        error WireErr.ProtocolViolation => true,
+        _ => false,
+    };
+    assert_true(blocked_val);
+    assert_true(sink.ref.is_empty());
+
+    var bad_name_hdrs = HeaderList.new();
+    bad_name_hdrs.ref.append("Bad Header", "1")! { _ => assumes false };
+    let blocked_name = write_request_head(Method.get, "/", bad_name_hdrs.ref, sink.ref) match {
+        error WireErr.ProtocolViolation => true,
+        _ => false,
+    };
+    assert_true(blocked_name);
+
+    let empty_hdrs = HeaderList.new();
+    let blocked_target = write_request_head(
+        Method.get,
+        "/ok HTTP/1.1\r\nEvil: 1",
+        empty_hdrs.ref,
+        sink.ref,
+    ) match {
+        error WireErr.ProtocolViolation => true,
+        _ => false,
+    };
+    assert_true(blocked_target);
+
+    -- Parser also rejects bare LF header smuggling
+    let bare_lf_rejected = parse_request("GET / HTTP/1.1\r\nHost: a\nEvil: b\r\n\r\n") match {
+        error WireErr.ProtocolViolation => true,
+        _ => false,
+    };
+    assert_true(bare_lf_rejected);
+}
+
+test chunked_streaming_codec_extensions_trailers_and_roundtrip {
+    -- Multi-chunk stream with hex sizes (upper + lower), chunk extensions, and trailer header
+    let wire_chunked = "4;ext=foo\r\nWiki\r\n5;bar=1;baz\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0;final=yes\r\nX-Checksum: deadbeef\r\n\r\n";
+    let wire_bytes = str_to_bytes(wire_chunked);
+
+    -- Feed 3 bytes at a time into ChunkedStreamDecoder to exercise true incremental streaming!
+    var arena = ArenaAllocator.new();
+    var dec = ChunkedStreamDecoder<.A = ArenaAllocator, .allocator = arena.ref>.new();
+    let total_len = wire_bytes.ref.len();
+    var pos: usize = 0usize;
+    let full_wire = wire_bytes.ref.as_slice();
+    while pos < total_len {
+        let next_end = if pos + 3usize < total_len { pos + 3usize } else { total_len };
+        let piece = full_wire.ref.slice(pos, next_end) match {
+            s? => s,
+            null => break,
+        };
+        let _ = dec.ref.feed(piece)! { _ => { assumes false; false } };
+        pos = next_end;
+    }
+    assert_true(dec.ref.is_finished());
+    assert_true(dec.ref.chunks_seen() == 3usize);
+    assert_true(dec.ref.unconsumed_len() == 0usize);
+    assert_true(slice_equals_str(dec.ref.decoded_bytes(), "Wikipedia in\r\n\r\nchunks."));
+
+    -- Encode + decode roundtrip via `encode_chunked_stream` with small chunk size = 5
+    let orig = str_to_bytes("Flurry HTTP/1.1 zero-copy chunked transfer encoding!");
+    var encoded = Vec<u8>.new();
+    encode_chunked_stream(orig.ref.as_slice(), encoded.ref, .chunk_size = 5usize)! {
+        _ => assumes false,
+    };
+    let roundtrip = decode_chunked_all(encoded.ref.as_slice())! {
+        _ => { assumes false; return; },
+    };
+    assert_true(slice_equals_str(
+        roundtrip.ref.as_slice(),
+        "Flurry HTTP/1.1 zero-copy chunked transfer encoding!",
+    ));
+
+    -- Reject truncated stream (missing `0\r\n\r\n`)
+    let trunc = str_to_bytes("4\r\nWiki\r\n");
+    let trunc_err = decode_chunked_all(trunc.ref.as_slice()) match {
+        error WireErr.IncompleteFrame => true,
+        _ => false,
+    };
+    assert_true(trunc_err);
+
+    -- Reject invalid hex size
+    let bad_hex = str_to_bytes("ZZ\r\nabc\r\n0\r\n\r\n");
+    let hex_err = decode_chunked_all(bad_hex.ref.as_slice()) match {
+        error ChunkErr.InvalidChunkSize => true,
+        _ => false,
+    };
+    assert_true(hex_err);
+
+    -- Reject missing CRLF after chunk body
+    let bad_crlf = str_to_bytes("4\r\nWikiXX0\r\n\r\n");
+    let crlf_err = decode_chunked_all(bad_crlf.ref.as_slice()) match {
+        error ChunkErr.MissingCrlf => true,
+        _ => false,
+    };
+    assert_true(crlf_err);
+}

@@ -1,0 +1,743 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use wire.{OwnedUri, UriView, WireErr};
+
+{-
+    Zero-copy RFC 3986 URI parser (with IPv6 `[...]` authority support),
+    zero-copy query parameter parser, and RFC 3986 percent encoder/decoder.
+-}
+
+pub struct ParsedUri {
+    scheme: ?str,
+    authority: ?str,
+    userinfo: ?str,
+    host: ?str,
+    port: ?u16,
+    is_ipv6_host: bool,
+    path: str,
+    query: ?str,
+    fragment: ?str,
+}
+
+impl AsCell for ParsedUri {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(
+            self.scheme,
+            self.authority,
+            self.userinfo,
+            self.host,
+            self.path,
+            self.query,
+            self.fragment,
+        )
+    }
+}
+
+impl ParsedUri {
+    pub pure fn scheme(self) -> &self ?str {
+        self.scheme
+    }
+
+    pub pure fn authority(self) -> &self ?str {
+        self.authority
+    }
+
+    pub pure fn userinfo(self) -> &self ?str {
+        self.userinfo
+    }
+
+    pub pure fn host(self) -> &self ?str {
+        self.host
+    }
+
+    pub pure fn port(self) -> ?u16 {
+        self.port
+    }
+
+    pub pure fn is_ipv6_host(self) -> bool {
+        self.is_ipv6_host
+    }
+
+    pub pure fn path(self) -> &self str {
+        self.path
+    }
+
+    pub pure fn query(self) -> &self ?str {
+        self.query
+    }
+
+    pub pure fn fragment(self) -> &self ?str {
+        self.fragment
+    }
+
+    pub pure fn to_uri_view(self) -> &self UriView {
+        UriView.new(
+            self.scheme,
+            self.authority,
+            self.path,
+            self.query,
+            self.fragment,
+        )
+    }
+}
+
+derive Copy, Clone, Eq, Debug for ParsedUri;
+
+pub struct QueryParam {
+    key: str,
+    value: str,
+}
+
+impl AsCell for QueryParam {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.key, self.value)
+    }
+}
+
+impl QueryParam {
+    pub pure fn key(self) -> &self str {
+        self.key
+    }
+
+    pub pure fn value(self) -> &self str {
+        self.value
+    }
+}
+
+derive Copy, Clone, Eq, Debug for QueryParam;
+
+pure fn is_alpha(b: u8) -> bool {
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+pure fn is_digit(b: u8) -> bool {
+    b >= 48 and b <= 57
+}
+
+pure fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+pure fn hex_value(b: u8) -> ?u8 {
+    if b >= 48 and b <= 57 {
+        b - 48
+    } else if b >= 65 and b <= 70 {
+        b - 65 + 10
+    } else if b >= 97 and b <= 102 {
+        b - 97 + 10
+    } else {
+        null
+    }
+}
+
+pure fn hex_upper_char(nibble: u8) -> u8 {
+    if nibble < 10 {
+        48 + nibble
+    } else {
+        65 + (nibble - 10)
+    }
+}
+
+pure fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) or is_digit(b) or b == 43 or b == 45 or b == 46 -- '+', '-', '.'
+}
+
+pure fn is_unreserved(b: u8) -> bool {
+    is_alpha(b) or is_digit(b) or b == 45 or b == 46 or b == 95 or b == 126 -- '-', '.', '_', '~'
+}
+
+pure fn is_valid_uri_byte(b: u8) -> bool {
+    -- Reject ASCII control chars (0x00..=0x20), DEL (0x7F), and angle brackets / quotes / spaces
+    b > 32 and b < 127 and b != 34 and b != 60 and b != 62 and b != 92 and b != 94 and b != 96 and b != 123 and b != 124 and b != 125
+}
+
+fn slice_str_checked(input: str, start: u64, end: u64) -> &input !WireErr str {
+    input.slice(start, end) match {
+        s? => s,
+        null => error WireErr.InvalidUri,
+    }
+}
+
+fn find_byte_in(input: str, start: u64, end: u64, needle: u8) -> ?u64 {
+    var i = start;
+    while i < end {
+        let b = input.byte(i) match {
+            v? => v,
+            null => return null,
+        };
+        if b == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    null
+}
+
+fn parse_port_str(port_str: str) -> !WireErr u16 {
+    let len = port_str.byte_length();
+    if len == 0 or len > 5 {
+        return error WireErr.InvalidUri;
+    }
+    var acc: u32 = 0;
+    var i: u64 = 0;
+    while i < len {
+        let b = port_str.byte(i) match {
+            v? => v,
+            null => return error WireErr.InvalidUri,
+        };
+        if not is_digit(b) {
+            return error WireErr.InvalidUri;
+        }
+        acc = acc * 10 + (b - 48).as(u32);
+        if acc > 65535 {
+            return error WireErr.InvalidUri;
+        }
+        i = i + 1;
+    }
+    acc'bitvec[0..16].as(u16)
+}
+
+fn validate_ipv6_literal(inner: str) -> bool {
+    let len = inner.byte_length();
+    if len < 2 {
+        return false;
+    }
+    var has_colon = false;
+    var i: u64 = 0;
+    while i < len {
+        let b = inner.byte(i) match {
+            v? => v,
+            null => return false,
+        };
+        if b == 58 { -- ':'
+            has_colon = true;
+        } else if not (is_hex_digit(b) or b == 46) { -- hex or '.' for IPv4-mapped
+            return false;
+        }
+        i = i + 1;
+    }
+    has_colon
+}
+
+struct AuthorityParts {
+    userinfo: ?str,
+    host: str,
+    port: ?u16,
+    is_ipv6_host: bool,
+}
+
+impl AsCell for AuthorityParts {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.userinfo, self.host)
+    }
+}
+
+fn parse_authority(auth: str) -> &auth !WireErr AuthorityParts {
+    let len = auth.byte_length();
+    var host_start: u64 = 0;
+    var userinfo: ?str = null;
+
+    -- Optional userinfo before '@' (64)
+    find_byte_in(auth, 0, len, 64) match {
+        at_idx? => {
+            let ui = slice_str_checked(auth, 0, at_idx)!;
+            userinfo = ui;
+            host_start = at_idx + 1;
+        },
+        null => {},
+    };
+
+    if host_start >= len {
+        let empty_host = slice_str_checked(auth, host_start, len)!;
+        return AuthorityParts {
+            userinfo: userinfo,
+            host: empty_host,
+            port: null,
+            is_ipv6_host: false,
+        };
+    }
+
+    let first_host_b = auth.byte(host_start) match {
+        v? => v,
+        null => return error WireErr.InvalidUri,
+    };
+
+    -- IPv6 literal host: '[' (91) ... ']' (93)
+    if first_host_b == 91 {
+        let close_idx = find_byte_in(auth, host_start + 1, len, 93) match {
+            idx? => idx,
+            null => return error WireErr.InvalidUri,
+        };
+        let ipv6_inner = slice_str_checked(auth, host_start + 1, close_idx)!;
+        if not validate_ipv6_literal(ipv6_inner) {
+            return error WireErr.InvalidUri;
+        }
+        let host_slice = slice_str_checked(auth, host_start, close_idx + 1)!;
+        let after = close_idx + 1;
+        if after == len {
+            return AuthorityParts {
+                userinfo: userinfo,
+                host: host_slice,
+                port: null,
+                is_ipv6_host: true,
+            };
+        }
+        let colon_b = auth.byte(after) match {
+            v? => v,
+            null => return error WireErr.InvalidUri,
+        };
+        if colon_b != 58 { -- ':'
+            return error WireErr.InvalidUri;
+        }
+        let port_slice = slice_str_checked(auth, after + 1, len)!;
+        let port_val = parse_port_str(port_slice)!;
+        return AuthorityParts {
+            userinfo: userinfo,
+            host: host_slice,
+            port: port_val,
+            is_ipv6_host: true,
+        };
+    }
+
+    -- Regular host (IPv4 or reg-name), optionally followed by ':port'
+    let colon_opt = find_byte_in(auth, host_start, len, 58);
+    colon_opt match {
+        colon_idx? => {
+            -- Reject second colon in non-IPv6 host
+            let second_colon = find_byte_in(auth, colon_idx + 1, len, 58);
+            let has_second = second_colon match {
+                _? => true,
+                null => false,
+            };
+            if has_second {
+                return error WireErr.InvalidUri;
+            }
+            let host_slice = slice_str_checked(auth, host_start, colon_idx)!;
+            let port_slice = slice_str_checked(auth, colon_idx + 1, len)!;
+            let port_val = parse_port_str(port_slice)!;
+            AuthorityParts {
+                userinfo: userinfo,
+                host: host_slice,
+                port: port_val,
+                is_ipv6_host: false,
+            }
+        },
+        null => {
+            let host_slice = slice_str_checked(auth, host_start, len)!;
+            AuthorityParts {
+                userinfo: userinfo,
+                host: host_slice,
+                port: null,
+                is_ipv6_host: false,
+            }
+        },
+    }
+}
+
+{-
+    Zero-copy RFC 3986 URI reference parser.
+    All returned string components borrow directly from `input` (`&input`).
+-}
+pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
+    let len = input.byte_length();
+    if len == 0 {
+        return error WireErr.InvalidUri;
+    }
+
+    -- Validate URI character safety (reject control bytes, whitespace, etc.)
+    var vi: u64 = 0;
+    while vi < len {
+        let b = input.byte(vi) match {
+            v? => v,
+            null => return error WireErr.InvalidUri,
+        };
+        if not is_valid_uri_byte(b) {
+            return error WireErr.InvalidUri;
+        }
+        vi = vi + 1;
+    }
+
+    -- 1. Extract optional fragment (`#` = 35)
+    var end = len;
+    var fragment: ?str = null;
+    find_byte_in(input, 0, end, 35) match {
+        hash_idx? => {
+            let frag_s = slice_str_checked(input, hash_idx + 1, end)!;
+            fragment = frag_s;
+            end = hash_idx;
+        },
+        null => {},
+    };
+
+    -- 2. Extract optional query (`?` = 63)
+    var query: ?str = null;
+    find_byte_in(input, 0, end, 63) match {
+        q_idx? => {
+            let q_s = slice_str_checked(input, q_idx + 1, end)!;
+            query = q_s;
+            end = q_idx;
+        },
+        null => {},
+    };
+
+    -- 3. Detect optional scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`)
+    var pos: u64 = 0;
+    var scheme: ?str = null;
+    let first_b = input.byte(0) match {
+        v? => v,
+        null => 0,
+    };
+    if is_alpha(first_b) {
+        var si: u64 = 1;
+        while si < end {
+            let sb = input.byte(si) match {
+                v? => v,
+                null => break,
+            };
+            if sb == 58 { -- ':'
+                let sc_s = slice_str_checked(input, 0, si)!;
+                scheme = sc_s;
+                pos = si + 1;
+                break;
+            }
+            if not is_scheme_char(sb) {
+                break;
+            }
+            si = si + 1;
+        }
+    }
+
+    -- 4. Detect optional authority (`//`)
+    var authority: ?str = null;
+    var userinfo: ?str = null;
+    var host: ?str = null;
+    var port: ?u16 = null;
+    var is_ipv6 = false;
+
+    let has_double_slash = if pos + 1 < end {
+        let b0 = input.byte(pos) match { v? => v, null => 0 };
+        let b1 = input.byte(pos + 1) match { v? => v, null => 0 };
+        b0 == 47 and b1 == 47
+    } else {
+        false
+    };
+
+    if has_double_slash {
+        pos = pos + 2;
+        let auth_end = find_byte_in(input, pos, end, 47) match {
+            slash_idx? => slash_idx,
+            null => end,
+        };
+        let auth_slice = slice_str_checked(input, pos, auth_end)!;
+        let parsed_auth = parse_authority(auth_slice)!;
+        authority = auth_slice;
+        userinfo = parsed_auth.userinfo;
+        host = parsed_auth.host;
+        port = parsed_auth.port;
+        is_ipv6 = parsed_auth.is_ipv6_host;
+        pos = auth_end;
+    }
+
+    let path = slice_str_checked(input, pos, end)!;
+    ParsedUri {
+        scheme: scheme,
+        authority: authority,
+        userinfo: userinfo,
+        host: host,
+        port: port,
+        is_ipv6_host: is_ipv6,
+        path: path,
+        query: query,
+        fragment: fragment,
+    }
+}
+
+pub fn parse_uri_view(input: str) -> &input !WireErr UriView {
+    let parsed = parse_uri(input)!;
+    parsed.to_uri_view()
+}
+
+{-
+    Constructs an allocator-parameterized `wire.OwnedUri` from a validated URI string.
+-}
+pub fn parse_owned_uri(
+    input: str,
+) -> ![WireErr, AllocErr] OwnedUri<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let parsed = parse_uri(input)!;
+    let raw = String<.A = A, .allocator = allocator>.from_str(input)!;
+
+    let scheme_len: usize = parsed.scheme match {
+        s? => s.len(),
+        null => 0usize,
+    };
+    var cursor: usize = if scheme_len > 0usize { scheme_len + 1usize } else { 0usize };
+
+    var auth_start: usize = 0usize;
+    var auth_len: usize = 0usize;
+    parsed.authority match {
+        a? => {
+            cursor = cursor + 2usize; -- skip "//"
+            auth_start = cursor;
+            auth_len = a.len();
+            cursor = cursor + auth_len;
+        },
+        null => {},
+    };
+
+    let path_start = cursor;
+    let path_len = parsed.path.len();
+    cursor = cursor + path_len;
+
+    var query_start: usize = 0usize;
+    var query_len: usize = 0usize;
+    parsed.query match {
+        q? => {
+            cursor = cursor + 1usize; -- skip '?'
+            query_start = cursor;
+            query_len = q.len();
+            cursor = cursor + query_len;
+        },
+        null => {},
+    };
+
+    var frag_start: usize = 0usize;
+    var frag_len: usize = 0usize;
+    parsed.fragment match {
+        f? => {
+            cursor = cursor + 1usize; -- skip '#'
+            frag_start = cursor;
+            frag_len = f.len();
+        },
+        null => {},
+    };
+
+    OwnedUri<.A = A, .allocator = allocator>.from_parts(
+        raw,
+        scheme_len,
+        auth_start,
+        auth_len,
+        path_start,
+        path_len,
+        query_start,
+        query_len,
+        frag_start,
+        frag_len,
+    )
+}
+
+pub struct QuerySpan {
+    key_start: u64,
+    key_end: u64,
+    value_start: u64,
+    value_end: u64,
+}
+
+derive Copy, Clone, Eq, Debug for QuerySpan;
+
+pub struct QueryView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    spans: Vec<QuerySpan, .A = A, .allocator = allocator>,
+}
+
+impl QueryView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn len(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn get_at(*self, query: str, index: usize) -> &query ?QueryParam {
+        let sp = self.spans.get(index) match {
+            s? => s,
+            null => return null,
+        };
+        let k = query.slice(sp.key_start, sp.key_end) match { s? => s, null => return null };
+        let v = query.slice(sp.value_start, sp.value_end) match { s? => s, null => return null };
+        QueryParam { key: k, value: v }
+    }
+
+    pub fn get(*self, query: str, key: str) -> &query ?str {
+        let n = self.spans.len();
+        var i: usize = 0usize;
+        while i < n {
+            let p = self.get_at(query, i) match {
+                param? => param,
+                null => break,
+            };
+            if p.key == key {
+                return p.value;
+            }
+            i = i + 1usize;
+        }
+        null
+    }
+}
+
+{-
+    Zero-copy URL query string parser (`k1=v1&k2=v2&flag`).
+    Stores compact byte spans; `get` / `get_at` borrow directly from `query`.
+-}
+pub fn parse_query_params(
+    query: str,
+) -> !AllocErr QueryView<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var spans = Vec<QuerySpan, .A = A, .allocator = allocator>.new();
+    let len = query.byte_length();
+    if len == 0 {
+        return QueryView<.A = A, .allocator = allocator> { spans: spans };
+    }
+    var start: u64 = 0;
+    while start <= len {
+        let seg_end = find_byte_in(query, start, len, 38) match { -- '&'
+            amp? => amp,
+            null => len,
+        };
+        if seg_end > start {
+            find_byte_in(query, start, seg_end, 61) match { -- '='
+                eq_idx? => {
+                    spans.ref.push(QuerySpan {
+                        key_start: start,
+                        key_end: eq_idx,
+                        value_start: eq_idx + 1,
+                        value_end: seg_end,
+                    })!;
+                },
+                null => {
+                    spans.ref.push(QuerySpan {
+                        key_start: start,
+                        key_end: seg_end,
+                        value_start: seg_end,
+                        value_end: seg_end,
+                    })!;
+                },
+            };
+        }
+        if seg_end == len {
+            break;
+        }
+        start = seg_end + 1;
+    }
+    QueryView<.A = A, .allocator = allocator> { spans: spans }
+}
+
+{-
+    RFC 3986 percent-encoder (`ALPHA / DIGIT / "-" / "." / "_" / "~"` pass through).
+    Optional `.space_as_plus` encodes ASCII space (`0x20`) as `+` for form query strings.
+-}
+pub fn percent_encode(
+    input: str,
+    .space_as_plus: bool = false,
+) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let len = input.byte_length();
+    var bytes = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len'bitvec[0..64].as(usize))!;
+    var i: u64 = 0;
+    while i < len {
+        let b = input.byte(i) match {
+            v? => v,
+            null => break,
+        };
+        if is_unreserved(b) {
+            bytes.ref.push(b)!;
+        } else if space_as_plus and b == 32 {
+            bytes.ref.push(43)!; -- '+'
+        } else {
+            bytes.ref.push(37)!; -- '%'
+            bytes.ref.push(hex_upper_char(b / 16))!;
+            bytes.ref.push(hex_upper_char(b % 16))!;
+        }
+        i = i + 1;
+    }
+    String<.A = A, .allocator = allocator>.from_utf8(bytes)! {
+        _ => String<.A = A, .allocator = allocator>.new(),
+    }
+}
+
+{-
+    Strict RFC 3986 percent-decoder into raw bytes.
+    Rejects truncated `%` sequences or non-hex digits with `WireErr.InvalidUri`.
+-}
+pub fn percent_decode_bytes(
+    input: str,
+    .plus_as_space: bool = false,
+) -> ![WireErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let len = input.byte_length();
+    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len'bitvec[0..64].as(usize))!;
+    var i: u64 = 0;
+    while i < len {
+        let b = input.byte(i) match {
+            v? => v,
+            null => break,
+        };
+        if b == 37 { -- '%'
+            if i + 2 >= len {
+                return error WireErr.InvalidUri;
+            }
+            let b1 = input.byte(i + 1) match { v? => v, null => return error WireErr.InvalidUri };
+            let b2 = input.byte(i + 2) match { v? => v, null => return error WireErr.InvalidUri };
+            let hi = hex_value(b1) match { v? => v, null => return error WireErr.InvalidUri };
+            let lo = hex_value(b2) match { v? => v, null => return error WireErr.InvalidUri };
+            out.ref.push(hi * 16 + lo)!;
+            i = i + 3;
+        } else if plus_as_space and b == 43 { -- '+'
+            out.ref.push(32)!;
+            i = i + 1;
+        } else {
+            out.ref.push(b)!;
+            i = i + 1;
+        }
+    }
+    out
+}
+
+{-
+    Strict RFC 3986 percent-decoder validating UTF-8 output.
+-}
+pub fn percent_decode(
+    input: str,
+    .plus_as_space: bool = false,
+) -> ![WireErr, AllocErr] String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let raw = percent_decode_bytes<.A = A, .allocator = allocator>(
+        input,
+        .plus_as_space = plus_as_space,
+    )!;
+    String<.A = A, .allocator = allocator>.from_utf8(raw)! {
+        _ => error WireErr.InvalidUri,
+    }
+}

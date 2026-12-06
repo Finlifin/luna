@@ -1,0 +1,19 @@
+{-
+    Package manifest for `lang.flurry.packages.slot_map`.
+    Generational ABA-safe SlotMap with intrusive O(1) free-list reuse,
+    dense packed storage, ECS-grade sparse-set SecondaryMap, AsCell memory
+    views, and runtime-dependent allocator support.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "slot_map",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "64-bit ABA-safe Generational SlotMap, Dense SecondaryMap, and AsCell memory views",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

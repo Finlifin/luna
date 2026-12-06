@@ -1,0 +1,781 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use telemetry.{
+    Log,
+    LogField,
+    Metric,
+    Severity,
+    SpanId,
+    Trace,
+};
+
+{-
+    Dual-layer algebraic effects for `observability`:
+
+    1. **Tier 2 `lang.flurry.telemetry` integration**:
+       Composes the cross-package `telemetry.{Log, Trace, Metric}` effect enums
+       (verifying cross-package `pub effect enum` visibility) and directly
+       handles `telemetry.Trace.exit_span(SpanId)` natively inside `# { ... }`.
+
+    2. **Zero-allocation, pointer-free native effect layer (`WireLog`, `WireTrace`,
+       `WireMetric` + `LogRing`/`TraceRing`/`MetricRing`)**:
+       The current `program_verification` `text_regions` pass enforces a
+       fail-closed soundness invariant (`"text effect handler cannot transmit
+       text or callables"`, locked by `wl10_ecosystem_protocols.rs`) forbidding
+       `str` values from crossing `# { ... }` effect handler boundaries.
+
+       Following production zero-allocation telemetry ring architectures,
+       `InlineBytes32` packs up to 32 UTF-8 bytes into four `u64` words with
+       zero pointers, `WireLog`/`WireTrace`/`WireMetric` mirror `telemetry`'s
+       exact operations over `InlineBytes32`, `Severity`, `SpanId`, and POD
+       `WireField` batches, and `LogRing`/`TraceRing`/`MetricRing` capture every
+       event/span/metric live inside `# { ... }` handlers (using compact `u8`
+       discriminants with zero nested enums for minimal verification footprint)
+       before batch-flushing into runtime-allocator `LogCollector` /
+       `SpanTracer` / `MetricsRegistry` / `ObservabilityHub`.
+-}
+
+pub struct InlineBytes32 {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    len: u8,
+}
+
+derive Copy, Clone, Eq, Debug for InlineBytes32;
+
+impl InlineBytes32 {
+    pub pure fn empty() -> Self {
+        InlineBytes32 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, len: 0u8 }
+    }
+
+    pub fn from_str(text: str) -> Self {
+        let blen = text.byte_length();
+        let cap: u64 = if blen > 32 { 32 } else { blen };
+        var w0: u64 = 0u64;
+        var w1: u64 = 0u64;
+        var w2: u64 = 0u64;
+        var w3: u64 = 0u64;
+        var i: u64 = 0;
+        while i < cap {
+            let b: u64 = (text.byte(i) match { v? => v, null => 0u8 }).as(u64);
+            let lane: u64 = i / 8;
+            let shift: u32 = ((i % 8) * 8)'bitvec[0..32].as(u32);
+            let shifted = b.wrapping_shl(shift);
+            if lane == 0 {
+                w0 = (w0'bitvec or shifted'bitvec).as(u64);
+            } else if lane == 1 {
+                w1 = (w1'bitvec or shifted'bitvec).as(u64);
+            } else if lane == 2 {
+                w2 = (w2'bitvec or shifted'bitvec).as(u64);
+            } else {
+                w3 = (w3'bitvec or shifted'bitvec).as(u64);
+            }
+            i = i + 1;
+        }
+        InlineBytes32 {
+            w0: w0,
+            w1: w1,
+            w2: w2,
+            w3: w3,
+            len: cap'bitvec[0..8].as(u8),
+        }
+    }
+
+    pub pure fn len(self) -> usize {
+        self.len.as(usize)
+    }
+
+    pub pure fn byte_at(self, idx: usize) -> u8 {
+        if idx >= self.len.as(usize) {
+            return 0u8;
+        }
+        let i64_idx: u64 = idx.as(u64);
+        let lane: u64 = i64_idx / 8;
+        let shift: u32 = ((i64_idx % 8) * 8)'bitvec[0..32].as(u32);
+        let word: u64 = if lane == 0 {
+            self.w0
+        } else if lane == 1 {
+            self.w1
+        } else if lane == 2 {
+            self.w2
+        } else {
+            self.w3
+        };
+        word.wrapping_shr(shift)'bitvec[0..8].as(u8)
+    }
+
+    pub fn to_string(self) -> !AllocErr String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let n = self.len();
+        var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(n)!;
+        var i: usize = 0usize;
+        while i < n {
+            buf.ref.push(self.byte_at(i))!;
+            i = i + 1usize;
+        }
+        String<.A = A, .allocator = allocator>.from_utf8(buf)! {
+            _ => String<.A = A, .allocator = allocator>.new(),
+        }
+    }
+
+    pub fn equals_string(
+        self,
+        s: *String<.A = A, .allocator = alloc>,
+    ) -> bool
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let n = self.len();
+        if n != s.len() {
+            return false;
+        }
+        var i: usize = 0usize;
+        while i < n {
+            let b = s.byte(i) match { v? => v, null => return false };
+            if self.byte_at(i) != b {
+                return false;
+            }
+            i = i + 1usize;
+        }
+        true
+    }
+}
+
+pub enum WireFieldKind {
+    bool_val,
+    i64_val,
+    u64_val,
+    f64_val,
+    str_val,
+}
+
+derive Copy, Clone, Eq, Debug for WireFieldKind;
+
+-- Compact POD field descriptor (uses `u8` tag for O(1) move/variant tracking).
+pub struct WireField {
+    key: InlineBytes32,
+    kind_tag: u8,
+    bool_v: bool,
+    i64_v: i64,
+    u64_v: u64,
+    f64_v: f64,
+    str_v: InlineBytes32,
+}
+
+derive Copy, Clone for WireField;
+
+impl WireField {
+    pub pure fn empty() -> Self {
+        WireField {
+            key: InlineBytes32.empty(),
+            kind_tag: 0u8,
+            bool_v: false,
+            i64_v: 0i64,
+            u64_v: 0u64,
+            f64_v: 0.0f64,
+            str_v: InlineBytes32.empty(),
+        }
+    }
+
+    pub fn bool_field(key: str, val: bool) -> Self {
+        WireField {
+            key: InlineBytes32.from_str(key),
+            kind_tag: 0u8,
+            bool_v: val,
+            i64_v: 0i64,
+            u64_v: 0u64,
+            f64_v: 0.0f64,
+            str_v: InlineBytes32.empty(),
+        }
+    }
+
+    pub fn i64_field(key: str, val: i64) -> Self {
+        WireField {
+            key: InlineBytes32.from_str(key),
+            kind_tag: 1u8,
+            bool_v: false,
+            i64_v: val,
+            u64_v: 0u64,
+            f64_v: 0.0f64,
+            str_v: InlineBytes32.empty(),
+        }
+    }
+
+    pub fn u64_field(key: str, val: u64) -> Self {
+        WireField {
+            key: InlineBytes32.from_str(key),
+            kind_tag: 2u8,
+            bool_v: false,
+            i64_v: 0i64,
+            u64_v: val,
+            f64_v: 0.0f64,
+            str_v: InlineBytes32.empty(),
+        }
+    }
+
+    pub fn f64_field(key: str, val: f64) -> Self {
+        WireField {
+            key: InlineBytes32.from_str(key),
+            kind_tag: 3u8,
+            bool_v: false,
+            i64_v: 0i64,
+            u64_v: 0u64,
+            f64_v: val,
+            str_v: InlineBytes32.empty(),
+        }
+    }
+
+    pub fn str_field(key: str, val: str) -> Self {
+        WireField {
+            key: InlineBytes32.from_str(key),
+            kind_tag: 4u8,
+            bool_v: false,
+            i64_v: 0i64,
+            u64_v: 0u64,
+            f64_v: 0.0f64,
+            str_v: InlineBytes32.from_str(val),
+        }
+    }
+
+    pub fn kind(self) -> WireFieldKind {
+        if self.kind_tag == 0u8 {
+            WireFieldKind.bool_val
+        } else if self.kind_tag == 1u8 {
+            WireFieldKind.i64_val
+        } else if self.kind_tag == 2u8 {
+            WireFieldKind.u64_val
+        } else if self.kind_tag == 3u8 {
+            WireFieldKind.f64_val
+        } else {
+            WireFieldKind.str_val
+        }
+    }
+}
+
+pub struct WireFieldBatch {
+    count: u8,
+    f0: WireField,
+    f1: WireField,
+    f2: WireField,
+}
+
+derive Copy, Clone for WireFieldBatch;
+
+impl WireFieldBatch {
+    pub pure fn empty() -> Self {
+        WireFieldBatch {
+            count: 0u8,
+            f0: WireField.empty(),
+            f1: WireField.empty(),
+            f2: WireField.empty(),
+        }
+    }
+
+    pub pure fn of1(f0: WireField) -> Self {
+        WireFieldBatch {
+            count: 1u8,
+            f0: f0,
+            f1: WireField.empty(),
+            f2: WireField.empty(),
+        }
+    }
+
+    pub pure fn of2(f0: WireField, f1: WireField) -> Self {
+        WireFieldBatch {
+            count: 2u8,
+            f0: f0,
+            f1: f1,
+            f2: WireField.empty(),
+        }
+    }
+
+    pub pure fn of3(f0: WireField, f1: WireField, f2: WireField) -> Self {
+        WireFieldBatch {
+            count: 3u8,
+            f0: f0,
+            f1: f1,
+            f2: f2,
+        }
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub fn get(self, idx: usize) -> WireField {
+        if idx == 0usize {
+            self.f0
+        } else if idx == 1usize {
+            self.f1
+        } else {
+            self.f2
+        }
+    }
+}
+
+pub fn severity_from_rank(rank: u8) -> Severity {
+    if rank == 0u8 {
+        Severity.trace
+    } else if rank == 1u8 {
+        Severity.debug
+    } else if rank == 2u8 {
+        Severity.info
+    } else if rank == 3u8 {
+        Severity.warn
+    } else if rank == 4u8 {
+        Severity.err
+    } else {
+        Severity.fatal
+    }
+}
+
+pub effect enum WireLog {
+    event(level: Severity, target: InlineBytes32, message: InlineBytes32, fields: WireFieldBatch),
+    enabled(level: Severity, target: InlineBytes32) -> bool,
+}
+
+pub effect enum WireTrace {
+    enter_span(name: InlineBytes32, target: InlineBytes32, fields: WireFieldBatch) -> SpanId,
+    exit_span(id: SpanId),
+    record_field(id: SpanId, field: WireField),
+}
+
+pub effect enum WireMetric {
+    counter_add(name: InlineBytes32, delta: u64, labels: WireFieldBatch),
+    gauge_set(name: InlineBytes32, value: f64, labels: WireFieldBatch),
+    histogram_record(name: InlineBytes32, value: f64, labels: WireFieldBatch),
+}
+
+-- Direct Tier 2 `lang.flurry.telemetry` algebraic effect combinators.
+pub fn emit_telemetry_log_event(
+    level: Severity,
+    target: str,
+    message: str,
+    fields: Slice<LogField>,
+) -> #Log void {
+    let on = Log.enabled(level, target)#;
+    if on {
+        Log.event(level, target, message, fields)#;
+    }
+}
+
+pub fn emit_telemetry_span_lifecycle(
+    name: str,
+    target: str,
+    fields: Slice<LogField>,
+    attr: LogField,
+) -> #Trace SpanId {
+    let sid = Trace.enter_span(name, target, fields)#;
+    Trace.record_field(sid, attr)#;
+    Trace.exit_span(sid)#;
+    sid
+}
+
+pub fn emit_telemetry_metric_sample(
+    counter_name: str,
+    gauge_name: str,
+    hist_name: str,
+    latency_s: f64,
+    labels: Slice<LogField>,
+) -> #Metric void {
+    Metric.counter_add(counter_name, 1u64, labels)#;
+    Metric.gauge_set(gauge_name, latency_s, labels)#;
+    Metric.histogram_record(hist_name, latency_s, labels)#;
+}
+
+-- Directly natively handleable Tier 2 `telemetry.Trace` operation (carries only `SpanId`).
+pub fn close_telemetry_span(id: SpanId) -> #Trace.exit_span void {
+    Trace.exit_span(id)#;
+}
+
+{-
+    Zero-allocation, pointer-free, enum-free `Copy` ring buffers for live
+    capture inside `# { WireLog..., WireTrace..., Trace.exit_span...,
+    WireMetric... }` effect handlers, flushed in batch into heap-allocated
+    `LogCollector`, `SpanTracer`, `MetricsRegistry`, or `ObservabilityHub`.
+-}
+pub struct RingLogEntry {
+    level_rank: u8,
+    target: InlineBytes32,
+    message: InlineBytes32,
+    fields: WireFieldBatch,
+}
+
+derive Copy, Clone for RingLogEntry;
+
+impl RingLogEntry {
+    pub pure fn empty() -> Self {
+        RingLogEntry {
+            level_rank: 0u8,
+            target: InlineBytes32.empty(),
+            message: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+        }
+    }
+
+    pub fn severity(self) -> Severity {
+        severity_from_rank(self.level_rank)
+    }
+}
+
+pub struct LogRing {
+    min_rank: u8,
+    count: u8,
+    dropped: u64,
+    e0: RingLogEntry,
+    e1: RingLogEntry,
+    e2: RingLogEntry,
+    e3: RingLogEntry,
+}
+
+derive Copy, Clone for LogRing;
+
+impl LogRing {
+    pub pure fn new(.min_level: Severity = Severity.info) -> Self {
+        let el = RingLogEntry.empty();
+        LogRing {
+            min_rank: min_level.as_rank(),
+            count: 0u8,
+            dropped: 0u64,
+            e0: el,
+            e1: el,
+            e2: el,
+            e3: el,
+        }
+    }
+
+    pub fn is_enabled(self, level: Severity) -> bool {
+        level.as_rank() >= self.min_rank
+    }
+
+    pub fn with_log(
+        self,
+        level: Severity,
+        target: InlineBytes32,
+        message: InlineBytes32,
+        fields: WireFieldBatch,
+    ) -> Self {
+        var next = self;
+        if level.as_rank() < next.min_rank {
+            next.dropped = next.dropped + 1u64;
+            return next;
+        }
+        let entry = RingLogEntry {
+            level_rank: level.as_rank(),
+            target: target,
+            message: message,
+            fields: fields,
+        };
+        if next.count == 0u8 {
+            next.e0 = entry;
+            next.count = 1u8;
+        } else if next.count == 1u8 {
+            next.e1 = entry;
+            next.count = 2u8;
+        } else if next.count == 2u8 {
+            next.e2 = entry;
+            next.count = 3u8;
+        } else if next.count == 3u8 {
+            next.e3 = entry;
+            next.count = 4u8;
+        }
+        next
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub pure fn dropped_count(self) -> usize {
+        self.dropped'bitvec.as(usize)
+    }
+
+    pub fn at(self, idx: usize) -> RingLogEntry {
+        if idx == 0usize { self.e0 }
+        else if idx == 1usize { self.e1 }
+        else if idx == 2usize { self.e2 }
+        else { self.e3 }
+    }
+}
+
+pub enum RingTraceOpKind {
+    enter,
+    exit,
+    record_field,
+}
+
+derive Copy, Clone, Eq, Debug for RingTraceOpKind;
+
+pub struct RingTraceOp {
+    op_tag: u8,
+    span_id: u64,
+    name: InlineBytes32,
+    target: InlineBytes32,
+    fields: WireFieldBatch,
+    attr: WireField,
+}
+
+derive Copy, Clone for RingTraceOp;
+
+impl RingTraceOp {
+    pub pure fn empty() -> Self {
+        RingTraceOp {
+            op_tag: 1u8,
+            span_id: 0u64,
+            name: InlineBytes32.empty(),
+            target: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+            attr: WireField.empty(),
+        }
+    }
+
+    pub fn kind(self) -> RingTraceOpKind {
+        if self.op_tag == 0u8 {
+            RingTraceOpKind.enter
+        } else if self.op_tag == 1u8 {
+            RingTraceOpKind.exit
+        } else {
+            RingTraceOpKind.record_field
+        }
+    }
+}
+
+pub struct TraceQuad {
+    e0: RingTraceOp,
+    e1: RingTraceOp,
+    e2: RingTraceOp,
+    e3: RingTraceOp,
+}
+
+derive Copy, Clone for TraceQuad;
+
+pub struct TraceRing {
+    next_id: u64,
+    count: u8,
+    q0: TraceQuad,
+    q1: TraceQuad,
+    q2: TraceQuad,
+}
+
+derive Copy, Clone for TraceRing;
+
+impl TraceRing {
+    pub pure fn new() -> Self {
+        let et = RingTraceOp.empty();
+        let q = TraceQuad { e0: et, e1: et, e2: et, e3: et };
+        TraceRing { next_id: 1u64, count: 0u8, q0: q, q1: q, q2: q }
+    }
+
+    fn push_op(self, op: RingTraceOp) -> Self {
+        var next = self;
+        let idx = next.count;
+        if idx == 0u8 { next.q0.e0 = op; next.count = 1u8; }
+        else if idx == 1u8 { next.q0.e1 = op; next.count = 2u8; }
+        else if idx == 2u8 { next.q0.e2 = op; next.count = 3u8; }
+        else if idx == 3u8 { next.q0.e3 = op; next.count = 4u8; }
+        else if idx == 4u8 { next.q1.e0 = op; next.count = 5u8; }
+        else if idx == 5u8 { next.q1.e1 = op; next.count = 6u8; }
+        else if idx == 6u8 { next.q1.e2 = op; next.count = 7u8; }
+        else if idx == 7u8 { next.q1.e3 = op; next.count = 8u8; }
+        else if idx == 8u8 { next.q2.e0 = op; next.count = 9u8; }
+        else if idx == 9u8 { next.q2.e1 = op; next.count = 10u8; }
+        else if idx == 10u8 { next.q2.e2 = op; next.count = 11u8; }
+        else if idx == 11u8 { next.q2.e3 = op; next.count = 12u8; }
+        next
+    }
+
+    pub fn with_enter_span(
+        self,
+        name: InlineBytes32,
+        target: InlineBytes32,
+        fields: WireFieldBatch,
+    ) -> Tuple<Self, SpanId> {
+        let raw = self.next_id;
+        var next = self;
+        next.next_id = raw + 1u64;
+        let updated = next.push_op(RingTraceOp {
+            op_tag: 0u8,
+            span_id: raw,
+            name: name,
+            target: target,
+            fields: fields,
+            attr: WireField.empty(),
+        });
+        (updated, SpanId.new(raw))
+    }
+
+    pub fn with_exit_span(self, id: SpanId) -> Self {
+        self.push_op(RingTraceOp {
+            op_tag: 1u8,
+            span_id: id.as_u64(),
+            name: InlineBytes32.empty(),
+            target: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+            attr: WireField.empty(),
+        })
+    }
+
+    pub fn with_record_field(self, id: SpanId, field: WireField) -> Self {
+        self.push_op(RingTraceOp {
+            op_tag: 2u8,
+            span_id: id.as_u64(),
+            name: InlineBytes32.empty(),
+            target: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+            attr: field,
+        })
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub fn at(self, idx: usize) -> RingTraceOp {
+        if idx == 0usize { self.q0.e0 }
+        else if idx == 1usize { self.q0.e1 }
+        else if idx == 2usize { self.q0.e2 }
+        else if idx == 3usize { self.q0.e3 }
+        else if idx == 4usize { self.q1.e0 }
+        else if idx == 5usize { self.q1.e1 }
+        else if idx == 6usize { self.q1.e2 }
+        else if idx == 7usize { self.q1.e3 }
+        else if idx == 8usize { self.q2.e0 }
+        else if idx == 9usize { self.q2.e1 }
+        else if idx == 10usize { self.q2.e2 }
+        else { self.q2.e3 }
+    }
+}
+
+pub enum RingMetricOpKind {
+    counter_add,
+    gauge_set,
+    histogram_record,
+}
+
+derive Copy, Clone, Eq, Debug for RingMetricOpKind;
+
+pub struct RingMetricOp {
+    op_tag: u8,
+    name: InlineBytes32,
+    delta: u64,
+    value: f64,
+    labels: WireFieldBatch,
+}
+
+derive Copy, Clone for RingMetricOp;
+
+impl RingMetricOp {
+    pub pure fn empty() -> Self {
+        RingMetricOp {
+            op_tag: 0u8,
+            name: InlineBytes32.empty(),
+            delta: 0u64,
+            value: 0.0f64,
+            labels: WireFieldBatch.empty(),
+        }
+    }
+
+    pub fn kind(self) -> RingMetricOpKind {
+        if self.op_tag == 0u8 {
+            RingMetricOpKind.counter_add
+        } else if self.op_tag == 1u8 {
+            RingMetricOpKind.gauge_set
+        } else {
+            RingMetricOpKind.histogram_record
+        }
+    }
+}
+
+pub struct MetricQuad {
+    e0: RingMetricOp,
+    e1: RingMetricOp,
+    e2: RingMetricOp,
+    e3: RingMetricOp,
+}
+
+derive Copy, Clone for MetricQuad;
+
+pub struct MetricRing {
+    count: u8,
+    q0: MetricQuad,
+    q1: MetricQuad,
+}
+
+derive Copy, Clone for MetricRing;
+
+impl MetricRing {
+    pub pure fn new() -> Self {
+        let em = RingMetricOp.empty();
+        let q = MetricQuad { e0: em, e1: em, e2: em, e3: em };
+        MetricRing { count: 0u8, q0: q, q1: q }
+    }
+
+    fn push_op(self, op: RingMetricOp) -> Self {
+        var next = self;
+        let idx = next.count;
+        if idx == 0u8 { next.q0.e0 = op; next.count = 1u8; }
+        else if idx == 1u8 { next.q0.e1 = op; next.count = 2u8; }
+        else if idx == 2u8 { next.q0.e2 = op; next.count = 3u8; }
+        else if idx == 3u8 { next.q0.e3 = op; next.count = 4u8; }
+        else if idx == 4u8 { next.q1.e0 = op; next.count = 5u8; }
+        else if idx == 5u8 { next.q1.e1 = op; next.count = 6u8; }
+        else if idx == 6u8 { next.q1.e2 = op; next.count = 7u8; }
+        else if idx == 7u8 { next.q1.e3 = op; next.count = 8u8; }
+        next
+    }
+
+    pub fn with_counter_add(self, name: InlineBytes32, delta: u64, labels: WireFieldBatch) -> Self {
+        self.push_op(RingMetricOp {
+            op_tag: 0u8,
+            name: name,
+            delta: delta,
+            value: 0.0f64,
+            labels: labels,
+        })
+    }
+
+    pub fn with_gauge_set(self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> Self {
+        self.push_op(RingMetricOp {
+            op_tag: 1u8,
+            name: name,
+            delta: 0u64,
+            value: value,
+            labels: labels,
+        })
+    }
+
+    pub fn with_histogram_record(self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> Self {
+        self.push_op(RingMetricOp {
+            op_tag: 2u8,
+            name: name,
+            delta: 0u64,
+            value: value,
+            labels: labels,
+        })
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub fn at(self, idx: usize) -> RingMetricOp {
+        if idx == 0usize { self.q0.e0 }
+        else if idx == 1usize { self.q0.e1 }
+        else if idx == 2usize { self.q0.e2 }
+        else if idx == 3usize { self.q0.e3 }
+        else if idx == 4usize { self.q1.e0 }
+        else if idx == 5usize { self.q1.e1 }
+        else if idx == 6usize { self.q1.e2 }
+        else { self.q1.e3 }
+    }
+}

@@ -1,0 +1,451 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use schema.{CommandSpec, OwnedArgSpec};
+
+{-
+    Aligned auto-help and usage documentation renderer for `CommandSpec`.
+    Streams directly to any `ByteWriter` or materializes a runtime-allocator
+    `String`. All `Vec.with_ref` callbacks return values or mutate through
+    explicit pointers (no shadowed value captures).
+-}
+
+fn write_spaces(count: usize, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    var i: usize = 0usize;
+    while i < count {
+        out.write_byte(32)!;
+        i = i + 1usize;
+    }
+}
+
+fn option_signature_width(
+    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
+) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var w: usize = 0usize;
+    let has_short = arg.short_name.* matches _?;
+    if has_short {
+        w = w + 2usize; -- "-x"
+        if arg.has_long.* {
+            w = w + 2usize; -- ", "
+        }
+    }
+    if arg.has_long.* {
+        w = w + 2usize + arg.long_name.len(); -- "--long"
+    }
+    if arg.takes_value.* {
+        let vlen = if arg.value_name.len() > 0usize { arg.value_name.len() } else { 5usize };
+        w = w + 3usize + vlen; -- " <VALUE>"
+    }
+    w
+}
+
+fn write_option_signature(
+    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    arg.short_name.* match {
+        ch? => {
+            out.write_byte(45)!; -- '-'
+            out.write_char(ch)!;
+            if arg.has_long.* {
+                out.write_str(", ")!;
+            }
+        },
+        null => {},
+    };
+    if arg.has_long.* {
+        out.write_str("--")!;
+        out.write_str(arg.long_name.as_str())!;
+    }
+    if arg.takes_value.* {
+        out.write_str(" <")!;
+        if arg.value_name.len() > 0usize {
+            out.write_str(arg.value_name.as_str())!;
+        } else {
+            out.write_str("VALUE")!;
+        }
+        out.write_byte(62)!; -- '>'
+    }
+}
+
+fn write_command_path_buf(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    node_idx: usize,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var chain = Vec<usize, .A = A, .allocator = alloc>.new();
+    var cur: ?usize = node_idx;
+    while true {
+        let idx = cur match {
+            v? => v,
+            null => break,
+        };
+        chain.ref.push(idx)!;
+        cur = cmd_spec.nodes.with_ref(idx, |n| n.parent_idx.*) match {
+            opt? => opt,
+            null => null,
+        };
+    }
+    var i = chain.ref.len();
+    var first = true;
+    while i > 0usize {
+        i = i - 1usize;
+        let idx = chain.ref.get(i) match { v? => v, null => break };
+        if not first {
+            out.write_byte(32)!;
+        }
+        first = false;
+        let werr = cmd_spec.nodes.with_ref(idx, |n| {
+            var res: ?AllocErr = null;
+            out.write_str(n.name.as_str()) match {
+                _! => {},
+                error e => { res = e; },
+            };
+            res
+        }) match {
+            opt? => opt,
+            null => null,
+        };
+        werr match {
+            e? => return error e,
+            null => {},
+        };
+    }
+}
+
+struct HelpLayoutMetrics {
+    has_about: bool,
+    has_version: bool,
+    arg_count: usize,
+    child_count: usize,
+    sub_required: bool,
+    pos_count: usize,
+    opt_max_w: usize,
+    pos_max_w: usize,
+}
+
+derive Copy, Clone, Eq, Debug for HelpLayoutMetrics;
+
+fn measure_help_layout(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    node_idx: usize,
+) -> HelpLayoutMetrics
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    cmd_spec.nodes.with_ref(node_idx, |node| {
+        let has_about = not node.about.is_empty();
+        let has_version = not node.version.is_empty();
+        let arg_count = node.args.len();
+        let child_count = node.children.len();
+        let sub_required = node.subcommand_required.*;
+        var pos_count: usize = 0usize;
+        var opt_max_w: usize = 12usize;
+        var pos_max_w: usize = 4usize;
+
+        var ai: usize = 0usize;
+        while ai < arg_count {
+            let is_pos = node.args.with_ref(ai, |a| a.is_positional()) match {
+                v? => v,
+                null => false,
+            };
+            if is_pos {
+                pos_count = pos_count + 1usize;
+                let w = node.args.with_ref(ai, |a| a.value_name.len() + 2usize) match {
+                    v? => v,
+                    null => 0usize,
+                };
+                if w > pos_max_w {
+                    pos_max_w = w;
+                }
+            } else {
+                let w = node.args.with_ref(ai, |a| option_signature_width(a)) match {
+                    v? => v,
+                    null => 0usize,
+                };
+                if w > opt_max_w {
+                    opt_max_w = w;
+                }
+            }
+            ai = ai + 1usize;
+        }
+
+        HelpLayoutMetrics {
+            has_about: has_about,
+            has_version: has_version,
+            arg_count: arg_count,
+            child_count: child_count,
+            sub_required: sub_required,
+            pos_count: pos_count,
+            opt_max_w: opt_max_w,
+            pos_max_w: pos_max_w,
+        }
+    }) match {
+        m? => m,
+        null => HelpLayoutMetrics {
+            has_about: false,
+            has_version: false,
+            arg_count: 0usize,
+            child_count: 0usize,
+            sub_required: false,
+            pos_count: 0usize,
+            opt_max_w: 13usize,
+            pos_max_w: 4usize,
+        },
+    }
+}
+
+fn render_help_into_vec(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    node_idx: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let m = measure_help_layout(cmd_spec, node_idx);
+
+    -- Header: `<name> <version>` + optional description
+    write_command_path_buf(cmd_spec, node_idx, out)!;
+    if m.has_version {
+        out.write_byte(32)!;
+        let werr = cmd_spec.nodes.with_ref(node_idx, |n| {
+            var res: ?AllocErr = null;
+            out.write_str(n.version.as_str()) match { _! => {}, error e => { res = e; } };
+            res
+        }) match { opt? => opt, null => null };
+        werr match { e? => return error e, null => {} };
+    }
+    out.write_byte(10)!;
+
+    if m.has_about {
+        let werr = cmd_spec.nodes.with_ref(node_idx, |n| {
+            var res: ?AllocErr = null;
+            out.write_str(n.about.as_str()) match { _! => {}, error e => { res = e; } };
+            res
+        }) match { opt? => opt, null => null };
+        werr match { e? => return error e, null => {} };
+        out.write_byte(10)!;
+    }
+    out.write_byte(10)!;
+
+    -- Usage line
+    out.write_str("Usage: ")!;
+    write_command_path_buf(cmd_spec, node_idx, out)!;
+    out.write_str(" [OPTIONS]")!;
+
+    if m.pos_count > 0usize {
+        var ai: usize = 0usize;
+        while ai < m.arg_count {
+            let werr = cmd_spec.nodes.with_ref(node_idx, |node| {
+                node.args.with_ref(ai, |a| {
+                    var res: ?AllocErr = null;
+                    if a.is_positional() {
+                        let open_s = if a.required.* { " <" } else { " [" };
+                        let close_s = if a.required.* { ">" } else { "]" };
+                        out.write_str(open_s) match { _! => {}, error e => { res = e; return res; } };
+                        out.write_str(a.value_name.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                        if a.multiple.* {
+                            out.write_str("...") match { _! => {}, error e => { res = e; return res; } };
+                        }
+                        out.write_str(close_s) match { _! => {}, error e => { res = e; return res; } };
+                    }
+                    res
+                }) match { opt? => opt, null => null }
+            }) match { opt? => opt, null => null };
+            werr match { e? => return error e, null => {} };
+            ai = ai + 1usize;
+        }
+    }
+
+    if m.child_count > 0usize {
+        if m.sub_required {
+            out.write_str(" <COMMAND>")!;
+        } else {
+            out.write_str(" [COMMAND]")!;
+        }
+    }
+    out.write_byte(10)!;
+
+    -- Arguments section
+    if m.pos_count > 0usize {
+        out.write_str("\nArguments:\n")!;
+        var ai: usize = 0usize;
+        while ai < m.arg_count {
+            let werr = cmd_spec.nodes.with_ref(node_idx, |node| {
+                node.args.with_ref(ai, |a| {
+                    var res: ?AllocErr = null;
+                    if not a.is_positional() {
+                        return res;
+                    }
+                    let sig_w = a.value_name.len() + 2usize;
+                    let pad = if m.pos_max_w >= sig_w { m.pos_max_w - sig_w + 2usize } else { 2usize };
+                    out.write_str("  <") match { _! => {}, error e => { res = e; return res; } };
+                    out.write_str(a.value_name.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                    out.write_byte(62) match { _! => {}, error e => { res = e; return res; } };
+                    write_spaces(pad, out) match { _! => {}, error e => { res = e; return res; } };
+                    out.write_str(a.help_text.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                    if a.required.* {
+                        out.write_str(" [required]") match { _! => {}, error e => { res = e; return res; } };
+                    }
+                    if a.has_default.* {
+                        out.write_str(" [default: ") match { _! => {}, error e => { res = e; return res; } };
+                        out.write_str(a.default_value.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                        out.write_byte(93) match { _! => {}, error e => { res = e; return res; } };
+                    }
+                    out.write_byte(10) match { _! => {}, error e => { res = e; return res; } };
+                    res
+                }) match { opt? => opt, null => null }
+            }) match { opt? => opt, null => null };
+            werr match { e? => return error e, null => {} };
+            ai = ai + 1usize;
+        }
+    }
+
+    -- Options section
+    let opt_max_w = if m.opt_max_w < 13usize { 13usize } else { m.opt_max_w };
+    out.write_str("\nOptions:\n")!;
+    var oi: usize = 0usize;
+    while oi < m.arg_count {
+        let werr = cmd_spec.nodes.with_ref(node_idx, |node| {
+            node.args.with_ref(oi, |a| {
+                var res: ?AllocErr = null;
+                if a.is_positional() {
+                    return res;
+                }
+                let sig_w = option_signature_width(a);
+                let pad = if opt_max_w >= sig_w { opt_max_w - sig_w + 2usize } else { 2usize };
+                out.write_str("  ") match { _! => {}, error e => { res = e; return res; } };
+                write_option_signature(a, out) match { _! => {}, error e => { res = e; return res; } };
+                write_spaces(pad, out) match { _! => {}, error e => { res = e; return res; } };
+                out.write_str(a.help_text.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                if a.required.* {
+                    out.write_str(" [required]") match { _! => {}, error e => { res = e; return res; } };
+                }
+                if a.has_default.* {
+                    out.write_str(" [default: ") match { _! => {}, error e => { res = e; return res; } };
+                    out.write_str(a.default_value.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                    out.write_byte(93) match { _! => {}, error e => { res = e; return res; } };
+                }
+                if a.multiple.* {
+                    out.write_str(" [multiple]") match { _! => {}, error e => { res = e; return res; } };
+                }
+                out.write_byte(10) match { _! => {}, error e => { res = e; return res; } };
+                res
+            }) match { opt? => opt, null => null }
+        }) match { opt? => opt, null => null };
+        werr match { e? => return error e, null => {} };
+        oi = oi + 1usize;
+    }
+
+    -- Built-in help & version lines
+    let help_pad = opt_max_w - 10usize + 2usize;
+    out.write_str("  -h, --help")!;
+    write_spaces(help_pad, out)!;
+    out.write_str("Print help\n")!;
+    if m.has_version {
+        let ver_pad = opt_max_w - 13usize + 2usize;
+        out.write_str("  -V, --version")!;
+        write_spaces(ver_pad, out)!;
+        out.write_str("Print version\n")!;
+    }
+
+    -- Subcommands section
+    if m.child_count > 0usize {
+        out.write_str("\nCommands:\n")!;
+        var cmd_max_w: usize = 4usize;
+        var ci: usize = 0usize;
+        while ci < m.child_count {
+            let cidx = cmd_spec.nodes.with_ref(node_idx, |n| n.children.get(ci)) match {
+                opt? => opt match { v? => v, null => break },
+                null => break,
+            };
+            let cw = cmd_spec.nodes.with_ref(cidx, |c| c.name.len()) match { v? => v, null => 0usize };
+            if cw > cmd_max_w {
+                cmd_max_w = cw;
+            }
+            ci = ci + 1usize;
+        }
+
+        var sj: usize = 0usize;
+        while sj < m.child_count {
+            let cidx = cmd_spec.nodes.with_ref(node_idx, |n| n.children.get(sj)) match {
+                opt? => opt match { v? => v, null => break },
+                null => break,
+            };
+            let werr = cmd_spec.nodes.with_ref(cidx, |c| {
+                var res: ?AllocErr = null;
+                let cw = c.name.len();
+                let pad = if cmd_max_w >= cw { cmd_max_w - cw + 2usize } else { 2usize };
+                out.write_str("  ") match { _! => {}, error e => { res = e; return res; } };
+                out.write_str(c.name.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                write_spaces(pad, out) match { _! => {}, error e => { res = e; return res; } };
+                out.write_str(c.about.as_str()) match { _! => {}, error e => { res = e; return res; } };
+                out.write_byte(10) match { _! => {}, error e => { res = e; return res; } };
+                res
+            }) match { opt? => opt, null => null };
+            werr match { e? => return error e, null => {} };
+            sj = sj + 1usize;
+        }
+    }
+}
+
+pub fn render_help(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    out: *W,
+    .node_idx: usize = 0usize,
+) -> ![AllocErr, W.as(ByteWriter).Err] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
+    render_help_into_vec(cmd_spec, buf.ref, node_idx)!;
+    let len = buf.ref.len();
+    var i: usize = 0usize;
+    while i < len {
+        let b = buf.ref.get(i) match { v? => v, null => break };
+        out.write_byte(b)!;
+        i = i + 1usize;
+    }
+}
+
+pub fn render_help_string(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    .node_idx: usize = 0usize,
+) -> !AllocErr String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
+    render_help_into_vec(cmd_spec, buf.ref, node_idx)!;
+    String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+        _ => String<.A = A, .allocator = alloc>.new(),
+    }
+}

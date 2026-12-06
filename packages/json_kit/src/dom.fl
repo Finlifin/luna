@@ -1,0 +1,928 @@
+use builtin.fmt.{ByteWriter, Display}
+use errors.JsonErr;
+use parser.{number_has_float_syntax, unescape_json_to_string}
+use scanner.{JsonScanner, JsonToken}
+use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+
+{-
+    Arena-backed RFC 8259 JSON DOM (`JsonDoc<.A, .allocator>`), RFC 6901 JSON
+    Pointer evaluator, canonical/pretty emitter, and Tier 2 `Serialize<.json>`
+    implementation.
+
+    All strings live in a single contiguous UTF-8 `String` slab parameterized by
+    the document's runtime-dependent allocator, yielding O(1) zero-copy
+    `&self.buffer() str` access without `unsafe` and avoiding per-node heap
+    fragmentation or recursive Drop stack overflows.
+-}
+
+pub struct JsonNodeId {
+    index: usize,
+}
+
+derive Clone, Copy, Eq, Debug for JsonNodeId;
+
+impl JsonNodeId {
+    pub pure fn new(index: usize) -> Self {
+        JsonNodeId { index: index }
+    }
+
+    pub pure fn index(self) -> usize {
+        self.index
+    }
+}
+
+pub struct JsonSpan {
+    start: usize,
+    len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for JsonSpan;
+
+impl JsonSpan {
+    pub pure fn new(start: usize, len: usize) -> Self {
+        JsonSpan { start: start, len: len }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn len(self) -> usize {
+        self.len
+    }
+}
+
+pub struct JsonEntry {
+    key: JsonSpan,
+    value: JsonNodeId,
+}
+
+derive Clone, Copy, Eq, Debug for JsonEntry;
+
+impl JsonEntry {
+    pub pure fn new(key: JsonSpan, value: JsonNodeId) -> Self {
+        JsonEntry { key: key, value: value }
+    }
+
+    pub pure fn key(self) -> JsonSpan {
+        self.key
+    }
+
+    pub pure fn value(self) -> JsonNodeId {
+        self.value
+    }
+}
+
+pub enum JsonNode {
+    null_val,
+    bool_val(bool),
+    int_val(i64),
+    float_val(f64),
+    string_val(JsonSpan),
+    array_val(usize, usize),
+    object_val(usize, usize),
+}
+
+derive Clone, Copy for JsonNode;
+
+const HEX_LOWER: str = "0123456789abcdef";
+
+fn hex_nibble_lower(n: u8) -> u8 {
+    HEX_LOWER.byte(n'bitvec[0..4].as(u8).as(u64)) match {
+        b? => b,
+        null => 48u8,
+    }
+}
+
+pub fn write_escaped_json_str(text: str, out: *W) -> !W.as(ByteWriter).Err void
+where
+    W :- ByteWriter,
+{
+    out.write_byte(34u8)!;
+    let len = text.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = text.byte(i) match { v? => v, null => break };
+        if b == 34u8 {
+            out.write_str("\\\"")!;
+        } else if b == 92u8 {
+            out.write_str("\\\\")!;
+        } else if b == 8u8 {
+            out.write_str("\\b")!;
+        } else if b == 12u8 {
+            out.write_str("\\f")!;
+        } else if b == 10u8 {
+            out.write_str("\\n")!;
+        } else if b == 13u8 {
+            out.write_str("\\r")!;
+        } else if b == 9u8 {
+            out.write_str("\\t")!;
+        } else if b < 32u8 {
+            out.write_str("\\u00")!;
+            out.write_byte(hex_nibble_lower(b'bitvec[4..8].as(u8)))!;
+            out.write_byte(hex_nibble_lower(b'bitvec[0..4].as(u8)))!;
+        } else {
+            out.write_byte(b)!;
+        }
+        i = i.wrapping_add(1u64);
+    }
+    out.write_byte(34u8)
+}
+
+fn write_spaces(out: *W, count: usize) -> !W.as(ByteWriter).Err void
+where
+    W :- ByteWriter,
+{
+    var i: usize = 0usize;
+    while i < count {
+        out.write_byte(32u8)!;
+        i = i.wrapping_add(1usize);
+    }
+}
+
+{-
+    Validates an RFC 6901 reference token (`~0` -> `~`, `~1` -> `/`) and tests
+    equality with `key` in a single zero-allocation pass.
+-}
+fn rfc6901_segment_matches(segment: str, key: str) -> !JsonErr bool {
+    let seg_len = segment.byte_length();
+    let key_len = key.byte_length();
+    var si: u64 = 0u64;
+    var ki: u64 = 0u64;
+    var matched = true;
+
+    while si < seg_len {
+        let b = segment.byte(si) match { v? => v, null => break };
+        var decoded: u8 = b;
+        if b == 126u8 {
+            if seg_len.wrapping_sub(si) < 2u64 {
+                return error JsonErr.InvalidPointer;
+            }
+            let esc = segment.byte(si.wrapping_add(1u64)) match {
+                v? => v,
+                null => return error JsonErr.InvalidPointer,
+            };
+            if esc == 48u8 {
+                decoded = 126u8;
+            } else if esc == 49u8 {
+                decoded = 47u8;
+            } else {
+                return error JsonErr.InvalidPointer;
+            }
+            si = si.wrapping_add(2u64);
+        } else {
+            si = si.wrapping_add(1u64);
+        }
+
+        if matched {
+            if ki >= key_len {
+                matched = false;
+            } else {
+                let kb = key.byte(ki) match { v? => v, null => 0u8 };
+                if kb != decoded {
+                    matched = false;
+                }
+                ki = ki.wrapping_add(1u64);
+            }
+        }
+    }
+
+    matched and ki == key_len
+}
+
+fn parse_rfc6901_array_index(segment: str) -> ?usize {
+    let len = segment.byte_length();
+    if len == 0u64 {
+        return null;
+    }
+    let first = segment.byte(0u64) match { v? => v, null => return null };
+    if first == 48u8 {
+        return if len == 1u64 { 0usize } else { null };
+    }
+    if first < 49u8 or first > 57u8 {
+        return null;
+    }
+    var acc: usize = 0usize;
+    var i: u64 = 0u64;
+    while i < len {
+        let b = segment.byte(i) match { v? => v, null => return null };
+        if b < 48u8 or b > 57u8 {
+            return null;
+        }
+        let digit = (b - 48u8).as(usize);
+        let mul = acc.checked_mul(10usize) match { v? => v, null => return null };
+        acc = mul.checked_add(digit) match { v? => v, null => return null };
+        i = i.wrapping_add(1u64);
+    }
+    acc
+}
+
+pub struct JsonDoc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<JsonNode, .A = A, .allocator = allocator>,
+    string_slab: String<.A = A, .allocator = allocator>,
+    array_items: Vec<JsonNodeId, .A = A, .allocator = allocator>,
+    object_entries: Vec<JsonEntry, .A = A, .allocator = allocator>,
+    root: JsonNodeId,
+}
+
+impl JsonDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.string_slab.buffer()
+    }
+
+    pub fn new_empty() -> Self {
+        JsonDoc<.A = A, .allocator = alloc> {
+            nodes: Vec<JsonNode, .A = A, .allocator = alloc>.new(),
+            string_slab: String<.A = A, .allocator = alloc>.new(),
+            array_items: Vec<JsonNodeId, .A = A, .allocator = alloc>.new(),
+            object_entries: Vec<JsonEntry, .A = A, .allocator = alloc>.new(),
+            root: JsonNodeId.new(0usize),
+        }
+    }
+
+    pub fn push_node(*self, node: JsonNode) -> !AllocErr JsonNodeId {
+        let id = JsonNodeId.new(self.nodes.len());
+        self.nodes.push(node)!;
+        id
+    }
+
+    pub fn push_string_slice(*self, text: str) -> !AllocErr JsonSpan {
+        let start = self.string_slab.len();
+        self.string_slab.push_str(text)!;
+        let len = self.string_slab.len().wrapping_sub(start);
+        JsonSpan.new(start, len)
+    }
+
+    pub fn push_array_items(*self, items: Slice<JsonNodeId>) -> !AllocErr Tuple<usize, usize> {
+        let start = self.array_items.len();
+        let count = items.len();
+        var i: usize = 0usize;
+        while i < count {
+            let item = items.get(i) match { v? => v, null => break };
+            self.array_items.push(item)!;
+            i = i.wrapping_add(1usize);
+        }
+        (start, count)
+    }
+
+    pub fn push_object_entries(*self, entries: Slice<JsonEntry>) -> !AllocErr Tuple<usize, usize> {
+        let start = self.object_entries.len();
+        let count = entries.len();
+        var i: usize = 0usize;
+        while i < count {
+            let entry = entries.get(i) match { v? => v, null => break };
+            self.object_entries.push(entry)!;
+            i = i.wrapping_add(1usize);
+        }
+        (start, count)
+    }
+
+    pub fn set_root(*self, root: JsonNodeId) {
+        self.root.* = root;
+    }
+
+    pub fn root_id(*self) -> JsonNodeId {
+        self.root.*
+    }
+
+    pub fn node_count(*self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn node(*self, id: JsonNodeId) -> ?JsonNode {
+        self.nodes.get(id.index())
+    }
+
+    pub fn span_str(*self, span: JsonSpan) -> &self.string_slab.buffer() ?str {
+        let start = span.start().as(u64);
+        let end = span.start().wrapping_add(span.len()).as(u64);
+        self.string_slab.as_str().slice(start, end)
+    }
+
+    pub fn is_null(*self, id: JsonNodeId) -> bool {
+        self.node(id) match {
+            found? => found matches JsonNode.null_val,
+            null => false,
+        }
+    }
+
+    pub fn as_bool(*self, id: JsonNodeId) -> ?bool {
+        self.node(id) match {
+            found? => found match {
+                .bool_val(v) => v,
+                _ => null,
+            },
+            null => null,
+        }
+    }
+
+    pub fn as_i64(*self, id: JsonNodeId) -> ?i64 {
+        self.node(id) match {
+            found? => found match {
+                .int_val(v) => v,
+                _ => null,
+            },
+            null => null,
+        }
+    }
+
+    pub fn as_f64(*self, id: JsonNodeId) -> ?f64 {
+        self.node(id) match {
+            found? => found match {
+                .float_val(v) => v,
+                .int_val(i) => {
+                    let bits = i'bitvec.as(u64);
+                    let hi = bits'bitvec[32..64].as(i32);
+                    let lo = bits'bitvec[0..32].as(u32);
+                    hi.as(f64) * 4294967296.0 + lo.as(f64)
+                },
+                _ => null,
+            },
+            null => null,
+        }
+    }
+
+    pub fn as_str(*self, id: JsonNodeId) -> &self.string_slab.buffer() ?str {
+        let slab = self.string_slab.as_str();
+        let span = self.nodes.get(id.index()) match {
+            found? => found match {
+                .string_val(sp) => sp,
+                _ => return null,
+            },
+            null => return null,
+        };
+        let start = span.start().as(u64);
+        let end = span.start().wrapping_add(span.len()).as(u64);
+        slab.slice(start, end)
+    }
+
+    pub fn array_len(*self, id: JsonNodeId) -> ?usize {
+        self.node(id) match {
+            found? => found match {
+                .array_val(_, count) => count,
+                _ => null,
+            },
+            null => null,
+        }
+    }
+
+    pub fn get_index(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
+        let (start, count) = self.node(id) match {
+            found? => found match {
+                .array_val(s, c) => (s, c),
+                _ => return null,
+            },
+            null => return null,
+        };
+        if index >= count {
+            return null;
+        }
+        self.array_items.get(start.wrapping_add(index))
+    }
+
+    pub fn object_len(*self, id: JsonNodeId) -> ?usize {
+        self.node(id) match {
+            found? => found match {
+                .object_val(_, count) => count,
+                _ => null,
+            },
+            null => null,
+        }
+    }
+
+    pub fn object_entry_at(*self, id: JsonNodeId, index: usize) -> ?JsonEntry {
+        let (start, count) = self.node(id) match {
+            found? => found match {
+                .object_val(s, c) => (s, c),
+                _ => return null,
+            },
+            null => return null,
+        };
+        if index >= count {
+            return null;
+        }
+        self.object_entries.get(start.wrapping_add(index))
+    }
+
+    pub fn get_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
+        let (start, count) = self.node(id) match {
+            found? => found match {
+                .object_val(s, c) => (s, c),
+                _ => return null,
+            },
+            null => return null,
+        };
+        -- Reverse search so the last occurrence wins for duplicate keys.
+        var rem = count;
+        while rem > 0usize {
+            rem = rem.wrapping_sub(1usize);
+            let entry = self.object_entries.get(start.wrapping_add(rem)) match {
+                e? => e,
+                null => continue,
+            };
+            let entry_key = self.span_str(entry.key()) match {
+                s? => s,
+                null => continue,
+            };
+            if entry_key == key {
+                return entry.value();
+            }
+        }
+        null
+    }
+
+    {-
+        RFC 6901 JSON Pointer resolution (`""` -> root, `"/users/0/name"`,
+        decoding `~1` -> `/` and `~0` -> `~`).
+    -}
+    pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
+        let total = ptr.byte_length();
+        if total == 0u64 {
+            return self.root.*;
+        }
+        let first = ptr.byte(0u64) match { v? => v, null => return error JsonErr.InvalidPointer };
+        if first != 47u8 {
+            return error JsonErr.InvalidPointer;
+        }
+
+        var current = self.root.*;
+        var pos: u64 = 1u64;
+        var found_path = true;
+
+        while true {
+            var end = pos;
+            while end < total {
+                let b = ptr.byte(end) match { v? => v, null => break };
+                if b == 47u8 {
+                    break;
+                }
+                end = end.wrapping_add(1u64);
+            }
+            let seg = ptr.slice(pos, end) match {
+                s? => s,
+                null => return error JsonErr.InvalidPointer,
+            };
+
+            -- Validate `~` escapes even if the path already missed.
+            let _ = rfc6901_segment_matches(seg, "")!;
+
+            if found_path {
+                self.node(current) match {
+                    node? => node match {
+                        .object_val(start, count) => {
+                            var hit: ?JsonNodeId = null;
+                            var rem = count;
+                            while rem > 0usize {
+                                rem = rem.wrapping_sub(1usize);
+                                let entry = self.object_entries.get(start.wrapping_add(rem)) match {
+                                    e? => e,
+                                    null => continue,
+                                };
+                                let k = self.span_str(entry.key()) match {
+                                    s? => s,
+                                    null => continue,
+                                };
+                                let seg_eq = rfc6901_segment_matches(seg, k)!;
+                                if seg_eq {
+                                    hit = entry.value();
+                                    break;
+                                }
+                            }
+                            hit match {
+                                next_id? => { current = next_id; },
+                                null => { found_path = false; },
+                            }
+                        },
+                        .array_val(start, count) => {
+                            parse_rfc6901_array_index(seg) match {
+                                idx? => {
+                                    if idx < count {
+                                        self.array_items.get(start.wrapping_add(idx)) match {
+                                            next_id? => { current = next_id; },
+                                            null => { found_path = false; },
+                                        }
+                                    } else {
+                                        found_path = false;
+                                    }
+                                },
+                                null => { found_path = false; },
+                            }
+                        },
+                        _ => { found_path = false; },
+                    },
+                    null => { found_path = false; },
+                }
+            }
+
+            if end >= total {
+                break;
+            }
+            pos = end.wrapping_add(1u64);
+        }
+
+        if found_path { current } else { null }
+    }
+
+    fn emit_node_impl(
+        *self,
+        id: JsonNodeId,
+        out: *W,
+        pretty: bool,
+        indent: usize,
+        depth: usize,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void
+    where
+        W :- ByteWriter,
+    {
+        if depth > 256usize {
+            return error SerializeErr.DepthLimitExceeded;
+        }
+        let node = self.node(id) match {
+            n? => n,
+            null => return error SerializeErr.InvalidValue,
+        };
+        node match {
+            .null_val => out.write_str("null"),
+            .bool_val(b) => {
+                if b {
+                    out.write_str("true")
+                } else {
+                    out.write_str("false")
+                }
+            },
+            .int_val(v) => v.as(Display).fmt(out),
+            .float_val(f) => {
+                if not builtin.math.isfinite(f) {
+                    return error SerializeErr.InvalidValue;
+                }
+                f.as(Display).fmt(out)
+            },
+            .string_val(sp) => {
+                let s = self.span_str(sp) match {
+                    v? => v,
+                    null => return error SerializeErr.InvalidValue,
+                };
+                write_escaped_json_str(s, out)
+            },
+            .array_val(start, count) => {
+                if count == 0usize {
+                    return out.write_str("[]");
+                }
+                out.write_byte(91u8)!;
+                let next_depth = depth.wrapping_add(1usize);
+                var i: usize = 0usize;
+                while i < count {
+                    if i > 0usize {
+                        out.write_byte(44u8)!;
+                    }
+                    if pretty {
+                        out.write_byte(10u8)!;
+                        write_spaces(out, next_depth.saturating_mul(indent))!;
+                    }
+                    let child = self.array_items.get(start.wrapping_add(i)) match {
+                        c? => c,
+                        null => return error SerializeErr.InvalidValue,
+                    };
+                    self.emit_node_impl(child, out, pretty, indent, next_depth)!;
+                    i = i.wrapping_add(1usize);
+                }
+                if pretty {
+                    out.write_byte(10u8)!;
+                    write_spaces(out, depth.saturating_mul(indent))!;
+                }
+                out.write_byte(93u8)
+            },
+            .object_val(start, count) => {
+                if count == 0usize {
+                    return out.write_str("{}");
+                }
+                out.write_byte(123u8)!;
+                let next_depth = depth.wrapping_add(1usize);
+                var i: usize = 0usize;
+                while i < count {
+                    if i > 0usize {
+                        out.write_byte(44u8)!;
+                    }
+                    if pretty {
+                        out.write_byte(10u8)!;
+                        write_spaces(out, next_depth.saturating_mul(indent))!;
+                    }
+                    let entry = self.object_entries.get(start.wrapping_add(i)) match {
+                        e? => e,
+                        null => return error SerializeErr.InvalidValue,
+                    };
+                    let key_str = self.span_str(entry.key()) match {
+                        k? => k,
+                        null => return error SerializeErr.InvalidValue,
+                    };
+                    write_escaped_json_str(key_str, out)!;
+                    if pretty {
+                        out.write_str(": ")!;
+                    } else {
+                        out.write_byte(58u8)!;
+                    }
+                    self.emit_node_impl(entry.value(), out, pretty, indent, next_depth)!;
+                    i = i.wrapping_add(1usize);
+                }
+                if pretty {
+                    out.write_byte(10u8)!;
+                    write_spaces(out, depth.saturating_mul(indent))!;
+                }
+                out.write_byte(125u8)
+            },
+        }
+    }
+
+    pub fn emit_into(
+        *self,
+        out: *W,
+        .pretty: bool = false,
+        .indent: usize = 2usize,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void
+    where
+        W :- ByteWriter,
+    {
+        self.emit_node_impl(self.root.*, out, pretty, indent, 0usize)
+    }
+
+    fn to_json_string_alloc(
+        *self,
+        pretty: bool,
+        indent: usize,
+    ) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+        self.emit_into(buf.ref, .pretty = pretty, .indent = indent)!;
+        String<.A = A, .allocator = alloc>.from_utf8(buf) match {
+            s! => s,
+            error _ => error SerializeErr.InvalidValue,
+        }
+    }
+
+    pub fn to_json_string(
+        *self,
+        .pretty: bool = false,
+        .indent: usize = 2usize,
+    ) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.to_json_string_alloc(pretty, indent)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.to_json_string_alloc(pretty, indent)
+        }
+    }
+}
+
+impl Serialize<.json> for JsonDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn serialize_into(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        self.emit_into(writer, .pretty = false, .indent = 2usize)
+    }
+}
+
+fn unescape_into_doc(
+    raw: str,
+    doc: *JsonDoc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, JsonErr] JsonSpan
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let len = raw.byte_length();
+    var has_escape = false;
+    var i: u64 = 0u64;
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => break };
+        if b == 92u8 {
+            has_escape = true;
+            break;
+        }
+        i = i.wrapping_add(1u64);
+    }
+    if not has_escape {
+        return doc.push_string_slice(raw)!;
+    }
+    let decoded = unescape_json_to_string<A, alloc>(raw)!;
+    doc.push_string_slice(decoded.ref.as_str())!
+}
+
+fn parse_number_node(raw: str) -> !JsonErr JsonNode {
+    if not number_has_float_syntax(raw) {
+        let int_res = i64.as(builtin.text.FromStr).from_str(raw);
+        int_res match {
+            v! => return JsonNode.int_val(v),
+            error _ => {},
+        }
+    }
+    let f = builtin.text.parse_f64(raw) match {
+        v! => v,
+        error _ => return error JsonErr.InvalidNumber,
+    };
+    if not builtin.math.isfinite(f) {
+        return error JsonErr.InvalidNumber;
+    }
+    JsonNode.float_val(f)
+}
+
+fn parse_value_from_token(
+    first_tok: JsonToken,
+    scanner: *JsonScanner,
+    doc: *JsonDoc<.A = A, .allocator = alloc>,
+    depth: usize,
+    max_depth: usize,
+) -> ![AllocErr, JsonErr] JsonNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    first_tok match {
+        .null_lit => doc.push_node(JsonNode.null_val),
+        .bool_lit(b) => doc.push_node(JsonNode.bool_val(b)),
+        .number_raw(raw) => {
+            let num = parse_number_node(raw)!;
+            doc.push_node(num)
+        },
+        .string_raw(raw) => {
+            let sp = unescape_into_doc(raw, doc)!;
+            doc.push_node(JsonNode.string_val(sp))
+        },
+        .lbracket => {
+            if depth >= max_depth {
+                return error JsonErr.DepthLimitExceeded;
+            }
+            let next_depth = depth.wrapping_add(1usize);
+            var items = Vec<JsonNodeId, .A = A, .allocator = alloc>.new();
+
+            let tok = scanner.next_token()!;
+            if tok matches JsonToken.rbracket {
+                let (start, count) = doc.push_array_items(items.ref.as_slice())!;
+                return doc.push_node(JsonNode.array_val(start, count));
+            }
+
+            let first_elem = parse_value_from_token(tok, scanner, doc, next_depth, max_depth)!;
+            items.ref.push(first_elem)!;
+
+            while true {
+                let sep = scanner.next_token()!;
+                sep match {
+                    .rbracket => break,
+                    .comma => {
+                        let elem_tok = scanner.next_token()!;
+                        if (elem_tok matches JsonToken.rbracket) or (elem_tok matches JsonToken.eof) {
+                            return error JsonErr.UnexpectedToken;
+                        }
+                        let elem = parse_value_from_token(elem_tok, scanner, doc, next_depth, max_depth)!;
+                        items.ref.push(elem)!;
+                    },
+                    .eof => return error JsonErr.UnexpectedEof,
+                    _ => return error JsonErr.UnexpectedToken,
+                }
+            }
+
+            let (start, count) = doc.push_array_items(items.ref.as_slice())!;
+            doc.push_node(JsonNode.array_val(start, count))
+        },
+        .lbrace => {
+            if depth >= max_depth {
+                return error JsonErr.DepthLimitExceeded;
+            }
+            let next_depth = depth.wrapping_add(1usize);
+            var entries = Vec<JsonEntry, .A = A, .allocator = alloc>.new();
+
+            let tok = scanner.next_token()!;
+            if tok matches JsonToken.rbrace {
+                let (start, count) = doc.push_object_entries(entries.ref.as_slice())!;
+                return doc.push_node(JsonNode.object_val(start, count));
+            }
+
+            var key_tok = tok;
+            while true {
+                let raw_key = key_tok match {
+                    .string_raw(s) => s,
+                    .eof => return error JsonErr.UnexpectedEof,
+                    _ => return error JsonErr.UnexpectedToken,
+                };
+                let key_span = unescape_into_doc(raw_key, doc)!;
+
+                let colon_tok = scanner.next_token()!;
+                colon_tok match {
+                    .colon => {},
+                    .eof => return error JsonErr.UnexpectedEof,
+                    _ => return error JsonErr.UnexpectedToken,
+                }
+
+                let val_tok = scanner.next_token()!;
+                let val_id = parse_value_from_token(val_tok, scanner, doc, next_depth, max_depth)!;
+                entries.ref.push(JsonEntry.new(key_span, val_id))!;
+
+                let sep = scanner.next_token()!;
+                sep match {
+                    .rbrace => break,
+                    .comma => {
+                        key_tok = scanner.next_token()!;
+                    },
+                    .eof => return error JsonErr.UnexpectedEof,
+                    _ => return error JsonErr.UnexpectedToken,
+                }
+            }
+
+            let (start, count) = doc.push_object_entries(entries.ref.as_slice())!;
+            doc.push_node(JsonNode.object_val(start, count))
+        },
+        .eof => error JsonErr.UnexpectedEof,
+        _ => error JsonErr.UnexpectedToken,
+    }
+}
+
+fn parse_json_alloc(
+    input: str,
+    max_depth: usize,
+) -> ![AllocErr, JsonErr] JsonDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var scanner = JsonScanner.new(input);
+    var doc = JsonDoc<.A = A, .allocator = allocator>.new_empty();
+
+    let first_tok = scanner.ref.next_token()!;
+    let root_id = parse_value_from_token(first_tok, scanner.ref, doc.ref, 0usize, max_depth)!;
+    doc.ref.set_root(root_id);
+
+    let trailing = scanner.ref.next_token()!;
+    trailing match {
+        .eof => doc,
+        _ => error JsonErr.TrailingCharacters,
+    }
+}
+
+pub fn parse_json(
+    input: str,
+    .max_depth: usize = 64usize,
+) -> !DecideAllocErr(allocator) !JsonErr JsonDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        parse_json_alloc<.A = A, .allocator = allocator>(input, max_depth)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        parse_json_alloc<.A = A, .allocator = allocator>(input, max_depth)
+    }
+}
+
+impl Deserialize<.json> for JsonDoc {
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var raw = Vec<u8>.with_capacity(input.len())! {
+            _ => builtin.control.runtime_abort(),
+        };
+        var i: usize = 0usize;
+        while i < input.len() {
+            let b = input.get(i) match { v? => v, null => break };
+            raw.ref.push(b)! {
+                _ => builtin.control.runtime_abort(),
+            };
+            i = i.wrapping_add(1usize);
+        }
+        let text = String.from_utf8(raw) match {
+            s! => s,
+            error _ => return error DeserializeErr.InvalidUtf8,
+        };
+        parse_json(text.ref.as_str()) match {
+            doc! => doc,
+            error e => error e.to_deserialize_err(),
+        }
+    }
+}

@@ -1,0 +1,480 @@
+use errors.TomlErr;
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator}
+
+{-
+    TOML v1.0 lexical helpers:
+    - Bare key character validation (`A-Za-z0-9_-`)
+    - Basic strings (`"..."`), literal strings (`'...'`), multiline basic
+      (`"""..."""`) with line-ending backslash trimming, multiline literal (`'''...'''`)
+    - Unicode escapes `\uXXXX` and `\UXXXXXXXX` -> UTF-8
+    - Strict TOML integers (decimal, `0x` hex, `0o` octal, `0b` binary, `_` rules)
+    - Strict TOML floats (decimal, exponent, `_` rules, `inf`, `+inf`, `-inf`, `nan`)
+-}
+
+pub pure fn is_toml_ws(b: u8) -> bool {
+    b == 32u8 or b == 9u8
+}
+
+pub pure fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8)
+        or (b >= 97u8 and b <= 122u8)
+        or (b >= 48u8 and b <= 57u8)
+        or b == 95u8
+        or b == 45u8
+}
+
+pub pure fn is_digit(b: u8) -> bool {
+    b >= 48u8 and b <= 57u8
+}
+
+pub pure fn hex_digit_val(b: u8) -> ?u32 {
+    if b >= 48u8 and b <= 57u8 {
+        (b - 48u8).as(u32)
+    } else if b >= 97u8 and b <= 102u8 {
+        ((b - 97u8) + 10u8).as(u32)
+    } else if b >= 65u8 and b <= 70u8 {
+        ((b - 65u8) + 10u8).as(u32)
+    } else {
+        null
+    }
+}
+
+pub fn push_utf8_scalar(
+    cp: u32,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ![AllocErr, TomlErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if cp > 1114111u32 or (cp >= 55296u32 and cp <= 57343u32) {
+        return error TomlErr.InvalidEscape;
+    }
+    if cp <= 127u32 {
+        out.push(cp'bitvec[0..7].as(u8))!;
+    } else if cp <= 2047u32 {
+        out.push(192u8.wrapping_add(cp'bitvec[6..11].as(u8)))!;
+        out.push(128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
+    } else if cp <= 65535u32 {
+        out.push(224u8.wrapping_add(cp'bitvec[12..16].as(u8)))!;
+        out.push(128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
+        out.push(128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
+    } else {
+        out.push(240u8.wrapping_add(cp'bitvec[18..21].as(u8)))!;
+        out.push(128u8.wrapping_add(cp'bitvec[12..18].as(u8)))!;
+        out.push(128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
+        out.push(128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
+    }
+}
+
+pub fn parse_hex_n(input: str, pos: u64, digits: u64) -> !TomlErr u32 {
+    if input.byte_length().wrapping_sub(pos) < digits {
+        return error TomlErr.InvalidEscape;
+    }
+    var acc: u32 = 0u32;
+    var i: u64 = 0u64;
+    while i < digits {
+        let b = input.byte(pos.wrapping_add(i)) match { v? => v, null => return error TomlErr.InvalidEscape };
+        let d = hex_digit_val(b) match { v? => v, null => return error TomlErr.InvalidEscape };
+        acc = acc.wrapping_shl(4u32).wrapping_add(d);
+        i = i.wrapping_add(1u64);
+    }
+    acc
+}
+
+pub fn parse_basic_string(
+    input: str,
+    start_pos: u64,
+    multiline: bool,
+) -> ![AllocErr, TomlErr] Tuple<String<.A = A, .allocator = alloc>, u64>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let len = input.byte_length();
+    var p = start_pos;
+    var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+
+    if multiline {
+        -- Trim immediate newline after opening `"""`
+        if p < len {
+            let b0 = input.byte(p) match { v? => v, null => 0u8 };
+            if b0 == 10u8 {
+                p = p.wrapping_add(1u64);
+            } else if b0 == 13u8 and p.wrapping_add(1u64) < len {
+                let b1 = input.byte(p.wrapping_add(1u64)) match { v? => v, null => 0u8 };
+                if b1 == 10u8 {
+                    p = p.wrapping_add(2u64);
+                }
+            }
+        }
+    }
+
+    while p < len {
+        let b = input.byte(p) match { v? => v, null => return error TomlErr.UnexpectedEof };
+        if b == 34u8 {
+            if not multiline {
+                let s = String<.A = A, .allocator = alloc>.from_utf8(buf) match {
+                    ok! => ok,
+                    error _ => return error TomlErr.InvalidUtf8,
+                };
+                return (s, p.wrapping_add(1u64));
+            }
+            -- Count consecutive quotes in multiline basic string
+            var qcount: u64 = 0u64;
+            while p.wrapping_add(qcount) < len {
+                let qb = input.byte(p.wrapping_add(qcount)) match { v? => v, null => 0u8 };
+                if qb != 34u8 {
+                    break;
+                }
+                qcount = qcount.wrapping_add(1u64);
+            }
+            if qcount < 3u64 {
+                var k: u64 = 0u64;
+                while k < qcount {
+                    buf.ref.push(34u8)!;
+                    k = k.wrapping_add(1u64);
+                }
+                p = p.wrapping_add(qcount);
+                continue;
+            }
+            if qcount <= 5u64 {
+                let extra = qcount.wrapping_sub(3u64);
+                var k: u64 = 0u64;
+                while k < extra {
+                    buf.ref.push(34u8)!;
+                    k = k.wrapping_add(1u64);
+                }
+                let s = String<.A = A, .allocator = alloc>.from_utf8(buf) match {
+                    ok! => ok,
+                    error _ => return error TomlErr.InvalidUtf8,
+                };
+                return (s, p.wrapping_add(qcount));
+            }
+            return error TomlErr.InvalidString;
+        }
+
+        if not multiline and (b == 10u8 or b == 13u8) {
+            return error TomlErr.InvalidString;
+        }
+        if b < 32u8 and b != 9u8 and b != 10u8 and b != 13u8 {
+            return error TomlErr.InvalidString;
+        }
+
+        if b == 92u8 {
+            p = p.wrapping_add(1u64);
+            if p >= len {
+                return error TomlErr.UnexpectedEof;
+            }
+            let esc = input.byte(p) match { v? => v, null => return error TomlErr.UnexpectedEof };
+            if esc == 98u8 {
+                buf.ref.push(8u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 116u8 {
+                buf.ref.push(9u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 110u8 {
+                buf.ref.push(10u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 102u8 {
+                buf.ref.push(12u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 114u8 {
+                buf.ref.push(13u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 34u8 {
+                buf.ref.push(34u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 92u8 {
+                buf.ref.push(92u8)!;
+                p = p.wrapping_add(1u64);
+            } else if esc == 117u8 {
+                let cp = parse_hex_n(input, p.wrapping_add(1u64), 4u64)!;
+                push_utf8_scalar<A, alloc>(cp, buf.ref)!;
+                p = p.wrapping_add(5u64);
+            } else if esc == 85u8 {
+                let cp = parse_hex_n(input, p.wrapping_add(1u64), 8u64)!;
+                push_utf8_scalar<A, alloc>(cp, buf.ref)!;
+                p = p.wrapping_add(9u64);
+            } else if multiline and (esc == 10u8 or esc == 13u8 or esc == 32u8 or esc == 9u8) {
+                -- Line-ending backslash: skip spaces/tabs up to newline, then all whitespace/newlines
+                var saw_nl = false;
+                while p < len {
+                    let wb = input.byte(p) match { v? => v, null => break };
+                    if wb == 10u8 or wb == 13u8 {
+                        saw_nl = true;
+                        p = p.wrapping_add(1u64);
+                    } else if wb == 32u8 or wb == 9u8 {
+                        p = p.wrapping_add(1u64);
+                    } else {
+                        break;
+                    }
+                }
+                if not saw_nl {
+                    return error TomlErr.InvalidEscape;
+                }
+            } else {
+                return error TomlErr.InvalidEscape;
+            }
+        } else {
+            buf.ref.push(b)!;
+            p = p.wrapping_add(1u64);
+        }
+    }
+
+    error TomlErr.UnexpectedEof
+}
+
+pub fn parse_literal_string(
+    input: str,
+    start_pos: u64,
+    multiline: bool,
+) -> ![AllocErr, TomlErr] Tuple<String<.A = A, .allocator = alloc>, u64>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let len = input.byte_length();
+    var p = start_pos;
+    var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+
+    if multiline {
+        if p < len {
+            let b0 = input.byte(p) match { v? => v, null => 0u8 };
+            if b0 == 10u8 {
+                p = p.wrapping_add(1u64);
+            } else if b0 == 13u8 and p.wrapping_add(1u64) < len {
+                let b1 = input.byte(p.wrapping_add(1u64)) match { v? => v, null => 0u8 };
+                if b1 == 10u8 {
+                    p = p.wrapping_add(2u64);
+                }
+            }
+        }
+    }
+
+    while p < len {
+        let b = input.byte(p) match { v? => v, null => return error TomlErr.UnexpectedEof };
+        if b == 39u8 {
+            if not multiline {
+                let s = String<.A = A, .allocator = alloc>.from_utf8(buf) match {
+                    ok! => ok,
+                    error _ => return error TomlErr.InvalidUtf8,
+                };
+                return (s, p.wrapping_add(1u64));
+            }
+            var qcount: u64 = 0u64;
+            while p.wrapping_add(qcount) < len {
+                let qb = input.byte(p.wrapping_add(qcount)) match { v? => v, null => 0u8 };
+                if qb != 39u8 {
+                    break;
+                }
+                qcount = qcount.wrapping_add(1u64);
+            }
+            if qcount < 3u64 {
+                var k: u64 = 0u64;
+                while k < qcount {
+                    buf.ref.push(39u8)!;
+                    k = k.wrapping_add(1u64);
+                }
+                p = p.wrapping_add(qcount);
+                continue;
+            }
+            if qcount <= 5u64 {
+                let extra = qcount.wrapping_sub(3u64);
+                var k: u64 = 0u64;
+                while k < extra {
+                    buf.ref.push(39u8)!;
+                    k = k.wrapping_add(1u64);
+                }
+                let s = String<.A = A, .allocator = alloc>.from_utf8(buf) match {
+                    ok! => ok,
+                    error _ => return error TomlErr.InvalidUtf8,
+                };
+                return (s, p.wrapping_add(qcount));
+            }
+            return error TomlErr.InvalidString;
+        }
+        if not multiline and (b == 10u8 or b == 13u8) {
+            return error TomlErr.InvalidString;
+        }
+        buf.ref.push(b)!;
+        p = p.wrapping_add(1u64);
+    }
+
+    error TomlErr.UnexpectedEof
+}
+
+fn radix_digit(b: u8, radix: u64) -> ?u64 {
+    let val: u64 = if b >= 48u8 and b <= 57u8 {
+        (b - 48u8).as(u64)
+    } else if b >= 97u8 and b <= 102u8 {
+        ((b - 97u8) + 10u8).as(u64)
+    } else if b >= 65u8 and b <= 70u8 {
+        ((b - 65u8) + 10u8).as(u64)
+    } else {
+        return null;
+    };
+    if val < radix { val } else { null }
+}
+
+pub fn parse_toml_prefixed_int(raw: str, radix: u64) -> !TomlErr i64 {
+    let len = raw.byte_length();
+    if len <= 2u64 {
+        return error TomlErr.InvalidNumber;
+    }
+    var acc: u64 = 0u64;
+    var i: u64 = 2u64;
+    var prev_us = true;
+    var digits: u64 = 0u64;
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => break };
+        if b == 95u8 {
+            if prev_us {
+                return error TomlErr.InvalidNumber;
+            }
+            prev_us = true;
+            i = i.wrapping_add(1u64);
+            continue;
+        }
+        let d = radix_digit(b, radix) match { v? => v, null => return error TomlErr.InvalidNumber };
+        let mul = acc.checked_mul(radix) match { v? => v, null => return error TomlErr.InvalidNumber };
+        acc = mul.checked_add(d) match { v? => v, null => return error TomlErr.InvalidNumber };
+        prev_us = false;
+        digits = digits.wrapping_add(1u64);
+        i = i.wrapping_add(1u64);
+    }
+    if digits == 0u64 or prev_us {
+        return error TomlErr.InvalidNumber;
+    }
+    if acc > 9223372036854775807u64 {
+        return error TomlErr.InvalidNumber;
+    }
+    acc'bitvec.as(i64)
+}
+
+pub fn parse_toml_decimal_int(raw: str) -> !TomlErr i64 {
+    let len = raw.byte_length();
+    if len == 0u64 {
+        return error TomlErr.InvalidNumber;
+    }
+    var i: u64 = 0u64;
+    var negative = false;
+    let first = raw.byte(0u64) match { v? => v, null => return error TomlErr.InvalidNumber };
+    if first == 45u8 {
+        negative = true;
+        i = 1u64;
+    } else if first == 43u8 {
+        i = 1u64;
+    }
+    if i >= len {
+        return error TomlErr.InvalidNumber;
+    }
+
+    -- Reject leading zeros like 00 or 01 (only single '0' allowed)
+    let d0 = raw.byte(i) match { v? => v, null => return error TomlErr.InvalidNumber };
+    if d0 == 48u8 and i.wrapping_add(1u64) < len {
+        return error TomlErr.InvalidNumber;
+    }
+
+    var acc: u64 = 0u64;
+    var prev_us = true;
+    var digits: u64 = 0u64;
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => break };
+        if b == 95u8 {
+            if prev_us {
+                return error TomlErr.InvalidNumber;
+            }
+            prev_us = true;
+            i = i.wrapping_add(1u64);
+            continue;
+        }
+        if not is_digit(b) {
+            return error TomlErr.InvalidNumber;
+        }
+        let d = (b - 48u8).as(u64);
+        let mul = acc.checked_mul(10u64) match { v? => v, null => return error TomlErr.InvalidNumber };
+        acc = mul.checked_add(d) match { v? => v, null => return error TomlErr.InvalidNumber };
+        prev_us = false;
+        digits = digits.wrapping_add(1u64);
+        i = i.wrapping_add(1u64);
+    }
+    if digits == 0u64 or prev_us {
+        return error TomlErr.InvalidNumber;
+    }
+    if negative {
+        if acc == 9223372036854775808u64 {
+            return -9223372036854775807i64 - 1i64;
+        }
+        if acc > 9223372036854775807u64 {
+            return error TomlErr.InvalidNumber;
+        }
+        let pos = acc'bitvec.as(i64);
+        0i64 - pos
+    } else {
+        if acc > 9223372036854775807u64 {
+            return error TomlErr.InvalidNumber;
+        }
+        acc'bitvec.as(i64)
+    }
+}
+
+pub fn parse_toml_float(
+    raw: str,
+) -> ![AllocErr, TomlErr] f64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if raw == "inf" or raw == "+inf" {
+        return 1.0 / 0.0;
+    }
+    if raw == "-inf" {
+        return -1.0 / 0.0;
+    }
+    if raw == "nan" or raw == "+nan" or raw == "-nan" {
+        return 0.0 / 0.0;
+    }
+
+    -- Strip valid underscores into clean float string for `builtin.text.parse_f64`
+    let len = raw.byte_length();
+    var clean = Vec<u8, .A = A, .allocator = alloc>.with_capacity(raw.len())!;
+    var i: u64 = 0u64;
+    var prev_is_digit = false;
+    var prev_us = false;
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => break };
+        if b == 95u8 {
+            if not prev_is_digit or prev_us {
+                return error TomlErr.InvalidNumber;
+            }
+            prev_us = true;
+            prev_is_digit = false;
+            i = i.wrapping_add(1u64);
+            continue;
+        }
+        if prev_us and not is_digit(b) {
+            return error TomlErr.InvalidNumber;
+        }
+        prev_us = false;
+        prev_is_digit = is_digit(b);
+        clean.ref.push(b)!;
+        i = i.wrapping_add(1u64);
+    }
+    if prev_us {
+        return error TomlErr.InvalidNumber;
+    }
+    let clean_str = String<.A = A, .allocator = alloc>.from_utf8(clean) match {
+        s! => s,
+        error _ => return error TomlErr.InvalidNumber,
+    };
+    builtin.text.parse_f64(clean_str.ref.as_str()) match {
+        v! => v,
+        error _ => error TomlErr.InvalidNumber,
+    }
+}

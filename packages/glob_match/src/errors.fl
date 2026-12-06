@@ -1,0 +1,13 @@
+use std.prelude.*;
+
+pub enum GlobErr {
+    UnclosedCharClass,
+    InvalidCharRange,
+    UnclosedBrace,
+    UnmatchedBrace,
+    TooManyExpansions,
+    TrailingEscape,
+    IncompatiblePathRoots,
+}
+
+derive Copy, Clone, Eq, Debug for GlobErr;

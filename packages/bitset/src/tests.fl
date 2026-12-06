@@ -1,0 +1,421 @@
+{-
+    Comprehensive native test suite for `bitset`:
+    - Dynamic set/clear/toggle/contains, hardware count/first_set/last_set/next_set/next_clear
+    - Word-parallel union/intersect/difference/sym_diff/subset/disjoint/equals
+    - Succinct rank & select invariants across multi-word boundaries
+    - BitVec<64> and unaligned arbitrary-width bit-field extraction/insertion
+    - Borrowed WordSpan (`AsCell`) memory view
+    - RunBitmap coalescing, splitting, binary-search membership, sweep-line algebra,
+      and exact bidirectional BitSet <-> RunBitmap round-trips
+    - Custom `ArenaAllocator` and `FixedBufferAllocator` (including OOM handling!)
+-}
+use bit_set.BitSet;
+use bit_types.{BitRange, BitSetErr};
+use run_bitmap.RunBitmap;
+use std.mem.{AllocErr, Allocator, ArenaAllocator, DefaultAllocator, FixedBufferAllocator, Layout};
+use std.prelude.*;
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+test bitset_basic_set_clear_toggle_and_scans {
+    var bs = BitSet.new();
+    check(bs.is_empty());
+    check(bs.count() == 0);
+    check(bs.first_set() matches null);
+    check(bs.last_set() matches null);
+    check(bs.next_set(0) matches null);
+    check(bs.next_clear(0) == 0);
+
+    -- Default allocator: zero AllocErr!
+    check(not bs.set(0));
+    check(bs.set(0));
+    check(not bs.set(63));
+    check(not bs.set(64));
+    check(not bs.set(130));
+    check(not bs.set(511));
+
+    check(not bs.is_empty());
+    check(bs.count() == 5);
+    check(bs.contains(0));
+    check(not bs.contains(1));
+    check(bs.contains(63));
+    check(bs.contains(64));
+    check(bs.contains(130));
+    check(bs.contains(511));
+    check(not bs.contains(512));
+    check(not bs.contains(10000));
+
+    check(bs.first_set() matches 0?);
+    check(bs.last_set() matches 511?);
+    check(bs.next_set(0) matches 0?);
+    check(bs.next_set(1) matches 63?);
+    check(bs.next_set(63) matches 63?);
+    check(bs.next_set(64) matches 64?);
+    check(bs.next_set(65) matches 130?);
+    check(bs.next_set(131) matches 511?);
+    check(bs.next_set(512) matches null);
+
+    -- Toggle and clear
+    check(bs.toggle(63) == false);
+    check(bs.count() == 4);
+    check(bs.toggle(63) == true);
+    check(bs.count() == 5);
+    check(bs.clear(511));
+    check(not bs.clear(511));
+    check(bs.last_set() matches 130?);
+
+    bs.trim_trailing_zeros();
+    check(bs.word_len() == 3);
+    check(bs.bit_len() == 131);
+
+    -- WordSpan borrowed memory view (`AsCell`)
+    let span = bs.as_word_span();
+    check(span.word_len() == 3);
+    check(span.count_ones() == 4);
+    check(span.contains(130));
+    check(span.first_set() matches 0?);
+    check(span.last_set() matches 130?);
+}
+
+test bitset_with_bits_fill_and_ranges {
+    var bs = BitSet.with_bits(130, .fill = true);
+    check(bs.count() == 130);
+    check(bs.contains(0));
+    check(bs.contains(129));
+    check(not bs.contains(130));
+    check(bs.next_clear(0) == 130);
+
+    bs.clear_range(10, 120);
+    check(bs.count() == 20);
+    check(bs.contains(9));
+    check(not bs.contains(10));
+    check(not bs.contains(119));
+    check(bs.contains(120));
+    check(bs.next_set(10) matches 120?);
+    check(bs.next_clear(0) == 10);
+
+    bs.set_range(60, 70);
+    check(bs.count() == 30);
+    check(bs.contains(60));
+    check(bs.contains(69));
+    check(not bs.contains(70));
+}
+
+test bitset_rank_and_select_invariants {
+    var bs = BitSet.new();
+    var k: usize = 0;
+    while k < 100 {
+        let bit = k * 5 + 3;
+        let _ = bs.set(bit);
+        k = k + 1;
+    }
+    check(bs.count() == 100);
+
+    -- Verify rank/select duality: select(rank(b)) == b for every set bit b
+    var i: usize = 0;
+    while i < 100 {
+        let expected_bit = i * 5 + 3;
+        let sel = bs.select(i) match {
+            v? => v,
+            null => {
+                check(false);
+                0
+            },
+        }
+        check(sel == expected_bit);
+        check(bs.rank(expected_bit) == i);
+        check(bs.rank(expected_bit + 1) == i + 1);
+        i = i + 1;
+    }
+    check(bs.select(100) matches null);
+    check(bs.rank(10000) == 100);
+}
+
+test bitset_set_algebra_operations {
+    var a = BitSet.new();
+    var b = BitSet.new();
+
+    var i: usize = 0;
+    while i < 200 {
+        if i % 2 == 0 {
+            let _ = a.set(i);
+        }
+        if i % 3 == 0 {
+            let _ = b.set(i);
+        }
+        i = i + 1;
+    }
+    check(a.count() == 100);
+    check(b.count() == 67);
+    check(not a.is_disjoint(b.ref));
+    check(not a.is_subset_of(b.ref));
+
+    var u = a.try_clone();
+    u.union_with(b.ref);
+    check(u.count() == 133);
+    check(a.is_subset_of(u.ref));
+    check(b.is_subset_of(u.ref));
+
+    var inter = a.try_clone();
+    inter.intersect_with(b.ref);
+    check(inter.count() == 34);
+    check(inter.is_subset_of(a.ref));
+    check(inter.is_subset_of(b.ref));
+
+    var diff = a.try_clone();
+    diff.difference_with(b.ref);
+    check(diff.count() == 66);
+    check(diff.is_disjoint(b.ref));
+
+    var sym = a.try_clone();
+    sym.sym_diff_with(b.ref);
+    check(sym.count() == 99);
+    check(sym.is_disjoint(inter.ref));
+
+    sym.union_with(inter.ref);
+    check(sym.equals(u.ref));
+}
+
+test bitset_bitvec_and_unaligned_bitfields {
+    var bs = BitSet.new();
+
+    -- Write 64-bit word via BitVec<64>
+    let pattern: u64 = 1234567890123456789u64;
+    bs.set_word_from_bitvec(0, pattern'bitvec);
+    let read_bv = bs.word_as_bitvec(0);
+    check(read_bv.as(u64) == pattern);
+
+    -- Write an unaligned 37-bit field crossing word 0 -> word 1 boundary (bits 50..87)
+    let field_val: u64 = 98765432109u64;
+    bs.write_bits_u64(50, 37, field_val) match {
+        _! => {},
+        error _ => check(false),
+    }
+    let got = bs.extract_bits_u64(50, 37) match {
+        v! => v,
+        error _ => {
+            check(false);
+            0u64
+        },
+    }
+    check(got == field_val);
+
+    -- Verify lower bits 0..50 of word 0 were preserved intact!
+    let lower50 = bs.extract_bits_u64(0, 50) match {
+        v! => v,
+        error _ => {
+            check(false);
+            0u64
+        },
+    }
+    let mask50 = 1u64.wrapping_shl(50).wrapping_sub(1u64);
+    check(lower50 == builtin.math.bit_and(pattern, mask50));
+
+    -- Unaligned BitVec<64> round-trip at bit offset 113
+    let v64: u64 = 16045690984833335023u64;
+    bs.write_bitvec64(113, v64'bitvec);
+    let out_bv = bs.extract_bitvec64(113);
+    check(out_bv.as(u64) == v64);
+
+    -- Invalid width errors
+    let bad0 = bs.extract_bits_u64(0, 0);
+    check(bad0 matches error BitSetErr.WidthOutOfRange);
+    let bad65 = bs.extract_bits_u64(0, 65);
+    check(bad65 matches error BitSetErr.WidthOutOfRange);
+}
+
+test run_bitmap_coalesce_split_algebra_and_roundtrip {
+    var rb = RunBitmap.new();
+    check(rb.is_empty());
+    check(rb.run_count() == 0);
+
+    rb.insert_range(10, 20) ! { _ => { check(false); } };
+    rb.insert_range(30, 40) ! { _ => { check(false); } };
+    rb.insert_range(20, 30) ! { _ => { check(false); } };
+    check(rb.run_count() == 1);
+    check(rb.count() == 30);
+    check(rb.first_set() matches 10?);
+    check(rb.last_set() matches 39?);
+    check(rb.contains(10));
+    check(rb.contains(25));
+    check(not rb.contains(40));
+
+    -- Split middle [15, 25) -> [10, 15) and [25, 40)
+    rb.remove_range(15, 25) ! { _ => { check(false); } };
+    check(rb.run_count() == 2);
+    check(rb.count() == 20);
+    check(rb.next_set(15) matches 25?);
+    check(rb.rank(25) == 5);
+    check(rb.rank(30) == 10);
+    check(rb.select(4) matches 14?);
+    check(rb.select(5) matches 25?);
+    check(rb.select(19) matches 39?);
+    check(rb.select(20) matches null);
+
+    -- Invalid range error
+    let bad_range = BitRange.new(10, 10);
+    check(bad_range matches error BitSetErr.InvalidRunRange);
+
+    -- Sweep-line union / intersect / difference
+    var rb2 = RunBitmap.new();
+    rb2.insert_range(12, 28) ! { _ => { check(false); } };
+    rb2.insert_range(100, 200) ! { _ => { check(false); } };
+
+    var bs1 = rb.to_bitset();
+    var bs2 = rb2.to_bitset();
+
+    -- Verify bidirectional BitSet -> RunBitmap -> BitSet exactness
+    var rb1_again = RunBitmap.from_bitset(bs1.ref);
+    check(rb1_again.run_count() == 2);
+    check(rb1_again.count() == 20);
+    var bs1_again = rb1_again.to_bitset();
+    check(bs1_again.equals(bs1.ref));
+
+    -- Compare RunBitmap sweep-line intersection against BitSet word-parallel intersection
+    var r_inter = RunBitmap.from_bitset(bs1.ref);
+    r_inter.intersect_with(rb2.ref);
+    var b_inter = bs1.try_clone();
+    b_inter.intersect_with(bs2.ref);
+    var r_inter_bs = r_inter.to_bitset();
+    check(r_inter_bs.equals(b_inter.ref));
+    check(r_inter.count() == 6);
+
+    -- Compare RunBitmap sweep-line union against BitSet union
+    var r_union = RunBitmap.from_bitset(bs1.ref);
+    r_union.union_with(rb2.ref);
+    var b_union = bs1.try_clone();
+    b_union.union_with(bs2.ref);
+    var r_union_bs = r_union.to_bitset();
+    check(r_union_bs.equals(b_union.ref));
+    check(r_union.run_count() == 2);
+
+    -- Compare RunBitmap sweep-line difference against BitSet difference
+    var r_diff = RunBitmap.from_bitset(bs1.ref);
+    r_diff.difference_with(rb2.ref);
+    var b_diff = bs1.try_clone();
+    b_diff.difference_with(bs2.ref);
+    var r_diff_bs = r_diff.to_bitset();
+    check(r_diff_bs.equals(b_diff.ref));
+    check(r_diff.count() == 14);
+}
+
+test bitset_custom_arena_and_fixed_buffer_allocators {
+    -- 1. ArenaAllocator backing both BitSet and RunBitmap (with explicit !AllocErr handling)
+    var arena = ArenaAllocator.new();
+    {
+        var bs = BitSet<.A = ArenaAllocator, .allocator = arena.ref>.with_bits(256) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        bs.set_range(5, 133) ! { _ => { check(false); } };
+        bs.set_range(200, 220) ! { _ => { check(false); } };
+        check(bs.count() == 148);
+        check(arena.total_allocated() > 0);
+
+        var rb = RunBitmap<.A = ArenaAllocator, .allocator = arena.ref>.from_bitset(bs.ref) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        check(rb.run_count() == 2);
+        check(rb.count() == 148);
+
+        -- Cross-allocator operation: union Arena-backed BitSet into default-allocated BitSet!
+        var def_bs = BitSet.new();
+        def_bs.union_with(bs.ref);
+        check(def_bs.equals(bs.ref));
+    }
+
+    -- 2. FixedBufferAllocator verifying explicit AllocErr.OutOfMemory when exhausted
+    let backing_layout = Layout.new(64, 8) match {
+        l? => l,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let backing_block = DefaultAllocator.default.as(Allocator).allocate(backing_layout) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var fba = FixedBufferAllocator.from_raw_block(backing_block);
+    {
+        var small_bs = BitSet<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
+        let ok1 = small_bs.set(10);
+        check(ok1 matches false!);
+        let oom = small_bs.set(10000);
+        check(oom matches error AllocErr.OutOfMemory);
+    }
+    unsafe {
+        DefaultAllocator.default.as(Allocator).deallocate(backing_block);
+    }
+}
+
+test bitset_stress_2000_bits_and_every_bit_alignment {
+    -- Verify unaligned 19-bit read/write at every bit alignment 0..64
+    var aligned_bs = BitSet.new();
+    var off: usize = 0;
+    while off < 64 {
+        let start = off * 24 + off;
+        let payload: u64 = builtin.math.bit_and(
+            off.as(u64).wrapping_mul(7919u64).wrapping_add(131u64),
+            524287u64,
+        );
+        aligned_bs.write_bits_u64(start, 19, payload) ! { _ => { check(false); } };
+        let back = aligned_bs.extract_bits_u64(start, 19) match {
+            v! => v,
+            error _ => {
+                check(false);
+                0u64
+            },
+        }
+        check(back == payload);
+        off = off + 1;
+    }
+
+    -- Pseudo-random 2048-bit pattern: verify BitSet <-> RunBitmap & rank/select/next_set
+    var bs = BitSet.with_bits(2048);
+    var state: u64 = 88172645463325252u64;
+    var step: usize = 0;
+    while step < 600 {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        let idx_u64 = builtin.math.bit_and(state.wrapping_shr(32), 2047u64);
+        let idx = usize.as(TryFrom<u64>).try_from(idx_u64) match {
+            v! => v,
+            error _ => 0usize,
+        }
+        let _ = bs.toggle(idx);
+        step = step + 1;
+    }
+
+    let total = bs.count();
+    var rb = RunBitmap.from_bitset(bs.ref);
+    check(rb.count() == total);
+    var roundtrip = rb.to_bitset();
+    check(roundtrip.equals(bs.ref));
+
+    -- Walk all set bits via next_set and check rank/select agreement with RunBitmap
+    var seen: usize = 0;
+    var cursor: usize = 0;
+    while true {
+        let b = bs.next_set(cursor) match {
+            v? => v,
+            null => break,
+        }
+        check(rb.contains(b));
+        check(bs.rank(b) == seen);
+        check(rb.rank(b) == seen);
+        check(bs.select(seen) matches b?);
+        check(rb.select(seen) matches b?);
+        seen = seen + 1;
+        cursor = b + 1;
+    }
+    check(seen == total);
+}

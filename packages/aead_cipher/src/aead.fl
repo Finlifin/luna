@@ -1,0 +1,291 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use crypto_hash.ct_eq;
+use chacha20.{chacha20_apply_keystream, chacha20_block, hchacha20};
+use errors.AeadErr;
+use poly1305.Poly1305;
+use secret.{SecretKey, zeroize_array, zeroize_slice};
+
+pub const AEAD_TAG_LEN: usize = 16;
+pub const CHACHA20_POLY1305_NONCE_LEN: usize = 12;
+pub const XCHACHA20_POLY1305_NONCE_LEN: usize = 24;
+
+fn usize_to_u64(n: usize) -> u64 {
+    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0 }
+}
+
+fn store_u64_le(dst: Slice<u8>, off: usize, val: u64) {
+    let b = val'bitvec;
+    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
+    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
+    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
+    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+    dst.ref.get_ref(off + 4) match { p? => p.* = b[32..40].as(u8), null => {} };
+    dst.ref.get_ref(off + 5) match { p? => p.* = b[40..48].as(u8), null => {} };
+    dst.ref.get_ref(off + 6) match { p? => p.* = b[48..56].as(u8), null => {} };
+    dst.ref.get_ref(off + 7) match { p? => p.* = b[56..64].as(u8), null => {} };
+}
+
+fn poly1305_key_gen(key: Slice<u8>, nonce: Array<u8, 12>) -> Array<u8, 32> {
+    var block = chacha20_block(key, 0, nonce);
+    var otk = Array<u8, 32>.from_repeat(0);
+    var i: usize = 0;
+    while i < 32 {
+        otk[i].* = block[i].*;
+        i = i + 1;
+    }
+    zeroize_array(block.ref);
+    otk
+}
+
+fn compute_aead_tag(
+    key: Slice<u8>,
+    nonce: Array<u8, 12>,
+    aad: Slice<u8>,
+    ciphertext: Slice<u8>,
+) -> Array<u8, 16> {
+    var otk = poly1305_key_gen(key, nonce);
+    var mac = Poly1305.new(otk);
+    zeroize_array(otk.ref);
+
+    mac.ref.update(aad);
+    mac.ref.update_padded_zeroes(aad.len());
+    mac.ref.update(ciphertext);
+    mac.ref.update_padded_zeroes(ciphertext.len());
+
+    var len_block = Array<u8, 16>.from_repeat(0);
+    let ls = len_block.as_slice();
+    store_u64_le(ls, 0, usize_to_u64(aad.len()));
+    store_u64_le(ls, 8, usize_to_u64(ciphertext.len()));
+    mac.ref.update(ls);
+
+    mac.finalize()
+}
+
+{-
+    RFC 8439 ChaCha20-Poly1305 AEAD cipher.
+    Holds an affine `SecretKey` that deterministically zeroizes on drop.
+-}
+pub struct ChaCha20Poly1305 {
+    key: SecretKey,
+}
+
+impl ChaCha20Poly1305 {
+    pub fn new(key: SecretKey) -> Self {
+        ChaCha20Poly1305 { key: key }
+    }
+
+    pub fn from_bytes(key_bytes: Array<u8, 32>) -> Self {
+        ChaCha20Poly1305 {
+            key: SecretKey.from_bytes(key_bytes),
+        }
+    }
+
+    pub fn from_slice(key_slice: Slice<u8>) -> !AeadErr Self {
+        let key = SecretKey.from_slice(key_slice)!;
+        ChaCha20Poly1305 { key: key }
+    }
+
+    pub fn seal_in_place(
+        *self,
+        nonce: Array<u8, 12>,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+    ) -> Array<u8, 16> {
+        chacha20_apply_keystream(self.key.as_bytes(), 1, nonce, buffer);
+        compute_aead_tag(self.key.as_bytes(), nonce, aad, buffer)
+    }
+
+    pub fn open_in_place(
+        *self,
+        nonce: Array<u8, 12>,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+        tag: Array<u8, 16>,
+    ) -> !AeadErr void {
+        let expected = compute_aead_tag(self.key.as_bytes(), nonce, aad, buffer);
+        if not ct_eq(expected.as_slice(), tag.as_slice()) {
+            zeroize_slice(buffer);
+            return error AeadErr.AuthenticationFailed;
+        }
+        chacha20_apply_keystream(self.key.as_bytes(), 1, nonce, buffer);
+    }
+
+    fn seal_inner(
+        *self,
+        nonce: Array<u8, 12>,
+        aad: Slice<u8>,
+        plaintext: Slice<u8>,
+    ) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let pt_len = plaintext.len();
+        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(pt_len + AEAD_TAG_LEN)!;
+        var i: usize = 0;
+        while i < pt_len {
+            let b = plaintext.get(i) match { v? => v, null => 0 };
+            out.ref.push(b)!;
+            i = i + 1;
+        }
+        let ct_slice = out.ref.as_slice();
+        let tag = self.seal_in_place(nonce, aad, ct_slice);
+        var t: usize = 0;
+        while t < AEAD_TAG_LEN {
+            out.ref.push(tag[t].*)!;
+            t = t + 1;
+        }
+        out
+    }
+
+    pub fn seal(
+        *self,
+        nonce: Array<u8, 12>,
+        aad: Slice<u8>,
+        plaintext: Slice<u8>,
+    ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(self.seal_inner<.A = A, .allocator = allocator>(nonce, aad, plaintext))
+    }
+
+    pub fn open(
+        *self,
+        nonce: Array<u8, 12>,
+        aad: Slice<u8>,
+        ciphertext_with_tag: Slice<u8>,
+    ) -> ![AeadErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let total = ciphertext_with_tag.len();
+        if total < AEAD_TAG_LEN {
+            return error AeadErr.CiphertextTooShort;
+        }
+        let ct_len = total - AEAD_TAG_LEN;
+        let ct_slice = ciphertext_with_tag.ref.slice(0, ct_len) match {
+            s? => s,
+            null => return error AeadErr.CiphertextTooShort,
+        };
+        let tag_slice = ciphertext_with_tag.ref.slice(ct_len, total) match {
+            s? => s,
+            null => return error AeadErr.CiphertextTooShort,
+        };
+
+        let expected = compute_aead_tag(self.key.as_bytes(), nonce, aad, ct_slice);
+        if not ct_eq(expected.as_slice(), tag_slice) {
+            return error AeadErr.AuthenticationFailed;
+        }
+
+        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(ct_len)!;
+        var i: usize = 0;
+        while i < ct_len {
+            let b = ct_slice.get(i) match { v? => v, null => 0 };
+            out.ref.push(b)!;
+            i = i + 1;
+        }
+        chacha20_apply_keystream(self.key.as_bytes(), 1, nonce, out.ref.as_slice());
+        out
+    }
+}
+
+{-
+    Extended-nonce (192-bit) XChaCha20-Poly1305 AEAD cipher
+    (draft-irtf-cfrg-xchacha): derives a per-nonce subkey via HChaCha20
+    wrapped in an affine `SecretKey` that zeroizes immediately on drop.
+-}
+pub struct XChaCha20Poly1305 {
+    key: SecretKey,
+}
+
+impl XChaCha20Poly1305 {
+    pub fn new(key: SecretKey) -> Self {
+        XChaCha20Poly1305 { key: key }
+    }
+
+    pub fn from_bytes(key_bytes: Array<u8, 32>) -> Self {
+        XChaCha20Poly1305 {
+            key: SecretKey.from_bytes(key_bytes),
+        }
+    }
+
+    pub fn from_slice(key_slice: Slice<u8>) -> !AeadErr Self {
+        let key = SecretKey.from_slice(key_slice)!;
+        XChaCha20Poly1305 { key: key }
+    }
+
+    fn derive_sub_cipher(*self, nonce24: Array<u8, 24>) -> Tuple<ChaCha20Poly1305, Array<u8, 12>> {
+        var h_nonce = Array<u8, 16>.from_repeat(0);
+        var i: usize = 0;
+        while i < 16 {
+            h_nonce[i].* = nonce24[i].*;
+            i = i + 1;
+        }
+        let subkey_bytes = hchacha20(self.key.as_bytes(), h_nonce);
+        var sub_nonce = Array<u8, 12>.from_repeat(0);
+        var j: usize = 0;
+        while j < 8 {
+            sub_nonce[4 + j].* = nonce24[16 + j].*;
+            j = j + 1;
+        }
+        (ChaCha20Poly1305.from_bytes(subkey_bytes), sub_nonce)
+    }
+
+    pub fn seal_in_place(
+        *self,
+        nonce: Array<u8, 24>,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+    ) -> Array<u8, 16> {
+        let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
+        cipher.ref.seal_in_place(sub_nonce, aad, buffer)
+    }
+
+    pub fn open_in_place(
+        *self,
+        nonce: Array<u8, 24>,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+        tag: Array<u8, 16>,
+    ) -> !AeadErr void {
+        let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
+        cipher.ref.open_in_place(sub_nonce, aad, buffer, tag)
+    }
+
+    pub fn seal(
+        *self,
+        nonce: Array<u8, 24>,
+        aad: Slice<u8>,
+        plaintext: Slice<u8>,
+    ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
+        cipher.ref.seal<.A = A, .allocator = allocator>(sub_nonce, aad, plaintext)
+    }
+
+    pub fn open(
+        *self,
+        nonce: Array<u8, 24>,
+        aad: Slice<u8>,
+        ciphertext_with_tag: Slice<u8>,
+    ) -> ![AeadErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
+        cipher.ref.open<.A = A, .allocator = allocator>(sub_nonce, aad, ciphertext_with_tag)
+    }
+}

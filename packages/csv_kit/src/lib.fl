@@ -1,0 +1,180 @@
+{-
+    `lang.flurry.packages.csv_kit` — RFC 4180 CSV/TSV Streaming Effect Parser,
+    Owned Arena-Backed `CsvTable`, Minimal-Quoting `CsvWriter`, and Tier 2
+    `serialization` Protocol Implementation.
+-}
+
+pub use csv.{
+    CsvFieldEvent,
+    CsvOptions,
+    CsvRowEvent,
+    CsvRowSlice,
+    CsvSpan,
+    CsvTable,
+    CsvWriter,
+    field_needs_quoting,
+    on_field,
+    on_row,
+    parse_csv,
+    stream_csv,
+}
+pub use errors.CsvErr;
+pub use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let len = s.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = s.byte(i) match { v? => v, null => 0u8 };
+        out.ref.push(b)! { _ => fail() };
+        i = i.wrapping_add(1u64);
+    }
+    out
+}
+
+test csv_quoted_fields_commas_newlines_and_double_quotes {
+    let input = "name,bio,score\r\n\"Doe, Jane\",\"Likes \"\"Flurry\"\"\nand coffee\",98\nBob,simple,100\r\n";
+    let tbl = parse_csv(input)! { _ => fail() };
+
+    expect(tbl.ref.header_count() == 3usize);
+    expect(tbl.ref.row_count() == 2usize);
+
+    let h0 = tbl.ref.header(0usize) match { s? => s, null => fail() };
+    let h1 = tbl.ref.header(1usize) match { s? => s, null => fail() };
+    let h2 = tbl.ref.header(2usize) match { s? => s, null => fail() };
+    expect(h0 == "name");
+    expect(h1 == "bio");
+    expect(h2 == "score");
+
+    -- Query by header column name
+    let r0_name = tbl.ref.get_by_name(0usize, "name") match { s? => s, null => fail() };
+    let r0_bio = tbl.ref.get_by_name(0usize, "bio") match { s? => s, null => fail() };
+    let r0_score = tbl.ref.get_by_name(0usize, "score") match { s? => s, null => fail() };
+    expect(r0_name == "Doe, Jane");
+    expect(r0_bio == "Likes \"Flurry\"\nand coffee");
+    expect(r0_score == "98");
+
+    let r1_name = tbl.ref.get_by_name(1usize, "name") match { s? => s, null => fail() };
+    let r1_score = tbl.ref.get_by_name(1usize, "score") match { s? => s, null => fail() };
+    expect(r1_name == "Bob");
+    expect(r1_score == "100");
+
+    -- Missing column name returns null
+    expect(tbl.ref.get_by_name(0usize, "missing") matches null);
+}
+
+test csv_tsv_custom_delimiter_and_trim_whitespace {
+    let tsv = "id\t city \t tag\n1\t New York \t alpha\n2\t Tokyo \t beta\n";
+    let tbl = parse_csv(tsv, .delimiter = 9u8, .has_header = true, .trim_whitespace = true)! {
+        _ => fail(),
+    };
+    expect(tbl.ref.row_count() == 2usize);
+    let c0 = tbl.ref.get_by_name(0usize, "city") match { s? => s, null => fail() };
+    let c1 = tbl.ref.get_by_name(1usize, "city") match { s? => s, null => fail() };
+    expect(c0 == "New York");
+    expect(c1 == "Tokyo");
+
+    -- Headerless mode
+    let no_hdr = "10;20;30\n40;50;60";
+    let tbl2 = parse_csv(no_hdr, .delimiter = 59u8, .has_header = false)! { _ => fail() };
+    expect(tbl2.ref.header_count() == 0usize);
+    expect(tbl2.ref.row_count() == 2usize);
+    let cell = tbl2.ref.get(1usize, 2usize) match { s? => s, null => fail() };
+    expect(cell == "60");
+}
+
+test csv_unclosed_quote_reports_exact_line_number {
+    let bad = "a,b\n1,2\n3,\"unterminated\nstill open";
+    let res = parse_csv(bad);
+    expect(res matches error CsvErr.UnclosedQuote(3usize));
+
+    -- Unexpected quote inside unquoted field reports exact line
+    let bad2 = "a,b\nfoo\"bar,baz\n";
+    let res2 = parse_csv(bad2);
+    expect(res2 matches error CsvErr.InvalidQuote(2usize));
+
+    -- Garbage after closing quote reports exact line
+    let bad3 = "a,b\n\"ok\"oops,2\n";
+    let res3 = parse_csv(bad3);
+    expect(res3 matches error CsvErr.InvalidQuote(2usize));
+}
+
+test csv_streaming_effect_on_row_zero_dom {
+    let input = "k,v\nalpha,10\nbeta,20\ngamma,30\n";
+    var data_rows: usize = 0usize;
+    var header_seen = false;
+    var total_fields: usize = 0usize;
+    var saw_gamma = false;
+
+    stream_csv(input)# {
+        on_field(f) => {
+            total_fields = total_fields.wrapping_add(1usize);
+            if not f.is_header() and f.col_index() == 0usize {
+                let s = f.raw_slice(input) match { v? => v, null => "" };
+                if s == "gamma" {
+                    saw_gamma = true;
+                }
+            }
+        },
+        on_row(r) => {
+            if r.is_header() {
+                header_seen = true;
+            } else {
+                data_rows = data_rows.wrapping_add(1usize);
+            }
+        },
+    }! { _ => fail() };
+
+    expect(header_seen);
+    expect(data_rows == 3usize);
+    expect(total_fields == 8usize);
+    expect(saw_gamma);
+}
+
+test csv_writer_minimal_quoting_roundtrip_and_serialization {
+    let original = "user,note,val\nAlice,\"hello, \"\"world\"\"\nline2\",42\nBob,plain,7\n";
+    let tbl = parse_csv(original)! { _ => fail() };
+
+    -- Minimal quoting: plain fields remain unquoted, comma/quote/newline fields are quoted
+    expect(not field_needs_quoting("plain", 44u8, 34u8));
+    expect(field_needs_quoting("a,b", 44u8, 34u8));
+    expect(field_needs_quoting("a\"b", 44u8, 34u8));
+    expect(field_needs_quoting("a\nb", 44u8, 34u8));
+
+    let emitted = tbl.ref.to_csv_string();
+    expect(emitted.ref.equals_str(original));
+
+    -- Round-trip through Tier 2 Serialize<.csv> and Deserialize<.csv>
+    let wire = tbl.ref.as(Serialize<.csv>).serialize()! { _ => fail() };
+    let decoded = CsvTable.as(Deserialize<.csv>).deserialize(wire.ref.as_slice())! { _ => fail() };
+    expect(decoded.ref.row_count() == 2usize);
+    let note = decoded.ref.get_by_name(0usize, "note") match { s? => s, null => fail() };
+    expect(note == "hello, \"world\"\nline2");
+
+    -- Deserialize invalid CSV maps to Tier 2 DeserializeErr.UnexpectedEof
+    let bad_wire = str_to_vec("a,b\n1,\"unclosed");
+    expect(CsvTable.as(Deserialize<.csv>).deserialize(bad_wire.ref.as_slice()) matches error DeserializeErr.UnexpectedEof);
+
+    -- Runtime-dependent ArenaAllocator end-to-end test
+    var arena = ArenaAllocator.new();
+    let arena_tbl = parse_csv<.A = ArenaAllocator, .allocator = arena.ref>(original)! { _ => fail() };
+    let arena_emitted = arena_tbl.ref.to_csv_string();
+    let arena_str = arena_emitted match {
+        s! => s,
+        error _ => fail(),
+    };
+    expect(arena_str.ref.equals_str(original));
+    expect(arena.ref.total_allocated() > 0usize);
+}

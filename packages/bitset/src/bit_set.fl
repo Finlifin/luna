@@ -1,0 +1,774 @@
+{-
+    Dynamic 64-bit word-packed BitSet with hardware popcount/ctz/clz,
+    word-parallel set algebra, succinct rank/select, and BitVec bit-field interop.
+-}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
+use bit_types.{BitRange, BitSetErr, WordSpan, u32_to_usize, usize_to_u32};
+
+const ALL_ONES: u64 = 18446744073709551615u64;
+
+pub pure fn bit_not_u64(w: u64) -> u64 {
+    (not w'bitvec).as(u64)
+}
+
+-- Mask with the lowest `bits` bits set (`0 <= bits <= 64`).
+pub pure fn low_mask_u64(bits: u32) -> u64 {
+    if bits == 0 {
+        0u64
+    } else if bits >= 64 {
+        ALL_ONES
+    } else {
+        1u64.wrapping_shl(bits).wrapping_sub(1u64)
+    }
+}
+
+-- Mask with bits `[lo, hi)` set (`0 <= lo <= hi <= 64`).
+pub pure fn range_mask_u64(lo: u32, hi: u32) -> u64 {
+    if lo >= hi or lo >= 64 {
+        0u64
+    } else {
+        low_mask_u64(hi).wrapping_sub(low_mask_u64(lo))
+    }
+}
+
+pub pure fn words_for_bits(num_bits: usize) -> usize {
+    if num_bits == 0 {
+        0
+    } else {
+        (num_bits - 1) / 64 + 1
+    }
+}
+
+pub struct BitSet
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    words: Vec<u64, .A = A, .allocator = allocator>,
+    bit_len: usize,
+}
+
+impl BitSet<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.words.buffer()
+    }
+
+    pub pure fn new() -> Self {
+        BitSet<.A = A, .allocator = alloc> {
+            words: Vec<u64, .A = A, .allocator = alloc>.new(),
+            bit_len: 0,
+        }
+    }
+
+    fn with_bits_raw(num_bits: usize, fill: bool) -> !AllocErr Self {
+        let word_count = words_for_bits(num_bits);
+        var words = Vec<u64, .A = A, .allocator = alloc>.with_capacity(word_count)!;
+        var i: usize = 0;
+        while i < word_count {
+            let word = if not fill {
+                0u64
+            } else if i + 1 < word_count {
+                ALL_ONES
+            } else {
+                let rem = usize_to_u32(num_bits % 64);
+                if rem == 0 {
+                    ALL_ONES
+                } else {
+                    low_mask_u64(rem)
+                }
+            }
+            words.push(word)!;
+            i = i + 1;
+        }
+        BitSet<.A = A, .allocator = alloc> {
+            words: words,
+            bit_len: num_bits,
+        }
+    }
+
+    pub fn with_bits(num_bits: usize, .fill: bool = false) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.with_bits_raw(num_bits, fill))
+    }
+
+    fn with_word_capacity_raw(word_cap: usize) -> !AllocErr Self {
+        let w = Vec<u64, .A = A, .allocator = alloc>.with_capacity(word_cap)!;
+        BitSet<.A = A, .allocator = alloc> {
+            words: w,
+            bit_len: 0,
+        }
+    }
+
+    pub fn with_word_capacity(word_cap: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.with_word_capacity_raw(word_cap))
+    }
+
+    pub fn bit_len(*self) -> usize {
+        self.bit_len.*
+    }
+
+    pub fn word_len(*self) -> usize {
+        self.words.len()
+    }
+
+    pub fn as_words(*self) -> &self.buffer() Slice<u64> {
+        self.words.as_slice()
+    }
+
+    pub fn as_word_span(*self) -> &self.buffer() WordSpan {
+        WordSpan.from_slice(self.words.as_slice())
+    }
+
+    pub fn word(*self, word_idx: usize) -> u64 {
+        self.words.get(word_idx) match {
+            w? => w,
+            null => 0u64,
+        }
+    }
+
+    fn ensure_words_raw(*self, required_words: usize) -> !AllocErr void {
+        let cur = self.words.len();
+        if required_words <= cur {
+            return;
+        }
+        self.words.reserve(required_words - cur)!;
+        var i = cur;
+        while i < required_words {
+            self.words.push(0u64)!;
+            i = i + 1;
+        }
+    }
+
+    fn set_raw(*self, bit: usize) -> !AllocErr bool {
+        let word_idx = bit / 64;
+        let bit_off = usize_to_u32(bit % 64);
+        self.ensure_words_raw(word_idx + 1)!;
+        if bit + 1 > self.bit_len.* {
+            self.bit_len.* = bit + 1;
+        }
+        let mask = 1u64.wrapping_shl(bit_off);
+        let old = self.word(word_idx);
+        let was_set = builtin.math.bit_and(old, mask) != 0;
+        if not was_set {
+            let _ = self.words.set(word_idx, builtin.math.bit_or(old, mask));
+        }
+        was_set
+    }
+
+    -- Sets `bit` to 1, dynamically growing word storage if needed. Returns previous state.
+    pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.set_raw(bit))
+    }
+
+    -- Clears `bit` to 0 in O(1) without allocating. Returns previous state.
+    pub fn clear(*self, bit: usize) -> bool {
+        let word_idx = bit / 64;
+        if word_idx >= self.words.len() {
+            return false;
+        }
+        let bit_off = usize_to_u32(bit % 64);
+        let mask = 1u64.wrapping_shl(bit_off);
+        let old = self.word(word_idx);
+        let was_set = builtin.math.bit_and(old, mask) != 0;
+        if was_set {
+            let _ = self.words.set(word_idx, builtin.math.bit_and(old, bit_not_u64(mask)));
+        }
+        was_set
+    }
+
+    fn toggle_raw(*self, bit: usize) -> !AllocErr bool {
+        let word_idx = bit / 64;
+        let bit_off = usize_to_u32(bit % 64);
+        self.ensure_words_raw(word_idx + 1)!;
+        if bit + 1 > self.bit_len.* {
+            self.bit_len.* = bit + 1;
+        }
+        let mask = 1u64.wrapping_shl(bit_off);
+        let old = self.word(word_idx);
+        let next = builtin.math.bit_xor(old, mask);
+        let _ = self.words.set(word_idx, next);
+        builtin.math.bit_and(next, mask) != 0
+    }
+
+    -- Flips `bit`, growing if needed. Returns the new state of `bit`.
+    pub fn toggle(*self, bit: usize) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.toggle_raw(bit))
+    }
+
+    -- Tests whether `bit` is set in O(1).
+    pub fn contains(*self, bit: usize) -> bool {
+        let word_idx = bit / 64;
+        let bit_off = usize_to_u32(bit % 64);
+        self.words.get(word_idx) match {
+            w? => builtin.math.bit_and(w, 1u64.wrapping_shl(bit_off)) != 0,
+            null => false,
+        }
+    }
+
+    pub fn is_set(*self, bit: usize) -> bool {
+        self.contains(bit)
+    }
+
+    pub fn get(*self, bit: usize) -> bool {
+        self.contains(bit)
+    }
+
+    -- Hardware popcount across all packed 64-bit words.
+    pub fn count(*self) -> usize {
+        let n = self.words.len();
+        var total: usize = 0;
+        var i: usize = 0;
+        while i < n {
+            if self.words.get(i) is w? do {
+                total = total + u32_to_usize(w.count_ones());
+            }
+            i = i + 1;
+        }
+        total
+    }
+
+    pub fn is_empty(*self) -> bool {
+        let n = self.words.len();
+        var i: usize = 0;
+        while i < n {
+            if self.words.get(i) is w? do {
+                if w != 0 {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    -- Zeros every bit while keeping allocated capacity.
+    pub fn clear_all(*self) {
+        let n = self.words.len();
+        var i: usize = 0;
+        while i < n {
+            let _ = self.words.set(i, 0u64);
+            i = i + 1;
+        }
+    }
+
+    -- Drops trailing all-zero words and updates logical bit_len to match highest set bit + 1.
+    pub fn trim_trailing_zeros(*self) {
+        var n = self.words.len();
+        while n > 0 {
+            let w = self.word(n - 1);
+            if w != 0 {
+                break;
+            }
+            n = n - 1;
+        }
+        self.words.truncate(n);
+        if n == 0 {
+            self.bit_len.* = 0;
+        } else {
+            let top = 63u32 - self.word(n - 1).leading_zeros();
+            self.bit_len.* = (n - 1) * 64 + u32_to_usize(top) + 1;
+        }
+    }
+
+    -- Index of the lowest set bit using hardware `trailing_zeros`.
+    pub fn first_set(*self) -> ?usize {
+        let n = self.words.len();
+        var i: usize = 0;
+        while i < n {
+            let w = self.word(i);
+            if w != 0 {
+                return i * 64 + u32_to_usize(w.trailing_zeros());
+            }
+            i = i + 1;
+        }
+        null
+    }
+
+    -- Index of the highest set bit using hardware `leading_zeros`.
+    pub fn last_set(*self) -> ?usize {
+        var i = self.words.len();
+        while i > 0 {
+            i = i - 1;
+            let w = self.word(i);
+            if w != 0 {
+                let top = 63u32 - w.leading_zeros();
+                return i * 64 + u32_to_usize(top);
+            }
+        }
+        null
+    }
+
+    -- Smallest set bit index >= `from`, using word skipping and `trailing_zeros`.
+    pub fn next_set(*self, from: usize) -> ?usize {
+        let n = self.words.len();
+        let word_idx = from / 64;
+        if word_idx >= n {
+            return null;
+        }
+        let bit_off = usize_to_u32(from % 64);
+        let first_w = builtin.math.bit_and(self.word(word_idx), range_mask_u64(bit_off, 64));
+        if first_w != 0 {
+            return word_idx * 64 + u32_to_usize(first_w.trailing_zeros());
+        }
+        var i = word_idx + 1;
+        while i < n {
+            let w = self.word(i);
+            if w != 0 {
+                return i * 64 + u32_to_usize(w.trailing_zeros());
+            }
+            i = i + 1;
+        }
+        null
+    }
+
+    -- Smallest clear (0) bit index >= `from`. Always succeeds since bits past word_len are 0.
+    pub fn next_clear(*self, from: usize) -> usize {
+        let n = self.words.len();
+        let word_idx = from / 64;
+        if word_idx >= n {
+            return from;
+        }
+        let bit_off = usize_to_u32(from % 64);
+        let first_inv = builtin.math.bit_and(bit_not_u64(self.word(word_idx)), range_mask_u64(bit_off, 64));
+        if first_inv != 0 {
+            return word_idx * 64 + u32_to_usize(first_inv.trailing_zeros());
+        }
+        var i = word_idx + 1;
+        while i < n {
+            let inv = bit_not_u64(self.word(i));
+            if inv != 0 {
+                return i * 64 + u32_to_usize(inv.trailing_zeros());
+            }
+            i = i + 1;
+        }
+        n * 64
+    }
+
+    -- Succinct `rank(pos)`: number of set bits strictly in `[0, pos)`.
+    pub fn rank(*self, pos: usize) -> usize {
+        let n = self.words.len();
+        let word_idx = pos / 64;
+        let bit_off = usize_to_u32(pos % 64);
+        let limit = if word_idx < n { word_idx } else { n }
+        var total: usize = 0;
+        var i: usize = 0;
+        while i < limit {
+            total = total + u32_to_usize(self.word(i).count_ones());
+            i = i + 1;
+        }
+        if word_idx < n and bit_off > 0 {
+            let partial = builtin.math.bit_and(self.word(word_idx), low_mask_u64(bit_off));
+            total = total + u32_to_usize(partial.count_ones());
+        }
+        total
+    }
+
+    -- Succinct `select(k)`: index of the 0-based `k`-th set bit (`select(0) == first_set()`).
+    pub fn select(*self, k: usize) -> ?usize {
+        let n = self.words.len();
+        var rem = k;
+        var i: usize = 0;
+        while i < n {
+            let w = self.word(i);
+            let ones = u32_to_usize(w.count_ones());
+            if rem < ones {
+                var cur = w;
+                while rem > 0 {
+                    cur = builtin.math.bit_and(cur, cur.wrapping_sub(1u64));
+                    rem = rem - 1;
+                }
+                return i * 64 + u32_to_usize(cur.trailing_zeros());
+            }
+            rem = rem - ones;
+            i = i + 1;
+        }
+        null
+    }
+
+    fn set_range_raw(*self, start: usize, end: usize) -> !AllocErr void {
+        if start >= end {
+            return;
+        }
+        let last_bit = end - 1;
+        let first_word = start / 64;
+        let last_word = last_bit / 64;
+        self.ensure_words_raw(last_word + 1)!;
+        if end > self.bit_len.* {
+            self.bit_len.* = end;
+        }
+        let lo_off = usize_to_u32(start % 64);
+        let hi_off = usize_to_u32((last_bit % 64) + 1);
+        if first_word == last_word {
+            let m = range_mask_u64(lo_off, hi_off);
+            let _ = self.words.set(first_word, builtin.math.bit_or(self.word(first_word), m));
+            return;
+        }
+        let head_mask = range_mask_u64(lo_off, 64);
+        let _ = self.words.set(first_word, builtin.math.bit_or(self.word(first_word), head_mask));
+        var w = first_word + 1;
+        while w < last_word {
+            let _ = self.words.set(w, ALL_ONES);
+            w = w + 1;
+        }
+        let tail_mask = low_mask_u64(hi_off);
+        let _ = self.words.set(last_word, builtin.math.bit_or(self.word(last_word), tail_mask));
+    }
+
+    -- Sets all bits in the half-open interval `[start, end)` in word-aligned chunks.
+    pub fn set_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.set_range_raw(start, end))
+    }
+
+    -- Clears all bits in the half-open interval `[start, end)` without allocating.
+    pub fn clear_range(*self, start: usize, end: usize) {
+        let n = self.words.len();
+        if start >= end or n == 0 {
+            return;
+        }
+        let max_bits = n * 64;
+        if start >= max_bits {
+            return;
+        }
+        let clamped_end = if end > max_bits { max_bits } else { end }
+        let last_bit = clamped_end - 1;
+        let first_word = start / 64;
+        let last_word = last_bit / 64;
+        let lo_off = usize_to_u32(start % 64);
+        let hi_off = usize_to_u32((last_bit % 64) + 1);
+        if first_word == last_word {
+            let m = range_mask_u64(lo_off, hi_off);
+            let _ = self.words.set(first_word, builtin.math.bit_and(self.word(first_word), bit_not_u64(m)));
+            return;
+        }
+        let head_mask = range_mask_u64(lo_off, 64);
+        let _ = self.words.set(first_word, builtin.math.bit_and(self.word(first_word), bit_not_u64(head_mask)));
+        var w = first_word + 1;
+        while w < last_word {
+            let _ = self.words.set(w, 0u64);
+            w = w + 1;
+        }
+        let tail_mask = low_mask_u64(hi_off);
+        let _ = self.words.set(last_word, builtin.math.bit_and(self.word(last_word), bit_not_u64(tail_mask)));
+    }
+
+    -- ── BitVec<64> and arbitrary-width bit-field interoperability ──────────
+
+    pub fn word_as_bitvec(*self, word_idx: usize) -> BitVec<64> {
+        self.word(word_idx)'bitvec
+    }
+
+    fn set_word_from_bitvec_raw(*self, word_idx: usize, bits: BitVec<64>) -> !AllocErr void {
+        self.ensure_words_raw(word_idx + 1)!;
+        let val = bits.as(u64);
+        let _ = self.words.set(word_idx, val);
+        let needed_len = (word_idx + 1) * 64;
+        if needed_len > self.bit_len.* {
+            self.bit_len.* = needed_len;
+        }
+    }
+
+    pub fn set_word_from_bitvec(*self, word_idx: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.set_word_from_bitvec_raw(word_idx, bits))
+    }
+
+    -- Extracts `width` (1..=64) bits starting at `start`, seamlessly crossing 64-bit word boundaries.
+    pub fn extract_bits_u64(*self, start: usize, width: u32) -> !BitSetErr u64 {
+        if width == 0 or width > 64 {
+            return error BitSetErr.WidthOutOfRange;
+        }
+        let word_idx = start / 64;
+        let bit_off = usize_to_u32(start % 64);
+        let w0 = self.word(word_idx);
+        let lo = w0.wrapping_shr(bit_off);
+        if bit_off == 0 or bit_off + width <= 64 {
+            return builtin.math.bit_and(lo, low_mask_u64(width));
+        }
+        let w1 = self.word(word_idx + 1);
+        let hi_shift = 64u32 - bit_off;
+        let combined = builtin.math.bit_or(lo, w1.wrapping_shl(hi_shift));
+        builtin.math.bit_and(combined, low_mask_u64(width))
+    }
+
+    fn write_bits_u64_raw(*self, start: usize, width: u32, value: u64) -> !AllocErr void {
+        let end_bit = start + u32_to_usize(width);
+        let last_word = (end_bit - 1) / 64;
+        self.ensure_words_raw(last_word + 1)!;
+        if end_bit > self.bit_len.* {
+            self.bit_len.* = end_bit;
+        }
+        let val = builtin.math.bit_and(value, low_mask_u64(width));
+        let word_idx = start / 64;
+        let bit_off = usize_to_u32(start % 64);
+        if bit_off + width <= 64 {
+            let m = range_mask_u64(bit_off, bit_off + width);
+            let old0 = self.word(word_idx);
+            let next0 = builtin.math.bit_or(
+                builtin.math.bit_and(old0, bit_not_u64(m)),
+                val.wrapping_shl(bit_off),
+            );
+            let _ = self.words.set(word_idx, next0);
+            return;
+        }
+        let low_bits = 64u32 - bit_off;
+        let high_bits = width - low_bits;
+        let m0 = range_mask_u64(bit_off, 64);
+        let old0 = self.word(word_idx);
+        let next0 = builtin.math.bit_or(
+            builtin.math.bit_and(old0, bit_not_u64(m0)),
+            val.wrapping_shl(bit_off),
+        );
+        let _ = self.words.set(word_idx, next0);
+        let m1 = low_mask_u64(high_bits);
+        let old1 = self.word(word_idx + 1);
+        let next1 = builtin.math.bit_or(
+            builtin.math.bit_and(old1, bit_not_u64(m1)),
+            val.wrapping_shr(low_bits),
+        );
+        let _ = self.words.set(word_idx + 1, next1);
+    }
+
+    -- Writes `width` (1..=64) low bits of `value` starting at `start`, across word boundaries.
+    pub fn write_bits_u64(
+        *self,
+        start: usize,
+        width: u32,
+        value: u64,
+    ) -> !DecideAllocErr(alloc) !BitSetErr void {
+        if width == 0 or width > 64 {
+            return error BitSetErr.WidthOutOfRange;
+        }
+        let res = self.write_bits_u64_raw(start, width, value);
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            deliver_alloc<alloc>(res);
+        } else {
+            res!;
+        }
+    }
+
+    -- Extracts an unaligned 64-bit `BitVec<64>` window starting at arbitrary bit offset `start`.
+    pub fn extract_bitvec64(*self, start: usize) -> BitVec<64> {
+        let word_idx = start / 64;
+        let bit_off = usize_to_u32(start % 64);
+        let w0 = self.word(word_idx);
+        if bit_off == 0 {
+            return w0'bitvec;
+        }
+        let w1 = self.word(word_idx + 1);
+        let combined = builtin.math.bit_or(w0.wrapping_shr(bit_off), w1.wrapping_shl(64u32 - bit_off));
+        combined'bitvec
+    }
+
+    -- Writes an unaligned 64-bit `BitVec<64>` starting at arbitrary bit offset `start`.
+    pub fn write_bitvec64(*self, start: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.write_bits_u64_raw(start, 64, bits.as(u64)))
+    }
+
+    -- ── Word-parallel set algebra (cross-allocator compatible!) ────────────
+
+    fn union_with_raw(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> !AllocErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let other_words = other.word_len();
+        if other_words > self.words.len() {
+            self.ensure_words_raw(other_words)!;
+        }
+        if other.bit_len() > self.bit_len.* {
+            self.bit_len.* = other.bit_len();
+        }
+        var i: usize = 0;
+        while i < other_words {
+            let combined = builtin.math.bit_or(self.word(i), other.word(i));
+            let _ = self.words.set(i, combined);
+            i = i + 1;
+        }
+    }
+
+    pub fn union_with(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<alloc>(self.union_with_raw(other))
+    }
+
+    pub fn intersect_with(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    )
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let self_words = self.words.len();
+        let other_words = other.word_len();
+        let common = if self_words < other_words { self_words } else { other_words }
+        var i: usize = 0;
+        while i < common {
+            let combined = builtin.math.bit_and(self.word(i), other.word(i));
+            let _ = self.words.set(i, combined);
+            i = i + 1;
+        }
+        while i < self_words {
+            let _ = self.words.set(i, 0u64);
+            i = i + 1;
+        }
+    }
+
+    pub fn difference_with(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    )
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let self_words = self.words.len();
+        let other_words = other.word_len();
+        let common = if self_words < other_words { self_words } else { other_words }
+        var i: usize = 0;
+        while i < common {
+            let diff = builtin.math.bit_and(self.word(i), bit_not_u64(other.word(i)));
+            let _ = self.words.set(i, diff);
+            i = i + 1;
+        }
+    }
+
+    fn sym_diff_with_raw(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> !AllocErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let other_words = other.word_len();
+        if other_words > self.words.len() {
+            self.ensure_words_raw(other_words)!;
+        }
+        if other.bit_len() > self.bit_len.* {
+            self.bit_len.* = other.bit_len();
+        }
+        var i: usize = 0;
+        while i < other_words {
+            let xored = builtin.math.bit_xor(self.word(i), other.word(i));
+            let _ = self.words.set(i, xored);
+            i = i + 1;
+        }
+    }
+
+    pub fn sym_diff_with(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<alloc>(self.sym_diff_with_raw(other))
+    }
+
+    pub fn is_subset_of(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> bool
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let self_words = self.words.len();
+        var i: usize = 0;
+        while i < self_words {
+            let a = self.word(i);
+            let b_word = other.word(i);
+            if builtin.math.bit_and(a, bit_not_u64(b_word)) != 0 {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    pub fn is_disjoint(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> bool
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let self_words = self.words.len();
+        let other_words = other.word_len();
+        let common = if self_words < other_words { self_words } else { other_words }
+        var i: usize = 0;
+        while i < common {
+            if builtin.math.bit_and(self.word(i), other.word(i)) != 0 {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    pub fn equals(
+        *self,
+        other: *BitSet<.A = B, .allocator = b>,
+    ) -> bool
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let a_words = self.words.len();
+        let b_words = other.word_len();
+        let max_words = if a_words > b_words { a_words } else { b_words }
+        var i: usize = 0;
+        while i < max_words {
+            if self.word(i) != other.word(i) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    fn try_clone_raw(*self) -> !AllocErr Self {
+        let n = self.words.len();
+        var cloned = Vec<u64, .A = A, .allocator = alloc>.with_capacity(n)!;
+        var i: usize = 0;
+        while i < n {
+            cloned.push(self.word(i))!;
+            i = i + 1;
+        }
+        BitSet<.A = A, .allocator = alloc> {
+            words: cloned,
+            bit_len: self.bit_len.*,
+        }
+    }
+
+    pub fn try_clone(*self) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(self.try_clone_raw())
+    }
+}

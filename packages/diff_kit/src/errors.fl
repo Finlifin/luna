@@ -1,0 +1,12 @@
+use std.prelude.*;
+
+pub enum DiffErr {
+    InvalidPatchHeader,
+    InvalidHunkHeader,
+    InvalidHunkLine,
+    ContextMismatch,
+    LineCountMismatch,
+    UnexpectedEof,
+}
+
+derive Copy, Clone, Eq, Debug for DiffErr;

@@ -1,0 +1,51 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use serialization.DeserializeErr;
+use std.prelude.*;
+
+{-
+    RFC 4180 CSV/TSV error enumeration carrying exact 1-based line numbers
+    for malformed/unclosed quotes, with projection into Tier 2 `DeserializeErr`.
+-}
+pub enum CsvErr {
+    UnclosedQuote(usize),
+    InvalidQuote(usize),
+    InvalidUtf8,
+}
+
+derive Clone, Copy, Eq for CsvErr;
+
+impl Debug for CsvErr {
+    fn write_debug(*self, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            .UnclosedQuote(line) => {
+                out.write_str("CsvErr.UnclosedQuote(")!;
+                line.as(Display).fmt(out)!;
+                out.write_str(")")
+            },
+            .InvalidQuote(line) => {
+                out.write_str("CsvErr.InvalidQuote(")!;
+                line.as(Display).fmt(out)!;
+                out.write_str(")")
+            },
+            .InvalidUtf8 => out.write_str("CsvErr.InvalidUtf8"),
+        }
+    }
+}
+
+impl CsvErr {
+    pub pure fn line_number(self) -> ?usize {
+        self match {
+            .UnclosedQuote(line) => line,
+            .InvalidQuote(line) => line,
+            .InvalidUtf8 => null,
+        }
+    }
+
+    pub pure fn to_deserialize_err(self) -> DeserializeErr {
+        self match {
+            .UnclosedQuote(_) => DeserializeErr.UnexpectedEof,
+            .InvalidQuote(_) => DeserializeErr.SyntaxError,
+            .InvalidUtf8 => DeserializeErr.InvalidUtf8,
+        }
+    }
+}

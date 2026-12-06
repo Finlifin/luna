@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "prng",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Modern statistical and cryptographic PRNGs (PCG32, Xoshiro256++, SplitMix64, ChaCha20-DRBG), distributions, and Random algebraic effect",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

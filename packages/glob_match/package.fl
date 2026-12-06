@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "glob_match",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Linear-time O(n*m) Glob/Globstar matcher with nested brace expansion, gitignore RuleSet, and POSIX path toolkit",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

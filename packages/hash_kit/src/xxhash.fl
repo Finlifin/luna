@@ -1,0 +1,260 @@
+use std.prelude.*;
+use bits.{bit_xor64, read_u32_le_slice, read_u64_le_slice, usize_to_u64};
+
+pub const XXH_PRIME64_1: u64 = 0x9E3779B185EBCA87;
+pub const XXH_PRIME64_2: u64 = 0xC2B2AE3D27D4EB4F;
+pub const XXH_PRIME64_3: u64 = 0x165667B19E3779F9;
+pub const XXH_PRIME64_4: u64 = 0x85EBCA77C2B2AE63;
+pub const XXH_PRIME64_5: u64 = 0x27D4EB2F165667C5;
+
+pure fn xxh64_round(acc: u64, input: u64) -> u64 {
+    let mixed = acc.wrapping_add(input.wrapping_mul(XXH_PRIME64_2));
+    mixed.rotate_left(31).wrapping_mul(XXH_PRIME64_1)
+}
+
+pure fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
+    let v = xxh64_round(0, val);
+    let x = bit_xor64(acc, v);
+    x.wrapping_mul(XXH_PRIME64_1).wrapping_add(XXH_PRIME64_4)
+}
+
+pure fn xxh64_avalanche(hash: u64) -> u64 {
+    var h = bit_xor64(hash, hash.wrapping_shr(33));
+    h = h.wrapping_mul(XXH_PRIME64_2);
+    h = bit_xor64(h, h.wrapping_shr(29));
+    h = h.wrapping_mul(XXH_PRIME64_3);
+    bit_xor64(h, h.wrapping_shr(32))
+}
+
+fn xxh64_finalize_tail(initial: u64, data: Slice<u8>, start: usize, end: usize) -> u64 {
+    var h = initial;
+    var p = start;
+    while p + 8 <= end {
+        let lane = read_u64_le_slice(data, p);
+        let k1 = xxh64_round(0, lane);
+        h = bit_xor64(h, k1);
+        h = h.rotate_left(27).wrapping_mul(XXH_PRIME64_1).wrapping_add(XXH_PRIME64_4);
+        p = p + 8;
+    }
+    if p + 4 <= end {
+        let lane32 = read_u32_le_slice(data, p).as(u64);
+        h = bit_xor64(h, lane32.wrapping_mul(XXH_PRIME64_1));
+        h = h.rotate_left(23).wrapping_mul(XXH_PRIME64_2).wrapping_add(XXH_PRIME64_3);
+        p = p + 4;
+    }
+    while p < end {
+        let b = data.get(p) match { v? => v.as(u64), null => 0 };
+        h = bit_xor64(h, b.wrapping_mul(XXH_PRIME64_5));
+        h = h.rotate_left(11).wrapping_mul(XXH_PRIME64_1);
+        p = p + 1;
+    }
+    xxh64_avalanche(h)
+}
+
+pub struct XxHash64 {
+    seed: u64,
+    total_len: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    mem: Array<u8, 32>,
+    memsize: usize,
+    large_len: bool,
+}
+
+derive Clone, Copy, Eq, Debug for XxHash64;
+
+impl XxHash64 {
+    pub fn new(.seed: u64 = 0) -> Self {
+        XxHash64 {
+            seed: seed,
+            total_len: 0,
+            v1: seed.wrapping_add(XXH_PRIME64_1).wrapping_add(XXH_PRIME64_2),
+            v2: seed.wrapping_add(XXH_PRIME64_2),
+            v3: seed,
+            v4: seed.wrapping_sub(XXH_PRIME64_1),
+            mem: Array<u8, 32>.from_repeat(0),
+            memsize: 0,
+            large_len: false,
+        }
+    }
+
+    pub fn reset(*self, .seed: u64 = 0) {
+        self.seed.* = seed;
+        self.total_len.* = 0;
+        self.v1.* = seed.wrapping_add(XXH_PRIME64_1).wrapping_add(XXH_PRIME64_2);
+        self.v2.* = seed.wrapping_add(XXH_PRIME64_2);
+        self.v3.* = seed;
+        self.v4.* = seed.wrapping_sub(XXH_PRIME64_1);
+        self.memsize.* = 0;
+        self.large_len.* = false;
+    }
+
+    pub fn total_len(*self) -> u64 {
+        self.total_len.*
+    }
+
+    fn process_stripe(*self, data: Slice<u8>, offset: usize) {
+        self.v1.* = xxh64_round(self.v1.*, read_u64_le_slice(data, offset));
+        self.v2.* = xxh64_round(self.v2.*, read_u64_le_slice(data, offset + 8));
+        self.v3.* = xxh64_round(self.v3.*, read_u64_le_slice(data, offset + 16));
+        self.v4.* = xxh64_round(self.v4.*, read_u64_le_slice(data, offset + 24));
+    }
+
+    pub fn update(*self, data: Slice<u8>) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        self.total_len.* = self.total_len.*.wrapping_add(usize_to_u64(len));
+        if len >= 32 or self.total_len.* >= 32 {
+            self.large_len.* = true;
+        }
+
+        var p: usize = 0;
+        if self.memsize.* > 0 {
+            let need = 32 - self.memsize.*;
+            if len < need {
+                var i: usize = 0;
+                while i < len {
+                    let b = data.get(i) match { v? => v, null => 0 };
+                    self.mem[self.memsize.* + i].* = b;
+                    i = i + 1;
+                }
+                self.memsize.* = self.memsize.* + len;
+                return;
+            }
+            var i: usize = 0;
+            while i < need {
+                let b = data.get(i) match { v? => v, null => 0 };
+                self.mem[self.memsize.* + i].* = b;
+                i = i + 1;
+            }
+            let mem_slice = self.mem.as_slice();
+            self.process_stripe(mem_slice, 0);
+            self.memsize.* = 0;
+            p = need;
+        }
+
+        while p + 32 <= len {
+            self.process_stripe(data, p);
+            p = p + 32;
+        }
+
+        if p < len {
+            let rem = len - p;
+            var i: usize = 0;
+            while i < rem {
+                let b = data.get(p + i) match { v? => v, null => 0 };
+                self.mem[i].* = b;
+                i = i + 1;
+            }
+            self.memsize.* = rem;
+        }
+    }
+
+    pub fn update_byte(*self, byte: u8) {
+        var buf: Array<u8, 1> = [byte];
+        self.update(buf.as_slice());
+    }
+
+    pub fn update_str(*self, text: str) {
+        let len = text.byte_length();
+        var i: u64 = 0;
+        var chunk = Array<u8, 64>.from_repeat(0);
+        var c_len: usize = 0;
+        while i < len {
+            let b = text.byte(i) match { v? => v, null => 0 };
+            chunk[c_len].* = b;
+            c_len = c_len + 1;
+            if c_len == 64 {
+                self.update(chunk.as_slice());
+                c_len = 0;
+            }
+            i = i + 1;
+        }
+        if c_len > 0 {
+            let chunk_slice = chunk.as_slice();
+            chunk_slice.ref.slice(0, c_len) match {
+                s? => self.update(s),
+                null => {},
+            }
+        }
+    }
+
+    pub fn finalize(*self) -> u64 {
+        var h: u64 = 0;
+        if self.large_len.* {
+            h = self.v1.*.rotate_left(1)
+                .wrapping_add(self.v2.*.rotate_left(7))
+                .wrapping_add(self.v3.*.rotate_left(12))
+                .wrapping_add(self.v4.*.rotate_left(18));
+            h = xxh64_merge_round(h, self.v1.*);
+            h = xxh64_merge_round(h, self.v2.*);
+            h = xxh64_merge_round(h, self.v3.*);
+            h = xxh64_merge_round(h, self.v4.*);
+        } else {
+            h = self.seed.*.wrapping_add(XXH_PRIME64_5);
+        }
+        h = h.wrapping_add(self.total_len.*);
+        xxh64_finalize_tail(h, self.mem.as_slice(), 0, self.memsize.*)
+    }
+}
+
+impl Default for XxHash64 {
+    fn default() -> Self {
+        XxHash64.new()
+    }
+}
+
+impl Hasher for XxHash64 {
+    fn finish(*self) -> u64 {
+        self.finalize()
+    }
+
+    fn write(*self, bytes: Slice<u8>) {
+        self.update(bytes);
+    }
+
+    fn write_u8(*self, value: u8) {
+        self.update_byte(value);
+    }
+}
+
+pub fn xxh64(data: Slice<u8>, .seed: u64 = 0) -> u64 {
+    let len = data.len();
+    var p: usize = 0;
+    var h: u64 = 0;
+    if len >= 32 {
+        var v1 = seed.wrapping_add(XXH_PRIME64_1).wrapping_add(XXH_PRIME64_2);
+        var v2 = seed.wrapping_add(XXH_PRIME64_2);
+        var v3 = seed;
+        var v4 = seed.wrapping_sub(XXH_PRIME64_1);
+        while p + 32 <= len {
+            v1 = xxh64_round(v1, read_u64_le_slice(data, p));
+            v2 = xxh64_round(v2, read_u64_le_slice(data, p + 8));
+            v3 = xxh64_round(v3, read_u64_le_slice(data, p + 16));
+            v4 = xxh64_round(v4, read_u64_le_slice(data, p + 24));
+            p = p + 32;
+        }
+        h = v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        h = xxh64_merge_round(h, v1);
+        h = xxh64_merge_round(h, v2);
+        h = xxh64_merge_round(h, v3);
+        h = xxh64_merge_round(h, v4);
+    } else {
+        h = seed.wrapping_add(XXH_PRIME64_5);
+    }
+    h = h.wrapping_add(usize_to_u64(len));
+    xxh64_finalize_tail(h, data, p, len)
+}
+
+pub fn xxh64_str(text: str, .seed: u64 = 0) -> u64 {
+    var hasher = XxHash64.new(.seed = seed);
+    hasher.ref.update_str(text);
+    hasher.ref.finalize()
+}

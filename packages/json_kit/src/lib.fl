@@ -1,0 +1,274 @@
+{-
+    `lang.flurry.packages.json_kit` — RFC 8259 JSON DOM, Zero-Copy Streaming
+    Scanner, RFC 6901 JSON Pointer, Canonical/Pretty Emitter, and Tier 2
+    `serialization` Protocol Implementation.
+-}
+
+pub use dom.{
+    JsonDoc,
+    JsonEntry,
+    JsonNode,
+    JsonNodeId,
+    JsonSpan,
+    parse_json,
+    write_escaped_json_str,
+}
+pub use errors.JsonErr;
+pub use scanner.{
+    JsonScanner,
+    JsonToken,
+    JsonTokenKind,
+    JsonTokenSpan,
+    is_json_ws,
+    on_json_token,
+    scan_json_stream,
+}
+pub use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let len = s.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = s.byte(i) match { v? => v, null => 0u8 };
+        out.ref.push(b)! { _ => fail() };
+        i = i.wrapping_add(1u64);
+    }
+    out
+}
+
+test json_primitives_and_numbers {
+    let d_null = parse_json("  null  ")! { _ => fail() };
+    expect(d_null.ref.is_null(d_null.ref.root_id()));
+
+    let d_true = parse_json("true")! { _ => fail() };
+    expect(d_true.ref.as_bool(d_true.ref.root_id()) matches true?);
+
+    let d_false = parse_json("false")! { _ => fail() };
+    expect(d_false.ref.as_bool(d_false.ref.root_id()) matches false?);
+
+    let d_int = parse_json("-42")! { _ => fail() };
+    expect(d_int.ref.as_i64(d_int.ref.root_id()) matches -42i64?);
+
+    let d_zero = parse_json("0")! { _ => fail() };
+    expect(d_zero.ref.as_i64(d_zero.ref.root_id()) matches 0i64?);
+
+    let d_float = parse_json("3.14159")! { _ => fail() };
+    let fv = d_float.ref.as_f64(d_float.ref.root_id()) match { v? => v, null => fail() };
+    expect(fv > 3.14 and fv < 3.15);
+
+    let d_exp = parse_json("1.5e2")! { _ => fail() };
+    let ev = d_exp.ref.as_f64(d_exp.ref.root_id()) match { v? => v, null => fail() };
+    expect(ev > 149.9 and ev < 150.1);
+}
+
+test json_strict_number_rejections {
+    -- Leading zero rejected
+    expect(parse_json("01") matches error JsonErr.InvalidNumber);
+    expect(parse_json("-01") matches error JsonErr.InvalidNumber);
+    expect(parse_json("00") matches error JsonErr.InvalidNumber);
+
+    -- Leading '+' rejected
+    expect(parse_json("+1") matches error JsonErr.UnexpectedToken);
+
+    -- Trailing or leading decimal point rejected
+    expect(parse_json("1.") matches error JsonErr.InvalidNumber);
+    expect(parse_json("-1.") matches error JsonErr.InvalidNumber);
+    expect(parse_json(".5") matches error JsonErr.UnexpectedToken);
+
+    -- Incomplete exponent rejected
+    expect(parse_json("1e") matches error JsonErr.InvalidNumber);
+    expect(parse_json("1e+") matches error JsonErr.InvalidNumber);
+    expect(parse_json("1E-") matches error JsonErr.InvalidNumber);
+
+    -- Trailing tokens rejected
+    expect(parse_json("123 456") matches error JsonErr.TrailingCharacters);
+    expect(parse_json("[1, 2,]") matches error JsonErr.UnexpectedToken);
+}
+
+test json_string_escapes_and_utf16_surrogate_pair {
+    -- All basic RFC 8259 escapes
+    let doc = parse_json("\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"")! { _ => fail() };
+    let s = doc.ref.as_str(doc.ref.root_id()) match { v? => v, null => fail() };
+    expect(s.byte_length() == 17u64);
+    expect(s.byte(1u64) matches 34u8?);
+    expect(s.byte(3u64) matches 92u8?);
+    expect(s.byte(5u64) matches 47u8?);
+    expect(s.byte(7u64) matches 8u8?);
+    expect(s.byte(9u64) matches 12u8?);
+    expect(s.byte(11u64) matches 10u8?);
+    expect(s.byte(13u64) matches 13u8?);
+    expect(s.byte(15u64) matches 9u8?);
+
+    -- BMP \uXXXX escape: U+0041 ('A') and U+4E2D ('中' = 0xE4 0xB8 0xAD)
+    let bmp = parse_json("\"\\u0041\\u4E2D\"")! { _ => fail() };
+    let bs = bmp.ref.as_str(bmp.ref.root_id()) match { v? => v, null => fail() };
+    expect(bs.byte_length() == 4u64);
+    expect(bs.byte(0u64) matches 65u8?);
+    expect(bs.byte(1u64) matches 228u8?);
+    expect(bs.byte(2u64) matches 184u8?);
+    expect(bs.byte(3u64) matches 173u8?);
+
+    -- UTF-16 Surrogate Pair: \uD83D\uDE00 (U+1F600 😀) -> 4-byte UTF-8: F0 9F 98 80
+    let emoji = parse_json("\"hi \\uD83D\\uDE00!\"")! { _ => fail() };
+    let es = emoji.ref.as_str(emoji.ref.root_id()) match { v? => v, null => fail() };
+    expect(es.byte_length() == 8u64);
+    expect(es.byte(0u64) matches 104u8?);
+    expect(es.byte(1u64) matches 105u8?);
+    expect(es.byte(2u64) matches 32u8?);
+    expect(es.byte(3u64) matches 240u8?);
+    expect(es.byte(4u64) matches 159u8?);
+    expect(es.byte(5u64) matches 152u8?);
+    expect(es.byte(6u64) matches 128u8?);
+    expect(es.byte(7u64) matches 33u8?);
+
+    -- Reject lone high surrogate, lone low surrogate, bad escape, unescaped control char
+    expect(parse_json("\"\\uD83D\"") matches error JsonErr.InvalidSurrogate);
+    expect(parse_json("\"\\uD83D\\u0041\"") matches error JsonErr.InvalidSurrogate);
+    expect(parse_json("\"\\uDE00\"") matches error JsonErr.InvalidSurrogate);
+    expect(parse_json("\"\\x41\"") matches error JsonErr.InvalidEscape);
+    expect(parse_json("\"line\nbreak\"") matches error JsonErr.ControlCharInString);
+}
+
+test json_depth_limit_protection {
+    let deep = "[[[[[1]]]]]";
+    let ok_doc = parse_json(deep, .max_depth = 5usize)! { _ => fail() };
+    expect(ok_doc.ref.node_count() == 6usize);
+
+    let err_doc = parse_json(deep, .max_depth = 4usize);
+    expect(err_doc matches error JsonErr.DepthLimitExceeded);
+}
+
+test json_pointer_rfc6901_queries {
+    let src = "{\"users\":[{\"name\":\"Alice\",\"role\":\"admin\"},{\"name\":\"Bob\"}],\"a/b\":10,\"m~n\":20,\"~01\":30}";
+    let doc = parse_json(src)! { _ => fail() };
+
+    -- Root pointer ""
+    let root_hit = doc.ref.pointer("")! { _ => fail() };
+    expect(root_hit matches _?);
+
+    -- Nested array + object path "/users/0/name"
+    let alice_id = doc.ref.pointer("/users/0/name")! { _ => fail() } match { id? => id, null => fail() };
+    let alice_str = doc.ref.as_str(alice_id) match { s? => s, null => fail() };
+    expect(alice_str == "Alice");
+
+    let bob_id = doc.ref.pointer("/users/1/name")! { _ => fail() } match { id? => id, null => fail() };
+    let bob_str = doc.ref.as_str(bob_id) match { s? => s, null => fail() };
+    expect(bob_str == "Bob");
+
+    -- RFC 6901 escapes: ~1 -> '/', ~0 -> '~', and ~01 -> '~1' (order matters!)
+    let slash_id = doc.ref.pointer("/a~1b")! { _ => fail() } match { id? => id, null => fail() };
+    expect(doc.ref.as_i64(slash_id) matches 10i64?);
+
+    let tilde_id = doc.ref.pointer("/m~0n")! { _ => fail() } match { id? => id, null => fail() };
+    expect(doc.ref.as_i64(tilde_id) matches 20i64?);
+
+    let order_id = doc.ref.pointer("/~001")! { _ => fail() } match { id? => id, null => fail() };
+    expect(doc.ref.as_i64(order_id) matches 30i64?);
+
+    -- Missing path returns null; malformed pointer returns JsonErr.InvalidPointer
+    let missing = doc.ref.pointer("/users/5/name")! { _ => fail() };
+    expect(missing matches null);
+    let leading_zero_idx = doc.ref.pointer("/users/00/name")! { _ => fail() };
+    expect(leading_zero_idx matches null);
+    expect(doc.ref.pointer("users/0") matches error JsonErr.InvalidPointer);
+    expect(doc.ref.pointer("/bad~2esc") matches error JsonErr.InvalidPointer);
+    expect(doc.ref.pointer("/trailing~") matches error JsonErr.InvalidPointer);
+}
+
+test json_scanner_zero_copy_and_effect_stream {
+    let src = "{\"k\":[1,true,null,\"hi\"]}";
+
+    -- Direct zero-copy JsonScanner returning borrowed str tokens
+    var scanner = JsonScanner.new(src);
+    expect(scanner.ref.next_token()! { _ => fail() } matches JsonToken.lbrace);
+    let key_tok = scanner.ref.next_token()! { _ => fail() };
+    key_tok match {
+        .string_raw(s) => expect(s == "k"),
+        _ => fail(),
+    }
+    expect(scanner.ref.next_token()! { _ => fail() } matches JsonToken.colon);
+    expect(scanner.ref.next_token()! { _ => fail() } matches JsonToken.lbracket);
+    let num_tok = scanner.ref.next_token()! { _ => fail() };
+    num_tok match {
+        .number_raw(n) => expect(n == "1"),
+        _ => fail(),
+    }
+
+    -- Streaming algebraic effect visitor emitting zero-copy JsonTokenSpan
+    var token_count: usize = 0usize;
+    var saw_key = false;
+    var saw_num = false;
+
+    scan_json_stream(src)# {
+        on_json_token(span) => {
+            token_count = token_count.wrapping_add(1usize);
+            span.kind() match {
+                .string_raw => {
+                    let s = span.slice_from(src) match { v? => v, null => "" };
+                    if s == "k" {
+                        saw_key = true;
+                    }
+                },
+                .number_raw => {
+                    let n = span.slice_from(src) match { v? => v, null => "" };
+                    if n == "1" {
+                        saw_num = true;
+                    }
+                },
+                _ => {},
+            }
+        },
+    }! { _ => fail() };
+
+    -- { "k" : [ 1 , true , null , "hi" ] } EOF => 14 tokens
+    expect(token_count == 14usize);
+    expect(saw_key);
+    expect(saw_num);
+}
+
+test json_compact_pretty_emit_and_serialization_protocol {
+    let src = "{ \"name\" : \"Flurry\" , \"nums\" : [ 1 , 2 , 3 ] , \"ok\" : true }";
+    let doc = parse_json(src)! { _ => fail() };
+
+    -- Compact emission
+    let compact = doc.ref.to_json_string()! { _ => fail() };
+    expect(compact.ref.equals_str("{\"name\":\"Flurry\",\"nums\":[1,2,3],\"ok\":true}"));
+
+    -- Pretty emission with default indent=2
+    let pretty = doc.ref.to_json_string(.pretty = true)! { _ => fail() };
+    let expected_pretty = "{\n  \"name\": \"Flurry\",\n  \"nums\": [\n    1,\n    2,\n    3\n  ],\n  \"ok\": true\n}";
+    expect(pretty.ref.equals_str(expected_pretty));
+
+    -- Round-trip pretty output through Tier 2 Serialize<.json> & Deserialize<.json>
+    let wire_bytes = doc.ref.as(Serialize<.json>).serialize()! { _ => fail() };
+    let reparsed = JsonDoc.as(Deserialize<.json>).deserialize(wire_bytes.ref.as_slice())! { _ => fail() };
+    let reparsed_name = reparsed.ref.pointer("/name")! { _ => fail() } match { id? => id, null => fail() };
+    let name_str = reparsed.ref.as_str(reparsed_name) match { s? => s, null => fail() };
+    expect(name_str == "Flurry");
+
+    -- Deserialize invalid JSON maps cleanly to Tier 2 DeserializeErr
+    let bad_bytes = str_to_vec("{\"a\": 01}");
+    let bad_res = JsonDoc.as(Deserialize<.json>).deserialize(bad_bytes.ref.as_slice());
+    expect(bad_res matches error DeserializeErr.SyntaxError);
+
+    -- Runtime-dependent ArenaAllocator end-to-end test
+    var arena = ArenaAllocator.new();
+    let arena_doc = parse_json<.A = ArenaAllocator, .allocator = arena.ref>(src)! { _ => fail() };
+    let arena_out = arena_doc.ref.to_json_string(.pretty = false)! {
+        _ => fail(),
+    };
+    expect(arena_out.ref.equals_str("{\"name\":\"Flurry\",\"nums\":[1,2,3],\"ok\":true}"));
+    expect(arena.ref.total_allocated() > 0usize);
+}

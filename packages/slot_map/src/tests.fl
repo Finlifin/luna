@@ -1,0 +1,396 @@
+{-
+    Comprehensive native test suite for `slot_map`:
+    - 64-bit `SlotKey` BitVec packing/unpacking, parity, null key, derived traits
+    - O(1) SlotMap CRUD, intrusive free-list reuse, strict ABA protection (remove & clear)
+    - Non-Copy affine `String` values verifying safe Drop & in-place `with_ref` mutation
+    - Dense sparse-set `SecondaryMap` sync, ABA rejection, and `prune_dead`
+    - Borrowed `DenseView<V>` (`AsCell`) memory views
+    - Custom `ArenaAllocator` and `FixedBufferAllocator` OOM handling
+    - High-frequency churn stress test verifying bounded slot_count reuse
+-}
+use key.{SlotKey, SlotMapErr};
+use secondary_map.SecondaryMap;
+use slot_map.SlotMap;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, ArenaAllocator, DefaultAllocator, FixedBufferAllocator, Layout};
+use std.prelude.*;
+use std.string.String;
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+test slot_key_bitvec_packing_and_traits {
+    let k = SlotKey.from_parts(123456u32, 77u32);
+    check(k.index() == 123456u32);
+    check(k.generation() == 77u32);
+    check(not k.is_null());
+    check(k.is_valid_parity());
+
+    let packed = k.to_bits();
+    let unpacked = SlotKey.from_bits(packed);
+    check(unpacked.as(Eq).eq(k.ref));
+    check(unpacked.index() == 123456u32);
+    check(unpacked.generation() == 77u32);
+
+    let nk = SlotKey.null_key();
+    check(nk.is_null());
+    check(not nk.is_valid_parity());
+    check(SlotKey.from_bits(nk.to_bits()).is_null());
+
+    -- Derived Ord ordering
+    let k_lo = SlotKey.from_parts(1u32, 3u32);
+    let k_hi = SlotKey.from_parts(2u32, 1u32);
+    check(k_lo.as(Ord).lt(k_hi.ref));
+}
+
+test slot_map_crud_free_list_and_aba_protection {
+    var sm = SlotMap<i64>.new();
+    check(sm.is_empty());
+    check(sm.len() == 0);
+    check(sm.slot_count() == 0);
+    check(not sm.contains(SlotKey.null_key()));
+
+    let k1 = sm.insert(100i64);
+    let k2 = sm.insert(200i64);
+    let k3 = sm.insert(300i64);
+    check(sm.len() == 3);
+    check(sm.slot_count() == 3);
+    check(sm.free_count() == 0);
+    check(sm.get(k1) matches 100i64?);
+    check(sm.get(k2) matches 200i64?);
+    check(sm.get(k3) matches 300i64?);
+
+    -- Update via set & replace_checked
+    check(sm.set(k2, 250i64));
+    check(sm.get(k2) matches 250i64?);
+    let prev = sm.replace_checked(k2, 275i64) match {
+        v! => v,
+        error _ => {
+            check(false);
+            0i64
+        },
+    }
+    check(prev == 250i64);
+    check(sm.get(k2) matches 275i64?);
+
+    -- Remove k2 -> slot index 1 goes onto free list with bumped even generation
+    check(sm.remove(k2) matches 275i64?);
+    check(sm.len() == 2);
+    check(sm.free_count() == 1);
+    check(not sm.contains(k2));
+    check(sm.get(k2) matches null);
+    check(sm.remove(k2) matches null);
+    check(not sm.set(k2, 999i64));
+    check(sm.replace_checked(k2, 999i64) matches error SlotMapErr.KeyStaleOrInvalid);
+
+    -- k1 and k3 remain intact after swap-remove
+    check(sm.get(k1) matches 100i64?);
+    check(sm.get(k3) matches 300i64?);
+
+    -- Re-insert reuses k2's exact slot index with generation + 2 (ABA-safe!)
+    let k2_reused = sm.insert(400i64);
+    check(k2_reused.index() == k2.index());
+    check(k2_reused.generation() == k2.generation() + 2u32);
+    check(sm.slot_count() == 3);
+    check(sm.free_count() == 0);
+
+    -- Stale k2 STILL fails every operation and CANNOT corrupt k2_reused!
+    check(not sm.contains(k2));
+    check(sm.get(k2) matches null);
+    check(not sm.set(k2, -1i64));
+    check(sm.remove(k2) matches null);
+    check(sm.get(k2_reused) matches 400i64?);
+
+    -- Borrowed DenseView (`AsCell`) reflects contiguous live entries
+    let view = sm.as_view();
+    check(view.len() == 3);
+    var sum: i64 = 0;
+    var i: usize = 0;
+    while i < view.len() {
+        if view.value_at(i) is v? do {
+            sum = sum + v;
+        }
+        i = i + 1;
+    }
+    check(sum == 800i64);
+
+    -- Clear advances generations so k1, k3, k2_reused are ALL permanently invalidated
+    sm.clear();
+    check(sm.is_empty());
+    check(not sm.contains(k1));
+    check(not sm.contains(k3));
+    check(not sm.contains(k2_reused));
+    let k_after_clear = sm.insert(777i64);
+    check(sm.len() == 1);
+    check(sm.slot_count() == 3);
+    check(sm.get(k_after_clear) matches 777i64?);
+    check(not sm.contains(k1));
+    check(not sm.contains(k3));
+    check(not sm.contains(k2_reused));
+}
+
+test slot_map_affine_drop_strings_and_with_ref {
+    var sm = SlotMap<String>.new();
+    let s1 = String.from_str("alpha") ! { _ => { check(false); return; } };
+    let s2 = String.from_str("beta") ! { _ => { check(false); return; } };
+    let s3 = String.from_str("gamma") ! { _ => { check(false); return; } };
+
+    let k1 = sm.insert(s1);
+    let k2 = sm.insert(s2);
+    let k3 = sm.insert(s3);
+
+    -- In-place mutation of affine String via `with_ref`
+    let appended = sm.with_ref(k2, |sp| {
+        let _ = sp.push_str("-updated");
+        sp.len()
+    });
+    check(appended matches 12usize?);
+
+    let eq_ok = sm.with_ref(k2, |sp| sp.equals_str("beta-updated"));
+    check(eq_ok matches true?);
+
+    -- Remove k1 (swap-removes k3 into dense slot 0) and drop returned String safely
+    let popped = sm.remove(k1);
+    check(popped matches _?);
+    check(sm.len() == 2);
+    check(sm.with_ref(k3, |sp| sp.equals_str("gamma")) matches true?);
+    check(sm.with_ref(k2, |sp| sp.equals_str("beta-updated")) matches true?);
+    check(sm.with_ref(k1, |sp| sp.len()) matches null);
+}
+
+test secondary_map_dense_ecs_aba_and_prune_dead {
+    var entities = SlotMap<u64>.new();
+    var health = SecondaryMap<i32>.new();
+    var names = SecondaryMap<String>.new();
+
+    let e1 = entities.insert(1u64);
+    let e2 = entities.insert(2u64);
+    let e3 = entities.insert(3u64);
+
+    check(health.insert(e1, 100i32) matches null);
+    check(health.insert(e2, 80i32) matches null);
+    check(health.insert(e3, 60i32) matches null);
+    check(health.len() == 3);
+
+    let n1 = String.from_str("hero") ! { _ => { check(false); return; } };
+    let n2 = String.from_str("mage") ! { _ => { check(false); return; } };
+    let _ = names.insert(e1, n1);
+    let _ = names.insert(e2, n2);
+
+    -- Null key rejected cleanly
+    check(health.insert(SlotKey.null_key(), 999i32) matches null);
+    check(health.len() == 3);
+
+    -- Overwrite same generation returns old value
+    check(health.insert(e2, 95i32) matches 80i32?);
+    check(health.get(e2) matches 95i32?);
+
+    -- Destroy e2 in primary SlotMap and allocate new entity e4 reusing e2's slot!
+    check(entities.remove(e2) matches 2u64?);
+    let e4 = entities.insert(4u64);
+    check(e4.index() == e2.index());
+    check(e4.generation() != e2.generation());
+
+    -- SecondaryMap rejects e4 until attached (ABA-safe: does NOT leak e2's health to e4!)
+    check(not health.contains(e4));
+    check(health.get(e4) matches null);
+    -- Inserting for e4 replaces the stale e2 slot cleanly and returns null (not e2's 95!)
+    check(health.insert(e4, 120i32) matches null);
+    check(health.get(e4) matches 120i32?);
+    check(not health.contains(e2));
+    check(health.len() == 3);
+
+    -- Destroy e1 in primary, then prune_dead cleans up both SecondaryMaps!
+    let _ = entities.remove(e1);
+    check(health.prune_dead(entities.ref) == 1);
+    check(health.len() == 2);
+    check(not health.contains(e1));
+    check(health.get(e3) matches 60i32?);
+    check(health.get(e4) matches 120i32?);
+
+    -- `names` had e1 (dead) and e2 (dead, superseded by e4) -> prune_dead removes BOTH!
+    check(names.prune_dead(entities.ref) == 2);
+    check(names.is_empty());
+
+    -- SecondaryMap DenseView (`AsCell`)
+    let hview = health.as_view();
+    check(hview.len() == 2);
+    var total_hp: i32 = 0;
+    var i: usize = 0;
+    while i < hview.len() {
+        if hview.value_at(i) is hp? do {
+            total_hp = total_hp + hp;
+        }
+        i = i + 1;
+    }
+    check(total_hp == 180i32);
+}
+
+test slot_map_high_frequency_churn_reuse_stress {
+    var sm = SlotMap<u64>.new();
+    var sec = SecondaryMap<u64>.new();
+    var live_keys = Vec<SlotKey>.new();
+    var stale_keys = Vec<SlotKey>.new();
+
+    -- Seed 32 live items
+    var i: u64 = 0;
+    while i < 32u64 {
+        let k = sm.insert(i * 10u64);
+        let _ = sec.insert(k, i * 100u64);
+        live_keys.push(k) ! { _ => { check(false); } };
+        i = i + 1u64;
+    }
+    check(sm.len() == 32);
+    check(sm.slot_count() == 32);
+
+    -- 500 cycles of remove-one / insert-one: free list must keep slot_count == 32!
+    var rng: u64 = 123456789u64;
+    var round: u64 = 0;
+    while round < 500u64 {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1u64);
+        let pick_u64 = builtin.math.bit_and(rng.wrapping_shr(32), 31u64);
+        let pick = usize.as(TryFrom<u64>).try_from(pick_u64) match {
+            v! => v,
+            error _ => 0usize,
+        }
+        let old_k = live_keys.get(pick) match {
+            k? => k,
+            null => SlotKey.null_key(),
+        }
+        check(sm.remove(old_k) matches _?);
+        check(sec.remove(old_k) matches _?);
+        if round < 64u64 {
+            stale_keys.push(old_k) ! { _ => { check(false); } };
+        }
+        let val = 1000u64 + round;
+        let new_k = sm.insert(val);
+        let _ = sec.insert(new_k, val * 2u64);
+        let _ = live_keys.set(pick, new_k);
+        round = round + 1u64;
+    }
+
+    -- Slot directory NEVER grew beyond 32 slots despite 500 churn cycles!
+    check(sm.len() == 32);
+    check(sm.slot_count() == 32);
+    check(sm.free_count() == 0);
+    check(sec.len() == 32);
+
+    -- Every single live key is present and matches across primary & secondary
+    var idx: usize = 0;
+    while idx < live_keys.len() {
+        if live_keys.get(idx) is k? do {
+            let v1 = sm.get(k) match { v? => v, null => { check(false); 0u64 } }
+            let v2 = sec.get(k) match { v? => v, null => { check(false); 0u64 } }
+            check(v2 == v1 * 2u64);
+        }
+        idx = idx + 1;
+    }
+
+    -- Every single recorded stale key is strictly rejected (0 ABA violations!)
+    idx = 0;
+    while idx < stale_keys.len() {
+        if stale_keys.get(idx) is sk? do {
+            check(not sm.contains(sk));
+            check(not sec.contains(sk));
+        }
+        idx = idx + 1;
+    }
+}
+
+test slot_map_custom_arena_and_fixed_buffer_allocators {
+    -- 1. ArenaAllocator backing both SlotMap and SecondaryMap
+    var arena = ArenaAllocator.new();
+    {
+        var sm = SlotMap<i64, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(16) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var sec = SecondaryMap<i64, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(16) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var all_keys = Vec<SlotKey, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(64) ! {
+            _ => {
+                check(false);
+                return;
+            },
+        };
+        var i: i64 = 0;
+        while i < 64i64 {
+            let k = sm.insert(i * 3i64) ! {
+                _ => {
+                    check(false);
+                    return;
+                },
+            };
+            let _ = sec.insert(k, i * 5i64) ! {
+                _ => {
+                    check(false);
+                    return;
+                },
+            };
+            all_keys.push(k) ! {
+                _ => {
+                    check(false);
+                    return;
+                },
+            };
+            i = i + 1i64;
+        }
+        var j: usize = 0;
+        while j < all_keys.len() {
+            if builtin.math.bit_and(j, 1usize) == 0usize {
+                if all_keys.get(j) is k? do {
+                    check(sm.remove(k) matches _?);
+                }
+            }
+            j = j + 1;
+        }
+        check(sm.len() == 32);
+        check(sec.len() == 64);
+        check(sec.prune_dead(sm.ref) == 32);
+        check(sec.len() == 32);
+        check(arena.total_allocated() > 0);
+    }
+
+    -- 2. FixedBufferAllocator verifying explicit AllocErr.OutOfMemory on SlotMap
+    let layout = Layout.new(64, 8) match {
+        l? => l,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let block = DefaultAllocator.default.as(Allocator).allocate(layout) ! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    {
+        var tiny = SlotMap<u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new();
+        var hit_oom = false;
+        var n: u64 = 0;
+        while n < 32u64 {
+            tiny.insert(n) match {
+                _! => {},
+                error err => {
+                    check(err matches AllocErr.OutOfMemory);
+                    hit_oom = true;
+                    break;
+                },
+            }
+            n = n + 1u64;
+        }
+        check(hit_oom);
+    }
+    unsafe {
+        DefaultAllocator.default.as(Allocator).deallocate(block);
+    }
+}

@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "chrono_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Howard Hinnant Gregorian calendar, ISO-8601 weeks, RFC 3339 / ISO-8601 codec, and fixed timezones",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        datetime: {
+            namespace: "lang.flurry",
+            version: "^0.1.0",
+            path: "../../ecosystem/datetime",
+        },
+    },
+}

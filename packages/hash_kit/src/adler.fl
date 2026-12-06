@@ -1,0 +1,101 @@
+use std.prelude.*;
+use bits.bit_or32;
+
+pub const ADLER32_MOD: u32 = 65521;
+const ADLER_NMAX: usize = 5552;
+
+pub struct Adler32 {
+    s1: u32,
+    s2: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Adler32;
+
+impl Adler32 {
+    pub pure fn new() -> Self {
+        Adler32 { s1: 1, s2: 0 }
+    }
+
+    pub fn reset(*self) {
+        self.s1.* = 1;
+        self.s2.* = 0;
+    }
+
+    pub fn update_byte(*self, byte: u8) {
+        let a = self.s1.*.wrapping_add(byte.as(u32)) % 65521;
+        let b = self.s2.*.wrapping_add(a) % 65521;
+        self.s1.* = a;
+        self.s2.* = b;
+    }
+
+    pub fn update(*self, data: Slice<u8>) {
+        let len = data.len();
+        var s1 = self.s1.*;
+        var s2 = self.s2.*;
+        var i: usize = 0;
+        while i < len {
+            var rem = len - i;
+            if rem > ADLER_NMAX {
+                rem = ADLER_NMAX;
+            }
+            let block_end = i + rem;
+            while i < block_end {
+                let b = data.get(i) match { v? => v.as(u32), null => 0 };
+                s1 = s1.wrapping_add(b);
+                s2 = s2.wrapping_add(s1);
+                i = i + 1;
+            }
+            s1 = s1 % 65521;
+            s2 = s2 % 65521;
+        }
+        self.s1.* = s1;
+        self.s2.* = s2;
+    }
+
+    pub fn update_str(*self, text: str) {
+        let len = text.byte_length();
+        var s1 = self.s1.*;
+        var s2 = self.s2.*;
+        var i: u64 = 0;
+        let nmax: u64 = 5552;
+        while i < len {
+            var rem = len - i;
+            if rem > nmax {
+                rem = nmax;
+            }
+            let block_end = i + rem;
+            while i < block_end {
+                let b = text.byte(i) match { v? => v.as(u32), null => 0 };
+                s1 = s1.wrapping_add(b);
+                s2 = s2.wrapping_add(s1);
+                i = i + 1;
+            }
+            s1 = s1 % 65521;
+            s2 = s2 % 65521;
+        }
+        self.s1.* = s1;
+        self.s2.* = s2;
+    }
+
+    pub fn finalize(*self) -> u32 {
+        bit_or32(self.s2.*.wrapping_shl(16), self.s1.*)
+    }
+}
+
+impl Default for Adler32 {
+    fn default() -> Self {
+        Adler32.new()
+    }
+}
+
+pub fn adler32(data: Slice<u8>) -> u32 {
+    var a = Adler32.new();
+    a.ref.update(data);
+    a.ref.finalize()
+}
+
+pub fn adler32_str(text: str) -> u32 {
+    var a = Adler32.new();
+    a.ref.update_str(text);
+    a.ref.finalize()
+}

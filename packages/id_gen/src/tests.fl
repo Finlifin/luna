@@ -1,0 +1,347 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use prng.{Pcg32, Random, Xoshiro256PlusPlus};
+use errors.IdErr;
+use snowflake_impl.{SnowflakeGenerator, SnowflakeId, TWITTER_EPOCH_MS};
+use ulid_impl.{MonotonicUlid, Ulid};
+use uuid_impl.{Uuid, UuidVariant};
+
+fn lex_lt_str(a: str, b: str) -> bool {
+    let la = a.byte_length();
+    let lb = b.byte_length();
+    let n = if la < lb { la } else { lb };
+    var i: u64 = 0;
+    while i < n {
+        let ca = a.byte(i) match { v? => v, null => 0 };
+        let cb = b.byte(i) match { v? => v, null => 0 };
+        if ca < cb {
+            return true;
+        }
+        if ca > cb {
+            return false;
+        }
+        i = i + 1;
+    }
+    la < lb
+}
+
+test uuid_v4_version_variant_and_roundtrip {
+    var rng = Xoshiro256PlusPlus.from_seed(42);
+    let u1 = Uuid.new_v4(rng.ref);
+    let u2 = Uuid.new_v4(rng.ref);
+
+    let v1 = u1.ref.version();
+    let var1 = u1.ref.variant();
+    let ts1 = u1.ref.timestamp_ms();
+    let diff = u1 != u2;
+    assumes v1 == 4;
+    assumes var1 matches UuidVariant.rfc9562;
+    assumes ts1 matches null;
+    assumes diff;
+
+    -- String format (36 chars) & parse round-trip + bytes/u128 round-trip
+    let s1 = u1.ref.to_string();
+    let s1_len = s1.ref.len();
+    assumes s1_len == 36;
+    let parsed = Uuid.parse(s1.ref.as_str()) ! { _ => { assumes false; Uuid.nil() } };
+    let eq_parsed = parsed == u1;
+    assumes eq_parsed;
+
+    let raw128 = u1.ref.to_u128();
+    let from128 = Uuid.from_u128(raw128);
+    let eq_128 = from128 == u1;
+    assumes eq_128;
+    let bytes = u1.ref.as_bytes();
+    let from_b = Uuid.from_bytes(bytes);
+    let eq_b = from_b == u1;
+    assumes eq_b;
+
+    -- Parse rejects malformed UUIDs
+    var bad_len = false;
+    let _ = Uuid.parse("1234") ! {
+        IdErr.InvalidLength => { bad_len = true; Uuid.nil() },
+        _ => Uuid.nil(),
+    };
+    assumes bad_len;
+
+    var bad_fmt = false;
+    let _ = Uuid.parse("017f22e2_79b0_7cc3_98c4_dc0c0c07398f") ! {
+        IdErr.InvalidFormat => { bad_fmt = true; Uuid.nil() },
+        _ => Uuid.nil(),
+    };
+    assumes bad_fmt;
+
+    var bad_chr = false;
+    let _ = Uuid.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398z") ! {
+        IdErr.InvalidCharacter => { bad_chr = true; Uuid.nil() },
+        _ => Uuid.nil(),
+    };
+    assumes bad_chr;
+}
+
+test uuid_v7_rfc9562_vector_and_time_ordering {
+    -- RFC 9562 Appendix A.6 official UUIDv7 example vector
+    let u = Uuid.from_v7_parts(0x017F22E279B0, 0x0CC3, 0x18C4DC0C0C07398F) ! {
+        _ => { assumes false; Uuid.nil() },
+    };
+    let ver = u.ref.version();
+    let variant = u.ref.variant();
+    assumes ver == 7;
+    assumes variant matches UuidVariant.rfc9562;
+    let ts_opt = u.ref.timestamp_ms();
+    let ts_ok = ts_opt match { t? => t == 0x017F22E279B0, null => false };
+    assumes ts_ok;
+
+    -- Format using custom ArenaAllocator
+    var arena = ArenaAllocator<>.new();
+    let formatted = u.ref.to_string<.A = ArenaAllocator<>, .allocator = arena.ref>() ! {
+        _ => {
+            assumes false;
+            String<.A = ArenaAllocator<>, .allocator = arena.ref>.new()
+        },
+    };
+    let ok_rfc = formatted.ref.equals_str("017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+    assumes ok_rfc;
+
+    -- Case-insensitive parsing matches RFC vector
+    let parsed_upper = Uuid.parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F") ! {
+        _ => { assumes false; Uuid.nil() },
+    };
+    let eq_upper = parsed_upper == u;
+    assumes eq_upper;
+
+    -- Time-ordered sorting via `prng.Random` algebraic effect
+    var pcg = Pcg32.from_seed(9001);
+    let pcg_ptr = pcg.ref;
+    let id_t1 = Uuid.random_v7(1700000000001)# {
+        Random() => pcg_ptr.next_u64(),
+    } ! { _ => { assumes false; Uuid.nil() } };
+    let id_t2 = Uuid.random_v7(1700000000002)# {
+        Random() => pcg_ptr.next_u64(),
+    } ! { _ => { assumes false; Uuid.nil() } };
+    let ord_ok = id_t1 < id_t2;
+    assumes ord_ok;
+    let s1 = id_t1.ref.to_string();
+    let s2 = id_t2.ref.to_string();
+    let lex_ok = lex_lt_str(s1.ref.as_str(), s2.ref.as_str());
+    assumes lex_ok;
+
+    -- Overflowing 48-bit timestamp returns TimestampOverflow
+    var ts_ovf = false;
+    let _ = Uuid.from_v7_parts(0x0001000000000000, 0, 0) ! {
+        IdErr.TimestampOverflow => { ts_ovf = true; Uuid.nil() },
+        _ => Uuid.nil(),
+    };
+    assumes ts_ovf;
+}
+
+test ulid_crockford_vectors_and_aliases {
+    -- Official ULID specification timestamp vector: 1469918176385 -> "01ARYZ6S41..."
+    let u = Ulid.from_parts(1469918176385, 0, 0) ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let s = u.ref.to_string();
+    let ok_spec = s.ref.equals_str("01ARYZ6S410000000000000000");
+    assumes ok_spec;
+
+    let parsed = Ulid.parse("01ARYZ6S410000000000000000") ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let eq_p = parsed == u;
+    assumes eq_p;
+    let ts = parsed.ref.timestamp_ms();
+    assumes ts == 1469918176385;
+
+    -- Case-insensitivity & Crockford typo aliases (o/O -> 0, i/I/l/L -> 1)
+    let aliased = Ulid.parse("o1aryz6s4iOOOOOOOOOOoooooo") ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let eq_alias = aliased == u;
+    assumes eq_alias;
+
+    -- Max 128-bit ULID encodes to 7ZZZZ...
+    let max_u = Ulid.from_u128(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF);
+    let max_s = max_u.ref.to_string();
+    let ok_max = max_s.ref.equals_str("7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    assumes ok_max;
+    let parsed_max = Ulid.parse("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let eq_max = parsed_max == max_u;
+    assumes eq_max;
+
+    -- Overflowing 128-bit first character ('8' > '7') rejected
+    var ovf = false;
+    let _ = Ulid.parse("80000000000000000000000000") ! {
+        IdErr.TimestampOverflow => { ovf = true; Ulid.from_u128(0) },
+        _ => Ulid.from_u128(0),
+    };
+    assumes ovf;
+
+    -- Invalid Crockford character ('U') rejected
+    var bad_u = false;
+    let _ = Ulid.parse("01ARYZ6S41000000000000000U") ! {
+        IdErr.InvalidCharacter => { bad_u = true; Ulid.from_u128(0) },
+        _ => Ulid.from_u128(0),
+    };
+    assumes bad_u;
+}
+
+test monotonic_ulid_same_millisecond_and_overflow {
+    var rng = Xoshiro256PlusPlus.from_seed(555);
+    var gen = MonotonicUlid.new();
+    let ts: u64 = 1712345678900;
+
+    var prev = gen.ref.next(ts, rng.ref) ! { _ => { assumes false; Ulid.from_u128(0) } };
+    var prev_str = prev.ref.to_string();
+    var i: usize = 0;
+    while i < 500 {
+        let cur = gen.ref.next(ts, rng.ref) ! { _ => { assumes false; Ulid.from_u128(0) } };
+        let cur_str = cur.ref.to_string();
+        let strictly_gt = prev < cur;
+        let lex_gt = lex_lt_str(prev_str.ref.as_str(), cur_str.ref.as_str());
+        assumes strictly_gt;
+        assumes lex_gt;
+        prev = cur;
+        prev_str = cur_str;
+        i = i + 1;
+    }
+
+    -- Advancing timestamp resets random payload cleanly and stays strictly greater
+    let next_ms = gen.ref.next(ts + 1, rng.ref) ! { _ => { assumes false; Ulid.from_u128(0) } };
+    let after_ok = prev < next_ms;
+    assumes after_ok;
+    let next_ts = next_ms.ref.timestamp_ms();
+    assumes next_ts == ts + 1;
+
+    -- 80-bit random carry from rand_lo = u64.MAX into rand_hi, then overflow at all 1s
+    let almost_max = Ulid.from_parts(ts, 0xFFFE, 0xFFFFFFFFFFFFFFFF) ! { _ => Ulid.from_u128(0) };
+    var carry_gen = MonotonicUlid.from_last(almost_max);
+    let carried = carry_gen.ref.next(ts, rng.ref) ! { _ => { assumes false; Ulid.from_u128(0) } };
+    let c_hi = carried.ref.random_hi();
+    let c_lo = carried.ref.random_lo();
+    assumes c_hi == 0xFFFF;
+    assumes c_lo == 0;
+
+    let at_max = Ulid.from_parts(ts, 0xFFFF, 0xFFFFFFFFFFFFFFFF) ! { _ => Ulid.from_u128(0) };
+    var ovf_gen = MonotonicUlid.from_last(at_max);
+    var hit_ovf = false;
+    let _ = ovf_gen.ref.next(ts, rng.ref) ! {
+        IdErr.MonotonicRandomOverflow => { hit_ovf = true; Ulid.from_u128(0) },
+        _ => Ulid.from_u128(0),
+    };
+    assumes hit_ovf;
+}
+
+test snowflake_bit_layout_clock_rollback_and_sequence_overflow {
+    -- Invalid datacenter or worker rejected
+    let bad_cfg = SnowflakeGenerator.new(.datacenter_id = 32, .worker_id = 0) match {
+        _! => false,
+        error err => err matches IdErr.InvalidNodeConfig,
+    };
+    assumes bad_cfg;
+
+    let bad_wk = SnowflakeGenerator.new(.datacenter_id = 0, .worker_id = 32) match {
+        _! => false,
+        error err => err matches IdErr.InvalidNodeConfig,
+    };
+    assumes bad_wk;
+
+    var gen = SnowflakeGenerator.new(.epoch_ms = TWITTER_EPOCH_MS, .datacenter_id = 17, .worker_id = 23) match {
+        g! => g,
+        error _ => {
+            assumes false;
+            return;
+        },
+    };
+
+    let t0 = TWITTER_EPOCH_MS + 1000000;
+    let id0 = gen.ref.next_id(t0) ! { _ => { assumes false; SnowflakeId.from_u64(0) } };
+    let id1 = gen.ref.next_id(t0) ! { _ => { assumes false; SnowflakeId.from_u64(0) } };
+    let id2 = gen.ref.next_id(t0 + 1) ! { _ => { assumes false; SnowflakeId.from_u64(0) } };
+
+    let d0 = id0.ref.timestamp_delta();
+    let dc0 = id0.ref.datacenter_id();
+    let wk0 = id0.ref.worker_id();
+    let sq0 = id0.ref.sequence();
+    let sq1 = id1.ref.sequence();
+    let sq2 = id2.ref.sequence();
+    let ms0 = id0.ref.timestamp_ms(.epoch_ms = TWITTER_EPOCH_MS);
+    let ord01 = id0 < id1;
+    let ord12 = id1 < id2;
+    assumes d0 == 1000000;
+    assumes ms0 == t0;
+    assumes dc0 == 17;
+    assumes wk0 == 23;
+    assumes sq0 == 0;
+    assumes sq1 == 1;
+    assumes sq2 == 0;
+    assumes ord01 and ord12;
+
+    -- Clock moving backwards returns ClockMovedBackwards
+    var rollback = false;
+    let _ = gen.ref.next_id(t0) ! {
+        IdErr.ClockMovedBackwards => { rollback = true; SnowflakeId.from_u64(0) },
+        _ => SnowflakeId.from_u64(0),
+    };
+    assumes rollback;
+
+    -- Timestamp before epoch returns ClockMovedBackwards
+    var pre_epoch = false;
+    let _ = gen.ref.next_id(TWITTER_EPOCH_MS - 1) ! {
+        IdErr.ClockMovedBackwards => { pre_epoch = true; SnowflakeId.from_u64(0) },
+        _ => SnowflakeId.from_u64(0),
+    };
+    assumes pre_epoch;
+
+    -- Exhaust all 4096 sequences in one millisecond, then 4097th returns SequenceOverflow
+    let burst_ts = t0 + 50;
+    var n: usize = 0;
+    while n < 4096 {
+        let id = gen.ref.next_id(burst_ts) ! { _ => { assumes false; SnowflakeId.from_u64(0) } };
+        let sq = id.ref.sequence();
+        let expected_sq = u16.as(TryFrom<usize>).try_from(n) ! { _ => 0 };
+        assumes sq == expected_sq;
+        n = n + 1;
+    }
+    var seq_ovf = false;
+    let _ = gen.ref.next_id(burst_ts) ! {
+        IdErr.SequenceOverflow => { seq_ovf = true; SnowflakeId.from_u64(0) },
+        _ => SnowflakeId.from_u64(0),
+    };
+    assumes seq_ovf;
+
+    -- Next millisecond recovers cleanly with sequence 0
+    let recovered = gen.ref.next_id(burst_ts + 1) ! { _ => { assumes false; SnowflakeId.from_u64(0) } };
+    let rec_sq = recovered.ref.sequence();
+    assumes rec_sq == 0;
+}
+
+test effectful_uuid_v4_and_monotonic_ulid {
+    var rng = Xoshiro256PlusPlus.from_seed(20261206);
+    let rng_ptr = rng.ref;
+
+    let v4a = Uuid.random_v4()# { Random() => rng_ptr.next_u64() };
+    let v4b = Uuid.random_v4()# { Random() => rng_ptr.next_u64() };
+    let ver_a = v4a.ref.version();
+    let var_a = v4a.ref.variant();
+    let diff = v4a != v4b;
+    assumes ver_a == 4;
+    assumes var_a matches UuidVariant.rfc9562;
+    assumes diff;
+
+    var mono = MonotonicUlid.new();
+    let mono_ptr = mono.ref;
+    let u1 = mono_ptr.next_random(1750000000000)# { Random() => rng_ptr.next_u64() } ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let u2 = mono_ptr.next_random(1750000000000)# { Random() => rng_ptr.next_u64() } ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let u3 = Ulid.random(1750000000001)# { Random() => rng_ptr.next_u64() } ! {
+        _ => { assumes false; Ulid.from_u128(0) },
+    };
+    let ord12 = u1 < u2;
+    let ord23 = u2 < u3;
+    assumes ord12 and ord23;
+}

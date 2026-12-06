@@ -1,0 +1,338 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use errors.GlobErr;
+use glob.Glob;
+
+pub enum RuleMatch {
+    no_match,
+    ignored(usize),
+    unignored(usize),
+}
+
+derive Copy, Clone, Eq, Debug for RuleMatch;
+
+struct CompiledRule
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    direct_glob: Glob<.A = A, .allocator = allocator>,
+    descendant_glob: Glob<.A = A, .allocator = allocator>,
+    negated: bool,
+    dir_only: bool,
+}
+
+fn trim_gitignore_line_end(line: str) -> usize {
+    var end = line.len();
+    if end > 0 {
+        let last = line.byte((end - 1).as(u64)) match {
+            b? => b,
+            null => 0u8,
+        }
+        if last == 13 {
+            -- Strip '\r'
+            end = end - 1;
+        }
+    }
+    -- Strip trailing unescaped spaces
+    while end > 0 {
+        let b = line.byte((end - 1).as(u64)) match {
+            v? => v,
+            null => break,
+        }
+        if b != 32 {
+            break;
+        }
+        if end >= 2 {
+            let prev = line.byte((end - 2).as(u64)) match {
+                v? => v,
+                null => 0u8,
+            }
+            if prev == 92 {
+                break;
+            }
+        }
+        end = end - 1;
+    }
+    end
+}
+
+fn strip_leading_slash_or_dot_slash(path: str) -> &path str {
+    var start: u64 = 0;
+    let len = path.byte_length();
+    if len >= 2 {
+        let b0 = path.byte(0) match { v? => v, null => 0u8 };
+        let b1 = path.byte(1) match { v? => v, null => 0u8 };
+        if b0 == 46 and b1 == 47 {
+            start = 2;
+        }
+    }
+    while start < len {
+        let b = path.byte(start) match { v? => v, null => 0u8 };
+        if b != 47 {
+            break;
+        }
+        start = start + 1;
+    }
+    path.slice(start, len) match {
+        s? => s,
+        null => "",
+    }
+}
+
+pub struct RuleSet
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rules: Vec<CompiledRule<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl RuleSet<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        RuleSet<.A = A, .allocator = alloc> {
+            rules: Vec<CompiledRule<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn add_rule_raw(*self, raw_line: str) -> ![AllocErr, GlobErr] bool {
+        let end = trim_gitignore_line_end(raw_line);
+        if end == 0 {
+            return false;
+        }
+        let line = raw_line.slice(0u64, end.as(u64)) match {
+            s? => s,
+            null => return false,
+        }
+        let first = line.byte(0u64) match {
+            v? => v,
+            null => return false,
+        }
+        if first == 35 {
+            -- Comment line '#'
+            return false;
+        }
+        var negated = false;
+        var pat_start: usize = 0;
+        if first == 33 {
+            -- Negation '!'
+            negated = true;
+            pat_start = 1;
+        } else if first == 92 and end >= 2 {
+            let second = line.byte(1u64) match {
+                v? => v,
+                null => 0u8,
+            }
+            if second == 35 or second == 33 {
+                pat_start = 1;
+            }
+        }
+        if pat_start >= end {
+            return false;
+        }
+
+        var pat_end = end;
+        var dir_only = false;
+        let last_b = line.byte((pat_end - 1).as(u64)) match {
+            v? => v,
+            null => 0u8,
+        }
+        if last_b == 47 {
+            dir_only = true;
+            pat_end = pat_end - 1;
+        }
+        if pat_start >= pat_end {
+            return false;
+        }
+
+        -- Check if remaining pattern contains '/' -> anchored to root
+        var has_slash = false;
+        var k = pat_start;
+        while k < pat_end {
+            let b = line.byte(k.as(u64)) match {
+                v? => v,
+                null => break,
+            }
+            if b == 47 {
+                has_slash = true;
+                break;
+            }
+            k = k + 1;
+        }
+
+        if has_slash {
+            let p0 = line.byte(pat_start.as(u64)) match {
+                v? => v,
+                null => 0u8,
+            }
+            if p0 == 47 {
+                pat_start = pat_start + 1;
+            }
+        }
+        if pat_start >= pat_end {
+            return false;
+        }
+
+        let core = line.slice(pat_start.as(u64), pat_end.as(u64)) match {
+            s? => s,
+            null => return false,
+        }
+
+        var direct_pat = String<.A = A, .allocator = alloc>.new();
+        if not has_slash {
+            direct_pat.ref.push_str("**/")!;
+        }
+        direct_pat.ref.push_str(core)!;
+
+        var desc_pat = String<.A = A, .allocator = alloc>.new();
+        desc_pat.ref.push_str(direct_pat.ref.as_str())!;
+        desc_pat.ref.push_str("/**")!;
+
+        let direct_glob = Glob<.A = A, .allocator = alloc>.compile_raw(direct_pat.ref.as_str())!;
+        let desc_glob = Glob<.A = A, .allocator = alloc>.compile_raw(desc_pat.ref.as_str())!;
+
+        self.rules.push(CompiledRule<.A = A, .allocator = alloc> {
+            direct_glob: direct_glob,
+            descendant_glob: desc_glob,
+            negated: negated,
+            dir_only: dir_only,
+        })!;
+        true
+    }
+
+    pub fn add_rule(*self, raw_line: str) -> !DecideAllocErr(alloc) !GlobErr bool {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.add_rule_raw(raw_line)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.add_rule_raw(raw_line)
+        }
+    }
+
+    fn parse_raw(content: str) -> ![AllocErr, GlobErr] Self {
+        var set = RuleSet<.A = A, .allocator = alloc>.new();
+        let len = content.len();
+        var line_start: usize = 0;
+        var i: usize = 0;
+        while i <= len {
+            let is_nl = if i < len {
+                content.byte(i.as(u64)) match {
+                    b? => b == 10,
+                    null => false,
+                }
+            } else {
+                true
+            }
+            if is_nl {
+                let line = content.slice(line_start.as(u64), i.as(u64)) match {
+                    s? => s,
+                    null => "",
+                }
+                let _ = set.ref.add_rule_raw(line)!;
+                line_start = i + 1;
+            }
+            i = i + 1;
+        }
+        set
+    }
+
+    pub fn parse(content: str) -> !DecideAllocErr(alloc) !GlobErr Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            Self.parse_raw(content)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            Self.parse_raw(content)
+        }
+    }
+
+    fn evaluate_raw(*self, path: str, is_dir: bool) -> !AllocErr RuleMatch {
+        let norm = strip_leading_slash_or_dot_slash(path);
+        var state = RuleMatch.no_match;
+        let slice = self.rules.as_slice();
+        let cnt = slice.ref.len();
+        var i: usize = 0;
+        while i < cnt {
+            let rule = slice.ref.get_ref(i) match {
+                p? => p,
+                null => break,
+            }
+            var hit = false;
+            if rule.dir_only.* {
+                let d_hit = if is_dir {
+                    rule.direct_glob.is_match_raw(norm)!
+                } else {
+                    false
+                };
+                if d_hit {
+                    hit = true;
+                } else {
+                    let desc_hit = rule.descendant_glob.is_match_raw(norm)!;
+                    if desc_hit {
+                        hit = true;
+                    }
+                }
+            } else {
+                let d_hit = rule.direct_glob.is_match_raw(norm)!;
+                if d_hit {
+                    hit = true;
+                } else {
+                    let desc_hit = rule.descendant_glob.is_match_raw(norm)!;
+                    if desc_hit {
+                        hit = true;
+                    }
+                }
+            }
+            if hit {
+                state = if rule.negated.* {
+                    RuleMatch.unignored(i)
+                } else {
+                    RuleMatch.ignored(i)
+                };
+            }
+            i = i + 1;
+        }
+        state
+    }
+
+    pub fn evaluate(
+        *self,
+        path: str,
+        .is_dir: bool = false,
+    ) -> !DecideAllocErr(alloc) RuleMatch {
+        deliver_alloc<alloc>(self.evaluate_raw(path, is_dir))
+    }
+
+    fn is_ignored_raw(*self, path: str, is_dir: bool) -> !AllocErr bool {
+        self.evaluate_raw(path, is_dir)! match {
+            .ignored(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_ignored(
+        *self,
+        path: str,
+        .is_dir: bool = false,
+    ) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.is_ignored_raw(path, is_dir))
+    }
+}

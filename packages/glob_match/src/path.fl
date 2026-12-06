@@ -1,0 +1,483 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use errors.GlobErr;
+
+pure fn slice_u64(s: str, start: u64, end: u64) -> &s str {
+    s.slice(start, end) match {
+        sub? => sub,
+        null => "",
+    }
+}
+
+pure fn strip_trailing_slashes_end(path: str) -> u64 {
+    let len = path.byte_length();
+    if len == 0 {
+        return 0;
+    }
+    var end = len;
+    while end > 1 {
+        let b = path.byte(end - 1) match {
+            v? => v,
+            null => break,
+        }
+        if b != 47 {
+            break;
+        }
+        end = end - 1;
+    }
+    end
+}
+
+pub pure fn path_is_absolute(path: str) -> bool {
+    if path.byte_length() == 0 {
+        return false;
+    }
+    path.byte(0) match {
+        b? => b == 47,
+        null => false,
+    }
+}
+
+pub pure fn path_parent(path: str) -> &path ?str {
+    let len = path.byte_length();
+    if len == 0 {
+        return null;
+    }
+    let end = strip_trailing_slashes_end(path);
+    if end == 1 {
+        let b0 = path.byte(0) match {
+            v? => v,
+            null => 0u8,
+        }
+        if b0 == 47 {
+            -- "/" has no parent
+            return null;
+        }
+    }
+    var i = end;
+    while i > 0 {
+        i = i - 1;
+        let b = path.byte(i) match {
+            v? => v,
+            null => break,
+        }
+        if b == 47 {
+            -- Trim repeated slashes before parent boundary, keeping "/" if root
+            var parent_end = i;
+            while parent_end > 1 {
+                let pb = path.byte(parent_end - 1) match {
+                    v? => v,
+                    null => break,
+                }
+                if pb != 47 {
+                    break;
+                }
+                parent_end = parent_end - 1;
+            }
+            if parent_end == 0 {
+                return slice_u64(path, 0, 1);
+            }
+            return slice_u64(path, 0, parent_end);
+        }
+    }
+    ""
+}
+
+pub pure fn path_file_name(path: str) -> &path ?str {
+    let len = path.byte_length();
+    if len == 0 {
+        return null;
+    }
+    let end = strip_trailing_slashes_end(path);
+    if end == 1 {
+        let b0 = path.byte(0) match {
+            v? => v,
+            null => 0u8,
+        }
+        if b0 == 47 {
+            return null;
+        }
+    }
+    var start: u64 = 0;
+    var i = end;
+    while i > 0 {
+        i = i - 1;
+        let b = path.byte(i) match {
+            v? => v,
+            null => break,
+        }
+        if b == 47 {
+            start = i + 1;
+            break;
+        }
+    }
+    if start >= end {
+        return null;
+    }
+    let name = slice_u64(path, start, end);
+    -- "." and ".." are not file names per POSIX / Rust Path semantics
+    let nlen = name.byte_length();
+    if nlen == 1 {
+        let b0 = name.byte(0) match {
+            v? => v,
+            null => 0u8,
+        }
+        if b0 == 46 {
+            return null;
+        }
+    } else if nlen == 2 {
+        let b0 = name.byte(0) match {
+            v? => v,
+            null => 0u8,
+        }
+        let b1 = name.byte(1) match {
+            v? => v,
+            null => 0u8,
+        }
+        if b0 == 46 and b1 == 46 {
+            return null;
+        }
+    }
+    name
+}
+
+pub pure fn path_extension(path: str) -> &path ?str {
+    let name = path_file_name(path) match {
+        n? => n,
+        null => return null,
+    }
+    let nlen = name.byte_length();
+    if nlen <= 1 {
+        return null;
+    }
+    var i = nlen;
+    while i > 0 {
+        i = i - 1;
+        let b = name.byte(i) match {
+            v? => v,
+            null => break,
+        }
+        if b == 46 {
+            -- Leading dot (e.g., ".gitignore") is NOT an extension
+            if i == 0 {
+                return null;
+            }
+            return slice_u64(name, i + 1, nlen);
+        }
+    }
+    null
+}
+
+pub pure fn path_stem(path: str) -> &path ?str {
+    let name = path_file_name(path) match {
+        n? => n,
+        null => return null,
+    }
+    let nlen = name.byte_length();
+    var i = nlen;
+    while i > 0 {
+        i = i - 1;
+        let b = name.byte(i) match {
+            v? => v,
+            null => break,
+        }
+        if b == 46 {
+            if i == 0 {
+                return name;
+            }
+            return slice_u64(name, 0, i);
+        }
+    }
+    name
+}
+
+struct SegSpan {
+    start: usize,
+    end: usize,
+    is_dotdot: bool,
+}
+
+derive Copy, Clone, Eq for SegSpan;
+
+pure fn seg_is_dot(s: str, start: usize, end: usize) -> bool {
+    if end - start != 1 {
+        return false;
+    }
+    s.byte(start.as(u64)) match {
+        b? => b == 46,
+        null => false,
+    }
+}
+
+pure fn seg_is_dotdot(s: str, start: usize, end: usize) -> bool {
+    if end - start != 2 {
+        return false;
+    }
+    let b0 = s.byte(start.as(u64)) match {
+        b? => b,
+        null => 0u8,
+    }
+    let b1 = s.byte((start + 1).as(u64)) match {
+        b? => b,
+        null => 0u8,
+    }
+    b0 == 46 and b1 == 46
+}
+
+pure fn seg_equals(a: str, a_s: usize, a_e: usize, b: str, b_s: usize, b_e: usize) -> bool {
+    let len = a_e - a_s;
+    if len != b_e - b_s {
+        return false;
+    }
+    var i: usize = 0;
+    while i < len {
+        let ba = a.byte((a_s + i).as(u64)) match {
+            v? => v,
+            null => return false,
+        }
+        let bb = b.byte((b_s + i).as(u64)) match {
+            v? => v,
+            null => return false,
+        }
+        if ba != bb {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn collect_normalized_segments(
+    path: str,
+) -> !AllocErr Tuple<bool, Vec<SegSpan, .A = A, .allocator = alloc>>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let is_abs = path_is_absolute(path);
+    let len = path.len();
+    var stack = Vec<SegSpan, .A = A, .allocator = alloc>.new();
+    var i: usize = 0;
+    while i < len {
+        -- Skip '/'
+        while i < len {
+            let b = path.byte(i.as(u64)) match {
+                v? => v,
+                null => break,
+            }
+            if b != 47 {
+                break;
+            }
+            i = i + 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len {
+            let b = path.byte(i.as(u64)) match {
+                v? => v,
+                null => break,
+            }
+            if b == 47 {
+                break;
+            }
+            i = i + 1;
+        }
+        let end = i;
+        if seg_is_dot(path, start, end) {
+            continue;
+        }
+        if seg_is_dotdot(path, start, end) {
+            let slen = stack.ref.len();
+            if slen > 0 {
+                let top = stack.ref.get(slen - 1) match {
+                    v? => v,
+                    null => SegSpan { start: 0, end: 0, is_dotdot: true },
+                }
+                if not top.is_dotdot {
+                    let _ = stack.ref.pop();
+                    continue;
+                }
+            }
+            if not is_abs {
+                stack.ref.push(SegSpan {
+                    start: start,
+                    end: end,
+                    is_dotdot: true,
+                })!;
+            }
+        } else {
+            stack.ref.push(SegSpan {
+                start: start,
+                end: end,
+                is_dotdot: false,
+            })!;
+        }
+    }
+    (is_abs, stack)
+}
+
+fn path_normalize_raw(path: str) -> !AllocErr String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let (is_abs, segs) = collect_normalized_segments<A, alloc>(path)!;
+    var out = String<.A = A, .allocator = alloc>.new();
+    let cnt = segs.ref.len();
+    if cnt == 0 {
+        if is_abs {
+            out.ref.push_str("/")!;
+        } else {
+            out.ref.push_str(".")!;
+        }
+        return out;
+    }
+    if is_abs {
+        out.ref.push_str("/")!;
+    }
+    var i: usize = 0;
+    while i < cnt {
+        if i > 0 {
+            out.ref.push_str("/")!;
+        }
+        let seg = segs.ref.get(i) match {
+            v? => v,
+            null => break,
+        }
+        let piece = slice_u64(path, seg.start.as(u64), seg.end.as(u64));
+        out.ref.push_str(piece)!;
+        i = i + 1;
+    }
+    out
+}
+
+pub fn path_normalize(path: str) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(path_normalize_raw<A, allocator>(path))
+}
+
+fn path_join_raw(base: str, other: str) -> !AllocErr String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if path_is_absolute(other) or base.len() == 0 {
+        return String<.A = A, .allocator = alloc>.from_str(other);
+    }
+    if other.len() == 0 {
+        return String<.A = A, .allocator = alloc>.from_str(base);
+    }
+    let blen = base.len();
+    let ends_with_slash = base.byte((blen - 1).as(u64)) match {
+        b? => b == 47,
+        null => false,
+    }
+    var out = String<.A = A, .allocator = alloc>.with_capacity(blen + 1 + other.len())!;
+    out.ref.push_str(base)!;
+    if not ends_with_slash {
+        out.ref.push_str("/")!;
+    }
+    out.ref.push_str(other)!;
+    out
+}
+
+pub fn path_join(
+    base: str,
+    other: str,
+) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(path_join_raw<A, allocator>(base, other))
+}
+
+fn path_relative_raw(
+    target: str,
+    base: str,
+) -> ![AllocErr, GlobErr] String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let (t_abs, t_segs) = collect_normalized_segments<A, alloc>(target)!;
+    let (b_abs, b_segs) = collect_normalized_segments<A, alloc>(base)!;
+    if t_abs != b_abs {
+        return error GlobErr.IncompatiblePathRoots;
+    }
+    let tlen = t_segs.ref.len();
+    let blen = b_segs.ref.len();
+    var common: usize = 0;
+    while common < tlen and common < blen {
+        let ts = t_segs.ref.get(common) match {
+            v? => v,
+            null => break,
+        }
+        let bs = b_segs.ref.get(common) match {
+            v? => v,
+            null => break,
+        }
+        if not seg_equals(target, ts.start, ts.end, base, bs.start, bs.end) {
+            break;
+        }
+        common = common + 1;
+    }
+    var out = String<.A = A, .allocator = alloc>.new();
+    var wrote_any = false;
+    var bi = common;
+    while bi < blen {
+        if wrote_any {
+            out.ref.push_str("/")!;
+        }
+        out.ref.push_str("..")!;
+        wrote_any = true;
+        bi = bi + 1;
+    }
+    var ti = common;
+    while ti < tlen {
+        if wrote_any {
+            out.ref.push_str("/")!;
+        }
+        let ts = t_segs.ref.get(ti) match {
+            v? => v,
+            null => break,
+        }
+        out.ref.push_str(slice_u64(target, ts.start.as(u64), ts.end.as(u64)))!;
+        wrote_any = true;
+        ti = ti + 1;
+    }
+    if not wrote_any {
+        out.ref.push_str(".")!;
+    }
+    out
+}
+
+pub fn path_relative(
+    target: str,
+    base: str,
+) -> !DecideAllocErr(allocator) !GlobErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        path_relative_raw<A, allocator>(target, base)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        path_relative_raw<A, allocator>(target, base)
+    }
+}

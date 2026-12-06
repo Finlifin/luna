@@ -1,0 +1,189 @@
+use builtin.fmt.ByteWriter;
+use encoding.{CodecErr, WireEncode}
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+
+{-
+    RFC 4648 Base16 / Hexadecimal wire encoding and decoding.
+    Supports lowercase and uppercase emission, strict case-insensitive decoding,
+    odd-length rejection, and `encoding.WireEncode<.hex_lower>` / `<.hex_upper>`.
+-}
+
+pub const HEX_LOWER_DIGITS: str = "0123456789abcdef";
+pub const HEX_UPPER_DIGITS: str = "0123456789ABCDEF";
+
+pub fn encode_hex_nibble(nibble: u8, uppercase: bool) -> u8 {
+    let idx = nibble'bitvec[0..4].as(u8).as(u64);
+    let table = if uppercase { HEX_UPPER_DIGITS } else { HEX_LOWER_DIGITS };
+    table.byte(idx) match {
+        b? => b,
+        null => 48u8,
+    }
+}
+
+pub pure fn decode_hex_nibble(ch: u8) -> ?u8 {
+    if ch >= 48u8 and ch <= 57u8 {
+        ch - 48u8
+    } else if ch >= 97u8 and ch <= 102u8 {
+        (ch - 97u8) + 10u8
+    } else if ch >= 65u8 and ch <= 70u8 {
+        (ch - 65u8) + 10u8
+    } else {
+        null
+    }
+}
+
+pub fn encode_hex_into(
+    input: Slice<u8>,
+    out: *W,
+    .uppercase: bool = false,
+) -> ![CodecErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    let len = input.len();
+    var i: usize = 0usize;
+    while i < len {
+        let b = input.get(i) match { v? => v, null => 0u8 };
+        let hi = b'bitvec[4..8].as(u8);
+        let lo = b'bitvec[0..4].as(u8);
+        out.write_byte(encode_hex_nibble(hi, uppercase))!;
+        out.write_byte(encode_hex_nibble(lo, uppercase))!;
+        i = i + 1usize;
+    }
+}
+
+pub fn decode_hex_into(
+    input: str,
+    out: *W,
+) -> ![CodecErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    let len = input.byte_length();
+    if len'bitvec[0..1].as(u8) != 0u8 {
+        return error CodecErr.MalformedInput;
+    }
+    var i: u64 = 0u64;
+    while i < len {
+        let c0 = input.byte(i) match { v? => v, null => return error CodecErr.MalformedInput };
+        let c1 = input.byte(i.wrapping_add(1u64)) match { v? => v, null => return error CodecErr.MalformedInput };
+        let hi = decode_hex_nibble(c0) match { v? => v, null => return error CodecErr.MalformedInput };
+        let lo = decode_hex_nibble(c1) match { v? => v, null => return error CodecErr.MalformedInput };
+        out.write_byte(hi.wrapping_shl(4u32).wrapping_add(lo))!;
+        i = i.wrapping_add(2u64);
+    }
+}
+
+fn encode_hex_alloc(
+    input: Slice<u8>,
+    uppercase: bool,
+) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len().saturating_mul(2usize))!;
+    encode_hex_into(input, buf.ref, .uppercase = uppercase)! {
+        CodecErr.MalformedInput => {},
+        CodecErr.UnmappableCharacter => {},
+        CodecErr.InvalidPadding => {},
+        CodecErr.OutputTooSmall => {},
+        CodecErr.UnsupportedCharset => {},
+        CodecErr.AllocFailed => {},
+    };
+    String<.A = A, .allocator = allocator>.from_utf8(buf) match {
+        s! => s,
+        error _ => String<.A = A, .allocator = allocator>.new(),
+    }
+}
+
+pub fn encode_hex(
+    input: Slice<u8>,
+    .uppercase: bool = false,
+) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(encode_hex_alloc<.A = A, .allocator = allocator>(input, uppercase))
+}
+
+fn decode_hex_alloc(
+    input: str,
+) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len().wrapping_shr(1u32))!;
+    decode_hex_into(input, buf.ref)!;
+    buf
+}
+
+pub fn decode_hex(
+    input: str,
+) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        decode_hex_alloc<.A = A, .allocator = allocator>(input)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        decode_hex_alloc<.A = A, .allocator = allocator>(input)
+    }
+}
+
+pub struct HexCodec {}
+
+derive Clone, Copy, Eq, Debug for HexCodec;
+
+impl HexCodec {
+    pub pure fn new() -> Self {
+        HexCodec {}
+    }
+}
+
+impl WireEncode<.hex_lower> for HexCodec {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        encode_hex_into(input, out, .uppercase = false)
+    }
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        decode_hex_into(input, out)
+    }
+}
+
+impl WireEncode<.hex_upper> for HexCodec {
+    fn encode_wire(
+        *self,
+        input: Slice<u8>,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        encode_hex_into(input, out, .uppercase = true)
+    }
+
+    fn decode_wire(
+        *self,
+        input: str,
+        out: *W,
+    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        decode_hex_into(input, out)
+    }
+}

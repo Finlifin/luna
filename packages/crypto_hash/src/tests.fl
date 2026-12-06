@@ -1,0 +1,316 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use blake3_impl.{Blake3, blake3, blake3_xof};
+use errors.CryptoHashErr;
+use hkdf_impl.{HkdfSha256, hkdf_sha256_expand_into, hkdf_sha256_extract};
+use hmac_impl.{HmacSha256, hmac_sha256, hmac_sha256_verify};
+use sha256_impl.{Sha256, sha256, sha256_str};
+use sha512_impl.{Sha512, sha512, sha512_str};
+use util.{ct_eq, from_hex, to_hex};
+
+fn make_blake3_input(len: usize) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    var i: usize = 0;
+    while i < len {
+        let b = u8.as(TryFrom<usize>).try_from(i % 251) ! { _ => 0 };
+        out.ref.push(b) ! { _ => { assumes false; } };
+        i = i + 1;
+    }
+    out
+}
+
+fn make_repeat(byte: u8, count: usize) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    var i: usize = 0;
+    while i < count {
+        out.ref.push(byte) ! { _ => { assumes false; } };
+        i = i + 1;
+    }
+    out
+}
+
+fn make_range(start: u8, count: usize) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    var i: usize = 0;
+    while i < count {
+        let off = u8.as(TryFrom<usize>).try_from(i) ! { _ => 0 };
+        out.ref.push(start.wrapping_add(off)) ! { _ => { assumes false; } };
+        i = i + 1;
+    }
+    out
+}
+
+test sha256_fips_180_4_vectors {
+    let d_empty = sha256_str("");
+    let h_empty = to_hex(d_empty.as_slice());
+    let ok_empty = h_empty.ref.equals_str("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assumes ok_empty;
+
+    let d_abc = sha256_str("abc");
+    let h_abc = to_hex(d_abc.as_slice());
+    let ok_abc = h_abc.ref.equals_str("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assumes ok_abc;
+
+    let d_56 = sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    let h_56 = to_hex(d_56.as_slice());
+    let ok_56 = h_56.ref.equals_str("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    assumes ok_56;
+
+    -- 1000 'a' bytes via both one-shot and streaming chunks
+    let long_a = make_repeat(97, 1000);
+    let d_long = sha256(long_a.ref.as_slice());
+    let h_long = to_hex(d_long.as_slice());
+    let ok_long = h_long.ref.equals_str("41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    assumes ok_long;
+
+    var st = Sha256.new();
+    let s = long_a.ref.as_slice();
+    s.ref.slice(0, 17) match { c? => st.ref.update(c), null => assumes false };
+    s.ref.slice(17, 199) match { c? => st.ref.update(c), null => assumes false };
+    s.ref.slice(199, 1000) match { c? => st.ref.update(c), null => assumes false };
+    let d_stream = st.ref.finalize();
+    let eq_stream = ct_eq(d_stream.as_slice(), d_long.as_slice());
+    assumes eq_stream;
+}
+
+test sha512_fips_180_4_vectors {
+    let d_empty = sha512_str("");
+    let h_empty = to_hex(d_empty.as_slice());
+    let ok_empty = h_empty.ref.equals_str("cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+    assumes ok_empty;
+
+    let d_abc = sha512_str("abc");
+    let h_abc = to_hex(d_abc.as_slice());
+    let ok_abc = h_abc.ref.equals_str("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    assumes ok_abc;
+
+    let d_112 = sha512_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu");
+    let h_112 = to_hex(d_112.as_slice());
+    let ok_112 = h_112.ref.equals_str("8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+    assumes ok_112;
+
+    var st = Sha512.new();
+    st.ref.update_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno");
+    st.ref.update_str("ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu");
+    let d_st = st.ref.finalize();
+    let same = ct_eq(d_st.as_slice(), d_112.as_slice());
+    assumes same;
+}
+
+test blake3_official_single_chunk_vectors {
+    let b0 = blake3(Slice<u8>.empty());
+    let h0 = to_hex(b0.as_slice());
+    let ok0 = h0.ref.equals_str("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+    assumes ok0;
+
+    let in1 = make_blake3_input(1);
+    let b1 = blake3(in1.ref.as_slice());
+    let h1 = to_hex(b1.as_slice());
+    let ok1 = h1.ref.equals_str("2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213");
+    assumes ok1;
+
+    let in3 = make_blake3_input(3);
+    let b3 = blake3(in3.ref.as_slice());
+    let h3 = to_hex(b3.as_slice());
+    let ok3 = h3.ref.equals_str("e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f");
+    assumes ok3;
+
+    let in64 = make_blake3_input(64);
+    let b64 = blake3(in64.ref.as_slice());
+    let h64 = to_hex(b64.as_slice());
+    let ok64 = h64.ref.equals_str("4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98");
+    assumes ok64;
+
+    let in65 = make_blake3_input(65);
+    let b65 = blake3(in65.ref.as_slice());
+    let h65 = to_hex(b65.as_slice());
+    let ok65 = h65.ref.equals_str("de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee");
+    assumes ok65;
+
+    let in1024 = make_blake3_input(1024);
+    let b1024 = blake3(in1024.ref.as_slice());
+    let h1024 = to_hex(b1024.as_slice());
+    let ok1024 = h1024.ref.equals_str("42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7");
+    assumes ok1024;
+}
+
+test blake3_official_multichunk_and_xof_vectors {
+    let in1025 = make_blake3_input(1025);
+    let xof1025 = blake3_xof(in1025.ref.as_slice(), 64);
+    let hex1025 = to_hex(xof1025.ref.as_slice());
+    let ok1025 = hex1025.ref.equals_str("d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bf");
+    assumes ok1025;
+
+    let in2048 = make_blake3_input(2048);
+    let b2048 = blake3(in2048.ref.as_slice());
+    let h2048 = to_hex(b2048.as_slice());
+    let ok2048 = h2048.ref.equals_str("e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a");
+    assumes ok2048;
+
+    let in2049 = make_blake3_input(2049);
+    let b2049 = blake3(in2049.ref.as_slice());
+    let h2049 = to_hex(b2049.as_slice());
+    let ok2049 = h2049.ref.equals_str("5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030");
+    assumes ok2049;
+
+    let in3072 = make_blake3_input(3072);
+    var st = Blake3.new();
+    let s3072 = in3072.ref.as_slice();
+    s3072.ref.slice(0, 777) match { c? => st.ref.update(c), null => assumes false };
+    s3072.ref.slice(777, 2100) match { c? => st.ref.update(c), null => assumes false };
+    s3072.ref.slice(2100, 3072) match { c? => st.ref.update(c), null => assumes false };
+    let b3072 = st.ref.finalize();
+    let h3072 = to_hex(b3072.as_slice());
+    let ok3072 = h3072.ref.equals_str("b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2");
+    assumes ok3072;
+
+    -- Verify streaming XOF read matches one-shot XOF on empty input
+    var empty_h = Blake3.new();
+    var out_reader = empty_h.ref.finalize_xof();
+    var part1 = Array<u8, 32>.from_repeat(0);
+    var part2 = Array<u8, 32>.from_repeat(0);
+    out_reader.ref.fill(part1.as_slice());
+    out_reader.ref.fill(part2.as_slice());
+    let h_p1 = to_hex(part1.as_slice());
+    let h_p2 = to_hex(part2.as_slice());
+    let ok_p1 = h_p1.ref.equals_str("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+    let ok_p2 = h_p2.ref.equals_str("e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a");
+    assumes ok_p1;
+    assumes ok_p2;
+}
+
+test hmac_sha256_rfc4231_vectors {
+    -- Test Case 1
+    let k1 = make_repeat(0x0B, 20);
+    var m1 = HmacSha256.new(k1.ref.as_slice());
+    m1.ref.update_str("Hi There");
+    let tag1 = m1.ref.finalize();
+    let h1 = to_hex(tag1.as_slice());
+    let ok1 = h1.ref.equals_str("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    assumes ok1;
+
+    -- Test Case 2
+    let k2: Array<u8, 4> = [74, 101, 102, 101];
+    var m2 = HmacSha256.new(k2.as_slice());
+    m2.ref.update_str("what do ya want for nothing?");
+    let tag2 = m2.ref.finalize();
+    let h2 = to_hex(tag2.as_slice());
+    let ok2 = h2.ref.equals_str("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    assumes ok2;
+
+    -- Test Case 3
+    let k3 = make_repeat(0xAA, 20);
+    let d3 = make_repeat(0xDD, 50);
+    let tag3 = hmac_sha256(k3.ref.as_slice(), d3.ref.as_slice());
+    let h3 = to_hex(tag3.as_slice());
+    let ok3 = h3.ref.equals_str("773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe");
+    assumes ok3;
+
+    -- Test Case 4
+    let k4 = make_range(0x01, 25);
+    let d4 = make_repeat(0xCD, 50);
+    let tag4 = hmac_sha256(k4.ref.as_slice(), d4.ref.as_slice());
+    let h4 = to_hex(tag4.as_slice());
+    let ok4 = h4.ref.equals_str("82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b");
+    assumes ok4;
+
+    -- Test Case 6: key > 64 bytes (131 bytes of 0xaa)
+    let k6 = make_repeat(0xAA, 131);
+    var m6 = HmacSha256.new(k6.ref.as_slice());
+    m6.ref.update_str("Test Using Larger Than Block-Size Key - Hash Key First");
+    let tag6 = m6.ref.finalize();
+    let h6 = to_hex(tag6.as_slice());
+    let ok6 = h6.ref.equals_str("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    assumes ok6;
+
+    -- Constant-time verify pass and tamper rejection
+    hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), tag4.as_slice()) ! { _ => { assumes false; } };
+    var bad_tag = tag4;
+    bad_tag[31].* = bad_tag[31].*.wrapping_add(1);
+    var rejected = false;
+    hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), bad_tag.as_slice()) ! {
+        CryptoHashErr.TagMismatch => { rejected = true; },
+    };
+    assumes rejected;
+}
+
+test hkdf_sha256_rfc5869_and_custom_allocator {
+    let ikm = make_repeat(0x0B, 22);
+    let salt = make_range(0x00, 13);
+    let info = make_range(0xF0, 10);
+
+    let hkdf = HkdfSha256.extract(salt.ref.as_slice(), ikm.ref.as_slice());
+    let prk = hkdf.ref.prk();
+    let prk_hex = to_hex(prk.as_slice());
+    let ok_prk = prk_hex.ref.equals_str("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    assumes ok_prk;
+
+    -- Verify custom ArenaAllocator integration for HKDF expand and to_hex
+    var arena = ArenaAllocator<>.new();
+    let okm = hkdf.ref.expand<.A = ArenaAllocator<>, .allocator = arena.ref>(info.ref.as_slice(), 42) ! {
+        _ => {
+            assumes false;
+            Vec<u8, .A = ArenaAllocator<>, .allocator = arena.ref>.new()
+        },
+    };
+    let okm_hex = to_hex<.A = ArenaAllocator<>, .allocator = arena.ref>(okm.ref.as_slice()) ! {
+        _ => {
+            assumes false;
+            String<.A = ArenaAllocator<>, .allocator = arena.ref>.new()
+        },
+    };
+    let ok_okm = okm_hex.ref.equals_str("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    assumes ok_okm;
+
+    -- Reject output length > 255 * 32
+    var too_long = false;
+    let _ = hkdf.ref.expand(info.ref.as_slice(), 8161) ! {
+        CryptoHashErr.InvalidOutputLength => {
+            too_long = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes too_long;
+}
+
+test ct_eq_and_hex_roundtrip {
+    let parsed = from_hex("deadBEEF0123456789abcdef") ! {
+        _ => {
+            assumes false;
+            Vec<u8>.new()
+        },
+    };
+    let encoded = to_hex(parsed.ref.as_slice());
+    let ok_rt = encoded.ref.equals_str("deadbeef0123456789abcdef");
+    assumes ok_rt;
+
+    let same_bytes = from_hex("deadbeef0123456789abcdef") ! { _ => Vec<u8>.new() };
+    let eq1 = ct_eq(parsed.ref.as_slice(), same_bytes.ref.as_slice());
+    assumes eq1;
+
+    var diff_bytes = same_bytes;
+    let _ = diff_bytes.ref.set(0, 0xDF);
+    let eq2 = ct_eq(parsed.ref.as_slice(), diff_bytes.ref.as_slice());
+    assumes not eq2;
+
+    var odd_err = false;
+    let _ = from_hex("abc") ! {
+        CryptoHashErr.InvalidHexLength => {
+            odd_err = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes odd_err;
+
+    var bad_ch = false;
+    let _ = from_hex("zz") ! {
+        CryptoHashErr.InvalidHexChar => {
+            bad_ch = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes bad_ch;
+}

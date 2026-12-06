@@ -1,0 +1,169 @@
+use std.prelude.*;
+
+pub pure fn bit_or_u64(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+pub pure fn bit_and_u64(a: u64, b: u64) -> u64 {
+    (a'bitvec and b'bitvec).as(u64)
+}
+
+pub pure fn bit_not_u64(a: u64) -> u64 {
+    (not a'bitvec).as(u64)
+}
+
+pub pure fn bit_mask_u64(shift: u32) -> u64 {
+    1u64.wrapping_shl(shift)
+}
+
+pub pure fn is_word_byte(b: u8) -> bool {
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+pub pure fn is_space_byte(b: u8) -> bool {
+    b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
+}
+
+pub pure fn is_digit_byte(b: u8) -> bool {
+    b >= 48 and b <= 57
+}
+
+{-
+    Compact 256-bit ASCII/byte character class backed by 4 x u64 words.
+    O(1) membership test with zero heap allocation per PikeVM transition.
+-}
+pub struct CharClass {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+derive Copy, Clone, Eq, Debug for CharClass;
+
+impl CharClass {
+    pub pure fn empty() -> Self {
+        CharClass {
+            w0: 0,
+            w1: 0,
+            w2: 0,
+            w3: 0,
+        }
+    }
+
+    pub pure fn set_byte(self, b: u8) -> Self {
+        let word = b / 64;
+        let bit = (b % 64).as(u32);
+        let mask = bit_mask_u64(bit);
+        if word == 0 {
+            CharClass {
+                w0: bit_or_u64(self.w0, mask),
+                w1: self.w1,
+                w2: self.w2,
+                w3: self.w3,
+            }
+        } else if word == 1 {
+            CharClass {
+                w0: self.w0,
+                w1: bit_or_u64(self.w1, mask),
+                w2: self.w2,
+                w3: self.w3,
+            }
+        } else if word == 2 {
+            CharClass {
+                w0: self.w0,
+                w1: self.w1,
+                w2: bit_or_u64(self.w2, mask),
+                w3: self.w3,
+            }
+        } else {
+            CharClass {
+                w0: self.w0,
+                w1: self.w1,
+                w2: self.w2,
+                w3: bit_or_u64(self.w3, mask),
+            }
+        }
+    }
+
+    pub pure fn set_range(self, lo: u8, hi: u8) -> Self {
+        var cur = self;
+        var b = lo.as(u32);
+        let end = hi.as(u32);
+        while b <= end {
+            cur = cur.set_byte(b'bitvec[0..8].as(u8));
+            b = b + 1;
+        }
+        cur
+    }
+
+    pub pure fn union_with(self, other: Self) -> Self {
+        CharClass {
+            w0: bit_or_u64(self.w0, other.w0),
+            w1: bit_or_u64(self.w1, other.w1),
+            w2: bit_or_u64(self.w2, other.w2),
+            w3: bit_or_u64(self.w3, other.w3),
+        }
+    }
+
+    pub pure fn invert(self) -> Self {
+        CharClass {
+            w0: bit_not_u64(self.w0),
+            w1: bit_not_u64(self.w1),
+            w2: bit_not_u64(self.w2),
+            w3: bit_not_u64(self.w3),
+        }
+    }
+
+    pub pure fn contains(self, b: u8) -> bool {
+        let word = b / 64;
+        let bit = (b % 64).as(u32);
+        let mask = bit_mask_u64(bit);
+        let w = if word == 0 {
+            self.w0
+        } else if word == 1 {
+            self.w1
+        } else if word == 2 {
+            self.w2
+        } else {
+            self.w3
+        }
+        bit_and_u64(w, mask) != 0
+    }
+
+    pub pure fn digits() -> Self {
+        CharClass.empty().set_range(48, 57)
+    }
+
+    pub pure fn non_digits() -> Self {
+        CharClass.digits().invert()
+    }
+
+    pub pure fn word_chars() -> Self {
+        CharClass
+            .empty()
+            .set_range(48, 57)
+            .set_range(65, 90)
+            .set_range(97, 122)
+            .set_byte(95)
+    }
+
+    pub pure fn non_word_chars() -> Self {
+        CharClass.word_chars().invert()
+    }
+
+    pub pure fn whitespace() -> Self {
+        CharClass
+            .empty()
+            .set_byte(32)
+            .set_byte(9)
+            .set_byte(10)
+            .set_byte(11)
+            .set_byte(12)
+            .set_byte(13)
+    }
+
+    pub pure fn non_whitespace() -> Self {
+        CharClass.whitespace().invert()
+    }
+}

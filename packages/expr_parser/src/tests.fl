@@ -1,0 +1,282 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use cursor.{Checkpoint, SourceCursor, Span};
+use diagnostics.{Diagnostic, DiagnosticKind, ParseErr, emit_diagnostic};
+use expr.{
+    BinaryOp,
+    Env,
+    ExprNode,
+    ExprTree,
+    UnaryOp,
+    Value,
+    parse_expr,
+    parse_expr_recovering,
+    parse_expr_with_table,
+};
+use pratt.{
+    Assoc,
+    OP_ADD,
+    OP_BANG,
+    OP_MUL,
+    OP_POW,
+    OP_SUB,
+    PrattTable,
+};
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn check_near(actual: f64, expected: f64, tol: f64) {
+    let diff = if actual >= expected { actual - expected } else { expected - actual };
+    assumes diff <= tol;
+}
+
+fn must_parse(src: str) -> ExprTree {
+    parse_expr(src) match {
+        t! => t,
+        error _ => {
+            assumes false;
+            builtin.control.runtime_abort()
+        },
+    }
+}
+
+fn must_eval_int(src: str, env: *Env) -> i64 {
+    let t = must_parse(src);
+    let v = t.ref.eval(env) match {
+        ok! => ok,
+        error _ => {
+            assumes false;
+            Value.int_val(0)
+        },
+    }
+    v.as_int() match {
+        n? => n,
+        null => {
+            assumes false;
+            0
+        },
+    }
+}
+
+test cursor_tracking_checkpoint_and_combinators {
+    let src = "let x = 42;\nfoo_bar + 1";
+    var cur = SourceCursor.new(src);
+    check(cur.ref.offset() == 0);
+    check(cur.ref.line() == 1);
+    check(cur.ref.col() == 1);
+
+    check(cur.ref.eat_str("let"));
+    cur.ref.skip_whitespace();
+    let id_sp = cur.ref.take_while(|b| (b >= 97 and b <= 122));
+    check(id_sp.slice_of(src) == "x");
+    check(id_sp.line() == 1 and id_sp.col() == 5);
+
+    -- Checkpoint and rollback
+    let cp = cur.ref.checkpoint();
+    check(cur.ref.eat_str(" = 42;\n"));
+    check(cur.ref.line() == 2 and cur.ref.col() == 1);
+    let line2_id = cur.ref.take_while(|b| (b >= 97 and b <= 122) or b == 95);
+    check(line2_id.slice_of(src) == "foo_bar");
+    check(line2_id.line() == 2 and line2_id.col() == 1);
+
+    cur.ref.restore(cp);
+    check(cur.ref.line() == 1 and cur.ref.col() == 6);
+    check(cur.ref.eat_str(" = 42;"));
+}
+
+test pratt_precedence_right_assoc_power_and_ternary {
+    var env = Env.new();
+    -- Standard precedence: * before +, unary -
+    check(must_eval_int("1 + 2 * 3 + 4", env.ref) == 11);
+    check(must_eval_int("(1 + 2) * (3 + 4)", env.ref) == 21);
+    check(must_eval_int("-3 + 5 * 2", env.ref) == 7);
+    check(must_eval_int("10 - 3 - 2", env.ref) == 5);
+    check(must_eval_int("20 % 6 + 17 / 5", env.ref) == 5);
+
+    -- Right-associative power: 2 ** 3 ** 2 == 2 ** (3 ** 2) == 512 (NOT 64!)
+    check(must_eval_int("2 ** 3 ** 2", env.ref) == 512);
+    check(must_eval_int("(-2) ** 3", env.ref) == -8);
+
+    -- Short-circuit boolean logic & nested right-associative ternary
+    let t_logic = must_parse("not false and (3 < 5) or (1 / 0 == 0)");
+    let v_logic = t_logic.ref.eval(env.ref) match {
+        ok! => ok,
+        error _ => { assumes false; Value.bool_val(false) },
+    }
+    check(v_logic.as_bool() match { b? => b, null => false });
+
+    -- Right-associative ternary + short-circuit dead branch (1/0 never evaluated!)
+    check(must_eval_int("true ? 10 : 1 / 0", env.ref) == 10);
+    check(must_eval_int("false ? 1 : false ? 2 : 3", env.ref) == 3);
+    check(must_eval_int("false and (1 / 0 == 0) ? 100 : 42", env.ref) == 42);
+}
+
+test pratt_variables_floats_and_multi_arg_functions {
+    var env = Env.new();
+    env.ref.set_int("x", 10);
+    env.ref.set_float("pi", 3.14159);
+    env.ref.set_bool("flag", true);
+
+    check(must_eval_int("x * 3 + max(2, 9, 5) - min(7, 4, 8)", env.ref) == 35);
+    check(must_eval_int("clamp(x * 2, 0, 15) + abs(-7)", env.ref) == 22);
+
+    let t_flt = must_parse("sqrt(16.0) + floor(pi) + ceil(1.2) + 1.5e1");
+    let v_flt = t_flt.ref.eval(env.ref) match {
+        ok! => ok,
+        error _ => { assumes false; Value.float_val(0.0) },
+    }
+    let fval = v_flt.as_float() match { f? => f, null => 0.0 };
+    -- 4.0 + 3.0 + 2.0 + 15.0 = 24.0
+    check_near(fval, 24.0, 0.0001);
+
+    -- Runtime errors: division by zero, undefined variable, arity mismatch
+    let t_div0 = must_parse("10 / (5 - 5)");
+    check(t_div0.ref.eval(env.ref) match {
+        error .DivisionByZero => true,
+        _ => false,
+    });
+
+    let t_undef = must_parse("unknown_var + 1");
+    check(t_undef.ref.eval(env.ref) match {
+        error .UndefinedVariable => true,
+        _ => false,
+    });
+
+    let t_arity = must_parse("clamp(1, 2)");
+    check(t_arity.ref.eval(env.ref) match {
+        error .ArityMismatch => true,
+        _ => false,
+    });
+}
+
+test pratt_constant_folding_optimization_pass {
+    var env = Env.new();
+    env.ref.set_int("x", 7);
+
+    -- Pure constant expression collapses completely to single int_lit(42)
+    var tree_const = must_parse("(2 + 3) * (10 - 4) + (true ? max(4, 12) : 99)");
+    let folded_cnt = tree_const.ref.fold_constants();
+    check(folded_cnt >= 5);
+    let root_node = tree_const.ref.node(tree_const.ref.root());
+    check(root_node match {
+        n? => n match {
+            .int_lit(v, _) => v == 42,
+            _ => false,
+        },
+        null => false,
+    });
+
+    -- Partial folding preserves variable x while folding constant subtree and dead ternary branch
+    var tree_partial = must_parse("x + (2 ** 3 + 4 * 5) + (false ? x * 100 : 10 + 5)");
+    let partial_folds = tree_partial.ref.fold_constants();
+    check(partial_folds >= 4);
+    let eval_res = tree_partial.ref.eval(env.ref) match {
+        v! => v,
+        error _ => { assumes false; Value.int_val(0) },
+    }
+    -- 7 + (8 + 20) + 15 = 50
+    check(eval_res.as_int() match { n? => n == 50, null => false });
+}
+
+test pratt_custom_operator_table_postfix_and_associativity {
+    var table = PrattTable.default_expr_table();
+    -- Register postfix '!' (factorial) at precedence 10 (tighter than ** at 8!)
+    table.ref.register_postfix(OP_BANG, 10);
+
+    var env = Env.new();
+    let t1 = parse_expr_with_table("3 + 4!", table.ref) match {
+        t! => t,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    let v1 = t1.ref.eval(env.ref) match {
+        v! => v,
+        error _ => { assumes false; Value.int_val(0) },
+    }
+    -- 3 + 24 = 27
+    check(v1.as_int() match { n? => n == 27, null => false });
+
+    let t2 = parse_expr_with_table("2 ** 3!", table.ref) match {
+        t! => t,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    let v2 = t2.ref.eval(env.ref) match {
+        v! => v,
+        error _ => { assumes false; Value.int_val(0) },
+    }
+    -- 2 ** 6 = 64
+    check(v2.as_int() match { n? => n == 64, null => false });
+
+    -- Custom right-associative subtraction: 10 - 3 - 2 == 10 - (3 - 2) == 9
+    var custom = PrattTable.new();
+    custom.ref.register_infix(OP_SUB, 5, Assoc.right);
+    let t3 = parse_expr_with_table("10 - 3 - 2", custom.ref) match {
+        t! => t,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    let v3 = t3.ref.eval(env.ref) match {
+        v! => v,
+        error _ => { assumes false; Value.int_val(0) },
+    }
+    check(v3.as_int() match { n? => n == 9, null => false });
+}
+
+test pratt_algebraic_effect_diagnostic_error_recovery {
+    -- Multiple syntax errors in one expression streamed via algebraic effect `#emit_diagnostic`
+    var diag_count: usize = 0;
+    var saw_expected_expr = false;
+    var saw_invalid_num = false;
+    var saw_unclosed = false;
+    var first_col: usize = 0;
+    let recovered = parse_expr_recovering("max(1 +, (2 * 3) + 1.2.3") # {
+        emit_diagnostic(d) => {
+            if diag_count == 0 {
+                first_col = d.span().col();
+            }
+            diag_count = diag_count + 1;
+            d.code() match {
+                .ExpectedExpression => { saw_expected_expr = true; },
+                .InvalidNumber => { saw_invalid_num = true; },
+                .UnclosedParen => { saw_unclosed = true; },
+                _ => {},
+            }
+        },
+    };
+    -- Should emit diagnostics for: missing rhs after '+', invalid number '1.2.3', and unclosed '(' of max(...)
+    check(diag_count >= 3);
+    check(first_col > 0);
+    check(recovered.ref.node_count() > 0);
+    check(saw_expected_expr);
+    check(saw_invalid_num);
+    check(saw_unclosed);
+
+    -- Strict parse_expr surfaces first error cleanly
+    let strict_err = parse_expr("1 + (2 * 3");
+    check(strict_err match {
+        error .UnclosedParen => true,
+        _ => false,
+    });
+}
+
+test pratt_custom_arena_allocator {
+    var arena = ArenaAllocator.new();
+    var tree = parse_expr<.A = ArenaAllocator, .allocator = arena.ref>("(x + 2) * 3 + 2 ** 4") match {
+        t! => t,
+        error _ => { assumes false; builtin.control.runtime_abort() },
+    }
+    let folded = tree.ref.fold_constants() match {
+        n! => n,
+        error _ => 0usize,
+    }
+    check(folded >= 1);
+    var env = Env<.A = ArenaAllocator, .allocator = arena.ref>.new();
+    let _ = env.ref.set_int("x", 5);
+    let val = tree.ref.eval(env.ref) match {
+        v! => v,
+        error _ => { assumes false; Value.int_val(0) },
+    }
+    -- (5 + 2) * 3 + 16 = 37
+    check(val.as_int() match { n? => n == 37, null => false });
+    check(arena.ref.total_allocated() > 0);
+}

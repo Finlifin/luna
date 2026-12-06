@@ -1,0 +1,51 @@
+{-
+    `http_wire` — SOTA zero-copy RFC 3986 URI parser & percent codec, HTTP/1.1
+    request/response parser & CRLF-safe serializer, and RFC 9112 §7.1 streaming
+    chunked transfer-encoding codec built atop `lang.flurry.wire`.
+-}
+
+pub use uri.{
+    ParsedUri,
+    QueryParam,
+    QuerySpan,
+    QueryView,
+    parse_owned_uri,
+    parse_query_params,
+    parse_uri,
+    parse_uri_view,
+    percent_decode,
+    percent_decode_bytes,
+    percent_encode,
+};
+pub use http1.{
+    HeaderList,
+    HeaderSpan,
+    HeaderView,
+    HeadersView,
+    HttpVersion,
+    Method,
+    RequestView,
+    ResponseView,
+    StatusCode,
+    is_tchar,
+    parse_request,
+    parse_response,
+    validate_header_name,
+    validate_header_value,
+    validate_request_target,
+    write_request_head,
+    write_response_head,
+};
+pub use chunked.{
+    ChunkErr,
+    ChunkedCodec,
+    ChunkedFrame,
+    ChunkedStreamDecoder,
+    decode_chunked_all,
+    encode_chunk,
+    encode_chunked_stream,
+    encode_final_chunk,
+    write_hex_usize,
+};
+
+use tests;

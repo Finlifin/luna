@@ -1,0 +1,104 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use errors.CryptoHashErr;
+use hmac_impl.{HmacSha256, hmac_sha256};
+
+pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 8160;
+
+pub struct HkdfSha256 {
+    prk_bytes: Array<u8, 32>,
+}
+
+derive Clone, Copy, Eq, Debug for HkdfSha256;
+
+impl HkdfSha256 {
+    pub fn from_prk(prk: Array<u8, 32>) -> Self {
+        HkdfSha256 { prk_bytes: prk }
+    }
+
+    pub fn extract(salt: ?Slice<u8>, ikm: Slice<u8>) -> Self {
+        let prk = hkdf_sha256_extract(salt, ikm);
+        HkdfSha256 { prk_bytes: prk }
+    }
+
+    pub fn prk(*self) -> Array<u8, 32> {
+        self.prk_bytes.*
+    }
+
+    pub fn expand_into(*self, info: Slice<u8>, okm: Slice<u8>) -> !CryptoHashErr void {
+        hkdf_sha256_expand_into(self.prk_bytes.*, info, okm)
+    }
+
+    pub fn expand(
+        *self,
+        info: Slice<u8>,
+        out_len: usize,
+    ) -> ![CryptoHashErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        if out_len > HKDF_SHA256_MAX_OUTPUT_LEN {
+            return error CryptoHashErr.InvalidOutputLength;
+        }
+        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+        var i: usize = 0;
+        while i < out_len {
+            out.ref.push(0)!;
+            i = i + 1;
+        }
+        self.expand_into(info, out.ref.as_slice())!;
+        out
+    }
+}
+
+pub fn hkdf_sha256_extract(salt: ?Slice<u8>, ikm: Slice<u8>) -> Array<u8, 32> {
+    let zeros = Array<u8, 32>.from_repeat(0);
+    let effective_salt = salt match {
+        s? => if s.len() == 0 { zeros.as_slice() } else { s },
+        null => zeros.as_slice(),
+    };
+    hmac_sha256(effective_salt, ikm)
+}
+
+pub fn hkdf_sha256_expand_into(
+    prk: Array<u8, 32>,
+    info: Slice<u8>,
+    okm: Slice<u8>,
+) -> !CryptoHashErr void {
+    let total = okm.len();
+    if total > HKDF_SHA256_MAX_OUTPUT_LEN {
+        return error CryptoHashErr.InvalidOutputLength;
+    }
+    if total == 0 {
+        return;
+    }
+
+    var prev = Array<u8, 32>.from_repeat(0);
+    var written: usize = 0;
+    var counter: u8 = 1;
+    while written < total {
+        var mac = HmacSha256.new(prk.as_slice());
+        if counter > 1 {
+            mac.ref.update(prev.as_slice());
+        }
+        mac.ref.update(info);
+        var ctr_buf = Array<u8, 1>.from_repeat(counter);
+        mac.ref.update(ctr_buf.as_slice());
+        prev = mac.ref.finalize();
+
+        let rem = total - written;
+        let take = if rem < 32 { rem } else { 32 };
+        var i: usize = 0;
+        while i < take {
+            let b = prev[i].*;
+            okm.ref.get_ref(written + i) match { p? => p.* = b, null => {} };
+            i = i + 1;
+        }
+        written = written + take;
+        if written < total {
+            counter = counter.wrapping_add(1);
+        }
+    }
+}

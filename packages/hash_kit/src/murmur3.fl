@@ -1,0 +1,153 @@
+use std.prelude.*;
+use bits.{bit_xor32, read_u32_le_slice, usize_to_u32_trunc};
+
+const C1: u32 = 0xCC9E2D51;
+const C2: u32 = 0x1B873593;
+const MIX_N: u32 = 0xE6546B64;
+
+pure fn mix_k1(k: u32) -> u32 {
+    k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2)
+}
+
+pure fn mix_block(h: u32, k: u32) -> u32 {
+    let x = bit_xor32(h, mix_k1(k));
+    x.rotate_left(13).wrapping_mul(5).wrapping_add(MIX_N)
+}
+
+pure fn fmix32(hash: u32) -> u32 {
+    var h = bit_xor32(hash, hash.wrapping_shr(16));
+    h = h.wrapping_mul(0x85EBCA6B);
+    h = bit_xor32(h, h.wrapping_shr(13));
+    h = h.wrapping_mul(0xC2B2AE35);
+    bit_xor32(h, h.wrapping_shr(16))
+}
+
+pub struct Murmur3_32 {
+    h1: u32,
+    total_len: u32,
+    tail: Array<u8, 4>,
+    tail_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Murmur3_32;
+
+impl Murmur3_32 {
+    pub fn new(.seed: u32 = 0) -> Self {
+        Murmur3_32 {
+            h1: seed,
+            total_len: 0,
+            tail: Array<u8, 4>.from_repeat(0),
+            tail_len: 0,
+        }
+    }
+
+    pub fn reset(*self, .seed: u32 = 0) {
+        self.h1.* = seed;
+        self.total_len.* = 0;
+        self.tail_len.* = 0;
+    }
+
+    pub fn update(*self, data: Slice<u8>) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        self.total_len.* = self.total_len.*.wrapping_add(usize_to_u32_trunc(len));
+        var p: usize = 0;
+
+        if self.tail_len.* > 0 {
+            let need = 4 - self.tail_len.*;
+            if len < need {
+                var i: usize = 0;
+                while i < len {
+                    let b = data.get(i) match { v? => v, null => 0 };
+                    self.tail[self.tail_len.* + i].* = b;
+                    i = i + 1;
+                }
+                self.tail_len.* = self.tail_len.* + len;
+                return;
+            }
+            var i: usize = 0;
+            while i < need {
+                let b = data.get(i) match { v? => v, null => 0 };
+                self.tail[self.tail_len.* + i].* = b;
+                i = i + 1;
+            }
+            let block = u32.from_le_bytes(self.tail.*);
+            self.h1.* = mix_block(self.h1.*, block);
+            self.tail_len.* = 0;
+            p = need;
+        }
+
+        while p + 4 <= len {
+            let block = read_u32_le_slice(data, p);
+            self.h1.* = mix_block(self.h1.*, block);
+            p = p + 4;
+        }
+
+        if p < len {
+            let rem = len - p;
+            var i: usize = 0;
+            while i < rem {
+                let b = data.get(p + i) match { v? => v, null => 0 };
+                self.tail[i].* = b;
+                i = i + 1;
+            }
+            self.tail_len.* = rem;
+        }
+    }
+
+    pub fn update_str(*self, text: str) {
+        let len = text.byte_length();
+        var i: u64 = 0;
+        var chunk = Array<u8, 64>.from_repeat(0);
+        var c_len: usize = 0;
+        while i < len {
+            let b = text.byte(i) match { v? => v, null => 0 };
+            chunk[c_len].* = b;
+            c_len = c_len + 1;
+            if c_len == 64 {
+                self.update(chunk.as_slice());
+                c_len = 0;
+            }
+            i = i + 1;
+        }
+        if c_len > 0 {
+            let chunk_slice = chunk.as_slice();
+            chunk_slice.ref.slice(0, c_len) match {
+                s? => self.update(s),
+                null => {},
+            }
+        }
+    }
+
+    pub fn finalize(*self) -> u32 {
+        var h = self.h1.*;
+        let tlen = self.tail_len.*;
+        if tlen > 0 {
+            var k1: u32 = 0;
+            if tlen >= 3 {
+                k1 = bit_xor32(k1, self.tail[2].*.as(u32).wrapping_shl(16));
+            }
+            if tlen >= 2 {
+                k1 = bit_xor32(k1, self.tail[1].*.as(u32).wrapping_shl(8));
+            }
+            k1 = bit_xor32(k1, self.tail[0].*.as(u32));
+            h = bit_xor32(h, mix_k1(k1));
+        }
+        h = bit_xor32(h, self.total_len.*);
+        fmix32(h)
+    }
+}
+
+pub fn murmur3_32(data: Slice<u8>, .seed: u32 = 0) -> u32 {
+    var h = Murmur3_32.new(.seed = seed);
+    h.ref.update(data);
+    h.ref.finalize()
+}
+
+pub fn murmur3_32_str(text: str, .seed: u32 = 0) -> u32 {
+    var h = Murmur3_32.new(.seed = seed);
+    h.ref.update_str(text);
+    h.ref.finalize()
+}

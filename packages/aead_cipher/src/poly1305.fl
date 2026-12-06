@@ -1,0 +1,362 @@
+use std.prelude.*;
+use secret.zeroize_array;
+
+pub const POLY1305_KEY_LEN: usize = 32;
+pub const POLY1305_TAG_LEN: usize = 16;
+
+const MASK_26: u64 = 0x03FFFFFF;
+const MASK_32: u64 = 0xFFFFFFFF;
+
+pure fn and64(a: u64, b: u64) -> u64 {
+    (a'bitvec and b'bitvec).as(u64)
+}
+
+pure fn or64(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+pure fn not64(a: u64) -> u64 {
+    (not a'bitvec).as(u64)
+}
+
+fn load_u32_le_as_u64(data: Slice<u8>, off: usize) -> u64 {
+    let b0 = data.get(off) match { v? => v.as(u64), null => 0 };
+    let b1 = data.get(off + 1) match { v? => v.as(u64), null => 0 };
+    let b2 = data.get(off + 2) match { v? => v.as(u64), null => 0 };
+    let b3 = data.get(off + 3) match { v? => v.as(u64), null => 0 };
+    or64(
+        or64(b0, b1.wrapping_shl(8)),
+        or64(b2.wrapping_shl(16), b3.wrapping_shl(24)),
+    )
+}
+
+fn store_u32_le(dst: Slice<u8>, off: usize, val: u64) {
+    let b = val'bitvec;
+    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
+    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
+    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
+    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+}
+
+{-
+    Constant-time Poly1305 one-time authenticator (RFC 8439 §2.5)
+    using 5x26-bit limb modular arithmetic over GF(2^130 - 5).
+-}
+pub struct Poly1305 {
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    r4: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+    s4: u64,
+    h0: u64,
+    h1: u64,
+    h2: u64,
+    h3: u64,
+    h4: u64,
+    pad0: u64,
+    pad1: u64,
+    pad2: u64,
+    pad3: u64,
+    buf: Array<u8, 16>,
+    buf_len: usize,
+}
+
+impl Poly1305 {
+    pub fn new(key: Array<u8, 32>) -> Self {
+        let ks = key.as_slice();
+        let t0 = load_u32_le_as_u64(ks, 0);
+        let t1 = load_u32_le_as_u64(ks, 4);
+        let t2 = load_u32_le_as_u64(ks, 8);
+        let t3 = load_u32_le_as_u64(ks, 12);
+
+        let r0 = and64(t0, 0x03FFFFFF);
+        let r1 = and64(or64(t0.wrapping_shr(26), t1.wrapping_shl(6)), 0x03FFFF03);
+        let r2 = and64(or64(t1.wrapping_shr(20), t2.wrapping_shl(12)), 0x03FFC0FF);
+        let r3 = and64(or64(t2.wrapping_shr(14), t3.wrapping_shl(18)), 0x03F03FFF);
+        let r4 = and64(t3.wrapping_shr(8), 0x000FFFFF);
+
+        Poly1305 {
+            r0: r0,
+            r1: r1,
+            r2: r2,
+            r3: r3,
+            r4: r4,
+            s1: r1.wrapping_mul(5),
+            s2: r2.wrapping_mul(5),
+            s3: r3.wrapping_mul(5),
+            s4: r4.wrapping_mul(5),
+            h0: 0,
+            h1: 0,
+            h2: 0,
+            h3: 0,
+            h4: 0,
+            pad0: load_u32_le_as_u64(ks, 16),
+            pad1: load_u32_le_as_u64(ks, 20),
+            pad2: load_u32_le_as_u64(ks, 24),
+            pad3: load_u32_le_as_u64(ks, 28),
+            buf: Array<u8, 16>.from_repeat(0),
+            buf_len: 0,
+        }
+    }
+
+    fn process_block(*self, block: Slice<u8>, offset: usize, is_full: bool) {
+        let b0 = load_u32_le_as_u64(block, offset);
+        let b1 = load_u32_le_as_u64(block, offset + 4);
+        let b2 = load_u32_le_as_u64(block, offset + 8);
+        let b3 = load_u32_le_as_u64(block, offset + 12);
+
+        let hibit: u64 = if is_full { 0x01000000 } else { 0 };
+
+        let h0 = self.h0.*.wrapping_add(and64(b0, MASK_26));
+        let h1 = self.h1.*.wrapping_add(and64(or64(b0.wrapping_shr(26), b1.wrapping_shl(6)), MASK_26));
+        let h2 = self.h2.*.wrapping_add(and64(or64(b1.wrapping_shr(20), b2.wrapping_shl(12)), MASK_26));
+        let h3 = self.h3.*.wrapping_add(and64(or64(b2.wrapping_shr(14), b3.wrapping_shl(18)), MASK_26));
+        let h4 = self.h4.*.wrapping_add(or64(b3.wrapping_shr(8), hibit));
+
+        let r0 = self.r0.*;
+        let r1 = self.r1.*;
+        let r2 = self.r2.*;
+        let r3 = self.r3.*;
+        let r4 = self.r4.*;
+        let s1 = self.s1.*;
+        let s2 = self.s2.*;
+        let s3 = self.s3.*;
+        let s4 = self.s4.*;
+
+        let d0 = h0.wrapping_mul(r0)
+            .wrapping_add(h1.wrapping_mul(s4))
+            .wrapping_add(h2.wrapping_mul(s3))
+            .wrapping_add(h3.wrapping_mul(s2))
+            .wrapping_add(h4.wrapping_mul(s1));
+        var d1 = h0.wrapping_mul(r1)
+            .wrapping_add(h1.wrapping_mul(r0))
+            .wrapping_add(h2.wrapping_mul(s4))
+            .wrapping_add(h3.wrapping_mul(s3))
+            .wrapping_add(h4.wrapping_mul(s2));
+        var d2 = h0.wrapping_mul(r2)
+            .wrapping_add(h1.wrapping_mul(r1))
+            .wrapping_add(h2.wrapping_mul(r0))
+            .wrapping_add(h3.wrapping_mul(s4))
+            .wrapping_add(h4.wrapping_mul(s3));
+        var d3 = h0.wrapping_mul(r3)
+            .wrapping_add(h1.wrapping_mul(r2))
+            .wrapping_add(h2.wrapping_mul(r1))
+            .wrapping_add(h3.wrapping_mul(r0))
+            .wrapping_add(h4.wrapping_mul(s4));
+        var d4 = h0.wrapping_mul(r4)
+            .wrapping_add(h1.wrapping_mul(r3))
+            .wrapping_add(h2.wrapping_mul(r2))
+            .wrapping_add(h3.wrapping_mul(r1))
+            .wrapping_add(h4.wrapping_mul(r0));
+
+        var c = d0.wrapping_shr(26);
+        var nh0 = and64(d0, MASK_26);
+        d1 = d1.wrapping_add(c);
+        c = d1.wrapping_shr(26);
+        var nh1 = and64(d1, MASK_26);
+        d2 = d2.wrapping_add(c);
+        c = d2.wrapping_shr(26);
+        let nh2 = and64(d2, MASK_26);
+        d3 = d3.wrapping_add(c);
+        c = d3.wrapping_shr(26);
+        let nh3 = and64(d3, MASK_26);
+        d4 = d4.wrapping_add(c);
+        c = d4.wrapping_shr(26);
+        let nh4 = and64(d4, MASK_26);
+
+        nh0 = nh0.wrapping_add(c.wrapping_mul(5));
+        c = nh0.wrapping_shr(26);
+        nh0 = and64(nh0, MASK_26);
+        nh1 = nh1.wrapping_add(c);
+
+        self.h0.* = nh0;
+        self.h1.* = nh1;
+        self.h2.* = nh2;
+        self.h3.* = nh3;
+        self.h4.* = nh4;
+    }
+
+    pub fn update(*self, data: Slice<u8>) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        var pos: usize = 0;
+
+        if self.buf_len.* > 0 {
+            let need = 16 - self.buf_len.*;
+            if len < need {
+                var i: usize = 0;
+                while i < len {
+                    let b = data.get(i) match { v? => v, null => 0 };
+                    self.buf[self.buf_len.* + i].* = b;
+                    i = i + 1;
+                }
+                self.buf_len.* = self.buf_len.* + len;
+                return;
+            }
+            var i: usize = 0;
+            while i < need {
+                let b = data.get(i) match { v? => v, null => 0 };
+                self.buf[self.buf_len.* + i].* = b;
+                i = i + 1;
+            }
+            let bs = self.buf.as_slice();
+            self.process_block(bs, 0, true);
+            self.buf_len.* = 0;
+            pos = need;
+        }
+
+        while pos + 16 <= len {
+            self.process_block(data, pos, true);
+            pos = pos + 16;
+        }
+
+        if pos < len {
+            let rem = len - pos;
+            var i: usize = 0;
+            while i < rem {
+                let b = data.get(pos + i) match { v? => v, null => 0 };
+                self.buf[i].* = b;
+                i = i + 1;
+            }
+            self.buf_len.* = rem;
+        }
+    }
+
+    pub fn update_padded_zeroes(*self, len: usize) {
+        let rem = len % 16;
+        if rem != 0 {
+            let pad_len = 16 - rem;
+            let zeros = Array<u8, 16>.from_repeat(0);
+            let zs = zeros.as_slice();
+            zs.ref.slice(0, pad_len) match {
+                s? => self.update(s),
+                null => {},
+            }
+        }
+    }
+
+    pub fn finalize(self) -> Array<u8, 16> {
+        var st = self;
+        if st.buf_len > 0 and st.buf_len < 16 {
+            let bl = st.buf_len;
+            st.buf[bl].* = 1;
+            var i = bl + 1;
+            while i < 16 {
+                st.buf[i].* = 0;
+                i = i + 1;
+            }
+            let bs = st.buf.as_slice();
+            st.ref.process_block(bs, 0, false);
+            st.buf_len = 0;
+        }
+
+        var h0 = st.h0;
+        var h1 = st.h1;
+        var h2 = st.h2;
+        var h3 = st.h3;
+        var h4 = st.h4;
+
+        var c = h1.wrapping_shr(26);
+        h1 = and64(h1, MASK_26);
+        h2 = h2.wrapping_add(c);
+        c = h2.wrapping_shr(26);
+        h2 = and64(h2, MASK_26);
+        h3 = h3.wrapping_add(c);
+        c = h3.wrapping_shr(26);
+        h3 = and64(h3, MASK_26);
+        h4 = h4.wrapping_add(c);
+        c = h4.wrapping_shr(26);
+        h4 = and64(h4, MASK_26);
+        h0 = h0.wrapping_add(c.wrapping_mul(5));
+        c = h0.wrapping_shr(26);
+        h0 = and64(h0, MASK_26);
+        h1 = h1.wrapping_add(c);
+
+        -- Constant-time conditional subtraction of p = 2^130 - 5
+        var g0 = h0.wrapping_add(5);
+        c = g0.wrapping_shr(26);
+        g0 = and64(g0, MASK_26);
+        var g1 = h1.wrapping_add(c);
+        c = g1.wrapping_shr(26);
+        g1 = and64(g1, MASK_26);
+        var g2 = h2.wrapping_add(c);
+        c = g2.wrapping_shr(26);
+        g2 = and64(g2, MASK_26);
+        var g3 = h3.wrapping_add(c);
+        c = g3.wrapping_shr(26);
+        g3 = and64(g3, MASK_26);
+        let g4 = h4.wrapping_add(c).wrapping_sub(0x04000000);
+
+        -- If bit 63 of g4 is 1, h < p (keep h); otherwise h >= p (select g).
+        let keep_h_bit = g4.wrapping_shr(63);
+        let select_g = keep_h_bit.wrapping_sub(1);
+        let keep_h = not64(select_g);
+
+        h0 = or64(and64(h0, keep_h), and64(g0, select_g));
+        h1 = or64(and64(h1, keep_h), and64(g1, select_g));
+        h2 = or64(and64(h2, keep_h), and64(g2, select_g));
+        h3 = or64(and64(h3, keep_h), and64(g3, select_g));
+        h4 = or64(and64(h4, keep_h), and64(g4, select_g));
+
+        -- Pack 5x26-bit limbs into 4x32-bit words
+        let f0 = and64(or64(h0, h1.wrapping_shl(26)), MASK_32);
+        let f1 = and64(or64(h1.wrapping_shr(6), h2.wrapping_shl(20)), MASK_32);
+        let f2 = and64(or64(h2.wrapping_shr(12), h3.wrapping_shl(14)), MASK_32);
+        let f3 = and64(or64(h3.wrapping_shr(18), h4.wrapping_shl(8)), MASK_32);
+
+        -- Add 128-bit pad s mod 2^128
+        var acc = f0.wrapping_add(st.pad0);
+        let w0 = and64(acc, MASK_32);
+        c = acc.wrapping_shr(32);
+
+        acc = f1.wrapping_add(st.pad1).wrapping_add(c);
+        let w1 = and64(acc, MASK_32);
+        c = acc.wrapping_shr(32);
+
+        acc = f2.wrapping_add(st.pad2).wrapping_add(c);
+        let w2 = and64(acc, MASK_32);
+        c = acc.wrapping_shr(32);
+
+        acc = f3.wrapping_add(st.pad3).wrapping_add(c);
+        let w3 = and64(acc, MASK_32);
+
+        var tag = Array<u8, 16>.from_repeat(0);
+        let ts = tag.as_slice();
+        store_u32_le(ts, 0, w0);
+        store_u32_le(ts, 4, w1);
+        store_u32_le(ts, 8, w2);
+        store_u32_le(ts, 12, w3);
+        tag
+    }
+}
+
+impl Drop for Poly1305 {
+    fn drop(*self) {
+        self.r0.* = 0;
+        self.r1.* = 0;
+        self.r2.* = 0;
+        self.r3.* = 0;
+        self.r4.* = 0;
+        self.s1.* = 0;
+        self.s2.* = 0;
+        self.s3.* = 0;
+        self.s4.* = 0;
+        self.pad0.* = 0;
+        self.pad1.* = 0;
+        self.pad2.* = 0;
+        self.pad3.* = 0;
+        zeroize_array(self.buf);
+    }
+}
+
+pub fn poly1305_mac(key: Array<u8, 32>, data: Slice<u8>) -> Array<u8, 16> {
+    var mac = Poly1305.new(key);
+    mac.ref.update(data);
+    mac.finalize()
+}

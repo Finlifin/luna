@@ -1,0 +1,7 @@
+use std.prelude.*;
+
+pub trait RngCore {
+    fn next_u32(*self) -> u32;
+    fn next_u64(*self) -> u64;
+    fn fill_bytes(*self, dest: Slice<u8>);
+}

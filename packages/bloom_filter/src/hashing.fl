@@ -1,0 +1,207 @@
+{-
+    Error types and high-quality 64-bit mixing/double-hashing primitives
+    (SplitMix64 + Murmur3 fmix64 + keyed streaming MixHasher implementing `Hasher`).
+-}
+use std.prelude.*;
+
+pub enum BloomErr {
+    InvalidBitCount,
+    InvalidHashCount,
+    InvalidCapacity,
+    InvalidFalsePositiveRate,
+    IncompatibleFilters,
+    InvalidPrecision,
+    IncompatibleRegisters,
+}
+
+derive Copy, Clone, Eq, Debug for BloomErr;
+
+pub const DEFAULT_SEED_1: u64 = 11400714819323198485u64;
+pub const DEFAULT_SEED_2: u64 = 14029467366897019727u64;
+pub const DEFAULT_HLL_SEED: u64 = 1609587929392839161u64;
+
+-- Lossless-up-to-2^53 conversion from u64 to f64 via BitVec hi/lo split and ldexp.
+pub pure fn u64_to_f64(v: u64) -> f64 {
+    let bits = v'bitvec;
+    let lo = bits[0..32].as(u32).as(f64);
+    let hi = bits[32..64].as(u32).as(f64);
+    builtin.math.ldexp(hi, 32i32) + lo
+}
+
+pub pure fn usize_to_f64(v: usize) -> f64 {
+    u64_to_f64(v.as(u64))
+}
+
+-- Exact IEEE-754 non-negative f64 -> u64 truncation via BitVec field extraction.
+pub pure fn f64_to_u64_trunc(x: f64) -> ?u64 {
+    if builtin.math.isnan(x) or builtin.math.isinf(x) or x < 0.0 {
+        return null;
+    }
+    let bits = x.to_bits()'bitvec;
+    let exp_raw = bits[52..63].as(u32);
+    if exp_raw < 1023u32 {
+        return 0u64;
+    }
+    let exp = exp_raw - 1023u32;
+    if exp >= 64u32 {
+        return null;
+    }
+    let frac = bits[0..52].as(u64);
+    let sig = builtin.math.bit_or(frac, 1u64.wrapping_shl(52u32));
+    if exp <= 52u32 {
+        sig.wrapping_shr(52u32 - exp)
+    } else {
+        sig.wrapping_shl(exp - 52u32)
+    }
+}
+
+-- MurmurHash3 64-bit finalizer (fmix64): full avalanche across all 64 bits.
+pub pure fn fmix64(x: u64) -> u64 {
+    var h = builtin.math.bit_xor(x, x.wrapping_shr(33));
+    h = h.wrapping_mul(18397679294719823053u64);
+    h = builtin.math.bit_xor(h, h.wrapping_shr(33));
+    h = h.wrapping_mul(14181476777654086739u64);
+    builtin.math.bit_xor(h, h.wrapping_shr(33))
+}
+
+-- SplitMix64 mixing step for fast independent hash lane derivation.
+pub pure fn splitmix64(x: u64) -> u64 {
+    var z = x.wrapping_add(11400714819323198485u64);
+    z = builtin.math.bit_xor(z, z.wrapping_shr(30)).wrapping_mul(13787848793156543929u64);
+    z = builtin.math.bit_xor(z, z.wrapping_shr(27)).wrapping_mul(10723151780598845931u64);
+    builtin.math.bit_xor(z, z.wrapping_shr(31))
+}
+
+-- Streaming 64-bit keyed hasher implementing `builtin.Hasher`.
+pub struct MixHasher {
+    state: u64,
+    total_len: u64,
+}
+
+derive Copy, Clone, Eq, Debug for MixHasher;
+
+impl MixHasher {
+    pub pure fn with_seed(seed: u64) -> MixHasher {
+        MixHasher {
+            state: seed.wrapping_add(7046029254386353131u64),
+            total_len: 0u64,
+        }
+    }
+
+    pub fn write_byte(*self, b: u8) {
+        let s = self.state.*;
+        let mixed = builtin.math.bit_xor(s, b.as(u64).wrapping_add(1u64)).wrapping_mul(1099511628211u64);
+        self.state.* = mixed.rotate_left(27).wrapping_add(11400714819323198485u64);
+        self.total_len.* = self.total_len.*.wrapping_add(1u64);
+    }
+
+    pub fn write_slice(*self, bytes: Slice<u8>) {
+        let n = bytes.len();
+        var i: usize = 0;
+        while i < n {
+            if bytes.get(i) is b? do {
+                self.write_byte(b);
+            }
+            i = i + 1;
+        }
+    }
+
+    pub fn finalize(*self) -> u64 {
+        let combined = builtin.math.bit_xor(
+            self.state.*,
+            self.total_len.*.wrapping_mul(11400714819323198485u64),
+        );
+        fmix64(combined)
+    }
+
+    pub fn write_str(*self, s: str) {
+        let n = s.byte_length();
+        var i: u64 = 0;
+        while i < n {
+            if s.byte(i) is b? do {
+                self.write_byte(b);
+            }
+            i = i + 1;
+        }
+        -- Length separator avoids prefix collisions
+        self.state.* = builtin.math.bit_xor(self.state.*, n.wrapping_mul(14029467366897019727u64));
+    }
+}
+
+impl Hasher for MixHasher {
+    fn finish(*self) -> u64 {
+        self.finalize()
+    }
+
+    fn write(*self, bytes: Slice<u8>) -> void {
+        self.write_slice(bytes);
+    }
+}
+
+-- Compute two independent 64-bit hashes for a generic `Hash` value.
+pub fn double_hash_value(value: *T, seed1: u64, seed2: u64) -> Tuple<u64, u64>
+where
+    T :- Hash,
+{
+    var h1_acc = MixHasher.with_seed(seed1);
+    value.as(Hash).hash<MixHasher>(h1_acc.ref);
+    let h1 = h1_acc.finalize();
+
+    var h2_acc = MixHasher.with_seed(seed2);
+    value.as(Hash).hash<MixHasher>(h2_acc.ref);
+    let h2 = builtin.math.bit_or(h2_acc.finalize(), 1u64);
+    (h1, h2)
+}
+
+pub fn double_hash_bytes(bytes: Slice<u8>, seed1: u64, seed2: u64) -> Tuple<u64, u64> {
+    var h1_acc = MixHasher.with_seed(seed1);
+    h1_acc.write_slice(bytes);
+    let h1 = h1_acc.finalize();
+
+    var h2_acc = MixHasher.with_seed(seed2);
+    h2_acc.write_slice(bytes);
+    let h2 = builtin.math.bit_or(h2_acc.finalize(), 1u64);
+    (h1, h2)
+}
+
+pub fn double_hash_str(s: str, seed1: u64, seed2: u64) -> Tuple<u64, u64> {
+    var h1_acc = MixHasher.with_seed(seed1);
+    h1_acc.write_str(s);
+    let h1 = h1_acc.finalize();
+
+    var h2_acc = MixHasher.with_seed(seed2);
+    h2_acc.write_str(s);
+    let h2 = builtin.math.bit_or(h2_acc.finalize(), 1u64);
+    (h1, h2)
+}
+
+pub pure fn double_hash_u64(v: u64, seed1: u64, seed2: u64) -> Tuple<u64, u64> {
+    let h1 = fmix64(builtin.math.bit_xor(v, seed1));
+    let h2 = builtin.math.bit_or(splitmix64(builtin.math.bit_xor(v, seed2)), 1u64);
+    (h1, h2)
+}
+
+pub fn hash_value_64(value: *T, seed: u64) -> u64
+where
+    T :- Hash,
+{
+    var acc = MixHasher.with_seed(seed);
+    value.as(Hash).hash<MixHasher>(acc.ref);
+    acc.finalize()
+}
+
+pub fn hash_bytes_64(bytes: Slice<u8>, seed: u64) -> u64 {
+    var acc = MixHasher.with_seed(seed);
+    acc.write_slice(bytes);
+    acc.finalize()
+}
+
+pub fn hash_str_64(s: str, seed: u64) -> u64 {
+    var acc = MixHasher.with_seed(seed);
+    acc.write_str(s);
+    acc.finalize()
+}
+
+pub pure fn hash_u64_64(v: u64, seed: u64) -> u64 {
+    fmix64(builtin.math.bit_xor(v, seed))
+}

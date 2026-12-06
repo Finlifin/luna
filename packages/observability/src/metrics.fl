@@ -1,0 +1,753 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use telemetry.LogField;
+use effects.{InlineBytes32, MetricRing, RingMetricOpKind, WireFieldBatch};
+use logger.{
+    OwnedField,
+    clone_fields_slice,
+    clone_wire_field_batch,
+    write_f64_clean,
+    write_i64_dec,
+    write_json_escaped_string,
+    write_string_bytes,
+    write_u64_dec,
+};
+
+{-
+    Metrics registry supporting monotonic `Counter`, `Gauge`, and
+    configurable-bucket `Histogram` (`_bucket`, `_sum`, `_count`), exporting
+    standard Prometheus Text Exposition Format 0.0.4.
+    Backs `telemetry.Metric` algebraic effect handlers.
+-}
+
+fn labels_equal(
+    a: *Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    b: *Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    var i: usize = 0usize;
+    while i < n {
+        let eq = a.with_ref(i, |fa| {
+            b.with_ref(i, |fb| fa.equals(fb)) match {
+                v? => v,
+                null => false,
+            }
+        }) match {
+            v? => v,
+            null => false,
+        };
+        if not eq {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+fn write_prom_label_value(
+    field: *OwnedField<.A = A, .allocator = alloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    field.kind.* match {
+        .bool_val => {
+            out.write_byte(34)!;
+            out.write_str(if field.bool_v.* { "true" } else { "false" })!;
+            out.write_byte(34)
+        },
+        .i64_val => {
+            out.write_byte(34)!;
+            write_i64_dec(field.i64_v.*, out)!;
+            out.write_byte(34)
+        },
+        .u64_val => {
+            out.write_byte(34)!;
+            write_u64_dec(field.u64_v.*, out)!;
+            out.write_byte(34)
+        },
+        .f64_val => {
+            out.write_byte(34)!;
+            write_f64_clean(field.f64_v.*, out)!;
+            out.write_byte(34)
+        },
+        .str_val => write_json_escaped_string(field.str_v, out),
+    }
+}
+
+fn write_prom_labels_buf(
+    labels: *Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    extra_le: ?f64,
+    extra_le_inf: bool,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = labels.len();
+    let has_extra = extra_le_inf or (extra_le matches _?);
+    if n == 0usize and (not has_extra) {
+        return;
+    }
+    out.write_byte(123)!; -- '{'
+    var i: usize = 0usize;
+    while i < n {
+        if i > 0usize {
+            out.write_byte(44)!; -- ','
+        }
+        let ferr: ?AllocErr = labels.with_ref(i, |f| {
+            var lerr: ?AllocErr = null;
+            write_string_bytes(f.key, out) match { _! => {}, error e => { lerr = e; return lerr; } };
+            out.write_byte(61) match { _! => {}, error e => { lerr = e; return lerr; } };
+            write_prom_label_value(f, out) match { _! => {}, error e => { lerr = e; return lerr; } };
+            lerr
+        }) match { opt? => opt, null => null };
+        ferr match { e? => return error e, null => {} };
+        i = i + 1usize;
+    }
+    if has_extra {
+        if n > 0usize {
+            out.write_byte(44)!;
+        }
+        out.write_str("le=\"")!;
+        if extra_le_inf {
+            out.write_str("+Inf")!;
+        } else {
+            extra_le match {
+                bound? => write_f64_clean(bound, out)!,
+                null => {},
+            };
+        }
+        out.write_byte(34)!;
+    }
+    out.write_byte(125) -- '}'
+}
+
+pub struct CounterSeries
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    name: String<.A = A, .allocator = allocator>,
+    labels: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    value: u64,
+}
+
+pub struct GaugeSeries
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    name: String<.A = A, .allocator = allocator>,
+    labels: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    value: f64,
+}
+
+pub struct HistogramBucketConfig
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    name: String<.A = A, .allocator = allocator>,
+    bounds: Vec<f64, .A = A, .allocator = allocator>,
+}
+
+pub struct HistogramSeries
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    name: String<.A = A, .allocator = allocator>,
+    labels: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    bounds: Vec<f64, .A = A, .allocator = allocator>,
+    bucket_counts: Vec<u64, .A = A, .allocator = allocator>,
+    sum: f64,
+    count: u64,
+}
+
+pub struct MetricsRegistry
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    counters: Vec<CounterSeries<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    gauges: Vec<GaugeSeries<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    histograms: Vec<HistogramSeries<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    bucket_configs: Vec<HistogramBucketConfig<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+fn default_histogram_bounds() -> !AllocErr Vec<f64, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var b = Vec<f64, .A = A, .allocator = allocator>.with_capacity(8usize)!;
+    b.ref.push(0.01f64)!;
+    b.ref.push(0.05f64)!;
+    b.ref.push(0.1f64)!;
+    b.ref.push(0.25f64)!;
+    b.ref.push(0.5f64)!;
+    b.ref.push(1.0f64)!;
+    b.ref.push(2.5f64)!;
+    b.ref.push(5.0f64)!;
+    b
+}
+
+impl MetricsRegistry<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        MetricsRegistry<.A = A, .allocator = alloc> {
+            counters: Vec<CounterSeries<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            gauges: Vec<GaugeSeries<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            histograms: Vec<HistogramSeries<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            bucket_configs: Vec<HistogramBucketConfig<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn register_histogram_buckets(*self, name: str, bounds: Slice<f64>) -> !AllocErr void {
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        var owned_bounds = Vec<f64, .A = A, .allocator = alloc>.with_capacity(bounds.len())!;
+        var i: usize = 0usize;
+        while i < bounds.len() {
+            let v = bounds.get(i) match { x? => x, null => break };
+            owned_bounds.ref.push(v)!;
+            i = i + 1usize;
+        }
+        self.bucket_configs.push(HistogramBucketConfig<.A = A, .allocator = alloc> {
+            name: owned_name,
+            bounds: owned_bounds,
+        })
+    }
+
+    fn resolve_bounds(*self, name: str) -> !AllocErr Vec<f64, .A = A, .allocator = alloc> {
+        let n = self.bucket_configs.len();
+        var i: usize = 0usize;
+        while i < n {
+            let matched = self.bucket_configs.with_ref(i, |cfg| cfg.name.equals_str(name)) match {
+                b? => b,
+                null => false,
+            };
+            if matched {
+                var out = Vec<f64, .A = A, .allocator = alloc>.new();
+                let out_p = out.ref;
+                let cerr: ?AllocErr = self.bucket_configs.with_ref(i, |cfg| {
+                    var e_out: ?AllocErr = null;
+                    let bn = cfg.bounds.len();
+                    var bi: usize = 0usize;
+                    while bi < bn {
+                        let v = cfg.bounds.get(bi) match { x? => x, null => break };
+                        out_p.push(v) match {
+                            _! => {},
+                            error e => { e_out = e; return e_out; },
+                        };
+                        bi = bi + 1usize;
+                    }
+                    e_out
+                }) match { opt? => opt, null => null };
+                cerr match {
+                    e? => return error e,
+                    null => return out,
+                };
+            }
+            i = i + 1usize;
+        }
+        default_histogram_bounds<.A = A, .allocator = alloc>()
+    }
+
+    pub fn counter_add(*self, name: str, delta: u64, labels: Slice<LogField>) -> !AllocErr void {
+        let lbls = clone_fields_slice<.A = A, .allocator = alloc>(labels)!;
+        let lbls_p = lbls.ref;
+        let n = self.counters.len();
+        var i: usize = 0usize;
+        while i < n {
+            let updated = self.counters.with_ref(i, |c| {
+                if c.name.equals_str(name) and labels_equal(c.labels, lbls_p) {
+                    c.value.* = c.value.* + delta;
+                    true
+                } else {
+                    false
+                }
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if updated {
+                return;
+            }
+            i = i + 1usize;
+        }
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        self.counters.push(CounterSeries<.A = A, .allocator = alloc> {
+            name: owned_name,
+            labels: lbls,
+            value: delta,
+        })
+    }
+
+    pub fn gauge_set(*self, name: str, value: f64, labels: Slice<LogField>) -> !AllocErr void {
+        let lbls = clone_fields_slice<.A = A, .allocator = alloc>(labels)!;
+        let lbls_p = lbls.ref;
+        let n = self.gauges.len();
+        var i: usize = 0usize;
+        while i < n {
+            let updated = self.gauges.with_ref(i, |g| {
+                if g.name.equals_str(name) and labels_equal(g.labels, lbls_p) {
+                    g.value.* = value;
+                    true
+                } else {
+                    false
+                }
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if updated {
+                return;
+            }
+            i = i + 1usize;
+        }
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        self.gauges.push(GaugeSeries<.A = A, .allocator = alloc> {
+            name: owned_name,
+            labels: lbls,
+            value: value,
+        })
+    }
+
+    pub fn histogram_record(*self, name: str, value: f64, labels: Slice<LogField>) -> !AllocErr void {
+        let lbls = clone_fields_slice<.A = A, .allocator = alloc>(labels)!;
+        let lbls_p = lbls.ref;
+        let n = self.histograms.len();
+        var i: usize = 0usize;
+        while i < n {
+            let updated = self.histograms.with_ref(i, |h| {
+                if h.name.equals_str(name) and labels_equal(h.labels, lbls_p) {
+                    h.sum.* = h.sum.* + value;
+                    h.count.* = h.count.* + 1u64;
+                    let bn = h.bounds.len();
+                    var bi: usize = 0usize;
+                    while bi < bn {
+                        let bound = h.bounds.get(bi) match { x? => x, null => 0.0f64 };
+                        if value <= bound {
+                            let cur = h.bucket_counts.get(bi) match { x? => x, null => 0u64 };
+                            let _ = h.bucket_counts.set(bi, cur + 1u64);
+                        }
+                        bi = bi + 1usize;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if updated {
+                return;
+            }
+            i = i + 1usize;
+        }
+
+        let bounds = self.resolve_bounds(name)!;
+        let bn = bounds.ref.len();
+        var counts = Vec<u64, .A = A, .allocator = alloc>.with_capacity(bn)!;
+        var bi: usize = 0usize;
+        while bi < bn {
+            let bound = bounds.ref.get(bi) match { x? => x, null => 0.0f64 };
+            let c: u64 = if value <= bound { 1u64 } else { 0u64 };
+            counts.ref.push(c)!;
+            bi = bi + 1usize;
+        }
+        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+        self.histograms.push(HistogramSeries<.A = A, .allocator = alloc> {
+            name: owned_name,
+            labels: lbls,
+            bounds: bounds,
+            bucket_counts: counts,
+            sum: value,
+            count: 1u64,
+        })
+    }
+
+    fn resolve_bounds_inline(*self, name: InlineBytes32) -> !AllocErr Vec<f64, .A = A, .allocator = alloc> {
+        let n = self.bucket_configs.len();
+        var i: usize = 0usize;
+        while i < n {
+            let matched = self.bucket_configs.with_ref(i, |cfg| name.equals_string(cfg.name)) match {
+                b? => b,
+                null => false,
+            };
+            if matched {
+                var out = Vec<f64, .A = A, .allocator = alloc>.new();
+                let out_p = out.ref;
+                let cerr: ?AllocErr = self.bucket_configs.with_ref(i, |cfg| {
+                    var e_out: ?AllocErr = null;
+                    let bn = cfg.bounds.len();
+                    var bi: usize = 0usize;
+                    while bi < bn {
+                        let v = cfg.bounds.get(bi) match { x? => x, null => break };
+                        out_p.push(v) match {
+                            _! => {},
+                            error e => { e_out = e; return e_out; },
+                        };
+                        bi = bi + 1usize;
+                    }
+                    e_out
+                }) match { opt? => opt, null => null };
+                cerr match {
+                    e? => return error e,
+                    null => return out,
+                };
+            }
+            i = i + 1usize;
+        }
+        default_histogram_bounds<.A = A, .allocator = alloc>()
+    }
+
+    pub fn wire_counter_add(*self, name: InlineBytes32, delta: u64, labels: WireFieldBatch) -> !AllocErr void {
+        let lbls = clone_wire_field_batch<.A = A, .allocator = alloc>(labels)!;
+        let lbls_p = lbls.ref;
+        let n = self.counters.len();
+        var i: usize = 0usize;
+        while i < n {
+            let updated = self.counters.with_ref(i, |c| {
+                if name.equals_string(c.name) and labels_equal(c.labels, lbls_p) {
+                    c.value.* = c.value.* + delta;
+                    true
+                } else {
+                    false
+                }
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if updated {
+                return;
+            }
+            i = i + 1usize;
+        }
+        let owned_name = name.to_string<.A = A, .allocator = alloc>()!;
+        self.counters.push(CounterSeries<.A = A, .allocator = alloc> {
+            name: owned_name,
+            labels: lbls,
+            value: delta,
+        })
+    }
+
+    pub fn wire_gauge_set(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> !AllocErr void {
+        let lbls = clone_wire_field_batch<.A = A, .allocator = alloc>(labels)!;
+        let lbls_p = lbls.ref;
+        let n = self.gauges.len();
+        var i: usize = 0usize;
+        while i < n {
+            let updated = self.gauges.with_ref(i, |g| {
+                if name.equals_string(g.name) and labels_equal(g.labels, lbls_p) {
+                    g.value.* = value;
+                    true
+                } else {
+                    false
+                }
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if updated {
+                return;
+            }
+            i = i + 1usize;
+        }
+        let owned_name = name.to_string<.A = A, .allocator = alloc>()!;
+        self.gauges.push(GaugeSeries<.A = A, .allocator = alloc> {
+            name: owned_name,
+            labels: lbls,
+            value: value,
+        })
+    }
+
+    pub fn wire_histogram_record(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> !AllocErr void {
+        let lbls = clone_wire_field_batch<.A = A, .allocator = alloc>(labels)!;
+        let lbls_p = lbls.ref;
+        let n = self.histograms.len();
+        var i: usize = 0usize;
+        while i < n {
+            let updated = self.histograms.with_ref(i, |h| {
+                if name.equals_string(h.name) and labels_equal(h.labels, lbls_p) {
+                    h.sum.* = h.sum.* + value;
+                    h.count.* = h.count.* + 1u64;
+                    let bn = h.bounds.len();
+                    var bi: usize = 0usize;
+                    while bi < bn {
+                        let bound = h.bounds.get(bi) match { x? => x, null => 0.0f64 };
+                        if value <= bound {
+                            let cur = h.bucket_counts.get(bi) match { x? => x, null => 0u64 };
+                            let _ = h.bucket_counts.set(bi, cur + 1u64);
+                        }
+                        bi = bi + 1usize;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }) match {
+                b? => b,
+                null => false,
+            };
+            if updated {
+                return;
+            }
+            i = i + 1usize;
+        }
+
+        let bounds = self.resolve_bounds_inline(name)!;
+        let bn = bounds.ref.len();
+        var counts = Vec<u64, .A = A, .allocator = alloc>.with_capacity(bn)!;
+        var bi: usize = 0usize;
+        while bi < bn {
+            let bound = bounds.ref.get(bi) match { x? => x, null => 0.0f64 };
+            let c: u64 = if value <= bound { 1u64 } else { 0u64 };
+            counts.ref.push(c)!;
+            bi = bi + 1usize;
+        }
+        let owned_name = name.to_string<.A = A, .allocator = alloc>()!;
+        self.histograms.push(HistogramSeries<.A = A, .allocator = alloc> {
+            name: owned_name,
+            labels: lbls,
+            bounds: bounds,
+            bucket_counts: counts,
+            sum: value,
+            count: 1u64,
+        })
+    }
+
+    pub fn flush_ring(*self, ring: MetricRing) -> !AllocErr void {
+        let n = ring.len();
+        var i: usize = 0usize;
+        while i < n {
+            let op = ring.at(i);
+            op.kind() match {
+                .counter_add => self.wire_counter_add(op.name, op.delta, op.labels)!,
+                .gauge_set => self.wire_gauge_set(op.name, op.value, op.labels)!,
+                .histogram_record => self.wire_histogram_record(op.name, op.value, op.labels)!,
+            };
+            i = i + 1usize;
+        }
+    }
+
+    pub fn counter_total(*self, name: str) -> u64 {
+        let n = self.counters.len();
+        var total: u64 = 0u64;
+        var i: usize = 0usize;
+        while i < n {
+            let add_v = self.counters.with_ref(i, |c| {
+                if c.name.equals_str(name) { c.value.* } else { 0u64 }
+            }) match {
+                v? => v,
+                null => 0u64,
+            };
+            total = total + add_v;
+            i = i + 1usize;
+        }
+        total
+    }
+
+    pub fn gauge_value(*self, name: str) -> ?f64 {
+        let n = self.gauges.len();
+        var i: usize = 0usize;
+        while i < n {
+            let found: ?f64 = self.gauges.with_ref(i, |g| {
+                var res: ?f64 = null;
+                if g.name.equals_str(name) {
+                    res = g.value.*;
+                }
+                res
+            }) match {
+                opt? => opt,
+                null => null,
+            };
+            if found matches _? {
+                return found;
+            }
+            i = i + 1usize;
+        }
+        null
+    }
+
+    pub fn histogram_count(*self, name: str) -> u64 {
+        let n = self.histograms.len();
+        var total: u64 = 0u64;
+        var i: usize = 0usize;
+        while i < n {
+            let add_c = self.histograms.with_ref(i, |h| {
+                if h.name.equals_str(name) { h.count.* } else { 0u64 }
+            }) match {
+                v? => v,
+                null => 0u64,
+            };
+            total = total + add_c;
+            i = i + 1usize;
+        }
+        total
+    }
+
+    pub fn histogram_sum(*self, name: str) -> f64 {
+        let n = self.histograms.len();
+        var total = 0.0f64;
+        var i: usize = 0usize;
+        while i < n {
+            let add_s = self.histograms.with_ref(i, |h| {
+                if h.name.equals_str(name) { h.sum.* } else { 0.0f64 }
+            }) match {
+                v? => v,
+                null => 0.0f64,
+            };
+            total = total + add_s;
+            i = i + 1usize;
+        }
+        total
+    }
+
+    {-
+        Renders all registered counters, gauges, and histograms in standard
+        Prometheus Text Exposition Format 0.0.4.
+    -}
+    fn export_prometheus_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void {
+        -- Counters
+        let cn = self.counters.len();
+        var ci: usize = 0usize;
+        while ci < cn {
+            let cerr: ?AllocErr = self.counters.with_ref(ci, |c| {
+                var werr: ?AllocErr = null;
+                out.write_str("# TYPE ") match { _! => {}, error e => { werr = e; return werr; } };
+                write_string_bytes(c.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_str(" counter\n") match { _! => {}, error e => { werr = e; return werr; } };
+                write_string_bytes(c.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                write_prom_labels_buf(c.labels, null, false, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(32) match { _! => {}, error e => { werr = e; return werr; } };
+                write_u64_dec(c.value.*, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(10) match { _! => {}, error e => { werr = e; return werr; } };
+                werr
+            }) match { opt? => opt, null => null };
+            cerr match { e? => return error e, null => {} };
+            ci = ci + 1usize;
+        }
+
+        -- Gauges
+        let gn = self.gauges.len();
+        var gi: usize = 0usize;
+        while gi < gn {
+            let gerr: ?AllocErr = self.gauges.with_ref(gi, |g| {
+                var werr: ?AllocErr = null;
+                out.write_str("# TYPE ") match { _! => {}, error e => { werr = e; return werr; } };
+                write_string_bytes(g.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_str(" gauge\n") match { _! => {}, error e => { werr = e; return werr; } };
+                write_string_bytes(g.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                write_prom_labels_buf(g.labels, null, false, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(32) match { _! => {}, error e => { werr = e; return werr; } };
+                write_f64_clean(g.value.*, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(10) match { _! => {}, error e => { werr = e; return werr; } };
+                werr
+            }) match { opt? => opt, null => null };
+            gerr match { e? => return error e, null => {} };
+            gi = gi + 1usize;
+        }
+
+        -- Histograms
+        let hn = self.histograms.len();
+        var hi: usize = 0usize;
+        while hi < hn {
+            let herr: ?AllocErr = self.histograms.with_ref(hi, |h| {
+                var werr: ?AllocErr = null;
+                out.write_str("# TYPE ") match { _! => {}, error e => { werr = e; return werr; } };
+                write_string_bytes(h.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_str(" histogram\n") match { _! => {}, error e => { werr = e; return werr; } };
+
+                let bn = h.bounds.len();
+                var bi: usize = 0usize;
+                while bi < bn {
+                    let bound = h.bounds.get(bi) match { x? => x, null => 0.0f64 };
+                    let bcount = h.bucket_counts.get(bi) match { x? => x, null => 0u64 };
+                    write_string_bytes(h.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                    out.write_str("_bucket") match { _! => {}, error e => { werr = e; return werr; } };
+                    write_prom_labels_buf(h.labels, bound, false, out) match { _! => {}, error e => { werr = e; return werr; } };
+                    out.write_byte(32) match { _! => {}, error e => { werr = e; return werr; } };
+                    write_u64_dec(bcount, out) match { _! => {}, error e => { werr = e; return werr; } };
+                    out.write_byte(10) match { _! => {}, error e => { werr = e; return werr; } };
+                    bi = bi + 1usize;
+                }
+
+                -- +Inf bucket
+                write_string_bytes(h.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_str("_bucket") match { _! => {}, error e => { werr = e; return werr; } };
+                write_prom_labels_buf(h.labels, null, true, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(32) match { _! => {}, error e => { werr = e; return werr; } };
+                write_u64_dec(h.count.*, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(10) match { _! => {}, error e => { werr = e; return werr; } };
+
+                -- _sum
+                write_string_bytes(h.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_str("_sum") match { _! => {}, error e => { werr = e; return werr; } };
+                write_prom_labels_buf(h.labels, null, false, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(32) match { _! => {}, error e => { werr = e; return werr; } };
+                write_f64_clean(h.sum.*, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(10) match { _! => {}, error e => { werr = e; return werr; } };
+
+                -- _count
+                write_string_bytes(h.name, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_str("_count") match { _! => {}, error e => { werr = e; return werr; } };
+                write_prom_labels_buf(h.labels, null, false, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(32) match { _! => {}, error e => { werr = e; return werr; } };
+                write_u64_dec(h.count.*, out) match { _! => {}, error e => { werr = e; return werr; } };
+                out.write_byte(10) match { _! => {}, error e => { werr = e; return werr; } };
+                werr
+            }) match { opt? => opt, null => null };
+            herr match { e? => return error e, null => {} };
+            hi = hi + 1usize;
+        }
+    }
+
+    pub fn export_prometheus(*self, out: *W) -> ![AllocErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(512usize)!;
+        self.export_prometheus_buf(buf.ref)!;
+        var i: usize = 0usize;
+        while i < buf.ref.len() {
+            let b = buf.ref.get(i) match { v? => v, null => break };
+            out.write_byte(b)!;
+            i = i + 1usize;
+        }
+    }
+
+    pub fn to_prometheus_string(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(512usize)!;
+        self.export_prometheus_buf(buf.ref)!;
+        String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+            _ => String<.A = A, .allocator = alloc>.new(),
+        }
+    }
+}

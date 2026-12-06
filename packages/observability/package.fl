@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "observability",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Algebraic-effect structured logger (JSON Lines & logfmt), parent-child span tracer, and Counter/Gauge/Histogram Prometheus exporter atop lang.flurry.telemetry",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        telemetry: {
+            namespace: "lang.flurry",
+            version: "^0.1.0",
+            path: "../../ecosystem/telemetry",
+        },
+    },
+}

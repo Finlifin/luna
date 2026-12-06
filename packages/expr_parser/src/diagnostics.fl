@@ -1,0 +1,100 @@
+use std.prelude.*;
+use builtin.fmt.{ByteWriter, Debug};
+use cursor.Span;
+
+pub enum ParseErr {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidNumber,
+    UnclosedParen,
+    ExpectedColon,
+    ExpectedExpression,
+    UnknownOperator,
+    UndefinedVariable,
+    DivisionByZero,
+    TypeMismatch,
+    ArityMismatch,
+    UnknownFunction,
+    NegativeExponent,
+}
+
+derive Copy, Eq for ParseErr;
+
+impl Clone for ParseErr {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Debug for ParseErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        let label = self.* match {
+            .UnexpectedEof => "ParseErr.UnexpectedEof",
+            .UnexpectedToken => "ParseErr.UnexpectedToken",
+            .InvalidNumber => "ParseErr.InvalidNumber",
+            .UnclosedParen => "ParseErr.UnclosedParen",
+            .ExpectedColon => "ParseErr.ExpectedColon",
+            .ExpectedExpression => "ParseErr.ExpectedExpression",
+            .UnknownOperator => "ParseErr.UnknownOperator",
+            .UndefinedVariable => "ParseErr.UndefinedVariable",
+            .DivisionByZero => "ParseErr.DivisionByZero",
+            .TypeMismatch => "ParseErr.TypeMismatch",
+            .ArityMismatch => "ParseErr.ArityMismatch",
+            .UnknownFunction => "ParseErr.UnknownFunction",
+            .NegativeExponent => "ParseErr.NegativeExponent",
+        };
+        output.write_str(label)
+    }
+}
+
+pub enum DiagnosticKind {
+    error_diag,
+    warning_diag,
+    note_diag,
+}
+
+derive Copy, Clone, Eq, Debug for DiagnosticKind;
+
+pub struct Diagnostic {
+    code: ParseErr,
+    kind: DiagnosticKind,
+    span: Span,
+}
+
+derive Copy, Clone, Eq, Debug for Diagnostic;
+
+impl Diagnostic {
+    pub pure fn new(code: ParseErr, kind: DiagnosticKind, span: Span) -> Self {
+        Diagnostic {
+            code: code,
+            kind: kind,
+            span: span,
+        }
+    }
+
+    pub pure fn err(code: ParseErr, span: Span) -> Self {
+        Diagnostic {
+            code: code,
+            kind: DiagnosticKind.error_diag,
+            span: span,
+        }
+    }
+
+    pub pure fn code(self) -> ParseErr {
+        self.code
+    }
+
+    pub pure fn kind(self) -> DiagnosticKind {
+        self.kind
+    }
+
+    pub pure fn span(self) -> Span {
+        self.span
+    }
+}
+
+{-
+    Algebraic effect for streaming non-fatal parser diagnostics during
+    error-recovering Pratt parsing.
+-}
+pub effect emit_diagnostic(diag: Diagnostic);

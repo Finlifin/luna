@@ -1,0 +1,830 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use numerics.{
+    AbelianGroup,
+    CommutativeRing,
+    EuclideanDomain,
+    Group,
+    Monoid,
+    NumericErr,
+    Ring,
+    Semigroup,
+};
+
+{-
+    Arbitrary-precision signed integer (`BigInt`) represented as a little-endian
+    base-2^32 limb vector (`Vec<u32, .A = A, .allocator = allocator>`) plus sign.
+
+    Canonical invariants:
+    - No trailing zero limbs (`limbs.last() != Some(0)`).
+    - Zero is uniquely represented as `limbs.is_empty()` and `negative == false`.
+    - Limb arithmetic uses hardware `carrying_add`, `borrowing_sub`, and `widening_mul`.
+-}
+
+pub struct BigInt
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    limbs: Vec<u32, .A = A, .allocator = allocator>,
+    negative: bool,
+}
+
+fn trim_limbs(
+    limbs: *Vec<u32, .A = A, .allocator = alloc>,
+)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    while limbs.len() > 0usize {
+        let last = limbs.get(limbs.len() - 1usize) match {
+            v? => v,
+            null => break,
+        };
+        if last == 0 {
+            let _ = limbs.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+fn cmp_limbs(
+    a: *Vec<u32, .A = A, .allocator = alloc>,
+    b: *Vec<u32, .A = A, .allocator = alloc>,
+) -> Order
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let la = a.len();
+    let lb = b.len();
+    if la < lb {
+        return Order.less;
+    }
+    if la > lb {
+        return Order.greater;
+    }
+    var i = la;
+    while i > 0usize {
+        i = i - 1usize;
+        let va = a.get(i) match { v? => v, null => 0 };
+        let vb = b.get(i) match { v? => v, null => 0 };
+        if va < vb {
+            return Order.less;
+        }
+        if va > vb {
+            return Order.greater;
+        }
+    }
+    Order.equal
+}
+
+fn add_limbs(
+    a: *Vec<u32, .A = A, .allocator = alloc>,
+    b: *Vec<u32, .A = A, .allocator = alloc>,
+) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let la = a.len();
+    let lb = b.len();
+    let max_len = if la > lb { la } else { lb };
+    var out = Vec<u32, .A = A, .allocator = alloc>.with_capacity(max_len + 1usize)!;
+    var carry = false;
+    var i: usize = 0usize;
+    while i < max_len {
+        let va = a.get(i) match { v? => v, null => 0 };
+        let vb = b.get(i) match { v? => v, null => 0 };
+        let (sum, next_carry) = va.carrying_add(vb, carry);
+        out.ref.push(sum)!;
+        carry = next_carry;
+        i = i + 1usize;
+    }
+    if carry {
+        out.ref.push(1u32)!;
+    }
+    trim_limbs(out.ref);
+    out
+}
+
+-- Assumes `a >= b` in magnitude.
+fn sub_limbs_ge(
+    a: *Vec<u32, .A = A, .allocator = alloc>,
+    b: *Vec<u32, .A = A, .allocator = alloc>,
+) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let la = a.len();
+    var out = Vec<u32, .A = A, .allocator = alloc>.with_capacity(la)!;
+    var borrow = false;
+    var i: usize = 0usize;
+    while i < la {
+        let va = a.get(i) match { v? => v, null => 0 };
+        let vb = b.get(i) match { v? => v, null => 0 };
+        let (diff, next_borrow) = va.borrowing_sub(vb, borrow);
+        out.ref.push(diff)!;
+        borrow = next_borrow;
+        i = i + 1usize;
+    }
+    trim_limbs(out.ref);
+    out
+}
+
+-- Schoolbook multiplication using `u32.widening_mul` and `u32.carrying_add`.
+fn mul_limbs(
+    a: *Vec<u32, .A = A, .allocator = alloc>,
+    b: *Vec<u32, .A = A, .allocator = alloc>,
+) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let la = a.len();
+    let lb = b.len();
+    if la == 0usize or lb == 0usize {
+        return Vec<u32, .A = A, .allocator = alloc>.new();
+    }
+    let total = la + lb;
+    var out = Vec<u32, .A = A, .allocator = alloc>.with_capacity(total)!;
+    var init_i: usize = 0usize;
+    while init_i < total {
+        out.ref.push(0u32)!;
+        init_i = init_i + 1usize;
+    }
+
+    var i: usize = 0usize;
+    while i < la {
+        let ai = a.get(i) match { v? => v, null => 0 };
+        var carry: u32 = 0;
+        var j: usize = 0usize;
+        while j < lb {
+            let bj = b.get(j) match { v? => v, null => 0 };
+            let (prod_lo, prod_hi) = ai.widening_mul(bj);
+            let cur = out.ref.get(i + j) match { v? => v, null => 0 };
+            let (s1, c1) = cur.carrying_add(prod_lo, false);
+            let (s2, c2) = s1.carrying_add(carry, false);
+            let _ = out.ref.set(i + j, s2);
+            let extra1: u32 = if c1 { 1 } else { 0 };
+            let extra2: u32 = if c2 { 1 } else { 0 };
+            carry = prod_hi.wrapping_add(extra1).wrapping_add(extra2);
+            j = j + 1usize;
+        }
+        var k = i + lb;
+        while carry != 0 and k < total {
+            let cur = out.ref.get(k) match { v? => v, null => 0 };
+            let (s, c) = cur.carrying_add(carry, false);
+            let _ = out.ref.set(k, s);
+            carry = if c { 1 } else { 0 };
+            k = k + 1usize;
+        }
+        i = i + 1usize;
+    }
+    trim_limbs(out.ref);
+    out
+}
+
+-- Multiplies limb vector in-place by `m: u32` and adds `addend: u32`.
+fn mul_add_u32_in_place(
+    limbs: *Vec<u32, .A = A, .allocator = alloc>,
+    m: u32,
+    addend: u32,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var carry: u32 = addend;
+    let n = limbs.len();
+    var i: usize = 0usize;
+    while i < n {
+        let v = limbs.get(i) match { x? => x, null => 0 };
+        let (lo, hi) = v.widening_mul(m);
+        let (sum, c) = lo.carrying_add(carry, false);
+        let _ = limbs.set(i, sum);
+        carry = hi.wrapping_add(if c { 1 } else { 0 });
+        i = i + 1usize;
+    }
+    if carry != 0 {
+        limbs.push(carry)!;
+    }
+    trim_limbs(limbs);
+}
+
+-- Fast O(n) single-limb division: returns `(quotient_limbs, remainder_u32)`.
+fn div_rem_limbs_u32(
+    a: *Vec<u32, .A = A, .allocator = alloc>,
+    divisor: u32,
+) -> ![NumericErr, AllocErr] Tuple<Vec<u32, .A = A, .allocator = alloc>, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if divisor == 0 {
+        return error NumericErr.DivisionByZero;
+    }
+    let n = a.len();
+    var q = Vec<u32, .A = A, .allocator = alloc>.with_capacity(n)!;
+    var k: usize = 0usize;
+    while k < n {
+        q.ref.push(0u32)!;
+        k = k + 1usize;
+    }
+    let d64: u64 = divisor.as(u64);
+    if d64 == 0 {
+        return error NumericErr.DivisionByZero;
+    }
+    var rem: u64 = 0;
+    var i = n;
+    while i > 0usize {
+        i = i - 1usize;
+        if d64 == 0 {
+            return error NumericErr.DivisionByZero;
+        }
+        let limb = a.get(i) match { v? => v, null => 0 };
+        let cur: u64 = rem.wrapping_shl(32) + limb.as(u64);
+        let qi: u64 = cur / d64;
+        rem = cur % d64;
+        let _ = q.ref.set(i, qi'bitvec[0..32].as(u32));
+    }
+    trim_limbs(q.ref);
+    (q, rem'bitvec[0..32].as(u32))
+}
+
+fn shl1_add_bit_in_place(
+    limbs: *Vec<u32, .A = A, .allocator = alloc>,
+    bit: u32,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var carry: u32 = bit;
+    let n = limbs.len();
+    var i: usize = 0usize;
+    while i < n {
+        let v = limbs.get(i) match { x? => x, null => 0 };
+        let next_carry: u32 = v.wrapping_shr(31);
+        let shifted: u32 = (v.wrapping_shl(1)'bitvec or carry'bitvec).as(u32);
+        let _ = limbs.set(i, shifted);
+        carry = next_carry;
+        i = i + 1usize;
+    }
+    if carry != 0 {
+        limbs.push(carry)!;
+    }
+}
+
+fn set_bit_in_place(
+    limbs: *Vec<u32, .A = A, .allocator = alloc>,
+    bit_index: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let word_idx = bit_index / 32;
+    let bit_off: u32 = (bit_index % 32)'bitvec[0..32].as(u32);
+    while limbs.len() <= word_idx {
+        limbs.push(0u32)!;
+    }
+    let cur = limbs.get(word_idx) match { v? => v, null => 0 };
+    let mask: u32 = (1u32).wrapping_shl(bit_off);
+    let updated: u32 = (cur'bitvec or mask'bitvec).as(u32);
+    let _ = limbs.set(word_idx, updated);
+}
+
+fn get_bit_at(
+    limbs: *Vec<u32, .A = A, .allocator = alloc>,
+    bit_index: usize,
+) -> u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let word_idx = bit_index / 32;
+    let bit_off: u32 = (bit_index % 32)'bitvec[0..32].as(u32);
+    let word = limbs.get(word_idx) match { v? => v, null => 0 };
+    (word.wrapping_shr(bit_off)'bitvec and 1u32'bitvec).as(u32)
+}
+
+fn limbs_bit_len(
+    limbs: *Vec<u32, .A = A, .allocator = alloc>,
+) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = limbs.len();
+    if n == 0usize {
+        return 0usize;
+    }
+    let top = limbs.get(n - 1usize) match { v? => v, null => 0 };
+    let lz = top.leading_zeros();
+    (n - 1usize) * 32usize + (32u32 - lz).as(usize)
+}
+
+-- General exact unsigned multi-limb division with single-limb fast path.
+fn div_rem_limbs(
+    a: *Vec<u32, .A = A, .allocator = alloc>,
+    b: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![NumericErr, AllocErr] Tuple<Vec<u32, .A = A, .allocator = alloc>, Vec<u32, .A = A, .allocator = alloc>>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if b.len() == 0usize {
+        return error NumericErr.DivisionByZero;
+    }
+    let cmp = cmp_limbs(a, b);
+    cmp match {
+        .less => {
+            let q = Vec<u32, .A = A, .allocator = alloc>.new();
+            let r = a.try_clone()!;
+            return (q, r);
+        },
+        .equal => {
+            var q = Vec<u32, .A = A, .allocator = alloc>.with_capacity(1usize)!;
+            q.ref.push(1u32)!;
+            let r = Vec<u32, .A = A, .allocator = alloc>.new();
+            return (q, r);
+        },
+        .greater => {},
+    };
+    if b.len() == 1usize {
+        let d = b.get(0usize) match { v? => v, null => 0 };
+        let (q, rem_u32) = div_rem_limbs_u32(a, d)!;
+        var r = Vec<u32, .A = A, .allocator = alloc>.new();
+        if rem_u32 != 0 {
+            r.ref.push(rem_u32)!;
+        }
+        return (q, r);
+    }
+
+    -- Exact binary long division for arbitrary multi-limb divisors.
+    let bits = limbs_bit_len(a);
+    var q = Vec<u32, .A = A, .allocator = alloc>.new();
+    var r = Vec<u32, .A = A, .allocator = alloc>.new();
+    var bi = bits;
+    while bi > 0usize {
+        bi = bi - 1usize;
+        let bit = get_bit_at(a, bi);
+        shl1_add_bit_in_place(r.ref, bit)!;
+        let rc = cmp_limbs(r.ref, b);
+        let ge = rc match { .less => false, _ => true };
+        if ge {
+            r = sub_limbs_ge(r.ref, b)!;
+            set_bit_in_place(q.ref, bi)!;
+        }
+    }
+    trim_limbs(q.ref);
+    trim_limbs(r.ref);
+    (q, r)
+}
+
+impl BigInt<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn zero() -> Self {
+        BigInt<.A = A, .allocator = alloc> {
+            limbs: Vec<u32, .A = A, .allocator = alloc>.new(),
+            negative: false,
+        }
+    }
+
+    pub fn one() -> !AllocErr Self {
+        Self.from_u64(1u64)
+    }
+
+    pub fn from_u64(val: u64) -> !AllocErr Self {
+        var limbs = Vec<u32, .A = A, .allocator = alloc>.new();
+        if val != 0 {
+            let lo: u32 = val'bitvec[0..32].as(u32);
+            let hi: u32 = val.wrapping_shr(32)'bitvec[0..32].as(u32);
+            limbs.ref.push(lo)!;
+            if hi != 0 {
+                limbs.ref.push(hi)!;
+            }
+        }
+        BigInt<.A = A, .allocator = alloc> { limbs: limbs, negative: false }
+    }
+
+    pub fn from_i64(val: i64) -> !AllocErr Self {
+        if val == 0 {
+            return Self.zero();
+        }
+        if val < 0 {
+            let mag: u64 = if val == -9223372036854775807 - 1 {
+                9223372036854775808u64
+            } else {
+                (-val)'bitvec.as(u64)
+            };
+            var res = Self.from_u64(mag)!;
+            res.negative = true;
+            res
+        } else {
+            Self.from_u64(val'bitvec.as(u64))
+        }
+    }
+
+    pub fn from_dec_str(input: str) -> ![NumericErr, AllocErr] Self {
+        let len = input.byte_length();
+        if len == 0 {
+            return error NumericErr.DomainError;
+        }
+        var i: u64 = 0;
+        var neg = false;
+        let first = input.byte(0) match { v? => v, null => return error NumericErr.DomainError };
+        if first == 45 { -- '-'
+            neg = true;
+            i = 1;
+        } else if first == 43 { -- '+'
+            i = 1;
+        }
+        if i >= len {
+            return error NumericErr.DomainError;
+        }
+        var limbs = Vec<u32, .A = A, .allocator = alloc>.new();
+        while i < len {
+            -- Parse up to 9 decimal digits per chunk for O(n^2/9) speed!
+            var chunk_val: u32 = 0;
+            var chunk_mul: u32 = 1;
+            var count: u32 = 0;
+            while i < len and count < 9 {
+                let b = input.byte(i) match { v? => v, null => return error NumericErr.DomainError };
+                if b == 95 { -- allow '_' separator
+                    i = i + 1;
+                    continue;
+                }
+                if b < 48 or b > 57 {
+                    return error NumericErr.DomainError;
+                }
+                chunk_val = chunk_val * 10 + (b - 48).as(u32);
+                chunk_mul = chunk_mul * 10;
+                count = count + 1;
+                i = i + 1;
+            }
+            if count > 0 {
+                mul_add_u32_in_place(limbs.ref, chunk_mul, chunk_val)!;
+            }
+        }
+        trim_limbs(limbs.ref);
+        let final_neg = if limbs.ref.is_empty() { false } else { neg };
+        BigInt<.A = A, .allocator = alloc> { limbs: limbs, negative: final_neg }
+    }
+
+    pub fn try_clone(*self) -> !AllocErr Self {
+        let cloned = self.limbs.try_clone()!;
+        BigInt<.A = A, .allocator = alloc> { limbs: cloned, negative: self.negative.* }
+    }
+
+    pub fn is_zero(*self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    pub fn is_negative(*self) -> bool {
+        self.negative.* and (not self.limbs.is_empty())
+    }
+
+    pub fn is_even(*self) -> bool {
+        if self.limbs.is_empty() {
+            return true;
+        }
+        let lo = self.limbs.get(0usize) match { v? => v, null => 0 };
+        (lo % 2) == 0
+    }
+
+    pub fn bit_len(*self) -> usize {
+        limbs_bit_len(self.limbs)
+    }
+
+    pub fn limb_count(*self) -> usize {
+        self.limbs.len()
+    }
+
+    pub fn neg_cloned(*self) -> !AllocErr Self {
+        var res = self.try_clone()!;
+        if not res.ref.is_zero() {
+            res.negative = not res.negative;
+        }
+        res
+    }
+
+    pub fn abs_cloned(*self) -> !AllocErr Self {
+        var res = self.try_clone()!;
+        res.negative = false;
+        res
+    }
+
+    pub fn cmp_ref(*self, rhs: *Self) -> Order {
+        let a_zero = self.is_zero();
+        let b_zero = rhs.is_zero();
+        if a_zero and b_zero {
+            return Order.equal;
+        }
+        if self.negative.* and (not rhs.negative.*) {
+            return Order.less;
+        }
+        if (not self.negative.*) and rhs.negative.* {
+            return Order.greater;
+        }
+        let mag = cmp_limbs(self.limbs, rhs.limbs);
+        if self.negative.* {
+            mag match {
+                .less => Order.greater,
+                .greater => Order.less,
+                .equal => Order.equal,
+            }
+        } else {
+            mag
+        }
+    }
+
+    pub fn equals(*self, rhs: *Self) -> bool {
+        self.cmp_ref(rhs) match {
+            .equal => true,
+            _ => false,
+        }
+    }
+
+    pub fn add(*self, rhs: *Self) -> !AllocErr Self {
+        if self.negative.* == rhs.negative.* {
+            let sum = add_limbs(self.limbs, rhs.limbs)!;
+            let neg = if sum.ref.is_empty() { false } else { self.negative.* };
+            return BigInt<.A = A, .allocator = alloc> { limbs: sum, negative: neg };
+        }
+        let mag = cmp_limbs(self.limbs, rhs.limbs);
+        mag match {
+            .equal => Self.zero(),
+            .greater => {
+                let diff = sub_limbs_ge(self.limbs, rhs.limbs)!;
+                let neg = if diff.ref.is_empty() { false } else { self.negative.* };
+                BigInt<.A = A, .allocator = alloc> { limbs: diff, negative: neg }
+            },
+            .less => {
+                let diff = sub_limbs_ge(rhs.limbs, self.limbs)!;
+                let neg = if diff.ref.is_empty() { false } else { rhs.negative.* };
+                BigInt<.A = A, .allocator = alloc> { limbs: diff, negative: neg }
+            },
+        }
+    }
+
+    pub fn sub(*self, rhs: *Self) -> !AllocErr Self {
+        let neg_rhs = rhs.neg_cloned()!;
+        self.add(neg_rhs.ref)
+    }
+
+    pub fn mul(*self, rhs: *Self) -> !AllocErr Self {
+        if self.is_zero() or rhs.is_zero() {
+            return Self.zero();
+        }
+        let prod = mul_limbs(self.limbs, rhs.limbs)!;
+        let neg = if prod.ref.is_empty() {
+            false
+        } else {
+            self.negative.* != rhs.negative.*
+        };
+        BigInt<.A = A, .allocator = alloc> { limbs: prod, negative: neg }
+    }
+
+    -- Truncating division toward zero (`a == q * b + r`, sign of `r` matches `a`).
+    pub fn div_rem(*self, rhs: *Self) -> ![NumericErr, AllocErr] Tuple<Self, Self> {
+        if rhs.is_zero() {
+            return error NumericErr.DivisionByZero;
+        }
+        let (ql, rl) = div_rem_limbs(self.limbs, rhs.limbs)!;
+        let q_neg = if ql.ref.is_empty() { false } else { self.negative.* != rhs.negative.* };
+        let r_neg = if rl.ref.is_empty() { false } else { self.negative.* };
+        (
+            BigInt<.A = A, .allocator = alloc> { limbs: ql, negative: q_neg },
+            BigInt<.A = A, .allocator = alloc> { limbs: rl, negative: r_neg },
+        )
+    }
+
+    pub fn gcd(*self, rhs: *Self) -> ![NumericErr, AllocErr] Self {
+        var a = self.abs_cloned()!;
+        var b = rhs.abs_cloned()!;
+        while not b.ref.is_zero() {
+            let (_q, r) = a.ref.div_rem(b.ref)!;
+            a = b;
+            b = r;
+        }
+        a
+    }
+
+    pub fn pow(*self, exp: u32) -> !AllocErr Self {
+        var result = Self.one()!;
+        var base = self.try_clone()!;
+        var e = exp;
+        while e > 0 {
+            if (e % 2) == 1 {
+                result = result.ref.mul(base.ref)!;
+            }
+            e = e / 2;
+            if e > 0 {
+                base = base.ref.mul(base.ref)!;
+            }
+        }
+        result
+    }
+
+    pub fn pow_mod(*self, exp: *Self, modulus: *Self) -> ![NumericErr, AllocErr] Self {
+        if modulus.is_zero() or modulus.is_negative() {
+            return error NumericErr.DomainError;
+        }
+        if exp.is_negative() {
+            return error NumericErr.DomainError;
+        }
+        let one = Self.one()!;
+        if modulus.equals(one.ref) {
+            return Self.zero();
+        }
+        var result = Self.one()!;
+        let (_q0, mut_base) = self.div_rem(modulus)!;
+        var base = if mut_base.ref.is_negative() {
+            mut_base.ref.add(modulus)!
+        } else {
+            mut_base
+        };
+
+        let bits = exp.bit_len();
+        var bi: usize = 0usize;
+        while bi < bits {
+            let bit = get_bit_at(exp.limbs, bi);
+            if bit == 1 {
+                let prod = result.ref.mul(base.ref)!;
+                let (_q, r) = prod.ref.div_rem(modulus)!;
+                result = r;
+            }
+            let sq = base.ref.mul(base.ref)!;
+            let (_q2, r2) = sq.ref.div_rem(modulus)!;
+            base = r2;
+            bi = bi + 1usize;
+        }
+        result
+    }
+
+    pub fn to_dec_str(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
+        if self.is_zero() {
+            return String<.A = A, .allocator = alloc>.from_str("0");
+        }
+        var cur = self.limbs.try_clone()!;
+        var chunks = Vec<u32, .A = A, .allocator = alloc>.new();
+        while not cur.ref.is_empty() {
+            let pair = div_rem_limbs_u32(cur.ref, 1000000000u32) match {
+                res! => res,
+                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                error NumericErr.DivisionByZero => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+                error NumericErr.DomainError => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+                error NumericErr.SingularMatrix => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+                error NumericErr.DimensionMismatch => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+                error NumericErr.Overflow => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+                error NumericErr.NotInvertible => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+                error NumericErr.ConvergenceFailed => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
+            };
+            let (next_q, rem) = pair;
+            chunks.ref.push(rem)!;
+            cur = next_q;
+        }
+
+        var bytes = Vec<u8, .A = A, .allocator = alloc>.with_capacity(chunks.ref.len() * 9usize + 2usize)!;
+        if self.negative.* {
+            bytes.ref.push(45u8)!; -- '-'
+        }
+        let num_chunks = chunks.ref.len();
+        var ci = num_chunks;
+        while ci > 0usize {
+            ci = ci - 1usize;
+            let chunk = chunks.ref.get(ci) match { v? => v, null => 0 };
+            if ci == num_chunks - 1usize {
+                -- Most significant chunk: no leading zeros
+                var tmp = Array<u8, 10usize>.from_repeat(0u8);
+                var n = chunk;
+                var dcount: usize = 0usize;
+                if n == 0 {
+                    bytes.ref.push(48u8)!;
+                } else {
+                    while n > 0 and dcount < 10usize {
+                        let d: u8 = (n % 10)'bitvec[0..8].as(u8) + 48;
+                        tmp.ref.get_ref(dcount) match { s? => { s.* = d; }, null => {} };
+                        n = n / 10;
+                        dcount = dcount + 1usize;
+                    }
+                    while dcount > 0usize {
+                        dcount = dcount - 1usize;
+                        let ch = tmp.ref.get(dcount) match { v? => v, null => 48 };
+                        bytes.ref.push(ch)!;
+                    }
+                }
+            } else {
+                -- Lower chunks: always emit exactly 9 zero-padded digits
+                var div: u32 = 100000000;
+                var di: u32 = 0;
+                while di < 9 {
+                    if div == 0 {
+                        break;
+                    }
+                    let d: u8 = ((chunk / div) % 10)'bitvec[0..8].as(u8) + 48;
+                    bytes.ref.push(d)!;
+                    div = div / 10;
+                    di = di + 1;
+                }
+            }
+        }
+        String<.A = A, .allocator = alloc>.from_utf8(bytes)! {
+            _ => String<.A = A, .allocator = alloc>.new(),
+        }
+    }
+}
+
+-- Implement Tier 2 `numerics` algebraic protocols for default-allocator `BigInt`.
+fn unwrap_bigint_alloc(res: !AllocErr BigInt) -> BigInt {
+    res match {
+        v! => v,
+        error _ => builtin.control.runtime_abort(),
+    }
+}
+
+impl Semigroup for BigInt {
+    fn op_combine(*self, rhs: *Self) -> Self {
+        unwrap_bigint_alloc(self.add(rhs))
+    }
+}
+
+impl Monoid for BigInt {
+    fn identity() -> Self {
+        BigInt.zero()
+    }
+}
+
+impl Group for BigInt {
+    fn inverse(*self) -> Self {
+        unwrap_bigint_alloc(self.neg_cloned())
+    }
+}
+
+impl AbelianGroup for BigInt {}
+
+impl Ring for BigInt {
+    fn zero() -> Self {
+        BigInt.zero()
+    }
+
+    fn one() -> Self {
+        unwrap_bigint_alloc(BigInt.one())
+    }
+
+    fn ring_add(*self, rhs: *Self) -> Self {
+        unwrap_bigint_alloc(self.add(rhs))
+    }
+
+    fn ring_neg(*self) -> Self {
+        unwrap_bigint_alloc(self.neg_cloned())
+    }
+
+    fn ring_mul(*self, rhs: *Self) -> Self {
+        unwrap_bigint_alloc(self.mul(rhs))
+    }
+}
+
+impl CommutativeRing for BigInt {}
+
+impl EuclideanDomain for BigInt {
+    fn try_div_rem(*self, rhs: *Self) -> !NumericErr Tuple<Self, Self> {
+        self.div_rem(rhs) match {
+            pair! => pair,
+            error AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            error AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            error NumericErr.DivisionByZero => error NumericErr.DivisionByZero,
+            error NumericErr.DomainError => error NumericErr.DomainError,
+            error NumericErr.SingularMatrix => error NumericErr.SingularMatrix,
+            error NumericErr.DimensionMismatch => error NumericErr.DimensionMismatch,
+            error NumericErr.Overflow => error NumericErr.Overflow,
+            error NumericErr.NotInvertible => error NumericErr.NotInvertible,
+            error NumericErr.ConvergenceFailed => error NumericErr.ConvergenceFailed,
+        }
+    }
+}

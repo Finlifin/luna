@@ -1,0 +1,342 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use crypto_hash.{ct_eq, from_hex, to_hex};
+use aead.{ChaCha20Poly1305, XChaCha20Poly1305};
+use chacha20.{ChaCha20, chacha20_apply_keystream, chacha20_block, hchacha20};
+use errors.AeadErr;
+use poly1305.{Poly1305, poly1305_mac};
+use secret.SecretKey;
+
+fn hex_to_vec(s: str) -> Vec<u8> {
+    from_hex(s) ! {
+        _ => {
+            assumes false;
+            Vec<u8>.new()
+        },
+    }
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let n = s.byte_length();
+    var i: u64 = 0;
+    while i < n {
+        let b = s.byte(i) match { v? => v, null => 0 };
+        out.ref.push(b) ! { _ => { assumes false; } };
+        i = i + 1;
+    }
+    out
+}
+
+fn vec_to_arr12(v: *Vec<u8>) -> Array<u8, 12> {
+    var out = Array<u8, 12>.from_repeat(0);
+    var i: usize = 0;
+    while i < 12 {
+        out[i].* = v.get(i) match { b? => b, null => 0 };
+        i = i + 1;
+    }
+    out
+}
+
+fn vec_to_arr16(v: *Vec<u8>) -> Array<u8, 16> {
+    var out = Array<u8, 16>.from_repeat(0);
+    var i: usize = 0;
+    while i < 16 {
+        out[i].* = v.get(i) match { b? => b, null => 0 };
+        i = i + 1;
+    }
+    out
+}
+
+fn vec_to_arr24(v: *Vec<u8>) -> Array<u8, 24> {
+    var out = Array<u8, 24>.from_repeat(0);
+    var i: usize = 0;
+    while i < 24 {
+        out[i].* = v.get(i) match { b? => b, null => 0 };
+        i = i + 1;
+    }
+    out
+}
+
+fn vec_to_arr32(v: *Vec<u8>) -> Array<u8, 32> {
+    var out = Array<u8, 32>.from_repeat(0);
+    var i: usize = 0;
+    while i < 32 {
+        out[i].* = v.get(i) match { b? => b, null => 0 };
+        i = i + 1;
+    }
+    out
+}
+
+test rfc8439_chacha20_block_vector {
+    let key = hex_to_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    let nonce_v = hex_to_vec("000000090000004a00000000");
+    let nonce = vec_to_arr12(nonce_v.ref);
+    let blk = chacha20_block(key.ref.as_slice(), 1, nonce);
+    let h = to_hex(blk.as_slice());
+    let ok = h.ref.equals_str("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e");
+    assumes ok;
+}
+
+test rfc8439_chacha20_encryption_vector {
+    let key = hex_to_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    let nonce_v = hex_to_vec("000000000000004a00000000");
+    let nonce = vec_to_arr12(nonce_v.ref);
+    let pt_str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    var buf = str_to_vec(pt_str);
+    chacha20_apply_keystream(key.ref.as_slice(), 1, nonce, buf.ref.as_slice());
+    let ct_hex = to_hex(buf.ref.as_slice());
+    let expected = "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d";
+    let ok = ct_hex.ref.equals_str(expected);
+    assumes ok;
+
+    -- Verify streaming ChaCha20 decrypts in arbitrary chunks back to plaintext
+    let sk = SecretKey.from_bytes(vec_to_arr32(key.ref));
+    var stream = ChaCha20.new(sk, nonce, .initial_counter = 1);
+    let bs = buf.ref.as_slice();
+    bs.ref.slice(0, 19) match { c? => stream.ref.apply_keystream(c), null => assumes false };
+    bs.ref.slice(19, 77) match { c? => stream.ref.apply_keystream(c), null => assumes false };
+    bs.ref.slice(77, buf.ref.len()) match { c? => stream.ref.apply_keystream(c), null => assumes false };
+    let orig = str_to_vec(pt_str);
+    let eq_pt = ct_eq(buf.ref.as_slice(), orig.ref.as_slice());
+    assumes eq_pt;
+}
+
+test rfc8439_poly1305_vector {
+    let key_v = hex_to_vec("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
+    let key = vec_to_arr32(key_v.ref);
+    let msg = str_to_vec("Cryptographic Forum Research Group");
+    let tag = poly1305_mac(key, msg.ref.as_slice());
+    let tag_hex = to_hex(tag.as_slice());
+    let ok = tag_hex.ref.equals_str("a8061dc1305136c6c22b8baf0c0127a9");
+    assumes ok;
+
+    -- Streaming chunked Poly1305 matches one-shot
+    var mac = Poly1305.new(key);
+    let ms = msg.ref.as_slice();
+    ms.ref.slice(0, 5) match { c? => mac.ref.update(c), null => assumes false };
+    ms.ref.slice(5, 21) match { c? => mac.ref.update(c), null => assumes false };
+    ms.ref.slice(21, ms.len()) match { c? => mac.ref.update(c), null => assumes false };
+    let tag2 = mac.finalize();
+    let eq = ct_eq(tag.as_slice(), tag2.as_slice());
+    assumes eq;
+}
+
+test rfc8439_aead_seal_open_and_tamper_rejection {
+    let key_v = hex_to_vec("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    let nonce_v = hex_to_vec("070000004041424344454647");
+    let aad = hex_to_vec("50515253c0c1c2c3c4c5c6c7");
+    let pt = str_to_vec("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+    let nonce = vec_to_arr12(nonce_v.ref);
+
+    let cipher = ChaCha20Poly1305.from_bytes(vec_to_arr32(key_v.ref));
+    let sealed = cipher.ref.seal(nonce, aad.ref.as_slice(), pt.ref.as_slice());
+
+    let expected_ct = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116";
+    let expected_tag = "1ae10b594f09e26a7e902ecbd0600691";
+
+    let ss = sealed.ref.as_slice();
+    let ct_len = pt.ref.len();
+    let ct_part = ss.ref.slice(0, ct_len) match { s? => s, null => Slice<u8>.empty() };
+    let tag_part = ss.ref.slice(ct_len, ss.len()) match { s? => s, null => Slice<u8>.empty() };
+    let ct_hex = to_hex(ct_part);
+    let tag_hex = to_hex(tag_part);
+    let ok_ct = ct_hex.ref.equals_str(expected_ct);
+    let ok_tag = tag_hex.ref.equals_str(expected_tag);
+    assumes ok_ct;
+    assumes ok_tag;
+
+    -- Open succeeds and matches plaintext
+    let opened = cipher.ref.open(nonce, aad.ref.as_slice(), ss) ! {
+        _ => {
+            assumes false;
+            Vec<u8>.new()
+        },
+    };
+    let ok_pt = ct_eq(opened.ref.as_slice(), pt.ref.as_slice());
+    assumes ok_pt;
+
+    -- Tampered ciphertext is rejected
+    var bad_ct = sealed.ref.try_clone() ! { _ => Vec<u8>.new() };
+    let b0 = bad_ct.ref.get(0) match { v? => v, null => 0 };
+    let _ = bad_ct.ref.set(0, b0.wrapping_add(1));
+    var ct_rej = false;
+    let _ = cipher.ref.open(nonce, aad.ref.as_slice(), bad_ct.ref.as_slice()) ! {
+        AeadErr.AuthenticationFailed => {
+            ct_rej = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes ct_rej;
+
+    -- Tampered AAD is rejected
+    var bad_aad = aad.ref.try_clone() ! { _ => Vec<u8>.new() };
+    let a0 = bad_aad.ref.get(0) match { v? => v, null => 0 };
+    let _ = bad_aad.ref.set(0, a0.wrapping_add(1));
+    var aad_rej = false;
+    let _ = cipher.ref.open(nonce, bad_aad.ref.as_slice(), ss) ! {
+        AeadErr.AuthenticationFailed => {
+            aad_rej = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes aad_rej;
+
+    -- Tampered tag is rejected
+    var bad_tag = sealed.ref.try_clone() ! { _ => Vec<u8>.new() };
+    let last_idx = bad_tag.ref.len() - 1;
+    let tl = bad_tag.ref.get(last_idx) match { v? => v, null => 0 };
+    let _ = bad_tag.ref.set(last_idx, tl.wrapping_add(1));
+    var tag_rej = false;
+    let _ = cipher.ref.open(nonce, aad.ref.as_slice(), bad_tag.ref.as_slice()) ! {
+        AeadErr.AuthenticationFailed => {
+            tag_rej = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes tag_rej;
+
+    -- Too-short input is rejected
+    var short_buf = Array<u8, 10>.from_repeat(0);
+    var short_rej = false;
+    let _ = cipher.ref.open(nonce, aad.ref.as_slice(), short_buf.as_slice()) ! {
+        AeadErr.CiphertextTooShort => {
+            short_rej = true;
+            Vec<u8>.new()
+        },
+        _ => Vec<u8>.new(),
+    };
+    assumes short_rej;
+
+    -- open_in_place scrubs buffer on authentication failure
+    var inplace_buf = str_to_vec("secret message");
+    var tag_ip = cipher.ref.seal_in_place(nonce, aad.ref.as_slice(), inplace_buf.ref.as_slice());
+    tag_ip[0].* = tag_ip[0].*.wrapping_add(1);
+    var ip_rej = false;
+    cipher.ref.open_in_place(nonce, aad.ref.as_slice(), inplace_buf.ref.as_slice(), tag_ip) ! {
+        AeadErr.AuthenticationFailed => { ip_rej = true; },
+    };
+    assumes ip_rej;
+    var all_zero = true;
+    var zi: usize = 0;
+    while zi < inplace_buf.ref.len() {
+        let zb = inplace_buf.ref.get(zi) match { v? => v, null => 1 };
+        if zb != 0 {
+            all_zero = false;
+        }
+        zi = zi + 1;
+    }
+    assumes all_zero;
+}
+
+test xchacha20_poly1305_vectors_and_arena_allocator {
+    -- HChaCha20 §2.2.1 vector
+    let hkey = hex_to_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    let hnonce_v = hex_to_vec("000000090000004a0000000031415927");
+    let subkey = hchacha20(hkey.ref.as_slice(), vec_to_arr16(hnonce_v.ref));
+    let sub_hex = to_hex(subkey.as_slice());
+    let ok_h = sub_hex.ref.equals_str("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc");
+    assumes ok_h;
+
+    -- XChaCha20-Poly1305 §A.3.1 vector using custom ArenaAllocator
+    let xkey_v = hex_to_vec("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    let xnonce_v = hex_to_vec("404142434445464748494a4b4c4d4e4f5051525354555657");
+    let aad = hex_to_vec("50515253c0c1c2c3c4c5c6c7");
+    let pt = str_to_vec("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+
+    let xcipher = XChaCha20Poly1305.from_bytes(vec_to_arr32(xkey_v.ref));
+    let xnonce = vec_to_arr24(xnonce_v.ref);
+
+    var arena = ArenaAllocator<>.new();
+    let sealed = xcipher.ref.seal<.A = ArenaAllocator<>, .allocator = arena.ref>(
+        xnonce,
+        aad.ref.as_slice(),
+        pt.ref.as_slice(),
+    ) ! {
+        _ => {
+            assumes false;
+            Vec<u8, .A = ArenaAllocator<>, .allocator = arena.ref>.new()
+        },
+    };
+
+    let ss = sealed.ref.as_slice();
+    let ct_len = pt.ref.len();
+    let ct_part = ss.ref.slice(0, ct_len) match { s? => s, null => Slice<u8>.empty() };
+    let tag_part = ss.ref.slice(ct_len, ss.len()) match { s? => s, null => Slice<u8>.empty() };
+    let ct_hex = to_hex(ct_part);
+    let tag_hex = to_hex(tag_part);
+    let ok_xct = ct_hex.ref.equals_str("bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e");
+    let ok_xtag = tag_hex.ref.equals_str("c0875924c1c7987947deafd8780acf49");
+    assumes ok_xct;
+    assumes ok_xtag;
+
+    let opened = xcipher.ref.open<.A = ArenaAllocator<>, .allocator = arena.ref>(
+        xnonce,
+        aad.ref.as_slice(),
+        ss,
+    ) ! {
+        _ => {
+            assumes false;
+            Vec<u8, .A = ArenaAllocator<>, .allocator = arena.ref>.new()
+        },
+    };
+    let ok_xpt = ct_eq(opened.ref.as_slice(), pt.ref.as_slice());
+    assumes ok_xpt;
+}
+
+test secret_key_zeroize_and_hkdf_subkey_derivation {
+    var master_bytes = Array<u8, 32>.from_repeat(0x42);
+    var master = SecretKey.from_bytes(master_bytes);
+
+    let salt = str_to_vec("flurry-salt-v1");
+    let info_enc = str_to_vec("aead-encryption-key");
+    let info_mac = str_to_vec("aead-mac-key");
+
+    let sub_enc = master.ref.derive_subkey(salt.ref.as_slice(), info_enc.ref.as_slice()) ! {
+        _ => {
+            assumes false;
+            SecretKey.from_bytes(Array<u8, 32>.from_repeat(0))
+        },
+    };
+    let sub_mac = master.ref.derive_subkey(salt.ref.as_slice(), info_mac.ref.as_slice()) ! {
+        _ => {
+            assumes false;
+            SecretKey.from_bytes(Array<u8, 32>.from_repeat(0))
+        },
+    };
+    let sub_enc2 = master.ref.derive_subkey(salt.ref.as_slice(), info_enc.ref.as_slice()) ! {
+        _ => {
+            assumes false;
+            SecretKey.from_bytes(Array<u8, 32>.from_repeat(0))
+        },
+    };
+
+    -- Domain separation and determinism
+    let same_enc = sub_enc.ref.ct_equals(sub_enc2.ref);
+    let diff_dom = sub_enc.ref.ct_equals(sub_mac.ref);
+    assumes same_enc;
+    assumes not diff_dom;
+
+    -- Use derived subkey to seal & open a message
+    let cipher = ChaCha20Poly1305.new(sub_enc);
+    let nonce = Array<u8, 12>.from_repeat(7);
+    let msg = str_to_vec("authenticated payload");
+    let sealed = cipher.ref.seal(nonce, Slice<u8>.empty(), msg.ref.as_slice());
+    let plain = cipher.ref.open(nonce, Slice<u8>.empty(), sealed.ref.as_slice()) ! {
+        _ => {
+            assumes false;
+            Vec<u8>.new()
+        },
+    };
+    let ok_msg = ct_eq(plain.ref.as_slice(), msg.ref.as_slice());
+    assumes ok_msg;
+
+    -- Explicit volatile zeroization scrubs all key bytes
+    master.ref.zeroize();
+    let zeros = Array<u8, 32>.from_repeat(0);
+    let scrubbed = ct_eq(master.ref.as_bytes(), zeros.as_slice());
+    assumes scrubbed;
+}

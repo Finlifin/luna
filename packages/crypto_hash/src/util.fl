@@ -1,0 +1,218 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use errors.CryptoHashErr;
+
+pub pure fn and32(a: u32, b: u32) -> u32 {
+    (a'bitvec and b'bitvec).as(u32)
+}
+
+pub pure fn or32(a: u32, b: u32) -> u32 {
+    (a'bitvec or b'bitvec).as(u32)
+}
+
+pub pure fn not32(a: u32) -> u32 {
+    (not a'bitvec).as(u32)
+}
+
+pub pure fn xor32(a: u32, b: u32) -> u32 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u32)
+}
+
+pub pure fn and64(a: u64, b: u64) -> u64 {
+    (a'bitvec and b'bitvec).as(u64)
+}
+
+pub pure fn or64(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+pub pure fn not64(a: u64) -> u64 {
+    (not a'bitvec).as(u64)
+}
+
+pub pure fn xor64(a: u64, b: u64) -> u64 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
+}
+
+pub pure fn xor8(a: u8, b: u8) -> u8 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u8)
+}
+
+pub pure fn or8(a: u8, b: u8) -> u8 {
+    (a'bitvec or b'bitvec).as(u8)
+}
+
+pub fn usize_to_u64(n: usize) -> u64 {
+    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0 }
+}
+
+pub fn load_u32_be(data: Slice<u8>, off: usize) -> u32 {
+    let b0 = data.get(off) match { v? => v.as(u32), null => 0 };
+    let b1 = data.get(off + 1) match { v? => v.as(u32), null => 0 };
+    let b2 = data.get(off + 2) match { v? => v.as(u32), null => 0 };
+    let b3 = data.get(off + 3) match { v? => v.as(u32), null => 0 };
+    or32(
+        or32(b0.wrapping_shl(24), b1.wrapping_shl(16)),
+        or32(b2.wrapping_shl(8), b3),
+    )
+}
+
+pub fn load_u32_le(data: Slice<u8>, off: usize) -> u32 {
+    let b0 = data.get(off) match { v? => v.as(u32), null => 0 };
+    let b1 = data.get(off + 1) match { v? => v.as(u32), null => 0 };
+    let b2 = data.get(off + 2) match { v? => v.as(u32), null => 0 };
+    let b3 = data.get(off + 3) match { v? => v.as(u32), null => 0 };
+    or32(
+        or32(b0, b1.wrapping_shl(8)),
+        or32(b2.wrapping_shl(16), b3.wrapping_shl(24)),
+    )
+}
+
+pub fn load_u64_be(data: Slice<u8>, off: usize) -> u64 {
+    let hi = load_u32_be(data, off).as(u64);
+    let lo = load_u32_be(data, off + 4).as(u64);
+    or64(hi.wrapping_shl(32), lo)
+}
+
+pub fn write_u32_be_to_array(dst: Slice<u8>, off: usize, val: u32) {
+    let b = val'bitvec;
+    dst.ref.get_ref(off) match { p? => p.* = b[24..32].as(u8), null => {} };
+    dst.ref.get_ref(off + 1) match { p? => p.* = b[16..24].as(u8), null => {} };
+    dst.ref.get_ref(off + 2) match { p? => p.* = b[8..16].as(u8), null => {} };
+    dst.ref.get_ref(off + 3) match { p? => p.* = b[0..8].as(u8), null => {} };
+}
+
+pub fn write_u32_le_to_slice(dst: Slice<u8>, off: usize, val: u32) {
+    let b = val'bitvec;
+    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
+    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
+    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
+    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+}
+
+pub fn write_u64_be_to_slice(dst: Slice<u8>, off: usize, val: u64) {
+    let b = val'bitvec;
+    dst.ref.get_ref(off) match { p? => p.* = b[56..64].as(u8), null => {} };
+    dst.ref.get_ref(off + 1) match { p? => p.* = b[48..56].as(u8), null => {} };
+    dst.ref.get_ref(off + 2) match { p? => p.* = b[40..48].as(u8), null => {} };
+    dst.ref.get_ref(off + 3) match { p? => p.* = b[32..40].as(u8), null => {} };
+    dst.ref.get_ref(off + 4) match { p? => p.* = b[24..32].as(u8), null => {} };
+    dst.ref.get_ref(off + 5) match { p? => p.* = b[16..24].as(u8), null => {} };
+    dst.ref.get_ref(off + 6) match { p? => p.* = b[8..16].as(u8), null => {} };
+    dst.ref.get_ref(off + 7) match { p? => p.* = b[0..8].as(u8), null => {} };
+}
+
+{- Constant-time byte-slice equality without secret-dependent early exit. -}
+pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let la = a.len();
+    let lb = b.len();
+    if la != lb {
+        return false;
+    }
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while i < la {
+        let ba = a.get(i) match { v? => v, null => 0 };
+        let bb = b.get(i) match { v? => v, null => 0 };
+        diff = or8(diff, xor8(ba, bb));
+        i = i + 1;
+    }
+    diff == 0
+}
+
+pub fn ct_eq_array(a: *Array<u8, N>, b: *Array<u8, N>) -> bool
+where
+    N: usize,
+{
+    ct_eq(a.as_slice(), b.as_slice())
+}
+
+pure fn nibble_to_hex(n: u8) -> u8 {
+    if n < 10 {
+        48u8.wrapping_add(n)
+    } else {
+        87u8.wrapping_add(n)
+    }
+}
+
+pure fn hex_to_nibble(ch: u8) -> ?u8 {
+    if ch >= 48 and ch <= 57 {
+        ch - 48
+    } else if ch >= 97 and ch <= 102 {
+        ch - 87
+    } else if ch >= 65 and ch <= 70 {
+        ch - 55
+    } else {
+        null
+    }
+}
+
+fn to_hex_inner(
+    bytes: Slice<u8>,
+) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let len = bytes.len();
+    var raw = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.wrapping_mul(2))!;
+    var i: usize = 0;
+    while i < len {
+        let b = bytes.get(i) match { v? => v, null => 0 };
+        let hi = b'bitvec[4..8].as(u8);
+        let lo = b'bitvec[0..4].as(u8);
+        raw.ref.push(nibble_to_hex(hi))!;
+        raw.ref.push(nibble_to_hex(lo))!;
+        i = i + 1;
+    }
+    String<.A = A, .allocator = allocator>.from_utf8(raw) ! {
+        _ => return error AllocErr.InvalidLayout,
+    }
+}
+
+pub fn to_hex(
+    bytes: Slice<u8>,
+) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(to_hex_inner<.A = A, .allocator = allocator>(bytes))
+}
+
+pub fn from_hex(
+    hex: str,
+) -> ![CryptoHashErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = hex.byte_length();
+    if n % 2 != 0 {
+        return error CryptoHashErr.InvalidHexLength;
+    }
+    let out_len = usize.as(TryFrom<u64>).try_from(n / 2) ! {
+        _ => return error CryptoHashErr.InvalidHexLength,
+    };
+    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    var i: u64 = 0;
+    while i < n {
+        let c0 = hex.byte(i) match { v? => v, null => return error CryptoHashErr.InvalidHexChar };
+        let c1 = hex.byte(i + 1) match { v? => v, null => return error CryptoHashErr.InvalidHexChar };
+        let hi = hex_to_nibble(c0) match {
+            v? => v,
+            null => return error CryptoHashErr.InvalidHexChar,
+        };
+        let lo = hex_to_nibble(c1) match {
+            v? => v,
+            null => return error CryptoHashErr.InvalidHexChar,
+        };
+        let byte = or8(hi.wrapping_shl(4), lo);
+        out.ref.push(byte)!;
+        i = i + 2;
+    }
+    out
+}

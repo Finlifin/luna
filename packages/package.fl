@@ -1,0 +1,41 @@
+{-
+    Umbrella workspace for Flurry's 25 SOTA runnable infrastructure libraries
+    (`lang.flurry.packages`).
+
+    Run all 25 packages natively with:
+        luna test packages --workspace --locked
+    Inspect the dependency graph with:
+        luna tree packages --workspace
+    Verify deterministic lockfile integrity with:
+        luna lock packages --check
+-}
+pub const UMBRELLA = {
+    name: "flurry-infra",
+    members: [
+        "slot_map",
+        "btree",
+        "lru_cache",
+        "bitset",
+        "bloom_filter",
+        "hash_kit",
+        "crypto_hash",
+        "aead_cipher",
+        "prng",
+        "id_gen",
+        "codec_base",
+        "json_kit",
+        "toml_cfg",
+        "csv_kit",
+        "lz_compress",
+        "regex_engine",
+        "glob_match",
+        "diff_kit",
+        "semver_kit",
+        "expr_parser",
+        "http_wire",
+        "chrono_kit",
+        "cli_kit",
+        "math_linalg",
+        "observability",
+    ],
+}

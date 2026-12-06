@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "csv_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "RFC 4180 CSV/TSV streaming effect parser, owned arena-backed CsvTable, minimal-quoting CsvWriter, and Tier 2 serialization bindings.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        serialization: {
+            namespace: "lang.flurry",
+            version: "^0.1.0",
+            path: "../../ecosystem/serialization",
+        },
+    },
+}
