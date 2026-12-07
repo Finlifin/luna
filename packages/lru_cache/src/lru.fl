@@ -1,7 +1,7 @@
 {-
     O(1) Intrusive-Index Doubly-Linked List LRU Cache (`LruCache<K, V, .A, .allocator>`):
     - Contiguous `Vec<LruNode<K, V>>` + `HashMap<K, usize>` index: zero heap pointer chasing
-    - O(1) `get`, `get_with`, `peek`, `peek_with`, `put_with_evict`, `put`, `remove`, `contains`, `clear`
+    - Single-probe O(1) `get`, `get_with`, `peek`, `peek_with`, `put_with_evict`, `put`, `remove`, `contains`, `clear`
     - Raises algebraic effect `on_evict<K, V>(key, value, EvictionReason.lru_capacity)#` on capacity eviction
     - Provides zero-effect `put` convenience wrapper handling `on_evict` internally
     - Runtime-dependent allocator support (`DefaultAllocator.default` + `DecideAllocErr`/`deliver_alloc`)
@@ -38,19 +38,12 @@ where
     V,
 {
     fn vacant(next_free: usize) -> Self {
-        LruNode<K, V> {
-            payload: null,
-            prev: NONE_IDX,
-            next: next_free,
-        }
+        LruNode<K, V> { payload: null, prev: NONE_IDX, next: next_free }
     }
 
     fn occupied(key: K, value: V) -> Self {
         LruNode<K, V> {
-            payload: LruPayload<K, V> {
-                key: key,
-                value: value,
-            },
+            payload: LruPayload<K, V> { key: key, value: value },
             prev: NONE_IDX,
             next: NONE_IDX,
         }
@@ -84,9 +77,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new(capacity: usize) -> !CacheErr Self {
-        if capacity == 0 {
-            return error CacheErr.ZeroCapacity;
-        }
+        return error CacheErr.ZeroCapacity while capacity == 0;
         LruCache<K, V, .A = A, .allocator = alloc> {
             nodes: Vec<LruNode<K, V>, .A = A, .allocator = alloc>.new(),
             index: HashMap<K, usize, .A = A, .allocator = alloc>.new(),
@@ -117,22 +108,15 @@ where
     -- ── Intrusive O(1) index doubly-linked list helpers ────────────────────
 
     fn set_prev(*self, idx: usize, prev: usize) {
-        let _ = self.nodes.with_ref(idx, |np| {
-            np.prev.* = prev;
-        });
+        let _ = self.nodes.with_ref(idx, |np| { np.prev.* = prev; });
     }
 
     fn set_next(*self, idx: usize, next: usize) {
-        let _ = self.nodes.with_ref(idx, |np| {
-            np.next.* = next;
-        });
+        let _ = self.nodes.with_ref(idx, |np| { np.next.* = next; });
     }
 
     fn links_of(*self, idx: usize) -> Tuple<usize, usize> {
-        self.nodes.with_ref(idx, |np| (np.prev.*, np.next.*)) match {
-            pair? => pair,
-            null => (NONE_IDX, NONE_IDX),
-        }
+        self.nodes.with_ref(idx, |np| (np.prev.*, np.next.*)).unwrap_or((NONE_IDX, NONE_IDX))
     }
 
     fn detach(*self, idx: usize) {
@@ -147,14 +131,18 @@ where
         } else {
             self.tail.* = prev;
         }
-        self.set_prev(idx, NONE_IDX);
-        self.set_next(idx, NONE_IDX);
+        let _ = self.nodes.with_ref(idx, |np| {
+            np.prev.* = NONE_IDX;
+            np.next.* = NONE_IDX;
+        });
     }
 
     fn push_front(*self, idx: usize) {
         let old_head = self.head.*;
-        self.set_prev(idx, NONE_IDX);
-        self.set_next(idx, old_head);
+        let _ = self.nodes.with_ref(idx, |np| {
+            np.prev.* = NONE_IDX;
+            np.next.* = old_head;
+        });
         if old_head != NONE_IDX {
             self.set_prev(old_head, idx);
         } else {
@@ -164,16 +152,36 @@ where
     }
 
     fn move_to_front(*self, idx: usize) {
-        if self.head.* == idx {
-            return;
-        }
+        return while self.head.* == idx;
         self.detach(idx);
         self.push_front(idx);
     }
 
-    -- ── O(1) Read & Touch Operations ───────────────────────────────────────
+    fn with_payload_at(*self, idx: usize, f: %c fn(*LruPayload<K, V>) -> R) -> ?R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        let node = self.nodes.replace(idx, LruNode<K, V>.vacant(NONE_IDX)) match {
+            n? => n,
+            null => return null,
+        };
+        let prev = node.prev;
+        let next = node.next;
+        let (restored, out): Tuple<?LruPayload<K, V>, ?R> = node.payload match {
+            p? => {
+                var payload = p;
+                let r = f(payload.ref);
+                (payload, r)
+            },
+            null => (null, null),
+        };
+        let _ = self.nodes.set(idx, LruNode<K, V> { payload: restored, prev: prev, next: next });
+        out
+    }
 
-    -- O(1) lookup and touch (promotes to MRU), invoking `f` on `*V` (works for non-Copy Drop V!).
+    -- ── O(1) Single-Probe Read & Touch Operations ──────────────────────────
+
     pub fn get_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R
     where
         R,
@@ -182,34 +190,11 @@ where
         let idx = self.index.get_ref(key) match {
             i? => i,
             null => return null,
-        }
-        self.move_to_front(idx);
-        let node = self.nodes.replace(idx, LruNode<K, V>.vacant(NONE_IDX)) match {
-            n? => n,
-            null => return null,
-        }
-        let prev = node.prev;
-        let next = node.next;
-        let (restored, out): Tuple<?LruPayload<K, V>, ?R> = node.payload match {
-            p? => {
-                var payload = p;
-                let r = f(payload.value.ref);
-                (payload, r)
-            },
-            null => (null, null),
         };
-        let _ = self.nodes.set(
-            idx,
-            LruNode<K, V> {
-                payload: restored,
-                prev: prev,
-                next: next,
-            },
-        );
-        out
+        self.move_to_front(idx);
+        self.with_payload_at(idx, |p| f(p.value))
     }
 
-    -- O(1) non-mutating peek via closure (does NOT alter LRU order).
     pub fn peek_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R
     where
         R,
@@ -218,93 +203,60 @@ where
         let idx = self.index.get_ref(key) match {
             i? => i,
             null => return null,
-        }
-        let node = self.nodes.replace(idx, LruNode<K, V>.vacant(NONE_IDX)) match {
-            n? => n,
-            null => return null,
-        }
+        };
+        self.with_payload_at(idx, |p| f(p.value))
+    }
+
+    -- ── O(1) Write & Eviction ──────────────────────────────────────────────
+
+    fn replace_existing(*self, idx: usize, key: K, value: V) -> !AllocErr ?V {
+        let node = self.nodes.replace(idx, LruNode<K, V>.vacant(NONE_IDX))
+            .ok_or(AllocErr.InvalidLayout)!;
         let prev = node.prev;
         let next = node.next;
-        let (restored, out): Tuple<?LruPayload<K, V>, ?R> = node.payload match {
-            p? => {
-                var payload = p;
-                let r = f(payload.value.ref);
-                (payload, r)
-            },
-            null => (null, null),
-        };
+        let old_val = node.payload.map(|p| p.value);
         let _ = self.nodes.set(
             idx,
             LruNode<K, V> {
-                payload: restored,
+                payload: LruPayload<K, V> { key: key, value: value },
                 prev: prev,
                 next: next,
             },
         );
-        out
+        self.move_to_front(idx);
+        old_val
     }
 
-    -- O(1) put returning `(replaced_old_value, optional_evicted_kv)` without raising effects yet.
-    fn put_internal_raw(
-        *self,
-        key: K,
-        value: V,
-    ) -> !AllocErr Tuple<?V, ?LruPayload<K, V>> {
-        -- Fast path: key already exists -> replace value in-place and move to MRU.
-        if self.index.get_ref(key.ref) is existing_idx? do {
-            let node = self.nodes.replace(existing_idx, LruNode<K, V>.vacant(NONE_IDX)) match {
-                n? => n,
-                null => return error AllocErr.InvalidLayout,
-            }
-            let prev = node.prev;
-            let next = node.next;
-            let old_val: ?V = node.payload match {
-                p? => p.value,
-                null => null,
-            };
-            let _ = self.nodes.set(
-                existing_idx,
-                LruNode<K, V> {
-                    payload: LruPayload<K, V> {
-                        key: key,
-                        value: value,
-                    },
-                    prev: prev,
-                    next: next,
-                },
-            );
-            self.move_to_front(existing_idx);
-            return (old_val, null);
-        }
-
-        -- Eviction path: cache is full -> evict LRU tail and reuse its exact node slot in O(1)!
-        if self.len.* >= self.cap.* {
-            let victim_idx = self.tail.*;
-            if victim_idx == NONE_IDX {
-                return error AllocErr.InvalidLayout;
-            }
-            self.detach(victim_idx);
-            let old_node = self.nodes.replace(victim_idx, LruNode<K, V>.occupied(K.as(Clone).clone(key.ref), value)) match {
-                n? => n,
-                null => return error AllocErr.InvalidLayout,
-            }
-            let evicted = old_node.payload;
-            if evicted is ev_ref? do {
-                -- Put it back into a local after extracting key for index removal
-                let ev_key = ev_ref.key;
-                let ev_val = ev_ref.value;
-                let _ = self.index.remove(K.as(Clone).clone(ev_key.ref));
-                let _ = self.index.insert(key, victim_idx)!;
-                self.push_front(victim_idx);
-                return (null, LruPayload<K, V> { key: ev_key, value: ev_val });
-            }
+    fn evict_and_insert_raw(*self, key: K, value: V) -> !AllocErr ?LruPayload<K, V> {
+        let victim_idx = self.tail.*;
+        return error AllocErr.InvalidLayout while victim_idx == NONE_IDX;
+        self.detach(victim_idx);
+        let old_node = self.nodes.replace(
+            victim_idx,
+            LruNode<K, V>.occupied(K.clone(key.ref), value),
+        ).ok_or(AllocErr.InvalidLayout)!;
+        if old_node.payload is ev? do {
+            let ev_key = ev.key;
+            let ev_val = ev.value;
+            let _ = self.index.remove(K.clone(ev_key.ref));
             let _ = self.index.insert(key, victim_idx)!;
             self.push_front(victim_idx);
-            return (null, null);
+            return LruPayload<K, V> { key: ev_key, value: ev_val };
+        }
+        let _ = self.index.insert(key, victim_idx)!;
+        self.push_front(victim_idx);
+        null
+    }
+
+    fn put_internal_raw(*self, key: K, value: V) -> !AllocErr Tuple<?V, ?LruPayload<K, V>> {
+        if self.index.get_ref(key.ref) is existing_idx? do {
+            return (self.replace_existing(existing_idx, key, value)!, null);
+        }
+        if self.len.* >= self.cap.* {
+            return (null, self.evict_and_insert_raw(key, value)!);
         }
 
-        -- Growth / free-list reuse path: allocate slot from intrusive free list or append to `nodes`.
-        let key_copy = K.as(Clone).clone(key.ref);
+        let key_copy = K.clone(key.ref);
         let free_idx = self.free_head.*;
         if free_idx != NONE_IDX {
             let (_, next_free) = self.links_of(free_idx);
@@ -333,35 +285,29 @@ where
         replaced
     }
 
-    -- O(1) put raising algebraic effect `#on_evict<K, V>` when a least-recently-used entry is evicted.
     pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V {
         deliver_alloc<alloc>(self.put_with_evict_raw(key, value))
     }
 
-    -- Zero-effect convenience wrapper: absorbs `on_evict` internally and drops evicted entries.
     pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
         (self.put_with_evict(key, value))# {
-            on_evict<K, V>(_k, _v, _reason) => {},
+            on_evict<K, V>(_k, _v, _reason) => do {},
         }
     }
 
-    -- O(1) remove: unlinks from doubly-linked list, removes from index, recycles slot to free list.
     pub fn remove(*self, key: *K) -> ?V {
-        let idx = self.index.remove(K.as(Clone).clone(key)) match {
+        let idx = self.index.remove(K.clone(key)) match {
             i? => i,
             null => return null,
-        }
+        };
         self.detach(idx);
         let old_node = self.nodes.replace(idx, LruNode<K, V>.vacant(self.free_head.*)) match {
             n? => n,
             null => return null,
-        }
+        };
         self.free_head.* = idx;
         self.len.* = self.len.* - 1;
-        old_node.payload match {
-            p? => p.value,
-            null => null,
-        }
+        old_node.payload.map(|p| p.value)
     }
 
     pub fn clear(*self) {
@@ -382,17 +328,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    -- O(1) lookup + promote to MRU.
     pub fn get(*self, key: *K) -> ?V {
-        let idx = self.index.get_ref(key) match {
-            i? => i,
-            null => return null,
-        }
-        self.move_to_front(idx);
-        self.peek_with(key, |vp| vp.*)
+        self.get_with(key, |vp| vp.*)
     }
 
-    -- O(1) non-mutating peek without updating recency.
     pub fn peek(*self, key: *K) -> ?V {
         self.peek_with(key, |vp| vp.*)
     }
@@ -406,61 +345,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    fn peek_entry_at(*self, idx: usize) -> ?Tuple<K, V> {
+        return null while idx == NONE_IDX;
+        self.with_payload_at(idx, |p| (p.key.*, p.value.*))
+    }
+
     pub fn peek_mru(*self) -> ?Tuple<K, V> {
-        let idx = self.head.*;
-        if idx == NONE_IDX {
-            return null;
-        }
-        let node = self.nodes.replace(idx, LruNode<K, V>.vacant(NONE_IDX)) match {
-            n? => n,
-            null => return null,
-        }
-        let prev = node.prev;
-        let next = node.next;
-        let (restored, out): Tuple<?LruPayload<K, V>, ?Tuple<K, V>> = node.payload match {
-            p? => {
-                let res = (p.key, p.value);
-                (p, res)
-            },
-            null => (null, null),
-        };
-        let _ = self.nodes.set(
-            idx,
-            LruNode<K, V> {
-                payload: restored,
-                prev: prev,
-                next: next,
-            },
-        );
-        out
+        self.peek_entry_at(self.head.*)
     }
 
     pub fn peek_lru(*self) -> ?Tuple<K, V> {
-        let idx = self.tail.*;
-        if idx == NONE_IDX {
-            return null;
-        }
-        let node = self.nodes.replace(idx, LruNode<K, V>.vacant(NONE_IDX)) match {
-            n? => n,
-            null => return null,
-        }
-        let prev = node.prev;
-        let next = node.next;
-        let (restored, out): Tuple<?LruPayload<K, V>, ?Tuple<K, V>> = node.payload match {
-            p? => {
-                let res = (p.key, p.value);
-                (p, res)
-            },
-            null => (null, null),
-        };
-        let _ = self.nodes.set(
-            idx,
-            LruNode<K, V> {
-                payload: restored,
-                prev: prev,
-                next: next,
-            },
-        );
-        out
+        self.peek_entry_at(self.tail.*)
     }
 }

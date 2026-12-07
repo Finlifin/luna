@@ -7,7 +7,7 @@
     - Contiguous `Vec<DenseEntry<V>>` storage + `DenseView<V>` (`AsCell`)
     - Runtime-dependent allocator support
 -}
-use key.{DenseEntry, DenseView, FREE_LIST_END, SlotKey};
+use key.{DenseEntry, DenseView, SlotKey, usize_to_u32_checked};
 use slot_map.SlotMap;
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
@@ -20,19 +20,7 @@ struct SparseSlot {
 
 derive Copy, Clone, Eq, Debug for SparseSlot;
 
-fn usize_to_u32_checked(v: usize) -> ?u32 {
-    u32.as(TryFrom<usize>).try_from(v) match {
-        n! => if n == FREE_LIST_END { null } else { n },
-        error _ => null,
-    }
-}
-
-fn u32_to_usize(v: u32) -> usize {
-    usize.as(TryFrom<u32>).try_from(v) match {
-        n! => n,
-        error _ => 0usize,
-    }
-}
+const EMPTY_SPARSE_SLOT: SparseSlot = SparseSlot { generation: 0u32, dense_idx: 0u32 };
 
 pub struct SecondaryMap
 where
@@ -66,10 +54,7 @@ where
     fn with_capacity_raw(cap: usize) -> !AllocErr Self {
         let sparse = Vec<SparseSlot, .A = A, .allocator = alloc>.with_capacity(cap)!;
         let entries = Vec<DenseEntry<V>, .A = A, .allocator = alloc>.with_capacity(cap)!;
-        SecondaryMap<V, .A = A, .allocator = alloc> {
-            sparse: sparse,
-            entries: entries,
-        }
+        SecondaryMap<V, .A = A, .allocator = alloc> { sparse: sparse, entries: entries }
     }
 
     pub fn with_capacity(cap: usize) -> !DecideAllocErr(alloc) Self {
@@ -93,81 +78,66 @@ where
     }
 
     fn dense_index_of(*self, key: SlotKey) -> ?usize {
-        if not key.is_valid_parity() {
-            return null;
-        }
-        let idx = u32_to_usize(key.index());
-        let slot = self.sparse.get(idx) match {
+        return null while not key.is_valid_parity();
+        let slot = self.sparse.get(key.index().as(usize)) match {
             s? => s,
             null => return null,
-        }
-        if slot.generation != key.generation() {
-            return null;
-        }
-        u32_to_usize(slot.dense_idx)
+        };
+        return null while slot.generation != key.generation();
+        slot.dense_idx.as(usize)
     }
 
     pub fn contains(*self, key: SlotKey) -> bool {
-        self.dense_index_of(key) matches _?
+        self.dense_index_of(key).is_some()
     }
 
     fn ensure_sparse_raw(*self, needed_len: usize) -> !AllocErr void {
         let cur = self.sparse.len();
-        if needed_len <= cur {
-            return;
-        }
+        return while needed_len <= cur;
         self.sparse.reserve(needed_len - cur)!;
         var i = cur;
         while i < needed_len {
-            self.sparse.push(SparseSlot {
-                generation: 0u32,
-                dense_idx: 0u32,
-            })!;
+            self.sparse.push(EMPTY_SPARSE_SLOT)!;
             i = i + 1;
         }
     }
 
+    fn patch_moved_sparse_slot(*self, dense_idx: usize) {
+        return while dense_idx >= self.entries.len();
+        let moved_key = self.entries.with_ref(dense_idx, |ep| ep.key()) match {
+            k? => k,
+            null => return,
+        };
+        let d_u32 = usize_to_u32_checked(dense_idx).unwrap_or(0u32);
+        let _ = self.sparse.set(
+            moved_key.index().as(usize),
+            SparseSlot { generation: moved_key.generation(), dense_idx: d_u32 },
+        );
+    }
+
     fn insert_raw(*self, key: SlotKey, value: V) -> !AllocErr ?V {
-        if not key.is_valid_parity() {
-            return null;
-        }
-        let slot_idx = u32_to_usize(key.index());
+        return null while not key.is_valid_parity();
+        let slot_idx = key.index().as(usize);
         self.ensure_sparse_raw(slot_idx + 1)!;
-        let existing = self.sparse.get(slot_idx) match {
-            s? => s,
-            null => SparseSlot { generation: 0u32, dense_idx: 0u32 },
-        }
+        let existing = self.sparse.get(slot_idx).unwrap_or(EMPTY_SPARSE_SLOT);
         if existing.generation != 0u32 {
-            let d_idx = u32_to_usize(existing.dense_idx);
-            let old_entry = self.entries.replace(d_idx, DenseEntry<V>.new(key, value));
+            let old_entry = self.entries.replace(
+                existing.dense_idx.as(usize),
+                DenseEntry<V>.new(key, value),
+            );
             let _ = self.sparse.set(
                 slot_idx,
-                SparseSlot {
-                    generation: key.generation(),
-                    dense_idx: existing.dense_idx,
-                },
+                SparseSlot { generation: key.generation(), dense_idx: existing.dense_idx },
             );
-            if existing.generation == key.generation() {
-                return old_entry match {
-                    e? => e.into_value(),
-                    null => null,
-                };
-            }
-            return null;
+            return null while existing.generation != key.generation();
+            return old_entry.map(|e| e.into_value());
         }
-        let d_usize = self.entries.len();
-        let d_u32 = usize_to_u32_checked(d_usize) match {
-            n? => n,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let d_u32 = usize_to_u32_checked(self.entries.len()).ok_or(AllocErr.InvalidLayout)!;
         self.entries.reserve(1)!;
         self.entries.push(DenseEntry<V>.new(key, value))!;
         let _ = self.sparse.set(
             slot_idx,
-            SparseSlot {
-                generation: key.generation(),
-                dense_idx: d_u32,
-            },
+            SparseSlot { generation: key.generation(), dense_idx: d_u32 },
         );
         null
     }
@@ -184,7 +154,7 @@ where
         let d_idx = self.dense_index_of(key) match {
             idx? => idx,
             null => return null,
-        }
+        };
         self.entries.with_ref(d_idx, |ep| f(ep.value_ptr()))
     }
 
@@ -192,18 +162,15 @@ where
         let d_idx = self.dense_index_of(key) match {
             idx? => idx,
             null => return null,
-        }
-        self.entries.replace(d_idx, DenseEntry<V>.new(key, value)) match {
-            old? => old.into_value(),
-            null => null,
-        }
+        };
+        self.entries.replace(d_idx, DenseEntry<V>.new(key, value)).map(|e| e.into_value())
     }
 
     pub fn set(*self, key: SlotKey, value: V) -> bool {
         let d_idx = self.dense_index_of(key) match {
             idx? => idx,
             null => return false,
-        }
+        };
         self.entries.set(d_idx, DenseEntry<V>.new(key, value))
     }
 
@@ -211,36 +178,11 @@ where
         let d_idx = self.dense_index_of(key) match {
             idx? => idx,
             null => return null,
-        }
-        let slot_idx = u32_to_usize(key.index());
-        let _ = self.sparse.set(
-            slot_idx,
-            SparseSlot {
-                generation: 0u32,
-                dense_idx: 0u32,
-            },
-        );
+        };
+        let _ = self.sparse.set(key.index().as(usize), EMPTY_SPARSE_SLOT);
         let removed_entry = self.entries.swap_remove(d_idx);
-        if d_idx < self.entries.len() {
-            if self.entries.with_ref(d_idx, |ep| ep.key()) is moved_key? do {
-                let moved_slot = u32_to_usize(moved_key.index());
-                let d_u32 = usize_to_u32_checked(d_idx) match {
-                    n? => n,
-                    null => 0u32,
-                }
-                let _ = self.sparse.set(
-                    moved_slot,
-                    SparseSlot {
-                        generation: moved_key.generation(),
-                        dense_idx: d_u32,
-                    },
-                );
-            }
-        }
-        removed_entry match {
-            e? => e.into_value(),
-            null => null,
-        }
+        self.patch_moved_sparse_slot(d_idx);
+        removed_entry.map(|e| e.into_value())
     }
 
     pub fn clear(*self) {
@@ -248,14 +190,7 @@ where
         var i: usize = 0;
         while i < n {
             if self.entries.with_ref(i, |ep| ep.key()) is k? do {
-                let slot_idx = u32_to_usize(k.index());
-                let _ = self.sparse.set(
-                    slot_idx,
-                    SparseSlot {
-                        generation: 0u32,
-                        dense_idx: 0u32,
-                    },
-                );
+                let _ = self.sparse.set(k.index().as(usize), EMPTY_SPARSE_SLOT);
             }
             i = i + 1;
         }
@@ -279,7 +214,7 @@ where
             let k = self.entries.with_ref(i, |ep| ep.key()) match {
                 v? => v,
                 null => break,
-            }
+            };
             if not primary.contains(k) {
                 let _ = self.remove(k);
                 removed_count = removed_count + 1;
@@ -316,11 +251,8 @@ where
         let d_idx = self.dense_index_of(key) match {
             idx? => idx,
             null => return null,
-        }
-        self.entries.get(d_idx) match {
-            e? => e.get_value(),
-            null => null,
-        }
+        };
+        self.entries.get(d_idx).map(|e| e.get_value())
     }
 }
 
@@ -332,6 +264,6 @@ where
     quote alloc: lift *A,
 {
     pub fn get_cloned(*self, key: SlotKey) -> ?V {
-        self.with_ref(key, |vp| V.as(Clone).clone(vp))
+        self.with_ref(key, |vp| V.clone(vp))
     }
 }

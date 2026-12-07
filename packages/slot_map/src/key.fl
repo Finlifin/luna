@@ -7,6 +7,11 @@ use std.prelude.*;
 pub const FREE_LIST_END: u32 = 4294967295u32;
 pub const MAX_LIVE_GENERATION: u32 = 4294967295u32;
 
+pub fn usize_to_u32_checked(v: usize) -> ?u32 {
+    return null while v >= FREE_LIST_END.as(usize);
+    u32.as(TryFrom<usize>).try_from(v).ok()
+}
+
 pub enum SlotMapErr {
     CapacityOverflow,
     KeyStaleOrInvalid,
@@ -26,17 +31,11 @@ derive Copy, Clone, Eq, Ord, Hash, Debug for SlotKey;
 
 impl SlotKey {
     pub pure fn from_parts(index: u32, generation: u32) -> SlotKey {
-        SlotKey {
-            index: index,
-            generation: generation,
-        }
+        SlotKey { index: index, generation: generation }
     }
 
     pub pure fn null_key() -> SlotKey {
-        SlotKey {
-            index: FREE_LIST_END,
-            generation: 0u32,
-        }
+        SlotKey { index: FREE_LIST_END, generation: 0u32 }
     }
 
     pub pure fn is_null(self) -> bool {
@@ -83,10 +82,7 @@ derive Copy, Clone for DenseEntry<V> where V :- Copy;
 
 impl DenseEntry<V> where V {
     pub fn new(key: SlotKey, value: V) -> Self {
-        DenseEntry<V> {
-            key: key,
-            value: value,
-        }
+        DenseEntry<V> { key: key, value: value }
     }
 
     pub fn key(*self) -> SlotKey {
@@ -152,16 +148,10 @@ impl DenseView<V> where V :- Copy {
     }
 
     pub fn key_at(self, dense_idx: usize) -> ?SlotKey {
-        self.entries.get(dense_idx) match {
-            e? => e.get_key(),
-            null => null,
-        }
+        self.entries.get(dense_idx).map(|e| e.get_key())
     }
 
     pub fn value_at(self, dense_idx: usize) -> ?V {
-        self.entries.get(dense_idx) match {
-            e? => e.get_value(),
-            null => null,
-        }
+        self.entries.get(dense_idx).map(|e| e.get_value())
     }
 }

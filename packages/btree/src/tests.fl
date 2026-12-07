@@ -341,7 +341,7 @@ test btree_set_and_custom_arena_allocator {
 
     -- Custom ArenaAllocator backing BTreeMap!
     var arena = ArenaAllocator.new();
-    {
+    do {
         var amap = BTreeMap<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(
             .min_degree = 3,
         ) ! {
@@ -380,5 +380,5 @@ test btree_set_and_custom_arena_allocator {
         check(amap.len() == 50);
         check(amap.verify_invariants());
         check(arena.total_allocated() > 0);
-    }
+    };
 }

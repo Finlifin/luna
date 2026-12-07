@@ -1,0 +1,254 @@
+{-
+    B-Tree node representation, binary search, zero-temp-alloc split helpers,
+    and ordering predicates shared by `BTreeMap` and `BTreeSet`.
+-}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.prelude.*;
+
+pub const DEFAULT_MIN_DEGREE: usize = 6;
+pub const NO_NODE: usize = 18446744073709551615usize;
+
+pub enum BTreeErr {
+    InvalidMinDegree,
+}
+
+derive Copy, Clone, Eq, Debug for BTreeErr;
+
+pub struct KeyValue
+where
+    K,
+    V,
+{
+    item_key: K,
+    item_value: V,
+}
+
+derive Copy, Clone for KeyValue<K, V> where K :- Copy, V :- Copy;
+
+impl KeyValue<K, V>
+where
+    K,
+    V,
+{
+    pub fn new(key: K, value: V) -> Self {
+        KeyValue<K, V> { item_key: key, item_value: value }
+    }
+}
+
+impl KeyValue<K, V>
+where
+    K :- Copy,
+    V :- Copy,
+{
+    pub fn key(self) -> K {
+        self.item_key
+    }
+
+    pub fn value(self) -> V {
+        self.item_value
+    }
+}
+
+pub struct Entry
+where
+    K,
+    V,
+{
+    key: K,
+    value: V,
+}
+
+impl Entry<K, V>
+where
+    K,
+    V,
+{
+    pub fn new(key: K, value: V) -> Self {
+        Entry<K, V> { key: key, value: value }
+    }
+
+    pub fn into_pair(self) -> Tuple<K, V> {
+        (self.key, self.value)
+    }
+
+    pub fn into_value(self) -> V {
+        self.value
+    }
+}
+
+-- Safe drop-clean insert at arbitrary index via push + adjacent swaps.
+pub fn vec_insert_at(
+    vec: *Vec<T, .A = A, .allocator = alloc>,
+    index: usize,
+    value: T,
+) -> !AllocErr void
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    vec.push(value)!;
+    var j = vec.len() - 1;
+    while j > index {
+        let _ = vec.swap(j - 1, j);
+        j = j - 1;
+    }
+}
+
+-- Safe drop-clean remove at arbitrary index via adjacent swaps + pop.
+pub fn vec_remove_at(
+    vec: *Vec<T, .A = A, .allocator = alloc>,
+    index: usize,
+) -> ?T
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = vec.len();
+    return null while index >= n;
+    var j = index;
+    while j + 1 < n {
+        let _ = vec.swap(j, j + 1);
+        j = j + 1;
+    }
+    vec.pop()
+}
+
+-- Reverses a `Vec` in place in O(n) with zero allocations.
+pub fn vec_reverse(vec: *Vec<T, .A = A, .allocator = alloc>)
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = vec.len();
+    return while n <= 1;
+    var lo: usize = 0;
+    var hi = n - 1;
+    while lo < hi {
+        let _ = vec.swap(lo, hi);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}
+
+-- Moves the last `count` elements from `src` into `dst` preserving original order,
+-- with ZERO temporary heap allocations (pop into `dst`, then reverse in-place).
+pub fn move_tail_preserve_order(
+    src: *Vec<T, .A = A, .allocator = alloc>,
+    dst: *Vec<T, .A = A, .allocator = alloc>,
+    count: usize,
+) -> !AllocErr void
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    dst.reserve(count)!;
+    var i: usize = 0;
+    while i < count {
+        if src.pop() is elem? do {
+            dst.push(elem)!;
+        }
+        i = i + 1;
+    }
+    vec_reverse(dst);
+}
+
+pub struct Node
+where
+    K,
+    V,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    is_leaf: bool,
+    entries: Vec<Entry<K, V>, .A = A, .allocator = allocator>,
+    children: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Node<K, V, .A = A, .allocator = alloc>
+where
+    K,
+    V,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new_node(is_leaf: bool) -> Self {
+        Node<K, V, .A = A, .allocator = alloc> {
+            is_leaf: is_leaf,
+            entries: Vec<Entry<K, V>, .A = A, .allocator = alloc>.new(),
+            children: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn empty_leaf() -> Self {
+        Self.new_node(true)
+    }
+
+    pub fn child_at(*self, idx: usize) -> usize {
+        self.children.get(idx).unwrap_or(NO_NODE)
+    }
+}
+
+pub struct SearchHit {
+    found: bool,
+    index: usize,
+}
+
+derive Copy, Clone, Eq, Debug for SearchHit;
+
+pub fn node_binary_search(
+    node: *Node<K, V, .A = A, .allocator = alloc>,
+    needle: *K,
+) -> SearchHit
+where
+    K :- Ord,
+    V,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var lo: usize = 0;
+    var hi = node.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ord = node.entries.with_ref(mid, |ep| K.cmp(ep.key, needle)).unwrap_or(Order.equal);
+        ord match {
+            .less => lo = mid + 1,
+            .greater => hi = mid,
+            .equal => return SearchHit { found: true, index: mid },
+        };
+    }
+    SearchHit { found: false, index: lo }
+}
+
+pub fn range_bounds_empty(lo: *K, hi: *K, inclusive_end: bool) -> bool
+where
+    K :- Ord,
+{
+    K.cmp(lo, hi) match {
+        .greater => true,
+        .equal => not inclusive_end,
+        .less => false,
+    }
+}
+
+pub fn key_within_upper(k: *K, hi: *K, inclusive_end: bool) -> bool
+where
+    K :- Ord,
+{
+    K.cmp(k, hi) match {
+        .less => true,
+        .equal => inclusive_end,
+        .greater => false,
+    }
+}
