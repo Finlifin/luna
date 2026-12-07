@@ -3448,6 +3448,49 @@ impl Checker<'_, '_> {
             Err(e) => return Err(error(span, e.to_string())),
         };
         let implicit = interface.is_none();
+        if implicit
+            && matches!(
+                subject,
+                Term::Rigid { .. }
+                    | Term::Bound { .. }
+                    | Term::AssociatedType { .. }
+                    | Term::AssociatedTypeCall(_)
+            )
+        {
+            // An open or abstract type subject cannot resolve a static inherent
+            // method without concrete instantiation (inherent impls require a
+            // concrete head). Check discovered blanket traits first; if none
+            // matches and `Type` itself defines a method of this name (such as
+            // `type_id`, `type_name`, or reflection queries), return `None` so
+            // the caller falls through to invoking that method on the `Type`
+            // value receiver.
+            if let Some(resolved) = self.discovered_member_interface_with_args(
+                &subject,
+                name,
+                projection,
+                clause_args,
+                span,
+            )? {
+                consumed_clause_args = resolved.consumed_clause_args;
+                let selected =
+                    self.selected_method(subject, Some(resolved.interface), name, span)?;
+                self.check_selected_method_access(selected.as_ref(), projection, span)?;
+                return Ok(selected.map(|method| (method, consumed_clause_args)));
+            }
+            if self.has_inherent_method(p(P::Type), name, span)?
+                || self
+                    .discovered_member_interface_with_args(
+                        &p(P::Type),
+                        name,
+                        projection,
+                        clause_args,
+                        span,
+                    )?
+                    .is_some()
+            {
+                return Ok(None);
+            }
+        }
         let mut selected = self.selected_method(subject.clone(), interface, name, span)?;
         if selected.is_none() && implicit {
             if let Some(resolved) = self.discovered_member_interface_with_args(
