@@ -1094,3 +1094,87 @@ fn act_p0_02_two_graph_and_contracts_soundness() {
         "expected E7302 for pre-loop view invalidated across loop backedge, got:\n{err_loop}"
     );
 }
+
+#[test]
+fn moved_error_union_temporary_with_drop_read_skips_dead_cleanup_origin_e7101() {
+    // Regression for `cleanup_memory.rs::prepare_cleanup_origins`:
+    // matching an error-union temporary (`!PoisonErr<Guard> Guard`) where
+    // `Guard.drop` performs a read-value access through a borrowed pointer
+    // parameter (`*Lock`) must not fail with E7101 after the error arm moves
+    // the payload out of the scrutinee temporary.
+    let case = Case::new(
+        r#"
+        use std.sync.{AtomicOrdering, AtomicU32, PoisonErr, WaitTimeoutResult};
+
+        struct Lock {
+            state: AtomicU32,
+            poisoned: bool,
+        }
+
+        struct Guard {
+            lock: *Lock,
+        }
+
+        impl Lock {
+            fn unlock_raw(*self) {
+                let _ = self.state.swap(0u32, AtomicOrdering.release);
+            }
+
+            fn lock(*self) -> &self !PoisonErr<Guard> Guard {
+                let g = Guard { lock: self };
+                if self.poisoned.* {
+                    return error PoisonErr<Guard>.new(g);
+                }
+                g
+            }
+        }
+
+        impl Drop for Guard {
+            fn drop(*self) {
+                let p = self.lock.*;
+                p.unlock_raw();
+            }
+        }
+
+        pub fn wait_pair(
+            m: *Lock,
+            flag: bool,
+        ) -> &m !PoisonErr<Tuple<Guard, WaitTimeoutResult>> Tuple<Guard, WaitTimeoutResult> {
+            let wr = WaitTimeoutResult.new(flag);
+            m.lock() match {
+                g! => (g, wr),
+                error err => error PoisonErr<Tuple<Guard, WaitTimeoutResult>>.new(
+                    (err.into_inner(), wr),
+                ),
+            }
+        }
+
+        fn run() -> i32 {
+            var lock = Lock {
+                state: AtomicU32.new(0u32),
+                poisoned: false,
+            };
+            let _ = wait_pair(lock.ref, true);
+            0
+        }
+        "#,
+    );
+    let check = case.check();
+    assert!(
+        check.status.success(),
+        "check failed:\nstderr: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let build = case.build("0");
+    assert!(
+        build.status.success(),
+        "build failed:\nstderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = case.run();
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "(signed-integer 0)"
+    );
+}
