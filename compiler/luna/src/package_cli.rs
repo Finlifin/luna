@@ -1409,6 +1409,19 @@ mod tests {
             &triple_tc,
             crate::host::BinaryOutput::Executable,
         );
+        let k_lld_off = compute_native_binary_cache_key_with_env(
+            "ir-a",
+            &base_tc,
+            crate::host::BinaryOutput::Executable,
+            None,
+        );
+        let k_lld_disabled = compute_native_binary_cache_key_with_env(
+            "ir-a",
+            &base_tc,
+            crate::host::BinaryOutput::Executable,
+            Some(std::ffi::OsStr::new("1")),
+        );
+        assert_ne!(k_lld_off, k_lld_disabled);
         for other in [k_ir_b, k_obj, k_bc, k_o2, k_triple] {
             assert_ne!(k_exe_o0, other);
         }
@@ -1419,6 +1432,8 @@ mod tests {
         let payload = b"\x7fELFfake-native-binary-payload";
         assert!(load_native_binary_cache(&dir, &k_exe_o0).is_none());
         store_native_binary_cache(&dir, &k_exe_o0, payload).unwrap();
+        let path = native_binary_cache_path(&dir, &k_exe_o0);
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("flbin"));
         assert_eq!(
             load_native_binary_cache(&dir, &k_exe_o0).as_deref(),
             Some(payload.as_slice())
@@ -1922,8 +1937,18 @@ fn compute_native_binary_cache_key(
     toolchain: &crate::host::Toolchain,
     output: crate::host::BinaryOutput,
 ) -> crate::package_cache::PackageSnapshotKey {
+    let disable_lld = std::env::var_os("LUNA_DISABLE_LLD");
+    compute_native_binary_cache_key_with_env(ir, toolchain, output, disable_lld.as_deref())
+}
+
+fn compute_native_binary_cache_key_with_env(
+    ir: &str,
+    toolchain: &crate::host::Toolchain,
+    output: crate::host::BinaryOutput,
+    disable_lld: Option<&std::ffi::OsStr>,
+) -> crate::package_cache::PackageSnapshotKey {
     let mut hasher = crate::package_cache::Sha256::new();
-    hasher.update_len_prefixed(b"flurry-native-binary-cache-v1");
+    hasher.update_len_prefixed(b"flurry-native-binary-cache-v2");
     hasher.update_u8(match output {
         crate::host::BinaryOutput::Executable => 0,
         crate::host::BinaryOutput::Object => 1,
@@ -1937,6 +1962,10 @@ fn compute_native_binary_cache_key(
     });
     hasher.update_os_str(toolchain.llvm_config.as_os_str());
     hasher.update_os_str(toolchain.linker.as_os_str());
+    hasher.update_bool(disable_lld.is_some());
+    if let Some(val) = disable_lld {
+        hasher.update_os_str(val);
+    }
     let (effective_cpu, effective_attrs) = toolchain.effective_cache_cpu_and_attrs();
     for opt_str in [
         toolchain.target_triple.as_deref(),
@@ -1953,20 +1982,8 @@ fn compute_native_binary_cache_key(
     if let Some(path) = path_env.as_deref() {
         hasher.update_os_str(path);
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(meta) = std::fs::metadata(&exe)
-    {
-        hasher.update_bool(true);
-        hasher.update_u64(meta.len());
-        let nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0u64, |d| d.as_nanos() as u64);
-        hasher.update_u64(nanos);
-    } else {
-        hasher.update_bool(false);
-    }
+    let compiler_fp = crate::package_cache::compiler_fingerprint();
+    hasher.update(&compiler_fp);
     hasher.update_len_prefixed(ir.as_bytes());
     crate::package_cache::PackageSnapshotKey(hasher.finalize())
 }
@@ -1978,7 +1995,7 @@ fn native_binary_cache_path(
     root.join("v2")
         .join("native-bin")
         .join(key.prefix_dir())
-        .join(format!("{}.flpkg", key.to_hex()))
+        .join(format!("{}.flbin", key.to_hex()))
 }
 
 fn load_native_binary_cache(
