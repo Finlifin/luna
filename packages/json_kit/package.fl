@@ -4,7 +4,7 @@ pub const PACKAGE = {
     version: "0.1.0",
     entry: "src/lib.fl",
     implicit_prelude: false,
-    description: "RFC 8259 JSON DOM, zero-copy streaming scanner, RFC 6901 JSON Pointer, canonical/pretty emitter, and Tier 2 serialization integration.",
+    description: "RFC 8259 JSON DOM, zero-copy streaming scanner, RFC 6901 JSON Pointer, streaming JsonEncode/JsonDecode codecs, and Tier 3 Serialize/Deserialize/Schema derivers.",
     dependencies: {
         std: {
             namespace: "lang.flurry",

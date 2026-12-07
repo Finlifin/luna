@@ -1,0 +1,1321 @@
+use builtin.fmt.ByteWriter;
+use codec.{JsonDecode, JsonEncode}
+use dom.write_escaped_json_str;
+use errors.JsonErr;
+use meta;
+use parser.json_raw_str_equals;
+use scanner.{JsonScanner, JsonTokenKind, JsonTokenSpan}
+use serialization.{
+    ComptimeSchemaFieldOps,
+    Deserialize,
+    DeserializeErr,
+    Schema,
+    SchemaErr,
+    SchemaField,
+    SchemaKind,
+    Serialize,
+    SerializeErr,
+}
+use std.prelude.*;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+
+{-
+    Named Tier 3 JSON derivation strategies for Tier 2 `serialization`:
+
+    - `without_allocation`: zero-allocation `Serialize<.json>` deriver for
+      structs and enums (matching `ecosystem/serialization/README.md`).
+    - `serialize_json(.wrap_key = null)`: parameterized `Serialize<.json>`
+      deriver supporting optional compile-time wrapper object keys.
+    - `from_json`: streaming, zero-DOM `Deserialize<.json>` deriver for structs
+      and enums supporting out-of-order keys, affine/move-only fields, and
+      custom runtime-dependent allocators.
+    - `deserialize_json(.deny_unknown_fields = false, .max_depth = 64usize)`:
+      parameterized `Deserialize<.json>` deriver.
+    - `json_schema`: compile-time `Schema<.json>` deriver.
+
+    Honors Tier 2 `serialization.attrs.*`:
+    - Field/variant attributes: `rename`, `skip`, `skip_if_null`
+    - Enum type attributes: `tag_field`, `content_field`, `untagged`
+
+    Per Flurry coherence policy, no `^attrs.derivation.default` strategy is
+    registered for the open `.json` Symbol tag; downstream types opt in
+    explicitly via `derive Serialize<.json>.use(json_kit.without_allocation)`.
+-}
+
+-- ============================================================================
+-- Comptime attribute and representation helpers
+-- ============================================================================
+
+const EMPTY_ATTR_OBJECT: meta.Object = {};
+
+pub pure comptime fn member_attr_obj(attrs: meta.List<meta.Object>, idx: Integer) -> meta.Object {
+    attrs.get(idx) match {
+        obj? => obj,
+        null => EMPTY_ATTR_OBJECT,
+    }
+}
+
+pub pure comptime fn attr_wire_name(obj: meta.Object, fallback: Symbol) -> str {
+    obj.get<str>(.serialization_rename) match {
+        renamed? => renamed,
+        null => fallback'tag_name,
+    }
+}
+
+pub pure comptime fn attr_is_skipped(obj: meta.Object) -> bool {
+    obj.get<bool>(.serialization_skip) match {
+        b? => b,
+        null => false,
+    }
+}
+
+pub pure comptime fn attr_skip_if_null(obj: meta.Object) -> bool {
+    obj.get<bool>(.serialization_skip_if_null) match {
+        b? => b,
+        null => false,
+    }
+}
+
+pub pure comptime fn attr_tag_field(subject: Type) -> ?str {
+    subject'attribute.get<str>(.serialization_tag_field)
+}
+
+pub pure comptime fn attr_content_field(subject: Type) -> ?str {
+    subject'attribute.get<str>(.serialization_content_field)
+}
+
+pub pure comptime fn attr_is_untagged(subject: Type) -> bool {
+    subject'attribute.get<bool>(.serialization_untagged) match {
+        b? => b,
+        null => false,
+    }
+}
+
+pub pure comptime fn enum_repr_mode(subject: Type) -> Symbol {
+    if attr_is_untagged(subject) {
+        .untagged
+    } else if attr_tag_field(subject) matches _? {
+        if attr_content_field(subject) matches _? {
+            .adjacent
+        } else {
+            .internal
+        }
+    } else {
+        .external
+    }
+}
+
+pub pure comptime fn variant_leaf_symbol(path: meta.List<Symbol>) -> Symbol {
+    path.last() match {
+        sym? => sym,
+        null => .unknown,
+    }
+}
+
+pub pure comptime fn variant_wire_name(
+    paths: meta.List<meta.List<Symbol>>,
+    attrs: meta.List<meta.Object>,
+    v: Integer,
+) -> str {
+    attr_wire_name(member_attr_obj(attrs, v), variant_leaf_symbol(paths[v]))
+}
+
+-- ============================================================================
+-- Stack-allocated, move-only-safe field slot list for out-of-order JSON decode
+-- ============================================================================
+
+pub struct DecodeSlot where T {
+    present: bool,
+    value: ?T,
+}
+
+impl DecodeSlot<T> where T {
+    pub fn empty() -> Self {
+        DecodeSlot<T> {
+            present: false,
+            value: null,
+        }
+    }
+
+    pub fn filled(value: T) -> Self {
+        let opt: ?T = value;
+        DecodeSlot<T> {
+            present: true,
+            value: opt,
+        }
+    }
+}
+
+pub struct DecodeSkipSlot where T {}
+
+impl DecodeSkipSlot<T> where T {
+    pub fn empty() -> Self {
+        DecodeSkipSlot<T> {}
+    }
+}
+
+pub struct DecodeNil {}
+
+pub struct DecodePair where Head, Tail {
+    head: Head,
+    tail: Tail,
+}
+
+pub fn make_decode_pair(head: H, tail: T) -> DecodePair<H, T>
+where
+    H,
+    T,
+{
+    DecodePair<H, T> { head: head, tail: tail }
+}
+
+pub struct Here {}
+
+pub struct There where Next {}
+
+pub pure comptime fn SlotPath(idx: Integer) -> Type {
+    if idx <= 0 {
+        Here
+    } else {
+        const RestPath: Type = SlotPath(idx - 1);
+        There<RestPath>
+    }
+}
+
+pub fn ok_decode_nil() -> !DeserializeErr DecodeNil {
+    DecodeNil {}
+}
+
+pub fn ok_false() -> !DeserializeErr bool {
+    false
+}
+
+pub fn decode_tuple_slot_step(
+    prev: !DeserializeErr Tail,
+    scanner: *JsonScanner,
+    depth: usize,
+    max_depth: usize,
+    need_comma: bool,
+) -> !DeserializeErr DecodePair<DecodeSlot<Head>, Tail>
+where
+    Head: Type,
+    requires Head :- JsonDecode,
+    Tail: Type,
+{
+    let tail_val = prev!;
+    let head_val = decode_tuple_elem<Head>(scanner, depth, max_depth, need_comma)!;
+    make_decode_pair(DecodeSlot<Head>.filled(head_val), tail_val)
+}
+
+pub fn decode_named_slot_step(
+    prev: !DeserializeErr bool,
+    scanner: *JsonScanner,
+    raw_k: JsonTokenSpan,
+    field_key: str,
+    depth: usize,
+    max_depth: usize,
+    slots: *Slots,
+) -> !DeserializeErr bool
+where
+    Path: Type,
+    FieldType: Type,
+    requires FieldType :- JsonDecode,
+    Slots: Type,
+    requires Slots :- SlotAt<Path, FieldType>,
+{
+    let already = prev!;
+    if already {
+        return true;
+    }
+    let matched = key_matches(scanner, raw_k, field_key)!;
+    if not matched {
+        return false;
+    }
+    let val = FieldType.as(JsonDecode).decode_json(scanner, depth, max_depth)!;
+    set_slot_at<Path, FieldType>(slots, val)!;
+    true
+}
+
+pub trait SlotAt where Path: Type, FieldType: Type {
+    fn set_slot(*self, value: FieldType) -> !DeserializeErr void;
+}
+
+impl SlotAt<Here, H> for DecodePair<DecodeSlot<H>, T>
+where
+    H,
+    T,
+{
+    fn set_slot(*self, value: H) -> !DeserializeErr void {
+        set_decode_slot<H>(self.head, value)
+    }
+}
+
+impl SlotAt<Here, H> for DecodePair<DecodeSkipSlot<H>, T>
+where
+    H,
+    T,
+{
+    fn set_slot(*self, _value: H) -> !DeserializeErr void {
+        {}
+    }
+}
+
+impl SlotAt<There<P>, FieldType> for DecodePair<Head, T>
+where
+    Head,
+    T,
+    P,
+    FieldType,
+    requires T :- SlotAt<P, FieldType>,
+{
+    fn set_slot(*self, value: FieldType) -> !DeserializeErr void {
+        T.as(SlotAt<P, FieldType>).set_slot(self.tail, value)
+    }
+}
+
+pub fn set_slot_at(slots: *S, value: FieldType) -> !DeserializeErr void
+where
+    Path: Type,
+    FieldType: Type,
+    S: Type,
+    requires S :- SlotAt<Path, FieldType>,
+{
+    S.as(SlotAt<Path, FieldType>).set_slot(slots, value)
+}
+
+pub trait UnpackSlots {
+    assoc TupleOut: Type;
+    fn unpack_slots(*self) -> !DeserializeErr TupleOut;
+}
+
+impl UnpackSlots for DecodeNil {
+    assoc TupleOut: Type = Tuple<>;
+    fn unpack_slots(*self) -> !DeserializeErr Tuple<> {
+        let empty: Tuple<> = ();
+        empty
+    }
+}
+
+impl UnpackSlots for DecodePair<DecodeSlot<H>, T>
+where
+    H: Type,
+    requires H :- JsonDecode,
+    T: Type,
+    requires T :- UnpackSlots,
+{
+    assoc TupleOut: Type = meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H);
+    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H) {
+        let prev = T.as(UnpackSlots).unpack_slots(self.tail)!;
+        let head_val = take_decode_slot<H>(self.head)!;
+        meta.structs.tuple_append(prev, head_val)
+    }
+}
+
+impl UnpackSlots for DecodePair<DecodeSkipSlot<H>, T>
+where
+    H: Type,
+    requires H :- Default,
+    T: Type,
+    requires T :- UnpackSlots,
+{
+    assoc TupleOut: Type = meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H);
+    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H) {
+        let prev = T.as(UnpackSlots).unpack_slots(self.tail)!;
+        let head_val = H.as(Default).default();
+        meta.structs.tuple_append(prev, head_val)
+    }
+}
+
+pub fn unpack_all_slots(slots: *S) -> !DeserializeErr S.as(UnpackSlots).TupleOut
+where
+    S: Type,
+    requires S :- UnpackSlots,
+{
+    S.as(UnpackSlots).unpack_slots(slots)
+}
+
+pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void where T {
+    if slot.present.* {
+        return error DeserializeErr.DuplicateField;
+    }
+    slot.present.* = true;
+    let _ = slot.value.as(OptionalOps<T>).replace(value);
+}
+
+pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
+where
+    T: Type,
+    requires T :- JsonDecode,
+{
+    if not slot.present.* {
+        return T.as(JsonDecode).default_when_missing();
+    }
+    slot.present.* = false;
+    slot.value.as(OptionalOps<T>).take() match {
+        v? => v,
+        null => T.as(JsonDecode).default_when_missing(),
+    }
+}
+
+-- ============================================================================
+-- Runtime JSON writer & scanner helpers (keep deriver bodies flat)
+-- ============================================================================
+
+pub fn write_json_field_key(
+    writer: *W,
+    key: str,
+    need_comma: bool,
+) -> ![SerializeErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    if need_comma {
+        W.as(ByteWriter).write_byte(writer, 44u8)!;
+    }
+    write_escaped_json_str(key, writer)!;
+    W.as(ByteWriter).write_byte(writer, 58u8)
+}
+
+pub fn write_tagged_obj_prefix(
+    writer: *W,
+    tag_key: str,
+    variant_wire: str,
+) -> ![SerializeErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{
+    W.as(ByteWriter).write_byte(writer, 123u8)!;
+    write_escaped_json_str(tag_key, writer)!;
+    W.as(ByteWriter).write_byte(writer, 58u8)!;
+    write_escaped_json_str(variant_wire, writer)
+}
+
+pub fn ok_serialize() -> ![SerializeErr, W.as(ByteWriter).Err] void
+where
+    W :- ByteWriter,
+{}
+
+pub fn encode_variant_tuple_step(
+    prev: ![SerializeErr, W.as(ByteWriter).Err] void,
+    fp: ?*FieldType,
+    writer: *W,
+    need_comma: bool,
+) -> ![SerializeErr, W.as(ByteWriter).Err] void
+where
+    FieldType: Type,
+    requires FieldType :- JsonEncode,
+    W :- ByteWriter,
+{
+    prev!;
+    if need_comma {
+        W.as(ByteWriter).write_byte(writer, 44u8)!;
+    }
+    fp match {
+        p? => FieldType.as(JsonEncode).encode_json(p, writer),
+        null => error SerializeErr.InvalidValue,
+    }
+}
+
+pub fn encode_variant_named_step(
+    prev: ![SerializeErr, W.as(ByteWriter).Err] void,
+    fp: ?*FieldType,
+    writer: *W,
+    field_key: str,
+    need_comma: bool,
+) -> ![SerializeErr, W.as(ByteWriter).Err] void
+where
+    FieldType: Type,
+    requires FieldType :- JsonEncode,
+    W :- ByteWriter,
+{
+    prev!;
+    write_json_field_key(writer, field_key, need_comma)!;
+    fp match {
+        p? => FieldType.as(JsonEncode).encode_json(p, writer),
+        null => error SerializeErr.InvalidValue,
+    }
+}
+
+pub fn next_tok(scanner: *JsonScanner) -> !DeserializeErr JsonTokenSpan {
+    scanner.next_token_span() match {
+        t! => t,
+        error e => error e.to_deserialize_err(),
+    }
+}
+
+pub fn expect_lbrace(scanner: *JsonScanner) -> !DeserializeErr void {
+    next_tok(scanner)!.kind() match {
+        .lbrace => {},
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.TypeMismatch,
+    }
+}
+
+pub fn expect_rbrace(scanner: *JsonScanner) -> !DeserializeErr void {
+    next_tok(scanner)!.kind() match {
+        .rbrace => {},
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.SyntaxError,
+    }
+}
+
+pub fn expect_lbracket(scanner: *JsonScanner) -> !DeserializeErr void {
+    next_tok(scanner)!.kind() match {
+        .lbracket => {},
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.TypeMismatch,
+    }
+}
+
+pub fn expect_rbracket(scanner: *JsonScanner) -> !DeserializeErr void {
+    next_tok(scanner)!.kind() match {
+        .rbracket => {},
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.SyntaxError,
+    }
+}
+
+pub fn expect_colon(scanner: *JsonScanner) -> !DeserializeErr void {
+    next_tok(scanner)!.kind() match {
+        .colon => {},
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.SyntaxError,
+    }
+}
+
+pub fn expect_eof(scanner: *JsonScanner) -> !DeserializeErr void {
+    next_tok(scanner)!.kind() match {
+        .eof => {},
+        _ => error DeserializeErr.TrailingData,
+    }
+}
+
+pub fn key_matches(scanner: *JsonScanner, key_span: JsonTokenSpan, expected: str) -> !DeserializeErr bool {
+    let raw = scanner.slice_str(key_span.start(), key_span.start().wrapping_add(key_span.len())) match {
+        s? => s,
+        null => return error DeserializeErr.SyntaxError,
+    };
+    json_raw_str_equals(raw, expected) match {
+        eq! => eq,
+        error e => error e.to_deserialize_err(),
+    }
+}
+
+pub fn skip_unknown_value(
+    scanner: *JsonScanner,
+    depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr void {
+    scanner.skip_value(depth, .max_depth = max_depth) match {
+        _! => {},
+        error e => error e.to_deserialize_err(),
+    }
+}
+
+pub fn decode_tuple_elem(
+    scanner: *JsonScanner,
+    depth: usize,
+    max_depth: usize,
+    need_comma: bool,
+) -> !DeserializeErr T
+where
+    T: Type,
+    requires T :- JsonDecode,
+{
+    if need_comma {
+        next_tok(scanner)!.kind() match {
+            .comma => {},
+            .eof => return error DeserializeErr.UnexpectedEof,
+            _ => return error DeserializeErr.SyntaxError,
+        }
+    }
+    T.as(JsonDecode).decode_json(scanner, depth, max_depth)
+}
+
+{- Opens a JSON object and returns the first raw key span (having consumed `:`), or `null` for `{}`. -}
+pub fn begin_json_object(scanner: *JsonScanner) -> !DeserializeErr ?JsonTokenSpan {
+    expect_lbrace(scanner)!;
+    let tok = next_tok(scanner)!;
+    tok.kind() match {
+        .rbrace => null,
+        .string_raw => {
+            expect_colon(scanner)!;
+            tok
+        },
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.SyntaxError,
+    }
+}
+
+{- Consumes `,` + next raw key span + `:`, or returns `null` when encountering `}`. -}
+pub fn next_json_object_key(scanner: *JsonScanner) -> !DeserializeErr ?JsonTokenSpan {
+    next_tok(scanner)!.kind() match {
+        .rbrace => null,
+        .comma => {
+            let key = next_tok(scanner)!;
+            key.kind() match {
+                .string_raw => {},
+                .eof => return error DeserializeErr.UnexpectedEof,
+                _ => return error DeserializeErr.SyntaxError,
+            }
+            expect_colon(scanner)!;
+            key
+        },
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.SyntaxError,
+    }
+}
+
+pub struct EnumHeader {
+    tag_span: JsonTokenSpan,
+    is_unit_external: bool,
+    has_content: bool,
+    payload_pos: u64,
+    after_obj_pos: u64,
+}
+
+derive Clone, Copy, Eq for EnumHeader;
+
+pub fn scan_adjacent_header(
+    scanner: *JsonScanner,
+    tag_key: str,
+    content_key: str,
+    next_depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr EnumHeader {
+    var tag_span = JsonTokenSpan.new(JsonTokenKind.eof, 0u64, 0u64);
+    var has_tag = false;
+    var content_pos: u64 = 0u64;
+    var has_content = false;
+
+    var maybe_key = begin_json_object(scanner)!;
+    while true {
+        let key_span = maybe_key match {
+            k? => k,
+            null => break,
+        };
+        let is_tag = key_matches(scanner, key_span, tag_key)!;
+        let is_content = key_matches(scanner, key_span, content_key)!;
+        if is_tag {
+            if has_tag {
+                return error DeserializeErr.DuplicateField;
+            }
+            let val_tok = next_tok(scanner)!;
+            val_tok.kind() match {
+                .string_raw => {
+                    tag_span = val_tok;
+                    has_tag = true;
+                },
+                .eof => return error DeserializeErr.UnexpectedEof,
+                _ => return error DeserializeErr.TypeMismatch,
+            }
+        } else if is_content {
+            if has_content {
+                return error DeserializeErr.DuplicateField;
+            }
+            scanner.skip_ws();
+            content_pos = scanner.position();
+            skip_unknown_value(scanner, next_depth, max_depth)!;
+            has_content = true;
+        } else {
+            skip_unknown_value(scanner, next_depth, max_depth)!;
+        }
+        maybe_key = next_json_object_key(scanner)!;
+    }
+
+    if not has_tag {
+        return error DeserializeErr.MissingField;
+    }
+    let after_obj_pos = scanner.position();
+    EnumHeader {
+        tag_span: tag_span,
+        is_unit_external: false,
+        has_content: has_content,
+        payload_pos: content_pos,
+        after_obj_pos: after_obj_pos,
+    }
+}
+
+pub fn scan_internal_header(
+    scanner: *JsonScanner,
+    tag_key: str,
+    next_depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr EnumHeader {
+    scanner.skip_ws();
+    let obj_start = scanner.position();
+    var tag_span = JsonTokenSpan.new(JsonTokenKind.eof, 0u64, 0u64);
+    var has_tag = false;
+
+    var maybe_key = begin_json_object(scanner)!;
+    while true {
+        let key_span = maybe_key match {
+            k? => k,
+            null => break,
+        };
+        let is_tag = key_matches(scanner, key_span, tag_key)!;
+        if is_tag {
+            if has_tag {
+                return error DeserializeErr.DuplicateField;
+            }
+            let val_tok = next_tok(scanner)!;
+            val_tok.kind() match {
+                .string_raw => {
+                    tag_span = val_tok;
+                    has_tag = true;
+                },
+                .eof => return error DeserializeErr.UnexpectedEof,
+                _ => return error DeserializeErr.TypeMismatch,
+            }
+        } else {
+            skip_unknown_value(scanner, next_depth, max_depth)!;
+        }
+        maybe_key = next_json_object_key(scanner)!;
+    }
+
+    if not has_tag {
+        return error DeserializeErr.MissingField;
+    }
+    let after_obj_pos = scanner.position();
+    EnumHeader {
+        tag_span: tag_span,
+        is_unit_external: false,
+        has_content: true,
+        payload_pos: obj_start,
+        after_obj_pos: after_obj_pos,
+    }
+}
+
+pub fn scan_external_header(scanner: *JsonScanner) -> !DeserializeErr EnumHeader {
+    let tok = next_tok(scanner)!;
+    tok.kind() match {
+        .string_raw => EnumHeader {
+            tag_span: tok,
+            is_unit_external: true,
+            has_content: false,
+            payload_pos: 0u64,
+            after_obj_pos: 0u64,
+        },
+        .lbrace => {
+            let tag_tok = next_tok(scanner)!;
+            tag_tok.kind() match {
+                .string_raw => {},
+                .eof => return error DeserializeErr.UnexpectedEof,
+                _ => return error DeserializeErr.SyntaxError,
+            }
+            expect_colon(scanner)!;
+            EnumHeader {
+                tag_span: tag_tok,
+                is_unit_external: false,
+                has_content: true,
+                payload_pos: 0u64,
+                after_obj_pos: 0u64,
+            }
+        },
+        .eof => error DeserializeErr.UnexpectedEof,
+        _ => error DeserializeErr.TypeMismatch,
+    }
+}
+
+-- ============================================================================
+-- Public named Tier 3 derivation strategies
+-- ============================================================================
+
+{-
+    Zero-allocation `Serialize<.json>` deriver for structs and enums.
+    Usage: `derive Serialize<.json>.use(json_kit.without_allocation) for MyType;`
+-}
+pub derive fn without_allocation for Serialize<.json> {
+    fn serialize_into(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        inline when {
+            Type.predicates.is_struct(Self) => {
+                const field_names = meta.reflection.struct_field_names(Self);
+                const field_attrs = meta.reflection.struct_field_attributes(Self);
+                W.as(ByteWriter).write_byte(writer, 123u8)!;
+                var wrote_any = false;
+                inline for i in 0..field_names.length() {
+                    const sym: Symbol = field_names[i];
+                    const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                    inline if not attr_is_skipped(field_attr) {
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const FieldType: Type = meta.structs.FieldType(Self, sym);
+                            const wire_key: str = attr_wire_name(field_attr, sym);
+                            let fp = meta.structs.field_ptr(self, sym);
+                            let should_emit = inline if attr_skip_if_null(field_attr) {
+                                not FieldType.as(JsonEncode).is_json_null(fp)
+                            } else {
+                                true
+                            };
+                            if should_emit {
+                                write_json_field_key(writer, wire_key, wrote_any)!;
+                                FieldType.as(JsonEncode).encode_json(fp, writer)!;
+                                wrote_any = true;
+                            }
+                        }
+                    }
+                }
+                W.as(ByteWriter).write_byte(writer, 125u8)
+            },
+            Type.predicates.is_enum(Self) => {
+                const variant_paths = meta.reflection.enum_variant_paths(Self);
+                const variant_shapes = meta.reflection.enum_variant_shapes(Self);
+                const variant_attrs = meta.reflection.enum_variant_attributes(Self);
+                const variant_field_names = meta.reflection.enum_variant_field_names(Self);
+                const variant_field_types = meta.reflection.enum_variant_field_types(Self);
+                const repr: Symbol = enum_repr_mode(Self);
+                const tag_key: str = attr_tag_field(Self) match { t? => t, null => "type" };
+                const content_key: str = attr_content_field(Self) match { c? => c, null => "content" };
+
+                let active = meta.enums.enum_variant_index(self);
+                inline for v in 0..variant_field_types.length() {
+                    const variant_index: usize = meta.enums.to_usize(v);
+                    if active == variant_index {
+                        const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
+                        const field_count = variant_field_types[v].length();
+                        const variant_shape: Symbol = variant_shapes[v];
+                        const variant_fields = variant_field_names[v];
+                        const encode_payload: Any = comptime {
+                            const v_field_count = variant_field_types[v].length();
+                            var chain: Any = '( ok_serialize<W>() );
+                            inline if variant_shape == .tuple {
+                                inline for f in 0..v_field_count {
+                                    const field_index: usize = meta.enums.to_usize(f);
+                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                    const need_comma: bool = f > 0;
+                                    let prev_chain = chain;
+                                    chain = '( encode_variant_tuple_step<FieldType, W>(~<prev_chain>, meta.enums.enum_variant_field_ptr(Self, self, variant_index, field_index), writer, need_comma) );
+                                }
+                            } else {
+                                const leading_comma: bool = repr == .internal;
+                                inline for f in 0..v_field_count {
+                                    const field_index: usize = meta.enums.to_usize(f);
+                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                    const field_key: str = variant_fields[f]'tag_name;
+                                    const need_comma: bool = leading_comma or f > 0;
+                                    let prev_chain = chain;
+                                    chain = '( encode_variant_named_step<FieldType, W>(~<prev_chain>, meta.enums.enum_variant_field_ptr(Self, self, variant_index, field_index), writer, field_key, need_comma) );
+                                }
+                            }
+                            chain
+                        };
+
+                        inline when {
+                            field_count == 0 => {
+                                return inline if repr is do {
+                                    .untagged => W.as(ByteWriter).write_str(writer, "null"),
+                                    .adjacent => {
+                                        write_tagged_obj_prefix(writer, tag_key, variant_wire)!;
+                                        W.as(ByteWriter).write_byte(writer, 125u8)
+                                    },
+                                    .internal => {
+                                        write_tagged_obj_prefix(writer, tag_key, variant_wire)!;
+                                        W.as(ByteWriter).write_byte(writer, 125u8)
+                                    },
+                                    _ => write_escaped_json_str(variant_wire, writer),
+                                };
+                            },
+                            variant_shape == .tuple => {
+                                inline if repr is do {
+                                    .internal => return error SerializeErr.UnsupportedType,
+                                    .untagged => {},
+                                    .adjacent => {
+                                        write_tagged_obj_prefix(writer, tag_key, variant_wire)!;
+                                        write_json_field_key(writer, content_key, true)!;
+                                    },
+                                    _ => {
+                                        W.as(ByteWriter).write_byte(writer, 123u8)!;
+                                        write_json_field_key(writer, variant_wire, false)!;
+                                    },
+                                }
+                                inline if field_count > 1 {
+                                    W.as(ByteWriter).write_byte(writer, 91u8)!;
+                                }
+                                ~<encode_payload>!;
+                                inline if field_count > 1 {
+                                    W.as(ByteWriter).write_byte(writer, 93u8)!;
+                                }
+                                inline if repr is do {
+                                    .untagged => {},
+                                    _ => W.as(ByteWriter).write_byte(writer, 125u8)!,
+                                }
+                                return ();
+                            },
+                            else => {
+                                inline if repr is do {
+                                    .untagged => W.as(ByteWriter).write_byte(writer, 123u8)!,
+                                    .internal => write_tagged_obj_prefix(writer, tag_key, variant_wire)!,
+                                    .adjacent => {
+                                        write_tagged_obj_prefix(writer, tag_key, variant_wire)!;
+                                        write_json_field_key(writer, content_key, true)!;
+                                        W.as(ByteWriter).write_byte(writer, 123u8)!;
+                                    },
+                                    _ => {
+                                        W.as(ByteWriter).write_byte(writer, 123u8)!;
+                                        write_json_field_key(writer, variant_wire, false)!;
+                                        W.as(ByteWriter).write_byte(writer, 123u8)!;
+                                    },
+                                }
+                                ~<encode_payload>!;
+                                inline if repr is do {
+                                    .untagged => W.as(ByteWriter).write_byte(writer, 125u8)!,
+                                    .internal => W.as(ByteWriter).write_byte(writer, 125u8)!,
+                                    _ => {
+                                        W.as(ByteWriter).write_byte(writer, 125u8)!;
+                                        W.as(ByteWriter).write_byte(writer, 125u8)!;
+                                    },
+                                }
+                                return ();
+                            },
+                        }
+                    }
+                }
+                error SerializeErr.InvalidValue
+            },
+            else => meta.compilation.err("json_kit.without_allocation only supports structs and enums"),
+        }
+    }
+}
+
+{-
+    Parameterized `Serialize<.json>` deriver for structs. Optional `.wrap_key`
+    wraps the serialized JSON object in `{"<wrap_key>": ...}` with zero runtime
+    parameter overhead.
+-}
+pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
+    fn serialize_into(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        inline if not Type.predicates.is_struct(Self) {
+            meta.compilation.err("json_kit.serialize_json only supports structs")
+        } else {
+            inline if wrap_key is key? do {
+                W.as(ByteWriter).write_byte(writer, 123u8)!;
+                write_json_field_key(writer, key, false)!;
+            }
+            const field_names = meta.reflection.struct_field_names(Self);
+            const field_attrs = meta.reflection.struct_field_attributes(Self);
+            W.as(ByteWriter).write_byte(writer, 123u8)!;
+            var wrote_any = false;
+            inline for i in 0..field_names.length() {
+                const sym: Symbol = field_names[i];
+                const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                inline if not attr_is_skipped(field_attr) {
+                    inline if Type.predicates.has_field(Self, sym) {
+                        const FieldType: Type = meta.structs.FieldType(Self, sym);
+                        const wire_key: str = attr_wire_name(field_attr, sym);
+                        let fp = meta.structs.field_ptr(self, sym);
+                        let should_emit = inline if attr_skip_if_null(field_attr) {
+                            not FieldType.as(JsonEncode).is_json_null(fp)
+                        } else {
+                            true
+                        };
+                        if should_emit {
+                            write_json_field_key(writer, wire_key, wrote_any)!;
+                            FieldType.as(JsonEncode).encode_json(fp, writer)!;
+                            wrote_any = true;
+                        }
+                    }
+                }
+            }
+            W.as(ByteWriter).write_byte(writer, 125u8)!;
+            inline if wrap_key is _? do {
+                W.as(ByteWriter).write_byte(writer, 125u8)
+            }
+        }
+    }
+}
+
+{-
+    Streaming, zero-DOM `Deserialize<.json>` deriver for structs and enums.
+    Usage: `derive Deserialize<.json>.use(json_kit.from_json) for MyType;`
+-}
+pub derive fn from_json for Deserialize<.json> {
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var bytes = input;
+        var scanner = JsonScanner.from_bytes(bytes.ref) match {
+            sc! => sc,
+            error e => return error e.to_deserialize_err(),
+        };
+        let depth: usize = 0usize;
+        let max_depth: usize = 64usize;
+
+        inline when {
+            Type.predicates.is_struct(Self) => {
+                const field_names = meta.reflection.struct_field_names(Self);
+                const field_attrs = meta.reflection.struct_field_attributes(Self);
+                const field_count = field_names.length();
+                const init_slots: Any = comptime {
+                    var acc: Any = '( DecodeNil {} );
+                    inline for i in 0..field_count {
+                        const sym: Symbol = field_names[i];
+                        const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const FieldType: Type = meta.structs.FieldType(Self, sym);
+                            let tail_code = acc;
+                            inline if attr_is_skipped(field_attr) {
+                                acc = '( make_decode_pair(DecodeSkipSlot<FieldType>.empty(), ~<tail_code>) );
+                            } else {
+                                acc = '( make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>) );
+                            }
+                        }
+                    }
+                    acc
+                };
+
+                let next_depth = depth.wrapping_add(1usize);
+                var slots = ~<init_slots>;
+                var maybe_key = begin_json_object(scanner.ref)!;
+                while true {
+                    let raw_key = maybe_key match {
+                        k? => k,
+                        null => break,
+                    };
+                    var matched = false;
+                    inline for i in 0..field_count {
+                        const sym: Symbol = field_names[i];
+                        const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                        inline if not attr_is_skipped(field_attr) {
+                            inline if Type.predicates.has_field(Self, sym) {
+                                if not matched {
+                                    const wire_key: str = attr_wire_name(field_attr, sym);
+                                    let is_key = key_matches(scanner.ref, raw_key, wire_key)!;
+                                    if is_key {
+                                        const FieldType: Type = meta.structs.FieldType(Self, sym);
+                                        let val = FieldType.as(JsonDecode).decode_json(scanner.ref, next_depth, max_depth)!;
+                                        set_slot_at<SlotPath(field_count - 1 - i), FieldType>(slots.ref, val)!;
+                                        matched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if not matched {
+                        skip_unknown_value(scanner.ref, next_depth, max_depth)!;
+                    }
+                    maybe_key = next_json_object_key(scanner.ref)!;
+                }
+
+                let tuple_val = unpack_all_slots(slots.ref)!;
+                let value = meta.structs.construct_struct(Self, tuple_val);
+                expect_eof(scanner.ref)!;
+                value
+            },
+            Type.predicates.is_enum(Self) => {
+                const variant_paths = meta.reflection.enum_variant_paths(Self);
+                const variant_shapes = meta.reflection.enum_variant_shapes(Self);
+                const variant_attrs = meta.reflection.enum_variant_attributes(Self);
+                const variant_field_names = meta.reflection.enum_variant_field_names(Self);
+                const variant_field_types = meta.reflection.enum_variant_field_types(Self);
+                const repr: Symbol = enum_repr_mode(Self);
+                const tag_key: str = attr_tag_field(Self) match { t? => t, null => "type" };
+                const content_key: str = attr_content_field(Self) match { c? => c, null => "content" };
+
+                let next_depth = depth.wrapping_add(1usize);
+                let header: EnumHeader = inline if repr is do {
+                    .adjacent => scan_adjacent_header(scanner.ref, tag_key, content_key, next_depth, max_depth)!,
+                    .internal => scan_internal_header(scanner.ref, tag_key, next_depth, max_depth)!,
+                    _ => scan_external_header(scanner.ref)!,
+                };
+
+                inline for v in 0..variant_field_types.length() {
+                    const variant_index: usize = meta.enums.to_usize(v);
+                    const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
+                    const field_count = variant_field_types[v].length();
+                    const variant_shape: Symbol = variant_shapes[v];
+                    const init_slots: Any = comptime {
+                        const v_field_count = variant_field_types[v].length();
+                        var acc: Any = '( DecodeNil {} );
+                        inline for f in 0..v_field_count {
+                            const field_index: usize = meta.enums.to_usize(f);
+                            const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                            let tail_code = acc;
+                            acc = '( make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>) );
+                        }
+                        acc
+                    };
+                    const variant_fields = variant_field_names[v];
+                    let is_var = key_matches(scanner.ref, header.tag_span, variant_wire)!;
+                    if is_var {
+                        inline when {
+                            field_count == 0 => {
+                                inline if repr is do {
+                                    .adjacent => scanner.ref.set_position(header.after_obj_pos),
+                                    .internal => scanner.ref.set_position(header.after_obj_pos),
+                                    _ => {
+                                        if not header.is_unit_external {
+                                            return error DeserializeErr.TypeMismatch;
+                                        }
+                                    },
+                                }
+                                expect_eof(scanner.ref)!;
+                                return meta.enums.construct_enum(Self, variant_index, ());
+                            },
+                            variant_shape == .tuple => {
+                                inline if repr is do {
+                                    .internal => return error DeserializeErr.TypeMismatch,
+                                    .adjacent => {
+                                        if not header.has_content {
+                                            return error DeserializeErr.MissingField;
+                                        }
+                                        scanner.ref.set_position(header.payload_pos);
+                                    },
+                                    _ => {
+                                        if header.is_unit_external {
+                                            return error DeserializeErr.TypeMismatch;
+                                        }
+                                    },
+                                }
+                                inline if field_count > 1 {
+                                    expect_lbracket(scanner.ref)!;
+                                }
+                                let e_depth = inline if field_count > 1 {
+                                    next_depth.wrapping_add(1usize)
+                                } else {
+                                    next_depth
+                                };
+                                const fill_tuple_slots: Any = comptime {
+                                    const v_field_count = variant_field_types[v].length();
+                                    var acc: Any = '( ok_decode_nil() );
+                                    inline if variant_shape == .tuple {
+                                        inline for f in 0..v_field_count {
+                                            const field_index: usize = meta.enums.to_usize(f);
+                                            const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                            const need_comma: bool = f > 0;
+                                            let prev_code = acc;
+                                            acc = '( decode_tuple_slot_step<FieldType>(~<prev_code>, scanner.ref, e_depth, max_depth, need_comma) );
+                                        }
+                                    }
+                                    acc
+                                };
+                                var vslots = ~<fill_tuple_slots>!;
+                                inline if field_count > 1 {
+                                    expect_rbracket(scanner.ref)!;
+                                }
+                                let tuple_val = unpack_all_slots(vslots.ref)!;
+                                let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
+                                inline if repr is do {
+                                    .adjacent => scanner.ref.set_position(header.after_obj_pos),
+                                    .internal => {},
+                                    _ => expect_rbrace(scanner.ref)!,
+                                }
+                                expect_eof(scanner.ref)!;
+                                return val;
+                            },
+                            else => {
+                                inline if repr is do {
+                                    .adjacent => {
+                                        if not header.has_content {
+                                            return error DeserializeErr.MissingField;
+                                        }
+                                        scanner.ref.set_position(header.payload_pos);
+                                    },
+                                    .internal => scanner.ref.set_position(header.payload_pos),
+                                    _ => {
+                                        if header.is_unit_external {
+                                            return error DeserializeErr.TypeMismatch;
+                                        }
+                                    },
+                                }
+                                let body_depth = inline if repr is do {
+                                    .internal => next_depth,
+                                    _ => next_depth.wrapping_add(1usize),
+                                };
+                                var vslots = ~<init_slots>;
+                                var f_key = begin_json_object(scanner.ref)!;
+                                while true {
+                                    let raw_k = f_key match {
+                                        k? => k,
+                                        null => break,
+                                    };
+                                    const match_named_field: Any = comptime {
+                                        const v_field_count = variant_field_types[v].length();
+                                        var chain: Any = '( ok_false() );
+                                        inline if variant_shape != .tuple {
+                                            inline for f in 0..v_field_count {
+                                                const field_index: usize = meta.enums.to_usize(f);
+                                                const field_key: str = variant_fields[f]'tag_name;
+                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
+                                                let prev_chain = chain;
+                                                chain = '( decode_named_slot_step<SlotIndexPath, FieldType>(~<prev_chain>, scanner.ref, raw_k, field_key, body_depth, max_depth, vslots.ref) );
+                                            }
+                                        }
+                                        chain
+                                    };
+                                    let f_matched = ~<match_named_field>!;
+                                    if not f_matched {
+                                        skip_unknown_value(scanner.ref, body_depth, max_depth)!;
+                                    }
+                                    f_key = next_json_object_key(scanner.ref)!;
+                                }
+                                let tuple_val = unpack_all_slots(vslots.ref)!;
+                                let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
+                                inline if repr is do {
+                                    .adjacent => scanner.ref.set_position(header.after_obj_pos),
+                                    .internal => {},
+                                    _ => expect_rbrace(scanner.ref)!,
+                                }
+                                expect_eof(scanner.ref)!;
+                                return val;
+                            },
+                        }
+                    }
+                }
+                error DeserializeErr.UnknownField
+            },
+            else => meta.compilation.err("json_kit.from_json only supports structs and enums"),
+        }
+    }
+}
+
+{-
+    Parameterized `Deserialize<.json>` deriver for structs with compile-time
+    configuration:
+    - `.deny_unknown_fields`: reject unexpected JSON keys with `UnknownField`
+    - `.max_depth`: maximum nesting depth before `DepthLimitExceeded`
+-}
+pub derive fn deserialize_json(
+    .deny_unknown_fields: bool = false,
+    .max_depth: usize = 64usize,
+) for Deserialize<.json> {
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        inline if not Type.predicates.is_struct(Self) {
+            meta.compilation.err("json_kit.deserialize_json only supports structs")
+        } else {
+            var bytes = input;
+        var scanner = JsonScanner.from_bytes(bytes.ref) match {
+                sc! => sc,
+                error e => return error e.to_deserialize_err(),
+            };
+            if 0usize >= max_depth {
+                return error DeserializeErr.DepthLimitExceeded;
+            }
+            const field_names = meta.reflection.struct_field_names(Self);
+            const field_attrs = meta.reflection.struct_field_attributes(Self);
+            const field_count = field_names.length();
+            const init_slots: Any = comptime {
+                var acc: Any = '( DecodeNil {} );
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                    inline if Type.predicates.has_field(Self, sym) {
+                        const FieldType: Type = meta.structs.FieldType(Self, sym);
+                        let tail_code = acc;
+                        inline if attr_is_skipped(field_attr) {
+                            acc = '( make_decode_pair(DecodeSkipSlot<FieldType>.empty(), ~<tail_code>) );
+                        } else {
+                            acc = '( make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>) );
+                        }
+                    }
+                }
+                acc
+            };
+
+            let next_depth = 1usize;
+            var slots = ~<init_slots>;
+            var maybe_key = begin_json_object(scanner.ref)!;
+            while true {
+                let raw_key = maybe_key match {
+                    k? => k,
+                    null => break,
+                };
+                var matched = false;
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                    inline if not attr_is_skipped(field_attr) {
+                        inline if Type.predicates.has_field(Self, sym) {
+                            if not matched {
+                                const wire_key: str = attr_wire_name(field_attr, sym);
+                                let is_key = key_matches(scanner.ref, raw_key, wire_key)!;
+                                if is_key {
+                                    const FieldType: Type = meta.structs.FieldType(Self, sym);
+                                    let val = FieldType.as(JsonDecode).decode_json(scanner.ref, next_depth, max_depth)!;
+                                    set_slot_at<SlotPath(field_count - 1 - i), FieldType>(slots.ref, val)!;
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if not matched {
+                    inline if deny_unknown_fields {
+                        return error DeserializeErr.UnknownField;
+                    } else {
+                        skip_unknown_value(scanner.ref, next_depth, max_depth)!;
+                    }
+                }
+                maybe_key = next_json_object_key(scanner.ref)!;
+            }
+
+            let tuple_val = unpack_all_slots(slots.ref)!;
+            let value = meta.structs.construct_struct(Self, tuple_val);
+            expect_eof(scanner.ref)!;
+            value
+        }
+    }
+}
+
+{-
+    Compile-time `Schema<.json>` deriver reflecting struct fields and enum
+    variants while honoring `^serialization.attrs.{rename, skip, skip_if_null}`.
+-}
+pub derive fn json_schema for Schema<.json> {
+    pure comptime fn schema_kind() -> !SchemaErr SchemaKind {
+        inline when {
+            Type.predicates.is_struct(Self) => SchemaKind.struct_kind,
+            Type.predicates.is_enum(Self) => SchemaKind.enum_kind,
+            else => return error SchemaErr.UnsupportedType,
+        }
+    }
+
+    pure comptime fn schema_fields() -> !SchemaErr meta.List<SchemaField> {
+        var out: meta.List<SchemaField> = [];
+        inline when {
+            Type.predicates.is_struct(Self) => {
+                const field_names = meta.reflection.struct_field_names(Self);
+                const field_attrs = meta.reflection.struct_field_attributes(Self);
+                inline for i in 0..field_names.length() {
+                    const sym: Symbol = field_names[i];
+                    const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                    inline if not attr_is_skipped(field_attr) {
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const wire_key: str = attr_wire_name(field_attr, sym);
+                            const FieldType: Type = meta.structs.FieldType(Self, sym);
+                            var required: bool = not attr_skip_if_null(field_attr);
+                            inline if Type.predicates.is_optional(FieldType) {
+                                required = false;
+                            }
+                            out.append(SchemaField.as(ComptimeSchemaFieldOps).new(wire_key, required, meta.reflection.type_name(FieldType)));
+                        }
+                    }
+                }
+                out
+            },
+            Type.predicates.is_enum(Self) => {
+                const variant_paths = meta.reflection.enum_variant_paths(Self);
+                const variant_attrs = meta.reflection.enum_variant_attributes(Self);
+                inline for v in 0..variant_paths.length() {
+                    const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
+                    out.append(SchemaField.as(ComptimeSchemaFieldOps).new(variant_wire, false, meta.reflection.type_name(Self)));
+                }
+                out
+            },
+            else => return error SchemaErr.UnsupportedType,
+        }
+    }
+}

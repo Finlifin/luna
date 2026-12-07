@@ -104,13 +104,17 @@ pub pure fn decode_hex4_digit(b: u8) -> ?u32 {
 
 pub struct JsonScanner {
     input: str,
+    raw_bytes: ?Slice<u8>,
     pos: u64,
     len: u64,
 }
 
 impl AsCell for JsonScanner {
     spec fn as_cell(self) -> MemoryView {
-        self.input
+        self.raw_bytes match {
+            bs? => union_view(self.input, bs),
+            null => self.input,
+        }
     }
 }
 
@@ -118,17 +122,56 @@ impl JsonScanner {
     pub fn new(input: str) -> &input Self {
         JsonScanner {
             input: input,
+            raw_bytes: null,
             pos: 0u64,
             len: input.byte_length(),
         }
     }
 
+    pub fn from_bytes(bytes: *Slice<u8>) -> &(bytes, bytes.*) !JsonErr Self {
+        let text = builtin.text.from_utf8(bytes) match {
+            s! => s,
+            error _ => return error JsonErr.InvalidUtf8,
+        };
+        JsonScanner {
+            input: text,
+            raw_bytes: bytes.*,
+            pos: 0u64,
+            len: text.byte_length(),
+        }
+    }
+
     pub spec fn source(*self) -> MemoryView {
+        self.raw_bytes.* match {
+            bs? => union_view(self.input.*, bs),
+            null => self.input.*,
+        }
+    }
+
+    pub fn input_str(*self) -> &self.input.* str {
         self.input.*
+    }
+
+    pub fn slice_str(*self, start: u64, end: u64) -> &self.input.* ?str {
+        self.input.*.slice(start, end)
+    }
+
+    pub fn slice_bytes(*self, start: u64, end: u64) -> &self.source() ?Slice<u8> {
+        self.raw_bytes.* match {
+            bs? => {
+                var s = bs;
+                s.ref.slice(start.as(usize), end.as(usize))
+            },
+            null => null,
+        }
     }
 
     pub fn position(*self) -> u64 {
         self.pos.*
+    }
+
+    pub fn set_position(*self, pos: u64) {
+        self.pos.* = pos;
     }
 
     pub fn remaining_len(*self) -> u64 {
@@ -411,6 +454,107 @@ impl JsonScanner {
             ),
             .eof => JsonTokenSpan.new(JsonTokenKind.eof, start, 0u64),
         }
+    }
+
+    pub fn peek_token(*self) -> &self.input.* !JsonErr JsonToken {
+        let saved = self.pos.*;
+        let res = self.next_token();
+        self.pos.* = saved;
+        res
+    }
+
+    pub fn skip_value(*self, depth: usize, .max_depth: usize = 64usize) -> !JsonErr void {
+        let tok = self.next_token()!;
+        self.skip_value_from_token(tok, depth, max_depth)
+    }
+
+    fn skip_value_from_token(
+        *self,
+        first_tok: JsonToken,
+        depth: usize,
+        max_depth: usize,
+    ) -> !JsonErr void {
+        first_tok match {
+            .null_lit => {},
+            .bool_lit(_) => {},
+            .number_raw(_) => {},
+            .string_raw(_) => {},
+            .lbracket => {
+                if depth >= max_depth {
+                    return error JsonErr.DepthLimitExceeded;
+                }
+                let next_depth = depth.wrapping_add(1usize);
+                let tok = self.next_token()!;
+                if tok matches JsonToken.rbracket {
+                    return;
+                }
+                self.skip_value_from_token(tok, next_depth, max_depth)!;
+                while true {
+                    let sep = self.next_token()!;
+                    sep match {
+                        .rbracket => break,
+                        .comma => {
+                            let elem_tok = self.next_token()!;
+                            if (elem_tok matches JsonToken.rbracket) or (elem_tok matches JsonToken.eof) {
+                                return error JsonErr.UnexpectedToken;
+                            }
+                            self.skip_value_from_token(elem_tok, next_depth, max_depth)!;
+                        },
+                        .eof => return error JsonErr.UnexpectedEof,
+                        _ => return error JsonErr.UnexpectedToken,
+                    }
+                }
+            },
+            .lbrace => {
+                if depth >= max_depth {
+                    return error JsonErr.DepthLimitExceeded;
+                }
+                let next_depth = depth.wrapping_add(1usize);
+                let tok = self.next_token()!;
+                if tok matches JsonToken.rbrace {
+                    return;
+                }
+                var key_tok = tok;
+                while true {
+                    key_tok match {
+                        .string_raw(_) => {},
+                        .eof => return error JsonErr.UnexpectedEof,
+                        _ => return error JsonErr.UnexpectedToken,
+                    }
+                    let colon_tok = self.next_token()!;
+                    colon_tok match {
+                        .colon => {},
+                        .eof => return error JsonErr.UnexpectedEof,
+                        _ => return error JsonErr.UnexpectedToken,
+                    }
+                    let val_tok = self.next_token()!;
+                    self.skip_value_from_token(val_tok, next_depth, max_depth)!;
+                    let sep = self.next_token()!;
+                    sep match {
+                        .rbrace => break,
+                        .comma => {
+                            key_tok = self.next_token()!;
+                        },
+                        .eof => return error JsonErr.UnexpectedEof,
+                        _ => return error JsonErr.UnexpectedToken,
+                    }
+                }
+            },
+            .eof => return error JsonErr.UnexpectedEof,
+            _ => return error JsonErr.UnexpectedToken,
+        }
+    }
+
+    pub fn scan_raw_value_range(
+        *self,
+        depth: usize,
+        .max_depth: usize = 64usize,
+    ) -> !JsonErr Tuple<u64, u64> {
+        self.skip_ws();
+        let start = self.pos.*;
+        self.skip_value(depth, .max_depth = max_depth)!;
+        let end = self.pos.*;
+        (start, end)
     }
 }
 

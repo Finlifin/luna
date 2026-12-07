@@ -905,22 +905,12 @@ impl Deserialize<.json> for JsonDoc {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        var raw = Vec<u8>.with_capacity(input.len())! {
-            _ => builtin.control.runtime_abort(),
-        };
-        var i: usize = 0usize;
-        while i < input.len() {
-            let b = input.get(i) match { v? => v, null => break };
-            raw.ref.push(b)! {
-                _ => builtin.control.runtime_abort(),
-            };
-            i = i.wrapping_add(1usize);
-        }
-        let text = String.from_utf8(raw) match {
+        var bytes = input;
+        let text = builtin.text.from_utf8(bytes.ref) match {
             s! => s,
             error _ => return error DeserializeErr.InvalidUtf8,
         };
-        parse_json(text.ref.as_str()) match {
+        parse_json(text) match {
             doc! => doc,
             error e => error e.to_deserialize_err(),
         }

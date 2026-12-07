@@ -155,3 +155,120 @@ pub fn number_has_float_syntax(raw: str) -> bool {
     }
     false
 }
+
+fn match_expected_byte(expected: str, ei: *u64, b: u8) -> bool {
+    let idx = ei.*;
+    if idx >= expected.byte_length() {
+        return false;
+    }
+    let eb = expected.byte(idx) match { v? => v, null => return false };
+    if eb != b {
+        return false;
+    }
+    ei.* = idx.wrapping_add(1u64);
+    true
+}
+
+fn match_expected_codepoint(expected: str, ei: *u64, cp: u32) -> bool {
+    if cp <= 127u32 {
+        match_expected_byte(expected, ei, cp'bitvec[0..7].as(u8))
+    } else if cp <= 2047u32 {
+        match_expected_byte(expected, ei, 192u8.wrapping_add(cp'bitvec[6..11].as(u8)))
+            and match_expected_byte(expected, ei, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))
+    } else if cp <= 65535u32 {
+        match_expected_byte(expected, ei, 224u8.wrapping_add(cp'bitvec[12..16].as(u8)))
+            and match_expected_byte(expected, ei, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))
+            and match_expected_byte(expected, ei, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))
+    } else {
+        match_expected_byte(expected, ei, 240u8.wrapping_add(cp'bitvec[18..21].as(u8)))
+            and match_expected_byte(expected, ei, 128u8.wrapping_add(cp'bitvec[12..18].as(u8)))
+            and match_expected_byte(expected, ei, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))
+            and match_expected_byte(expected, ei, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))
+    }
+}
+
+{-
+    Zero-allocation comparison of a raw RFC 8259 JSON string payload (with
+    possible escapes / `\uXXXX` / UTF-16 surrogate pairs) against an unescaped
+    UTF-8 key. Always validates escape & surrogate well-formedness.
+-}
+pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
+    let len = raw.byte_length();
+    var ei: u64 = 0u64;
+    var matched = true;
+    var i: u64 = 0u64;
+
+    while i < len {
+        let b = raw.byte(i) match { v? => v, null => break };
+        if b != 92u8 {
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, b);
+            }
+            i = i.wrapping_add(1u64);
+            continue;
+        }
+        i = i.wrapping_add(1u64);
+        if i >= len {
+            return error JsonErr.InvalidEscape;
+        }
+        let esc = raw.byte(i) match { v? => v, null => return error JsonErr.InvalidEscape };
+        if esc == 34u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 34u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 92u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 92u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 47u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 47u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 98u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 8u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 102u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 12u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 110u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 10u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 114u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 13u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 116u8 {
+            if matched { matched = match_expected_byte(expected, ei.ref, 9u8); }
+            i = i.wrapping_add(1u64);
+        } else if esc == 117u8 {
+            let u1 = parse_u16_hex4(raw, i.wrapping_add(1u64))!;
+            i = i.wrapping_add(5u64);
+            if u1 >= 55296u32 and u1 <= 56319u32 {
+                if len.wrapping_sub(i) < 6u64 {
+                    return error JsonErr.InvalidSurrogate;
+                }
+                let s0 = raw.byte(i) match { v? => v, null => return error JsonErr.InvalidSurrogate };
+                let s1 = raw.byte(i.wrapping_add(1u64)) match {
+                    v? => v,
+                    null => return error JsonErr.InvalidSurrogate,
+                };
+                if s0 != 92u8 or s1 != 117u8 {
+                    return error JsonErr.InvalidSurrogate;
+                }
+                let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
+                if u2 < 56320u32 or u2 > 57343u32 {
+                    return error JsonErr.InvalidSurrogate;
+                }
+                i = i.wrapping_add(6u64);
+                let hi_part = u1.wrapping_sub(55296u32).wrapping_shl(10u32);
+                let lo_part = u2.wrapping_sub(56320u32);
+                let cp = 65536u32.wrapping_add(hi_part).wrapping_add(lo_part);
+                if matched { matched = match_expected_codepoint(expected, ei.ref, cp); }
+            } else if u1 >= 56320u32 and u1 <= 57343u32 {
+                return error JsonErr.InvalidSurrogate;
+            } else {
+                if matched { matched = match_expected_codepoint(expected, ei.ref, u1); }
+            }
+        } else {
+            return error JsonErr.InvalidEscape;
+        }
+    }
+
+    matched and ei == expected.byte_length()
+}
