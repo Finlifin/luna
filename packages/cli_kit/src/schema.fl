@@ -3,6 +3,7 @@ use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DefaultAllocator};
 use std.string.String;
 use cli.{ArgDescriptor, ArgValue, CliErr};
+use args.{ok_alloc, str_raw_addr, string_eq_bytes};
 
 {-
     Declarative CLI specification built around Tier 2 `cli.ArgDescriptor` and
@@ -373,80 +374,23 @@ where
         .default_value: ?str = null,
         .multiple: bool = false,
     ) -> !AllocErr void {
-        let id_s = String<.A = A, .allocator = alloc>.from_str(id)!;
-        let has_long = descriptor.long_name matches _?;
-        let long_raw: str = descriptor.long_name match {
-            l? => l,
-            null => "",
-        };
-        let long_name = if has_long {
-            String<.A = A, .allocator = alloc>.from_str(long_raw)!
-        } else {
-            String<.A = A, .allocator = alloc>.new()
-        };
-        let vn_s = String<.A = A, .allocator = alloc>.from_str(value_name)!;
-        let has_default = default_value matches _?;
-        let def_raw: str = default_value match {
-            d? => d,
-            null => "",
-        };
-        let def_s = if has_default {
-            String<.A = A, .allocator = alloc>.from_str(def_raw)!
-        } else {
-            String<.A = A, .allocator = alloc>.new()
-        };
-        let help_s = String<.A = A, .allocator = alloc>.from_str(descriptor.help_text)!;
-        let owned = OwnedArgSpec<.A = A, .allocator = alloc> {
-            id: id_s,
-            has_long: has_long,
-            long_name: long_name,
-            short_name: descriptor.short_name,
-            positional_index: descriptor.positional_index,
-            takes_value: descriptor.takes_value,
-            required: descriptor.required,
+        let cmd_spec = ArgSpec {
+            id: id,
+            descriptor: descriptor,
+            value_name: value_name,
+            default_value: default_value,
             multiple: multiple,
             is_flag_counter: false,
-            value_name: vn_s,
-            has_default: has_default,
-            default_value: def_s,
-            help_text: help_s,
         };
-        let res = self.nodes.with_ref(node_idx, |node| {
-            var e_out: ?AllocErr = null;
-            node.args.push(owned) match {
-                _! => {},
-                error e => { e_out = e; },
-            };
-            e_out
-        });
-        let err_opt: ?AllocErr = res match {
-            inner? => inner,
-            null => null,
-        };
-        err_opt match {
-            e? => error e,
-            null => {},
-        }
+        self.add_arg_to(node_idx, cmd_spec)
     }
 
     pub fn add_arg_to(*self, node_idx: usize, cmd_spec: ArgSpec) -> !AllocErr void {
         let owned = OwnedArgSpec<.A = A, .allocator = alloc>.from_spec(cmd_spec)!;
-        let res = self.nodes.with_ref(node_idx, |node| {
-            var e_out: ?AllocErr = null;
-            node.args.push(owned) match {
-                _! => {},
-                error e => { e_out = e; },
-            };
-            e_out
-        });
-        let err_opt: ?AllocErr = res match {
-            inner? => inner,
-            null => null,
-        };
-        err_opt match {
-            e? => error e,
-            null => {},
-        }
+        let err = self.nodes.with_ref(node_idx, |node| {
+            node.args.push(owned) match { _! => ok_alloc(), error e => e }
+        }) match { opt? => opt, null => null };
+        err match { e? => error e, null => {} }
     }
 
     pub fn add_subcommand(
@@ -465,23 +409,10 @@ where
             subcommand_required,
         )!;
         self.nodes.push(child)!;
-        let res = self.nodes.with_ref(parent_idx, |parent| {
-            var e_out: ?AllocErr = null;
-            parent.children.push(child_idx) match {
-                _! => {},
-                error e => { e_out = e; },
-            };
-            e_out
-        });
-        let err_opt: ?AllocErr = res match {
-            inner? => inner,
-            null => null,
-        };
-        err_opt match {
-            e? => return error e,
-            null => {},
-        };
-        child_idx
+        let err = self.nodes.with_ref(parent_idx, |parent| {
+            parent.children.push(child_idx) match { _! => ok_alloc(), error e => e }
+        }) match { opt? => opt, null => null };
+        err match { e? => return error e, null => child_idx }
     }
 
     pub fn find_subcommand(*self, parent_idx: usize, name: str) -> ?usize {
@@ -492,10 +423,7 @@ where
         var i: usize = 0usize;
         while i < child_count {
             let child_idx = self.nodes.with_ref(parent_idx, |p| p.children.get(i)) match {
-                opt? => opt match {
-                    idx? => idx,
-                    null => return null,
-                },
+                opt? => opt match { idx? => idx, null => return null },
                 null => return null,
             };
             let matched = self.nodes.with_ref(child_idx, |c| c.name.equals_str(name)) match {
@@ -505,7 +433,7 @@ where
             if matched {
                 return child_idx;
             }
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         null
     }
@@ -518,35 +446,17 @@ where
         var i: usize = 0usize;
         while i < child_count {
             let child_idx = self.nodes.with_ref(parent_idx, |p| p.children.get(i)) match {
-                opt? => opt match {
-                    idx? => idx,
-                    null => return null,
-                },
+                opt? => opt match { idx? => idx, null => return null },
                 null => return null,
             };
-            let matched = self.nodes.with_ref(child_idx, |c| {
-                let slen = c.name.len();
-                if slen != name_bytes.len() {
-                    return false;
-                }
-                var k: usize = 0usize;
-                while k < slen {
-                    let a = c.name.byte(k) match { v? => v, null => return false };
-                    let b = name_bytes.get(k) match { v? => v, null => return false };
-                    if a != b {
-                        return false;
-                    }
-                    k = k + 1usize;
-                }
-                true
-            }) match {
+            let matched = self.nodes.with_ref(child_idx, |c| string_eq_bytes(c.name, name_bytes)) match {
                 b? => b,
                 null => false,
             };
             if matched {
                 return child_idx;
             }
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         null
     }
@@ -554,67 +464,68 @@ where
 
 {-
     Strict scalar parsers implementing Tier 2 `cli.ArgValue<.gnu>` for common
-    types (`i64`, `u64`, `bool`).
+    types (`i64`, `u64`, `bool`). Uses raw-pointer digit scanning.
 -}
 pub fn parse_i64_strict(raw: str) -> !CliErr i64 {
-    let len = raw.byte_length();
-    if len == 0 {
+    let len = raw.byte_length().as(usize);
+    if len == 0usize {
         return error CliErr.InvalidValue;
     }
-    var i: u64 = 0;
+    let base = str_raw_addr(raw);
+    var i: usize = 0usize;
     var neg = false;
-    let first = raw.byte(0) match { v? => v, null => return error CliErr.InvalidValue };
-    if first == 45 { -- '-'
+    let first = unsafe { builtin.mem.raw_read<u8>(base) };
+    if first == 45u8 {
         neg = true;
-        i = 1;
-    } else if first == 43 { -- '+'
-        i = 1;
+        i = 1usize;
+    } else if first == 43u8 {
+        i = 1usize;
     }
     if i >= len {
         return error CliErr.InvalidValue;
     }
-    var acc: u64 = 0;
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 };
+    var acc: u64 = 0u64;
     while i < len {
-        let b = raw.byte(i) match { v? => v, null => return error CliErr.InvalidValue };
-        if b < 48 or b > 57 {
+        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) }.wrapping_sub(48u8);
+        if d > 9u8 {
             return error CliErr.InvalidValue;
         }
-        let digit = (b - 48).as(u64);
-        let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 };
+        let digit = d.as(u64);
         if acc > (limit - digit) / 10 {
             return error CliErr.InvalidValue;
         }
-        acc = acc * 10 + digit;
-        i = i + 1;
+        acc = acc * 10u64 + digit;
+        i = i.wrapping_add(1usize);
     }
-    if neg {
-        if acc == 9223372036854775808 {
-            return -9223372036854775807 - 1;
-        }
-        -(acc'bitvec.as(i64))
-    } else {
-        acc'bitvec.as(i64)
+    if not neg {
+        return acc'bitvec.as(i64);
     }
+    if acc == 9223372036854775808u64 {
+        return -9223372036854775807i64 - 1i64;
+    }
+    -(acc'bitvec.as(i64))
 }
 
 pub fn parse_u64_strict(raw: str) -> !CliErr u64 {
-    let len = raw.byte_length();
-    if len == 0 {
+    let len = raw.byte_length().as(usize);
+    if len == 0usize {
         return error CliErr.InvalidValue;
     }
-    var acc: u64 = 0;
-    var i: u64 = 0;
+    let base = str_raw_addr(raw);
+    var acc: u64 = 0u64;
+    var i: usize = 0usize;
     while i < len {
-        let b = raw.byte(i) match { v? => v, null => return error CliErr.InvalidValue };
-        if b < 48 or b > 57 {
+        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) }.wrapping_sub(48u8);
+        if d > 9u8 {
             return error CliErr.InvalidValue;
         }
-        let digit = (b - 48).as(u64);
-        if acc > (18446744073709551615 - digit) / 10 {
+        let digit = d.as(u64);
+        if acc > (18446744073709551615u64 - digit) / 10 {
             return error CliErr.InvalidValue;
         }
-        acc = acc * 10 + digit;
-        i = i + 1;
+        acc = acc * 10u64 + digit;
+        i = i.wrapping_add(1usize);
     }
     acc
 }

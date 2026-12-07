@@ -1,7 +1,8 @@
 use std.prelude.*;
 use std.mem.{AllocErr, Allocator, DefaultAllocator};
 use telemetry.{LogField, Severity, SpanId, TelemetryErr};
-use effects.{InlineBytes32, LogRing, MetricRing, TraceRing, WireField, WireFieldBatch};
+use rings.{LogRing, MetricRing, TraceRing};
+use wire.{InlineBytes32, WireField, WireFieldBatch};
 use logger.LogCollector;
 use tracer.SpanTracer;
 use metrics.MetricsRegistry;

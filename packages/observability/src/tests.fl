@@ -13,11 +13,12 @@ use telemetry.{
     TelemetryErr,
     Trace,
 };
-use effects.{
+use encode.{write_f64_clean, write_i64_dec, write_json_escaped, write_u64_dec};
+use fields.{FieldBag, LoggedSpanId};
+use logger.LogCollector;
+use rings.{LogRing, MetricRing, TraceRing};
+use wire.{
     InlineBytes32,
-    LogRing,
-    MetricRing,
-    TraceRing,
     WireField,
     WireFieldBatch,
     WireLog,
@@ -25,7 +26,6 @@ use effects.{
     WireTrace,
     close_telemetry_span,
 };
-use logger.{FieldBag, LogCollector, LoggedSpanId};
 use tracer.SpanTracer;
 use metrics.MetricsRegistry;
 use hub.ObservabilityHub;
@@ -168,11 +168,21 @@ struct ServiceContext {
     root_span: LoggedSpanId,
 }
 
+fn record_structured(item: *T, sink: *S)
+where
+    T: Type,
+    requires T :- StructuredField,
+    S: Type,
+    requires S :- LogFieldSink,
+{
+    item.record_fields(sink);
+}
+
 impl StructuredField for ServiceContext {
     fn record_fields(*self, sink: *S) where S :- LogFieldSink {
         sink.emit_field("node_id", FieldScalar.u64_val(self.node_id.*));
         sink.emit_field("region", FieldScalar.str_val(self.region.*));
-        self.root_span.as(LogValue).emit_log_value("root_span_id", sink);
+        self.root_span.emit_log_value("root_span_id", sink);
     }
 }
 
@@ -385,7 +395,7 @@ test tier2_telemetry_field_sink_log_value_and_streaming_writers {
         root_span: LoggedSpanId.new(SpanId.new(42u64)),
     };
     var bag = FieldBag.new();
-    ctx.ref.as(StructuredField).record_fields(bag.ref);
+    record_structured(ctx.ref, bag.ref);
     assert_true(bag.ref.len() == 3usize);
 
     var collector = LogCollector.new(.min_level = Severity.warn);
@@ -414,4 +424,31 @@ test tier2_telemetry_field_sink_log_value_and_streaming_writers {
     tracer.ref.format_tree(tree_sink.ref)! { _ => assumes false };
     let tree_s = std.string.String.from_utf8(tree_sink)! { _ => { assumes false; return; } };
     assert_true(tree_s.ref.contains("span#1 cluster.sync.tick [closed] peer=node-b"));
+}
+
+test simd_json_escape_and_fast_number_edge_cases {
+    -- Long clean prefix (> 64 bytes to exercise AVX-512/AVX2/SSE2 loops) + escapes + control char
+    var buf = Vec<u8>.with_capacity(256usize)! { _ => { assumes false; return; } };
+    let long_input = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"quote\"\\slash\t\r\n";
+    write_json_escaped(long_input, buf.ref)! { _ => assumes false };
+    let escaped = std.string.String.from_utf8(buf)! { _ => { assumes false; return; } };
+    assert_true(escaped.ref.contains("0123456789abcdef0123456789abcdef\\\"quote\\\"\\\\slash\\t\\r\\n\""));
+
+    -- Boundary integer formatting: 0, u64::MAX, i64::MIN
+    var nbuf = Vec<u8>.with_capacity(64usize)! { _ => { assumes false; return; } };
+    write_u64_dec(0u64, nbuf.ref)! { _ => assumes false };
+    nbuf.ref.push(44u8)! { _ => assumes false };
+    write_u64_dec(18446744073709551615u64, nbuf.ref)! { _ => assumes false };
+    nbuf.ref.push(44u8)! { _ => assumes false };
+    write_i64_dec(-9223372036854775807i64 - 1i64, nbuf.ref)! { _ => assumes false };
+    let nums = std.string.String.from_utf8(nbuf)! { _ => { assumes false; return; } };
+    assert_true(nums.ref.equals_str("0,18446744073709551615,-9223372036854775808"));
+
+    -- Float formatting: integer-valued, trimmed fractional, negative
+    var fbuf = Vec<u8>.with_capacity(64usize)! { _ => { assumes false; return; } };
+    write_f64_clean(-12.3400f64, fbuf.ref)! { _ => assumes false };
+    fbuf.ref.push(44u8)! { _ => assumes false };
+    write_f64_clean(42.0f64, fbuf.ref)! { _ => assumes false };
+    let flts = std.string.String.from_utf8(fbuf)! { _ => { assumes false; return; } };
+    assert_true(flts.ref.equals_str("-12.34,42"));
 }

@@ -1,0 +1,235 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator};
+use encode.{
+    ok_alloc,
+    some_alloc,
+    write_f64_clean,
+    write_i64_dec,
+    write_json_escaped_string,
+    write_string_bytes,
+    write_u64_dec,
+};
+use fields.OwnedField;
+use metrics.{CounterSeries, GaugeSeries, HistogramSeries, MetricsRegistry};
+
+{-
+    Prometheus Text Exposition Format 0.0.4 encoder split cleanly from
+    `metrics.fl` with flat per-series writers (max indent <= 3).
+-}
+
+fn write_prom_label_value(
+    field: *OwnedField<.A = A, .allocator = alloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    field.kind.* match {
+        .bool_val => out.write_str(if field.bool_v.* { "\"true\"" } else { "\"false\"" }),
+        .i64_val => {
+            out.write_byte(34u8)!;
+            write_i64_dec(field.i64_v.*, out)!;
+            out.write_byte(34u8)
+        },
+        .u64_val => {
+            out.write_byte(34u8)!;
+            write_u64_dec(field.u64_v.*, out)!;
+            out.write_byte(34u8)
+        },
+        .f64_val => {
+            out.write_byte(34u8)!;
+            write_f64_clean(field.f64_v.*, out)!;
+            out.write_byte(34u8)
+        },
+        .str_val => write_json_escaped_string(field.str_v, out),
+    }
+}
+
+fn write_prom_label_pair(
+    field: *OwnedField<.A = A, .allocator = alloc>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    write_string_bytes(field.key, out)!;
+    out.write_byte(61u8)!;
+    write_prom_label_value(field, out)
+}
+
+fn write_prom_labels_buf(
+    labels: *Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    extra_le: ?f64,
+    extra_le_inf: bool,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = labels.len();
+    let has_extra = extra_le_inf or (extra_le matches _?);
+    if n == 0usize and (not has_extra) {
+        return;
+    }
+    out.write_byte(123u8)!; -- '{'
+    var i: usize = 0usize;
+    while i < n {
+        if i > 0usize {
+            out.write_byte(44u8)!; -- ','
+        }
+        let ferr = labels.with_ref(i, |f| {
+            write_prom_label_pair(f, out) match { _! => ok_alloc(), error e => some_alloc(e) }
+        }) match { opt? => opt, null => ok_alloc() };
+        ferr match { e? => return error e, null => {} }
+        i = i.wrapping_add(1usize);
+    }
+    if has_extra {
+        if n > 0usize {
+            out.write_byte(44u8)!;
+        }
+        out.write_str("le=\"")!;
+        if extra_le_inf {
+            out.write_str("+Inf")!;
+        } else {
+            extra_le match { bound? => write_f64_clean(bound, out)!, null => {} }
+        }
+        out.write_byte(34u8)!;
+    }
+    out.write_byte(125u8) -- '}'
+}
+
+fn write_counter_prom(
+    c: *CounterSeries<.A = A, .allocator = alloc>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.write_str("# TYPE ")!;
+    write_string_bytes(c.name, out)!;
+    out.write_str(" counter\n")!;
+    write_string_bytes(c.name, out)!;
+    write_prom_labels_buf(c.labels, null, false, out)!;
+    out.write_byte(32u8)!;
+    write_u64_dec(c.value.*, out)!;
+    out.write_byte(10u8)
+}
+
+fn write_gauge_prom(
+    g: *GaugeSeries<.A = A, .allocator = alloc>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.write_str("# TYPE ")!;
+    write_string_bytes(g.name, out)!;
+    out.write_str(" gauge\n")!;
+    write_string_bytes(g.name, out)!;
+    write_prom_labels_buf(g.labels, null, false, out)!;
+    out.write_byte(32u8)!;
+    write_f64_clean(g.value.*, out)!;
+    out.write_byte(10u8)
+}
+
+fn write_histogram_prom(
+    h: *HistogramSeries<.A = A, .allocator = alloc>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.write_str("# TYPE ")!;
+    write_string_bytes(h.name, out)!;
+    out.write_str(" histogram\n")!;
+
+    let bn = h.bounds.len();
+    var bi: usize = 0usize;
+    while bi < bn {
+        let bound = h.bounds.get(bi) match { x? => x, null => 0.0f64 };
+        let bcount = h.bucket_counts.get(bi) match { x? => x, null => 0u64 };
+        write_string_bytes(h.name, out)!;
+        out.write_str("_bucket")!;
+        write_prom_labels_buf(h.labels, bound, false, out)!;
+        out.write_byte(32u8)!;
+        write_u64_dec(bcount, out)!;
+        out.write_byte(10u8)!;
+        bi = bi.wrapping_add(1usize);
+    }
+
+    write_string_bytes(h.name, out)!;
+    out.write_str("_bucket")!;
+    write_prom_labels_buf(h.labels, null, true, out)!;
+    out.write_byte(32u8)!;
+    write_u64_dec(h.count.*, out)!;
+    out.write_byte(10u8)!;
+
+    write_string_bytes(h.name, out)!;
+    out.write_str("_sum")!;
+    write_prom_labels_buf(h.labels, null, false, out)!;
+    out.write_byte(32u8)!;
+    write_f64_clean(h.sum.*, out)!;
+    out.write_byte(10u8)!;
+
+    write_string_bytes(h.name, out)!;
+    out.write_str("_count")!;
+    write_prom_labels_buf(h.labels, null, false, out)!;
+    out.write_byte(32u8)!;
+    write_u64_dec(h.count.*, out)!;
+    out.write_byte(10u8)
+}
+
+pub fn export_prometheus_buf(
+    reg: *MetricsRegistry<.A = A, .allocator = alloc>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let cn = reg.counters.len();
+    var ci: usize = 0usize;
+    while ci < cn {
+        let err = reg.counters.with_ref(ci, |c| {
+            write_counter_prom(c, out) match { _! => ok_alloc(), error e => some_alloc(e) }
+        }) match { opt? => opt, null => ok_alloc() };
+        err match { e? => return error e, null => {} }
+        ci = ci.wrapping_add(1usize);
+    }
+
+    let gn = reg.gauges.len();
+    var gi: usize = 0usize;
+    while gi < gn {
+        let err = reg.gauges.with_ref(gi, |g| {
+            write_gauge_prom(g, out) match { _! => ok_alloc(), error e => some_alloc(e) }
+        }) match { opt? => opt, null => ok_alloc() };
+        err match { e? => return error e, null => {} }
+        gi = gi.wrapping_add(1usize);
+    }
+
+    let hn = reg.histograms.len();
+    var hi: usize = 0usize;
+    while hi < hn {
+        let err = reg.histograms.with_ref(hi, |h| {
+            write_histogram_prom(h, out) match { _! => ok_alloc(), error e => some_alloc(e) }
+        }) match { opt? => opt, null => ok_alloc() };
+        err match { e? => return error e, null => {} }
+        hi = hi.wrapping_add(1usize);
+    }
+}

@@ -1,0 +1,389 @@
+use std.prelude.*;
+use telemetry.{Severity, SpanId};
+use wire.{InlineBytes32, WireField, WireFieldBatch, severity_from_rank};
+
+{-
+    Zero-allocation, pointer-free, enum-free `Copy` ring buffers (`LogRing`,
+    `TraceRing`, `MetricRing`) for live capture inside `# { ... }` effect
+    handlers prior to batch-flushing into heap-allocated collectors.
+-}
+
+pub struct RingLogEntry {
+    level_rank: u8,
+    target: InlineBytes32,
+    message: InlineBytes32,
+    fields: WireFieldBatch,
+}
+
+derive Copy, Clone for RingLogEntry;
+
+impl RingLogEntry {
+    pub pure fn empty() -> Self {
+        RingLogEntry {
+            level_rank: 0u8,
+            target: InlineBytes32.empty(),
+            message: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+        }
+    }
+
+    pub fn severity(self) -> Severity {
+        severity_from_rank(self.level_rank)
+    }
+}
+
+pub struct LogRing {
+    min_rank: u8,
+    count: u8,
+    dropped: u64,
+    e0: RingLogEntry,
+    e1: RingLogEntry,
+    e2: RingLogEntry,
+    e3: RingLogEntry,
+}
+
+derive Copy, Clone for LogRing;
+
+impl LogRing {
+    pub pure fn new(.min_level: Severity = Severity.info) -> Self {
+        let el = RingLogEntry.empty();
+        LogRing {
+            min_rank: min_level.as_rank(),
+            count: 0u8,
+            dropped: 0u64,
+            e0: el,
+            e1: el,
+            e2: el,
+            e3: el,
+        }
+    }
+
+    pub fn is_enabled(self, level: Severity) -> bool {
+        level.as_rank() >= self.min_rank
+    }
+
+    pub fn with_log(
+        self,
+        level: Severity,
+        target: InlineBytes32,
+        message: InlineBytes32,
+        fields: WireFieldBatch,
+    ) -> Self {
+        var next = self;
+        if level.as_rank() < next.min_rank {
+            next.dropped = next.dropped.wrapping_add(1u64);
+            return next;
+        }
+        let entry = RingLogEntry {
+            level_rank: level.as_rank(),
+            target: target,
+            message: message,
+            fields: fields,
+        };
+        if next.count == 0u8 { next.e0 = entry; next.count = 1u8; }
+        else if next.count == 1u8 { next.e1 = entry; next.count = 2u8; }
+        else if next.count == 2u8 { next.e2 = entry; next.count = 3u8; }
+        else if next.count == 3u8 { next.e3 = entry; next.count = 4u8; }
+        next
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub pure fn dropped_count(self) -> usize {
+        self.dropped'bitvec.as(usize)
+    }
+
+    pub fn at(self, idx: usize) -> RingLogEntry {
+        if idx == 0usize { return self.e0; }
+        if idx == 1usize { return self.e1; }
+        if idx == 2usize { return self.e2; }
+        self.e3
+    }
+}
+
+pub enum RingTraceOpKind {
+    enter,
+    exit,
+    record_field,
+}
+
+derive Copy, Clone, Eq, Debug for RingTraceOpKind;
+
+pub struct RingTraceOp {
+    op_tag: u8,
+    span_id: u64,
+    name: InlineBytes32,
+    target: InlineBytes32,
+    fields: WireFieldBatch,
+    attr: WireField,
+}
+
+derive Copy, Clone for RingTraceOp;
+
+impl RingTraceOp {
+    pub pure fn empty() -> Self {
+        RingTraceOp {
+            op_tag: 1u8,
+            span_id: 0u64,
+            name: InlineBytes32.empty(),
+            target: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+            attr: WireField.empty(),
+        }
+    }
+
+    pub fn kind(self) -> RingTraceOpKind {
+        if self.op_tag == 0u8 { return RingTraceOpKind.enter; }
+        if self.op_tag == 1u8 { return RingTraceOpKind.exit; }
+        RingTraceOpKind.record_field
+    }
+}
+
+pub struct TraceQuad {
+    e0: RingTraceOp,
+    e1: RingTraceOp,
+    e2: RingTraceOp,
+    e3: RingTraceOp,
+}
+
+derive Copy, Clone for TraceQuad;
+
+impl TraceQuad {
+    fn set_slot(self, slot: u8, op: RingTraceOp) -> Self {
+        var q = self;
+        if slot == 0u8 { q.e0 = op; }
+        else if slot == 1u8 { q.e1 = op; }
+        else if slot == 2u8 { q.e2 = op; }
+        else { q.e3 = op; }
+        q
+    }
+
+    fn get_slot(self, slot: usize) -> RingTraceOp {
+        if slot == 0usize { return self.e0; }
+        if slot == 1usize { return self.e1; }
+        if slot == 2usize { return self.e2; }
+        self.e3
+    }
+}
+
+pub struct TraceRing {
+    next_id: u64,
+    count: u8,
+    q0: TraceQuad,
+    q1: TraceQuad,
+    q2: TraceQuad,
+}
+
+derive Copy, Clone for TraceRing;
+
+impl TraceRing {
+    pub pure fn new() -> Self {
+        let et = RingTraceOp.empty();
+        let q = TraceQuad { e0: et, e1: et, e2: et, e3: et };
+        TraceRing { next_id: 1u64, count: 0u8, q0: q, q1: q, q2: q }
+    }
+
+    fn push_op(self, op: RingTraceOp) -> Self {
+        var next = self;
+        let idx = next.count;
+        if idx >= 12u8 {
+            return next;
+        }
+        if idx < 4u8 {
+            next.q0 = next.q0.set_slot(idx, op);
+        } else if idx < 8u8 {
+            next.q1 = next.q1.set_slot(idx - 4u8, op);
+        } else {
+            next.q2 = next.q2.set_slot(idx - 8u8, op);
+        }
+        next.count = idx + 1u8;
+        next
+    }
+
+    pub fn with_enter_span(
+        self,
+        name: InlineBytes32,
+        target: InlineBytes32,
+        fields: WireFieldBatch,
+    ) -> Tuple<Self, SpanId> {
+        let raw = self.next_id;
+        var next = self;
+        next.next_id = raw.wrapping_add(1u64);
+        let updated = next.push_op(RingTraceOp {
+            op_tag: 0u8,
+            span_id: raw,
+            name: name,
+            target: target,
+            fields: fields,
+            attr: WireField.empty(),
+        });
+        (updated, SpanId.new(raw))
+    }
+
+    pub fn with_exit_span(self, id: SpanId) -> Self {
+        self.push_op(RingTraceOp {
+            op_tag: 1u8,
+            span_id: id.as_u64(),
+            name: InlineBytes32.empty(),
+            target: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+            attr: WireField.empty(),
+        })
+    }
+
+    pub fn with_record_field(self, id: SpanId, field: WireField) -> Self {
+        self.push_op(RingTraceOp {
+            op_tag: 2u8,
+            span_id: id.as_u64(),
+            name: InlineBytes32.empty(),
+            target: InlineBytes32.empty(),
+            fields: WireFieldBatch.empty(),
+            attr: field,
+        })
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub fn at(self, idx: usize) -> RingTraceOp {
+        if idx < 4usize { return self.q0.get_slot(idx); }
+        if idx < 8usize { return self.q1.get_slot(idx.wrapping_sub(4usize)); }
+        self.q2.get_slot(idx.wrapping_sub(8usize))
+    }
+}
+
+pub enum RingMetricOpKind {
+    counter_add,
+    gauge_set,
+    histogram_record,
+}
+
+derive Copy, Clone, Eq, Debug for RingMetricOpKind;
+
+pub struct RingMetricOp {
+    op_tag: u8,
+    name: InlineBytes32,
+    delta: u64,
+    value: f64,
+    labels: WireFieldBatch,
+}
+
+derive Copy, Clone for RingMetricOp;
+
+impl RingMetricOp {
+    pub pure fn empty() -> Self {
+        RingMetricOp {
+            op_tag: 0u8,
+            name: InlineBytes32.empty(),
+            delta: 0u64,
+            value: 0.0f64,
+            labels: WireFieldBatch.empty(),
+        }
+    }
+
+    pub fn kind(self) -> RingMetricOpKind {
+        if self.op_tag == 0u8 { return RingMetricOpKind.counter_add; }
+        if self.op_tag == 1u8 { return RingMetricOpKind.gauge_set; }
+        RingMetricOpKind.histogram_record
+    }
+}
+
+pub struct MetricQuad {
+    e0: RingMetricOp,
+    e1: RingMetricOp,
+    e2: RingMetricOp,
+    e3: RingMetricOp,
+}
+
+derive Copy, Clone for MetricQuad;
+
+impl MetricQuad {
+    fn set_slot(self, slot: u8, op: RingMetricOp) -> Self {
+        var q = self;
+        if slot == 0u8 { q.e0 = op; }
+        else if slot == 1u8 { q.e1 = op; }
+        else if slot == 2u8 { q.e2 = op; }
+        else { q.e3 = op; }
+        q
+    }
+
+    fn get_slot(self, slot: usize) -> RingMetricOp {
+        if slot == 0usize { return self.e0; }
+        if slot == 1usize { return self.e1; }
+        if slot == 2usize { return self.e2; }
+        self.e3
+    }
+}
+
+pub struct MetricRing {
+    count: u8,
+    q0: MetricQuad,
+    q1: MetricQuad,
+}
+
+derive Copy, Clone for MetricRing;
+
+impl MetricRing {
+    pub pure fn new() -> Self {
+        let em = RingMetricOp.empty();
+        let q = MetricQuad { e0: em, e1: em, e2: em, e3: em };
+        MetricRing { count: 0u8, q0: q, q1: q }
+    }
+
+    fn push_op(self, op: RingMetricOp) -> Self {
+        var next = self;
+        let idx = next.count;
+        if idx >= 8u8 {
+            return next;
+        }
+        if idx < 4u8 {
+            next.q0 = next.q0.set_slot(idx, op);
+        } else {
+            next.q1 = next.q1.set_slot(idx - 4u8, op);
+        }
+        next.count = idx + 1u8;
+        next
+    }
+
+    pub fn with_counter_add(self, name: InlineBytes32, delta: u64, labels: WireFieldBatch) -> Self {
+        self.push_op(RingMetricOp {
+            op_tag: 0u8,
+            name: name,
+            delta: delta,
+            value: 0.0f64,
+            labels: labels,
+        })
+    }
+
+    pub fn with_gauge_set(self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> Self {
+        self.push_op(RingMetricOp {
+            op_tag: 1u8,
+            name: name,
+            delta: 0u64,
+            value: value,
+            labels: labels,
+        })
+    }
+
+    pub fn with_histogram_record(self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> Self {
+        self.push_op(RingMetricOp {
+            op_tag: 2u8,
+            name: name,
+            delta: 0u64,
+            value: value,
+            labels: labels,
+        })
+    }
+
+    pub pure fn len(self) -> usize {
+        self.count.as(usize)
+    }
+
+    pub fn at(self, idx: usize) -> RingMetricOp {
+        if idx < 4usize { return self.q0.get_slot(idx); }
+        self.q1.get_slot(idx.wrapping_sub(4usize))
+    }
+}

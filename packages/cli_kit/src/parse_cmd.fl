@@ -1,0 +1,155 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator};
+use cli.CliErr;
+use args.{ArgvList, bytes_eq_str, string_from_bytes};
+use matched.{CommandMatch, ParsedMatches};
+use parse_flags.{
+    clone_node_name,
+    finalize_level,
+    find_positional_arg,
+    handle_long_option,
+    handle_short_cluster,
+    record_arg_occurrence_bytes,
+};
+use schema.CommandSpec;
+
+{-
+    Flat single-pass POSIX/GNU argument classifier and nested subcommand
+    dispatcher (`parse_argv`, `parse_cmdline`).
+-}
+
+enum ArgTokenKind {
+    double_dash,
+    long_opt,
+    short_opt,
+    word,
+}
+
+derive Copy, Clone, Eq for ArgTokenKind;
+
+fn classify_token(tok: Slice<u8>, after_double_dash: bool) -> ArgTokenKind {
+    if after_double_dash {
+        return ArgTokenKind.word;
+    }
+    let tlen = tok.len();
+    if tlen < 2usize {
+        return ArgTokenKind.word;
+    }
+    let b0 = tok.get(0usize) match { v? => v, null => 0u8 };
+    if b0 != 45u8 {
+        return ArgTokenKind.word;
+    }
+    let b1 = tok.get(1usize) match { v? => v, null => 0u8 };
+    if b1 == 45u8 {
+        if tlen == 2usize { return ArgTokenKind.double_dash; }
+        return ArgTokenKind.long_opt;
+    }
+    ArgTokenKind.short_opt
+}
+
+{-
+    Core POSIX/GNU argument parser over `ArgvList` with short/combined flags,
+    `--opt=val` / `--opt val`, `--` terminator, repeatable options, defaults,
+    required validation, and arbitrarily nested subcommands.
+-}
+pub fn parse_argv(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    argv: *ArgvList<.A = VA, .allocator = valloc>,
+) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    VA: Type,
+    requires VA :- Allocator,
+    quote valloc: lift *VA,
+{
+    let root_name = clone_node_name(cmd_spec, 0usize)!;
+    var levels = Vec<CommandMatch<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+    var cur_node: usize = 0usize;
+    var cur_match = CommandMatch<.A = A, .allocator = alloc>.new_owned(0usize, root_name);
+    var after_double_dash = false;
+    var cur_pos_count: usize = 0usize;
+
+    let raw_buf = argv.storage_bytes();
+    let argc = argv.len();
+    var idx: usize = 0usize;
+    while idx < argc {
+        let sp = argv.span_at(idx) match { s? => s, null => break };
+        let tok = raw_buf.ref.slice(sp.start, sp.end) match { s? => s, null => break };
+
+        classify_token(tok, after_double_dash) match {
+            .double_dash => {
+                after_double_dash = true;
+                idx = idx.wrapping_add(1usize);
+                continue;
+            },
+            .long_opt => {
+                handle_long_option(cmd_spec, cur_node, tok, argv, raw_buf, idx.ref, argc, cur_match.ref)!;
+                idx = idx.wrapping_add(1usize);
+                continue;
+            },
+            .short_opt => {
+                handle_short_cluster(cmd_spec, cur_node, tok, argv, raw_buf, idx.ref, argc, cur_match.ref)!;
+                idx = idx.wrapping_add(1usize);
+                continue;
+            },
+            .word => {},
+        }
+
+        if not after_double_dash {
+            cmd_spec.find_subcommand_bytes(cur_node, tok) match {
+                child_idx? => {
+                    finalize_level(cmd_spec, cur_node, cur_match.ref)!;
+                    levels.ref.push(cur_match)!;
+                    let sub_name = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
+                    cur_node = child_idx;
+                    cur_match = CommandMatch<.A = A, .allocator = alloc>.new_owned(child_idx, sub_name);
+                    cur_pos_count = 0usize;
+                    idx = idx.wrapping_add(1usize);
+                    continue;
+                },
+                null => {},
+            }
+        }
+
+        let owned_pos = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
+        cur_match.ref.positionals.push(owned_pos)!;
+        find_positional_arg(cmd_spec, cur_node, cur_pos_count) match {
+            pmeta? => record_arg_occurrence_bytes(cmd_spec, cur_node, pmeta, tok, cur_match.ref)!,
+            null => {},
+        }
+        cur_pos_count = cur_pos_count.wrapping_add(1usize);
+        idx = idx.wrapping_add(1usize);
+    }
+
+    let needs_sub = cmd_spec.nodes.with_ref(cur_node, |n| n.subcommand_required.*) match {
+        b? => b,
+        null => false,
+    };
+    if needs_sub {
+        return error CliErr.MissingSubcommand;
+    }
+
+    finalize_level(cmd_spec, cur_node, cur_match.ref)!;
+    levels.ref.push(cur_match)!;
+    ParsedMatches<.A = A, .allocator = alloc> { levels: levels }
+}
+
+{-
+    Splits a POSIX shell command line string (with quoting & escaping) and
+    parses it against `cmd_spec`.
+-}
+pub fn parse_cmdline(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    cmdline: str,
+) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let argv = ArgvList.from_cmdline(cmdline)!;
+    parse_argv(cmd_spec, argv.ref)
+}
