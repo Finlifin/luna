@@ -1,0 +1,270 @@
+{-
+    Linux x86-64 raw BSD socket syscalls invoked directly via `std.asm.X86`
+    with zero libc dependency. Non-x86-64 targets return `-ENOSYS` (-38).
+-}
+use asm_impl.x86.X86;
+
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
+pub const SYS_SENDTO: u64 = 44;
+pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_SHUTDOWN: u64 = 48;
+pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
+pub const SYS_GETSOCKNAME: u64 = 51;
+pub const SYS_GETPEERNAME: u64 = 52;
+pub const SYS_SOCKETPAIR: u64 = 53;
+pub const SYS_SETSOCKOPT: u64 = 54;
+pub const SYS_GETSOCKOPT: u64 = 55;
+pub const SYS_ACCEPT4: u64 = 288;
+
+pub const AF_UNIX: u16 = 1;
+pub const AF_INET: u16 = 2;
+pub const AF_INET6: u16 = 10;
+
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_NONBLOCK: i32 = 2048;
+pub const SOCK_CLOEXEC: i32 = 524288;
+
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_REUSEADDR: i32 = 2;
+pub const SO_ERROR: i32 = 4;
+pub const SO_BROADCAST: i32 = 6;
+pub const SO_RCVTIMEO: i32 = 20;
+pub const SO_SNDTIMEO: i32 = 21;
+
+pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_IPV6: i32 = 41;
+pub const IP_TTL: i32 = 2;
+pub const TCP_NODELAY: i32 = 1;
+pub const IPV6_V6ONLY: i32 = 26;
+
+pub const MSG_PEEK: i32 = 2;
+pub const MSG_NOSIGNAL: i32 = 16384;
+
+pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
+pub const SHUT_RDWR: i32 = 2;
+
+const ENOSYS_ERR: i64 = -38;
+
+pure fn i32_arg(v: i32) -> u64 {
+    v.as(i64)'bitvec.as(u64)
+}
+
+pure fn u32_arg(v: u32) -> u64 {
+    v.as(u64)
+}
+
+pure fn usize_arg(v: usize) -> u64 {
+    builtin.compiler.usize_representation(v)'bitvec[0..64].as(u64)
+}
+
+pub fn socket(domain: i32, sock_type: i32, protocol: i32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe {
+            X86
+                .syscall3'intrinsic(SYS_SOCKET, i32_arg(domain), i32_arg(sock_type), i32_arg(protocol))
+                .as(i64)
+        }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn connect(fd: i32, addr: usize, addrlen: u32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(SYS_CONNECT, i32_arg(fd), usize_arg(addr), u32_arg(addrlen))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn accept(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(SYS_ACCEPT, i32_arg(fd), usize_arg(addr), usize_arg(addrlen_ptr))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn accept4(fd: i32, addr: usize, addrlen_ptr: usize, flags: i32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall4'intrinsic(
+                SYS_ACCEPT4,
+                i32_arg(fd),
+                usize_arg(addr),
+                usize_arg(addrlen_ptr),
+                i32_arg(flags),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn sendto(
+    fd: i32,
+    buf: usize,
+    len: usize,
+    flags: i32,
+    dest_addr: usize,
+    addrlen: u32,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall6'intrinsic(
+                SYS_SENDTO,
+                i32_arg(fd),
+                usize_arg(buf),
+                usize_arg(len),
+                i32_arg(flags),
+                usize_arg(dest_addr),
+                u32_arg(addrlen),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn recvfrom(
+    fd: i32,
+    buf: usize,
+    len: usize,
+    flags: i32,
+    src_addr: usize,
+    addrlen_ptr: usize,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall6'intrinsic(
+                SYS_RECVFROM,
+                i32_arg(fd),
+                usize_arg(buf),
+                usize_arg(len),
+                i32_arg(flags),
+                usize_arg(src_addr),
+                usize_arg(addrlen_ptr),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub fn shutdown(fd: i32, how: i32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe { X86.syscall2'intrinsic(SYS_SHUTDOWN, i32_arg(fd), i32_arg(how)).as(i64) }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn bind(fd: i32, addr: usize, addrlen: u32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(SYS_BIND, i32_arg(fd), usize_arg(addr), u32_arg(addrlen))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub fn listen(fd: i32, backlog: i32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe { X86.syscall2'intrinsic(SYS_LISTEN, i32_arg(fd), i32_arg(backlog)).as(i64) }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn getsockname(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(SYS_GETSOCKNAME, i32_arg(fd), usize_arg(addr), usize_arg(addrlen_ptr))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn getpeername(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(SYS_GETPEERNAME, i32_arg(fd), usize_arg(addr), usize_arg(addrlen_ptr))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv_addr: usize) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall4'intrinsic(
+                SYS_SOCKETPAIR,
+                i32_arg(domain),
+                i32_arg(sock_type),
+                i32_arg(protocol),
+                usize_arg(sv_addr),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn setsockopt(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval_addr: usize,
+    optlen: u32,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall5'intrinsic(
+                SYS_SETSOCKOPT,
+                i32_arg(fd),
+                i32_arg(level),
+                i32_arg(optname),
+                usize_arg(optval_addr),
+                u32_arg(optlen),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn getsockopt(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval_addr: usize,
+    optlen_ptr: usize,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall5'intrinsic(
+                SYS_GETSOCKOPT,
+                i32_arg(fd),
+                i32_arg(level),
+                i32_arg(optname),
+                usize_arg(optval_addr),
+                usize_arg(optlen_ptr),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
