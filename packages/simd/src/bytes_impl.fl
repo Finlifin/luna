@@ -699,3 +699,485 @@ pub unsafe fn classify_json_64(addr: usize) -> Tuple<u64, u64, u64, u64> {
         },
     }
 }
+
+-- ============================================================================
+-- Single-Chunk JSON Escape Bitmask Kernels (64B / 32B / 16B)
+-- ============================================================================
+
+-- Returns a 64-bit mask where bit `k` is 1 iff `addr[k]` is `< 0x20`, `'"'`, or `'\\'`.
+-- Caller guarantees at least 64 readable bytes starting at `addr`.
+pub unsafe fn find_json_escape_mask_64(addr: usize) -> u64 {
+    inline when {
+        x86.has_avx512bw() => {
+            let chunk = X86.avx512.loadu_512'intrinsic(addr).as(Array<u8, 64>);
+            let v_ctrl = X86.avx512.splat_epi8'intrinsic(0x20u8).as(Array<u8, 64>);
+            let v_quote = X86.avx512.splat_epi8'intrinsic(0x22u8).as(Array<u8, 64>);
+            let v_bslash = X86.avx512.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 64>);
+            let m_ctrl = X86.avx512.vpcmpltu8_mask'intrinsic(chunk, v_ctrl).as(u64);
+            let m_quote = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_quote).as(u64);
+            let m_bslash = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_bslash).as(u64);
+            math.bit_or(math.bit_or(m_ctrl, m_quote), m_bslash)
+        },
+        x86.has_avx2() => {
+            let v_ctrl = X86.avx2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 32>);
+            let v_quote = X86.avx2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 32>);
+            let v_bslash = X86.avx2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 32>);
+            let c0 = X86.avx2.loadu_256'intrinsic(addr).as(Array<u8, 32>);
+            let o0 = X86.avx2.vpor'intrinsic(
+                X86.avx2.vpor'intrinsic(
+                    X86.avx2.vpcmpltu8'intrinsic(c0, v_ctrl).as(Array<u8, 32>),
+                    X86.avx2.vpcmpeqb'intrinsic(c0, v_quote).as(Array<u8, 32>),
+                ).as(Array<u8, 32>),
+                X86.avx2.vpcmpeqb'intrinsic(c0, v_bslash).as(Array<u8, 32>),
+            ).as(Array<u8, 32>);
+            let m0 = X86.avx2.vpmovmskb'intrinsic(o0).as(u32);
+            let c1 = X86.avx2.loadu_256'intrinsic(addr + 32usize).as(Array<u8, 32>);
+            let o1 = X86.avx2.vpor'intrinsic(
+                X86.avx2.vpor'intrinsic(
+                    X86.avx2.vpcmpltu8'intrinsic(c1, v_ctrl).as(Array<u8, 32>),
+                    X86.avx2.vpcmpeqb'intrinsic(c1, v_quote).as(Array<u8, 32>),
+                ).as(Array<u8, 32>),
+                X86.avx2.vpcmpeqb'intrinsic(c1, v_bslash).as(Array<u8, 32>),
+            ).as(Array<u8, 32>);
+            let m1 = X86.avx2.vpmovmskb'intrinsic(o1).as(u32);
+            math.bit_or(m0.as(u64), m1.as(u64).wrapping_shl(32u32))
+        },
+        x86.has_sse2() => {
+            let v_ctrl = X86.sse2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 16>);
+            let v_quote = X86.sse2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 16>);
+            let v_bslash = X86.sse2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 16>);
+            var out: u64 = 0u64;
+            var lane: usize = 0usize;
+            while lane < 4usize {
+                let c = X86.sse2.loadu_128'intrinsic(addr + lane * 16usize).as(Array<u8, 16>);
+                let o = X86.sse2.por'intrinsic(
+                    X86.sse2.por'intrinsic(
+                        X86.sse2.pcmpltu8'intrinsic(c, v_ctrl).as(Array<u8, 16>),
+                        X86.sse2.pcmpeqb'intrinsic(c, v_quote).as(Array<u8, 16>),
+                    ).as(Array<u8, 16>),
+                    X86.sse2.pcmpeqb'intrinsic(c, v_bslash).as(Array<u8, 16>),
+                ).as(Array<u8, 16>);
+                let ml = X86.sse2.pmovmskb'intrinsic(o).as(u32).as(u64);
+                out = math.bit_or(out, ml.wrapping_shl((lane * 16usize)'bitvec[0..32].as(u32)));
+                lane = lane + 1usize;
+            }
+            out
+        },
+        else => {
+            var out: u64 = 0u64;
+            var i: usize = 0usize;
+            while i < 64usize {
+                let b = raw_mem.raw_read<u8>(addr + i);
+                if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
+                    out = math.bit_or(out, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+                }
+                i = i + 1usize;
+            }
+            out
+        },
+    }
+}
+
+-- Returns a 32-bit mask where bit `k` is 1 iff `addr[k]` is `< 0x20`, `'"'`, or `'\\'`.
+-- Caller guarantees at least 32 readable bytes starting at `addr`.
+pub unsafe fn find_json_escape_mask_32(addr: usize) -> u32 {
+    inline when {
+        x86.has_avx2() => {
+            let v_ctrl = X86.avx2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 32>);
+            let v_quote = X86.avx2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 32>);
+            let v_bslash = X86.avx2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 32>);
+            let c = X86.avx2.loadu_256'intrinsic(addr).as(Array<u8, 32>);
+            let o = X86.avx2.vpor'intrinsic(
+                X86.avx2.vpor'intrinsic(
+                    X86.avx2.vpcmpltu8'intrinsic(c, v_ctrl).as(Array<u8, 32>),
+                    X86.avx2.vpcmpeqb'intrinsic(c, v_quote).as(Array<u8, 32>),
+                ).as(Array<u8, 32>),
+                X86.avx2.vpcmpeqb'intrinsic(c, v_bslash).as(Array<u8, 32>),
+            ).as(Array<u8, 32>);
+            X86.avx2.vpmovmskb'intrinsic(o).as(u32)
+        },
+        x86.has_sse2() => {
+            let v_ctrl = X86.sse2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 16>);
+            let v_quote = X86.sse2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 16>);
+            let v_bslash = X86.sse2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 16>);
+            let c0 = X86.sse2.loadu_128'intrinsic(addr).as(Array<u8, 16>);
+            let o0 = X86.sse2.por'intrinsic(
+                X86.sse2.por'intrinsic(
+                    X86.sse2.pcmpltu8'intrinsic(c0, v_ctrl).as(Array<u8, 16>),
+                    X86.sse2.pcmpeqb'intrinsic(c0, v_quote).as(Array<u8, 16>),
+                ).as(Array<u8, 16>),
+                X86.sse2.pcmpeqb'intrinsic(c0, v_bslash).as(Array<u8, 16>),
+            ).as(Array<u8, 16>);
+            let m0 = X86.sse2.pmovmskb'intrinsic(o0).as(u32);
+            let c1 = X86.sse2.loadu_128'intrinsic(addr + 16usize).as(Array<u8, 16>);
+            let o1 = X86.sse2.por'intrinsic(
+                X86.sse2.por'intrinsic(
+                    X86.sse2.pcmpltu8'intrinsic(c1, v_ctrl).as(Array<u8, 16>),
+                    X86.sse2.pcmpeqb'intrinsic(c1, v_quote).as(Array<u8, 16>),
+                ).as(Array<u8, 16>),
+                X86.sse2.pcmpeqb'intrinsic(c1, v_bslash).as(Array<u8, 16>),
+            ).as(Array<u8, 16>);
+            let m1 = X86.sse2.pmovmskb'intrinsic(o1).as(u32);
+            math.bit_or(m0, m1.wrapping_shl(16u32))
+        },
+        else => {
+            var out: u32 = 0u32;
+            var i: usize = 0usize;
+            while i < 32usize {
+                let b = raw_mem.raw_read<u8>(addr + i);
+                if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
+                    out = math.bit_or(out, 1u32.wrapping_shl(i'bitvec[0..32].as(u32)));
+                }
+                i = i + 1usize;
+            }
+            out
+        },
+    }
+}
+
+-- Returns a 16-bit mask in the low 16 bits of `u32` where bit `k` is 1 iff
+-- `addr[k]` is `< 0x20`, `'"'`, or `'\\'`. Caller guarantees >= 16 readable bytes.
+pub unsafe fn find_json_escape_mask_16(addr: usize) -> u32 {
+    inline when {
+        x86.has_sse2() => {
+            let v_ctrl = X86.sse2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 16>);
+            let v_quote = X86.sse2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 16>);
+            let v_bslash = X86.sse2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 16>);
+            let c = X86.sse2.loadu_128'intrinsic(addr).as(Array<u8, 16>);
+            let o = X86.sse2.por'intrinsic(
+                X86.sse2.por'intrinsic(
+                    X86.sse2.pcmpltu8'intrinsic(c, v_ctrl).as(Array<u8, 16>),
+                    X86.sse2.pcmpeqb'intrinsic(c, v_quote).as(Array<u8, 16>),
+                ).as(Array<u8, 16>),
+                X86.sse2.pcmpeqb'intrinsic(c, v_bslash).as(Array<u8, 16>),
+            ).as(Array<u8, 16>);
+            X86.sse2.pmovmskb'intrinsic(o).as(u32)
+        },
+        else => {
+            var out: u32 = 0u32;
+            var i: usize = 0usize;
+            while i < 16usize {
+                let b = raw_mem.raw_read<u8>(addr + i);
+                if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
+                    out = math.bit_or(out, 1u32.wrapping_shl(i'bitvec[0..32].as(u32)));
+                }
+                i = i + 1usize;
+            }
+            out
+        },
+    }
+}
+
+-- ============================================================================
+-- SIMD-Accelerated RFC 3629 UTF-8 Validation (`validate_utf8`)
+-- ============================================================================
+
+pure fn is_utf8_cont(b: u8) -> bool {
+    math.bit_and(b, 0xC0u8) == 0x80u8
+}
+
+unsafe fn validate_utf8_multibyte_step(addr: usize, i: usize, len: usize) -> usize {
+    let b0 = raw_mem.raw_read<u8>(addr + i);
+    if b0 < 0x80u8 {
+        return 1usize;
+    }
+    let rem = len - i;
+    if b0 >= 0xC2u8 and b0 <= 0xDFu8 {
+        if rem < 2usize {
+            return 0usize;
+        }
+        let b1 = raw_mem.raw_read<u8>(addr + i + 1usize);
+        return if is_utf8_cont(b1) { 2usize } else { 0usize };
+    }
+    if b0 >= 0xE0u8 and b0 <= 0xEFu8 {
+        if rem < 3usize {
+            return 0usize;
+        }
+        let b1 = raw_mem.raw_read<u8>(addr + i + 1usize);
+        let b2 = raw_mem.raw_read<u8>(addr + i + 2usize);
+        if not is_utf8_cont(b2) {
+            return 0usize;
+        }
+        if b0 == 0xE0u8 {
+            return if b1 >= 0xA0u8 and b1 <= 0xBFu8 { 3usize } else { 0usize };
+        }
+        if b0 == 0xEDu8 {
+            return if b1 >= 0x80u8 and b1 <= 0x9Fu8 { 3usize } else { 0usize };
+        }
+        return if is_utf8_cont(b1) { 3usize } else { 0usize };
+    }
+    if b0 >= 0xF0u8 and b0 <= 0xF4u8 {
+        if rem < 4usize {
+            return 0usize;
+        }
+        let b1 = raw_mem.raw_read<u8>(addr + i + 1usize);
+        let b2 = raw_mem.raw_read<u8>(addr + i + 2usize);
+        let b3 = raw_mem.raw_read<u8>(addr + i + 3usize);
+        if not is_utf8_cont(b2) or not is_utf8_cont(b3) {
+            return 0usize;
+        }
+        if b0 == 0xF0u8 {
+            return if b1 >= 0x90u8 and b1 <= 0xBFu8 { 4usize } else { 0usize };
+        }
+        if b0 == 0xF4u8 {
+            return if b1 >= 0x80u8 and b1 <= 0x8Fu8 { 4usize } else { 0usize };
+        }
+        return if is_utf8_cont(b1) { 4usize } else { 0usize };
+    }
+    0usize
+}
+
+-- Validates `addr[0..len]` as strictly conforming RFC 3629 UTF-8.
+-- Fast-paths ASCII blocks at 128B/step (AVX-512 `vporq`+`vmovb2m`), 32B/step
+-- (AVX2 `vpmovmskb`), 16B/step (SSE2), and 8B/step (SWAR), validating every
+-- non-ASCII codepoint strictly and resuming the SIMD scan afterward.
+pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
+    var i: usize = 0usize;
+    while i < len {
+        inline if x86.has_avx512bw() {
+            while i + 128usize <= len {
+                let c0 = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
+                let c1 = X86.avx512.loadu_512'intrinsic(addr + i + 64usize).as(Array<u8, 64>);
+                let merged = X86.avx512.vporq'intrinsic(c0, c1).as(Array<u8, 64>);
+                if X86.avx512.vmovb2m'intrinsic(merged).as(u64) != 0u64 {
+                    break;
+                }
+                i = i + 128usize;
+            }
+            while i + 64usize <= len {
+                let c = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
+                if X86.avx512.vmovb2m'intrinsic(c).as(u64) != 0u64 {
+                    break;
+                }
+                i = i + 64usize;
+            }
+        }
+        inline if x86.has_avx2() {
+            while i + 32usize <= len {
+                let c = X86.avx2.loadu_256'intrinsic(addr + i).as(Array<u8, 32>);
+                if X86.avx2.vpmovmskb'intrinsic(c).as(u32) != 0u32 {
+                    break;
+                }
+                i = i + 32usize;
+            }
+        }
+        inline if x86.has_sse2() {
+            while i + 16usize <= len {
+                let c = X86.sse2.loadu_128'intrinsic(addr + i).as(Array<u8, 16>);
+                if X86.sse2.pmovmskb'intrinsic(c).as(u32) != 0u32 {
+                    break;
+                }
+                i = i + 16usize;
+            }
+        }
+        while i + 8usize <= len {
+            let w = raw_mem.raw_read_unaligned<u64>(addr + i);
+            if math.bit_and(w, 0x8080808080808080u64) != 0u64 {
+                break;
+            }
+            i = i + 8usize;
+        }
+        if i >= len {
+            return true;
+        }
+        let step = validate_utf8_multibyte_step(addr, i, len);
+        if step == 0usize {
+            return false;
+        }
+        i = i + step;
+    }
+    true
+}
+
+-- ============================================================================
+-- AVX-512 / AVX2 Stage 1 JSON Structural Counter (`count_json_structure`)
+-- ============================================================================
+
+-- Resolves odd-length backslash runs across a 64-byte block (Langdale-Lemire).
+-- Returns `(escaped_non_bs_mask, next_prev_escaped)` where bit `k` of
+-- `escaped_non_bs_mask` is 1 for every non-`\\` byte preceded by an odd number
+-- of backslashes (including carry from `prev_escaped` in `{0, 1}`).
+pure fn resolve_escaped_mask_64(bs_mask: u64, prev_escaped: u64) -> Tuple<u64, u64> {
+    if bs_mask == 0u64 {
+        return (prev_escaped, 0u64);
+    }
+    let inv_prev = (not prev_escaped'bitvec).as(u64);
+    let bs_no_esc0 = math.bit_and(bs_mask, inv_prev);
+    let inv_shl1 = (not bs_no_esc0.wrapping_shl(1u32)'bitvec).as(u64);
+    let starts = math.bit_and(bs_no_esc0, inv_shl1);
+    let even_bits = 0x5555555555555555u64;
+    let odd_bits = 0xAAAAAAAAAAAAAAAAu64;
+    let even_starts = math.bit_and(starts, even_bits);
+    let odd_starts = math.bit_and(starts, odd_bits);
+    let even_carries = bs_no_esc0.wrapping_add(even_starts);
+    let odd_carries = bs_no_esc0.wrapping_add(odd_starts);
+    let next_prev: u64 = if odd_carries < bs_no_esc0 { 1u64 } else { 0u64 };
+    let escaped = math.bit_or(
+        math.bit_or(math.bit_and(even_carries, odd_bits), math.bit_and(odd_carries, even_bits)),
+        prev_escaped,
+    );
+    let inv_bs = (not bs_mask'bitvec).as(u64);
+    (math.bit_and(escaped, inv_bs), next_prev)
+}
+
+-- Single-pass AVX-512 / AVX2 / SSE2 Stage 1 structural counter over JSON text.
+-- Returns exact upper-bound preallocation capacities for any valid RFC 8259
+-- JSON document: `(max_nodes, max_object_entries, max_array_items, max_string_bytes)`.
+pub unsafe fn count_json_structure(addr: usize, len: usize) -> Tuple<usize, usize, usize, usize> {
+    var colons: usize = 0usize;
+    var commas: usize = 0usize;
+    var lbraces: usize = 0usize;
+    var lbrackets: usize = 0usize;
+    var str_bytes: usize = 0usize;
+    var prev_escaped: u64 = 0u64;
+    var prev_in_string: u64 = 0u64;
+    var i: usize = 0usize;
+
+    inline if x86.has_avx512bw() {
+        if len >= 64usize {
+            let v_q = X86.avx512.splat_epi8'intrinsic(0x22u8).as(Array<u8, 64>);
+            let v_bs = X86.avx512.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 64>);
+            let v_co = X86.avx512.splat_epi8'intrinsic(0x3Au8).as(Array<u8, 64>);
+            let v_cm = X86.avx512.splat_epi8'intrinsic(0x2Cu8).as(Array<u8, 64>);
+            let v_lb = X86.avx512.splat_epi8'intrinsic(0x7Bu8).as(Array<u8, 64>);
+            let v_ls = X86.avx512.splat_epi8'intrinsic(0x5Bu8).as(Array<u8, 64>);
+            while i + 64usize <= len {
+                let chunk = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
+                let q_mask = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_q).as(u64);
+                let bs_mask = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_bs).as(u64);
+                var unescaped_q = q_mask;
+                if bs_mask != 0u64 or prev_escaped != 0u64 {
+                    let (esc, next_pe) = resolve_escaped_mask_64(bs_mask, prev_escaped);
+                    prev_escaped = next_pe;
+                    unescaped_q = math.bit_and(q_mask, (not esc'bitvec).as(u64));
+                }
+                let in_str = math.bit_xor(prefix_xor(unescaped_q), prev_in_string);
+                prev_in_string = 0u64.wrapping_sub(in_str.wrapping_shr(63u32));
+                let outside = (not in_str'bitvec).as(u64);
+                let inv_uq = (not unescaped_q'bitvec).as(u64);
+
+                let m_co = math.bit_and(X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_co).as(u64), outside);
+                let m_cm = math.bit_and(X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_cm).as(u64), outside);
+                let m_lb = math.bit_and(X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_lb).as(u64), outside);
+                let m_ls = math.bit_and(X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_ls).as(u64), outside);
+                let m_sb = math.bit_and(in_str, inv_uq);
+
+                colons = colons + math.count_ones(m_co)'bitvec[0..32].as(u32).as(usize);
+                commas = commas + math.count_ones(m_cm)'bitvec[0..32].as(u32).as(usize);
+                lbraces = lbraces + math.count_ones(m_lb)'bitvec[0..32].as(u32).as(usize);
+                lbrackets = lbrackets + math.count_ones(m_ls)'bitvec[0..32].as(u32).as(usize);
+                str_bytes = str_bytes + math.count_ones(m_sb)'bitvec[0..32].as(u32).as(usize);
+                i = i + 64usize;
+            }
+        }
+    } else if x86.has_avx2() {
+        if len >= 32usize {
+            let v_q = X86.avx2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 32>);
+            let v_bs = X86.avx2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 32>);
+            let v_co = X86.avx2.splat_epi8'intrinsic(0x3Au8).as(Array<u8, 32>);
+            let v_cm = X86.avx2.splat_epi8'intrinsic(0x2Cu8).as(Array<u8, 32>);
+            let v_lb = X86.avx2.splat_epi8'intrinsic(0x7Bu8).as(Array<u8, 32>);
+            let v_ls = X86.avx2.splat_epi8'intrinsic(0x5Bu8).as(Array<u8, 32>);
+            while i + 64usize <= len {
+                let c0 = X86.avx2.loadu_256'intrinsic(addr + i).as(Array<u8, 32>);
+                let c1 = X86.avx2.loadu_256'intrinsic(addr + i + 32usize).as(Array<u8, 32>);
+                let q_mask = math.bit_or(
+                    X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c0, v_q).as(Array<u8, 32>)).as(u32).as(u64),
+                    X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c1, v_q).as(Array<u8, 32>)).as(u32).as(u64).wrapping_shl(32u32),
+                );
+                let bs_mask = math.bit_or(
+                    X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c0, v_bs).as(Array<u8, 32>)).as(u32).as(u64),
+                    X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c1, v_bs).as(Array<u8, 32>)).as(u32).as(u64).wrapping_shl(32u32),
+                );
+                var unescaped_q = q_mask;
+                if bs_mask != 0u64 or prev_escaped != 0u64 {
+                    let (esc, next_pe) = resolve_escaped_mask_64(bs_mask, prev_escaped);
+                    prev_escaped = next_pe;
+                    unescaped_q = math.bit_and(q_mask, (not esc'bitvec).as(u64));
+                }
+                let in_str = math.bit_xor(prefix_xor(unescaped_q), prev_in_string);
+                prev_in_string = 0u64.wrapping_sub(in_str.wrapping_shr(63u32));
+                let outside = (not in_str'bitvec).as(u64);
+                let inv_uq = (not unescaped_q'bitvec).as(u64);
+
+                let m_co = math.bit_and(
+                    math.bit_or(
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c0, v_co).as(Array<u8, 32>)).as(u32).as(u64),
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c1, v_co).as(Array<u8, 32>)).as(u32).as(u64).wrapping_shl(32u32),
+                    ),
+                    outside,
+                );
+                let m_cm = math.bit_and(
+                    math.bit_or(
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c0, v_cm).as(Array<u8, 32>)).as(u32).as(u64),
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c1, v_cm).as(Array<u8, 32>)).as(u32).as(u64).wrapping_shl(32u32),
+                    ),
+                    outside,
+                );
+                let m_lb = math.bit_and(
+                    math.bit_or(
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c0, v_lb).as(Array<u8, 32>)).as(u32).as(u64),
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c1, v_lb).as(Array<u8, 32>)).as(u32).as(u64).wrapping_shl(32u32),
+                    ),
+                    outside,
+                );
+                let m_ls = math.bit_and(
+                    math.bit_or(
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c0, v_ls).as(Array<u8, 32>)).as(u32).as(u64),
+                        X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpcmpeqb'intrinsic(c1, v_ls).as(Array<u8, 32>)).as(u32).as(u64).wrapping_shl(32u32),
+                    ),
+                    outside,
+                );
+                let m_sb = math.bit_and(in_str, inv_uq);
+
+                colons = colons + math.count_ones(m_co)'bitvec[0..32].as(u32).as(usize);
+                commas = commas + math.count_ones(m_cm)'bitvec[0..32].as(u32).as(usize);
+                lbraces = lbraces + math.count_ones(m_lb)'bitvec[0..32].as(u32).as(usize);
+                lbrackets = lbrackets + math.count_ones(m_ls)'bitvec[0..32].as(u32).as(usize);
+                str_bytes = str_bytes + math.count_ones(m_sb)'bitvec[0..32].as(u32).as(usize);
+                i = i + 64usize;
+            }
+        }
+    }
+
+    var in_str_tail = prev_in_string != 0u64;
+    var esc_tail = prev_escaped != 0u64;
+    while i < len {
+        let b = raw_mem.raw_read<u8>(addr + i);
+        if in_str_tail {
+            if esc_tail {
+                esc_tail = false;
+                str_bytes = str_bytes + 1usize;
+            } else if b == 0x5Cu8 {
+                esc_tail = true;
+                str_bytes = str_bytes + 1usize;
+            } else if b == 0x22u8 {
+                in_str_tail = false;
+            } else {
+                str_bytes = str_bytes + 1usize;
+            }
+        } else {
+            if b == 0x22u8 {
+                in_str_tail = true;
+            } else if b == 0x3Au8 {
+                colons = colons + 1usize;
+            } else if b == 0x2Cu8 {
+                commas = commas + 1usize;
+            } else if b == 0x7Bu8 {
+                lbraces = lbraces + 1usize;
+            } else if b == 0x5Bu8 {
+                lbrackets = lbrackets + 1usize;
+            }
+        }
+        i = i + 1usize;
+    }
+
+    let max_obj_entries = colons;
+    -- Every non-empty object has `entries - 1` commas (`obj_commas >= colons - lbraces`),
+    -- so `array_commas <= commas - (colons - lbraces)` and `array_items <= array_commas + lbrackets`.
+    let obj_commas_lb = if colons > lbraces { colons - lbraces } else { 0usize };
+    let arr_commas_ub = if commas > obj_commas_lb { commas - obj_commas_lb } else { 0usize };
+    let max_arr_items = arr_commas_ub + lbrackets;
+    let max_nodes = 1usize + max_obj_entries + max_arr_items;
+    (max_nodes, max_obj_entries, max_arr_items, str_bytes)
+}

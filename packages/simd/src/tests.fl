@@ -347,3 +347,89 @@ test simd_bytes_ws_prefix_xor_and_classify {
         chunk_idx = chunk_idx + 1usize;
     }
 }
+
+test simd_validate_utf8_and_escape_masks {
+    -- Valid ASCII across >128B (exercises AVX-512 128B unrolled path)
+    var ascii_buf = Array<u8, 200>.from_repeat(65u8);
+    let ascii_addr = unsafe { raw_mem.ptr_addr<Array<u8, 200>>(ascii_buf.ref) };
+    check(unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
+
+    -- Valid 2-byte, 3-byte, and 4-byte UTF-8 sequences embedded in ASCII
+    ascii_buf[130usize].* = 0xC3u8;
+    ascii_buf[131usize].* = 0xA9u8; -- 'é'
+    ascii_buf[132usize].* = 0xE4u8;
+    ascii_buf[133usize].* = 0xB8u8;
+    ascii_buf[134usize].* = 0xADu8; -- '中'
+    ascii_buf[135usize].* = 0xF0u8;
+    ascii_buf[136usize].* = 0x9Fu8;
+    ascii_buf[137usize].* = 0x98u8;
+    ascii_buf[138usize].* = 0x80u8; -- '😀'
+    check(unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
+
+    -- Reject UTF-16 surrogate U+D800 (ED A0 80), overlong (C0 80), and stray cont (80)
+    ascii_buf[140usize].* = 0xEDu8;
+    ascii_buf[141usize].* = 0xA0u8;
+    ascii_buf[142usize].* = 0x80u8;
+    check(not unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
+
+    ascii_buf[140usize].* = 0xC0u8;
+    ascii_buf[141usize].* = 0x80u8;
+    ascii_buf[142usize].* = 65u8;
+    check(not unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
+
+    ascii_buf[140usize].* = 0x80u8;
+    check(not unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
+
+    -- Escape masks 64 / 32 / 16
+    var esc_buf = Array<u8, 64>.from_repeat(97u8);
+    esc_buf[3usize].* = 0x22u8;  -- '"'
+    esc_buf[19usize].* = 0x5Cu8; -- '\\'
+    esc_buf[50usize].* = 0x0Au8; -- '\n' (< 0x20)
+    let esc_addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(esc_buf.ref) };
+    let m16 = unsafe { bytes.find_json_escape_mask_16(esc_addr) };
+    check(m16 == (1u32.wrapping_shl(3u32)));
+    let m32 = unsafe { bytes.find_json_escape_mask_32(esc_addr) };
+    check(m32 == math.bit_or(1u32.wrapping_shl(3u32), 1u32.wrapping_shl(19u32)));
+    let m64 = unsafe { bytes.find_json_escape_mask_64(esc_addr) };
+    let exp64 = math.bit_or(
+        math.bit_or(1u64.wrapping_shl(3u32), 1u64.wrapping_shl(19u32)),
+        1u64.wrapping_shl(50u32),
+    );
+    check(m64 == exp64);
+}
+
+test simd_count_json_structure_cross_boundary {
+    -- Construct >128B JSON with escaped quotes spanning the 64-byte chunk boundary:
+    -- `[{"a":"x...\"y","b":[1,2,3]}]`
+    var buf = Vec<u8>.new();
+    let prefix: str = "[{\"a\":\"";
+    var k: u64 = 0u64;
+    while k < prefix.byte_length() {
+        let b = prefix.byte(k) match { v? => v, null => 0u8 };
+        buf.ref.push(b)! { _ => check(false) };
+        k = k.wrapping_add(1u64);
+    }
+    -- Fill up to byte 63 so `\` sits right at index 63 and `"` sits at index 64!
+    while buf.ref.len() < 63usize {
+        buf.ref.push(97u8)! { _ => check(false) };
+    }
+    -- Byte 63 = '\', byte 64 = '"', byte 65 = ':', byte 66 = ',', byte 67 = '"' (real closing quote!)
+    let suffix: str = "\\\":,\",\"b\":[1,2,3]}]";
+    k = 0u64;
+    while k < suffix.byte_length() {
+        let b = suffix.byte(k) match { v? => v, null => 0u8 };
+        buf.ref.push(b)! { _ => check(false) };
+        k = k.wrapping_add(1u64);
+    }
+    let (nodes, entries, items, str_b) = unsafe {
+        bytes.count_json_structure(buf.ref.as_addr(), buf.ref.len())
+    };
+    -- Exactly 2 object entries ("a" and "b"); colon & comma inside string must be ignored!
+    check(entries == 2usize);
+    -- Array items: 1 (outer array) + 3 (inner [1,2,3]) = 4; upper bound >= 4 and tight (<= 5)
+    check(items >= 4usize and items <= 5usize);
+    -- Nodes: 1 (root) + 2 entries + 4 items = 7
+    check(nodes >= 7usize and nodes <= 8usize);
+    -- String bytes: "a"(1) + (56 'a' + 4 chars `\":,` = 60) + "b"(1) = 62
+    check(str_b == 62usize);
+}
