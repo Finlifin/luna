@@ -1,0 +1,19 @@
+{-
+    Package manifest for `lang.flurry.packages.small_vec`.
+    Stack-first small-buffer-optimized growable vector (`SmallVec<T, N>`) with
+    tagged union storage, zero-allocation inline fast path, seamless heap spill,
+    runtime-dependent allocator support, and zero-`AllocErr` default delivery.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "small_vec",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Small-buffer-optimized vector (SmallVec<T, N>) with inline union storage, zero-cost default allocator, and seamless heap spill.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}
