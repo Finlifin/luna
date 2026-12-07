@@ -178,17 +178,17 @@ test semver_spec_precedence_chain {
             v? => v,
             null => break,
         }
-        check(a.as(Ord).lt(b));
-        check(b.as(Ord).gt(a));
-        check(not a.as(Eq).eq(b));
+        check(a.lt(b));
+        check(b.gt(a));
+        check(not a.eq(b));
         i = i + 1;
     }
 
     -- Build metadata ignored in Eq and Ord, preserved in exact_eq
     let b1 = expect_vref("1.0.0-alpha+001");
     let b2 = expect_vref("1.0.0-alpha+20130313144700");
-    check(b1.ref.as(Eq).eq(b2.ref));
-    check(b1.ref.as(Ord).cmp(b2.ref) match {
+    check(b1.ref.eq(b2.ref));
+    check(b1.ref.cmp(b2.ref) match {
         .equal => true,
         _ => false,
     });
@@ -384,4 +384,39 @@ test semver_owned_upgrades_and_custom_arena_allocator {
         idx? => idx == 0,
         null => false,
     });
+}
+
+test semver_scanner_boundary_and_u64_max {
+    -- Exact u64 max (18446744073709551615) succeeds and formats cleanly without Vec alloc
+    let vmax = Version.parse("18446744073709551615.0.18446744073709551615") match {
+        v! => v,
+        error _ => { assumes false; Version.new(0, 0, 0) },
+    };
+    check(vmax.ref.major() == 18446744073709551615u64);
+    check(vmax.ref.minor() == 0u64);
+    check(vmax.ref.patch() == 18446744073709551615u64);
+    let vmax_s = vmax.ref.to_string();
+    check(vmax_s.ref.as_str() == "18446744073709551615.0.18446744073709551615");
+
+    -- u64 max + 1 (18446744073709551616) must overflow cleanly
+    let over = VersionRef.parse("18446744073709551616.0.0");
+    check(over match {
+        error .NumericOverflow => true,
+        _ => false,
+    });
+
+    -- Single-pass scanner rejects trailing junk, double wildcards, and prerelease on wildcard
+    let junk = VersionRef.parse("1.2.3abc");
+    check(junk match {
+        error .InvalidNumber => true,
+        _ => false,
+    });
+    let wc_pre = VersionReq.parse("1.x-alpha");
+    check(wc_pre match {
+        error .InvalidWildcard => true,
+        _ => false,
+    });
+    let wc_double = expect_req("1.x.x");
+    check(wc_double.ref.matches_ref(expect_vref("1.9.9")));
+    check(not wc_double.ref.matches_ref(expect_vref("2.0.0")));
 }

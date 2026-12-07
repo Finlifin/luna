@@ -1,0 +1,301 @@
+use lines.{
+    HashedLine,
+    LineSpan,
+    push_usize_decimal,
+    split_hashed_lines_raw,
+    str_bytes_eq,
+    str_raw_addr,
+};
+use myers.{EditOp, diff_hashed_lines_raw};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
+
+const NO_NEWLINE_MARKER: str = "\\ No newline at end of file";
+
+struct HunkRange {
+    op_start: usize,
+    op_end: usize,
+    old_idx_start: usize,
+    new_idx_start: usize,
+}
+
+derive Copy, Clone, Eq for HunkRange;
+
+pure fn op_is_equal(op: EditOp) -> bool {
+    op match {
+        .equal(_, _) => true,
+        _ => false,
+    }
+}
+
+fn ops_is_equal(ops: Slice<EditOp>, idx: usize) -> bool {
+    ops.get(idx) match {
+        op? => op_is_equal(op),
+        null => true,
+    }
+}
+
+fn group_hunks_raw(
+    ops: Slice<EditOp>,
+    old_pos_before: Slice<usize>,
+    new_pos_before: Slice<usize>,
+    context: usize,
+) -> !AllocErr Vec<HunkRange, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let total_ops = ops.len();
+    var hunks = Vec<HunkRange, .A = A, .allocator = alloc>.new();
+    var i: usize = 0;
+    while i < total_ops {
+        if ops_is_equal(ops, i) {
+            i = i + 1;
+            continue;
+        }
+        let h_start = if i > context { i - context } else { 0usize };
+        var last_change = i;
+        var scan = i + 1;
+        while scan < total_ops {
+            if not ops_is_equal(ops, scan) {
+                last_change = scan;
+            } else if scan - last_change > context * 2 {
+                break;
+            }
+            scan = scan + 1;
+        }
+        let after_last = last_change + 1;
+        let h_end = if after_last + context < total_ops {
+            after_last + context
+        } else {
+            total_ops
+        };
+        let o_start = old_pos_before.get(h_start) match { v? => v, null => 0usize };
+        let n_start = new_pos_before.get(h_start) match { v? => v, null => 0usize };
+        hunks.ref.push(HunkRange {
+            op_start: h_start,
+            op_end: h_end,
+            old_idx_start: o_start,
+            new_idx_start: n_start,
+        })!;
+        i = h_end;
+    }
+    hunks
+}
+
+fn emit_diff_line(
+    out: *String<.A = A, .allocator = alloc>,
+    sigil: str,
+    text: str,
+    span: LineSpan,
+    is_last_without_nl: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.push_str(sigil)!;
+    out.push_str(span.as_str(text))!;
+    out.push_str("\n")!;
+    if is_last_without_nl {
+        out.push_str(NO_NEWLINE_MARKER)!;
+        out.push_str("\n")!;
+    }
+}
+
+fn format_hunk_raw(
+    out: *String<.A = A, .allocator = alloc>,
+    h: HunkRange,
+    ops: Slice<EditOp>,
+    old_text: str,
+    old_s: Slice<HashedLine>,
+    old_nl: bool,
+    new_text: str,
+    new_s: Slice<HashedLine>,
+    new_nl: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let old_cnt = old_s.len();
+    let new_cnt = new_s.len();
+    var o_len: usize = 0;
+    var n_len: usize = 0;
+    var k = h.op_start;
+    while k < h.op_end {
+        let op = ops.get(k) match { v? => v, null => break };
+        op match {
+            .equal(_, _) => {
+                o_len = o_len + 1;
+                n_len = n_len + 1;
+            },
+            .delete(_) => { o_len = o_len + 1; },
+            .insert(_) => { n_len = n_len + 1; },
+        }
+        k = k + 1;
+    }
+
+    let o_hdr = if o_len == 0 { h.old_idx_start } else { h.old_idx_start + 1 };
+    let n_hdr = if n_len == 0 { h.new_idx_start } else { h.new_idx_start + 1 };
+    out.push_str("@@ -")!;
+    push_usize_decimal(out, o_hdr)!;
+    out.push_str(",")!;
+    push_usize_decimal(out, o_len)!;
+    out.push_str(" +")!;
+    push_usize_decimal(out, n_hdr)!;
+    out.push_str(",")!;
+    push_usize_decimal(out, n_len)!;
+    out.push_str(" @@\n")!;
+
+    k = h.op_start;
+    while k < h.op_end {
+        let op = ops.get(k) match { v? => v, null => break };
+        op match {
+            .equal(oi, _) => {
+                let sp = old_s.get(oi) match { v? => v.span, null => LineSpan.new(0, 0) };
+                emit_diff_line(out, " ", old_text, sp, oi + 1 == old_cnt and not old_nl)!;
+            },
+            .delete(oi) => {
+                let sp = old_s.get(oi) match { v? => v.span, null => LineSpan.new(0, 0) };
+                emit_diff_line(out, "-", old_text, sp, oi + 1 == old_cnt and not old_nl)!;
+            },
+            .insert(ni) => {
+                let sp = new_s.get(ni) match { v? => v.span, null => LineSpan.new(0, 0) };
+                emit_diff_line(out, "+", new_text, sp, ni + 1 == new_cnt and not new_nl)!;
+            },
+        }
+        k = k + 1;
+    }
+}
+
+pub fn unified_diff_raw(
+    old_text: str,
+    new_text: str,
+    old_label: str,
+    new_label: str,
+    context: usize,
+) -> !AllocErr String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var out = String<.A = A, .allocator = alloc>.new();
+    if str_bytes_eq(old_text, new_text) {
+        return out;
+    }
+
+    let (old_lines, old_nl) = split_hashed_lines_raw<A, alloc>(old_text)!;
+    let (new_lines, new_nl) = split_hashed_lines_raw<A, alloc>(new_text)!;
+    let old_s = old_lines.ref.as_slice();
+    let new_s = new_lines.ref.as_slice();
+    let old_cnt = old_s.len();
+    let new_cnt = new_s.len();
+
+    var ops = diff_hashed_lines_raw<A, alloc>(
+        str_raw_addr(old_text),
+        old_s,
+        str_raw_addr(new_text),
+        new_s,
+    )!;
+
+    -- If final line is equal in content but differs in trailing newline, split into delete + insert.
+    let ops_len0 = ops.ref.len();
+    if ops_len0 > 0 and old_nl != new_nl {
+        let last_op = ops.ref.get(ops_len0 - 1) match { v? => v, null => EditOp.delete(0) };
+        last_op match {
+            .equal(oi, ni) => {
+                if oi + 1 == old_cnt and ni + 1 == new_cnt {
+                    let _ = ops.ref.pop();
+                    ops.ref.push(EditOp.delete(oi))!;
+                    ops.ref.push(EditOp.insert(ni))!;
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let total_ops = ops.ref.len();
+    var old_pos_before = Vec<usize, .A = A, .allocator = alloc>.with_capacity(total_ops + 1)!;
+    var new_pos_before = Vec<usize, .A = A, .allocator = alloc>.with_capacity(total_ops + 1)!;
+    var cur_o: usize = 0;
+    var cur_n: usize = 0;
+    var idx: usize = 0;
+    while idx < total_ops {
+        old_pos_before.ref.push(cur_o)!;
+        new_pos_before.ref.push(cur_n)!;
+        let op = ops.ref.get(idx) match { v? => v, null => break };
+        op match {
+            .equal(_, _) => {
+                cur_o = cur_o + 1;
+                cur_n = cur_n + 1;
+            },
+            .delete(_) => { cur_o = cur_o + 1; },
+            .insert(_) => { cur_n = cur_n + 1; },
+        }
+        idx = idx + 1;
+    }
+    old_pos_before.ref.push(cur_o)!;
+    new_pos_before.ref.push(cur_n)!;
+
+    let ops_slice = ops.ref.as_slice();
+    let hunks = group_hunks_raw<A, alloc>(
+        ops_slice,
+        old_pos_before.ref.as_slice(),
+        new_pos_before.ref.as_slice(),
+        context,
+    )!;
+    if hunks.ref.is_empty() {
+        return out;
+    }
+
+    out.ref.push_str("--- ")!;
+    out.ref.push_str(old_label)!;
+    out.ref.push_str("\n+++ ")!;
+    out.ref.push_str(new_label)!;
+    out.ref.push_str("\n")!;
+
+    let hunk_cnt = hunks.ref.len();
+    var hi: usize = 0;
+    while hi < hunk_cnt {
+        let h = hunks.ref.get(hi) match { v? => v, null => break };
+        format_hunk_raw(
+            out.ref,
+            h,
+            ops_slice,
+            old_text,
+            old_s,
+            old_nl,
+            new_text,
+            new_s,
+            new_nl,
+        )!;
+        hi = hi + 1;
+    }
+    out
+}
+
+pub fn unified_diff(
+    old_text: str,
+    new_text: str,
+    .old_label: str = "a",
+    .new_label: str = "b",
+    .context: usize = 3,
+) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(unified_diff_raw<A, allocator>(
+        old_text,
+        new_text,
+        old_label,
+        new_label,
+        context,
+    ))
+}

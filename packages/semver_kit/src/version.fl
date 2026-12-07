@@ -1,386 +1,20 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
 use errors.SemVerErr;
+use scanner.{
+    byte_or_zero,
+    compare_prerelease,
+    compare_semver_parts,
+    push_u64_decimal,
+    scan_u64_strict,
+    slice_str,
+    slice_str_u64,
+    str_equals,
+    validate_build_range,
+    validate_prerelease_range,
+};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
 
--- ── ASCII & Numeric Helpers ──────────────────────────────────────────────────
-
-pub pure fn is_ascii_digit(b: u8) -> bool {
-    b >= 48 and b <= 57
-}
-
-pub pure fn is_ident_char(b: u8) -> bool {
-    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45
-}
-
-pub pure fn str_byte_at(s: str, idx: usize) -> ?u8 {
-    s.byte(idx.as(u64))
-}
-
-pub pure fn slice_str(s: str, start: usize, end: usize) -> &s str {
-    s.slice(start.as(u64), end.as(u64)) match {
-        sub? => sub,
-        null => "",
-    }
-}
-
-pub pure fn slice_str_u64(s: str, start: u64, end: u64) -> &s str {
-    s.slice(start, end) match {
-        sub? => sub,
-        null => "",
-    }
-}
-
-pub pure fn str_equals(a: str, b: str) -> bool {
-    let alen = a.byte_length();
-    if alen != b.byte_length() {
-        return false;
-    }
-    var i: u64 = 0;
-    while i < alen {
-        let ba = a.byte(i) match {
-            v? => v,
-            null => return false,
-        }
-        let bb = b.byte(i) match {
-            v? => v,
-            null => return false,
-        }
-        if ba != bb {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
-}
-
-pub pure fn str_cmp_ascii(a: str, b: str) -> Order {
-    let alen = a.byte_length();
-    let blen = b.byte_length();
-    let min_len = if alen < blen { alen } else { blen };
-    var i: u64 = 0;
-    while i < min_len {
-        let ba = a.byte(i) match {
-            v? => v,
-            null => break,
-        }
-        let bb = b.byte(i) match {
-            v? => v,
-            null => break,
-        }
-        if ba < bb {
-            return Order.less;
-        }
-        if ba > bb {
-            return Order.greater;
-        }
-        i = i + 1;
-    }
-    if alen < blen {
-        Order.less
-    } else if alen > blen {
-        Order.greater
-    } else {
-        Order.equal
-    }
-}
-
-pub pure fn is_all_digits(s: str) -> bool {
-    let len = s.byte_length();
-    if len == 0 {
-        return false;
-    }
-    var i: u64 = 0;
-    while i < len {
-        let b = s.byte(i) match {
-            v? => v,
-            null => return false,
-        }
-        if not is_ascii_digit(b) {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
-}
-
-pub pure fn parse_u64_strict(s: str) -> !SemVerErr u64 {
-    let len = s.byte_length();
-    if len == 0 {
-        return error SemVerErr.InvalidNumber;
-    }
-    if len > 1 {
-        let first = s.byte(0) match {
-            v? => v,
-            null => return error SemVerErr.InvalidNumber,
-        }
-        if first == 48 {
-            return error SemVerErr.LeadingZero;
-        }
-    }
-    var acc: u64 = 0;
-    var i: u64 = 0;
-    while i < len {
-        let b = s.byte(i) match {
-            v? => v,
-            null => return error SemVerErr.InvalidNumber,
-        }
-        if not is_ascii_digit(b) {
-            return error SemVerErr.InvalidNumber;
-        }
-        let digit = (b - 48).as(u64);
-        let mul = acc.checked_mul(10) match {
-            v? => v,
-            null => return error SemVerErr.NumericOverflow,
-        }
-        acc = mul.checked_add(digit) match {
-            v? => v,
-            null => return error SemVerErr.NumericOverflow,
-        }
-        i = i + 1;
-    }
-    acc
-}
-
-pub pure fn validate_prerelease(pre: str) -> !SemVerErr void {
-    let len = pre.byte_length();
-    if len == 0 {
-        return error SemVerErr.InvalidPrerelease;
-    }
-    var start: u64 = 0;
-    var i: u64 = 0;
-    while i <= len {
-        let is_dot = if i < len {
-            pre.byte(i) match {
-                b? => b == 46,
-                null => false,
-            }
-        } else {
-            true
-        }
-        if is_dot {
-            if i == start {
-                return error SemVerErr.InvalidPrerelease;
-            }
-            var j = start;
-            var all_digits = true;
-            while j < i {
-                let b = pre.byte(j) match {
-                    v? => v,
-                    null => return error SemVerErr.InvalidPrerelease,
-                }
-                if not is_ident_char(b) {
-                    return error SemVerErr.InvalidPrerelease;
-                }
-                if not is_ascii_digit(b) {
-                    all_digits = false;
-                }
-                j = j + 1;
-            }
-            if all_digits and (i - start) > 1 {
-                let first = pre.byte(start) match {
-                    v? => v,
-                    null => return error SemVerErr.InvalidPrerelease,
-                }
-                if first == 48 {
-                    return error SemVerErr.LeadingZero;
-                }
-            }
-            start = i + 1;
-        }
-        i = i + 1;
-    }
-}
-
-pub pure fn validate_build(build: str) -> !SemVerErr void {
-    let len = build.byte_length();
-    if len == 0 {
-        return error SemVerErr.InvalidBuildMetadata;
-    }
-    var start: u64 = 0;
-    var i: u64 = 0;
-    while i <= len {
-        let is_dot = if i < len {
-            build.byte(i) match {
-                b? => b == 46,
-                null => false,
-            }
-        } else {
-            true
-        }
-        if is_dot {
-            if i == start {
-                return error SemVerErr.InvalidBuildMetadata;
-            }
-            var j = start;
-            while j < i {
-                let b = build.byte(j) match {
-                    v? => v,
-                    null => return error SemVerErr.InvalidBuildMetadata,
-                }
-                if not is_ident_char(b) {
-                    return error SemVerErr.InvalidBuildMetadata;
-                }
-                j = j + 1;
-            }
-            start = i + 1;
-        }
-        i = i + 1;
-    }
-}
-
-pure fn find_dot_from(s: str, start: u64) -> u64 {
-    let len = s.byte_length();
-    var i = start;
-    while i < len {
-        let b = s.byte(i) match {
-            v? => v,
-            null => break,
-        }
-        if b == 46 {
-            return i;
-        }
-        i = i + 1;
-    }
-    len
-}
-
-pure fn cmp_numeric_idents(a: str, b: str) -> Order {
-    let alen = a.byte_length();
-    let blen = b.byte_length();
-    if alen < blen {
-        return Order.less;
-    }
-    if alen > blen {
-        return Order.greater;
-    }
-    str_cmp_ascii(a, b)
-}
-
-pub pure fn compare_prerelease(a: str, b: str) -> Order {
-    let a_empty = a.byte_length() == 0;
-    let b_empty = b.byte_length() == 0;
-    if a_empty and b_empty {
-        return Order.equal;
-    }
-    if a_empty {
-        return Order.greater;
-    }
-    if b_empty {
-        return Order.less;
-    }
-    let alen = a.byte_length();
-    let blen = b.byte_length();
-    var apos: u64 = 0;
-    var bpos: u64 = 0;
-    while apos < alen and bpos < blen {
-        let aend = find_dot_from(a, apos);
-        let bend = find_dot_from(b, bpos);
-        let aseg = slice_str_u64(a, apos, aend);
-        let bseg = slice_str_u64(b, bpos, bend);
-        let anum = is_all_digits(aseg);
-        let bnum = is_all_digits(bseg);
-        let seg_ord = if anum and bnum {
-            cmp_numeric_idents(aseg, bseg)
-        } else if anum and not bnum {
-            Order.less
-        } else if not anum and bnum {
-            Order.greater
-        } else {
-            str_cmp_ascii(aseg, bseg)
-        }
-        seg_ord match {
-            .equal => {},
-            other => return other,
-        }
-        apos = if aend < alen { aend + 1 } else { alen };
-        bpos = if bend < blen { bend + 1 } else { blen };
-    }
-    let a_has_more = apos < alen;
-    let b_has_more = bpos < blen;
-    if a_has_more and not b_has_more {
-        Order.greater
-    } else if not a_has_more and b_has_more {
-        Order.less
-    } else {
-        Order.equal
-    }
-}
-
-pub pure fn compare_semver_parts(
-    maj_a: u64,
-    min_a: u64,
-    pat_a: u64,
-    pre_a: str,
-    maj_b: u64,
-    min_b: u64,
-    pat_b: u64,
-    pre_b: str,
-) -> Order {
-    if maj_a < maj_b {
-        return Order.less;
-    }
-    if maj_a > maj_b {
-        return Order.greater;
-    }
-    if min_a < min_b {
-        return Order.less;
-    }
-    if min_a > min_b {
-        return Order.greater;
-    }
-    if pat_a < pat_b {
-        return Order.less;
-    }
-    if pat_a > pat_b {
-        return Order.greater;
-    }
-    compare_prerelease(pre_a, pre_b)
-}
-
-pub fn push_u64_decimal(
-    out: *String<.A = A, .allocator = a>,
-    value: u64,
-) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    if value == 0 {
-        out.push_str("0")!;
-        return;
-    }
-    var digits = Vec<u8, .A = A, .allocator = a>.new();
-    var n = value;
-    while n > 0 {
-        let d = (n % 10)'bitvec[0..8].as(u8) + 48;
-        digits.ref.push(d)!;
-        n = n / 10;
-    }
-    digits.ref.reverse();
-    let len = digits.ref.len();
-    var i: usize = 0;
-    while i < len {
-        let d = digits.ref.get(i) match {
-            v? => v,
-            null => break,
-        }
-        let ch_str = d match {
-            48 => "0",
-            49 => "1",
-            50 => "2",
-            51 => "3",
-            52 => "4",
-            53 => "5",
-            54 => "6",
-            55 => "7",
-            56 => "8",
-            _ => "9",
-        }
-        out.push_str(ch_str)!;
-        i = i + 1;
-    }
-}
+pub use scanner.{compare_prerelease, compare_semver_parts};
 
 -- ── Zero-Copy VersionRef ─────────────────────────────────────────────────────
 
@@ -398,6 +32,14 @@ impl AsCell for VersionRef {
     spec fn as_cell(self) -> MemoryView {
         union_view(self.pre_view, self.build_view)
     }
+}
+
+pure fn scan_until_byte(s: str, start: u64, len: u64, target: u8) -> u64 {
+    var i = start;
+    while i < len and byte_or_zero(s, i) != target {
+        i = i + 1;
+    }
+    i
 }
 
 impl VersionRef {
@@ -421,10 +63,7 @@ impl VersionRef {
         }
         var pos: u64 = 0;
         if allow_v_prefix {
-            let b0 = input.byte(0) match {
-                v? => v,
-                null => return error SemVerErr.EmptyInput,
-            }
+            let b0 = byte_or_zero(input, 0);
             if b0 == 118 or b0 == 86 {
                 pos = 1;
             }
@@ -433,96 +72,41 @@ impl VersionRef {
             return error SemVerErr.EmptyInput;
         }
 
-        -- Major
-        var dot1 = pos;
-        while dot1 < len {
-            let b = input.byte(dot1) match {
-                v? => v,
-                null => break,
-            }
-            if b == 46 {
-                break;
-            }
-            dot1 = dot1 + 1;
-        }
-        if dot1 >= len {
+        -- Single-pass Major.Minor.Patch scan without intermediate slices.
+        let (major, p1) = scan_u64_strict(input, pos, len)!;
+        if p1 >= len {
             return error SemVerErr.MissingMinor;
         }
-        let major = parse_u64_strict(slice_str_u64(input, pos, dot1))!;
-
-        -- Minor
-        let min_start = dot1 + 1;
-        var dot2 = min_start;
-        while dot2 < len {
-            let b = input.byte(dot2) match {
-                v? => v,
-                null => break,
-            }
-            if b == 46 {
-                break;
-            }
-            dot2 = dot2 + 1;
+        if byte_or_zero(input, p1) != 46 {
+            return error SemVerErr.InvalidNumber;
         }
-        if dot2 >= len {
+
+        let (minor, p2) = scan_u64_strict(input, p1 + 1, len)!;
+        if p2 >= len {
             return error SemVerErr.MissingPatch;
         }
-        let minor = parse_u64_strict(slice_str_u64(input, min_start, dot2))!;
-
-        -- Patch ends at '-', '+', or end of string
-        let pat_start = dot2 + 1;
-        var pat_end = pat_start;
-        while pat_end < len {
-            let b = input.byte(pat_end) match {
-                v? => v,
-                null => break,
-            }
-            if b == 45 or b == 43 {
-                break;
-            }
-            pat_end = pat_end + 1;
+        if byte_or_zero(input, p2) != 46 {
+            return error SemVerErr.InvalidNumber;
         }
-        let patch = parse_u64_strict(slice_str_u64(input, pat_start, pat_end))!;
 
+        let (patch, p3) = scan_u64_strict(input, p2 + 1, len)!;
+        var cur = p3;
         var pre: str = "";
         var build: str = "";
-        var cur = pat_end;
-        if cur < len {
-            let sep = input.byte(cur) match {
-                v? => v,
-                null => 0u8,
-            }
-            if sep == 45 {
-                let pre_start = cur + 1;
-                var pre_end = pre_start;
-                while pre_end < len {
-                    let b = input.byte(pre_end) match {
-                        v? => v,
-                        null => break,
-                    }
-                    if b == 43 {
-                        break;
-                    }
-                    pre_end = pre_end + 1;
-                }
-                let pre_slice = slice_str_u64(input, pre_start, pre_end);
-                validate_prerelease(pre_slice)!;
-                pre = pre_slice;
-                cur = pre_end;
-            }
+
+        if cur < len and byte_or_zero(input, cur) == 45 {
+            let pre_start = cur + 1;
+            let pre_end = scan_until_byte(input, pre_start, len, 43u8);
+            validate_prerelease_range(input, pre_start, pre_end)!;
+            pre = slice_str_u64(input, pre_start, pre_end);
+            cur = pre_end;
         }
         if cur < len {
-            let sep = input.byte(cur) match {
-                v? => v,
-                null => 0u8,
+            if byte_or_zero(input, cur) != 43 {
+                return error SemVerErr.InvalidNumber;
             }
-            if sep == 43 {
-                let build_slice = slice_str_u64(input, cur + 1, len);
-                validate_build(build_slice)!;
-                build = build_slice;
-                cur = len;
-            } else {
-                return error SemVerErr.UnexpectedTrailing;
-            }
+            validate_build_range(input, cur + 1, len)!;
+            build = slice_str_u64(input, cur + 1, len);
         }
 
         VersionRef {
@@ -676,14 +260,12 @@ where
     }
 
     pub fn prerelease(*self) -> &self.meta_buf.buffer() str {
-        let full = self.meta_buf.as_str();
-        slice_str(full, 0, self.pre_len.*)
+        slice_str(self.meta_buf.as_str(), 0, self.pre_len.*)
     }
 
     pub fn build(*self) -> &self.meta_buf.buffer() str {
         let full = self.meta_buf.as_str();
-        let flen = full.byte_length();
-        slice_str_u64(full, self.pre_len.*.as(u64), flen)
+        slice_str_u64(full, self.pre_len.*.as(u64), full.byte_length())
     }
 
     pub fn is_prerelease(*self) -> bool {
@@ -743,7 +325,7 @@ where
     }
 
     fn to_string_raw(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
-        var out = String<.A = A, .allocator = alloc>.new();
+        var out = String<.A = A, .allocator = alloc>.with_capacity(24 + self.meta_buf.len())!;
         push_u64_decimal(out.ref, self.major_val.*)!;
         out.ref.push_str(".")!;
         push_u64_decimal(out.ref, self.minor_val.*)!;

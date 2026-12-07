@@ -222,3 +222,40 @@ test diff_custom_arena_allocator {
     check(applied.ref.as_str() == new_t);
     check(arena.ref.total_allocated() > 0);
 }
+
+test diff_prefix_suffix_trim_and_long_lines {
+    -- Long >32-byte identical prefix/suffix lines exercise SWAR 8-byte eq + Myers prefix/suffix trimming
+    let old_doc = "header_0123456789_0123456789_0123456789\ncommon_prefix_line_abcdef0123456789\nmiddle_old_value_999999999\ncommon_suffix_line_abcdef0123456789\nfooter_0123456789_0123456789_0123456789\n";
+    let new_doc = "header_0123456789_0123456789_0123456789\ncommon_prefix_line_abcdef0123456789\nmiddle_new_value_111111111\ninserted_extra_line_222222\ncommon_suffix_line_abcdef0123456789\nfooter_0123456789_0123456789_0123456789\n";
+
+    let ops = diff_lines(old_doc, new_doc);
+    var eq_cnt: usize = 0;
+    var del_cnt: usize = 0;
+    var ins_cnt: usize = 0;
+    var i: usize = 0;
+    while i < ops.ref.len() {
+        let op = ops.ref.get(i) match { v? => v, null => break };
+        op match {
+            .equal(_, _) => { eq_cnt = eq_cnt + 1; },
+            .delete(_) => { del_cnt = del_cnt + 1; },
+            .insert(_) => { ins_cnt = ins_cnt + 1; },
+        }
+        i = i + 1;
+    }
+    check(eq_cnt == 4);
+    check(del_cnt == 1);
+    check(ins_cnt == 2);
+
+    let p = unified_diff(old_doc, new_doc, .context = 2);
+    let applied = apply_patch(old_doc, p.ref.as_str()) match {
+        s! => s,
+        error _ => { assumes false; String.new() },
+    };
+    check(applied.ref.as_str() == new_doc);
+
+    -- Similarity prefix/suffix trim + min(n, m) swap check
+    check(levenshtein("prefix_abc_suffix", "prefix_axc_suffix") == 1);
+    check(levenshtein("ab", "abcdef") == 4);
+    check(levenshtein("abcdef", "ab") == 4);
+    check(lcs_length("prefix_12345_suffix", "prefix_135_suffix") == 17);
+}

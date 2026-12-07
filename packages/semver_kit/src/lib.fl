@@ -1,11 +1,14 @@
+use comparator;
 use errors;
 use req;
+use scanner;
 use solver;
 use tests;
 use version;
 
+pub use comparator.{CompOp, Comparator, ComparatorSet};
 pub use errors.SemVerErr;
-pub use req.{CompOp, Comparator, ComparatorSet, VersionReq};
+pub use req.VersionReq;
 pub use solver.{
     ConflictKind,
     ConflictReport,

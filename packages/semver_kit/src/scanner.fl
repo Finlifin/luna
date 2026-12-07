@@ -1,0 +1,326 @@
+use errors.SemVerErr;
+use std.mem.{AllocErr, Allocator};
+use std.prelude.*;
+
+const DIGITS_10: str = "0123456789";
+const U64_MAX_DIV10: u64 = 1844674407370955161u64;
+
+pub pure fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 and b <= 57
+}
+
+pub pure fn is_ident_char(b: u8) -> bool {
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45
+}
+
+pub pure fn is_ws(b: u8) -> bool {
+    b == 32 or b == 9 or b == 10 or b == 13
+}
+
+pub pure fn byte_or_zero(s: str, idx: u64) -> u8 {
+    s.byte(idx) match {
+        v? => v,
+        null => 0u8,
+    }
+}
+
+pub pure fn slice_str(s: str, start: usize, end: usize) -> &s str {
+    s.slice(start.as(u64), end.as(u64)) match {
+        sub? => sub,
+        null => "",
+    }
+}
+
+pub pure fn slice_str_u64(s: str, start: u64, end: u64) -> &s str {
+    s.slice(start, end) match {
+        sub? => sub,
+        null => "",
+    }
+}
+
+pub pure fn trim_ascii_range(s: str, start: usize, end: usize) -> Tuple<usize, usize> {
+    var lo = start;
+    var hi = end;
+    while lo < hi and is_ws(byte_or_zero(s, lo.as(u64))) {
+        lo = lo + 1;
+    }
+    while hi > lo and is_ws(byte_or_zero(s, (hi - 1).as(u64))) {
+        hi = hi - 1;
+    }
+    (lo, hi)
+}
+
+pub pure fn str_equals(a: str, b: str) -> bool {
+    let alen = a.byte_length();
+    if alen != b.byte_length() {
+        return false;
+    }
+    var i: u64 = 0;
+    while i < alen {
+        if byte_or_zero(a, i) != byte_or_zero(b, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub pure fn str_cmp_ascii(a: str, b: str) -> Order {
+    let alen = a.byte_length();
+    let blen = b.byte_length();
+    let min_len = if alen < blen { alen } else { blen };
+    var i: u64 = 0;
+    while i < min_len {
+        let ba = byte_or_zero(a, i);
+        let bb = byte_or_zero(b, i);
+        if ba < bb {
+            return Order.less;
+        }
+        if ba > bb {
+            return Order.greater;
+        }
+        i = i + 1;
+    }
+    if alen < blen {
+        Order.less
+    } else if alen > blen {
+        Order.greater
+    } else {
+        Order.equal
+    }
+}
+
+pub pure fn is_all_digits(s: str) -> bool {
+    let len = s.byte_length();
+    if len == 0 {
+        return false;
+    }
+    var i: u64 = 0;
+    while i < len {
+        if not is_ascii_digit(byte_or_zero(s, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+-- Single-pass unsigned integer scanner from `s[start..len]` with strict
+-- SemVer leading-zero and u64 overflow checks, zero intermediate slicing.
+pub pure fn scan_u64_strict(s: str, start: u64, len: u64) -> !SemVerErr Tuple<u64, u64> {
+    if start >= len {
+        return error SemVerErr.InvalidNumber;
+    }
+    let b0 = byte_or_zero(s, start);
+    if not is_ascii_digit(b0) {
+        return error SemVerErr.InvalidNumber;
+    }
+    var pos = start + 1;
+    if b0 == 48 {
+        if pos < len and is_ascii_digit(byte_or_zero(s, pos)) {
+            return error SemVerErr.LeadingZero;
+        }
+        return (0u64, pos);
+    }
+    var acc = (b0 - 48).as(u64);
+    while pos < len {
+        let b = byte_or_zero(s, pos);
+        if not is_ascii_digit(b) {
+            break;
+        }
+        let digit = (b - 48).as(u64);
+        if acc > U64_MAX_DIV10 or (acc == U64_MAX_DIV10 and digit > 5u64) {
+            return error SemVerErr.NumericOverflow;
+        }
+        acc = acc * 10 + digit;
+        pos = pos + 1;
+    }
+    (acc, pos)
+}
+
+pub pure fn parse_u64_strict(s: str) -> !SemVerErr u64 {
+    let len = s.byte_length();
+    let (val, end) = scan_u64_strict(s, 0, len)!;
+    if end != len {
+        return error SemVerErr.InvalidNumber;
+    }
+    val
+}
+
+pub pure fn validate_prerelease_range(s: str, range_start: u64, range_end: u64) -> !SemVerErr void {
+    if range_start >= range_end {
+        return error SemVerErr.InvalidPrerelease;
+    }
+    var seg_start = range_start;
+    var i = range_start;
+    var all_digits = true;
+    while i <= range_end {
+        let at_boundary = i == range_end or byte_or_zero(s, i) == 46;
+        if not at_boundary {
+            let b = byte_or_zero(s, i);
+            if not is_ident_char(b) {
+                return error SemVerErr.InvalidPrerelease;
+            }
+            if not is_ascii_digit(b) {
+                all_digits = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if i == seg_start {
+            return error SemVerErr.InvalidPrerelease;
+        }
+        if all_digits and (i - seg_start) > 1 and byte_or_zero(s, seg_start) == 48 {
+            return error SemVerErr.LeadingZero;
+        }
+        seg_start = i + 1;
+        all_digits = true;
+        i = i + 1;
+    }
+}
+
+pub pure fn validate_build_range(s: str, range_start: u64, range_end: u64) -> !SemVerErr void {
+    if range_start >= range_end {
+        return error SemVerErr.InvalidBuildMetadata;
+    }
+    var seg_start = range_start;
+    var i = range_start;
+    while i <= range_end {
+        let at_boundary = i == range_end or byte_or_zero(s, i) == 46;
+        if not at_boundary {
+            if not is_ident_char(byte_or_zero(s, i)) {
+                return error SemVerErr.InvalidBuildMetadata;
+            }
+            i = i + 1;
+            continue;
+        }
+        if i == seg_start {
+            return error SemVerErr.InvalidBuildMetadata;
+        }
+        seg_start = i + 1;
+        i = i + 1;
+    }
+}
+
+pure fn find_dot_from(s: str, start: u64) -> u64 {
+    let len = s.byte_length();
+    var i = start;
+    while i < len and byte_or_zero(s, i) != 46 {
+        i = i + 1;
+    }
+    i
+}
+
+pure fn cmp_numeric_idents(a: str, b: str) -> Order {
+    let alen = a.byte_length();
+    let blen = b.byte_length();
+    if alen < blen {
+        return Order.less;
+    }
+    if alen > blen {
+        return Order.greater;
+    }
+    str_cmp_ascii(a, b)
+}
+
+pub pure fn compare_prerelease(a: str, b: str) -> Order {
+    let alen = a.byte_length();
+    let blen = b.byte_length();
+    if alen == 0 and blen == 0 {
+        return Order.equal;
+    }
+    if alen == 0 {
+        return Order.greater;
+    }
+    if blen == 0 {
+        return Order.less;
+    }
+    var apos: u64 = 0;
+    var bpos: u64 = 0;
+    while apos < alen and bpos < blen {
+        let aend = find_dot_from(a, apos);
+        let bend = find_dot_from(b, bpos);
+        let aseg = slice_str_u64(a, apos, aend);
+        let bseg = slice_str_u64(b, bpos, bend);
+        let anum = is_all_digits(aseg);
+        let bnum = is_all_digits(bseg);
+        let seg_ord = if anum and bnum {
+            cmp_numeric_idents(aseg, bseg)
+        } else if anum {
+            Order.less
+        } else if bnum {
+            Order.greater
+        } else {
+            str_cmp_ascii(aseg, bseg)
+        };
+        seg_ord match {
+            .equal => {},
+            other => return other,
+        }
+        apos = if aend < alen { aend + 1 } else { alen };
+        bpos = if bend < blen { bend + 1 } else { blen };
+    }
+    if apos < alen {
+        Order.greater
+    } else if bpos < blen {
+        Order.less
+    } else {
+        Order.equal
+    }
+}
+
+pub pure fn compare_semver_parts(
+    maj_a: u64,
+    min_a: u64,
+    pat_a: u64,
+    pre_a: str,
+    maj_b: u64,
+    min_b: u64,
+    pat_b: u64,
+    pre_b: str,
+) -> Order {
+    if maj_a != maj_b {
+        return if maj_a < maj_b { Order.less } else { Order.greater };
+    }
+    if min_a != min_b {
+        return if min_a < min_b { Order.less } else { Order.greater };
+    }
+    if pat_a != pat_b {
+        return if pat_a < pat_b { Order.less } else { Order.greater };
+    }
+    compare_prerelease(pre_a, pre_b)
+}
+
+-- Zero-heap-allocation decimal u64 formatting via stack Array<u8, 24>.
+pub fn push_u64_decimal(
+    out: *String<.A = A, .allocator = a>,
+    value: u64,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    if value == 0 {
+        out.push_str("0")!;
+        return;
+    }
+    var buf = Array<u8, 24>.from_repeat(0u8);
+    let base = unsafe { buf.ref.as_mut_ptr() };
+    var cnt: usize = 0;
+    var n = value;
+    while n > 0 {
+        unsafe { builtin.mem.write<u8>(builtin.mem.ptr_add<u8>(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
+        cnt = cnt + 1;
+        n = n / 10;
+    }
+    while cnt > 0 {
+        cnt = cnt - 1;
+        let d = unsafe { builtin.mem.read<u8>(builtin.mem.ptr_add<u8>(base, cnt)) }.as(u64);
+        let ch = DIGITS_10.slice(d, d + 1) match {
+            s? => s,
+            null => "0",
+        };
+        out.push_str(ch)!;
+    }
+}
