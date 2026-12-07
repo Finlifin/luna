@@ -1,7 +1,7 @@
 use builtin.{Array, Slice, Symbol, Type, u8, usize, void}
 use errors.CryptoErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 
 {-
     Algorithm-parameterized Message Authentication Code protocol
@@ -61,7 +61,7 @@ pub trait Aead where alg: Symbol {
         nonce: Array<u8, NONCE_BYTES>,
         aad: Slice<u8>,
         plaintext: Slice<u8>,
-    ) -> ![CryptoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !CryptoErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -72,7 +72,7 @@ pub trait Aead where alg: Symbol {
         nonce: Array<u8, NONCE_BYTES>,
         aad: Slice<u8>,
         ciphertext_with_tag: Slice<u8>,
-    ) -> ![CryptoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !CryptoErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

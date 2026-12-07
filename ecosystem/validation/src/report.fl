@@ -1,7 +1,7 @@
 use builtin.{Type, bool, str, usize, void}
 use errors.ValidationErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.string.String;
 
 {-
@@ -26,12 +26,21 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(field_path: str, code: str, message: str) -> &(code, message) !AllocErr Self {
-        let path_buf = String<.A = A, .allocator = alloc>.from_str(field_path)!;
-        ValidationIssue<.A = A, .allocator = alloc> {
-            field_path: path_buf,
-            code: code,
-            message: message,
+    pub fn new(field_path: str, code: str, message: str) -> &(code, message) !DecideAllocErr(alloc) Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let path_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(field_path));
+            ValidationIssue<.A = A, .allocator = alloc> {
+                field_path: path_buf,
+                code: code,
+                message: message,
+            }
+        } else {
+            let path_buf = String<.A = A, .allocator = alloc>.from_str(field_path)!;
+            ValidationIssue<.A = A, .allocator = alloc> {
+                field_path: path_buf,
+                code: code,
+                message: message,
+            }
         }
     }
 
@@ -84,9 +93,14 @@ where
         self.issues.len()
     }
 
-    pub fn push_issue(*self, field_path: str, code: str, message: str) -> !AllocErr void {
-        let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message)!;
-        self.issues.push(issue)
+    pub fn push_issue(*self, field_path: str, code: str, message: str) -> !DecideAllocErr(alloc) void {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message);
+            deliver_alloc<alloc>(self.issues.push(issue));
+        } else {
+            let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message)!;
+            self.issues.push(issue)!;
+        }
     }
 
     pub fn clear(*self) {
@@ -94,9 +108,7 @@ where
     }
 
     pub fn into_result(self) -> !ValidationErr void {
-        if self.ref.is_valid() {
-            return ();
-        }
+        return () while self.ref.is_valid();
         error ValidationErr.RuleFailed
     }
 }

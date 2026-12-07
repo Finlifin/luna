@@ -99,7 +99,7 @@ impl Hash for SpanId {
         requires H :- Hasher,
     {
         let raw = self.*.as(u64);
-        raw.ref.as(Hash).hash(state);
+        raw.ref.hash(state);
     }
 }
 
@@ -107,7 +107,7 @@ impl Debug for SpanId {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         output.write_str("SpanId(")!;
         let raw = self.*.as(u64);
-        raw.ref.as(Display).fmt(output)!;
+        raw.ref.fmt(output)!;
         output.write_byte(41)
     }
 }

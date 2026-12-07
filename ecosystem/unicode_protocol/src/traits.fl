@@ -2,7 +2,7 @@ use builtin.fmt.ByteWriter;
 use builtin.{Order, Symbol, Type, bool, char, emit_item, str, u8, usize, void}
 use errors.UnicodeErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.string.String;
 use types.{
     CaseMappingKind,
@@ -44,7 +44,7 @@ pub trait Normalizer where form: Symbol {
     fn normalize_string(
         *self,
         input: str,
-    ) -> ![UnicodeErr, AllocErr] String<.A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -68,7 +68,7 @@ pub trait Collator where tailoring: Symbol {
     fn sort_key(
         *self,
         input: str,
-    ) -> ![UnicodeErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !UnicodeErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -93,7 +93,7 @@ pub trait CaseMapper where locale: Symbol {
         *self,
         input: str,
         kind: CaseMappingKind,
-    ) -> ![UnicodeErr, AllocErr] String<.A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

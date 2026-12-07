@@ -12,15 +12,12 @@ pub trait StableAbi {
     pure comptime fn abi_descriptor() -> AbiDescriptor;
 
     fn verify_remote_abi(remote: AbiDescriptor) -> !FfiMarshalErr void {
-        let local = Self.as(StableAbi).abi_descriptor();
-        if
+        let local = Self.abi_descriptor();
+        return error FfiMarshalErr.AbiVersionMismatch while
             local.type_id_lo != remote.type_id_lo
                 or local.type_id_hi != remote.type_id_hi
                 or local.byte_size != remote.byte_size
-                or local.byte_align != remote.byte_align
-        {
-            return error FfiMarshalErr.AbiVersionMismatch;
-        }
+                or local.byte_align != remote.byte_align;
     }
 }
 

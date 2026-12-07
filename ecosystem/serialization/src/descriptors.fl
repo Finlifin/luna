@@ -1,7 +1,7 @@
 use builtin.fmt.Debug;
 use builtin.{Slice, Type, bool, str, u16, usize, void}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 
 {-
     Pure value descriptors for serialization structure metadata and streaming
@@ -156,8 +156,8 @@ where
         self.fields.as_slice()
     }
 
-    pub fn push_field(*self, field: SchemaField) -> !AllocErr void {
-        self.fields.push(field)
+    pub fn push_field(*self, field: SchemaField) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.fields.push(field))
     }
 }
 

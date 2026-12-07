@@ -1,7 +1,7 @@
 use builtin.{Symbol, Type, emit_item, u64, usize, void}
 use errors.TestErr;
 use random.RngCore;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.time.Duration;
 use types.{BenchSummary, TestCaseInfo, TestOutcome}
 
@@ -18,7 +18,7 @@ pub trait Arbitrary where strategy: Symbol {
     using Flurry's runtime-dependent allocator clause.
 -}
 pub trait AllocArbitrary where strategy: Symbol {
-    fn arbitrary_with(rng: *R, size_hint: usize) -> ![TestErr, AllocErr] Self
+    fn arbitrary_with(rng: *R, size_hint: usize) -> !DecideAllocErr(allocator) !TestErr Self
     where
         R :- RngCore,
         .A: Type = DefaultAllocator,

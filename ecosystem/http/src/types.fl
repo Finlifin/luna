@@ -18,8 +18,17 @@ pub enum Method {
     custom(str),
 }
 
+impl AsCell for Method {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .custom(name) => name,
+            _ => empty_view(),
+        }
+    }
+}
+
 impl Method {
-    pub pure fn as_str(self) -> str {
+    pub pure fn as_str(self) -> &self str {
         self match {
             .get => "GET",
             .head => "HEAD",
@@ -61,7 +70,7 @@ derive Clone, Copy for Method;
 
 impl Eq for Method {
     fn eq(*self, other: *Self) -> bool {
-        self.*.as_str().ref.as(Eq).eq(other.*.as_str().ref)
+        self.*.as_str() == other.*.as_str()
     }
 }
 
@@ -117,9 +126,7 @@ impl StatusCode {
     pub const GATEWAY_TIMEOUT: StatusCode = 504u16.as(StatusCode);
 
     pub pure fn from_u16(code: u16) -> !HttpErr StatusCode {
-        if code < 100u16 or code > 999u16 {
-            return error HttpErr.InvalidStatus;
-        }
+        return error HttpErr.InvalidStatus while code < 100u16 or code > 999u16;
         code.as(StatusCode)
     }
 
@@ -171,12 +178,8 @@ impl Ord for StatusCode {
     fn cmp(*self, other: *Self) -> Order {
         let left = self.*.as(u16);
         let right = other.*.as(u16);
-        if left < right {
-            return .less;
-        }
-        if left > right {
-            return .greater;
-        }
+        return .less while left < right;
+        return .greater while left > right;
         .equal
     }
 }
@@ -188,7 +191,7 @@ impl Hash for StatusCode {
         requires H :- Hasher,
     {
         let raw = self.*.as(u16);
-        raw.ref.as(Hash).hash(state);
+        raw.ref.hash(state);
     }
 }
 
@@ -196,7 +199,7 @@ impl Debug for StatusCode {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         output.write_str("StatusCode(")!;
         let raw = self.*.as(u16);
-        raw.ref.as(Display).fmt(output)!;
+        raw.ref.fmt(output)!;
         output.write_byte(41)
     }
 }

@@ -64,15 +64,15 @@ where
         self.version.*
     }
 
-    pub fn uri(*self) -> *OwnedUri<.A = A, .allocator = alloc> {
+    pub fn uri(*self) -> &self.uri *OwnedUri<.A = A, .allocator = alloc> {
         self.uri
     }
 
-    pub fn headers(*self) -> *Headers<.A = A, .allocator = alloc> {
+    pub fn headers(*self) -> &self.headers *Headers<.A = A, .allocator = alloc> {
         self.headers
     }
 
-    pub fn body(*self) -> *B {
+    pub fn body(*self) -> &self.body *B {
         self.body
     }
 
@@ -123,11 +123,11 @@ where
         self.version.*
     }
 
-    pub fn headers(*self) -> *Headers<.A = A, .allocator = alloc> {
+    pub fn headers(*self) -> &self.headers *Headers<.A = A, .allocator = alloc> {
         self.headers
     }
 
-    pub fn body(*self) -> *B {
+    pub fn body(*self) -> &self.body *B {
         self.body
     }
 

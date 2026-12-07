@@ -1,6 +1,6 @@
 use builtin.{Symbol, Type, void}
 use errors.FfiMarshalErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use types.ForeignLayoutSpec;
 
 {-
@@ -11,13 +11,13 @@ use types.ForeignLayoutSpec;
 pub trait FfiMarshal where abi: Symbol {
     assoc ForeignRepr: Type;
 
-    unsafe fn to_foreign(*self) -> ![FfiMarshalErr, AllocErr] ForeignRepr
+    unsafe fn to_foreign(*self) -> !DecideAllocErr(allocator) !FfiMarshalErr ForeignRepr
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default;
 
-    unsafe fn from_foreign(raw: ForeignRepr) -> ![FfiMarshalErr, AllocErr] Self
+    unsafe fn from_foreign(raw: ForeignRepr) -> !DecideAllocErr(allocator) !FfiMarshalErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

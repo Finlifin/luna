@@ -1,6 +1,6 @@
 use builtin.{Type, bool, str, usize, void}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.string.String;
 
 {-
@@ -31,20 +31,29 @@ where
         HeaderEntry<.A = A, .allocator = alloc> { name: name, value: value }
     }
 
-    pub fn from_strs(name: str, value: str) -> !AllocErr Self {
-        let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
-        let owned_value = String<.A = A, .allocator = alloc>.from_str(value)!;
-        HeaderEntry<.A = A, .allocator = alloc> {
-            name: owned_name,
-            value: owned_value,
+    pub fn from_strs(name: str, value: str) -> !DecideAllocErr(alloc) Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let owned_name = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(name));
+            let owned_value = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(value));
+            HeaderEntry<.A = A, .allocator = alloc> {
+                name: owned_name,
+                value: owned_value,
+            }
+        } else {
+            let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
+            let owned_value = String<.A = A, .allocator = alloc>.from_str(value)!;
+            HeaderEntry<.A = A, .allocator = alloc> {
+                name: owned_name,
+                value: owned_value,
+            }
         }
     }
 
-    pub fn name(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn name(*self) -> &self.name *String<.A = A, .allocator = alloc> {
         self.name
     }
 
-    pub fn value(*self) -> *String<.A = A, .allocator = alloc> {
+    pub fn value(*self) -> &self.value *String<.A = A, .allocator = alloc> {
         self.value
     }
 }
@@ -77,14 +86,25 @@ where
         }
     }
 
-    pub fn with_capacity(capacity: usize) -> !AllocErr Self {
-        let entries =
-            Vec<
-                HeaderEntry<.A = A, .allocator = alloc>,
-                .A = A,
-                .allocator = alloc>
-                .with_capacity(capacity)!;
-        Headers<.A = A, .allocator = alloc> { entries: entries }
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let entries = deliver_alloc<alloc>(
+                Vec<
+                    HeaderEntry<.A = A, .allocator = alloc>,
+                    .A = A,
+                    .allocator = alloc>
+                    .with_capacity(capacity),
+            );
+            Headers<.A = A, .allocator = alloc> { entries: entries }
+        } else {
+            let entries =
+                Vec<
+                    HeaderEntry<.A = A, .allocator = alloc>,
+                    .A = A,
+                    .allocator = alloc>
+                    .with_capacity(capacity)!;
+            Headers<.A = A, .allocator = alloc> { entries: entries }
+        }
     }
 
     pub fn len(*self) -> usize {
@@ -95,13 +115,18 @@ where
         self.entries.is_empty()
     }
 
-    pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !AllocErr void {
-        self.entries.push(entry)
+    pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.entries.push(entry))
     }
 
-    pub fn append_strs(*self, name: str, value: str) -> !AllocErr void {
-        let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value)!;
-        self.entries.push(entry)
+    pub fn append_strs(*self, name: str, value: str) -> !DecideAllocErr(alloc) void {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value);
+            deliver_alloc<alloc>(self.entries.push(entry));
+        } else {
+            let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value)!;
+            self.entries.push(entry)!;
+        }
     }
 
     pub fn clear(*self) {

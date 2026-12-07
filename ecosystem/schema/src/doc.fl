@@ -1,7 +1,7 @@
 use builtin.fmt.Debug;
 use builtin.{Type, bool, str, usize, void}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.string.String;
 
 {-
@@ -39,13 +39,23 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(name: str, required: bool, type_ref: str) -> !AllocErr Self {
-        let name_buf = String<.A = A, .allocator = alloc>.from_str(name)!;
-        let type_buf = String<.A = A, .allocator = alloc>.from_str(type_ref)!;
-        SchemaProperty<.A = A, .allocator = alloc> {
-            name: name_buf,
-            required: required,
-            type_ref: type_buf,
+    pub fn new(name: str, required: bool, type_ref: str) -> !DecideAllocErr(alloc) Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let name_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(name));
+            let type_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(type_ref));
+            SchemaProperty<.A = A, .allocator = alloc> {
+                name: name_buf,
+                required: required,
+                type_ref: type_buf,
+            }
+        } else {
+            let name_buf = String<.A = A, .allocator = alloc>.from_str(name)!;
+            let type_buf = String<.A = A, .allocator = alloc>.from_str(type_ref)!;
+            SchemaProperty<.A = A, .allocator = alloc> {
+                name: name_buf,
+                required: required,
+                type_ref: type_buf,
+            }
         }
     }
 
@@ -82,16 +92,29 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(title: str, kind: SchemaPrimitiveKind) -> !AllocErr Self {
-        let title_buf = String<.A = A, .allocator = alloc>.from_str(title)!;
-        SchemaDoc<.A = A, .allocator = alloc> {
-            title: title_buf,
-            kind: kind,
-            properties: Vec<
-                SchemaProperty<.A = A, .allocator = alloc>,
-                .A = A,
-                .allocator = alloc>
-                .new(),
+    pub fn new(title: str, kind: SchemaPrimitiveKind) -> !DecideAllocErr(alloc) Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let title_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(title));
+            SchemaDoc<.A = A, .allocator = alloc> {
+                title: title_buf,
+                kind: kind,
+                properties: Vec<
+                    SchemaProperty<.A = A, .allocator = alloc>,
+                    .A = A,
+                    .allocator = alloc>
+                    .new(),
+            }
+        } else {
+            let title_buf = String<.A = A, .allocator = alloc>.from_str(title)!;
+            SchemaDoc<.A = A, .allocator = alloc> {
+                title: title_buf,
+                kind: kind,
+                properties: Vec<
+                    SchemaProperty<.A = A, .allocator = alloc>,
+                    .A = A,
+                    .allocator = alloc>
+                    .new(),
+            }
         }
     }
 
@@ -107,8 +130,13 @@ where
         self.properties.len()
     }
 
-    pub fn push_property(*self, name: str, required: bool, type_ref: str) -> !AllocErr void {
-        let prop = SchemaProperty<.A = A, .allocator = alloc>.new(name, required, type_ref)!;
-        self.properties.push(prop)
+    pub fn push_property(*self, name: str, required: bool, type_ref: str) -> !DecideAllocErr(alloc) void {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let prop = SchemaProperty<.A = A, .allocator = alloc>.new(name, required, type_ref);
+            deliver_alloc<alloc>(self.properties.push(prop));
+        } else {
+            let prop = SchemaProperty<.A = A, .allocator = alloc>.new(name, required, type_ref)!;
+            self.properties.push(prop)!;
+        }
     }
 }

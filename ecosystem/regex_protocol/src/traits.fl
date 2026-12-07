@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use builtin.{Symbol, Type, bool, emit_item, str, usize, void}
 use errors.RegexErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.string.String;
 use types.{CaptureGroupInfo, RegexFlags, RegexSpan}
 
@@ -52,7 +52,7 @@ pub trait RegexReplace :- RegexMatchOps {
         *self,
         input: str,
         replacement: str,
-    ) -> ![RegexErr, AllocErr] String<.A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !RegexErr String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -99,7 +99,7 @@ pub trait DynamicRegexCompile where flavor: Symbol {
     fn compile_dynamic(
         pattern: str,
         .flags: RegexFlags = RegexFlags.DEFAULT,
-    ) -> ![RegexErr, AllocErr] Matcher
+    ) -> !DecideAllocErr(allocator) !RegexErr Matcher
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

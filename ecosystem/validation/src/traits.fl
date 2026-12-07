@@ -1,7 +1,7 @@
 use builtin.{Symbol, Type, bool, void}
 use errors.ValidationErr;
 use report.ValidationReport;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 
 {-
     Profile-parameterized runtime domain validation protocol (e.g. `.strict`,
@@ -17,7 +17,7 @@ pub trait Validate where profile: Symbol {
     fn validate_into(
         *self,
         report: *ValidationReport<.A = A, .allocator = allocator>,
-    ) -> !AllocErr bool
+    ) -> !DecideAllocErr(allocator) bool
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

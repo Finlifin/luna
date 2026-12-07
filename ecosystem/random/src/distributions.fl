@@ -28,21 +28,19 @@ impl Uniform<T> where T {
         }
     }
 
-    pub fn low(*self) -> *T {
+    pub fn low(*self) -> &self.low *T {
         self.low
     }
 
-    pub fn high_exclusive(*self) -> *T {
+    pub fn high_exclusive(*self) -> &self.high_exclusive *T {
         self.high_exclusive
     }
 }
 
 impl Uniform<T> where T :- Ord {
     pub fn new(low: T, high_exclusive: T) -> !RngErr Self {
-        let ordering = low.ref.as(Ord).cmp(high_exclusive.ref);
-        if not (ordering matches Order.less) {
-            return error RngErr.InvalidRange;
-        }
+        let ordering = low.ref.cmp(high_exclusive.ref);
+        return error RngErr.InvalidRange while not (ordering matches Order.less);
         Uniform<T> {
             low: low,
             high_exclusive: high_exclusive,

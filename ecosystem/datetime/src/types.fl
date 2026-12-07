@@ -115,9 +115,7 @@ impl UtcOffset {
     pub const UTC: UtcOffset = UtcOffset { total_seconds: 0i32 }
 
     pub pure fn from_whole_seconds(total_seconds: i32) -> !DateTimeErr Self {
-        if total_seconds < -86400i32 or total_seconds > 86400i32 {
-            return error DateTimeErr.Overflow;
-        }
+        return error DateTimeErr.Overflow while total_seconds < -86400i32 or total_seconds > 86400i32;
         UtcOffset { total_seconds: total_seconds }
     }
 

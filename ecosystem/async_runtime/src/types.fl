@@ -35,12 +35,8 @@ impl Ord for TaskId {
     fn cmp(*self, other: *Self) -> Order {
         let left = self.*.as(u64);
         let right = other.*.as(u64);
-        if left < right {
-            return .less;
-        }
-        if left > right {
-            return .greater;
-        }
+        return .less while left < right;
+        return .greater while left > right;
         .equal
     }
 }
@@ -52,7 +48,7 @@ impl Hash for TaskId {
         requires H :- Hasher,
     {
         let raw = self.*.as(u64);
-        raw.ref.as(Hash).hash(state);
+        raw.ref.hash(state);
     }
 }
 
@@ -60,7 +56,7 @@ impl Debug for TaskId {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         output.write_str("TaskId(")!;
         let raw = self.*.as(u64);
-        raw.ref.as(Display).fmt(output)!;
+        raw.ref.fmt(output)!;
         output.write_byte(41)
     }
 }
@@ -98,7 +94,7 @@ impl Hash for RawIoHandle {
         requires H :- Hasher,
     {
         let raw = self.*.as(usize);
-        raw.ref.as(Hash).hash(state);
+        raw.ref.hash(state);
     }
 }
 
@@ -106,7 +102,7 @@ impl Debug for RawIoHandle {
     fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
         output.write_str("RawIoHandle(")!;
         let raw = self.*.as(usize);
-        raw.ref.as(Display).fmt(output)!;
+        raw.ref.fmt(output)!;
         output.write_byte(41)
     }
 }

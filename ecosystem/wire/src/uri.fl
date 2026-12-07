@@ -1,6 +1,6 @@
 use builtin.fmt.Debug;
 use builtin.{Clone, Copy, Eq, Tuple, Type, bool, str, usize}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.string.String;
 
 {-
@@ -73,10 +73,7 @@ impl UriView {
     }
 
     pub pure fn is_absolute(self) -> bool {
-        self.scheme match {
-            _? => true,
-            null => false,
-        }
+        self.scheme matches _?
     }
 }
 
@@ -132,20 +129,37 @@ where
         }
     }
 
-    pub fn from_path(path: str) -> !AllocErr Self {
-        let raw = String<.A = A, .allocator = alloc>.from_str(path)!;
-        let path_len = raw.ref.len();
-        OwnedUri<.A = A, .allocator = alloc> {
-            raw: raw,
-            scheme_len: 0usize,
-            authority_start: 0usize,
-            authority_len: 0usize,
-            path_start: 0usize,
-            path_len: path_len,
-            query_start: 0usize,
-            query_len: 0usize,
-            fragment_start: 0usize,
-            fragment_len: 0usize,
+    pub fn from_path(path: str) -> !DecideAllocErr(alloc) Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            let raw = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(path));
+            let path_len = raw.ref.len();
+            OwnedUri<.A = A, .allocator = alloc> {
+                raw: raw,
+                scheme_len: 0usize,
+                authority_start: 0usize,
+                authority_len: 0usize,
+                path_start: 0usize,
+                path_len: path_len,
+                query_start: 0usize,
+                query_len: 0usize,
+                fragment_start: 0usize,
+                fragment_len: 0usize,
+            }
+        } else {
+            let raw = String<.A = A, .allocator = alloc>.from_str(path)!;
+            let path_len = raw.ref.len();
+            OwnedUri<.A = A, .allocator = alloc> {
+                raw: raw,
+                scheme_len: 0usize,
+                authority_start: 0usize,
+                authority_len: 0usize,
+                path_start: 0usize,
+                path_len: path_len,
+                query_start: 0usize,
+                query_len: 0usize,
+                fragment_start: 0usize,
+                fragment_len: 0usize,
+            }
         }
     }
 
@@ -175,17 +189,13 @@ where
 
     pub fn scheme_range(*self) -> ?Tuple<usize, usize> {
         let len = self.scheme_len.*;
-        if len == 0usize {
-            return null;
-        }
+        return null while len == 0usize;
         (0usize, len)
     }
 
     pub fn authority_range(*self) -> ?Tuple<usize, usize> {
         let len = self.authority_len.*;
-        if len == 0usize {
-            return null;
-        }
+        return null while len == 0usize;
         let start = self.authority_start.*;
         (start, start + len)
     }
@@ -197,18 +207,14 @@ where
 
     pub fn query_range(*self) -> ?Tuple<usize, usize> {
         let len = self.query_len.*;
-        if len == 0usize {
-            return null;
-        }
+        return null while len == 0usize;
         let start = self.query_start.*;
         (start, start + len)
     }
 
     pub fn fragment_range(*self) -> ?Tuple<usize, usize> {
         let len = self.fragment_len.*;
-        if len == 0usize {
-            return null;
-        }
+        return null while len == 0usize;
         let start = self.fragment_start.*;
         (start, start + len)
     }

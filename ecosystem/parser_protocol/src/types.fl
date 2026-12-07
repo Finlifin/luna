@@ -71,15 +71,21 @@ pub struct ParseCursor {
 
 derive Clone, Copy for ParseCursor;
 
+impl AsCell for ParseCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
 impl ParseCursor {
-    pub pure fn new(input: str) -> Self {
+    pub pure fn new(input: str) -> &input Self {
         ParseCursor {
             input: input,
             byte_offset: 0usize,
         }
     }
 
-    pub fn source(*self) -> str {
+    pub fn source(*self) -> &self.input.* str {
         self.input.*
     }
 

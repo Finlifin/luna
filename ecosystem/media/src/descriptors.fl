@@ -29,18 +29,14 @@ impl ImageDescriptor {
     pub fn min_buffer_bytes(self) -> ?usize {
         if self.layout.is_planar() {
             let pixels = self.pixel_count();
-            let bpp = u64
-                .as(TryFrom<usize>)
-                .try_from(self.layout.bits_per_pixel()) match {
-                value! => value,
-                error _ => return null,
-            }
+            let bpp = u64.as(TryFrom<usize>).try_from(self.layout.bits_per_pixel())! {
+                _ => return null,
+            };
             let total_bits = pixels * bpp;
             let total_bytes = (total_bits + 7u64) / 8u64;
-            return usize.as(TryFrom<u64>).try_from(total_bytes) match {
-                value! => value,
-                error _ => null,
-            }
+            return usize.as(TryFrom<u64>).try_from(total_bytes)! {
+                _ => return null,
+            };
         }
         let h = self.height.as(usize);
         checked_mul_usize(self.stride_bytes, h)
@@ -123,12 +119,9 @@ impl AudioDescriptor {
     pub fn byte_rate(self) -> ?u64 {
         let rate = self.sample_rate_hz.as(u64);
         let ch = self.channels.as(u64);
-        let bps = u64
-            .as(TryFrom<usize>)
-            .try_from(self.sample_format.bytes_per_sample()) match {
-            value! => value,
-            error _ => return null,
-        }
+        let bps = u64.as(TryFrom<usize>).try_from(self.sample_format.bytes_per_sample())! {
+            _ => return null,
+        };
         rate * ch * bps
     }
 }

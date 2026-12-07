@@ -10,7 +10,7 @@
 use builtin.iterator.emit_item;
 use builtin.{Tuple, Type, bool, usize, void}
 use errors.GraphErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 
 pub trait PersistentSeq {
     assoc Element: Type;
@@ -23,19 +23,19 @@ pub trait PersistentSeq {
 
     fn get(*self, index: usize) -> ?*Element;
 
-    fn push_back_persistent(*self, value: Element) -> !AllocErr Self
+    fn push_back_persistent(*self, value: Element) -> !DecideAllocErr(allocator) Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default;
 
-    fn pop_back_persistent(*self) -> !AllocErr ?Tuple<Self, Element>
+    fn pop_back_persistent(*self) -> !DecideAllocErr(allocator) ?Tuple<Self, Element>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default;
 
-    fn update_persistent(*self, index: usize, value: Element) -> ![GraphErr, AllocErr] Self
+    fn update_persistent(*self, index: usize, value: Element) -> !DecideAllocErr(allocator) !GraphErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -56,13 +56,13 @@ pub trait PersistentMap {
 
     fn lookup(*self, key: *Key) -> ?*Value;
 
-    fn insert_persistent(*self, key: Key, value: Value) -> !AllocErr Self
+    fn insert_persistent(*self, key: Key, value: Value) -> !DecideAllocErr(allocator) Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default;
 
-    fn remove_persistent(*self, key: *Key) -> !AllocErr Tuple<Self, ?Value>
+    fn remove_persistent(*self, key: *Key) -> !DecideAllocErr(allocator) Tuple<Self, ?Value>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -82,13 +82,13 @@ pub trait PersistentSet {
 
     fn contains(*self, elem: *Element) -> bool;
 
-    fn insert_persistent(*self, elem: Element) -> !AllocErr Self
+    fn insert_persistent(*self, elem: Element) -> !DecideAllocErr(allocator) Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default;
 
-    fn remove_persistent(*self, elem: *Element) -> !AllocErr Tuple<Self, bool>
+    fn remove_persistent(*self, elem: *Element) -> !DecideAllocErr(allocator) Tuple<Self, bool>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

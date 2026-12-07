@@ -80,9 +80,7 @@ impl PixelLayout {
     }
 
     pub pure fn bytes_per_pixel_packed(self) -> ?usize {
-        if self.is_planar() {
-            return null;
-        }
+        return null while self.is_planar();
         self.bits_per_pixel() / 8usize
     }
 }

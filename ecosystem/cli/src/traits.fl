@@ -1,7 +1,7 @@
 use builtin.{Slice, Symbol, Type, str}
 use descriptors.ArgDescriptor;
 use errors.CliErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 
 {-
     Style-parameterized CLI argument deserialization protocol
@@ -14,7 +14,7 @@ use std.mem.{AllocErr, Allocator, DefaultAllocator}
 pub trait FromArgs where style: Symbol {
     fn arg_descriptors() -> Slice<ArgDescriptor>;
 
-    fn from_args(args: Slice<str>) -> ![CliErr, AllocErr] Self
+    fn from_args(args: Slice<str>) -> !DecideAllocErr(allocator) !CliErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -26,7 +26,7 @@ pub trait FromArgs where style: Symbol {
     Tier 3 `FromArgs` derivers to decode individual option values.
 -}
 pub trait ArgValue where style: Symbol {
-    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

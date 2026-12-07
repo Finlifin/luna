@@ -9,7 +9,7 @@ use builtin.{Slice, Symbol, Tuple, Type, u8, usize}
 use descriptors.{AudioDescriptor, MediaKind}
 use errors.MediaErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 
 pub trait AudioCodec where fmt: Symbol {
     fn probe_audio(*self, input: Slice<u8>) -> !MediaErr AudioDescriptor;
@@ -27,7 +27,7 @@ pub trait AudioCodec where fmt: Symbol {
     fn decode_frames_vec(
         *self,
         input: Slice<u8>,
-    ) -> ![MediaErr, AllocErr] Tuple<AudioDescriptor, Vec<u8, .A = A, .allocator = allocator>>
+    ) -> !DecideAllocErr(allocator) !MediaErr Tuple<AudioDescriptor, Vec<u8, .A = A, .allocator = allocator>>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
