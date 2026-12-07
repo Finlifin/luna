@@ -10,7 +10,8 @@ use std::sync::Arc;
 mod definition_attributes;
 
 pub use definition_attributes::{
-    CallingConvention, DefinitionAttributes, EffectiveAttributeError, EffectiveAttributes,
+    CallingConvention, DefinitionAttributes, EffectStackStrategy, EffectiveAttributeError,
+    EffectiveAttributes,
     MemberAttributes, STABLE_SINCE_KEY, is_valid_semver,
 };
 
