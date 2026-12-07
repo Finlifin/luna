@@ -5684,6 +5684,22 @@ impl<K, V: Clone> TrackedMap<K, V> {
     }
 }
 
+/// Cached filtered required-world snapshot keyed by retained trait methods,
+/// retained associated initializers, and retained default-method definitions.
+/// Sharing the resulting `SharedVec` handles keeps downstream `Weak` caches
+/// (`nir::phases::declarations`, `comptime_interpretor`, `implementation::Index`)
+/// warm across repeated comptime evaluations.
+pub(super) struct FilteredRequiredEntry {
+    pub(super) traits_weak: std::sync::Weak<interfaces::CheckedTraits>,
+    pub(super) retained_methods: Vec<DeclarationId>,
+    pub(super) retained_assoc_inits: Vec<(DeclarationId, DeclarationId)>,
+    pub(super) retained_default_defs: Vec<DeclarationId>,
+    pub(super) traits: nir::SharedVec<n::Trait>,
+    pub(super) implementations: nir::SharedVec<n::Implementation>,
+    pub(super) targets: Vec<DeclarationId>,
+    pub(super) total_inits: usize,
+}
+
 /// Implementation list wrapper that caches the method- and initializer-stripped
 /// `SharedVec<n::Implementation>` snapshot for required-world captures and
 /// automatically invalidates it on any `DerefMut` access.
@@ -5691,6 +5707,7 @@ impl<K, V: Clone> TrackedMap<K, V> {
 pub(super) struct TrackedImplementations {
     items: Vec<n::Implementation>,
     base_required: std::cell::RefCell<Option<(nir::SharedVec<n::Implementation>, usize)>>,
+    pub(super) filtered_required: std::cell::RefCell<Vec<FilteredRequiredEntry>>,
 }
 
 impl std::ops::Deref for TrackedImplementations {
@@ -5706,6 +5723,7 @@ impl std::ops::DerefMut for TrackedImplementations {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         *self.base_required.get_mut() = None;
+        self.filtered_required.get_mut().clear();
         &mut self.items
     }
 }
@@ -5729,6 +5747,7 @@ impl<'a> IntoIterator for &'a mut TrackedImplementations {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         *self.base_required.get_mut() = None;
+        self.filtered_required.get_mut().clear();
         self.items.iter_mut()
     }
 }

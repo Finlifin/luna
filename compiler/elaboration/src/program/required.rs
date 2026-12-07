@@ -3795,24 +3795,61 @@ fn cached_declaration_paths_hash(
     })
 }
 
+fn cached_shared_vec_hash<T: std::hash::Hash + 'static>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<(nir::SharedVecKey<T>, u64)>>>,
+    vec: &nir::SharedVec<T>,
+) -> u64 {
+    slot.with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some((cached_key, cached_hash)) = guard.as_ref()
+            && cached_key.matches(vec)
+        {
+            return *cached_hash;
+        }
+        let mut h = RequiredHashWriter::new();
+        h.hash_value(vec);
+        let digest = h.0;
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some((vec.weak_key(), digest));
+        }
+        digest
+    })
+}
+
 fn scope_for_required(
     package: &n::Package,
     entry: DeclarationId,
     protocols_cfg: &Protocols,
 ) -> Scope {
+    thread_local! {
+        static EFFECTS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::effects::Declaration>, u64)>> = const { std::cell::RefCell::new(None) };
+        static NORMAL_FORMS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::normal_forms::Head>, u64)>> = const { std::cell::RefCell::new(None) };
+        static ENUMS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Enum>, u64)>> = const { std::cell::RefCell::new(None) };
+        static ALIAS_CONTRACTS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::type_aliases::Contract>, u64)>> = const { std::cell::RefCell::new(None) };
+        static NEWTYPES_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::newtypes::Newtype>, u64)>> = const { std::cell::RefCell::new(None) };
+        static STRUCTS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Struct>, u64)>> = const { std::cell::RefCell::new(None) };
+        static TRAITS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Trait>, u64)>> = const { std::cell::RefCell::new(None) };
+        static IMPLS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Implementation>, u64)>> = const { std::cell::RefCell::new(None) };
+    }
     let mut defs = RequiredHashWriter::new();
     defs.u64(u64::from(package.definition_identity_cursor));
     defs.hash_value(&package.observed_associated_types);
     defs.hash_value(&package.formed_nullary_nominals);
     defs.hash_value(&package.refinements);
-    defs.hash_value(&package.effects);
+    defs.u64(cached_shared_vec_hash(&EFFECTS_HASH, &package.effects));
     defs.hash_value(&package.runtime_function_identities);
     defs.hash_value(&package.function_parameters);
-    defs.hash_value(&package.normal_forms);
-    defs.hash_value(&package.enums);
-    defs.hash_value(&package.alias_contracts);
-    defs.hash_value(&package.newtypes);
-    defs.hash_value(&package.structs);
+    defs.u64(cached_shared_vec_hash(
+        &NORMAL_FORMS_HASH,
+        &package.normal_forms,
+    ));
+    defs.u64(cached_shared_vec_hash(&ENUMS_HASH, &package.enums));
+    defs.u64(cached_shared_vec_hash(
+        &ALIAS_CONTRACTS_HASH,
+        &package.alias_contracts,
+    ));
+    defs.u64(cached_shared_vec_hash(&NEWTYPES_HASH, &package.newtypes));
+    defs.u64(cached_shared_vec_hash(&STRUCTS_HASH, &package.structs));
     for function in &package.functions {
         if function.declaration != entry {
             defs.hash_value(function);
@@ -3924,8 +3961,11 @@ fn scope_for_required(
             }
         }
     }
-    protos.hash_value(&package.traits);
-    protos.hash_value(&package.implementations);
+    protos.u64(cached_shared_vec_hash(&TRAITS_HASH, &package.traits));
+    protos.u64(cached_shared_vec_hash(
+        &IMPLS_HASH,
+        &package.implementations,
+    ));
     protos.hash_value(&package.method_links);
     protos.hash_value(&package.dispatch_instances);
 

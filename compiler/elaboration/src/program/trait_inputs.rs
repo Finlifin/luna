@@ -247,10 +247,71 @@ impl Checker<'_, '_> {
         domain: &Term,
         span: Span,
     ) -> Result<Term, Error> {
-        // An empty environment still goes through domain validation and
-        // associated-type observation. It needs no declaration-table scan.
-        if self.alias_substitution.is_empty() {
+        // An empty environment (or a primitive domain with no rigid references)
+        // still goes through domain validation and associated-type observation.
+        // It needs no declaration-table scan.
+        if self.alias_substitution.is_empty() || matches!(domain, Term::Primitive(_)) {
             return self.instantiate_trait_domain(domain, &[], &[], span);
+        }
+        // Only inspect bindings in `alias_substitution` that `domain` actually
+        // mentions as rigid parameters instead of scanning every trait owner in
+        // `self.trait_parameter_types` (which scales with the entire sysroot).
+        let mut mentioned: Vec<DeclarationId> = Vec::new();
+        for &id in self.alias_substitution.keys() {
+            if domain.mentions_rigid(id) {
+                mentioned.push(id);
+            }
+        }
+        if mentioned.is_empty() {
+            return self.instantiate_trait_domain(domain, &[], &[], span);
+        }
+        let mut resolved: Vec<(
+            (OwnerId, usize),
+            nir::DeclarationParameter,
+            std::sync::Arc<Term>,
+        )> = Vec::with_capacity(mentioned.len());
+        let mut needs_fallback_scan = false;
+        for id in mentioned {
+            let Some(value) = self.alias_substitution.shared(&id).cloned() else {
+                continue;
+            };
+            if let Some(owner) = self.source_declarations.owner(id)
+                && self.trait_parameter_types.contains_key(&owner)
+            {
+                resolved.push((
+                    (owner, 0),
+                    nir::DeclarationParameter {
+                        declaration: id,
+                        sort: Sort::Type,
+                    },
+                    value,
+                ));
+                continue;
+            }
+            if let Some(&owner) = self.parameter_domain_owners.get(&id)
+                && self.trait_parameter_types.contains_key(&owner)
+                && let Some(pos) = self.type_parameters[&owner]
+                    .iter()
+                    .position(|&param| param == id)
+            {
+                let binder = self.input_binders(&[id])[0];
+                resolved.push(((owner, pos + 1), binder, value));
+                continue;
+            }
+            needs_fallback_scan = true;
+            break;
+        }
+        if !needs_fallback_scan {
+            if resolved.len() > 1 {
+                resolved.sort_by_key(|(key, _, _)| *key);
+            }
+            let mut binders = Vec::with_capacity(resolved.len());
+            let mut values = Vec::with_capacity(resolved.len());
+            for (_, binder, value) in resolved {
+                binders.push(binder);
+                values.push(self.copy_alias_type(&value, span)?);
+            }
+            return self.instantiate_trait_domain(domain, &binders, &values, span);
         }
         let mut binders = Vec::new();
         let mut values = Vec::new();

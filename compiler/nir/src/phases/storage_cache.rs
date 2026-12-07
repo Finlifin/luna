@@ -3,11 +3,52 @@
 use super::{
     Package, Sort, StorageError, Term, runtime_storage,
     storage_domains::Domains,
-    storage_key::{OrderedSort, OrderedTerm, ordered_frames},
+    storage_key::{OrderedSort, ordered_frames},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
-type Entries = BTreeMap<OrderedTerm, BTreeMap<usize, Result<(), StorageError>>>;
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.hash;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.hash = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+type Entries = FxHashMap<Term, Vec<(usize, Result<(), StorageError>)>>;
 
 #[derive(Clone, Copy)]
 enum Phase {
@@ -29,8 +70,8 @@ impl<'a> StorageQueries<'a> {
         Self {
             package,
             frames: BTreeMap::new(),
-            runtime_entries: BTreeMap::new(),
-            comptime_entries: BTreeMap::new(),
+            runtime_entries: FxHashMap::default(),
+            comptime_entries: FxHashMap::default(),
             domains: Domains::new(package),
         }
     }
@@ -42,8 +83,8 @@ impl<'a> StorageQueries<'a> {
         Self {
             package,
             frames: BTreeMap::new(),
-            runtime_entries: BTreeMap::new(),
-            comptime_entries: BTreeMap::new(),
+            runtime_entries: FxHashMap::default(),
+            comptime_entries: FxHashMap::default(),
             domains: Domains::admitted(package, declarations),
         }
     }
@@ -110,14 +151,19 @@ impl StorageScope<'_, '_> {
             Phase::Runtime => &mut self.queries.runtime_entries,
             Phase::Comptime => &mut self.queries.comptime_entries,
         };
-        let key = OrderedTerm(ty.clone());
-        if let Some(scopes) = entries.get(&key) {
-            if let Some(result) = scopes.get(&self.id) {
-                return *result;
+        if let Some(scopes) = entries.get(ty) {
+            for &(scope_id, result) in scopes {
+                if scope_id == self.id {
+                    return result;
+                }
             }
             // A runtime domain admitted without ambient binders stays valid
             // under weakening. Rejections and open-domain evidence stay local.
-            if matches!(phase, Phase::Runtime) && scopes.get(&0) == Some(&Ok(())) {
+            if matches!(phase, Phase::Runtime)
+                && scopes
+                    .iter()
+                    .any(|&(scope_id, res)| scope_id == 0 && res == Ok(()))
+            {
                 return Ok(());
             }
         }
@@ -139,7 +185,12 @@ impl StorageScope<'_, '_> {
             ),
         };
         if !matches!(result, Err(StorageError::Budget)) {
-            entries.entry(key).or_default().insert(self.id, result);
+            let scopes = entries.entry(ty.clone()).or_default();
+            if let Some(slot) = scopes.iter_mut().find(|(id, _)| *id == self.id) {
+                slot.1 = result;
+            } else {
+                scopes.push((self.id, result));
+            }
         }
         result
     }
@@ -326,17 +377,14 @@ mod tests {
         queries
             .check_runtime(&bound, &[vec![Sort::Type]], &mut 1000)
             .unwrap();
-        assert_eq!(
-            queries.runtime_entries[&OrderedTerm(bound.clone())].len(),
-            2
-        );
+        assert_eq!(queries.runtime_entries[&bound].len(), 2);
         let mut fuel = 16;
         assert_eq!(
             queries.check_runtime(&bound, &[vec![Sort::Type; 100]], &mut fuel),
             Err(StorageError::Budget)
         );
         assert!(fuel > 0 && fuel < 16);
-        assert_eq!(queries.runtime_entries[&OrderedTerm(bound)].len(), 2);
+        assert_eq!(queries.runtime_entries[&bound].len(), 2);
 
         let declaration = DeclarationId {
             package: 98,
@@ -395,10 +443,7 @@ mod tests {
             Err(StorageError::Budget)
         );
         assert!(fuel > 0);
-        assert_eq!(
-            queries.comptime_entries[&OrderedTerm(pointer.clone())].len(),
-            1
-        );
+        assert_eq!(queries.comptime_entries[&pointer].len(), 1);
 
         let declaration = DeclarationId {
             package: 98,
