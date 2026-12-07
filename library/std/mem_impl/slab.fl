@@ -59,7 +59,11 @@ static mim_heap_init_lock: AtomicU64 = static_atomic_u64(0);
 struct BinState {
     lock: u64,
     active_head: usize,
+    mag_head: usize,
+    mag_count: usize,
 }
+
+const BIN_MAGAZINE_CAP: usize = 64;
 
 struct SegmentPool {
     lock: u64,
@@ -195,6 +199,16 @@ pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
 unsafe fn cpu_pause() {
     inline if build.target.is_arch(.x86_64) {
         X86.pause'intrinsic();
+    }
+}
+
+unsafe fn prefetch_addr(addr: usize) {
+    inline if build.target.is_arch(.x86_64) {
+        if addr != 0 {
+            X86.prefetch_t0'intrinsic(addr);
+        }
+    } else {
+        let _ = addr;
     }
 }
 
@@ -798,9 +812,14 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
             null => error AllocErr.InvalidLayout,
         };
     }
-    let bin = layout_to_bin(size, align) match {
-        b? => b,
-        null => return mim_large_allocate(layout, size, align, false),
+    -- Fast path bin resolution for common <= 128 B, <= 16 B aligned requests
+    let bin: usize = if size <= 128 and align <= 16 {
+        builtin.math.wrapping_shr<usize>(size - 1, 4)
+    } else {
+        layout_to_bin(size, align) match {
+            b? => b,
+            null => return mim_large_allocate(layout, size, align, false),
+        }
     };
     let heap_addr = ensure_global_heap()!;
     let bin_addr = builtin.math.wrapping_add<usize>(heap_addr, bin * BIN_STRIDE);
@@ -808,16 +827,28 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
     unsafe {
         spin_lock_addr(bin_addr);
         let bin_ptr = builtin.mem.raw_ptr<BinState>(bin_addr);
-        let meta_addr = bin_ptr.active_head.*;
 
+        -- Ultra-fast path 0: per-bin L1-hot LIFO magazine pop (single cache line!)
+        let mag_head = bin_ptr.mag_head.*;
+        if mag_head != 0 {
+            let next_mag = builtin.mem.raw_read<usize>(mag_head);
+            bin_ptr.mag_head.* = next_mag;
+            bin_ptr.mag_count.* = bin_ptr.mag_count.* - 1;
+            prefetch_addr(next_mag);
+            spin_unlock_addr(bin_addr);
+            return RawBlock.from_raw_parts(mag_head, layout);
+        }
+
+        let meta_addr = bin_ptr.active_head.*;
         if meta_addr != 0 {
             let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
-            -- Fast path A: intrusive free-list pop (2 loads + 1 store)
+            -- Fast path A: intrusive free-list pop with prefetch
             let free_head = pm.free_list.*;
             if free_head != 0 {
                 let next_free = builtin.mem.raw_read<usize>(free_head);
                 pm.free_list.* = next_free;
                 pm.used_count.* = pm.used_count.* + 1;
+                prefetch_addr(next_free);
                 if next_free == 0 and pm.bump_ptr.* >= pm.bump_end.* {
                     bin_unlink_page(bin_ptr, meta_addr);
                 }
@@ -866,14 +897,12 @@ pub fn mim_allocate_zeroed(layout: Layout) -> !AllocErr RawBlock {
             null => error AllocErr.InvalidLayout,
         };
     }
-    layout_to_bin(size, align) match {
-        _? => {
-            let block = mim_allocate(layout)!;
-            unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
-            block
-        },
-        null => mim_large_allocate(layout, size, align, true),
+    if size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE {
+        return mim_large_allocate(layout, size, align, true);
     }
+    let block = mim_allocate(layout)!;
+    unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
+    block
 }
 
 pub unsafe fn mim_deallocate(block: RawBlock) {
@@ -885,13 +914,10 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
     if size == 0 or addr == 0 {
         return;
     }
-    let _ = layout_to_bin(size, align) match {
-        _? => {},
-        null => {
-            mim_large_deallocate(block, size);
-            return;
-        },
-    };
+    if size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE {
+        mim_large_deallocate(block, size);
+        return;
+    }
 
     let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
     if heap_u64 == 0 {
@@ -899,18 +925,66 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
     }
     let heap_addr = u64_to_usize_raw(heap_u64);
 
-    -- O(1) segment & page metadata lookup via 2 MiB bitmask
+    -- Fast path 0: push into per-bin L1-hot LIFO magazine without touching PageMeta!
+    let fast_bin: usize = if size <= 128 and align <= 16 {
+        builtin.math.wrapping_shr<usize>(size - 1, 4)
+    } else {
+        layout_to_bin(size, align) match {
+            b? => b,
+            null => {
+                mim_large_deallocate(block, size);
+                return;
+            },
+        }
+    };
+    let fast_bin_addr = builtin.math.wrapping_add<usize>(heap_addr, fast_bin * BIN_STRIDE);
+    spin_lock_addr(fast_bin_addr);
+    let fast_bin_ptr = builtin.mem.raw_ptr<BinState>(fast_bin_addr);
+    let mcount = fast_bin_ptr.mag_count.*;
+    if mcount < BIN_MAGAZINE_CAP {
+        builtin.mem.raw_write<usize>(addr, fast_bin_ptr.mag_head.*);
+        fast_bin_ptr.mag_head.* = addr;
+        fast_bin_ptr.mag_count.* = mcount + 1;
+        spin_unlock_addr(fast_bin_addr);
+        return;
+    }
+
+    -- Magazine full: return directly to owning PageMeta free-list (allows empty-page reclaim)
     let seg_addr = segment_of(addr);
     let page_idx = page_index_of(addr, seg_addr);
     let meta_addr = page_meta_addr_of(seg_addr, page_idx);
     let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
-    let bin = u16_to_usize_raw(pm.bin_idx.*);
-    let bin_addr = builtin.math.wrapping_add<usize>(heap_addr, bin * BIN_STRIDE);
+    let page_bin = u16_to_usize_raw(pm.bin_idx.*);
+    if page_bin != fast_bin {
+        spin_unlock_addr(fast_bin_addr);
+        let real_bin_addr = builtin.math.wrapping_add<usize>(heap_addr, page_bin * BIN_STRIDE);
+        spin_lock_addr(real_bin_addr);
+        let real_bin_ptr = builtin.mem.raw_ptr<BinState>(real_bin_addr);
+        let old_free = pm.free_list.*;
+        builtin.mem.raw_write<usize>(addr, old_free);
+        pm.free_list.* = addr;
+        let new_used = if pm.used_count.* > 0 { pm.used_count.* - 1 } else { 0 };
+        pm.used_count.* = new_used;
+        if new_used == 0 {
+            if pm.in_bin_list.* != 0 and (pm.prev_page.* != 0 or pm.next_page.* != 0) {
+                bin_unlink_page(real_bin_ptr, meta_addr);
+                spin_unlock_addr(real_bin_addr);
+                release_slab_page(heap_addr, seg_addr, page_idx);
+                return;
+            }
+            let page_start = page_data_addr_of(seg_addr, page_idx);
+            pm.free_list.* = 0;
+            pm.bump_ptr.* = page_start;
+            if pm.in_bin_list.* == 0 {
+                bin_link_page(real_bin_ptr, meta_addr);
+            }
+        } else if pm.in_bin_list.* == 0 {
+            bin_link_page(real_bin_ptr, meta_addr);
+        }
+        spin_unlock_addr(real_bin_addr);
+        return;
+    }
 
-    spin_lock_addr(bin_addr);
-    let bin_ptr = builtin.mem.raw_ptr<BinState>(bin_addr);
-
-    -- Push onto intrusive page free-list
     let old_free = pm.free_list.*;
     builtin.mem.raw_write<usize>(addr, old_free);
     pm.free_list.* = addr;
@@ -919,25 +993,22 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
 
     if new_used == 0 {
         if pm.in_bin_list.* != 0 and (pm.prev_page.* != 0 or pm.next_page.* != 0) {
-            -- Another page already serves this bin: recycle this empty 64 KiB page
-            bin_unlink_page(bin_ptr, meta_addr);
-            spin_unlock_addr(bin_addr);
+            bin_unlink_page(fast_bin_ptr, meta_addr);
+            spin_unlock_addr(fast_bin_addr);
             release_slab_page(heap_addr, seg_addr, page_idx);
             return;
         }
-        -- Sole page in bin: reset to fresh bump state for optimal spatial locality
         let page_start = page_data_addr_of(seg_addr, page_idx);
         pm.free_list.* = 0;
         pm.bump_ptr.* = page_start;
         if pm.in_bin_list.* == 0 {
-            bin_link_page(bin_ptr, meta_addr);
+            bin_link_page(fast_bin_ptr, meta_addr);
         }
     } else if pm.in_bin_list.* == 0 {
-        -- Transition full -> partial: relink to bin active list
-        bin_link_page(bin_ptr, meta_addr);
+        bin_link_page(fast_bin_ptr, meta_addr);
     }
 
-    spin_unlock_addr(bin_addr);
+    spin_unlock_addr(fast_bin_addr);
 }
 
 pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
@@ -1026,6 +1097,8 @@ impl Splice for MimAllocator {
         MimAllocator {}
     }
 }
+
+pub typealias SlabAllocator = MimAllocator;
 
 impl Allocator for MimAllocator {
     spec fn alloc_state_view(*self) -> MemoryView {

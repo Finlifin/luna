@@ -1,4 +1,4 @@
-use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, ReallocErr}
+use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, ReallocErr, deliver_alloc}
 use mem_impl.layout.Layout;
 
 {-
@@ -352,6 +352,25 @@ where
         }
     }
 
+    {-
+        Pre-allocate an initial slab of at least `initial_bytes` upfront to avoid
+        geometric multi-chunk growth waste during bulk allocation workloads.
+    -}
+    pub fn with_initial_capacity(initial_bytes: usize) -> !DecideAllocErr(backing) Self {
+        deliver_alloc<backing>(Self.with_initial_capacity_raw(initial_bytes))
+    }
+
+    fn with_initial_capacity_raw(initial_bytes: usize) -> !AllocErr Self {
+        let eff = if initial_bytes < DEFAULT_ARENA_CHUNK_BYTES {
+            DEFAULT_ARENA_CHUNK_BYTES
+        } else {
+            initial_bytes
+        };
+        var arena = ArenaAllocator<.Backing = Backing, .backing = backing>.with_chunk_size(eff);
+        arena.ref.allocate_chunk(eff, 16)!;
+        arena
+    }
+
     pub fn total_allocated(*self) -> usize {
         self.raw_total_allocated.*
     }
@@ -568,57 +587,52 @@ where
         }
     }
 
+    fn alloc_cold(*self, layout: Layout, size: usize, align: usize) -> !AllocErr RawBlock {
+        self.allocate_chunk(size, align)!;
+        let fresh_cursor = self.raw_cursor.*;
+        let fresh_end = self.raw_end.*;
+        let mask = align - 1;
+        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and<usize>(
+            builtin.math.wrapping_add<usize>(fresh_cursor, mask),
+            inv_mask,
+        );
+        if aligned < fresh_cursor or aligned > fresh_end or size > fresh_end - aligned {
+            return error AllocErr.OutOfMemory;
+        }
+        self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+        self.raw_total_allocated.* =
+            builtin.math.wrapping_add<usize>(self.raw_total_allocated.*, size);
+        RawBlock.from_raw_parts(aligned, layout)
+    }
+
     fn alloc_raw(*self, layout: Layout) -> !AllocErr RawBlock {
         let (size, align) = layout_parts_usize(layout) match {
             parts? => parts,
             null => return error AllocErr.InvalidLayout,
-        }
+        };
         if size == 0 {
             return RawBlock.dangling(layout) match {
                 empty? => empty,
                 null => error AllocErr.InvalidLayout,
-            }
+            };
         }
-        -- Hot path: direct cached cursor/end bump with zero header indirection
+        -- Branchless bump fast path: single align-up + overflow-proof remaining check
         let cursor = self.raw_cursor.*;
         let end = self.raw_end.*;
-        if cursor != 0 {
-            fast_align_up(cursor, align) match {
-                aligned? => {
-                    builtin.mem.checked_add_usize(aligned, size) match {
-                        next_cursor? => {
-                            if next_cursor <= end {
-                                self.raw_cursor.* = next_cursor;
-                                self.raw_total_allocated.* =
-                                    builtin.math.wrapping_add<usize>(self.raw_total_allocated.*, size);
-                                return RawBlock.from_raw_parts(aligned, layout);
-                            }
-                        },
-                        null => {},
-                    }
-                },
-                null => {},
-            }
+        let mask = align - 1;
+        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and<usize>(
+            builtin.math.wrapping_add<usize>(cursor, mask),
+            inv_mask,
+        );
+        if aligned >= cursor and aligned <= end and size <= end - aligned {
+            self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+            self.raw_total_allocated.* =
+                builtin.math.wrapping_add<usize>(self.raw_total_allocated.*, size);
+            return RawBlock.from_raw_parts(aligned, layout);
         }
-        -- Cold path: allocate next geometric chunk
-        self.allocate_chunk(size, align)!;
-        let fresh_cursor = self.raw_cursor.*;
-        let fresh_end = self.raw_end.*;
-        let aligned = fast_align_up(fresh_cursor, align) match {
-            addr? => addr,
-            null => return error AllocErr.OutOfMemory,
-        }
-        let next_cursor = builtin.mem.checked_add_usize(aligned, size) match {
-            addr? => addr,
-            null => return error AllocErr.OutOfMemory,
-        }
-        if next_cursor > fresh_end {
-            return error AllocErr.OutOfMemory;
-        }
-        self.raw_cursor.* = next_cursor;
-        self.raw_total_allocated.* =
-            builtin.math.wrapping_add<usize>(self.raw_total_allocated.*, size);
-        RawBlock.from_raw_parts(aligned, layout)
+        self.alloc_cold(layout, size, align)
     }
 
     fn tail_reclaim(*self, block: RawBlock) {

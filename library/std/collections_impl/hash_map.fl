@@ -1,33 +1,45 @@
 use builtin.fmt.{ByteWriter, Debug}
+use collections_impl.swiss_group.{
+    CTRL_DELETED,
+    CTRL_EMPTY,
+    GROUP_WIDTH,
+    MIN_SWISS_CAP,
+    group_match_byte,
+    group_match_empty,
+    group_match_empty_or_deleted,
+    h1_index,
+    h2_tag,
+    is_ctrl_full,
+    mask_clear_lowest_bit,
+    mask_lowest_bit_index,
+    max_load_for_cap,
+    reset_ctrl_all,
+    set_ctrl,
+};
 use hash_impl.sip.RandomState;
-use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
+use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, RawBlock}
 use mem_impl.layout.Layout;
 use string_impl.string.{String, raw_slot_equals_str}
 
 {-
-    Open-addressed linear-probing HashMap<K, V, .A, .allocator> and its
-    consuming iterator HashMapIter<K, V, .A, .allocator>.
+    SwissTable-architecture open-addressed `HashMap<K, V, .S, .A, .allocator>`
+    with 16-way SIMD control-byte probing (`std.asm.X86.sse2` + portable SWAR
+    fallback), triangular group probing, 87.5% max load factor, tombstone-free
+    deletion when a group still contains an EMPTY slot, borrowed `?*V` lookup
+    (`get_ptr` / `get_mut`), and `Entry` / `OccupiedEntry` / `VacantEntry` API.
 
-    Storage uses one allocator-backed slab partitioned as:
-        [states: u8 * cap | hashes: u64 * cap | keys: K * cap | vals: V * cap]
-    with power-of-two bucket capacity >= 8, 75% max load (including tombstones),
-    SplitMix64 finalizer mixing, zero extra storage overhead when backed by a
-    global allocator, and exact affine (Once) cleanup for keys and values.
+    Slab layout (single allocator block per table):
+        [ctrl: u8 * (cap + 16) | keys: K * cap | vals: V * cap | hashes: u64 * cap]
+    Hot lookup paths touch only `ctrl` (16-byte SIMD vector) and matched `keys`/`vals`,
+    while trailing `hashes` enables zero-rehash growth without extra trait bounds.
 -}
-const STATE_EMPTY: u8 = 0;
-
-const STATE_FULL: u8 = 1;
-
-const STATE_TOMBSTONE: u8 = 2;
-
-const MIN_TABLE_CAP: usize = 8;
 
 struct TableLayout {
     total_bytes: usize,
     align: u64,
-    hashes_offset: usize,
     keys_offset: usize,
     vals_offset: usize,
+    hashes_offset: usize,
 }
 
 derive Clone, Copy for TableLayout;
@@ -41,6 +53,17 @@ derive Clone, Copy for InsertProbe;
 
 fn retire_value(value: T) where T {}
 
+pure fn elem_stride_fast() -> usize where T {
+    let size = Type.size_of(T);
+    if size == 0 {
+        return 0;
+    }
+    let align = Type.align_of(T);
+    let mask = align - 1;
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
+}
+
 fn elem_stride() -> ?usize where T {
     let size = Type.size_of(T);
     if size == 0 {
@@ -50,7 +73,7 @@ fn elem_stride() -> ?usize where T {
     builtin.mem.align_up_usize(size, align)
 }
 
-fn max_usize(a: usize, b: usize) -> usize {
+pure fn max_usize(a: usize, b: usize) -> usize {
     if a >= b { a } else { b }
 }
 
@@ -59,83 +82,87 @@ where
     K,
     V,
 {
-    if cap == 0 {
+    if cap < MIN_SWISS_CAP {
         return null;
     }
     let _ = Layout.of<K>() match {
         found? => found,
         null => return null,
-    }
+    };
     let _ = Layout.of<V>() match {
         found? => found,
         null => return null,
-    }
+    };
+    let ctrl_bytes = builtin.mem.checked_add_usize(cap, GROUP_WIDTH) match {
+        v? => v,
+        null => return null,
+    };
     let u64_align = Type.align_of(u64);
     let k_align = Type.align_of(K);
     let v_align = Type.align_of(V);
-    let max_align_usize = max_usize(u64_align, max_usize(k_align, v_align));
+    let max_align_usize = max_usize(16, max_usize(u64_align, max_usize(k_align, v_align)));
     let align_u64 = builtin.compiler.try_usize_to_u64(max_align_usize) match {
         v? => v,
         null => return null,
-    }
-    let hashes_offset = builtin.mem.align_up_usize(cap, u64_align) match {
-        v? => v,
-        null => return null,
-    }
-    let hashes_bytes = builtin.mem.checked_mul_usize(cap, 8) match {
-        v? => v,
-        null => return null,
-    }
-    let after_hashes = builtin.mem.checked_add_usize(hashes_offset, hashes_bytes) match {
-        v? => v,
-        null => return null,
-    }
+    };
     let key_stride = elem_stride<K>() match {
         v? => v,
         null => return null,
-    }
-    let keys_offset = builtin.mem.align_up_usize(after_hashes, k_align) match {
+    };
+    let keys_offset = builtin.mem.align_up_usize(ctrl_bytes, k_align) match {
         v? => v,
         null => return null,
-    }
+    };
     let keys_bytes = builtin.mem.checked_mul_usize(cap, key_stride) match {
         v? => v,
         null => return null,
-    }
+    };
     let after_keys = builtin.mem.checked_add_usize(keys_offset, keys_bytes) match {
         v? => v,
         null => return null,
-    }
+    };
     let val_stride = elem_stride<V>() match {
         v? => v,
         null => return null,
-    }
+    };
     let vals_offset = builtin.mem.align_up_usize(after_keys, v_align) match {
         v? => v,
         null => return null,
-    }
+    };
     let vals_bytes = builtin.mem.checked_mul_usize(cap, val_stride) match {
         v? => v,
         null => return null,
-    }
-    let total_bytes = builtin.mem.checked_add_usize(vals_offset, vals_bytes) match {
+    };
+    let after_vals = builtin.mem.checked_add_usize(vals_offset, vals_bytes) match {
         v? => v,
         null => return null,
-    }
+    };
+    let hashes_offset = builtin.mem.align_up_usize(after_vals, u64_align) match {
+        v? => v,
+        null => return null,
+    };
+    let hashes_bytes = builtin.mem.checked_mul_usize(cap, 8) match {
+        v? => v,
+        null => return null,
+    };
+    let total_bytes = builtin.mem.checked_add_usize(hashes_offset, hashes_bytes) match {
+        v? => v,
+        null => return null,
+    };
     let total_u64 = builtin.compiler.try_usize_to_u64(total_bytes) match {
         v? => v,
         null => return null,
-    }
+    };
     let _ = Layout.new(total_u64, align_u64) match {
         found? => found,
         null => return null,
-    }
+    };
     TableLayout {
         total_bytes: total_bytes,
         align: align_u64,
-        hashes_offset: hashes_offset,
         keys_offset: keys_offset,
         vals_offset: vals_offset,
+        hashes_offset: hashes_offset,
     }
 }
 
@@ -143,147 +170,114 @@ fn layout_for_table(tl: TableLayout) -> ?Layout {
     let total_u64 = builtin.compiler.try_usize_to_u64(tl.total_bytes) match {
         v? => v,
         null => return null,
-    }
+    };
     Layout.new(total_u64, tl.align)
 }
 
-fn state_addr(base: usize, index: usize) -> usize {
-    builtin.mem.checked_add_usize(base, index) match {
-        addr? => addr,
-        null => base,
+pure fn fast_keys_offset(cap: usize) -> usize where K {
+    let ctrl_bytes = builtin.math.wrapping_add<usize>(cap, GROUP_WIDTH);
+    let align = Type.align_of(K);
+    if align <= 1 {
+        return ctrl_bytes;
     }
+    let mask = align - 1;
+    let inv = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(ctrl_bytes, mask), inv)
 }
 
-fn hash_addr(base: usize, hashes_offset: usize, index: usize) -> usize {
-    let byte_off = builtin.mem.checked_mul_usize(index, 8) match {
-        v? => v,
-        null => 0,
+pure fn fast_vals_offset(cap: usize, keys_offset: usize) -> usize where K, V {
+    let after_keys = builtin.math.wrapping_add<usize>(
+        keys_offset,
+        builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<K>()),
+    );
+    let align = Type.align_of(V);
+    if align <= 1 {
+        return after_keys;
     }
-    let rel = builtin.mem.checked_add_usize(hashes_offset, byte_off) match {
-        v? => v,
-        null => hashes_offset,
-    }
-    builtin.mem.checked_add_usize(base, rel) match {
-        addr? => addr,
-        null => base,
-    }
+    let mask = align - 1;
+    let inv = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(after_keys, mask), inv)
 }
 
-fn key_addr(base: usize, tl: TableLayout, index: usize) -> usize where K {
+pure fn fast_hashes_offset(cap: usize, vals_offset: usize) -> usize where V {
+    let after_vals = builtin.math.wrapping_add<usize>(
+        vals_offset,
+        builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<V>()),
+    );
+    let mask: usize = 7;
+    let inv = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(after_vals, mask), inv)
+}
+
+pure fn ctrl_addr(base: usize, index: usize) -> usize {
+    builtin.math.wrapping_add<usize>(base, index)
+}
+
+pure fn hash_addr_fast(base: usize, hashes_offset: usize, index: usize) -> usize {
+    builtin.math.wrapping_add<usize>(
+        base,
+        builtin.math.wrapping_add<usize>(
+            hashes_offset,
+            builtin.math.wrapping_shl<usize>(index, 3u32),
+        ),
+    )
+}
+
+pure fn key_addr_fast(base: usize, keys_offset: usize, index: usize) -> usize where K {
     if Type.size_of(K) == 0 {
         return Type.align_of(K);
     }
-    let stride = elem_stride<K>() match {
-        s? => s,
-        null => return Type.align_of(K),
-    }
-    let byte_off = builtin.mem.checked_mul_usize(index, stride) match {
-        v? => v,
-        null => 0,
-    }
-    let rel = builtin.mem.checked_add_usize(tl.keys_offset, byte_off) match {
-        v? => v,
-        null => tl.keys_offset,
-    }
-    builtin.mem.checked_add_usize(base, rel) match {
-        addr? => addr,
-        null => base,
-    }
+    builtin.math.wrapping_add<usize>(
+        base,
+        builtin.math.wrapping_add<usize>(
+            keys_offset,
+            builtin.math.wrapping_mul<usize>(index, elem_stride_fast<K>()),
+        ),
+    )
 }
 
-fn val_addr(base: usize, tl: TableLayout, index: usize) -> usize where V {
+pure fn val_addr_fast(base: usize, vals_offset: usize, index: usize) -> usize where V {
     if Type.size_of(V) == 0 {
         return Type.align_of(V);
     }
-    let stride = elem_stride<V>() match {
-        s? => s,
-        null => return Type.align_of(V),
-    }
-    let byte_off = builtin.mem.checked_mul_usize(index, stride) match {
-        v? => v,
-        null => 0,
-    }
-    let rel = builtin.mem.checked_add_usize(tl.vals_offset, byte_off) match {
-        v? => v,
-        null => tl.vals_offset,
-    }
-    builtin.mem.checked_add_usize(base, rel) match {
-        addr? => addr,
-        null => base,
-    }
+    builtin.math.wrapping_add<usize>(
+        base,
+        builtin.math.wrapping_add<usize>(
+            vals_offset,
+            builtin.math.wrapping_mul<usize>(index, elem_stride_fast<V>()),
+        ),
+    )
 }
 
-pure fn mix_hash(h: u64) -> u64 {
-    let x0 = builtin.math.bit_xor(h, h / 1073741824);
-    let w0 = x0'bitvec.as(u128);
-    assumes w0 <= 18446744073709551615;
-    let p0 = (w0 * 13787848793156543929)'bitvec[0..64].as(u64);
-    let x1 = builtin.math.bit_xor(p0, p0 / 134217728);
-    let w1 = x1'bitvec.as(u128);
-    assumes w1 <= 18446744073709551615;
-    let p1 = (w1 * 10723151780598845931)'bitvec[0..64].as(u64);
-    builtin.math.bit_xor(p1, p1 / 2147483648)
-}
-
-fn bucket_index(mixed_hash: u64, cap: usize) -> usize {
-    if cap == 0 {
+pure fn buckets_for_capacity(needed: usize) -> ?usize {
+    if needed == 0 {
         return 0;
     }
-    let cap_u64 = builtin.compiler.try_usize_to_u64(cap) match {
-        v? => v,
-        null => return 0,
-    }
-    if cap_u64 == 0 {
-        return 0;
-    }
-    let slot_u64 = mixed_hash % cap_u64;
-    let slot = builtin.compiler.try_u64_to_usize(slot_u64) match {
-        v? => v,
-        null => return 0,
-    }
-    if slot < cap { slot } else { 0 }
-}
-
-pure fn next_ring_index(idx: usize, cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let last = cap - 1;
-    if idx < last { idx + 1 } else { 0 }
-}
-
-pure fn max_entries_for_buckets(cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    cap - cap / 4
-}
-
-pure fn exceeds_load(used: usize, cap: usize) -> bool {
-    if cap == 0 {
-        return true;
-    }
-    used >= max_entries_for_buckets(cap)
-}
-
-fn buckets_for_capacity(capacity: usize) -> ?usize {
-    if capacity == 0 {
-        return 0;
-    }
-    var cap: usize = MIN_TABLE_CAP;
-    let two: usize = 2;
-    while true {
-        if max_entries_for_buckets(cap) >= capacity {
-            return cap;
-        }
-        cap = builtin.mem.checked_mul_usize(cap, two) match {
+    var cap: usize = MIN_SWISS_CAP;
+    while max_load_for_cap(cap) < needed {
+        cap = builtin.mem.checked_mul_usize(cap, 2) match {
             next? => next,
             null => return null,
-        }
+        };
     }
+    cap
 }
 
-fn dealloc_table(alloc: *A, addr: usize, cap: usize)
+-- Fast SplitMix64 avalanche ensuring high-entropy h1 (low bits) and h2 (top 7 bits)
+pure fn mix_hash(raw: u64) -> u64 {
+    var z = builtin.math.wrapping_add<u64>(raw, 11400714819323198485u64);
+    z = builtin.math.wrapping_mul<u64>(
+        builtin.math.bit_xor<u64>(z, builtin.math.wrapping_shr<u64>(z, 30u32)),
+        13787848793156543929u64,
+    );
+    z = builtin.math.wrapping_mul<u64>(
+        builtin.math.bit_xor<u64>(z, builtin.math.wrapping_shr<u64>(z, 27u32)),
+        10723151780598845931u64,
+    );
+    builtin.math.bit_xor<u64>(z, builtin.math.wrapping_shr<u64>(z, 31u32))
+}
+
+unsafe fn dealloc_table(alloc: *A, addr: usize, cap: usize)
 where
     K,
     V,
@@ -293,59 +287,71 @@ where
     if addr == 0 or cap == 0 {
         return;
     }
-    let tl = table_layout<K, V>(cap) match {
-        v? => v,
-        null => return,
-    }
-    let layout = layout_for_table(tl) match {
-        v? => v,
-        null => return,
-    }
-    unsafe {
-        alloc
-            .as(Allocator)
-            .deallocate(RawBlock.from_raw_parts(addr, layout));
-    }
+    table_layout<K, V>(cap) match {
+        tl? => {
+            layout_for_table(tl) match {
+                layout? => {
+                    alloc
+                        .as(Allocator)
+                        .deallocate(RawBlock.from_raw_parts(addr, layout));
+                },
+                null => {},
+            };
+        },
+        null => {},
+    };
 }
 
 unsafe fn place_empty_entry(
-    dst_addr: usize,
-    dst_tl: TableLayout,
-    dst_cap: usize,
+    addr: usize,
+    tl: TableLayout,
+    cap: usize,
     hash: u64,
     key: K,
-    val: V,
+    value: V,
 ) -> bool
 where
     K,
     V,
 {
-    var idx = bucket_index(hash, dst_cap);
-    var steps: usize = 0;
-    while steps < dst_cap {
-        let s_addr = state_addr(dst_addr, idx);
-        let st = unsafe { builtin.mem.raw_read<u8>(s_addr) }
-        if st == STATE_EMPTY {
-            unsafe {
-                builtin.mem.raw_write<u8>(s_addr, STATE_FULL);
-                builtin
-                    .mem
-                    .raw_write<u64>(hash_addr(dst_addr, dst_tl.hashes_offset, idx), hash);
-                builtin
-                    .mem
-                    .raw_write<K>(key_addr<K>(dst_addr, dst_tl, idx), key);
-                builtin
-                    .mem
-                    .raw_write<V>(val_addr<V>(dst_addr, dst_tl, idx), val);
-            }
+    let mask = cap - 1;
+    let tag = h2_tag(hash);
+    var pos = h1_index(hash, cap);
+    var stride: usize = 0;
+    while stride < cap {
+        let avail = group_match_empty_or_deleted(addr, pos);
+        if avail != 0 {
+            let lane = mask_lowest_bit_index(avail);
+            let slot = builtin.math.bit_and<usize>(pos + lane, mask);
+            set_ctrl(addr, cap, slot, tag);
+            builtin.mem.raw_write<u64>(hash_addr_fast(addr, tl.hashes_offset, slot), hash);
+            builtin.mem.raw_write<K>(key_addr_fast<K>(addr, tl.keys_offset, slot), key);
+            builtin.mem.raw_write<V>(val_addr_fast<V>(addr, tl.vals_offset, slot), value);
             return true;
         }
-        idx = next_ring_index(idx, dst_cap);
-        steps = steps + 1;
+        stride = stride + GROUP_WIDTH;
+        pos = builtin.math.bit_and<usize>(pos + stride, mask);
     }
     retire_value<K>(key);
-    retire_value<V>(val);
+    retire_value<V>(value);
     false
+}
+
+-- Check whether removing `slot` can write `CTRL_EMPTY` directly without breaking probe chains.
+unsafe fn can_erase_as_empty(addr: usize, cap: usize, slot: usize) -> bool {
+    let mask = cap - 1;
+    let index_before = builtin.math.bit_and<usize>(
+        builtin.math.wrapping_sub<usize>(slot, GROUP_WIDTH),
+        mask,
+    );
+    let empty_before = group_match_empty(addr, index_before);
+    let empty_after = group_match_empty(addr, slot);
+    if empty_before == 0 or empty_after == 0 {
+        return false;
+    }
+    let lz = builtin.math.leading_zeros<u32>(builtin.math.wrapping_shl<u32>(empty_before, 16u32));
+    let tz = builtin.math.trailing_zeros<u32>(empty_after);
+    (lz + tz) < 16u32
 }
 
 pub struct HashMap
@@ -383,23 +389,20 @@ where
         self.raw_tombstones.* = 0;
         self.raw_cap.* = 0;
         if addr != 0 and cap != 0 {
-            table_layout<K, V>(cap) match {
-                tl? => {
-                    var i: usize = 0;
-                    while i < cap {
-                        let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, i)) }
-                        if st == STATE_FULL {
-                            let k = unsafe { builtin.mem.raw_read<K>(key_addr<K>(addr, tl, i)) }
-                            let v = unsafe { builtin.mem.raw_read<V>(val_addr<V>(addr, tl, i)) }
-                            retire_value<K>(k);
-                            retire_value<V>(v);
-                        }
-                        i = i + 1;
-                    }
-                },
-                null => {},
+            let k_off = fast_keys_offset<K>(cap);
+            let v_off = fast_vals_offset<K, V>(cap, k_off);
+            var i: usize = 0;
+            while i < cap {
+                let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, i)) };
+                if is_ctrl_full(st) {
+                    let k = unsafe { builtin.mem.raw_read<K>(key_addr_fast<K>(addr, k_off, i)) };
+                    let v = unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(addr, v_off, i)) };
+                    retire_value<K>(k);
+                    retire_value<V>(v);
+                }
+                i = i + 1;
             }
-            dealloc_table<K, V, A>(alloc, addr, cap);
+            unsafe { dealloc_table<K, V, A>(alloc, addr, cap); }
         }
     }
 }
@@ -471,32 +474,30 @@ where
                 retire_value<S>(hash_builder);
                 return error AllocErr.InvalidLayout;
             },
-        }
+        };
         let tl = table_layout<K, V>(target_cap) match {
             v? => v,
             null => {
                 retire_value<S>(hash_builder);
                 return error AllocErr.InvalidLayout;
             },
-        }
+        };
         let layout = layout_for_table(tl) match {
             v? => v,
             null => {
                 retire_value<S>(hash_builder);
                 return error AllocErr.InvalidLayout;
             },
-        }
+        };
         let block = alloc.as(Allocator).allocate(layout) match {
             b! => b,
             error err => {
                 retire_value<S>(hash_builder);
                 return error err;
             },
-        }
+        };
         let addr = block.address();
-        unsafe {
-            builtin.mem.set_bytes(addr, STATE_EMPTY, target_cap);
-        }
+        unsafe { reset_ctrl_all(addr, target_cap); }
         HashMap<K, V, .S = S, .A = A, .allocator = alloc> {
             raw_addr: addr,
             raw_len: 0,
@@ -519,7 +520,7 @@ where
     }
 
     pub fn capacity(*self) -> usize {
-        max_entries_for_buckets(self.raw_cap.*)
+        max_load_for_cap(self.raw_cap.*)
     }
 
     pub fn bucket_count(*self) -> usize {
@@ -538,68 +539,57 @@ where
         if addr == 0 or cap == 0 {
             return;
         }
-        let tl = table_layout<K, V>(cap) match {
-            v? => v,
-            null => return,
-        }
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
         var i: usize = 0;
         while i < cap {
-            let s_addr = state_addr(addr, i);
-            let st = unsafe { builtin.mem.raw_read<u8>(s_addr) }
-            if st == STATE_FULL {
-                let k = unsafe { builtin.mem.raw_read<K>(key_addr<K>(addr, tl, i)) }
-                let v = unsafe { builtin.mem.raw_read<V>(val_addr<V>(addr, tl, i)) }
+            let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, i)) };
+            if is_ctrl_full(st) {
+                let k = unsafe { builtin.mem.raw_read<K>(key_addr_fast<K>(addr, k_off, i)) };
+                let v = unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(addr, v_off, i)) };
                 retire_value<K>(k);
                 retire_value<V>(v);
             }
             i = i + 1;
         }
-        unsafe {
-            builtin.mem.set_bytes(addr, STATE_EMPTY, cap);
-        }
+        unsafe { reset_ctrl_all(addr, cap); }
     }
 
     fn rehash_to(*self, new_cap: usize) -> !AllocErr void {
         let new_tl = table_layout<K, V>(new_cap) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        }
+        };
         let new_layout = layout_for_table(new_tl) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        }
+        };
         let old_addr = self.raw_addr.*;
         let old_cap = self.raw_cap.*;
+        let block = alloc.as(Allocator).allocate(new_layout)!;
+        let new_addr = block.address();
+        unsafe { reset_ctrl_all(new_addr, new_cap); }
+
         if old_addr != 0 and old_cap != 0 {
-            let old_tl = table_layout<K, V>(old_cap) match {
-                v? => v,
-                null => return error AllocErr.InvalidLayout,
-            }
-            let block = alloc.as(Allocator).allocate(new_layout)!;
-            let new_addr = block.address();
-            unsafe {
-                builtin.mem.set_bytes(new_addr, STATE_EMPTY, new_cap);
-            }
+            let old_k_off = fast_keys_offset<K>(old_cap);
+            let old_v_off = fast_vals_offset<K, V>(old_cap, old_k_off);
+            let old_h_off = fast_hashes_offset<V>(old_cap, old_v_off);
             var new_len: usize = 0;
             var i: usize = 0;
             while i < old_cap {
-                let st = unsafe { builtin.mem.raw_read<u8>(state_addr(old_addr, i)) }
-                if st == STATE_FULL {
+                let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(old_addr, i)) };
+                if is_ctrl_full(st) {
                     let h = unsafe {
-                        builtin
-                            .mem
-                            .raw_read<u64>(hash_addr(old_addr, old_tl.hashes_offset, i))
-                    }
-                    let k = unsafe { builtin.mem.raw_read<K>(key_addr<K>(old_addr, old_tl, i)) }
-                    let v = unsafe { builtin.mem.raw_read<V>(val_addr<V>(old_addr, old_tl, i)) }
-                    let placed = unsafe {
-                        place_empty_entry<K, V>(new_addr, new_tl, new_cap, h, k, v)
-                    }
-                    if placed {
-                        new_len = builtin.mem.checked_add_usize(new_len, 1) match {
-                            n? => n,
-                            null => new_len,
-                        }
+                        builtin.mem.raw_read<u64>(hash_addr_fast(old_addr, old_h_off, i))
+                    };
+                    let k = unsafe {
+                        builtin.mem.raw_read<K>(key_addr_fast<K>(old_addr, old_k_off, i))
+                    };
+                    let v = unsafe {
+                        builtin.mem.raw_read<V>(val_addr_fast<V>(old_addr, old_v_off, i))
+                    };
+                    if unsafe { place_empty_entry<K, V>(new_addr, new_tl, new_cap, h, k, v) } {
+                        new_len = new_len + 1;
                     }
                 }
                 i = i + 1;
@@ -608,13 +598,8 @@ where
             self.raw_len.* = new_len;
             self.raw_tombstones.* = 0;
             self.raw_cap.* = new_cap;
-            dealloc_table<K, V, A>(alloc, old_addr, old_cap);
+            unsafe { dealloc_table<K, V, A>(alloc, old_addr, old_cap); }
             return;
-        }
-        let block = alloc.as(Allocator).allocate(new_layout)!;
-        let new_addr = block.address();
-        unsafe {
-            builtin.mem.set_bytes(new_addr, STATE_EMPTY, new_cap);
         }
         self.raw_addr.* = new_addr;
         self.raw_len.* = 0;
@@ -627,7 +612,7 @@ where
         let required = builtin.mem.checked_add_usize(len, additional) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        }
+        };
         if required == 0 {
             return;
         }
@@ -636,23 +621,21 @@ where
         let used = builtin.mem.checked_add_usize(required, tombs) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        }
-        if cap != 0 and max_entries_for_buckets(cap) >= used {
+        };
+        if cap != 0 and max_load_for_cap(cap) >= used {
             return;
         }
         if cap != 0 and len == 0 {
-            unsafe {
-                builtin.mem.set_bytes(self.raw_addr.*, STATE_EMPTY, cap);
-            }
+            unsafe { reset_ctrl_all(self.raw_addr.*, cap); }
             self.raw_tombstones.* = 0;
-            if max_entries_for_buckets(cap) >= required {
+            if max_load_for_cap(cap) >= required {
                 return;
             }
         }
         let target_cap = buckets_for_capacity(required) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        }
+        };
         if cap != 0 and target_cap <= cap {
             self.rehash_to(cap)
         } else {
@@ -676,212 +659,269 @@ where
         mix_hash(self.raw_build_hasher.as(BuildHasher).hash_one(key))
     }
 
+    -- 16-way SIMD SwissTable probe for lookup (zero hash-array reads!).
     fn find_slot(*self, key: *K, target_hash: u64) -> ?usize {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
-        let len = self.raw_len.*;
-        if addr == 0 or cap == 0 or len == 0 {
+        if addr == 0 or cap == 0 or self.raw_len.* == 0 {
             return null;
         }
-        let tl = table_layout<K, V>(cap) match {
-            v? => v,
-            null => return null,
-        }
-        var idx = bucket_index(target_hash, cap);
-        var steps: usize = 0;
-        while steps < cap {
-            let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, idx)) }
-            if st == STATE_EMPTY {
+        let k_off = fast_keys_offset<K>(cap);
+        let mask = cap - 1;
+        let tag = h2_tag(target_hash);
+        var pos = h1_index(target_hash, cap);
+        var stride: usize = 0;
+
+        while stride < cap {
+            var match_mask = unsafe { group_match_byte(addr, pos, tag) };
+            while match_mask != 0 {
+                let lane = mask_lowest_bit_index(match_mask);
+                let slot = builtin.math.bit_and<usize>(pos + lane, mask);
+                let k_ptr = unsafe {
+                    builtin.mem.raw_ptr<K>(key_addr_fast<K>(addr, k_off, slot))
+                };
+                if k_ptr.as(Eq).eq(key) {
+                    return slot;
+                }
+                match_mask = mask_clear_lowest_bit(match_mask);
+            }
+            if unsafe { group_match_empty(addr, pos) } != 0 {
                 return null;
             }
-            if st == STATE_FULL {
-                let stored_hash = unsafe {
-                    builtin
-                        .mem
-                        .raw_read<u64>(hash_addr(addr, tl.hashes_offset, idx))
-                }
-                if stored_hash == target_hash {
-                    let k_slot = key_addr<K>(addr, tl, idx);
-                    var existing = unsafe { builtin.mem.raw_read<K>(k_slot) }
-                    let matched = existing.ref.as(Eq).eq(key);
-                    unsafe {
-                        builtin.mem.raw_write<K>(k_slot, existing);
-                    }
-                    if matched {
-                        return idx;
-                    }
-                }
-            }
-            idx = next_ring_index(idx, cap);
-            steps = steps + 1;
+            stride = stride + GROUP_WIDTH;
+            pos = builtin.math.bit_and<usize>(pos + stride, mask);
         }
         null
     }
 
-    fn probe_for_insert(*self, key: *K, target_hash: u64) -> ?InsertProbe {
+    -- 16-way SIMD SwissTable probe for insertion (returns existing slot or first empty/deleted).
+    fn probe_insert(*self, key: *K, target_hash: u64) -> ?InsertProbe {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
         if addr == 0 or cap == 0 {
             return null;
         }
-        let tl = table_layout<K, V>(cap) match {
-            v? => v,
-            null => return null,
-        }
-        var idx = bucket_index(target_hash, cap);
-        var steps: usize = 0;
-        var first_tombstone: ?usize = null;
-        while steps < cap {
-            let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, idx)) }
-            if st == STATE_EMPTY {
-                let dst = first_tombstone match {
-                    t? => t,
-                    null => idx,
+        let k_off = fast_keys_offset<K>(cap);
+        let mask = cap - 1;
+        let tag = h2_tag(target_hash);
+        var pos = h1_index(target_hash, cap);
+        var stride: usize = 0;
+        var first_avail: ?usize = null;
+
+        while stride < cap {
+            var match_mask = unsafe { group_match_byte(addr, pos, tag) };
+            while match_mask != 0 {
+                let lane = mask_lowest_bit_index(match_mask);
+                let slot = builtin.math.bit_and<usize>(pos + lane, mask);
+                let k_ptr = unsafe {
+                    builtin.mem.raw_ptr<K>(key_addr_fast<K>(addr, k_off, slot))
+                };
+                if k_ptr.as(Eq).eq(key) {
+                    return InsertProbe { found: true, slot: slot };
                 }
-                return InsertProbe { found: false, slot: dst };
+                match_mask = mask_clear_lowest_bit(match_mask);
             }
-            if st == STATE_TOMBSTONE {
-                if first_tombstone.is_none() {
-                    first_tombstone = idx;
-                }
-            } else if st == STATE_FULL {
-                let stored_hash = unsafe {
-                    builtin
-                        .mem
-                        .raw_read<u64>(hash_addr(addr, tl.hashes_offset, idx))
-                }
-                if stored_hash == target_hash {
-                    let k_slot = key_addr<K>(addr, tl, idx);
-                    var existing = unsafe { builtin.mem.raw_read<K>(k_slot) }
-                    let matched = existing.ref.as(Eq).eq(key);
-                    unsafe {
-                        builtin.mem.raw_write<K>(k_slot, existing);
-                    }
-                    if matched {
-                        return InsertProbe { found: true, slot: idx };
-                    }
+            if first_avail.is_none() {
+                let avail_mask = unsafe { group_match_empty_or_deleted(addr, pos) };
+                if avail_mask != 0 {
+                    let lane = mask_lowest_bit_index(avail_mask);
+                    first_avail = builtin.math.bit_and<usize>(pos + lane, mask);
                 }
             }
-            idx = next_ring_index(idx, cap);
-            steps = steps + 1;
+            if unsafe { group_match_empty(addr, pos) } != 0 {
+                return first_avail match {
+                    slot? => InsertProbe { found: false, slot: slot },
+                    null => null,
+                };
+            }
+            stride = stride + GROUP_WIDTH;
+            pos = builtin.math.bit_and<usize>(pos + stride, mask);
         }
-        first_tombstone match {
-            t? => InsertProbe { found: false, slot: t },
+        first_avail match {
+            slot? => InsertProbe { found: false, slot: slot },
             null => null,
         }
     }
 
-    pub fn insert(*self, key: K, value: V) -> !AllocErr ?V {
+    fn ensure_insert_capacity(*self) -> !AllocErr void {
+        let cap = self.raw_cap.*;
         let len = self.raw_len.*;
+        let tombs = self.raw_tombstones.*;
+        let next_used = builtin.mem.checked_add_usize(
+            builtin.mem.checked_add_usize(len, tombs) match {
+                v? => v,
+                null => return error AllocErr.InvalidLayout,
+            },
+            1,
+        ) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        if cap != 0 and max_load_for_cap(cap) >= next_used {
+            return;
+        }
+        if cap == 0 {
+            self.rehash_to(MIN_SWISS_CAP)!;
+            return;
+        }
         let next_len = builtin.mem.checked_add_usize(len, 1) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
+        };
+        -- Clear tombstones in place without doubling when live load is below half of max load
+        if next_len * 2 <= max_load_for_cap(cap) {
+            self.rehash_to(cap)!;
+            return;
         }
-        let cap = self.raw_cap.*;
-        let tombs = self.raw_tombstones.*;
-        if cap == 0 {
-            self.rehash_to(MIN_TABLE_CAP)!;
-        } else {
-            let used = builtin.mem.checked_add_usize(next_len, tombs) match {
-                v? => v,
-                null => cap,
-            }
-            if exceeds_load(used, cap) {
-                if len < cap / 2 and tombs > 0 {
-                    self.rehash_to(cap)!;
-                } else {
-                    let two: usize = 2;
-                    let grown = builtin.mem.checked_mul_usize(cap, two) match {
-                        v? => v,
-                        null => return error AllocErr.InvalidLayout,
-                    }
-                    self.rehash_to(grown)!;
-                }
-            }
-        }
-        let cur_cap = self.raw_cap.*;
-        let cur_addr = self.raw_addr.*;
-        let tl = table_layout<K, V>(cur_cap) match {
+        let doubled = builtin.mem.checked_mul_usize(cap, 2) match {
             v? => v,
-            null => return error AllocErr.InvalidLayout,
+            null => return error AllocErr.OutOfMemory,
+        };
+        self.rehash_to(doubled)
+    }
+
+    pub fn insert(*self, key: K, value: V) -> !AllocErr ?V {
+        var incoming_key = key;
+        let target_hash = self.hash_key(incoming_key.ref);
+
+        -- Fast path: update existing key without growing if already present
+        if self.raw_cap.* != 0 and self.raw_len.* != 0 {
+            self.find_slot(incoming_key.ref, target_hash) match {
+                slot? => {
+                    let addr = self.raw_addr.*;
+                    let cap = self.raw_cap.*;
+                    let k_off = fast_keys_offset<K>(cap);
+                    let v_off = fast_vals_offset<K, V>(cap, k_off);
+                    let v_slot = val_addr_fast<V>(addr, v_off, slot);
+                    let old_val = unsafe { builtin.mem.raw_read<V>(v_slot) };
+                    unsafe { builtin.mem.raw_write<V>(v_slot, value); }
+                    retire_value<K>(incoming_key);
+                    return old_val;
+                },
+                null => {},
+            };
         }
-        var incoming = key;
-        let target_hash = self.hash_key(incoming.ref);
-        let probe = self.probe_for_insert(incoming.ref, target_hash) match {
+
+        self.ensure_insert_capacity() match {
+            _! => {},
+            error err => {
+                retire_value<K>(incoming_key);
+                retire_value<V>(value);
+                return error err;
+            },
+        };
+
+        let probe = self.probe_insert(incoming_key.ref, target_hash) match {
             p? => p,
             null => {
-                retire_value<K>(incoming);
+                retire_value<K>(incoming_key);
                 retire_value<V>(value);
                 return error AllocErr.InvalidLayout;
             },
-        }
-        let slot = probe.slot;
+        };
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        let h_off = fast_hashes_offset<V>(cap, v_off);
+
         if probe.found {
-            retire_value<K>(incoming);
-            let v_slot = val_addr<V>(cur_addr, tl, slot);
-            let old = unsafe { builtin.mem.raw_read<V>(v_slot) }
-            unsafe {
-                builtin.mem.raw_write<V>(v_slot, value);
-            }
-            return old;
+            let v_slot = val_addr_fast<V>(addr, v_off, probe.slot);
+            let old_val = unsafe { builtin.mem.raw_read<V>(v_slot) };
+            unsafe { builtin.mem.raw_write<V>(v_slot, value); }
+            retire_value<K>(incoming_key);
+            return old_val;
         }
-        let s_addr = state_addr(cur_addr, slot);
-        let prev_state = unsafe { builtin.mem.raw_read<u8>(s_addr) }
-        if prev_state == STATE_TOMBSTONE {
-            let cur_tombs = self.raw_tombstones.*;
-            if cur_tombs > 0 {
-                self.raw_tombstones.* = cur_tombs - 1;
-            }
+        let prev_ctrl = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, probe.slot)) };
+        if prev_ctrl == CTRL_DELETED and self.raw_tombstones.* > 0 {
+            self.raw_tombstones.* = self.raw_tombstones.* - 1;
         }
         unsafe {
-            builtin.mem.raw_write<u8>(s_addr, STATE_FULL);
-            builtin
-                .mem
-                .raw_write<u64>(hash_addr(cur_addr, tl.hashes_offset, slot), target_hash);
-            builtin
-                .mem
-                .raw_write<K>(key_addr<K>(cur_addr, tl, slot), incoming);
-            builtin
-                .mem
-                .raw_write<V>(val_addr<V>(cur_addr, tl, slot), value);
+            set_ctrl(addr, cap, probe.slot, h2_tag(target_hash));
+            builtin.mem.raw_write<u64>(hash_addr_fast(addr, h_off, probe.slot), target_hash);
+            builtin.mem.raw_write<K>(key_addr_fast<K>(addr, k_off, probe.slot), incoming_key);
+            builtin.mem.raw_write<V>(val_addr_fast<V>(addr, v_off, probe.slot), value);
         }
-        self.raw_len.* = next_len;
+        self.raw_len.* = self.raw_len.* + 1;
         null
+    }
+
+    fn insert_at_new_slot(*self, key: K, value: V, target_hash: u64) -> !AllocErr usize {
+        var incoming_key = key;
+        self.ensure_insert_capacity() match {
+            _! => {},
+            error err => {
+                retire_value<K>(incoming_key);
+                retire_value<V>(value);
+                return error err;
+            },
+        };
+        let probe = self.probe_insert(incoming_key.ref, target_hash) match {
+            p? => p,
+            null => {
+                retire_value<K>(incoming_key);
+                retire_value<V>(value);
+                return error AllocErr.InvalidLayout;
+            },
+        };
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        let h_off = fast_hashes_offset<V>(cap, v_off);
+        let prev_ctrl = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, probe.slot)) };
+        if prev_ctrl == CTRL_DELETED and self.raw_tombstones.* > 0 {
+            self.raw_tombstones.* = self.raw_tombstones.* - 1;
+        }
+        unsafe {
+            set_ctrl(addr, cap, probe.slot, h2_tag(target_hash));
+            builtin.mem.raw_write<u64>(hash_addr_fast(addr, h_off, probe.slot), target_hash);
+            builtin.mem.raw_write<K>(key_addr_fast<K>(addr, k_off, probe.slot), incoming_key);
+            builtin.mem.raw_write<V>(val_addr_fast<V>(addr, v_off, probe.slot), value);
+        }
+        self.raw_len.* = self.raw_len.* + 1;
+        probe.slot
+    }
+
+    fn remove_slot(*self, slot: usize) -> V {
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        let old_key = unsafe { builtin.mem.raw_read<K>(key_addr_fast<K>(addr, k_off, slot)) };
+        let old_val = unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(addr, v_off, slot)) };
+        retire_value<K>(old_key);
+        if unsafe { can_erase_as_empty(addr, cap, slot) } {
+            unsafe { set_ctrl(addr, cap, slot, CTRL_EMPTY); }
+        } else {
+            unsafe { set_ctrl(addr, cap, slot, CTRL_DELETED); }
+            self.raw_tombstones.* = self.raw_tombstones.* + 1;
+        }
+        if self.raw_len.* > 0 {
+            self.raw_len.* = self.raw_len.* - 1;
+        }
+        old_val
     }
 
     pub fn remove(*self, key: K) -> ?V {
         var needle = key;
         let target_hash = self.hash_key(needle.ref);
-        let slot = self.find_slot(needle.ref, target_hash) match {
-            v? => v,
-            null => {
-                retire_value<K>(needle);
-                return null;
-            },
-        }
+        let found = self.find_slot(needle.ref, target_hash);
         retire_value<K>(needle);
-        let addr = self.raw_addr.*;
-        let cap = self.raw_cap.*;
-        let tl = table_layout<K, V>(cap) match {
+        let slot = found match {
             v? => v,
             null => return null,
-        }
-        let s_addr = state_addr(addr, slot);
-        unsafe {
-            builtin.mem.raw_write<u8>(s_addr, STATE_TOMBSTONE);
-        }
-        let cur_len = self.raw_len.*;
-        if cur_len > 0 {
-            self.raw_len.* = cur_len - 1;
-        }
-        let next_tombs = builtin.mem.checked_add_usize(self.raw_tombstones.*, 1) match {
+        };
+        self.remove_slot(slot)
+    }
+
+    pub fn remove_ref(*self, key: *K) -> ?V {
+        let target_hash = self.hash_key(key);
+        let slot = self.find_slot(key, target_hash) match {
             v? => v,
-            null => self.raw_tombstones.*,
-        }
-        self.raw_tombstones.* = next_tombs;
-        let old_key = unsafe { builtin.mem.raw_read<K>(key_addr<K>(addr, tl, slot)) }
-        retire_value<K>(old_key);
-        unsafe { builtin.mem.raw_read<V>(val_addr<V>(addr, tl, slot)) }
+            null => return null,
+        };
+        self.remove_slot(slot)
     }
 
     pub fn contains_key_ref(*self, key: *K) -> bool {
@@ -895,7 +935,294 @@ where
         retire_value<K>(needle);
         found
     }
+
+    {- Zero-copy borrowed value lookup returning `?*V` (works for non-Copy/non-Clone `V`). -}
+    pub fn get_ptr(*self, key: *K) -> &self.buffer() ?*V {
+        let target_hash = self.hash_key(key);
+        let slot = self.find_slot(key, target_hash) match {
+            v? => v,
+            null => return null,
+        };
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        unsafe { builtin.mem.raw_ptr<V>(val_addr_fast<V>(self.raw_addr.*, v_off, slot)) }
+    }
+
+    {- Zero-copy mutable value lookup returning `?*V`. -}
+    pub fn get_mut(*self, key: *K) -> &self.buffer() ?*V {
+        self.get_ptr(key)
+    }
+
+    {- Lookup or prepare insertion via the SwissTable `Entry` API. -}
+    pub fn entry(*self, key: K) -> &self Entry<K, V, .S = S, .A = A, .allocator = alloc> {
+        var incoming = key;
+        let target_hash = self.hash_key(incoming.ref);
+        self.find_slot(incoming.ref, target_hash) match {
+            slot? => {
+                retire_value<K>(incoming);
+                Entry<K, V, .S = S, .A = A, .allocator = alloc>.occupied(
+                    OccupiedEntry<K, V, .S = S, .A = A, .allocator = alloc> {
+                        map: self,
+                        slot: slot,
+                    },
+                )
+            },
+            null => Entry<K, V, .S = S, .A = A, .allocator = alloc>.vacant(
+                VacantEntry<K, V, .S = S, .A = A, .allocator = alloc> {
+                    map: self,
+                    key: incoming,
+                    hash: target_hash,
+                },
+            ),
+        }
+    }
 }
+
+-- ── SwissTable Entry API ─────────────────────────────────────────────────────
+
+pub struct OccupiedEntry
+where
+    K,
+    V,
+    .S: Type = RandomState,
+    requires S :- BuildHasher,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    map: *HashMap<K, V, .S = S, .A = A, .allocator = allocator>,
+    slot: usize,
+}
+
+impl AsCell for OccupiedEntry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self.map
+    }
+}
+
+impl OccupiedEntry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K :- Eq + Hash,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    requires S.as(BuildHasher).HasherTy :- Hasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn key(*self) -> &self.map.*.buffer() *K {
+        let m = self.map.*;
+        let k_off = fast_keys_offset<K>(m.raw_cap.*);
+        unsafe { builtin.mem.raw_ptr<K>(key_addr_fast<K>(m.raw_addr.*, k_off, self.slot.*)) }
+    }
+
+    pub fn get(*self) -> &self.map.*.buffer() *V {
+        let m = self.map.*;
+        let cap = m.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        unsafe { builtin.mem.raw_ptr<V>(val_addr_fast<V>(m.raw_addr.*, v_off, self.slot.*)) }
+    }
+
+    pub fn get_mut(*self) -> &self.map.*.buffer() *V {
+        self.get()
+    }
+
+    pub fn into_mut(self) -> &self.map.buffer() *V {
+        let m = self.map;
+        let cap = m.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        unsafe { builtin.mem.raw_ptr<V>(val_addr_fast<V>(m.raw_addr.*, v_off, self.slot)) }
+    }
+
+    pub fn insert(*self, value: V) -> V {
+        let m = self.map.*;
+        let cap = m.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        let v_slot = val_addr_fast<V>(m.raw_addr.*, v_off, self.slot.*);
+        let old = unsafe { builtin.mem.raw_read<V>(v_slot) };
+        unsafe { builtin.mem.raw_write<V>(v_slot, value); }
+        old
+    }
+
+    pub fn remove(self) -> V {
+        self.map.remove_slot(self.slot)
+    }
+}
+
+pub struct VacantEntry
+where
+    K,
+    V,
+    .S: Type = RandomState,
+    requires S :- BuildHasher,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    map: *HashMap<K, V, .S = S, .A = A, .allocator = allocator>,
+    key: K,
+    hash: u64,
+}
+
+impl AsCell for VacantEntry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self.map
+    }
+}
+
+impl VacantEntry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K :- Eq + Hash,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    requires S.as(BuildHasher).HasherTy :- Hasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn key(*self) -> &self.key *K {
+        self.key
+    }
+
+    pub fn into_key(self) -> K {
+        self.key
+    }
+
+    fn insert_raw(self, value: V) -> &self.map.buffer() !AllocErr *V {
+        let m = self.map;
+        let slot = m.insert_at_new_slot(self.key, value, self.hash)!;
+        let cap = m.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        unsafe { builtin.mem.raw_ptr<V>(val_addr_fast<V>(m.raw_addr.*, v_off, slot)) }
+    }
+
+    pub fn insert(self, value: V) -> &self.map.buffer() !AllocErr *V {
+        self.insert_raw(value)
+    }
+}
+
+pub enum Entry
+where
+    K,
+    V,
+    .S: Type = RandomState,
+    requires S :- BuildHasher,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    occupied(OccupiedEntry<K, V, .S = S, .A = A, .allocator = allocator>),
+    vacant(VacantEntry<K, V, .S = S, .A = A, .allocator = allocator>),
+}
+
+impl AsCell for Entry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .occupied(entry) => entry.map,
+            .vacant(entry) => entry.map,
+        }
+    }
+}
+
+impl Entry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(self) -> MemoryView {
+        self match {
+            .occupied(entry) => entry.map.buffer(),
+            .vacant(entry) => entry.map.buffer(),
+        }
+    }
+}
+
+impl Entry<K, V, .S = S, .A = A, .allocator = alloc>
+where
+    K :- Eq + Hash,
+    V,
+    S: Type,
+    requires S :- BuildHasher,
+    requires S.as(BuildHasher).HasherTy :- Hasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn or_insert(self, default: V) -> &self.buffer() !AllocErr *V {
+        self match {
+            .occupied(entry) => {
+                retire_value<V>(default);
+                entry.into_mut()
+            },
+            .vacant(entry) => entry.insert_raw(default),
+        }
+    }
+
+    pub fn or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !AllocErr *V
+    where
+        c: Type.vars.Closure,
+    {
+        self match {
+            .occupied(entry) => entry.into_mut(),
+            .vacant(entry) => entry.insert_raw(f()),
+        }
+    }
+
+    pub fn and_modify(self, f: %c fn(*V) -> void) -> &self Self
+    where
+        c: Type.vars.Closure,
+    {
+        self match {
+            .occupied(entry) => {
+                var e = entry;
+                f(e.ref.get_mut());
+                Entry<K, V, .S = S, .A = A, .allocator = alloc>.occupied(e)
+            },
+            .vacant(entry) => Entry<K, V, .S = S, .A = A, .allocator = alloc>.vacant(entry),
+        }
+    }
+}
+
+-- ── Copy / Clone Value Lookups ───────────────────────────────────────────────
 
 impl HashMap<K, V, .S = S, .A = A, .allocator = alloc>
 where
@@ -913,19 +1240,18 @@ where
         let slot = self.find_slot(key, target_hash) match {
             v? => v,
             null => return null,
-        }
-        let tl = table_layout<K, V>(self.raw_cap.*) match {
-            v? => v,
-            null => return null,
-        }
-        unsafe { builtin.mem.raw_read<V>(val_addr<V>(self.raw_addr.*, tl, slot)) }
+        };
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(self.raw_addr.*, v_off, slot)) }
     }
 
     pub fn get(*self, key: K) -> ?V {
         var needle = key;
-        let out = self.get_ref(needle.ref);
+        let found = self.get_ref(needle.ref);
         retire_value<K>(needle);
-        out
+        found
     }
 }
 
@@ -945,26 +1271,21 @@ where
         let slot = self.find_slot(key, target_hash) match {
             v? => v,
             null => return null,
-        }
-        let addr = self.raw_addr.*;
-        let tl = table_layout<K, V>(self.raw_cap.*) match {
-            v? => v,
-            null => return null,
-        }
-        let v_slot = val_addr<V>(addr, tl, slot);
-        var val = unsafe { builtin.mem.raw_read<V>(v_slot) }
-        let cloned = val.as(Clone).clone();
-        unsafe {
-            builtin.mem.raw_write<V>(v_slot, val);
-        }
-        cloned
+        };
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        let v_ptr = unsafe {
+            builtin.mem.raw_ptr<V>(val_addr_fast<V>(self.raw_addr.*, v_off, slot))
+        };
+        V.as(Clone).clone(v_ptr)
     }
 
     pub fn get_cloned(*self, key: K) -> ?V {
         var needle = key;
-        let out = self.get_cloned_ref(needle.ref);
+        let found = self.get_cloned_ref(needle.ref);
         retire_value<K>(needle);
-        out
+        found
     }
 }
 
@@ -984,21 +1305,13 @@ where
         if addr == 0 or cap == 0 or index >= cap {
             return null;
         }
-        let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, index)) }
-        if st != STATE_FULL {
+        let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, index)) };
+        if not is_ctrl_full(st) {
             return null;
         }
-        let tl = table_layout<K, V>(cap) match {
-            v? => v,
-            null => return null,
-        }
-        let k_slot = key_addr<K>(addr, tl, index);
-        var k = unsafe { builtin.mem.raw_read<K>(k_slot) }
-        let cloned = k.as(Clone).clone();
-        unsafe {
-            builtin.mem.raw_write<K>(k_slot, k);
-        }
-        cloned
+        let k_off = fast_keys_offset<K>(cap);
+        let k_ptr = unsafe { builtin.mem.raw_ptr<K>(key_addr_fast<K>(addr, k_off, index)) };
+        K.as(Clone).clone(k_ptr)
     }
 }
 
@@ -1020,64 +1333,71 @@ where
         let src_addr = self.raw_addr.*;
         let src_cap = self.raw_cap.*;
         let src_len = self.raw_len.*;
+        let cloned_hasher = S.as(Clone).clone(self.raw_build_hasher);
         if src_addr == 0 or src_cap == 0 or src_len == 0 {
-            return HashMap<K, V, .S = S, .A = A, .allocator = alloc>.with_hasher(
-                S.as(Clone).clone(self.raw_build_hasher),
+            return HashMap<K, V, .S = S, .A = A, .allocator = alloc>.with_hasher(cloned_hasher);
+        }
+        let tl = table_layout<K, V>(src_cap) match {
+            v? => v,
+            null => {
+                retire_value<S>(cloned_hasher);
+                return error AllocErr.InvalidLayout;
+            },
+        };
+        let layout = layout_for_table(tl) match {
+            v? => v,
+            null => {
+                retire_value<S>(cloned_hasher);
+                return error AllocErr.InvalidLayout;
+            },
+        };
+        let block = alloc.as(Allocator).allocate(layout) match {
+            b! => b,
+            error err => {
+                retire_value<S>(cloned_hasher);
+                return error err;
+            },
+        };
+        let dst_addr = block.address();
+        -- Copy ctrl + mirror + hashes directly; clone only live K and V slots!
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst_addr, src_addr, src_cap + GROUP_WIDTH);
+            builtin.mem.copy_bytes_nonoverlapping(
+                builtin.math.wrapping_add<usize>(dst_addr, tl.hashes_offset),
+                builtin.math.wrapping_add<usize>(src_addr, tl.hashes_offset),
+                src_cap * 8,
             );
-        }
-        let src_tl = table_layout<K, V>(src_cap) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        }
-        var out = HashMap<K, V, .S = S, .A = A, .allocator = alloc>.with_capacity_and_hasher(
-            src_len,
-            S.as(Clone).clone(self.raw_build_hasher),
-        )!;
-        let dst_addr = out.raw_addr;
-        let dst_cap = out.raw_cap;
-        if dst_addr == 0 or dst_cap == 0 {
-            return out;
-        }
-        let dst_tl = table_layout<K, V>(dst_cap) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
         }
         var i: usize = 0;
         while i < src_cap {
-            let st = unsafe { builtin.mem.raw_read<u8>(state_addr(src_addr, i)) }
-            if st == STATE_FULL {
-                let h = unsafe {
-                    builtin
-                        .mem
-                        .raw_read<u64>(hash_addr(src_addr, src_tl.hashes_offset, i))
-                }
-                let k_slot = key_addr<K>(src_addr, src_tl, i);
-                var k = unsafe { builtin.mem.raw_read<K>(k_slot) }
-                let k_copy = k.as(Clone).clone();
+            let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(src_addr, i)) };
+            if is_ctrl_full(st) {
+                let k_ptr = unsafe {
+                    builtin.mem.raw_ptr<K>(key_addr_fast<K>(src_addr, tl.keys_offset, i))
+                };
+                let v_ptr = unsafe {
+                    builtin.mem.raw_ptr<V>(val_addr_fast<V>(src_addr, tl.vals_offset, i))
+                };
+                let k_copy = K.as(Clone).clone(k_ptr);
+                let v_copy = V.as(Clone).clone(v_ptr);
                 unsafe {
-                    builtin.mem.raw_write<K>(k_slot, k);
-                }
-                let v_slot = val_addr<V>(src_addr, src_tl, i);
-                var v = unsafe { builtin.mem.raw_read<V>(v_slot) }
-                let v_copy = v.as(Clone).clone();
-                unsafe {
-                    builtin.mem.raw_write<V>(v_slot, v);
-                }
-                let placed = unsafe {
-                    place_empty_entry<K, V>(dst_addr, dst_tl, dst_cap, h, k_copy, v_copy)
-                }
-                if placed {
-                    out.raw_len = builtin.mem.checked_add_usize(out.raw_len, 1) match {
-                        n? => n,
-                        null => out.raw_len,
-                    }
+                    builtin.mem.raw_write<K>(key_addr_fast<K>(dst_addr, tl.keys_offset, i), k_copy);
+                    builtin.mem.raw_write<V>(val_addr_fast<V>(dst_addr, tl.vals_offset, i), v_copy);
                 }
             }
             i = i + 1;
         }
-        out
+        HashMap<K, V, .S = S, .A = A, .allocator = alloc> {
+            raw_addr: dst_addr,
+            raw_len: src_len,
+            raw_tombstones: self.raw_tombstones.*,
+            raw_cap: src_cap,
+            raw_build_hasher: cloned_hasher,
+        }
     }
 }
+
+-- ── Consuming Iterator ───────────────────────────────────────────────────────
 
 pub struct HashMapIter
 where
@@ -1108,22 +1428,19 @@ where
         self.raw_addr.* = 0;
         self.raw_cap.* = 0;
         if addr != 0 and cap != 0 {
-            table_layout<K, V>(cap) match {
-                tl? => {
-                    while i < cap {
-                        let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, i)) }
-                        if st == STATE_FULL {
-                            let k = unsafe { builtin.mem.raw_read<K>(key_addr<K>(addr, tl, i)) }
-                            let v = unsafe { builtin.mem.raw_read<V>(val_addr<V>(addr, tl, i)) }
-                            retire_value<K>(k);
-                            retire_value<V>(v);
-                        }
-                        i = i + 1;
-                    }
-                },
-                null => {},
+            let k_off = fast_keys_offset<K>(cap);
+            let v_off = fast_vals_offset<K, V>(cap, k_off);
+            while i < cap {
+                let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, i)) };
+                if is_ctrl_full(st) {
+                    let k = unsafe { builtin.mem.raw_read<K>(key_addr_fast<K>(addr, k_off, i)) };
+                    let v = unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(addr, v_off, i)) };
+                    retire_value<K>(k);
+                    retire_value<V>(v);
+                }
+                i = i + 1;
             }
-            dealloc_table<K, V, A>(alloc, addr, cap);
+            unsafe { dealloc_table<K, V, A>(alloc, addr, cap); }
         }
     }
 }
@@ -1142,21 +1459,16 @@ where
         if addr == 0 or cap == 0 {
             return null;
         }
-        let tl = table_layout<K, V>(cap) match {
-            v? => v,
-            null => return null,
-        }
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
         var i = self.raw_cursor.*;
         while i < cap {
-            let s_addr = state_addr(addr, i);
-            let st = unsafe { builtin.mem.raw_read<u8>(s_addr) }
-            if st == STATE_FULL {
-                unsafe {
-                    builtin.mem.raw_write<u8>(s_addr, STATE_EMPTY);
-                }
+            let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, i)) };
+            if is_ctrl_full(st) {
+                unsafe { set_ctrl(addr, cap, i, CTRL_EMPTY); }
                 self.raw_cursor.* = i + 1;
-                let k = unsafe { builtin.mem.raw_read<K>(key_addr<K>(addr, tl, i)) }
-                let v = unsafe { builtin.mem.raw_read<V>(val_addr<V>(addr, tl, i)) }
+                let k = unsafe { builtin.mem.raw_read<K>(key_addr_fast<K>(addr, k_off, i)) };
+                let v = unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(addr, v_off, i)) };
                 return (k, v);
             }
             i = i + 1;
@@ -1182,7 +1494,7 @@ where
             let entry = iter.ref.next_entry() match {
                 found? => found,
                 null => break,
-            }
+            };
             emit_item<Tuple<K, V>>(entry)#;
         }
     }
@@ -1216,6 +1528,8 @@ where
     }
 }
 
+-- ── Debug Formatting ─────────────────────────────────────────────────────────
+
 impl HashMap<K, V, .S = S, .A = A, .allocator = alloc>
 where
     K :- Debug,
@@ -1234,29 +1548,22 @@ where
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
         if addr != 0 and cap != 0 {
-            table_layout<K, V>(cap) match {
-                tl? => {
-                    var i: usize = 0;
-                    var wrote = false;
-                    while i < cap {
-                        let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, i)) }
-                        if st == STATE_FULL {
-                            if wrote {
-                                output.write_str(", ")!;
-                            }
-                            let k_slot = key_addr<K>(addr, tl, i);
-                            var k = unsafe { builtin.mem.raw_read<K>(k_slot) }
-                            let k_res = k.ref.as(Debug).write_debug(output);
-                            unsafe {
-                                builtin.mem.raw_write<K>(k_slot, k);
-                            }
-                            k_res!;
-                            wrote = true;
-                        }
-                        i = i + 1;
+            let k_off = fast_keys_offset<K>(cap);
+            var i: usize = 0;
+            var wrote = false;
+            while i < cap {
+                let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, i)) };
+                if is_ctrl_full(st) {
+                    if wrote {
+                        output.write_str(", ")!;
                     }
-                },
-                null => {},
+                    let k_ptr = unsafe {
+                        builtin.mem.raw_ptr<K>(key_addr_fast<K>(addr, k_off, i))
+                    };
+                    k_ptr.as(Debug).write_debug(output)!;
+                    wrote = true;
+                }
+                i = i + 1;
             }
         }
         output.write_byte(125)
@@ -1278,42 +1585,35 @@ where
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
         if addr != 0 and cap != 0 {
-            table_layout<K, V>(cap) match {
-                tl? => {
-                    var i: usize = 0;
-                    var wrote = false;
-                    while i < cap {
-                        let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, i)) }
-                        if st == STATE_FULL {
-                            if wrote {
-                                output.write_str(", ")!;
-                            }
-                            let k_slot = key_addr<K>(addr, tl, i);
-                            var k = unsafe { builtin.mem.raw_read<K>(k_slot) }
-                            let k_res = k.ref.as(Debug).write_debug(output);
-                            unsafe {
-                                builtin.mem.raw_write<K>(k_slot, k);
-                            }
-                            k_res!;
-                            output.write_str(": ")!;
-                            let v_slot = val_addr<V>(addr, tl, i);
-                            var v = unsafe { builtin.mem.raw_read<V>(v_slot) }
-                            let v_res = v.ref.as(Debug).write_debug(output);
-                            unsafe {
-                                builtin.mem.raw_write<V>(v_slot, v);
-                            }
-                            v_res!;
-                            wrote = true;
-                        }
-                        i = i + 1;
+            let k_off = fast_keys_offset<K>(cap);
+            let v_off = fast_vals_offset<K, V>(cap, k_off);
+            var i: usize = 0;
+            var wrote = false;
+            while i < cap {
+                let st = unsafe { builtin.mem.raw_read<u8>(ctrl_addr(addr, i)) };
+                if is_ctrl_full(st) {
+                    if wrote {
+                        output.write_str(", ")!;
                     }
-                },
-                null => {},
+                    let k_ptr = unsafe {
+                        builtin.mem.raw_ptr<K>(key_addr_fast<K>(addr, k_off, i))
+                    };
+                    k_ptr.as(Debug).write_debug(output)!;
+                    output.write_str(": ")!;
+                    let v_ptr = unsafe {
+                        builtin.mem.raw_ptr<V>(val_addr_fast<V>(addr, v_off, i))
+                    };
+                    v_ptr.as(Debug).write_debug(output)!;
+                    wrote = true;
+                }
+                i = i + 1;
             }
         }
         output.write_byte(125)
     }
 }
+
+-- ── MapPatternView ───────────────────────────────────────────────────────────
 
 pure comptime fn hash_map_field_type(_property: Symbol) -> Type
 where
@@ -1335,50 +1635,8 @@ where
     assoc FieldType: pure comptime fn(Symbol) -> Type = hash_map_field_type<V>;
 
     fn map_pattern_view_get(*self, comptime property: Symbol) -> ?FieldType(property) {
-        let addr = self.raw_addr.*;
-        let cap = self.raw_cap.*;
-        let len = self.raw_len.*;
-        if addr == 0 or cap == 0 or len == 0 {
-            return null;
-        }
-        let tl = table_layout<Symbol, V>(cap) match {
-            v? => v,
-            null => return null,
-        }
         let key = property;
-        let target_hash = self.hash_key(key.ref);
-        var idx = bucket_index(target_hash, cap);
-        var steps: usize = 0;
-        while steps < cap {
-            let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, idx)) }
-            if st == STATE_EMPTY {
-                return null;
-            }
-            if st == STATE_FULL {
-                let stored_hash = unsafe {
-                    builtin
-                        .mem
-                        .raw_read<u64>(hash_addr(addr, tl.hashes_offset, idx))
-                }
-                if stored_hash == target_hash {
-                    let existing = unsafe {
-                        builtin
-                            .mem
-                            .raw_read<Symbol>(key_addr<Symbol>(addr, tl, idx))
-                    }
-                    if existing == property {
-                        return unsafe {
-                            builtin
-                                .mem
-                                .raw_read<V>(val_addr<V>(addr, tl, idx))
-                        };
-                    }
-                }
-            }
-            idx = next_ring_index(idx, cap);
-            steps = steps + 1;
-        }
-        null
+        self.get_ref(key.ref)
     }
 }
 
@@ -1440,39 +1698,33 @@ where
         let name = property'tag_name;
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
-        let len = self.raw_len.*;
-        if addr == 0 or cap == 0 or len == 0 {
+        if addr == 0 or cap == 0 or self.raw_len.* == 0 {
             return null;
         }
-        let tl = table_layout<String<.A = SA, .allocator = sa>, V>(cap) match {
-            v? => v,
-            null => return null,
-        }
+        let k_off = fast_keys_offset<String<.A = SA, .allocator = sa>>(cap);
+        let v_off = fast_vals_offset<String<.A = SA, .allocator = sa>, V>(cap, k_off);
         let target_hash = mix_hash(self.raw_build_hasher.as(BuildHasher).hash_one(name.ref));
-        var idx = bucket_index(target_hash, cap);
-        var steps: usize = 0;
-        while steps < cap {
-            let st = unsafe { builtin.mem.raw_read<u8>(state_addr(addr, idx)) }
-            if st == STATE_EMPTY {
+        let mask = cap - 1;
+        let tag = h2_tag(target_hash);
+        var pos = h1_index(target_hash, cap);
+        var stride: usize = 0;
+
+        while stride < cap {
+            var match_mask = unsafe { group_match_byte(addr, pos, tag) };
+            while match_mask != 0 {
+                let lane = mask_lowest_bit_index(match_mask);
+                let slot = builtin.math.bit_and<usize>(pos + lane, mask);
+                let k_slot = key_addr_fast<String<.A = SA, .allocator = sa>>(addr, k_off, slot);
+                if raw_slot_equals_str(k_slot, name) {
+                    return unsafe { builtin.mem.raw_read<V>(val_addr_fast<V>(addr, v_off, slot)) };
+                }
+                match_mask = mask_clear_lowest_bit(match_mask);
+            }
+            if unsafe { group_match_empty(addr, pos) } != 0 {
                 return null;
             }
-            if st == STATE_FULL {
-                let stored_hash = unsafe {
-                    builtin
-                        .mem
-                        .raw_read<u64>(hash_addr(addr, tl.hashes_offset, idx))
-                }
-                if stored_hash == target_hash {
-                    let k_slot = key_addr<String<.A = SA, .allocator = sa>>(addr, tl, idx);
-                    if raw_slot_equals_str(k_slot, name) {
-                        return unsafe {
-                            builtin.mem.raw_read<V>(val_addr<V>(addr, tl, idx))
-                        };
-                    }
-                }
-            }
-            idx = next_ring_index(idx, cap);
-            steps = steps + 1;
+            stride = stride + GROUP_WIDTH;
+            pos = builtin.math.bit_and<usize>(pos + stride, mask);
         }
         null
     }
@@ -1492,6 +1744,8 @@ where
     quote alloc: lift *A,
 {}
 
+-- ── Index & IndexMut ─────────────────────────────────────────────────────────
+
 impl HashMap<K, V, .S = S, .A = A, .allocator = alloc>
 where
     K :- Eq + Hash,
@@ -1504,16 +1758,14 @@ where
     quote alloc: lift *A,
 {
     fn value_address(*self, key: *K, target_hash: u64) -> ?usize {
-        let cap = self.raw_cap.*;
         let slot = self.find_slot(key, target_hash) match {
             v? => v,
             null => return null,
         };
-        let tl = table_layout<K, V>(cap) match {
-            v? => v,
-            null => return null,
-        };
-        val_addr<V>(self.raw_addr.*, tl, slot)
+        let cap = self.raw_cap.*;
+        let k_off = fast_keys_offset<K>(cap);
+        let v_off = fast_vals_offset<K, V>(cap, k_off);
+        val_addr_fast<V>(self.raw_addr.*, v_off, slot)
     }
 }
 
@@ -1541,10 +1793,7 @@ where
         retire_value<K>(needle);
         let addr = found match {
             v? => v,
-            null => {
-                assumes false;
-                0
-            }
+            null => builtin.control.runtime_panic("no entry found for key"),
         };
         unsafe { builtin.mem.raw_ptr<V>(addr) }
     }
@@ -1568,10 +1817,7 @@ where
         retire_value<K>(needle);
         let addr = found match {
             v? => v,
-            null => {
-                assumes false;
-                0
-            }
+            null => builtin.control.runtime_panic("no entry found for key"),
         };
         unsafe { builtin.mem.raw_ptr<V>(addr) }
     }

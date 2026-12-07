@@ -79,3 +79,31 @@ pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> !IoErr u64 {
         }
     }
 }
+
+pub unsafe fn writev(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
+    while true {
+        let result = linux.writev(fd, iov_addr, iovcnt);
+        if result != linux.interrupted {
+            let n = check(result)!'bitvec.as(u64);
+            return builtin.compiler.try_u64_to_usize(n) match {
+                v? => v,
+                null => error IoErr.Os(5),
+            };
+        }
+    }
+    0
+}
+
+pub unsafe fn readv(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
+    while true {
+        let result = linux.readv(fd, iov_addr, iovcnt);
+        if result != linux.interrupted {
+            let n = check(result)!'bitvec.as(u64);
+            return builtin.compiler.try_u64_to_usize(n) match {
+                v? => v,
+                null => error IoErr.Os(5),
+            };
+        }
+    }
+    0
+}

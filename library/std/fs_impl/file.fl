@@ -1,9 +1,11 @@
 use builtin.fmt.ByteWriter;
+use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.errors.{IoErr, check}
 use io_impl.reader.Reader;
+use io_impl.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
 use io_impl.writer.Write;
-use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
+use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.os.{linux, unix}
 use string_impl.string.{String, Utf8Err}
 
@@ -26,18 +28,64 @@ impl Drop for File {
 }
 
 impl File {
-    pub fn open() -> !IoErr Self where path: str {
-        let result = check(linux.open<path>(linux.close_on_exec, 0))!;
+    pub unsafe fn from_raw_fd(fd: i32) -> Self {
+        File { descriptor: fd }
+    }
+
+    pub fn as_raw_fd(*self) -> i32 {
+        self.descriptor.*
+    }
+
+    pub fn into_raw_fd(self) -> i32 {
+        let fd = self.descriptor;
+        builtin.mem.forget<File>(self);
+        fd
+    }
+
+    pub fn open_with_flags(path: str, flags: i32, mode: u32) -> !IoErr Self {
+        let result = check(linux.open_str(path, flags, mode))!;
         File {
             descriptor: result'bitvec[0..32].as(i32),
         }
     }
 
+    pub fn open_str(path: str) -> !IoErr Self {
+        File.open_with_flags(path, linux.close_on_exec, 0)
+    }
+
+    pub fn create_str(path: str) -> !IoErr Self {
+        File.open_with_flags(path, create_flags, 438)
+    }
+
+    pub fn open() -> !IoErr Self where path: str {
+        File.open_str(path)
+    }
+
     pub fn create() -> !IoErr Self where path: str {
-        let result = check(linux.open<path>(create_flags, 438))!;
-        File {
-            descriptor: result'bitvec[0..32].as(i32),
+        File.create_str(path)
+    }
+
+    pub fn sync_all(*self) -> !IoErr void {
+        let _ = check(linux.fsync(self.descriptor.*))!;
+    }
+
+    pub fn set_len(*self, size: u64) -> !IoErr void {
+        let signed = size'bitvec.as(i64);
+        if signed < 0 {
+            return error IoErr.Os(22);
         }
+        let _ = check(linux.ftruncate(self.descriptor.*, signed))!;
+    }
+
+    pub fn seek(*self, offset: i64, whence: i32) -> !IoErr u64 {
+        let pos = check(linux.lseek(self.descriptor.*, offset, whence))!;
+        pos'bitvec.as(u64)
+    }
+
+    pub fn stat_raw(*self) -> !IoErr linux.LinuxStat {
+        var st = linux.LinuxStat.zeroed();
+        let _ = check(unsafe { linux.fstat(self.descriptor.*, st.ref) })!;
+        st
     }
 
     pub fn write_all(*self) -> !IoErr void where text: str {
@@ -82,52 +130,111 @@ impl File {
         unix.read_byte(self.descriptor.*)
     }
 
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
+        unsafe { write_vectored_fd(self.descriptor.*, bufs) }
+    }
+
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
+        unsafe { write_all_vectored_fd(self.descriptor.*, bufs) }
+    }
+
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+        unsafe { read_vectored_fd(self.descriptor.*, bufs) }
+    }
+
     pub fn close(*self) -> !IoErr void {
         let fd = self.descriptor.*;
+        if fd < 0 {
+            return;
+        }
         self.descriptor.* = -1;
         unix.close(fd)
     }
 }
 
-pub fn remove_file(comptime path: str) -> !IoErr void {
-    let result = check(linux.unlink<path>())!;
+pub fn open_str(path: str) -> !IoErr File {
+    File.open_str(path)
+}
+
+pub fn remove_file(path: str) -> !IoErr void {
+    let _ = check(linux.unlink_str(path))!;
+}
+
+fn read_alloc(
+    path: str,
+) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    var file = File.open_str(path)!;
+    var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    let _ = file.ref.as(Reader).read_to_end(out.ref)!;
+    file.ref.close()!;
+    out
 }
 
 pub fn read(
-    comptime path: str,
+    path: str,
 ) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var file = File.open<path>()!;
-    var out = Vec<u8, .A = A, .allocator = allocator>.new();
-    let _ = file.ref.as(Reader).read_to_end(out.ref)!;
-    file.close()!;
-    out
+    read_alloc<A, allocator>(path)
+}
+
+pub fn read_str(
+    path: str,
+) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        read_alloc<A, allocator>(path)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        read_alloc<A, allocator>(path)
+    }
 }
 
 pub fn read_to_string(
-    comptime path: str,
+    path: str,
 ) -> ![IoErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let bytes = read<.A = A, .allocator = allocator>(path)!;
+    let bytes = read_alloc<A, allocator>(path)!;
     String<.A = A, .allocator = allocator>.from_utf8(bytes)!
 }
 
-pub fn write_str(comptime path: str, text: str) -> !IoErr void {
-    var file = File.create<path>()!;
+pub fn write_str(path: str, text: str) -> !IoErr void {
+    var file = File.create_str(path)!;
     file.ref.as(ByteWriter).write_str(text)!;
-    file.close()
+    file.ref.close()
+}
+
+pub fn write_slice(path: str, data: Slice<u8>) -> !IoErr void {
+    var file = File.create_str(path)!;
+    let len = data.len();
+    if len > 0 {
+        unsafe {
+            io_impl.writer.write_all_raw(file.as_raw_fd(), data.as_addr(), len)!;
+        }
+    }
+    file.ref.close()
 }
 
 pub fn write_bytes(
-    comptime path: str,
+    path: str,
     bytes: *Vec<u8, .A = A, .allocator = allocator>,
 ) -> !IoErr void
 where
@@ -135,9 +242,9 @@ where
     requires A :- Allocator,
     quote allocator: lift *A,
 {
-    var file = File.create<path>()!;
+    var file = File.create_str(path)!;
     file.ref.write_bytes(bytes)!;
-    file.close()
+    file.ref.close()
 }
 
 impl ByteWriter for File {

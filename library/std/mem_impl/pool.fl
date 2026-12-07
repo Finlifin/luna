@@ -1,3 +1,4 @@
+use asm_impl.x86.X86;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, ReallocErr}
 use mem_impl.layout.Layout;
 
@@ -119,6 +120,51 @@ where
         self.slabs.*
     }
 
+    {-
+        Retain the head (largest) slab while releasing older slabs back to
+        `backing`, resetting the bump cursor with zero syscalls on reuse.
+    -}
+    pub fn reset_retain(*self) {
+        let head = self.slab_head.*;
+        if head == 0 {
+            self.reset();
+            return;
+        }
+        let hdr_ptr = unsafe { builtin.mem.raw_ptr<PoolSlabHeader>(head) };
+        var cur = hdr_ptr.prev_slab.*;
+        hdr_ptr.prev_slab.* = 0;
+        let slot_align = pool_slot_align<T>();
+        let hdr_size = Type.size_of(PoolSlabHeader);
+        let data_offset = builtin.mem.align_up_usize(hdr_size, slot_align) match {
+            v? => v,
+            null => hdr_size,
+        };
+        let block_bytes = builtin.compiler.try_u64_to_usize(hdr_ptr.block_size.*) match {
+            v? => v,
+            null => data_offset,
+        };
+        let payload = if block_bytes > data_offset { block_bytes - data_offset } else { 0 };
+        let data_start = builtin.math.wrapping_add<usize>(head, data_offset);
+        self.free_head.* = 0;
+        self.bump_ptr.* = data_start;
+        self.bump_end.* = builtin.math.wrapping_add<usize>(data_start, payload);
+        self.live_objects.* = 0;
+        self.slabs.* = 1;
+        while cur != 0 {
+            let hdr = unsafe { builtin.mem.raw_read<PoolSlabHeader>(cur) };
+            cur = hdr.prev_slab;
+            let layout = Layout.new(hdr.block_size, hdr.block_align) match {
+                found? => found,
+                null => continue,
+            };
+            unsafe {
+                backing
+                    .as(Allocator)
+                    .deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
+            }
+        }
+    }
+
     pub fn reset(*self) {
         var cur = self.slab_head.*;
         self.free_head.* = 0;
@@ -213,11 +259,16 @@ where
     }
 
     fn alloc_slot_raw(*self) -> !AllocErr usize {
-        -- Fast path A: O(1) intrusive free-list pop
+        -- Fast path A: O(1) intrusive free-list pop with next-node prefetch
         let head = self.free_head.*;
         if head != 0 {
             let next = unsafe { builtin.mem.raw_read<usize>(head) };
             self.free_head.* = next;
+            inline if build.target.is_arch(.x86_64) {
+                if next != 0 {
+                    unsafe { X86.prefetch_t0'intrinsic(next); }
+                }
+            }
             self.live_objects.* = builtin.math.wrapping_add<usize>(self.live_objects.*, 1);
             return head;
         }

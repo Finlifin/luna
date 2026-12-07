@@ -117,14 +117,13 @@ where
         self.raw_layout.*
     }
 
+    pub fn as_ptr(*self) -> &self.pointee() *T {
+        unsafe { builtin.mem.raw_ptr<T>(self.raw_addr.*) }
+    }
+
     pub fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
-        let addr = self.raw_addr.*;
-        var val = unsafe { builtin.mem.raw_read<T>(addr) }
-        let res = f(val.ref);
-        unsafe {
-            builtin.mem.raw_write<T>(addr, val);
-        }
-        res
+        let ptr = unsafe { builtin.mem.raw_ptr<T>(self.raw_addr.*) };
+        f(ptr)
     }
 }
 

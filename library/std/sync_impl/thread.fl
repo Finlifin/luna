@@ -460,9 +460,18 @@ where
 }
 
 pub fn current() -> Thread {
-    Thread {
-        raw_id: ThreadId.new(1),
-        raw_thread_handle: 0,
+    inline if build.target.is_arch(.x86_64) {
+        let tid = std.os.linux.gettid();
+        let tid_u64: u64 = if tid > 0 { tid'bitvec.as(u64) } else { 1 };
+        Thread {
+            raw_id: ThreadId.new(tid_u64),
+            raw_thread_handle: 0,
+        }
+    } else {
+        Thread {
+            raw_id: ThreadId.new(1),
+            raw_thread_handle: 0,
+        }
     }
 }
 

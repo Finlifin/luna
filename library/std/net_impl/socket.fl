@@ -2,10 +2,30 @@ use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use io_impl.reader.Reader;
+use io_impl.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
 use io_impl.writer.Write;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
 use net_impl.addr.{IpAddr, Ipv4Addr, NetErr, Shutdown, SocketAddr, ToSocketAddrs}
-use std.os.unix;
+use net_impl.sockaddr.{
+    RawSockAddr,
+    addr_domain,
+    check_net,
+    decode_socket_addr,
+    dup_fd_cloexec,
+    encode_socket_addr,
+    encode_unix_addr,
+    errno_to_net_err,
+    get_local_socket_addr,
+    get_peer_socket_addr,
+    get_sock_timeout,
+    get_sockopt_i32,
+    set_fd_nonblocking,
+    set_sock_timeout,
+    set_sockopt_i32,
+    shutdown_fd,
+    take_fd_error,
+};
+use std.os.{linux, unix};
 use string_impl.string.String;
 use sync_impl.marker.{Send, Sync}
 use time_impl.duration.Duration;
@@ -15,20 +35,20 @@ use time_impl.duration.Duration;
     `UnixListener`, `Incoming`), `std.io.{Reader, Write}` implementations, and
     the `NetIoWait` async I/O wait bridge effect.
 
-    Redlines enforced:
-    - OQ-08-07: NO `MutSlice`; all mutable byte buffer slices use `Slice<u8>`.
-    - Tier 1 boundary: NO HTTP, TLS, WebSocket, QUIC, URL, or reactor loop.
-    - Affine `Once` + `Drop` closes valid OS socket file descriptors (`>= 0`).
-
-    HOOK(@llvm-effects): Socket syscalls (`socket`, `bind`, `listen`, `accept`,
-    `connect`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`, `setsockopt`,
-    `getsockopt`, `getsockname`, `getpeername`, `dup`, `fcntl`) await OS network
-    intrinsics in `platform/linux.fl` + LLVM `platform.ll`; `read_raw`/`write_raw`
-    and `Drop` already wire through `std.os.unix.{read_raw, write_raw, close}`.
+    On Linux x86-64, all socket operations invoke kernel BSD socket syscalls
+    directly via `std.os.linux` with zero libc dependency. Non-x86-64 targets
+    return `NetErr.Io(IoErr.Os(38))` (`ENOSYS`).
 -}
 
 fn net_enosys() -> NetErr {
     NetErr.Io(IoErr.Os(38))
+}
+
+fn net_fd_to_i32(fd: i64) -> !NetErr i32 {
+    if fd < 0 or fd > 2147483647 {
+        return error NetErr.Io(IoErr.Os(9));
+    }
+    fd'bitvec[0..32].as(i32)
 }
 
 fn close_raw_fd(fd: i64) {
@@ -132,9 +152,16 @@ impl TcpListener {
     }
 
     pub fn bind(addr: SocketAddr) -> !NetErr Self {
-        let _ = addr;
-        -- HOOK(@llvm-effects): OS `socket` + `SO_REUSEADDR` + `bind` + `listen`.
-        error net_enosys()
+        let domain = addr_domain(addr);
+        let fd_i64 = check_net(linux.socket(domain, linux.SOCK_STREAM + linux.SOCK_CLOEXEC, 0))!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var listener = TcpListener { raw_handle: fd_i64 };
+        let _ = set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1);
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        let _ = check_net(unsafe { linux.bind(fd, raw.ref.as_addr(), raw_len) })!;
+        let _ = check_net(linux.listen(fd, 128))!;
+        listener
     }
 
     pub fn bind_addrs(addr: *T) -> ![NetErr, AllocErr] Self
@@ -160,8 +187,22 @@ impl TcpListener {
     }
 
     pub fn accept(*self) -> !NetErr Tuple<TcpStream, SocketAddr> {
-        let _ = self;
-        -- HOOK(@llvm-effects): OS `accept`.
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128;
+        let peer_addr = unsafe { peer.ref.as_addr() };
+        let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(peer_len.ref) };
+        while true {
+            peer_len = 128;
+            let rc = unsafe { linux.accept4(fd, peer_addr, len_ptr, linux.SOCK_CLOEXEC) };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let client_fd = check_net(rc)!;
+            var stream = TcpStream { raw_handle: client_fd };
+            let sa = decode_socket_addr(peer.ref, peer_len)!;
+            return (stream, sa);
+        }
         error net_enosys()
     }
 
@@ -170,35 +211,29 @@ impl TcpListener {
     }
 
     pub fn local_addr(*self) -> !NetErr SocketAddr {
-        let _ = self;
-        -- HOOK(@llvm-effects): OS `getsockname`.
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_local_socket_addr(fd)
     }
 
     pub fn try_clone(*self) -> !NetErr Self {
-        let _ = self;
-        -- HOOK(@llvm-effects): OS `dup` / `F_DUPFD_CLOEXEC`.
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        let cloned = dup_fd_cloexec(fd)!;
+        TcpListener { raw_handle: cloned }
     }
 
     pub fn set_ttl(*self, ttl: u32) -> !NetErr void {
-        let _ = self;
-        let _ = ttl;
-        -- HOOK(@llvm-effects): OS `setsockopt(IP_TTL)`.
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sockopt_i32(fd, linux.IPPROTO_IP, linux.IP_TTL, ttl'bitvec.as(i32))
     }
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        let _ = self;
-        let _ = nonblocking;
-        -- HOOK(@llvm-effects): OS `fcntl(F_SETFL, O_NONBLOCK)`.
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_fd_nonblocking(fd, nonblocking)
     }
 
     pub fn take_error(*self) -> !NetErr ?NetErr {
-        let _ = self;
-        -- HOOK(@llvm-effects): OS `getsockopt(SO_ERROR)`.
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        take_fd_error(fd)
     }
 }
 
@@ -228,9 +263,21 @@ impl TcpStream {
     }
 
     pub fn connect(addr: SocketAddr) -> !NetErr Self {
-        let _ = addr;
-        -- HOOK(@llvm-effects): OS `socket` + `connect`.
-        error net_enosys()
+        let domain = addr_domain(addr);
+        let fd_i64 = check_net(linux.socket(domain, linux.SOCK_STREAM + linux.SOCK_CLOEXEC, 0))!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var stream = TcpStream { raw_handle: fd_i64 };
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        while true {
+            let rc = unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let _ = check_net(rc)!;
+            return stream;
+        }
+        stream
     }
 
     pub fn connect_addrs(addr: *T) -> ![NetErr, AllocErr] Self
@@ -256,60 +303,106 @@ impl TcpStream {
     }
 
     pub fn connect_timeout(addr: SocketAddr, timeout: Duration) -> !NetErr Self {
-        let _ = addr;
-        let _ = timeout;
-        -- HOOK(@llvm-effects): non-blocking `connect` + `poll` timeout.
-        error net_enosys()
+        if timeout.is_zero() {
+            return error NetErr.InvalidInput;
+        }
+        let domain = addr_domain(addr);
+        let fd_i64 = check_net(
+            linux.socket(domain, linux.SOCK_STREAM + linux.SOCK_NONBLOCK + linux.SOCK_CLOEXEC, 0),
+        )!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var stream = TcpStream { raw_handle: fd_i64 };
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        let rc = unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) };
+        if rc == 0 {
+            set_fd_nonblocking(fd, false)!;
+            return stream;
+        }
+        if rc != -115 {
+            return error errno_to_net_err(rc);
+        }
+        let ms_u64 = timeout.as_secs() * 1000 + (timeout.subsec_nanos() / 1000000).as(u64);
+        let timeout_ms: i32 = if ms_u64 == 0 {
+            1
+        } else if ms_u64 > 2147483647 {
+            2147483647
+        } else {
+            ms_u64'bitvec[0..32].as(i32)
+        };
+        var pfd = linux.PollFd.new(fd, linux.POLLOUT);
+        let pfd_addr = unsafe { builtin.mem.ptr_addr<linux.PollFd>(pfd.ref) };
+        let ready = check_net(unsafe { linux.poll(pfd_addr, 1u64, timeout_ms) })!;
+        if ready == 0 {
+            return error NetErr.TimedOut;
+        }
+        take_fd_error(fd)! match {
+            err? => return error err,
+            null => {},
+        };
+        set_fd_nonblocking(fd, false)!;
+        stream
     }
 
     pub fn peer_addr(*self) -> !NetErr SocketAddr {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_peer_socket_addr(fd)
     }
 
     pub fn local_addr(*self) -> !NetErr SocketAddr {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_local_socket_addr(fd)
     }
 
     pub fn shutdown(*self, how: Shutdown) -> !NetErr void {
-        let _ = self;
-        let _ = how;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        shutdown_fd(fd, how)
     }
 
     pub fn try_clone(*self) -> !NetErr Self {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        let cloned = dup_fd_cloexec(fd)!;
+        TcpStream { raw_handle: cloned }
     }
 
     pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void {
-        let _ = self;
-        let _ = dur;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sock_timeout(fd, linux.SO_RCVTIMEO, dur)
     }
 
     pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void {
-        let _ = self;
-        let _ = dur;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sock_timeout(fd, linux.SO_SNDTIMEO, dur)
     }
 
     pub fn read_timeout(*self) -> !NetErr ?Duration {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_sock_timeout(fd, linux.SO_RCVTIMEO)
     }
 
     pub fn write_timeout(*self) -> !NetErr ?Duration {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_sock_timeout(fd, linux.SO_SNDTIMEO)
     }
 
     pub fn peek(*self, buf: Slice<u8>) -> !NetErr usize {
-        let _ = self;
-        let _ = buf;
-        -- HOOK(@llvm-effects): OS `recv(..., MSG_PEEK)`.
-        error net_enosys()
+        let len = buf.len();
+        if len == 0 {
+            return 0;
+        }
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        while true {
+            let rc = unsafe { linux.recvfrom(fd, buf.as_addr(), len, linux.MSG_PEEK, 0, 0) };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let n = check_net(rc)!;
+            return builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) match {
+                v? => v,
+                null => error NetErr.Io(IoErr.Os(5)),
+            };
+        }
+        0
     }
 
     pub fn read(*self, buf: Slice<u8>) -> !IoErr usize {
@@ -336,26 +429,40 @@ impl TcpStream {
         unsafe { self.as(Write).write_all_raw(buf.as_addr(), len) }
     }
 
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_vectored_fd(fd, bufs) }
+    }
+
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_all_vectored_fd(fd, bufs) }
+    }
+
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { read_vectored_fd(fd, bufs) }
+    }
+
     pub fn set_nodelay(*self, nodelay: bool) -> !NetErr void {
-        let _ = self;
-        let _ = nodelay;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sockopt_i32(fd, linux.IPPROTO_TCP, linux.TCP_NODELAY, if nodelay { 1 } else { 0 })
     }
 
     pub fn nodelay(*self) -> !NetErr bool {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        let v = get_sockopt_i32(fd, linux.IPPROTO_TCP, linux.TCP_NODELAY)!;
+        v != 0
     }
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        let _ = self;
-        let _ = nonblocking;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_fd_nonblocking(fd, nonblocking)
     }
 
     pub fn take_error(*self) -> !NetErr ?NetErr {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        take_fd_error(fd)
     }
 }
 
@@ -430,8 +537,14 @@ impl UdpSocket {
     }
 
     pub fn bind(addr: SocketAddr) -> !NetErr Self {
-        let _ = addr;
-        error net_enosys()
+        let domain = addr_domain(addr);
+        let fd_i64 = check_net(linux.socket(domain, linux.SOCK_DGRAM + linux.SOCK_CLOEXEC, 0))!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var sock = UdpSocket { raw_handle: fd_i64 };
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        let _ = check_net(unsafe { linux.bind(fd, raw.ref.as_addr(), raw_len) })!;
+        sock
     }
 
     pub fn bind_addrs(addr: *T) -> ![NetErr, AllocErr] Self
@@ -457,28 +570,65 @@ impl UdpSocket {
     }
 
     pub fn connect(*self, addr: SocketAddr) -> !NetErr void {
-        let _ = self;
-        let _ = addr;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        let _ = check_net(unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) })!;
     }
 
     pub fn send(*self, buf: Slice<u8>) -> !NetErr usize {
-        let _ = self;
-        let _ = buf;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        while true {
+            let rc = unsafe {
+                linux.sendto(fd, buf.as_addr(), buf.len(), linux.MSG_NOSIGNAL, 0, 0)
+            };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let n = check_net(rc)!;
+            return builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) match {
+                v? => v,
+                null => error NetErr.Io(IoErr.Os(5)),
+            };
+        }
+        0
     }
 
     pub fn recv(*self, buf: Slice<u8>) -> !NetErr usize {
-        let _ = self;
-        let _ = buf;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        while true {
+            let rc = unsafe { linux.recvfrom(fd, buf.as_addr(), buf.len(), 0, 0, 0) };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let n = check_net(rc)!;
+            return builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) match {
+                v? => v,
+                null => error NetErr.Io(IoErr.Os(5)),
+            };
+        }
+        0
     }
 
     pub fn send_to(*self, buf: Slice<u8>, addr: SocketAddr) -> !NetErr usize {
-        let _ = self;
-        let _ = buf;
-        let _ = addr;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        let raw_ptr = unsafe { raw.ref.as_addr() };
+        while true {
+            let rc = unsafe {
+                linux.sendto(fd, buf.as_addr(), buf.len(), linux.MSG_NOSIGNAL, raw_ptr, raw_len)
+            };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let n = check_net(rc)!;
+            return builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) match {
+                v? => v,
+                null => error NetErr.Io(IoErr.Os(5)),
+            };
+        }
+        0
     }
 
     pub fn send_to_addrs(*self, buf: Slice<u8>, addr: *T) -> ![NetErr, AllocErr] usize
@@ -503,76 +653,116 @@ impl UdpSocket {
         }
     }
 
-    pub fn recv_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> {
-        let _ = self;
-        let _ = buf;
+    fn recv_from_flags(*self, buf: Slice<u8>, flags: i32) -> !NetErr Tuple<usize, SocketAddr> {
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128;
+        let peer_ptr = unsafe { peer.ref.as_addr() };
+        let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(peer_len.ref) };
+        while true {
+            peer_len = 128;
+            let rc = unsafe {
+                linux.recvfrom(fd, buf.as_addr(), buf.len(), flags, peer_ptr, len_ptr)
+            };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let n = check_net(rc)!;
+            let n_usize = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) match {
+                v? => v,
+                null => return error NetErr.Io(IoErr.Os(5)),
+            };
+            let sa = decode_socket_addr(peer.ref, peer_len)!;
+            return (n_usize, sa);
+        }
         error net_enosys()
+    }
+
+    pub fn recv_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> {
+        self.recv_from_flags(buf, 0)
     }
 
     pub fn peek_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> {
-        let _ = self;
-        let _ = buf;
-        error net_enosys()
+        self.recv_from_flags(buf, linux.MSG_PEEK)
     }
 
     pub fn local_addr(*self) -> !NetErr SocketAddr {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_local_socket_addr(fd)
     }
 
     pub fn peer_addr(*self) -> !NetErr SocketAddr {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_peer_socket_addr(fd)
     }
 
     pub fn set_broadcast(*self, broadcast: bool) -> !NetErr void {
-        let _ = self;
-        let _ = broadcast;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_BROADCAST, if broadcast { 1 } else { 0 })
     }
 
     pub fn set_multicast_loop_v4(*self, on: bool) -> !NetErr void {
-        let _ = self;
-        let _ = on;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        -- IP_MULTICAST_LOOP = 34 on Linux
+        set_sockopt_i32(fd, linux.IPPROTO_IP, 34, if on { 1 } else { 0 })
     }
 
     pub fn join_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
-        let _ = self;
-        let _ = multiaddr;
-        let _ = interface;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed<Array<u8, 8>>() };
+        let mo = multiaddr.octets();
+        let io = interface.octets();
+        let base = unsafe { builtin.mem.ptr_addr<Array<u8, 8>>(mreq.ref) };
+        unsafe {
+            builtin.mem.raw_write<u8>(base, mo[0].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 1), mo[1].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 2), mo[2].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 3), mo[3].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 4), io[0].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 5), io[1].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 6), io[2].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 7), io[3].*);
+        }
+        -- IP_ADD_MEMBERSHIP = 35 on Linux
+        let _ = check_net(unsafe { linux.setsockopt(fd, linux.IPPROTO_IP, 35, base, 8u32) })!;
     }
 
     pub fn leave_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
-        let _ = self;
-        let _ = multiaddr;
-        let _ = interface;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed<Array<u8, 8>>() };
+        let mo = multiaddr.octets();
+        let io = interface.octets();
+        let base = unsafe { builtin.mem.ptr_addr<Array<u8, 8>>(mreq.ref) };
+        unsafe {
+            builtin.mem.raw_write<u8>(base, mo[0].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 1), mo[1].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 2), mo[2].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 3), mo[3].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 4), io[0].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 5), io[1].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 6), io[2].*);
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 7), io[3].*);
+        }
+        -- IP_DROP_MEMBERSHIP = 36 on Linux
+        let _ = check_net(unsafe { linux.setsockopt(fd, linux.IPPROTO_IP, 36, base, 8u32) })!;
     }
 
     pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void {
-        let _ = self;
-        let _ = dur;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sock_timeout(fd, linux.SO_RCVTIMEO, dur)
     }
 
     pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void {
-        let _ = self;
-        let _ = dur;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sock_timeout(fd, linux.SO_SNDTIMEO, dur)
     }
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        let _ = self;
-        let _ = nonblocking;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_fd_nonblocking(fd, nonblocking)
     }
 }
 
--- Note: `std.path.{Path, PathBuf}` is not yet present in `std` at `HEAD`, so
--- `UnixListener` / `UnixStream` accept `str` and return `String` with
--- allocator parameterization until `std.path` lands.
 impl UnixListener {
     pub unsafe fn from_raw_fd(fd: i64) -> Self {
         UnixListener { raw_handle: fd }
@@ -583,8 +773,16 @@ impl UnixListener {
     }
 
     pub fn bind(path: str) -> !NetErr Self {
-        let _ = path;
-        error net_enosys()
+        let fd_i64 = check_net(
+            linux.socket(linux.AF_UNIX.as(i32), linux.SOCK_STREAM + linux.SOCK_CLOEXEC, 0),
+        )!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var listener = UnixListener { raw_handle: fd_i64 };
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_unix_addr(path, raw.ref)!;
+        let _ = check_net(unsafe { linux.bind(fd, raw.ref.as_addr(), raw_len) })!;
+        let _ = check_net(linux.listen(fd, 128))!;
+        listener
     }
 
     pub fn accept(
@@ -595,14 +793,46 @@ impl UnixListener {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let _ = self;
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128;
+        let peer_ptr = unsafe { peer.ref.as_addr() };
+        let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(peer_len.ref) };
+        while true {
+            peer_len = 128;
+            let rc = unsafe { linux.accept4(fd, peer_ptr, len_ptr, linux.SOCK_CLOEXEC) };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let client_fd = check_net(rc)!;
+            var stream = UnixStream { raw_handle: client_fd };
+            var name_bytes = Vec<u8, .A = A, .allocator = allocator>.new();
+            if peer_len > 2 {
+                var i: u32 = 2;
+                while i < peer_len {
+                    let off = builtin.compiler.try_u64_to_usize(i.as(u64)) match {
+                        v? => v,
+                        null => break,
+                    };
+                    let b = unsafe {
+                        builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(peer_ptr, off))
+                    };
+                    if b == 0 {
+                        break;
+                    }
+                    name_bytes.ref.push(b)!;
+                    i = i + 1;
+                }
+            }
+            let peer_str = String<.A = A, .allocator = allocator>.from_utf8_lossy(name_bytes)!;
+            return (stream, peer_str);
+        }
         error net_enosys()
     }
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        let _ = self;
-        let _ = nonblocking;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_fd_nonblocking(fd, nonblocking)
     }
 }
 
@@ -616,51 +846,73 @@ impl UnixStream {
     }
 
     pub fn connect(path: str) -> !NetErr Self {
-        let _ = path;
-        error net_enosys()
+        let fd_i64 = check_net(
+            linux.socket(linux.AF_UNIX.as(i32), linux.SOCK_STREAM + linux.SOCK_CLOEXEC, 0),
+        )!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var stream = UnixStream { raw_handle: fd_i64 };
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_unix_addr(path, raw.ref)!;
+        while true {
+            let rc = unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) };
+            if rc == linux.interrupted {
+                continue;
+            }
+            let _ = check_net(rc)!;
+            return stream;
+        }
+        stream
     }
 
     pub fn pair() -> !NetErr Tuple<UnixStream, UnixStream> {
-        error net_enosys()
+        var sv: Array<i32, 2> = [-1, -1];
+        let sv_addr = unsafe { builtin.mem.ptr_addr<Array<i32, 2>>(sv.ref) };
+        let _ = check_net(unsafe {
+            linux.socketpair(
+                linux.AF_UNIX.as(i32),
+                linux.SOCK_STREAM + linux.SOCK_CLOEXEC,
+                0,
+                sv_addr,
+            )
+        })!;
+        let a = UnixStream { raw_handle: sv[0].*.as(i64) };
+        let b = UnixStream { raw_handle: sv[1].*.as(i64) };
+        (a, b)
     }
 
     pub fn shutdown(*self, how: Shutdown) -> !NetErr void {
-        let _ = self;
-        let _ = how;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        shutdown_fd(fd, how)
     }
 
     pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void {
-        let _ = self;
-        let _ = dur;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sock_timeout(fd, linux.SO_RCVTIMEO, dur)
     }
 
     pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void {
-        let _ = self;
-        let _ = dur;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sock_timeout(fd, linux.SO_SNDTIMEO, dur)
     }
 
     pub fn read_timeout(*self) -> !NetErr ?Duration {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_sock_timeout(fd, linux.SO_RCVTIMEO)
     }
 
     pub fn write_timeout(*self) -> !NetErr ?Duration {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        get_sock_timeout(fd, linux.SO_SNDTIMEO)
     }
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        let _ = self;
-        let _ = nonblocking;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_fd_nonblocking(fd, nonblocking)
     }
 
     pub fn take_error(*self) -> !NetErr ?NetErr {
-        let _ = self;
-        error net_enosys()
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        take_fd_error(fd)
     }
 
     pub fn read(*self, buf: Slice<u8>) -> !IoErr usize {
@@ -685,6 +937,21 @@ impl UnixStream {
             return;
         }
         unsafe { self.as(Write).write_all_raw(buf.as_addr(), len) }
+    }
+
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_vectored_fd(fd, bufs) }
+    }
+
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_all_vectored_fd(fd, bufs) }
+    }
+
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { read_vectored_fd(fd, bufs) }
     }
 }
 

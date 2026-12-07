@@ -466,24 +466,27 @@ where
             return null;
         }
         let addr = self.raw_addr.*;
-        let value = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) }
         let new_len = len - 1;
         if Type.size_of(T) != 0 and index < new_len {
             let stride = elem_stride<T>() match {
                 s? => s,
-                null => return value,
-            }
+                null => builtin.control.runtime_abort(),
+            };
             let tail_count = new_len - index;
             let bytes = builtin.mem.checked_mul_usize(tail_count, stride) match {
                 b? => b,
-                null => return value,
-            }
+                null => builtin.control.runtime_abort(),
+            };
             let dst = slot_address<T>(addr, index);
             let src = slot_address<T>(addr, index + 1);
+            let value = unsafe { builtin.mem.raw_read<T>(dst) };
             unsafe {
                 builtin.mem.copy_bytes(dst, src, bytes);
             }
+            self.raw_len.* = new_len;
+            return value;
         }
+        let value = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) };
         self.raw_len.* = new_len;
         value
     }
