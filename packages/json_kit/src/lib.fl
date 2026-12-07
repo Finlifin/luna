@@ -14,6 +14,7 @@ pub use codec.{
     to_json_vec,
     to_json_writer,
 }
+pub use cow_str.JsonStr;
 pub use reader.{
     JsonCursorAlloc,
     JsonRawReader,
@@ -709,4 +710,51 @@ test json_turbo_fast_num_and_buffer_reuse {
     };
     let ext_s = to_json_string(extremes.ref)! { _ => fail() };
     expect(ext_s.ref.equals_str("[-9223372036854775808,0,9223372036854775807,-4096,100500]"));
+}
+
+struct BorrowedOrder
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    id: u64,
+    symbol: JsonStr<.A = A, .allocator = allocator>,
+    note: JsonStr<.A = A, .allocator = allocator>,
+}
+
+derive Serialize<.json>.use(without_allocation) for BorrowedOrder<.A = A, .allocator = alloc>
+where
+    A :- std.mem.Allocator,
+    quote alloc: lift *A;
+
+derive Deserialize<.json>.use(from_json) for BorrowedOrder<.A = A, .allocator = alloc>
+where
+    A :- std.mem.Allocator,
+    quote alloc: lift *A;
+
+test json_zero_copy_borrowed_json_str {
+    -- Unescaped strings borrow directly with zero allocations!
+    var arena = ArenaAllocator.new();
+    let clean_json = "{\"id\":42,\"symbol\":\"AAPL-2026\",\"note\":\"order processed cleanly\"}";
+    let clean = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(clean_json)! { _ => fail() };
+    expect(clean.id == 42u64);
+    expect(clean.symbol.ref.is_borrowed());
+    expect(clean.note.ref.is_borrowed());
+    expect(clean.symbol.ref.equals_str("AAPL-2026"));
+    expect(clean.note.ref.equals_str("order processed cleanly"));
+    expect(arena.ref.total_allocated() == 0usize);
+
+    -- Round-trip serialize borrowed JsonStr
+    let re_encoded = to_json_string(clean.ref)! { _ => fail() };
+    expect(re_encoded.ref.equals_str(clean_json));
+
+    -- Escaped strings seamlessly decode into allocator as owned JsonStr
+    let esc_json = "{\"note\":\"line1\\nline2 \\u0041\",\"symbol\":\"GOOG\",\"id\":99}";
+    let esc = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(esc_json)! { _ => fail() };
+    expect(esc.id == 99u64);
+    expect(esc.symbol.ref.is_borrowed());
+    expect(esc.note.ref.is_owned());
+    expect(esc.note.ref.equals_str("line1\nline2 A"));
+    expect(arena.ref.total_allocated() > 0usize);
 }

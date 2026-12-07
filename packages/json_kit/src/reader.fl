@@ -1,14 +1,18 @@
+use cow_str.JsonStr;
 use errors.{JsonErr, json_err_to_deserialize_err}
 use fast_num.{
     parse_f32_raw,
+    parse_f64_fast_inline,
     parse_f64_raw,
     parse_i16_raw,
     parse_i32_raw,
+    parse_i64_fast_inline,
     parse_i64_raw,
     parse_i8_raw,
     parse_isize_raw,
     parse_u16_raw,
     parse_u32_raw,
+    parse_u64_fast_inline,
     parse_u64_raw,
     parse_u8_raw,
     parse_usize_raw,
@@ -541,12 +545,11 @@ impl JsonRawReader {
     }
 
     pub fn from_validated_slice(input: Slice<u8>) -> !DeserializeErr Self {
-        builtin.text.validate_utf8(input) match {
-            _! => {},
-            error _ => return error DeserializeErr.InvalidUtf8,
-        }
         let base = input.as_addr();
         let len = input.len();
+        if not unsafe { simd.bytes.validate_utf8(base, len) } {
+            return error DeserializeErr.InvalidUtf8;
+        }
         JsonRawReader {
             base: base,
             pos: base,
@@ -803,28 +806,38 @@ impl JsonRawReader {
         error DeserializeErr.TypeMismatch
     }
 
+    fn read_u64_slow(*self) -> !DeserializeErr u64 {
+        self.skip_ws();
+        let (v, next_p) = unsafe { parse_u64_raw(self.pos.*, self.end.*) }!;
+        self.pos.* = next_p;
+        v
+    }
+
     pub fn read_u64(*self) -> !DeserializeErr u64 {
-        var p = self.pos.*;
-        let e = self.end.*;
-        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
-            self.skip_ws();
-            p = self.pos.*;
+        var out: u64 = 0u64;
+        let next_p = unsafe { parse_u64_fast_inline(self.pos.*, self.end.*, out.ref) };
+        if next_p != 0usize {
+            self.pos.* = next_p;
+            return out;
         }
-        let (v, next_p) = unsafe { parse_u64_raw(p, e) }!;
+        self.read_u64_slow()
+    }
+
+    fn read_i64_slow(*self) -> !DeserializeErr i64 {
+        self.skip_ws();
+        let (v, next_p) = unsafe { parse_i64_raw(self.pos.*, self.end.*) }!;
         self.pos.* = next_p;
         v
     }
 
     pub fn read_i64(*self) -> !DeserializeErr i64 {
-        var p = self.pos.*;
-        let e = self.end.*;
-        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
-            self.skip_ws();
-            p = self.pos.*;
+        var out: i64 = 0i64;
+        let next_p = unsafe { parse_i64_fast_inline(self.pos.*, self.end.*, out.ref) };
+        if next_p != 0usize {
+            self.pos.* = next_p;
+            return out;
         }
-        let (v, next_p) = unsafe { parse_i64_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
+        self.read_i64_slow()
     }
 
     pub fn read_u32(*self) -> !DeserializeErr u32 {
@@ -918,16 +931,21 @@ impl JsonRawReader {
         v
     }
 
-    pub fn read_f64(*self) -> !DeserializeErr f64 {
-        var p = self.pos.*;
-        let e = self.end.*;
-        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
-            self.skip_ws();
-            p = self.pos.*;
-        }
-        let (v, next_p) = unsafe { parse_f64_raw(p, e) }!;
+    fn read_f64_slow(*self) -> !DeserializeErr f64 {
+        self.skip_ws();
+        let (v, next_p) = unsafe { parse_f64_raw(self.pos.*, self.end.*) }!;
         self.pos.* = next_p;
         v
+    }
+
+    pub fn read_f64(*self) -> !DeserializeErr f64 {
+        var out: f64 = 0.0;
+        let next_p = unsafe { parse_f64_fast_inline(self.pos.*, self.end.*, out.ref) };
+        if next_p != 0usize {
+            self.pos.* = next_p;
+            return out;
+        }
+        self.read_f64_slow()
     }
 
     pub fn read_f32(*self) -> !DeserializeErr f32 {
@@ -943,12 +961,84 @@ impl JsonRawReader {
     }
 
     {-
-        Single-pass SWAR+SIMD string decoder into an owned `String<.A, .allocator>`.
-        - Short unescaped strings (<= 64B, 99% case): inline 8-byte SWAR scan (zero
-          subfunction call), 1× exact-size allocation, 1× `copy_bytes_nonoverlapping`,
-          zero UTF-8 re-scan (`from_utf8_unchecked`).
-        - Long/escaped strings: `find_json_escape_fast` (SWAR + AVX-512), strictly
-          validates RFC 8259 escapes & UTF-16 surrogate pairs.
+        Single-step AVX-512 (64B) / AVX2 (32B) / SSE2 (16B) string-end scanner.
+        Finds the address of the first byte `< 0x20`, `'"'`, or `'\\'` in `[start..end)`
+        (or returns `end` if none). Handles 99% of keys & short/medium strings in
+        one single 64-byte SIMD load + compare + tzcnt (~5 cycles on Zen 5).
+    -}
+    pub unsafe fn scan_string_clean_end(start: usize, e: usize) -> usize {
+        let rem = e.wrapping_sub(start);
+        if rem >= 64usize {
+            let m64 = simd.bytes.find_json_escape_mask_64(start);
+            if m64 != 0u64 {
+                let tz: usize = inline if simd.x86.has_bmi1() {
+                    simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize)
+                } else {
+                    m64.trailing_zeros().as(usize)
+                };
+                return start.wrapping_add(tz);
+            }
+            let tail = start.wrapping_add(64usize);
+            return tail.wrapping_add(simd.bytes.find_json_escape(tail, rem.wrapping_sub(64usize)));
+        }
+        var cur = start;
+        if rem >= 32usize {
+            let m32 = simd.bytes.find_json_escape_mask_32(cur);
+            if m32 != 0u32 {
+                return cur.wrapping_add(m32.trailing_zeros().as(usize));
+            }
+            cur = cur.wrapping_add(32usize);
+        }
+        if e.wrapping_sub(cur) >= 16usize {
+            let m16 = simd.bytes.find_json_escape_mask_16(cur);
+            if m16 != 0u32 {
+                return cur.wrapping_add(m16.trailing_zeros().as(usize));
+            }
+            cur = cur.wrapping_add(16usize);
+        }
+        while cur < e {
+            let tb = builtin.mem.raw_read<u8>(cur);
+            if tb < 32u8 or tb == 34u8 or tb == 92u8 {
+                return cur;
+            }
+            cur = cur.wrapping_add(1usize);
+        }
+        e
+    }
+
+    {-
+        Ultra-compact zero-sret inline unescaped string scanner (<= 63 bytes).
+        Expects `'"'` at `p`. Uses a single 64-byte AVX-512/AVX2 escape mask +
+        `tzcnt` (~4 cycles on Zen 5). Returns `0usize` on escapes, >= 64B strings,
+        or near-EOF so the caller seamlessly delegates to `read_string_owned` /
+        `read_json_str`.
+    -}
+    pub unsafe fn try_scan_clean_string_inline(p: usize, e: usize, out_len: *usize) -> usize {
+        if e.wrapping_sub(p) < 65usize or builtin.mem.raw_read<u8>(p) != 34u8 {
+            return 0usize;
+        }
+        let start = p.wrapping_add(1usize);
+        let m64 = simd.bytes.find_json_escape_mask_64(start);
+        if m64 != 0u64 {
+            let tz: usize = inline if simd.x86.has_bmi1() {
+                simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize)
+            } else {
+                m64.trailing_zeros().as(usize)
+            };
+            let hit = start.wrapping_add(tz);
+            if builtin.mem.raw_read<u8>(hit) == 34u8 {
+                out_len.* = tz;
+                return hit.wrapping_add(1usize);
+            }
+        }
+        0usize
+    }
+
+    {-
+        Single-pass SIMD string decoder into an owned `String<.A, .allocator>`.
+        - Unescaped strings: single 64B AVX-512 / 32B AVX2 scan, 1× exact-size
+          allocation, 1× `copy_bytes_nonoverlapping`, zero UTF-8 re-scan.
+        - Escaped strings: validates RFC 8259 escapes & UTF-16 surrogate pairs.
     -}
     pub fn read_string_owned(*self) -> !DeserializeErr String<.A = A, .allocator = alloc>
     where
@@ -969,33 +1059,7 @@ impl JsonRawReader {
             return error DeserializeErr.TypeMismatch;
         }
         let start = p0.wrapping_add(1usize);
-        var hit = start;
-        let rem0 = e.wrapping_sub(start);
-        let swar_end = if rem0 > 64usize { start.wrapping_add(64usize) } else { e };
-        var found = false;
-        while hit.wrapping_add(8usize) <= swar_end {
-            let w = unsafe { builtin.mem.raw_read_unaligned<u64>(hit) };
-            let m = swar_escape_mask(w);
-            if m != 0u64 {
-                hit = hit.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
-                found = true;
-                break;
-            }
-            hit = hit.wrapping_add(8usize);
-        }
-        if not found {
-            if e.wrapping_sub(hit) >= 64usize {
-                hit = hit.wrapping_add(unsafe { find_json_escape_fast(hit, e.wrapping_sub(hit)) });
-            } else {
-                while hit < e {
-                    let tb = unsafe { builtin.mem.raw_read<u8>(hit) };
-                    if tb < 32u8 or tb == 34u8 or tb == 92u8 {
-                        break;
-                    }
-                    hit = hit.wrapping_add(1usize);
-                }
-            }
-        }
+        let hit = unsafe { JsonRawReader.scan_string_clean_end(start, e) };
         if hit >= e {
             return error DeserializeErr.UnexpectedEof;
         }
@@ -1029,6 +1093,48 @@ impl JsonRawReader {
         read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e)
     }
 
+    {-
+        Zero-copy SIMD string decoder into `JsonStr<.A, .allocator>`.
+        - Unescaped strings (99.9% case): 0 bytes allocated, 0 bytes copied —
+          returns a direct borrowed view into the input JSON buffer.
+        - Escaped strings: decodes into `alloc` and returns an owned `JsonStr`.
+    -}
+    pub fn read_json_str(*self) -> !DeserializeErr JsonStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var p0 = self.pos.*;
+        let e = self.end.*;
+        if p0 < e and unsafe { builtin.mem.raw_read<u8>(p0) } <= 32u8 {
+            self.skip_ws();
+            p0 = self.pos.*;
+        }
+        if p0 >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p0) } != 34u8 {
+            return error DeserializeErr.TypeMismatch;
+        }
+        let start = p0.wrapping_add(1usize);
+        let hit = unsafe { JsonRawReader.scan_string_clean_end(start, e) };
+        if hit >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let first_clean = hit.wrapping_sub(start);
+        let b = unsafe { builtin.mem.raw_read<u8>(hit) };
+        if b == 34u8 {
+            self.pos.* = hit.wrapping_add(1usize);
+            return unsafe { JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start, first_clean) };
+        }
+        if b < 32u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        let owned = read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e)!;
+        JsonStr<.A = A, .allocator = alloc>.from_string(owned)
+    }
+
     {- Zero-copy object key / enum tag reader returning `(start, len, has_escape)`. -}
     pub fn read_raw_key(*self) -> !DeserializeErr RawKeySpan {
         var p0 = self.pos.*;
@@ -1044,33 +1150,7 @@ impl JsonRawReader {
             return error DeserializeErr.SyntaxError;
         }
         let start = p0.wrapping_add(1usize);
-        var hit = start;
-        let rem0 = e.wrapping_sub(start);
-        let swar_end = if rem0 > 32usize { start.wrapping_add(32usize) } else { e };
-        var found = false;
-        while hit.wrapping_add(8usize) <= swar_end {
-            let w = unsafe { builtin.mem.raw_read_unaligned<u64>(hit) };
-            let m = swar_escape_mask(w);
-            if m != 0u64 {
-                hit = hit.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
-                found = true;
-                break;
-            }
-            hit = hit.wrapping_add(8usize);
-        }
-        if not found {
-            if e.wrapping_sub(hit) >= 64usize {
-                hit = hit.wrapping_add(unsafe { find_json_escape_fast(hit, e.wrapping_sub(hit)) });
-            } else {
-                while hit < e {
-                    let tb = unsafe { builtin.mem.raw_read<u8>(hit) };
-                    if tb < 32u8 or tb == 34u8 or tb == 92u8 {
-                        break;
-                    }
-                    hit = hit.wrapping_add(1usize);
-                }
-            }
-        }
+        let hit = unsafe { JsonRawReader.scan_string_clean_end(start, e) };
         if hit >= e {
             return error DeserializeErr.UnexpectedEof;
         }

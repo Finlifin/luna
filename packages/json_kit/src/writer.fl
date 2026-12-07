@@ -48,12 +48,15 @@ pub pure comptime fn str_needs_json_escape(s: str) -> bool {
 }
 
 pub pure comptime fn comptime_u64_to_usize(n: u64) -> usize {
+    var rem: u64 = n;
     var out: usize = 0;
-    var i: u64 = 0;
-    while i < n {
-        out = out + 1;
-        i = i + 1;
-    }
+    while rem >= 64 { out = out + 64; rem = rem - 64; }
+    if rem >= 32 { out = out + 32; rem = rem - 32; }
+    if rem >= 16 { out = out + 16; rem = rem - 16; }
+    if rem >= 8 { out = out + 8; rem = rem - 8; }
+    if rem >= 4 { out = out + 4; rem = rem - 4; }
+    if rem >= 2 { out = out + 2; rem = rem - 2; }
+    if rem >= 1 { out = out + 1; }
     out
 }
 
@@ -69,6 +72,12 @@ pub pure comptime fn baked_key_len(wire_key: str, prefix_char: u8) -> u64 {
 pub pure comptime fn baked_key_word_count(total_len: u64) -> Integer {
     if total_len == 0 {
         0
+    } else if total_len <= 8 {
+        1
+    } else if total_len <= 16 {
+        2
+    } else if total_len <= 24 {
+        3
     } else {
         let chunks = (total_len + 7) / 8;
         var out: Integer = 0;
@@ -133,14 +142,27 @@ pure comptime fn u8_to_u64_ct(b: u8) -> u64 {
     out
 }
 
+pure comptime fn word_start_u64(word_idx: Integer) -> u64 {
+    if word_idx == 0 {
+        0
+    } else if word_idx == 1 {
+        8
+    } else if word_idx == 2 {
+        16
+    } else {
+        var start: u64 = 0;
+        var w: Integer = 0;
+        while w < word_idx {
+            start = start + 8;
+            w = w + 1;
+        }
+        start
+    }
+}
+
 pub pure comptime fn pack_baked_key_word(wire_key: str, prefix_char: u8, word_idx: Integer) -> u64 {
     let total = baked_key_len(wire_key, prefix_char);
-    var start: u64 = 0;
-    var w: Integer = 0;
-    while w < word_idx {
-        start = start + 8;
-        w = w + 1;
-    }
+    let start = word_start_u64(word_idx);
     var acc: u64 = 0;
     var mul: u64 = 1;
     var i: u64 = 0;
@@ -159,30 +181,28 @@ pub pure comptime fn pack_baked_key_word(wire_key: str, prefix_char: u8, word_id
 }
 
 pub pure comptime fn pack_baked_key_mask(total_len: u64, word_idx: Integer) -> u64 {
-    var start: u64 = 0;
-    var w: Integer = 0;
-    while w < word_idx {
-        start = start + 8;
-        w = w + 1;
-    }
+    let start = word_start_u64(word_idx);
     if start >= total_len {
         return 0;
     }
     let rem = total_len - start;
     if rem >= 8 {
-        return 18446744073709551615;
+        0xFFFFFFFFFFFFFFFFu64
+    } else if rem == 7 {
+        0x00FFFFFFFFFFFFFFu64
+    } else if rem == 6 {
+        0x0000FFFFFFFFFFFFu64
+    } else if rem == 5 {
+        0x000000FFFFFFFFFFu64
+    } else if rem == 4 {
+        0x00000000FFFFFFFFu64
+    } else if rem == 3 {
+        0x0000000000FFFFFFu64
+    } else if rem == 2 {
+        0x000000000000FFFFu64
+    } else {
+        0x00000000000000FFu64
     }
-    var mask: u64 = 0;
-    var mul: u64 = 1;
-    var i: u64 = 0;
-    while i < rem {
-        mask = mask + 255 * mul;
-        if i < 7 {
-            mul = mul * 256;
-        }
-        i = i + 1;
-    }
-    mask
 }
 
 pub pure comptime fn pack_baked_key_chunk_len(total_len: u64, word_idx: Integer) -> usize {
