@@ -46,7 +46,7 @@ where
         version: Version,
         headers: Headers<.A = A, .allocator = alloc>,
         body: B,
-    ) -> Self {
+    ) -> &method Self {
         HttpRequest<B, .A = A, .allocator = alloc> {
             method: method,
             uri: uri,
@@ -56,7 +56,7 @@ where
         }
     }
 
-    pub fn method(*self) -> Method {
+    pub fn method(*self) -> &self.method.* Method {
         self.method.*
     }
 

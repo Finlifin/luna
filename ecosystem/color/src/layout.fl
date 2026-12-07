@@ -81,7 +81,7 @@ impl PixelLayout {
 
     pub pure fn bytes_per_pixel_packed(self) -> ?usize {
         return null while self.is_planar();
-        self.bits_per_pixel() / 8usize
+        self.bits_per_pixel() / 8
     }
 }
 
@@ -210,7 +210,7 @@ impl LinearXyz {
         [self.x, self.y, self.z]
     }
 
-    pub pure fn from_array(v: Array<f32, 3usize>) -> LinearXyz {
+    pub fn from_array(v: Array<f32, 3usize>) -> LinearXyz {
         LinearXyz {
             x: v.ref[0usize].*,
             y: v.ref[1usize].*,
@@ -259,7 +259,7 @@ impl Rgba8 {
         [self.r, self.g, self.b, self.a]
     }
 
-    pub pure fn from_array(v: Array<u8, 4usize>) -> Rgba8 {
+    pub fn from_array(v: Array<u8, 4usize>) -> Rgba8 {
         Rgba8 {
             r: v.ref[0usize].*,
             g: v.ref[1usize].*,

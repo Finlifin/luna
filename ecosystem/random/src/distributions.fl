@@ -21,7 +21,7 @@ pub struct Uniform where T {
 }
 
 impl Uniform<T> where T {
-    pub pure fn new_unchecked(low: T, high_exclusive: T) -> Self {
+    pub fn new_unchecked(low: T, high_exclusive: T) -> Self {
         Uniform<T> {
             low: low,
             high_exclusive: high_exclusive,
