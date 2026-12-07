@@ -1,7 +1,7 @@
-use std.prelude.*;
 use builtin.math;
 use builtin.math.consts.f64 as f64_consts;
 use errors.PrngErr;
+use std.prelude.*;
 use traits.RngCore;
 
 const INV_TWO_POW_53: f64 = 1.0 / 9007199254740992.0;
@@ -18,17 +18,14 @@ pub fn next_bounded_u64(rng: *R, bound: u64) -> !PrngErr u64
 where
     R :- RngCore,
 {
-    if bound == 0 {
-        return error PrngErr.InvalidBound;
-    }
-    var (l, hi) = rng.as(RngCore).next_u64().widening_mul(bound);
-    if l < bound {
-        let threshold = 0u64.wrapping_sub(bound) % bound;
-        while l < threshold {
-            let (nl, nhi) = rng.as(RngCore).next_u64().widening_mul(bound);
-            l = nl;
-            hi = nhi;
-        }
+    return error PrngErr.InvalidBound while bound == 0u64;
+    var (l, hi) = rng.next_u64().widening_mul(bound);
+    return hi while l >= bound;
+    let threshold = 0u64.wrapping_sub(bound) % bound;
+    while l < threshold {
+        let (nl, nhi) = rng.next_u64().widening_mul(bound);
+        l = nl;
+        hi = nhi;
     }
     hi
 }
@@ -38,12 +35,9 @@ pub fn next_range_i64(rng: *R, low: i64, high_exclusive: i64) -> !PrngErr i64
 where
     R :- RngCore,
 {
-    if low >= high_exclusive {
-        return error PrngErr.InvalidRange;
-    }
+    return error PrngErr.InvalidRange while low >= high_exclusive;
     let low_u = low'bitvec.as(u64);
-    let high_u = high_exclusive'bitvec.as(u64);
-    let span = high_u.wrapping_sub(low_u);
+    let span = high_exclusive'bitvec.as(u64).wrapping_sub(low_u);
     let off = next_bounded_u64(rng, span)!;
     low_u.wrapping_add(off)'bitvec.as(i64)
 }
@@ -53,7 +47,7 @@ pub fn next_f64(rng: *R) -> f64
 where
     R :- RngCore,
 {
-    u64_to_unit_f64(rng.as(RngCore).next_u64())
+    u64_to_unit_f64(rng.next_u64())
 }
 
 {- Box-Muller transform returning two independent standard normal N(0, 1) variates. -}
@@ -76,12 +70,9 @@ pub fn next_normal(rng: *R, .mean: f64 = 0.0, .std_dev: f64 = 1.0) -> !PrngErr f
 where
     R :- RngCore,
 {
-    if not math.isfinite<f64>(mean) or not math.isfinite<f64>(std_dev) or std_dev < 0.0 {
-        return error PrngErr.InvalidParameter;
-    }
-    if std_dev == 0.0 {
-        return mean;
-    }
+    let bad = not math.isfinite<f64>(mean) or not math.isfinite<f64>(std_dev) or std_dev < 0.0;
+    return error PrngErr.InvalidParameter while bad;
+    return mean while std_dev == 0.0;
     let (z0, _) = next_normal_pair(rng);
     mean + std_dev * z0
 }
@@ -91,15 +82,9 @@ pub fn next_bernoulli(rng: *R, p: f64) -> !PrngErr bool
 where
     R :- RngCore,
 {
-    if not math.isfinite<f64>(p) or p < 0.0 or p > 1.0 {
-        return error PrngErr.InvalidParameter;
-    }
-    if p <= 0.0 {
-        return false;
-    }
-    if p >= 1.0 {
-        return true;
-    }
+    return error PrngErr.InvalidParameter while not math.isfinite<f64>(p) or p < 0.0 or p > 1.0;
+    return false while p <= 0.0;
+    return true while p >= 1.0;
     next_f64(rng) < p
 }
 
@@ -108,12 +93,8 @@ pub fn next_exponential(rng: *R, rate: f64) -> !PrngErr f64
 where
     R :- RngCore,
 {
-    if not math.isfinite<f64>(rate) or rate <= 0.0 {
-        return error PrngErr.InvalidParameter;
-    }
-    let u = next_f64(rng);
-    let one_minus_u = 1.0 - u;
-    -math.log<f64>(one_minus_u) / rate
+    return error PrngErr.InvalidParameter while not math.isfinite<f64>(rate) or rate <= 0.0;
+    -math.log<f64>(1.0 - next_f64(rng)) / rate
 }
 
 {- Fisher-Yates in-place uniform shuffle over a contiguous slice. -}
@@ -123,16 +104,14 @@ where
     T,
 {
     let n = slice.len();
-    if n <= 1 {
-        return;
-    }
-    var i = n - 1;
-    while i > 0 {
-        let bound = u64.as(TryFrom<usize>).try_from(i + 1) ! { _ => 1 };
-        let j_u64 = next_bounded_u64(rng, bound) ! { _ => 0 };
-        let j = usize.as(TryFrom<u64>).try_from(j_u64) ! { _ => 0 };
+    return while n <= 1usize;
+    var i = n - 1usize;
+    while i > 0usize {
+        let bound = u64.as(TryFrom<usize>).try_from(i + 1usize) ! { _ => 1u64 };
+        let j_u64 = next_bounded_u64(rng, bound) ! { _ => 0u64 };
+        let j = usize.as(TryFrom<u64>).try_from(j_u64) ! { _ => 0usize };
         let _ = slice.ref.swap(i, j);
-        i = i - 1;
+        i = i - 1usize;
     }
 }
 
@@ -142,36 +121,29 @@ where
     R :- RngCore,
 {
     let n = weights.len();
-    if n == 0 {
-        return error PrngErr.InvalidWeights;
-    }
+    return error PrngErr.InvalidWeights while n == 0usize;
     var total: f64 = 0.0;
-    var i: usize = 0;
+    var i: usize = 0usize;
     while i < n {
-        let w = weights.get(i) match { v? => v, null => return error PrngErr.InvalidWeights };
-        if not math.isfinite<f64>(w) or w < 0.0 {
-            return error PrngErr.InvalidWeights;
-        }
+        let w = weights.get(i).unwrap_or(-1.0);
+        return error PrngErr.InvalidWeights while not math.isfinite<f64>(w) or w < 0.0;
         total = total + w;
-        i = i + 1;
+        i = i + 1usize;
     }
-    if not math.isfinite<f64>(total) or total <= 0.0 {
-        return error PrngErr.InvalidWeights;
-    }
+    return error PrngErr.InvalidWeights while not math.isfinite<f64>(total) or total <= 0.0;
+
     let target = next_f64(rng) * total;
     var acc: f64 = 0.0;
-    var last_pos: usize = 0;
-    var k: usize = 0;
+    var last_pos: usize = 0usize;
+    var k: usize = 0usize;
     while k < n {
-        let w = weights.get(k) match { v? => v, null => 0.0 };
+        let w = weights.get(k).unwrap_or(0.0);
         if w > 0.0 {
             last_pos = k;
             acc = acc + w;
-            if target < acc {
-                return k;
-            }
+            return k while target < acc;
         }
-        k = k + 1;
+        k = k + 1usize;
     }
     last_pos
 }

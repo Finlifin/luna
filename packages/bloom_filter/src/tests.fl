@@ -21,45 +21,32 @@ fn check(cond: bool) {
 
 test bloom_optimal_parameters_and_validation {
     -- Standard formula check: n = 1000, p = 0.01 -> m = 9586 bits, k = 7 hashes
-    let m = optimal_num_bits(1000, 0.01) match {
-        v! => v,
-        error _ => {
-            check(false);
-            0usize
-        },
-    }
+    let m = optimal_num_bits(1000, 0.01) ! { _ => { check(false); 0usize } };
     check(m >= 9580 and m <= 9590);
-    let k = optimal_num_hashes(m, 1000) match {
-        v! => v,
-        error _ => {
-            check(false);
-            0u32
-        },
-    }
+    let k = optimal_num_hashes(m, 1000) ! { _ => { check(false); 0u32 } };
     check(k == 7u32);
 
     -- Error paths
-    check(optimal_num_bits(0, 0.01) matches error BloomErr.InvalidCapacity);
-    check(optimal_num_bits(100, 0.0) matches error BloomErr.InvalidFalsePositiveRate);
-    check(optimal_num_bits(100, 1.0) matches error BloomErr.InvalidFalsePositiveRate);
-    check(optimal_num_bits(100, -0.5) matches error BloomErr.InvalidFalsePositiveRate);
-    check(optimal_num_hashes(0, 100) matches error BloomErr.InvalidBitCount);
-    check(optimal_num_hashes(100, 0) matches error BloomErr.InvalidCapacity);
+    check(optimal_num_bits(0, 0.01).contains_err(BloomErr.InvalidCapacity));
+    check(optimal_num_bits(100, 0.0).contains_err(BloomErr.InvalidFalsePositiveRate));
+    check(optimal_num_bits(100, 1.0).contains_err(BloomErr.InvalidFalsePositiveRate));
+    check(optimal_num_bits(100, -0.5).contains_err(BloomErr.InvalidFalsePositiveRate));
+    check(optimal_num_hashes(0, 100).contains_err(BloomErr.InvalidBitCount));
+    check(optimal_num_hashes(100, 0).contains_err(BloomErr.InvalidCapacity));
 
     let bad_bits = BloomFilter.with_params(0, 4);
-    check(bad_bits matches error BloomErr.InvalidBitCount);
+    check(bad_bits.contains_err(BloomErr.InvalidBitCount));
     let bad_k = BloomFilter.with_params(128, 0);
-    check(bad_k matches error BloomErr.InvalidHashCount);
+    check(bad_k.contains_err(BloomErr.InvalidHashCount));
 }
 
 test bloom_zero_false_negatives_and_empirical_fpr {
-    var bf = BloomFilter.with_rate(1000, .fpr = 0.01) match {
-        v! => v,
-        error _ => {
+    var bf = BloomFilter.with_rate(1000, .fpr = 0.01) ! {
+        _ => {
             check(false);
             return;
         },
-    }
+    };
     check(bf.is_empty());
     check(bf.ones_count() == 0);
     check(bf.num_hashes() == 7u32);
@@ -106,20 +93,18 @@ test bloom_zero_false_negatives_and_empirical_fpr {
 }
 
 test bloom_str_generic_hash_and_union_intersect {
-    var bf_a = BloomFilter.with_rate(256, .fpr = 0.01) match {
-        v! => v,
-        error _ => {
+    var bf_a = BloomFilter.with_rate(256, .fpr = 0.01) ! {
+        _ => {
             check(false);
             return;
         },
-    }
-    var bf_b = BloomFilter.with_rate(256, .fpr = 0.01) match {
-        v! => v,
-        error _ => {
+    };
+    var bf_b = BloomFilter.with_rate(256, .fpr = 0.01) ! {
+        _ => {
             check(false);
             return;
         },
-    }
+    };
 
     let _ = bf_a.insert_str("flurry");
     let _ = bf_a.insert_str("bitset");
@@ -132,13 +117,12 @@ test bloom_str_generic_hash_and_union_intersect {
     let _ = bf_b.insert_str("shared");
 
     -- Check union preserves all items from both filters
-    var bf_union = BloomFilter.with_rate(256, .fpr = 0.01) match {
-        v! => v,
-        error _ => {
+    var bf_union = BloomFilter.with_rate(256, .fpr = 0.01) ! {
+        _ => {
             check(false);
             return;
         },
-    }
+    };
     bf_union.union_with(bf_a.ref) ! { _ => { check(false); } };
     bf_union.union_with(bf_b.ref) ! { _ => { check(false); } };
     check(bf_union.contains_str("flurry"));
@@ -153,15 +137,14 @@ test bloom_str_generic_hash_and_union_intersect {
     check(bf_a.contains_str("shared"));
 
     -- Incompatible filter union error
-    var incompatible = BloomFilter.with_params(512, 5) match {
-        v! => v,
-        error _ => {
+    var incompatible = BloomFilter.with_params(512, 5) ! {
+        _ => {
             check(false);
             return;
         },
-    }
+    };
     let bad_union = bf_union.union_with(incompatible.ref);
-    check(bad_union matches error BloomErr.IncompatibleFilters);
+    check(bad_union.contains_err(BloomErr.IncompatibleFilters));
 
     bf_union.clear();
     check(bf_union.is_empty());
@@ -170,17 +153,18 @@ test bloom_str_generic_hash_and_union_intersect {
 
 test hll_small_medium_large_cardinality_and_duplicates {
     -- Precision validation
-    check(HyperLogLog.new(.precision = 3) matches error BloomErr.InvalidPrecision);
-    check(HyperLogLog.new(.precision = 19) matches error BloomErr.InvalidPrecision);
+    let bad_lo = HyperLogLog.new(.precision = 3);
+    check(bad_lo.contains_err(BloomErr.InvalidPrecision));
+    let bad_hi = HyperLogLog.new(.precision = 19);
+    check(bad_hi.contains_err(BloomErr.InvalidPrecision));
 
     -- Precision 12 -> 4096 registers, standard error ~1.625%
-    var hll = HyperLogLog.new(.precision = 12) match {
-        v! => v,
-        error _ => {
+    var hll = HyperLogLog.new(.precision = 12) ! {
+        _ => {
             check(false);
             return;
         },
-    }
+    };
     check(hll.precision() == 12u32);
     check(hll.register_count() == 4096);
     check(hll.zero_registers() == 4096);
@@ -225,14 +209,12 @@ test hll_small_medium_large_cardinality_and_duplicates {
         hll.insert_u64(j);
         j = j + 1u64;
     }
-    check(hll.count_rounded() == hll.count_rounded());
-    let est_after = hll.count();
-    check(est_after == est_12k);
+    check(hll.count() == est_12k);
 }
 
 test hll_merge_associativity_and_custom_arena_allocator {
     var arena = ArenaAllocator.new();
-    {
+    do {
         -- Shard A backed by ArenaAllocator: [0..4000)
         var shard_a = HyperLogLog<.A = ArenaAllocator, .allocator = arena.ref>.new(.precision = 12) ! {
             _ => {
@@ -260,13 +242,13 @@ test hll_merge_associativity_and_custom_arena_allocator {
 
         let est_a = shard_a.count();
         let est_b = shard_b.count();
-        assumes est_a > 3400.0 and est_a < 4600.0;
-        assumes est_b > 3400.0 and est_b < 4600.0;
+        check(est_a > 3400.0 and est_a < 4600.0);
+        check(est_b > 3400.0 and est_b < 4600.0);
 
         -- Cross-allocator merge: Arena-backed shard_a merged into default shard_b!
         shard_b.merge(shard_a.ref) ! { _ => { check(false); } };
         let merged_est = shard_b.count();
-        assumes merged_est > 5400.0 and merged_est < 6600.0;
+        check(merged_est > 5400.0 and merged_est < 6600.0);
 
         -- Incompatible precision merge fails with IncompatibleRegisters
         var p10 = HyperLogLog.new(.precision = 10) ! {
@@ -275,14 +257,14 @@ test hll_merge_associativity_and_custom_arena_allocator {
                 return;
             },
         };
-        let bad_merge = shard_b.merge(p10.ref) matches error BloomErr.IncompatibleRegisters;
-        assumes bad_merge;
-    }
+        let bad_merge = shard_b.merge(p10.ref);
+        check(bad_merge.contains_err(BloomErr.IncompatibleRegisters));
+    };
 }
 
 test bloom_custom_arena_allocator {
     var arena = ArenaAllocator.new();
-    {
+    do {
         var arena_bf = BloomFilter<.A = ArenaAllocator, .allocator = arena.ref>.with_rate(
             200,
             .fpr = 0.01,
@@ -299,11 +281,9 @@ test bloom_custom_arena_allocator {
         }
         k = 0;
         while k < 200u64 {
-            let present = arena_bf.contains_u64(k * 17u64);
-            assumes present;
+            check(arena_bf.contains_u64(k * 17u64));
             k = k + 1u64;
         }
-        let alloc_bytes = arena.total_allocated();
-        assumes alloc_bytes > 0;
-    }
+        check(arena.total_allocated() > 0);
+    };
 }

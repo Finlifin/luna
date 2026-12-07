@@ -1,5 +1,5 @@
-use std.prelude.*;
 use builtin.math;
+use chacha_drbg.ChaCha20Drbg;
 use distributions.{
     next_bernoulli,
     next_bounded_u64,
@@ -21,54 +21,45 @@ use effects.{
     random_shuffle,
     random_u64,
 };
-use engines.{ChaCha20Drbg, Pcg32, SplitMix64, Xoshiro256PlusPlus};
 use errors.PrngErr;
+use pcg.Pcg32;
+use splitmix.SplitMix64;
+use std.prelude.*;
+use xoshiro.Xoshiro256PlusPlus;
+
+fn check(cond: bool) {
+    assumes cond;
+}
 
 test splitmix64_reference_sequence {
     var sm0 = SplitMix64.from_seed(0);
-    let a0 = sm0.ref.next_u64();
-    let a1 = sm0.ref.next_u64();
-    let a2 = sm0.ref.next_u64();
-    let a3 = sm0.ref.next_u64();
-    assumes a0 == 0xE220A8397B1DCDAF;
-    assumes a1 == 0x6E789E6AA1B965F4;
-    assumes a2 == 0x06C45D188009454F;
-    assumes a3 == 0xF88BB8A8724C81EC;
+    check(sm0.ref.next_u64() == 0xE220A8397B1DCDAF);
+    check(sm0.ref.next_u64() == 0x6E789E6AA1B965F4);
+    check(sm0.ref.next_u64() == 0x06C45D188009454F);
+    check(sm0.ref.next_u64() == 0xF88BB8A8724C81EC);
 
     var sm1 = SplitMix64.from_seed(12345);
-    let b0 = sm1.ref.next_u64();
-    let b1 = sm1.ref.next_u64();
-    assumes b0 == 0x22118258A9D111A0;
-    assumes b1 == 0x346EDCE5F713F8ED;
+    check(sm1.ref.next_u64() == 0x22118258A9D111A0);
+    check(sm1.ref.next_u64() == 0x346EDCE5F713F8ED);
 }
 
 test pcg32_official_demo_vector {
     -- Melissa O'Neill official PCG32 demo seed: initstate=42, initseq=54
     var pcg = Pcg32.new(42, .stream = 54);
-    let v0 = pcg.ref.next_u32();
-    let v1 = pcg.ref.next_u32();
-    let v2 = pcg.ref.next_u32();
-    let v3 = pcg.ref.next_u32();
-    let v4 = pcg.ref.next_u32();
-    let v5 = pcg.ref.next_u32();
-    assumes v0 == 0xA15C02B7;
-    assumes v1 == 0x7B47F409;
-    assumes v2 == 0xBA1D3330;
-    assumes v3 == 0x83D2F293;
-    assumes v4 == 0xBFA4784B;
-    assumes v5 == 0xCBED606E;
+    check(pcg.ref.next_u32() == 0xA15C02B7);
+    check(pcg.ref.next_u32() == 0x7B47F409);
+    check(pcg.ref.next_u32() == 0xBA1D3330);
+    check(pcg.ref.next_u32() == 0x83D2F293);
+    check(pcg.ref.next_u32() == 0xBFA4784B);
+    check(pcg.ref.next_u32() == 0xCBED606E);
 }
 
 test xoshiro256pp_reference_and_jump {
     var x = Xoshiro256PlusPlus.from_seed(42);
-    let v0 = x.ref.next_u64();
-    let v1 = x.ref.next_u64();
-    let v2 = x.ref.next_u64();
-    let v3 = x.ref.next_u64();
-    assumes v0 == 0xD0764D4F4476689F;
-    assumes v1 == 0x519E4174576F3791;
-    assumes v2 == 0xFBE07CFB0C24ED8C;
-    assumes v3 == 0xB37D9F600CD835B8;
+    check(x.ref.next_u64() == 0xD0764D4F4476689F);
+    check(x.ref.next_u64() == 0x519E4174576F3791);
+    check(x.ref.next_u64() == 0xFBE07CFB0C24ED8C);
+    check(x.ref.next_u64() == 0xB37D9F600CD835B8);
 
     -- Jump creates an independent deterministic stream
     var a = Xoshiro256PlusPlus.from_seed(999);
@@ -76,111 +67,87 @@ test xoshiro256pp_reference_and_jump {
     b.ref.jump();
     let sa = a.ref.next_u64();
     let sb = b.ref.next_u64();
-    assumes sa != sb;
+    check(sa != sb);
 
     var b2 = Xoshiro256PlusPlus.from_seed(999);
     b2.ref.jump();
-    let sb2 = b2.ref.next_u64();
-    assumes sb == sb2;
+    check(sb == b2.ref.next_u64());
 }
 
 test chacha20_drbg_determinism_and_reseed {
-    var seed = Array<u8, 32>.from_repeat(0);
-    var i: usize = 0;
-    while i < 32 {
-        let b = u8.as(TryFrom<usize>).try_from(i) ! { _ => 0 };
-        seed[i].* = b;
-        i = i + 1;
+    var seed = Array<u8, 32>.from_repeat(0u8);
+    var i: usize = 0usize;
+    while i < 32usize {
+        seed[i].* = i'bitvec[0..8].as(u8);
+        i = i + 1usize;
     }
 
     var d1 = ChaCha20Drbg.from_seed_bytes(seed, .stream = 7);
     var d2 = ChaCha20Drbg.from_seed_bytes(seed, .stream = 7);
-    let w1 = d1.ref.next_u64();
-    let w2 = d2.ref.next_u64();
-    assumes w1 == w2;
+    check(d1.ref.next_u64() == d2.ref.next_u64());
 
     -- Reseeding diverges deterministically from un-reseeded stream
     var entropy: Array<u8, 8> = [1, 2, 3, 4, 5, 6, 7, 8];
     d1.ref.reseed(entropy.as_slice());
-    let after1 = d1.ref.next_u64();
-    let after2 = d2.ref.next_u64();
-    assumes after1 != after2;
+    check(d1.ref.next_u64() != d2.ref.next_u64());
 
-    -- fill_bytes produces non-trivial bytes
-    var out = Array<u8, 32>.from_repeat(0);
+    -- fill_bytes produces non-trivial bytes (including non-multiple-of-8 tail)
+    var out = Array<u8, 35>.from_repeat(0u8);
     d1.ref.fill_bytes(out.as_slice());
-    var nonzero: usize = 0;
-    var j: usize = 0;
-    while j < 32 {
-        if out[j].* != 0 {
-            nonzero = nonzero + 1;
+    var nonzero: usize = 0usize;
+    var j: usize = 0usize;
+    while j < 35usize {
+        if out[j].* != 0u8 {
+            nonzero = nonzero + 1usize;
         }
-        j = j + 1;
+        j = j + 1usize;
     }
-    assumes nonzero > 20;
+    check(nonzero > 20usize);
 }
 
 test lemire_bounded_and_signed_ranges {
     var rng = Xoshiro256PlusPlus.from_seed(2026);
-    var buckets = Array<u32, 7>.from_repeat(0);
-    var i: usize = 0;
-    while i < 7000 {
+    var buckets = Array<u32, 7>.from_repeat(0u32);
+    var i: usize = 0usize;
+    while i < 7000usize {
         let v = next_bounded_u64(rng.ref, 7) ! { _ => 99 };
-        assumes v < 7;
-        let idx = usize.as(TryFrom<u64>).try_from(v) ! { _ => 0 };
-        buckets[idx].* = buckets[idx].* + 1;
-        i = i + 1;
+        check(v < 7);
+        let idx = v'bitvec[0..8].as(u8).as(usize);
+        buckets[idx].* = buckets[idx].* + 1u32;
+        i = i + 1usize;
     }
     -- Each bucket expected ~1000 (+/- 150)
-    var b: usize = 0;
-    while b < 7 {
+    var b: usize = 0usize;
+    while b < 7usize {
         let count = buckets[b].*;
-        assumes count > 850 and count < 1150;
-        b = b + 1;
+        check(count > 850u32 and count < 1150u32);
+        b = b + 1usize;
     }
 
-    -- bound == 1 always returns 0
-    let z = next_bounded_u64(rng.ref, 1) ! { _ => 99 };
-    assumes z == 0;
-
-    -- bound == 0 returns InvalidBound
-    var invalid_b = false;
-    let _ = next_bounded_u64(rng.ref, 0) ! {
-        PrngErr.InvalidBound => {
-            invalid_b = true;
-            0
-        },
-        _ => 0,
-    };
-    assumes invalid_b;
+    -- bound == 1 always returns 0; bound == 0 returns InvalidBound
+    check(next_bounded_u64(rng.ref, 1).contains(0u64));
+    let invalid_b = next_bounded_u64(rng.ref, 0);
+    check(invalid_b.contains_err(PrngErr.InvalidBound));
 
     -- Signed range including negative numbers
-    var k: usize = 0;
+    var k: usize = 0usize;
     var saw_neg = false;
     var saw_pos = false;
-    while k < 500 {
+    while k < 500usize {
         let r = next_range_i64(rng.ref, -50, 50) ! { _ => 999 };
-        assumes r >= -50 and r < 50;
+        check(r >= -50 and r < 50);
         if r < 0 {
             saw_neg = true;
         }
         if r > 0 {
             saw_pos = true;
         }
-        k = k + 1;
+        k = k + 1usize;
     }
-    assumes saw_neg;
-    assumes saw_pos;
+    check(saw_neg and saw_pos);
 
-    var invalid_r = false;
-    let _ = next_range_i64(rng.ref, 10, 10) ! {
-        PrngErr.InvalidRange => {
-            invalid_r = true;
-            0
-        },
-        _ => 0,
-    };
-    assumes invalid_r;
+    let invalid_r = next_range_i64(rng.ref, 10, 10);
+    check(invalid_r.contains_err(PrngErr.InvalidRange));
 }
 
 test statistical_distributions_regression {
@@ -188,136 +155,122 @@ test statistical_distributions_regression {
 
     -- Uniform f64 in [0, 1)
     var sum_u: f64 = 0.0;
-    var i: usize = 0;
-    while i < 2000 {
+    var i: usize = 0usize;
+    while i < 2000usize {
         let u = next_f64(rng.ref);
-        assumes u >= 0.0 and u < 1.0;
+        check(u >= 0.0 and u < 1.0);
         sum_u = sum_u + u;
-        i = i + 1;
+        i = i + 1usize;
     }
     let mean_u = sum_u / 2000.0;
-    assumes mean_u > 0.45 and mean_u < 0.55;
+    check(mean_u > 0.45 and mean_u < 0.55);
 
     -- Box-Muller Gaussian N(mean=10.0, std_dev=2.5)
     var sum_n: f64 = 0.0;
     var sum_sq: f64 = 0.0;
-    var j: usize = 0;
-    while j < 2000 {
+    var j: usize = 0usize;
+    while j < 2000usize {
         let x = next_normal(rng.ref, .mean = 10.0, .std_dev = 2.5) ! { _ => 0.0 };
         sum_n = sum_n + x;
         let diff = x - 10.0;
         sum_sq = sum_sq + diff * diff;
-        j = j + 1;
+        j = j + 1usize;
     }
     let mean_n = sum_n / 2000.0;
     let std_n = math.sqrt<f64>(sum_sq / 2000.0);
-    assumes mean_n > 9.7 and mean_n < 10.3;
-    assumes std_n > 2.2 and std_n < 2.8;
+    check(mean_n > 9.7 and mean_n < 10.3);
+    check(std_n > 2.2 and std_n < 2.8);
 
     -- Bernoulli p = 0.3
-    var trues: u32 = 0;
-    var k: usize = 0;
-    while k < 2000 {
+    var trues: u32 = 0u32;
+    var k: usize = 0usize;
+    while k < 2000usize {
         let b = next_bernoulli(rng.ref, 0.3) ! { _ => false };
         if b {
-            trues = trues + 1;
+            trues = trues + 1u32;
         }
-        k = k + 1;
+        k = k + 1usize;
     }
-    assumes trues > 520 and trues < 680;
-    let b0 = next_bernoulli(rng.ref, 0.0) ! { _ => true };
-    let b1 = next_bernoulli(rng.ref, 1.0) ! { _ => false };
-    assumes not b0;
-    assumes b1;
+    check(trues > 520u32 and trues < 680u32);
+    check(next_bernoulli(rng.ref, 0.0).contains(false));
+    check(next_bernoulli(rng.ref, 1.0).contains(true));
 
     -- Exponential lambda = 2.0 (expected mean = 0.5)
     var sum_exp: f64 = 0.0;
-    var m: usize = 0;
-    while m < 2000 {
+    var m: usize = 0usize;
+    while m < 2000usize {
         let e = next_exponential(rng.ref, 2.0) ! { _ => -1.0 };
-        assumes e >= 0.0;
+        check(e >= 0.0);
         sum_exp = sum_exp + e;
-        m = m + 1;
+        m = m + 1usize;
     }
     let mean_exp = sum_exp / 2000.0;
-    assumes mean_exp > 0.44 and mean_exp < 0.56;
+    check(mean_exp > 0.44 and mean_exp < 0.56);
 }
 
 test fisher_yates_shuffle_and_weighted_sampling {
     var rng = Pcg32.from_seed(777);
-    var arr = Array<u32, 16>.from_repeat(0);
-    var i: usize = 0;
-    while i < 16 {
-        arr[i].* = u32.as(TryFrom<usize>).try_from(i + 1) ! { _ => 0 };
-        i = i + 1;
+    var arr = Array<u32, 16>.from_repeat(0u32);
+    var i: usize = 0usize;
+    while i < 16usize {
+        arr[i].* = (i + 1usize)'bitvec[0..32].as(u32);
+        i = i + 1usize;
     }
     shuffle(rng.ref, arr.as_slice());
 
     -- Verify permutation invariants (sum = 136, every value 1..=16 present once)
-    var sum: u32 = 0;
+    var sum: u32 = 0u32;
     var seen = Array<bool, 16>.from_repeat(false);
-    var moved: usize = 0;
-    var k: usize = 0;
-    while k < 16 {
+    var moved: usize = 0usize;
+    var k: usize = 0usize;
+    while k < 16usize {
         let val = arr[k].*;
-        assumes val >= 1 and val <= 16;
+        check(val >= 1u32 and val <= 16u32);
         sum = sum + val;
-        let idx = usize.as(TryFrom<u32>).try_from(val - 1) ! { _ => 0 };
-        let already_seen = seen[idx].*;
-        assumes not already_seen;
+        let idx = (val - 1u32).as(usize);
+        check(not seen[idx].*);
         seen[idx].* = true;
         if idx != k {
-            moved = moved + 1;
+            moved = moved + 1usize;
         }
-        k = k + 1;
+        k = k + 1usize;
     }
-    assumes sum == 136;
-    assumes moved >= 10;
+    check(sum == 136u32 and moved >= 10usize);
 
     -- Weighted sampling: weights [1.0, 3.0, 6.0] -> expected ~10%, 30%, 60%
     let weights: Array<f64, 3> = [1.0, 3.0, 6.0];
-    var counts = Array<u32, 3>.from_repeat(0);
-    var w: usize = 0;
-    while w < 3000 {
-        let idx = weighted_index(rng.ref, weights.as_slice()) ! { _ => 99 };
-        assumes idx < 3;
-        counts[idx].* = counts[idx].* + 1;
-        w = w + 1;
+    var counts = Array<u32, 3>.from_repeat(0u32);
+    var w: usize = 0usize;
+    while w < 3000usize {
+        let idx = weighted_index(rng.ref, weights.as_slice()) ! { _ => 99usize };
+        check(idx < 3usize);
+        counts[idx].* = counts[idx].* + 1u32;
+        w = w + 1usize;
     }
-    let c0 = counts[0].*;
-    let c1 = counts[1].*;
-    let c2 = counts[2].*;
-    assumes c0 > 220 and c0 < 380;
-    assumes c1 > 800 and c1 < 1000;
-    assumes c2 > 1650 and c2 < 1950;
+    check(counts[0].* > 220u32 and counts[0].* < 380u32);
+    check(counts[1].* > 800u32 and counts[1].* < 1000u32);
+    check(counts[2].* > 1650u32 and counts[2].* < 1950u32);
 
     -- Invalid weights rejected
     let bad_w: Array<f64, 2> = [1.0, -0.5];
-    var rejected = false;
-    let _ = weighted_index(rng.ref, bad_w.as_slice()) ! {
-        PrngErr.InvalidWeights => {
-            rejected = true;
-            0
-        },
-        _ => 0,
-    };
-    assumes rejected;
+    let rejected = weighted_index(rng.ref, bad_w.as_slice());
+    check(rejected.contains_err(PrngErr.InvalidWeights));
 }
 
 fn simulate_dice_and_gaussian() -> #Random Tuple<u64, f64> {
-    var dice_sum: u64 = 0;
-    var i: usize = 0;
-    while i < 100 {
-        let roll = random_bounded_u64(6) ! { _ => 0 };
-        dice_sum = dice_sum + roll + 1;
-        i = i + 1;
+    var dice_sum: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < 100usize {
+        let roll = random_bounded_u64(6) ! { _ => 0u64 };
+        dice_sum = dice_sum + roll + 1u64;
+        i = i + 1usize;
     }
     var g_sum: f64 = 0.0;
-    var j: usize = 0;
-    while j < 500 {
+    var j: usize = 0usize;
+    while j < 500usize {
         let x = random_normal(.mean = 5.0, .std_dev = 1.0) ! { _ => 0.0 };
         g_sum = g_sum + x;
-        j = j + 1;
+        j = j + 1usize;
     }
     (dice_sum, g_sum / 500.0)
 }
@@ -336,10 +289,9 @@ test random_algebraic_effect_deterministic_injection {
     };
 
     -- Deterministic seed injection guarantees bit-identical results
-    assumes sum1 == sum2;
-    assumes mean1 == mean2;
-    assumes sum1 >= 250 and sum1 <= 450;
-    assumes mean1 > 4.7 and mean1 < 5.3;
+    check(sum1 == sum2 and mean1 == mean2);
+    check(sum1 >= 250u64 and sum1 <= 450u64);
+    check(mean1 > 4.7 and mean1 < 5.3);
 
     -- Swapping in PCG32 handler works seamlessly on the same effectful code
     var pcg = Pcg32.from_seed(1337);
@@ -347,7 +299,20 @@ test random_algebraic_effect_deterministic_injection {
     let (sum3, mean3) = simulate_dice_and_gaussian()# {
         Random() => pcg_ptr.next_u64(),
     };
-    assumes sum3 >= 250 and sum3 <= 450;
-    assumes mean3 > 4.7 and mean3 < 5.3;
-    assumes sum3 != sum1 or mean3 != mean1;
+    check(sum3 >= 250u64 and sum3 <= 450u64);
+    check(mean3 > 4.7 and mean3 < 5.3);
+    check(sum3 != sum1 or mean3 != mean1);
+
+    -- Effectful random_fill_bytes covers both full 8-byte chunks and tail bytes
+    var buf = Array<u8, 19>.from_repeat(0u8);
+    random_fill_bytes(buf.as_slice())# { Random() => rng1_ptr.next_u64() };
+    var nonzero: usize = 0usize;
+    var k: usize = 0usize;
+    while k < 19usize {
+        if buf[k].* != 0u8 {
+            nonzero = nonzero + 1usize;
+        }
+        k = k + 1usize;
+    }
+    check(nonzero > 10usize);
 }

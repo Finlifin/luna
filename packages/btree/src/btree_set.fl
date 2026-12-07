@@ -57,11 +57,10 @@ where
 
     fn insert_raw(*self, value: T) -> !AllocErr bool {
         inline if std.mem.Id<alloc> == std.mem.Id<DefaultAllocator.default> {
-            let prev = self.inner.insert(value, ());
-            prev matches null
+            self.inner.insert(value, ()).is_none()
         } else {
             let prev = self.inner.insert(value, ())!;
-            prev matches null
+            prev.is_none()
         }
     }
 
@@ -71,21 +70,15 @@ where
     }
 
     pub fn remove(*self, value: *T) -> bool {
-        self.inner.remove(value) matches _?
+        self.inner.remove(value).is_some()
     }
 
     pub fn pop_min(*self) -> ?T {
-        self.inner.pop_min() match {
-            (k, _)? => k,
-            null => null,
-        }
+        self.inner.pop_min().map(|p| { let (k, _) = p; k })
     }
 
     pub fn pop_max(*self) -> ?T {
-        self.inner.pop_max() match {
-            (k, _)? => k,
-            null => null,
-        }
+        self.inner.pop_max().map(|p| { let (k, _) = p; k })
     }
 
     pub fn clear(*self) {

@@ -4,43 +4,38 @@ use secret.zeroize_array;
 pub const POLY1305_KEY_LEN: usize = 32;
 pub const POLY1305_TAG_LEN: usize = 16;
 
-const MASK_26: u64 = 0x03FFFFFF;
-const MASK_32: u64 = 0xFFFFFFFF;
+const MASK_26: u64 = 0x03FFFFFFu64;
+const MASK_32: u64 = 0xFFFFFFFFu64;
 
 pure fn and64(a: u64, b: u64) -> u64 {
-    (a'bitvec and b'bitvec).as(u64)
+    builtin.math.bit_and(a, b)
 }
 
 pure fn or64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
+    builtin.math.bit_or(a, b)
 }
 
 pure fn not64(a: u64) -> u64 {
-    (not a'bitvec).as(u64)
+    builtin.math.bit_xor(a, 0xFFFFFFFFFFFFFFFFu64)
 }
 
-fn load_u32_le_as_u64(data: Slice<u8>, off: usize) -> u64 {
-    let b0 = data.get(off) match { v? => v.as(u64), null => 0 };
-    let b1 = data.get(off + 1) match { v? => v.as(u64), null => 0 };
-    let b2 = data.get(off + 2) match { v? => v.as(u64), null => 0 };
-    let b3 = data.get(off + 3) match { v? => v.as(u64), null => 0 };
-    or64(
-        or64(b0, b1.wrapping_shl(8)),
-        or64(b2.wrapping_shl(16), b3.wrapping_shl(24)),
-    )
+unsafe fn load_u64_le_raw(addr: usize) -> u64 {
+    u64.from_le(builtin.mem.raw_read_unaligned<u64>(addr))
 }
 
-fn store_u32_le(dst: Slice<u8>, off: usize, val: u64) {
-    let b = val'bitvec;
-    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
-    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
-    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
-    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+unsafe fn load_u32_le_as_u64_raw(addr: usize) -> u64 {
+    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr)).as(u64)
+}
+
+unsafe fn store_u32_le_raw(addr: usize, val: u64) {
+    let w = val'bitvec[0..32].as(u32);
+    builtin.mem.raw_write_unaligned<u32>(addr, w.to_le());
 }
 
 {-
     Constant-time Poly1305 one-time authenticator (RFC 8439 §2.5)
-    using 5x26-bit limb modular arithmetic over GF(2^130 - 5).
+    using 5x26-bit limb modular arithmetic over GF(2^130 - 5) with
+    unaligned 64-bit block loads.
 -}
 pub struct Poly1305 {
     r0: u64,
@@ -67,17 +62,27 @@ pub struct Poly1305 {
 
 impl Poly1305 {
     pub fn new(key: Array<u8, 32>) -> Self {
-        let ks = key.as_slice();
-        let t0 = load_u32_le_as_u64(ks, 0);
-        let t1 = load_u32_le_as_u64(ks, 4);
-        let t2 = load_u32_le_as_u64(ks, 8);
-        let t3 = load_u32_le_as_u64(ks, 12);
+        var t_lo: u64 = 0u64;
+        var t_hi: u64 = 0u64;
+        var p0: u64 = 0u64;
+        var p1: u64 = 0u64;
+        var p2: u64 = 0u64;
+        var p3: u64 = 0u64;
+        unsafe {
+            let k_addr = builtin.mem.ptr_addr<u8>(key.as_ptr());
+            t_lo = load_u64_le_raw(k_addr);
+            t_hi = load_u64_le_raw(k_addr.wrapping_add(8usize));
+            p0 = load_u32_le_as_u64_raw(k_addr.wrapping_add(16usize));
+            p1 = load_u32_le_as_u64_raw(k_addr.wrapping_add(20usize));
+            p2 = load_u32_le_as_u64_raw(k_addr.wrapping_add(24usize));
+            p3 = load_u32_le_as_u64_raw(k_addr.wrapping_add(28usize));
+        }
 
-        let r0 = and64(t0, 0x03FFFFFF);
-        let r1 = and64(or64(t0.wrapping_shr(26), t1.wrapping_shl(6)), 0x03FFFF03);
-        let r2 = and64(or64(t1.wrapping_shr(20), t2.wrapping_shl(12)), 0x03FFC0FF);
-        let r3 = and64(or64(t2.wrapping_shr(14), t3.wrapping_shl(18)), 0x03F03FFF);
-        let r4 = and64(t3.wrapping_shr(8), 0x000FFFFF);
+        let r0 = and64(t_lo, 0x03FFFFFFu64);
+        let r1 = and64(t_lo.wrapping_shr(26u32), 0x03FFFF03u64);
+        let r2 = and64(or64(t_lo.wrapping_shr(52u32), t_hi.wrapping_shl(12u32)), 0x03FFC0FFu64);
+        let r3 = and64(t_hi.wrapping_shr(14u32), 0x03F03FFFu64);
+        let r4 = and64(t_hi.wrapping_shr(40u32), 0x000FFFFFu64);
 
         Poly1305 {
             r0: r0,
@@ -85,37 +90,30 @@ impl Poly1305 {
             r2: r2,
             r3: r3,
             r4: r4,
-            s1: r1.wrapping_mul(5),
-            s2: r2.wrapping_mul(5),
-            s3: r3.wrapping_mul(5),
-            s4: r4.wrapping_mul(5),
-            h0: 0,
-            h1: 0,
-            h2: 0,
-            h3: 0,
-            h4: 0,
-            pad0: load_u32_le_as_u64(ks, 16),
-            pad1: load_u32_le_as_u64(ks, 20),
-            pad2: load_u32_le_as_u64(ks, 24),
-            pad3: load_u32_le_as_u64(ks, 28),
-            buf: Array<u8, 16>.from_repeat(0),
-            buf_len: 0,
+            s1: r1.wrapping_mul(5u64),
+            s2: r2.wrapping_mul(5u64),
+            s3: r3.wrapping_mul(5u64),
+            s4: r4.wrapping_mul(5u64),
+            h0: 0u64,
+            h1: 0u64,
+            h2: 0u64,
+            h3: 0u64,
+            h4: 0u64,
+            pad0: p0,
+            pad1: p1,
+            pad2: p2,
+            pad3: p3,
+            buf: Array<u8, 16>.from_repeat(0u8),
+            buf_len: 0usize,
         }
     }
 
-    fn process_block(*self, block: Slice<u8>, offset: usize, is_full: bool) {
-        let b0 = load_u32_le_as_u64(block, offset);
-        let b1 = load_u32_le_as_u64(block, offset + 4);
-        let b2 = load_u32_le_as_u64(block, offset + 8);
-        let b3 = load_u32_le_as_u64(block, offset + 12);
-
-        let hibit: u64 = if is_full { 0x01000000 } else { 0 };
-
-        let h0 = self.h0.*.wrapping_add(and64(b0, MASK_26));
-        let h1 = self.h1.*.wrapping_add(and64(or64(b0.wrapping_shr(26), b1.wrapping_shl(6)), MASK_26));
-        let h2 = self.h2.*.wrapping_add(and64(or64(b1.wrapping_shr(20), b2.wrapping_shl(12)), MASK_26));
-        let h3 = self.h3.*.wrapping_add(and64(or64(b2.wrapping_shr(14), b3.wrapping_shl(18)), MASK_26));
-        let h4 = self.h4.*.wrapping_add(or64(b3.wrapping_shr(8), hibit));
+    unsafe fn process_blocks_raw(*self, start: usize, block_count: usize, hibit: u64) {
+        var h0 = self.h0.*;
+        var h1 = self.h1.*;
+        var h2 = self.h2.*;
+        var h3 = self.h3.*;
+        var h4 = self.h4.*;
 
         let r0 = self.r0.*;
         let r1 = self.r1.*;
@@ -127,133 +125,145 @@ impl Poly1305 {
         let s3 = self.s3.*;
         let s4 = self.s4.*;
 
-        let d0 = h0.wrapping_mul(r0)
-            .wrapping_add(h1.wrapping_mul(s4))
-            .wrapping_add(h2.wrapping_mul(s3))
-            .wrapping_add(h3.wrapping_mul(s2))
-            .wrapping_add(h4.wrapping_mul(s1));
-        var d1 = h0.wrapping_mul(r1)
-            .wrapping_add(h1.wrapping_mul(r0))
-            .wrapping_add(h2.wrapping_mul(s4))
-            .wrapping_add(h3.wrapping_mul(s3))
-            .wrapping_add(h4.wrapping_mul(s2));
-        var d2 = h0.wrapping_mul(r2)
-            .wrapping_add(h1.wrapping_mul(r1))
-            .wrapping_add(h2.wrapping_mul(r0))
-            .wrapping_add(h3.wrapping_mul(s4))
-            .wrapping_add(h4.wrapping_mul(s3));
-        var d3 = h0.wrapping_mul(r3)
-            .wrapping_add(h1.wrapping_mul(r2))
-            .wrapping_add(h2.wrapping_mul(r1))
-            .wrapping_add(h3.wrapping_mul(r0))
-            .wrapping_add(h4.wrapping_mul(s4));
-        var d4 = h0.wrapping_mul(r4)
-            .wrapping_add(h1.wrapping_mul(r3))
-            .wrapping_add(h2.wrapping_mul(r2))
-            .wrapping_add(h3.wrapping_mul(r1))
-            .wrapping_add(h4.wrapping_mul(r0));
+        var cur = start;
+        var rem = block_count;
+        while rem > 0usize {
+            let lo = load_u64_le_raw(cur);
+            let hi = load_u64_le_raw(cur.wrapping_add(8usize));
 
-        var c = d0.wrapping_shr(26);
-        var nh0 = and64(d0, MASK_26);
-        d1 = d1.wrapping_add(c);
-        c = d1.wrapping_shr(26);
-        var nh1 = and64(d1, MASK_26);
-        d2 = d2.wrapping_add(c);
-        c = d2.wrapping_shr(26);
-        let nh2 = and64(d2, MASK_26);
-        d3 = d3.wrapping_add(c);
-        c = d3.wrapping_shr(26);
-        let nh3 = and64(d3, MASK_26);
-        d4 = d4.wrapping_add(c);
-        c = d4.wrapping_shr(26);
-        let nh4 = and64(d4, MASK_26);
+            h0 = h0.wrapping_add(and64(lo, MASK_26));
+            h1 = h1.wrapping_add(and64(lo.wrapping_shr(26u32), MASK_26));
+            h2 = h2.wrapping_add(and64(or64(lo.wrapping_shr(52u32), hi.wrapping_shl(12u32)), MASK_26));
+            h3 = h3.wrapping_add(and64(hi.wrapping_shr(14u32), MASK_26));
+            h4 = h4.wrapping_add(or64(hi.wrapping_shr(40u32), hibit));
 
-        nh0 = nh0.wrapping_add(c.wrapping_mul(5));
-        c = nh0.wrapping_shr(26);
-        nh0 = and64(nh0, MASK_26);
-        nh1 = nh1.wrapping_add(c);
+            let d0 = h0.wrapping_mul(r0)
+                .wrapping_add(h1.wrapping_mul(s4))
+                .wrapping_add(h2.wrapping_mul(s3))
+                .wrapping_add(h3.wrapping_mul(s2))
+                .wrapping_add(h4.wrapping_mul(s1));
+            var d1 = h0.wrapping_mul(r1)
+                .wrapping_add(h1.wrapping_mul(r0))
+                .wrapping_add(h2.wrapping_mul(s4))
+                .wrapping_add(h3.wrapping_mul(s3))
+                .wrapping_add(h4.wrapping_mul(s2));
+            var d2 = h0.wrapping_mul(r2)
+                .wrapping_add(h1.wrapping_mul(r1))
+                .wrapping_add(h2.wrapping_mul(r0))
+                .wrapping_add(h3.wrapping_mul(s4))
+                .wrapping_add(h4.wrapping_mul(s3));
+            var d3 = h0.wrapping_mul(r3)
+                .wrapping_add(h1.wrapping_mul(r2))
+                .wrapping_add(h2.wrapping_mul(r1))
+                .wrapping_add(h3.wrapping_mul(r0))
+                .wrapping_add(h4.wrapping_mul(s4));
+            var d4 = h0.wrapping_mul(r4)
+                .wrapping_add(h1.wrapping_mul(r3))
+                .wrapping_add(h2.wrapping_mul(r2))
+                .wrapping_add(h3.wrapping_mul(r1))
+                .wrapping_add(h4.wrapping_mul(r0));
 
-        self.h0.* = nh0;
-        self.h1.* = nh1;
-        self.h2.* = nh2;
-        self.h3.* = nh3;
-        self.h4.* = nh4;
+            var c = d0.wrapping_shr(26u32);
+            h0 = and64(d0, MASK_26);
+            d1 = d1.wrapping_add(c);
+            c = d1.wrapping_shr(26u32);
+            h1 = and64(d1, MASK_26);
+            d2 = d2.wrapping_add(c);
+            c = d2.wrapping_shr(26u32);
+            h2 = and64(d2, MASK_26);
+            d3 = d3.wrapping_add(c);
+            c = d3.wrapping_shr(26u32);
+            h3 = and64(d3, MASK_26);
+            d4 = d4.wrapping_add(c);
+            c = d4.wrapping_shr(26u32);
+            h4 = and64(d4, MASK_26);
+
+            h0 = h0.wrapping_add(c.wrapping_mul(5u64));
+            c = h0.wrapping_shr(26u32);
+            h0 = and64(h0, MASK_26);
+            h1 = h1.wrapping_add(c);
+
+            cur = cur.wrapping_add(16usize);
+            rem = rem.wrapping_sub(1usize);
+        }
+
+        self.h0.* = h0;
+        self.h1.* = h1;
+        self.h2.* = h2;
+        self.h3.* = h3;
+        self.h4.* = h4;
     }
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
-        if len == 0 {
-            return;
-        }
-        var pos: usize = 0;
+        return while len == 0usize;
 
-        if self.buf_len.* > 0 {
-            let need = 16 - self.buf_len.*;
-            if len < need {
-                var i: usize = 0;
-                while i < len {
-                    let b = data.get(i) match { v? => v, null => 0 };
-                    self.buf[self.buf_len.* + i].* = b;
-                    i = i + 1;
+        let base = data.ref.as_addr();
+        var cur = base;
+        let end = base.wrapping_add(len);
+
+        let bl = self.buf_len.*;
+        if bl > 0usize {
+            let need = 16usize - bl;
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(self.buf.as_mut_ptr());
+                if len < need {
+                    builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
+                    self.buf_len.* = bl + len;
+                    return;
                 }
-                self.buf_len.* = self.buf_len.* + len;
-                return;
+                builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, need);
+                self.process_blocks_raw(buf_addr, 1usize, 0x01000000u64);
             }
-            var i: usize = 0;
-            while i < need {
-                let b = data.get(i) match { v? => v, null => 0 };
-                self.buf[self.buf_len.* + i].* = b;
-                i = i + 1;
-            }
-            let bs = self.buf.as_slice();
-            self.process_block(bs, 0, true);
-            self.buf_len.* = 0;
-            pos = need;
+            self.buf_len.* = 0usize;
+            cur = base.wrapping_add(need);
         }
 
-        while pos + 16 <= len {
-            self.process_block(data, pos, true);
-            pos = pos + 16;
+        let avail = end.wrapping_sub(cur);
+        let full_blocks = avail.wrapping_shr(4u32);
+        if full_blocks > 0usize {
+            unsafe {
+                self.process_blocks_raw(cur, full_blocks, 0x01000000u64);
+            }
+            cur = cur.wrapping_add(full_blocks.wrapping_shl(4u32));
         }
 
-        if pos < len {
-            let rem = len - pos;
-            var i: usize = 0;
-            while i < rem {
-                let b = data.get(pos + i) match { v? => v, null => 0 };
-                self.buf[i].* = b;
-                i = i + 1;
+        let rem = end.wrapping_sub(cur);
+        if rem > 0usize {
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(self.buf.as_mut_ptr());
+                builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
             }
             self.buf_len.* = rem;
         }
     }
 
     pub fn update_padded_zeroes(*self, len: usize) {
-        let rem = len % 16;
-        if rem != 0 {
-            let pad_len = 16 - rem;
-            let zeros = Array<u8, 16>.from_repeat(0);
-            let zs = zeros.as_slice();
-            zs.ref.slice(0, pad_len) match {
-                s? => self.update(s),
-                null => {},
-            }
+        let rem = builtin.math.bit_and(len, 15usize);
+        return while rem == 0usize;
+        let pad_len = 16usize - rem;
+        let zeros = Array<u8, 16>.from_repeat(0u8);
+        let zs = zeros.as_slice();
+        zs.ref.slice(0usize, pad_len) match {
+            s? => self.update(s),
+            null => do {},
         }
     }
 
     pub fn finalize(self) -> Array<u8, 16> {
         var st = self;
-        if st.buf_len > 0 and st.buf_len < 16 {
+        if st.buf_len > 0usize and st.buf_len < 16usize {
             let bl = st.buf_len;
-            st.buf[bl].* = 1;
-            var i = bl + 1;
-            while i < 16 {
-                st.buf[i].* = 0;
-                i = i + 1;
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(st.buf.as_mut_ptr());
+                builtin.mem.raw_write<u8>(buf_addr.wrapping_add(bl), 1u8);
+                let zero_len = 15usize - bl;
+                if zero_len > 0usize {
+                    builtin.mem.set_bytes(buf_addr.wrapping_add(bl.wrapping_add(1usize)), 0u8, zero_len);
+                }
+                st.ref.process_blocks_raw(buf_addr, 1usize, 0u64);
             }
-            let bs = st.buf.as_slice();
-            st.ref.process_block(bs, 0, false);
-            st.buf_len = 0;
+            st.buf_len = 0usize;
         }
 
         var h0 = st.h0;
@@ -262,40 +272,38 @@ impl Poly1305 {
         var h3 = st.h3;
         var h4 = st.h4;
 
-        var c = h1.wrapping_shr(26);
+        var c = h1.wrapping_shr(26u32);
         h1 = and64(h1, MASK_26);
         h2 = h2.wrapping_add(c);
-        c = h2.wrapping_shr(26);
+        c = h2.wrapping_shr(26u32);
         h2 = and64(h2, MASK_26);
         h3 = h3.wrapping_add(c);
-        c = h3.wrapping_shr(26);
+        c = h3.wrapping_shr(26u32);
         h3 = and64(h3, MASK_26);
         h4 = h4.wrapping_add(c);
-        c = h4.wrapping_shr(26);
+        c = h4.wrapping_shr(26u32);
         h4 = and64(h4, MASK_26);
-        h0 = h0.wrapping_add(c.wrapping_mul(5));
-        c = h0.wrapping_shr(26);
+        h0 = h0.wrapping_add(c.wrapping_mul(5u64));
+        c = h0.wrapping_shr(26u32);
         h0 = and64(h0, MASK_26);
         h1 = h1.wrapping_add(c);
 
         -- Constant-time conditional subtraction of p = 2^130 - 5
-        var g0 = h0.wrapping_add(5);
-        c = g0.wrapping_shr(26);
+        var g0 = h0.wrapping_add(5u64);
+        c = g0.wrapping_shr(26u32);
         g0 = and64(g0, MASK_26);
         var g1 = h1.wrapping_add(c);
-        c = g1.wrapping_shr(26);
+        c = g1.wrapping_shr(26u32);
         g1 = and64(g1, MASK_26);
         var g2 = h2.wrapping_add(c);
-        c = g2.wrapping_shr(26);
+        c = g2.wrapping_shr(26u32);
         g2 = and64(g2, MASK_26);
         var g3 = h3.wrapping_add(c);
-        c = g3.wrapping_shr(26);
+        c = g3.wrapping_shr(26u32);
         g3 = and64(g3, MASK_26);
-        let g4 = h4.wrapping_add(c).wrapping_sub(0x04000000);
+        let g4 = h4.wrapping_add(c).wrapping_sub(0x04000000u64);
 
-        -- If bit 63 of g4 is 1, h < p (keep h); otherwise h >= p (select g).
-        let keep_h_bit = g4.wrapping_shr(63);
-        let select_g = keep_h_bit.wrapping_sub(1);
+        let select_g = g4.wrapping_shr(63u32).wrapping_sub(1u64);
         let keep_h = not64(select_g);
 
         h0 = or64(and64(h0, keep_h), and64(g0, select_g));
@@ -304,53 +312,55 @@ impl Poly1305 {
         h3 = or64(and64(h3, keep_h), and64(g3, select_g));
         h4 = or64(and64(h4, keep_h), and64(g4, select_g));
 
-        -- Pack 5x26-bit limbs into 4x32-bit words
-        let f0 = and64(or64(h0, h1.wrapping_shl(26)), MASK_32);
-        let f1 = and64(or64(h1.wrapping_shr(6), h2.wrapping_shl(20)), MASK_32);
-        let f2 = and64(or64(h2.wrapping_shr(12), h3.wrapping_shl(14)), MASK_32);
-        let f3 = and64(or64(h3.wrapping_shr(18), h4.wrapping_shl(8)), MASK_32);
+        let f0 = and64(or64(h0, h1.wrapping_shl(26u32)), MASK_32);
+        let f1 = and64(or64(h1.wrapping_shr(6u32), h2.wrapping_shl(20u32)), MASK_32);
+        let f2 = and64(or64(h2.wrapping_shr(12u32), h3.wrapping_shl(14u32)), MASK_32);
+        let f3 = and64(or64(h3.wrapping_shr(18u32), h4.wrapping_shl(8u32)), MASK_32);
 
-        -- Add 128-bit pad s mod 2^128
         var acc = f0.wrapping_add(st.pad0);
         let w0 = and64(acc, MASK_32);
-        c = acc.wrapping_shr(32);
+        c = acc.wrapping_shr(32u32);
 
         acc = f1.wrapping_add(st.pad1).wrapping_add(c);
         let w1 = and64(acc, MASK_32);
-        c = acc.wrapping_shr(32);
+        c = acc.wrapping_shr(32u32);
 
         acc = f2.wrapping_add(st.pad2).wrapping_add(c);
         let w2 = and64(acc, MASK_32);
-        c = acc.wrapping_shr(32);
+        c = acc.wrapping_shr(32u32);
 
         acc = f3.wrapping_add(st.pad3).wrapping_add(c);
         let w3 = and64(acc, MASK_32);
 
-        var tag = Array<u8, 16>.from_repeat(0);
-        let ts = tag.as_slice();
-        store_u32_le(ts, 0, w0);
-        store_u32_le(ts, 4, w1);
-        store_u32_le(ts, 8, w2);
-        store_u32_le(ts, 12, w3);
+        var tag = Array<u8, 16>.from_repeat(0u8);
+        unsafe {
+            let dst = builtin.mem.ptr_addr<u8>(tag.as_mut_ptr());
+            store_u32_le_raw(dst, w0);
+            store_u32_le_raw(dst.wrapping_add(4usize), w1);
+            store_u32_le_raw(dst.wrapping_add(8usize), w2);
+            store_u32_le_raw(dst.wrapping_add(12usize), w3);
+        }
         tag
     }
 }
 
 impl Drop for Poly1305 {
     fn drop(*self) {
-        self.r0.* = 0;
-        self.r1.* = 0;
-        self.r2.* = 0;
-        self.r3.* = 0;
-        self.r4.* = 0;
-        self.s1.* = 0;
-        self.s2.* = 0;
-        self.s3.* = 0;
-        self.s4.* = 0;
-        self.pad0.* = 0;
-        self.pad1.* = 0;
-        self.pad2.* = 0;
-        self.pad3.* = 0;
+        unsafe {
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r0), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r1), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r2), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r3), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r4), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s1), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s2), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s3), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s4), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad0), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad1), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad2), 0u64);
+            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad3), 0u64);
+        }
         zeroize_array(self.buf);
     }
 }

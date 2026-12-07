@@ -17,8 +17,7 @@ impl HkdfSha256 {
     }
 
     pub fn extract(salt: ?Slice<u8>, ikm: Slice<u8>) -> Self {
-        let prk = hkdf_sha256_extract(salt, ikm);
-        HkdfSha256 { prk_bytes: prk }
+        HkdfSha256 { prk_bytes: hkdf_sha256_extract(salt, ikm) }
     }
 
     pub fn prk(*self) -> Array<u8, 32> {
@@ -43,10 +42,8 @@ impl HkdfSha256 {
             return error CryptoHashErr.InvalidOutputLength;
         }
         var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
-        var i: usize = 0;
-        while i < out_len {
-            out.ref.push(0)!;
-            i = i + 1;
+        unsafe {
+            out.ref.set_len(out_len);
         }
         self.expand_into(info, out.ref.as_slice())!;
         out
@@ -54,9 +51,9 @@ impl HkdfSha256 {
 }
 
 pub fn hkdf_sha256_extract(salt: ?Slice<u8>, ikm: Slice<u8>) -> Array<u8, 32> {
-    let zeros = Array<u8, 32>.from_repeat(0);
+    let zeros = Array<u8, 32>.from_repeat(0u8);
     let effective_salt = salt match {
-        s? => if s.len() == 0 { zeros.as_slice() } else { s },
+        s? => if s.len() == 0usize { zeros.as_slice() } else { s },
         null => zeros.as_slice(),
     };
     hmac_sha256(effective_salt, ikm)
@@ -71,16 +68,15 @@ pub fn hkdf_sha256_expand_into(
     if total > HKDF_SHA256_MAX_OUTPUT_LEN {
         return error CryptoHashErr.InvalidOutputLength;
     }
-    if total == 0 {
-        return;
-    }
+    return while total == 0usize;
 
-    var prev = Array<u8, 32>.from_repeat(0);
-    var written: usize = 0;
-    var counter: u8 = 1;
+    let okm_base = okm.ref.as_addr();
+    var prev = Array<u8, 32>.from_repeat(0u8);
+    var written: usize = 0usize;
+    var counter: u8 = 1u8;
     while written < total {
         var mac = HmacSha256.new(prk.as_slice());
-        if counter > 1 {
+        if counter > 1u8 {
             mac.ref.update(prev.as_slice());
         }
         mac.ref.update(info);
@@ -89,16 +85,14 @@ pub fn hkdf_sha256_expand_into(
         prev = mac.ref.finalize();
 
         let rem = total - written;
-        let take = if rem < 32 { rem } else { 32 };
-        var i: usize = 0;
-        while i < take {
-            let b = prev[i].*;
-            okm.ref.get_ref(written + i) match { p? => p.* = b, null => {} };
-            i = i + 1;
+        let take = if rem < 32usize { rem } else { 32usize };
+        unsafe {
+            let src = builtin.mem.ptr_addr<u8>(prev.as_ptr());
+            builtin.mem.copy_bytes_nonoverlapping(okm_base.wrapping_add(written), src, take);
         }
         written = written + take;
         if written < total {
-            counter = counter.wrapping_add(1);
+            counter = counter.wrapping_add(1u8);
         }
     }
 }

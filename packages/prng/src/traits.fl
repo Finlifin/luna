@@ -1,7 +1,27 @@
+use builtin.mem as raw_mem;
 use std.prelude.*;
 
 pub trait RngCore {
     fn next_u32(*self) -> u32;
     fn next_u64(*self) -> u64;
     fn fill_bytes(*self, dest: Slice<u8>);
+}
+
+pub fn fill_bytes_from_u64(rng: *R, dest: Slice<u8>) where R :- RngCore {
+    let total = dest.len();
+    return while total == 0usize;
+    let base = dest.ref.as_addr();
+    var pos: usize = 0usize;
+    while pos.wrapping_add(8usize) <= total {
+        let word = rng.next_u64();
+        unsafe { raw_mem.raw_write_unaligned<u64>(base.wrapping_add(pos), word); }
+        pos = pos.wrapping_add(8usize);
+    }
+    return while pos >= total;
+    var tail = rng.next_u64();
+    while pos < total {
+        unsafe { raw_mem.raw_write<u8>(base.wrapping_add(pos), tail'bitvec[0..8].as(u8)); }
+        tail = tail.wrapping_shr(8);
+        pos = pos.wrapping_add(1usize);
+    }
 }

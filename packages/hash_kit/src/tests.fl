@@ -203,13 +203,52 @@ test adler32_official_vectors_and_large_buffer {
 test hasher_trait_interop {
     var xxh = XxHash64.new(.seed = 0);
     let data: Array<u8, 9> = [49, 50, 51, 52, 53, 54, 55, 56, 57];
-    xxh.ref.as(Hasher).write(data.as_slice());
-    let xh = xxh.ref.as(Hasher).finish();
+    xxh.ref.write(data.as_slice());
+    let xh = xxh.ref.finish();
     assumes xh == 0x8CB841DB40E6AE83;
 
     var fnv = Fnv1a64.new();
     let a_bytes: Array<u8, 1> = [97];
-    fnv.ref.as(Hasher).write(a_bytes.as_slice());
-    let fh = fnv.ref.as(Hasher).finish();
+    fnv.ref.write(a_bytes.as_slice());
+    let fh = fnv.ref.finish();
     assumes fh == 0xAF63DC4C8601EC8C;
+}
+
+test unaligned_slice_and_bulk_parity {
+    let buf = make_sanity_buffer(257);
+    let full = buf.ref.as_slice();
+    var off: usize = 0usize;
+    while off < 8usize {
+        let sub = full.ref.slice(off, 257usize - off) match {
+            s? => s,
+            null => { assumes false; return; },
+        };
+        -- Verify Slice-by-8 CRC32 matches byte-by-byte streaming on unaligned slices
+        var c_byte = Crc32.ieee();
+        var c32c_byte = Crc32.castagnoli();
+        var a_byte = Adler32.new();
+        var f_byte = Fnv1a64.new();
+        var i: usize = 0usize;
+        while i < sub.len() {
+            let b = sub.get(i).unwrap_or(0u8);
+            c_byte.ref.update_byte(b);
+            c32c_byte.ref.update_byte(b);
+            a_byte.ref.update_byte(b);
+            f_byte.ref.update_byte(b);
+            i = i + 1usize;
+        }
+        let c_fast = crc32_ieee(sub);
+        let c_slow = c_byte.ref.finalize();
+        assumes c_fast == c_slow;
+        let cc_fast = crc32c(sub);
+        let cc_slow = c32c_byte.ref.finalize();
+        assumes cc_fast == cc_slow;
+        let a_fast = adler32(sub);
+        let a_slow = a_byte.ref.finalize();
+        assumes a_fast == a_slow;
+        let f_fast = fnv1a_64(sub);
+        let f_slow = f_byte.ref.finalize();
+        assumes f_fast == f_slow;
+        off = off + 1usize;
+    }
 }

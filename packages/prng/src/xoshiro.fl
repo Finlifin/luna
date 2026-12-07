@@ -1,0 +1,120 @@
+use splitmix.SplitMix64;
+use std.prelude.*;
+use traits.{RngCore, fill_bytes_from_u64};
+
+pure fn xor64(a: u64, b: u64) -> u64 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
+}
+
+pure fn and64(a: u64, b: u64) -> u64 {
+    (a'bitvec and b'bitvec).as(u64)
+}
+
+{- Xoshiro256++ (Blackman & Vigna): 256-bit state, 64-bit output, 2^128 jumpable. -}
+pub struct Xoshiro256PlusPlus {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+derive Clone, Copy, Eq, Debug for Xoshiro256PlusPlus;
+
+impl Xoshiro256PlusPlus {
+    pub fn from_seed(seed: u64) -> Self {
+        var sm = SplitMix64.from_seed(seed);
+        let a = sm.ref.next_u64();
+        let b = sm.ref.next_u64();
+        let c = sm.ref.next_u64();
+        let d = sm.ref.next_u64();
+        Xoshiro256PlusPlus { s0: a, s1: b, s2: c, s3: d }
+    }
+
+    pub fn from_state(state: Array<u64, 4>) -> Self {
+        Xoshiro256PlusPlus {
+            s0: state[0].*,
+            s1: state[1].*,
+            s2: state[2].*,
+            s3: state[3].*,
+        }
+    }
+
+    pub fn next_u64(*self) -> u64 {
+        let s0 = self.s0.*;
+        let s1 = self.s1.*;
+        var s2 = self.s2.*;
+        var s3 = self.s3.*;
+
+        let result = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+        let t = s1.wrapping_shl(17);
+
+        s2 = xor64(s2, s0);
+        s3 = xor64(s3, s1);
+        let n1 = xor64(s1, s2);
+        let n0 = xor64(s0, s3);
+        let n2 = xor64(s2, t);
+        let n3 = s3.rotate_left(45);
+
+        self.s0.* = n0;
+        self.s1.* = n1;
+        self.s2.* = n2;
+        self.s3.* = n3;
+        result
+    }
+
+    pub fn next_u32(*self) -> u32 {
+        self.next_u64()'bitvec[32..64].as(u32)
+    }
+
+    pub fn fill_bytes(*self, dest: Slice<u8>) {
+        fill_bytes_from_u64(self, dest);
+    }
+
+    {- Advance the generator by 2^128 steps for independent parallel streams. -}
+    pub fn jump(*self) {
+        let jump_poly: Array<u64, 4> = [
+            0x180EC6D33CFD0ABA,
+            0xD5A61266F0C9392C,
+            0xA9582618E03FC9AA,
+            0x39ABDC4529B1661C,
+        ];
+        var j0: u64 = 0;
+        var j1: u64 = 0;
+        var j2: u64 = 0;
+        var j3: u64 = 0;
+        var i: usize = 0;
+        while i < 4 {
+            let word = jump_poly[i].*;
+            var b: u32 = 0;
+            while b < 64 {
+                if and64(word, 1u64.wrapping_shl(b)) != 0 {
+                    j0 = xor64(j0, self.s0.*);
+                    j1 = xor64(j1, self.s1.*);
+                    j2 = xor64(j2, self.s2.*);
+                    j3 = xor64(j3, self.s3.*);
+                }
+                let _ = self.next_u64();
+                b = b + 1;
+            }
+            i = i + 1;
+        }
+        self.s0.* = j0;
+        self.s1.* = j1;
+        self.s2.* = j2;
+        self.s3.* = j3;
+    }
+}
+
+impl RngCore for Xoshiro256PlusPlus {
+    fn next_u32(*self) -> u32 {
+        self.next_u32()
+    }
+
+    fn next_u64(*self) -> u64 {
+        self.next_u64()
+    }
+
+    fn fill_bytes(*self, dest: Slice<u8>) {
+        self.fill_bytes(dest);
+    }
+}

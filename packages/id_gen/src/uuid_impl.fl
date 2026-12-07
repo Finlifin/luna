@@ -1,45 +1,47 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
-use prng.{Random, RngCore};
+use builtin.math;
+use builtin.mem as raw_mem;
 use errors.IdErr;
+use prng.{Random, RngCore};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
 
 pub const UUID_MAX_TIMESTAMP_MS: u64 = 0x0000FFFFFFFFFFFF;
 
-pure fn and8(a: u8, b: u8) -> u8 {
-    (a'bitvec and b'bitvec).as(u8)
-}
+static HEX_LOWER_LUT: Array<u8, 16> = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+];
 
-pure fn or8(a: u8, b: u8) -> u8 {
-    (a'bitvec or b'bitvec).as(u8)
-}
+-- 256-byte branchless ASCII -> hex nibble LUT (`0xFF` = invalid).
+static HEX_DECODE_LUT: Array<u8, 256> = [
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+];
 
-pure fn and128(a: u128, b: u128) -> u128 {
-    (a'bitvec and b'bitvec).as(u128)
-}
+-- Byte offsets of the 16 hex byte pairs in canonical 36-char UUID form.
+static UUID_HEX_POS: Array<u8, 16> = [
+    0u8, 2u8, 4u8, 6u8, 9u8, 11u8, 14u8, 16u8,
+    19u8, 21u8, 24u8, 26u8, 28u8, 30u8, 32u8, 34u8,
+];
 
-pure fn or128(a: u128, b: u128) -> u128 {
-    (a'bitvec or b'bitvec).as(u128)
-}
-
-pure fn nibble_hex_lower(n: u8) -> u8 {
-    if n < 10 {
-        48u8.wrapping_add(n)
-    } else {
-        87u8.wrapping_add(n)
-    }
-}
-
-pure fn parse_hex_nibble(ch: u8) -> ?u8 {
-    if ch >= 48 and ch <= 57 {
-        return ch.wrapping_sub(48);
-    }
-    if ch >= 97 and ch <= 102 {
-        return ch.wrapping_sub(87);
-    }
-    if ch >= 65 and ch <= 70 {
-        return ch.wrapping_sub(55);
-    }
-    null
+fn str_data_addr(text: str) -> usize {
+    return 0usize while text.byte_length() == 0u64;
+    var local_s = text;
+    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
 }
 
 pub enum UuidVariant {
@@ -84,7 +86,7 @@ impl Uuid {
         var acc: u128 = 0;
         var i: usize = 0;
         while i < 16 {
-            acc = or128(acc.wrapping_shl(8), bytes[i].*.as(u128));
+            acc = math.bit_or(acc.wrapping_shl(8u32), bytes[i].*.as(u128));
             i = i + 1;
         }
         Uuid { raw: acc }
@@ -94,9 +96,10 @@ impl Uuid {
         var bytes = Array<u8, 16>.from_repeat(0);
         let value = self.raw.*;
         var i: usize = 0;
+        var shift: u32 = 120u32;
         while i < 16 {
-            let shift = u32.as(TryFrom<usize>).try_from((15 - i) * 8) ! { _ => 0 };
             bytes[i].* = value.wrapping_shr(shift)'bitvec[0..8].as(u8);
+            shift = shift.wrapping_sub(8u32);
             i = i + 1;
         }
         bytes
@@ -104,19 +107,17 @@ impl Uuid {
 
     pure fn build_v4_from_u64s(hi: u64, lo: u64) -> Self {
         -- Clear version nibble (bits 79..76) and set 0x4; clear variant (bits 63..62) and set 0b10.
-        let hi_masked = (hi'bitvec and (0xFFFFFFFFFFFF0FFFu64)'bitvec).as(u64);
-        let hi_v4 = (hi_masked'bitvec or (0x0000000000004000u64)'bitvec).as(u64);
-        let lo_masked = (lo'bitvec and (0x3FFFFFFFFFFFFFFFu64)'bitvec).as(u64);
-        let lo_rfc = (lo_masked'bitvec or (0x8000000000000000u64)'bitvec).as(u64);
+        let hi_v4 = math.bit_or(math.bit_and(hi, 0xFFFFFFFFFFFF0FFFu64), 0x0000000000004000u64);
+        let lo_rfc = math.bit_or(math.bit_and(lo, 0x3FFFFFFFFFFFFFFFu64), 0x8000000000000000u64);
         Uuid {
-            raw: or128(hi_v4.as(u128).wrapping_shl(64), lo_rfc.as(u128)),
+            raw: math.bit_or(hi_v4.as(u128).wrapping_shl(64u32), lo_rfc.as(u128)),
         }
     }
 
     {- RFC 9562 §5.4 UUIDv4 generated from any `prng.RngCore` engine. -}
     pub fn new_v4(rng: *R) -> Self where R :- RngCore {
-        let hi = rng.as(RngCore).next_u64();
-        let lo = rng.as(RngCore).next_u64();
+        let hi = rng.next_u64();
+        let lo = rng.next_u64();
         Uuid.build_v4_from_u64s(hi, lo)
     }
 
@@ -132,25 +133,19 @@ impl Uuid {
         timestamp, 12-bit `rand_a`, and 62-bit `rand_b`.
     -}
     pub pure fn from_v7_parts(timestamp_ms: u64, rand_a: u16, rand_b: u64) -> !IdErr Self {
-        if timestamp_ms > UUID_MAX_TIMESTAMP_MS {
-            return error IdErr.TimestampOverflow;
-        }
-        let ra12 = (rand_a'bitvec and (0x0FFFu16)'bitvec).as(u64);
-        let hi = (timestamp_ms.wrapping_shl(16)'bitvec
-            or (0x7000u64)'bitvec
-            or ra12'bitvec)
-            .as(u64);
-        let rb62 = (rand_b'bitvec and (0x3FFFFFFFFFFFFFFFu64)'bitvec).as(u64);
-        let lo = (rb62'bitvec or (0x8000000000000000u64)'bitvec).as(u64);
+        return error IdErr.TimestampOverflow while timestamp_ms > UUID_MAX_TIMESTAMP_MS;
+        let ra12 = math.bit_and(rand_a.as(u64), 0x0FFFu64);
+        let hi = math.bit_or(math.bit_or(timestamp_ms.wrapping_shl(16u32), 0x7000u64), ra12);
+        let lo = math.bit_or(math.bit_and(rand_b, 0x3FFFFFFFFFFFFFFFu64), 0x8000000000000000u64);
         Uuid {
-            raw: or128(hi.as(u128).wrapping_shl(64), lo.as(u128)),
+            raw: math.bit_or(hi.as(u128).wrapping_shl(64u32), lo.as(u128)),
         }
     }
 
     {- RFC 9562 §5.7 time-ordered UUIDv7 generated from any `prng.RngCore`. -}
     pub fn new_v7(timestamp_ms: u64, rng: *R) -> !IdErr Self where R :- RngCore {
-        let rand_a = rng.as(RngCore).next_u32()'bitvec[0..12].as(u16);
-        let rand_b = rng.as(RngCore).next_u64();
+        let rand_a = rng.next_u32()'bitvec[0..12].as(u16);
+        let rand_b = rng.next_u64();
         Uuid.from_v7_parts(timestamp_ms, rand_a, rand_b)
     }
 
@@ -162,58 +157,50 @@ impl Uuid {
     }
 
     pub fn version(*self) -> u8 {
-        self.raw.*.wrapping_shr(76)'bitvec[0..4].as(u8)
+        self.raw.*.wrapping_shr(76u32)'bitvec[0..4].as(u8)
     }
 
     pub fn variant(*self) -> UuidVariant {
-        let b = self.raw.*.wrapping_shr(56)'bitvec[0..8].as(u8);
-        if and8(b, 0x80) == 0 {
-            .ncs
-        } else if and8(b, 0xC0) == 0x80 {
-            .rfc9562
-        } else if and8(b, 0xE0) == 0xC0 {
-            .microsoft
-        } else {
-            .future
-        }
+        let b = self.raw.*.wrapping_shr(56u32)'bitvec[0..8].as(u8);
+        return .ncs while math.bit_and(b, 0x80u8) == 0u8;
+        return .rfc9562 while math.bit_and(b, 0xC0u8) == 0x80u8;
+        return .microsoft while math.bit_and(b, 0xE0u8) == 0xC0u8;
+        .future
     }
 
     pub fn timestamp_ms(*self) -> ?u64 {
-        if self.version() != 7 {
-            return null;
-        }
-        self.raw.*.wrapping_shr(80)'bitvec[0..64].as(u64)
+        return null while self.version() != 7u8;
+        self.raw.*.wrapping_shr(80u32)'bitvec[0..64].as(u64)
     }
 
     {- Parse standard 36-character hyphenated UUID `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. -}
     pub fn parse(text: str) -> !IdErr Self {
-        if text.byte_length() != 36 {
-            return error IdErr.InvalidLength;
-        }
-        let h8 = text.byte(8) match { v? => v, null => 0 };
-        let h13 = text.byte(13) match { v? => v, null => 0 };
-        let h18 = text.byte(18) match { v? => v, null => 0 };
-        let h23 = text.byte(23) match { v? => v, null => 0 };
-        if h8 != 45 or h13 != 45 or h18 != 45 or h23 != 45 {
-            return error IdErr.InvalidFormat;
-        }
+        return error IdErr.InvalidLength while text.byte_length() != 36u64;
+        let base = str_data_addr(text);
+        let h8 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(8usize)) };
+        let h13 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(13usize)) };
+        let h18 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(18usize)) };
+        let h23 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(23usize)) };
+        let hyphen_ok = h8 == 45u8 and h13 == 45u8 and h18 == 45u8 and h23 == 45u8;
+        return error IdErr.InvalidFormat while not hyphen_ok;
 
+        let lut = unsafe { raw_mem.ptr_addr<u8>(HEX_DECODE_LUT.as_ptr()) };
+        let pos_lut = unsafe { raw_mem.ptr_addr<u8>(UUID_HEX_POS.as_ptr()) };
         var acc: u128 = 0;
-        var pos: u64 = 0;
-        var byte_idx: usize = 0;
-        while byte_idx < 16 {
-            if pos == 8 or pos == 13 or pos == 18 or pos == 23 {
-                pos = pos + 1;
-            }
-            let c0 = text.byte(pos) match { v? => v, null => return error IdErr.InvalidFormat };
-            let c1 = text.byte(pos + 1) match { v? => v, null => return error IdErr.InvalidFormat };
-            let hi = parse_hex_nibble(c0) match { v? => v, null => return error IdErr.InvalidCharacter };
-            let lo = parse_hex_nibble(c1) match { v? => v, null => return error IdErr.InvalidCharacter };
-            let byte = or8(hi.wrapping_shl(4), lo);
-            acc = or128(acc.wrapping_shl(8), byte.as(u128));
-            byte_idx = byte_idx + 1;
-            pos = pos + 2;
+        var invalid: u8 = 0u8;
+        var i: usize = 0;
+        while i < 16usize {
+            let off = unsafe { raw_mem.raw_read<u8>(pos_lut.wrapping_add(i)) }.as(usize);
+            let c0 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(off)) };
+            let c1 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(off.wrapping_add(1usize))) };
+            let hi = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(c0.as(usize))) };
+            let lo = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(c1.as(usize))) };
+            invalid = math.bit_or(invalid, math.bit_or(hi, lo));
+            let byte = math.bit_or(hi.wrapping_shl(4u32), lo);
+            acc = math.bit_or(acc.wrapping_shl(8u32), byte.as(u128));
+            i = i + 1usize;
         }
+        return error IdErr.InvalidCharacter while invalid >= 16u8;
         Uuid { raw: acc }
     }
 
@@ -225,23 +212,34 @@ impl Uuid {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(36)!;
+        var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(36usize)!;
+        let dst = raw_chars.ref.as_addr();
+        let enc = unsafe { raw_mem.ptr_addr<u8>(HEX_LOWER_LUT.as_ptr()) };
+        let pos_lut = unsafe { raw_mem.ptr_addr<u8>(UUID_HEX_POS.as_ptr()) };
         let val = self.raw.*;
-        var i: usize = 0;
-        while i < 16 {
-            if i == 4 or i == 6 or i == 8 or i == 10 {
-                raw_chars.ref.push(45)!;
-            }
-            let shift = u32.as(TryFrom<usize>).try_from((15 - i) * 8) ! { _ => 0 };
-            let b = val.wrapping_shr(shift)'bitvec[0..8].as(u8);
-            let hi = b'bitvec[4..8].as(u8);
-            let lo = b'bitvec[0..4].as(u8);
-            raw_chars.ref.push(nibble_hex_lower(hi))!;
-            raw_chars.ref.push(nibble_hex_lower(lo))!;
-            i = i + 1;
+        unsafe {
+            raw_mem.raw_write<u8>(dst.wrapping_add(8usize), 45u8);
+            raw_mem.raw_write<u8>(dst.wrapping_add(13usize), 45u8);
+            raw_mem.raw_write<u8>(dst.wrapping_add(18usize), 45u8);
+            raw_mem.raw_write<u8>(dst.wrapping_add(23usize), 45u8);
         }
-        String<.A = A, .allocator = allocator>.from_utf8(raw_chars) ! {
-            _ => return error AllocErr.InvalidLayout,
+        var i: usize = 0usize;
+        var shift: u32 = 120u32;
+        while i < 16usize {
+            let b = val.wrapping_shr(shift)'bitvec[0..8].as(u8);
+            let off = unsafe { raw_mem.raw_read<u8>(pos_lut.wrapping_add(i)) }.as(usize);
+            let hi = b.wrapping_shr(4u32).as(usize);
+            let lo = math.bit_and(b, 0x0Fu8).as(usize);
+            unsafe {
+                raw_mem.raw_write<u8>(dst.wrapping_add(off), raw_mem.raw_read<u8>(enc.wrapping_add(hi)));
+                raw_mem.raw_write<u8>(dst.wrapping_add(off.wrapping_add(1usize)), raw_mem.raw_read<u8>(enc.wrapping_add(lo)));
+            }
+            shift = shift.wrapping_sub(8u32);
+            i = i + 1usize;
+        }
+        unsafe {
+            raw_chars.ref.set_len(36usize);
+            String<.A = A, .allocator = allocator>.from_utf8_unchecked(raw_chars)
         }
     }
 

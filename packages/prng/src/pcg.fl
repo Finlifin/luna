@@ -1,0 +1,68 @@
+use std.prelude.*;
+use traits.{RngCore, fill_bytes_from_u64};
+
+const PCG_MULTIPLIER: u64 = 6364136223846793005;
+
+pure fn xor64(a: u64, b: u64) -> u64 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
+}
+
+pure fn or64(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+{- PCG32 (XSH-RR, Melissa O'Neill): 64-bit state, 32-bit output with stream selection. -}
+pub struct Pcg32 {
+    state: u64,
+    inc: u64,
+}
+
+derive Clone, Copy, Eq, Debug for Pcg32;
+
+impl Pcg32 {
+    pub fn new(initstate: u64, .stream: u64 = 54) -> Self {
+        let inc = or64(stream.wrapping_shl(1), 1);
+        var rng = Pcg32 { state: 0, inc: inc };
+        let _ = rng.ref.next_u32();
+        rng.state = rng.state.wrapping_add(initstate);
+        let _ = rng.ref.next_u32();
+        rng
+    }
+
+    pub fn from_seed(seed: u64) -> Self {
+        Pcg32.new(seed, .stream = 54)
+    }
+
+    pub fn next_u32(*self) -> u32 {
+        let oldstate = self.state.*;
+        self.state.* = oldstate.wrapping_mul(PCG_MULTIPLIER).wrapping_add(self.inc.*);
+        let xorshifted = xor64(oldstate.wrapping_shr(18), oldstate)
+            .wrapping_shr(27)'bitvec[0..32].as(u32);
+        let rot = oldstate.wrapping_shr(59)'bitvec[0..32].as(u32);
+        xorshifted.rotate_right(rot)
+    }
+
+    pub fn next_u64(*self) -> u64 {
+        let lo = self.next_u32().as(u64);
+        let hi = self.next_u32().as(u64);
+        or64(lo, hi.wrapping_shl(32))
+    }
+
+    pub fn fill_bytes(*self, dest: Slice<u8>) {
+        fill_bytes_from_u64(self, dest);
+    }
+}
+
+impl RngCore for Pcg32 {
+    fn next_u32(*self) -> u32 {
+        self.next_u32()
+    }
+
+    fn next_u64(*self) -> u64 {
+        self.next_u64()
+    }
+
+    fn fill_bytes(*self, dest: Slice<u8>) {
+        self.fill_bytes(dest);
+    }
+}

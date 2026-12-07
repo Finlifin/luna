@@ -266,7 +266,7 @@ test s3_fifo_promotion_ghost_readmission_and_evict_effect {
                 reason match {
                     .s3_small_evict => { se_ptr.* = se_ptr.* + 1; },
                     .s3_main_evict => { me_ptr.* = me_ptr.* + 1; },
-                    .lru_capacity => {},
+                    .lru_capacity => do {},
                 }
             },
         };
@@ -327,7 +327,7 @@ test s3_fifo_scan_resistance_beats_classic_lru {
 
 test lru_and_s3_fifo_custom_arena_allocator {
     var arena = ArenaAllocator.new();
-    {
+    do {
         var lru = LruCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(8) ! {
             _ => {
                 check(false);
@@ -371,5 +371,5 @@ test lru_and_s3_fifo_custom_arena_allocator {
         expect_i64(lru.get(k31.ref), 62i64);
         check(s3.contains(k31.ref));
         check(arena.total_allocated() > 0);
-    }
+    };
 }

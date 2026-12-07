@@ -1,68 +1,44 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
-use prng.{Random, RngCore};
+use builtin.math;
+use builtin.mem as raw_mem;
 use errors.IdErr;
+use prng.{Random, RngCore};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
 
 pub const ULID_MAX_TIMESTAMP_MS: u64 = 0x0000FFFFFFFFFFFF;
 
-pure fn or128(a: u128, b: u128) -> u128 {
-    (a'bitvec or b'bitvec).as(u128)
-}
+-- Crockford Base32 encoding alphabet (excludes I, L, O, U).
+static CROCKFORD_ENCODE_LUT: Array<u8, 32> = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    71u8, 72u8, 74u8, 75u8, 77u8, 78u8, 80u8, 81u8,
+    82u8, 83u8, 84u8, 86u8, 87u8, 88u8, 89u8, 90u8,
+];
 
-pure fn and128(a: u128, b: u128) -> u128 {
-    (a'bitvec and b'bitvec).as(u128)
-}
+-- 256-byte branchless Crockford Base32 decode LUT (case-insensitive, O/o->0, I/i/L/l->1, 0xFF=invalid).
+static CROCKFORD_DECODE_LUT: Array<u8, 256> = [
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+     0u8,  1u8,  2u8,  3u8,  4u8,  5u8,  6u8,  7u8,  8u8,  9u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,  1u8, 18u8, 19u8,  1u8, 20u8, 21u8,  0u8,
+    22u8, 23u8, 24u8, 25u8, 26u8, 0xFFu8, 27u8, 28u8, 29u8, 30u8, 31u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,  1u8, 18u8, 19u8,  1u8, 20u8, 21u8,  0u8,
+    22u8, 23u8, 24u8, 25u8, 26u8, 0xFFu8, 27u8, 28u8, 29u8, 30u8, 31u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+];
 
-{- Crockford Base32 encoding alphabet (excludes I, L, O, U). -}
-pure fn encode_crockford(val: u8) -> u8 {
-    if val < 10 {
-        48u8.wrapping_add(val)
-    } else if val < 18 {
-        -- 10..17 -> 'A'..'H' (65..72)
-        55u8.wrapping_add(val)
-    } else if val < 20 {
-        -- 18..19 -> 'J'..'K' (74..75)
-        56u8.wrapping_add(val)
-    } else if val < 22 {
-        -- 20..21 -> 'M'..'N' (77..78)
-        57u8.wrapping_add(val)
-    } else if val < 27 {
-        -- 22..26 -> 'P'..'T' (80..84)
-        58u8.wrapping_add(val)
-    } else {
-        -- 27..31 -> 'V'..'Z' (86..90)
-        59u8.wrapping_add(val)
-    }
-}
-
-{- Crockford Base32 decoding with case-insensitivity and canonical I/L->1, O->0 aliases. -}
-pure fn decode_crockford(ch: u8) -> ?u8 {
-    let up = if ch >= 97 and ch <= 122 { ch.wrapping_sub(32) } else { ch };
-    if up >= 48 and up <= 57 {
-        return up.wrapping_sub(48);
-    }
-    if up == 79 {
-        return 0;
-    }
-    if up == 73 or up == 76 {
-        return 1;
-    }
-    if up >= 65 and up <= 72 {
-        return up.wrapping_sub(55);
-    }
-    if up >= 74 and up <= 75 {
-        return up.wrapping_sub(56);
-    }
-    if up >= 77 and up <= 78 {
-        return up.wrapping_sub(57);
-    }
-    if up >= 80 and up <= 84 {
-        return up.wrapping_sub(58);
-    }
-    if up >= 86 and up <= 90 {
-        return up.wrapping_sub(59);
-    }
-    null
+fn str_data_addr(text: str) -> usize {
+    return 0usize while text.byte_length() == 0u64;
+    var local_s = text;
+    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
 }
 
 {-
@@ -86,18 +62,15 @@ impl Ulid {
     }
 
     pub fn from_parts(timestamp_ms: u64, rand_hi: u16, rand_lo: u64) -> !IdErr Self {
-        if timestamp_ms > ULID_MAX_TIMESTAMP_MS {
-            return error IdErr.TimestampOverflow;
-        }
-        let ts_part = timestamp_ms.as(u128).wrapping_shl(80);
-        let hi_part = rand_hi.as(u128).wrapping_shl(64);
-        let lo_part = rand_lo.as(u128);
-        Ulid { raw: or128(or128(ts_part, hi_part), lo_part) }
+        return error IdErr.TimestampOverflow while timestamp_ms > ULID_MAX_TIMESTAMP_MS;
+        let ts_part = timestamp_ms.as(u128).wrapping_shl(80u32);
+        let hi_part = rand_hi.as(u128).wrapping_shl(64u32);
+        Ulid { raw: math.bit_or(math.bit_or(ts_part, hi_part), rand_lo.as(u128)) }
     }
 
     pub fn new(timestamp_ms: u64, rng: *R) -> !IdErr Self where R :- RngCore {
-        let rand_hi = rng.as(RngCore).next_u32()'bitvec[0..16].as(u16);
-        let rand_lo = rng.as(RngCore).next_u64();
+        let rand_hi = rng.next_u32()'bitvec[0..16].as(u16);
+        let rand_lo = rng.next_u64();
         Ulid.from_parts(timestamp_ms, rand_hi, rand_lo)
     }
 
@@ -111,7 +84,7 @@ impl Ulid {
         var acc: u128 = 0;
         var i: usize = 0;
         while i < 16 {
-            acc = or128(acc.wrapping_shl(8), bytes[i].*.as(u128));
+            acc = math.bit_or(acc.wrapping_shl(8u32), bytes[i].*.as(u128));
             i = i + 1;
         }
         Ulid { raw: acc }
@@ -121,20 +94,21 @@ impl Ulid {
         var bytes = Array<u8, 16>.from_repeat(0);
         let val = self.raw.*;
         var i: usize = 0;
+        var shift: u32 = 120u32;
         while i < 16 {
-            let shift = u32.as(TryFrom<usize>).try_from((15 - i) * 8) ! { _ => 0 };
             bytes[i].* = val.wrapping_shr(shift)'bitvec[0..8].as(u8);
+            shift = shift.wrapping_sub(8u32);
             i = i + 1;
         }
         bytes
     }
 
     pub fn timestamp_ms(*self) -> u64 {
-        self.raw.*.wrapping_shr(80)'bitvec[0..64].as(u64)
+        self.raw.*.wrapping_shr(80u32)'bitvec[0..64].as(u64)
     }
 
     pub fn random_hi(*self) -> u16 {
-        self.raw.*.wrapping_shr(64)'bitvec[0..16].as(u16)
+        self.raw.*.wrapping_shr(64u32)'bitvec[0..16].as(u16)
     }
 
     pub fn random_lo(*self) -> u64 {
@@ -142,28 +116,26 @@ impl Ulid {
     }
 
     pub fn parse(text: str) -> !IdErr Self {
-        if text.byte_length() != 26 {
-            return error IdErr.InvalidLength;
-        }
-        let first_ch = text.byte(0) match { v? => v, null => return error IdErr.InvalidFormat };
-        let first_val = decode_crockford(first_ch) match {
-            v? => v,
-            null => return error IdErr.InvalidCharacter,
-        };
-        if first_val > 7 {
-            return error IdErr.TimestampOverflow;
-        }
+        return error IdErr.InvalidLength while text.byte_length() != 26u64;
+        let base = str_data_addr(text);
+        let lut = unsafe { raw_mem.ptr_addr<u8>(CROCKFORD_DECODE_LUT.as_ptr()) };
+
+        let first_ch = unsafe { raw_mem.raw_read<u8>(base) };
+        let first_val = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(first_ch.as(usize))) };
+        return error IdErr.InvalidCharacter while first_val >= 32u8;
+        return error IdErr.TimestampOverflow while first_val > 7u8;
+
         var acc: u128 = first_val.as(u128);
-        var i: u64 = 1;
-        while i < 26 {
-            let ch = text.byte(i) match { v? => v, null => return error IdErr.InvalidFormat };
-            let v = decode_crockford(ch) match {
-                d? => d,
-                null => return error IdErr.InvalidCharacter,
-            };
-            acc = or128(acc.wrapping_shl(5), v.as(u128));
-            i = i + 1;
+        var invalid: u8 = 0u8;
+        var i: usize = 1usize;
+        while i < 26usize {
+            let ch = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+            let v = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(ch.as(usize))) };
+            invalid = math.bit_or(invalid, v);
+            acc = math.bit_or(acc.wrapping_shl(5u32), v.as(u128));
+            i = i + 1usize;
         }
+        return error IdErr.InvalidCharacter while invalid >= 32u8;
         Ulid { raw: acc }
     }
 
@@ -175,17 +147,23 @@ impl Ulid {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(26)!;
+        var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(26usize)!;
+        let dst = raw_chars.ref.as_addr();
+        let enc = unsafe { raw_mem.ptr_addr<u8>(CROCKFORD_ENCODE_LUT.as_ptr()) };
         let val = self.raw.*;
-        var i: usize = 0;
-        while i < 26 {
-            let shift = u32.as(TryFrom<usize>).try_from((25 - i) * 5) ! { _ => 0 };
-            let idx = and128(val.wrapping_shr(shift), 31)'bitvec[0..8].as(u8);
-            raw_chars.ref.push(encode_crockford(idx))!;
-            i = i + 1;
+        var i: usize = 0usize;
+        var shift: u32 = 125u32;
+        while i < 26usize {
+            let idx = math.bit_and(val.wrapping_shr(shift)'bitvec[0..8].as(u8), 31u8).as(usize);
+            unsafe {
+                raw_mem.raw_write<u8>(dst.wrapping_add(i), raw_mem.raw_read<u8>(enc.wrapping_add(idx)));
+            }
+            shift = shift.wrapping_sub(5u32);
+            i = i + 1usize;
         }
-        String<.A = A, .allocator = allocator>.from_utf8(raw_chars) ! {
-            _ => return error AllocErr.InvalidLayout,
+        unsafe {
+            raw_chars.ref.set_len(26usize);
+            String<.A = A, .allocator = allocator>.from_utf8_unchecked(raw_chars)
         }
     }
 
@@ -233,14 +211,21 @@ impl MonotonicUlid {
         }
     }
 
+    fn record_and_build(*self, timestamp_ms: u64, rand_hi: u16, rand_lo: u64) -> !IdErr Ulid {
+        let id = Ulid.from_parts(timestamp_ms, rand_hi, rand_lo)!;
+        self.has_last.* = true;
+        self.last_ts.* = timestamp_ms;
+        self.last_rand_hi.* = rand_hi;
+        self.last_rand_lo.* = rand_lo;
+        id
+    }
+
     fn increment_same_ms(*self) -> !IdErr Ulid {
-        let (next_lo, carry) = self.last_rand_lo.*.carrying_add(1, false);
+        let (next_lo, carry) = self.last_rand_lo.*.carrying_add(1u64, false);
         var next_hi = self.last_rand_hi.*;
         if carry {
-            if next_hi == 0xFFFF {
-                return error IdErr.MonotonicRandomOverflow;
-            }
-            next_hi = next_hi + 1;
+            return error IdErr.MonotonicRandomOverflow while next_hi == 0xFFFFu16;
+            next_hi = next_hi + 1u16;
         }
         self.last_rand_hi.* = next_hi;
         self.last_rand_lo.* = next_lo;
@@ -248,36 +233,18 @@ impl MonotonicUlid {
     }
 
     pub fn next(*self, timestamp_ms: u64, rng: *R) -> !IdErr Ulid where R :- RngCore {
-        if timestamp_ms > ULID_MAX_TIMESTAMP_MS {
-            return error IdErr.TimestampOverflow;
-        }
-        if self.has_last.* and timestamp_ms <= self.last_ts.* {
-            return self.increment_same_ms();
-        }
-        let rand_hi = rng.as(RngCore).next_u32()'bitvec[0..16].as(u16);
-        let rand_lo = rng.as(RngCore).next_u64();
-        let id = Ulid.from_parts(timestamp_ms, rand_hi, rand_lo)!;
-        self.has_last.* = true;
-        self.last_ts.* = timestamp_ms;
-        self.last_rand_hi.* = rand_hi;
-        self.last_rand_lo.* = rand_lo;
-        id
+        return error IdErr.TimestampOverflow while timestamp_ms > ULID_MAX_TIMESTAMP_MS;
+        return self.increment_same_ms() while self.has_last.* and timestamp_ms <= self.last_ts.*;
+        let rand_hi = rng.next_u32()'bitvec[0..16].as(u16);
+        let rand_lo = rng.next_u64();
+        self.record_and_build(timestamp_ms, rand_hi, rand_lo)
     }
 
     pub fn next_random(*self, timestamp_ms: u64) -> #Random !IdErr Ulid {
-        if timestamp_ms > ULID_MAX_TIMESTAMP_MS {
-            return error IdErr.TimestampOverflow;
-        }
-        if self.has_last.* and timestamp_ms <= self.last_ts.* {
-            return self.increment_same_ms();
-        }
+        return error IdErr.TimestampOverflow while timestamp_ms > ULID_MAX_TIMESTAMP_MS;
+        return self.increment_same_ms() while self.has_last.* and timestamp_ms <= self.last_ts.*;
         let rand_hi = Random()#'bitvec[32..48].as(u16);
         let rand_lo = Random()#;
-        let id = Ulid.from_parts(timestamp_ms, rand_hi, rand_lo)!;
-        self.has_last.* = true;
-        self.last_ts.* = timestamp_ms;
-        self.last_rand_hi.* = rand_hi;
-        self.last_rand_lo.* = rand_lo;
-        id
+        self.record_and_build(timestamp_ms, rand_hi, rand_lo)
     }
 }

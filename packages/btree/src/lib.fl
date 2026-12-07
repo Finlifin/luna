@@ -3,6 +3,7 @@
 -}
 use btree_map;
 use btree_set;
+use node;
 use tests;
 
 pub use btree_map.{BTreeErr, BTreeMap, DEFAULT_MIN_DEGREE, KeyValue};

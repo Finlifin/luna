@@ -2,20 +2,16 @@
     Error types, half-open run intervals, and borrowed word-span memory views
     for the `bitset` package.
 -}
+use builtin.math;
+use builtin.mem as raw_mem;
 use std.prelude.*;
 
-pub fn usize_to_u32(v: usize) -> u32 {
-    u32.as(TryFrom<usize>).try_from(v) match {
-        n! => n,
-        error _ => 0u32,
-    }
+pub pure fn usize_to_u32(v: usize) -> u32 {
+    v'bitvec[0..32].as(u32)
 }
 
-pub fn u32_to_usize(v: u32) -> usize {
-    usize.as(TryFrom<u32>).try_from(v) match {
-        n! => n,
-        error _ => 0usize,
-    }
+pub pure fn u32_to_usize(v: u32) -> usize {
+    v.as(usize)
 }
 
 pub enum BitSetErr {
@@ -36,13 +32,8 @@ derive Copy, Clone, Eq, Debug for BitRange;
 
 impl BitRange {
     pub pure fn new(start: usize, end: usize) -> !BitSetErr BitRange {
-        if start >= end {
-            return error BitSetErr.InvalidRunRange;
-        }
-        BitRange {
-            start: start,
-            end: end,
-        }
+        return error BitSetErr.InvalidRunRange while start >= end;
+        BitRange { start: start, end: end }
     }
 
     pub pure fn start(self) -> usize {
@@ -54,11 +45,7 @@ impl BitRange {
     }
 
     pub pure fn len(self) -> usize {
-        if self.end > self.start {
-            self.end - self.start
-        } else {
-            0
-        }
+        if self.end > self.start { self.end - self.start } else { 0usize }
     }
 
     pub pure fn is_empty(self) -> bool {
@@ -93,7 +80,15 @@ impl WordSpan {
     }
 
     pub fn is_empty(self) -> bool {
-        self.count_ones() == 0
+        let n = self.words.len();
+        let base = self.words.ref.as_addr();
+        var i: usize = 0usize;
+        while i < n {
+            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            return false while w != 0u64;
+            i = i + 1usize;
+        }
+        true
     }
 
     pub fn word(self, index: usize) -> ?u64 {
@@ -101,52 +96,47 @@ impl WordSpan {
     }
 
     pub fn contains(self, bit: usize) -> bool {
-        let word_idx = bit / 64;
-        let bit_off = usize_to_u32(bit % 64);
-        self.words.get(word_idx) match {
-            w? => builtin.math.bit_and(w, 1u64.wrapping_shl(bit_off)) != 0,
-            null => false,
-        }
+        let word_idx = bit.wrapping_shr(6);
+        return false while word_idx >= self.words.len();
+        let bit_off = math.bit_and(bit, 63usize)'bitvec[0..32].as(u32);
+        let w = unsafe {
+            raw_mem.raw_read<u64>(self.words.ref.as_addr().wrapping_add(word_idx.wrapping_shl(3)))
+        };
+        math.bit_and(w, 1u64.wrapping_shl(bit_off)) != 0u64
     }
 
     pub fn count_ones(self) -> usize {
         let n = self.words.len();
-        var total: usize = 0;
-        var i: usize = 0;
+        let base = self.words.ref.as_addr();
+        var total: usize = 0usize;
+        var i: usize = 0usize;
         while i < n {
-            if self.words.get(i) is w? do {
-                total = total + u32_to_usize(w.count_ones());
-            }
-            i = i + 1;
+            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            total = total + w.count_ones().as(usize);
+            i = i + 1usize;
         }
         total
     }
 
     pub fn first_set(self) -> ?usize {
         let n = self.words.len();
-        var i: usize = 0;
+        let base = self.words.ref.as_addr();
+        var i: usize = 0usize;
         while i < n {
-            if self.words.get(i) is w? do {
-                if w != 0 {
-                    return i * 64 + u32_to_usize(w.trailing_zeros());
-                }
-            }
-            i = i + 1;
+            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            return i.wrapping_shl(6) + w.trailing_zeros().as(usize) while w != 0u64;
+            i = i + 1usize;
         }
         null
     }
 
     pub fn last_set(self) -> ?usize {
-        let n = self.words.len();
-        var i = n;
-        while i > 0 {
-            i = i - 1;
-            if self.words.get(i) is w? do {
-                if w != 0 {
-                    let top = 63u32 - w.leading_zeros();
-                    return i * 64 + u32_to_usize(top);
-                }
-            }
+        let base = self.words.ref.as_addr();
+        var i = self.words.len();
+        while i > 0usize {
+            i = i - 1usize;
+            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            return i.wrapping_shl(6) + (63u32 - w.leading_zeros()).as(usize) while w != 0u64;
         }
         null
     }

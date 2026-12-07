@@ -1,18 +1,27 @@
-use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode}
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
-
 {-
-    Standard LZ4 Block Format Compressor & Decompressor (Yann Collet spec):
-    - 4-bit literal length + 4-bit match length (minus 4) token byte
-    - Extended multi-byte length encoding (255-chained bytes)
-    - 16-bit little-endian back-reference offset (1..=65535)
-    - Overlapping RLE match copy (byte-by-byte lookback when offset < match_len)
-    - 4096-slot multiplicative hash table (`(u32_le * 2654435761) >> 20`)
+    High-Throughput LZ4 Block Format Compressor & Decompressor (Yann Collet spec):
+    - 4096-slot multiplicative hash table (`(u32_le * 2654435761) >> 20`) with
+      raw unaligned `u32` loads and direct pointer table access
+    - 8-byte SWAR XOR + `trailing_zeros` match extension
+    - Wild 8-byte `u64` unaligned copy & SWAR RLE splat loops on decompression
     - Strict bounds verification rejecting zero offsets, out-of-range lookbacks,
       truncated blocks, and output buffer overflow attacks
     - Tier 2 `compression.{Compress, Decompress, BoundedCompress}<'.lz4>` bindings
 -}
+use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode};
+use raw_ops.{
+    copy_slice_checked,
+    raw_copy_fast,
+    raw_copy_match_wild,
+    raw_match_len_swar,
+    raw_read_u16_le,
+    raw_read_u32_le,
+    slice_addr_u8,
+    vec_append_raw_fast,
+    vec_copy_match_fast,
+};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
 
 const LZ4_HASH_SLOTS: usize = 4096usize;
 const LZ4_MIN_MATCH: usize = 4usize;
@@ -20,31 +29,13 @@ const LZ4_LAST_LITERALS: usize = 5usize;
 const LZ4_MF_LIMIT: usize = 12usize;
 const LZ4_MAX_DISTANCE: usize = 65535usize;
 const LZ4_NO_ENTRY: u32 = 4294967295u32;
-
-fn slice_write_byte(out: Slice<u8>, pos: usize, b: u8) -> !CompressErr void {
-    out.get_ref(pos) match {
-        p? => { p.* = b; },
-        null => error CompressErr.BufferTooSmall,
-    }
-}
-
-fn read_u32_le(input: Slice<u8>, pos: usize) -> u32 {
-    let b0 = input.get(pos) match { v? => v, null => 0u8 };
-    let b1 = input.get(pos.wrapping_add(1usize)) match { v? => v, null => 0u8 };
-    let b2 = input.get(pos.wrapping_add(2usize)) match { v? => v, null => 0u8 };
-    let b3 = input.get(pos.wrapping_add(3usize)) match { v? => v, null => 0u8 };
-    b0.as(u32)
-        .wrapping_add(b1.as(u32).wrapping_shl(8u32))
-        .wrapping_add(b2.as(u32).wrapping_shl(16u32))
-        .wrapping_add(b3.as(u32).wrapping_shl(24u32))
-}
+const LZ4_NO_ENTRY_PAIR: u64 = 18446744073709551615u64;
 
 pure fn lz4_hash4(seq: u32) -> usize {
     seq.wrapping_mul(2654435761u32).wrapping_shr(20u32).as(usize)
 }
 
 pub pure fn lz4_compress_bound(input_len: usize) -> ?usize {
-    -- Guaranteed upper bound >= input_len + input_len/255 + 16
     let extra = input_len.wrapping_shr(7u32).checked_add(16usize) match {
         v? => v,
         null => return null,
@@ -69,19 +60,48 @@ where
     out.push(rem.as(u64)'bitvec[0..8].as(u8))!
 }
 
-fn emit_lz4_length_slice(
-    len: usize,
-    out: Slice<u8>,
-    pos: *usize,
-) -> !CompressErr void {
-    var rem = len;
-    while rem >= 255usize {
-        slice_write_byte(out, pos.*, 255u8)!;
-        pos.* = pos.*.wrapping_add(1usize);
-        rem = rem.wrapping_sub(255usize);
+-- Shared bounds-checked LZ4 extended-length reader (`255`-chained continuation bytes).
+fn read_lz4_ext_len(
+    in_addr: usize,
+    in_len: usize,
+    ip: *usize,
+    base_len: usize,
+    max_len: usize,
+) -> !CompressErr usize {
+    var total = base_len;
+    while true {
+        return error CompressErr.UnexpectedEof while ip.* >= in_len;
+        let ext = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip.*)) };
+        ip.* = ip.*.wrapping_add(1usize);
+        total = total.checked_add(ext.as(usize)).ok_or(CompressErr.CorruptStream)!;
+        return error CompressErr.BufferTooSmall while total > max_len;
+        return total while ext != 255u8;
     }
-    slice_write_byte(out, pos.*, rem.as(u64)'bitvec[0..8].as(u8))!;
-    pos.* = pos.*.wrapping_add(1usize);
+    total
+}
+
+fn init_hash_table(
+    table: *Vec<u32, .A = A, .allocator = alloc>,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    table.ensure_spare(LZ4_HASH_SLOTS)!;
+    let base = table.spare_capacity_addr();
+    unsafe {
+        var i: usize = 0usize;
+        while i < LZ4_HASH_SLOTS {
+            builtin.mem.raw_write_unaligned<u64>(
+                base.wrapping_add(i.wrapping_shl(2u32)),
+                LZ4_NO_ENTRY_PAIR,
+            );
+            i = i.wrapping_add(2usize);
+        }
+        table.set_len(LZ4_HASH_SLOTS);
+    }
+    base
 }
 
 fn lz4_compress_block_alloc(
@@ -94,120 +114,93 @@ where
 {
     let len = input.len();
     var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.saturating_add(16usize))!;
-    if len == 0usize {
-        return out;
-    }
+    return out while len == 0usize;
 
-    -- Allocate 4096-slot hash table using the caller's runtime-dependent allocator
+    let in_addr = slice_addr_u8(input);
     var table = Vec<u32, .A = A, .allocator = allocator>.with_capacity(LZ4_HASH_SLOTS)!;
-    var t: usize = 0usize;
-    while t < LZ4_HASH_SLOTS {
-        table.ref.push(LZ4_NO_ENTRY)!;
-        t = t.wrapping_add(1usize);
-    }
+    let tbl_addr = init_hash_table(table.ref)!;
 
     var anchor: usize = 0usize;
-    var pos: usize = 0usize;
-
     if len >= LZ4_MF_LIMIT {
         let mf_limit = len.wrapping_sub(LZ4_MF_LIMIT);
         let match_limit = len.wrapping_sub(LZ4_LAST_LITERALS);
 
-        -- Seed hash table at position 0 and start searching from position 1
-        let h0 = lz4_hash4(read_u32_le(input, 0usize));
-        let _ = table.ref.set(h0, 0u32);
-        pos = 1usize;
+        unsafe {
+            let h0 = lz4_hash4(raw_read_u32_le(in_addr, 0usize));
+            builtin.mem.raw_write<u32>(tbl_addr.wrapping_add(h0.wrapping_shl(2u32)), 0u32);
+        }
 
+        var pos: usize = 1usize;
         while pos <= mf_limit {
-            let seq = read_u32_le(input, pos);
+            let seq = unsafe { raw_read_u32_le(in_addr, pos) };
             let h = lz4_hash4(seq);
-            let cand_u32 = table.ref.get(h) match { v? => v, null => LZ4_NO_ENTRY };
-            let _ = table.ref.set(h, pos.as(u64)'bitvec[0..32].as(u32));
-
-            var matched = false;
-            var cand: usize = 0usize;
-            if cand_u32 != LZ4_NO_ENTRY {
-                cand = cand_u32.as(usize);
-                if cand < pos {
-                    let dist = pos.wrapping_sub(cand);
-                    if dist >= 1usize and dist <= LZ4_MAX_DISTANCE {
-                        if read_u32_le(input, cand) == seq {
-                            matched = true;
-                        }
-                    }
-                }
+            let slot_addr = tbl_addr.wrapping_add(h.wrapping_shl(2u32));
+            let cand_u32 = unsafe { builtin.mem.raw_read<u32>(slot_addr) };
+            unsafe {
+                builtin.mem.raw_write<u32>(slot_addr, pos.as(u64)'bitvec[0..32].as(u32));
             }
 
-            if not matched {
+            if cand_u32 == LZ4_NO_ENTRY {
+                pos = pos.wrapping_add(1usize);
+                continue;
+            }
+            let cand = cand_u32.as(usize);
+            let dist = pos.wrapping_sub(cand);
+            if cand >= pos or dist == 0usize or dist > LZ4_MAX_DISTANCE {
+                pos = pos.wrapping_add(1usize);
+                continue;
+            }
+            if unsafe { raw_read_u32_le(in_addr, cand) } != seq {
                 pos = pos.wrapping_add(1usize);
                 continue;
             }
 
-            -- Extend match forward while respecting LZ4_LAST_LITERALS guard
-            var match_len: usize = LZ4_MIN_MATCH;
-            while pos.wrapping_add(match_len) < match_limit {
-                let a = input.get(cand.wrapping_add(match_len)) match { v? => v, null => break };
-                let b = input.get(pos.wrapping_add(match_len)) match { v? => v, null => break };
-                if a != b {
-                    break;
-                }
-                match_len = match_len.wrapping_add(1usize);
-            }
+            -- SWAR 8-byte match extension
+            let match_len = unsafe {
+                raw_match_len_swar(in_addr, cand, pos, match_limit, LZ4_MIN_MATCH)
+            };
 
             let lit_len = pos.wrapping_sub(anchor);
             let match_extra = match_len.wrapping_sub(LZ4_MIN_MATCH);
             let tok_lit: u8 = if lit_len >= 15usize { 15u8 } else { lit_len.as(u64)'bitvec[0..4].as(u8) };
             let tok_mat: u8 = if match_extra >= 15usize { 15u8 } else { match_extra.as(u64)'bitvec[0..4].as(u8) };
-            let token = tok_lit.wrapping_shl(4u32).wrapping_add(tok_mat);
 
-            out.ref.push(token)!;
+            out.ref.push(tok_lit.wrapping_shl(4u32).wrapping_add(tok_mat))!;
             if lit_len >= 15usize {
                 emit_lz4_length_vec(lit_len.wrapping_sub(15usize), out.ref)!;
             }
+            vec_append_raw_fast(out.ref, in_addr.wrapping_add(anchor), lit_len)!;
 
-            -- Emit literals
-            var li: usize = 0usize;
-            while li < lit_len {
-                let lb = input.get(anchor.wrapping_add(li)) match { v? => v, null => 0u8 };
-                out.ref.push(lb)!;
-                li = li.wrapping_add(1usize);
-            }
-
-            -- Emit 16-bit LE match offset
-            let offset = pos.wrapping_sub(cand).as(u64);
+            let offset = dist.as(u64);
             out.ref.push(offset'bitvec[0..8].as(u8))!;
             out.ref.push(offset'bitvec[8..16].as(u8))!;
-
-            -- Emit extended match length
             if match_extra >= 15usize {
                 emit_lz4_length_vec(match_extra.wrapping_sub(15usize), out.ref)!;
             }
 
-            -- Update hash near end of match for chained matches
             pos = pos.wrapping_add(match_len);
             anchor = pos;
             if pos >= 2usize and pos <= mf_limit {
                 let prev_p = pos.wrapping_sub(2usize);
-                let prev_h = lz4_hash4(read_u32_le(input, prev_p));
-                let _ = table.ref.set(prev_h, prev_p.as(u64)'bitvec[0..32].as(u32));
+                unsafe {
+                    let prev_h = lz4_hash4(raw_read_u32_le(in_addr, prev_p));
+                    builtin.mem.raw_write<u32>(
+                        tbl_addr.wrapping_add(prev_h.wrapping_shl(2u32)),
+                        prev_p.as(u64)'bitvec[0..32].as(u32),
+                    );
+                }
             }
         }
     }
 
-    -- Final sequence: remaining literals (no match offset)
+    -- Final literal-only sequence
     let final_lits = len.wrapping_sub(anchor);
     let tok_lit: u8 = if final_lits >= 15usize { 15u8 } else { final_lits.as(u64)'bitvec[0..4].as(u8) };
     out.ref.push(tok_lit.wrapping_shl(4u32))!;
     if final_lits >= 15usize {
         emit_lz4_length_vec(final_lits.wrapping_sub(15usize), out.ref)!;
     }
-    var fi: usize = 0usize;
-    while fi < final_lits {
-        let lb = input.get(anchor.wrapping_add(fi)) match { v? => v, null => 0u8 };
-        out.ref.push(lb)!;
-        fi = fi.wrapping_add(1usize);
-    }
-
+    vec_append_raw_fast(out.ref, in_addr.wrapping_add(anchor), final_lits)!;
     out
 }
 
@@ -221,21 +214,11 @@ where
 {
     let res: !AllocErr Vec<u8, .A = A, .allocator = allocator> =
         lz4_compress_block_alloc<.A = A, .allocator = allocator>(input)! {
-            CompressErr.BufferTooSmall => builtin.control.runtime_abort(),
-            CompressErr.CorruptStream => builtin.control.runtime_abort(),
-            CompressErr.UnsupportedCodec => builtin.control.runtime_abort(),
-            CompressErr.InvalidDictionary => builtin.control.runtime_abort(),
-            CompressErr.UnexpectedEof => builtin.control.runtime_abort(),
-            CompressErr.AllocFailed => builtin.control.runtime_abort(),
+            _ => builtin.control.runtime_abort(),
         };
     deliver_alloc<allocator>(res)
 }
 
-{-
-    Safe LZ4 block decompressor with strict bounds validation:
-    rejects zero offset, lookback past start of output, truncated tokens/lengths,
-    and output expansion beyond `max_output_len`.
--}
 fn lz4_decompress_block_alloc(
     input: Slice<u8>,
     max_output_len: usize,
@@ -247,105 +230,41 @@ where
 {
     let in_len = input.len();
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
-    if in_len == 0usize {
-        return out;
-    }
+    return out while in_len == 0usize;
 
+    let in_addr = slice_addr_u8(input);
     var ip: usize = 0usize;
+
     while ip < in_len {
-        let token = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        let token = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip)) };
         ip = ip.wrapping_add(1usize);
 
-        -- Literal length
         var lit_len = token'bitvec[4..8].as(u8).as(usize);
         if lit_len == 15usize {
-            while true {
-                if ip >= in_len {
-                    return error CompressErr.UnexpectedEof;
-                }
-                let ext = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
-                ip = ip.wrapping_add(1usize);
-                lit_len = lit_len.checked_add(ext.as(usize)) match {
-                    v? => v,
-                    null => return error CompressErr.CorruptStream,
-                };
-                if lit_len > max_output_len {
-                    return error CompressErr.BufferTooSmall;
-                }
-                if ext != 255u8 {
-                    break;
-                }
-            }
+            lit_len = read_lz4_ext_len(in_addr, in_len, ip.ref, lit_len, max_output_len)!;
         }
+        return error CompressErr.UnexpectedEof while in_len.wrapping_sub(ip) < lit_len;
+        return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < lit_len;
 
-        -- Check literal bounds against both input and max_output_len
-        if in_len.wrapping_sub(ip) < lit_len {
-            return error CompressErr.UnexpectedEof;
-        }
-        if max_output_len.wrapping_sub(out.ref.len()) < lit_len {
-            return error CompressErr.BufferTooSmall;
-        }
-
-        var li: usize = 0usize;
-        while li < lit_len {
-            let b = input.get(ip.wrapping_add(li)) match { v? => v, null => return error CompressErr.UnexpectedEof };
-            out.ref.push(b)!;
-            li = li.wrapping_add(1usize);
-        }
+        vec_append_raw_fast(out.ref, in_addr.wrapping_add(ip), lit_len)!;
         ip = ip.wrapping_add(lit_len);
-
-        -- End of block reached right after literals (last sequence has no match)
         if ip >= in_len {
             break;
         }
 
-        -- 16-bit LE match offset
-        if in_len.wrapping_sub(ip) < 2usize {
-            return error CompressErr.UnexpectedEof;
-        }
-        let o0 = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
-        let o1 = input.get(ip.wrapping_add(1usize)) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        return error CompressErr.UnexpectedEof while in_len.wrapping_sub(ip) < 2usize;
+        let offset = unsafe { raw_read_u16_le(in_addr, ip) }.as(usize);
         ip = ip.wrapping_add(2usize);
-        let offset = o0.as(usize).wrapping_add(o1.as(usize).wrapping_shl(8u32));
+        return error CompressErr.CorruptStream while offset == 0usize or offset > out.ref.len();
 
-        if offset == 0usize or offset > out.ref.len() {
-            return error CompressErr.CorruptStream;
+        let mat_nibble = token'bitvec[0..4].as(u8);
+        var match_len = mat_nibble.as(usize).wrapping_add(LZ4_MIN_MATCH);
+        if mat_nibble == 15u8 {
+            match_len = read_lz4_ext_len(in_addr, in_len, ip.ref, match_len, max_output_len)!;
         }
+        return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < match_len;
 
-        -- Match length
-        var match_len = token'bitvec[0..4].as(u8).as(usize).wrapping_add(LZ4_MIN_MATCH);
-        if token'bitvec[0..4].as(u8) == 15u8 {
-            while true {
-                if ip >= in_len {
-                    return error CompressErr.UnexpectedEof;
-                }
-                let ext = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
-                ip = ip.wrapping_add(1usize);
-                match_len = match_len.checked_add(ext.as(usize)) match {
-                    v? => v,
-                    null => return error CompressErr.CorruptStream,
-                };
-                if match_len > max_output_len {
-                    return error CompressErr.BufferTooSmall;
-                }
-                if ext != 255u8 {
-                    break;
-                }
-            }
-        }
-
-        if max_output_len.wrapping_sub(out.ref.len()) < match_len {
-            return error CompressErr.BufferTooSmall;
-        }
-
-        -- Overlapping-safe byte-by-byte match copy (handles RLE offset < match_len!)
-        var mi: usize = 0usize;
-        while mi < match_len {
-            let src_idx = out.ref.len().wrapping_sub(offset);
-            let mb = out.ref.get(src_idx) match { v? => v, null => return error CompressErr.CorruptStream };
-            out.ref.push(mb)!;
-            mi = mi.wrapping_add(1usize);
-        }
+        vec_copy_match_fast(out.ref, offset, match_len)!;
     }
 
     out
@@ -376,96 +295,49 @@ pub fn lz4_decompress_into_slice(
 ) -> !CompressErr Tuple<usize, usize> {
     let in_len = input.len();
     let out_cap = output.len();
+    return (0usize, 0usize) while in_len == 0usize;
+
+    let in_addr = slice_addr_u8(input);
+    let out_addr = slice_addr_u8(output);
     var ip: usize = 0usize;
     var op: usize = 0usize;
 
     while ip < in_len {
-        let token = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        let token = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip)) };
         ip = ip.wrapping_add(1usize);
 
         var lit_len = token'bitvec[4..8].as(u8).as(usize);
         if lit_len == 15usize {
-            while true {
-                if ip >= in_len {
-                    return error CompressErr.UnexpectedEof;
-                }
-                let ext = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
-                ip = ip.wrapping_add(1usize);
-                lit_len = lit_len.checked_add(ext.as(usize)) match {
-                    v? => v,
-                    null => return error CompressErr.CorruptStream,
-                };
-                if lit_len > out_cap {
-                    return error CompressErr.BufferTooSmall;
-                }
-                if ext != 255u8 {
-                    break;
-                }
-            }
+            lit_len = read_lz4_ext_len(in_addr, in_len, ip.ref, lit_len, out_cap)!;
         }
+        return error CompressErr.UnexpectedEof while in_len.wrapping_sub(ip) < lit_len;
+        return error CompressErr.BufferTooSmall while out_cap.wrapping_sub(op) < lit_len;
 
-        if in_len.wrapping_sub(ip) < lit_len {
-            return error CompressErr.UnexpectedEof;
-        }
-        if out_cap.wrapping_sub(op) < lit_len {
-            return error CompressErr.BufferTooSmall;
-        }
-        var li: usize = 0usize;
-        while li < lit_len {
-            let b = input.get(ip.wrapping_add(li)) match { v? => v, null => return error CompressErr.UnexpectedEof };
-            slice_write_byte(output, op.wrapping_add(li), b)!;
-            li = li.wrapping_add(1usize);
+        unsafe {
+            raw_copy_fast(out_addr.wrapping_add(op), in_addr.wrapping_add(ip), lit_len);
         }
         ip = ip.wrapping_add(lit_len);
         op = op.wrapping_add(lit_len);
-
         if ip >= in_len {
             break;
         }
 
-        if in_len.wrapping_sub(ip) < 2usize {
-            return error CompressErr.UnexpectedEof;
-        }
-        let o0 = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
-        let o1 = input.get(ip.wrapping_add(1usize)) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        return error CompressErr.UnexpectedEof while in_len.wrapping_sub(ip) < 2usize;
+        let offset = unsafe { raw_read_u16_le(in_addr, ip) }.as(usize);
         ip = ip.wrapping_add(2usize);
-        let offset = o0.as(usize).wrapping_add(o1.as(usize).wrapping_shl(8u32));
+        return error CompressErr.CorruptStream while offset == 0usize or offset > op;
 
-        if offset == 0usize or offset > op {
-            return error CompressErr.CorruptStream;
+        let mat_nibble = token'bitvec[0..4].as(u8);
+        var match_len = mat_nibble.as(usize).wrapping_add(LZ4_MIN_MATCH);
+        if mat_nibble == 15u8 {
+            match_len = read_lz4_ext_len(in_addr, in_len, ip.ref, match_len, out_cap)!;
         }
+        return error CompressErr.BufferTooSmall while out_cap.wrapping_sub(op) < match_len;
 
-        var match_len = token'bitvec[0..4].as(u8).as(usize).wrapping_add(LZ4_MIN_MATCH);
-        if token'bitvec[0..4].as(u8) == 15u8 {
-            while true {
-                if ip >= in_len {
-                    return error CompressErr.UnexpectedEof;
-                }
-                let ext = input.get(ip) match { v? => v, null => return error CompressErr.UnexpectedEof };
-                ip = ip.wrapping_add(1usize);
-                match_len = match_len.checked_add(ext.as(usize)) match {
-                    v? => v,
-                    null => return error CompressErr.CorruptStream,
-                };
-                if match_len > out_cap {
-                    return error CompressErr.BufferTooSmall;
-                }
-                if ext != 255u8 {
-                    break;
-                }
-            }
+        unsafe {
+            raw_copy_match_wild(out_addr, op, offset, match_len);
         }
-
-        if out_cap.wrapping_sub(op) < match_len {
-            return error CompressErr.BufferTooSmall;
-        }
-        var mi: usize = 0usize;
-        while mi < match_len {
-            let mb = output.get(op.wrapping_sub(offset)) match { v? => v, null => return error CompressErr.CorruptStream };
-            slice_write_byte(output, op, mb)!;
-            op = op.wrapping_add(1usize);
-            mi = mi.wrapping_add(1usize);
-        }
+        op = op.wrapping_add(match_len);
     }
 
     (ip, op)
@@ -497,16 +369,7 @@ impl Compress<.lz4> for Lz4BlockCodec {
         _flush: FlushMode,
     ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
         let compressed = lz4_compress_block(input);
-        let clen = compressed.ref.len();
-        if clen > output.len() {
-            return error CompressErr.BufferTooSmall;
-        }
-        var i: usize = 0usize;
-        while i < clen {
-            let b = compressed.ref.get(i) match { v? => v, null => 0u8 };
-            slice_write_byte(output, i, b)!;
-            i = i.wrapping_add(1usize);
-        }
+        let clen = copy_slice_checked(compressed.ref.as_slice(), output)!;
         (input.len(), clen, CompressStatus.finished)
     }
 

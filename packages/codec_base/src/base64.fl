@@ -1,13 +1,19 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, PaddingMode, WireEncode}
+use luts.{
+    b64_std_dec_lut_addr,
+    b64_std_enc_lut_addr,
+    b64_url_dec_lut_addr,
+    b64_url_enc_lut_addr,
+    str_raw_addr,
+}
 use std.prelude.*;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
-use std.string.Utf8Err;
 
 {-
     RFC 4648 Base64 encoding and decoding (Standard and URL-safe alphabets)
-    with configurable padding policies, strict trailing-bit verification,
-    compile-time alphabet helpers, and `encoding.WireEncode` protocol bindings.
+    with static 64-byte encode LUTs, 256-byte decode LUTs, raw-pointer 3->4 / 4->3
+    bulk loops, exact upfront reservation, and `encoding.WireEncode` bindings.
 -}
 
 pub enum Base64Alphabet {
@@ -59,8 +65,6 @@ impl Base64Config {
     }
 }
 
-const B64_INVALID: u8 = 255u8;
-
 pub pure comptime fn base64_alphabet_byte(index: u8, url_safe: bool) -> u8 {
     if index < 26u8 {
         65u8 + index
@@ -79,16 +83,12 @@ const B64_STD_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 const B64_URL_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub pure comptime fn validate_base64_alphabet(table: str, url_safe: bool) -> bool {
-    if table.byte_length() != 64u64 {
-        return false;
-    }
+    return false while table.byte_length() != 64u64;
     var i: u64 = 0u64;
     while i < 64u64 {
         let expected = base64_alphabet_byte(i'bitvec[0..8].as(u8), url_safe);
         let actual = table.byte(i) match { b? => b, null => return false };
-        if actual != expected {
-            return false;
-        }
+        return false while actual != expected;
         i = i + 1u64;
     }
     true
@@ -97,31 +97,239 @@ pub pure comptime fn validate_base64_alphabet(table: str, url_safe: bool) -> boo
 pub const B64_STD_VERIFIED: bool = validate_base64_alphabet(B64_STD_STR, false);
 pub const B64_URL_VERIFIED: bool = validate_base64_alphabet(B64_URL_STR, true);
 
-fn encode_sextet(sextet: u8, alphabet: Base64Alphabet) -> u8 {
-    let idx = sextet'bitvec[0..6].as(u8).as(u64);
-    let table = alphabet match {
-        .standard => B64_STD_STR,
-        .url_safe => B64_URL_STR,
-    };
-    table.byte(idx) match {
-        b? => b,
-        null => 65u8,
+fn b64_enc_lut(alphabet: Base64Alphabet) -> usize {
+    alphabet match {
+        .standard => b64_std_enc_lut_addr(),
+        .url_safe => b64_url_enc_lut_addr(),
     }
 }
 
-pure fn decode_sextet(ch: u8, alphabet: Base64Alphabet) -> u8 {
-    if ch >= 65u8 and ch <= 90u8 {
-        ch - 65u8
-    } else if ch >= 97u8 and ch <= 122u8 {
-        (ch - 97u8) + 26u8
-    } else if ch >= 48u8 and ch <= 57u8 {
-        (ch - 48u8) + 52u8
+fn b64_dec_lut(alphabet: Base64Alphabet) -> usize {
+    alphabet match {
+        .standard => b64_std_dec_lut_addr(),
+        .url_safe => b64_url_dec_lut_addr(),
+    }
+}
+
+pure fn should_emit_pad(padding: PaddingMode) -> bool {
+    padding match {
+        .forbidden => false,
+        _ => true,
+    }
+}
+
+pure fn encoded_base64_len(len: usize, emit_pad: bool) -> usize {
+    let full = len / 3;
+    let rem = len % 3;
+    if rem == 0usize {
+        full.wrapping_mul(4usize)
+    } else if emit_pad {
+        full.wrapping_add(1usize).wrapping_mul(4usize)
     } else {
-        alphabet match {
-            .standard => if ch == 43u8 { 62u8 } else if ch == 47u8 { 63u8 } else { B64_INVALID },
-            .url_safe => if ch == 45u8 { 62u8 } else if ch == 95u8 { 63u8 } else { B64_INVALID },
+        full.wrapping_mul(4usize).wrapping_add(rem).wrapping_add(1usize)
+    }
+}
+
+unsafe fn encode_triplet_raw(b0: u32, b1: u32, b2: u32, dst: usize, enc_lut: usize) {
+    let n = builtin.math.bit_or(
+        builtin.math.bit_or(b0.wrapping_shl(16u32), b1.wrapping_shl(8u32)),
+        b2,
+    );
+    let c0 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(n.wrapping_shr(18u32).as(usize)));
+    let c1 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(builtin.math.bit_and(n.wrapping_shr(12u32), 63u32).as(usize)));
+    let c2 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(builtin.math.bit_and(n.wrapping_shr(6u32), 63u32).as(usize)));
+    let c3 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(builtin.math.bit_and(n, 63u32).as(usize)));
+    let packed = builtin.math.bit_or(
+        builtin.math.bit_or(c0.as(u32), c1.as(u32).wrapping_shl(8u32)),
+        builtin.math.bit_or(c2.as(u32).wrapping_shl(16u32), c3.as(u32).wrapping_shl(24u32)),
+    );
+    builtin.mem.raw_write_unaligned<u32>(dst, packed.to_le());
+}
+
+unsafe fn encode_base64_raw(
+    src_base: usize,
+    len: usize,
+    dst_base: usize,
+    enc_lut: usize,
+    emit_pad: bool,
+) -> usize {
+    var src = src_base;
+    let end = src_base.wrapping_add(len);
+    var dst = dst_base;
+
+    -- Fast 4-byte unaligned load path when at least 4 bytes remain (reads 3 bytes in 1 load)
+    while src.wrapping_add(4usize) <= end {
+        let w = u32.from_be(builtin.mem.raw_read_unaligned<u32>(src));
+        let c0 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(w.wrapping_shr(26u32).as(usize)));
+        let c1 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(builtin.math.bit_and(w.wrapping_shr(20u32), 63u32).as(usize)));
+        let c2 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(builtin.math.bit_and(w.wrapping_shr(14u32), 63u32).as(usize)));
+        let c3 = builtin.mem.raw_read<u8>(enc_lut.wrapping_add(builtin.math.bit_and(w.wrapping_shr(8u32), 63u32).as(usize)));
+        let packed = builtin.math.bit_or(
+            builtin.math.bit_or(c0.as(u32), c1.as(u32).wrapping_shl(8u32)),
+            builtin.math.bit_or(c2.as(u32).wrapping_shl(16u32), c3.as(u32).wrapping_shl(24u32)),
+        );
+        builtin.mem.raw_write_unaligned<u32>(dst, packed.to_le());
+        src = src.wrapping_add(3usize);
+        dst = dst.wrapping_add(4usize);
+    }
+
+    while src.wrapping_add(3usize) <= end {
+        let b0 = builtin.mem.raw_read<u8>(src).as(u32);
+        let b1 = builtin.mem.raw_read<u8>(src.wrapping_add(1usize)).as(u32);
+        let b2 = builtin.mem.raw_read<u8>(src.wrapping_add(2usize)).as(u32);
+        encode_triplet_raw(b0, b1, b2, dst, enc_lut);
+        src = src.wrapping_add(3usize);
+        dst = dst.wrapping_add(4usize);
+    }
+
+    let rem = end.wrapping_sub(src);
+    if rem == 1usize {
+        let b0 = builtin.mem.raw_read<u8>(src);
+        let s0 = b0.wrapping_shr(2u32).as(usize);
+        let s1 = builtin.math.bit_and(b0, 3u8).wrapping_shl(4u32).as(usize);
+        builtin.mem.raw_write<u8>(dst, builtin.mem.raw_read<u8>(enc_lut.wrapping_add(s0)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(s1)));
+        dst = dst.wrapping_add(2usize);
+        if emit_pad {
+            builtin.mem.raw_write<u8>(dst, 61u8);
+            builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 61u8);
+            dst = dst.wrapping_add(2usize);
+        }
+    } else if rem == 2usize {
+        let b0 = builtin.mem.raw_read<u8>(src);
+        let b1 = builtin.mem.raw_read<u8>(src.wrapping_add(1usize));
+        let s0 = b0.wrapping_shr(2u32).as(usize);
+        let s1 = builtin.math.bit_or(
+            builtin.math.bit_and(b0, 3u8).wrapping_shl(4u32),
+            b1.wrapping_shr(4u32),
+        ).as(usize);
+        let s2 = builtin.math.bit_and(b1, 15u8).wrapping_shl(2u32).as(usize);
+        builtin.mem.raw_write<u8>(dst, builtin.mem.raw_read<u8>(enc_lut.wrapping_add(s0)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(s1)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(s2)));
+        dst = dst.wrapping_add(3usize);
+        if emit_pad {
+            builtin.mem.raw_write<u8>(dst, 61u8);
+            dst = dst.wrapping_add(1usize);
         }
     }
+    dst.wrapping_sub(dst_base)
+}
+
+fn validate_b64_header(src_base: usize, total: usize, padding: PaddingMode) -> !CodecErr Tuple<usize, usize> {
+    var pad_count: usize = 0usize;
+    unsafe {
+        if total >= 1usize and builtin.mem.raw_read<u8>(src_base.wrapping_add(total - 1usize)) == 61u8 {
+            pad_count = 1usize;
+            if total >= 2usize and builtin.mem.raw_read<u8>(src_base.wrapping_add(total - 2usize)) == 61u8 {
+                pad_count = 2usize;
+            }
+        }
+    }
+    let total_mod4 = builtin.math.bit_and(total, 3usize);
+    padding match {
+        .required => if total_mod4 != 0usize { return error CodecErr.InvalidPadding; },
+        .forbidden => if pad_count > 0usize { return error CodecErr.InvalidPadding; },
+        .optional => if pad_count > 0usize and total_mod4 != 0usize { return error CodecErr.InvalidPadding; },
+    }
+    let data_len = total - pad_count;
+    let rem = builtin.math.bit_and(data_len, 3usize);
+    if rem == 1usize {
+        return error CodecErr.MalformedInput;
+    }
+    if pad_count == 1usize and rem != 3usize {
+        return error CodecErr.InvalidPadding;
+    }
+    if pad_count == 2usize and rem != 2usize {
+        return error CodecErr.InvalidPadding;
+    }
+    (data_len, rem)
+}
+
+unsafe fn decode_b64_quads_raw(
+    src_base: usize,
+    quad_count: usize,
+    dst_base: usize,
+    dec_lut: usize,
+) -> !CodecErr usize {
+    var src = src_base;
+    let end = src_base.wrapping_add(quad_count.wrapping_shl(2u32));
+    var dst = dst_base;
+
+    while src < end {
+        let c0 = builtin.mem.raw_read<u8>(src);
+        let c1 = builtin.mem.raw_read<u8>(src.wrapping_add(1usize));
+        let c2 = builtin.mem.raw_read<u8>(src.wrapping_add(2usize));
+        let c3 = builtin.mem.raw_read<u8>(src.wrapping_add(3usize));
+
+        let s0 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c0.as(usize)));
+        let s1 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c1.as(usize)));
+        let s2 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c2.as(usize)));
+        let s3 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c3.as(usize)));
+
+        let err = builtin.math.bit_or(builtin.math.bit_or(s0, s1), builtin.math.bit_or(s2, s3));
+        if err >= 64u8 {
+            if c0 == 61u8 or c1 == 61u8 or c2 == 61u8 or c3 == 61u8 {
+                return error CodecErr.InvalidPadding;
+            }
+            return error CodecErr.MalformedInput;
+        }
+
+        let b0 = builtin.math.bit_or(s0.wrapping_shl(2u32), s1.wrapping_shr(4u32));
+        let b1 = builtin.math.bit_or(s1.wrapping_shl(4u32), s2.wrapping_shr(2u32));
+        let b2 = builtin.math.bit_or(s2.wrapping_shl(6u32), s3);
+        builtin.mem.raw_write<u8>(dst, b0);
+        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), b1);
+        builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), b2);
+
+        src = src.wrapping_add(4usize);
+        dst = dst.wrapping_add(3usize);
+    }
+    dst.wrapping_sub(dst_base)
+}
+
+unsafe fn decode_b64_tail_raw(
+    src: usize,
+    rem: usize,
+    dst: usize,
+    dec_lut: usize,
+    strict_trailing_bits: bool,
+) -> !CodecErr usize {
+    return 0usize while rem == 0usize;
+
+    let c0 = builtin.mem.raw_read<u8>(src);
+    let c1 = builtin.mem.raw_read<u8>(src.wrapping_add(1usize));
+    let s0 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c0.as(usize)));
+    let s1 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c1.as(usize)));
+
+    if rem == 2usize {
+        if builtin.math.bit_or(s0, s1) >= 64u8 {
+            if c0 == 61u8 or c1 == 61u8 {
+                return error CodecErr.InvalidPadding;
+            }
+            return error CodecErr.MalformedInput;
+        }
+        if strict_trailing_bits and builtin.math.bit_and(s1, 0x0Fu8) != 0u8 {
+            return error CodecErr.MalformedInput;
+        }
+        builtin.mem.raw_write<u8>(dst, builtin.math.bit_or(s0.wrapping_shl(2u32), s1.wrapping_shr(4u32)));
+        return 1usize;
+    }
+
+    let c2 = builtin.mem.raw_read<u8>(src.wrapping_add(2usize));
+    let s2 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(c2.as(usize)));
+    if builtin.math.bit_or(builtin.math.bit_or(s0, s1), s2) >= 64u8 {
+        if c0 == 61u8 or c1 == 61u8 or c2 == 61u8 {
+            return error CodecErr.InvalidPadding;
+        }
+        return error CodecErr.MalformedInput;
+    }
+    if strict_trailing_bits and builtin.math.bit_and(s2, 3u8) != 0u8 {
+        return error CodecErr.MalformedInput;
+    }
+    builtin.mem.raw_write<u8>(dst, builtin.math.bit_or(s0.wrapping_shl(2u32), s1.wrapping_shr(4u32)));
+    builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), builtin.math.bit_or(s1.wrapping_shl(4u32), s2.wrapping_shr(2u32)));
+    2usize
 }
 
 pub fn encode_base64_into(
@@ -133,52 +341,26 @@ where
     W :- ByteWriter,
 {
     let len = input.len();
-    let emit_pad = config.padding match {
-        .required => true,
-        .optional => true,
-        .forbidden => false,
-    };
-    var i: usize = 0usize;
-    while len >= 3usize and i <= len - 3usize {
-        let b0 = input.get(i) match { v? => v, null => 0u8 };
-        let b1 = input.get(i.wrapping_add(1usize)) match { v? => v, null => 0u8 };
-        let b2 = input.get(i.wrapping_add(2usize)) match { v? => v, null => 0u8 };
+    return while len == 0usize;
 
-        let s0 = b0'bitvec[2..8].as(u8);
-        let s1 = b0'bitvec[0..2].as(u8).wrapping_shl(4u32).wrapping_add(b1'bitvec[4..8].as(u8));
-        let s2 = b1'bitvec[0..4].as(u8).wrapping_shl(2u32).wrapping_add(b2'bitvec[6..8].as(u8));
-        let s3 = b2'bitvec[0..6].as(u8);
+    let enc_lut = b64_enc_lut(config.alphabet);
+    let emit_pad = should_emit_pad(config.padding);
+    let src_base = input.ref.as_addr();
+    var scratch = Array<u8, 256>.from_repeat(0u8);
+    let scratch_addr = unsafe { builtin.mem.ptr_addr<u8>(scratch.as_mut_ptr()) };
 
-        out.write_byte(encode_sextet(s0, config.alphabet))!;
-        out.write_byte(encode_sextet(s1, config.alphabet))!;
-        out.write_byte(encode_sextet(s2, config.alphabet))!;
-        out.write_byte(encode_sextet(s3, config.alphabet))!;
-        i = i.wrapping_add(3usize);
+    -- Flush in 192-byte input -> 256-byte output chunks (exact multiples of 3)
+    var pos: usize = 0usize;
+    while len - pos > 192usize {
+        unsafe {
+            let written = encode_base64_raw(src_base.wrapping_add(pos), 192usize, scratch_addr, enc_lut, false);
+            out.write_raw_bytes(scratch_addr, written)!;
+        }
+        pos = pos + 192usize;
     }
-
-    let rem = len.wrapping_sub(i);
-    if rem == 1usize {
-        let b0 = input.get(i) match { v? => v, null => 0u8 };
-        let s0 = b0'bitvec[2..8].as(u8);
-        let s1 = b0'bitvec[0..2].as(u8).wrapping_shl(4u32);
-        out.write_byte(encode_sextet(s0, config.alphabet))!;
-        out.write_byte(encode_sextet(s1, config.alphabet))!;
-        if emit_pad {
-            out.write_byte(61u8)!;
-            out.write_byte(61u8)!;
-        }
-    } else if rem == 2usize {
-        let b0 = input.get(i) match { v? => v, null => 0u8 };
-        let b1 = input.get(i.wrapping_add(1usize)) match { v? => v, null => 0u8 };
-        let s0 = b0'bitvec[2..8].as(u8);
-        let s1 = b0'bitvec[0..2].as(u8).wrapping_shl(4u32).wrapping_add(b1'bitvec[4..8].as(u8));
-        let s2 = b1'bitvec[0..4].as(u8).wrapping_shl(2u32);
-        out.write_byte(encode_sextet(s0, config.alphabet))!;
-        out.write_byte(encode_sextet(s1, config.alphabet))!;
-        out.write_byte(encode_sextet(s2, config.alphabet))!;
-        if emit_pad {
-            out.write_byte(61u8)!;
-        }
+    unsafe {
+        let written = encode_base64_raw(src_base.wrapping_add(pos), len - pos, scratch_addr, enc_lut, emit_pad);
+        out.write_raw_bytes(scratch_addr, written)!;
     }
 }
 
@@ -190,120 +372,39 @@ pub fn decode_base64_into(
 where
     W :- ByteWriter,
 {
-    let total_u64 = input.byte_length();
-    if total_u64 == 0u64 {
-        return;
+    let total = input.len();
+    return while total == 0usize;
+
+    let src_base = str_raw_addr(input);
+    let (data_len, rem) = validate_b64_header(src_base, total, config.padding)!;
+    let dec_lut = b64_dec_lut(config.alphabet);
+
+    var scratch = Array<u8, 192>.from_repeat(0u8);
+    let scratch_addr = unsafe { builtin.mem.ptr_addr<u8>(scratch.as_mut_ptr()) };
+
+    let total_quads = data_len.wrapping_shr(2u32);
+    var done_quads: usize = 0usize;
+    while done_quads < total_quads {
+        let left = total_quads - done_quads;
+        let chunk = if left > 64usize { 64usize } else { left };
+        unsafe {
+            let written = decode_b64_quads_raw(
+                src_base.wrapping_add(done_quads.wrapping_shl(2u32)),
+                chunk,
+                scratch_addr,
+                dec_lut,
+            )!;
+            out.write_raw_bytes(scratch_addr, written)!;
+        }
+        done_quads = done_quads + chunk;
     }
 
-    var pad_count: u64 = 0u64;
-    if total_u64 >= 1u64 {
-        let last = input.byte(total_u64 - 1u64) match { b? => b, null => 0u8 };
-        if last == 61u8 {
-            pad_count = 1u64;
-            if total_u64 >= 2u64 {
-                let prev = input.byte(total_u64 - 2u64) match { b? => b, null => 0u8 };
-                if prev == 61u8 {
-                    pad_count = 2u64;
-                }
-            }
+    if rem > 0usize {
+        unsafe {
+            let tail_src = src_base.wrapping_add(total_quads.wrapping_shl(2u32));
+            let tail_len = decode_b64_tail_raw(tail_src, rem, scratch_addr, dec_lut, config.strict_trailing_bits)!;
+            out.write_raw_bytes(scratch_addr, tail_len)!;
         }
-    }
-
-    let total_mod4 = total_u64'bitvec[0..2].as(u8);
-    config.padding match {
-        .required => {
-            if total_mod4 != 0u8 {
-                return error CodecErr.InvalidPadding;
-            }
-        },
-        .forbidden => {
-            if pad_count > 0u64 {
-                return error CodecErr.InvalidPadding;
-            }
-        },
-        .optional => {
-            if pad_count > 0u64 and total_mod4 != 0u8 {
-                return error CodecErr.InvalidPadding;
-            }
-        },
-    }
-
-    let data_len = total_u64.wrapping_sub(pad_count);
-    let rem = data_len'bitvec[0..2].as(u8);
-    if rem == 1u8 {
-        return error CodecErr.MalformedInput;
-    }
-    if pad_count == 1u64 and rem != 3u8 {
-        return error CodecErr.InvalidPadding;
-    }
-    if pad_count == 2u64 and rem != 2u8 {
-        return error CodecErr.InvalidPadding;
-    }
-
-    var i: u64 = 0u64;
-    while data_len >= 4u64 and i <= data_len - 4u64 {
-        let c0 = input.byte(i) match { b? => b, null => return error CodecErr.MalformedInput };
-        let c1 = input.byte(i.wrapping_add(1u64)) match { b? => b, null => return error CodecErr.MalformedInput };
-        let c2 = input.byte(i.wrapping_add(2u64)) match { b? => b, null => return error CodecErr.MalformedInput };
-        let c3 = input.byte(i.wrapping_add(3u64)) match { b? => b, null => return error CodecErr.MalformedInput };
-
-        if c0 == 61u8 or c1 == 61u8 or c2 == 61u8 or c3 == 61u8 {
-            return error CodecErr.InvalidPadding;
-        }
-        let s0 = decode_sextet(c0, config.alphabet);
-        let s1 = decode_sextet(c1, config.alphabet);
-        let s2 = decode_sextet(c2, config.alphabet);
-        let s3 = decode_sextet(c3, config.alphabet);
-        if s0 == B64_INVALID or s1 == B64_INVALID or s2 == B64_INVALID or s3 == B64_INVALID {
-            return error CodecErr.MalformedInput;
-        }
-
-        let b0 = s0.wrapping_shl(2u32).wrapping_add(s1'bitvec[4..6].as(u8));
-        let b1 = s1'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(s2'bitvec[2..6].as(u8));
-        let b2 = s2'bitvec[0..2].as(u8).wrapping_shl(6u32).wrapping_add(s3);
-
-        out.write_byte(b0)!;
-        out.write_byte(b1)!;
-        out.write_byte(b2)!;
-        i = i.wrapping_add(4u64);
-    }
-
-    if rem == 2u8 {
-        let c0 = input.byte(i) match { b? => b, null => return error CodecErr.MalformedInput };
-        let c1 = input.byte(i.wrapping_add(1u64)) match { b? => b, null => return error CodecErr.MalformedInput };
-        if c0 == 61u8 or c1 == 61u8 {
-            return error CodecErr.InvalidPadding;
-        }
-        let s0 = decode_sextet(c0, config.alphabet);
-        let s1 = decode_sextet(c1, config.alphabet);
-        if s0 == B64_INVALID or s1 == B64_INVALID {
-            return error CodecErr.MalformedInput;
-        }
-        if config.strict_trailing_bits and s1'bitvec[0..4].as(u8) != 0u8 {
-            return error CodecErr.MalformedInput;
-        }
-        let b0 = s0.wrapping_shl(2u32).wrapping_add(s1'bitvec[4..6].as(u8));
-        out.write_byte(b0)!;
-    } else if rem == 3u8 {
-        let c0 = input.byte(i) match { b? => b, null => return error CodecErr.MalformedInput };
-        let c1 = input.byte(i.wrapping_add(1u64)) match { b? => b, null => return error CodecErr.MalformedInput };
-        let c2 = input.byte(i.wrapping_add(2u64)) match { b? => b, null => return error CodecErr.MalformedInput };
-        if c0 == 61u8 or c1 == 61u8 or c2 == 61u8 {
-            return error CodecErr.InvalidPadding;
-        }
-        let s0 = decode_sextet(c0, config.alphabet);
-        let s1 = decode_sextet(c1, config.alphabet);
-        let s2 = decode_sextet(c2, config.alphabet);
-        if s0 == B64_INVALID or s1 == B64_INVALID or s2 == B64_INVALID {
-            return error CodecErr.MalformedInput;
-        }
-        if config.strict_trailing_bits and s2'bitvec[0..2].as(u8) != 0u8 {
-            return error CodecErr.MalformedInput;
-        }
-        let b0 = s0.wrapping_shl(2u32).wrapping_add(s1'bitvec[4..6].as(u8));
-        let b1 = s1'bitvec[0..4].as(u8).wrapping_shl(4u32).wrapping_add(s2'bitvec[2..6].as(u8));
-        out.write_byte(b0)!;
-        out.write_byte(b1)!;
     }
 }
 
@@ -316,19 +417,18 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len().saturating_mul(2usize))!;
-    encode_base64_into(input, buf.ref, .config = config)! {
-        CodecErr.MalformedInput => {},
-        CodecErr.UnmappableCharacter => {},
-        CodecErr.InvalidPadding => {},
-        CodecErr.OutputTooSmall => {},
-        CodecErr.UnsupportedCharset => {},
-        CodecErr.AllocFailed => {},
-    };
-    String<.A = A, .allocator = allocator>.from_utf8(buf) match {
-        s! => s,
-        error _ => String<.A = A, .allocator = allocator>.new(),
+    let len = input.len();
+    let emit_pad = should_emit_pad(config.padding);
+    let out_len = encoded_base64_len(len, emit_pad);
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    if len > 0usize {
+        let enc_lut = b64_enc_lut(config.alphabet);
+        unsafe {
+            let written = encode_base64_raw(input.ref.as_addr(), len, buf.ref.as_addr(), enc_lut, emit_pad);
+            buf.ref.set_len(written);
+        }
     }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
 pub fn encode_base64(
@@ -352,8 +452,30 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len())!;
-    decode_base64_into(input, buf.ref, .config = config)!;
+    let total = input.len();
+    if total == 0usize {
+        return Vec<u8, .A = A, .allocator = allocator>.new();
+    }
+    let src_base = str_raw_addr(input);
+    let (data_len, rem) = validate_b64_header(src_base, total, config.padding)!;
+    let total_quads = data_len.wrapping_shr(2u32);
+    let tail_out = if rem == 0usize { 0usize } else { rem - 1usize };
+    let out_len = total_quads.wrapping_mul(3usize).wrapping_add(tail_out);
+
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    let dec_lut = b64_dec_lut(config.alphabet);
+    unsafe {
+        let dst = buf.ref.as_addr();
+        let body_written = decode_b64_quads_raw(src_base, total_quads, dst, dec_lut)!;
+        let tail_written = decode_b64_tail_raw(
+            src_base.wrapping_add(total_quads.wrapping_shl(2u32)),
+            rem,
+            dst.wrapping_add(body_written),
+            dec_lut,
+            config.strict_trailing_bits,
+        )!;
+        buf.ref.set_len(body_written.wrapping_add(tail_written));
+    }
     buf
 }
 

@@ -1,21 +1,15 @@
-use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode}
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
-
 {-
-    Standard PackBits Run-Length Encoding (RLE) byte-stream codec:
+    Standard PackBits Run-Length Encoding (RLE) byte-stream codec with
+    raw-pointer scanning, 8-byte bulk literal copy, and SWAR splat repeat fill:
     - Control byte `0..=127` (`n`): copy next `n + 1` literal bytes (`1..=128`)
     - Control byte `129..=255` (`-127..=-1`): repeat next byte `257 - n` times (`2..=128`)
     - Control byte `128` (`-128`): no-op (skipped during decode)
     - Tier 2 `compression.{Compress, Decompress, BoundedCompress}<'.packbits>` bindings
 -}
-
-fn slice_write_byte(out: Slice<u8>, pos: usize, b: u8) -> !CompressErr void {
-    out.get_ref(pos) match {
-        p? => { p.* = b; },
-        null => error CompressErr.BufferTooSmall,
-    }
-}
+use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode};
+use raw_ops.{copy_slice_checked, slice_addr_u8, vec_append_raw_fast, vec_fill_byte_fast};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
 
 pub pure fn packbits_compress_bound(input_len: usize) -> ?usize {
     let headers = input_len.wrapping_shr(7u32).checked_add(2usize) match {
@@ -35,14 +29,16 @@ where
 {
     let len = input.len();
     var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.saturating_add(4usize))!;
+    return out while len == 0usize;
+
+    let in_addr = slice_addr_u8(input);
     var i: usize = 0usize;
 
     while i < len {
-        let b0 = input.get(i) match { v? => v, null => break };
-        -- Check for a run of >= 3 identical bytes (or >= 2 at end of stream)
+        let b0 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
         var run_len: usize = 1usize;
         while i.wrapping_add(run_len) < len and run_len < 128usize {
-            let nb = input.get(i.wrapping_add(run_len)) match { v? => v, null => break };
+            let nb = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i.wrapping_add(run_len))) };
             if nb != b0 {
                 break;
             }
@@ -50,36 +46,29 @@ where
         }
 
         if run_len >= 3usize {
-            let ctrl = 257usize.wrapping_sub(run_len).as(u64)'bitvec[0..8].as(u8);
-            out.ref.push(ctrl)!;
+            out.ref.push(257usize.wrapping_sub(run_len).as(u64)'bitvec[0..8].as(u8))!;
             out.ref.push(b0)!;
             i = i.wrapping_add(run_len);
-        } else {
-            -- Accumulate literal run up to 128 bytes, stopping before a run of >= 3 identical bytes
-            let lit_start = i;
-            var lit_len: usize = 0usize;
-            while i < len and lit_len < 128usize {
-                if len.wrapping_sub(i) >= 3usize {
-                    let c0 = input.get(i) match { v? => v, null => 0u8 };
-                    let c1 = input.get(i.wrapping_add(1usize)) match { v? => v, null => 0u8 };
-                    let c2 = input.get(i.wrapping_add(2usize)) match { v? => v, null => 0u8 };
-                    if c0 == c1 and c1 == c2 {
-                        break;
-                    }
-                }
-                i = i.wrapping_add(1usize);
-                lit_len = lit_len.wrapping_add(1usize);
-            }
-            if lit_len > 0usize {
-                let ctrl = lit_len.wrapping_sub(1usize).as(u64)'bitvec[0..8].as(u8);
-                out.ref.push(ctrl)!;
-                var k: usize = 0usize;
-                while k < lit_len {
-                    let lb = input.get(lit_start.wrapping_add(k)) match { v? => v, null => 0u8 };
-                    out.ref.push(lb)!;
-                    k = k.wrapping_add(1usize);
+            continue;
+        }
+
+        let lit_start = i;
+        var lit_len: usize = 0usize;
+        while i < len and lit_len < 128usize {
+            if len.wrapping_sub(i) >= 3usize {
+                let c0 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
+                let c1 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i.wrapping_add(1usize))) };
+                let c2 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i.wrapping_add(2usize))) };
+                if c0 == c1 and c1 == c2 {
+                    break;
                 }
             }
+            i = i.wrapping_add(1usize);
+            lit_len = lit_len.wrapping_add(1usize);
+        }
+        if lit_len > 0usize {
+            out.ref.push(lit_len.wrapping_sub(1usize).as(u64)'bitvec[0..8].as(u8))!;
+            vec_append_raw_fast(out.ref, in_addr.wrapping_add(lit_start), lit_len)!;
         }
     }
 
@@ -96,12 +85,7 @@ where
 {
     let res: !AllocErr Vec<u8, .A = A, .allocator = allocator> =
         packbits_compress_alloc<.A = A, .allocator = allocator>(input)! {
-            CompressErr.BufferTooSmall => builtin.control.runtime_abort(),
-            CompressErr.CorruptStream => builtin.control.runtime_abort(),
-            CompressErr.UnsupportedCodec => builtin.control.runtime_abort(),
-            CompressErr.InvalidDictionary => builtin.control.runtime_abort(),
-            CompressErr.UnexpectedEof => builtin.control.runtime_abort(),
-            CompressErr.AllocFailed => builtin.control.runtime_abort(),
+            _ => builtin.control.runtime_abort(),
         };
     deliver_alloc<allocator>(res)
 }
@@ -117,46 +101,33 @@ where
 {
     let len = input.len();
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    return out while len == 0usize;
+
+    let in_addr = slice_addr_u8(input);
     var i: usize = 0usize;
 
     while i < len {
-        let ctrl = input.get(i) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        let ctrl = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
         i = i.wrapping_add(1usize);
-
         if ctrl == 128u8 {
             continue;
         }
+
         if ctrl <= 127u8 {
             let count = ctrl.as(usize).wrapping_add(1usize);
-            if len.wrapping_sub(i) < count {
-                return error CompressErr.UnexpectedEof;
-            }
-            if max_output_len.wrapping_sub(out.ref.len()) < count {
-                return error CompressErr.BufferTooSmall;
-            }
-            var k: usize = 0usize;
-            while k < count {
-                let b = input.get(i.wrapping_add(k)) match { v? => v, null => return error CompressErr.UnexpectedEof };
-                out.ref.push(b)!;
-                k = k.wrapping_add(1usize);
-            }
+            return error CompressErr.UnexpectedEof while len.wrapping_sub(i) < count;
+            return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < count;
+            vec_append_raw_fast(out.ref, in_addr.wrapping_add(i), count)!;
             i = i.wrapping_add(count);
-        } else {
-            if i >= len {
-                return error CompressErr.UnexpectedEof;
-            }
-            let val = input.get(i) match { v? => v, null => return error CompressErr.UnexpectedEof };
-            i = i.wrapping_add(1usize);
-            let repeat = 257usize.wrapping_sub(ctrl.as(usize));
-            if max_output_len.wrapping_sub(out.ref.len()) < repeat {
-                return error CompressErr.BufferTooSmall;
-            }
-            var k: usize = 0usize;
-            while k < repeat {
-                out.ref.push(val)!;
-                k = k.wrapping_add(1usize);
-            }
+            continue;
         }
+
+        return error CompressErr.UnexpectedEof while i >= len;
+        let val = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
+        i = i.wrapping_add(1usize);
+        let repeat = 257usize.wrapping_sub(ctrl.as(usize));
+        return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < repeat;
+        vec_fill_byte_fast(out.ref, val, repeat)!;
     }
 
     out
@@ -207,16 +178,7 @@ impl Compress<.packbits> for PackBitsCodec {
         _flush: FlushMode,
     ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
         let compressed = packbits_compress(input);
-        let clen = compressed.ref.len();
-        if clen > output.len() {
-            return error CompressErr.BufferTooSmall;
-        }
-        var i: usize = 0usize;
-        while i < clen {
-            let b = compressed.ref.get(i) match { v? => v, null => 0u8 };
-            slice_write_byte(output, i, b)!;
-            i = i.wrapping_add(1usize);
-        }
+        let clen = copy_slice_checked(compressed.ref.as_slice(), output)!;
         (input.len(), clen, CompressStatus.finished)
     }
 
@@ -242,16 +204,7 @@ impl Decompress<.packbits> for PackBitsCodec {
         output: Slice<u8>,
     ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
         let decoded = packbits_decompress(input, .max_output_len = output.len())!;
-        let dlen = decoded.ref.len();
-        if dlen > output.len() {
-            return error CompressErr.BufferTooSmall;
-        }
-        var i: usize = 0usize;
-        while i < dlen {
-            let b = decoded.ref.get(i) match { v? => v, null => 0u8 };
-            slice_write_byte(output, i, b)!;
-            i = i.wrapping_add(1usize);
-        }
+        let dlen = copy_slice_checked(decoded.ref.as_slice(), output)!;
         (input.len(), dlen, CompressStatus.finished)
     }
 

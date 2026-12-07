@@ -1,39 +1,27 @@
-use compression.{Compress, CompressErr, CompressStatus, Decompress, FlushMode}
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
-
 {-
-    Delta + ZigZag + LEB128 Varint integer frame compression codec for
+    Delta + Branchless ZigZag + LEB128 Varint integer frame compression codec for
     columnar & time-series `i64` workloads:
     - Encodes `[count: uleb128] [base: zigzag-uleb128] [delta_1 .. delta_{n-1}]`
-    - Achieves up to 8x compression on monotonic timestamps, sorted IDs, and
-      smoothly varying telemetry series
     - Handles full two's-complement `i64` range (`i64.MIN` .. `i64.MAX`) via
-      wrapping delta arithmetic
-    - Also exposes `DeltaVarintCodec` implementing Tier 2
-      `compression.{Compress, Decompress}<'.delta_varint>` over packed LE `i64` bytes
+      wrapping delta arithmetic and branchless ZigZag bit ops
+    - Zero-intermediate-allocation `DeltaVarintCodec` via direct unaligned `u64`
+      loads/stores over packed LE `i64` byte streams
 -}
-
-const U64_ONES: u64 = 18446744073709551615u64;
-
-pure fn bxor_u64(a: u64, b: u64) -> u64 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
-}
-
-pure fn bor_u64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
-}
+use compression.{Compress, CompressErr, CompressStatus, Decompress, FlushMode};
+use raw_ops.{copy_slice_checked, raw_read_u64_le, slice_addr_i64, slice_addr_u8};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
 
 pub pure fn zigzag_encode(v: i64) -> u64 {
     let bits = v'bitvec.as(u64);
-    let mask: u64 = if v < 0i64 { U64_ONES } else { 0u64 };
-    bxor_u64(bits.wrapping_shl(1u32), mask)
+    let sign_mask = v.wrapping_shr(63u32)'bitvec.as(u64);
+    builtin.math.bit_xor(bits.wrapping_shl(1u32), sign_mask)
 }
 
 pub pure fn zigzag_decode(n: u64) -> i64 {
     let half = n.wrapping_shr(1u32);
-    let mask: u64 = if n'bitvec[0..1].as(u8) == 1u8 { U64_ONES } else { 0u64 };
-    bxor_u64(half, mask)'bitvec.as(i64)
+    let sign_mask = 0u64.wrapping_sub(builtin.math.bit_and(n, 1u64));
+    builtin.math.bit_xor(half, sign_mask)'bitvec.as(i64)
 }
 
 fn push_varint_u64(
@@ -46,36 +34,26 @@ where
     quote alloc: lift *A,
 {
     var v = value;
-    while true {
-        let low7 = v'bitvec[0..7].as(u8);
+    while v >= 128u64 {
+        let low7 = builtin.math.bit_and(v, 127u64)'bitvec[0..8].as(u8);
+        out.push(builtin.math.bit_or(low7, 128u8))!;
         v = v.wrapping_shr(7u32);
-        if v == 0u64 {
-            out.push(low7)!;
-            return;
-        }
-        out.push(low7.wrapping_add(128u8))!;
     }
+    out.push(v'bitvec[0..8].as(u8))!
 }
 
-fn read_varint_u64(input: Slice<u8>, pos: *usize) -> !CompressErr u64 {
-    let len = input.len();
+fn read_varint_u64_raw(in_addr: usize, len: usize, pos: *usize) -> !CompressErr u64 {
     var p = pos.*;
-    if p >= len {
-        return error CompressErr.UnexpectedEof;
-    }
+    return error CompressErr.UnexpectedEof while p >= len;
     var result: u64 = 0u64;
     var shift: u32 = 0u32;
     while p < len {
-        let b = input.get(p) match { v? => v, null => return error CompressErr.UnexpectedEof };
+        let b = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(p)) };
         p = p.wrapping_add(1usize);
-        let payload = b'bitvec[0..7].as(u8);
-        let more = b'bitvec[7..8].as(u8) == 1u8;
-        if shift == 63u32 {
-            if more or payload > 1u8 {
-                return error CompressErr.CorruptStream;
-            }
-        }
-        result = bor_u64(result, payload.as(u64).wrapping_shl(shift));
+        let payload = builtin.math.bit_and(b, 127u8);
+        let more = builtin.math.bit_and(b, 128u8) != 0u8;
+        return error CompressErr.CorruptStream while shift == 63u32 and (more or payload > 1u8);
+        result = builtin.math.bit_or(result, payload.as(u64).wrapping_shl(shift));
         if not more {
             pos.* = p;
             return result;
@@ -96,23 +74,48 @@ where
     let count = values.len();
     var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(count.saturating_add(16usize))!;
     push_varint_u64(count.as(u64), out.ref)!;
+    return out while count == 0usize;
 
-    if count == 0usize {
-        return out;
-    }
-
-    var prev = values.get(0usize) match { v? => v, null => 0i64 };
+    let base = slice_addr_i64(values);
+    var prev = unsafe { builtin.mem.raw_read<i64>(base) };
     push_varint_u64(zigzag_encode(prev), out.ref)!;
 
     var i: usize = 1usize;
     while i < count {
-        let cur = values.get(i) match { v? => v, null => 0i64 };
-        let delta = cur.wrapping_sub(prev);
-        push_varint_u64(zigzag_encode(delta), out.ref)!;
+        let cur = unsafe { builtin.mem.raw_read<i64>(base.wrapping_add(i.wrapping_shl(3u32))) };
+        push_varint_u64(zigzag_encode(cur.wrapping_sub(prev)), out.ref)!;
         prev = cur;
         i = i.wrapping_add(1usize);
     }
+    out
+}
 
+-- Direct zero-intermediate-Vec encode from packed little-endian `i64` byte slice.
+fn delta_varint_encode_le_bytes_alloc(
+    input: Slice<u8>,
+) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    return error CompressErr.CorruptStream while builtin.math.bit_and(input.len(), 7usize) != 0usize;
+    let count = input.len().wrapping_shr(3u32);
+    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(count.saturating_add(16usize))!;
+    push_varint_u64(count.as(u64), out.ref)!;
+    return out while count == 0usize;
+
+    let in_addr = slice_addr_u8(input);
+    var prev = unsafe { raw_read_u64_le(in_addr, 0usize) }'bitvec.as(i64);
+    push_varint_u64(zigzag_encode(prev), out.ref)!;
+
+    var i: usize = 1usize;
+    while i < count {
+        let cur = unsafe { raw_read_u64_le(in_addr, i.wrapping_shl(3u32)) }'bitvec.as(i64);
+        push_varint_u64(zigzag_encode(cur.wrapping_sub(prev)), out.ref)!;
+        prev = cur;
+        i = i.wrapping_add(1usize);
+    }
     out
 }
 
@@ -136,37 +139,30 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    let in_len = input.len();
+    let in_addr = slice_addr_u8(input);
     var pos: usize = 0usize;
-    let count_u64 = read_varint_u64(input, pos.ref)!;
-    if count_u64 > max_elements.as(u64) {
-        return error CompressErr.BufferTooSmall;
-    }
+    let count_u64 = read_varint_u64_raw(in_addr, in_len, pos.ref)!;
+    return error CompressErr.BufferTooSmall while count_u64 > max_elements.as(u64);
     let count = count_u64.as(usize);
     var out = Vec<i64, .A = A, .allocator = allocator>.with_capacity(count)!;
 
     if count == 0usize {
-        if pos != input.len() {
-            return error CompressErr.CorruptStream;
-        }
+        return error CompressErr.CorruptStream while pos != in_len;
         return out;
     }
 
-    let first_zz = read_varint_u64(input, pos.ref)!;
-    var prev = zigzag_decode(first_zz);
+    var prev = zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!);
     out.ref.push(prev)!;
 
     var i: usize = 1usize;
     while i < count {
-        let d_zz = read_varint_u64(input, pos.ref)!;
-        let delta = zigzag_decode(d_zz);
-        prev = prev.wrapping_add(delta);
+        prev = prev.wrapping_add(zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!));
         out.ref.push(prev)!;
         i = i.wrapping_add(1usize);
     }
 
-    if pos != input.len() {
-        return error CompressErr.CorruptStream;
-    }
+    return error CompressErr.CorruptStream while pos != in_len;
     out
 }
 
@@ -189,43 +185,42 @@ where
     }
 }
 
-fn read_i64_le_at(input: Slice<u8>, pos: usize) -> i64 {
-    var acc: u64 = 0u64;
-    var k: usize = 0usize;
-    while k < 8usize {
-        let b = input.get(pos.wrapping_add(k)) match { v? => v, null => 0u8 };
-        let sh = k.as(u64)'bitvec[0..3].as(u32).wrapping_mul(8u32);
-        acc = bor_u64(acc, b.as(u64).wrapping_shl(sh));
-        k = k.wrapping_add(1usize);
-    }
-    acc'bitvec.as(i64)
-}
+-- Direct zero-intermediate-Vec decode into packed little-endian `i64` byte slice.
+fn delta_varint_decode_into_le_slice(
+    input: Slice<u8>,
+    output: Slice<u8>,
+) -> !CompressErr Tuple<usize, usize> {
+    let in_len = input.len();
+    let in_addr = slice_addr_u8(input);
+    let max_elements = output.len().wrapping_shr(3u32);
+    var pos: usize = 0usize;
+    let count_u64 = read_varint_u64_raw(in_addr, in_len, pos.ref)!;
+    return error CompressErr.BufferTooSmall while count_u64 > max_elements.as(u64);
+    let count = count_u64.as(usize);
 
-fn push_i64_le(
-    val: i64,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let bits = val'bitvec.as(u64);
-    out.push(bits'bitvec[0..8].as(u8))!;
-    out.push(bits'bitvec[8..16].as(u8))!;
-    out.push(bits'bitvec[16..24].as(u8))!;
-    out.push(bits'bitvec[24..32].as(u8))!;
-    out.push(bits'bitvec[32..40].as(u8))!;
-    out.push(bits'bitvec[40..48].as(u8))!;
-    out.push(bits'bitvec[48..56].as(u8))!;
-    out.push(bits'bitvec[56..64].as(u8))!
-}
-
-fn slice_write_byte(out: Slice<u8>, pos: usize, b: u8) -> !CompressErr void {
-    out.get_ref(pos) match {
-        p? => { p.* = b; },
-        null => error CompressErr.BufferTooSmall,
+    if count == 0usize {
+        return error CompressErr.CorruptStream while pos != in_len;
+        return (in_len, 0usize);
     }
+
+    let out_addr = slice_addr_u8(output);
+    var prev = zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!);
+    unsafe {
+        builtin.mem.raw_write_unaligned<u64>(out_addr, prev'bitvec.as(u64));
+    }
+    var i: usize = 1usize;
+    while i < count {
+        prev = prev.wrapping_add(zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!));
+        unsafe {
+            builtin.mem.raw_write_unaligned<u64>(
+                out_addr.wrapping_add(i.wrapping_shl(3u32)),
+                prev'bitvec.as(u64),
+            );
+        }
+        i = i.wrapping_add(1usize);
+    }
+    return error CompressErr.CorruptStream while pos != in_len;
+    (in_len, count.wrapping_shl(3u32))
 }
 
 pub struct DeltaVarintCodec {
@@ -247,29 +242,11 @@ impl Compress<.delta_varint> for DeltaVarintCodec {
         output: Slice<u8>,
         _flush: FlushMode,
     ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
-        if input.len().as(u64)'bitvec[0..3].as(u8) != 0u8 {
-            return error CompressErr.CorruptStream;
-        }
-        let n = input.len().wrapping_shr(3u32);
-        var ints = Vec<i64>.with_capacity(n)! { _ => builtin.control.runtime_abort() };
-        var i: usize = 0usize;
-        while i < n {
-            ints.ref.push(read_i64_le_at(input, i.wrapping_shl(3u32)))! {
-                _ => builtin.control.runtime_abort(),
-            };
-            i = i.wrapping_add(1usize);
-        }
-        let enc = delta_varint_encode(ints.ref.as_slice());
-        let elen = enc.ref.len();
-        if elen > output.len() {
-            return error CompressErr.BufferTooSmall;
-        }
-        var j: usize = 0usize;
-        while j < elen {
-            let b = enc.ref.get(j) match { v? => v, null => 0u8 };
-            slice_write_byte(output, j, b)!;
-            j = j.wrapping_add(1usize);
-        }
+        let enc = (delta_varint_encode_le_bytes_alloc(input)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        })!;
+        let elen = copy_slice_checked(enc.ref.as_slice(), output)!;
         (input.len(), elen, CompressStatus.finished)
     }
 
@@ -282,17 +259,7 @@ impl Compress<.delta_varint> for DeltaVarintCodec {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        if input.len().as(u64)'bitvec[0..3].as(u8) != 0u8 {
-            return error CompressErr.CorruptStream;
-        }
-        let n = input.len().wrapping_shr(3u32);
-        var ints = Vec<i64, .A = A, .allocator = allocator>.with_capacity(n)!;
-        var i: usize = 0usize;
-        while i < n {
-            ints.ref.push(read_i64_le_at(input, i.wrapping_shl(3u32)))!;
-            i = i.wrapping_add(1usize);
-        }
-        delta_varint_encode_alloc<.A = A, .allocator = allocator>(ints.ref.as_slice())!
+        delta_varint_encode_le_bytes_alloc<.A = A, .allocator = allocator>(input)
     }
 
     fn reset(*self) {}
@@ -304,27 +271,8 @@ impl Decompress<.delta_varint> for DeltaVarintCodec {
         input: Slice<u8>,
         output: Slice<u8>,
     ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
-        let ints = delta_varint_decode(input, .max_elements = output.len().wrapping_shr(3u32))!;
-        let out_bytes = ints.ref.len().wrapping_shl(3u32);
-        if out_bytes > output.len() {
-            return error CompressErr.BufferTooSmall;
-        }
-        var i: usize = 0usize;
-        while i < ints.ref.len() {
-            let v = ints.ref.get(i) match { x? => x, null => 0i64 };
-            let bits = v'bitvec.as(u64);
-            let base = i.wrapping_shl(3u32);
-            slice_write_byte(output, base, bits'bitvec[0..8].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(1usize), bits'bitvec[8..16].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(2usize), bits'bitvec[16..24].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(3usize), bits'bitvec[24..32].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(4usize), bits'bitvec[32..40].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(5usize), bits'bitvec[40..48].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(6usize), bits'bitvec[48..56].as(u8))!;
-            slice_write_byte(output, base.wrapping_add(7usize), bits'bitvec[56..64].as(u8))!;
-            i = i.wrapping_add(1usize);
-        }
-        (input.len(), out_bytes, CompressStatus.finished)
+        let (consumed, written) = delta_varint_decode_into_le_slice(input, output)!;
+        (consumed, written, CompressStatus.finished)
     }
 
     fn decompress_to_vec(
@@ -336,13 +284,38 @@ impl Decompress<.delta_varint> for DeltaVarintCodec {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let ints = delta_varint_decode_alloc<.A = A, .allocator = allocator>(input, self.max_elements.*)!;
-        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(ints.ref.len().wrapping_shl(3u32))!;
-        var i: usize = 0usize;
-        while i < ints.ref.len() {
-            let v = ints.ref.get(i) match { x? => x, null => 0i64 };
-            push_i64_le(v, out.ref)!;
+        let in_len = input.len();
+        let in_addr = slice_addr_u8(input);
+        var pos: usize = 0usize;
+        let count_u64 = read_varint_u64_raw(in_addr, in_len, pos.ref)!;
+        return error CompressErr.BufferTooSmall while count_u64 > self.max_elements.*.as(u64);
+        let count = count_u64.as(usize);
+        let total_bytes = count.wrapping_shl(3u32);
+        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(total_bytes)!;
+        if count == 0usize {
+            return error CompressErr.CorruptStream while pos != in_len;
+            return out;
+        }
+        out.ref.ensure_spare(total_bytes)!;
+        let out_addr = out.ref.spare_capacity_addr();
+        var prev = zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!);
+        unsafe {
+            builtin.mem.raw_write_unaligned<u64>(out_addr, prev'bitvec.as(u64));
+        }
+        var i: usize = 1usize;
+        while i < count {
+            prev = prev.wrapping_add(zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!));
+            unsafe {
+                builtin.mem.raw_write_unaligned<u64>(
+                    out_addr.wrapping_add(i.wrapping_shl(3u32)),
+                    prev'bitvec.as(u64),
+                );
+            }
             i = i.wrapping_add(1usize);
+        }
+        return error CompressErr.CorruptStream while pos != in_len;
+        unsafe {
+            out.ref.set_len(total_bytes);
         }
         out
     }

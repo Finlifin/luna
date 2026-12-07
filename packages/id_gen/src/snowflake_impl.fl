@@ -1,15 +1,12 @@
-use std.prelude.*;
+use builtin.math;
 use errors.IdErr;
+use std.prelude.*;
 
 pub const TWITTER_EPOCH_MS: u64 = 1288834974657;
 pub const SNOWFLAKE_MAX_TIMESTAMP_DELTA: u64 = 0x000001FFFFFFFFFF;
 pub const SNOWFLAKE_MAX_DATACENTER_ID: u8 = 31;
 pub const SNOWFLAKE_MAX_WORKER_ID: u8 = 31;
 pub const SNOWFLAKE_MAX_SEQUENCE: u16 = 4095;
-
-pure fn or64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
-}
 
 {-
     64-bit time-sortable Snowflake identifier:
@@ -72,9 +69,9 @@ impl SnowflakeGenerator {
         .datacenter_id: u8 = 0,
         .worker_id: u8 = 0,
     ) -> !IdErr Self {
-        if datacenter_id > SNOWFLAKE_MAX_DATACENTER_ID or worker_id > SNOWFLAKE_MAX_WORKER_ID {
-            return error IdErr.InvalidNodeConfig;
-        }
+        let invalid_node = datacenter_id > SNOWFLAKE_MAX_DATACENTER_ID
+            or worker_id > SNOWFLAKE_MAX_WORKER_ID;
+        return error IdErr.InvalidNodeConfig while invalid_node;
         SnowflakeGenerator {
             epoch_ms: epoch_ms,
             datacenter_id: datacenter_id,
@@ -98,37 +95,26 @@ impl SnowflakeGenerator {
     }
 
     pub fn next_id(*self, now_ms: u64) -> !IdErr SnowflakeId {
-        if now_ms < self.epoch_ms.* {
-            return error IdErr.ClockMovedBackwards;
-        }
-        if self.has_last.* and now_ms < self.last_timestamp_ms.* {
-            return error IdErr.ClockMovedBackwards;
-        }
+        return error IdErr.ClockMovedBackwards while now_ms < self.epoch_ms.*;
+        return error IdErr.ClockMovedBackwards while self.has_last.* and now_ms < self.last_timestamp_ms.*;
         let delta = now_ms - self.epoch_ms.*;
-        if delta > SNOWFLAKE_MAX_TIMESTAMP_DELTA {
-            return error IdErr.TimestampOverflow;
-        }
+        return error IdErr.TimestampOverflow while delta > SNOWFLAKE_MAX_TIMESTAMP_DELTA;
 
-        var seq: u16 = 0;
+        var seq: u16 = 0u16;
         if self.has_last.* and now_ms == self.last_timestamp_ms.* {
-            if self.sequence.* >= SNOWFLAKE_MAX_SEQUENCE {
-                return error IdErr.SequenceOverflow;
-            }
-            seq = self.sequence.* + 1;
-        } else {
-            seq = 0;
+            return error IdErr.SequenceOverflow while self.sequence.* >= SNOWFLAKE_MAX_SEQUENCE;
+            seq = self.sequence.* + 1u16;
         }
 
         self.has_last.* = true;
         self.last_timestamp_ms.* = now_ms;
         self.sequence.* = seq;
 
-        let ts_bits = delta.wrapping_shl(22);
-        let dc_bits = self.datacenter_id.*.as(u64).wrapping_shl(17);
-        let wk_bits = self.worker_id.*.as(u64).wrapping_shl(12);
-        let sq_bits = seq.as(u64);
+        let ts_bits = delta.wrapping_shl(22u32);
+        let dc_bits = self.datacenter_id.*.as(u64).wrapping_shl(17u32);
+        let wk_bits = self.worker_id.*.as(u64).wrapping_shl(12u32);
         SnowflakeId {
-            raw: or64(or64(ts_bits, dc_bits), or64(wk_bits, sq_bits)),
+            raw: math.bit_or(math.bit_or(ts_bits, dc_bits), math.bit_or(wk_bits, seq.as(u64))),
         }
     }
 }
