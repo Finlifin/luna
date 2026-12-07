@@ -8,4 +8,4 @@
 - `SystemTime`：以 `UNIX_EPOCH` 为基准的墙上时钟时间戳（`UNIX_EPOCH`、`now`、`duration_since`、`elapsed`、`checked_add`、`checked_sub` 及 `Copy`/`Clone`/`Eq`/`Ord`/`Hash`/`Debug`/`Splice`/`Send`/`Sync`）；NTP 回拨通过 `TimeErr.NonMonotonic` 报告。
 - `sleep(dur: Duration)`：同步挂起当前 OS 线程。
 
-`Instant.now()`、`SystemTime.now()` 与 `sleep` 在宿主 OS 时钟原语（`CLOCK_MONOTONIC`/`CLOCK_REALTIME`/`nanosleep`）接入前使用 `HOOK(@llvm-effects)` 进程级单调原子计数回退。
+在 Linux x86-64 上，`Instant.now()`、`SystemTime.now()` 与 `sleep` 直接通过无 libc 的 `clock_gettime`（`CLOCK_MONOTONIC`/`CLOCK_REALTIME`）与 `nanosleep` 系统调用实现；非 Linux/非 x86-64 目标保留进程级单调原子计数回退。

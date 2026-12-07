@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
+use std.os.linux;
 use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
 use sync_impl.thread;
@@ -13,9 +14,9 @@ use time_impl.errors.TimeErr;
     time is external and non-monotonic (NTP adjustments may step backwards,
     signaled via `TimeErr.NonMonotonic`).
 
-    HOOK(@llvm-effects): Replace the process-local wall-clock tick source with
-    OS `CLOCK_REALTIME` / `GetSystemTimePreciseAsFileTime` once host clock
-    intrinsics are wired into `std.os`.
+    On Linux x86-64, queries `CLOCK_REALTIME` directly via the `clock_gettime`
+    syscall with zero libc dependency. Non-Linux/non-x86-64 targets retain the
+    process-local wall-clock tick fallback.
 -}
 static wall_clock_nanos: AtomicU64 = static_atomic_u64(1);
 
@@ -62,7 +63,22 @@ pure fn raw_diff(
 
 impl SystemTime {
     pub fn now() -> SystemTime {
-        -- HOOK(@llvm-effects): query OS wall clock (`CLOCK_REALTIME`).
+        inline if build.target.is_arch(.x86_64) {
+            var ts = linux.Timespec.zero();
+            let rc = unsafe { linux.clock_gettime(linux.CLOCK_REALTIME, ts.ref) };
+            if rc == 0 {
+                let raw_secs = ts.secs();
+                let raw_nanos = ts.nanos();
+                if raw_secs >= 0 and raw_nanos >= 0 and raw_nanos < 1000000000 {
+                    let secs = u64.as(TryFrom<i64>).try_from(raw_secs)! { _ => 0u64 };
+                    let nanos = u32.as(TryFrom<i64>).try_from(raw_nanos)! { _ => 0u32 };
+                    return SystemTime {
+                        raw_secs: secs,
+                        raw_nanos: nanos,
+                    };
+                }
+            }
+        }
         let tick = wall_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
         let secs = tick / 1000000000;
         let nanos = tick % 1000000000;

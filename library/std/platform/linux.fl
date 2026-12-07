@@ -36,6 +36,7 @@ pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_SCHED_YIELD: u64 = 24;
 pub const SYS_MREMAP: u64 = 25;
 pub const SYS_MADVISE: u64 = 28;
+pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_GETTID: u64 = 186;
@@ -457,6 +458,18 @@ pub unsafe fn clock_gettime(clock_id: i32, ts: *Timespec) -> i64 {
         let ts_addr = builtin.mem.ptr_addr<Timespec>(ts);
         X86
             .syscall2'intrinsic(SYS_CLOCK_GETTIME, i32_arg(clock_id), usize_arg(ts_addr))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn nanosleep(req: *Timespec, rem: *Timespec) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        let req_addr = builtin.mem.ptr_addr<Timespec>(req);
+        let rem_addr = builtin.mem.ptr_addr<Timespec>(rem);
+        X86
+            .syscall2'intrinsic(SYS_NANOSLEEP, usize_arg(req_addr), usize_arg(rem_addr))
             .as(i64)
     } else {
         ENOSYS_ERR

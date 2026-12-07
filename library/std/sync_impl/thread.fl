@@ -467,12 +467,35 @@ pub fn current() -> Thread {
 }
 
 pub fn sleep(dur: Duration) {
-    let _ = dur;
-    -- HOOK(@llvm-effects): invoke OS `nanosleep` intrinsic.
+    inline if build.target.is_arch(.x86_64) {
+        if dur.is_zero() {
+            return;
+        }
+        let secs_u64 = dur.as_secs();
+        let secs_i64: i64 = i64.as(TryFrom<u64>).try_from(secs_u64)! {
+            _ => 9223372036854775807,
+        };
+        let nanos_i64: i64 = dur.subsec_nanos().as(i64);
+        var req = std.os.linux.Timespec.new(secs_i64, nanos_i64);
+        var rem = std.os.linux.Timespec.zero();
+        while true {
+            let rc = unsafe { std.os.linux.nanosleep(req.ref, rem.ref) };
+            if rc == std.os.linux.interrupted {
+                req = rem;
+                rem = std.os.linux.Timespec.zero();
+            } else {
+                return;
+            }
+        }
+    } else {
+        let _ = dur;
+    }
 }
 
 pub fn yield_now() {
-    -- HOOK(@llvm-effects): invoke OS `sched_yield` intrinsic.
+    inline if build.target.is_arch(.x86_64) {
+        let _ = std.os.linux.sched_yield();
+    }
 }
 
 pub fn park() {

@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
+use std.os.linux;
 use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
 use time_impl.duration.{Duration, ZERO}
@@ -9,9 +10,9 @@ use time_impl.duration.{Duration, ZERO}
     Observation via `Instant.now()` is intentionally non-`pure` because reading
     a clock depends on external elapsed time.
 
-    HOOK(@llvm-effects): Replace the process-local monotonic atomic tick source
-    with OS `CLOCK_MONOTONIC` / `mach_continuous_time` / `QueryPerformanceCounter`
-    once host clock intrinsics are wired into `std.os`.
+    On Linux x86-64, queries `CLOCK_MONOTONIC` directly via the `clock_gettime`
+    syscall with zero libc dependency. Non-Linux/non-x86-64 targets retain the
+    process-local monotonic atomic tick fallback.
 -}
 static monotonic_clock_nanos: AtomicU64 = static_atomic_u64(1);
 
@@ -105,7 +106,22 @@ pure fn sub_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) 
 
 impl Instant {
     pub fn now() -> Instant {
-        -- HOOK(@llvm-effects): query OS monotonic clock (`CLOCK_MONOTONIC`).
+        inline if build.target.is_arch(.x86_64) {
+            var ts = linux.Timespec.zero();
+            let rc = unsafe { linux.clock_gettime(linux.CLOCK_MONOTONIC, ts.ref) };
+            if rc == 0 {
+                let raw_secs = ts.secs();
+                let raw_nanos = ts.nanos();
+                if raw_secs >= 0 and raw_nanos >= 0 and raw_nanos < 1000000000 {
+                    let secs = u64.as(TryFrom<i64>).try_from(raw_secs)! { _ => 0u64 };
+                    let nanos = u32.as(TryFrom<i64>).try_from(raw_nanos)! { _ => 0u32 };
+                    return Instant {
+                        raw_secs: secs,
+                        raw_nanos: nanos,
+                    };
+                }
+            }
+        }
         let tick = monotonic_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
         let secs = tick / 1000000000;
         let nanos = tick % 1000000000;
