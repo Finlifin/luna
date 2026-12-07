@@ -347,7 +347,25 @@ impl Checker<'_, '_> {
             let aligned = aligned_layouts(self.package, &selected, &packed_owners, &mut budget)?;
             let volatile = volatile_targets(self.package, &selected, &packed_owners, &mut budget)?;
             let direct_passing = direct_passing_effects(self.package, &selected, &mut budget)?;
-            let _effect_strategies = effect_stack_strategies(self.package, &selected, &mut budget)?;
+            let effect_strategies = effect_stack_strategies(self.package, &selected, &mut budget)?;
+            let direct_passing_owners: BTreeSet<OwnerId> = direct_passing
+                .iter()
+                .filter(|entry| entry.enabled)
+                .map(|entry| entry.owner)
+                .collect();
+            for strategy in &effect_strategies {
+                if direct_passing_owners.contains(&strategy.owner)
+                    && matches!(strategy.mode.as_str(), "bounded_pool" | "guarded_pool")
+                {
+                    return Err(MergeFailure {
+                        source: strategy.source,
+                        message: format!(
+                            "direct_passing effect cannot request pooled stack strategy `.{}`; use `.inline_frame` or remove `direct_passing`",
+                            strategy.mode
+                        ),
+                    });
+                }
+            }
             let _metadata = metadata_entries(self.package, &selected, &mut budget)?;
             let _defaults = default_strategy_markers(self.package, &selected, &mut budget)?;
             let _abi = calling_conventions(self.package, &selected, &mut budget)?;

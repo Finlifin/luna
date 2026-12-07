@@ -1,4 +1,5 @@
 //! Materialize expanded `MacroToken` streams into synthetic `SourceFile`s and parser tokens.
+use crate::observed::ObservedMacroInputs;
 use crate::provenance::{ExpansionMap, MacroToken, TokenSpacing};
 use lex::{Token, TokenKind};
 use rustc_span::{BytePos, FileName, FileNameDisplayPreference, SourceFile, SourceMap, Span};
@@ -14,6 +15,7 @@ pub struct ExpandedFile {
     pub expanded: bool,
     pub provenance: ExpansionMap,
     pub source_text: Option<String>,
+    pub observed_inputs: ObservedMacroInputs,
 }
 
 /// Convert raw lexer output into comment-stripped `MacroToken`s preserving spacing & newlines.
@@ -340,5 +342,6 @@ pub fn materialize_expanded(
         expanded: true,
         provenance,
         source_text: Some(rendered.text),
+        observed_inputs: ObservedMacroInputs::default(),
     }
 }

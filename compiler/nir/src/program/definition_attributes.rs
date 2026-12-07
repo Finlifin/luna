@@ -41,6 +41,40 @@ impl fmt::Display for CallingConvention {
     }
 }
 
+/// Supported effect stack allocation strategies for `__flurry_effect_strategy`
+/// (`^attrs.effects.stack_strategy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffectStackStrategy {
+    BoundedPool,
+    GuardedPool,
+    InlineFrame,
+}
+
+impl EffectStackStrategy {
+    pub fn from_symbol(name: &str) -> Option<Self> {
+        match name {
+            "bounded_pool" => Some(Self::BoundedPool),
+            "guarded_pool" => Some(Self::GuardedPool),
+            "inline_frame" => Some(Self::InlineFrame),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundedPool => "bounded_pool",
+            Self::GuardedPool => "guarded_pool",
+            Self::InlineFrame => "inline_frame",
+        }
+    }
+}
+
+impl fmt::Display for EffectStackStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(effect-stack-strategy {})", self.as_str())
+    }
+}
+
 /// A required invocation retains the attribute state of its own source world.
 /// Before publication only annotated declarations have an outstanding dependency.
 #[derive(Clone, Debug, Default, PartialEq, Hash)]
@@ -514,6 +548,36 @@ impl DefinitionAttributes {
         Ok(self.calling_convention(id, fuel)? == Some(CallingConvention::C))
     }
 
+    /// Inspect the completed `__flurry_effect_strategy` property in its owning world.
+    pub fn effect_stack_strategy(
+        &self,
+        id: DeclarationId,
+        fuel: &mut usize,
+    ) -> Result<Option<EffectStackStrategy>, &'static str> {
+        let object = self
+            .lookup(id)
+            .map_err(|_| "effect stack strategy metadata is not available")?;
+        let Some(Term::NominalValue { fields, .. }) = object else {
+            return Ok(None);
+        };
+        *fuel = fuel
+            .checked_sub(fields.len())
+            .ok_or("effect stack strategy metadata budget exhausted")?;
+        for entry in fields.iter().rev() {
+            if let Some((Some("__flurry_effect_strategy"), _, value)) =
+                crate::objects::entry_parts(entry)
+            {
+                let Term::Symbol(strategy) = value else {
+                    return Err("invalid __flurry_effect_strategy metadata value");
+                };
+                return EffectStackStrategy::from_symbol(strategy.as_ref())
+                    .map(Some)
+                    .ok_or("unsupported __flurry_effect_strategy value");
+            }
+        }
+        Ok(None)
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
@@ -621,5 +685,47 @@ mod tests {
         let pending = DefinitionAttributes::Pending(Arc::new(BTreeSet::from([id(1)])));
         assert!(pending.calling_convention(id(1), &mut fuel).is_err());
         assert_eq!(pending.calling_convention(id(2), &mut fuel).unwrap(), None);
+    }
+
+    #[test]
+    fn definition_attributes_reads_effect_stack_strategy_and_enforces_budget() {
+        let id = |local| DeclarationId { package: 2, local };
+        let object_with = |strategy: &str| {
+            Arc::new(crate::objects::value(vec![crate::objects::entry(
+                Some("__flurry_effect_strategy"),
+                Term::Primitive(Primitive::Symbol),
+                Term::Symbol(Arc::from(strategy)),
+            )]))
+        };
+        let frozen = DefinitionAttributes::Frozen(Arc::new(BTreeMap::from([
+            (id(1), object_with("bounded_pool")),
+            (id(2), object_with("guarded_pool")),
+            (id(3), object_with("inline_frame")),
+            (id(4), object_with("invalid_strategy")),
+        ])));
+        let mut fuel = 100;
+        assert_eq!(
+            frozen.effect_stack_strategy(id(1), &mut fuel),
+            Ok(Some(EffectStackStrategy::BoundedPool))
+        );
+        assert_eq!(
+            frozen.effect_stack_strategy(id(2), &mut fuel),
+            Ok(Some(EffectStackStrategy::GuardedPool))
+        );
+        assert_eq!(
+            frozen.effect_stack_strategy(id(3), &mut fuel),
+            Ok(Some(EffectStackStrategy::InlineFrame))
+        );
+        assert_eq!(
+            frozen.effect_stack_strategy(id(4), &mut fuel),
+            Err("unsupported __flurry_effect_strategy value")
+        );
+        assert_eq!(frozen.effect_stack_strategy(id(99), &mut fuel), Ok(None));
+
+        let mut zero_fuel = 0;
+        assert_eq!(
+            frozen.effect_stack_strategy(id(1), &mut zero_fuel),
+            Err("effect stack strategy metadata budget exhausted")
+        );
     }
 }

@@ -1521,7 +1521,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
     }
 
     fn contract(&mut self, predicate: &Expr, locals: &Locals) -> Result<(), String> {
-        if nir::program::is_spec_only_predicate(predicate, self.fuel)? {
+        if nir::program::is_spec_only_predicate_in_package(predicate, self.package, self.fuel)? {
             return Ok(());
         }
         if !nir::program::checkable_predicate(predicate, self.fuel)? {

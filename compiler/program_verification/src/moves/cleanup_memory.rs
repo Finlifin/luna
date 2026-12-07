@@ -389,7 +389,24 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             };
             // A moved component no longer contributes its own destructor. The
             // acquired plan still rejects an enclosing Drop reading that slot.
-            if read.target.conditions.get(&0).is_none_or(Vec::is_empty) {
+            if let Some(guards) = read.target.conditions.get(&0).filter(|g| !g.is_empty()) {
+                if let Some((container, _)) = guards.first() {
+                    let (_, first_enum_depth) = self.physical_field_types(ty, container, source)?;
+                    let owner = Place {
+                        root,
+                        fields: match first_enum_depth {
+                            Some(depth) => container[..depth].to_vec(),
+                            None => container.clone(),
+                        },
+                    };
+                    if matches!(
+                        flow.state.require_present(&owner),
+                        Err(crate::ownership::Error::NotPresent)
+                    ) {
+                        continue;
+                    }
+                }
+            } else {
                 let slot = Place {
                     root,
                     fields: first.iter().map(|(_, index)| *index).collect(),

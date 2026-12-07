@@ -730,11 +730,17 @@ impl<'a> ModuleBuilder<'a> {
             PathAnchor::Super(n) => {
                 let mut sid = scope_id;
                 for _ in 0..n {
-                    sid = self
+                    let scope = self
                         .scope_tree
                         .get(sid)
-                        .and_then(|s| s.parent)
                         .ok_or(ImportAttemptError::Pending)?;
+                    if matches!(scope.kind, ScopeKind::Package | ScopeKind::Root) {
+                        return Err(ImportAttemptError::Fatal(ResolveError::ModuleNotFound {
+                            message: "super path escapes package root".into(),
+                            span,
+                        }));
+                    }
+                    sid = scope.parent.ok_or(ImportAttemptError::Pending)?;
                 }
                 sid
             }

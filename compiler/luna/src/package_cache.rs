@@ -40,7 +40,7 @@ const PARSED_PKG_CODEC_VERSION: u32 = 1;
 
 const VERIFIED_UPSTREAM_CODEC_VERSION: u32 = 4;
 
-const VERIFIED_CHECK_CODEC_VERSION: u32 = 1;
+const VERIFIED_CHECK_CODEC_VERSION: u32 = 2;
 
 const STAGE4_AST_CACHE_CODEC_VERSION: u32 = 1;
 
@@ -446,7 +446,41 @@ impl ScopedWorkerPool {
             func();
         }
 
-        let (state_lock, work_cvar, done_cvar) = &*self.shared;
+        struct ActiveJobGuard<'a> {
+            shared: &'a (Mutex<PoolState>, Condvar, Condvar),
+            completed: bool,
+        }
+
+        impl<'a> ActiveJobGuard<'a> {
+            fn finish_and_take_panic(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+                self.completed = true;
+                let (state_lock, _, done_cvar) = self.shared;
+                let mut guard = state_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while guard
+                    .active
+                    .as_ref()
+                    .is_some_and(|job| job.remaining_helpers > 0)
+                {
+                    guard = done_cvar
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                guard.active = None;
+                guard.panic.take()
+            }
+        }
+
+        impl Drop for ActiveJobGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = self.finish_and_take_panic();
+                }
+            }
+        }
+
+        let (state_lock, work_cvar, _done_cvar) = &*self.shared;
         {
             let mut guard = state_lock.lock().expect("worker pool state poisoned");
             guard.generation = guard.generation.wrapping_add(1).max(1);
@@ -462,23 +496,15 @@ impl ScopedWorkerPool {
             });
             work_cvar.notify_all();
         }
+        // RAII guard ensures helper threads finish before stack-borrowed `f: &F`
+        // can ever be invalidated, even if an unexpected unwind occurs.
+        let mut active_guard = ActiveJobGuard {
+            shared: &self.shared,
+            completed: false,
+        };
 
         let caller_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-
-        let worker_panic = {
-            let mut guard = state_lock.lock().expect("worker pool state poisoned");
-            while guard
-                .active
-                .as_ref()
-                .is_some_and(|job| job.remaining_helpers > 0)
-            {
-                guard = done_cvar
-                    .wait(guard)
-                    .expect("worker pool done_cvar poisoned");
-            }
-            guard.active = None;
-            guard.panic.take()
-        };
+        let worker_panic = active_guard.finish_and_take_panic();
 
         if let Err(payload) = caller_result {
             std::panic::resume_unwind(payload);
@@ -3227,6 +3253,20 @@ pub struct VerifiedCheckCertificate {
     pub primary: u32,
     pub primary_identity: u64,
     pub package_identities: Vec<u64>,
+    pub observed_macro_inputs: macro_expander::ObservedMacroInputs,
+}
+
+impl VerifiedCheckCertificate {
+    /// Returns true when the certificate matches the expected package identity
+    /// set AND every recorded impure built-in macro input (`@builtin.env`,
+    /// `@builtin.include_str`, `@builtin.include_bytes`) still matches the
+    /// current environment and filesystem.
+    pub fn matches_and_valid(&self, expected: &Self) -> bool {
+        self.primary == expected.primary
+            && self.primary_identity == expected.primary_identity
+            && self.package_identities == expected.package_identities
+            && self.observed_macro_inputs.validate_current()
+    }
 }
 
 pub fn derive_verified_check_key(
@@ -3269,6 +3309,30 @@ pub fn encode_verified_check(cert: &VerifiedCheckCertificate) -> Vec<u8> {
     for &id in &cert.package_identities {
         writer.write_u64(id);
     }
+    writer.write_u64(cert.observed_macro_inputs.env_vars.len() as u64);
+    for (name, digest) in &cert.observed_macro_inputs.env_vars {
+        writer.write_str(name);
+        match digest {
+            Some(d) => {
+                writer.write_bool(true);
+                writer.write_array32(d);
+            }
+            None => writer.write_bool(false),
+        }
+    }
+    writer.write_u64(cert.observed_macro_inputs.included_files.len() as u64);
+    for (path, digest) in &cert.observed_macro_inputs.included_files {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            writer.write_bytes(path.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            writer.write_str(&path.to_string_lossy());
+        }
+        writer.write_array32(digest);
+    }
     writer.into_vec()
 }
 
@@ -3287,6 +3351,34 @@ pub fn decode_verified_check(bytes: &[u8]) -> Result<VerifiedCheckCertificate, C
     for _ in 0..count {
         package_identities.push(reader.read_u64()?);
     }
+    let mut observed_macro_inputs = macro_expander::ObservedMacroInputs::default();
+    let env_count = bounded_count(&mut reader, 9)?;
+    for _ in 0..env_count {
+        let name = reader.read_str()?.to_owned();
+        let is_set = reader.read_bool()?;
+        let digest = if is_set {
+            Some(reader.read_array32()?)
+        } else {
+            None
+        };
+        observed_macro_inputs.env_vars.insert(name, digest);
+    }
+    let file_count = bounded_count(&mut reader, 40)?;
+    for _ in 0..file_count {
+        let raw_path = reader.read_bytes()?;
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(raw_path.to_vec()))
+        };
+        #[cfg(not(unix))]
+        let path = {
+            let s = std::str::from_utf8(raw_path).map_err(|_| CodecError::InvalidUtf8)?;
+            PathBuf::from(s)
+        };
+        let digest = reader.read_array32()?;
+        observed_macro_inputs.included_files.insert(path, digest);
+    }
     if reader.remaining() != 0 {
         return Err(CodecError::InvalidStructure(
             "trailing bytes in verified check certificate",
@@ -3296,6 +3388,7 @@ pub fn decode_verified_check(bytes: &[u8]) -> Result<VerifiedCheckCertificate, C
         primary,
         primary_identity,
         package_identities,
+        observed_macro_inputs,
     })
 }
 
@@ -3878,5 +3971,28 @@ mod tests {
         let mut extended = base.clone();
         extended.push(0);
         assert_ne!(fast_payload_checksum(&extended), baseline);
+    }
+
+    #[test]
+    fn scoped_worker_pool_recovers_cleanly_after_panic_unwind() {
+        let counter = AtomicUsize::new(0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let work = || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("intentional unwind test");
+                }
+            };
+            run_in_scoped_pool(2, &work);
+        }));
+        assert!(outcome.is_err(), "expected panic to propagate");
+
+        // Subsequent pool use must succeed without deadlock or lingering active job.
+        let sum = AtomicUsize::new(0);
+        let follow_up = || {
+            sum.fetch_add(1, Ordering::SeqCst);
+        };
+        run_in_scoped_pool(2, &follow_up);
+        assert_eq!(sum.load(Ordering::SeqCst), 2);
     }
 }

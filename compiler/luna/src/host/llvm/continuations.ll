@@ -1,6 +1,11 @@
 ; Pooled-stack capturing delimited continuation runtime.
 ; Status values: 0 = RUNNING, 1 = SUSPENDED, 2 = COMPLETED, 3 = UNWIND_PANIC, 4 = ABORTING
 %flurry.cont = type { ptr, ptr, i64, ptr, ptr, i32, ptr, ptr, ptr, ptr, i64, ptr, i64, ptr, ptr, ptr, i8, i64, i64, %flurry.task, ptr, ptr, i64, ptr }
+; Optional custom stack pool vtable installed in %flurry.task:
+; { acquire_fn(ptr %ctx, i64 %requested_bytes, ptr %out_actual_bytes) -> ptr,
+;   release_fn(ptr %ctx, ptr %base, i64 %bytes) -> void,
+;   ctx: ptr }
+%flurry.stack_pool = type { ptr, ptr, ptr }
 
 declare ptr @flurry_ctx_switch(ptr, ptr, ptr)
 declare void @flurry_ctx_trampoline()
@@ -10,8 +15,26 @@ declare void @flurry_ctx_trampoline()
 @flurry_stack_pool_head = internal thread_local global ptr null, align 8
 @flurry_stack_pool_count = internal thread_local global i64 0, align 8
 
-define internal ptr @flurry_stack_acquire(ptr %pool) {
+define internal ptr @flurry_stack_acquire(ptr %pool, i64 %requested_bytes, ptr %out_bytes) {
 entry:
+  %has_custom = icmp ne ptr %pool, null
+  br i1 %has_custom, label %custom_pool, label %default_pool
+
+custom_pool:
+  %acq_p = getelementptr %flurry.stack_pool, ptr %pool, i32 0, i32 0
+  %acq_fn = load ptr, ptr %acq_p, align 8
+  %ctx_p = getelementptr %flurry.stack_pool, ptr %pool, i32 0, i32 2
+  %ctx = load ptr, ptr %ctx_p, align 8
+  %custom_mem = call ptr %acq_fn(ptr %ctx, i64 %requested_bytes, ptr %out_bytes)
+  ret ptr %custom_mem
+
+default_pool:
+  %use_default = icmp eq i64 %requested_bytes, 0
+  %size = select i1 %use_default, i64 262144, i64 %requested_bytes
+  %is_std_size = icmp eq i64 %size, 262144
+  br i1 %is_std_size, label %try_tls, label %alloc
+
+try_tls:
   %head = load ptr, ptr @flurry_stack_pool_head, align 8
   %has_cached = icmp ne ptr %head, null
   br i1 %has_cached, label %pop, label %alloc
@@ -22,37 +45,62 @@ pop:
   %cnt = load i64, ptr @flurry_stack_pool_count, align 8
   %dec = sub i64 %cnt, 1
   store i64 %dec, ptr @flurry_stack_pool_count, align 8
+  store i64 262144, ptr %out_bytes, align 8
   ret ptr %head
 
 alloc:
-  %slot = alloca ptr, align 8
-  store ptr null, ptr %slot, align 8
-  %rc = call i32 @posix_memalign(ptr %slot, i64 4096, i64 262144)
-  %ok = icmp eq i32 %rc, 0
-  br i1 %ok, label %check_ptr, label %oom
+  %guard = load i64, ptr @flurry_stack_guard_bytes, align 8
+  %flags = load i32, ptr @flurry_mmap_anon_flags, align 4
+  %total = add i64 %size, %guard
+  %raw = call ptr @mmap(ptr null, i64 %total, i32 3, i32 %flags, i32 -1, i64 0)
+  %map_failed = inttoptr i64 -1 to ptr
+  %is_failed = icmp eq ptr %raw, %map_failed
+  %is_null = icmp eq ptr %raw, null
+  %bad_map = or i1 %is_failed, %is_null
+  br i1 %bad_map, label %oom, label %protect_guard
 
-check_ptr:
-  %mem = load ptr, ptr %slot, align 8
-  %nonnull = icmp ne ptr %mem, null
-  br i1 %nonnull, label %done, label %oom
+protect_guard:
+  %mp_rc = call i32 @mprotect(ptr %raw, i64 %guard, i32 0)
+  %mp_ok = icmp eq i32 %mp_rc, 0
+  br i1 %mp_ok, label %done, label %unmap_fail
+
+unmap_fail:
+  %unused_unmap = call i32 @munmap(ptr %raw, i64 %total)
+  br label %oom
 
 done:
-  ret ptr %mem
+  %usable = getelementptr i8, ptr %raw, i64 %guard
+  store i64 %size, ptr %out_bytes, align 8
+  ret ptr %usable
 
 oom:
-  call void @llvm.trap()
-  unreachable
+  store i64 0, ptr %out_bytes, align 8
+  ret ptr null
 }
 
 define internal void @flurry_stack_release(ptr %pool, ptr %base, i64 %bytes) {
 entry:
   %is_null = icmp eq ptr %base, null
-  br i1 %is_null, label %ret_void, label %check_cap
+  br i1 %is_null, label %ret_void, label %dispatch
+
+dispatch:
+  %has_custom = icmp ne ptr %pool, null
+  br i1 %has_custom, label %custom_release, label %check_cap
+
+custom_release:
+  %rel_p = getelementptr %flurry.stack_pool, ptr %pool, i32 0, i32 1
+  %rel_fn = load ptr, ptr %rel_p, align 8
+  %ctx_p = getelementptr %flurry.stack_pool, ptr %pool, i32 0, i32 2
+  %ctx = load ptr, ptr %ctx_p, align 8
+  call void %rel_fn(ptr %ctx, ptr %base, i64 %bytes)
+  ret void
 
 check_cap:
+  %is_std_size = icmp eq i64 %bytes, 262144
   %cnt = load i64, ptr @flurry_stack_pool_count, align 8
-  %can_cache = icmp ult i64 %cnt, 16
-  br i1 %can_cache, label %push, label %free_slot
+  %under_cap = icmp ult i64 %cnt, 16
+  %can_cache = and i1 %is_std_size, %under_cap
+  br i1 %can_cache, label %push, label %unmap_slot
 
 push:
   %head = load ptr, ptr @flurry_stack_pool_head, align 8
@@ -62,8 +110,12 @@ push:
   store i64 %inc, ptr @flurry_stack_pool_count, align 8
   ret void
 
-free_slot:
-  call void @free(ptr %base)
+unmap_slot:
+  %guard = load i64, ptr @flurry_stack_guard_bytes, align 8
+  %neg_guard = sub i64 0, %guard
+  %raw = getelementptr i8, ptr %base, i64 %neg_guard
+  %total = add i64 %bytes, %guard
+  %unused_unmap = call i32 @munmap(ptr %raw, i64 %total)
   ret void
 
 ret_void:
@@ -346,41 +398,57 @@ cleanup_cont:
   ret ptr %ctrl
 }
 
-define internal ptr @flurry_cap_run_with_handlers(ptr %entry_fn, ptr %entry_env, ptr %out_b_ptr, i64 %b_bytes, ptr %own_handlers, i64 %own_count, ptr %caller_task) {
+define internal ptr @flurry_cap_run_with_handlers_sized(ptr %entry_fn, ptr %entry_env, ptr %out_b_ptr, i64 %b_bytes, ptr %own_handlers, i64 %own_count, ptr %caller_task, i64 %requested_stack_bytes) {
 entry:
   %cont_sz_p = getelementptr %flurry.cont, ptr null, i32 1
   %cont_sz = ptrtoint ptr %cont_sz_p to i64
   %cont = call ptr @malloc(i64 %cont_sz)
   %cont_ok = icmp ne ptr %cont, null
-  br i1 %cont_ok, label %init, label %oom
+  br i1 %cont_ok, label %init, label %oom_cont
 
-oom:
-  call void @llvm.trap()
-  unreachable
+oom_cont:
+  ret ptr inttoptr (i32 1 to ptr)
 
 init:
   %pool = call ptr @flurry_task_pool(ptr %caller_task)
-  %base = call ptr @flurry_stack_acquire(ptr %pool)
+  %actual_bytes_slot = alloca i64, align 8
+  store i64 0, ptr %actual_bytes_slot, align 8
+  %base = call ptr @flurry_stack_acquire(ptr %pool, i64 %requested_stack_bytes, ptr %actual_bytes_slot)
+  %base_ok = icmp ne ptr %base, null
+  br i1 %base_ok, label %check_b, label %oom_free_cont
+
+oom_free_cont:
+  call void @free(ptr %cont)
+  ret ptr inttoptr (i32 1 to ptr)
+
+check_b:
   %b_nz = icmp ugt i64 %b_bytes, 0
   br i1 %b_nz, label %alloc_b, label %no_b
 
 alloc_b:
   %b_mem = call ptr @malloc(i64 %b_bytes)
   %b_ok = icmp ne ptr %b_mem, null
-  br i1 %b_ok, label %setup, label %oom
+  br i1 %b_ok, label %setup, label %oom_free_stack
+
+oom_free_stack:
+  %oom_bytes = load i64, ptr %actual_bytes_slot, align 8
+  call void @flurry_stack_release(ptr %pool, ptr %base, i64 %oom_bytes)
+  call void @free(ptr %cont)
+  ret ptr inttoptr (i32 1 to ptr)
 
 no_b:
   br label %setup
 
 setup:
   %b_storage = phi ptr [ %b_mem, %alloc_b ], [ null, %no_b ]
-  %init_sp = call ptr @flurry_cont_init_frame(ptr %base, i64 262144, ptr @flurry_cont_entry)
+  %actual_bytes = load i64, ptr %actual_bytes_slot, align 8
+  %init_sp = call ptr @flurry_cont_init_frame(ptr %base, i64 %actual_bytes, ptr @flurry_cont_entry)
   %sp_p = getelementptr %flurry.cont, ptr %cont, i32 0, i32 0
   store ptr %init_sp, ptr %sp_p, align 8
   %base_p = getelementptr %flurry.cont, ptr %cont, i32 0, i32 1
   store ptr %base, ptr %base_p, align 8
   %bytes_p = getelementptr %flurry.cont, ptr %cont, i32 0, i32 2
-  store i64 262144, ptr %bytes_p, align 8
+  store i64 %actual_bytes, ptr %bytes_p, align 8
   %pool_p = getelementptr %flurry.cont, ptr %cont, i32 0, i32 4
   store ptr %pool, ptr %pool_p, align 8
   %status_p = getelementptr %flurry.cont, ptr %cont, i32 0, i32 5
@@ -419,6 +487,18 @@ setup:
   %caller_sp_p = getelementptr %flurry.cont, ptr %cont, i32 0, i32 3
   %unused = call ptr @flurry_ctx_switch(ptr %caller_sp_p, ptr %init_sp, ptr %cont)
   %ctrl = call ptr @flurry_cont_dispatch_loop(ptr %cont, ptr %out_b_ptr, ptr %caller_task)
+  ret ptr %ctrl
+}
+
+define internal ptr @flurry_cap_run_with_handlers(ptr %entry_fn, ptr %entry_env, ptr %out_b_ptr, i64 %b_bytes, ptr %own_handlers, i64 %own_count, ptr %caller_task) {
+entry:
+  %ctrl = call ptr @flurry_cap_run_with_handlers_sized(ptr %entry_fn, ptr %entry_env, ptr %out_b_ptr, i64 %b_bytes, ptr %own_handlers, i64 %own_count, ptr %caller_task, i64 262144)
+  ret ptr %ctrl
+}
+
+define internal ptr @flurry_cap_run_bounded_with_handlers(ptr %entry_fn, ptr %entry_env, ptr %out_b_ptr, i64 %b_bytes, ptr %own_handlers, i64 %own_count, ptr %caller_task) {
+entry:
+  %ctrl = call ptr @flurry_cap_run_with_handlers_sized(ptr %entry_fn, ptr %entry_env, ptr %out_b_ptr, i64 %b_bytes, ptr %own_handlers, i64 %own_count, ptr %caller_task, i64 65536)
   ret ptr %ctrl
 }
 

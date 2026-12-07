@@ -4587,6 +4587,7 @@ fn emit_graph_unit(
     resolved_target_triple: &mut Option<Option<String>>,
     attr_table: &mut attributes::AttributeTable,
     bitvec_cache: &mut bitvec_opt::SynthesisCache,
+    definition_attributes: &nir::program::DefinitionAttributes,
     safety_contracts: Option<&nir::program::SafetyContracts>,
     emit_options: &crate::host::HostEmitOptions,
 ) -> Result<EmittedGraphUnit, String> {
@@ -5017,6 +5018,32 @@ fn emit_graph_unit(
             }
         }
         let base_behavior = instance_opt.and_then(|inst| inst.behavior.clone());
+        if let Some(inst) = instance_opt {
+            match definition_attributes
+                .effect_stack_strategy(inst.function.declaration, e.fuel)
+                .map_err(str::to_owned)?
+            {
+                Some(nir::program::EffectStackStrategy::InlineFrame) => {
+                    if e.body.contains("@flurry_cap_run_with_handlers(")
+                        || e.body.contains("@flurry_cap_run(")
+                    {
+                        return Err(format!(
+                            "function `{}` annotated with ^attrs.effects.stack_strategy(.inline_frame) cannot allocate a pooled capturing continuation stack",
+                            inst.function.name
+                        ));
+                    }
+                }
+                Some(nir::program::EffectStackStrategy::BoundedPool) => {
+                    if e.body.contains("@flurry_cap_run_with_handlers(") {
+                        e.body = e.body.replace(
+                            "@flurry_cap_run_with_handlers(",
+                            "@flurry_cap_run_bounded_with_handlers(",
+                        );
+                    }
+                }
+                Some(nir::program::EffectStackStrategy::GuardedPool) | None => {}
+            }
+        }
         if resolved_target_triple.is_none() && e.target_triple.is_some() {
             *resolved_target_triple = e.target_triple;
         }
@@ -5305,6 +5332,7 @@ pub(super) fn emit_batched_tests(
             &mut resolved_target_triple,
             &mut attr_table,
             &mut bitvec_cache,
+            attributes,
             safety_contracts,
             emit_options,
         ) {
@@ -5562,6 +5590,7 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
         &mut resolved_target_triple,
         &mut attr_table,
         &mut bitvec_cache,
+        attributes,
         safety_contracts,
         emit_options,
     )?;

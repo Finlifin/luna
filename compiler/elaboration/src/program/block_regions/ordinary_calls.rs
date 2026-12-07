@@ -396,7 +396,10 @@ impl<'h> Root<'h> for CallInputs<'h> {
                     false,
                 )?
             } else {
-                panic!("prepared default");
+                return Err(error(
+                    site.source.span,
+                    "missing prepared default argument for ordinary call",
+                ));
             };
             self.arguments.push(n::CallArgument {
                 passing: Default::default(),

@@ -78,30 +78,73 @@ pub struct LazyHirBodies<'hir> {
     cold_base: usize,
     index: FxHashMap<BodyId, (u32, u32)>,
     decoded: RefCell<FxHashMap<BodyId, *const Body<'static>>>,
+    decode_error: RefCell<Option<CodecError>>,
 }
 
 impl<'hir> LazyHirBodies<'hir> {
-    /// Decode `body_id` on demand into `self.arena` and return a stable
-    /// arena-backed reference.
-    pub fn get(&self, body_id: BodyId) -> Option<&'hir Body<'hir>> {
+    fn record_error(&self, err: &CodecError) {
+        let mut slot = self.decode_error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(err.clone());
+        }
+    }
+
+    /// Decode `body_id` on demand into `self.arena`, returning `Err(CodecError)`
+    /// if the indexed payload is truncated or corrupt.
+    pub fn get_checked(&self, body_id: BodyId) -> CodecResult<Option<&'hir Body<'hir>>> {
         if let Some(&ptr) = self.decoded.borrow().get(&body_id) {
             // SAFETY: `ptr` was allocated in `self.arena` with lifetime `'hir`.
-            return Some(unsafe { &*(ptr as *const Body<'hir>) });
+            return Ok(Some(unsafe { &*(ptr as *const Body<'hir>) }));
         }
-        let &(rel_off, len) = self.index.get(&body_id)?;
-        let start = self.cold_base.checked_add(rel_off as usize)?;
-        let end = start.checked_add(len as usize)?;
-        let slice = self.bytes.get(start..end)?;
+        let Some(&(rel_off, len)) = self.index.get(&body_id) else {
+            return Ok(None);
+        };
+        let Some(slice) = self
+            .cold_base
+            .checked_add(rel_off as usize)
+            .and_then(|start| start.checked_add(len as usize).map(|end| (start, end)))
+            .and_then(|(start, end)| self.bytes.get(start..end))
+        else {
+            let err = CodecError::UnexpectedEof;
+            self.record_error(&err);
+            return Err(err);
+        };
         let mut r = HirReader {
             dec: Decoder::new(slice),
             arena: self.arena,
             symbols: &self.symbols,
         };
-        let body = r.read_body().ok()?;
+        let body = match r.read_body() {
+            Ok(body) => body,
+            Err(err) => {
+                self.record_error(&err);
+                return Err(err);
+            }
+        };
         let allocated: &'hir Body<'hir> = self.arena.alloc_body(body);
         let erased = allocated as *const Body<'hir> as *const Body<'static>;
         self.decoded.borrow_mut().insert(body_id, erased);
-        Some(allocated)
+        Ok(Some(allocated))
+    }
+
+    /// Decode `body_id` on demand into `self.arena` and return a stable
+    /// arena-backed reference.
+    ///
+    /// Any decode error is preserved in [`Self::decode_error`] instead of being
+    /// silently discarded; callers that can propagate errors should prefer
+    /// [`Self::get_checked`].
+    pub fn get(&self, body_id: BodyId) -> Option<&'hir Body<'hir>> {
+        self.get_checked(body_id).ok().flatten()
+    }
+
+    /// Return the first decode error observed during lazy body loading, if any.
+    pub fn decode_error(&self) -> Option<CodecError> {
+        self.decode_error.borrow().clone()
+    }
+
+    /// Take and clear the first decode error observed during lazy body loading.
+    pub fn take_decode_error(&self) -> Option<CodecError> {
+        self.decode_error.borrow_mut().take()
     }
 
     /// Number of lazy bodies indexed by this loader.
@@ -115,6 +158,22 @@ impl<'hir> LazyHirBodies<'hir> {
 
     pub fn contains(&self, body_id: BodyId) -> bool {
         self.index.contains_key(&body_id)
+    }
+
+    /// Decode all remaining lazy bodies into `target`, returning the first
+    /// decode error if any cold body is corrupt.
+    pub fn materialize_into_checked(
+        &self,
+        target: &mut FxHashMap<BodyId, Body<'hir>>,
+    ) -> CodecResult<()> {
+        for &body_id in self.index.keys() {
+            if !target.contains_key(&body_id)
+                && let Some(body) = self.get_checked(body_id)?
+            {
+                target.insert(body_id, body.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Decode all remaining lazy bodies into `target`.
@@ -4332,6 +4391,17 @@ pub fn decode_hir_base<'hir>(
     ) = sec_a_res?;
     let sec_b = sec_b_res?;
 
+    for &(rel_off, len) in sec_b.cold_index.values() {
+        let end = sec_b
+            .cold_base
+            .checked_add(rel_off as usize)
+            .and_then(|start| start.checked_add(len as usize))
+            .ok_or(CodecError::UnexpectedEof)?;
+        if end > bytes.len() {
+            return Err(CodecError::UnexpectedEof);
+        }
+    }
+
     let lazy_bodies = if sec_b.cold_index.is_empty() {
         None
     } else {
@@ -4342,6 +4412,7 @@ pub fn decode_hir_base<'hir>(
             cold_base: sec_b.cold_base,
             index: sec_b.cold_index,
             decoded: RefCell::new(FxHashMap::default()),
+            decode_error: RefCell::new(None),
         }))
     };
 
@@ -4381,7 +4452,7 @@ pub fn decode_hir_base<'hir>(
         sec_b.statement_labels,
     );
     if materialize_all_bodies {
-        pkg.materialize_lazy_bodies();
+        pkg.materialize_lazy_bodies_checked()?;
     }
     Ok(pkg)
 }
@@ -4645,6 +4716,100 @@ mod tests {
         assert_eq!(
             decoded.statement_labels.get(&assumes_id).map(|id| id.name),
             Some(Symbol::intern("pre_ok"))
+        );
+    }
+
+    #[test]
+    fn lazy_hir_bodies_surfaces_corrupt_cold_body_decode_error() {
+        let arena = HirArena::new();
+        let mut pkg = Package::new();
+        let owner = pkg.alloc_owner_id();
+        let span = Span::new(BytePos(0), BytePos(4));
+        let body_id = BodyId::new(HirId::new(owner, ItemLocalId::new(1)));
+        let lit_expr = arena.alloc_expr(Expr {
+            hir_id: HirId::new(owner, ItemLocalId::new(2)),
+            kind: ExprKind::Lit(Lit {
+                kind: LitKind::Integer("42".to_string()),
+                span,
+            }),
+            span,
+        });
+        pkg.insert_body(
+            body_id,
+            Body {
+                params: &[],
+                value: lit_expr,
+            },
+        );
+        let item = arena.alloc_item(Item {
+            owner_id: owner,
+            ident: Ident::new("corrupt_test", span),
+            kind: ItemKind::Fn(
+                FnSig {
+                    params: &[],
+                    return_ty: None,
+                    return_bind: None,
+                    return_binding: None,
+                    modifiers: FnModifiers::default(),
+                    clause_params: &[],
+                    clause_constraints: &[],
+                    span,
+                },
+                body_id,
+            ),
+            span,
+        });
+        pkg.insert_owner(
+            owner,
+            OwnerInfo {
+                node: OwnerNode::Item(item),
+                nodes: OwnerNodes::new(),
+            },
+        );
+        pkg.root_mod = owner;
+
+        let mut encoded = encode_hir_base(&pkg, 40).expect("encode");
+        let probe_arena = HirArena::new();
+        let probe_pkg =
+            decode_hir_base(Arc::from(encoded.clone()), &probe_arena, Some(40), false)
+                .expect("probe decode");
+        let cold_base = probe_pkg
+            .lazy_bodies
+            .as_ref()
+            .expect("lazy bodies present")
+            .cold_base;
+        // Corrupt the cold body payload starting right at `cold_base` so section A/B
+        // header metadata stays valid while decoding the cold body fails.
+        for b in &mut encoded[cold_base..] {
+            *b = 0xff;
+        }
+        let corrupt_bytes: Arc<[u8]> = Arc::from(encoded);
+
+        let arena_eager = HirArena::new();
+        assert!(
+            decode_hir_base(Arc::clone(&corrupt_bytes), &arena_eager, Some(40), true).is_err(),
+            "eager decode must fail on corrupt cold body payload"
+        );
+
+        let arena_lazy = HirArena::new();
+        let mut lazy_pkg = decode_hir_base(corrupt_bytes, &arena_lazy, Some(40), false)
+            .expect("lazy header decode succeeds before cold body read");
+        assert!(lazy_pkg.lazy_decode_error().is_none());
+        assert!(
+            lazy_pkg.body_checked(body_id).is_err(),
+            "body_checked must surface CodecError on corrupt cold body"
+        );
+        assert!(
+            lazy_pkg.lazy_decode_error().is_some(),
+            "lazy_decode_error must preserve observed decode failure"
+        );
+        assert!(
+            lazy_pkg.body(body_id).is_none(),
+            "unchecked body() returns None after recording decode_error"
+        );
+        assert!(
+            lazy_pkg.materialize_lazy_bodies_checked().is_err(),
+            "materialize_lazy_bodies_checked must propagate cold body CodecError"
         );
     }
 }

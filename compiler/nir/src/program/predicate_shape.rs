@@ -73,27 +73,99 @@ pub fn is_spec_only_predicate(
     expression: &Expr,
     fuel: &mut usize,
 ) -> Result<bool, PredicateShapeError> {
+    is_spec_only_predicate_inner(expression, None, None, fuel)
+}
+
+/// Returns `true` if `expression` uses specification-only memory-view /
+/// memory-effect primitives OR references any `spec fn` declaration recorded in
+/// `contracts`, and therefore belongs solely to static program verification
+/// rather than runtime predicate evaluation.
+pub fn is_spec_only_predicate_with_contracts(
+    expression: &Expr,
+    contracts: &super::SafetyContracts,
+    fuel: &mut usize,
+) -> Result<bool, PredicateShapeError> {
+    is_spec_only_predicate_inner(expression, Some(contracts), None, fuel)
+}
+
+/// Returns `true` if `expression` uses specification-only memory-view /
+/// memory-effect primitives OR references any `spec fn` function or trait
+/// method declared in `package`.
+pub fn is_spec_only_predicate_in_package(
+    expression: &Expr,
+    package: &super::Package,
+    fuel: &mut usize,
+) -> Result<bool, PredicateShapeError> {
+    is_spec_only_predicate_inner(
+        expression,
+        Some(&package.safety_contracts),
+        Some(&package.traits),
+        fuel,
+    )
+}
+
+fn is_spec_only_predicate_inner(
+    expression: &Expr,
+    contracts: Option<&super::SafetyContracts>,
+    traits: Option<&[super::Trait]>,
+    fuel: &mut usize,
+) -> Result<bool, PredicateShapeError> {
     let mut found = false;
     crate::visit::expression(expression, fuel, |expr, _| {
         if found {
             return Ok(());
         }
-        if matches!(
-            expr.ty,
-            Term::Primitive(crate::Primitive::MemoryView | crate::Primitive::MemoryEffect)
-        ) || matches!(
-            expr.kind,
-            ExprKind::MemoryCellView(_)
-                | ExprKind::MemoryRefCellView { .. }
-                | ExprKind::MemoryViewRoot(_)
-                | ExprKind::MemoryViewUnion(_)
-                | ExprKind::MemoryViewEmpty
-                | ExprKind::MemoryStrView(_)
-                | ExprKind::MemoryAddrPtr(_)
-                | ExprKind::MemoryEffectAtomic { .. }
-                | ExprKind::MemoryEffectJoin(..)
-                | ExprKind::MemorySeparated(..)
-        ) {
+        let is_spec_trait_method = |interface: crate::DeclarationId,
+                                    member: crate::DeclarationId|
+         -> bool {
+            contracts.is_some_and(|c| c.is_spec(member))
+                || traits.is_some_and(|traits| {
+                    traits.iter().any(|t| {
+                        t.declaration == interface
+                            && t.methods
+                                .iter()
+                                .any(|m| m.declaration == member && m.is_spec)
+                    })
+                })
+        };
+        let calls_spec_fn = match &expr.kind {
+            ExprKind::Function(decl)
+            | ExprKind::FunctionInstance {
+                declaration: decl, ..
+            }
+            | ExprKind::PlannedFunctionInstance {
+                declaration: decl, ..
+            }
+            | ExprKind::ComptimeFunctionInstance {
+                declaration: decl, ..
+            } => contracts.is_some_and(|c| c.is_spec(*decl)),
+            ExprKind::TraitMethod {
+                interface, member, ..
+            } => is_spec_trait_method(*interface, *member),
+            ExprKind::DynCall(call) => {
+                is_spec_trait_method(call.interface.declaration, call.member)
+            }
+            _ => false,
+        };
+        if calls_spec_fn
+            || matches!(
+                expr.ty,
+                Term::Primitive(crate::Primitive::MemoryView | crate::Primitive::MemoryEffect)
+            )
+            || matches!(
+                expr.kind,
+                ExprKind::MemoryCellView(_)
+                    | ExprKind::MemoryRefCellView { .. }
+                    | ExprKind::MemoryViewRoot(_)
+                    | ExprKind::MemoryViewUnion(_)
+                    | ExprKind::MemoryViewEmpty
+                    | ExprKind::MemoryStrView(_)
+                    | ExprKind::MemoryAddrPtr(_)
+                    | ExprKind::MemoryEffectAtomic { .. }
+                    | ExprKind::MemoryEffectJoin(..)
+                    | ExprKind::MemorySeparated(..)
+            )
+        {
             found = true;
         }
         Ok(())
@@ -367,4 +439,65 @@ fn predicate_pattern<'a>(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{CallArgument, SafetyContracts, SafetyLevel, SourceRange};
+    use crate::{DeclarationId, Primitive};
+
+    #[test]
+    fn pure_bool_spec_fn_call_requires_contracts_for_spec_only_detection() {
+        let src = SourceRange { start: 1, end: 2 };
+        let spec_decl = DeclarationId {
+            package: 1,
+            local: 42,
+        };
+        let runtime_decl = DeclarationId {
+            package: 1,
+            local: 43,
+        };
+        let make_call = |decl: DeclarationId| Expr {
+            ty: Term::Primitive(Primitive::Bool),
+            source: src,
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    ty: Term::Primitive(Primitive::Bool),
+                    source: src,
+                    kind: ExprKind::Function(decl),
+                }),
+                arguments: vec![CallArgument {
+                    parameter: 0,
+                    value: Expr {
+                        ty: Term::Primitive(Primitive::I32),
+                        source: src,
+                        kind: ExprKind::Literal(crate::program::Literal::Integer("7".into())),
+                    },
+                    is_default: false,
+                    passing: Default::default(),
+                }],
+                parameter_bindings: vec![],
+                env_arguments: vec![],
+            },
+        };
+
+        let mut contracts = SafetyContracts::default();
+        contracts.levels.insert(spec_decl, SafetyLevel::Spec);
+        contracts.levels.insert(runtime_decl, SafetyLevel::Safe);
+
+        let spec_call = make_call(spec_decl);
+        let runtime_call = make_call(runtime_decl);
+
+        // Without contracts, pure bool spec calls have no MemoryView/MemoryEffect nodes.
+        assert!(!is_spec_only_predicate(&spec_call, &mut 1000).unwrap());
+        // With SafetyContracts, pure bool spec fn calls are detected as spec-only.
+        assert!(
+            is_spec_only_predicate_with_contracts(&spec_call, &contracts, &mut 1000).unwrap()
+        );
+        // Ordinary runtime bool functions are NOT spec-only.
+        assert!(
+            !is_spec_only_predicate_with_contracts(&runtime_call, &contracts, &mut 1000).unwrap()
+        );
+    }
 }

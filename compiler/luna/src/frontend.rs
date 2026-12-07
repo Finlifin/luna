@@ -1972,7 +1972,9 @@ fn check_sysroot_internal(
     let mut dependencies = Vec::new();
     for requester in &packages {
         for provider in &packages[1..sysroot_end] {
-            if requester.resolution_id != provider.resolution_id {
+            if sysroot_package_may_depend_on(&requester.name, &provider.name)
+                && requester.resolution_id != provider.resolution_id
+            {
                 dependencies.push(resolve::DependencyEdge {
                     requester: requester.resolution_id,
                     alias: provider.name.clone(),
@@ -2113,7 +2115,9 @@ fn compile_sysroot_internal(
     let mut dependencies = Vec::new();
     for requester in &packages {
         for provider in &packages[1..sysroot_end] {
-            if requester.resolution_id != provider.resolution_id {
+            if sysroot_package_may_depend_on(&requester.name, &provider.name)
+                && requester.resolution_id != provider.resolution_id
+            {
                 dependencies.push(resolve::DependencyEdge {
                     requester: requester.resolution_id,
                     alias: provider.name.clone(),
@@ -2233,4 +2237,66 @@ pub(crate) fn discover_sources_excluding(
         &mut directories,
     )?;
     Ok((files, directories))
+}
+
+/// Enforce the layered sysroot dependency DAG instead of an all-to-all $K_6$
+/// graph:
+/// `{builtin, meta, attrs}` core SCC <- `build` <- `std` <- `verification`.
+///
+/// Non-sysroot (user/ecosystem) packages may depend on any sysroot package.
+pub(crate) fn sysroot_package_may_depend_on(requester_name: &str, provider_name: &str) -> bool {
+    if requester_name == provider_name {
+        return false;
+    }
+    match requester_name {
+        "builtin" | "meta" | "attrs" => matches!(provider_name, "builtin" | "meta" | "attrs"),
+        "build" => matches!(provider_name, "builtin" | "meta" | "attrs"),
+        "std" => matches!(provider_name, "builtin" | "meta" | "attrs" | "build"),
+        "verification" => matches!(
+            provider_name,
+            "builtin" | "meta" | "attrs" | "build" | "std"
+        ),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod sysroot_dag_tests {
+    use super::sysroot_package_may_depend_on;
+
+    #[test]
+    fn sysroot_dag_restricts_k6_to_layered_topology() {
+        // Core SCC: {builtin, meta, attrs} may mutually depend, never on build/std/verification.
+        for req in ["builtin", "meta", "attrs"] {
+            for prov in ["builtin", "meta", "attrs"] {
+                assert_eq!(sysroot_package_may_depend_on(req, prov), req != prov);
+            }
+            for disallowed in ["build", "std", "verification"] {
+                assert!(!sysroot_package_may_depend_on(req, disallowed));
+            }
+        }
+        // build -> core SCC only.
+        for prov in ["builtin", "meta", "attrs"] {
+            assert!(sysroot_package_may_depend_on("build", prov));
+        }
+        assert!(!sysroot_package_may_depend_on("build", "std"));
+        assert!(!sysroot_package_may_depend_on("build", "verification"));
+
+        // std -> core SCC + build, never verification.
+        for prov in ["builtin", "meta", "attrs", "build"] {
+            assert!(sysroot_package_may_depend_on("std", prov));
+        }
+        assert!(!sysroot_package_may_depend_on("std", "verification"));
+
+        // verification -> all lower sysroot layers.
+        for prov in ["builtin", "meta", "attrs", "build", "std"] {
+            assert!(sysroot_package_may_depend_on("verification", prov));
+        }
+        assert!(!sysroot_package_may_depend_on("verification", "verification"));
+
+        // User packages may access all six sysroot packages.
+        for prov in ["builtin", "meta", "attrs", "build", "std", "verification"] {
+            assert!(sysroot_package_may_depend_on("my_app", prov));
+        }
+    }
 }

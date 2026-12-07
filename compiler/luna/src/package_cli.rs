@@ -1011,6 +1011,10 @@ impl Request {
         for requester in &packages {
             for (provider_id, provider_name) in &sysroot_entries {
                 if requester.resolution_id != *provider_id
+                    && crate::frontend::sysroot_package_may_depend_on(
+                        &requester.name,
+                        provider_name,
+                    )
                     && !existing_edges.contains(&(requester.resolution_id, provider_name.clone()))
                 {
                     dependencies.push(resolve::DependencyEdge {

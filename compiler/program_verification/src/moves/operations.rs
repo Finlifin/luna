@@ -202,9 +202,16 @@ impl<F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<Shap
                 if expr.ty != Term::Primitive(nir::Primitive::Void) {
                     return Err(error(source, "invalid runtime predicate check"));
                 }
-                if !nir::program::is_spec_only_predicate(condition, &mut self.fuel)
-                    .map_err(|reason| error(condition.source, reason))?
-                {
+                let spec_only = match self.package {
+                    Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                        condition,
+                        pkg,
+                        &mut self.fuel,
+                    ),
+                    None => nir::program::is_spec_only_predicate(condition, &mut self.fuel),
+                }
+                .map_err(|reason| error(condition.source, reason))?;
+                if !spec_only {
                     if !nir::program::checkable_predicate(condition, &mut self.fuel)
                         .map_err(|reason| error(condition.source, reason))?
                     {
