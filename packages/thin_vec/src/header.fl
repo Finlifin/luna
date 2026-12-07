@@ -1,0 +1,178 @@
+use std.mem.{AllocErr, Allocator, Layout, RawBlock, ReallocErr};
+
+{-
+    Contiguous `{len, cap}` header, shared zero-allocation empty sentinel, and
+    alignment-safe block layout helpers for `ThinVec<T>`.
+
+    Memory layout of an allocated `ThinVec<T>` block:
+        [ ThinHeader { len, cap } | padding (if align_of(T) > align_of(ThinHeader)) | T[0..cap] ]
+    Empty `ThinVec<T>` points to `ThinSentinel.ptr` with zero heap allocation.
+-}
+
+pub struct ThinHeader {
+    len: usize,
+    cap: usize,
+}
+
+derive Clone, Copy for ThinHeader;
+
+pub struct ThinSentinel {
+    const HEADER: ThinHeader = ThinHeader {
+        len: 0usize,
+        cap: 0usize,
+    };
+    pub const ptr: *ThinHeader = HEADER.ref;
+}
+
+pub fn sentinel_addr() -> usize {
+    unsafe { builtin.mem.ptr_addr<ThinHeader>(ThinSentinel.ptr) }
+}
+
+pub pure fn elem_stride_fast() -> usize where T {
+    let size = builtin.mem.size_of<T>();
+    if size == 0usize {
+        return 0usize;
+    }
+    if size == 1usize {
+        return 1usize;
+    }
+    let align = builtin.mem.align_of<T>();
+    let mask = align - 1usize;
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
+}
+
+pub pure fn block_align_of() -> usize where T {
+    let hdr_align = builtin.mem.align_of<ThinHeader>();
+    let elem_align = builtin.mem.align_of<T>();
+    if elem_align > hdr_align {
+        elem_align
+    } else {
+        hdr_align
+    }
+}
+
+pub pure fn data_offset_of() -> usize where T {
+    let hdr_size = builtin.mem.size_of<ThinHeader>();
+    let align = block_align_of<T>();
+    let mask = align - 1usize;
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(hdr_size, mask), inv_mask)
+}
+
+pub pure fn data_addr_from_header(header_addr: usize) -> usize where T {
+    if builtin.mem.size_of<T>() == 0usize {
+        return builtin.mem.align_of<T>();
+    }
+    builtin.math.wrapping_add<usize>(header_addr, data_offset_of<T>())
+}
+
+pub pure fn slot_address(header_addr: usize, index: usize) -> usize where T {
+    let size = builtin.mem.size_of<T>();
+    if size == 0usize {
+        return builtin.mem.align_of<T>();
+    }
+    let data = data_addr_from_header<T>(header_addr);
+    if size == 1usize {
+        return builtin.math.wrapping_add<usize>(data, index);
+    }
+    builtin.math.wrapping_add<usize>(
+        data,
+        builtin.math.wrapping_mul<usize>(index, elem_stride_fast<T>()),
+    )
+}
+
+pub fn thin_block_layout(cap: usize) -> ?Layout where T {
+    if builtin.mem.size_of<T>() == 0usize {
+        return Layout.of<ThinHeader>();
+    }
+    let stride = elem_stride_fast<T>();
+    let data_bytes = builtin.mem.checked_mul_usize(cap, stride) match {
+        v? => v,
+        null => return null,
+    };
+    let total_bytes = builtin.mem.checked_add_usize(data_offset_of<T>(), data_bytes) match {
+        v? => v,
+        null => return null,
+    };
+    let total_u64 = builtin.compiler.try_usize_to_u64(total_bytes) match {
+        v? => v,
+        null => return null,
+    };
+    let align_u64 = builtin.compiler.try_usize_to_u64(block_align_of<T>()) match {
+        v? => v,
+        null => return null,
+    };
+    let layout = Layout.new(total_u64, align_u64) match {
+        v? => v,
+        null => return null,
+    };
+    let _ = layout.byte_size_usize() match {
+        v? => v,
+        null => return null,
+    };
+    layout
+}
+
+pub fn read_header(header_addr: usize) -> ThinHeader {
+    unsafe { builtin.mem.raw_read<ThinHeader>(header_addr) }
+}
+
+pub fn write_header(header_addr: usize, hdr: ThinHeader) {
+    unsafe {
+        builtin.mem.raw_write<ThinHeader>(header_addr, hdr);
+    }
+}
+
+pub fn map_realloc_err(err: ReallocErr) -> AllocErr {
+    err match {
+        .OutOfMemory => AllocErr.OutOfMemory,
+        .InvalidLayout => AllocErr.InvalidLayout,
+    }
+}
+
+pub fn retire_value(value: T) where T {}
+
+pub fn drop_range(header_addr: usize, start: usize, end: usize) where T {
+    var i = start;
+    while i < end {
+        let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(header_addr, i)) };
+        retire_value(elem);
+        i = i + 1usize;
+    }
+}
+
+pub fn dealloc_thin_block(alloc: *A, header_addr: usize, cap: usize)
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+{
+    if header_addr == sentinel_addr() or header_addr == 0usize {
+        return;
+    }
+    let layout = thin_block_layout<T>(cap) match {
+        v? => v,
+        null => return,
+    };
+    unsafe {
+        alloc.deallocate(RawBlock.from_raw_parts(header_addr, layout));
+    }
+}
+
+pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize where T {
+    let min_cap: usize = if builtin.mem.size_of<T>() == 1usize { 32usize } else { 4usize };
+    let doubled = if cur_cap == 0usize {
+        min_cap
+    } else {
+        builtin.mem.checked_mul_usize(cur_cap, 2usize) match {
+            v? => v,
+            null => required,
+        }
+    };
+    var target = if doubled > required { doubled } else { required };
+    if target < min_cap {
+        target = min_cap;
+    }
+    target
+}

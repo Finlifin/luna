@@ -1,0 +1,260 @@
+{-
+    `lang.flurry.packages.thin_vec` — Single-pointer-width (8-byte) growable
+    vector (`ThinVec<T>`) with inline `{len, cap}` header, shared static
+    zero-allocation sentinel, and runtime-dependent allocator support.
+-}
+
+pub use thin_vec.ThinVec;
+pub use traits.ThinVecIter;
+
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock};
+use std.prelude.*;
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+struct ZeroSized {}
+
+struct DropCounter {
+    id: u64,
+    counter_addr: usize,
+}
+
+impl Drop for DropCounter {
+    fn drop(*self) {
+        let addr = self.counter_addr.*;
+        if addr != 0usize {
+            let cur = unsafe { builtin.mem.raw_read<usize>(addr) };
+            unsafe {
+                builtin.mem.raw_write<usize>(addr, cur + 1usize);
+            }
+        }
+    }
+}
+
+test thin_vec_pointer_size_and_sentinel_zero_alloc {
+    -- ThinVec<T> is strictly single-pointer-width (8 bytes on 64-bit)
+    expect(Type.size_of(ThinVec<u8>) == Type.size_of(usize));
+    expect(Type.size_of(ThinVec<u64>) == Type.size_of(usize));
+    expect(Type.size_of(ThinVec<String>) == Type.size_of(usize));
+    expect(Type.size_of(ThinVec<ZeroSized>) == Type.size_of(usize));
+
+    -- Empty ThinVec points to shared static sentinel with zero heap allocation
+    var arena = ArenaAllocator.new();
+    let empty1 = ThinVec<u64, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    let empty2 = ThinVec<u64, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    expect(empty1.ref.is_empty());
+    expect(empty1.ref.is_sentinel());
+    expect(empty2.ref.is_sentinel());
+    expect(empty1.ref.len() == 0usize);
+    expect(empty1.ref.capacity() == 0usize);
+    expect(arena.ref.total_allocated() == 0usize);
+}
+
+test thin_vec_push_pop_grow_slice_and_shrink {
+    var tv = ThinVec<i64>.new();
+    expect(tv.ref.is_sentinel());
+
+    var i: i64 = 0i64;
+    while i < 50i64 {
+        tv.ref.push(i * 3i64);
+        i = i + 1i64;
+    }
+    expect(not tv.ref.is_sentinel());
+    expect(tv.ref.len() == 50usize);
+    expect(tv.ref.capacity() >= 50usize);
+    expect(tv.ref.first() matches 0i64?);
+    expect(tv.ref.last() matches 147i64?);
+
+    let sl = tv.ref.as_slice();
+    expect(sl.len() == 50usize);
+    expect(sl.get(10usize) matches 30i64?);
+
+    expect(tv.ref.set(10usize, -99i64));
+    expect(not tv.ref.set(99usize, 1i64));
+    expect(tv.ref.get(10usize) matches -99i64?);
+
+    expect(tv.ref.pop() matches 147i64?);
+    expect(tv.ref.len() == 49usize);
+
+    -- Shrink to exact length, then clear & shrink back to static sentinel!
+    tv.ref.shrink_to_fit();
+    expect(tv.ref.capacity() == 49usize);
+
+    tv.ref.clear();
+    expect(tv.ref.is_empty());
+    tv.ref.shrink_to_fit();
+    expect(tv.ref.is_sentinel());
+    expect(tv.ref.capacity() == 0usize);
+}
+
+test thin_vec_non_copy_strings_and_drop_safety {
+    var dropped: usize = 0usize;
+    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+
+    do {
+        var tv = ThinVec<DropCounter>.new();
+        tv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
+        tv.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
+        tv.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        tv.ref.push(DropCounter { id: 4u64, counter_addr: counter_addr });
+        tv.ref.truncate(2usize);
+        expect(dropped == 2usize);
+        expect(tv.ref.set(0usize, DropCounter { id: 9u64, counter_addr: counter_addr }));
+        expect(dropped == 3usize);
+    };
+    expect(dropped == 5usize);
+
+    -- Owned non-Copy Strings + Eq + remove + Drop
+    var words = ThinVec<String>.new();
+    words.ref.push(String.from_str("thin")! { _ => fail() });
+    words.ref.push(String.from_str("vec")! { _ => fail() });
+    words.ref.push(String.from_str("sota")! { _ => fail() });
+
+    var words2 = ThinVec<String>.new();
+    words2.ref.push(String.from_str("thin")! { _ => fail() });
+    words2.ref.push(String.from_str("vec")! { _ => fail() });
+    words2.ref.push(String.from_str("sota")! { _ => fail() });
+    expect(words.ref.eq(words2.ref));
+
+    let ok0 = words2.ref.with_ref(0usize, |s| s.equals_str("thin")) match {
+        v? => v,
+        null => false,
+    };
+    expect(ok0);
+
+    let mid = words.ref.remove(1usize) match {
+        s? => s,
+        null => fail(),
+    };
+    expect(mid.ref.equals_str("vec"));
+    expect(words.ref.len() == 2usize);
+    expect(not words.ref.eq(words2.ref));
+
+    -- Clone + Eq on scalar ThinVec
+    var nums = ThinVec<i64>.new();
+    nums.ref.push(10i64);
+    nums.ref.push(20i64);
+    nums.ref.push(30i64);
+    let nums_cloned = nums.as(Clone).clone();
+    expect(nums.ref.eq(nums_cloned.ref));
+    expect(nums_cloned.ref.get(2usize) matches 30i64?);
+}
+
+test thin_vec_zst_insert_reverse_extend_and_iter {
+    -- ZST elements
+    var zsts = ThinVec<ZeroSized>.new();
+    expect(zsts.ref.is_sentinel());
+    zsts.ref.push(ZeroSized {});
+    zsts.ref.push(ZeroSized {});
+    zsts.ref.push(ZeroSized {});
+    expect(zsts.ref.len() == 3usize);
+    expect(zsts.ref.pop() matches _?);
+    expect(zsts.ref.len() == 2usize);
+
+    -- insert, swap_remove, reverse, extend_from_slice
+    var v = ThinVec<u32>.new();
+    v.ref.push(1u32);
+    v.ref.push(3u32);
+    expect(v.ref.insert(1usize, 2u32));
+    expect(v.ref.get(0usize) matches 1u32?);
+    expect(v.ref.get(1usize) matches 2u32?);
+    expect(v.ref.get(2usize) matches 3u32?);
+
+    v.ref.reverse();
+    expect(v.ref.get(0usize) matches 3u32?);
+    expect(v.ref.get(2usize) matches 1u32?);
+
+    var more = ThinVec<u32>.new();
+    more.ref.push(10u32);
+    more.ref.push(20u32);
+    v.ref.extend_from_slice(more.ref.as_slice());
+    expect(v.ref.len() == 5usize);
+    expect(v.ref.get(3usize) matches 10u32?);
+    expect(v.ref.get(4usize) matches 20u32?);
+
+    -- IntoIterator & into_vec
+    var sum: u32 = 0u32;
+    for x in v {
+        sum = sum + x;
+    }
+    expect(sum == 36u32);
+
+    let std_vec = more.into_vec();
+    expect(std_vec.ref.len() == 2usize);
+    expect(std_vec.ref.get(0usize) matches 10u32?);
+    expect(std_vec.ref.get(1usize) matches 20u32?);
+}
+
+test thin_vec_arena_allocator_and_fixed_buffer_oom {
+    var arena = ArenaAllocator.new();
+    var av = ThinVec<u64, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    expect(arena.ref.total_allocated() == 0usize);
+    av.ref.push(7u64)! { _ => fail() };
+    av.ref.push(8u64)! { _ => fail() };
+    av.ref.push(9u64)! { _ => fail() };
+    expect(arena.ref.total_allocated() > 0usize);
+    expect(av.ref.len() == 3usize);
+    expect(av.ref.get(2usize) matches 9u64?);
+
+    -- FixedBufferAllocator OOM: 16 bytes is too small for header (16B) + 4*u64 (32B)
+    var backing: Array<u8, 16usize> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
+    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr<Array<u8, 16usize>>(backing.ref) }, raw_layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fv = ThinVec<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+    let oom_res = fv.ref.push(1u64);
+    expect(oom_res.contains_err(AllocErr.OutOfMemory));
+    expect(fv.ref.is_sentinel());
+    expect(fv.ref.is_empty());
+}
+
+test thin_vec_with_capacity_alignment_and_iter_drop {
+    -- with_capacity(0) stays sentinel; with_capacity(8) pre-allocates
+    var z = ThinVec<u64>.with_capacity(0usize);
+    expect(z.ref.is_sentinel());
+    var p = ThinVec<u64>.with_capacity(8usize);
+    expect(not p.ref.is_sentinel());
+    expect(p.ref.capacity() == 8usize);
+    expect(p.ref.is_empty());
+
+    -- 16-byte aligned u128 elements preserve alignment past the header
+    var wide = ThinVec<u128>.new();
+    wide.ref.push(1u128);
+    wide.ref.push(2u128);
+    wide.ref.push(3u128);
+    let u128_align = builtin.mem.align_of<u128>();
+    expect(u128_align >= 8usize);
+    expect(builtin.math.bit_and<usize>(wide.ref.as_addr(), u128_align - 1usize) == 0usize);
+    expect(wide.ref.get(0usize) matches 1u128?);
+    expect(wide.ref.get(2usize) matches 3u128?);
+
+    -- swap, replace, swap_remove
+    expect(wide.ref.swap(0usize, 2usize));
+    expect(wide.ref.replace(1usize, 99u128) matches 2u128?);
+    expect(wide.ref.swap_remove(0usize) matches 3u128?);
+    expect(wide.ref.len() == 2usize);
+    expect(wide.ref.get(0usize) matches 1u128?);
+    expect(wide.ref.get(1usize) matches 99u128?);
+
+    -- Early-break iterator Drop safety
+    var dropped: usize = 0usize;
+    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    do {
+        var tv = ThinVec<DropCounter>.new();
+        tv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
+        tv.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
+        tv.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        for item in tv {
+            if item.id == 1u64 {
+                break;
+            }
+        }
+    };
+    expect(dropped == 3usize);
+}
