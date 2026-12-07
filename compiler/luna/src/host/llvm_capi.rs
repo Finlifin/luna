@@ -17,13 +17,16 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     const RTLD_NOW_LOCAL: c_int = 0x2 | 0x4; // RTLD_NOW | RTLD_LOCAL
+
     #[cfg(not(target_os = "macos"))]
     const RTLD_NOW_LOCAL: c_int = 0x2; // RTLD_NOW (0x2) | RTLD_LOCAL (0x0)
 
     #[cfg_attr(target_os = "linux", link(name = "dl"))]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+
         fn dlclose(handle: *mut c_void) -> c_int;
     }
 
@@ -31,71 +34,97 @@ mod imp {
     struct LLVMOpaqueContext {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueModule {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueMemoryBuffer {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueTargetMachine {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueTarget {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueTargetData {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaquePassBuilderOptions {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueError {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueNamedMDNode {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueValue {
         _private: [u8; 0],
     }
+
     #[repr(C)]
     struct LLVMOpaqueType {
         _private: [u8; 0],
     }
 
     type LLVMBool = c_int;
+
     type LLVMContextRef = *mut LLVMOpaqueContext;
+
     type LLVMModuleRef = *mut LLVMOpaqueModule;
+
     type LLVMMemoryBufferRef = *mut LLVMOpaqueMemoryBuffer;
+
     type LLVMTargetMachineRef = *mut LLVMOpaqueTargetMachine;
+
     type LLVMTargetRef = *mut LLVMOpaqueTarget;
+
     type LLVMTargetDataRef = *mut LLVMOpaqueTargetData;
+
     type LLVMPassBuilderOptionsRef = *mut LLVMOpaquePassBuilderOptions;
+
     type LLVMErrorRef = *mut LLVMOpaqueError;
+
     type LLVMNamedMDNodeRef = *mut LLVMOpaqueNamedMDNode;
+
     type LLVMValueRef = *mut LLVMOpaqueValue;
+
     type LLVMTypeRef = *mut LLVMOpaqueType;
 
     const LLVM_CODEGEN_LEVEL_NONE: c_int = 0;
+
     const LLVM_CODEGEN_LEVEL_LESS: c_int = 1;
+
     const LLVM_CODEGEN_LEVEL_DEFAULT: c_int = 2;
+
     const LLVM_CODEGEN_LEVEL_AGGRESSIVE: c_int = 3;
 
     const LLVM_RELOC_DEFAULT: c_int = 0;
+
     const LLVM_RELOC_PIC: c_int = 2;
 
     const LLVM_CODE_MODEL_DEFAULT: c_int = 0;
 
     const LLVM_ASSEMBLY_FILE: c_int = 0;
+
     const LLVM_OBJECT_FILE: c_int = 1;
 
     const LLVM_VERIFIER_RETURN_STATUS: c_int = 2;
@@ -202,6 +231,7 @@ mod imp {
     // creates an independent LLVMContext/LLVMModule/LLVMTargetMachine, and a
     // mutex serializes calls if `LLVMIsMultithreaded() == 0`.
     unsafe impl Send for LlvmCapi {}
+
     unsafe impl Sync for LlvmCapi {}
 
     unsafe fn resolve_symbol<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -927,6 +957,7 @@ mod imp {
             attrs: Option<&str>,
             optimization: OptimizationLevel,
         ) -> Result<(OwnedModule<'a>, TargetMachineGuard<'a>), String> {
+            let _timing = crate::timings::phase("llvm_capi_parse_opt");
             let context = ContextGuard::new(self)?;
             // Constant deterministic buffer name so `source_filename` is stable
             // across runs and `optimized_ir` is strictly idempotent.
@@ -1237,18 +1268,23 @@ mod imp {
         pub(crate) fn library_path(&self) -> &Path {
             unreachable!()
         }
+
         pub(crate) fn default_target_triple(&self) -> Result<String, String> {
             unreachable!()
         }
+
         pub(crate) fn host_cpu_name(&self) -> Option<String> {
             None
         }
+
         pub(crate) fn host_cpu_features(&self) -> Option<String> {
             None
         }
+
         pub(crate) fn probe_layout(&self, _triple: &str) -> Result<TargetLayout, String> {
             unreachable!()
         }
+
         pub(crate) fn optimized_ir(
             &self,
             _ir: &str,
@@ -1259,6 +1295,7 @@ mod imp {
         ) -> Result<String, String> {
             unreachable!()
         }
+
         pub(crate) fn bitcode(
             &self,
             _ir: &str,
@@ -1269,6 +1306,7 @@ mod imp {
         ) -> Result<Vec<u8>, String> {
             unreachable!()
         }
+
         pub(crate) fn object(
             &self,
             _ir: &str,
@@ -1279,6 +1317,7 @@ mod imp {
         ) -> Result<Vec<u8>, String> {
             unreachable!()
         }
+
         pub(crate) fn assembly(
             &self,
             _ir: &str,

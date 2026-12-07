@@ -4,7 +4,7 @@ use crate::{Budget, Error, Integer};
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Debug)]
@@ -95,12 +95,12 @@ impl DecimalLiteral {
             .collect::<String>();
         let nonzero = digits.trim_start_matches('0');
         if nonzero.is_empty() {
-            return Ok(DecimalValue {
-                digits: "0".into(),
-                exponent: Integer::zero(),
-                negative: self.negative,
-                coefficient_limbs: OnceLock::from(0),
-            });
+            return Ok(DecimalValue::new(
+                "0".into(),
+                Integer::zero(),
+                self.negative,
+                OnceLock::from(0),
+            ));
         }
         let canonical = nonzero.trim_end_matches('0');
         // Apply the same representation-size check as exact integer parsing.
@@ -109,12 +109,12 @@ impl DecimalLiteral {
         let exponent = self
             .exponent
             .add(&Integer::from_u128(removed as u128), budget)?;
-        Ok(DecimalValue {
-            digits: canonical.into(),
+        Ok(DecimalValue::new(
+            canonical.into(),
             exponent,
-            negative: self.negative,
-            coefficient_limbs: OnceLock::from(coefficient.bit_len().div_ceil(32)),
-        })
+            self.negative,
+            OnceLock::from(coefficient.bit_len().div_ceil(32)),
+        ))
     }
 
     pub fn to_f16_bits(&self, budget: &mut Budget) -> Result<u16, Error> {
@@ -145,12 +145,8 @@ impl fmt::Display for DecimalLiteral {
     }
 }
 
-/// A finite base-ten value. Private fields enforce a nonzero leading/trailing
-/// significand digit (except zero) and a zero exponent for zero. Identity keeps
-/// the sign of zero, because two numerically equal values may round differently.
-/// This is a literal-value building block, not the full language Float algebra.
 #[derive(Clone)]
-pub struct DecimalValue {
+struct DecimalValueData {
     digits: Box<str>,
     exponent: Integer,
     negative: bool,
@@ -159,21 +155,47 @@ pub struct DecimalValue {
     coefficient_limbs: OnceLock<usize>,
 }
 
+/// A finite base-ten value. Private fields enforce a nonzero leading/trailing
+/// significand digit (except zero) and a zero exponent for zero. Identity keeps
+/// the sign of zero, because two numerically equal values may round differently.
+/// This is a literal-value building block, not the full language Float algebra.
+#[derive(Clone)]
+pub struct DecimalValue(Arc<DecimalValueData>);
+
+const _: () = assert!(std::mem::size_of::<DecimalValue>() <= 8);
+
+impl DecimalValue {
+    fn new(
+        digits: Box<str>,
+        exponent: Integer,
+        negative: bool,
+        coefficient_limbs: OnceLock<usize>,
+    ) -> Self {
+        Self(Arc::new(DecimalValueData {
+            digits,
+            exponent,
+            negative,
+            coefficient_limbs,
+        }))
+    }
+}
+
 impl fmt::Debug for DecimalValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecimalValue")
-            .field("digits", &self.digits)
-            .field("exponent", &self.exponent)
-            .field("negative", &self.negative)
+            .field("digits", &self.0.digits)
+            .field("exponent", &self.0.exponent)
+            .field("negative", &self.0.negative)
             .finish()
     }
 }
 
 impl PartialEq for DecimalValue {
     fn eq(&self, other: &Self) -> bool {
-        self.negative == other.negative
-            && self.digits == other.digits
-            && self.exponent == other.exponent
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.negative == other.0.negative
+                && self.0.digits == other.0.digits
+                && self.0.exponent == other.0.exponent)
     }
 }
 
@@ -181,9 +203,9 @@ impl Eq for DecimalValue {}
 
 impl Hash for DecimalValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.digits.hash(state);
-        self.exponent.hash(state);
-        self.negative.hash(state);
+        self.0.digits.hash(state);
+        self.0.exponent.hash(state);
+        self.0.negative.hash(state);
     }
 }
 
@@ -206,18 +228,19 @@ impl DecimalValue {
     /// through a host float. Work is bounded by stored payload and fuel.
     pub fn to_literal(&self, budget: &mut Budget) -> Result<String, Error> {
         budget.charge(
-            self.digits
+            self.0
+                .digits
                 .len()
-                .saturating_add(self.exponent.bit_len().div_ceil(32))
+                .saturating_add(self.0.exponent.bit_len().div_ceil(32))
                 .saturating_add(8),
         )?;
         self.check_representation(budget)?;
-        let exponent = self.exponent.to_decimal_literal(budget)?;
+        let exponent = self.0.exponent.to_decimal_literal(budget)?;
         let mut spelling = String::new();
-        if self.negative {
+        if self.0.negative {
             spelling.push('-');
         }
-        spelling.push_str(&self.digits);
+        spelling.push_str(&self.0.digits);
         spelling.push_str(".0e");
         spelling.push_str(&exponent);
         Ok(spelling)
@@ -228,15 +251,15 @@ impl DecimalValue {
     /// serialization separately. No invocation result or type proof is cached.
     pub fn check_representation(&self, budget: &mut Budget) -> Result<(), Error> {
         budget.charge(1)?;
-        if self.exponent.bit_len().div_ceil(32) > budget.max_limbs {
+        if self.0.exponent.bit_len().div_ceil(32) > budget.max_limbs {
             return Err(Error::SizeLimit);
         }
-        let limbs = if let Some(limbs) = self.coefficient_limbs.get() {
+        let limbs = if let Some(limbs) = self.0.coefficient_limbs.get() {
             *limbs
         } else {
-            let coefficient = Integer::parse_literal(&self.digits, budget)?;
+            let coefficient = Integer::parse_literal(&self.0.digits, budget)?;
             let limbs = coefficient.bit_len().div_ceil(32);
-            let _ = self.coefficient_limbs.set(limbs);
+            let _ = self.0.coefficient_limbs.set(limbs);
             limbs
         };
         if limbs > budget.max_limbs {
@@ -246,19 +269,19 @@ impl DecimalValue {
     }
 
     pub fn digits(&self) -> &str {
-        &self.digits
+        &self.0.digits
     }
 
     pub fn exponent(&self) -> &Integer {
-        &self.exponent
+        &self.0.exponent
     }
 
     pub fn is_negative(&self) -> bool {
-        self.negative
+        self.0.negative
     }
 
     pub fn is_zero(&self) -> bool {
-        self.digits.as_ref() == "0"
+        self.0.digits.as_ref() == "0"
     }
 
     pub fn to_f16_bits(&self, budget: &mut Budget) -> Result<u16, Error> {
@@ -292,12 +315,12 @@ impl DecimalValue {
     }
 
     fn coefficient(&self, budget: &mut Budget) -> Result<Integer, Error> {
-        budget.charge(self.exponent.bit_len().div_ceil(32).saturating_add(1))?;
-        if self.exponent.bit_len().div_ceil(32) > budget.max_limbs {
+        budget.charge(self.0.exponent.bit_len().div_ceil(32).saturating_add(1))?;
+        if self.0.exponent.bit_len().div_ceil(32) > budget.max_limbs {
             return Err(Error::SizeLimit);
         }
-        let value = Integer::parse_literal(&self.digits, budget)?;
-        if self.negative {
+        let value = Integer::parse_literal(&self.0.digits, budget)?;
+        if self.0.negative {
             value.negate(budget)
         } else {
             Ok(value)
@@ -312,12 +335,12 @@ impl DecimalValue {
     ) -> Result<Self, Error> {
         if value.is_zero() {
             budget.charge(1)?;
-            return Ok(Self {
-                digits: "0".into(),
-                exponent: Integer::zero(),
-                negative: negative_zero,
-                coefficient_limbs: OnceLock::from(0),
-            });
+            return Ok(Self::new(
+                "0".into(),
+                Integer::zero(),
+                negative_zero,
+                OnceLock::from(0),
+            ));
         }
         let spelling = value.to_decimal_literal(budget)?;
         let magnitude = spelling.strip_prefix('-').unwrap_or(&spelling);
@@ -327,16 +350,16 @@ impl DecimalValue {
             &Integer::from_u128((magnitude.len() - canonical.len()) as u128),
             budget,
         )?;
-        Ok(Self {
-            digits: canonical.into(),
+        Ok(Self::new(
+            canonical.into(),
             exponent,
-            negative: value.is_negative(),
-            coefficient_limbs: if canonical.len() == magnitude.len() {
+            value.is_negative(),
+            if canonical.len() == magnitude.len() {
                 OnceLock::from(value.bit_len().div_ceil(32))
             } else {
                 OnceLock::new()
             },
-        })
+        ))
     }
 
     /// Exact finite multiplication. Zero signs multiply by exclusive-or.
@@ -347,9 +370,14 @@ impl DecimalValue {
         let exponent = if product.is_zero() {
             Integer::zero()
         } else {
-            self.exponent.add(&other.exponent, budget)?
+            self.0.exponent.add(&other.0.exponent, budget)?
         };
-        Self::from_coefficient(product, exponent, self.negative ^ other.negative, budget)
+        Self::from_coefficient(
+            product,
+            exponent,
+            self.0.negative ^ other.0.negative,
+            budget,
+        )
     }
 
     fn aligned_coefficient(
@@ -358,12 +386,14 @@ impl DecimalValue {
         budget: &mut Budget,
     ) -> Result<Integer, Error> {
         let shift = self
+            .0
             .exponent
             .subtract(exponent, budget)?
             .to_u128()
             .map_err(|_| Error::SizeLimit)?;
         let shift = usize::try_from(shift).map_err(|_| Error::SizeLimit)?;
         let width = self
+            .0
             .digits
             .len()
             .checked_add(shift)
@@ -375,10 +405,10 @@ impl DecimalValue {
         }
         budget.charge(width)?;
         let mut spelling = String::with_capacity(width);
-        spelling.push_str(&self.digits);
+        spelling.push_str(&self.0.digits);
         spelling.extend(std::iter::repeat_n('0', shift));
         let value = Integer::parse_literal(&spelling, budget)?;
-        if self.negative {
+        if self.0.negative {
             value.negate(budget)
         } else {
             Ok(value)
@@ -394,19 +424,19 @@ impl DecimalValue {
             return Self::from_coefficient(
                 Integer::zero(),
                 Integer::zero(),
-                self.negative && other.negative,
+                self.0.negative && other.0.negative,
                 budget,
             );
         }
         if self.is_zero() {
-            budget.charge(other.digits.len())?;
+            budget.charge(other.0.digits.len())?;
             return Ok(other.clone());
         }
         if other.is_zero() {
-            budget.charge(self.digits.len())?;
+            budget.charge(self.0.digits.len())?;
             return Ok(self.clone());
         }
-        let exponent = std::cmp::min(&self.exponent, &other.exponent);
+        let exponent = std::cmp::min(&self.0.exponent, &other.0.exponent);
         let left = self.aligned_coefficient(exponent, budget)?;
         let right = other.aligned_coefficient(exponent, budget)?;
         let sum = left.add(&right, budget)?;
@@ -420,18 +450,19 @@ impl DecimalValue {
     /// Negate without decimal rounding; both zero signs remain representable.
     pub fn negate(&self, budget: &mut Budget) -> Result<Self, Error> {
         budget.charge(
-            self.digits
+            self.0
+                .digits
                 .len()
-                .saturating_add(self.exponent.bit_len().div_ceil(32))
+                .saturating_add(self.0.exponent.bit_len().div_ceil(32))
                 .saturating_add(1),
         )?;
-        if self.exponent.bit_len().div_ceil(32) > budget.max_limbs {
+        if self.0.exponent.bit_len().div_ceil(32) > budget.max_limbs {
             return Err(Error::SizeLimit);
         }
-        Integer::parse_literal(&self.digits, budget)?;
-        let mut result = self.clone();
+        Integer::parse_literal(&self.0.digits, budget)?;
+        let mut result = (*self.0).clone();
         result.negative = !result.negative;
-        Ok(result)
+        Ok(Self(Arc::new(result)))
     }
 
     /// Compare exact finite decimals without constructing a power of ten.
@@ -439,16 +470,17 @@ impl DecimalValue {
     pub fn compare(&self, other: &Self, budget: &mut Budget) -> Result<std::cmp::Ordering, Error> {
         use std::cmp::Ordering;
         budget.charge(
-            self.digits
+            self.0
+                .digits
                 .len()
-                .saturating_add(other.digits.len())
+                .saturating_add(other.0.digits.len())
                 .saturating_add(1),
         )?;
         if self.is_zero() && other.is_zero() {
             return Ok(Ordering::Equal);
         }
-        let left_negative = self.negative && !self.is_zero();
-        let right_negative = other.negative && !other.is_zero();
+        let left_negative = self.0.negative && !self.is_zero();
+        let right_negative = other.0.negative && !other.is_zero();
         if left_negative != right_negative {
             return Ok(if left_negative {
                 Ordering::Less
@@ -462,11 +494,13 @@ impl DecimalValue {
             Ordering::Greater
         } else {
             let left_order = self
+                .0
                 .exponent
-                .add(&Integer::from_u128(self.digits.len() as u128), budget)?;
+                .add(&Integer::from_u128(self.0.digits.len() as u128), budget)?;
             let right_order = other
+                .0
                 .exponent
-                .add(&Integer::from_u128(other.digits.len() as u128), budget)?;
+                .add(&Integer::from_u128(other.0.digits.len() as u128), budget)?;
             budget.charge(
                 left_order
                     .bit_len()
@@ -476,13 +510,15 @@ impl DecimalValue {
             )?;
             match left_order.cmp(&right_order) {
                 Ordering::Equal => {
-                    let width = self.digits.len().max(other.digits.len());
-                    self.digits
+                    let width = self.0.digits.len().max(other.0.digits.len());
+                    self.0
+                        .digits
                         .bytes()
                         .chain(std::iter::repeat(b'0'))
                         .take(width)
                         .cmp(
                             other
+                                .0
                                 .digits
                                 .bytes()
                                 .chain(std::iter::repeat(b'0'))
@@ -505,7 +541,7 @@ impl fmt::Display for DecimalValue {
         write!(
             f,
             "(decimal-value (negative {}) (digits {:?}) (exponent {}))",
-            self.negative, self.digits, self.exponent
+            self.0.negative, self.0.digits, self.0.exponent
         )
     }
 }

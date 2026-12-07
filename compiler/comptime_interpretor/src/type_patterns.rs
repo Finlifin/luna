@@ -233,8 +233,8 @@ impl<'a> Interpreter<'a> {
                 if wild {
                     None
                 } else {
-                    let struct_definition = self.structs.get(&declaration).cloned();
-                    let enum_definition = self.enums.get(&declaration).cloned();
+                    let struct_definition = self.structs.handle(&declaration);
+                    let enum_definition = self.enums.handle(&declaration);
                     let newtype_definition = self.newtypes.handle(&declaration);
                     let domains = if let Some(def) = struct_definition.as_ref() {
                         def.parameter_types.as_slice()

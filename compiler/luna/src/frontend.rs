@@ -306,7 +306,7 @@ fn check_nir_package_arc(
             && !has_effects
             && borrows.is_empty()
             && fields.is_empty();
-        if is_unconditional {
+        if !function.is_unsafe {
             precheck_roots.push(iir::InstanceKey {
                 declaration: function.declaration,
                 arguments: vec![].into(),
@@ -325,7 +325,7 @@ fn check_nir_package_arc(
         let _ = instantiation_session.precheck_reachable_roots(&precheck_roots, &mut precheck_fuel);
     }
 
-    let worker_count = jobs.clamp(1, 10).min(classified.len());
+    let worker_count = jobs.max(1).min(classified.len());
     if worker_count > 1 {
         // Schedule heaviest function bodies first (LPT) so long tails start at
         // t=0 and shorter functions fill in dynamically across persistent workers,
@@ -507,6 +507,8 @@ fn check_classified_primary_function<'a>(
             function,
             has_callables || has_effects,
             budget,
+            cleanup_scratch_package,
+            instantiation_session,
         )?;
     }
     Ok(())
@@ -569,14 +571,17 @@ fn collect_parameter_borrows(
     Ok((borrows, fields))
 }
 
-fn check_borrowed_or_higher_order_function(
-    context: &crate::resources::ProtocolContext,
+#[allow(clippy::too_many_arguments)]
+fn check_borrowed_or_higher_order_function<'a>(
+    context: &'a crate::resources::ProtocolContext,
     original_package: &nir::program::Package,
     locator: Option<&elaboration::program::CallSourceLocator>,
     drop: nir::DeclarationId,
     function: &nir::program::Function,
     is_higher_order: bool,
     budget: elaboration::ptc::Budget,
+    scratch_package: &mut Option<nir::program::Package>,
+    instantiation_session: &mut elaboration::materialization::InstantiationSession<'a>,
 ) -> Result<(), String> {
     let declaration = function.declaration;
     let entry_key = iir::InstanceKey {
@@ -586,13 +591,16 @@ fn check_borrowed_or_higher_order_function(
     let mut roots = vec![entry_key.clone()];
     let mut fuel = budget.steps;
     let world = context.world();
+    let base_package = context.package();
+    let mut construction_budget = budget;
 
     for _round in 0..64 {
-        let graph = match elaboration::materialization::instantiate_in_source(
-            context.source(),
+        let graph = match elaboration::materialization::extend_with_types_in_session(
+            instantiation_session,
             &roots,
+            &[],
             Default::default(),
-            budget,
+            &mut construction_budget,
         ) {
             Ok(graph) => graph,
             Err(err) if err.contains("IIR non-direct effects require control ABI lowering") => {
@@ -620,8 +628,23 @@ fn check_borrowed_or_higher_order_function(
             }
         };
 
-        let mut view = context.package().clone();
-        view.runtime_instances = graph
+        let generated_enums: Vec<nir::program::Enum> = graph
+            .nominals
+            .iter()
+            .filter_map(|nominal| match &nominal.definition {
+                iir::NominalDefinition::Enum(definition)
+                    if !base_package
+                        .enums
+                        .iter()
+                        .any(|source| source.declaration == definition.declaration) =>
+                {
+                    Some(definition.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let local_runtime_instances: Vec<nir::program::RuntimeInstance> = graph
             .functions
             .iter()
             .map(|instance| nir::program::RuntimeInstance {
@@ -631,7 +654,16 @@ fn check_borrowed_or_higher_order_function(
                 cleanup_accesses: Vec::new(),
             })
             .collect();
-        view.dispatch_instances = graph.dispatch.clone().into();
+
+        let active_package: &nir::program::Package = if generated_enums.is_empty() {
+            base_package
+        } else {
+            let view = scratch_package.get_or_insert_with(|| base_package.clone());
+            view.enums.truncate(base_package.enums.len());
+            view.runtime_instances.clear();
+            view.enums.extend(generated_enums);
+            view
+        };
 
         let graph_roots: Vec<(&nir::program::Function, &[nir::Term])> = graph
             .functions
@@ -639,20 +671,26 @@ fn check_borrowed_or_higher_order_function(
             .map(|instance| (&instance.function, instance.key.arguments.as_ref()))
             .collect();
         let graph_has_text = elaboration::verification::memory::reachable_contains_str(
-            &view,
+            active_package,
             &graph_roots,
             &[],
             &[],
             &mut fuel,
         )?;
 
-        let dispatch_catalog = elaboration::materialization::BorrowedCatalog::new(&view);
-        let dispatch_source =
-            elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog);
-        let mut verification_session = elaboration::verification::PackageSession::new(&view)
-            .with_source(dispatch_source)
-            .with_dispatch(&graph.dispatch)
-            .with_global_runtime_deliveries(&graph.global_runtime_deliveries);
+        let dispatch_catalog;
+        let dispatch_source = if std::ptr::eq(active_package, base_package) {
+            context.source()
+        } else {
+            dispatch_catalog = elaboration::materialization::BorrowedCatalog::new(active_package);
+            elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog)
+        };
+        let mut verification_session =
+            elaboration::verification::PackageSession::new(active_package)
+                .with_runtime_instances(&local_runtime_instances)
+                .with_source(dispatch_source)
+                .with_dispatch(&graph.dispatch)
+                .with_global_runtime_deliveries(&graph.global_runtime_deliveries);
 
         let text_provenance = if graph_has_text {
             for root in &roots {

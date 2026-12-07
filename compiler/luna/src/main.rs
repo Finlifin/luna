@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    luna::timings::init();
     let mut command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(message) => {
@@ -29,7 +30,9 @@ fn main() -> ExitCode {
 
     if let Command::Run(mut request) = command {
         request.options.incremental.single_shot = true;
-        return match request.execute() {
+        let run_res = request.execute();
+        luna::timings::report_if_enabled();
+        return match run_res {
             Ok(code) => ExitCode::from(code as u8),
             Err(message) => {
                 if !luna::diagnostic_render::has_emitted_diagnostic() {
@@ -542,6 +545,7 @@ fn main() -> ExitCode {
             }),
     };
 
+    luna::timings::report_if_enabled();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

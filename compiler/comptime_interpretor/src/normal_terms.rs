@@ -662,7 +662,7 @@ impl Value {
                     charge(budget, 1)?;
                     scope.inspect_type(ty, budget)?;
                     scope.inspect_term(term, budget)?;
-                    term.clone()
+                    term.as_ref().clone()
                 }
 
                 scalar => return scalar.freeze_scalar_term(budget),

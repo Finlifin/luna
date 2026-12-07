@@ -1020,9 +1020,221 @@ impl crate::program::Package {
         std::collections::BTreeMap<crate::DeclarationId, Term>,
         crate::type_computations::Error,
     > {
-        let mut result = self.declaration_parameter_domains_base_checked(fuel)?;
+        let mut result = (*self.declaration_parameter_domains_base_arc_checked(fuel)?).clone();
         Self::merge_function_parameter_domains(&mut result, &self.function_parameters, fuel)?;
         Ok(result)
+    }
+
+    /// Share the validated declaration parameter domains behind an `Arc`, avoiding
+    /// cloning the base map when the package's `SharedVec` declaration tables
+    /// match a cached entry while preserving exact fuel accounting.
+    pub fn declaration_parameter_domains_arc_checked(
+        &self,
+        fuel: &mut usize,
+    ) -> Result<
+        std::sync::Arc<std::collections::BTreeMap<crate::DeclarationId, Term>>,
+        crate::type_computations::Error,
+    > {
+        if self.function_parameters.is_empty() {
+            return self.declaration_parameter_domains_base_arc_checked(fuel);
+        }
+        struct FullDomainsKey {
+            traits: crate::SharedVecKey<crate::program::Trait>,
+            structs: crate::SharedVecKey<crate::program::Struct>,
+            enums: crate::SharedVecKey<crate::program::Enum>,
+            implementations: crate::SharedVecKey<crate::program::Implementation>,
+            newtypes: crate::SharedVecKey<crate::newtypes::Newtype>,
+            alias_contracts: crate::SharedVecKey<crate::type_aliases::Contract>,
+            function_parameters: crate::SharedVecKey<crate::function_parameters::Declaration>,
+        }
+        impl FullDomainsKey {
+            fn from_package(pkg: &crate::program::Package) -> Self {
+                Self {
+                    traits: pkg.traits.weak_key(),
+                    structs: pkg.structs.weak_key(),
+                    enums: pkg.enums.weak_key(),
+                    implementations: pkg.implementations.weak_key(),
+                    newtypes: pkg.newtypes.weak_key(),
+                    alias_contracts: pkg.alias_contracts.weak_key(),
+                    function_parameters: pkg.function_parameters.weak_key(),
+                }
+            }
+            fn is_alive(&self) -> bool {
+                self.traits.is_alive()
+                    && self.structs.is_alive()
+                    && self.enums.is_alive()
+                    && self.implementations.is_alive()
+                    && self.newtypes.is_alive()
+                    && self.alias_contracts.is_alive()
+                    && self.function_parameters.is_alive()
+            }
+            fn matches(&self, pkg: &crate::program::Package) -> bool {
+                self.function_parameters.matches(&pkg.function_parameters)
+                    && self.traits.matches(&pkg.traits)
+                    && self.structs.matches(&pkg.structs)
+                    && self.enums.matches(&pkg.enums)
+                    && self.implementations.matches(&pkg.implementations)
+                    && self.newtypes.matches(&pkg.newtypes)
+                    && self.alias_contracts.matches(&pkg.alias_contracts)
+            }
+        }
+        struct FullDomainsEntry {
+            key: FullDomainsKey,
+            domains: std::sync::Arc<std::collections::BTreeMap<crate::DeclarationId, Term>>,
+            fuel_cost: usize,
+        }
+        const MAX_FULL_DOMAINS_CACHE: usize = 32;
+        thread_local! {
+            static FULL_DOMAINS_CACHE: std::cell::RefCell<Vec<FullDomainsEntry>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let cached = FULL_DOMAINS_CACHE.with(|cell| {
+            let Ok(mut entries) = cell.try_borrow_mut() else {
+                return None;
+            };
+            entries.retain(|entry| entry.key.is_alive());
+            let pos = entries.iter().position(|entry| entry.key.matches(self))?;
+            if *fuel < entries[pos].fuel_cost {
+                return None;
+            }
+            let hit = (
+                std::sync::Arc::clone(&entries[pos].domains),
+                entries[pos].fuel_cost,
+            );
+            if pos > 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            Some(hit)
+        });
+        if let Some((domains, fuel_cost)) = cached {
+            *fuel -= fuel_cost;
+            return Ok(domains);
+        }
+
+        let before = *fuel;
+        let base = self.declaration_parameter_domains_base_arc_checked(fuel)?;
+        let mut result = (*base).clone();
+        Self::merge_function_parameter_domains(&mut result, &self.function_parameters, fuel)?;
+        let fuel_cost = before - *fuel;
+        let computed = std::sync::Arc::new(result);
+        FULL_DOMAINS_CACHE.with(|cell| {
+            if let Ok(mut entries) = cell.try_borrow_mut() {
+                entries.retain(|entry| entry.key.is_alive() && !entry.key.matches(self));
+                if entries.len() >= MAX_FULL_DOMAINS_CACHE {
+                    entries.pop();
+                }
+                entries.insert(
+                    0,
+                    FullDomainsEntry {
+                        key: FullDomainsKey::from_package(self),
+                        domains: std::sync::Arc::clone(&computed),
+                        fuel_cost,
+                    },
+                );
+            }
+        });
+        Ok(computed)
+    }
+
+    fn declaration_parameter_domains_base_arc_checked(
+        &self,
+        fuel: &mut usize,
+    ) -> Result<
+        std::sync::Arc<std::collections::BTreeMap<crate::DeclarationId, Term>>,
+        crate::type_computations::Error,
+    > {
+        struct BaseDomainsKey {
+            traits: crate::SharedVecKey<crate::program::Trait>,
+            structs: crate::SharedVecKey<crate::program::Struct>,
+            enums: crate::SharedVecKey<crate::program::Enum>,
+            implementations: crate::SharedVecKey<crate::program::Implementation>,
+            newtypes: crate::SharedVecKey<crate::newtypes::Newtype>,
+            alias_contracts: crate::SharedVecKey<crate::type_aliases::Contract>,
+        }
+        impl BaseDomainsKey {
+            fn from_package(pkg: &crate::program::Package) -> Self {
+                Self {
+                    traits: pkg.traits.weak_key(),
+                    structs: pkg.structs.weak_key(),
+                    enums: pkg.enums.weak_key(),
+                    implementations: pkg.implementations.weak_key(),
+                    newtypes: pkg.newtypes.weak_key(),
+                    alias_contracts: pkg.alias_contracts.weak_key(),
+                }
+            }
+            fn is_alive(&self) -> bool {
+                self.traits.is_alive()
+                    && self.structs.is_alive()
+                    && self.enums.is_alive()
+                    && self.implementations.is_alive()
+                    && self.newtypes.is_alive()
+                    && self.alias_contracts.is_alive()
+            }
+            fn matches(&self, pkg: &crate::program::Package) -> bool {
+                self.traits.matches(&pkg.traits)
+                    && self.structs.matches(&pkg.structs)
+                    && self.enums.matches(&pkg.enums)
+                    && self.implementations.matches(&pkg.implementations)
+                    && self.newtypes.matches(&pkg.newtypes)
+                    && self.alias_contracts.matches(&pkg.alias_contracts)
+            }
+        }
+        struct BaseDomainsEntry {
+            key: BaseDomainsKey,
+            domains: std::sync::Arc<std::collections::BTreeMap<crate::DeclarationId, Term>>,
+            fuel_cost: usize,
+        }
+        const MAX_BASE_DOMAINS_CACHE: usize = 32;
+        thread_local! {
+            static BASE_DOMAINS_CACHE: std::cell::RefCell<Vec<BaseDomainsEntry>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        let cached = BASE_DOMAINS_CACHE.with(|cell| {
+            let Ok(mut entries) = cell.try_borrow_mut() else {
+                return None;
+            };
+            entries.retain(|entry| entry.key.is_alive());
+            let pos = entries.iter().position(|entry| entry.key.matches(self))?;
+            if *fuel < entries[pos].fuel_cost {
+                return None;
+            }
+            let hit = (
+                std::sync::Arc::clone(&entries[pos].domains),
+                entries[pos].fuel_cost,
+            );
+            if pos > 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            Some(hit)
+        });
+        if let Some((domains, fuel_cost)) = cached {
+            *fuel -= fuel_cost;
+            return Ok(domains);
+        }
+
+        let before = *fuel;
+        let computed = std::sync::Arc::new(self.declaration_parameter_domains_base_checked(fuel)?);
+        let fuel_cost = before - *fuel;
+        BASE_DOMAINS_CACHE.with(|cell| {
+            if let Ok(mut entries) = cell.try_borrow_mut() {
+                entries.retain(|entry| entry.key.is_alive() && !entry.key.matches(self));
+                if entries.len() >= MAX_BASE_DOMAINS_CACHE {
+                    entries.pop();
+                }
+                entries.insert(
+                    0,
+                    BaseDomainsEntry {
+                        key: BaseDomainsKey::from_package(self),
+                        domains: std::sync::Arc::clone(&computed),
+                        fuel_cost,
+                    },
+                );
+            }
+        });
+        Ok(computed)
     }
 
     /// Validate and collect parameter domains from `traits` and `implementations`

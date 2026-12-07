@@ -151,13 +151,13 @@ impl Storage {
     }
 
     pub(crate) fn pointer(&self, pointee: Term, fields: Vec<Projection>) -> PointerValue {
-        PointerValue {
+        PointerValue(Box::new(PointerValueData {
             target: Arc::downgrade(&self.0),
             responsibility: Arc::downgrade(&self.1),
             ownership_guards: vec![],
             pointee,
             fields,
-        }
+        }))
     }
 
     /// Resolve an elaborated assignment without dropping its nominal owner or
@@ -291,13 +291,13 @@ impl Storage {
                 .push((Arc::downgrade(&self.1), path.to_vec()));
             return Ok(pointer);
         }
-        Ok(PointerValue {
+        Ok(PointerValue(Box::new(PointerValueData {
             target: Arc::downgrade(&self.0),
             responsibility: Arc::downgrade(&self.1),
             ownership_guards: vec![],
             pointee,
             fields,
-        })
+        })))
     }
 }
 
@@ -316,7 +316,7 @@ pub(crate) enum Projection {
 }
 
 #[derive(Clone)]
-pub struct PointerValue {
+pub struct PointerValueData {
     target: Weak<Mutex<Value>>,
     responsibility: Weak<Mutex<Responsibility>>,
     // Reaching shared capture storage does not erase the old enclosing owner's
@@ -325,6 +325,23 @@ pub struct PointerValue {
     ownership_guards: Vec<(Weak<Mutex<Responsibility>>, Vec<usize>)>,
     pub(crate) pointee: Term,
     fields: Vec<Projection>,
+}
+
+#[derive(Clone)]
+pub struct PointerValue(Box<PointerValueData>);
+
+impl std::ops::Deref for PointerValue {
+    type Target = PointerValueData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PointerValue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl PointerValue {

@@ -790,7 +790,7 @@ impl Checker<'_, '_> {
                 K::TypeValue(value.clone())
             }
             Value::NormalForm { term, ty: actual } => {
-                if actual != &ty {
+                if actual.as_ref() != &ty {
                     return Err(error(span, "constant normal form identity mismatch"));
                 }
                 self.charge_constant_type_copy(actual, span)?;
@@ -801,7 +801,7 @@ impl Checker<'_, '_> {
                     .map_err(|cause| error(span, cause.to_string()))?;
                 term.check_scope(&frames)
                     .map_err(|cause| error(span, cause.to_string()))?;
-                K::ComptimeValue(term.clone())
+                K::ComptimeValue(term.as_ref().clone())
             }
             Value::Description(description) => {
                 if ty != p(P::Type) {

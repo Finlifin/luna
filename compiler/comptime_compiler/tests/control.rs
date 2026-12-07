@@ -1,6 +1,7 @@
 use comptime_compiler::{Error, compile};
 use nir::program::{Expr, ExprKind as K, LocalId, SourceRange};
 use nir::{Primitive, Term};
+
 fn expr(kind: K) -> Expr {
     Expr {
         source: SourceRange { start: 1, end: 2 },
@@ -8,6 +9,7 @@ fn expr(kind: K) -> Expr {
         kind,
     }
 }
+
 #[test]
 fn linear_compilation_has_bounded_work_and_deterministic_dump() {
     let body = expr(K::Block {
@@ -20,6 +22,7 @@ fn linear_compilation_has_bounded_work_and_deterministic_dump() {
     assert_eq!(first, compile(&body, &mut 100).unwrap().to_string());
     assert!(matches!(compile(&body, &mut 1), Err(Error::Budget(_))));
 }
+
 #[test]
 fn widening_a_clause_packet_does_not_allocate_registers_for_retained_values() {
     let flag = Term::Primitive(Primitive::Bool);
@@ -75,6 +78,7 @@ fn definition_evidence_and_invalid_transfers_never_publish_partial_code() {
         Err(Error::InvalidControl(_))
     ));
 }
+
 #[test]
 fn compiler_control_nesting_does_not_use_the_host_stack() {
     let mut body = expr(K::Unit);
@@ -221,12 +225,7 @@ fn compiled_dynamic_plan_releases_the_callee_and_keeps_its_public_interface() {
         .instructions()
         .iter()
         .find_map(|instruction| match &instruction.op {
-            Op::TypeInputPlan {
-                plan,
-                environment,
-                selected: Some(_),
-                ..
-            } => Some((plan, environment)),
+            Op::TypeInputPlan(op) if op.selected.is_some() => Some((&op.plan, &op.environment)),
             _ => None,
         })
         .unwrap();
@@ -300,7 +299,7 @@ fn default_templates_are_owned_and_copy_work_is_bounded() {
         .instructions()
         .iter()
         .find_map(|instruction| match &instruction.op {
-            comptime_compiler::Op::DefaultArgument { imports, .. } => Some(imports),
+            comptime_compiler::Op::DefaultArgument(op) => Some(&op.imports),
             _ => None,
         })
         .unwrap();
@@ -866,8 +865,8 @@ fn normal_plan_templates_own_inputs_and_capture_only_free_bindings() {
             .instructions()
             .iter()
             .find_map(|instruction| {
-                if let comptime_compiler::Op::TypeInputPlan { environment, .. } = &instruction.op {
-                    Some(environment)
+                if let comptime_compiler::Op::TypeInputPlan(op) = &instruction.op {
+                    Some(&op.environment)
                 } else {
                     None
                 }
@@ -896,9 +895,9 @@ fn normal_plan_templates_own_inputs_and_capture_only_free_bindings() {
             .unwrap()
             .1;
         assert!(collision_code.instructions().iter().any(|instruction| {
-            matches!(&instruction.op, comptime_compiler::Op::TypeInputPlan { environment, collisions, plan, .. }
-                if collisions == &[slot] && plan.locals().as_ref() == [first, second]
-                    && environment.iter().map(|(id, _)| *id).eq([external]))
+            matches!(&instruction.op, comptime_compiler::Op::TypeInputPlan(op)
+                if op.collisions == [slot] && op.plan.locals().as_ref() == [first, second]
+                    && op.environment.iter().map(|(id, _)| *id).eq([external]))
         }));
         let K::NormalFormType {
             plan: Some(plan), ..
@@ -1345,8 +1344,8 @@ fn borrowed_selectors_share_constant_storage_without_losing_use_sites() {
     for instruction in code.instructions() {
         match &instruction.op {
             Op::Constant { constant, .. } => sites.push((*constant, instruction.source)),
-            Op::LocalObjectAccess { selectors, .. } => {
-                let [Selector::Literal(constant, source)] = selectors.as_slice() else {
+            Op::LocalObjectAccess(op) => {
+                let [Selector::Literal(constant, source)] = op.selectors.as_slice() else {
                     panic!("expected a constant selector")
                 };
                 sites.push((*constant, *source));

@@ -23,8 +23,10 @@ pub(super) struct Prepared<'a> {
     pub(super) associated_initializers: associated_catalog::Catalog<'a>,
     pub(super) functions: nir::callable_source::Callables<'a>,
 
-    pub(super) structs: layout_catalog::Catalog<generated_structs::StructDefinition<'a>>,
-    pub(super) enums: layout_catalog::Catalog<generated_enums::EnumDefinition<'a>>,
+    pub(super) structs:
+        layout_catalog::Catalog<'a, nir::program::Struct, generated_structs::StructDefinition<'a>>,
+    pub(super) enums:
+        layout_catalog::Catalog<'a, nir::program::Enum, generated_enums::EnumDefinition<'a>>,
 }
 
 impl<'a> Interpreter<'a> {

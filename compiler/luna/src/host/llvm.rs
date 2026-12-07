@@ -4645,11 +4645,7 @@ fn emit_graph_unit(
     fn is_simd_scalar_elem(ty: &Ty) -> bool {
         matches!(
             ty,
-            Ty::Int(8 | 16 | 32 | 64, _)
-                | Ty::Float16
-                | Ty::BFloat16
-                | Ty::Float32
-                | Ty::Float64
+            Ty::Int(8 | 16 | 32 | 64, _) | Ty::Float16 | Ty::BFloat16 | Ty::Float32 | Ty::Float64
         )
     }
     fn ty_contains_simd_array(ty: &Ty) -> bool {
@@ -4809,7 +4805,11 @@ fn emit_graph_unit(
             declarations: &mut declarations,
             text_constants: &mut text_constants,
             attr_table: Some(attr_table),
-            bitvec_cache: Some(bitvec_cache),
+            bitvec_cache: if emit_options.optimization == crate::host::OptimizationLevel::O0 {
+                None
+            } else {
+                Some(bitvec_cache)
+            },
             safety_contracts,
             emit_assumes: emit_options.emit_assumes_for_package(owner_package),
             serial: 0,
@@ -5047,13 +5047,7 @@ fn emit_graph_unit(
     let direct_callees: Vec<Vec<usize>> = all_direct_callees
         .iter()
         .enumerate()
-        .map(|(self_idx, callees)| {
-            callees
-                .iter()
-                .copied()
-                .filter(|&j| j != self_idx)
-                .collect()
-        })
+        .map(|(self_idx, callees)| callees.iter().copied().filter(|&j| j != self_idx).collect())
         .collect();
     let is_recursive = recursive_function_mask(&all_direct_callees);
     for b in &mut emitted_bodies {
@@ -5158,7 +5152,11 @@ fn emit_graph_unit(
         &template_identities,
         &mut text_constants,
         attr_table,
-        bitvec_cache,
+        if emit_options.optimization == crate::host::OptimizationLevel::O0 {
+            None
+        } else {
+            Some(bitvec_cache)
+        },
         schedule,
         resolved_target_triple,
         safety_contracts,
@@ -5486,6 +5484,7 @@ pub(super) fn emit_with_entry_mode_for_target_and_contracts(
     safety_contracts: Option<&nir::program::SafetyContracts>,
     emit_options: &crate::host::HostEmitOptions,
 ) -> Result<String, String> {
+    let _timing = crate::timings::phase("llvm_emit_ir");
     let mut resolved_target_triple = target_triple.map(|t| Some(t.to_owned()));
     let mut attr_table = attributes::AttributeTable::default();
     let mut bitvec_cache = bitvec_opt::SynthesisCache::new();

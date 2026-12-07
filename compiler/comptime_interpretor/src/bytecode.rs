@@ -1187,7 +1187,7 @@ impl<'a> Interpreter<'a> {
                 .get(frame.pc)
                 .ok_or_else(|| self.failure(ErrorKind::InvalidControlFlow, None))?;
             let source = instruction.source;
-            if matches!(&instruction.op, Op::Stage(operation) if !matches!(operation, comptime_compiler::staged_inputs::Instruction::Enter))
+            if matches!(&instruction.op, Op::Stage(operation) if !matches!(operation.as_ref(), comptime_compiler::staged_inputs::Instruction::Enter))
             {
                 self.effect_charge(1, Some(source))?;
             } else {
@@ -1474,12 +1474,13 @@ impl<'a> Interpreter<'a> {
                     frame.slots[*value] =
                         Some(self.prepare_bit_operand(operand, *requires_bits, source)?);
                 }
-                Op::Bits {
-                    destination,
-                    operation,
-                    inputs,
-                    output,
-                } => {
+                Op::Bits(op) => {
+                    let comptime_compiler::BitsOp {
+                        destination,
+                        operation,
+                        inputs,
+                        output,
+                    } = &**op;
                     frame.slots[*destination] = Some(self.bit_registers(
                         *operation,
                         inputs,
@@ -1566,13 +1567,14 @@ impl<'a> Interpreter<'a> {
                         ty: constructor.ty.clone(),
                     })));
                 }
-                Op::TypeInputPlan {
-                    destination,
-                    plan,
-                    collisions,
-                    environment: imports,
-                    selected,
-                } => {
+                Op::TypeInputPlan(op) => {
+                    let comptime_compiler::TypeInputPlanOp {
+                        destination,
+                        plan,
+                        collisions,
+                        environment: imports,
+                        selected,
+                    } = &**op;
                     let selected = selected
                         .map(|slot| frame.slots[slot].take().ok_or_else(missing))
                         .transpose()?;
@@ -1667,13 +1669,14 @@ impl<'a> Interpreter<'a> {
                     frame.slots[*destination] =
                         Some(self.complete_list_index(list, index, source)?);
                 }
-                Op::LocalListIndex {
-                    destination,
-                    contract: _,
-                    list,
-                    list_source,
-                    index,
-                } => {
+                Op::LocalListIndex(op) => {
+                    let comptime_compiler::LocalListIndexOp {
+                        destination,
+                        contract: _,
+                        list,
+                        list_source,
+                        index,
+                    } = &**op;
                     let ty = frame.take_type(*destination).ok_or_else(missing)?;
                     use leaf_inputs::LocalSelector;
                     self.tick(Some(*list_source))?;
@@ -1801,13 +1804,14 @@ impl<'a> Interpreter<'a> {
                     };
                     frame.slots[*destination] = Some(value);
                 }
-                Op::LocalObjectAccess {
-                    destination,
-                    access,
-                    receiver,
-                    receiver_source,
-                    selectors,
-                } => {
+                Op::LocalObjectAccess(op) => {
+                    let comptime_compiler::LocalObjectAccessOp {
+                        destination,
+                        access,
+                        receiver,
+                        receiver_source,
+                        selectors,
+                    } = &**op;
                     let receiver = frame.slots[*receiver].as_ref().ok_or_else(|| {
                         self.failure(ErrorKind::MissingBinding, Some(*receiver_source))
                     })?;
@@ -2010,12 +2014,13 @@ impl<'a> Interpreter<'a> {
                     frame.slots[*destination] =
                         Some(self.complete_type_not_sized_value(operand, source)?);
                 }
-                Op::FieldOperation {
-                    destination,
-                    op,
-                    operands,
-                    ty,
-                } => {
+                Op::FieldOperation(field_op) => {
+                    let comptime_compiler::FieldOperationOp {
+                        destination,
+                        op,
+                        operands,
+                        ty,
+                    } = &**field_op;
                     let mut values = Vec::with_capacity(operands.len());
                     for slot in operands {
                         values.push(frame.slots[*slot].take().ok_or_else(missing)?);
@@ -2129,12 +2134,13 @@ impl<'a> Interpreter<'a> {
                     });
                 }
 
-                Op::BeginTypePattern {
-                    identity,
-                    destination,
-                    value,
-                    shape,
-                } => {
+                Op::BeginTypePattern(op) => {
+                    let comptime_compiler::BeginTypePatternOp {
+                        identity,
+                        destination,
+                        value,
+                        shape,
+                    } = op.as_ref();
                     let input = self.bytecode_pattern_input(frame, *value, source)?;
                     let state = self.prepare_type_pattern(*shape, input)?;
                     let matched = state.is_some();
@@ -2356,13 +2362,14 @@ impl<'a> Interpreter<'a> {
                     let ty = self.prepare_aggregate(ty, source)?;
                     frame.prepare_type(*destination, ty, source)?;
                 }
-                Op::Variant {
-                    destination,
-                    declaration,
-                    index,
-                    ty: _,
-                    fields,
-                } => {
+                Op::Variant(op) => {
+                    let comptime_compiler::VariantOp {
+                        destination,
+                        declaration,
+                        index,
+                        ty: _,
+                        fields,
+                    } = &**op;
                     let ty = frame.take_type(*destination).ok_or_else(missing)?;
                     let values = fields
                         .iter()
@@ -2372,12 +2379,13 @@ impl<'a> Interpreter<'a> {
                         Some(self.construct_variant(&ty, *declaration, *index, values, source)?);
                 }
 
-                Op::Record {
-                    destination,
-                    declaration,
-                    ty: _,
-                    fields,
-                } => {
+                Op::Record(op) => {
+                    let comptime_compiler::RecordOp {
+                        destination,
+                        declaration,
+                        ty: _,
+                        fields,
+                    } = &**op;
                     let ty = frame.take_type(*destination).ok_or_else(missing)?;
                     let values = fields
                         .iter()
@@ -2387,15 +2395,16 @@ impl<'a> Interpreter<'a> {
                         Some(self.construct_record(&ty, *declaration, values, source)?);
                 }
 
-                Op::WriteBits {
-                    local,
-                    value,
-                    fields,
-                    storage_type,
-                    output,
-                    start,
-                    end,
-                } => {
+                Op::WriteBits(op) => {
+                    let comptime_compiler::WriteBitsOp {
+                        local,
+                        value,
+                        fields,
+                        storage_type,
+                        output,
+                        start,
+                        end,
+                    } = &**op;
                     let Value::BitVec(rhs) = frame.slots[*value].take().ok_or_else(missing)? else {
                         return Err(self.failure(ErrorKind::Type, Some(source)));
                     };
@@ -2423,16 +2432,17 @@ impl<'a> Interpreter<'a> {
                     let target = frame.slots[*local].as_mut().ok_or_else(missing)?;
                     self.write_comptime_place(target, fields, value, source)?;
                 }
-                Op::Field {
-                    destination,
-                    base,
-                    local,
-                    nominal,
-                    name,
-                    index,
-                    ty,
-                    base_source,
-                } => {
+                Op::Field(op) => {
+                    let comptime_compiler::FieldOp {
+                        destination,
+                        base,
+                        local,
+                        nominal,
+                        name,
+                        index,
+                        ty,
+                        base_source,
+                    } = &**op;
                     let temporary = if *local {
                         None
                     } else {
@@ -2456,7 +2466,8 @@ impl<'a> Interpreter<'a> {
                     frame.slots[*destination] = Some(value);
                 }
 
-                Op::BeginCall { callee, .. } => {
+                Op::BeginCall(op) => {
+                    let callee = &op.callee;
                     let dynamic_method = frame.instance_methods.remove(callee);
                     return frame.request_preparation(preparation::Operation::Call {
                         code: code.clone(),
@@ -2481,13 +2492,14 @@ impl<'a> Interpreter<'a> {
                         source,
                     )?;
                 }
-                Op::Reference {
-                    destination,
-                    base,
-                    local,
-                    fields,
-                    rebind,
-                } => {
+                Op::Reference(op) => {
+                    let comptime_compiler::ReferenceOp {
+                        destination,
+                        base,
+                        local,
+                        fields,
+                        rebind,
+                    } = &**op;
                     let reference = if *local {
                         value_reference::ValueReference::for_slot(
                             frame.slots[*base].as_mut().ok_or_else(missing)?,
@@ -2503,13 +2515,14 @@ impl<'a> Interpreter<'a> {
                     }
                     frame.slots[*destination] = Some(Value::ComptimeReference(reference));
                 }
-                Op::DefaultArgument {
-                    call,
-                    destination,
-                    value,
-                    imports,
-                    dynamic,
-                } => {
+                Op::DefaultArgument(op) => {
+                    let comptime_compiler::DefaultArgumentOp {
+                        call,
+                        destination,
+                        value,
+                        imports,
+                        dynamic,
+                    } = &**op;
                     let pending = frame.current_call(*call).ok_or_else(missing)?;
                     let expression = self.specialized_default_code(
                         value,
@@ -2579,12 +2592,13 @@ impl<'a> Interpreter<'a> {
                         arguments,
                     });
                 }
-                Op::PrepareIntrinsic {
-                    tag,
-                    binding,
-                    inputs,
-                    output,
-                } => {
+                Op::PrepareIntrinsic(op) => {
+                    let comptime_compiler::PrepareIntrinsicOp {
+                        tag,
+                        binding,
+                        inputs,
+                        output,
+                    } = &**op;
                     let binding = binding
                         .as_deref()
                         .filter(|binding| binding.is_comptime())
@@ -2720,7 +2734,7 @@ impl<'a> Interpreter<'a> {
                     let result = match value {
                         Value::Bool(value) => Value::Bool(!value),
                         Value::BitVec(value)
-                            if *ty == Term::Primitive(Primitive::BitVec(value.width())) =>
+                            if **ty == Term::Primitive(Primitive::BitVec(value.width())) =>
                         {
                             Value::BitVec(self.bit_operation(source, |budget| value.not(budget))?)
                         }
@@ -2769,47 +2783,50 @@ impl<'a> Interpreter<'a> {
                         _ => return Err(self.failure(ErrorKind::Type, Some(source))),
                     }
                 }
-                Op::LogicalFinish {
-                    destination,
-                    is_and,
-                    left,
-                    right,
-                    inputs,
-                    output,
-                } => match frame.slots[*left].take().ok_or_else(missing)? {
-                    Value::Bool(_) => {
-                        let rhs = frame.slots[*right].take().ok_or_else(missing)?;
-                        self.check_retained_value(
-                            &rhs,
-                            &Term::Primitive(Primitive::Bool),
-                            Some(source),
-                        )?;
-                        frame.slots[*destination] = Some(rhs);
+                Op::LogicalFinish(op) => {
+                    let comptime_compiler::LogicalFinishOp {
+                        destination,
+                        is_and,
+                        left,
+                        right,
+                        inputs,
+                        output,
+                    } = &**op;
+                    match frame.slots[*left].take().ok_or_else(missing)? {
+                        Value::Bool(_) => {
+                            let rhs = frame.slots[*right].take().ok_or_else(missing)?;
+                            self.check_retained_value(
+                                &rhs,
+                                &Term::Primitive(Primitive::Bool),
+                                Some(source),
+                            )?;
+                            frame.slots[*destination] = Some(rhs);
+                        }
+                        Value::BitVec(left_bits) => {
+                            let Value::BitVec(right_bits) = Self::concrete_value(
+                                frame.slots[*right].take().ok_or_else(missing)?,
+                                source,
+                            )?
+                            else {
+                                return Err(self.failure(ErrorKind::Type, Some(source)));
+                            };
+                            let operation = if *is_and {
+                                comptime_compiler::bits::Operation::And
+                            } else {
+                                comptime_compiler::bits::Operation::Or
+                            };
+                            let result = self.bit_values(
+                                operation,
+                                &[inputs[0].as_ref(), inputs[1].as_ref()],
+                                output,
+                                &mut [Value::BitVec(left_bits), Value::BitVec(right_bits)],
+                                source,
+                            )?;
+                            frame.slots[*destination] = Some(result);
+                        }
+                        _ => return Err(self.failure(ErrorKind::InvalidControlFlow, Some(source))),
                     }
-                    Value::BitVec(left_bits) => {
-                        let Value::BitVec(right_bits) = Self::concrete_value(
-                            frame.slots[*right].take().ok_or_else(missing)?,
-                            source,
-                        )?
-                        else {
-                            return Err(self.failure(ErrorKind::Type, Some(source)));
-                        };
-                        let operation = if *is_and {
-                            comptime_compiler::bits::Operation::And
-                        } else {
-                            comptime_compiler::bits::Operation::Or
-                        };
-                        let result = self.bit_values(
-                            operation,
-                            &[inputs[0].as_ref(), inputs[1].as_ref()],
-                            output,
-                            &mut [Value::BitVec(left_bits), Value::BitVec(right_bits)],
-                            source,
-                        )?;
-                        frame.slots[*destination] = Some(result);
-                    }
-                    _ => return Err(self.failure(ErrorKind::InvalidControlFlow, Some(source))),
-                },
+                }
                 Op::Finish { value, explicit } => {
                     let value = frame.slots[*value].take().ok_or_else(missing)?;
                     return Ok(Progress::Complete(if *explicit {

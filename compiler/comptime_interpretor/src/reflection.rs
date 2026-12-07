@@ -339,7 +339,7 @@ impl Interpreter<'_> {
                 _ => None,
             }
         } else {
-            self.structs.get(declaration).cloned()
+            self.structs.handle(declaration)
         }
         .ok_or_else(|| self.failure(ErrorKind::Type, None))?;
         self.integer_operation(None, |budget| budget.consume(definition.fields.len()))?;

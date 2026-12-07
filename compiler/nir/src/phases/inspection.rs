@@ -184,6 +184,25 @@ impl<'a> Inspection<'a> {
         fuel: &mut usize,
     ) -> Result<(), Error> {
         let package = self.package();
+        // Fast path: `checked_declarations` / `checked_runtime_ids` are
+        // transitively closed under reachability for this immutable package.
+        // When all direct seeds are already certified and global deliveries are
+        // settled, skip `Closure::collect` completely (consuming 0 fuel).
+        if seeds.expressions.is_empty()
+            && seeds.terms.is_empty()
+            && !seeds.include_package_zero
+            && (*checked_global_deliveries || package.global_runtime_deliveries.is_empty())
+            && seeds
+                .declarations
+                .iter()
+                .all(|id| checked_declarations.contains(id))
+            && seeds
+                .runtime_ids
+                .iter()
+                .all(|id| checked_runtime_ids.contains(id))
+        {
+            return Ok(());
+        }
         let mut seeds = seeds.clone();
         if seeds.programs.is_none() {
             seeds.programs = self.programs.as_deref();

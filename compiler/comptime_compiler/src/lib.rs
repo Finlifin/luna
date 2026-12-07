@@ -52,17 +52,149 @@ impl fmt::Display for ErrorConversion {
 }
 
 #[derive(Debug)]
+pub struct BitsOp {
+    pub destination: Register,
+    pub operation: bits::Operation,
+    pub inputs: Vec<(Register, Term)>,
+    pub output: Term,
+}
+
+#[derive(Debug)]
+pub struct TypeInputPlanOp {
+    pub destination: Register,
+    pub selected: Option<Register>,
+    pub plan: Arc<DeclarationInputPlan>,
+    pub collisions: Vec<Register>,
+    pub environment: Vec<(LocalId, Register)>,
+}
+
+#[derive(Debug)]
+pub struct LocalListIndexOp {
+    pub destination: Register,
+    pub contract: Arc<lists::Index>,
+    pub list: Register,
+    pub list_source: SourceRange,
+    pub index: leaf_inputs::Selector,
+}
+
+#[derive(Debug)]
+pub struct LocalObjectAccessOp {
+    pub destination: Register,
+    pub access: Arc<objects::ObjectAccess>,
+    pub receiver: Register,
+    pub receiver_source: SourceRange,
+    pub selectors: Vec<leaf_inputs::Selector>,
+}
+
+#[derive(Debug)]
+pub struct FieldOperationOp {
+    pub destination: Register,
+    pub op: observations::FieldOp,
+    pub operands: Vec<Register>,
+    pub ty: Arc<Term>,
+}
+
+#[derive(Debug)]
+pub struct VariantOp {
+    pub destination: Register,
+    pub declaration: nir::DeclarationId,
+    pub index: usize,
+    pub ty: Term,
+    pub fields: Vec<Register>,
+}
+
+#[derive(Debug)]
+pub struct RecordOp {
+    pub destination: Register,
+    pub declaration: Option<nir::DeclarationId>,
+    pub ty: Term,
+    pub fields: Vec<Register>,
+}
+
+#[derive(Debug)]
+pub struct WriteBitsOp {
+    pub local: Register,
+    pub value: Register,
+    pub fields: Vec<(FieldOwner, usize)>,
+    pub storage_type: Term,
+    pub output: Term,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug)]
+pub struct FieldOp {
+    pub destination: Register,
+    pub base: Register,
+    pub local: bool,
+    pub nominal: Option<nir::DeclarationId>,
+    pub name: Option<String>,
+    pub index: usize,
+    pub ty: Term,
+    pub base_source: SourceRange,
+}
+
+#[derive(Debug)]
+pub struct BeginCallOp {
+    pub call: Register,
+    pub callee: Register,
+    pub callee_source: SourceRange,
+    pub parameter_bindings: Vec<LocalId>,
+    pub prepare_defaults: bool,
+    pub method: Option<Arc<methods::Method>>,
+}
+
+#[derive(Debug)]
+pub struct ReferenceOp {
+    pub destination: Register,
+    pub base: Register,
+    pub local: bool,
+    pub fields: Vec<(FieldOwner, usize)>,
+    pub rebind: bool,
+}
+
+#[derive(Debug)]
+pub struct DefaultArgumentOp {
+    pub call: Register,
+    pub destination: Register,
+    pub value: Arc<Expr>,
+    pub imports: Vec<LocalId>,
+    pub dynamic: bool,
+}
+
+#[derive(Debug)]
+pub struct PrepareIntrinsicOp {
+    pub tag: nir::intrinsics::Tag,
+    pub binding: Option<Arc<nir::intrinsics::Checked>>,
+    pub inputs: Vec<Term>,
+    pub output: Term,
+}
+
+#[derive(Debug)]
+pub struct LogicalFinishOp {
+    pub destination: Register,
+    pub is_and: bool,
+    pub left: Register,
+    pub right: Register,
+    pub inputs: [Arc<Term>; 2],
+    pub output: Arc<Term>,
+}
+
+#[derive(Debug)]
+pub struct BeginTypePatternOp {
+    pub identity: Register,
+    pub destination: Register,
+    pub value: Register,
+    pub shape: nir::pattern_structure::TypeStructure,
+}
+
+#[derive(Debug)]
 pub enum Op {
     AssociatedValue {
         destination: Register,
         access: Arc<associated::Access>,
     },
-    BeginTypePattern {
-        identity: Register,
-        destination: Register,
-        value: Register,
-        shape: nir::pattern_structure::TypeStructure,
-    },
+    BeginTypePattern(Box<BeginTypePatternOp>),
     TypePatternField {
         identity: Register,
         destination: Option<Register>,
@@ -162,12 +294,7 @@ pub enum Op {
         value: Register,
         requires_bits: bool,
     },
-    Bits {
-        destination: Register,
-        operation: bits::Operation,
-        inputs: Vec<(Register, Term)>,
-        output: Term,
-    },
+    Bits(Box<BitsOp>),
     BeginClosure {
         closure: Register,
         constructor: Arc<closures::Constructor>,
@@ -181,14 +308,8 @@ pub enum Op {
         closure: Register,
         destination: Register,
     },
-    TypeInputPlan {
-        destination: Register,
-        selected: Option<Register>,
-        plan: Arc<DeclarationInputPlan>,
-        collisions: Vec<Register>,
-        environment: Vec<(LocalId, Register)>,
-    },
-    Stage(staged_inputs::Instruction),
+    TypeInputPlan(Box<TypeInputPlanOp>),
+    Stage(Box<staged_inputs::Instruction>),
     BeginContextualInput {
         expected: Arc<Term>,
         input: Arc<normal_types::Shape>,
@@ -213,12 +334,12 @@ pub enum Op {
     },
     CheckListAppend {
         local: Register,
-        ty: Term,
+        ty: Box<Term>,
     },
     ListAppend {
         local: Register,
         suffix: Register,
-        ty: Term,
+        ty: Box<Term>,
     },
     PrepareListIndex {
         destination: Register,
@@ -234,13 +355,7 @@ pub enum Op {
         list: Register,
         index: Register,
     },
-    LocalListIndex {
-        destination: Register,
-        contract: Arc<lists::Index>,
-        list: Register,
-        list_source: SourceRange,
-        index: leaf_inputs::Selector,
-    },
+    LocalListIndex(Box<LocalListIndexOp>),
     PrepareList {
         destination: Register,
         list: Arc<lists::Construction>,
@@ -272,20 +387,14 @@ pub enum Op {
         left: Register,
         right: Register,
     },
-    LocalObjectAccess {
-        destination: Register,
-        access: Arc<objects::ObjectAccess>,
-        receiver: Register,
-        receiver_source: SourceRange,
-        selectors: Vec<leaf_inputs::Selector>,
-    },
+    LocalObjectAccess(Box<LocalObjectAccessOp>),
     PrepareSnapshot {
-        input: Term,
-        output: Term,
+        input: Box<Term>,
+        output: Box<Term>,
     },
     PrepareBitVecType {
-        input: Term,
-        output: Term,
+        input: Box<Term>,
+        output: Box<Term>,
     },
     BitVecType {
         destination: Register,
@@ -350,12 +459,7 @@ pub enum Op {
         destination: Register,
         operand: Register,
     },
-    FieldOperation {
-        destination: Register,
-        op: observations::FieldOp,
-        operands: Vec<Register>,
-        ty: Arc<Term>,
-    },
+    FieldOperation(Box<FieldOperationOp>),
     PrepareObjectAccess(Arc<objects::ObjectAccess>),
     ObjectAccess {
         destination: Register,
@@ -414,57 +518,22 @@ pub enum Op {
 
     PrepareAggregate {
         destination: Register,
-        ty: Term,
+        ty: Box<Term>,
     },
-    Variant {
-        destination: Register,
-        declaration: nir::DeclarationId,
-        index: usize,
-        ty: Term,
-        fields: Vec<Register>,
-    },
+    Variant(Box<VariantOp>),
 
-    Record {
-        destination: Register,
-        declaration: Option<nir::DeclarationId>,
-        ty: Term,
-        fields: Vec<Register>,
-    },
+    Record(Box<RecordOp>),
 
-    WriteBits {
-        local: Register,
-        value: Register,
-        fields: Vec<(FieldOwner, usize)>,
-        storage_type: Term,
-        output: Term,
-        start: usize,
-        end: usize,
-    },
+    WriteBits(Box<WriteBitsOp>),
     CheckBinding(Register),
     WritePlace {
         local: Register,
         value: Register,
         fields: Vec<(FieldOwner, usize)>,
     },
-    Field {
-        destination: Register,
-        base: Register,
-        local: bool,
-        nominal: Option<nir::DeclarationId>,
-        name: Option<String>,
-        index: usize,
-        ty: Term,
-        base_source: SourceRange,
-    },
+    Field(Box<FieldOp>),
 
-    BeginCall {
-        call: Register,
-        callee: Register,
-        callee_source: SourceRange,
-        parameter_bindings: Vec<LocalId>,
-        prepare_defaults: bool,
-        method: Option<Arc<methods::Method>>,
-    },
+    BeginCall(Box<BeginCallOp>),
     CheckCallArgument {
         call: Register,
         parameter: usize,
@@ -472,20 +541,8 @@ pub enum Op {
         passing: ArgumentPassing,
         argument_source: SourceRange,
     },
-    Reference {
-        destination: Register,
-        base: Register,
-        local: bool,
-        fields: Vec<(FieldOwner, usize)>,
-        rebind: bool,
-    },
-    DefaultArgument {
-        call: Register,
-        destination: Register,
-        value: Arc<Expr>,
-        imports: Vec<LocalId>,
-        dynamic: bool,
-    },
+    Reference(Box<ReferenceOp>),
+    DefaultArgument(Box<DefaultArgumentOp>),
     StoreCallArgument {
         call: Register,
         parameter: usize,
@@ -495,12 +552,7 @@ pub enum Op {
         call: Register,
         destination: Register,
     },
-    PrepareIntrinsic {
-        tag: nir::intrinsics::Tag,
-        binding: Option<Arc<nir::intrinsics::Checked>>,
-        inputs: Vec<Term>,
-        output: Term,
-    },
+    PrepareIntrinsic(Box<PrepareIntrinsicOp>),
     Intrinsic {
         destination: Register,
         binding: Option<Arc<nir::intrinsics::Checked>>,
@@ -550,7 +602,7 @@ pub enum Op {
     Not {
         destination: Register,
         value: Register,
-        ty: Term,
+        ty: Box<Term>,
     },
     Jump(usize),
     Branch {
@@ -564,14 +616,7 @@ pub enum Op {
         left: Register,
         done_target: usize,
     },
-    LogicalFinish {
-        destination: Register,
-        is_and: bool,
-        left: Register,
-        right: Register,
-        inputs: [Arc<Term>; 2],
-        output: Arc<Term>,
-    },
+    LogicalFinish(Box<LogicalFinishOp>),
     Finish {
         value: Register,
         explicit: bool,
@@ -583,6 +628,10 @@ pub struct Instruction {
     pub source: SourceRange,
     pub op: Op,
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 48);
+
+const _: () = assert!(std::mem::size_of::<Instruction>() <= 56);
 
 #[derive(Debug)]
 pub struct Program {
@@ -746,15 +795,18 @@ impl fmt::Display for Program {
                 instruction.source.start, instruction.source.end
             )?;
             match &instruction.op {
-                Op::BeginTypePattern {
-                    identity,
-                    destination,
-                    value,
-                    shape,
-                } => write!(
-                    f,
-                    "(begin-type-pattern %{identity} (matched %{destination}) (value %{value}) {shape})"
-                )?,
+                Op::BeginTypePattern(op) => {
+                    let BeginTypePatternOp {
+                        identity,
+                        destination,
+                        value,
+                        shape,
+                    } = op.as_ref();
+                    write!(
+                        f,
+                        "(begin-type-pattern %{identity} (matched %{destination}) (value %{value}) {shape})"
+                    )?;
+                }
                 Op::TypePatternField {
                     identity,
                     destination,
@@ -890,12 +942,13 @@ impl fmt::Display for Program {
                     value,
                     requires_bits,
                 } => write!(f, "(bit-operand %{value} (requires-bits {requires_bits}))")?,
-                Op::Bits {
-                    destination,
-                    operation,
-                    inputs,
-                    output,
-                } => {
+                Op::Bits(op) => {
+                    let BitsOp {
+                        destination,
+                        operation,
+                        inputs,
+                        output,
+                    } = &**op;
                     write!(f, "(bits %{destination} {operation} (inputs")?;
                     for (slot, ty) in inputs {
                         write!(f, " (%{slot} {ty})")?;
@@ -915,13 +968,14 @@ impl fmt::Display for Program {
                     closure,
                     destination,
                 } => write!(f, "(closure %{destination} (prepared %{closure}))")?,
-                Op::TypeInputPlan {
-                    destination,
-                    plan,
-                    collisions,
-                    environment,
-                    selected,
-                } => {
+                Op::TypeInputPlan(op) => {
+                    let TypeInputPlanOp {
+                        destination,
+                        plan,
+                        collisions,
+                        environment,
+                        selected,
+                    } = &**op;
                     write!(f, "(type-input-plan %{destination}")?;
                     if let Some(slot) = selected {
                         write!(f, " (selected %{slot})")?;
@@ -959,17 +1013,20 @@ impl fmt::Display for Program {
                     list,
                     index,
                 } => write!(f, "(list-index %{destination} %{list} %{index})")?,
-                Op::LocalListIndex {
-                    destination,
-                    contract,
-                    list,
-                    list_source,
-                    index,
-                } => write!(
-                    f,
-                    "(local-list-index %{destination} {contract} (list %{list} (source {} {})) (index {index}))",
-                    list_source.start, list_source.end
-                )?,
+                Op::LocalListIndex(op) => {
+                    let LocalListIndexOp {
+                        destination,
+                        contract,
+                        list,
+                        list_source,
+                        index,
+                    } = &**op;
+                    write!(
+                        f,
+                        "(local-list-index %{destination} {contract} (list %{list} (source {} {})) (index {index}))",
+                        list_source.start, list_source.end
+                    )?
+                }
                 Op::PrepareList { destination, list } => {
                     write!(f, "(prepare-list %{destination} {list})")?
                 }
@@ -1013,13 +1070,14 @@ impl fmt::Display for Program {
                     left,
                     right,
                 } => write!(f, "(list-concat %{destination} %{left} %{right})")?,
-                Op::LocalObjectAccess {
-                    destination,
-                    access,
-                    receiver,
-                    receiver_source,
-                    selectors,
-                } => {
+                Op::LocalObjectAccess(op) => {
+                    let LocalObjectAccessOp {
+                        destination,
+                        access,
+                        receiver,
+                        receiver_source,
+                        selectors,
+                    } = &**op;
                     write!(
                         f,
                         "(local-object-access %{destination} {access} (receiver %{receiver} (source {} {})) (selectors",
@@ -1140,12 +1198,13 @@ impl fmt::Display for Program {
                     destination,
                     operand,
                 } => write!(f, "(type-not-sized %{destination} %{operand})")?,
-                Op::FieldOperation {
-                    destination,
-                    op,
-                    operands,
-                    ty,
-                } => {
+                Op::FieldOperation(field_op) => {
+                    let FieldOperationOp {
+                        destination,
+                        op,
+                        operands,
+                        ty,
+                    } = &**field_op;
                     write!(f, "(field-operation %{destination} ({op}) (type {ty})")?;
                     for operand in operands {
                         write!(f, " %{operand}")?;
@@ -1248,13 +1307,14 @@ impl fmt::Display for Program {
                 Op::PrepareAggregate { destination, ty } => {
                     write!(f, "(prepare-aggregate %{destination} {ty})")?;
                 }
-                Op::Variant {
-                    destination,
-                    declaration,
-                    index,
-                    ty,
-                    fields,
-                } => {
+                Op::Variant(op) => {
+                    let VariantOp {
+                        destination,
+                        declaration,
+                        index,
+                        ty,
+                        fields,
+                    } = &**op;
                     write!(
                         f,
                         "(variant {destination} (declaration {declaration}) (index {index}) (type {ty}) (fields"
@@ -1265,12 +1325,13 @@ impl fmt::Display for Program {
                     write!(f, "))")?;
                 }
 
-                Op::Record {
-                    destination,
-                    declaration,
-                    ty,
-                    fields,
-                } => {
+                Op::Record(op) => {
+                    let RecordOp {
+                        destination,
+                        declaration,
+                        ty,
+                        fields,
+                    } = &**op;
                     write!(f, "(record {destination} (declaration")?;
                     if let Some(declaration) = declaration {
                         write!(f, " {declaration}")?;
@@ -1282,15 +1343,16 @@ impl fmt::Display for Program {
                     write!(f, "))")?;
                 }
 
-                Op::WriteBits {
-                    local,
-                    value,
-                    fields,
-                    storage_type,
-                    output,
-                    start,
-                    end,
-                } => {
+                Op::WriteBits(op) => {
+                    let WriteBitsOp {
+                        local,
+                        value,
+                        fields,
+                        storage_type,
+                        output,
+                        start,
+                        end,
+                    } = &**op;
                     write!(
                         f,
                         "(write-bits %{local} %{value} (storage-type {storage_type}) (output {output}) (range {start} {end}) (fields"
@@ -1312,16 +1374,17 @@ impl fmt::Display for Program {
                     }
                     write!(f, "))")?;
                 }
-                Op::Field {
-                    destination,
-                    base,
-                    local,
-                    nominal,
-                    name,
-                    index,
-                    ty,
-                    base_source,
-                } => {
+                Op::Field(op) => {
+                    let FieldOp {
+                        destination,
+                        base,
+                        local,
+                        nominal,
+                        name,
+                        index,
+                        ty,
+                        base_source,
+                    } = &**op;
                     write!(f, "(field {destination} {base} (local {local}) (owner")?;
                     if let Some(owner) = nominal {
                         write!(f, " {owner}")?;
@@ -1337,14 +1400,15 @@ impl fmt::Display for Program {
                     )?;
                 }
 
-                Op::BeginCall {
-                    call,
-                    callee,
-                    callee_source,
-                    parameter_bindings,
-                    prepare_defaults,
-                    method,
-                } => {
+                Op::BeginCall(op) => {
+                    let BeginCallOp {
+                        call,
+                        callee,
+                        callee_source,
+                        parameter_bindings,
+                        prepare_defaults,
+                        method,
+                    } = &**op;
                     write!(
                         f,
                         "(begin-call {call} {callee} (callee-source {} {}) (prepare-defaults {prepare_defaults}) (parameters",
@@ -1370,13 +1434,14 @@ impl fmt::Display for Program {
                     "(check-call-argument {call} {parameter} {is_default} {passing} (argument-source {} {}))",
                     argument_source.start, argument_source.end
                 )?,
-                Op::Reference {
-                    destination,
-                    base,
-                    local,
-                    fields,
-                    rebind,
-                } => {
+                Op::Reference(op) => {
+                    let ReferenceOp {
+                        destination,
+                        base,
+                        local,
+                        fields,
+                        rebind,
+                    } = &**op;
                     write!(
                         f,
                         "(value-reference {destination} (base {base} (local {local})) (fields"
@@ -1386,13 +1451,14 @@ impl fmt::Display for Program {
                     }
                     write!(f, ") (rebind {rebind}))")?;
                 }
-                Op::DefaultArgument {
-                    call,
-                    destination,
-                    value,
-                    imports,
-                    dynamic,
-                } => {
+                Op::DefaultArgument(op) => {
+                    let DefaultArgumentOp {
+                        call,
+                        destination,
+                        value,
+                        imports,
+                        dynamic,
+                    } = &**op;
                     write!(
                         f,
                         "(default-argument {call} {destination} (dynamic {dynamic}) (imports"
@@ -1408,12 +1474,13 @@ impl fmt::Display for Program {
                     value,
                 } => write!(f, "(store-call-argument {call} {parameter} {value})")?,
                 Op::Invoke { call, destination } => write!(f, "(invoke {call} {destination})")?,
-                Op::PrepareIntrinsic {
-                    tag,
-                    binding,
-                    inputs,
-                    output,
-                } => {
+                Op::PrepareIntrinsic(op) => {
+                    let PrepareIntrinsicOp {
+                        tag,
+                        binding,
+                        inputs,
+                        output,
+                    } = &**op;
                     write!(f, "(prepare-intrinsic {tag} (binding")?;
                     if let Some(binding) = binding {
                         write!(f, " {binding}")?;
@@ -1501,18 +1568,21 @@ impl fmt::Display for Program {
                     f,
                     "(logical-left %{destination} (and {is_and}) %{left} (done {done_target}))"
                 )?,
-                Op::LogicalFinish {
-                    destination,
-                    is_and,
-                    left,
-                    right,
-                    inputs,
-                    output,
-                } => write!(
-                    f,
-                    "(logical-finish %{destination} (and {is_and}) %{left} %{right} (left {}) (right {}) (output {output}))",
-                    inputs[0], inputs[1]
-                )?,
+                Op::LogicalFinish(op) => {
+                    let LogicalFinishOp {
+                        destination,
+                        is_and,
+                        left,
+                        right,
+                        inputs,
+                        output,
+                    } = &**op;
+                    write!(
+                        f,
+                        "(logical-finish %{destination} (and {is_and}) %{left} %{right} (left {}) (right {}) (output {output}))",
+                        inputs[0], inputs[1]
+                    )?
+                }
                 Op::Finish { value, explicit } => write!(f, "(finish {value} {explicit})")?,
             }
             write!(f, ")")?;
@@ -1705,10 +1775,10 @@ fn compile_root<'a>(
             )?;
             let mut work = vec![Work::Emit(
                 source,
-                Op::Stage(staged_inputs::Instruction::Finish {
+                Op::Stage(Box::new(staged_inputs::Instruction::Finish {
                     value: shape.slot,
                     diverges: shape.diverges,
-                }),
+                })),
             )];
             work.extend(code.into_iter().rev());
             (work, Some(shape))
@@ -1722,7 +1792,7 @@ fn compile_root<'a>(
                 // Operand programs can contain lexical loops. A transfer out
                 // of one of those loops must restore exactly its enclosing calls.
                 match op {
-                    Op::BeginCall { .. } => call_depth += 1,
+                    Op::BeginCall(_) => call_depth += 1,
                     Op::Invoke { .. } => {
                         call_depth = call_depth
                             .checked_sub(1)
@@ -1730,7 +1800,7 @@ fn compile_root<'a>(
                     }
                     _ => {}
                 }
-                if matches!(op, Op::TypeInputPlan { .. }) {
+                if matches!(op, Op::TypeInputPlan(_)) {
                     last_suspension = Some(instructions.len());
                 }
                 instructions.push(Instruction { source, op });
@@ -2137,7 +2207,7 @@ fn compile_root<'a>(
                         let slots: Vec<_> = values.iter().map(|_| fresh()).collect();
                         emit(
                             &mut work,
-                            Op::Bits {
+                            Op::Bits(Box::new(BitsOp {
                                 destination: dst,
                                 operation,
                                 inputs: slots
@@ -2146,7 +2216,7 @@ fn compile_root<'a>(
                                     .map(|(slot, value)| (*slot, value.ty.clone()))
                                     .collect(),
                                 output: expr.ty.clone(),
-                            },
+                            })),
                         );
                         for (index, (value, slot)) in values.iter().zip(slots).enumerate().rev() {
                             emit(
@@ -2255,7 +2325,7 @@ fn compile_root<'a>(
                                 .map_err(|error| copy_error(error, argument.value.source))?;
                                 emit(
                                     &mut work,
-                                    Op::DefaultArgument {
+                                    Op::DefaultArgument(Box::new(DefaultArgumentOp {
                                         call,
                                         destination: value,
                                         imports: default_imports(
@@ -2270,7 +2340,7 @@ fn compile_root<'a>(
                                                 | K::FunctionInstance { .. }
                                                 | K::TraitMethod { .. }
                                         ),
-                                    },
+                                    })),
                                 );
                             } else if argument.passing != ArgumentPassing::Value {
                                 let mut base = &argument.value;
@@ -2304,14 +2374,14 @@ fn compile_root<'a>(
                                 };
                                 work.push(Work::Emit(
                                     argument.value.source,
-                                    Op::Reference {
+                                    Op::Reference(Box::new(ReferenceOp {
                                         destination: value,
                                         base: base_slot,
                                         local,
                                         fields,
                                         rebind: argument.passing
                                             == ArgumentPassing::ComptimeReference,
-                                    },
+                                    })),
                                 ));
                                 if !local {
                                     work.push(Work::Expression(base, base_slot));
@@ -2332,7 +2402,7 @@ fn compile_root<'a>(
                         }
                         emit(
                             &mut work,
-                            Op::BeginCall {
+                            Op::BeginCall(Box::new(BeginCallOp {
                                 call,
                                 callee: target,
                                 callee_source: callee.source,
@@ -2343,7 +2413,7 @@ fn compile_root<'a>(
                                 } else {
                                     None
                                 },
-                            },
+                            })),
                         );
                         if !matches!(callee.kind, K::TraitMethod { .. }) {
                             work.push(Work::DirectCallee(callee, target));
@@ -2369,7 +2439,7 @@ fn compile_root<'a>(
                         };
                         emit(
                             &mut work,
-                            Op::Field {
+                            Op::Field(Box::new(FieldOp {
                                 destination: dst,
                                 base,
                                 local,
@@ -2378,7 +2448,7 @@ fn compile_root<'a>(
                                 index,
                                 ty: copy_term(&expr.ty, fuel, source)?,
                                 base_source: value.source,
-                            },
+                            })),
                         );
                         if !local {
                             work.push(Work::Expression(value, base));
@@ -2395,12 +2465,12 @@ fn compile_root<'a>(
                         };
                         emit(
                             &mut work,
-                            Op::Record {
+                            Op::Record(Box::new(RecordOp {
                                 destination: dst,
                                 declaration,
                                 ty: copy_term(&expr.ty, fuel, source)?,
                                 fields: slots.clone(),
-                            },
+                            })),
                         );
                         for (field, slot) in fields.iter().zip(slots).rev() {
                             work.push(Work::Expression(field, slot));
@@ -2409,7 +2479,7 @@ fn compile_root<'a>(
                             &mut work,
                             Op::PrepareAggregate {
                                 destination: dst,
-                                ty: copy_term(&expr.ty, fuel, source)?,
+                                ty: Box::new(copy_term(&expr.ty, fuel, source)?),
                             },
                         );
                     }
@@ -2424,13 +2494,13 @@ fn compile_root<'a>(
                         let slots: Vec<_> = fields.iter().map(|_| fresh()).collect();
                         emit(
                             &mut work,
-                            Op::Variant {
+                            Op::Variant(Box::new(VariantOp {
                                 destination: dst,
                                 declaration: *declaration,
                                 index: *index,
                                 ty: copy_term(&expr.ty, fuel, source)?,
                                 fields: slots.clone(),
-                            },
+                            })),
                         );
                         for (field, slot) in fields.iter().zip(slots).rev() {
                             work.push(Work::Expression(field, slot));
@@ -2439,7 +2509,7 @@ fn compile_root<'a>(
                             &mut work,
                             Op::PrepareAggregate {
                                 destination: dst,
-                                ty: copy_term(&expr.ty, fuel, source)?,
+                                ty: Box::new(copy_term(&expr.ty, fuel, source)?),
                             },
                         );
                     }
@@ -2477,8 +2547,8 @@ fn compile_root<'a>(
                         emit(
                             &mut work,
                             Op::PrepareSnapshot {
-                                input: copy_term(&value.ty, fuel, source)?,
-                                output: copy_term(&expr.ty, fuel, source)?,
+                                input: Box::new(copy_term(&value.ty, fuel, source)?),
+                                output: Box::new(copy_term(&expr.ty, fuel, source)?),
                             },
                         );
                     }
@@ -2539,13 +2609,13 @@ fn compile_root<'a>(
                         };
                         emit(
                             &mut work,
-                            Op::TypeInputPlan {
+                            Op::TypeInputPlan(Box::new(TypeInputPlanOp {
                                 selected: selection.map(|(_, register)| register),
                                 destination: dst,
                                 plan: Arc::new(plan),
                                 collisions: Vec::new(),
                                 environment,
-                            },
+                            })),
                         );
                         if let Some((callee, register)) = selection {
                             work.push(Work::Expression(callee, register));
@@ -2564,8 +2634,8 @@ fn compile_root<'a>(
                         emit(
                             &mut work,
                             Op::PrepareBitVecType {
-                                input: copy_term(&width.ty, fuel, source)?,
-                                output: copy_term(&expr.ty, fuel, source)?,
+                                input: Box::new(copy_term(&width.ty, fuel, source)?),
+                                output: Box::new(copy_term(&expr.ty, fuel, source)?),
                             },
                         );
                     }
@@ -2680,13 +2750,13 @@ fn compile_root<'a>(
                             };
                             emit(
                                 &mut work,
-                                Op::LocalListIndex {
+                                Op::LocalListIndex(Box::new(LocalListIndexOp {
                                     destination: dst,
                                     contract: contract.clone(),
                                     list: slot,
                                     list_source: list.source,
                                     index,
-                                },
+                                })),
                             );
                         } else {
                             let list_slot = fresh();
@@ -2846,12 +2916,12 @@ fn compile_root<'a>(
                         let f_slot = fresh();
                         emit(
                             &mut work,
-                            Op::FieldOperation {
+                            Op::FieldOperation(Box::new(FieldOperationOp {
                                 destination: dst,
                                 op,
                                 operands: vec![s_slot, f_slot],
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
-                            },
+                            })),
                         );
                         work.push(Work::Expression(field, f_slot));
                         emit(&mut work, Op::TypeIdentity(s_slot));
@@ -2867,12 +2937,12 @@ fn compile_root<'a>(
                         let f_slot = fresh();
                         emit(
                             &mut work,
-                            Op::FieldOperation {
+                            Op::FieldOperation(Box::new(FieldOperationOp {
                                 destination: dst,
                                 op: observations::FieldOp::VariantFieldType,
                                 operands: vec![s_slot, v_slot, f_slot],
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
-                            },
+                            })),
                         );
                         work.push(Work::Expression(field, f_slot));
                         work.push(Work::Expression(variant, v_slot));
@@ -2889,12 +2959,12 @@ fn compile_root<'a>(
                         let t_slot = fresh();
                         emit(
                             &mut work,
-                            Op::FieldOperation {
+                            Op::FieldOperation(Box::new(FieldOperationOp {
                                 destination: dst,
                                 op: observations::FieldOp::ComptimeFieldEntry,
                                 operands: vec![v_slot, f_slot, t_slot],
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
-                            },
+                            })),
                         );
                         work.push(Work::Expression(field_ty, t_slot));
                         work.push(Work::Expression(field, f_slot));
@@ -2922,12 +2992,12 @@ fn compile_root<'a>(
                         let r_slot = fresh();
                         emit(
                             &mut work,
-                            Op::FieldOperation {
+                            Op::FieldOperation(Box::new(FieldOperationOp {
                                 destination: dst,
                                 op,
                                 operands: vec![l_slot, r_slot],
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
-                            },
+                            })),
                         );
                         work.push(Work::Expression(right, r_slot));
                         work.push(Work::Expression(left, l_slot));
@@ -2936,12 +3006,12 @@ fn compile_root<'a>(
                         let slot = fresh();
                         emit(
                             &mut work,
-                            Op::FieldOperation {
+                            Op::FieldOperation(Box::new(FieldOperationOp {
                                 destination: dst,
                                 op: observations::FieldOp::NamedField(Arc::from(name.as_str())),
                                 operands: vec![slot],
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
-                            },
+                            })),
                         );
                         work.push(Work::Expression(value, slot));
                     }
@@ -2949,12 +3019,12 @@ fn compile_root<'a>(
                         let slot = fresh();
                         emit(
                             &mut work,
-                            Op::FieldOperation {
+                            Op::FieldOperation(Box::new(FieldOperationOp {
                                 destination: dst,
                                 op: observations::FieldOp::ConstructStruct,
                                 operands: vec![slot],
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
-                            },
+                            })),
                         );
                         work.push(Work::Expression(fields, slot));
                     }
@@ -3103,13 +3173,13 @@ fn compile_root<'a>(
                                 .collect::<Result<Vec<_>, Error>>()?;
                             emit(
                                 &mut work,
-                                Op::LocalObjectAccess {
+                                Op::LocalObjectAccess(Box::new(LocalObjectAccessOp {
                                     destination: dst,
                                     access: access.clone(),
                                     receiver,
                                     receiver_source: fields[0].source,
                                     selectors,
-                                },
+                                })),
                             );
                         } else {
                             let packet = fresh();
@@ -3295,7 +3365,7 @@ fn compile_root<'a>(
                         }
                         emit(
                             &mut work,
-                            Op::PrepareIntrinsic {
+                            Op::PrepareIntrinsic(Box::new(PrepareIntrinsicOp {
                                 tag: *tag,
                                 binding: binding.clone(),
                                 inputs: inputs
@@ -3303,7 +3373,7 @@ fn compile_root<'a>(
                                     .map(|input| copy_term(&input.ty, fuel, source))
                                     .collect::<Result<_, _>>()?,
                                 output: copy_term(&expr.ty, fuel, source)?,
-                            },
+                            })),
                         );
                     }
                     K::Unit => emit(&mut work, Op::Unit(dst)),
@@ -3499,7 +3569,7 @@ fn compile_root<'a>(
                         emit(&mut work, Op::Unit(dst));
                         emit(
                             &mut work,
-                            Op::WriteBits {
+                            Op::WriteBits(Box::new(WriteBitsOp {
                                 local,
                                 value: input,
                                 fields: place.fields.clone(),
@@ -3507,7 +3577,7 @@ fn compile_root<'a>(
                                 output: copy_term(&expr.ty, fuel, source)?,
                                 start: *start,
                                 end: *end,
-                            },
+                            })),
                         );
                         work.push(Work::Expression(value, input));
                         emit(&mut work, Op::CheckBinding(local));
@@ -3532,7 +3602,7 @@ fn compile_root<'a>(
                                 Op::ListAppend {
                                     local: slot,
                                     suffix: src,
-                                    ty: copy_term(&value.ty, fuel, value.source)?,
+                                    ty: Box::new(copy_term(&value.ty, fuel, value.source)?),
                                 },
                             ));
                             work.push(Work::Expression(right, src));
@@ -3540,7 +3610,7 @@ fn compile_root<'a>(
                                 left.source,
                                 Op::CheckListAppend {
                                     local: slot,
-                                    ty: copy_term(&value.ty, fuel, value.source)?,
+                                    ty: Box::new(copy_term(&value.ty, fuel, value.source)?),
                                 },
                             ));
                             emit(&mut work, Op::CheckBinding(slot));
@@ -3613,7 +3683,7 @@ fn compile_root<'a>(
                             Op::Not {
                                 destination: dst,
                                 value: src,
-                                ty: copy_term(&expr.ty, fuel, source)?,
+                                ty: Box::new(copy_term(&expr.ty, fuel, source)?),
                             },
                         );
                         work.push(Work::Expression(value, src));
@@ -3659,7 +3729,7 @@ fn compile_root<'a>(
                         let rhs = fresh();
                         emit(
                             &mut work,
-                            Op::Bits {
+                            Op::Bits(Box::new(BitsOp {
                                 destination: dst,
                                 operation,
                                 inputs: vec![
@@ -3667,7 +3737,7 @@ fn compile_root<'a>(
                                     (rhs, copy_term(&right.ty, fuel, source)?),
                                 ],
                                 output: copy_term(&expr.ty, fuel, source)?,
-                            },
+                            })),
                         );
                         emit(
                             &mut work,
@@ -3812,14 +3882,14 @@ fn compile_root<'a>(
                         work.push(Work::Label(done_target));
                         emit(
                             &mut work,
-                            Op::LogicalFinish {
+                            Op::LogicalFinish(Box::new(LogicalFinishOp {
                                 destination: dst,
                                 is_and,
                                 left: lhs,
                                 right: rhs,
                                 inputs,
                                 output,
-                            },
+                            })),
                         );
                         work.push(Work::Expression(right, rhs));
                         emit(
@@ -3893,10 +3963,10 @@ fn compile_root<'a>(
                 prepared_type_count += 1;
             }
         }
-        if let Op::TypeInputPlan {
-            plan, collisions, ..
-        } = &mut instruction.op
-        {
+        if let Op::TypeInputPlan(op) = &mut instruction.op {
+            let TypeInputPlanOp {
+                plan, collisions, ..
+            } = &mut **op;
             // Only now are registers for locals first seen later in the body known.
             *fuel = fuel
                 .checked_sub(plan.locals().len())

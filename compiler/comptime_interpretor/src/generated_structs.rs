@@ -1,6 +1,8 @@
 //! Atomic installation of completed struct descriptions after checked publication.
 use super::*;
+
 mod admission_session;
+
 pub use admission_session::{
     DefinitionAdmissionSession, PreparedEnumAdmission, PreparedNewtypeAdmission,
     PreparedStructAdmission, StructAdmissionSession,
@@ -12,6 +14,7 @@ pub enum StructPublicationError<E> {
     Admission(Error),
     Commit(E),
 }
+
 impl<E: fmt::Display> fmt::Display for StructPublicationError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -28,6 +31,7 @@ impl<E: fmt::Display> fmt::Display for StructPublicationError<E> {
         }
     }
 }
+
 impl<E: std::error::Error + 'static> std::error::Error for StructPublicationError<E> {}
 
 // Owned batches let a running invocation retain newly checked descriptors.
@@ -37,8 +41,10 @@ pub(super) enum StructBatch<'a> {
     Borrowed(&'a [nir::program::Struct]),
     Shared(Arc<[nir::program::Struct]>),
 }
+
 impl std::ops::Deref for StructBatch<'_> {
     type Target = [nir::program::Struct];
+
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(definitions) => definitions,
@@ -46,6 +52,7 @@ impl std::ops::Deref for StructBatch<'_> {
         }
     }
 }
+
 #[derive(Clone)]
 pub(super) enum StructDefinition<'a> {
     Source {
@@ -58,8 +65,16 @@ pub(super) enum StructDefinition<'a> {
         index: usize,
     },
 }
+
+impl<'a> From<&'a nir::program::Struct> for StructDefinition<'a> {
+    fn from(definition: &'a nir::program::Struct) -> Self {
+        Self::Borrowed(definition)
+    }
+}
+
 impl std::ops::Deref for StructDefinition<'_> {
     type Target = nir::program::Struct;
+
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(definition) => definition,
@@ -68,6 +83,7 @@ impl std::ops::Deref for StructDefinition<'_> {
         }
     }
 }
+
 impl<'a> StructBatch<'a> {
     fn definition(&self, index: usize) -> StructDefinition<'a> {
         match self {
@@ -85,16 +101,20 @@ type Installation<'vm, 'world> =
 
 impl<'world> definition_installation::Batch<'world> for StructBatch<'world> {
     const KIND: &'static str = "struct";
+
     fn length(&self) -> usize {
         self.len()
     }
+
     fn declaration(&self, index: usize) -> DeclarationId {
         self[index].declaration
     }
+
     fn insert(&self, vm: &mut Interpreter<'world>, index: usize) {
         vm.structs
             .insert(self[index].declaration, self.definition(index));
     }
+
     fn remove(&self, vm: &mut Interpreter<'world>, index: usize) {
         vm.structs.remove(&self[index].declaration);
     }

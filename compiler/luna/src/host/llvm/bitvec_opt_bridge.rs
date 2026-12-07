@@ -10,8 +10,8 @@
 use super::*;
 use bitvec_opt::{
     BaselineOp, BaselineProgram, BitValue, Budget, ChosenImplementation, ExtractStart, InputEffect,
-    InputIdentity, Node, OutputKind, Region, RegionBuilder, SynthesisCache, TargetOp,
-    TargetProfile, TargetProgram, eliminate_zero_width, simplify_region, synthesize_with_budget,
+    InputIdentity, Node, OutputKind, Region, RegionBuilder, TargetOp, TargetProfile, TargetProgram,
+    eliminate_zero_width, simplify_region, synthesize_with_budget,
 };
 
 const MAX_DAG_DEPTH: usize = 64;
@@ -806,34 +806,22 @@ impl Emitter<'_> {
             && simplified.region.nodes.len() <= MAX_SYNTH_NODES
             && simplified.region.inputs.len() <= MAX_SYNTH_INPUTS;
 
-        if can_synth {
+        if can_synth && let Some(cache) = self.bitvec_cache.take() {
             let profile = {
                 let graph = self.graph;
                 let triple = self.resolved_target_triple();
                 target_profile_for_triple(graph, triple)
             };
             let budget = Budget::with_limits(SYNTH_MAX_STEPS, SYNTH_MAX_CONFLICTS);
-            let mut fallback_cache = SynthesisCache::new();
-            let outcome = if let Some(cache) = self.bitvec_cache.take() {
-                let res = synthesize_with_budget(
-                    &simplified.region,
-                    profile,
-                    profile.default_cost_model(),
-                    budget,
-                    cache,
-                );
-                self.bitvec_cache = Some(cache);
-                res
-            } else {
-                synthesize_with_budget(
-                    &simplified.region,
-                    profile,
-                    profile.default_cost_model(),
-                    budget,
-                    &mut fallback_cache,
-                )
-            }
-            .map_err(|e| format!("host BitVec synthesis failed: {e}"))?;
+            let res = synthesize_with_budget(
+                &simplified.region,
+                profile,
+                profile.default_cost_model(),
+                budget,
+                cache,
+            );
+            self.bitvec_cache = Some(cache);
+            let outcome = res.map_err(|e| format!("host BitVec synthesis failed: {e}"))?;
 
             return match outcome.implementation {
                 ChosenImplementation::Target(target) => {
@@ -1725,7 +1713,7 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitvec_opt::{FallbackReason, ProofStatus, lower_to_baseline};
+    use bitvec_opt::{FallbackReason, ProofStatus, SynthesisCache, lower_to_baseline};
 
     fn make_test_emitter<'a>(
         graph: &'a iir::Package,
@@ -2482,6 +2470,59 @@ fail:
   unreachable
 }}
 "
+        );
+        run_native_checks(&ir);
+    }
+
+    #[test]
+    fn none_bitvec_cache_skips_cegis_synthesis_and_lowers_simplified_region() {
+        let graph = iir::Package::default();
+        let lambdas = BTreeMap::new();
+        let template_identities = callables::TemplateIdentities::default();
+        let mut declarations = BTreeSet::new();
+        let mut text_constants = strings::TextConstants::default();
+        let mut cache = SynthesisCache::new();
+        let mut fuel = 100_000;
+
+        let mut b = RegionBuilder::new();
+        let x = b.pure_input("x", 0, 16);
+        let lo = b.extract_const(x, 0, 8).unwrap();
+        let hi = b.extract_const(x, 8, 8).unwrap();
+        let swapped = b.concat(lo, hi).unwrap();
+        let region = b.build(swapped).unwrap();
+
+        let mut emitter = make_test_emitter(
+            &graph,
+            &lambdas,
+            &template_identities,
+            &mut declarations,
+            &mut text_constants,
+            &mut cache,
+            &mut fuel,
+        );
+        emitter.bitvec_cache = None;
+        let out = emitter
+            .optimize_and_lower_region(
+                &region,
+                &BTreeMap::from([(
+                    InputIdentity::pure("x", 0),
+                    Value {
+                        ty: Ty::Int(16, false),
+                        text: "%x".into(),
+                    },
+                )]),
+            )
+            .unwrap();
+        // Without a synthesis cache (-O0 mode), CEGIS bswap synthesis is skipped
+        // and the algebraically simplified region is lowered directly.
+        assert!(
+            !emitter.body.contains("llvm.bswap"),
+            "expected -O0 path to skip CEGIS bswap synthesis:\n{}",
+            emitter.body
+        );
+        let ir = format!(
+            "declare void @llvm.trap()\ndefine i16 @swap16(i16 %x) {{\nentry:\n{}{}  ret i16 {}\n}}\ndefine i32 @main() {{\nentry:\n  %r = call i16 @swap16(i16 4660)\n  %ok = icmp eq i16 %r, 13330\n  br i1 %ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @llvm.trap()\n  unreachable\n}}\n",
+            emitter.prologue, emitter.body, out.text
         );
         run_native_checks(&ir);
     }

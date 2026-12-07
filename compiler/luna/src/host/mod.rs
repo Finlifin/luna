@@ -257,6 +257,7 @@ pub(super) fn prepare_declaration_with_protocols_and_catalog(
     source_locator: Option<&elaboration::program::CallSourceLocator>,
     prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
 ) -> Result<Prepared, String> {
+    let _timing = crate::timings::phase("host_prepare_cleanup");
     let mut steps = host_budget(fuel)?;
     let budget = elaboration::ptc::Budget {
         steps,
