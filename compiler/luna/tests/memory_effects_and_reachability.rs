@@ -479,9 +479,11 @@ fn llvm_ir_zero_cost_spec_erasure_and_separated_noalias() {
         .filter(|line| {
             (line.starts_with("define internal i32 @flurry_")
                 || line.starts_with("define internal { i32, ptr } @flurry_"))
-                && line.contains("%arg0")
-                && line.contains("%arg1")
-                && line.matches("ptr ").count() >= 2
+                && line.split_once('(').is_some_and(|(_, params)| {
+                    params.contains("%arg0")
+                        && params.contains("%arg1")
+                        && params.matches("ptr ").count() >= 2
+                })
         })
         .collect();
     assert!(
@@ -819,4 +821,133 @@ fn rejects_unproven_or_aliased_separated_e7307_and_non_as_cell_scalar() {
         err_cell.contains("AsCell") || err_cell.contains("'cell"),
         "expected AsCell / 'cell diagnostic for scalar view without 'cell, got:\n{err_cell}"
     );
+}
+
+#[test]
+fn subview_separation_does_not_emit_noalias_and_pure_bool_spec_fn_erases() {
+    // Regression test for ACT-P0-01:
+    // 1. `separated(a.first_view(), b.second_view())` separates disjoint field
+    //    sub-views of two `*Pair` parameters that MAY alias the same `Pair`
+    //    allocation (`update_subview(p.ref, p.ref)`). `extract_separated_param_pairs`
+    //    must NOT collapse arbitrary 1-arg calls to their pointer parameter slots
+    //    and must NOT emit LLVM `noalias` on `a` or `b`.
+    // 2. A pure `bool` `spec fn` (without `MemoryView`/`MemoryEffect` types) in
+    //    `requires` / `asserts` must be erased cleanly before LLVM IR emission.
+    let source = r#"
+        struct Pair {
+            first: i32,
+            second: i32,
+
+            pub spec fn first_view(*self) -> MemoryView {
+                self.first
+            }
+
+            pub spec fn second_view(*self) -> MemoryView {
+                self.second
+            }
+        }
+
+        pub spec fn pure_bool_spec_ok(x: i32) -> bool {
+            let y = x;
+            y >= 0
+        }
+
+        pub trait PureBoolSpecTrait {
+            spec fn is_always_valid(*self) -> bool;
+        }
+
+        impl PureBoolSpecTrait for Pair {
+            spec fn is_always_valid(*self) -> bool {
+                true
+            }
+        }
+
+        pub fn update_subview(a: *Pair, b: *Pair) -> i32
+        where
+            requires:disjoint_fields separated(a.first_view(), b.second_view()),
+            outcomes read(b.second_view()) and modify(a.first_view())
+        {
+            a.first.* = a.first.* + b.second.*;
+            a.first.*
+        }
+
+        pub fn with_pure_bool_spec(x: i32, p: *Pair) -> i32
+        where
+            requires pure_bool_spec_ok(x),
+            outcomes read(p)
+        {
+            asserts pure_bool_spec_ok(x);
+            asserts p.as(PureBoolSpecTrait).is_always_valid();
+            x + 1
+        }
+
+        fn run() -> i32 {
+            var p = Pair { first: 10, second: 32 };
+            let r1 = update_subview(p.ref, p.ref);
+            let r2 = with_pure_bool_spec(5, p.ref);
+            r1 + r2
+        }
+    "#;
+
+    let case = Case::new(source);
+    let ir_o0 = case
+        .emit_llvm("0")
+        .expect("LLVM IR emission at -O0 should succeed");
+
+    // Pure bool spec fn and sub-view spec fns must all be erased cleanly.
+    for forbidden in [
+        "pure_bool_spec_ok",
+        "is_always_valid",
+        "first_view",
+        "second_view",
+        "MemoryView",
+        "MemoryEffect",
+        "separated",
+    ] {
+        assert!(
+            !ir_o0.contains(forbidden),
+            "spec-only symbol `{forbidden}` leaked into emitted LLVM IR:\n{ir_o0}"
+        );
+    }
+
+    // `update_subview` has two pointer parameters (`*Pair, *Pair`) that legally
+    // alias in `update_subview(p.ref, p.ref)` — NEITHER may carry LLVM `noalias`.
+    let two_ptr_defines: Vec<&str> = ir_o0
+        .lines()
+        .filter(|line| {
+            (line.starts_with("define internal i32 @flurry_")
+                || line.starts_with("define internal { i32, ptr } @flurry_"))
+                && line.split_once('(').is_some_and(|(_, params)| {
+                    params.contains("%arg0")
+                        && params.contains("%arg1")
+                        && params.matches("ptr ").count() >= 2
+                })
+        })
+        .collect();
+    assert_eq!(
+        two_ptr_defines.len(),
+        1,
+        "expected exactly 1 two-pointer definition (`update_subview`) in:\n{ir_o0}"
+    );
+    assert!(
+        !two_ptr_defines[0].contains("noalias"),
+        "field sub-view separation MUST NOT emit LLVM `noalias` on enclosing `*Pair` params:\n{}",
+        two_ptr_defines[0]
+    );
+
+    // Build and execute cleanly at both -O0 and -O2.
+    for opt in ["0", "2"] {
+        let build = case.build(opt);
+        assert!(
+            build.status.success(),
+            "build (-O{opt}) failed:\nstderr: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = case.run();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "(signed-integer 48)"
+        );
+    }
 }

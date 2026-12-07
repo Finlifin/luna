@@ -6108,7 +6108,9 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
     fn check_guard(&mut self, expr: &'a Expr, depth: usize) -> Result<(), String> {
         self.step(depth)?;
         let mut constructed = false;
-        if self.package.is_some() && !matches!(expr.kind, K::Block { .. }) {
+        if self.package.is_some()
+            && !matches!(expr.kind, K::Block { .. } | K::CallPreparation { .. })
+        {
             nir::visit::expression_pruned(expr, self.fuel, |node, _| {
                 if constructed || matches!(node.kind, K::Closure { .. }) {
                     return Ok(false);
@@ -6269,7 +6271,7 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 }
                 Ok(())
             }
-            K::Block { statements, result } => {
+            K::Block { statements, result } | K::CallPreparation { statements, result } => {
                 let mut bindings = BTreeSet::new();
                 let package = self.package;
                 let provenance = self.round.text_provenance;
@@ -8555,7 +8557,15 @@ impl<'a> Infer<'_, 'a, '_, '_, '_> {
                 if self.ty(&expr.ty)? != Term::Primitive(Primitive::Void) {
                     return Err("invalid runtime predicate check".into());
                 }
-                if !nir::program::is_spec_only_predicate(condition, self.fuel)? {
+                let spec_only = match self.package {
+                    Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                        condition,
+                        pkg,
+                        self.fuel,
+                    )?,
+                    None => nir::program::is_spec_only_predicate(condition, self.fuel)?,
+                };
+                if !spec_only {
                     if !nir::program::checkable_predicate(condition, self.fuel)? {
                         return Err("invalid runtime predicate check".into());
                     }
@@ -11948,7 +11958,15 @@ fn infer_body(
         });
     infer.record_parameter_cleanup_reads(&function.parameters, parameters, function.body.source)?;
     for predicate in &function.preconditions {
-        if nir::program::is_spec_only_predicate(predicate, infer.fuel)? {
+        let spec_only = match infer.package {
+            Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                predicate,
+                pkg,
+                infer.fuel,
+            )?,
+            None => nir::program::is_spec_only_predicate(predicate, infer.fuel)?,
+        };
+        if spec_only {
             continue;
         }
         if !nir::program::checkable_predicate(predicate, infer.fuel)? {
@@ -12013,7 +12031,15 @@ fn infer_body(
         infer.environment.pointers.insert(binding, targets);
     }
     for predicate in &function.postconditions {
-        if nir::program::is_spec_only_predicate(predicate, infer.fuel)? {
+        let spec_only = match infer.package {
+            Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                predicate,
+                pkg,
+                infer.fuel,
+            )?,
+            None => nir::program::is_spec_only_predicate(predicate, infer.fuel)?,
+        };
+        if spec_only {
             continue;
         }
         if !nir::program::checkable_predicate(predicate, infer.fuel)? {

@@ -1612,9 +1612,18 @@ where
         }
     }
     for condition in function.preconditions {
-        if nir::program::is_spec_only_predicate(condition, &mut walker.limits.arithmetic.steps)
-            .unwrap_or(false)
-        {
+        let spec_only = match walker.package {
+            Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                condition,
+                pkg,
+                &mut walker.limits.arithmetic.steps,
+            ),
+            None => {
+                nir::program::is_spec_only_predicate(condition, &mut walker.limits.arithmetic.steps)
+            }
+        }
+        .unwrap_or(false);
+        if spec_only {
             continue;
         }
         let checked = walker.eval(condition, &mut state, 0)?;
@@ -5272,12 +5281,19 @@ impl Walker<'_> {
         }
         if state.facts.is_reachable() {
             for predicate in &preconditions {
-                if nir::program::is_spec_only_predicate(
-                    predicate,
-                    &mut self.limits.arithmetic.steps,
-                )
-                .unwrap_or(false)
-                {
+                let spec_only = match self.package {
+                    Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                        predicate,
+                        pkg,
+                        &mut self.limits.arithmetic.steps,
+                    ),
+                    None => nir::program::is_spec_only_predicate(
+                        predicate,
+                        &mut self.limits.arithmetic.steps,
+                    ),
+                }
+                .unwrap_or(false);
+                if spec_only {
                     continue;
                 }
                 let checked = self.child(predicate, &mut defaults, depth)?;
@@ -6727,23 +6743,37 @@ impl Walker<'_> {
                 self.match_expression(value, arms, &expr.ty, state, depth, false)
             }
             K::RequirePredicate(predicate) | K::EnsurePredicate(predicate) => {
-                if nir::program::is_spec_only_predicate(
-                    predicate,
-                    &mut self.limits.arithmetic.steps,
-                )
-                .unwrap_or(false)
-                {
+                let spec_only = match self.package {
+                    Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                        predicate,
+                        pkg,
+                        &mut self.limits.arithmetic.steps,
+                    ),
+                    None => nir::program::is_spec_only_predicate(
+                        predicate,
+                        &mut self.limits.arithmetic.steps,
+                    ),
+                }
+                .unwrap_or(false);
+                if spec_only {
                     return Ok(Value::default());
                 }
                 self.predicate_obligation_expression(expr, predicate, state, depth)
             }
             K::CheckPredicate(condition) => {
-                if nir::program::is_spec_only_predicate(
-                    condition,
-                    &mut self.limits.arithmetic.steps,
-                )
-                .unwrap_or(false)
-                {
+                let spec_only = match self.package {
+                    Some(pkg) => nir::program::is_spec_only_predicate_in_package(
+                        condition,
+                        pkg,
+                        &mut self.limits.arithmetic.steps,
+                    ),
+                    None => nir::program::is_spec_only_predicate(
+                        condition,
+                        &mut self.limits.arithmetic.steps,
+                    ),
+                }
+                .unwrap_or(false);
+                if spec_only {
                     return Ok(Value::default());
                 }
                 self.check_predicate_expression(expr, condition, state, depth)

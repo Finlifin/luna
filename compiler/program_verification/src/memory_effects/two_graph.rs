@@ -1885,6 +1885,81 @@ impl<'a> Analyzer<'a> {
                     .add_separated(va.identity.clone(), vb.identity.clone());
                 separations_out.push((va.identity, vb.identity));
             }
+            K::Call {
+                callee, arguments, ..
+            } => {
+                let resolved_spec_fn = if let Some(decl) = self.callee_decl_id(callee)
+                    && self.package.safety_contracts.is_spec(decl)
+                {
+                    self.functions_by_id.get(&decl).copied()
+                } else if let K::TraitMethod {
+                    interface,
+                    interface_arguments,
+                    member,
+                    subject,
+                    ..
+                } = &callee.kind
+                {
+                    self.resolve_concrete_trait_spec_method(
+                        *interface,
+                        *member,
+                        subject,
+                        interface_arguments,
+                    )
+                    .filter(|(f, is_def)| self.can_unfold_trait_spec_fn(f, *is_def))
+                    .map(|(f, _)| f)
+                } else {
+                    None
+                };
+                if let Some(callee_fn) = resolved_spec_fn
+                    && arguments.len() == callee_fn.parameters.len()
+                {
+                    let mut sub_state = state.clone();
+                    for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                        sub_state.param_by_local.remove(&param_local);
+                        if arg.value.ty == Term::Primitive(nir::Primitive::MemoryView) {
+                            if let Ok(v) =
+                                self.eval_view_expr(state, &arg.value, limits, depth + 1)
+                            {
+                                sub_state.local_views.insert(param_local, vec![v]);
+                            }
+                        } else if let Ok(v) = self.eval_pointer_target_view(
+                            state,
+                            &arg.value,
+                            pred.source,
+                            depth + 1,
+                        ) {
+                            sub_state.local_views.insert(param_local, vec![v]);
+                        }
+                        if let K::Local(arg_id) = &arg.value.kind {
+                            if let Some(&p) = state.param_by_local.get(arg_id) {
+                                sub_state.param_by_local.insert(param_local, p);
+                            }
+                            if let Some(&b) = state.bool_facts.get(arg_id) {
+                                sub_state.bool_facts.insert(param_local, b);
+                            }
+                        }
+                        sub_state.local_int_values.insert(
+                            param_local,
+                            self.eval_index_term(state, &arg.value, depth + 1),
+                        );
+                    }
+                    self.assume_predicate(
+                        &mut sub_state,
+                        &callee_fn.body,
+                        truth,
+                        separations_out,
+                        limits,
+                        depth + 1,
+                    )?;
+                    for (a, b) in sub_state.facts.separated_pairs {
+                        state.facts.add_separated(a, b);
+                    }
+                    for rel in sub_state.facts.int_relations {
+                        state.facts.add_relation(rel);
+                    }
+                }
+            }
             K::Local(id) => {
                 state.bool_facts.insert(*id, truth);
             }
@@ -2034,6 +2109,70 @@ impl<'a> Analyzer<'a> {
                 let va = self.eval_view_expr(state, &arguments[0].value, limits, depth + 1)?;
                 let vb = self.eval_view_expr(state, &arguments[1].value, limits, depth + 1)?;
                 view_separated(&va.identity, &vb.identity, &state.facts)
+            }
+            K::Call {
+                callee, arguments, ..
+            } => {
+                let resolved_spec_fn = if let Some(decl) = self.callee_decl_id(callee)
+                    && self.package.safety_contracts.is_spec(decl)
+                {
+                    self.functions_by_id.get(&decl).copied()
+                } else if let K::TraitMethod {
+                    interface,
+                    interface_arguments,
+                    member,
+                    subject,
+                    ..
+                } = &callee.kind
+                {
+                    self.resolve_concrete_trait_spec_method(
+                        *interface,
+                        *member,
+                        subject,
+                        interface_arguments,
+                    )
+                    .filter(|(f, is_def)| self.can_unfold_trait_spec_fn(f, *is_def))
+                    .map(|(f, _)| f)
+                } else {
+                    None
+                };
+                if let Some(callee_fn) = resolved_spec_fn
+                    && arguments.len() == callee_fn.parameters.len()
+                {
+                    let mut sub_state = state.clone();
+                    for (arg, &param_local) in arguments.iter().zip(&callee_fn.parameters) {
+                        sub_state.param_by_local.remove(&param_local);
+                        if arg.value.ty == Term::Primitive(nir::Primitive::MemoryView) {
+                            if let Ok(v) =
+                                self.eval_view_expr(state, &arg.value, limits, depth + 1)
+                            {
+                                sub_state.local_views.insert(param_local, vec![v]);
+                            }
+                        } else if let Ok(v) = self.eval_pointer_target_view(
+                            state,
+                            &arg.value,
+                            cond.source,
+                            depth + 1,
+                        ) {
+                            sub_state.local_views.insert(param_local, vec![v]);
+                        }
+                        if let K::Local(arg_id) = &arg.value.kind {
+                            if let Some(&p) = state.param_by_local.get(arg_id) {
+                                sub_state.param_by_local.insert(param_local, p);
+                            }
+                            if let Some(&b) = state.bool_facts.get(arg_id) {
+                                sub_state.bool_facts.insert(param_local, b);
+                            }
+                        }
+                        sub_state.local_int_values.insert(
+                            param_local,
+                            self.eval_index_term(state, &arg.value, depth + 1),
+                        );
+                    }
+                    self.eval_bool_condition(&sub_state, &callee_fn.body, limits, depth + 1)?
+                } else {
+                    TriBool::Unknown
+                }
             }
             K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
                 self.eval_bool_condition(state, inner, limits, depth + 1)?
@@ -4282,7 +4421,13 @@ impl<'a> Analyzer<'a> {
             }
             K::CheckPredicate(pred) | K::RequirePredicate(pred) => {
                 let is_require = matches!(expr.kind, K::RequirePredicate(_));
-                if nir::program::is_spec_only_predicate(pred, &mut 10_000).unwrap_or(false) {
+                if nir::program::is_spec_only_predicate_in_package(
+                    pred,
+                    self.package,
+                    &mut 10_000,
+                )
+                .unwrap_or(false)
+                {
                     let verdict = self.eval_bool_condition(state, pred, limits, depth + 1)?;
                     match verdict {
                         TriBool::True => {}
@@ -4315,7 +4460,13 @@ impl<'a> Analyzer<'a> {
                 Ok(ExprValue::default())
             }
             K::EnsurePredicate(pred) => {
-                if !nir::program::is_spec_only_predicate(pred, &mut 10_000).unwrap_or(false) {
+                if !nir::program::is_spec_only_predicate_in_package(
+                    pred,
+                    self.package,
+                    &mut 10_000,
+                )
+                .unwrap_or(false)
+                {
                     let _ = self.eval_expr(state, pred, limits, depth + 1)?;
                 }
                 Ok(ExprValue::default())
@@ -4724,7 +4875,13 @@ impl<'a> Analyzer<'a> {
         let call_result = (|| -> Result<ExprValue, Error> {
             // 1. Check callee `requires` `separated(a, b)` obligations at call site!
             for pre in &contract.preconditions {
-                if nir::program::is_spec_only_predicate(pre, &mut 10_000).unwrap_or(false) {
+                if nir::program::is_spec_only_predicate_in_package(
+                    pre,
+                    self.package,
+                    &mut 10_000,
+                )
+                .unwrap_or(false)
+                {
                     let verdict = self.eval_bool_condition(&call_state, pre, limits, depth + 1)?;
                     if verdict != TriBool::True {
                         let label = self

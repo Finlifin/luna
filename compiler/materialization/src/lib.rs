@@ -2197,17 +2197,20 @@ impl Builder<'_, '_> {
         };
         if !comptime {
             // Zero-cost erasure of specification-only constructs before IIR emission.
+            let package = self.package;
             function.interface.outcomes = None;
             function.interface.result_reachability.clear();
             function.interface.preconditions.retain(|e| {
-                !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+                !nir::program::is_spec_only_predicate_in_package(e, package, &mut 100_000)
+                    .unwrap_or(false)
             });
             function.interface.postconditions.retain(|e| {
-                !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+                !nir::program::is_spec_only_predicate_in_package(e, package, &mut 100_000)
+                    .unwrap_or(false)
             });
-            erase_spec_artifacts_in_expr(&mut function.body, &mut self.fuel)?;
+            erase_spec_artifacts_in_expr(&mut function.body, package, &mut self.fuel)?;
             for (_, default_expr) in &mut function.interface.defaults {
-                erase_spec_artifacts_in_expr(default_expr, &mut self.fuel)?;
+                erase_spec_artifacts_in_expr(default_expr, package, &mut self.fuel)?;
             }
         }
         self.expr(&function.body, 0, comptime)?;
@@ -2453,11 +2456,14 @@ impl Builder<'_, '_> {
                 self.normalize_method_contract(&mut method)?;
                 method.program.outcomes = None;
                 method.program.result_reachability.clear();
+                let package = self.package;
                 method.program.preconditions.retain(|e| {
-                    !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+                    !nir::program::is_spec_only_predicate_in_package(e, package, &mut 100_000)
+                        .unwrap_or(false)
                 });
                 method.program.postconditions.retain(|e| {
-                    !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false)
+                    !nir::program::is_spec_only_predicate_in_package(e, package, &mut 100_000)
+                        .unwrap_or(false)
                 });
                 self.queue.push_back(Task::Type(
                     method
@@ -2712,14 +2718,15 @@ impl Builder<'_, '_> {
         }
         specialized.program.outcomes = None;
         specialized.program.result_reachability.clear();
-        specialized
-            .program
-            .preconditions
-            .retain(|e| !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false));
-        specialized
-            .program
-            .postconditions
-            .retain(|e| !nir::program::is_spec_only_predicate(e, &mut 100_000).unwrap_or(false));
+        let package = self.package;
+        specialized.program.preconditions.retain(|e| {
+            !nir::program::is_spec_only_predicate_in_package(e, package, &mut 100_000)
+                .unwrap_or(false)
+        });
+        specialized.program.postconditions.retain(|e| {
+            !nir::program::is_spec_only_predicate_in_package(e, package, &mut 100_000)
+                .unwrap_or(false)
+        });
         for expression in specialized
             .program
             .preconditions
@@ -6965,29 +6972,65 @@ fn validate_materialized_bit_convert_safety(
 /// Extract certified pairwise `separated(param_a, param_b)` parameter slot pairs
 /// from runtime function preconditions before specification erasure so downstream
 /// LLVM behavior certification can attach sound `noalias` attributes.
+///
+/// Only full-pointee `*T` views (`param'refcell` with `range: None` or the
+/// pointer `AsCell.as_cell` wrapper whose body is `self'refcell`) may be mapped
+/// to a pointer parameter slot. Sub-views (such as field views `a.first_view()`)
+/// must NOT be collapsed to the enclosing parameter pointer, as two parameters
+/// may legally alias the same struct while their sub-views are separated.
 fn extract_separated_param_pairs(
     package: &n::Package,
     function: &n::Function,
 ) -> Vec<(usize, usize)> {
     use nir::program::ExprKind as K;
-    fn is_separated_callee(package: &n::Package, callee: &n::Expr) -> bool {
-        let decl = match &callee.kind {
+
+    fn callee_declaration(callee: &n::Expr) -> Option<Id> {
+        match &callee.kind {
             K::Function(id)
             | K::FunctionInstance {
                 declaration: id, ..
             }
             | K::PlannedFunctionInstance {
                 declaration: id, ..
-            } => *id,
-            _ => return false,
-        };
-        package.functions.iter().any(|f| {
-            f.declaration == decl
-                && package.safety_contracts.is_spec(decl)
-                && (f.name == "separated" || matches!(f.body.kind, K::MemorySeparated(..)))
-        })
+            } => Some(*id),
+            _ => None,
+        }
     }
-    fn param_slot<'a>(
+
+    fn unwrap_transparent<'a>(
+        mut expr: &'a n::Expr,
+        aliases: &mut BTreeMap<n::LocalId, &'a n::Expr>,
+        mut depth: usize,
+    ) -> &'a n::Expr {
+        while depth < 16 {
+            match &expr.kind {
+                K::CallPreparation {
+                    statements,
+                    result: Some(tail),
+                }
+                | K::Block {
+                    statements,
+                    result: Some(tail),
+                } => {
+                    for stmt in statements {
+                        if let K::Let { binding, value } = &stmt.kind {
+                            aliases.insert(*binding, value);
+                        }
+                    }
+                    expr = tail;
+                    depth += 1;
+                }
+                K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                    expr = inner;
+                    depth += 1;
+                }
+                _ => break,
+            }
+        }
+        expr
+    }
+
+    fn resolve_direct_param<'a>(
         expr: &'a n::Expr,
         params: &[n::LocalId],
         aliases: &BTreeMap<n::LocalId, &'a n::Expr>,
@@ -7000,15 +7043,223 @@ fn extract_separated_param_pairs(
             K::Local(id) => params.iter().position(|p| p == id).or_else(|| {
                 aliases
                     .get(id)
-                    .and_then(|bound| param_slot(bound, params, aliases, depth + 1))
+                    .and_then(|bound| resolve_direct_param(bound, params, aliases, depth + 1))
             }),
-            K::MemoryRefCellView {
+            K::CallPreparation {
+                statements,
+                result: Some(tail),
+            }
+            | K::Block {
+                statements,
+                result: Some(tail),
+            } => {
+                let mut local_aliases = aliases.clone();
+                for stmt in statements {
+                    if let K::Let { binding, value } = &stmt.kind {
+                        local_aliases.insert(*binding, value);
+                    }
+                }
+                resolve_direct_param(tail, params, &local_aliases, depth + 1)
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                resolve_direct_param(inner, params, aliases, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_separated_callee(package: &n::Package, callee: &n::Expr) -> bool {
+        let Some(decl) = callee_declaration(callee) else {
+            return false;
+        };
+        package.functions.iter().any(|f| {
+            if f.declaration != decl
+                || !package.safety_contracts.is_spec(decl)
+                || f.interface.parameters.len() != 2
+            {
+                return false;
+            }
+            let mut aliases = BTreeMap::new();
+            let body = unwrap_transparent(&f.body, &mut aliases, 0);
+            let K::MemorySeparated(a, b) = &body.kind else {
+                return false;
+            };
+            let lhs = resolve_direct_param(a, &f.interface.parameters, &aliases, 0);
+            let rhs = resolve_direct_param(b, &f.interface.parameters, &aliases, 0);
+            matches!((lhs, rhs), (Some(0), Some(1)) | (Some(1), Some(0)))
+        })
+    }
+
+    fn resolve_trait_method_impl(
+        package: &n::Package,
+        interface: Id,
+        member: Id,
+        subject: &Term,
+        match_impl: impl Fn(&n::Implementation) -> bool,
+    ) -> Option<Id> {
+        let method_name = package
+            .traits
+            .iter()
+            .find(|t| t.declaration == interface)
+            .and_then(|t| t.methods.iter().find(|m| m.declaration == member))
+            .filter(|m| m.is_spec)
+            .map(|m| m.name.as_str())?;
+        let mut matched: Option<Id> = None;
+        for imp in &package.implementations {
+            if imp.interface != Some(interface) {
+                continue;
+            }
+            // Reject if any competing concrete implementation matches `subject`
+            // directly, unless it is the exact same matching impl we accept.
+            let is_exact_concrete = imp.type_parameters.is_empty() && &imp.subject == subject;
+            if is_exact_concrete || match_impl(imp) {
+                let decl = imp
+                    .methods
+                    .iter()
+                    .find(|(name, _)| name == method_name)
+                    .map(|(_, id)| *id)?;
+                if matched.is_some() && matched != Some(decl) {
+                    return None;
+                }
+                matched = Some(decl);
+            }
+        }
+        matched
+    }
+
+    fn is_ptr_as_cell_callee(package: &n::Package, callee: &n::Expr, arg: &n::Expr) -> bool {
+        if !matches!(arg.ty, Term::Pointer(_)) {
+            return false;
+        }
+        let decl = match &callee.kind {
+            K::TraitMethod {
+                interface,
+                member,
+                subject,
+                ..
+            } => {
+                if !matches!(subject, Term::Pointer(_)) {
+                    return false;
+                }
+                let Some(decl) = resolve_trait_method_impl(
+                    package,
+                    *interface,
+                    *member,
+                    subject,
+                    |imp| {
+                        imp.type_parameters.len() == 1
+                            && matches!(
+                                &imp.subject,
+                                Term::Pointer(inner)
+                                    if matches!(
+                                        inner.as_ref(),
+                                        Term::Rigid { declaration, .. }
+                                            if *declaration == imp.type_parameters[0]
+                                    )
+                            )
+                    },
+                ) else {
+                    return false;
+                };
+                decl
+            }
+            _ => match callee_declaration(callee) {
+                Some(decl) => decl,
+                None => return false,
+            },
+        };
+        package.functions.iter().any(|f| {
+            if f.declaration != decl
+                || !package.safety_contracts.is_spec(decl)
+                || f.interface.parameters.len() != 1
+            {
+                return false;
+            }
+            let mut aliases = BTreeMap::new();
+            let body = unwrap_transparent(&f.body, &mut aliases, 0);
+            let K::MemoryRefCellView {
                 target,
                 range: None,
-            } => param_slot(target, params, aliases, depth + 1),
-            K::Call { arguments, .. } if arguments.len() == 1 => {
-                // `AsCell.as_cell(param)` wrapper on `*T`.
-                param_slot(&arguments[0].value, params, aliases, depth + 1)
+            } = &body.kind
+            else {
+                return false;
+            };
+            resolve_direct_param(target, &f.interface.parameters, &aliases, 0) == Some(0)
+        })
+    }
+
+    fn is_memory_view_identity_callee(
+        package: &n::Package,
+        callee: &n::Expr,
+        arg: &n::Expr,
+    ) -> bool {
+        if arg.ty != Term::Primitive(nir::Primitive::MemoryView) {
+            return false;
+        }
+        let decl = match &callee.kind {
+            K::TraitMethod {
+                interface,
+                member,
+                subject,
+                ..
+            } => {
+                if *subject != Term::Primitive(nir::Primitive::MemoryView) {
+                    return false;
+                }
+                let Some(decl) = resolve_trait_method_impl(
+                    package,
+                    *interface,
+                    *member,
+                    subject,
+                    |imp| {
+                        imp.type_parameters.is_empty()
+                            && imp.subject == Term::Primitive(nir::Primitive::MemoryView)
+                    },
+                ) else {
+                    return false;
+                };
+                decl
+            }
+            _ => match callee_declaration(callee) {
+                Some(decl) => decl,
+                None => return false,
+            },
+        };
+        package.functions.iter().any(|f| {
+            if f.declaration != decl
+                || !package.safety_contracts.is_spec(decl)
+                || f.interface.parameters.len() != 1
+            {
+                return false;
+            }
+            let mut aliases = BTreeMap::new();
+            let body = unwrap_transparent(&f.body, &mut aliases, 0);
+            resolve_direct_param(body, &f.interface.parameters, &aliases, 0) == Some(0)
+        })
+    }
+
+    fn ptr_param_slot<'a>(
+        expr: &'a n::Expr,
+        params: &[n::LocalId],
+        aliases: &BTreeMap<n::LocalId, &'a n::Expr>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth >= 16 {
+            return None;
+        }
+        match &expr.kind {
+            K::Local(id) => {
+                if let Some(slot) = params.iter().position(|p| p == id) {
+                    if matches!(expr.ty, Term::Pointer(_)) {
+                        Some(slot)
+                    } else {
+                        None
+                    }
+                } else {
+                    aliases
+                        .get(id)
+                        .and_then(|bound| ptr_param_slot(bound, params, aliases, depth + 1))
+                }
             }
             K::CallPreparation {
                 statements,
@@ -7024,16 +7275,67 @@ fn extract_separated_param_pairs(
                         local_aliases.insert(*binding, value);
                     }
                 }
-                param_slot(tail, params, &local_aliases, depth + 1)
+                ptr_param_slot(tail, params, &local_aliases, depth + 1)
             }
-            K::UnsafeScope(inner)
-            | K::NewtypeConvert(inner)
-            | K::AssertReachability { value: inner, .. } => {
-                param_slot(inner, params, aliases, depth + 1)
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                ptr_param_slot(inner, params, aliases, depth + 1)
             }
             _ => None,
         }
     }
+
+    fn view_param_slot<'a>(
+        package: &n::Package,
+        expr: &'a n::Expr,
+        params: &[n::LocalId],
+        aliases: &BTreeMap<n::LocalId, &'a n::Expr>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth >= 16 {
+            return None;
+        }
+        match &expr.kind {
+            K::Local(id) => aliases
+                .get(id)
+                .and_then(|bound| view_param_slot(package, bound, params, aliases, depth + 1)),
+            K::MemoryRefCellView {
+                target,
+                range: None,
+            } => ptr_param_slot(target, params, aliases, depth + 1),
+            K::Call {
+                callee, arguments, ..
+            } if arguments.len() == 1 => {
+                if is_ptr_as_cell_callee(package, callee, &arguments[0].value) {
+                    ptr_param_slot(&arguments[0].value, params, aliases, depth + 1)
+                } else if is_memory_view_identity_callee(package, callee, &arguments[0].value) {
+                    view_param_slot(package, &arguments[0].value, params, aliases, depth + 1)
+                } else {
+                    None
+                }
+            }
+            K::CallPreparation {
+                statements,
+                result: Some(tail),
+            }
+            | K::Block {
+                statements,
+                result: Some(tail),
+            } => {
+                let mut local_aliases = aliases.clone();
+                for stmt in statements {
+                    if let K::Let { binding, value } = &stmt.kind {
+                        local_aliases.insert(*binding, value);
+                    }
+                }
+                view_param_slot(package, tail, params, &local_aliases, depth + 1)
+            }
+            K::UnsafeScope(inner) | K::AssertReachability { value: inner, .. } => {
+                view_param_slot(package, inner, params, aliases, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
     fn collect<'a>(
         package: &n::Package,
         expr: &'a n::Expr,
@@ -7068,8 +7370,8 @@ fn extract_separated_param_pairs(
             }
             K::MemorySeparated(a, b) => {
                 if let (Some(i), Some(j)) = (
-                    param_slot(a, params, aliases, 0),
-                    param_slot(b, params, aliases, 0),
+                    view_param_slot(package, a, params, aliases, 0),
+                    view_param_slot(package, b, params, aliases, 0),
                 ) && i != j
                 {
                     let pair = if i < j { (i, j) } else { (j, i) };
@@ -7083,8 +7385,8 @@ fn extract_separated_param_pairs(
             } if arguments.len() == 2 && is_separated_callee(package, callee) => {
                 // Builtin `separated(a, b)` call wrapping `MemorySeparated`.
                 if let (Some(i), Some(j)) = (
-                    param_slot(&arguments[0].value, params, aliases, 0),
-                    param_slot(&arguments[1].value, params, aliases, 0),
+                    view_param_slot(package, &arguments[0].value, params, aliases, 0),
+                    view_param_slot(package, &arguments[1].value, params, aliases, 0),
                 ) && i != j
                 {
                     let pair = if i < j { (i, j) } else { (j, i) };
@@ -7117,7 +7419,11 @@ fn extract_separated_param_pairs(
 /// Zero-cost erasure of specification-only nodes (`AssertReachability` and
 /// spec-only `CheckPredicate`/`RequirePredicate`/`EnsurePredicate`) in concrete
 /// runtime IIR expressions.
-fn erase_spec_artifacts_in_expr(root: &mut n::Expr, fuel: &mut usize) -> Result<(), String> {
+fn erase_spec_artifacts_in_expr(
+    root: &mut n::Expr,
+    package: &n::Package,
+    fuel: &mut usize,
+) -> Result<(), String> {
     use nir::program::ExprKind as K;
     nir::visit::expression_mut(root, fuel, |expr, fuel| {
         loop {
@@ -7135,8 +7441,12 @@ fn erase_spec_artifacts_in_expr(root: &mut n::Expr, fuel: &mut usize) -> Result<
                 | K::RequirePredicate(inner)
                 | K::EnsurePredicate(inner) => {
                     let mut check_fuel = (*fuel).min(100_000);
-                    let spec_only = nir::program::is_spec_only_predicate(inner, &mut check_fuel)
-                        .unwrap_or(false);
+                    let spec_only = nir::program::is_spec_only_predicate_in_package(
+                        inner,
+                        package,
+                        &mut check_fuel,
+                    )
+                    .unwrap_or(false);
                     if spec_only {
                         expr.ty = Term::Primitive(nir::Primitive::Void);
                         expr.kind = K::Unit;

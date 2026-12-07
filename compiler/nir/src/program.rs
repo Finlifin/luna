@@ -40,7 +40,9 @@ pub use function::{
 mod predicate_shape;
 
 pub use predicate_shape::{
-    PredicateShapeError, checkable_predicate, is_spec_only_predicate, predicate_call_candidate,
+    PredicateShapeError, checkable_predicate, is_spec_only_predicate,
+    is_spec_only_predicate_in_package, is_spec_only_predicate_with_contracts,
+    predicate_call_candidate,
 };
 
 mod layout_alignments;
