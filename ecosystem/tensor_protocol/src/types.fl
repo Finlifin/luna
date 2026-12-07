@@ -144,11 +144,11 @@ where
         self.byte_offset.*
     }
 
-    pub fn shape_slice(*self) -> Slice<usize> {
+    pub fn shape_slice(*self) -> &self.shape.buffer() Slice<usize> {
         self.shape.as_slice()
     }
 
-    pub fn strides_slice(*self) -> Slice<usize> {
+    pub fn strides_slice(*self) -> &self.strides.buffer() Slice<usize> {
         self.strides.as_slice()
     }
 }
@@ -169,12 +169,8 @@ pub pure comptime fn is_broadcastable(lhs: List<Integer>, rhs: List<Integer>) ->
         let rhs_pos = rhs_len - 1 - idx;
         let x = if lhs_pos >= 0 { lhs[lhs_pos] } else { 1 }
         let y = if rhs_pos >= 0 { rhs[rhs_pos] } else { 1 }
-        if x <= 0 or y <= 0 {
-            return false;
-        }
-        if x != y and x != 1 and y != 1 {
-            return false;
-        }
+        return false while x <= 0 or y <= 0;
+        return false while x != y and x != 1 and y != 1;
         idx = idx + 1;
     }
     true
@@ -194,9 +190,7 @@ pub pure comptime fn broadcast_shape(
         let rhs_pad = rank - rhs_len;
         let x = if idx < lhs_pad { 1 } else { lhs[idx - lhs_pad] }
         let y = if idx < rhs_pad { 1 } else { rhs[idx - rhs_pad] }
-        if x <= 0 or y <= 0 {
-            return error TensorErr.BroadcastFailed;
-        }
+        return error TensorErr.BroadcastFailed while x <= 0 or y <= 0;
         let dim = if x == y {
             x
         } else if x == 1 {
@@ -218,9 +212,7 @@ pub pure comptime fn shape_element_count(shape: List<Integer>) -> !TensorErr Int
     var idx: Integer = 0;
     while idx < rank {
         let dim = shape[idx];
-        if dim <= 0 {
-            return error TensorErr.ShapeMismatch;
-        }
+        return error TensorErr.ShapeMismatch while dim <= 0;
         total = total * dim;
         idx = idx + 1;
     }
