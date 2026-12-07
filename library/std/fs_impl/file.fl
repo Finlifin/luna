@@ -84,6 +84,9 @@ impl File {
 
     pub fn close(*self) -> !IoErr void {
         let fd = self.descriptor.*;
+        if fd < 0 {
+            return;
+        }
         self.descriptor.* = -1;
         unix.close(fd)
     }

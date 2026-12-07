@@ -120,11 +120,8 @@ impl FormatPlan {
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
-                null => {
-                    assumes false;
-                    return domains;
-                },
-            }
+                null => break,
+            };
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -133,7 +130,7 @@ impl FormatPlan {
                 FormatPiece.debug_argument(_, _, _) => {
                     domains = domains.concat([debug_field]);
                 },
-            }
+            };
             index = index + 1;
         }
         domains
@@ -143,28 +140,27 @@ impl FormatPlan {
     pub pure comptime fn comptime_argument_domains(self) -> meta.List<Type> {
         let display_field = refines { Itself :- meta.ComptimeDisplay } Any;
         var domains: meta.List<Type> = [];
+        var has_debug = false;
         var index: Integer = 0;
         let piece_count = self.pieces.length();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
-                null => {
-                    assumes false;
-                    return domains;
-                },
-            }
+                null => break,
+            };
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
                     domains = domains.concat([display_field]);
                 },
                 FormatPiece.debug_argument(_, _, _) => {
-                    assumes false;
-                    return domains;
+                    has_debug = true;
                 },
-            }
+            };
             index = index + 1;
         }
+        let debug_disallowed = not has_debug;
+        assumes debug_disallowed;
         domains
     }
 
@@ -175,11 +171,8 @@ impl FormatPlan {
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
-                null => {
-                    assumes false;
-                    return kinds;
-                },
-            }
+                null => break,
+            };
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -188,20 +181,14 @@ impl FormatPlan {
                 FormatPiece.debug_argument(_, _, _) => {
                     kinds = kinds.concat([FormatKind.debug]);
                 },
-            }
+            };
             index = index + 1;
         }
         kinds
     }
 
     pub pure comptime fn argument_kinds_for(format: str) -> meta.List<FormatKind> {
-        FormatPlan.parse(format) match {
-            plan! => plan.argument_kinds(),
-            error _ => {
-                assumes false;
-                []
-            },
-        }
+        parse_valid_plan(format).argument_kinds()
     }
 
     pub pure comptime fn argument_is_debug(self) -> meta.List<bool> {
@@ -211,11 +198,8 @@ impl FormatPlan {
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
-                null => {
-                    assumes false;
-                    return flags;
-                },
-            }
+                null => break,
+            };
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.debug_argument(_, _, _) => {
@@ -224,20 +208,14 @@ impl FormatPlan {
                 FormatPiece.argument(_, _, _) => {
                     flags = flags.concat([false]);
                 },
-            }
+            };
             index = index + 1;
         }
         flags
     }
 
     pub pure comptime fn argument_is_debug_for(format: str) -> meta.List<bool> {
-        FormatPlan.parse(format) match {
-            plan! => plan.argument_is_debug(),
-            error _ => {
-                assumes false;
-                []
-            },
-        }
+        parse_valid_plan(format).argument_is_debug()
     }
 
     pub pure comptime fn argument_specs(self, format: str) -> meta.List<str> {
@@ -247,11 +225,8 @@ impl FormatPlan {
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
-                null => {
-                    assumes false;
-                    return specs;
-                },
-            }
+                null => break,
+            };
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, spec_start, spec_end)
@@ -259,23 +234,17 @@ impl FormatPlan {
                     let item_spec = format.slice(spec_start, spec_end) match {
                         value? => value,
                         null => "",
-                    }
+                    };
                     specs = specs.concat([item_spec]);
                 },
-            }
+            };
             index = index + 1;
         }
         specs
     }
 
     pub pure comptime fn argument_specs_for(format: str) -> meta.List<str> {
-        FormatPlan.parse(format) match {
-            plan! => plan.argument_specs(format),
-            error _ => {
-                assumes false;
-                []
-            },
-        }
+        parse_valid_plan(format).argument_specs(format)
     }
 
     pub pure comptime fn literal_segments(self, format: str) -> meta.List<str> {
@@ -286,37 +255,38 @@ impl FormatPlan {
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
-                null => {
-                    assumes false;
-                    return segments;
-                },
-            }
+                null => break,
+            };
             piece match {
                 FormatPiece.text(start, end) => {
                     let chunk = format.slice(start, end) match {
                         value? => value,
                         null => "",
-                    }
+                    };
                     current = current.as(ComptimeTextBytes).concat(chunk);
                 },
                 FormatPiece.argument(_, _, _) or FormatPiece.debug_argument(_, _, _) => {
                     segments = segments.concat([current]);
                     current = "";
                 },
-            }
+            };
             index = index + 1;
         }
         segments.concat([current])
     }
 
     pub pure comptime fn literal_segments_for(format: str) -> meta.List<str> {
-        FormatPlan.parse(format) match {
-            plan! => plan.literal_segments(format),
-            error _ => {
-                assumes false;
-                []
-            },
-        }
+        parse_valid_plan(format).literal_segments(format)
+    }
+}
+
+pure comptime fn parse_valid_plan(format: str) -> FormatPlan {
+    let parsed = FormatPlan.parse(format);
+    let format_is_valid = parsed matches _!;
+    assumes format_is_valid;
+    parsed match {
+        plan! => plan,
+        error _ => FormatPlan { pieces: [], argument_count: 0 },
     }
 }
 
@@ -324,14 +294,7 @@ pub pure comptime fn Parse(format: str) -> R: Type
 where
     ensures Type.predicates.is_tuple(R),
 {
-    let parsed = FormatPlan.parse(format);
-    let domains: meta.List<Type> = parsed match {
-        plan! => plan.argument_domains(),
-        error _ => {
-            assumes false;
-            []
-        },
-    }
+    let domains = parse_valid_plan(format).argument_domains();
     Tuple<.Es = domains>
 }
 
@@ -339,13 +302,6 @@ pub pure comptime fn ComptimeParse(format: str) -> R: Type
 where
     ensures Type.predicates.is_tuple(R),
 {
-    let parsed = FormatPlan.parse(format);
-    let domains: meta.List<Type> = parsed match {
-        plan! => plan.comptime_argument_domains(),
-        error _ => {
-            assumes false;
-            []
-        },
-    }
+    let domains = parse_valid_plan(format).comptime_argument_domains();
     Tuple<.Es = domains>
 }

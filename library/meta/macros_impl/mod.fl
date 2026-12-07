@@ -3,7 +3,6 @@ use ast_impl.span.SourceSpan;
 use builtin.{Integer, Symbol, str}
 
 pub use ast_impl.{
-    Optional,
     Parse,
     ParseErr,
     ParseStep,

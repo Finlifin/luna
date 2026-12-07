@@ -238,7 +238,7 @@ where
             } else {
                 builtin.mem.checked_add_usize(self.buf.as_addr(), pos) match {
                     addr? => addr,
-                    null => return 0,
+                    null => builtin.control.runtime_abort(),
                 }
             }
             builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
@@ -267,7 +267,7 @@ where
         } else {
             builtin.mem.checked_add_usize(self.buf.as_addr(), pos_after) match {
                 addr? => addr,
-                null => return 0,
+                null => builtin.control.runtime_abort(),
             }
         }
         builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
@@ -375,11 +375,11 @@ where
         let len = self.buf.len();
         let next_len = builtin.mem.checked_add_usize(len, 1) match {
             v? => v,
-            null => return,
+            null => builtin.control.runtime_abort(),
         }
         let dst = builtin.mem.checked_add_usize(self.buf.as_addr(), len) match {
             addr? => addr,
-            null => return,
+            null => builtin.control.runtime_abort(),
         }
         unsafe {
             builtin.mem.raw_write<u8>(dst, byte);

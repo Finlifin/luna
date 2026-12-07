@@ -70,7 +70,6 @@ pub use ast_impl.{
     FlurryStatement,
     FlurryType,
     LiteralKind,
-    Optional,
     Parse,
     ParseErr,
     ParseStep,
@@ -524,7 +523,6 @@ pub mod ast {
         FlurryStatement,
         FlurryType,
         LiteralKind,
-        Optional,
         Parse,
         ParseErr,
         ParseStep,
@@ -552,7 +550,6 @@ pub mod ast {
 pub mod macros {
     pub use macros_impl.{
         MacroErr,
-        Optional,
         Parse,
         ParseErr,
         ParseStep,

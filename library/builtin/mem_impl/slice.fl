@@ -28,6 +28,7 @@ use protocols.patterns.{
     StableListPatternView,
 }
 use protocols.resources.{Clone, Copy}
+use runtime_impl.control.runtime_abort;
 use types.tuple.Tuple;
 
 {-
@@ -58,18 +59,18 @@ fn elem_stride() -> ?usize where T {
 fn slot_address(base: usize, index: usize) -> usize where T {
     let stride = elem_stride<T>() match {
         value? => value,
-        null => return Type.align_of(T),
-    }
+        null => runtime_abort(),
+    };
     if stride == 0 {
         return Type.align_of(T);
     }
     let offset = checked_mul_usize(index, stride) match {
         value? => value,
-        null => return 0,
-    }
+        null => runtime_abort(),
+    };
     checked_add_usize(base, offset) match {
         addr? => addr,
-        null => 0,
+        null => runtime_abort(),
     }
 }
 
