@@ -1,0 +1,364 @@
+use base32.{Base32Config, Base32CrockfordCodec, decode_base32, encode_base32}
+use base64.{Base64Alphabet, Base64Config, Base64StdCodec, decode_base64, encode_base64}
+use encoding.{CodecErr, PaddingMode, WireEncode}
+use hex.{HexCodec, decode_hex, encode_hex}
+use percent.{PercentCodec, decode_percent, encode_percent}
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use varint.{
+    decode_sleb128_i64,
+    decode_varint_i64,
+    decode_varint_u64,
+    encode_sleb128_i64_into,
+    encode_varint_i64,
+    encode_varint_u64,
+    varint_u64_encoded_len,
+    zigzag_decode_i64,
+    zigzag_encode_i64,
+}
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let len = s.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = s.byte(i).unwrap_or(0u8);
+        out.ref.push(b)! { _ => fail() };
+        i = i + 1u64;
+    }
+    out
+}
+
+fn vec_equals_str(v: *Vec<u8>, expected: str) -> bool {
+    return false while v.len() != expected.len();
+    var i: usize = 0usize;
+    while i < v.len() {
+        let a = v.get(i) match { x? => x, null => return false };
+        let b = expected.byte(i.as(u64)) match { x? => x, null => return false };
+        return false while a != b;
+        i = i + 1usize;
+    }
+    true
+}
+
+fn vec_equals_slice(v: *Vec<u8>, expected: Slice<u8>) -> bool {
+    return false while v.len() != expected.len();
+    var i: usize = 0usize;
+    while i < v.len() {
+        let a = v.get(i) match { x? => x, null => return false };
+        let b = expected.get(i) match { x? => x, null => return false };
+        return false while a != b;
+        i = i + 1usize;
+    }
+    true
+}
+
+fn check_b64_vector(raw_text: str, expected: str) {
+    let raw = str_to_vec(raw_text);
+    let enc = encode_base64(raw.ref.as_slice());
+    expect(enc.ref.equals_str(expected));
+    let dec = decode_base64(expected)! { _ => fail() };
+    expect(vec_equals_str(dec.ref, raw_text));
+}
+
+fn check_b32_vector(raw_text: str, expected: str) {
+    let raw = str_to_vec(raw_text);
+    let enc = encode_base32(raw.ref.as_slice());
+    expect(enc.ref.equals_str(expected));
+    let dec = decode_base32(expected)! { _ => fail() };
+    expect(vec_equals_str(dec.ref, raw_text));
+}
+
+fn check_varint_u64(v: u64, expected_len: usize) {
+    let buf = encode_varint_u64(v);
+    expect(buf.ref.len() == expected_len);
+    expect(varint_u64_encoded_len(v) == expected_len);
+    let (dec_val, dec_used) = decode_varint_u64(buf.ref.as_slice())! { _ => fail() };
+    expect(dec_val == v);
+    expect(dec_used == expected_len);
+}
+
+fn check_varint_i64(v: i64) {
+    let buf = encode_varint_i64(v);
+    let (dec_val, dec_used) = decode_varint_i64(buf.ref.as_slice())! { _ => fail() };
+    expect(dec_val == v);
+    expect(dec_used == buf.ref.len());
+
+    var sbuf = Vec<u8>.new();
+    let written = encode_sleb128_i64_into(v, sbuf.ref)! { _ => fail() };
+    expect(written == sbuf.ref.len());
+    let (sdec_val, sdec_used) = decode_sleb128_i64(sbuf.ref.as_slice())! { _ => fail() };
+    expect(sdec_val == v);
+    expect(sdec_used == written);
+}
+
+test base64_rfc4648_vectors {
+    check_b64_vector("", "");
+    check_b64_vector("f", "Zg==");
+    check_b64_vector("fo", "Zm8=");
+    check_b64_vector("foo", "Zm9v");
+    check_b64_vector("foob", "Zm9vYg==");
+    check_b64_vector("fooba", "Zm9vYmE=");
+    check_b64_vector("foobar", "Zm9vYmFy");
+}
+
+test base64_url_safe_and_nopad {
+    var payload = Vec<u8>.new();
+    payload.ref.push(251u8)! { _ => fail() };
+    payload.ref.push(255u8)! { _ => fail() };
+    payload.ref.push(191u8)! { _ => fail() };
+    payload.ref.push(254u8)! { _ => fail() };
+
+    let std_enc = encode_base64(payload.ref.as_slice());
+    expect(std_enc.ref.equals_str("+/+//g=="));
+
+    let url_enc = encode_base64(payload.ref.as_slice(), .config = Base64Config.URL_SAFE_NO_PAD);
+    expect(url_enc.ref.equals_str("-_-__g"));
+
+    let dec_url = decode_base64(url_enc.ref.as_str(), .config = Base64Config.URL_SAFE_NO_PAD)! { _ => fail() };
+    expect(vec_equals_slice(dec_url.ref, payload.ref.as_slice()));
+
+    -- Optional padding accepts both padded and unpadded
+    let opt_cfg = Base64Config.new(.alphabet = Base64Alphabet.url_safe, .padding = PaddingMode.optional);
+    let url_padded = encode_base64(payload.ref.as_slice(), .config = Base64Config.URL_SAFE);
+    expect(url_padded.ref.equals_str("-_-__g=="));
+    let dec1 = decode_base64("-_-__g==", .config = opt_cfg)! { _ => fail() };
+    let dec2 = decode_base64("-_-__g", .config = opt_cfg)! { _ => fail() };
+    expect(vec_equals_slice(dec1.ref, payload.ref.as_slice()));
+    expect(vec_equals_slice(dec2.ref, payload.ref.as_slice()));
+}
+
+test base64_rejects_invalid_inputs {
+    expect(decode_base64("Zm9!") matches error CodecErr.MalformedInput);
+    expect(decode_base64("A", .config = Base64Config.STANDARD_NO_PAD) matches error CodecErr.MalformedInput);
+    expect(decode_base64("Zg", .config = Base64Config.STANDARD) matches error CodecErr.InvalidPadding);
+    expect(decode_base64("Zg==", .config = Base64Config.STANDARD_NO_PAD) matches error CodecErr.InvalidPadding);
+    expect(decode_base64("Z=g=", .config = Base64Config.STANDARD) matches error CodecErr.InvalidPadding);
+    expect(decode_base64("Zh==", .config = Base64Config.STANDARD) matches error CodecErr.MalformedInput);
+    expect(decode_base64("+/+//g==", .config = Base64Config.URL_SAFE) matches error CodecErr.MalformedInput);
+}
+
+test base32_rfc4648_vectors {
+    check_b32_vector("", "");
+    check_b32_vector("f", "MY======");
+    check_b32_vector("fo", "MZXQ====");
+    check_b32_vector("foo", "MZXW6===");
+    check_b32_vector("foob", "MZXW6YQ=");
+    check_b32_vector("fooba", "MZXW6YTB");
+    check_b32_vector("foobar", "MZXW6YTBOI======");
+}
+
+test base32_crockford_and_errors {
+    let raw = str_to_vec("foobar");
+    let enc = encode_base32(raw.ref.as_slice(), .config = Base32Config.CROCKFORD);
+    expect(enc.ref.equals_str("CSQPYRK1E8"));
+
+    let dec = decode_base32("csqp-yrkI-e8", .config = Base32Config.CROCKFORD)! { _ => fail() };
+    expect(vec_equals_str(dec.ref, "foobar"));
+
+    let dec_l = decode_base32("csqp-yrkl-e8", .config = Base32Config.CROCKFORD)! { _ => fail() };
+    expect(vec_equals_str(dec_l.ref, "foobar"));
+
+    var zeros = Vec<u8>.new();
+    zeros.ref.push(0u8)! { _ => fail() };
+    zeros.ref.push(0u8)! { _ => fail() };
+    let z_enc = encode_base32(zeros.ref.as_slice(), .config = Base32Config.CROCKFORD);
+    expect(z_enc.ref.equals_str("0000"));
+    let z_dec = decode_base32("Oo-oO", .config = Base32Config.CROCKFORD)! { _ => fail() };
+    expect(vec_equals_slice(z_dec.ref, zeros.ref.as_slice()));
+
+    expect(decode_base32("A", .config = Base32Config.RFC4648_NO_PAD) matches error CodecErr.MalformedInput);
+    expect(decode_base32("AAA", .config = Base32Config.RFC4648_NO_PAD) matches error CodecErr.MalformedInput);
+    expect(decode_base32("AAAAAA", .config = Base32Config.RFC4648_NO_PAD) matches error CodecErr.MalformedInput);
+    expect(decode_base32("MZXW6", .config = Base32Config.RFC4648) matches error CodecErr.InvalidPadding);
+    expect(decode_base32("MZXW6===", .config = Base32Config.RFC4648_NO_PAD) matches error CodecErr.InvalidPadding);
+}
+
+test hex_encode_decode_and_errors {
+    let raw = str_to_vec("foobar");
+    let low = encode_hex(raw.ref.as_slice());
+    let up = encode_hex(raw.ref.as_slice(), .uppercase = true);
+    expect(low.ref.equals_str("666f6f626172"));
+    expect(up.ref.equals_str("666F6F626172"));
+
+    let dec_mixed = decode_hex("666F6f626172")! { _ => fail() };
+    expect(vec_equals_str(dec_mixed.ref, "foobar"));
+
+    let empty = Vec<u8>.new();
+    let enc_empty = encode_hex(empty.ref.as_slice());
+    expect(enc_empty.ref.is_empty());
+    let dec_empty = decode_hex("")! { _ => fail() };
+    expect(dec_empty.ref.is_empty());
+
+    expect(decode_hex("abc") matches error CodecErr.MalformedInput);
+    expect(decode_hex("0g") matches error CodecErr.MalformedInput);
+    expect(decode_hex("zz") matches error CodecErr.MalformedInput);
+}
+
+test percent_rfc3986_roundtrip_and_strict_decode {
+    let unres = str_to_vec("AZaz09-._~");
+    let enc_unres = encode_percent(unres.ref.as_slice());
+    expect(enc_unres.ref.equals_str("AZaz09-._~"));
+
+    let msg = str_to_vec("hello world/a?b=1&c=100%!");
+    let enc_msg = encode_percent(msg.ref.as_slice());
+    expect(enc_msg.ref.equals_str("hello%20world%2Fa%3Fb%3D1%26c%3D100%25%21"));
+
+    let dec_msg = decode_percent(enc_msg.ref.as_str())! { _ => fail() };
+    expect(vec_equals_str(dec_msg.ref, "hello world/a?b=1&c=100%!"));
+
+    let plus_raw = str_to_vec("a b+c");
+    let enc_plus = encode_percent(plus_raw.ref.as_slice(), .space_as_plus = true);
+    expect(enc_plus.ref.equals_str("a+b%2Bc"));
+    let dec_plus = decode_percent(enc_plus.ref.as_str(), .plus_as_space = true)! { _ => fail() };
+    expect(vec_equals_str(dec_plus.ref, "a b+c"));
+
+    expect(decode_percent("abc%") matches error CodecErr.MalformedInput);
+    expect(decode_percent("abc%2") matches error CodecErr.MalformedInput);
+    expect(decode_percent("abc%2G") matches error CodecErr.MalformedInput);
+}
+
+test varint_leb128_zigzag_boundaries_and_overflow {
+    expect(zigzag_encode_i64(0i64) == 0u64);
+    expect(zigzag_encode_i64(-1i64) == 1u64);
+    expect(zigzag_encode_i64(1i64) == 2u64);
+    expect(zigzag_encode_i64(-2i64) == 3u64);
+    let i64_max: i64 = 9223372036854775807i64;
+    let i64_min: i64 = -9223372036854775807i64 - 1i64;
+    let u64_max: u64 = 18446744073709551615u64;
+    expect(zigzag_encode_i64(i64_max) == u64_max - 1u64);
+    expect(zigzag_encode_i64(i64_min) == u64_max);
+    expect(zigzag_decode_i64(0u64) == 0i64);
+    expect(zigzag_decode_i64(1u64) == -1i64);
+    expect(zigzag_decode_i64(2u64) == 1i64);
+    expect(zigzag_decode_i64(u64_max - 1u64) == i64_max);
+    expect(zigzag_decode_i64(u64_max) == i64_min);
+
+    check_varint_u64(0u64, 1usize);
+    check_varint_u64(1u64, 1usize);
+    check_varint_u64(127u64, 1usize);
+    check_varint_u64(128u64, 2usize);
+    check_varint_u64(16383u64, 2usize);
+    check_varint_u64(16384u64, 3usize);
+    check_varint_u64(u64_max, 10usize);
+
+    check_varint_i64(0i64);
+    check_varint_i64(-1i64);
+    check_varint_i64(1i64);
+    check_varint_i64(-64i64);
+    check_varint_i64(64i64);
+    check_varint_i64(i64_min);
+    check_varint_i64(i64_max);
+
+    var over = Vec<u8>.new();
+    var m: usize = 0usize;
+    while m < 9usize {
+        over.ref.push(255u8)! { _ => fail() };
+        m = m + 1usize;
+    }
+    over.ref.push(2u8)! { _ => fail() };
+    expect(decode_varint_u64(over.ref.as_slice()) matches error CodecErr.MalformedInput);
+
+    var trunc = Vec<u8>.new();
+    trunc.ref.push(128u8)! { _ => fail() };
+    expect(decode_varint_u64(trunc.ref.as_slice()) matches error CodecErr.MalformedInput);
+
+    let empty = Vec<u8>.new();
+    expect(decode_varint_u64(empty.ref.as_slice()) matches error CodecErr.MalformedInput);
+}
+
+test bulk_roundtrip_all_codecs {
+    -- Exercise all 256 byte values through multi-chunk fast paths (Base64, Base32, Hex, Percent)
+    var all_bytes = Vec<u8>.new();
+    var i: usize = 0usize;
+    while i < 257usize {
+        all_bytes.ref.push((i % 256)'bitvec[0..8].as(u8))! { _ => fail() };
+        i = i + 1usize;
+    }
+    let slice = all_bytes.ref.as_slice();
+
+    let b64_enc = encode_base64(slice);
+    let b64_dec = decode_base64(b64_enc.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(b64_dec.ref, slice));
+
+    let b32_enc = encode_base32(slice);
+    let b32_dec = decode_base32(b32_enc.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(b32_dec.ref, slice));
+
+    let hex_enc = encode_hex(slice);
+    let hex_dec = decode_hex(hex_enc.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(hex_dec.ref, slice));
+
+    let pct_enc = encode_percent(slice);
+    let pct_dec = decode_percent(pct_enc.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(pct_dec.ref, slice));
+}
+
+test encoding_wire_protocol_and_arena_allocator {
+    let raw = str_to_vec("Flurry Wire Protocol!");
+    var arena = ArenaAllocator.new();
+
+    let b64 = Base64StdCodec.new();
+    let b64_str = b64
+        .as(WireEncode<.base64_std>)
+        .encode_wire_to_string<.A = ArenaAllocator, .allocator = arena.ref>(raw.ref.as_slice())! {
+            _ => fail(),
+        };
+    let b64_dec = b64
+        .as(WireEncode<.base64_std>)
+        .decode_wire_to_vec<.A = ArenaAllocator, .allocator = arena.ref>(b64_str.ref.as_str())! {
+            _ => fail(),
+        };
+    expect(b64_dec.ref.len() == raw.ref.len());
+    expect(arena.ref.total_allocated() > 0usize);
+
+    let hex_codec = HexCodec.new();
+    let hex_lo = hex_codec
+        .as(WireEncode<.hex_lower>)
+        .encode_wire_to_string(raw.ref.as_slice())! { _ => fail() };
+    let hex_hi = hex_codec
+        .as(WireEncode<.hex_upper>)
+        .encode_wire_to_string(raw.ref.as_slice())! { _ => fail() };
+    expect(hex_lo.ref.len() == raw.ref.len() * 2usize);
+    expect(hex_hi.ref.len() == raw.ref.len() * 2usize);
+    let hex_dec = hex_codec
+        .as(WireEncode<.hex_lower>)
+        .decode_wire_to_vec(hex_hi.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(hex_dec.ref, raw.ref.as_slice()));
+
+    let pct = PercentCodec.new();
+    let pct_str = pct
+        .as(WireEncode<.percent>)
+        .encode_wire_to_string(raw.ref.as_slice())! { _ => fail() };
+    expect(pct_str.ref.equals_str("Flurry%20Wire%20Protocol%21"));
+    let pct_dec = pct
+        .as(WireEncode<.percent>)
+        .decode_wire_to_vec(pct_str.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(pct_dec.ref, raw.ref.as_slice()));
+
+    let b32c = Base32CrockfordCodec.new();
+    let b32c_str = b32c
+        .as(WireEncode<.base32_crockford>)
+        .encode_wire_to_string(raw.ref.as_slice())! { _ => fail() };
+    let b32c_dec = b32c
+        .as(WireEncode<.base32_crockford>)
+        .decode_wire_to_vec(b32c_str.ref.as_str())! { _ => fail() };
+    expect(vec_equals_slice(b32c_dec.ref, raw.ref.as_slice()));
+
+    let arena_b64 = encode_base64<.A = ArenaAllocator, .allocator = arena.ref>(raw.ref.as_slice())! {
+        _ => fail(),
+    };
+    expect(arena_b64.ref.equals_str(b64_str.ref.as_str()));
+    let arena_dec = decode_base64<.A = ArenaAllocator, .allocator = arena.ref>(arena_b64.ref.as_str())! {
+        _ => fail(),
+    };
+    expect(arena_dec.ref.len() == raw.ref.len());
+}

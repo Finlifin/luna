@@ -1,14 +1,19 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, WireEncode}
-use hex.{decode_hex_nibble, encode_hex_nibble}
+use luts.{
+    hex_dec_lut_addr,
+    hex_lower_pair_lut_addr,
+    hex_upper_pair_lut_addr,
+    rfc3986_unreserved_lut_addr,
+    str_raw_addr,
+}
 use std.prelude.*;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 
 {-
-    RFC 3986 Percent / URL encoding and strict `%XX` decoding.
-    Preserves the RFC 3986 unreserved set (`ALPHA / DIGIT / "-" / "." / "_" / "~"`)
-    computed via compile-time predicate, optionally handles `+` <-> space for
-    form-urlencoded workloads, and implements `encoding.WireEncode<.percent>`.
+    RFC 3986 Percent / URL encoding and strict `%XX` decoding using a static
+    256-byte unreserved classification LUT, 512-byte hex pair LUT, and bulk
+    raw-pointer clean-run copying.
 -}
 
 pub pure comptime fn is_rfc3986_unreserved_ct(b: u8) -> bool {
@@ -41,19 +46,46 @@ where
     W :- ByteWriter,
 {
     let len = input.len();
-    var i: usize = 0usize;
-    while i < len {
-        let b = input.get(i) match { v? => v, null => 0u8 };
-        if is_rfc3986_unreserved(b) {
-            out.write_byte(b)!;
-        } else if space_as_plus and b == 32u8 {
-            out.write_byte(43u8)!;
-        } else {
-            out.write_byte(37u8)!;
-            out.write_byte(encode_hex_nibble(b'bitvec[4..8].as(u8), uppercase))!;
-            out.write_byte(encode_hex_nibble(b'bitvec[0..4].as(u8), uppercase))!;
+    return while len == 0usize;
+
+    let unres_lut = rfc3986_unreserved_lut_addr();
+    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
+    var cur = input.ref.as_addr();
+    let end = cur.wrapping_add(len);
+    var esc = Array<u8, 3>.from_repeat(37u8);
+    let esc_addr = unsafe { builtin.mem.ptr_addr<u8>(esc.as_mut_ptr()) };
+
+    unsafe {
+        while cur < end {
+            -- Scan clean unreserved run and flush in a single bulk write
+            let run_start = cur;
+            while cur < end {
+                let b = builtin.mem.raw_read<u8>(cur);
+                if builtin.mem.raw_read<u8>(unres_lut.wrapping_add(b.as(usize))) == 0u8 {
+                    break;
+                }
+                cur = cur.wrapping_add(1usize);
+            }
+            let run_len = cur.wrapping_sub(run_start);
+            if run_len > 0usize {
+                out.write_raw_bytes(run_start, run_len)!;
+            }
+            if cur >= end {
+                break;
+            }
+
+            let b = builtin.mem.raw_read<u8>(cur);
+            cur = cur.wrapping_add(1usize);
+            if space_as_plus and b == 32u8 {
+                out.write_byte(43u8)!;
+            } else {
+                let pair = builtin.mem.raw_read_unaligned<u16>(
+                    pair_lut.wrapping_add(b.as(usize).wrapping_shl(1u32)),
+                );
+                builtin.mem.raw_write_unaligned<u16>(esc_addr.wrapping_add(1usize), pair);
+                out.write_raw_bytes(esc_addr, 3usize)!;
+            }
         }
-        i = i + 1usize;
     }
 }
 
@@ -65,26 +97,48 @@ pub fn decode_percent_into(
 where
     W :- ByteWriter,
 {
-    let len = input.byte_length();
-    var i: u64 = 0u64;
-    while i < len {
-        let b = input.byte(i) match { v? => v, null => return error CodecErr.MalformedInput };
-        if b == 37u8 {
-            if len - i < 3u64 {
+    let len = input.len();
+    return while len == 0usize;
+
+    let dec_lut = hex_dec_lut_addr();
+    var cur = str_raw_addr(input);
+    let end = cur.wrapping_add(len);
+
+    unsafe {
+        while cur < end {
+            -- Scan clean verbatim run and flush in a single bulk write
+            let run_start = cur;
+            while cur < end {
+                let b = builtin.mem.raw_read<u8>(cur);
+                if b == 37u8 or (plus_as_space and b == 43u8) {
+                    break;
+                }
+                cur = cur.wrapping_add(1usize);
+            }
+            let run_len = cur.wrapping_sub(run_start);
+            if run_len > 0usize {
+                out.write_raw_bytes(run_start, run_len)!;
+            }
+            if cur >= end {
+                break;
+            }
+
+            let b = builtin.mem.raw_read<u8>(cur);
+            if b == 43u8 {
+                out.write_byte(32u8)!;
+                cur = cur.wrapping_add(1usize);
+                continue;
+            }
+            if end.wrapping_sub(cur) < 3usize {
                 return error CodecErr.MalformedInput;
             }
-            let c0 = input.byte(i.wrapping_add(1u64)) match { v? => v, null => return error CodecErr.MalformedInput };
-            let c1 = input.byte(i.wrapping_add(2u64)) match { v? => v, null => return error CodecErr.MalformedInput };
-            let hi = decode_hex_nibble(c0) match { v? => v, null => return error CodecErr.MalformedInput };
-            let lo = decode_hex_nibble(c1) match { v? => v, null => return error CodecErr.MalformedInput };
-            out.write_byte(hi.wrapping_shl(4u32).wrapping_add(lo))!;
-            i = i.wrapping_add(3u64);
-        } else if plus_as_space and b == 43u8 {
-            out.write_byte(32u8)!;
-            i = i.wrapping_add(1u64);
-        } else {
-            out.write_byte(b)!;
-            i = i.wrapping_add(1u64);
+            let hi = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(1usize)).as(usize)));
+            let lo = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(2usize)).as(usize)));
+            if builtin.math.bit_or(hi, lo) >= 16u8 {
+                return error CodecErr.MalformedInput;
+            }
+            out.write_byte(builtin.math.bit_or(hi.wrapping_shl(4u32), lo))!;
+            cur = cur.wrapping_add(3usize);
         }
     }
 }
@@ -106,17 +160,14 @@ where
         .uppercase = uppercase,
         .space_as_plus = space_as_plus,
     )! {
-        CodecErr.MalformedInput => {},
-        CodecErr.UnmappableCharacter => {},
-        CodecErr.InvalidPadding => {},
-        CodecErr.OutputTooSmall => {},
-        CodecErr.UnsupportedCharset => {},
-        CodecErr.AllocFailed => {},
+        CodecErr.MalformedInput => do {},
+        CodecErr.UnmappableCharacter => do {},
+        CodecErr.InvalidPadding => do {},
+        CodecErr.OutputTooSmall => do {},
+        CodecErr.UnsupportedCharset => do {},
+        CodecErr.AllocFailed => do {},
     };
-    String<.A = A, .allocator = allocator>.from_utf8(buf) match {
-        s! => s,
-        error _ => String<.A = A, .allocator = allocator>.new(),
-    }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
 pub fn encode_percent(

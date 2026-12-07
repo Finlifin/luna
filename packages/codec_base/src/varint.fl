@@ -4,45 +4,34 @@ use std.prelude.*;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 
 {-
-    Unsigned LEB128 / Varint (`u64`), ZigZag-mapped signed varint (`i64`),
-    and signed LEB128 (`i64`) with strict 10-byte overflow & truncation rejection.
+    Unsigned LEB128 / Varint (`u64`), branchless ZigZag-mapped signed varint (`i64`),
+    and signed LEB128 (`i64`) with O(1) encoded-length calculation, single-byte fast
+    paths, raw-pointer decoding, and strict 10-byte overflow & truncation rejection.
 -}
 
-const U64_ALL_ONES: u64 = 18446744073709551615u64;
-
-pure fn bit_xor_u64(a: u64, b: u64) -> u64 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
-}
-
-pure fn bit_or_u64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
-}
+const U64_ALL_ONES: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
 {-
-    ZigZag encodes signed `i64` into `u64` such that small-magnitude negative
-    and positive integers map to small unsigned values:
+    Branchless ZigZag encoding of signed `i64` into `u64`:
     `0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ..., i64.MAX -> u64.MAX - 1, i64.MIN -> u64.MAX`.
 -}
 pub pure fn zigzag_encode_i64(value: i64) -> u64 {
     let bits = value'bitvec.as(u64);
-    let sign_mask: u64 = if value < 0i64 { U64_ALL_ONES } else { 0u64 };
-    bit_xor_u64(bits.wrapping_shl(1u32), sign_mask)
+    let sign_mask = builtin.math.wrapping_ashr<i64>(value, 63u32)'bitvec.as(u64);
+    builtin.math.bit_xor(bits.wrapping_shl(1u32), sign_mask)
 }
 
 pub pure fn zigzag_decode_i64(encoded: u64) -> i64 {
     let half = encoded.wrapping_shr(1u32);
-    let neg_mask: u64 = if encoded'bitvec[0..1].as(u8) == 1u8 { U64_ALL_ONES } else { 0u64 };
-    bit_xor_u64(half, neg_mask)'bitvec.as(i64)
+    let neg_mask = 0u64.wrapping_sub(builtin.math.bit_and(encoded, 1u64));
+    builtin.math.bit_xor(half, neg_mask)'bitvec.as(i64)
 }
 
+{- O(1) branchless LEB128 encoded length via hardware `ctlz`. -}
 pub pure fn varint_u64_encoded_len(value: u64) -> usize {
-    var v = value;
-    var n: usize = 1usize;
-    while v >= 128u64 {
-        v = v.wrapping_shr(7u32);
-        n = n.wrapping_add(1usize);
-    }
-    n
+    let lz = builtin.math.bit_or(value, 1u64).leading_zeros();
+    let used_bits = 63u32.wrapping_sub(lz);
+    (used_bits / 7 + 1u32).as(usize)
 }
 
 pub fn encode_varint_u64_into(
@@ -52,21 +41,26 @@ pub fn encode_varint_u64_into(
 where
     W :- ByteWriter,
 {
-    var v = value;
-    var count: usize = 0usize;
-    while true {
-        let low7 = v'bitvec[0..7].as(u8);
-        v = v.wrapping_shr(7u32);
-        if v == 0u64 {
-            out.write_byte(low7)!;
-            count = count.wrapping_add(1usize);
-            return count;
-        } else {
-            out.write_byte(low7.wrapping_add(128u8))!;
-            count = count.wrapping_add(1usize);
-        }
+    if value < 128u64 {
+        out.write_byte(value'bitvec[0..8].as(u8))!;
+        return 1usize;
     }
-    count
+    var buf = Array<u8, 10>.from_repeat(0u8);
+    let buf_addr = unsafe { builtin.mem.ptr_addr<u8>(buf.as_mut_ptr()) };
+    var v = value;
+    var n: usize = 0usize;
+    unsafe {
+        while v >= 128u64 {
+            let low7 = builtin.math.bit_and(v, 0x7Fu64)'bitvec[0..8].as(u8);
+            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), builtin.math.bit_or(low7, 0x80u8));
+            v = v.wrapping_shr(7u32);
+            n = n.wrapping_add(1usize);
+        }
+        builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), v'bitvec[0..8].as(u8));
+        n = n.wrapping_add(1usize);
+        out.write_raw_bytes(buf_addr, n)!;
+    }
+    n
 }
 
 pub fn decode_varint_u64(input: Slice<u8>) -> !CodecErr Tuple<u64, usize> {
@@ -74,28 +68,33 @@ pub fn decode_varint_u64(input: Slice<u8>) -> !CodecErr Tuple<u64, usize> {
     if len == 0usize {
         return error CodecErr.MalformedInput;
     }
-    var result: u64 = 0u64;
-    var shift: u32 = 0u32;
-    var i: usize = 0usize;
-    while i < len {
-        let b = input.get(i) match { v? => v, null => return error CodecErr.MalformedInput };
-        let payload = b'bitvec[0..7].as(u8);
-        let has_more = b'bitvec[7..8].as(u8) == 1u8;
 
-        if shift == 63u32 {
-            -- 10th byte may carry only bit 63 (0 or 1) and must terminate.
-            if has_more or payload > 1u8 {
-                return error CodecErr.MalformedInput;
+    let base = input.ref.as_addr();
+    let b0 = unsafe { builtin.mem.raw_read<u8>(base) };
+    if b0 < 128u8 {
+        return (b0.as(u64), 1usize);
+    }
+
+    var result: u64 = builtin.math.bit_and(b0, 0x7Fu8).as(u64);
+    var shift: u32 = 7u32;
+    var i: usize = 1usize;
+    unsafe {
+        while i < len {
+            let b = builtin.mem.raw_read<u8>(base.wrapping_add(i));
+            let payload = builtin.math.bit_and(b, 0x7Fu8);
+            if shift == 63u32 {
+                if b >= 2u8 {
+                    return error CodecErr.MalformedInput;
+                }
+                return (builtin.math.bit_or(result, payload.as(u64).wrapping_shl(63u32)), 10usize);
             }
+            result = builtin.math.bit_or(result, payload.as(u64).wrapping_shl(shift));
+            i = i.wrapping_add(1usize);
+            if b < 128u8 {
+                return (result, i);
+            }
+            shift = shift.wrapping_add(7u32);
         }
-        let shifted = payload.as(u64).wrapping_shl(shift);
-        result = bit_or_u64(result, shifted);
-        i = i.wrapping_add(1usize);
-
-        if not has_more {
-            return (result, i);
-        }
-        shift = shift.wrapping_add(7u32);
     }
     error CodecErr.MalformedInput
 }
@@ -126,32 +125,27 @@ pub fn encode_sleb128_i64_into(
 where
     W :- ByteWriter,
 {
+    var buf = Array<u8, 10>.from_repeat(0u8);
+    let buf_addr = unsafe { builtin.mem.ptr_addr<u8>(buf.as_mut_ptr()) };
     var v = value;
-    var count: usize = 0usize;
-    while true {
-        let bits = v'bitvec.as(u64);
-        let low7 = bits'bitvec[0..7].as(u8);
-        let sign_bit = low7'bitvec[6..7].as(u8) == 1u8;
-        -- Arithmetic right shift by 7 bits.
-        let shifted_u = bits.wrapping_shr(7u32);
-        let next_u = if v < 0i64 {
-            bit_or_u64(shifted_u, 18302628885633695744u64)
-        } else {
-            shifted_u
-        };
-        v = next_u'bitvec.as(i64);
-
-        let done = (v == 0i64 and not sign_bit) or (v == -1i64 and sign_bit);
-        if done {
-            out.write_byte(low7)!;
-            count = count.wrapping_add(1usize);
-            return count;
-        } else {
-            out.write_byte(low7.wrapping_add(128u8))!;
-            count = count.wrapping_add(1usize);
+    var n: usize = 0usize;
+    unsafe {
+        while true {
+            let low7 = builtin.math.bit_and(v'bitvec.as(u64), 0x7Fu64)'bitvec[0..8].as(u8);
+            let sign_bit = builtin.math.bit_and(low7, 0x40u8) != 0u8;
+            v = builtin.math.wrapping_ashr<i64>(v, 7u32);
+            let done = (v == 0i64 and not sign_bit) or (v == -1i64 and sign_bit);
+            if done {
+                builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), low7);
+                n = n.wrapping_add(1usize);
+                out.write_raw_bytes(buf_addr, n)!;
+                return n;
+            }
+            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), builtin.math.bit_or(low7, 0x80u8));
+            n = n.wrapping_add(1usize);
         }
     }
-    count
+    n
 }
 
 pub fn decode_sleb128_i64(input: Slice<u8>) -> !CodecErr Tuple<i64, usize> {
@@ -159,31 +153,30 @@ pub fn decode_sleb128_i64(input: Slice<u8>) -> !CodecErr Tuple<i64, usize> {
     if len == 0usize {
         return error CodecErr.MalformedInput;
     }
+
+    let base = input.ref.as_addr();
     var result: u64 = 0u64;
     var shift: u32 = 0u32;
     var i: usize = 0usize;
-    while i < len {
-        let b = input.get(i) match { v? => v, null => return error CodecErr.MalformedInput };
-        let payload = b'bitvec[0..7].as(u8);
-        let has_more = b'bitvec[7..8].as(u8) == 1u8;
-
-        if shift == 63u32 {
-            -- 10th byte must terminate and be either 0x00 (non-negative) or 0x7F (negative).
-            if has_more or (payload != 0u8 and payload != 127u8) {
-                return error CodecErr.MalformedInput;
+    unsafe {
+        while i < len {
+            let b = builtin.mem.raw_read<u8>(base.wrapping_add(i));
+            let payload = builtin.math.bit_and(b, 0x7Fu8);
+            let has_more = b >= 128u8;
+            if shift == 63u32 {
+                if has_more or (payload != 0u8 and payload != 127u8) {
+                    return error CodecErr.MalformedInput;
+                }
             }
-        }
-        result = bit_or_u64(result, payload.as(u64).wrapping_shl(shift));
-        i = i.wrapping_add(1usize);
-        shift = shift.wrapping_add(7u32);
-
-        if not has_more {
-            let sign_bit = payload'bitvec[6..7].as(u8) == 1u8;
-            if shift < 64u32 and sign_bit {
-                let sign_ext = U64_ALL_ONES.wrapping_shl(shift);
-                result = bit_or_u64(result, sign_ext);
+            result = builtin.math.bit_or(result, payload.as(u64).wrapping_shl(shift));
+            i = i.wrapping_add(1usize);
+            shift = shift.wrapping_add(7u32);
+            if not has_more {
+                if shift < 64u32 and builtin.math.bit_and(payload, 0x40u8) != 0u8 {
+                    result = builtin.math.bit_or(result, U64_ALL_ONES.wrapping_shl(shift));
+                }
+                return (result'bitvec.as(i64), i);
             }
-            return (result'bitvec.as(i64), i);
         }
     }
     error CodecErr.MalformedInput
@@ -197,7 +190,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(10usize)!;
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(varint_u64_encoded_len(value))!;
     let _ = encode_varint_u64_into(value, buf.ref)!;
     buf
 }
