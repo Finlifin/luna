@@ -1632,6 +1632,10 @@ impl<'a> HashCtx<'a> {
                 self.tag(b"e:effect-req");
                 self.hash_expr(e);
             }
+            ExprKind::Await(e) => {
+                self.tag(b"e:await");
+                self.hash_expr(e);
+            }
             ExprKind::EffectHandle(e, arms) => {
                 self.tag(b"e:effect-handle");
                 self.hash_expr(e);
@@ -2128,7 +2132,10 @@ impl<'a> HashCtx<'a> {
                     BoundType::Exclusive => 1,
                 });
             }
-            PatternKind::Async => self.tag(b"pat:async"),
+            PatternKind::Async(inner) => {
+                self.tag(b"pat:async");
+                self.hash_pattern(inner);
+            }
             PatternKind::BitVec { radix, segments } => {
                 self.tag(b"pat:bitvec");
                 self.u32(*radix);

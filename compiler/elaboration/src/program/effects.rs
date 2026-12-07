@@ -368,17 +368,31 @@ impl Checker<'_, '_> {
         let request = instance
             .request(&symbolic, &allowed, 0, crate::ptc::Budget::default())
             .map_err(|failure| error(expr.span, failure.to_string()))?;
+        let request_abi = request.abi();
+        let request_allowed_index = request.allowed_index();
+        let request_result = request.result().clone();
+        drop(request);
+        let result_ty = if checked.iter().any(|argument| is_never(&argument.ty)) {
+            p(P::Never)
+        } else if request_abi == nir::effects::Abi::Async
+            && let Some(async_handle) = self.protocols.async_handle
+        {
+            let handle_ty = Term::Nominal {
+                declaration: async_handle,
+                arguments: vec![request_result],
+            };
+            self.ensure_nominal_type(&handle_ty, expr.span)?;
+            handle_ty
+        } else {
+            request_result
+        };
         let body = n::Expr {
             source: source(expr.span),
-            ty: if checked.iter().any(|argument| is_never(&argument.ty)) {
-                p(P::Never)
-            } else {
-                request.result().clone()
-            },
+            ty: result_ty,
             kind: K::EffectRequest {
                 operation: operation.clone(),
-                abi: request.abi(),
-                allowed_index: request.allowed_index(),
+                abi: request_abi,
+                allowed_index: request_allowed_index,
                 signature: Box::new(signature),
                 arguments: checked,
             },
@@ -387,6 +401,75 @@ impl Checker<'_, '_> {
             self.require_expression(&body.ty, expected, expr.span)?;
         }
         Ok(body)
+    }
+
+    pub(super) fn await_expression(
+        &mut self,
+        expr: &Expr<'_>,
+        value: &Expr<'_>,
+        expected: Option<&Term>,
+    ) -> Result<n::Expr, Error> {
+        let expected_handle = expected.and_then(|ty| {
+            self.protocols.async_handle.map(|declaration| Term::Nominal {
+                declaration,
+                arguments: vec![ty.clone()],
+            })
+        });
+        let inner = self.expr(value, expected_handle.as_ref())?;
+        if is_never(&inner.ty) {
+            return Ok(inner);
+        }
+        let shape = self.structural_type(&inner.ty, expr.span)?;
+        if let Some(async_handle) = self.protocols.async_handle
+            && let Term::Nominal {
+                declaration,
+                arguments,
+            } = &shape
+            && *declaration == async_handle
+            && arguments.len() == 1
+        {
+            self.ensure_nominal_type(&shape, expr.span)?;
+            let result_ty = arguments[0].clone();
+            if let Some(expected) = expected {
+                self.require_expression(&result_ty, expected, expr.span)?;
+            }
+            let handle_local = self.spread_binding(expr.span)?;
+            let handle_ty = inner.ty.clone();
+            let let_source = self.error_generated_source(expr.span)?;
+            let local_source = self.error_generated_source(expr.span)?;
+            let field_source = self.error_generated_source(expr.span)?;
+            return Ok(n::Expr {
+                source: source(expr.span),
+                ty: result_ty.clone(),
+                kind: K::Block {
+                    statements: vec![n::Expr {
+                        source: let_source,
+                        ty: p(P::Void),
+                        kind: K::Let {
+                            binding: handle_local,
+                            value: Box::new(inner),
+                        },
+                    }],
+                    result: Some(Box::new(n::Expr {
+                        source: field_source,
+                        ty: result_ty,
+                        kind: K::Field {
+                            value: Box::new(n::Expr {
+                                source: local_source,
+                                ty: handle_ty,
+                                kind: K::Local(handle_local),
+                            }),
+                            declaration: *declaration,
+                            index: 0,
+                        },
+                    })),
+                },
+            });
+        }
+        Err(error(
+            expr.span,
+            "`.await` requires an async effect Future handle",
+        ))
     }
 }
 

@@ -272,12 +272,12 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
                         }
                     }
                 }
+                hir::PatternKind::Async(inner) => stack.push(inner),
                 hir::PatternKind::Wild
                 | hir::PatternKind::Const(_)
                 | hir::PatternKind::Comptime(_)
                 | hir::PatternKind::OptionNull
                 | hir::PatternKind::Range(..)
-                | hir::PatternKind::Async
                 | hir::PatternKind::Invalid => {}
             }
         }
@@ -372,9 +372,9 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
                     }
                 }
             }
+            hir::PatternKind::Async(inner) => self.walk_pattern_exprs(inner)?,
             hir::PatternKind::Wild
             | hir::PatternKind::OptionNull
-            | hir::PatternKind::Async
             | hir::PatternKind::Invalid => {}
         }
         Ok(())
@@ -816,6 +816,7 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
             | H::LiteralConversion { literal: a, .. }
             | H::TacticArgument(a)
             | H::EffectRequest(a)
+            | H::Await(a)
             | H::Assumes(a)
             | H::Asserts(a)
             | H::Invariant(a)

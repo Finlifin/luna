@@ -1695,6 +1695,7 @@ impl Checker<'_, '_> {
                 | H::ErrorPropagate(value)
                 | H::OptionPropagate(value)
                 | H::EffectRequest(value)
+                | H::Await(value)
                 | H::Assumes(value)
                 | H::Asserts(value)
                 | H::Invariant(value)
@@ -1793,7 +1794,8 @@ impl Checker<'_, '_> {
                         }
                     }
                 }
-                P::Wild | P::OptionNull | P::Async | P::Invalid => {}
+                P::Async(inner) => pending.push(inner),
+                P::Wild | P::OptionNull | P::Invalid => {}
             }
         }
         Ok(())

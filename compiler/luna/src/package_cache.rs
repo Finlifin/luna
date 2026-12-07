@@ -2078,6 +2078,9 @@ fn hash_scoped_protocols(
         protocols.implies,
         protocols.comptime_implies,
         protocols.handle_error,
+        protocols.handle_effect,
+        protocols.handle_capturing_effect,
+        protocols.async_handle,
         protocols.deref,
         protocols.deref_mut,
         protocols.reference,
@@ -2675,6 +2678,9 @@ pub fn encode_selectors_tag(
         implies,
         comptime_implies,
         handle_error,
+        handle_effect,
+        handle_capturing_effect,
+        async_handle,
         deref,
         deref_mut,
         reference,
@@ -2774,6 +2780,9 @@ pub fn encode_selectors_tag(
         *implies,
         *comptime_implies,
         *handle_error,
+        *handle_effect,
+        *handle_capturing_effect,
+        *async_handle,
         *deref,
         *deref_mut,
         *reference,
@@ -3155,6 +3164,9 @@ impl CachedUpstreamProtocols {
             p.implies,
             p.comptime_implies,
             p.handle_error,
+            p.handle_effect,
+            p.handle_capturing_effect,
+            p.async_handle,
             p.deref,
             p.deref_mut,
             p.reference,
@@ -3242,6 +3254,9 @@ impl CachedUpstreamProtocols {
         p.implies = next();
         p.comptime_implies = next();
         p.handle_error = next();
+        p.handle_effect = next();
+        p.handle_capturing_effect = next();
+        p.async_handle = next();
         p.deref = next();
         p.deref_mut = next();
         p.reference = next();

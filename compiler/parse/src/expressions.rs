@@ -1047,10 +1047,18 @@ impl Parser<'_> {
     /// patterns. In particular `op<T>(x)` observes T rather than binding it.
     fn try_effect_arm(&mut self) -> ParseResult {
         self.scoped(|p| {
+            let is_async = p.eat_token(TokenKind::Async);
             let mut option = ExprOption::new().with_no_extended_call(true);
             option.stop_at_call = true;
             let head = p.try_expr_pratt(100, option)?;
             if head == 0 {
+                if is_async {
+                    return Err(ParseError::invalid_syntax(
+                        "Expected effect operation after `async`".into(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
                 return Ok(0);
             }
             let head = NodeBuilder::new(NodeKind::ExprAsPattern, p.current_span())
@@ -1064,6 +1072,11 @@ impl Parser<'_> {
                 .add_single_child(head)
                 .add_multiple_children(fields)
                 .build(&mut p.ast);
+            if is_async {
+                pattern = NodeBuilder::new(NodeKind::AsyncPattern, p.current_span())
+                    .add_single_child(pattern)
+                    .build(&mut p.ast);
+            }
             if p.eat_token(TokenKind::If) {
                 let condition = p.try_expr_without_extended_call()?;
                 if condition == 0 {

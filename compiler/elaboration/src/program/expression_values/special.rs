@@ -170,6 +170,9 @@ impl Checker<'_, '_> {
         if let H::EffectRequest(call) = &expr.kind {
             return self.effect_request(expr, call, expected).map(Some);
         }
+        if let H::Await(value) = &expr.kind {
+            return self.await_expression(expr, value, expected).map(Some);
+        }
         if let H::ResolvedClauseParam(_, id) = expr.kind {
             let declaration = self.visible_clause_input(id, expr.span)?;
             if let Some(value) = self.definition_input(declaration, expr.span)? {

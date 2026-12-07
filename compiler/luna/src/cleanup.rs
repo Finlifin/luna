@@ -1417,7 +1417,9 @@ fn prepare_source_impl<'a>(
                             K::Call { .. }
                             | K::Intrinsic { .. }
                             | K::EffectRequest {
-                                abi: nir::effects::Abi::Direct | nir::effects::Abi::Capturing,
+                                abi: nir::effects::Abi::Direct
+                                    | nir::effects::Abi::Capturing
+                                    | nir::effects::Abi::Async,
                                 ..
                             } => Some((expr.source, Boundary::PredicateFailure)),
                             _ => None,

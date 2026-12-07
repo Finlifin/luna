@@ -936,6 +936,7 @@ impl Display for ExprKind<'_> {
                 "pattern" => pat, "guard" => Maybe(*guard), "iterable" => iter, "body" => body),
             Self::Loop(block) => form!(f, "loop", "body" => block),
             Self::EffectRequest(value) => form!(f, "effect-request", "computation" => value),
+            Self::Await(value) => form!(f, "await", "value" => value),
             Self::EffectHandle(value, arms) => {
                 form!(f, "effect-handle", "computation" => value, "arms" => List(arms))
             }
@@ -1204,7 +1205,7 @@ impl Display for PatternKind<'_> {
             Self::Range(start, end, bound) => {
                 form!(f, "range", "start" => Maybe(*start), "end" => Maybe(*end), "bound" => bound)
             }
-            Self::Async => form!(f, "async"),
+            Self::Async(inner) => form!(f, "async", "pattern" => inner),
             Self::BitVec { radix, segments } => {
                 form!(f,"bit-vec","radix"=>radix,"segments"=>List(segments))
             }

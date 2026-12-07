@@ -160,10 +160,10 @@ impl Emitter<'_> {
                 for (handler_index, handler) in handlers.iter().enumerate() {
                     if !matches!(
                         handler.abi,
-                        Abi::Direct | Abi::DirectPassing | Abi::Capturing
+                        Abi::Direct | Abi::DirectPassing | Abi::Capturing | Abi::Async
                     ) {
                         return Err(
-                            "host lexical handlers require direct, direct-passing, or capturing ABI"
+                            "host lexical handlers require direct, direct-passing, capturing, or async ABI"
                                 .into(),
                         );
                     }
@@ -300,9 +300,12 @@ impl Emitter<'_> {
                 signature,
                 arguments,
             } => {
-                if !matches!(abi, Abi::Direct | Abi::DirectPassing | Abi::Capturing) {
+                if !matches!(
+                    abi,
+                    Abi::Direct | Abi::DirectPassing | Abi::Capturing | Abi::Async
+                ) {
                     return Err(
-                        "host effect request requires direct, direct-passing, or capturing ABI"
+                        "host effect request requires direct, direct-passing, capturing, or async ABI"
                             .into(),
                     );
                 }
@@ -360,6 +363,36 @@ impl Emitter<'_> {
                 self.finish_prepared_construction(expr.source)?;
                 if *abi == Abi::Capturing {
                     self.request_capturing(entry, packet, result, expr.source)
+                } else if *abi == Abi::Async {
+                    let completed = self.dispatch_direct(entry, packet, depth + 1, expr.source)?;
+                    if self.terminated {
+                        return Ok(Value::unit());
+                    }
+                    let handle_ty = repr(self.graph, &expr.ty, self.checked)?;
+                    if handle_ty == completed.ty {
+                        Ok(completed)
+                    } else if let Ty::Record(fields) = &handle_ty
+                        && fields.len() == 1
+                    {
+                        if fields[0] == Ty::Unit {
+                            Ok(Value {
+                                ty: handle_ty,
+                                text: "zeroinitializer".into(),
+                            })
+                        } else {
+                            Ok(self.instruction(
+                                handle_ty.clone(),
+                                format!(
+                                    "insertvalue {} zeroinitializer, {} {}, 0",
+                                    handle_ty.llvm(),
+                                    completed.ty.llvm(),
+                                    completed.text
+                                ),
+                            ))
+                        }
+                    } else {
+                        Err("host async effect handle representation mismatch".into())
+                    }
                 } else {
                     self.dispatch_direct(entry, packet, depth + 1, expr.source)
                 }
@@ -516,7 +549,7 @@ impl Emitter<'_> {
                 return Err("host effect entry signature missing".into());
             };
             let (provided, machine) = match contract.abi {
-                Abi::Direct | Abi::Capturing => {
+                Abi::Direct | Abi::Capturing | Abi::Async => {
                     for parameter in parameters {
                         if parameter.sort != Sort::Runtime {
                             return Err("host direct entry retains staged parameters".into());
@@ -582,7 +615,7 @@ impl Emitter<'_> {
             if operation != &entry.handler.operation {
                 return Err("host effect call entry identity mismatch".into());
             }
-            if entry.handler.abi == Abi::Direct {
+            if matches!(entry.handler.abi, Abi::Direct | Abi::Async) {
                 let (callee, environment) = self.outline_direct(&entry)?;
                 inputs.push(format!("ptr {callee}"));
                 inputs.push(format!("ptr {environment}"));

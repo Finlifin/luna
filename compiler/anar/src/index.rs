@@ -1996,6 +1996,7 @@ impl<'a> IndexBuilder<'a> {
             }
             ExprKind::Unary(_, inner)
             | ExprKind::EffectRequest(inner)
+            | ExprKind::Await(inner)
             | ExprKind::Assumes(inner)
             | ExprKind::Asserts(inner)
             | ExprKind::Invariant(inner)
@@ -2544,9 +2545,11 @@ impl<'a> IndexBuilder<'a> {
                     }
                 }
             }
+            PatternKind::Async(inner) => {
+                self.walk_pattern_inner(ctx, inner, None, prefix, "", is_mutable);
+            }
             PatternKind::Wild
             | PatternKind::OptionNull
-            | PatternKind::Async
             | PatternKind::Invalid => {}
         }
     }
@@ -2682,7 +2685,8 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::MultiDeref(inner)
             | ExprKind::OptionPropagate(inner)
             | ExprKind::ErrorPropagate(inner)
-            | ExprKind::EffectRequest(inner) => self.infer_expr_nominal(ctx, inner),
+            | ExprKind::EffectRequest(inner)
+            | ExprKind::Await(inner) => self.infer_expr_nominal(ctx, inner),
             ExprKind::Cast(_, target_ty) => extract_head_def_id(target_ty),
             ExprKind::Application(callee, _)
             | ExprKind::ExtendedApplication(callee, _)

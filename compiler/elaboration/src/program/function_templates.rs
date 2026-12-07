@@ -865,6 +865,7 @@ impl<'h> Rebind<'_, 'h> {
             E::InlineControl(e) => E::InlineControl(self.expr(e, depth)?),
             E::Defer(e) => E::Defer(self.expr(e, depth)?),
             E::EffectRequest(e) => E::EffectRequest(self.expr(e, depth)?),
+            E::Await(e) => E::Await(self.expr(e, depth)?),
             E::ErrorNew(e) => E::ErrorNew(self.expr(e, depth)?),
             E::ErrorPropagate(e) => E::ErrorPropagate(self.expr(e, depth)?),
             E::OptionPropagate(e) => E::OptionPropagate(self.expr(e, depth)?),

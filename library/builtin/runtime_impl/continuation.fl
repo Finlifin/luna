@@ -55,3 +55,11 @@ impl Drop for Continuation {
         }
     }
 }
+
+{-
+    Affine async effect completion handle delivered by an `async effect`
+    request `op(args)#` and consumed by `.await` to yield `T`.
+-}
+pub struct AsyncHandle where T {
+    value: T,
+}

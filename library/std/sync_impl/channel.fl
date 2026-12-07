@@ -558,7 +558,7 @@ where
             self.try_recv() match {
                 item! => return item,
                 error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()# match {
+                    AsyncCore.yield_now()#.await match {
                         _! => {},
                         error _ => return error RecvErr.Disconnected,
                     }
@@ -921,7 +921,7 @@ where
             self.try_recv() match {
                 item! => return item,
                 error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()# match {
+                    AsyncCore.yield_now()#.await match {
                         _! => {},
                         error _ => return error RecvErr.Disconnected,
                     }
@@ -1200,7 +1200,7 @@ where
             self.ref.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()# match {
+                    AsyncCore.yield_now()#.await match {
                         _! => {},
                         error _ => return error RecvErr.Disconnected,
                     }
@@ -1583,7 +1583,7 @@ where
             self.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()# match {
+                    AsyncCore.yield_now()#.await match {
                         _! => {},
                         error _ => return error RecvErr.Disconnected,
                     }

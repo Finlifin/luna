@@ -3202,8 +3202,8 @@ fn check_case_param_duplicate_binders(
             | PK::Const(_)
             | PK::Comptime(_)
             | PK::OptionNull
-            | PK::Async
             | PK::Invalid => {}
+            PK::Async(inner) => walk(inner, seen, on_dup),
             PK::Binding(_, ident, sub) => {
                 if let Some(&first_span) = seen.get(&ident.name) {
                     on_dup(ident.name, first_span, ident.span);

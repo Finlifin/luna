@@ -15,7 +15,7 @@ use nir::{Primitive, Sort, Term};
 pub fn suspension_boundary(expr: &Expr) -> bool {
     match &expr.kind {
         K::EffectRequest {
-            abi: Abi::Direct | Abi::Capturing,
+            abi: Abi::Direct | Abi::Capturing | Abi::Async,
             ..
         } => true,
         K::Call { callee, .. } => matches!(callee.ty.callable_signature(),
@@ -466,7 +466,7 @@ fn expression(
                 for handler in handlers {
                     if !matches!(
                         handler.abi,
-                        Abi::Direct | Abi::DirectPassing | Abi::Capturing
+                        Abi::Direct | Abi::DirectPassing | Abi::Capturing | Abi::Async
                     ) {
                         return Err("IIR non-direct effects require control ABI lowering".into());
                     }
@@ -560,7 +560,10 @@ fn expression(
                 signature,
                 arguments,
             } => {
-                if !matches!(abi, Abi::Direct | Abi::DirectPassing | Abi::Capturing) {
+                if !matches!(
+                    abi,
+                    Abi::Direct | Abi::DirectPassing | Abi::Capturing | Abi::Async
+                ) {
                     return Err("IIR non-direct effects require control ABI lowering".into());
                 }
                 operation(package, links, op, signature, fuel)?;
@@ -573,8 +576,15 @@ fn expression(
                 if *abi == Abi::DirectPassing && !parameters.is_empty() {
                     return Err("IIR direct passing operation has parameters".into());
                 }
+                let async_handle_compatible = *abi == Abi::Async
+                    && matches!(
+                        &expr.ty,
+                        Term::Nominal { arguments, .. }
+                            if arguments.len() == 1 && compatible(result, &arguments[0])
+                    );
                 if parameters.len() != arguments.len()
                     || !(compatible(result, &expr.ty)
+                        || async_handle_compatible
                         || expr.ty == Term::Primitive(Primitive::Never)
                             && arguments
                                 .iter()
