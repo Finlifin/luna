@@ -1,0 +1,233 @@
+use builtin.math;
+use builtin.mem as raw_mem;
+use splitmix.SplitMix64;
+use std.prelude.*;
+use traits.{RngCore, fill_bytes_from_u64};
+
+-- ChaCha20-DRBG: cryptographically strong deterministic bit generator with Drop zeroization.
+const CHACHA_SIGMA0: u32 = 0x61707865;
+const CHACHA_SIGMA1: u32 = 0x3320646E;
+const CHACHA_SIGMA2: u32 = 0x79622D32;
+const CHACHA_SIGMA3: u32 = 0x6B206574;
+
+pure fn xor32(a: u32, b: u32) -> u32 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u32)
+}
+
+pure fn or64(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+pure fn qr_step(a0: u32, b0: u32, c0: u32, d0: u32) -> Tuple<u32, u32, u32, u32> {
+    var a = a0.wrapping_add(b0);
+    var d = xor32(d0, a).rotate_left(16);
+    var c = c0.wrapping_add(d);
+    var b = xor32(b0, c).rotate_left(12);
+    a = a.wrapping_add(b);
+    d = xor32(d, a).rotate_left(8);
+    c = c.wrapping_add(d);
+    b = xor32(b, c).rotate_left(7);
+    (a, b, c, d)
+}
+
+fn chacha_block_words(key: *Array<u32, 8>, counter: u64, stream: u64) -> Array<u32, 16> {
+    let i0 = CHACHA_SIGMA0;
+    let i1 = CHACHA_SIGMA1;
+    let i2 = CHACHA_SIGMA2;
+    let i3 = CHACHA_SIGMA3;
+    let i4 = key[0].*;
+    let i5 = key[1].*;
+    let i6 = key[2].*;
+    let i7 = key[3].*;
+    let i8 = key[4].*;
+    let i9 = key[5].*;
+    let i10 = key[6].*;
+    let i11 = key[7].*;
+    let i12 = counter'bitvec[0..32].as(u32);
+    let i13 = counter'bitvec[32..64].as(u32);
+    let i14 = stream'bitvec[0..32].as(u32);
+    let i15 = stream'bitvec[32..64].as(u32);
+
+    var w0 = i0;
+    var w1 = i1;
+    var w2 = i2;
+    var w3 = i3;
+    var w4 = i4;
+    var w5 = i5;
+    var w6 = i6;
+    var w7 = i7;
+    var w8 = i8;
+    var w9 = i9;
+    var w10 = i10;
+    var w11 = i11;
+    var w12 = i12;
+    var w13 = i13;
+    var w14 = i14;
+    var w15 = i15;
+
+    var r: usize = 0;
+    while r < 10 {
+        let (a0, b0, c0, d0) = qr_step(w0, w4, w8, w12);
+        w0 = a0; w4 = b0; w8 = c0; w12 = d0;
+        let (a1, b1, c1, d1) = qr_step(w1, w5, w9, w13);
+        w1 = a1; w5 = b1; w9 = c1; w13 = d1;
+        let (a2, b2, c2, d2) = qr_step(w2, w6, w10, w14);
+        w2 = a2; w6 = b2; w10 = c2; w14 = d2;
+        let (a3, b3, c3, d3) = qr_step(w3, w7, w11, w15);
+        w3 = a3; w7 = b3; w11 = c3; w15 = d3;
+
+        let (a4, b4, c4, d4) = qr_step(w0, w5, w10, w15);
+        w0 = a4; w5 = b4; w10 = c4; w15 = d4;
+        let (a5, b5, c5, d5) = qr_step(w1, w6, w11, w12);
+        w1 = a5; w6 = b5; w11 = c5; w12 = d5;
+        let (a6, b6, c6, d6) = qr_step(w2, w7, w8, w13);
+        w2 = a6; w7 = b6; w8 = c6; w13 = d6;
+        let (a7, b7, c7, d7) = qr_step(w3, w4, w9, w14);
+        w3 = a7; w4 = b7; w9 = c7; w14 = d7;
+        r = r + 1;
+    }
+
+    [
+        w0.wrapping_add(i0), w1.wrapping_add(i1), w2.wrapping_add(i2), w3.wrapping_add(i3),
+        w4.wrapping_add(i4), w5.wrapping_add(i5), w6.wrapping_add(i6), w7.wrapping_add(i7),
+        w8.wrapping_add(i8), w9.wrapping_add(i9), w10.wrapping_add(i10), w11.wrapping_add(i11),
+        w12.wrapping_add(i12), w13.wrapping_add(i13), w14.wrapping_add(i14), w15.wrapping_add(i15),
+    ]
+}
+
+pub struct ChaCha20Drbg {
+    key: Array<u32, 8>,
+    counter: u64,
+    stream: u64,
+    buffer: Array<u32, 16>,
+    buf_idx: usize,
+}
+
+impl ChaCha20Drbg {
+    pub fn from_seed_bytes(seed: Array<u8, 32>, .stream: u64 = 0) -> Self {
+        let base = unsafe { raw_mem.ptr_addr<u8>(seed.as_ptr()) };
+        var key = Array<u32, 8>.from_repeat(0);
+        var i: usize = 0;
+        while i < 8 {
+            key[i].* = unsafe { raw_mem.raw_read_unaligned<u32>(base.wrapping_add(i.wrapping_shl(2))) };
+            i = i + 1;
+        }
+        ChaCha20Drbg {
+            key: key,
+            counter: 0,
+            stream: stream,
+            buffer: Array<u32, 16>.from_repeat(0),
+            buf_idx: 16,
+        }
+    }
+
+    pub fn from_seed_u64(seed: u64, .stream: u64 = 0) -> Self {
+        var sm = SplitMix64.from_seed(seed);
+        var key = Array<u32, 8>.from_repeat(0);
+        var i: usize = 0;
+        while i < 4 {
+            let w = sm.ref.next_u64();
+            key[i * 2].* = w'bitvec[0..32].as(u32);
+            key[i * 2 + 1].* = w'bitvec[32..64].as(u32);
+            i = i + 1;
+        }
+        ChaCha20Drbg {
+            key: key,
+            counter: 0,
+            stream: stream,
+            buffer: Array<u32, 16>.from_repeat(0),
+            buf_idx: 16,
+        }
+    }
+
+    fn refill(*self) {
+        self.buffer.* = chacha_block_words(self.key, self.counter.*, self.stream.*);
+        self.counter.* = self.counter.*.wrapping_add(1);
+        self.buf_idx.* = 0;
+    }
+
+    {- Mix additional entropy and ratchet the internal 256-bit key for forward secrecy. -}
+    pub fn reseed(*self, entropy: Slice<u8>) {
+        var next_key = Array<u32, 8>.from_repeat(0);
+        let blk = chacha_block_words(self.key, self.counter.*, self.stream.*);
+        var i: usize = 0;
+        while i < 8 {
+            next_key[i].* = blk[i].*;
+            i = i + 1;
+        }
+        let elen = entropy.len();
+        let src = entropy.ref.as_addr();
+        var pos: usize = 0;
+        var shift: u32 = 0;
+        while pos < elen {
+            let word_idx = math.bit_and(pos.wrapping_shr(2), 7usize);
+            let b = unsafe { raw_mem.raw_read<u8>(src.wrapping_add(pos)) }.as(u32);
+            next_key[word_idx].* = xor32(next_key[word_idx].*, b.wrapping_shl(shift));
+            shift = math.bit_and(shift.wrapping_add(8), 24u32);
+            pos = pos + 1;
+        }
+        self.key.* = next_key;
+        self.counter.* = self.counter.*.wrapping_add(1);
+        self.buf_idx.* = 16;
+    }
+
+    pub fn next_u32(*self) -> u32 {
+        if self.buf_idx.* >= 16 {
+            self.refill();
+        }
+        let idx = self.buf_idx.*;
+        let val = self.buffer[idx].*;
+        self.buf_idx.* = idx + 1;
+        val
+    }
+
+    pub fn next_u64(*self) -> u64 {
+        let idx = self.buf_idx.*;
+        if idx <= 14 {
+            let lo = self.buffer[idx].*.as(u64);
+            let hi = self.buffer[idx + 1].*.as(u64);
+            self.buf_idx.* = idx + 2;
+            return or64(lo, hi.wrapping_shl(32));
+        }
+        let lo = self.next_u32().as(u64);
+        let hi = self.next_u32().as(u64);
+        or64(lo, hi.wrapping_shl(32))
+    }
+
+    pub fn fill_bytes(*self, dest: Slice<u8>) {
+        fill_bytes_from_u64(self, dest);
+    }
+}
+
+impl RngCore for ChaCha20Drbg {
+    fn next_u32(*self) -> u32 {
+        self.next_u32()
+    }
+
+    fn next_u64(*self) -> u64 {
+        self.next_u64()
+    }
+
+    fn fill_bytes(*self, dest: Slice<u8>) {
+        self.fill_bytes(dest);
+    }
+}
+
+impl Drop for ChaCha20Drbg {
+    fn drop(*self) {
+        var i: usize = 0;
+        while i < 8 {
+            let p = self.key[i];
+            unsafe { raw_mem.volatile_write<u32>(p, 0); }
+            i = i + 1;
+        }
+        var j: usize = 0;
+        while j < 16 {
+            let p = self.buffer[j];
+            unsafe { raw_mem.volatile_write<u32>(p, 0); }
+            j = j + 1;
+        }
+        self.counter.* = 0;
+        self.stream.* = 0;
+    }
+}

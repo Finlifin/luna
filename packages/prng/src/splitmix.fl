@@ -1,0 +1,49 @@
+use std.prelude.*;
+use traits.{RngCore, fill_bytes_from_u64};
+
+pure fn xor64(a: u64, b: u64) -> u64 {
+    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
+}
+
+{- SplitMix64 (Sebastiano Vigna): fast 64-bit generator and state seeder. -}
+pub struct SplitMix64 {
+    state: u64,
+}
+
+derive Clone, Copy, Eq, Debug for SplitMix64;
+
+impl SplitMix64 {
+    pub pure fn from_seed(seed: u64) -> Self {
+        SplitMix64 { state: seed }
+    }
+
+    pub fn next_u64(*self) -> u64 {
+        let s = self.state.*.wrapping_add(0x9E3779B97F4A7C15);
+        self.state.* = s;
+        var z = xor64(s, s.wrapping_shr(30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = xor64(z, z.wrapping_shr(27)).wrapping_mul(0x94D049BB133111EB);
+        xor64(z, z.wrapping_shr(31))
+    }
+
+    pub fn next_u32(*self) -> u32 {
+        self.next_u64()'bitvec[32..64].as(u32)
+    }
+
+    pub fn fill_bytes(*self, dest: Slice<u8>) {
+        fill_bytes_from_u64(self, dest);
+    }
+}
+
+impl RngCore for SplitMix64 {
+    fn next_u32(*self) -> u32 {
+        self.next_u32()
+    }
+
+    fn next_u64(*self) -> u64 {
+        self.next_u64()
+    }
+
+    fn fill_bytes(*self, dest: Slice<u8>) {
+        self.fill_bytes(dest);
+    }
+}

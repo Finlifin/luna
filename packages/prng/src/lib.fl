@@ -2,6 +2,7 @@
     Modern statistical and cryptographic PRNGs, unbiased distributions,
     and injectable `Random` algebraic effect for Flurry.
 -}
+pub use chacha_drbg.ChaCha20Drbg;
 pub use distributions.{
     next_bernoulli,
     next_bounded_u64,
@@ -27,7 +28,9 @@ pub use effects.{
     random_u32,
     random_u64,
 };
-pub use engines.{ChaCha20Drbg, Pcg32, SplitMix64, Xoshiro256PlusPlus};
 pub use errors.PrngErr;
+pub use pcg.Pcg32;
+pub use splitmix.SplitMix64;
 pub use traits.RngCore;
+pub use xoshiro.Xoshiro256PlusPlus;
 use tests;
