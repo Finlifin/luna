@@ -600,7 +600,7 @@ impl Interpreter<'_> {
                         _ => None,
                     }
                 } else {
-                    self.enums.get(&declaration).cloned()
+                    self.enums.handle(&declaration)
                 };
                 let layout = definition
                     .as_ref()

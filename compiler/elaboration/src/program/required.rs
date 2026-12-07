@@ -3211,8 +3211,12 @@ impl KeyProtocol<RequiredMemoKey> for RequiredMemoProtocol {
     }
 }
 
+const MAX_REQUIRED_MEMO_SCOPES: usize = 32;
+
+const REQUIRED_MEMO_SCOPE_CAPACITY: usize = 512;
+
 struct RequiredMemoState {
-    cache: Cache<RequiredMemoKey, (Value, Term)>,
+    caches: Vec<Cache<RequiredMemoKey, (Value, Term)>>,
     protocol: RequiredMemoProtocol,
     hits: usize,
     misses: usize,
@@ -3222,19 +3226,29 @@ struct RequiredMemoState {
 impl RequiredMemoState {
     fn new() -> Self {
         Self {
-            cache: Cache::new(
-                Scope {
-                    definitions: 0,
-                    protocols: 0,
-                    target: 0,
-                },
-                256,
-            ),
+            caches: Vec::new(),
             protocol: RequiredMemoProtocol,
             hits: 0,
             misses: 0,
             invalidations: 0,
         }
+    }
+
+    fn cache_for_scope(&mut self, scope: Scope) -> &mut Cache<RequiredMemoKey, (Value, Term)> {
+        if let Some(pos) = self.caches.iter().position(|cache| cache.scope() == scope) {
+            if pos > 0 {
+                let cache = self.caches.remove(pos);
+                self.caches.insert(0, cache);
+            }
+            return &mut self.caches[0];
+        }
+        if self.caches.len() >= MAX_REQUIRED_MEMO_SCOPES {
+            self.caches.pop();
+            self.invalidations += 1;
+        }
+        self.caches
+            .insert(0, Cache::new(scope, REQUIRED_MEMO_SCOPE_CAPACITY));
+        &mut self.caches[0]
     }
 }
 
@@ -3796,21 +3810,30 @@ fn cached_declaration_paths_hash(
 }
 
 fn cached_shared_vec_hash<T: std::hash::Hash + 'static>(
-    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<(nir::SharedVecKey<T>, u64)>>>,
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(nir::SharedVecKey<T>, u64)>>>,
     vec: &nir::SharedVec<T>,
 ) -> u64 {
+    const MAX_HASH_SLOTS: usize = 8;
     slot.with(|cell| {
-        if let Ok(guard) = cell.try_borrow()
-            && let Some((cached_key, cached_hash)) = guard.as_ref()
-            && cached_key.matches(vec)
-        {
-            return *cached_hash;
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            guard.retain(|(key, _)| key.is_alive());
+            if let Some(pos) = guard.iter().position(|(key, _)| key.matches(vec)) {
+                let digest = guard[pos].1;
+                if pos > 0 {
+                    let entry = guard.remove(pos);
+                    guard.insert(0, entry);
+                }
+                return digest;
+            }
         }
         let mut h = RequiredHashWriter::new();
         h.hash_value(vec);
         let digest = h.0;
         if let Ok(mut guard) = cell.try_borrow_mut() {
-            *guard = Some((vec.weak_key(), digest));
+            if guard.len() >= MAX_HASH_SLOTS {
+                guard.pop();
+            }
+            guard.insert(0, (vec.weak_key(), digest));
         }
         digest
     })
@@ -3822,14 +3845,15 @@ fn scope_for_required(
     protocols_cfg: &Protocols,
 ) -> Scope {
     thread_local! {
-        static EFFECTS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::effects::Declaration>, u64)>> = const { std::cell::RefCell::new(None) };
-        static NORMAL_FORMS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::normal_forms::Head>, u64)>> = const { std::cell::RefCell::new(None) };
-        static ENUMS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Enum>, u64)>> = const { std::cell::RefCell::new(None) };
-        static ALIAS_CONTRACTS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::type_aliases::Contract>, u64)>> = const { std::cell::RefCell::new(None) };
-        static NEWTYPES_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<nir::newtypes::Newtype>, u64)>> = const { std::cell::RefCell::new(None) };
-        static STRUCTS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Struct>, u64)>> = const { std::cell::RefCell::new(None) };
-        static TRAITS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Trait>, u64)>> = const { std::cell::RefCell::new(None) };
-        static IMPLS_HASH: std::cell::RefCell<Option<(nir::SharedVecKey<n::Implementation>, u64)>> = const { std::cell::RefCell::new(None) };
+        static EFFECTS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<nir::effects::Declaration>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static NORMAL_FORMS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<nir::normal_forms::Head>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ENUMS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<n::Enum>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ALIAS_CONTRACTS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<nir::type_aliases::Contract>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static NEWTYPES_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<nir::newtypes::Newtype>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static STRUCTS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<n::Struct>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TRAITS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<n::Trait>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static IMPLS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<n::Implementation>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static FN_PARAMS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<nir::function_parameters::Declaration>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut defs = RequiredHashWriter::new();
     defs.u64(u64::from(package.definition_identity_cursor));
@@ -3838,7 +3862,10 @@ fn scope_for_required(
     defs.hash_value(&package.refinements);
     defs.u64(cached_shared_vec_hash(&EFFECTS_HASH, &package.effects));
     defs.hash_value(&package.runtime_function_identities);
-    defs.hash_value(&package.function_parameters);
+    defs.u64(cached_shared_vec_hash(
+        &FN_PARAMS_HASH,
+        &package.function_parameters,
+    ));
     defs.u64(cached_shared_vec_hash(
         &NORMAL_FORMS_HASH,
         &package.normal_forms,
@@ -4071,14 +4098,12 @@ fn try_memoize_pure_invocation(
                 .take()
                 .expect("pending prepared present on borrow contention")));
         };
-        if state.cache.scope() != scope {
-            state.invalidations += 1;
-            state.cache.set_scope(scope);
-        }
         let available = usize::try_from(*steps).unwrap_or(usize::MAX);
         let mut context = Context::new(available);
         let state_ref = &mut *state;
-        let outcome = state_ref.cache.query_pure_admitted(
+        let _ = state_ref.cache_for_scope(scope);
+        let cache = &mut state_ref.caches[0];
+        let outcome = cache.query_pure_admitted(
             query,
             vec![key],
             &mut context,

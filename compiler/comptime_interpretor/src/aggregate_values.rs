@@ -17,7 +17,7 @@ impl<'a> Interpreter<'a> {
                 _ => None,
             }
         } else {
-            self.enums.get(declaration).cloned()
+            self.enums.handle(declaration)
         }
         .ok_or_else(|| self.failure(ErrorKind::Type, source))
     }

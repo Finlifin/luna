@@ -7,6 +7,7 @@ pub enum EnumPublicationError<E> {
     Admission(Error),
     Commit(E),
 }
+
 impl<E: fmt::Display> fmt::Display for EnumPublicationError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -23,6 +24,7 @@ impl<E: fmt::Display> fmt::Display for EnumPublicationError<E> {
         }
     }
 }
+
 impl<E: std::error::Error + 'static> std::error::Error for EnumPublicationError<E> {}
 
 // Owned batches let a running invocation retain newly checked descriptors.
@@ -32,8 +34,10 @@ pub(super) enum EnumBatch<'a> {
     Borrowed(&'a [nir::program::Enum]),
     Shared(Arc<[nir::program::Enum]>),
 }
+
 impl std::ops::Deref for EnumBatch<'_> {
     type Target = [nir::program::Enum];
+
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(definitions) => definitions,
@@ -41,6 +45,7 @@ impl std::ops::Deref for EnumBatch<'_> {
         }
     }
 }
+
 #[derive(Clone)]
 pub(super) enum EnumDefinition<'a> {
     Source {
@@ -53,8 +58,16 @@ pub(super) enum EnumDefinition<'a> {
         index: usize,
     },
 }
+
+impl<'a> From<&'a nir::program::Enum> for EnumDefinition<'a> {
+    fn from(definition: &'a nir::program::Enum) -> Self {
+        Self::Borrowed(definition)
+    }
+}
+
 impl std::ops::Deref for EnumDefinition<'_> {
     type Target = nir::program::Enum;
+
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(definition) => definition,
@@ -63,6 +76,7 @@ impl std::ops::Deref for EnumDefinition<'_> {
         }
     }
 }
+
 impl<'a> EnumBatch<'a> {
     fn definition(&self, index: usize) -> EnumDefinition<'a> {
         match self {
@@ -80,16 +94,20 @@ type Installation<'vm, 'world> =
 
 impl<'world> definition_installation::Batch<'world> for EnumBatch<'world> {
     const KIND: &'static str = "enum";
+
     fn length(&self) -> usize {
         self.len()
     }
+
     fn declaration(&self, index: usize) -> DeclarationId {
         self[index].declaration
     }
+
     fn insert(&self, vm: &mut Interpreter<'world>, index: usize) {
         vm.enums
             .insert(self[index].declaration, self.definition(index));
     }
+
     fn remove(&self, vm: &mut Interpreter<'world>, index: usize) {
         vm.enums.remove(&self[index].declaration);
     }

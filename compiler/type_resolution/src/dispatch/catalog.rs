@@ -251,7 +251,10 @@ impl DeclarationSnapshot {
         if let Some(domains) = self.0.parameter_domains.get() {
             return Ok(domains);
         }
-        let computed = Arc::new(self.0.package.declaration_parameter_domains_checked(fuel)?);
+        let computed = self
+            .0
+            .package
+            .declaration_parameter_domains_arc_checked(fuel)?;
         Ok(self.0.parameter_domains.get_or_init(|| computed))
     }
 
@@ -715,7 +718,7 @@ impl DeclarationMetadata {
     ) -> Result<Arc<Self>, AdmissionError> {
         let index = match prepared_index {
             Some(existing) => Arc::clone(existing),
-            None => Arc::new(Index::from_package_metered(package, budget)?),
+            None => Index::from_package_arc_metered(package, budget)?,
         };
         let input_fuel = &mut budget.steps;
         // Immutable declaration metadata is indexed once per world. No function

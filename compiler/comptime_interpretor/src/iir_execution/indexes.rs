@@ -121,10 +121,10 @@ impl<'a> Interpreter<'a> {
         if !arguments.is_empty() {
             return None;
         }
-        if let Some(definition) = self.structs.get(declaration) {
-            Some(ConcreteNominal::Struct(definition.clone()))
-        } else if let Some(definition) = self.enums.get(declaration) {
-            Some(ConcreteNominal::Enum(definition.clone()))
+        if let Some(definition) = self.structs.handle(declaration) {
+            Some(ConcreteNominal::Struct(definition))
+        } else if let Some(definition) = self.enums.handle(declaration) {
+            Some(ConcreteNominal::Enum(definition))
         } else {
             self.newtypes
                 .handle(declaration)

@@ -224,10 +224,10 @@ impl<'a> Contract<'a> {
                 (Self::Alias(alias), result)
             }
             Target::Nominal(id) => {
-                let contract = if let Some(def) = vm.structs.get(&id) {
-                    Self::Struct(def.clone())
-                } else if let Some(def) = vm.enums.get(&id) {
-                    Self::Enum(def.clone())
+                let contract = if let Some(def) = vm.structs.handle(&id) {
+                    Self::Struct(def)
+                } else if let Some(def) = vm.enums.handle(&id) {
+                    Self::Enum(def)
                 } else if let Some(def) = vm.newtypes.handle(&id) {
                     Self::Newtype(def)
                 } else {

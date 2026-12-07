@@ -1057,10 +1057,11 @@ pub struct Interpreter<'a> {
 
     graph_indexes: Option<Arc<iir_execution::GraphIndexes>>,
     normal_forms: declaration_index::NormalForms<'a>,
-    structs: layout_catalog::Catalog<generated_structs::StructDefinition<'a>>,
+    structs:
+        layout_catalog::Catalog<'a, nir::program::Struct, generated_structs::StructDefinition<'a>>,
     newtypes: declaration_index::Newtypes<'a>,
     alias_contracts: declaration_index::Aliases<'a>,
-    enums: layout_catalog::Catalog<generated_enums::EnumDefinition<'a>>,
+    enums: layout_catalog::Catalog<'a, nir::program::Enum, generated_enums::EnumDefinition<'a>>,
     budget: Budget,
     depth: usize,
     invocation_depth: usize,
@@ -1125,6 +1126,9 @@ struct ResolvingBaseIndexes {
     normal_forms: Arc<BTreeMap<DeclarationId, usize>>,
     traits: Arc<BTreeMap<DeclarationId, usize>>,
     implementations: Arc<BTreeMap<DeclarationId, usize>>,
+    structs: Arc<BTreeMap<DeclarationId, usize>>,
+    enums: Arc<BTreeMap<DeclarationId, usize>>,
+    trait_default_bodies: Arc<Vec<(DeclarationId, bool)>>,
     method_parameters: Arc<BTreeMap<(DeclarationId, DeclarationId), Vec<LocalId>>>,
     method_contracts: Arc<method_catalog::Entries>,
     method_origins: Arc<BTreeMap<DeclarationId, Option<DeclarationId>>>,
@@ -1134,7 +1138,7 @@ struct ResolvingBaseIndexes {
     binders_fuel: usize,
 }
 
-const MAX_RESOLVING_BASE_CACHE: usize = 8;
+const MAX_RESOLVING_BASE_CACHE: usize = 32;
 
 thread_local! {
     static RESOLVING_BASE_CACHE: std::cell::RefCell<Vec<(ResolvingBaseKey, Arc<ResolvingBaseIndexes>)>> =
@@ -1294,52 +1298,53 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let mut structs = positions
-            .as_ref()
-            .map(|index| layout_catalog::Catalog::from_base(index.structs.clone()))
-            .unwrap_or_default();
-        let mut enums = positions
-            .as_ref()
-            .map(|index| layout_catalog::Catalog::from_base(index.enums.clone()))
-            .unwrap_or_default();
+        let structs = if let Some(index) = positions.as_ref() {
+            layout_catalog::Catalog::from_base(index.structs.clone())
+        } else if let Some(cached) = cached_resolving.as_ref() {
+            layout_catalog::Catalog::from_indexed(&package.structs, Arc::clone(&cached.structs))
+        } else {
+            let mut struct_positions = BTreeMap::new();
+            for (slot, definition) in package.structs.iter().enumerate() {
+                if struct_positions
+                    .insert(definition.declaration, slot)
+                    .is_some()
+                {
+                    return Err(Error {
+                        kind: ErrorKind::InvalidCallPlan,
+                        source: None,
+                    });
+                }
+            }
+            layout_catalog::Catalog::from_indexed(&package.structs, Arc::new(struct_positions))
+        };
         let skip_enum_validation =
             positions.is_some() || admitted_domains.is_some() || cached_resolving.is_some();
-        for definition in &package.enums {
-            if !skip_enum_validation && definition.validate_encoding_in(package.target).is_err() {
-                return Err(Error {
-                    kind: ErrorKind::InvalidCallPlan,
-                    source: None,
-                });
-            }
-            if positions.is_none()
-                && enums
-                    .insert(
-                        definition.declaration,
-                        generated_enums::EnumDefinition::Borrowed(definition),
-                    )
+        let enums = if let Some(index) = positions.as_ref() {
+            layout_catalog::Catalog::from_base(index.enums.clone())
+        } else if let Some(cached) = cached_resolving.as_ref() {
+            layout_catalog::Catalog::from_indexed(&package.enums, Arc::clone(&cached.enums))
+        } else {
+            let mut enum_positions = BTreeMap::new();
+            for (slot, definition) in package.enums.iter().enumerate() {
+                if !skip_enum_validation && definition.validate_encoding_in(package.target).is_err()
+                {
+                    return Err(Error {
+                        kind: ErrorKind::InvalidCallPlan,
+                        source: None,
+                    });
+                }
+                if enum_positions
+                    .insert(definition.declaration, slot)
                     .is_some()
-            {
-                return Err(Error {
-                    kind: ErrorKind::InvalidCallPlan,
-                    source: None,
-                });
+                {
+                    return Err(Error {
+                        kind: ErrorKind::InvalidCallPlan,
+                        source: None,
+                    });
+                }
             }
-        }
-        for definition in &package.structs {
-            if positions.is_none()
-                && structs
-                    .insert(
-                        definition.declaration,
-                        generated_structs::StructDefinition::Borrowed(definition),
-                    )
-                    .is_some()
-            {
-                return Err(Error {
-                    kind: ErrorKind::InvalidCallPlan,
-                    source: None,
-                });
-            }
-        }
+            layout_catalog::Catalog::from_indexed(&package.enums, Arc::new(enum_positions))
+        };
         let invalid = || Error {
             kind: ErrorKind::InvalidCallPlan,
             source: None,
@@ -1369,10 +1374,17 @@ impl<'a> Interpreter<'a> {
         let mut has_any_trait_methods = cached_resolving
             .as_ref()
             .is_some_and(|c| c.has_any_trait_methods);
-        if cached_resolving
-            .as_ref()
-            .is_none_or(|c| c.has_any_trait_methods)
-        {
+        let mut trait_default_bodies = Vec::new();
+        if let Some(cached) = cached_resolving.as_ref() {
+            for &(body, is_quote) in cached.trait_default_bodies.iter() {
+                if functions
+                    .method_slot(&body)
+                    .is_none_or(|(_, quote, _)| quote != is_quote)
+                {
+                    return Err(invalid());
+                }
+            }
+        } else {
             for interface in &package.traits {
                 if interface.methods.is_empty() {
                     continue;
@@ -1393,12 +1405,14 @@ impl<'a> Interpreter<'a> {
                     if !names.insert(&member.name) || !members.insert(member.declaration) {
                         return Err(invalid());
                     }
-                    if member.default.is_some_and(|body| {
-                        functions
+                    if let Some(body) = member.default {
+                        if functions
                             .method_slot(&body)
                             .is_none_or(|(_, quote, _)| quote != member.is_quote)
-                    }) {
-                        return Err(invalid());
+                        {
+                            return Err(invalid());
+                        }
+                        trait_default_bodies.push((body, member.is_quote));
                     }
                 }
             }
@@ -1410,11 +1424,9 @@ impl<'a> Interpreter<'a> {
         } else if let Some(domains) = admitted_domains {
             domains
         } else {
-            Arc::new(
-                package
-                    .declaration_parameter_domains_checked(&mut trait_parameter_fuel)
-                    .map_err(constructor_premises::failure)?,
-            )
+            package
+                .declaration_parameter_domains_arc_checked(&mut trait_parameter_fuel)
+                .map_err(constructor_premises::failure)?
         };
         let assumed_interfaces =
             constructor_premises::expand(assumptions, &traits, &mut trait_parameter_fuel)?;
@@ -1930,6 +1942,9 @@ impl<'a> Interpreter<'a> {
                     normal_forms: Arc::clone(&normal_forms.positions),
                     traits: Arc::clone(&traits.positions),
                     implementations: Arc::clone(&implementations.positions),
+                    structs: structs.indexed_positions().unwrap_or_default(),
+                    enums: enums.indexed_positions().unwrap_or_default(),
+                    trait_default_bodies: Arc::new(trait_default_bodies),
                     method_parameters: Arc::clone(&method_parameters),
                     method_contracts: Arc::clone(&method_contracts_entries),
                     method_origins: Arc::clone(&method_origins),
