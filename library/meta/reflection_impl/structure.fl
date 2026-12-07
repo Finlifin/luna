@@ -860,26 +860,11 @@ impl CallableReflection {
 pure comptime fn build_callable_reflection(subject: Type) -> CallableReflection {
     let data = bindings.reflect_callable_object(subject);
     CallableReflection {
-        raw_subject: data.get<Type>(.subject) match {
-            value? => value,
-            null => subject,
-        },
-        raw_callable: data.get<Type>(.callable) match {
-            value? => value,
-            null => subject,
-        },
-        raw_signature: data.get<Type>(.signature) match {
-            value? => value,
-            null => subject,
-        },
-        raw_is_comptime: data.get<bool>(.is_comptime) match {
-            value? => value,
-            null => false,
-        },
-        raw_is_unsafe: data.get<bool>(.is_unsafe) match {
-            value? => value,
-            null => false,
-        },
+        raw_subject: data.get(.subject, Type).unwrap_or(subject),
+        raw_callable: data.get(.callable, Type).unwrap_or(subject),
+        raw_signature: data.get(.signature, Type).unwrap_or(subject),
+        raw_is_comptime: data.get(.is_comptime, bool).unwrap_or(false),
+        raw_is_unsafe: data.get(.is_unsafe, bool).unwrap_or(false),
     }
 }
 
@@ -1026,7 +1011,7 @@ impl Type {
 
     {- Report the merged packed layout mode (`.byte` or `.bit`), or `null` for default layout. -}
     pub pure comptime fn packed_mode(self) -> ?Symbol {
-        self'attribute.get<Symbol>(.__flurry_packed_mode) match {
+        self'attribute.get(.__flurry_packed_mode, Symbol) match {
             mode? => {
                 if mode == .byte or mode == .bit {
                     mode
@@ -1062,12 +1047,12 @@ impl Type {
 
     {- Read explicit `^attrs.layout.align(bytes)` (`__flurry_align`) metadata if present. -}
     pub pure comptime fn explicit_align(self) -> ?usize {
-        self'attribute.get<usize>(.__flurry_align)
+        self'attribute.get(.__flurry_align, usize)
     }
 
     {- Read explicit `^attrs.stable_since(version)` (`__flurry_stable_since`) metadata if present. -}
     pub pure comptime fn stable_since(self) -> ?str {
-        self'attribute.get<str>(.__flurry_stable_since)
+        self'attribute.get(.__flurry_stable_since, str)
     }
 
     {- Inspect all merged attribute entries on this type. -}

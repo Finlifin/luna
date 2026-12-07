@@ -46,7 +46,7 @@ pub struct TargetFeatures {
 impl TargetFeatures {
     -- Missing is null; an explicitly disabled feature is false?.
     pub pure comptime fn get(self, name: Symbol) -> ?bool {
-        self.entries.get<bool>(name)
+        self.entries.get(name, bool)
     }
 
     pub pure comptime fn is_enabled(self, name: Symbol) -> bool {

@@ -36,12 +36,12 @@ fn object_value_receivers_preserve_nested_snapshots() {
             object.set(1, true);
             let changed = object;
             object = {};
-            object.length() == 0 and (changed.get<bool>(.flag) matches true?)
-                and saved.length() == 5 and (saved.get<bool>(.flag) matches false?)
-                and (saved.get<?bool>(.absent) match {v? => v matches null, null => false})
-                and (saved.get<meta.Object>(.nested) match {
-                    v? => v.get<bool>(.flag) matches true?, null => false})
-                and (saved.get<meta.List<Type>>(.types) match {
+            object.length() == 0 and (changed.get(.flag, bool) matches true?)
+                and saved.length() == 5 and (saved.get(.flag, bool) matches false?)
+                and (saved.get(.absent, ?bool) match {v? => v matches null, null => false})
+                and (saved.get(.nested, meta.Object) match {
+                    v? => v.get(.flag, bool) matches true?, null => false})
+                and (saved.get(.types, meta.List<Type>) match {
                     v? => v[0] == Identity<bool>, null => false})
         }
     "
@@ -61,8 +61,8 @@ fn nominal_object_payloads_do_not_require_runtime_copy() {
             var object = {item: Item {flag: true}};
             let saved = object;
             object.set(0, Item {flag: false});
-            (saved.get<Item>(.item) match {v? => v.flag, null => false})
-                and (object.get<Item>(.item) match {v? => not v.flag, null => false})
+            (saved.get(.item, Item) match {v? => v.flag, null => false})
+                and (object.get(.item, Item) match {v? => not v.flag, null => false})
         }
     "
         )
@@ -84,12 +84,12 @@ fn inactive_nominal_domains_are_valid_comptime_storage() {
             let saved = object;
             object.set(0, Item {flag: true});
             object.set(1, empty);
-            (saved.get<?Item>(.item) match {v? => v matches null, null => false})
-                and (saved.get<meta.Object>(.nested) match {
-                    v? => v.get<meta.List<Item>>(.items) match {
+            (saved.get(.item, ?Item) match {v? => v matches null, null => false})
+                and (saved.get(.nested, meta.Object) match {
+                    v? => v.get(.items, meta.List<Item>) match {
                         items? => items.length() == 0, null => false}, null => false})
-                and (object.get<Item>(.item) match {v? => v.flag, null => false})
-                and (object.get<meta.List<Item>>(.nested) match {
+                and (object.get(.item, Item) match {v? => v.flag, null => false})
+                and (object.get(.nested, meta.List<Item>) match {
                     v? => v.length() == 0, null => false})
         }
     "
@@ -121,7 +121,7 @@ fn lists_of_nominal_and_object_payloads_preserve_snapshots_without_copy() {
                 and holder.items.length() == 3 and not holder.items[1].flag
                 and holder.items[2].flag and old_objects.length() == 1
                 and objects.length() == 2
-                and (objects[1].get<Item>(.item) match {v? => not v.flag, null => false})
+                and (objects[1].get(.item, Item) match {v? => not v.flag, null => false})
                 and (optional_items[0] matches null)
         }
     "

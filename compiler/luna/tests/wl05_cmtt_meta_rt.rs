@@ -226,20 +226,20 @@ fn official_pipeline_effect_strategy_and_open_tier2_domain_attributes() {
 
         comptime fn verify_reflected_attrs() -> bool {
             let attr = UserRecord'attribute;
-            let renamed = attr.get<str>(.serialization_rename) match {
+            let renamed = attr.get(.serialization_rename, str) match {
                 v? => v == "account_record",
                 null => false,
             };
-            let strict = attr.get<bool>(.validation_strict) match {
+            let strict = attr.get(.validation_strict, bool) match {
                 v? => v,
                 null => false,
             };
-            let table = attr.get<str>(.database_table) match {
+            let table = attr.get(.database_table, str) match {
                 v? => v == "users",
                 null => false,
             };
             let hook_attr = custom_pipeline_hook'attribute;
-            let has_pipeline = hook_attr.get<bool>(.__flurry_pipeline) match {
+            let has_pipeline = hook_attr.get(.__flurry_pipeline, bool) match {
                 v? => v,
                 null => false,
             };
@@ -539,10 +539,10 @@ fn meta_ast_parse_to_tokens_and_meta_macros_api() {
             let a2 = meta.macros.peg("Entry -> .id;");
             let a3 = meta.macros.macro3;
             let a4 = meta.macros.macro4;
-            let attrs_ok = a1.get<Symbol>(.__flurry_macro_kind) match { s? => s == .ast, null => false }
-                and a2.get<Symbol>(.__flurry_macro_kind) match { s? => s == .peg, null => false }
-                and a3.get<Symbol>(.__flurry_macro_kind) match { s? => s == .tokens, null => false }
-                and a4.get<Symbol>(.__flurry_macro_kind) match { s? => s == .source, null => false };
+            let attrs_ok = a1.get(.__flurry_macro_kind, Symbol) match { s? => s == .ast, null => false }
+                and a2.get(.__flurry_macro_kind, Symbol) match { s? => s == .peg, null => false }
+                and a3.get(.__flurry_macro_kind, Symbol) match { s? => s == .tokens, null => false }
+                and a4.get(.__flurry_macro_kind, Symbol) match { s? => s == .source, null => false };
 
             kind_ok and path_ok and parsed_bool and trailing_rejected and builders_ok and peg_ok and attrs_ok
         }

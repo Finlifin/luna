@@ -424,7 +424,7 @@ fn normal_form_constructors_propagate_stable_since_to_instances() {
         "main.fl",
         r#"
         use nf.{Boxed, OptLike, Id, Tagged};
-        const ATTR_OK: bool = Tagged<u32>'attribute.get<str>(.__flurry_stable_since) matches "1.0.0"?;
+        const ATTR_OK: bool = Tagged<u32>'attribute.get(.__flurry_stable_since, str) matches "1.0.0"?;
         const BOX_ID: u128 = Boxed<u32>.type_id();
         const ENUM_ID: u128 = OptLike<u32>.type_id();
         const NEWTYPE_ID: u128 = Id<u32>.type_id();

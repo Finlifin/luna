@@ -851,8 +851,8 @@ fn transparent_aliases_preserve_the_type_receiver_and_the_named_member_source() 
         struct OtherCatalog { pub typealias Entry = AlsoNamed; }
         typealias SecondCatalog = OtherCatalog;
         comptime fn inspect() -> bool {
-            let inherited = AnotherWord'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => data.get<str>(.version) matches "1.0"?,
+            let inherited = AnotherWord'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => data.get(.version, str) matches "1.0"?,
                 null => false,
             };
             inherited and Named<bool>.attrs() and AlsoNamed.attrs()
@@ -1055,11 +1055,11 @@ fn anonymous_record_reflection_and_callable_reflection_work_through_sysroot() {
             let names = SampleRecord.record_field_names();
             let types = meta.record_field_types(SampleRecord);
             let fields = SampleRecord.record_fields();
-            let flag_ok = fields.get<Type>(.flag) match {
+            let flag_ok = fields.get(.flag, Type) match {
                 value? => value == bool,
                 null => false,
             };
-            let count_ok = fields.get<Type>(.count) match {
+            let count_ok = fields.get(.count, Type) match {
                 value? => value == u32,
                 null => false,
             };

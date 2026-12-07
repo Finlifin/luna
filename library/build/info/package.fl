@@ -13,7 +13,7 @@ pub struct MetadataFeatures {
 impl MetadataFeatures {
     -- Missing fields and mismatched domains return null.
     pub pure comptime fn get(self, name: Symbol, comptime T: Type) -> ?T {
-        self.entries.get<T>(name)
+        self.entries.get(name, T)
     }
 
     pub pure comptime fn has(self, name: Symbol) -> bool {

@@ -237,8 +237,8 @@ fn silver_record_reflection_narrowing_meta_structs_and_object_collector() {
 
         comptime fn collect_object(...props: meta.Object) -> bool {
             let count = props.length();
-            let got_w = props.get<u32>(.width) match { v? => v == 12, null => false };
-            let got_tag = props.get<Symbol>(.tag) match { s? => s == .panel, null => false };
+            let got_w = props.get(.width, u32) match { v? => v == 12, null => false };
+            let got_tag = props.get(.tag, Symbol) match { s? => s == .panel, null => false };
             count == 2 and got_w and got_tag
         }
 

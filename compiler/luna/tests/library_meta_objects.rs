@@ -40,16 +40,16 @@ fn named_object_reads_use_the_last_domain_and_preserve_optional_layers() {
             let absent:?bool=null;
             let object={flag:true, 'x', flag:false, empty:absent, nested:{flag:true}, kind:Identity<bool>};
             let shadowed={flag:true, flag:'x'};
-            (meta.Object.get<bool>(object,.flag) matches false?)
-                and (meta.Object.get<bool>(object,.missing) matches null)
-                and (meta.Object.get<bool>(shadowed,.flag) matches null)
-                and (meta.Object.get<.char'builtin>(shadowed,.flag) matches 'x'?)
-                and (meta.Object.get<?bool>(object,.empty) match {value?=>value matches null,null=>false})
-                and (meta.Object.get<meta.Object>(object,.nested) match {
-                    nested?=>meta.Object.get<bool>(nested,.flag) matches true?,null=>false})
-                and (meta.Object.get<.Type'builtin>(object,.kind) match {
+            (meta.Object.get(object,.flag, bool) matches false?)
+                and (meta.Object.get(object,.missing, bool) matches null)
+                and (meta.Object.get(shadowed,.flag, bool) matches null)
+                and (meta.Object.get(shadowed,.flag, .char'builtin) matches 'x'?)
+                and (meta.Object.get(object,.empty, ?bool) match {value?=>value matches null,null=>false})
+                and (meta.Object.get(object,.nested, meta.Object) match {
+                    nested?=>meta.Object.get(nested,.flag, bool) matches true?,null=>false})
+                and (meta.Object.get(object,.kind, .Type'builtin) match {
                     T?=>T==Identity<bool>,null=>false})
-                and (meta.Object.get<bool>({},.missing) matches null)
+                and (meta.Object.get({},.missing, bool) matches null)
         }
     ").unwrap();
     assert_eq!(value, Value::Bool(true));
@@ -75,14 +75,14 @@ fn named_object_reads_keep_argument_order_early_return_and_snapshot() {
         }
         comptime fn run() -> bool {
             let state = Trace {visits: 0};
-            let value = meta.Object.get<bool>(state.make(), state.key());
+            let value = meta.Object.get(state.make(), state.key(), bool);
             var original = {flag: true};
             let snapshot = original;
-            let current = meta.Object.get<bool>(original,
-                do {original = {flag: false}; .flag});
+            let current = meta.Object.get(original,
+                do {original = {flag: false}; .flag}, bool);
             state.visits == 12 and (value matches true?) and (current matches false?)
-                and (snapshot.get<bool>(.flag) matches true?)
-                and (original.get<bool>(.flag) matches false?)
+                and (snapshot.get(.flag, bool) matches true?)
+                and (original.get(.flag, bool) matches false?)
         }
     ",
     )
@@ -91,7 +91,7 @@ fn named_object_reads_keep_argument_order_early_return_and_snapshot() {
     assert_eq!(
         invoke(
             "comptime fn run()->bool {
-        meta.Object.get<bool>(do {return true;},do {while true {} .flag}); false
+        meta.Object.get(do {return true;},do {while true {} .flag}, bool); false
     }"
         )
         .unwrap(),
@@ -103,8 +103,8 @@ fn named_object_reads_keep_argument_order_early_return_and_snapshot() {
 fn named_object_queries_reject_wrong_keys_and_runtime_use() {
     let meta = include!("support/meta_source.rs");
     for source in [
-        "comptime fn bad()->?bool {meta.Object.get<bool>({flag:true},0)}",
-        "fn bad()->?bool {meta.Object.get<bool>({flag:true},.flag)}",
+        "comptime fn bad()->?bool {meta.Object.get({flag:true},0, bool)}",
+        "fn bad()->?bool {meta.Object.get({flag:true},.flag, bool)}",
         "comptime fn bad()->?bool {.object_get'builtin(bool,{flag:true})}",
     ] {
         assert!(
@@ -114,7 +114,7 @@ fn named_object_queries_reject_wrong_keys_and_runtime_use() {
     }
     let package = compile(&format!(
         "mod meta {{ {meta} }} comptime fn run()->bool {{
-        meta.Object.get<bool>({{flag:true}},.flag) matches true?
+        meta.Object.get({{flag:true}},.flag, bool) matches true?
     }}"
     ))
     .unwrap();
@@ -147,7 +147,7 @@ fn named_lookup_avoids_repeated_object_transport_during_feature_search() {
             null
         }}
         comptime fn previous_entry()->?bool {{previous({{{fields}}},.f63)}}
-        comptime fn named_entry()->?bool {{meta.Object.get<bool>({{{fields}}},.f63)}}
+        comptime fn named_entry()->?bool {{meta.Object.get({{{fields}}},.f63, bool)}}
     "
     ))
     .unwrap();
@@ -626,14 +626,14 @@ fn inherent_object_methods_preserve_domains_duplicates_and_snapshots() {
             let removed=changed.remove(0);
             let joined=removed.concat({tail:true});
             original.length()==4 and joined.length()==5
-                and (original.get<bool>(.flag) matches false?)
-                and (added.get<bool>(.flag) matches true?)
+                and (original.get(.flag, bool) matches false?)
+                and (added.get(.flag, bool) matches true?)
                 and (original.key(1) matches null)
                 and (original.value<bool>(1) matches null)
                 and (changed.value<bool>(1) matches false?)
                 and changed.EntryType(1)==bool
-                and (original.get<?bool>(.empty) match {value?=>value matches null,null=>false})
-                and (joined.get<bool>(.tail) matches true?)
+                and (original.get(.empty, ?bool) match {value?=>value matches null,null=>false})
+                and (joined.get(.tail, bool) matches true?)
         }",
     )
     .unwrap();
@@ -647,7 +647,7 @@ fn inherent_object_methods_evaluate_receiver_and_arguments_once() {
         "mod meta {{{meta}}}
         comptime fn make()->meta.Object {{let value={{flag:true}};value}}
         comptime fn produce_key()->meta.builtin.Symbol {{.flag}}
-        comptime fn run()->bool {{make().get<bool>(produce_key()) matches true?}}"
+        comptime fn run()->bool {{make().get(produce_key(), bool) matches true?}}"
     );
     let package = compile(&source).unwrap();
     let mut vm = Interpreter::for_comptime(&package, Default::default()).unwrap();
@@ -671,8 +671,8 @@ fn inherent_object_methods_evaluate_receiver_and_arguments_once() {
         .collect::<Vec<_>>();
     assert_eq!(calls, [0, 1]);
     for source in [
-        "fn bad(value:meta.Object)->bool {value.get<bool>(.flag) matches true?}",
-        "comptime fn bad()->?bool {let value={flag:true};value.get<bool>(0)}",
+        "fn bad(value:meta.Object)->bool {value.get(.flag, bool) matches true?}",
+        "comptime fn bad()->?bool {let value={flag:true};value.get(0, bool)}",
         "comptime fn bad()->bool {let value={flag:true};value.get(.flag)}",
     ] {
         assert!(
@@ -702,10 +702,10 @@ fn object_set_updates_value_receivers_and_preserves_saved_snapshots() {
             draft.entries.set(0, draft.reset());
             (saved.value<bool>(0) matches false?)
                 and (object.value<bool>(0) matches true?)
-                and (object.get<bool>(.flag) matches null)
+                and (object.get(.flag, bool) matches null)
                 and (object.key(1) matches .flag?)
                 and draft.entries.length() == 1
-                and (draft.entries.get<bool>(.fresh) matches true?)
+                and (draft.entries.get(.fresh, bool) matches true?)
         }"
         )
         .unwrap(),
@@ -731,7 +731,7 @@ fn object_set_rejects_bad_indices_and_immutable_rebinding() {
         invoke(
             "comptime fn run() -> bool {
         var object = {flag: false}; object.set(0, true);
-        object.get<bool>(.flag) matches true?
+        object.get(.flag, bool) matches true?
     }"
         )
         .unwrap(),
@@ -883,10 +883,10 @@ fn entry_combinators_preserve_domains_order_and_duplicate_keys() {
             let joined=input.fold({},|acc,entry|acc.concat(entry));
             seen==11111 and filtered.length()==2
                 and (filtered.value<bool>(0) matches true?)
-                and (filtered.get<bool>(.key) matches false?)
+                and (filtered.get(.key, bool) matches false?)
                 and flattened.length()==8
                 and (flattened.value<?bool>(4) match {v?=>v matches null,null=>false})
-                and (flattened.get<Type>(.kind) match {T?=>T==Identity<bool>,null=>false})
+                and (flattened.get(.kind, Type) match {T?=>T==Identity<bool>,null=>false})
                 and joined.length()==5 and (joined.key(1) matches null)
                 and (joined.value<char>(1) matches 'x'?)
                 and input.length()==5

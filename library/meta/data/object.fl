@@ -186,7 +186,7 @@ impl Object {
         Read the last named entry. A missing key or a different stored domain
         returns null; a mismatched last entry never reveals an earlier duplicate.
     -}
-    pub pure comptime fn get(self, key: Symbol) -> ?T where T {
+    pub pure comptime fn get(self, key: Symbol, comptime T: Type) -> ?T {
         bindings.compiler_object_get(T, self, key)
     }
 

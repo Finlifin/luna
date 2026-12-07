@@ -136,9 +136,9 @@ fn dynamic_nominal_values_survive_object_edits() {
         var object = {packet: Packet<flag, Subject> { value: true }};
         let saved = object;
         object.set(0, Packet<flag, Subject> { value: false });
-        (saved.get<Packet<flag, Subject>>(.packet) match {
+        (saved.get(.packet, Packet<flag, Subject>) match {
             value? => value.value, null => false
-        }) and (object.get<Packet<flag, Subject>>(.packet) match {
+        }) and (object.get(.packet, Packet<flag, Subject>) match {
             value? => not value.value, null => false
         })
     "

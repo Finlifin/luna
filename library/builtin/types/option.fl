@@ -4,6 +4,7 @@
     defines this type.
 -}
 use mem_impl.raw;
+use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
@@ -15,6 +16,7 @@ pub trait OptionalOps where T {
     fn is_none(self) -> bool;
     fn is_some_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
+    fn contains(self, expected: T) -> bool where requires T :- Eq;
 
     fn unwrap_or(self, fallback: T) -> T;
     fn unwrap_or_else(self, fallback: %c fn() -> T) -> T where c: Type.vars.Closure;
@@ -107,6 +109,12 @@ impl OptionalOps<T> for ?T where T {
         self match {
             value? => pred(value),
             null => true,
+        }
+
+    fn contains(self, expected: T) -> bool where requires T :- Eq =
+        self match {
+            value? => value.ref.eq(expected.ref),
+            null => false,
         }
 
     fn unwrap_or(self, fallback: T) -> T =

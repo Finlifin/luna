@@ -3,6 +3,7 @@
     complete type identity and payload. Heterogeneous error rows use the
     language's matching, propagation, and error elimination rules.
 -}
+use numeric.comparison.Eq;
 use primitives.{NoReturn, Type, bool, str}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
@@ -13,6 +14,8 @@ pub trait ErrorResultOps where T, E {
     fn is_err(self) -> bool;
     fn is_ok_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool where c: Type.vars.Closure;
+    fn contains(self, expected: T) -> bool where requires T :- Eq;
+    fn contains_err(self, expected: E) -> bool where requires E :- Eq;
 
     fn ok(self) -> ?T;
     fn err(self) -> ?E;
@@ -95,6 +98,18 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         self match {
             _! => false,
             error failure => pred(failure),
+        }
+
+    fn contains(self, expected: T) -> bool where requires T :- Eq =
+        self match {
+            value! => value.ref.eq(expected.ref),
+            error _ => false,
+        }
+
+    fn contains_err(self, expected: E) -> bool where requires E :- Eq =
+        self match {
+            _! => false,
+            error failure => failure.ref.eq(expected.ref),
         }
 
     fn ok(self) -> ?T =

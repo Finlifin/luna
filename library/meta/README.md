@@ -161,14 +161,14 @@ payload 保留其独立层。输入按普通调用顺序各求值一次，查询
 预算限制。当前查询沿用普通值复制路径，不承诺常数时间访问大型对象。
 由可冻结条目构成的 Object 也能作为 normal-form 和普通函数的 clause 参数。
 
-按名称读取使用 `Object.get<T>(object, key: Symbol) -> ?T`。它选择最后一个同名
+按名称读取使用 `Object.get(object, key: Symbol, comptime T: Type) -> ?T`（接收者调用形式 `obj.get(.key, T)`）。它选择最后一个同名
 条目，忽略普通项；缺失 key 或最后一项的域与 T 不同，均返回 null，不向前寻找
 类型相符的旧值。它不改写 Object，也不合并重复键。
 
 ```flurry
 comptime fn configured() -> bool {
     let settings = { enabled: true, enabled: false };
-    meta.Object.get<bool>(settings, .enabled) matches false?
+    settings.get(.enabled, bool) matches false?
 }
 ```
 
@@ -189,8 +189,8 @@ comptime fn configured() -> bool {
     var draft = {enabled: false};
     let saved = draft;
     draft.set(0, true);
-    (saved.get<bool>(.enabled) matches false?)
-        and (draft.get<bool>(.enabled) matches true?)
+    (saved.get(.enabled, bool) matches false?)
+        and (draft.get(.enabled, bool) matches true?)
 }
 ```
 

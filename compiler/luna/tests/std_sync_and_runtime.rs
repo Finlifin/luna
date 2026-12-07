@@ -1108,15 +1108,15 @@ fn meta_bounded_stack_pool_and_attrs_effects_stack_strategy() {
             let gp: meta.Object = attrs.effects.stack_strategy(.guarded_pool);
             let inl: meta.Object = attrs.effects.stack_strategy(.inline_frame);
 
-            let bp_ok = bp.get<Symbol>(.__flurry_effect_strategy) match {
+            let bp_ok = bp.get(.__flurry_effect_strategy, Symbol) match {
                 s? => s == .bounded_pool,
                 null => false,
             };
-            let gp_ok = gp.get<Symbol>(.__flurry_effect_strategy) match {
+            let gp_ok = gp.get(.__flurry_effect_strategy, Symbol) match {
                 s? => s == .guarded_pool,
                 null => false,
             };
-            let inl_ok = inl.get<Symbol>(.__flurry_effect_strategy) match {
+            let inl_ok = inl.get(.__flurry_effect_strategy, Symbol) match {
                 s? => s == .inline_frame,
                 null => false,
             };

@@ -652,14 +652,14 @@ fn metadata_attribute_view_reflection_cycle_and_c_abi() {
                 and not Plain.is_packed()
                 and (Record.packed_mode() matches .byte?)
                 and (Plain.packed_mode() matches null);
-            let struct_meta_ok = record_attrs.get<meta.Object>(.__flurry_metadata) match {
-                m? => (m.get<Integer>(.version) matches 2?)
-                    and (m.get<Symbol>(.author) matches .luna?),
+            let struct_meta_ok = record_attrs.get(.__flurry_metadata, meta.Object) match {
+                m? => (m.get(.version, Integer) matches 2?)
+                    and (m.get(.author, Symbol) matches .luna?),
                 null => false,
             };
-            let direct_ok = direct_attrs.get<Symbol>(.__flurry_packed_mode) matches .byte?;
-            let fn_meta_ok = fn_attrs.get<meta.Object>(.__flurry_metadata) match {
-                m? => m.get<Symbol>(.role) matches .entry?,
+            let direct_ok = direct_attrs.get(.__flurry_packed_mode, Symbol) matches .byte?;
+            let fn_meta_ok = fn_attrs.get(.__flurry_metadata, meta.Object) match {
+                m? => m.get(.role, Symbol) matches .entry?,
                 null => false,
             };
             packed_ok and struct_meta_ok and direct_ok and fn_meta_ok and plain_attrs.is_empty()
@@ -717,9 +717,9 @@ fn meta_object_and_symbol_helpers() {
                     v? => v == 42,
                     null => false,
                 })
-                and (merged.get<Integer>(.a) matches 2?)
-                and (merged.get<bool>(.b) matches true?)
-                and (merged.get<Symbol>(.c) matches .done?);
+                and (merged.get(.a, Integer) matches 2?)
+                and (merged.get(.b, bool) matches true?)
+                and (merged.get(.c, Symbol) matches .done?);
 
             let sym: Symbol = .hello;
             let utf8_sym: Symbol = .中;
@@ -760,9 +760,9 @@ fn attribute_suppliers_can_inspect_independent_unannotated_declarations() {
         struct Plain {}
         fn plain_fn() -> bool { true }
         comptime fn run() -> bool {
-            Decorated'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => (data.get<bool>(.plain_type) matches true?)
-                    and (data.get<bool>(.plain_fn) matches true?),
+            Decorated'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => (data.get(.plain_type, bool) matches true?)
+                    and (data.get(.plain_fn, bool) matches true?),
                 null => false,
             }
         }
@@ -780,15 +780,15 @@ fn attribute_suppliers_follow_demand_and_reject_cycles() {
         ^attrs.packed.byte
         struct Last { tag: u8 }
         comptime fn has_packed(f: fn() -> bool) -> bool {
-            f'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => data.get<bool>(.inherited) matches true?,
+            f'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => data.get(.inherited, bool) matches true?,
                 null => false,
             }
         }
         comptime fn run() -> bool {
-            First'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => (data.get<bool>(.left) matches true?)
-                    and (data.get<bool>(.right) matches true?),
+            First'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => (data.get(.left, bool) matches true?)
+                    and (data.get(.right, bool) matches true?),
                 null => false,
             }
         }
@@ -813,7 +813,7 @@ fn attribute_suppliers_follow_demand_and_reject_cycles() {
 #[test]
 fn early_and_published_attribute_reads_agree_on_overrides_and_empty_objects() {
     let source = r#"
-        ^attrs.metadata({ overridden: Target'attribute.get<Symbol>(.__flurry_packed_mode) matches .byte?, empty: Empty'attribute.is_empty() })
+        ^attrs.metadata({ overridden: Target'attribute.get(.__flurry_packed_mode, Symbol) matches .byte?, empty: Empty'attribute.is_empty() })
         struct Reader {}
 
         ^attrs.packed.byte
@@ -827,10 +827,10 @@ fn early_and_published_attribute_reads_agree_on_overrides_and_empty_objects() {
         struct Empty {}
 
         comptime fn run() -> bool {
-            Reader'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => (data.get<bool>(.overridden) matches true?)
-                    and (Target'attribute.get<Symbol>(.__flurry_packed_mode) matches .byte?)
-                    and (data.get<bool>(.empty) matches true?)
+            Reader'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => (data.get(.overridden, bool) matches true?)
+                    and (Target'attribute.get(.__flurry_packed_mode, Symbol) matches .byte?)
+                    and (data.get(.empty, bool) matches true?)
                     and Empty'attribute.is_empty(),
                 null => false,
             }
@@ -928,8 +928,8 @@ fn attribute_suppliers_build_each_generated_declaration_once() {
 fn nested_attribute_values_deliver_generated_layouts_to_reflection_and_builders() {
     let source = r#"
         comptime fn Generated(subject: Type) -> Type {
-            subject'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => data.get<Type>(.generated) match { ty? => ty, null => bool },
+            subject'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => data.get(.generated, Type) match { ty? => ty, null => bool },
                 null => bool,
             }
         }
@@ -959,8 +959,8 @@ fn nested_attribute_values_deliver_generated_layouts_to_reflection_and_builders(
         ^attrs.metadata(inner())
         struct Inner {}
         comptime fn run() -> bool {
-            let correct = Outer'attribute.get<meta.Object>(.__flurry_metadata) match {
-                data? => data.get<bool>(.correct) matches true?, null => false,
+            let correct = Outer'attribute.get(.__flurry_metadata, meta.Object) match {
+                data? => data.get(.correct, bool) matches true?, null => false,
             };
             correct and Generated(Outer).struct_field_types()[0] == Generated(Inner)
         }
@@ -975,7 +975,7 @@ fn normal_form_instances_read_the_head_version_through_aliases() {
         pure comptime fn Tagged<T> -> Type { T }
         typealias Wrapped = Tagged<u32>;
         comptime fn check() -> bool {
-            let version = Wrapped'attribute.get<str>(.__flurry_stable_since);
+            let version = Wrapped'attribute.get(.__flurry_stable_since, str);
             (version matches "1.2.3"?) and not u32'attribute.has_key(.__flurry_stable_since)
         }
         const result = check();
@@ -1000,10 +1000,10 @@ fn stable_since_and_macro_attributes_enforce_targets_semver_and_combinations() {
         pure comptime fn AnchoredNf<T> -> Type { T }
 
         comptime fn check() -> bool {
-            (AnchoredStruct'attribute.get<str>(.__flurry_stable_since) matches "0.1.0-alpha.1+build.42"?)
-                and (AnchoredEnum'attribute.get<str>(.__flurry_stable_since) matches "2.0.0"?)
-                and (AnchoredNewtype'attribute.get<str>(.__flurry_stable_since) matches "1.0.0"?)
-                and (AnchoredNf<u32>'attribute.get<str>(.__flurry_stable_since) matches "1.2.3-rc.1"?)
+            (AnchoredStruct'attribute.get(.__flurry_stable_since, str) matches "0.1.0-alpha.1+build.42"?)
+                and (AnchoredEnum'attribute.get(.__flurry_stable_since, str) matches "2.0.0"?)
+                and (AnchoredNewtype'attribute.get(.__flurry_stable_since, str) matches "1.0.0"?)
+                and (AnchoredNf<u32>'attribute.get(.__flurry_stable_since, str) matches "1.2.3-rc.1"?)
         }
         const result = check();
         fn run() -> bool { result }
@@ -1066,13 +1066,13 @@ fn stable_since_and_macro_attributes_enforce_targets_semver_and_combinations() {
         comptime fn m2(tb: TokenBuffer) -> TokenBuffer { tb }
 
         comptime fn check() -> bool {
-            (m3'attribute.get<Symbol>(.__flurry_macro_kind) matches .tokens?)
-                and (m4'attribute.get<Symbol>(.__flurry_macro_kind) matches .source?)
-                and (m1'attribute.get<Symbol>(.__flurry_macro_kind) matches .ast?)
-                and (m1'attribute.get<bool>(.__flurry_macro_variadic) matches false?)
-                and (m1_const'attribute.get<Symbol>(.__flurry_macro_kind) matches .ast?)
-                and (m1_const'attribute.get<bool>(.__flurry_macro_variadic) matches true?)
-                and (m2'attribute.get<Symbol>(.__flurry_macro_kind) matches .peg?)
+            (m3'attribute.get(.__flurry_macro_kind, Symbol) matches .tokens?)
+                and (m4'attribute.get(.__flurry_macro_kind, Symbol) matches .source?)
+                and (m1'attribute.get(.__flurry_macro_kind, Symbol) matches .ast?)
+                and (m1'attribute.get(.__flurry_macro_variadic, bool) matches false?)
+                and (m1_const'attribute.get(.__flurry_macro_kind, Symbol) matches .ast?)
+                and (m1_const'attribute.get(.__flurry_macro_variadic, bool) matches true?)
+                and (m2'attribute.get(.__flurry_macro_kind, Symbol) matches .peg?)
         }
         const result = check();
         fn run() -> bool { result }

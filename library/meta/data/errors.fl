@@ -12,6 +12,8 @@ pub pure comptime trait ComptimeErrorResultOps where T, E {
     comptime fn is_err(self) -> bool;
     comptime fn is_ok_and(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
     comptime fn is_err_and(self, pred: %c comptime fn(E) -> bool) -> bool where c: Type.vars.Closure;
+    comptime fn contains(self, expected: T) -> bool where requires T :- ComptimeEq;
+    comptime fn contains_err(self, expected: E) -> bool where requires E :- ComptimeEq;
 
     comptime fn ok(self) -> ?T;
     comptime fn err(self) -> ?E;
@@ -82,6 +84,18 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
         self match {
             _! => false,
             error failure => pred(failure),
+        }
+
+    comptime fn contains(self, expected: T) -> bool where requires T :- ComptimeEq =
+        self match {
+            value! => value.eq(expected),
+            error _ => false,
+        }
+
+    comptime fn contains_err(self, expected: E) -> bool where requires E :- ComptimeEq =
+        self match {
+            _! => false,
+            error failure => failure.eq(expected),
         }
 
     comptime fn ok(self) -> ?T =
