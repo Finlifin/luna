@@ -1,11 +1,13 @@
 {-
     64-bit HyperLogLog++ Cardinality Estimator (Heule, Nunkesser, Hall 2013):
     - Configurable precision `p` in `4..=18` (`m = 2^p` registers, 1 byte/register)
-    - Hardware `leading_zeros` 64-bit register rank extraction
-    - Exact IEEE-754 `ldexp` harmonic mean summation
-    - Small-cardinality LinearCounting & HLL++ sub-linear empirical bias correction
+    - Branchless hardware `leading_zeros` 64-bit register rank extraction
+    - L1-cached 65-entry `2^(-r)` LUT harmonic mean summation
+    - Small-cardinality LinearCounting & HLL++ Ertl Poisson analytical bias correction
     - Associative & commutative `merge` across arbitrary allocators
 -}
+use builtin.math;
+use builtin.mem as raw_mem;
 use hashing.{
     BloomErr,
     DEFAULT_HLL_SEED,
@@ -22,6 +24,39 @@ use std.prelude.*;
 
 pub const MIN_HLL_PRECISION: u32 = 4;
 pub const MAX_HLL_PRECISION: u32 = 18;
+
+-- Exact IEEE-754 `2^{-r}` table for `r in 0..=64` (eliminates per-register `ldexp` calls).
+static HLL_INV_POW2: Array<f64, 65> = [
+    1.0, 0.5, 0.25, 0.125,
+    0.0625, 0.03125, 0.015625, 0.0078125,
+    0.00390625, 0.001953125, 0.0009765625, 0.00048828125,
+    0.000244140625, 0.0001220703125, 6.103515625e-05, 3.0517578125e-05,
+    1.52587890625e-05, 7.62939453125e-06, 3.814697265625e-06, 1.9073486328125e-06,
+    9.5367431640625e-07, 4.76837158203125e-07, 2.384185791015625e-07, 1.1920928955078125e-07,
+    5.960464477539063e-08, 2.9802322387695312e-08, 1.4901161193847656e-08, 7.450580596923828e-09,
+    3.725290298461914e-09, 1.862645149230957e-09, 9.313225746154785e-10, 4.656612873077393e-10,
+    2.3283064365386963e-10, 1.1641532182693481e-10, 5.820766091346741e-11, 2.9103830456733704e-11,
+    1.4551915228366852e-11, 7.275957614183426e-12, 3.637978807091713e-12, 1.8189894035458565e-12,
+    9.094947017729282e-13, 4.547473508864641e-13, 2.2737367544323206e-13, 1.1368683772161603e-13,
+    5.684341886080802e-14, 2.842170943040401e-14, 1.4210854715202004e-14, 7.105427357601002e-15,
+    3.552713678800501e-15, 1.7763568394002505e-15, 8.881784197001252e-16, 4.440892098500626e-16,
+    2.220446049250313e-16, 1.1102230246251565e-16, 5.551115123125783e-17, 2.7755575615628914e-17,
+    1.3877787807814457e-17, 6.938893903907228e-18, 3.469446951953614e-18, 1.734723475976807e-18,
+    8.673617379884035e-19, 4.336808689942018e-19, 2.168404344971009e-19, 1.0842021724855044e-19,
+    5.421010862427522e-20,
+];
+
+unsafe fn zero_bytes(dst: usize, len: usize) {
+    var i: usize = 0usize;
+    while i + 8usize <= len {
+        raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(i), 0u64);
+        i = i + 8usize;
+    }
+    while i < len {
+        raw_mem.raw_write<u8>(dst.wrapping_add(i), 0u8);
+        i = i + 1usize;
+    }
+}
 
 -- HLL++ empirical LinearCounting switch threshold by precision (Heule et al. 2013).
 pub pure fn hll_linear_threshold(precision: u32) -> f64 {
@@ -59,12 +94,12 @@ pub pure fn hll_alpha(precision: u32, m: f64) -> f64 {
 -- (Ertl 2017 analytical HyperLogLog++ calibration):
 --   S(c) = e^{-c} + sum_{k=1..32} 2^{-k} * (e^{-c * 2^{-k}} - e^{-c * 2^{-(k-1)}})
 pure fn hll_expected_harmonic(c: f64) -> f64 {
-    var prev = builtin.math.exp(-c);
+    var prev = math.exp(-c);
     var sum = prev;
     var factor: f64 = 0.5;
-    var k: u32 = 1;
+    var k: u32 = 1u32;
     while k <= 32u32 {
-        let cur = builtin.math.exp(-(c * factor));
+        let cur = math.exp(-(c * factor));
         sum = sum + factor * (cur - prev);
         prev = cur;
         factor = factor * 0.5;
@@ -77,7 +112,7 @@ pure fn hll_expected_harmonic(c: f64) -> f64 {
 pure fn hll_invert_poisson_load(target_s: f64) -> f64 {
     var lo: f64 = 0.0;
     var hi: f64 = 16.0;
-    var iter: u32 = 0;
+    var iter: u32 = 0u32;
     while iter < 40u32 {
         let mid = 0.5 * (lo + hi);
         if hll_expected_harmonic(mid) > target_s {
@@ -112,16 +147,11 @@ where
     }
 
     fn new_raw(precision: u32, seed: u64) -> !AllocErr Self {
-        let m_u64 = 1u64.wrapping_shl(precision);
-        let m = usize.as(TryFrom<u64>).try_from(m_u64) match {
-            v! => v,
-            error _ => return error AllocErr.InvalidLayout,
-        }
+        let m = 1usize.wrapping_shl(precision);
         var regs = Vec<u8, .A = A, .allocator = alloc>.with_capacity(m)!;
-        var i: usize = 0;
-        while i < m {
-            regs.push(0u8)!;
-            i = i + 1;
+        unsafe {
+            zero_bytes(regs.as_addr(), m);
+            regs.set_len(m);
         }
         HyperLogLog<.A = A, .allocator = alloc> {
             registers: regs,
@@ -134,9 +164,8 @@ where
         .precision: u32 = 12,
         .seed: u64 = 1609587929392839161u64,
     ) -> !DecideAllocErr(alloc) !BloomErr Self {
-        if precision < MIN_HLL_PRECISION or precision > MAX_HLL_PRECISION {
-            return error BloomErr.InvalidPrecision;
-        }
+        return error BloomErr.InvalidPrecision
+            while precision < MIN_HLL_PRECISION or precision > MAX_HLL_PRECISION;
         let res = Self.new_raw(precision, seed);
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let h = deliver_alloc<alloc>(res);
@@ -160,60 +189,38 @@ where
     }
 
     pub fn standard_error(*self) -> f64 {
-        let m_f = usize_to_f64(self.registers.len());
-        1.04 / builtin.math.sqrt(m_f)
+        1.04 / math.sqrt(usize_to_f64(self.registers.len()))
     }
 
     pub fn clear(*self) {
-        let n = self.registers.len();
-        var i: usize = 0;
-        while i < n {
-            let _ = self.registers.set(i, 0u8);
-            i = i + 1;
-        }
+        unsafe { zero_bytes(self.registers.as_addr(), self.registers.len()); }
     }
 
     pub fn zero_registers(*self) -> usize {
         let n = self.registers.len();
-        var zeros: usize = 0;
-        var i: usize = 0;
+        let base = self.registers.as_addr();
+        var zeros: usize = 0usize;
+        var i: usize = 0usize;
         while i < n {
-            if self.registers.get(i) is r? do {
-                if r == 0u8 {
-                    zeros = zeros + 1;
-                }
+            if unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) } == 0u8 {
+                zeros = zeros + 1usize;
             }
-            i = i + 1;
+            i = i + 1usize;
         }
         zeros
     }
 
-    -- Insert a uniform 64-bit hash into the HLL++ register table.
+    -- Branchless register insertion using sentinel-masked hardware `leading_zeros`.
     pub fn insert_hash(*self, h: u64) {
         let p = self.precision.*;
-        let rem_bits = 64u32 - p;
-        let idx_u64 = h.wrapping_shr(rem_bits);
-        let idx = usize.as(TryFrom<u64>).try_from(idx_u64) match {
-            v! => v,
-            error _ => return,
-        }
-        -- Left-align the remaining (64 - p) bits and count leading zeros with hardware `lzcnt`.
-        let suffix = h.wrapping_shl(p);
-        let lz = if suffix == 0u64 {
-            rem_bits
-        } else {
-            let raw_lz = suffix.leading_zeros();
-            if raw_lz > rem_bits { rem_bits } else { raw_lz }
-        }
-        let rho_u32 = lz + 1u32;
-        let rho = u8.as(TryFrom<u32>).try_from(rho_u32) match {
-            v! => v,
-            error _ => 64u8,
-        }
-        if self.registers.get(idx) is cur? do {
-            if rho > cur {
-                let _ = self.registers.set(idx, rho);
-            }
+        let idx = h.wrapping_shr(64u32 - p)'bitvec[0..32].as(u32).as(usize);
+        -- Place sentinel bit at position `p - 1` so `leading_zeros` is strictly in `0..=(64 - p)`.
+        let suffix = math.bit_or(h.wrapping_shl(p), 1u64.wrapping_shl(p - 1u32));
+        let rho = (suffix.leading_zeros() + 1u32)'bitvec[0..8].as(u8);
+        let slot = self.registers.as_addr().wrapping_add(idx);
+        let cur = unsafe { raw_mem.raw_read<u8>(slot) };
+        if rho > cur {
+            unsafe { raw_mem.raw_write<u8>(slot, rho); }
         }
     }
 
@@ -236,60 +243,43 @@ where
         self.insert_hash(hash_u64_64(v, self.seed.*));
     }
 
-    -- HyperLogLog++ cardinality estimate: 64-bit harmonic mean + bias correction + LinearCounting.
+    -- HyperLogLog++ cardinality estimate: LUT harmonic mean + bias correction + LinearCounting.
     pub fn count(*self) -> f64 {
         let n = self.registers.len();
-        if n == 0 {
-            return 0.0;
+        return 0.0 while n == 0usize;
+        let base = self.registers.as_addr();
+        let lut = unsafe { raw_mem.ptr_addr<f64>(HLL_INV_POW2.as_ptr()) };
+        var harmonic_sum: f64 = 0.0;
+        var zeros: usize = 0usize;
+        var i: usize = 0usize;
+        while i < n {
+            let r = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+            if r == 0u8 {
+                zeros = zeros + 1usize;
+            }
+            let inv = unsafe { raw_mem.raw_read<f64>(lut.wrapping_add(r.as(usize).wrapping_shl(3))) };
+            harmonic_sum = harmonic_sum + inv;
+            i = i + 1usize;
         }
         let m = usize_to_f64(n);
-        var harmonic_sum: f64 = 0.0;
-        var zeros: usize = 0;
-        var i: usize = 0;
-        while i < n {
-            let r = self.registers.get(i) match {
-                v? => v,
-                null => 0u8,
-            }
-            if r == 0u8 {
-                zeros = zeros + 1;
-            }
-            let neg_exp = -(r.as(i32));
-            harmonic_sum = harmonic_sum + builtin.math.ldexp(1.0, neg_exp);
-            i = i + 1;
+        if zeros > 0usize {
+            let linear = m * math.log(m / usize_to_f64(zeros));
+            return linear while linear <= hll_linear_threshold(self.precision.*);
         }
-        let alpha = hll_alpha(self.precision.*, m);
-        let raw_est = (alpha * m * m) / harmonic_sum;
-
-        if zeros > 0 {
-            let linear = m * builtin.math.log(m / usize_to_f64(zeros));
-            let thresh = hll_linear_threshold(self.precision.*);
-            if linear <= thresh {
-                return linear;
-            }
-        }
-
         let avg_s = harmonic_sum / m;
         -- In the small-to-medium regime (load c <= 12, i.e. avg_s >= 0.06), invert the
         -- exact Poisson register distribution S(c) to eliminate HLL raw harmonic bias.
         if avg_s >= 0.06 {
-            if avg_s >= 1.0 {
-                return 0.0;
-            }
+            return 0.0 while avg_s >= 1.0;
             return m * hll_invert_poisson_load(avg_s);
         }
-        raw_est
+        (hll_alpha(self.precision.*, m) * m * m) / harmonic_sum
     }
 
     pub fn count_rounded(*self) -> u64 {
-        let est = builtin.math.round(self.count());
-        if est <= 0.0 {
-            return 0u64;
-        }
-        f64_to_u64_trunc(est) match {
-            v? => v,
-            null => 0u64,
-        }
+        let est = math.round(self.count());
+        return 0u64 while est <= 0.0;
+        f64_to_u64_trunc(est).unwrap_or(0u64)
     }
 
     -- Associative, commutative, idempotent merge (`reg[i] = max(self[i], other[i])`).
@@ -302,18 +292,19 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        if self.precision.* != other.precision.* or self.seed.* != other.seed.* {
-            return error BloomErr.IncompatibleRegisters;
-        }
+        return error BloomErr.IncompatibleRegisters
+            while self.precision.* != other.precision.* or self.seed.* != other.seed.*;
         let n = self.registers.len();
-        var i: usize = 0;
+        let dst = self.registers.as_addr();
+        let src = other.registers.as_addr();
+        var i: usize = 0usize;
         while i < n {
-            let a = self.registers.get(i) match { v? => v, null => 0u8 }
-            let b_val = other.registers.get(i) match { v? => v, null => 0u8 }
+            let a = unsafe { raw_mem.raw_read<u8>(dst.wrapping_add(i)) };
+            let b_val = unsafe { raw_mem.raw_read<u8>(src.wrapping_add(i)) };
             if b_val > a {
-                let _ = self.registers.set(i, b_val);
+                unsafe { raw_mem.raw_write<u8>(dst.wrapping_add(i), b_val); }
             }
-            i = i + 1;
+            i = i + 1usize;
         }
     }
 }
