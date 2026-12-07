@@ -40,7 +40,7 @@ const PARSED_PKG_CODEC_VERSION: u32 = 1;
 
 const VERIFIED_UPSTREAM_CODEC_VERSION: u32 = 4;
 
-const VERIFIED_CHECK_CODEC_VERSION: u32 = 1;
+const VERIFIED_CHECK_CODEC_VERSION: u32 = 2;
 
 const STAGE4_AST_CACHE_CODEC_VERSION: u32 = 1;
 
@@ -3503,6 +3503,20 @@ pub struct VerifiedCheckCertificate {
     pub primary: u32,
     pub primary_identity: u64,
     pub package_identities: Vec<u64>,
+    pub observed_macro_inputs: macro_expander::ObservedMacroInputs,
+}
+
+impl VerifiedCheckCertificate {
+    /// Returns true when the certificate matches the expected package identity
+    /// set AND every recorded impure built-in macro input (`@builtin.env`,
+    /// `@builtin.include_str`, `@builtin.include_bytes`) still matches the
+    /// current environment and filesystem.
+    pub fn matches_and_valid(&self, expected: &Self) -> bool {
+        self.primary == expected.primary
+            && self.primary_identity == expected.primary_identity
+            && self.package_identities == expected.package_identities
+            && self.observed_macro_inputs.validate_current()
+    }
 }
 
 pub fn derive_verified_check_key(
@@ -3545,6 +3559,30 @@ pub fn encode_verified_check(cert: &VerifiedCheckCertificate) -> Vec<u8> {
     for &id in &cert.package_identities {
         writer.write_u64(id);
     }
+    writer.write_u64(cert.observed_macro_inputs.env_vars.len() as u64);
+    for (name, digest) in &cert.observed_macro_inputs.env_vars {
+        writer.write_str(name);
+        match digest {
+            Some(d) => {
+                writer.write_bool(true);
+                writer.write_array32(d);
+            }
+            None => writer.write_bool(false),
+        }
+    }
+    writer.write_u64(cert.observed_macro_inputs.included_files.len() as u64);
+    for (path, digest) in &cert.observed_macro_inputs.included_files {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            writer.write_bytes(path.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            writer.write_str(&path.to_string_lossy());
+        }
+        writer.write_array32(digest);
+    }
     writer.into_vec()
 }
 
@@ -3563,6 +3601,34 @@ pub fn decode_verified_check(bytes: &[u8]) -> Result<VerifiedCheckCertificate, C
     for _ in 0..count {
         package_identities.push(reader.read_u64()?);
     }
+    let mut observed_macro_inputs = macro_expander::ObservedMacroInputs::default();
+    let env_count = bounded_count(&mut reader, 9)?;
+    for _ in 0..env_count {
+        let name = reader.read_str()?.to_owned();
+        let is_set = reader.read_bool()?;
+        let digest = if is_set {
+            Some(reader.read_array32()?)
+        } else {
+            None
+        };
+        observed_macro_inputs.env_vars.insert(name, digest);
+    }
+    let file_count = bounded_count(&mut reader, 40)?;
+    for _ in 0..file_count {
+        let raw_path = reader.read_bytes()?;
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(raw_path.to_vec()))
+        };
+        #[cfg(not(unix))]
+        let path = {
+            let s = std::str::from_utf8(raw_path).map_err(|_| CodecError::InvalidUtf8)?;
+            PathBuf::from(s)
+        };
+        let digest = reader.read_array32()?;
+        observed_macro_inputs.included_files.insert(path, digest);
+    }
     if reader.remaining() != 0 {
         return Err(CodecError::InvalidStructure(
             "trailing bytes in verified check certificate",
@@ -3572,6 +3638,7 @@ pub fn decode_verified_check(bytes: &[u8]) -> Result<VerifiedCheckCertificate, C
         primary,
         primary_identity,
         package_identities,
+        observed_macro_inputs,
     })
 }
 

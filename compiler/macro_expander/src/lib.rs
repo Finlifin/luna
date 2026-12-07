@@ -5,6 +5,7 @@ pub mod define_macros;
 pub mod imports;
 pub mod locality;
 pub mod materialize;
+pub mod observed;
 pub mod peg;
 pub mod provenance;
 pub mod raw_source;
@@ -23,6 +24,7 @@ pub use peg::{
 use diagnostic::{DiagnosticBuilder, DiagnosticContext, FlurryError};
 use lex::{LexError, Symbol, Token, TokenKind};
 pub use materialize::{ExpandedFile, materialize_expanded, tokens_to_macro_tokens};
+pub use observed::{ObservedMacroInputs, sha256_bytes};
 pub use provenance::{
     ExpansionId, ExpansionKind, ExpansionMap, ExpansionRecord, MacroToken, TokenSpacing,
     escape_sexp_str, is_separated_kind,
@@ -366,6 +368,7 @@ pub fn expand_source(
             expanded: false,
             provenance: ExpansionMap::new(),
             source_text: None,
+            observed_inputs: ObservedMacroInputs::default(),
         });
     }
 
@@ -382,6 +385,7 @@ pub fn expand_source(
             expanded: false,
             provenance,
             source_text: None,
+            observed_inputs: ObservedMacroInputs::default(),
         });
     }
 
@@ -435,6 +439,7 @@ pub fn expand_source_file_with_context(
                         expanded: false,
                         provenance,
                         source_text: None,
+                        observed_inputs: ObservedMacroInputs::default(),
                     },
                     raw_pass.lex_errors,
                 ));
@@ -455,8 +460,8 @@ pub fn expand_source_file_with_context(
                     TokenKind::Define | TokenKind::Dollar | TokenKind::At
                 )
             });
-        let final_tokens = if needs_token_pass {
-            let (after_tokens, _) = construction::expand_all_tokens_with_source(
+        let (final_tokens, observed_inputs) = if needs_token_pass {
+            let (after_tokens, _, observed) = construction::expand_all_tokens_with_observed(
                 macro_tokens,
                 &macro_scope,
                 ctx,
@@ -464,14 +469,14 @@ pub fn expand_source_file_with_context(
                 &mut provenance,
                 budget,
             )?;
-            after_tokens
+            (after_tokens, observed)
         } else {
-            macro_tokens
+            (macro_tokens, ObservedMacroInputs::default())
         };
-        return Ok((
-            materialize_expanded(source_map, source_file, &final_tokens, provenance),
-            Vec::new(),
-        ));
+        let mut materialized =
+            materialize_expanded(source_map, source_file, &final_tokens, provenance);
+        materialized.observed_inputs = observed_inputs;
+        return Ok((materialized, Vec::new()));
     }
 
     let (tokens, symbols, lex_errors) = lex::lex(src, source_file.start_pos);
@@ -484,6 +489,7 @@ pub fn expand_source_file_with_context(
                 expanded: false,
                 provenance,
                 source_text: None,
+                observed_inputs: ObservedMacroInputs::default(),
             },
             lex_errors,
         ));
@@ -505,20 +511,22 @@ pub fn expand_source_file_with_context(
                 expanded: false,
                 provenance,
                 source_text: None,
+                observed_inputs: ObservedMacroInputs::default(),
             },
             Vec::new(),
         ));
     }
 
     let macro_tokens = tokens_to_macro_tokens(&tokens, src, source_file.start_pos);
-    let (final_tokens, token_expanded) = construction::expand_all_tokens_with_source(
-        macro_tokens,
-        &macro_scope,
-        ctx,
-        Some((source_map, source_file)),
-        &mut provenance,
-        budget,
-    )?;
+    let (final_tokens, token_expanded, observed_inputs) =
+        construction::expand_all_tokens_with_observed(
+            macro_tokens,
+            &macro_scope,
+            ctx,
+            Some((source_map, source_file)),
+            &mut provenance,
+            budget,
+        )?;
     if !raw_modified && !token_expanded {
         return Ok((
             ExpandedFile {
@@ -528,15 +536,16 @@ pub fn expand_source_file_with_context(
                 expanded: false,
                 provenance,
                 source_text: None,
+                observed_inputs,
             },
             Vec::new(),
         ));
     }
 
-    Ok((
-        materialize_expanded(source_map, source_file, &final_tokens, provenance),
-        Vec::new(),
-    ))
+    let mut materialized =
+        materialize_expanded(source_map, source_file, &final_tokens, provenance);
+    materialized.observed_inputs = observed_inputs;
+    Ok((materialized, Vec::new()))
 }
 
 #[cfg(test)]

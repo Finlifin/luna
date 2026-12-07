@@ -1664,7 +1664,7 @@ fn compile_packages_core(
     // zero-warning check certificate (and no package uses scripts/macros),
     // skip frontend/elaboration/resource re-checking immediately.
     let mut verified_check_publish: Option<(PackageSnapshotKey, VerifiedCheckCertificate)> = None;
-    let mut precomputed_package_macros: Option<Vec<bool>> = None;
+    let mut precomputed_package_macros: Option<Vec<(bool, bool)>> = None;
     let mut package_source_digests: HashMap<u32, [u8; 32]> = HashMap::new();
     if let Some(primary_identity) = check_primary_identity
         && cache_enabled
@@ -1675,22 +1675,28 @@ fn compile_packages_core(
         && builder_invocation.is_none()
         && preloaded_for_key.len() == packages.len()
     {
-        let check_macro_scan = parallel_map_ordered(packages, jobs, |pkg| -> Result<bool, ()> {
-            if crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some() {
-                return Ok(true);
-            }
-            let Some(pre) = preloaded_for_key.get(&pkg.resolution_id) else {
-                return Ok(true);
-            };
-            for text in pre.file_texts.values() {
-                if macro_expander::scan_referenced_macro_roots(text).has_non_builtin_macros {
-                    return Ok(true);
+        let check_macro_scan =
+            parallel_map_ordered(packages, jobs, |pkg| -> Result<(bool, bool), ()> {
+                if crate::macro_host::find_package_scripts_dir(&pkg.entry).is_some() {
+                    return Ok((true, false));
                 }
-            }
-            Ok(false)
-        })
-        .expect("check macro scan never returns Err");
-        let any_package_macros = check_macro_scan.iter().any(|&b| b);
+                let Some(pre) = preloaded_for_key.get(&pkg.resolution_id) else {
+                    return Ok((true, false));
+                };
+                let mut has_non_builtin = false;
+                let mut has_impure_builtin = false;
+                for text in pre.file_texts.values() {
+                    let refs = macro_expander::scan_referenced_macro_roots(text);
+                    has_non_builtin |= refs.has_non_builtin_macros;
+                    has_impure_builtin |= refs.has_impure_builtin_macros;
+                    if has_non_builtin && has_impure_builtin {
+                        break;
+                    }
+                }
+                Ok((has_non_builtin, has_impure_builtin))
+            })
+            .expect("check macro scan never returns Err");
+        let any_package_macros = check_macro_scan.iter().any(|&(non_builtin, _)| non_builtin);
         precomputed_package_macros = Some(check_macro_scan);
         if !any_package_macros {
             let mut check_config_files: Vec<PathBuf> = extra_config_files.to_vec();
@@ -1740,6 +1746,7 @@ fn compile_packages_core(
                 primary,
                 primary_identity,
                 package_identities: all_identities,
+                observed_macro_inputs: macro_expander::ObservedMacroInputs::default(),
             };
             let cached_check = if single_shot {
                 None
@@ -1760,7 +1767,10 @@ fn compile_packages_core(
                 }
                 Some(decoded)
             });
-            if cached_check.as_deref() == Some(&expected_cert) {
+            if cached_check
+                .as_deref()
+                .is_some_and(|cached| cached.matches_and_valid(&expected_cert))
+            {
                 return Ok((CoreArtifact::Checked, protocols.clone()));
             }
             verified_check_publish = Some((check_key, expected_cert));
@@ -1803,7 +1813,9 @@ fn compile_packages_core(
         let any_upstream_macro = if let Some(ref flags) = precomputed_package_macros
             && flags.len() >= upstream_count
         {
-            flags[..upstream_count].iter().any(|&b| b)
+            flags[..upstream_count]
+                .iter()
+                .any(|&(non_builtin, impure_builtin)| non_builtin || impure_builtin)
         } else {
             let upstream_macro_flags = parallel_map_ordered(
                 &packages[..upstream_count],
@@ -1816,8 +1828,8 @@ fn compile_packages_core(
                         return Ok(true);
                     };
                     for text in pre.file_texts.values() {
-                        if macro_expander::scan_referenced_macro_roots(text).has_non_builtin_macros
-                        {
+                        let refs = macro_expander::scan_referenced_macro_roots(text);
+                        if refs.has_non_builtin_macros || refs.has_impure_builtin_macros {
                             return Ok(true);
                         }
                     }
@@ -2336,7 +2348,8 @@ fn compile_packages_core(
                     has_macro_refs = true;
                     break;
                 };
-                if macro_expander::scan_referenced_macro_roots(src).has_non_builtin_macros {
+                let refs = macro_expander::scan_referenced_macro_roots(src);
+                if refs.has_non_builtin_macros || refs.has_impure_builtin_macros {
                     has_macro_refs = true;
                     break;
                 }
@@ -2444,7 +2457,8 @@ fn compile_packages_core(
         inputs[upstream_count..].iter().any(|(_, vfs)| {
             vfs.files().any(|(_, entry)| {
                 entry.source_file.src.as_deref().is_some_and(|src| {
-                    macro_expander::scan_referenced_macro_roots(src).has_non_builtin_macros
+                    let refs = macro_expander::scan_referenced_macro_roots(src);
+                    refs.has_non_builtin_macros || refs.has_impure_builtin_macros
                 })
             })
         })
@@ -2453,6 +2467,7 @@ fn compile_packages_core(
     };
     let mut owned_host;
     let mut expanded_upstream_via_host = false;
+    let mut collected_observed_macro_inputs = macro_expander::ObservedMacroInputs::default();
     if downstream_has_macros || macro_host.is_some() {
         let active_host = match macro_host {
             Some(existing) => existing,
@@ -2478,6 +2493,7 @@ fn compile_packages_core(
             &mut inputs,
             observed.as_deref_mut(),
         )?;
+        collected_observed_macro_inputs.merge(active_host.observed_macro_inputs());
         expanded_upstream_via_host = packages.iter().any(|pkg| {
             upstream_set.contains(&pkg.resolution_id)
                 && active_host.expanded_package(pkg.resolution_id)
@@ -3473,11 +3489,12 @@ fn compile_packages_core(
             driver_catalog,
             single_shot,
         )?;
-        if let Some((check_key, cert)) = verified_check_publish
+        if let Some((check_key, mut cert)) = verified_check_publish
             && warnings.is_empty()
             && !instance.diag_ctx.has_warnings()
             && !instance.diag_ctx.has_errors()
         {
+            cert.observed_macro_inputs = collected_observed_macro_inputs;
             let encoded = encode_verified_check(&cert);
             if !single_shot {
                 global_verified_check_cache().insert(

@@ -1,5 +1,6 @@
 //! Construction macro token-stream expansion (`^macro3` / Mode 3) interleaved with template macros.
 use crate::imports::MacroScope;
+use crate::observed::ObservedMacroInputs;
 use crate::provenance::{ExpansionId, ExpansionKind, ExpansionMap, MacroToken, TokenSpacing};
 use crate::raw_source::encode_flurry_string_literal;
 use crate::registry::{ExpansionContext, MacroInputMode};
@@ -17,6 +18,7 @@ pub struct ConstructionHost<'a, 'b> {
     pub scope: &'a MacroScope,
     pub ctx: &'a mut ExpansionContext<'b>,
     pub source_file: Option<(&'a SourceMap, &'a SourceFile)>,
+    pub observed_inputs: ObservedMacroInputs,
 }
 
 /// Expand all file-local template macros (`define` / `$name`) and Mode 3 (`^macro3`) construction
@@ -41,12 +43,29 @@ pub fn expand_all_tokens_with_source(
     provenance: &mut ExpansionMap,
     budget: &mut MacroBudget,
 ) -> Result<(Vec<MacroToken>, bool), MacroError> {
+    let (tokens, expanded, _) =
+        expand_all_tokens_with_observed(input, scope, ctx, source_file, provenance, budget)?;
+    Ok((tokens, expanded))
+}
+
+/// Expand all file-local template macros and construction macro calls, also returning
+/// any impure built-in macro inputs (`@builtin.env`, `@builtin.include_str`, `@builtin.include_bytes`).
+pub fn expand_all_tokens_with_observed(
+    input: Vec<MacroToken>,
+    scope: &MacroScope,
+    ctx: &mut ExpansionContext<'_>,
+    source_file: Option<(&SourceMap, &SourceFile)>,
+    provenance: &mut ExpansionMap,
+    budget: &mut MacroBudget,
+) -> Result<(Vec<MacroToken>, bool, ObservedMacroInputs), MacroError> {
     let mut host = ConstructionHost {
         scope,
         ctx,
         source_file,
+        observed_inputs: ObservedMacroInputs::default(),
     };
-    expand_tokens_with_host(&input, Some(&mut host), provenance, budget)
+    let (tokens, expanded) = expand_tokens_with_host(&input, Some(&mut host), provenance, budget)?;
+    Ok((tokens, expanded, host.observed_inputs))
 }
 
 fn find_delimited_span(
@@ -487,7 +506,9 @@ pub(crate) fn expand_at_call(
                 MacroInputMode::BuiltinIncludeBytes => {
                     expand_builtin_include_bytes(arg_tokens, host, call_span, exp_id, budget)
                 }
-                MacroInputMode::BuiltinEnv => expand_builtin_env(arg_tokens, call_span, exp_id),
+                MacroInputMode::BuiltinEnv => {
+                    expand_builtin_env(arg_tokens, host, call_span, exp_id)
+                }
                 _ => unreachable!(),
             }
             .map_err(|e| e.with_chain_if_empty(provenance, Some(exp_id), call_span))?;
@@ -960,13 +981,14 @@ fn read_bounded_include_file(
 
 fn expand_builtin_include_str(
     arg_tokens: &[MacroToken],
-    host: &ConstructionHost<'_, '_>,
+    host: &mut ConstructionHost<'_, '_>,
     call_span: Span,
     exp_id: ExpansionId,
 ) -> Result<Vec<MacroToken>, MacroError> {
     let target =
         resolve_sandboxed_include_path(arg_tokens, host, "builtin.include_str", call_span)?;
     let bytes = read_bounded_include_file(&target, "builtin.include_str", call_span)?;
+    host.observed_inputs.record_file(target, &bytes);
     let text = String::from_utf8(bytes).map_err(|err| {
         MacroError::new(
             MacroErrorKind::HandlerExecutionError,
@@ -986,7 +1008,7 @@ fn expand_builtin_include_str(
 
 fn expand_builtin_include_bytes(
     arg_tokens: &[MacroToken],
-    host: &ConstructionHost<'_, '_>,
+    host: &mut ConstructionHost<'_, '_>,
     call_span: Span,
     exp_id: ExpansionId,
     budget: &mut MacroBudget,
@@ -994,6 +1016,7 @@ fn expand_builtin_include_bytes(
     let target =
         resolve_sandboxed_include_path(arg_tokens, host, "builtin.include_bytes", call_span)?;
     let bytes = read_bounded_include_file(&target, "builtin.include_bytes", call_span)?;
+    host.observed_inputs.record_file(target, &bytes);
     let estimated_tokens = bytes.len().saturating_mul(3).saturating_add(2);
     if budget.used_tokens.saturating_add(estimated_tokens) > budget.max_tokens {
         return Err(MacroError::new(
@@ -1060,6 +1083,7 @@ enum EnvDefault {
 
 fn expand_builtin_env(
     arg_tokens: &[MacroToken],
+    host: &mut ConstructionHost<'_, '_>,
     call_span: Span,
     exp_id: ExpansionId,
 ) -> Result<Vec<MacroToken>, MacroError> {
@@ -1139,6 +1163,7 @@ fn expand_builtin_env(
 
     match std::env::var(&var_name) {
         Ok(val) => {
+            host.observed_inputs.record_env(var_name, Some(&val));
             let encoded = encode_flurry_string_literal(&val);
             Ok(vec![MacroToken::new(
                 TokenKind::Str,
@@ -1148,31 +1173,34 @@ fn expand_builtin_env(
                 Some(exp_id),
             )])
         }
-        Err(_) => match default_val {
-            Some(EnvDefault::Str(fallback)) => {
-                let encoded = encode_flurry_string_literal(&fallback);
-                Ok(vec![MacroToken::new(
-                    TokenKind::Str,
-                    encoded,
+        Err(_) => {
+            host.observed_inputs.record_env(var_name.clone(), None);
+            match default_val {
+                Some(EnvDefault::Str(fallback)) => {
+                    let encoded = encode_flurry_string_literal(&fallback);
+                    Ok(vec![MacroToken::new(
+                        TokenKind::Str,
+                        encoded,
+                        call_span,
+                        TokenSpacing::Alone,
+                        Some(exp_id),
+                    )])
+                }
+                Some(EnvDefault::Null) => Ok(vec![MacroToken::new(
+                    TokenKind::Null,
+                    "null",
                     call_span,
                     TokenSpacing::Alone,
                     Some(exp_id),
-                )])
+                )]),
+                None => Err(MacroError::new(
+                    MacroErrorKind::HandlerExecutionError,
+                    format!(
+                        "environment variable `{var_name}` is not set for `@builtin.env` (pass `.default = \"...\"` or `.default = null` for a fallback)"
+                    ),
+                    name_tok.span,
+                )),
             }
-            Some(EnvDefault::Null) => Ok(vec![MacroToken::new(
-                TokenKind::Null,
-                "null",
-                call_span,
-                TokenSpacing::Alone,
-                Some(exp_id),
-            )]),
-            None => Err(MacroError::new(
-                MacroErrorKind::HandlerExecutionError,
-                format!(
-                    "environment variable `{var_name}` is not set for `@builtin.env` (pass `.default = \"...\"` or `.default = null` for a fallback)"
-                ),
-                name_tok.span,
-            )),
-        },
+        }
     }
 }

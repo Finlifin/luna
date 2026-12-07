@@ -66,8 +66,13 @@ pub struct RawSourcePassResult {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReferencedMacros {
     pub has_non_builtin_macros: bool,
+    pub has_impure_builtin_macros: bool,
     pub roots: BTreeSet<String>,
     pub import_roots: BTreeSet<String>,
+}
+
+fn is_impure_builtin_macro_leaf(name: &str) -> bool {
+    matches!(name, "env" | "include_str" | "include_bytes")
 }
 
 pub(crate) fn encode_flurry_string_literal(raw: &str) -> String {
@@ -1036,6 +1041,7 @@ fn collect_at_use_scan_targets(
     src: &str,
     mut pos: usize,
     leaves: &mut HashSet<String>,
+    impure_leaves: &mut HashSet<String>,
     has_glob: &mut bool,
 ) -> usize {
     let bytes = src.as_bytes();
@@ -1061,7 +1067,7 @@ fn collect_at_use_scan_targets(
                     pos += 1;
                     break;
                 }
-                pos = collect_at_use_scan_targets(src, pos, leaves, has_glob);
+                pos = collect_at_use_scan_targets(src, pos, leaves, impure_leaves, has_glob);
                 pos = skip_ws_and_comments_lossy(src, pos);
                 if bytes.get(pos) == Some(&b',') {
                     pos += 1;
@@ -1087,11 +1093,17 @@ fn collect_at_use_scan_targets(
             if kw == "as" {
                 let alias_pos = skip_ws_and_comments_lossy(src, kw_end);
                 if let Some((alias, alias_end)) = scan_ident_at(src, alias_pos) {
+                    if is_impure_builtin_macro_leaf(&seg) {
+                        impure_leaves.insert(alias.clone());
+                    }
                     leaves.insert(alias);
                     pos = alias_end;
                     break;
                 }
             }
+        }
+        if is_impure_builtin_macro_leaf(&seg) {
+            impure_leaves.insert(seg.clone());
         }
         leaves.insert(seg);
         pos = seg_end;
@@ -1145,6 +1157,7 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
     }
 
     let mut builtin_leaves = HashSet::new();
+    let mut impure_builtin_leaves = HashSet::new();
     let mut has_builtin_glob = false;
     let mut has_meta_macros_glob = false;
     let mut non_builtin_leaves = HashSet::new();
@@ -1161,8 +1174,15 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
             let root_pos = skip_ws_and_comments_lossy(src, after_first);
             if let Some((root_seg, _)) = scan_ident_at(src, root_pos) {
                 let mut leaves = HashSet::new();
+                let mut imported_impure = HashSet::new();
                 let mut glob = false;
-                let end_pos = collect_at_use_scan_targets(src, root_pos, &mut leaves, &mut glob);
+                let end_pos = collect_at_use_scan_targets(
+                    src,
+                    root_pos,
+                    &mut leaves,
+                    &mut imported_impure,
+                    &mut glob,
+                );
                 let after_ws = skip_ws_and_comments_lossy(src, end_pos);
                 let final_pos = if src.as_bytes().get(after_ws) == Some(&b';') {
                     after_ws + 1
@@ -1171,6 +1191,7 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                 };
                 if root_seg == "builtin" {
                     builtin_leaves.extend(leaves);
+                    impure_builtin_leaves.extend(imported_impure);
                     has_builtin_glob |= glob;
                 } else if is_meta_macros_import_path(src, root_pos) {
                     builtin_leaves.extend(leaves);
@@ -1203,6 +1224,13 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                 ["meta", "macros", "define_macro1" | "define_macro2"]
             );
         if is_builtin_qualified || matches!(seg0, "define_macro1" | "define_macro2") {
+            if seg0 == "builtin"
+                && segments
+                    .last()
+                    .is_some_and(|leaf| is_impure_builtin_macro_leaf(leaf))
+            {
+                out.has_impure_builtin_macros = true;
+            }
             let next_pos = skip_optional_static_raw_delim(src, scan_end);
             cursor.jump(next_pos, true, false, None);
             continue;
@@ -1230,6 +1258,11 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                     && !non_builtin_leaves.contains(seg0)
                     && !has_non_builtin_glob));
         if is_builtin_imported_leaf {
+            if impure_builtin_leaves.contains(seg0)
+                || (has_builtin_glob && is_impure_builtin_macro_leaf(seg0))
+            {
+                out.has_impure_builtin_macros = true;
+            }
             let next_pos = skip_optional_static_raw_delim(src, scan_end);
             cursor.jump(next_pos, true, false, None);
             continue;

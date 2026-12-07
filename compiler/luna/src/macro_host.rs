@@ -507,6 +507,7 @@ pub(crate) struct MacroHost {
     active_stack: Vec<ProviderKey>,
     compiled_macros: HashMap<MacroId, CompiledMacroEntry>,
     expanded_packages: HashSet<u32>,
+    observed_macro_inputs: macro_expander::ObservedMacroInputs,
     incremental: crate::package_cache::IncrementalConfig,
     next_res_id: u32,
     next_identity: u64,
@@ -549,6 +550,7 @@ impl MacroHost {
             active_stack: Vec::new(),
             compiled_macros: HashMap::new(),
             expanded_packages: HashSet::new(),
+            observed_macro_inputs: macro_expander::ObservedMacroInputs::default(),
             incremental: crate::package_cache::IncrementalConfig::default(),
             next_res_id,
             next_identity,
@@ -568,6 +570,10 @@ impl MacroHost {
 
     pub(crate) fn expanded_package(&self, res_id: u32) -> bool {
         self.expanded_packages.contains(&res_id)
+    }
+
+    pub(crate) fn observed_macro_inputs(&self) -> &macro_expander::ObservedMacroInputs {
+        &self.observed_macro_inputs
     }
 
     /// Inspect all VFS packages; if any references non-builtin macros, prepare required providers,
@@ -635,17 +641,18 @@ impl MacroHost {
                     continue;
                 };
                 let refs = scan_referenced_macro_roots(src);
-                if refs.has_non_builtin_macros {
+                if refs.has_non_builtin_macros || refs.has_impure_builtin_macros {
                     if first_ref_start.is_none() {
                         first_ref_start = Some(entry.source_file.start_pos);
                     }
-                    combined_refs.has_non_builtin_macros = true;
+                    combined_refs.has_non_builtin_macros |= refs.has_non_builtin_macros;
+                    combined_refs.has_impure_builtin_macros |= refs.has_impure_builtin_macros;
                     combined_refs.roots.extend(refs.roots);
                     combined_refs.import_roots.extend(refs.import_roots);
                 }
             }
 
-            if !combined_refs.has_non_builtin_macros {
+            if !combined_refs.has_non_builtin_macros && !combined_refs.has_impure_builtin_macros {
                 continue;
             }
             self.expanded_packages.insert(pkg_res_id);
@@ -798,6 +805,7 @@ impl MacroHost {
                         }
                     }
                 };
+                self.observed_macro_inputs.merge(&expanded.observed_inputs);
                 let lex_failed = !lex_errors.is_empty();
                 for err in lex_errors {
                     err.emit(diag_ctx, source_file.start_pos);

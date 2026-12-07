@@ -1263,6 +1263,7 @@ fn verified_check_certificate_hits_invalidates_and_recovers() {
         primary: 0,
         primary_identity: 0,
         package_identities: vec![0, 1, 2, 3],
+        observed_macro_inputs: macro_expander::ObservedMacroInputs::default(),
     };
     let encoded = encode_verified_check(&cert);
     assert_eq!(decode_verified_check(&encoded).unwrap(), cert);
@@ -1605,5 +1606,143 @@ fn hydrated_declaration_world_supports_downstream_traits_impls_defaults_and_cohe
     assert!(
         !overlap.status.success(),
         "overlapping downstream impls must still fail coherence under hydrated world"
+    );
+}
+
+#[test]
+fn impure_builtin_macros_env_and_include_invalidate_caches() {
+    // 1. Pre-scanner classifies direct, glob-imported, and aliased impure
+    //    built-in macros (`env`, `include_str`, `include_bytes`).
+    assert!(macro_expander::scan_referenced_macro_roots("let s = @builtin.env(\"X\");").has_impure_builtin_macros);
+    assert!(macro_expander::scan_referenced_macro_roots("let s = @builtin.include_str(\"a.txt\");").has_impure_builtin_macros);
+    assert!(macro_expander::scan_referenced_macro_roots("let b = @builtin.include_bytes(\"a.bin\");").has_impure_builtin_macros);
+    assert!(macro_expander::scan_referenced_macro_roots("@use builtin.env as my_env;\nlet s = @my_env(\"X\");").has_impure_builtin_macros);
+    assert!(macro_expander::scan_referenced_macro_roots("@use builtin.*;\nlet s = @include_str(\"a.txt\");").has_impure_builtin_macros);
+    assert!(!macro_expander::scan_referenced_macro_roots("let l = @builtin.line();").has_impure_builtin_macros);
+
+    // 2. VerifiedCheckCertificate round-trips ObservedMacroInputs without losing
+    //    env var digests or included file SHA-256 digests.
+    let mut obs = macro_expander::ObservedMacroInputs::default();
+    obs.record_env("FLURRY_TEST_VAR".into(), Some("alpha"));
+    obs.record_env("FLURRY_TEST_UNSET".into(), None);
+    obs.record_file(PathBuf::from("/tmp/example.txt"), b"hello");
+    let cert = VerifiedCheckCertificate {
+        primary: 0,
+        primary_identity: 1,
+        package_identities: vec![0, 1],
+        observed_macro_inputs: obs,
+    };
+    let encoded = encode_verified_check(&cert);
+    assert_eq!(decode_verified_check(&encoded).unwrap(), cert);
+
+    // 3. End-to-end `luna check` & `luna dump nir` with `@builtin.env` and
+    //    `@builtin.include_str`: modifying or deleting external inputs must
+    //    invalidate `VerifiedCheck` and `ParsedPackage` caches.
+    let ws = TempWorkspace::new("impure-builtin-macro-cache");
+    let cache_dir = ws.path("cache");
+    let lib = ws.path("library");
+    setup_minimal_sysroot(
+        &ws,
+        concat!(
+            "pub typealias bool = .bool'builtin;\n",
+            "pub typealias u8 = .u8'builtin;\n",
+            "pub typealias str = .str'builtin;\n",
+            "pub mod prelude { pub use .bool; pub use .u8; pub use .str; }\n",
+        ),
+    );
+    let data_file = ws.write("data.txt", "hello");
+    let input = ws.write(
+        "input.fl",
+        concat!(
+            "pub fn read_data() -> str {\n",
+            "    @builtin.include_str(\"data.txt\")\n",
+            "}\n",
+            "pub fn read_env() -> str {\n",
+            "    @builtin.env(\"FLURRY_ACT_P0_03_TEST_ENV\")\n",
+            "}\n",
+        ),
+    );
+
+    let run_with_env = |subcmd: &str, env_val: Option<&str>| -> Output {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_luna"));
+        if subcmd == "nir" {
+            cmd.args(["dump", input.to_str().unwrap(), "--emit", "nir"]);
+        } else {
+            cmd.args([subcmd, input.to_str().unwrap()]);
+        }
+        cmd.args([
+            "--sysroot",
+            lib.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--build-target",
+            "x86_64",
+            "linux",
+            "64",
+        ]);
+        match env_val {
+            Some(v) => {
+                cmd.env("FLURRY_ACT_P0_03_TEST_ENV", v);
+            }
+            None => {
+                cmd.env_remove("FLURRY_ACT_P0_03_TEST_ENV");
+            }
+        }
+        cmd.output().expect("failed to run luna")
+    };
+
+    // Cold check with env set and data.txt present -> succeeds & populates cache.
+    let check1 = run_with_env("check", Some("v1"));
+    assert!(
+        check1.status.success(),
+        "initial check failed: {}",
+        String::from_utf8_lossy(&check1.stderr)
+    );
+    // Warm check with same env & file -> succeeds.
+    let check2 = run_with_env("check", Some("v1"));
+    assert!(
+        check2.status.success(),
+        "warm check failed: {}",
+        String::from_utf8_lossy(&check2.stderr)
+    );
+
+    // Unsetting the env var MUST invalidate VerifiedCheck and fail!
+    let check_unset = run_with_env("check", None);
+    assert!(
+        !check_unset.status.success(),
+        "unsetting @builtin.env variable must invalidate VerifiedCheck cache instead of returning stale pass"
+    );
+
+    // Changing env var value & data.txt contents MUST produce updated NIR (not stale ParsedPackage!).
+    let nir_v1 = run_with_env("nir", Some("v1"));
+    assert!(nir_v1.status.success());
+    let nir_v1_str = String::from_utf8_lossy(&nir_v1.stdout);
+    assert!(nir_v1_str.contains("hello") && nir_v1_str.contains("v1"));
+
+    std::fs::write(&data_file, "world").unwrap();
+    let nir_v2 = run_with_env("nir", Some("v2"));
+    assert!(
+        nir_v2.status.success(),
+        "second nir dump failed: {}",
+        String::from_utf8_lossy(&nir_v2.stderr)
+    );
+    let nir_v2_str = String::from_utf8_lossy(&nir_v2.stdout);
+    assert!(
+        nir_v2_str.contains("world") && nir_v2_str.contains("v2"),
+        "modified include_str/env must invalidate cache and emit updated literals:\n{nir_v2_str}"
+    );
+    assert!(
+        !nir_v2_str.contains("hello") && !nir_v2_str.contains("v1"),
+        "stale literals must not persist after env/file change"
+    );
+
+    // Deleting data.txt MUST invalidate VerifiedCheck and fail!
+    let check_before_del = run_with_env("check", Some("v2"));
+    assert!(check_before_del.status.success());
+    std::fs::remove_file(&data_file).unwrap();
+    let check_after_del = run_with_env("check", Some("v2"));
+    assert!(
+        !check_after_del.status.success(),
+        "deleting @builtin.include_str target must invalidate VerifiedCheck cache"
     );
 }
