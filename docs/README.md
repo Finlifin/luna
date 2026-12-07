@@ -184,8 +184,18 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 |------|------|
 | [BitVec 代数与程序合成](program-synthesis/bitvec-algebra.md) | 定宽值、切片与回写、转换、基准降码与等价优化 |
 
+## 代码风格与工程实践
+
+| 文档 | 内容 |
+|------|------|
+| [代码风格与高性能工程总览](style/index.md) | 核心工程准则与完整阅读路线 |
+| [惯用代码风格](style/idiomatic-code.md) | `! { ... }` / `.use(handler)`、守卫返回与压平嵌套、`?T`/`!E T` 组合子、`do { ... }`、直接点调用 |
+| [高性能与 SOTA 优化模式](style/performance-patterns.md) | 寄存器原始游标、编译期 SWAR 帧与 LUT、单次前置预留、推测式 SIMD/SWAR 快慢路径隔离、零 `libc` 与 `DecideAllocErr` |
+| [API 设计与模块组织](style/api-and-modules.md) | 位置类型参数 vs 子句参数、正交概念分离（Struct vs Tuple SoA）、文件拆分、`impl use` 与三层生态边界 |
+
 ## 参考
 
+- [语法风格](grammar/index.md) — 后缀表达式、前缀类型、空白规则与命名规范
 - [grammar/syntax](grammar/syntax) — 语法定义草稿
 - 各目录下的 `prompt.fl` — 设计备忘与示例片段（非正式规范）
 - [docs/OLD-2024/](OLD-2024/SUMMARY.md) — 2024 年旧版设计文档（供参考，部分内容已过时）
