@@ -252,6 +252,22 @@ impl Progress {
             .map(AsRef::as_ref)
     }
 
+    pub(super) fn set_evaluated_comptime_value(&mut self, slot: usize, term: Term) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            self.known_bindings
+                .insert(entry.binding, std::sync::Arc::new(term.clone()));
+            if let Some(prepared) = entry.prepared.as_mut()
+                && let Some(expr) = prepared.producer.expression()
+            {
+                prepared.producer = n::NormalFormArgument::Value(n::Expr {
+                    source: expr.source,
+                    ty: expr.ty.clone(),
+                    kind: K::ComptimeValue(term),
+                });
+            }
+        }
+    }
+
     pub(super) fn prepared_domain(&self, slot: usize) -> &Term {
         let input = self.slots[slot]
             .prepared

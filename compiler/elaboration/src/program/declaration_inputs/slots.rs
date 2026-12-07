@@ -23,6 +23,7 @@ pub(super) struct Frame<'b, 'h> {
     defaults: Option<environment::Environment>,
     checking: InputChecking,
     routed: Vec<Option<RoutedDeclarationInput<'b, 'h>>>,
+    slot_sources: Vec<Option<&'b Expr<'h>>>,
     progress: progress::Progress,
     preparations: Vec<n::NormalFormPreparation>,
     collection: Option<collections::Frame<'b, 'h>>,
@@ -44,12 +45,20 @@ impl<'b, 'h: 'b> Frame<'b, 'h> {
         progress: progress::Progress,
         collection: collections::Frame<'b, 'h>,
     ) -> Self {
+        let slot_sources = routed
+            .iter()
+            .map(|entry| match entry {
+                Some(RoutedDeclarationInput::Source(expr)) => Some(*expr),
+                _ => None,
+            })
+            .collect();
         Self {
             span,
             interface,
             defaults,
             checking,
             routed,
+            slot_sources,
             progress,
             preparations: Vec::new(),
             collection: Some(collection),
@@ -263,17 +272,61 @@ impl<'b, 'h: 'b> Frame<'b, 'h> {
                     (|| {
                         let mut prefix_args = Vec::with_capacity(slot);
                         for previous in 0..slot {
-                            let Some(known) = self
+                            let known = if let Some(known) = self
                                 .progress
                                 .known_bindings
                                 .get(&self.progress.binding(previous))
-                            else {
+                            {
+                                (**known).clone()
+                            } else if let Some(source_input) =
+                                self.slot_sources.get(previous).copied().flatten()
+                            {
+                                let expected_slot_domain =
+                                    self.progress.prepared_domain(previous).clone();
+                                let saved_context = checker.context.clone();
+                                let saved_owner = checker.signature_owner;
+                                let evaluated = (|| {
+                                    let (prepared, ()) = checker
+                                        .prepare_required_root_with_live_inputs(
+                                            source_input,
+                                            required::RootKind::Expression,
+                                            Vec::new(),
+                                            false,
+                                            &[],
+                                            |this| {
+                                                let saved_mode = std::mem::replace(
+                                                    &mut this.in_required_comptime,
+                                                    true,
+                                                );
+                                                let checked = this.expr(
+                                                    source_input,
+                                                    Some(&expected_slot_domain),
+                                                );
+                                                this.in_required_comptime = saved_mode;
+                                                Ok((checked?, ()))
+                                            },
+                                        )?;
+                                    let (value, _) = checker.invoke_required_publishing(
+                                        prepared,
+                                        Vec::new(),
+                                        source_input.hir_id.owner,
+                                        self.span,
+                                    )?;
+                                    checker.required_normal_term(value, self.span)
+                                })();
+                                checker.context = saved_context;
+                                checker.signature_owner = saved_owner;
+                                let term = evaluated?;
+                                self.progress
+                                    .set_evaluated_comptime_value(previous, term.clone());
+                                term
+                            } else {
                                 return Err(error(
                                     self.span,
                                     "runtime quote default requires known preceding parameters",
                                 ));
                             };
-                            prefix_args.push((**known).clone());
+                            prefix_args.push(known);
                         }
                         let param = self.progress.telescope.parameters[slot].0;
                         let term = checker.default_runtime_argument(

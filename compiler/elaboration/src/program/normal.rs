@@ -1000,7 +1000,8 @@ impl Checker<'_, '_> {
         if parameters.is_empty()
             || !(self.signatures.contains_key(&owner)
                 || self.interface_signatures.contains_key(&owner)
-                || self.open_functions.contains_key(&owner))
+                || self.open_functions.contains_key(&owner)
+                || self.active_signatures.contains(&owner))
         {
             return None;
         }
