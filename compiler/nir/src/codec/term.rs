@@ -5,9 +5,10 @@ use super::{CodecError, CodecResult, Decoder, Encoder};
 use crate::effects::{Abi, Operation as EffectOperation};
 use crate::program::{InterfaceInstance, TraitRequirement, TypePredicate};
 use crate::{
-    AssociatedTypeCall, AssociatedTypeOrigin, CompatibilityDomain, ComptimeCall, IntegerTerm,
-    MatchDomain, MatchPattern, NominalKind, Parameter, Primitive, SlotSelector, Sort, Term,
-    TraitMethodIdentity, TypeKind, TypeQualifier, Universe,
+    AssociatedTypeCall, AssociatedTypeOrigin, AssociatedValueProjection, CodeExprType,
+    CodePatternType, CompatibilityDomain, ComptimeCall, IntegerTerm, MatchDomain, MatchPattern,
+    NominalKind, Parameter, Primitive, SlotSelector, Sort, Term, TraitMethodIdentity, TypeKind,
+    TypeQualifier, Universe,
 };
 use std::sync::Arc;
 
@@ -403,6 +404,29 @@ impl Encoder {
                 enc.write_declaration_id(origin.member);
                 enc.write_slice(arguments, |enc, t| enc.write_term(t))?;
                 enc.write_term(subject)
+            }
+            Term::AssociatedValue(proj) => {
+                enc.write_u8(58);
+                enc.write_declaration_id(proj.origin.interface);
+                enc.write_declaration_id(proj.origin.member);
+                enc.write_slice(&proj.arguments, |enc, t| enc.write_term(t))?;
+                enc.write_term(&proj.subject)
+            }
+            Term::CodeExpr(code) => {
+                enc.write_u8(59);
+                enc.write_slice(&code.context, |enc, (name, ty)| {
+                    enc.write_str(name);
+                    enc.write_term(ty)
+                })?;
+                enc.write_term(&code.result)
+            }
+            Term::CodePattern(code) => {
+                enc.write_u8(60);
+                enc.write_term(&code.subject)?;
+                enc.write_slice(&code.context, |enc, (name, ty)| {
+                    enc.write_str(name);
+                    enc.write_term(ty)
+                })
             }
             Term::AssociatedTypeCall(call) => {
                 enc.write_u8(8);
@@ -1145,6 +1169,22 @@ impl<'a> Decoder<'a> {
             }),
             56 => Ok(Term::Integer(dec.read_comptime_integer()?)),
             57 => Ok(Term::Float(dec.read_comptime_decimal()?)),
+            58 => Ok(Term::AssociatedValue(Box::new(AssociatedValueProjection {
+                origin: AssociatedTypeOrigin {
+                    interface: dec.read_declaration_id()?,
+                    member: dec.read_declaration_id()?,
+                },
+                arguments: dec.read_vec(1, |dec| dec.read_term())?,
+                subject: dec.read_term()?,
+            }))),
+            59 => Ok(Term::CodeExpr(Box::new(CodeExprType {
+                context: dec.read_vec(2, |dec| Ok((dec.read_string()?, dec.read_term()?)))?,
+                result: dec.read_term()?,
+            }))),
+            60 => Ok(Term::CodePattern(Box::new(CodePatternType {
+                subject: dec.read_term()?,
+                context: dec.read_vec(2, |dec| Ok((dec.read_string()?, dec.read_term()?)))?,
+            }))),
             tag => Err(CodecError::InvalidTag("Term", u32::from(tag))),
         })
     }

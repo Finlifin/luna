@@ -144,6 +144,9 @@ fn term_rank(term: &Term) -> u8 {
         Term::FieldType { .. } => 56,
         Term::VariantFieldType { .. } => 57,
         Term::TupleAppend { .. } => 58,
+        Term::AssociatedValue(_) => 59,
+        Term::CodeExpr(_) => 60,
+        Term::CodePattern(_) => 61,
     }
 }
 
@@ -203,6 +206,26 @@ pub fn cmp_term(a: &Term, b: &Term) -> Ordering {
             .then_with(|| cmp_term_slice(&a.arguments, &b.arguments))
             .then_with(|| cmp_term(&a.subject, &b.subject))
             .then_with(|| cmp_term_slice(&a.call_arguments, &b.call_arguments)),
+        (Term::AssociatedValue(a), Term::AssociatedValue(b)) => a
+            .origin
+            .interface
+            .cmp(&b.origin.interface)
+            .then_with(|| a.origin.member.cmp(&b.origin.member))
+            .then_with(|| cmp_term_slice(&a.arguments, &b.arguments))
+            .then_with(|| cmp_term(&a.subject, &b.subject)),
+        (Term::CodeExpr(a), Term::CodeExpr(b)) => cmp_slice_by(
+            &a.context,
+            &b.context,
+            |(an, at), (bn, bt)| an.cmp(bn).then_with(|| cmp_term(at, bt)),
+        )
+        .then_with(|| cmp_term(&a.result, &b.result)),
+        (Term::CodePattern(a), Term::CodePattern(b)) => cmp_term(&a.subject, &b.subject).then_with(
+            || {
+                cmp_slice_by(&a.context, &b.context, |(an, at), (bn, bt)| {
+                    an.cmp(bn).then_with(|| cmp_term(at, bt))
+                })
+            },
+        ),
         (Term::ComptimeCall(a), Term::ComptimeCall(b)) => a
             .declaration
             .cmp(&b.declaration)

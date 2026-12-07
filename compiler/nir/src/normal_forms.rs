@@ -437,7 +437,9 @@ pub fn supported_input_type_in_scope(
             | Term::ComptimeFunction(_)
             | Term::NormalFormFunction(..)
             | Term::UnsafeFunction(_)
-            | Term::PureFunction(_) => {
+            | Term::PureFunction(_)
+            | Term::CodeExpr(_)
+            | Term::CodePattern(_) => {
                 // Runtime callable identities are ordinary comptime data too.
                 // Their signature may describe runtime-only argument domains;
                 // admitting the identity does not execute the function.

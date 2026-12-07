@@ -1796,6 +1796,46 @@ impl Checker<'_, '_> {
             K::TypeValue(ty) | K::ComptimeValue(ty) | K::StagedValue(ty) => {
                 copy_observed_term(ty, budget)
             }
+            K::AssociatedValue {
+                interface,
+                member,
+                subject,
+            } => {
+                let mut open = !self.interfaces_ready
+                    || subject.check_scope(&[]).is_err()
+                    || nir::type_computations::has_rigid_parameters_bounded(
+                        subject,
+                        &mut budget.steps,
+                    )
+                    .map_err(|_| Failure::Steps)?;
+                if !open {
+                    for arg in &interface.arguments {
+                        if arg.check_scope(&[]).is_err()
+                            || nir::type_computations::has_rigid_parameters_bounded(
+                                arg,
+                                &mut budget.steps,
+                            )
+                            .map_err(|_| Failure::Steps)?
+                        {
+                            open = true;
+                            break;
+                        }
+                    }
+                }
+                if !open {
+                    return Err(Failure::Unavailable);
+                }
+                Ok(Term::AssociatedValue(Box::new(
+                    nir::AssociatedValueProjection {
+                        origin: nir::AssociatedTypeOrigin {
+                            interface: interface.declaration,
+                            member: *member,
+                        },
+                        arguments: copy_observed_terms(&interface.arguments, budget)?,
+                        subject: copy_observed_term(subject, budget)?,
+                    },
+                )))
+            }
             K::OptionalAbsent if matches!(expr.ty, Term::Optional(_)) => Ok(Term::OptionalValue {
                 ty: Box::new(copy_observed_term(&expr.ty, budget)?),
                 value: None,

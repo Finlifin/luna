@@ -1095,6 +1095,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             Term::Rigid { .. } => return Err(TypeIdError::OpenGeneric(ty.clone())),
             Term::Hole { .. }
             | Term::AssociatedType { .. }
+            | Term::AssociatedValue(_)
             | Term::AssociatedTypeCall(_)
             | Term::ComptimeCall(_)
             | Term::DeferredErrorResult { .. }
@@ -1327,6 +1328,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             Term::Rigid { .. } => return Err(TypeIdError::OpenGeneric(ty.clone())),
             Term::Hole { .. }
             | Term::AssociatedType { .. }
+            | Term::AssociatedValue(_)
             | Term::AssociatedTypeCall(_)
             | Term::ComptimeCall(_)
             | Term::DeferredErrorResult { .. }
@@ -1943,6 +1945,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             Term::Hole { .. }
             | Term::ListConcat { .. }
             | Term::AssociatedType { .. }
+            | Term::AssociatedValue(_)
             | Term::AssociatedTypeCall(_)
             | Term::ComptimeCall(_) => {
                 return Err(TypeIdError::Unresolved(term.clone()));
@@ -2019,6 +2022,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             Term::Rigid { .. } => return Err(TypeIdError::OpenGeneric(domain.clone())),
             Term::Hole { .. }
             | Term::AssociatedType { .. }
+            | Term::AssociatedValue(_)
             | Term::AssociatedTypeCall(_)
             | Term::ComptimeCall(_)
             | Term::DeferredErrorResult { .. }

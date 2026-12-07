@@ -291,20 +291,37 @@ pub fn associated_call_expression(
     if call.arguments.len() != contract.type_parameters.len() {
         return Err("associated Type call interface argument count mismatch".into());
     }
-    let member = contract
+    let (raw_member_ty, is_trait_method) = if let Some(member) = contract
         .associated
         .iter()
         .find(|m| m.declaration == call.origin.member)
-        .ok_or("associated Type call member does not belong to its interface")?;
-    charge_projection_copy(&member.ty, fuel)?;
+    {
+        (member.ty.clone(), false)
+    } else if let Some(method) = contract
+        .methods
+        .iter()
+        .find(|m| m.declaration == call.origin.member)
+    {
+        (
+            method
+                .signature
+                .ordinary()
+                .map_err(|e| e.to_string())?
+                .clone(),
+            true,
+        )
+    } else {
+        return Err("associated Type call member does not belong to its interface".into());
+    };
+    charge_projection_copy(&raw_member_ty, fuel)?;
     let inputs: Vec<_> = std::iter::once(call.subject.clone())
         .chain(call.arguments.iter().cloned())
         .collect();
     let binders = contract.binders_with_self_checked(fuel)?;
-    charge_projection_substitution(&member.ty, &binders, &inputs, fuel)?;
+    charge_projection_substitution(&raw_member_ty, &binders, &inputs, fuel)?;
     let member_ty = contract
         .input_substitution(&inputs, frames, fuel)
-        .and_then(|substitution| substitution.instantiate_bounded(&member.ty, fuel))?;
+        .and_then(|substitution| substitution.instantiate_bounded(&raw_member_ty, fuel))?;
     if !is_type_call_contract(&member_ty, call.call_arguments.len()) {
         return Err(
             "associated type-call member must be a comptime callable returning Type".into(),
@@ -316,13 +333,23 @@ pub fn associated_call_expression(
     let callee = nir::program::Expr {
         source,
         ty: member_ty.clone(),
-        kind: ExprKind::AssociatedValue {
-            interface: InterfaceInstance {
-                declaration: call.origin.interface,
-                arguments: call.arguments.clone(),
-            },
-            subject: call.subject.clone(),
-            member: call.origin.member,
+        kind: if is_trait_method {
+            ExprKind::TraitMethod {
+                interface: call.origin.interface,
+                interface_arguments: call.arguments.clone(),
+                member: call.origin.member,
+                subject: call.subject.clone(),
+                method_arguments: Vec::new(),
+            }
+        } else {
+            ExprKind::AssociatedValue {
+                interface: InterfaceInstance {
+                    declaration: call.origin.interface,
+                    arguments: call.arguments.clone(),
+                },
+                subject: call.subject.clone(),
+                member: call.origin.member,
+            }
         },
     };
     let arg_exprs: Vec<nir::program::Expr> = call
@@ -1282,21 +1309,38 @@ impl<E: TypeProjectionEnvironment> Normalizer<'_, E> {
                             "associated Type query interface argument count mismatch".into()
                         );
                     }
-                    let member = contract
+                    let member_ty = if let Some(member) = contract
                         .associated
                         .iter()
                         .find(|m| m.declaration == origin.member)
-                        .ok_or("associated Type query member does not belong to its interface")?;
-                    charge_projection_copy(&member.ty, remaining)?;
+                    {
+                        member.ty.clone()
+                    } else if call_arg_len.is_some()
+                        && let Some(method) = contract
+                            .methods
+                            .iter()
+                            .find(|m| m.declaration == origin.member)
+                    {
+                        method
+                            .signature
+                            .ordinary()
+                            .map_err(|e| e.to_string())?
+                            .clone()
+                    } else {
+                        return Err(
+                            "associated Type query member does not belong to its interface".into(),
+                        );
+                    };
+                    charge_projection_copy(&member_ty, remaining)?;
                     let inputs = std::iter::once(subject.clone())
                         .chain(arguments.iter().cloned())
                         .collect::<Vec<_>>();
                     let binders = contract.binders_with_self_checked(remaining)?;
-                    charge_projection_substitution(&member.ty, &binders, &inputs, remaining)?;
+                    charge_projection_substitution(&member_ty, &binders, &inputs, remaining)?;
                     let ty = contract
                         .input_substitution(&inputs, frames, remaining)
                         .and_then(|substitution| {
-                            substitution.instantiate_bounded(&member.ty, remaining)
+                            substitution.instantiate_bounded(&member_ty, remaining)
                         })?;
                     if let Some(arg_len) = call_arg_len {
                         if !is_type_call_contract(&ty, arg_len) {
@@ -1581,6 +1625,70 @@ impl<E: TypeProjectionEnvironment> Normalizer<'_, E> {
                 } else {
                     Term::Record(output)
                 }
+            }
+            Term::AssociatedValue(proj) => {
+                let subject = self.normalize(&proj.subject, depth + 1)?;
+                let arguments = self.many(&proj.arguments, depth + 1)?;
+                let key = Term::AssociatedValue(Box::new(nir::AssociatedValueProjection {
+                    origin: proj.origin.clone(),
+                    arguments: arguments.clone(),
+                    subject: subject.clone(),
+                }));
+                if key.check_scope(&[]).is_err() {
+                    key.check_scope(&self.frames).map_err(|e| e.to_string())?;
+                    return Ok(key);
+                }
+                let mut value_budget = Budget {
+                    steps: self.remaining,
+                    ..self.budget
+                };
+                if value_budget.steps == 0 {
+                    return Err(QueryError::Budget);
+                }
+                let interface = InterfaceInstance {
+                    declaration: proj.origin.interface,
+                    arguments,
+                };
+                let resolved = self.environment.world().known_associated_value(
+                    &interface,
+                    proj.origin.member,
+                    &subject,
+                    &mut value_budget,
+                );
+                self.remaining = value_budget.steps;
+                if let Ok(Some(completed)) = resolved {
+                    if let Some(term) = completed
+                        .as_term(&mut self.remaining)
+                        .map_err(QueryError::Invalid)?
+                    {
+                        return Ok(term);
+                    }
+                }
+                key
+            }
+            Term::CodeExpr(code) => {
+                if code.context.len() > self.remaining {
+                    return Err(QueryError::Budget);
+                }
+                let mut context = Vec::with_capacity(code.context.len());
+                for (name, ty) in &code.context {
+                    self.spend(name.len())?;
+                    context.push((name.clone(), self.normalize(ty, depth + 1)?));
+                }
+                let result = self.normalize(&code.result, depth + 1)?;
+                Term::CodeExpr(Box::new(nir::CodeExprType { context, result }))
+            }
+            Term::CodePattern(code) => {
+                if code.context.len() > self.remaining {
+                    return Err(QueryError::Budget);
+                }
+                let subject = self.normalize(&code.subject, depth + 1)?;
+                let mut context = Vec::with_capacity(code.context.len());
+                for (name, ty) in &code.context {
+                    self.spend(name.len())?;
+                    context.push((name.clone(), self.normalize(ty, depth + 1)?));
+                }
+                Term::CodePattern(Box::new(nir::CodePatternType { subject, context }))
             }
             Term::Optional(inner) => Term::Optional(Box::new(self.normalize(inner, depth + 1)?)),
             Term::TraitObject {

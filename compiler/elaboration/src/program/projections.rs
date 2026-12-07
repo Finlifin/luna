@@ -1976,6 +1976,17 @@ impl Checker<'_, '_> {
                     return Ok(splicing::Operand::Value(constant));
                 }
             }
+            if self.is_type_receiver(value)? {
+                let ty = self.type_expr(value)?;
+                if let Some(constant) =
+                    self.inherent_constant(ty, field.name.as_str(), expr.span)?
+                {
+                    if let Some(expected) = expected {
+                        self.require(&constant.ty, expected, expr.span)?;
+                    }
+                    return Ok(splicing::Operand::Value(constant));
+                }
+            }
             if let Some(method) =
                 self.static_method(value, field.name.as_str(), expr.span, expr.hir_id)?
             {

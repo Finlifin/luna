@@ -1731,6 +1731,20 @@ fn subterms(term: &Term) -> Vec<&Term> {
             .iter()
             .chain(std::iter::once(subject.as_ref()))
             .collect(),
+        Term::AssociatedValue(proj) => proj
+            .arguments
+            .iter()
+            .chain(std::iter::once(&proj.subject))
+            .collect(),
+        Term::CodeExpr(code) => code
+            .context
+            .iter()
+            .map(|(_, ty)| ty)
+            .chain(std::iter::once(&code.result))
+            .collect(),
+        Term::CodePattern(code) => std::iter::once(&code.subject)
+            .chain(code.context.iter().map(|(_, ty)| ty))
+            .collect(),
         Term::AssociatedTypeCall(call) => call
             .arguments
             .iter()
@@ -1823,6 +1837,15 @@ fn has_bound(term: &Term) -> bool {
         Term::AssociatedType {
             arguments, subject, ..
         } => arguments.iter().any(has_bound) || has_bound(subject),
+        Term::AssociatedValue(proj) => {
+            proj.arguments.iter().any(has_bound) || has_bound(&proj.subject)
+        }
+        Term::CodeExpr(code) => {
+            code.context.iter().any(|(_, ty)| has_bound(ty)) || has_bound(&code.result)
+        }
+        Term::CodePattern(code) => {
+            has_bound(&code.subject) || code.context.iter().any(|(_, ty)| has_bound(ty))
+        }
         Term::AssociatedTypeCall(call) => {
             call.arguments.iter().any(has_bound)
                 || call.call_arguments.iter().any(has_bound)
@@ -2754,6 +2777,23 @@ fn same_congruent_head(a: &Term, b: &Term, context: &Context) -> bool {
     {
         // A projection is a query with fixed origin, not an injective constructor.
         return a == b && aa.len() == ba.len();
+    }
+    if let (Term::AssociatedValue(a), Term::AssociatedValue(b)) = (a, b) {
+        return a.origin == b.origin && a.arguments.len() == b.arguments.len();
+    }
+    if let (Term::CodeExpr(a), Term::CodeExpr(b)) = (a, b) {
+        return a.context.len() == b.context.len()
+            && a.context
+                .iter()
+                .zip(&b.context)
+                .all(|((an, _), (bn, _))| an == bn);
+    }
+    if let (Term::CodePattern(a), Term::CodePattern(b)) = (a, b) {
+        return a.context.len() == b.context.len()
+            && a.context
+                .iter()
+                .zip(&b.context)
+                .all(|((an, _), (bn, _))| an == bn);
     }
     if let (Term::AssociatedTypeCall(a), Term::AssociatedTypeCall(b)) = (a, b) {
         return a.origin == b.origin

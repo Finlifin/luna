@@ -389,6 +389,18 @@ fn separation_goal(
                     terms.extend(arguments);
                     terms.push(subject);
                 }
+                Term::AssociatedValue(proj) => {
+                    terms.extend(&proj.arguments);
+                    terms.push(&proj.subject);
+                }
+                Term::CodeExpr(code) => {
+                    terms.extend(code.context.iter().map(|(_, ty)| ty));
+                    terms.push(&code.result);
+                }
+                Term::CodePattern(code) => {
+                    terms.push(&code.subject);
+                    terms.extend(code.context.iter().map(|(_, ty)| ty));
+                }
                 Term::AssociatedTypeCall(call) => {
                     terms.extend(&call.arguments);
                     terms.extend(&call.call_arguments);

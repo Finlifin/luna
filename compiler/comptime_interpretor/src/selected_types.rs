@@ -333,6 +333,39 @@ fn walk_compound<'p, L: Lookup<'p>>(
                 call_arguments: walk_many(&call.call_arguments, values, fuel, depth + 1)?,
             }))
         }
+        Term::AssociatedValue(proj) => {
+            Term::AssociatedValue(Box::new(nir::AssociatedValueProjection {
+                origin: proj.origin.clone(),
+                arguments: walk_many(&proj.arguments, values, fuel, depth + 1)?,
+                subject: walk(&proj.subject, values, fuel, depth + 1)?,
+            }))
+        }
+        Term::CodeExpr(code) => {
+            *fuel = fuel
+                .checked_sub(code.context.len())
+                .ok_or(ErrorKind::StepsExhausted)?;
+            let context = code
+                .context
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), walk(ty, values, fuel, depth + 1)?)))
+                .collect::<Result<Vec<_>, L::Failure>>()?;
+            Term::CodeExpr(Box::new(nir::CodeExprType {
+                context,
+                result: walk(&code.result, values, fuel, depth + 1)?,
+            }))
+        }
+        Term::CodePattern(code) => {
+            *fuel = fuel
+                .checked_sub(code.context.len())
+                .ok_or(ErrorKind::StepsExhausted)?;
+            let subject = walk(&code.subject, values, fuel, depth + 1)?;
+            let context = code
+                .context
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), walk(ty, values, fuel, depth + 1)?)))
+                .collect::<Result<Vec<_>, L::Failure>>()?;
+            Term::CodePattern(Box::new(nir::CodePatternType { subject, context }))
+        }
         Term::ComptimeCall(call) => Term::ComptimeCall(Box::new(nir::ComptimeCall {
             declaration: call.declaration,
             type_arguments: walk_many(&call.type_arguments, values, fuel, depth + 1)?,
@@ -495,6 +528,9 @@ fn walk<'p, L: Lookup<'p>>(
         Term::ErrorResult { .. }
         | Term::Computation { .. }
         | Term::AssociatedTypeCall(_)
+        | Term::AssociatedValue(_)
+        | Term::CodeExpr(_)
+        | Term::CodePattern(_)
         | Term::ComptimeCall(_)
         | Term::DeferredErrorResult { .. }
         | Term::FieldType { .. }

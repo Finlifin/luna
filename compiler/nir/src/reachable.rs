@@ -1213,6 +1213,10 @@ fn collect_term_ids(term: &Term, out: &mut Collected) {
                 out.decls.push(origin.interface);
                 out.decls.push(origin.member);
             }
+            Term::AssociatedValue(proj) => {
+                out.decls.push(proj.origin.interface);
+                out.decls.push(proj.origin.member);
+            }
             Term::AssociatedTypeCall(call) => {
                 out.decls.push(call.origin.interface);
                 out.decls.push(call.origin.member);

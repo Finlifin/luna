@@ -639,6 +639,27 @@ pub(super) fn validate(
                         .map(|t| (Work::Term(t), depth + 1)),
                 );
             }
+            Work::Term(Term::AssociatedValue(proj)) => {
+                if proj.arguments.len().saturating_add(1) > fuel {
+                    return Err(nir::type_computations::Error::Budget);
+                }
+                pending.push((Work::Term(&proj.subject), depth + 1));
+                pending.extend(proj.arguments.iter().map(|t| (Work::Term(t), depth + 1)));
+            }
+            Work::Term(Term::CodeExpr(code)) => {
+                if code.context.len().saturating_add(1) > fuel {
+                    return Err(nir::type_computations::Error::Budget);
+                }
+                pending.push((Work::Term(&code.result), depth + 1));
+                pending.extend(code.context.iter().map(|(_, t)| (Work::Term(t), depth + 1)));
+            }
+            Work::Term(Term::CodePattern(code)) => {
+                if code.context.len().saturating_add(1) > fuel {
+                    return Err(nir::type_computations::Error::Budget);
+                }
+                pending.push((Work::Term(&code.subject), depth + 1));
+                pending.extend(code.context.iter().map(|(_, t)| (Work::Term(t), depth + 1)));
+            }
             Work::Term(Term::ComptimeCall(call)) => {
                 if call
                     .type_arguments

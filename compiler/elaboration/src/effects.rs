@@ -349,6 +349,31 @@ fn charge(term: &Term, fuel: &mut usize, depth: usize) -> Result<(), Error> {
             charge(tuple, fuel, depth - 1)?;
             charge(element, fuel, depth - 1)
         }
+        Term::AssociatedValue(proj) => {
+            terms(&proj.arguments, fuel, depth - 1)?;
+            charge(&proj.subject, fuel, depth - 1)
+        }
+        Term::CodeExpr(code) => {
+            if code.context.len() > *fuel {
+                return Err(Error::BudgetExhausted);
+            }
+            for (name, ty) in &code.context {
+                bytes(fuel, name.len())?;
+                charge(ty, fuel, depth - 1)?;
+            }
+            charge(&code.result, fuel, depth - 1)
+        }
+        Term::CodePattern(code) => {
+            if code.context.len() > *fuel {
+                return Err(Error::BudgetExhausted);
+            }
+            charge(&code.subject, fuel, depth - 1)?;
+            for (name, ty) in &code.context {
+                bytes(fuel, name.len())?;
+                charge(ty, fuel, depth - 1)?;
+            }
+            Ok(())
+        }
     }
 }
 

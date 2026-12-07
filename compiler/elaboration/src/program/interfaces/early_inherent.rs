@@ -308,6 +308,216 @@ impl Checker<'_, '_> {
         )
     }
 
+    pub(in crate::program) fn inherent_constant(
+        &mut self,
+        subject: Term,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<n::Expr>, Error> {
+        let has_candidate = self.package.owners().any(|(owner, info)| {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                return false;
+            }
+            let ItemKind::Impl(def) = &info.node.expect_item().kind else {
+                return false;
+            };
+            def.trait_ref.is_none()
+                && def.items.iter().any(|member| {
+                    self.package.item(*member).is_some_and(|item| {
+                        item.ident.name.as_str() == name && matches!(item.kind, ItemKind::Const(..))
+                    })
+                })
+        });
+        if !has_candidate {
+            return Ok(None);
+        }
+        let guard_key = format!("const:{name}");
+        if self.active_early_inherent.len() >= 64
+            || !self.active_early_inherent.insert(guard_key.clone())
+        {
+            return Err(error(
+                span,
+                "cyclic or excessively deep inherent constant preparation",
+            ));
+        }
+        let saved_owner = self.signature_owner;
+        let saved_context = self.context.clone();
+        let result = self.prepare_inherent_constant(subject, name, span);
+        self.signature_owner = saved_owner;
+        self.context = saved_context;
+        self.active_early_inherent.remove(&guard_key);
+        result
+    }
+
+    fn prepare_inherent_constant(
+        &mut self,
+        subject: Term,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<n::Expr>, Error> {
+        let context = self.context.clone();
+        let query_owner = self.signature_owner;
+        let mut index = crate::implementation::InherentIndex::for_builtin_packages(
+            self.target,
+            self.protocols
+                .builtin_implementation_packages
+                .iter()
+                .copied(),
+        );
+        let mut members: BTreeMap<DeclarationId, (OwnerId, OwnerId)> = BTreeMap::new();
+        let mut comptime_only_impls = BTreeSet::new();
+        for (owner, info) in self.package.owners() {
+            if self.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
+            let item = info.node.expect_item();
+            let ItemKind::Impl(def) = &item.kind else {
+                continue;
+            };
+            if def.trait_ref.is_some() {
+                continue;
+            }
+            let named = def
+                .items
+                .iter()
+                .copied()
+                .filter(|member| {
+                    self.package.item(*member).is_some_and(|item| {
+                        item.ident.name.as_str() == name && matches!(item.kind, ItemKind::Const(..))
+                    })
+                })
+                .collect::<Vec<_>>();
+            if named.is_empty() {
+                continue;
+            }
+            if named.len() != 1 {
+                return Err(error(item.span, "duplicate implementation member"));
+            }
+            if let Term::Nominal {
+                declaration: requested,
+                ..
+            } = &subject
+            {
+                let nominal_owner = self.declared_nominal_receiver(def.self_ty);
+                if nominal_owner.is_some_and(|candidate| {
+                    declaration(self.package, &self.package_identities, candidate) != *requested
+                }) {
+                    continue;
+                }
+            }
+            self.signature_owner = Some(owner);
+            self.context = self.binder_context(owner);
+            self.ensure_contract(owner, item.span)?;
+            let receiver = self.type_expr(def.self_ty)?;
+            if matches!(receiver, Term::NormalForm { .. }) {
+                index.set_normal_form_metadata(self.normal_form_metadata());
+                index.set_normal_form_results(self.normal_form_results());
+            }
+            let identity = declaration(self.package, &self.package_identities, owner);
+            index
+                .check_ownership(&receiver, identity.package)
+                .map_err(|e| {
+                    error(
+                        item.span,
+                        format!("inherent implementation admission failed: {e:?}"),
+                    )
+                })?;
+            let mut parameters = self.type_parameters[&owner].clone();
+            parameters.extend(self.nominal_capture_ids(owner));
+            index
+                .insert(
+                    crate::implementation::InherentHead {
+                        parameter_types: parameters
+                            .iter()
+                            .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
+                            .collect(),
+                        declaration: identity,
+                        subject: receiver,
+                        type_parameters: parameters,
+                        requirements: self.requirements[&owner].clone(),
+                        members: BTreeSet::from([name.into()]),
+                    },
+                    Budget::default(),
+                )
+                .map_err(|e| {
+                    error(
+                        item.span,
+                        format!("inherent implementation admission failed: {e:?}"),
+                    )
+                })?;
+            if def.phase == hir::ImplementationPhase::Comptime {
+                comptime_only_impls.insert(identity);
+            }
+            members.insert(identity, (owner, named[0]));
+        }
+        for (id, domain) in self.implementation_index.parameter_domains() {
+            index
+                .register_parameter_domain(*id, domain.clone())
+                .map_err(|message| error(span, message))?;
+        }
+        index.set_nominal_layouts(
+            self.structs.values_snapshot(),
+            self.enums.values_snapshot(),
+            self.newtypes.values_snapshot(),
+        );
+        index.set_normal_form_metadata(self.normal_form_metadata());
+        index.set_normal_form_results(self.normal_form_results());
+        self.context = context;
+        self.refresh_list_inference_metadata();
+        let context = self.context.clone();
+        index
+            .check_coherence(&self.nominal_context(), Budget::default())
+            .map_err(|message| error(span, message))?;
+        let resolution = index
+            .resolve_types(name, &subject, &context, Budget::default())
+            .map_err(|e| error(span, format!("inherent constant query failed: {e:?}")))?;
+        let selected = match resolution.selection {
+            crate::implementation::Selection::NoApplicableCandidate => return Ok(None),
+            crate::implementation::Selection::Selected(id) => id,
+            other => {
+                return Err(error(
+                    span,
+                    format!("inherent constant applicability is unresolved: {other}"),
+                ));
+            }
+        };
+        let Some(crate::implementation::TypeAssessment::Applicable(evidence)) =
+            resolution.assessments.get(&selected)
+        else {
+            return Err(error(
+                span,
+                "selected inherent implementation has no type evidence",
+            ));
+        };
+        index
+            .verify_evidence(name, evidence, &subject, &context, Budget::default())
+            .map_err(|e| error(span, format!("inherent constant evidence replay failed: {e}")))?;
+        let (impl_owner, const_owner) = members[&selected];
+        if comptime_only_impls.contains(&selected) && !self.comptime_member_context() {
+            return Err(error(
+                span,
+                "comptime inherent implementation requires comptime context",
+            ));
+        }
+        self.signature_owner = query_owner;
+        self.context = context;
+        if evidence.type_arguments.is_empty() {
+            self.constant_value(const_owner, span).map(Some)
+        } else {
+            let mut parameters = self.type_parameters[&impl_owner].clone();
+            parameters.extend(self.nominal_capture_ids(impl_owner));
+            let saved_substitution = self.alias_substitution.clone();
+            self.alias_substitution.extend(
+                parameters
+                    .into_iter()
+                    .zip(evidence.type_arguments.iter().cloned().map(std::sync::Arc::new)),
+            );
+            let value = self.constant_value(const_owner, span);
+            self.alias_substitution = saved_substitution;
+            value.map(Some)
+        }
+    }
+
     pub(super) fn early_trait_method(
         &mut self,
         subject: Term,

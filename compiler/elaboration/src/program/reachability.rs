@@ -50,6 +50,9 @@ fn term_head(term: &Term) -> TypeHead {
         | Term::VariantFieldType { .. }
         | Term::AssociatedType { .. }
         | Term::AssociatedTypeCall(_)
+        | Term::AssociatedValue(_)
+        | Term::CodeExpr(_)
+        | Term::CodePattern(_)
         | Term::ComptimeCall(_)
         | Term::ClosureContextType
         | Term::EffectRowType
@@ -732,6 +735,26 @@ impl ReachabilityState {
                     stack.push(&call.subject);
                     for arg in &call.call_arguments {
                         stack.push(arg);
+                    }
+                }
+                Term::AssociatedValue(proj) => {
+                    self.note_decl(proj.origin.interface);
+                    self.note_decl(proj.origin.member);
+                    for arg in &proj.arguments {
+                        stack.push(arg);
+                    }
+                    stack.push(&proj.subject);
+                }
+                Term::CodeExpr(code) => {
+                    for (_, ty) in &code.context {
+                        stack.push(ty);
+                    }
+                    stack.push(&code.result);
+                }
+                Term::CodePattern(code) => {
+                    stack.push(&code.subject);
+                    for (_, ty) in &code.context {
+                        stack.push(ty);
                     }
                 }
                 Term::ComptimeCall(call) => {

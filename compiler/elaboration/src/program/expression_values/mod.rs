@@ -48,6 +48,17 @@ impl Checker<'_, '_> {
             H::ErrorNew(_) | H::ErrorPropagate(_) | H::OptionPropagate(_) => {
                 self.propagation_value_expression(expr, expected, partial)
             }
+            H::ContextualExprType(..) | H::ContextualPatternType(..) => {
+                let ty = self.form_type_identity(expr)?;
+                if let Some(expected) = expected {
+                    self.require(&p(P::Type), expected, expr.span)?;
+                }
+                Ok(n::Expr {
+                    ty: p(P::Type),
+                    source: source(expr.span),
+                    kind: K::TypeValue(ty),
+                })
+            }
             H::HandlerApplication(value, handler) => {
                 self.handler_application(expr, value, handler, expected, partial)
             }

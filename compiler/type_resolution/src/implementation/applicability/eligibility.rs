@@ -54,6 +54,7 @@ pub(super) fn subject_view(
             Term::Rigid { .. }
                 | Term::NormalForm { .. }
                 | Term::AssociatedType { .. }
+                | Term::AssociatedValue(_)
                 | Term::AssociatedTypeCall(_)
                 | Term::ComptimeCall(_)
                 | Term::FieldType { .. }

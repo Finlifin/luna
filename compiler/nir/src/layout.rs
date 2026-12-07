@@ -2207,7 +2207,9 @@ fn layout_with_niche_at(
         | Term::TupleAppend { .. }
         | Term::ContextualClosure { .. }
         | Term::ClosureContextValue(_) => Err(LayoutError::Unresolved(ty.clone())),
-        Term::ClosureContextType => Err(LayoutError::ComptimeOnly(ty.clone())),
+        Term::ClosureContextType | Term::CodeExpr(_) | Term::CodePattern(_) => {
+            Err(LayoutError::ComptimeOnly(ty.clone()))
+        }
         _ => Err(LayoutError::Unsupported(ty.clone())),
     }
 }
@@ -2422,6 +2424,8 @@ fn bit_packed_field_info_at(
             Err(BitPackedError::Layout(LayoutError::Unresolved(ty.clone())))
         }
         Term::ClosureContextType
+        | Term::CodeExpr(_)
+        | Term::CodePattern(_)
         | Term::ClosureValue { .. }
         | Term::EffectRowType
         | Term::ErrorRowType

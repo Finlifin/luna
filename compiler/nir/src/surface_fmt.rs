@@ -286,6 +286,45 @@ fn write_term(out: &mut String, term: &Term, names: &dyn SurfaceNames) {
             out.push_str(").");
             out.push_str(&fmt_decl(origin.member, names));
         }
+        Term::AssociatedValue(proj) => {
+            write_term(out, &proj.subject, names);
+            out.push_str(".as(");
+            write_applied(out, proj.origin.interface, &proj.arguments, names);
+            out.push_str(").");
+            out.push_str(&fmt_decl(proj.origin.member, names));
+        }
+        Term::CodeExpr(code) => {
+            out.push_str("< ");
+            for (idx, (name, ty)) in code.context.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(name);
+                out.push_str(": ");
+                write_term(out, ty, names);
+            }
+            if !code.context.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("|- ");
+            write_term(out, &code.result, names);
+            out.push_str(" >");
+        }
+        Term::CodePattern(code) => {
+            out.push_str("< ");
+            write_term(out, &code.subject, names);
+            out.push_str(" |-");
+            for (idx, (name, ty)) in code.context.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push(' ');
+                out.push_str(name);
+                out.push_str(": ");
+                write_term(out, ty, names);
+            }
+            out.push_str(" >");
+        }
         Term::AssociatedTypeCall(call) => {
             write_term(out, &call.subject, names);
             out.push_str(".as(");

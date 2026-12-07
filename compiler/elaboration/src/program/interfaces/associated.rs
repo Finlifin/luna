@@ -1264,7 +1264,7 @@ impl Checker<'_, '_> {
         }))
     }
 
-    fn inherited_trait_parent_instance(
+    pub(in crate::program) fn inherited_trait_parent_instance(
         &mut self,
         child_decl: DeclarationId,
         target_decl: DeclarationId,
@@ -1403,6 +1403,68 @@ impl Checker<'_, '_> {
                 return Err(error(span, "associated signature equation depth exhausted"));
             }
             match term {
+                Term::AssociatedValue(ref proj)
+                    if proj.origin.interface == interface.declaration
+                        && &proj.subject == subject
+                        && proj.arguments.as_slice() == arguments =>
+                {
+                    let member = proj.origin.member;
+                    if completed.contains(&member) {
+                        continue;
+                    }
+                    if !active.insert(member) {
+                        return Err(error(
+                            span,
+                            "cyclic implementation associated value dependency",
+                        ));
+                    }
+                    let contract = interface
+                        .associated
+                        .iter()
+                        .find(|a| a.declaration == member)
+                        .ok_or_else(|| error(span, "associated signature has an unknown member"))?;
+                    let (declaration, substitution) = if let Some(actual) =
+                        supplied.get(&contract.name)
+                    {
+                        (actual.declaration, false)
+                    } else {
+                        (contract.declaration, true)
+                    };
+                    let owner = self.associated_owner(declaration).unwrap();
+                    let Some(value) = self.associated_contract(owner, true)?.default else {
+                        active.remove(&member);
+                        completed.insert(member);
+                        continue;
+                    };
+                    constants::charge_copy(&value, &mut self.required_steps, span)?;
+                    let mut budget = comptime_runtime::Budget {
+                        steps: fuel,
+                        max_limbs: 4096,
+                    };
+                    let observed =
+                        self.observe_normal_input_in(&value, 0, &mut budget, &BTreeMap::new());
+                    fuel = budget.steps;
+                    let Ok(mut value_term) = observed else {
+                        active.remove(&member);
+                        completed.insert(member);
+                        continue;
+                    };
+                    if substitution {
+                        let inputs: Vec<_> = std::iter::once(subject.clone())
+                            .chain(arguments.iter().cloned())
+                            .collect();
+                        value_term = interface
+                            .input_substitution(&inputs, &[], &mut fuel)
+                            .and_then(|substitution| {
+                                substitution.instantiate_bounded(&value_term, &mut fuel)
+                            })
+                            .map_err(|e| error(span, e.to_string()))?;
+                    }
+                    crate::associated::charge_projection_copy(&value_term, &mut fuel)
+                        .map_err(|message| error(span, message))?;
+                    pending.push(Work::Finish(member, term, value_term.clone()));
+                    pending.push(Work::Visit(value_term, depth + 1));
+                }
                 Term::AssociatedType {
                     ref origin,
                     subject: ref projected_subject,
@@ -1565,6 +1627,30 @@ impl Checker<'_, '_> {
                         call.call_arguments
                             .into_iter()
                             .map(|t| Work::Visit(t, depth + 1)),
+                    );
+                }
+                Term::AssociatedValue(proj) => {
+                    pending.push(Work::Visit(proj.subject, depth + 1));
+                    pending.extend(
+                        proj.arguments
+                            .into_iter()
+                            .map(|t| Work::Visit(t, depth + 1)),
+                    );
+                }
+                Term::CodeExpr(code) => {
+                    pending.push(Work::Visit(code.result, depth + 1));
+                    pending.extend(
+                        code.context
+                            .into_iter()
+                            .map(|(_, t)| Work::Visit(t, depth + 1)),
+                    );
+                }
+                Term::CodePattern(code) => {
+                    pending.push(Work::Visit(code.subject, depth + 1));
+                    pending.extend(
+                        code.context
+                            .into_iter()
+                            .map(|(_, t)| Work::Visit(t, depth + 1)),
                     );
                 }
                 Term::AssociatedType {
