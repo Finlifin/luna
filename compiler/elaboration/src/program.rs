@@ -12727,7 +12727,11 @@ impl Checker<'_, '_> {
                 let never = is_never(&subject_op.ty);
                 (subject_op, never)
             };
-            let ty = p(if never_operand { P::Never } else { P::Usize });
+            let ty = if never_operand {
+                p(P::Never)
+            } else {
+                query.return_type()
+            };
             if let Some(expected) = expected {
                 self.require_expression(&ty, expected, expr.span)?;
             }

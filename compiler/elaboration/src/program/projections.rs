@@ -592,6 +592,9 @@ impl Checker<'_, '_> {
             "stride_of" => nir::TypeLayoutQuery::StrideOf,
             "bit_width_of" => nir::TypeLayoutQuery::BitWidthOf,
             "field_offset_of" => nir::TypeLayoutQuery::FieldOffset,
+            "variant_tag_offset_of" => nir::TypeLayoutQuery::VariantTagOffset,
+            "has_niche" => nir::TypeLayoutQuery::HasNiche,
+            "needs_drop" => nir::TypeLayoutQuery::NeedsDrop,
             _ => return Ok(None),
         };
         if !self.is_metatype_namespace_receiver(base)? {

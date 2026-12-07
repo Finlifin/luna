@@ -1212,6 +1212,9 @@ impl Encoder {
                     TypeLayoutQuery::StrideOf => 2,
                     TypeLayoutQuery::BitWidthOf => 3,
                     TypeLayoutQuery::FieldOffset => 4,
+                    TypeLayoutQuery::VariantTagOffset => 5,
+                    TypeLayoutQuery::HasNiche => 6,
+                    TypeLayoutQuery::NeedsDrop => 7,
                 });
                 self.write_expr(operand)
             }
@@ -2519,6 +2522,9 @@ impl<'a> Decoder<'a> {
                     2 => TypeLayoutQuery::StrideOf,
                     3 => TypeLayoutQuery::BitWidthOf,
                     4 => TypeLayoutQuery::FieldOffset,
+                    5 => TypeLayoutQuery::VariantTagOffset,
+                    6 => TypeLayoutQuery::HasNiche,
+                    7 => TypeLayoutQuery::NeedsDrop,
                     tag => return Err(CodecError::InvalidTag("TypeLayoutQuery", u32::from(tag))),
                 },
                 operand: Box::new(self.read_expr()?),

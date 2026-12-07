@@ -2654,26 +2654,60 @@ impl Checker<'_, '_> {
                     (nir::TypeLayoutQuery::FieldOffset, _) => return Err(Failure::Unavailable),
                     _ => (&operand, None),
                 };
-                let value = u128::from(
-                    nir::compute_type_layout_query(self, *query, ty, field, &mut budget.steps)
-                        .map_err(|err| match err {
-                            nir::LayoutError::TargetRequired | nir::LayoutError::Unresolved(_) => {
-                                Failure::Unavailable
+                let result = nir::compute_type_layout_query_value(
+                    self,
+                    *query,
+                    ty,
+                    field,
+                    &mut budget.steps,
+                )
+                .map_err(|err| match err {
+                    nir::LayoutError::TargetRequired | nir::LayoutError::Unresolved(_) => {
+                        Failure::Unavailable
+                    }
+                    nir::LayoutError::BudgetExhausted => Failure::Steps,
+                    _ => Failure::Evaluation(err.to_string()),
+                })?;
+                match result {
+                    nir::TypeLayoutResult::Usize(raw) => {
+                        let value = u128::from(raw);
+                        if let Some(target) = self.target
+                            && target.pointer_bits() < 128
+                            && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
+                            && value >= limit
+                        {
+                            return Err(Failure::Evaluation(
+                                "layout size overflows target usize".into(),
+                            ));
+                        }
+                        Ok(Term::Integer(comptime_runtime::Integer::from_u128(value)))
+                    }
+                    nir::TypeLayoutResult::Bool(flag) => Ok(Term::Bool(flag)),
+                    nir::TypeLayoutResult::OptionalUsize(opt) => {
+                        let inner = match opt {
+                            Some(raw) => {
+                                let value = u128::from(raw);
+                                if let Some(target) = self.target
+                                    && target.pointer_bits() < 128
+                                    && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
+                                    && value >= limit
+                                {
+                                    return Err(Failure::Evaluation(
+                                        "layout offset overflows target usize".into(),
+                                    ));
+                                }
+                                Some(Box::new(Term::Integer(
+                                    comptime_runtime::Integer::from_u128(value),
+                                )))
                             }
-                            nir::LayoutError::BudgetExhausted => Failure::Steps,
-                            _ => Failure::Evaluation(err.to_string()),
-                        })?,
-                );
-                if let Some(target) = self.target
-                    && target.pointer_bits() < 128
-                    && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
-                    && value >= limit
-                {
-                    return Err(Failure::Evaluation(
-                        "layout size overflows target usize".into(),
-                    ));
+                            None => None,
+                        };
+                        Ok(Term::OptionalValue {
+                            ty: Box::new(Term::Optional(Box::new(p(P::Usize)))),
+                            value: inner,
+                        })
+                    }
                 }
-                Ok(Term::Integer(comptime_runtime::Integer::from_u128(value)))
             }
             K::ReadPointer(pointer) => {
                 let K::AddressOf(place) = &pointer.kind else {
@@ -3676,6 +3710,33 @@ impl nir::LayoutWorld for Checker<'_, '_> {
 
     fn is_list_head(&self, head: DeclarationId) -> bool {
         self.protocols.meta_list == Some(head)
+    }
+
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, nir::LayoutError> {
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or(nir::LayoutError::BudgetExhausted)?;
+        let Some(drop_id) = self.protocols.drop else {
+            return Ok(Some(false));
+        };
+        let instance = n::InterfaceInstance {
+            declaration: drop_id,
+            arguments: vec![],
+        };
+        if self.symbolic_interface_evidence(ty, &instance).ok() == Some(true) {
+            return Ok(Some(true));
+        }
+        match self.resolve_trait_capability(&instance, ty, crate::ptc::Budget::default()) {
+            Ok(res) => Ok(Some(matches!(
+                res.selection,
+                crate::implementation::Selection::Selected(_)
+            ))),
+            Err(_) => Ok(None),
+        }
     }
 
     fn nominal_kind(&self, ty: &Term) -> Option<nir::NominalKind> {
