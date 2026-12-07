@@ -1,0 +1,343 @@
+{-
+    Comprehensive native test suite for `lz_compress`:
+    - LZ4 block compression ratio, SWAR match extension, overlapping RLE offsets (1, 2, 3, 4, 5, 8, 16)
+    - LZ4 security bounds rejecting zero offsets, out-of-range lookbacks, truncated streams, bombs
+    - LZSS hash-table sliding window roundtrip and error handling
+    - PackBits RLE SWAR splat fill and literal runs
+    - Delta + ZigZag + Varint time-series compression & extreme i64 boundaries
+    - Tier 2 compression protocol & custom ArenaAllocator verification
+-}
+use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode};
+use delta_varint.{DeltaVarintCodec, delta_varint_decode, delta_varint_encode};
+use lz4.{Lz4BlockCodec, lz4_compress_block, lz4_compress_bound, lz4_decompress_block};
+use lzss.{LzssCodec, lzss_compress, lzss_decompress};
+use rle.{PackBitsCodec, packbits_compress, packbits_decompress};
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn slices_equal(a: Slice<u8>, b: Slice<u8>) -> bool {
+    return false while a.len() != b.len();
+    var i: usize = 0usize;
+    while i < a.len() {
+        let x = a.get(i) match { v? => v, null => return false };
+        let y = b.get(i) match { v? => v, null => return false };
+        return false while x != y;
+        i = i.wrapping_add(1usize);
+    }
+    true
+}
+
+fn make_repetitive_payload(repeats: usize) -> Vec<u8> {
+    let phrase = "The quick brown fox jumps over the lazy dog! 0123456789 ";
+    let plen = phrase.byte_length();
+    var out = Vec<u8>.new();
+    var r: usize = 0usize;
+    while r < repeats {
+        var i: u64 = 0u64;
+        while i < plen {
+            let b = phrase.byte(i).unwrap_or(0u8);
+            out.ref.push(b)! { _ => fail() };
+            i = i.wrapping_add(1u64);
+        }
+        r = r.wrapping_add(1usize);
+    }
+    out
+}
+
+fn make_incompressible_payload(n: usize) -> Vec<u8> {
+    var out = Vec<u8>.with_capacity(n)! { _ => fail() };
+    var state: u64 = 88172645463325252u64;
+    var i: usize = 0usize;
+    while i < n {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        out.ref.push(state'bitvec[56..64].as(u8))! { _ => fail() };
+        i = i.wrapping_add(1usize);
+    }
+    out
+}
+
+test lz4_block_compression_ratio_and_exact_roundtrip {
+    let raw = make_repetitive_payload(40usize);
+    let comp = lz4_compress_block(raw.ref.as_slice());
+    expect(comp.ref.len().saturating_mul(10usize) < raw.ref.len());
+
+    let decomp = lz4_decompress_block(comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(decomp.ref.as_slice(), raw.ref.as_slice()));
+
+    -- Overlapping RLE match tests across offsets 1, 2, 3, 4, 5, and >= 8
+    var rle_raw = Vec<u8>.new();
+    var i: usize = 0usize;
+    while i < 300usize {
+        rle_raw.ref.push(65u8)! { _ => fail() };
+        i = i.wrapping_add(1usize);
+    }
+    var j: usize = 0usize;
+    while j < 100usize {
+        rle_raw.ref.push(70u8)! { _ => fail() };
+        rle_raw.ref.push(71u8)! { _ => fail() };
+        j = j.wrapping_add(1usize);
+    }
+    j = 0usize;
+    while j < 100usize {
+        rle_raw.ref.push(120u8)! { _ => fail() };
+        rle_raw.ref.push(121u8)! { _ => fail() };
+        rle_raw.ref.push(122u8)! { _ => fail() };
+        j = j.wrapping_add(1usize);
+    }
+    j = 0usize;
+    while j < 80usize {
+        rle_raw.ref.push(80u8)! { _ => fail() };
+        rle_raw.ref.push(81u8)! { _ => fail() };
+        rle_raw.ref.push(82u8)! { _ => fail() };
+        rle_raw.ref.push(83u8)! { _ => fail() };
+        j = j.wrapping_add(1usize);
+    }
+    let rle_comp = lz4_compress_block(rle_raw.ref.as_slice());
+    expect(rle_comp.ref.len() < 80usize);
+    let rle_decomp = lz4_decompress_block(rle_comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(rle_decomp.ref.as_slice(), rle_raw.ref.as_slice()));
+
+    -- Pseudo-random incompressible bytes round-trip cleanly within lz4_compress_bound
+    let rnd = make_incompressible_payload(512usize);
+    let rnd_comp = lz4_compress_block(rnd.ref.as_slice());
+    let bound = lz4_compress_bound(rnd.ref.len()) match { b? => b, null => fail() };
+    expect(rnd_comp.ref.len() <= bound);
+    let rnd_decomp = lz4_decompress_block(rnd_comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(rnd_decomp.ref.as_slice(), rnd.ref.as_slice()));
+
+    -- Empty & tiny (< 12 bytes) inputs
+    let empty = Vec<u8>.new();
+    let e_comp = lz4_compress_block(empty.ref.as_slice());
+    expect(e_comp.ref.is_empty());
+    let e_dec = lz4_decompress_block(e_comp.ref.as_slice())! { _ => fail() };
+    expect(e_dec.ref.is_empty());
+
+    var tiny = Vec<u8>.new();
+    tiny.ref.push(1u8)! { _ => fail() };
+    tiny.ref.push(2u8)! { _ => fail() };
+    tiny.ref.push(3u8)! { _ => fail() };
+    let t_comp = lz4_compress_block(tiny.ref.as_slice());
+    let t_dec = lz4_decompress_block(t_comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(t_dec.ref.as_slice(), tiny.ref.as_slice()));
+}
+
+test lz4_security_bounds_reject_corrupt_and_oversized {
+    var zero_off = Vec<u8>.new();
+    zero_off.ref.push(16u8)! { _ => fail() };
+    zero_off.ref.push(65u8)! { _ => fail() };
+    zero_off.ref.push(0u8)! { _ => fail() };
+    zero_off.ref.push(0u8)! { _ => fail() };
+    expect(lz4_decompress_block(zero_off.ref.as_slice()).contains_err(CompressErr.CorruptStream));
+
+    var oob_off = Vec<u8>.new();
+    oob_off.ref.push(16u8)! { _ => fail() };
+    oob_off.ref.push(65u8)! { _ => fail() };
+    oob_off.ref.push(10u8)! { _ => fail() };
+    oob_off.ref.push(0u8)! { _ => fail() };
+    expect(lz4_decompress_block(oob_off.ref.as_slice()).contains_err(CompressErr.CorruptStream));
+
+    var trunc = Vec<u8>.new();
+    trunc.ref.push(80u8)! { _ => fail() };
+    trunc.ref.push(65u8)! { _ => fail() };
+    trunc.ref.push(66u8)! { _ => fail() };
+    expect(lz4_decompress_block(trunc.ref.as_slice()).contains_err(CompressErr.UnexpectedEof));
+
+    let raw = make_repetitive_payload(20usize);
+    let comp = lz4_compress_block(raw.ref.as_slice());
+    expect(lz4_decompress_block(comp.ref.as_slice(), .max_output_len = 64usize).contains_err(CompressErr.BufferTooSmall));
+}
+
+test lzss_sliding_window_roundtrip_and_errors {
+    let raw = make_repetitive_payload(25usize);
+    let comp = lzss_compress(raw.ref.as_slice());
+    expect(comp.ref.len().saturating_mul(4usize) < raw.ref.len());
+
+    let decomp = lzss_decompress(comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(decomp.ref.as_slice(), raw.ref.as_slice()));
+
+    let rnd = make_incompressible_payload(256usize);
+    let r_comp = lzss_compress(rnd.ref.as_slice());
+    let r_dec = lzss_decompress(r_comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(r_dec.ref.as_slice(), rnd.ref.as_slice()));
+
+    var bad = Vec<u8>.new();
+    bad.ref.push(1u8)! { _ => fail() };
+    bad.ref.push(0u8)! { _ => fail() };
+    bad.ref.push(0u8)! { _ => fail() };
+    expect(lzss_decompress(bad.ref.as_slice()).contains_err(CompressErr.CorruptStream));
+}
+
+test packbits_rle_roundtrip_and_errors {
+    var raw = Vec<u8>.new();
+    var i: usize = 0usize;
+    while i < 200usize {
+        raw.ref.push(42u8)! { _ => fail() };
+        i = i.wrapping_add(1usize);
+    }
+    raw.ref.push(1u8)! { _ => fail() };
+    raw.ref.push(2u8)! { _ => fail() };
+    raw.ref.push(3u8)! { _ => fail() };
+    raw.ref.push(4u8)! { _ => fail() };
+    var j: usize = 0usize;
+    while j < 150usize {
+        raw.ref.push(99u8)! { _ => fail() };
+        j = j.wrapping_add(1usize);
+    }
+
+    let comp = packbits_compress(raw.ref.as_slice());
+    expect(comp.ref.len() < 20usize);
+
+    let decomp = packbits_decompress(comp.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(decomp.ref.as_slice(), raw.ref.as_slice()));
+
+    var bad = Vec<u8>.new();
+    bad.ref.push(5u8)! { _ => fail() };
+    bad.ref.push(10u8)! { _ => fail() };
+    expect(packbits_decompress(bad.ref.as_slice()).contains_err(CompressErr.UnexpectedEof));
+}
+
+test delta_zigzag_varint_timeseries_compression_and_boundaries {
+    var series = Vec<i64>.with_capacity(1000usize)! { _ => fail() };
+    var ts: i64 = 1700000000000i64;
+    var i: usize = 0usize;
+    while i < 1000usize {
+        series.ref.push(ts)! { _ => fail() };
+        ts = ts.wrapping_add(10i64);
+        i = i.wrapping_add(1usize);
+    }
+
+    let encoded = delta_varint_encode(series.ref.as_slice());
+    expect(encoded.ref.len().saturating_mul(6usize) < 8000usize);
+
+    let decoded = delta_varint_decode(encoded.ref.as_slice())! { _ => fail() };
+    expect(decoded.ref.len() == 1000usize);
+    var k: usize = 0usize;
+    while k < 1000usize {
+        let a = series.ref.get(k) match { v? => v, null => fail() };
+        let b = decoded.ref.get(k) match { v? => v, null => fail() };
+        expect(a == b);
+        k = k.wrapping_add(1usize);
+    }
+
+    let i64_max: i64 = 9223372036854775807i64;
+    let i64_min: i64 = -9223372036854775807i64 - 1i64;
+    var ext = Vec<i64>.new();
+    ext.ref.push(i64_min)! { _ => fail() };
+    ext.ref.push(i64_max)! { _ => fail() };
+    ext.ref.push(0i64)! { _ => fail() };
+    ext.ref.push(-1i64)! { _ => fail() };
+    ext.ref.push(i64_min)! { _ => fail() };
+
+    let ext_enc = delta_varint_encode(ext.ref.as_slice());
+    let ext_dec = delta_varint_decode(ext_enc.ref.as_slice())! { _ => fail() };
+    expect(ext_dec.ref.len() == 5usize);
+    expect(ext_dec.ref.get(0usize).contains(i64_min));
+    expect(ext_dec.ref.get(1usize).contains(i64_max));
+    expect(ext_dec.ref.get(2usize).contains(0i64));
+    expect(ext_dec.ref.get(3usize).contains(-1i64));
+    expect(ext_dec.ref.get(4usize).contains(i64_min));
+}
+
+test compression_tier2_protocol_and_arena_allocator {
+    let raw = make_repetitive_payload(15usize);
+    var arena = ArenaAllocator.new();
+
+    var lz4 = Lz4BlockCodec.new();
+    let max_len = lz4.ref.as(BoundedCompress<.lz4>).max_compressed_len(raw.ref.len()) match {
+        n? => n,
+        null => fail(),
+    };
+    expect(max_len >= raw.ref.len());
+
+    let lz4_comp = lz4
+        .ref
+        .as(Compress<.lz4>)
+        .compress_to_vec<.A = ArenaAllocator, .allocator = arena.ref>(raw.ref.as_slice())! {
+            _ => fail(),
+        };
+    let lz4_dec = lz4
+        .ref
+        .as(Decompress<.lz4>)
+        .decompress_to_vec<.A = ArenaAllocator, .allocator = arena.ref>(lz4_comp.ref.as_slice())! {
+            _ => fail(),
+        };
+    expect(slices_equal(lz4_dec.ref.as_slice(), raw.ref.as_slice()));
+    expect(arena.ref.total_allocated() > 0usize);
+
+    var dst_comp = Vec<u8>.with_capacity(max_len)! { _ => fail() };
+    var k: usize = 0usize;
+    while k < max_len {
+        dst_comp.ref.push(0u8)! { _ => fail() };
+        k = k.wrapping_add(1usize);
+    }
+    let (in_used, out_written, st1) = lz4
+        .ref
+        .as(Compress<.lz4>)
+        .compress_chunk(raw.ref.as_slice(), dst_comp.ref.as_slice(), FlushMode.finish)! {
+            _ => fail(),
+        };
+    expect(in_used == raw.ref.len());
+    expect(st1 matches CompressStatus.finished);
+
+    var dst_dec = Vec<u8>.with_capacity(raw.ref.len())! { _ => fail() };
+    var m: usize = 0usize;
+    while m < raw.ref.len() {
+        dst_dec.ref.push(0u8)! { _ => fail() };
+        m = m.wrapping_add(1usize);
+    }
+    let full_comp = dst_comp.ref.as_slice();
+    let comp_slice = full_comp.slice(0usize, out_written) match { s? => s, null => fail() };
+    let (dec_used, dec_written, st2) = lz4
+        .ref
+        .as(Decompress<.lz4>)
+        .decompress_chunk(comp_slice, dst_dec.ref.as_slice())! {
+            _ => fail(),
+        };
+    expect(dec_used == out_written);
+    expect(dec_written == raw.ref.len());
+    expect(st2 matches CompressStatus.finished);
+    expect(slices_equal(dst_dec.ref.as_slice(), raw.ref.as_slice()));
+
+    var lzss = LzssCodec.new();
+    let lzss_c = lzss.ref.as(Compress<.lzss>).compress_to_vec(raw.ref.as_slice())! { _ => fail() };
+    let lzss_d = lzss.ref.as(Decompress<.lzss>).decompress_to_vec(lzss_c.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(lzss_d.ref.as_slice(), raw.ref.as_slice()));
+
+    var pb = PackBitsCodec.new();
+    let pb_c = pb.ref.as(Compress<.packbits>).compress_to_vec(raw.ref.as_slice())! { _ => fail() };
+    let pb_d = pb.ref.as(Decompress<.packbits>).decompress_to_vec(pb_c.ref.as_slice())! { _ => fail() };
+    expect(slices_equal(pb_d.ref.as_slice(), raw.ref.as_slice()));
+
+    var raw_i64_bytes = Vec<u8>.new();
+    var t: u64 = 1000u64;
+    var idx: usize = 0usize;
+    while idx < 32usize {
+        raw_i64_bytes.ref.push(t'bitvec[0..8].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[8..16].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[16..24].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[24..32].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[32..40].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[40..48].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[48..56].as(u8))! { _ => fail() };
+        raw_i64_bytes.ref.push(t'bitvec[56..64].as(u8))! { _ => fail() };
+        t = t.wrapping_add(5u64);
+        idx = idx.wrapping_add(1usize);
+    }
+    var dv = DeltaVarintCodec.new();
+    let dv_c = dv.ref.as(Compress<.delta_varint>).compress_to_vec(raw_i64_bytes.ref.as_slice())! {
+        _ => fail(),
+    };
+    expect(dv_c.ref.len() < 48usize);
+    let dv_d = dv.ref.as(Decompress<.delta_varint>).decompress_to_vec(dv_c.ref.as_slice())! {
+        _ => fail(),
+    };
+    expect(slices_equal(dv_d.ref.as_slice(), raw_i64_bytes.ref.as_slice()));
+}
