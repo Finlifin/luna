@@ -48,11 +48,13 @@ pub trait TextCodec where charset: Symbol {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             };
-            String<.A = A, .allocator = allocator>.from_utf8(buffer)
+            let out_s = String<.A = A, .allocator = allocator>.from_utf8(buffer)!;
+            out_s
         } else {
             var buffer = Vec<u8, .A = A, .allocator = allocator>.with_capacity(bound)!;
             let _ = self.as(TextCodec<charset>).decode_to_utf8(input, buffer.ref)!;
-            String<.A = A, .allocator = allocator>.from_utf8(buffer)
+            let out_s = String<.A = A, .allocator = allocator>.from_utf8(buffer)!;
+            out_s
         }
     }
 
@@ -109,7 +111,8 @@ pub trait WireEncode where scheme: Symbol {
         } else {
             self.as(WireEncode<scheme>).encode_wire(input, buffer.ref)!;
         }
-        String<.A = A, .allocator = allocator>.from_utf8(buffer)
+        let out_s = String<.A = A, .allocator = allocator>.from_utf8(buffer)!;
+        out_s
     }
 
     fn decode_wire_to_vec(

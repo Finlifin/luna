@@ -224,12 +224,12 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
-        lzss_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
+        return lzss_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
             AllocErr.OutOfMemory => builtin.control.runtime_abort(),
             AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-        }
+        };
     } else {
-        lzss_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)
+        return lzss_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len);
     }
 }
 
@@ -266,13 +266,13 @@ impl Compress<.lzss> for LzssCodec {
     fn compress_to_vec(
         *self,
         input: Slice<u8>,
-    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        lzss_compress_alloc<.A = A, .allocator = allocator>(input)
+        lzss_compress<.A = A, .allocator = allocator>(input)
     }
 
     fn reset(*self) {}
@@ -292,13 +292,13 @@ impl Decompress<.lzss> for LzssCodec {
     fn decompress_to_vec(
         *self,
         input: Slice<u8>,
-    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        lzss_decompress_alloc<.A = A, .allocator = allocator>(input, self.max_output_len.*)
+        lzss_decompress<.A = A, .allocator = allocator>(input, .max_output_len = self.max_output_len.*)
     }
 
     fn reset(*self) {}

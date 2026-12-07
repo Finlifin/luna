@@ -280,12 +280,12 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
-        lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
+        return lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
             AllocErr.OutOfMemory => builtin.control.runtime_abort(),
             AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-        }
+        };
     } else {
-        lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len)
+        return lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len);
     }
 }
 
@@ -376,13 +376,13 @@ impl Compress<.lz4> for Lz4BlockCodec {
     fn compress_to_vec(
         *self,
         input: Slice<u8>,
-    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        lz4_compress_block_alloc<.A = A, .allocator = allocator>(input)
+        lz4_compress_block<.A = A, .allocator = allocator>(input)
     }
 
     fn reset(*self) {}
@@ -401,13 +401,13 @@ impl Decompress<.lz4> for Lz4BlockCodec {
     fn decompress_to_vec(
         *self,
         input: Slice<u8>,
-    ) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, self.max_output_len.*)
+        lz4_decompress_block<.A = A, .allocator = allocator>(input, .max_output_len = self.max_output_len.*)
     }
 
     fn reset(*self) {}
