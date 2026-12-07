@@ -7,12 +7,12 @@ use datetime.{
     Calendar,
     CivilDate,
     CivilTime,
+    ComptimeCalendar,
     DateTimeErr,
     DateTimeFormat,
     TimeZone,
     UtcOffset,
     Weekday,
-    local_timezone,
     system_clock,
 };
 use calendar.{
@@ -33,6 +33,40 @@ use rfc3339.{Iso8601Codec, Rfc3339Codec, parse_iso8601, parse_rfc3339};
 
 fn assert_true(cond: bool) {
     assumes cond;
+}
+
+-- Generic trait-conformance helpers (verify protocol impls without `.as(Trait)` noise).
+fn generic_cal_leap(cal: *C, year: i32) -> bool where C :- Calendar<.gregorian> {
+    cal.is_leap_year(year)
+}
+
+fn generic_cal_epoch_days(cal: *C, date: CivilDate) -> !DateTimeErr i64
+where
+    C :- Calendar<.gregorian>,
+{
+    cal.to_epoch_days(date)
+}
+
+fn generic_tz_name(tz: *Z) -> str where Z :- TimeZone {
+    tz.zone_name()
+}
+
+fn generic_fmt_parse(fmt: *F, input: str) -> !DateTimeErr Tuple<i128, UtcOffset>
+where
+    F :- DateTimeFormat<.rfc3339>,
+{
+    fmt.parse_timestamp(input)
+}
+
+comptime fn generic_ct_leap(cal: C, year: i32) -> bool where C :- ComptimeCalendar<.gregorian> {
+    cal.is_leap_year(year)
+}
+
+comptime fn generic_ct_epoch_days(cal: C, date: CivilDate) -> !DateTimeErr i64
+where
+    C :- ComptimeCalendar<.gregorian>,
+{
+    cal.to_epoch_days(date)
 }
 
 -- Zero-heap stack ByteWriter proving zero-allocation RFC 3339 formatting.
@@ -91,37 +125,30 @@ impl ByteWriter for StackBuf64 {
 
 test gregorian_leap_year_rules {
     let cal = GregorianCalendar.new();
-    let l2000 = cal.ref.as(Calendar<.gregorian>).is_leap_year(2000i32);
-    let l2400 = cal.ref.as(Calendar<.gregorian>).is_leap_year(2400i32);
-    let l1900 = cal.ref.as(Calendar<.gregorian>).is_leap_year(1900i32);
-    let l2100 = cal.ref.as(Calendar<.gregorian>).is_leap_year(2100i32);
-    let l2024 = cal.ref.as(Calendar<.gregorian>).is_leap_year(2024i32);
-    let l2023 = cal.ref.as(Calendar<.gregorian>).is_leap_year(2023i32);
-    let l0 = is_leap_year_gregorian(0i32);
-    assumes l2000;
-    assumes l2400;
-    assumes not l1900;
-    assumes not l2100;
-    assumes l2024;
-    assumes not l2023;
-    assumes l0;
+    assert_true(cal.ref.is_leap_year(2000i32));
+    assert_true(cal.ref.is_leap_year(2400i32));
+    assert_true(not cal.ref.is_leap_year(1900i32));
+    assert_true(not cal.ref.is_leap_year(2100i32));
+    assert_true(cal.ref.is_leap_year(2024i32));
+    assert_true(not cal.ref.is_leap_year(2023i32));
+    assert_true(is_leap_year_gregorian(0i32));
+    assert_true(generic_cal_leap(cal.ref, 2000i32));
+    assert_true(not generic_cal_leap(cal.ref, 1900i32));
 
-    let feb_2000 = cal.ref.as(Calendar<.gregorian>).days_in_month(2000i32, 2u8)! {
-        _ => { assumes false; 0u8 },
-    };
-    let feb_1900 = cal.ref.as(Calendar<.gregorian>).days_in_month(1900i32, 2u8)! {
-        _ => { assumes false; 0u8 },
-    };
-    let feb_2100 = cal.ref.as(Calendar<.gregorian>).days_in_month(2100i32, 2u8)! {
-        _ => { assumes false; 0u8 },
-    };
-    let feb_2024 = cal.ref.as(Calendar<.gregorian>).days_in_month(2024i32, 2u8)! {
-        _ => { assumes false; 0u8 },
-    };
+    let feb_2000 = cal.ref.days_in_month(2000i32, 2u8)! { _ => { assumes false; 0u8 } };
+    let feb_1900 = cal.ref.days_in_month(1900i32, 2u8)! { _ => { assumes false; 0u8 } };
+    let feb_2100 = cal.ref.days_in_month(2100i32, 2u8)! { _ => { assumes false; 0u8 } };
+    let feb_2024 = cal.ref.days_in_month(2024i32, 2u8)! { _ => { assumes false; 0u8 } };
+    let jul = cal.ref.days_in_month(2024i32, 7u8)! { _ => { assumes false; 0u8 } };
+    let aug = cal.ref.days_in_month(2024i32, 8u8)! { _ => { assumes false; 0u8 } };
+    let sep = cal.ref.days_in_month(2024i32, 9u8)! { _ => { assumes false; 0u8 } };
     assumes feb_2000 == 29u8;
     assumes feb_1900 == 28u8;
     assumes feb_2100 == 28u8;
     assumes feb_2024 == 29u8;
+    assumes jul == 31u8;
+    assumes aug == 31u8;
+    assumes sep == 30u8;
 }
 
 test hinnant_epoch_and_negative_dates_roundtrip {
@@ -131,80 +158,46 @@ test hinnant_epoch_and_negative_dates_roundtrip {
     let epoch = make_civil_date(1970i32, 1u8, 1u8)! {
         _ => { assumes false; CivilDate { year: 0i32, month: 1u8, day: 1u8 } },
     };
-    let d0 = cal.ref.as(Calendar<.gregorian>).to_epoch_days(epoch)! {
-        _ => { assumes false; -999i64 },
-    };
-    let wd0 = cal.ref.as(Calendar<.gregorian>).weekday_of(epoch)! {
-        _ => { assumes false; Weekday.monday },
-    };
+    let d0 = generic_cal_epoch_days(cal.ref, epoch)! { _ => { assumes false; -999i64 } };
+    let wd0 = cal.ref.weekday_of(epoch)! { _ => { assumes false; Weekday.monday } };
     assumes d0 == 0i64;
     assert_true(wd0 == Weekday.thursday);
 
     -- 1969-12-31 == day -1 (Wednesday)
-    let pre = make_civil_date(1969i32, 12u8, 31u8)! {
-        _ => { assumes false; epoch },
-    };
-    let dm1 = days_from_civil(pre)! {
-        _ => { assumes false; 0i64 },
-    };
-    let wd_pre = weekday_of_date(pre)! {
-        _ => { assumes false; Weekday.monday },
-    };
+    let pre = make_civil_date(1969i32, 12u8, 31u8)! { _ => { assumes false; epoch } };
+    let dm1 = days_from_civil(pre)! { _ => { assumes false; 0i64 } };
+    let wd_pre = weekday_of_date(pre)! { _ => { assumes false; Weekday.monday } };
     assumes dm1 == -1i64;
     assert_true(wd_pre == Weekday.wednesday);
 
     -- 1969-07-20 Apollo 11 moon landing (Sunday, day -165)
-    let apollo = make_civil_date(1969i32, 7u8, 20u8)! {
-        _ => { assumes false; epoch },
-    };
-    let d_apollo = days_from_civil(apollo)! {
-        _ => { assumes false; 0i64 },
-    };
-    let apollo_back = civil_from_days(d_apollo)! {
-        _ => { assumes false; epoch },
-    };
-    let wd_apollo = weekday_of_date(apollo)! {
-        _ => { assumes false; Weekday.monday },
-    };
+    let apollo = make_civil_date(1969i32, 7u8, 20u8)! { _ => { assumes false; epoch } };
+    let d_apollo = days_from_civil(apollo)! { _ => { assumes false; 0i64 } };
+    let apollo_back = civil_from_days(d_apollo)! { _ => { assumes false; epoch } };
+    let wd_apollo = weekday_of_date(apollo)! { _ => { assumes false; Weekday.monday } };
     assumes d_apollo == -165i64;
     assert_true(apollo_back == apollo);
     assert_true(wd_apollo == Weekday.sunday);
 
     -- 2000-02-29 (Tuesday, day 11016)
-    let leap2000 = make_civil_date(2000i32, 2u8, 29u8)! {
-        _ => { assumes false; epoch },
-    };
-    let d2000 = days_from_civil(leap2000)! {
-        _ => { assumes false; 0i64 },
-    };
-    let wd2000 = weekday_of_date(leap2000)! {
-        _ => { assumes false; Weekday.monday },
-    };
+    let leap2000 = make_civil_date(2000i32, 2u8, 29u8)! { _ => { assumes false; epoch } };
+    let d2000 = days_from_civil(leap2000)! { _ => { assumes false; 0i64 } };
+    let wd2000 = weekday_of_date(leap2000)! { _ => { assumes false; Weekday.monday } };
     assumes d2000 == 11016i64;
     assert_true(wd2000 == Weekday.tuesday);
 
     -- 2024-02-29 (Thursday, day 19782)
-    let leap2024 = make_civil_date(2024i32, 2u8, 29u8)! {
-        _ => { assumes false; epoch },
-    };
-    let d2024 = days_from_civil(leap2024)! {
-        _ => { assumes false; 0i64 },
-    };
-    let wd2024 = weekday_of_date(leap2024)! {
-        _ => { assumes false; Weekday.monday },
-    };
+    let leap2024 = make_civil_date(2024i32, 2u8, 29u8)! { _ => { assumes false; epoch } };
+    let d2024 = days_from_civil(leap2024)! { _ => { assumes false; 0i64 } };
+    let wd2024 = weekday_of_date(leap2024)! { _ => { assumes false; Weekday.monday } };
     assumes d2024 == 19782i64;
     assert_true(wd2024 == Weekday.thursday);
 
     -- Sweep across negative BCE/early-CE era boundary (year 0 transition)
     var day: i64 = -720000i64;
     while day <= -719000i64 {
-        let c = civil_from_days(day)! {
-            _ => { assumes false; epoch },
-        };
-        let back = days_from_civil(c)! {
-            _ => { assumes false; 0i64 },
-        };
+        let c = civil_from_days(day)! { _ => { assumes false; epoch } };
+        let back = days_from_civil(c)! { _ => { assumes false; 0i64 } };
         assumes back == day;
         day = day + 1i64;
     }
@@ -224,12 +217,8 @@ test hinnant_epoch_and_negative_dates_roundtrip {
 
 test ordinal_day_and_iso8601_week_numbers {
     let d_leap_end = CivilDate { year: 2024i32, month: 12u8, day: 31u8 };
-    let ord_leap = ordinal_day(d_leap_end)! {
-        _ => { assumes false; 0u16 },
-    };
-    let day60 = date_from_ordinal(2024i32, 60u16)! {
-        _ => { assumes false; d_leap_end },
-    };
+    let ord_leap = ordinal_day(d_leap_end)! { _ => { assumes false; 0u16 } };
+    let day60 = date_from_ordinal(2024i32, 60u16)! { _ => { assumes false; d_leap_end } };
     assumes ord_leap == 366u16;
     assert_true(day60 == CivilDate { year: 2024i32, month: 2u8, day: 29u8 });
 
@@ -239,31 +228,26 @@ test ordinal_day_and_iso8601_week_numbers {
     assumes ord_common == 365u16;
 
     -- Classic ISO-8601 week boundary test vectors:
-    -- 2019-12-30 (Mon) -> 2020-W01
     let w1 = iso_week(CivilDate { year: 2019i32, month: 12u8, day: 30u8 })! {
         _ => { assumes false; IsoWeek.new(0i32, 0u8) },
     };
     assert_true(w1 == IsoWeek.new(2020i32, 1u8));
 
-    -- 2020-12-31 (Thu) -> 2020-W53
     let w2 = iso_week(CivilDate { year: 2020i32, month: 12u8, day: 31u8 })! {
         _ => { assumes false; IsoWeek.new(0i32, 0u8) },
     };
     assert_true(w2 == IsoWeek.new(2020i32, 53u8));
 
-    -- 2021-01-01 (Fri) -> 2020-W53
     let w3 = iso_week(CivilDate { year: 2021i32, month: 1u8, day: 1u8 })! {
         _ => { assumes false; IsoWeek.new(0i32, 0u8) },
     };
     assert_true(w3 == IsoWeek.new(2020i32, 53u8));
 
-    -- 2021-01-04 (Mon) -> 2021-W01
     let w4 = iso_week(CivilDate { year: 2021i32, month: 1u8, day: 4u8 })! {
         _ => { assumes false; IsoWeek.new(0i32, 0u8) },
     };
     assert_true(w4 == IsoWeek.new(2021i32, 1u8));
 
-    -- 2026-12-31 (Thu) -> 2026-W53
     let w5 = iso_week(CivilDate { year: 2026i32, month: 12u8, day: 31u8 })! {
         _ => { assumes false; IsoWeek.new(0i32, 0u8) },
     };
@@ -274,21 +258,15 @@ test rfc3339_zero_alloc_format_and_parse_roundtrip {
     let utc0 = UtcOffset { total_seconds: 0i32 };
     let codec = Rfc3339Codec.new();
 
-    -- Parse UTC timestamp with 9-digit nanosecond fraction
-    let (nanos_utc, off_utc) = codec.ref.as(DateTimeFormat<.rfc3339>).parse_timestamp(
-        "2024-02-29T23:59:59.123456789Z",
-    )! {
+    -- Parse UTC timestamp with 9-digit nanosecond fraction via generic DateTimeFormat bound
+    let (nanos_utc, off_utc) = generic_fmt_parse(codec.ref, "2024-02-29T23:59:59.123456789Z")! {
         _ => { assumes false; (0i128, utc0) },
     };
-    let is_utc = off_utc.is_utc();
-    assumes is_utc;
+    assert_true(off_utc.is_utc());
 
     var stack_buf = StackBuf64.new();
-    codec.ref.as(DateTimeFormat<.rfc3339>).format_timestamp(nanos_utc, off_utc, stack_buf.ref)! {
-        _ => assumes false,
-    };
-    let eq_utc = stack_buf.ref.equals_str("2024-02-29T23:59:59.123456789Z");
-    assumes eq_utc;
+    codec.ref.format_timestamp(nanos_utc, off_utc, stack_buf.ref)! { _ => assumes false };
+    assert_true(stack_buf.ref.equals_str("2024-02-29T23:59:59.123456789Z"));
 
     -- Parse UTC and format in Asia/Shanghai (+08:00) with fixed 3 fractional digits
     let (nanos_cst, _off_cst) = parse_rfc3339("2026-12-06T20:41:50.5Z")! {
@@ -297,19 +275,13 @@ test rfc3339_zero_alloc_format_and_parse_roundtrip {
     let tz_shanghai = FixedTimeZone.from_hours_minutes("Asia/Shanghai", 8i32, .minutes = 0i32)! {
         _ => { assumes false; FixedTimeZone.utc() },
     };
-    let off_sh = tz_shanghai.ref.as(TimeZone).offset_at_utc(nanos_cst)! {
-        _ => { assumes false; utc0 },
-    };
-    let sh_secs = off_sh.total_seconds();
-    assumes sh_secs == 28800i32;
+    let off_sh = tz_shanghai.ref.offset_at_utc(nanos_cst)! { _ => { assumes false; utc0 } };
+    assert_true(off_sh.total_seconds() == 28800i32);
 
     let codec_ms = Rfc3339Codec.new(.fractional_digits = 3u8);
     var buf_sh = StackBuf64.new();
-    codec_ms.ref.as(DateTimeFormat<.rfc3339>).format_timestamp(nanos_cst, off_sh, buf_sh.ref)! {
-        _ => assumes false,
-    };
-    let eq_sh = buf_sh.ref.equals_str("2026-12-07T04:41:50.500+08:00");
-    assumes eq_sh;
+    codec_ms.ref.format_timestamp(nanos_cst, off_sh, buf_sh.ref)! { _ => assumes false };
+    assert_true(buf_sh.ref.equals_str("2026-12-07T04:41:50.500+08:00"));
 
     -- Parse back and verify exact UTC instant equality
     let (reparsed_nanos, reparsed_off) = parse_rfc3339("2026-12-07T04:41:50.500+08:00")! {
@@ -322,16 +294,12 @@ test rfc3339_zero_alloc_format_and_parse_roundtrip {
     let (nanos_pre, off_pre) = parse_rfc3339("1969-12-31T18:29:59.25-05:30")! {
         _ => { assumes false; (0i128, utc0) },
     };
-    let pre_secs = off_pre.total_seconds();
     assumes nanos_pre == -750000000i128;
-    assumes pre_secs == -19800i32;
+    assert_true(off_pre.total_seconds() == -19800i32);
 
     var buf_pre = StackBuf64.new();
-    codec.ref.as(DateTimeFormat<.rfc3339>).format_timestamp(nanos_pre, off_pre, buf_pre.ref)! {
-        _ => assumes false,
-    };
-    let eq_pre = buf_pre.ref.equals_str("1969-12-31T18:29:59.25-05:30");
-    assumes eq_pre;
+    codec.ref.format_timestamp(nanos_pre, off_pre, buf_pre.ref)! { _ => assumes false };
+    assert_true(buf_pre.ref.equals_str("1969-12-31T18:29:59.25-05:30"));
 
     -- Verify ISO-8601 compact offset (+0900) accepted by Iso8601Codec but rejected by strict Rfc3339Codec
     let strict_rejects_compact = parse_rfc3339("2025-05-01T12:00:00+0900") match {
@@ -341,17 +309,30 @@ test rfc3339_zero_alloc_format_and_parse_roundtrip {
     assumes strict_rejects_compact;
 
     let iso_codec = Iso8601Codec.new();
-    let (iso_nanos, iso_off) = iso_codec.ref.as(DateTimeFormat<.iso8601>).parse_timestamp(
-        "2025-05-01T12:00:00+0900",
-    )! {
+    let (iso_nanos, iso_off) = iso_codec.ref.parse_timestamp("2025-05-01T12:00:00+0900")! {
         _ => { assumes false; (0i128, utc0) },
     };
-    let iso_secs = iso_off.total_seconds();
-    assumes iso_secs == 32400i32;
+    assert_true(iso_off.total_seconds() == 32400i32);
     let (rfc_nanos, _) = parse_rfc3339("2025-05-01T03:00:00Z")! {
         _ => { assumes false; (0i128, utc0) },
     };
     assumes iso_nanos == rfc_nanos;
+
+    -- Edge cases: year 0000, year 9999, lowercase 't'/'z', space separator, use_z_for_utc = false
+    let (y0_ns, _) = parse_rfc3339("0000-01-01t00:00:00.000001z")! {
+        _ => { assumes false; (0i128, utc0) },
+    };
+    var buf_y0 = StackBuf64.new();
+    let codec_plus0 = Rfc3339Codec.new(.use_z_for_utc = false);
+    codec_plus0.ref.format_timestamp(y0_ns, utc0, buf_y0.ref)! { _ => assumes false };
+    assert_true(buf_y0.ref.equals_str("0000-01-01T00:00:00.000001+00:00"));
+
+    let (y9_ns, y9_off) = parse_iso8601("9999-12-31 23:59:59.05-0530")! {
+        _ => { assumes false; (0i128, utc0) },
+    };
+    var buf_y9 = StackBuf64.new();
+    codec.ref.format_timestamp(y9_ns, y9_off, buf_y9.ref)! { _ => assumes false };
+    assert_true(buf_y9.ref.equals_str("9999-12-31T23:59:59.05-05:30"));
 }
 
 test rfc3339_rejects_malformed_inputs {
@@ -375,11 +356,16 @@ test rfc3339_rejects_malformed_inputs {
         error DateTimeErr.ParseFailed => true,
         _ => false,
     };
+    let e6 = parse_rfc3339("2024-01-01T00:00:00+24:00") match {
+        error DateTimeErr.ParseFailed => true,
+        _ => false,
+    };
     assumes e1;
     assumes e2;
     assumes e3;
     assumes e4;
     assumes e5;
+    assumes e6;
 }
 
 test datetime_arithmetic_timezone_and_arena_formatting {
@@ -391,58 +377,37 @@ test datetime_arithmetic_timezone_and_arena_formatting {
         offset: utc0,
     };
 
-    let t2330 = make_civil_time(23u8, 30u8, 0u8)! {
-        _ => { assumes false; midnight },
-    };
+    let t2330 = make_civil_time(23u8, 30u8, 0u8)! { _ => { assumes false; midnight } };
     let dt_utc = CivilDateTime.new(
         CivilDate { year: 2024i32, month: 2u8, day: 28u8 },
         t2330,
-    )! {
-        _ => { assumes false; fallback_dt },
-    };
+    )! { _ => { assumes false; fallback_dt } };
 
     -- Adding 1 hour crosses into leap day 2024-02-29 00:30:00
-    let next_hour = dt_utc.add_seconds(3600i64)! {
-        _ => { assumes false; dt_utc },
-    };
-    let nh_date = next_hour.date();
-    let nh_h = next_hour.time().hour();
-    let nh_m = next_hour.time().minute();
-    assert_true(nh_date == CivilDate { year: 2024i32, month: 2u8, day: 29u8 });
-    assumes nh_h == 0u8;
-    assumes nh_m == 30u8;
+    let next_hour = dt_utc.add_seconds(3600i64)! { _ => { assumes false; dt_utc } };
+    assert_true(next_hour.date() == CivilDate { year: 2024i32, month: 2u8, day: 29u8 });
+    assert_true(next_hour.time().hour() == 0u8);
+    assert_true(next_hour.time().minute() == 30u8);
 
     -- Adding 1 day crosses into 2024-03-01 00:30:00
-    let next_day = next_hour.add_days(1i64)! {
-        _ => { assumes false; dt_utc },
-    };
-    let nd_date = next_day.date();
-    let diff = next_day.diff_nanos(dt_utc)! {
-        _ => { assumes false; 0i128 },
-    };
-    assert_true(nd_date == CivilDate { year: 2024i32, month: 3u8, day: 1u8 });
+    let next_day = next_hour.add_days(1i64)! { _ => { assumes false; dt_utc } };
+    let diff = next_day.diff_nanos(dt_utc)! { _ => { assumes false; 0i128 } };
+    assert_true(next_day.date() == CivilDate { year: 2024i32, month: 3u8, day: 1u8 });
     assumes diff == 90000000000000i128;
 
     -- Timezone conversion + ArenaAllocator string formatting
     let tz_nyc = FixedTimeZone.from_hours_minutes("America/New_York", -5i32)! {
         _ => { assumes false; FixedTimeZone.utc() },
     };
-    let in_nyc = next_hour.in_timezone(tz_nyc.ref)! {
-        _ => { assumes false; dt_utc },
-    };
-    let nyc_date = in_nyc.date();
-    let nyc_h = in_nyc.time().hour();
-    let nyc_m = in_nyc.time().minute();
-    assert_true(nyc_date == CivilDate { year: 2024i32, month: 2u8, day: 28u8 });
-    assumes nyc_h == 19u8;
-    assumes nyc_m == 30u8;
+    let in_nyc = next_hour.in_timezone(tz_nyc.ref)! { _ => { assumes false; dt_utc } };
+    assert_true(in_nyc.date() == CivilDate { year: 2024i32, month: 2u8, day: 28u8 });
+    assert_true(in_nyc.time().hour() == 19u8);
+    assert_true(in_nyc.time().minute() == 30u8);
 
     -- Format using custom ArenaAllocator via runtime-dependent allocator clause
     var arena = ArenaAllocator.new();
     let codec = Rfc3339Codec.new(.fractional_digits = 0u8);
-    let utc_ns = in_nyc.to_utc_nanos()! {
-        _ => { assumes false; 0i128 },
-    };
+    let utc_ns = in_nyc.to_utc_nanos()! { _ => { assumes false; 0i128 } };
     let formatted = codec.ref.format_to_string<.A = ArenaAllocator, .allocator = arena.ref>(
         utc_ns,
         in_nyc.offset(),
@@ -452,15 +417,13 @@ test datetime_arithmetic_timezone_and_arena_formatting {
             String<.A = ArenaAllocator, .allocator = arena.ref>.new()
         },
     };
-    let fmt_ok = formatted.ref.equals_str("2024-02-28T19:30:00-05:00");
-    assumes fmt_ok;
+    assert_true(formatted.ref.equals_str("2024-02-28T19:30:00-05:00"));
 
-    -- Also verify default allocator path (zero AllocErr!)
+    -- Default allocator path: zero AllocErr (only DateTimeErr!)
     let formatted_default = codec.ref.format_to_string(utc_ns, in_nyc.offset())! {
         _ => { assumes false; String.new() },
     };
-    let fmt_def_ok = formatted_default.ref.equals_str("2024-02-28T19:30:00-05:00");
-    assumes fmt_def_ok;
+    assert_true(formatted_default.ref.equals_str("2024-02-28T19:30:00-05:00"));
 }
 
 test system_clock_and_local_timezone_effect_handler {
@@ -485,28 +448,21 @@ test system_clock_and_local_timezone_effect_handler {
         _ => { assumes false; fallback_dt },
     };
     -- 1700000000 UTC = 2023-11-14T22:13:20Z = 2023-11-15T07:13:20+09:00
-    let dt_date = dt.date();
-    let dt_h = dt.time().hour();
-    let dt_m = dt.time().minute();
-    let dt_s = dt.time().second();
-    assert_true(dt_date == CivilDate { year: 2023i32, month: 11u8, day: 15u8 });
-    assumes dt_h == 7u8;
-    assumes dt_m == 13u8;
-    assumes dt_s == 20u8;
-    let zname = tz_tokyo.ref.as(TimeZone).zone_name();
-    assert_true(zname == "Asia/Tokyo");
+    assert_true(dt.date() == CivilDate { year: 2023i32, month: 11u8, day: 15u8 });
+    assert_true(dt.time().hour() == 7u8);
+    assert_true(dt.time().minute() == 13u8);
+    assert_true(dt.time().second() == 20u8);
+    assert_true(generic_tz_name(tz_tokyo.ref) == "Asia/Tokyo");
+    assert_true(tz_tokyo.ref.zone_name() == "Asia/Tokyo");
 }
 
-const COMPTIME_LEAP_2000: bool =
-    GregorianCalendar {}.as(datetime.ComptimeCalendar<.gregorian>).is_leap_year(2000i32);
-const COMPTIME_LEAP_1900: bool =
-    GregorianCalendar {}.as(datetime.ComptimeCalendar<.gregorian>).is_leap_year(1900i32);
+const COMPTIME_LEAP_2000: bool = generic_ct_leap(GregorianCalendar {}, 2000i32);
+const COMPTIME_LEAP_1900: bool = generic_ct_leap(GregorianCalendar {}, 1900i32);
 const COMPTIME_EPOCH_DAYS_2024_02_29: i64 =
-    GregorianCalendar {}
-        .as(datetime.ComptimeCalendar<.gregorian>)
-        .to_epoch_days(CivilDate { year: 2024i32, month: 2u8, day: 29u8 })! {
-            _ => -1i64,
-        };
+    generic_ct_epoch_days(
+        GregorianCalendar {},
+        CivilDate { year: 2024i32, month: 2u8, day: 29u8 },
+    )! { _ => -1i64 };
 
 test comptime_calendar_dual_evaluation {
     assumes COMPTIME_LEAP_2000;

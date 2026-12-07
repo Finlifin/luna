@@ -1,0 +1,169 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator};
+use ast.{BinaryOp, ExprNode, ExprTree, UnaryOp, Value};
+use cursor.Span;
+use eval.{eval_binary_eager, eval_builtin_call, eval_unary_value};
+
+{-
+    In-place constant-folding optimization pass over `ExprTree`.
+    Flattened with early-guard helpers (max indent <= 3) for constant unary,
+    binary, dead-ternary-branch elimination, and pure builtin calls.
+-}
+
+fn fold_unary(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    node_id: usize,
+    op: UnaryOp,
+    child: usize,
+    sp: Span,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var folded = fold_node<A, alloc>(tree, child)!;
+    let cv = tree.literal_value(child) match {
+        v? => v,
+        null => return folded,
+    };
+    let res = eval_unary_value(op, cv) match {
+        ok! => ok,
+        error _ => return folded,
+    };
+    tree.set_node(node_id, ExprNode.from_value(res, sp));
+    folded.wrapping_add(1usize)
+}
+
+fn fold_binary(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    node_id: usize,
+    op: BinaryOp,
+    lhs: usize,
+    rhs: usize,
+    sp: Span,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var folded = fold_node<A, alloc>(tree, lhs)!;
+    folded = folded.wrapping_add(fold_node<A, alloc>(tree, rhs)!);
+    let lval = tree.literal_value(lhs) match {
+        v? => v,
+        null => return folded,
+    };
+    let rval = tree.literal_value(rhs) match {
+        v? => v,
+        null => return folded,
+    };
+    let res = eval_binary_eager(op, lval, rval) match {
+        ok! => ok,
+        error _ => return folded,
+    };
+    tree.set_node(node_id, ExprNode.from_value(res, sp));
+    folded.wrapping_add(1usize)
+}
+
+fn fold_ternary(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    node_id: usize,
+    cond_id: usize,
+    then_id: usize,
+    else_id: usize,
+    sp: Span,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var folded = fold_node<A, alloc>(tree, cond_id)!;
+    folded = folded.wrapping_add(fold_node<A, alloc>(tree, then_id)!);
+    folded = folded.wrapping_add(fold_node<A, alloc>(tree, else_id)!);
+    let cv = tree.literal_value(cond_id) match {
+        v? => v,
+        null => return folded,
+    };
+    let flag = cv.as_bool() match {
+        b? => b,
+        null => return folded,
+    };
+    let chosen_id = if flag { then_id } else { else_id };
+    let chosen = tree.node(chosen_id) match {
+        cn? => cn,
+        null => ExprNode.error_node(sp),
+    };
+    tree.set_node(node_id, chosen);
+    folded.wrapping_add(1usize)
+}
+
+fn fold_call(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    node_id: usize,
+    ident_id: usize,
+    arg_start: usize,
+    arg_count: usize,
+    sp: Span,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var folded: usize = 0usize;
+    var all_const = true;
+    var arg_vals = Vec<Value, .A = A, .allocator = alloc>.with_capacity(arg_count)!;
+    var i: usize = 0usize;
+    while i < arg_count {
+        let arg_node = tree.arg_node(arg_start.wrapping_add(i)) match {
+            v? => v,
+            null => {
+                all_const = false;
+                break;
+            },
+        };
+        folded = folded.wrapping_add(fold_node<A, alloc>(tree, arg_node)!);
+        tree.literal_value(arg_node) match {
+            cv? => arg_vals.ref.push(cv)!,
+            null => { all_const = false; },
+        }
+        i = i.wrapping_add(1usize);
+    }
+    if not all_const {
+        return folded;
+    }
+    let fname = tree.ident_name(ident_id) match {
+        s? => s,
+        null => "",
+    };
+    let res = eval_builtin_call(fname, arg_vals.ref.as_slice()) match {
+        ok! => ok,
+        error _ => return folded,
+    };
+    tree.set_node(node_id, ExprNode.from_value(res, sp));
+    folded.wrapping_add(1usize)
+}
+
+pub fn fold_node(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    node_id: usize,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = tree.node(node_id) match {
+        v? => v,
+        null => return 0usize,
+    };
+    n match {
+        .unary(op, child, sp) => fold_unary<A, alloc>(tree, node_id, op, child, sp),
+        .binary(op, lhs, rhs, sp) => fold_binary<A, alloc>(tree, node_id, op, lhs, rhs, sp),
+        .ternary(c, t, e, sp) => fold_ternary<A, alloc>(tree, node_id, c, t, e, sp),
+        .call(id, s, cnt, sp) => fold_call<A, alloc>(tree, node_id, id, s, cnt, sp),
+        _ => 0usize,
+    }
+}

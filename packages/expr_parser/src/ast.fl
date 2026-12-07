@@ -1,0 +1,335 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use cursor.Span;
+use diagnostics.ParseErr;
+use eval.eval_node_raw;
+use fold.fold_node;
+
+{-
+    Expression AST arena (`ExprTree`), operator enums (`UnaryOp`, `BinaryOp`),
+    runtime `Value`, and variable environment (`Env`).
+-}
+
+pub pure fn i64_to_f64(v: i64) -> f64 {
+    if v >= 0 {
+        let u = v'bitvec.as(u64);
+        let hi = u'bitvec[32..64].as(u32);
+        let lo = u'bitvec[0..32].as(u32);
+        hi.as(f64) * 4294967296.0 + lo.as(f64)
+    } else {
+        let mag = v.wrapping_neg()'bitvec.as(u64);
+        let hi = mag'bitvec[32..64].as(u32);
+        let lo = mag'bitvec[0..32].as(u32);
+        -(hi.as(f64) * 4294967296.0 + lo.as(f64))
+    }
+}
+
+pub pure fn pow_i64(base: i64, exp: i64) -> i64 {
+    var result: i64 = 1;
+    var b = base;
+    var e = exp;
+    while e > 0 {
+        if e % 2 == 1 {
+            result = result.wrapping_mul(b);
+        }
+        b = b.wrapping_mul(b);
+        e = e / 2;
+    }
+    result
+}
+
+pub pure fn factorial_i64(n: i64) -> ?i64 {
+    if n < 0 or n > 20 {
+        return null;
+    }
+    var acc: i64 = 1;
+    var i: i64 = 2;
+    while i <= n {
+        acc = acc * i;
+        i = i + 1;
+    }
+    acc
+}
+
+pub enum UnaryOp {
+    neg,
+    pos,
+    not_op,
+    postfix_bang,
+}
+
+derive Copy, Clone, Eq, Debug for UnaryOp;
+
+pub enum BinaryOp {
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    pow,
+    eq_op,
+    ne_op,
+    lt_op,
+    le_op,
+    gt_op,
+    ge_op,
+    and_op,
+    or_op,
+}
+
+derive Copy, Eq for BinaryOp;
+
+impl Clone for BinaryOp {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+pub enum ExprNode {
+    int_lit(i64, Span),
+    float_lit(f64, Span),
+    bool_lit(bool, Span),
+    var_ref(usize, Span),
+    unary(UnaryOp, usize, Span),
+    binary(BinaryOp, usize, usize, Span),
+    ternary(usize, usize, usize, Span),
+    call(usize, usize, usize, Span),
+    error_node(Span),
+}
+
+derive Copy for ExprNode;
+
+impl Clone for ExprNode {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl ExprNode {
+    pub pure fn span(self) -> Span {
+        self match {
+            .int_lit(_, sp) => sp,
+            .float_lit(_, sp) => sp,
+            .bool_lit(_, sp) => sp,
+            .var_ref(_, sp) => sp,
+            .unary(_, _, sp) => sp,
+            .binary(_, _, _, sp) => sp,
+            .ternary(_, _, _, sp) => sp,
+            .call(_, _, _, sp) => sp,
+            .error_node(sp) => sp,
+        }
+    }
+
+    pub pure fn from_value(val: Value, sp: Span) -> Self {
+        val match {
+            .int_val(n) => ExprNode.int_lit(n, sp),
+            .float_val(f) => ExprNode.float_lit(f, sp),
+            .bool_val(b) => ExprNode.bool_lit(b, sp),
+        }
+    }
+}
+
+pub enum Value {
+    int_val(i64),
+    float_val(f64),
+    bool_val(bool),
+}
+
+derive Copy, Clone, Debug for Value;
+
+impl Value {
+    pub pure fn as_int(self) -> ?i64 {
+        self match {
+            .int_val(n) => n,
+            _ => null,
+        }
+    }
+
+    pub pure fn as_float(self) -> ?f64 {
+        self match {
+            .float_val(f) => f,
+            .int_val(n) => i64_to_f64(n),
+            _ => null,
+        }
+    }
+
+    pub pure fn as_bool(self) -> ?bool {
+        self match {
+            .bool_val(b) => b,
+            _ => null,
+        }
+    }
+}
+
+pub struct Env
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    names: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    values: Vec<Value, .A = A, .allocator = allocator>,
+}
+
+impl Env<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Env<.A = A, .allocator = alloc> {
+            names: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            values: Vec<Value, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.names.len()
+    }
+
+    fn find_index(*self, name: str) -> ?usize {
+        let slice = self.names.as_slice();
+        let cnt = slice.ref.len();
+        var i: usize = 0usize;
+        while i < cnt {
+            let np = slice.ref.get_ref(i) match {
+                p? => p,
+                null => break,
+            };
+            if np.as_str() == name {
+                return i;
+            }
+            i = i.wrapping_add(1usize);
+        }
+        null
+    }
+
+    pub fn get(*self, name: str) -> ?Value {
+        let idx = self.find_index(name) match {
+            i? => i,
+            null => return null,
+        };
+        self.values.get(idx)
+    }
+
+    fn set_raw(*self, name: str, val: Value) -> !AllocErr void {
+        self.find_index(name) match {
+            idx? => {
+                let _ = self.values.set(idx, val);
+                return;
+            },
+            null => {},
+        }
+        let owned = String<.A = A, .allocator = alloc>.from_str(name)!;
+        self.names.push(owned)!;
+        self.values.push(val)!;
+    }
+
+    pub fn set(*self, name: str, val: Value) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.set_raw(name, val))
+    }
+
+    pub fn set_int(*self, name: str, val: i64) -> !DecideAllocErr(alloc) void {
+        self.set(name, Value.int_val(val))
+    }
+
+    pub fn set_float(*self, name: str, val: f64) -> !DecideAllocErr(alloc) void {
+        self.set(name, Value.float_val(val))
+    }
+
+    pub fn set_bool(*self, name: str, val: bool) -> !DecideAllocErr(alloc) void {
+        self.set(name, Value.bool_val(val))
+    }
+}
+
+pub struct IdentSpan {
+    start: usize,
+    end: usize,
+}
+
+derive Copy, Clone, Eq for IdentSpan;
+
+pub struct ExprTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<ExprNode, .A = A, .allocator = allocator>,
+    args: Vec<usize, .A = A, .allocator = allocator>,
+    ident_buf: String<.A = A, .allocator = allocator>,
+    ident_spans: Vec<IdentSpan, .A = A, .allocator = allocator>,
+    root_id: usize,
+}
+
+impl ExprTree<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn root(*self) -> usize {
+        self.root_id.*
+    }
+
+    pub fn node_count(*self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn node(*self, id: usize) -> ?ExprNode {
+        self.nodes.get(id)
+    }
+
+    pub fn set_node(*self, id: usize, node: ExprNode) {
+        let _ = self.nodes.set(id, node);
+    }
+
+    pub fn arg_node(*self, idx: usize) -> ?usize {
+        self.args.get(idx)
+    }
+
+    pub spec fn ident_buffer(*self) -> MemoryView {
+        self.ident_buf.buffer()
+    }
+
+    pub fn ident_name(*self, ident_id: usize) -> &self.ident_buf.buffer() ?str {
+        let full = self.ident_buf.as_str();
+        let sp = self.ident_spans.get(ident_id) match {
+            v? => v,
+            null => return null,
+        };
+        full.slice(sp.start.as(u64), sp.end.as(u64))
+    }
+
+    pub fn literal_value(*self, node_id: usize) -> ?Value {
+        let n = self.nodes.get(node_id) match {
+            v? => v,
+            null => return null,
+        };
+        n match {
+            .int_lit(v, _) => Value.int_val(v),
+            .float_lit(v, _) => Value.float_val(v),
+            .bool_lit(v, _) => Value.bool_val(v),
+            _ => null,
+        }
+    }
+
+    pub fn fold_constants(*self) -> !DecideAllocErr(alloc) usize {
+        deliver_alloc<alloc>(fold_node<A, alloc>(self, self.root_id.*))
+    }
+
+    pub fn eval(
+        *self,
+        env: *Env<.A = A, .allocator = alloc>,
+    ) -> !DecideAllocErr(alloc) !ParseErr Value {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            eval_node_raw<A, alloc>(self, self.root_id.*, env)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            eval_node_raw<A, alloc>(self, self.root_id.*, env)
+        }
+    }
+}

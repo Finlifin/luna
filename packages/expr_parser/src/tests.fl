@@ -2,17 +2,8 @@ use std.prelude.*;
 use std.mem.ArenaAllocator;
 use cursor.{Checkpoint, SourceCursor, Span};
 use diagnostics.{Diagnostic, DiagnosticKind, ParseErr, emit_diagnostic};
-use expr.{
-    BinaryOp,
-    Env,
-    ExprNode,
-    ExprTree,
-    UnaryOp,
-    Value,
-    parse_expr,
-    parse_expr_recovering,
-    parse_expr_with_table,
-};
+use ast.{BinaryOp, Env, ExprNode, ExprTree, UnaryOp, Value};
+use parser.{parse_expr, parse_expr_recovering, parse_expr_with_table};
 use pratt.{
     Assoc,
     OP_ADD,
@@ -279,4 +270,29 @@ test pratt_custom_arena_allocator {
     -- (5 + 2) * 3 + 16 = 37
     check(val.as_int() match { n? => n == 37, null => false });
     check(arena.ref.total_allocated() > 0);
+}
+
+test lexer_scientific_floats_and_edge_cases {
+    var env = Env.new();
+    let t1 = must_parse("2.5e-2 + 1.25e+1");
+    let v1 = t1.ref.eval(env.ref) match { v! => v, error _ => { assumes false; Value.float_val(0.0) } };
+    check_near(v1.as_float() match { f? => f, null => 0.0 }, 12.525, 0.00001);
+
+    -- Large exponent > 22 exercises binary exponentiation path
+    let t2 = must_parse("1e25 / 1e24");
+    let v2 = t2.ref.eval(env.ref) match { v! => v, error _ => { assumes false; Value.float_val(0.0) } };
+    check_near(v2.as_float() match { f? => f, null => 0.0 }, 10.0, 0.0001);
+
+    -- Mixed int/float comparisons, unary +, && / || operators
+    let t3 = must_parse("(+5 == 5.0) && (3 != 4) || false");
+    let v3 = t3.ref.eval(env.ref) match { v! => v, error _ => { assumes false; Value.bool_val(false) } };
+    check(v3.as_bool() match { b? => b, null => false });
+
+    -- Negative integer exponent error
+    let t_neg_exp = must_parse("2 ** -3");
+    check(t_neg_exp.ref.eval(env.ref) match { error .NegativeExponent => true, _ => false });
+
+    -- Missing colon in ternary & trailing unexpected token
+    check(parse_expr("true ? 1") match { error .ExpectedColon => true, _ => false });
+    check(parse_expr("1 + 2 3") match { error .UnexpectedToken => true, _ => false });
 }

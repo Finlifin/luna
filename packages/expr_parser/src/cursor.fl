@@ -1,5 +1,18 @@
 use std.prelude.*;
 
+{-
+    Zero-copy raw-pointer `SourceCursor` with line/column tracking, O(1)
+    `Checkpoint` rollback, and fast ASCII token advancement.
+-}
+
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+}
+
 pub struct Span {
     start: usize,
     end: usize,
@@ -95,6 +108,7 @@ impl Checkpoint {
 
 pub struct SourceCursor {
     input: str,
+    base_addr: usize,
     offset: usize,
     len: usize,
     line: usize,
@@ -113,10 +127,11 @@ impl SourceCursor {
     pub fn new(input: str) -> &input Self {
         SourceCursor {
             input: input,
-            offset: 0,
+            base_addr: str_raw_addr(input),
+            offset: 0usize,
             len: input.len(),
-            line: 1,
-            col: 1,
+            line: 1usize,
+            col: 1usize,
         }
     }
 
@@ -129,6 +144,14 @@ impl SourceCursor {
             s? => s,
             null => "",
         }
+    }
+
+    pub fn raw_base(*self) -> usize {
+        self.base_addr.*
+    }
+
+    pub fn raw_len(*self) -> usize {
+        self.len.*
     }
 
     pub fn offset(*self) -> usize {
@@ -170,99 +193,146 @@ impl SourceCursor {
         }
     }
 
+    {- Fast O(1) advancement across `count` single-line (no-newline) bytes. -}
+    pub fn advance_no_newline(*self, count: usize) {
+        self.offset.* = self.offset.*.wrapping_add(count);
+        self.col.* = self.col.*.wrapping_add(count);
+    }
+
     pub fn peek(*self) -> ?u8 {
         let pos = self.offset.*;
         if pos >= self.len.* {
             return null;
         }
-        self.input.*.byte(pos.as(u64))
+        unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) }
     }
 
     pub fn peek_at(*self, lookahead: usize) -> ?u8 {
-        let pos = self.offset.* + lookahead;
+        let pos = self.offset.*.wrapping_add(lookahead);
         if pos >= self.len.* {
             return null;
         }
-        self.input.*.byte(pos.as(u64))
+        unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) }
     }
 
     pub fn bump(*self) -> ?u8 {
-        let b = self.peek() match {
-            v? => v,
-            null => return null,
+        let pos = self.offset.*;
+        if pos >= self.len.* {
+            return null;
         }
-        self.offset.* = self.offset.* + 1;
-        if b == 10 {
-            self.line.* = self.line.* + 1;
-            self.col.* = 1;
+        let b = unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) };
+        self.offset.* = pos.wrapping_add(1usize);
+        if b == 10u8 {
+            self.line.* = self.line.*.wrapping_add(1usize);
+            self.col.* = 1usize;
         } else {
-            self.col.* = self.col.* + 1;
+            self.col.* = self.col.*.wrapping_add(1usize);
         }
         b
     }
 
     pub fn skip_whitespace(*self) {
-        while true {
-            let is_ws = self.peek() match {
-                b? => b == 32 or b == 9 or b == 10 or b == 13,
-                null => false,
-            }
-            if not is_ws {
+        let base = self.base_addr.*;
+        let len = self.len.*;
+        var pos = self.offset.*;
+        var ln = self.line.*;
+        var cl = self.col.*;
+        while pos < len {
+            let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+            if b == 32u8 or b == 9u8 or b == 13u8 {
+                pos = pos.wrapping_add(1usize);
+                cl = cl.wrapping_add(1usize);
+            } else if b == 10u8 {
+                pos = pos.wrapping_add(1usize);
+                ln = ln.wrapping_add(1usize);
+                cl = 1usize;
+            } else {
                 break;
             }
-            let _ = self.bump();
         }
+        self.offset.* = pos;
+        self.line.* = ln;
+        self.col.* = cl;
     }
 
     pub fn eat_byte(*self, expected: u8) -> bool {
-        self.peek() match {
-            b? => {
-                if b == expected {
-                    let _ = self.bump();
-                    true
-                } else {
-                    false
-                }
-            },
-            null => false,
+        let pos = self.offset.*;
+        if pos >= self.len.* {
+            return false;
         }
+        let b = unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) };
+        if b != expected {
+            return false;
+        }
+        self.offset.* = pos.wrapping_add(1usize);
+        if b == 10u8 {
+            self.line.* = self.line.*.wrapping_add(1usize);
+            self.col.* = 1usize;
+        } else {
+            self.col.* = self.col.*.wrapping_add(1usize);
+        }
+        true
     }
 
     pub fn eat_str(*self, expected: str) -> bool {
         let elen = expected.len();
         let pos = self.offset.*;
-        if pos + elen > self.len.* {
+        if pos.wrapping_add(elen) > self.len.* {
             return false;
         }
-        var i: usize = 0;
+        let base = self.base_addr.*;
+        let exp_base = str_raw_addr(expected);
+        var i: usize = 0usize;
         while i < elen {
-            let eb = expected.byte(i.as(u64)) match { v? => v, null => return false };
-            let ab = self.input.*.byte((pos + i).as(u64)) match { v? => v, null => return false };
+            let eb = unsafe { builtin.mem.raw_read<u8>(exp_base.wrapping_add(i)) };
+            let ab = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(i))) };
             if eb != ab {
                 return false;
             }
-            i = i + 1;
+            i = i.wrapping_add(1usize);
         }
-        var k: usize = 0;
+        var ln = self.line.*;
+        var cl = self.col.*;
+        var k: usize = 0usize;
         while k < elen {
-            let _ = self.bump();
-            k = k + 1;
+            let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(k))) };
+            if b == 10u8 {
+                ln = ln.wrapping_add(1usize);
+                cl = 1usize;
+            } else {
+                cl = cl.wrapping_add(1usize);
+            }
+            k = k.wrapping_add(1usize);
         }
+        self.offset.* = pos.wrapping_add(elen);
+        self.line.* = ln;
+        self.col.* = cl;
         true
     }
 
     pub fn take_while(*self, pred: %c fn(u8) -> bool) -> Span where c: Type.vars.Closure {
         let cp = self.checkpoint();
-        while true {
-            let ok = self.peek() match {
-                b? => pred(b),
-                null => false,
-            }
-            if not ok {
+        let base = self.base_addr.*;
+        let len = self.len.*;
+        var pos = self.offset.*;
+        var ln = self.line.*;
+        var cl = self.col.*;
+        while pos < len {
+            let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+            if not pred(b) {
                 break;
             }
-            let _ = self.bump();
+            pos = pos.wrapping_add(1usize);
+            if b == 10u8 {
+                ln = ln.wrapping_add(1usize);
+                cl = 1usize;
+            } else {
+                cl = cl.wrapping_add(1usize);
+            }
         }
+        self.offset.* = pos;
+        self.line.* = ln;
+        self.col.* = cl;
         self.span_from(cp)
     }
 }

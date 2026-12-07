@@ -1,8 +1,14 @@
 {-
     `chrono_kit` — SOTA Howard Hinnant Gregorian calendar, ISO-8601 week dates,
-    strict RFC 3339 / ISO-8601 zero-allocation parser & formatter, and fixed
+    strict RFC 3339 / ISO-8601 zero-allocation parser & LUT formatter, and fixed
     timezone arithmetic built atop `lang.flurry.datetime`.
 -}
+
+use calendar;
+use digits;
+use rfc3339;
+use tests;
+use timezone;
 
 pub use calendar.{
     GregorianCalendar,
@@ -43,5 +49,3 @@ pub use rfc3339.{
     parse_iso8601,
     parse_rfc3339,
 };
-
-use tests;
