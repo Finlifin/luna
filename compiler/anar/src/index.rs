@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hir::common::{Arg, FnParam, TyParam, TyParamKind};
 use hir::expr::{ClosureParam, ObjectEntry};
@@ -235,6 +236,10 @@ pub struct MemberEntry {
 }
 
 /// Indexed semantic snapshot across a user package and any loaded sysroot packages.
+///
+/// When analyzing a user package against a cached sysroot, `base` holds a shared
+/// read-only `Arc<SymbolIndex>` of the 78k LOC sysroot so hot edits never clone
+/// or re-index sysroot symbols.
 #[derive(Debug, Clone, Default)]
 pub struct SymbolIndex {
     pub symbols: BTreeMap<SymbolKey, SymbolInfo>,
@@ -252,11 +257,18 @@ pub struct SymbolIndex {
     pub symbol_type_hints: BTreeMap<SymbolKey, DefId>,
     /// Visible module/prelude/package names per file for top-level completion.
     pub file_visible_defs: BTreeMap<PathBuf, Vec<(String, SymbolKey)>>,
+    /// Optional shared read-only sysroot base index (zero-clone across edits).
+    pub base: Option<Arc<SymbolIndex>>,
 }
 
 impl SymbolIndex {
     pub fn occurrence_at(&self, file: &Path, offset: usize) -> Option<&Occurrence> {
-        let occs = self.file_occurrences.get(file)?;
+        let Some(occs) = self.file_occurrences.get(file) else {
+            return self
+                .base
+                .as_deref()
+                .and_then(|b| b.occurrence_at(file, offset));
+        };
         // Prefer the tightest occurrence containing `offset` (inclusive on end for cursor-after-ident).
         let mut best: Option<&Occurrence> = None;
         for occ in occs {
@@ -284,7 +296,63 @@ impl SymbolIndex {
     }
 
     pub fn symbol(&self, key: SymbolKey) -> Option<&SymbolInfo> {
-        self.symbols.get(&key)
+        self.symbols
+            .get(&key)
+            .or_else(|| self.base.as_deref().and_then(|b| b.symbol(key)))
+    }
+
+    pub fn defs_named(&self, name: &str) -> Vec<DefId> {
+        let mut out = self.defs_by_name.get(name).cloned().unwrap_or_default();
+        if let Some(base) = self.base.as_deref() {
+            for d in base.defs_named(name) {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn has_nominal(&self, def_id: DefId) -> bool {
+        self.nominal_members.contains_key(&def_id)
+            || self.base.as_deref().is_some_and(|b| b.has_nominal(def_id))
+    }
+
+    pub fn find_member_key(&self, nominal: DefId, member_name: &str) -> Option<SymbolKey> {
+        if let Some(members) = self.nominal_members.get(&nominal)
+            && let Some(m) = members.iter().find(|m| m.name == member_name)
+        {
+            return Some(m.key);
+        }
+        self.base
+            .as_deref()
+            .and_then(|b| b.find_member_key(nominal, member_name))
+    }
+
+    pub fn file_roots_for(&self, file: &Path) -> Option<&[SymbolKey]> {
+        self.file_roots
+            .get(file)
+            .map(Vec::as_slice)
+            .or_else(|| self.base.as_deref().and_then(|b| b.file_roots_for(file)))
+    }
+
+    pub fn visible_defs_for(&self, file: &Path) -> Option<&[(String, SymbolKey)]> {
+        self.file_visible_defs
+            .get(file)
+            .map(Vec::as_slice)
+            .or_else(|| self.base.as_deref().and_then(|b| b.visible_defs_for(file)))
+    }
+
+    pub fn all_symbols(&self) -> Vec<&SymbolInfo> {
+        let mut out: Vec<&SymbolInfo> = self.symbols.values().collect();
+        if let Some(base) = self.base.as_deref() {
+            for (key, sym) in &base.symbols {
+                if !self.symbols.contains_key(key) {
+                    out.push(sym);
+                }
+            }
+        }
+        out
     }
 
     pub fn references_to(
@@ -304,22 +372,48 @@ impl SymbolIndex {
                 }
             }
         }
+        if let Some(base) = self.base.as_deref()
+            && base.symbols.contains_key(&target)
+        {
+            for hit in base.references_to(target, include_decl) {
+                if !results.contains(&hit) {
+                    results.push(hit);
+                }
+            }
+            results.sort();
+        }
         results.dedup();
         results
     }
 
     pub fn highlights_in_file(&self, file: &Path, target: SymbolKey) -> Vec<&Occurrence> {
-        let Some(occs) = self.file_occurrences.get(file) else {
-            return Vec::new();
+        let occs = match self.file_occurrences.get(file) {
+            Some(o) => o,
+            None => {
+                return self
+                    .base
+                    .as_deref()
+                    .map(|b| b.highlights_in_file(file, target))
+                    .unwrap_or_default();
+            }
         };
         occs.iter().filter(|o| o.target == target).collect()
     }
 
-    pub fn members_of(&self, def_id: DefId) -> &[MemberEntry] {
-        self.nominal_members
+    pub fn members_of(&self, def_id: DefId) -> Vec<MemberEntry> {
+        let mut out = self
+            .nominal_members
             .get(&def_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+            .cloned()
+            .unwrap_or_default();
+        if let Some(base) = self.base.as_deref() {
+            for m in base.members_of(def_id) {
+                if !out.iter().any(|x| x.name == m.name && x.key == m.key) {
+                    out.push(m);
+                }
+            }
+        }
+        out
     }
 
     pub fn type_hint(&self, key: SymbolKey) -> Option<DefId> {
@@ -327,6 +421,7 @@ impl SymbolIndex {
             .get(&key)
             .copied()
             .or_else(|| self.local_type_hints.get(&key).copied())
+            .or_else(|| self.base.as_deref().and_then(|b| b.type_hint(key)))
     }
 }
 
@@ -385,6 +480,11 @@ pub fn source_file_path(sf: &SourceFile) -> Option<PathBuf> {
     match &sf.name {
         FileName::Real(RealFileName::LocalPath(p)) => Some(p.clone()),
         FileName::Real(other) => other.local_path().map(Path::to_path_buf),
+        FileName::Custom(name) => {
+            let inner = name.strip_prefix("<macro-expanded:")?.strip_suffix('>')?;
+            let (path_str, _) = inner.rsplit_once(':')?;
+            Some(PathBuf::from(path_str))
+        }
         _ => None,
     }
 }
@@ -595,6 +695,14 @@ pub struct IndexBuilder<'a> {
 
 impl<'a> IndexBuilder<'a> {
     pub fn new(source_map: &'a SourceMap, module_tree: &'a resolve::ModuleTree) -> Self {
+        Self::new_with_base(source_map, module_tree, None)
+    }
+
+    pub fn new_with_base(
+        source_map: &'a SourceMap,
+        module_tree: &'a resolve::ModuleTree,
+        base: Option<Arc<SymbolIndex>>,
+    ) -> Self {
         let mut def_to_scope = HashMap::new();
         for scope in module_tree.scope_tree.iter() {
             if scope.owner_def.is_valid() {
@@ -604,7 +712,10 @@ impl<'a> IndexBuilder<'a> {
         Self {
             source_map,
             module_tree,
-            index: SymbolIndex::default(),
+            index: SymbolIndex {
+                base,
+                ..SymbolIndex::default()
+            },
             owner_defs: HashMap::new(),
             path_to_scope: HashMap::new(),
             def_to_scope,
@@ -2325,7 +2436,7 @@ impl<'a> IndexBuilder<'a> {
             .map(|t| format!(": {}", format_expr_compact(t, self.source_map)))
             .or_else(|| {
                 nominal_hint
-                    .and_then(|d| self.index.symbols.get(&SymbolKey::Def(d)))
+                    .and_then(|d| self.index.symbol(SymbolKey::Def(d)))
                     .map(|s| format!(": {}", s.name))
             })
             .unwrap_or_default();
@@ -2613,9 +2724,8 @@ impl<'a> IndexBuilder<'a> {
                             cur_scope = sc.parent;
                         }
                     }
-                    if matched_def.is_none()
-                        && let Some(defs) = self.index.defs_by_name.get(seg.ident.name.as_str())
-                    {
+                    if matched_def.is_none() {
+                        let defs = self.index.defs_named(seg.ident.name.as_str());
                         matched_def = defs.first().copied();
                     }
                     if let Some(d) = matched_def
@@ -2656,12 +2766,7 @@ impl<'a> IndexBuilder<'a> {
     }
 
     fn find_member_key(&self, nominal: DefId, member_name: &str) -> Option<SymbolKey> {
-        self.index
-            .nominal_members
-            .get(&nominal)?
-            .iter()
-            .find(|m| m.name == member_name)
-            .map(|m| m.key)
+        self.index.find_member_key(nominal, member_name)
     }
 
     /// Lightweight HIR expression nominal type inference for ZLS-style dot-navigation!
@@ -2699,12 +2804,9 @@ impl<'a> IndexBuilder<'a> {
                     }
                     _ => extract_head_def_id(callee),
                 }?;
-                if self.index.nominal_members.contains_key(&head)
+                if self.index.has_nominal(head)
                     && matches!(
-                        self.index
-                            .symbols
-                            .get(&SymbolKey::Def(head))
-                            .map(|s| s.kind),
+                        self.index.symbol(SymbolKey::Def(head)).map(|s| s.kind),
                         Some(lsp_symbol_kind::STRUCT | lsp_symbol_kind::ENUM)
                     )
                 {
@@ -2727,7 +2829,7 @@ impl<'a> IndexBuilder<'a> {
     }
 
     fn fn_return_nominal(&self, ctx: &WalkCtx<'_, '_>, fn_def: DefId) -> Option<DefId> {
-        if let Some(&nom) = self.index.symbol_type_hints.get(&SymbolKey::Def(fn_def)) {
+        if let Some(nom) = self.index.type_hint(SymbolKey::Def(fn_def)) {
             return Some(nom);
         }
         if fn_def.pkg == ctx.pkg.pkg_id
@@ -2757,7 +2859,7 @@ impl<'a> IndexBuilder<'a> {
             owner: struct_def,
             index: field_idx,
         };
-        if let Some(&nom) = self.index.symbol_type_hints.get(&fkey) {
+        if let Some(nom) = self.index.type_hint(fkey) {
             return Some(nom);
         }
         if struct_def.pkg == ctx.pkg.pkg_id

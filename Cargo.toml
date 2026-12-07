@@ -8,6 +8,7 @@ members = [
     "compiler/lex",
     "compiler/parse",
     "compiler/macro_expander",
+    "compiler/pkg_manifest",
     "compiler/vfs",
     "compiler/resolve",
     "compiler/hir",
@@ -41,3 +42,4 @@ thin-vec = "0.2"
 rustc-arena-modified = "0.1.1"
 symbol = { path = "compiler/symbol" }
 flurry_hash = { path = "compiler/flurry_hash" }
+pkg_manifest = { path = "compiler/pkg_manifest" }

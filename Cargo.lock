@@ -18,7 +18,9 @@ dependencies = [
  "fmt",
  "hir",
  "lex",
+ "macro_expander",
  "parse",
+ "pkg_manifest",
  "resolve",
  "rustc_data_structures",
  "rustc_span",
@@ -508,6 +510,7 @@ dependencies = [
  "middle",
  "nir",
  "parse",
+ "pkg_manifest",
  "query",
  "resolve",
  "rustc_span",
@@ -639,6 +642,16 @@ name = "pin-project-lite"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+
+[[package]]
+name = "pkg_manifest"
+version = "0.1.0"
+dependencies = [
+ "diagnostic",
+ "macro_expander",
+ "parse",
+ "rustc_span",
+]
 
 [[package]]
 name = "proc-macro2"

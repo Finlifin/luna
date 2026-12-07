@@ -11,7 +11,7 @@
 //!   `lock`, `metadata`, `run`) and workspace-aware compilation orchestration.
 
 pub mod lockfile;
-pub mod manifest;
+pub use pkg_manifest::manifest;
 pub mod ops;
-pub mod semver;
+pub use pkg_manifest::semver;
 pub mod sysroot;

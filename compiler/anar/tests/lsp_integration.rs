@@ -1292,3 +1292,254 @@ fn lsp_concurrent_fast_path_formats_latest_didchange_without_blocking() {
         "formatting must reflect latest version 15 text: {new_text:?}"
     );
 }
+
+#[test]
+fn lsp_cached_sysroot_hot_edit_latency_and_reuse() {
+    use std::time::Instant;
+
+    let tmp = TempDir::new("cached_sysroot_hot_edit");
+    let src_v1 = "\
+use std.prelude.*;
+
+pub struct Counter {
+    value: u64,
+}
+
+pub fn make_counter() -> Counter {
+    Counter(1)
+}
+";
+    let main_path = tmp.write("lib.fl", src_v1);
+    let main_uri = path_to_uri(&main_path);
+
+    let mut analyzer = anar::WorkspaceAnalyzer::new(Some(repo_library_dir()));
+    let cold_start = Instant::now();
+    analyzer.open_document(&main_uri, 1, src_v1.to_owned());
+    let cold_elapsed = cold_start.elapsed();
+    assert_eq!(analyzer.sysroot_build_count(), 1);
+    assert_eq!(analyzer.sysroot_cache_hit_count(), 0);
+
+    let mut hot_times_ms = Vec::new();
+    for version in 2..=6 {
+        let updated = format!(
+            "\
+use std.prelude.*;
+
+pub struct Counter {{
+    value: u64,
+}}
+
+pub fn make_counter() -> Counter {{
+    Counter({version})
+}}
+"
+        );
+        let t0 = Instant::now();
+        analyzer.change_document(
+            &main_uri,
+            version,
+            &[JsonValue::object([("text", JsonValue::from(updated))])],
+        );
+        hot_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Sysroot must be built ONCE and hit on every single hot edit!
+    assert_eq!(analyzer.sysroot_build_count(), 1);
+    assert_eq!(analyzer.sysroot_cache_hit_count(), 5);
+
+    // Navigation & hover against sysroot types (`u64`) and user types (`Counter`) still work cleanly.
+    let diags = analyzer.diagnostics_for(&main_path);
+    assert!(diags.is_empty(), "expected clean diagnostics: {diags:?}");
+    let hover = analyzer
+        .hover(&main_path, anar::LspPosition::new(6, 28))
+        .expect("hover on `Counter` return type");
+    let md = hover.get("contents").unwrap().get_str("value").unwrap();
+    assert!(md.contains("struct Counter"), "unexpected hover: {md}");
+
+    hot_times_ms.sort_by(|a, b| a.total_cmp(b));
+    let median_hot_ms = hot_times_ms[hot_times_ms.len() / 2];
+    eprintln!(
+        "[anar bench] cold={:.1}ms, hot_samples_ms={hot_times_ms:?}, median_hot={:.2}ms",
+        cold_elapsed.as_secs_f64() * 1000.0,
+        median_hot_ms
+    );
+
+    // Hot edits must be dramatically faster than cold sysroot scan.
+    assert!(
+        median_hot_ms < cold_elapsed.as_secs_f64() * 1000.0 / 3.0,
+        "expected hot edit ({median_hot_ms:.2}ms) to be >3x faster than cold ({:.1}ms)",
+        cold_elapsed.as_secs_f64() * 1000.0
+    );
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        median_hot_ms < 30.0,
+        "release hot edit latency {median_hot_ms:.2}ms exceeded 30ms target"
+    );
+}
+
+#[test]
+fn lsp_package_fl_path_dependency_navigation_completion_and_manifest_diag() {
+    let tmp = TempDir::new("pkg_fl_dep_graph");
+
+    // Local dependency package `dep_lib`
+    tmp.write(
+        "dep_lib/package.fl",
+        r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry.test",
+    name: "dep_lib",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {},
+}
+"#,
+    );
+    let dep_lib_src = "\
+pub struct Widget {
+    count: u32,
+}
+
+pub fn make_widget(n: u32) -> Widget {
+    Widget(n)
+}
+";
+    let dep_lib_path = tmp.write("dep_lib/src/lib.fl", dep_lib_src);
+
+    // Consumer package `app` depending on `dep_lib` via `package.fl`
+    tmp.write(
+        "app/package.fl",
+        r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry.test",
+    name: "app",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        dep_lib: {
+            namespace: "lang.flurry.test",
+            version: "0.1.0",
+            path: "../dep_lib",
+        },
+    },
+}
+"#,
+    );
+    let app_src = "\
+use dep_lib.Widget;
+use dep_lib.make_widget;
+
+pub fn demo() -> u32 {
+    let w: Widget = make_widget(7);
+    w.count
+}
+";
+    let app_path = tmp.write("app/src/lib.fl", app_src);
+    let app_uri = path_to_uri(&app_path);
+
+    let mut analyzer = anar::WorkspaceAnalyzer::new(Some(repo_library_dir()));
+    analyzer.open_document(&app_uri, 1, app_src.to_owned());
+
+    // Must resolve `dep_lib.Widget` and `dep_lib.make_widget` cleanly with zero diagnostics!
+    let diags = analyzer.diagnostics_for(&app_path);
+    assert!(
+        diags.is_empty(),
+        "expected clean cross-package resolution via package.fl, got: {diags:?}"
+    );
+
+    // Goto-definition on `make_widget` call jumps directly into `dep_lib/src/lib.fl`!
+    let defs = analyzer.goto_definition(&app_path, anar::LspPosition::new(4, 24));
+    let expected_dep_uri = path_to_uri(&dep_lib_path);
+    assert!(
+        defs.iter()
+            .any(|loc| loc.get_str("uri") == Some(expected_dep_uri.as_str())),
+        "expected goto-definition into dep_lib/src/lib.fl, got: {defs:?}"
+    );
+
+    // Hover on `make_widget` shows its signature from `dep_lib`.
+    let hover = analyzer
+        .hover(&app_path, anar::LspPosition::new(4, 24))
+        .expect("hover on dep_lib.make_widget");
+    let md = hover.get("contents").unwrap().get_str("value").unwrap();
+    assert!(
+        md.contains("fn make_widget"),
+        "expected dep_lib signature in hover: {md}"
+    );
+
+    // Invalid `package.fl` (forbidden `tier` field) surfaces a manifest diagnostic on `package.fl`.
+    let bad_tmp = TempDir::new("pkg_fl_bad_manifest");
+    let bad_manifest = bad_tmp.write(
+        "package.fl",
+        r#"
+pub const PACKAGE = {
+    namespace: "lang.flurry.test",
+    name: "bad_app",
+    version: "0.1.0",
+    tier: .tier2_protocol,
+    entry: "src/lib.fl",
+    dependencies: {},
+}
+"#,
+    );
+    let bad_src_path = bad_tmp.write("src/lib.fl", "pub fn ok() -> i32 { 1 }\n");
+    let mut bad_analyzer = anar::WorkspaceAnalyzer::new(None);
+    bad_analyzer.open_document(&path_to_uri(&bad_src_path), 1, "pub fn ok() -> i32 { 1 }\n".into());
+    let mf_diags = bad_analyzer.diagnostics_for(&bad_manifest);
+    assert!(
+        mf_diags.iter().any(|d| d.message.contains("tier")),
+        "expected manifest diagnostic mentioning `tier` on package.fl, got: {mf_diags:?}"
+    );
+}
+
+#[test]
+fn lsp_macro_expansion_navigation_and_macro_diagnostics() {
+    let tmp = TempDir::new("macro_lsp");
+    let valid_src = "\
+define answer() { 42 }
+
+pub fn get_answer() -> i32 {
+    $answer()
+}
+
+pub fn label() -> str {
+    @builtin.stringify(hello_flurry)
+}
+";
+    let file_path = tmp.write("lib.fl", valid_src);
+    let file_uri = path_to_uri(&file_path);
+
+    let mut analyzer = anar::WorkspaceAnalyzer::new(Some(repo_library_dir()));
+    analyzer.open_document(&file_uri, 1, valid_src.to_owned());
+
+    let diags = analyzer.diagnostics_for(&file_path);
+    assert!(
+        diags.is_empty(),
+        "expected clean diagnostics with template & builtin macros, got: {diags:?}"
+    );
+
+    // Outline and hover remain accurate alongside expanded macros.
+    let hover = analyzer
+        .hover(&file_path, anar::LspPosition::new(2, 10))
+        .expect("hover on get_answer");
+    let md = hover.get("contents").unwrap().get_str("value").unwrap();
+    assert!(md.contains("fn get_answer"), "unexpected hover: {md}");
+
+    // Introduce an undefined construction macro and confirm an E3xxx macro diagnostic is surfaced!
+    let bad_macro_src = "\
+pub fn broken_macro() -> i32 {
+    @nonexistent_macro(123)
+}
+";
+    analyzer.change_document(
+        &file_uri,
+        2,
+        &[JsonValue::object([("text", JsonValue::from(bad_macro_src))])],
+    );
+    let bad_diags = analyzer.diagnostics_for(&file_path);
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code.as_deref().is_some_and(|c| c.starts_with("E3"))),
+        "expected E3xxx macro diagnostic, got: {bad_diags:?}"
+    );
+}

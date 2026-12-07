@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 flurry_hash = { workspace = true }
+pkg_manifest = { workspace = true }
 anar = { path = "../anar" }
 vfs = { path = "../vfs" }
 ast_lowering = { path = "../ast_lowering" }
