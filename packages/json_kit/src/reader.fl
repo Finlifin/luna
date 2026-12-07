@@ -1,0 +1,1248 @@
+use errors.{JsonErr, json_err_to_deserialize_err}
+use fast_num.{
+    parse_f32_raw,
+    parse_f64_raw,
+    parse_i16_raw,
+    parse_i32_raw,
+    parse_i64_raw,
+    parse_i8_raw,
+    parse_isize_raw,
+    parse_u16_raw,
+    parse_u32_raw,
+    parse_u64_raw,
+    parse_u8_raw,
+    parse_usize_raw,
+    str_raw_addr,
+}
+use parser.{json_raw_str_equals, push_utf8_codepoint}
+use scanner.decode_hex4_digit;
+use serialization.DeserializeErr;
+use simd;
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock, ReallocErr}
+use std.prelude.*;
+use writer.{find_json_escape_fast, swar_escape_mask}
+
+{-
+    Single-pass direct raw-pointer RFC 8259 JSON reader (`JsonRawReader`) and
+    zero-overhead streaming cursor allocator carrier (`JsonCursorAlloc`).
+
+    Eliminates per-byte `Option` checks, intermediate `JsonToken` slicing,
+    redundant O(depth) UTF-8 re-validation, and DOM round-trips.
+-}
+
+pub struct JsonCursorAlloc {
+    pos: usize,
+    depth: usize,
+    max_depth: usize,
+    consumed: bool,
+}
+
+derive Clone, Copy for JsonCursorAlloc;
+
+impl JsonCursorAlloc {
+    pub pure fn new(pos: usize, depth: usize, max_depth: usize) -> Self {
+        JsonCursorAlloc {
+            pos: pos,
+            depth: depth,
+            max_depth: max_depth,
+            consumed: false,
+        }
+    }
+}
+
+pub fn cursor_begin(alloc: *A) -> Tuple<usize, usize> where A {
+    let cur = unsafe { builtin.mem.ptr_cast<A, JsonCursorAlloc>(alloc) };
+    cur.consumed.* = true;
+    (cur.depth.*, cur.max_depth.*)
+}
+
+pub fn cursor_finish(alloc: *A, pos: usize) where A {
+    let cur = unsafe { builtin.mem.ptr_cast<A, JsonCursorAlloc>(alloc) };
+    cur.pos.* = pos;
+}
+
+fn is_cursor_alloc() -> bool where A: Type {
+    inline if Type.predicates.eq(A, JsonCursorAlloc) {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn deserialize_init_reader(
+    input: Slice<u8>,
+    default_max_depth: usize,
+) -> !DeserializeErr Tuple<JsonRawReader, usize, usize>
+where
+    A: Type,
+    quote alloc: lift *A,
+{
+    if is_cursor_alloc<A>() {
+        let (d, md) = cursor_begin<A>(alloc);
+        let reader = unsafe { JsonRawReader.from_raw_parts(input.as_addr(), input.len()) };
+        return (reader, d, md);
+    }
+    let reader = JsonRawReader.from_validated_slice(input)!;
+    (reader, 0usize, default_max_depth)
+}
+
+pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void
+where
+    A: Type,
+    quote alloc: lift *A,
+{
+    if is_cursor_alloc<A>() {
+        cursor_finish<A>(alloc, reader.position());
+        return;
+    }
+    reader.expect_eof()
+}
+
+impl Allocator for JsonCursorAlloc {
+    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap),
+    {
+        error AllocErr.OutOfMemory
+    }
+
+    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap),
+    {
+        error AllocErr.OutOfMemory
+    }
+
+    unsafe fn deallocate(*self, _block: RawBlock)
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap),
+    {}
+
+    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !ReallocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap),
+    {
+        error ReallocErr.OutOfMemory
+    }
+}
+
+pub struct RawKeySpan {
+    start: usize,
+    len: usize,
+    has_escape: bool,
+}
+
+derive Clone, Copy, Eq for RawKeySpan;
+
+impl RawKeySpan {
+    pub pure fn new(start: usize, len: usize, has_escape: bool) -> Self {
+        RawKeySpan {
+            start: start,
+            len: len,
+            has_escape: has_escape,
+        }
+    }
+}
+
+pub struct JsonRawReader {
+    base: usize,
+    pos: usize,
+    end: usize,
+}
+
+derive Clone, Copy for JsonRawReader;
+
+unsafe fn parse_hex4_raw(p: usize, end: usize) -> !DeserializeErr u32 {
+    if end.wrapping_sub(p) < 4usize {
+        return error DeserializeErr.SyntaxError;
+    }
+    let d0 = decode_hex4_digit(builtin.mem.raw_read<u8>(p)) match {
+        v? => v,
+        null => return error DeserializeErr.SyntaxError,
+    };
+    let d1 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(1usize))) match {
+        v? => v,
+        null => return error DeserializeErr.SyntaxError,
+    };
+    let d2 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(2usize))) match {
+        v? => v,
+        null => return error DeserializeErr.SyntaxError,
+    };
+    let d3 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(3usize))) match {
+        v? => v,
+        null => return error DeserializeErr.SyntaxError,
+    };
+    d0.wrapping_shl(12u32)
+        .wrapping_add(d1.wrapping_shl(8u32))
+        .wrapping_add(d2.wrapping_shl(4u32))
+        .wrapping_add(d3)
+}
+
+unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usize {
+    var p = start;
+    while p < end {
+        let offset = find_json_escape_fast(p, end.wrapping_sub(p));
+        p = p.wrapping_add(offset);
+        if p >= end {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let b = builtin.mem.raw_read<u8>(p);
+        if b == 34u8 {
+            return p.wrapping_add(1usize);
+        }
+        if b < 32u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        -- b == '\\' (92)
+        p = p.wrapping_add(1usize);
+        if p >= end {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let esc = builtin.mem.raw_read<u8>(p);
+        if esc == 34u8
+            or esc == 92u8
+            or esc == 47u8
+            or esc == 98u8
+            or esc == 102u8
+            or esc == 110u8
+            or esc == 114u8
+            or esc == 116u8
+        {
+            p = p.wrapping_add(1usize);
+        } else if esc == 117u8 {
+            let _ = parse_hex4_raw(p.wrapping_add(1usize), end)!;
+            p = p.wrapping_add(5usize);
+        } else {
+            return error DeserializeErr.SyntaxError;
+        }
+    }
+    error DeserializeErr.UnexpectedEof
+}
+
+unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
+    var p = start;
+    if p < end and builtin.mem.raw_read<u8>(p) == 45u8 {
+        p = p.wrapping_add(1usize);
+    }
+    if p >= end {
+        return error DeserializeErr.SyntaxError;
+    }
+    let first = builtin.mem.raw_read<u8>(p);
+    if first == 48u8 {
+        p = p.wrapping_add(1usize);
+        if p < end {
+            let nx = builtin.mem.raw_read<u8>(p);
+            if nx >= 48u8 and nx <= 57u8 {
+                return error DeserializeErr.SyntaxError;
+            }
+        }
+    } else if first >= 49u8 and first <= 57u8 {
+        p = p.wrapping_add(1usize);
+        while p < end {
+            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
+            if d > 9u8 {
+                break;
+            }
+            p = p.wrapping_add(1usize);
+        }
+    } else {
+        return error DeserializeErr.SyntaxError;
+    }
+
+    if p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
+        p = p.wrapping_add(1usize);
+        if p >= end {
+            return error DeserializeErr.SyntaxError;
+        }
+        if builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) > 9u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        p = p.wrapping_add(1usize);
+        while p < end {
+            if builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) > 9u8 {
+                break;
+            }
+            p = p.wrapping_add(1usize);
+        }
+    }
+
+    if p < end {
+        let eb = builtin.mem.raw_read<u8>(p);
+        if eb == 101u8 or eb == 69u8 {
+            p = p.wrapping_add(1usize);
+            if p < end {
+                let sb = builtin.mem.raw_read<u8>(p);
+                if sb == 43u8 or sb == 45u8 {
+                    p = p.wrapping_add(1usize);
+                }
+            }
+            if p >= end {
+                return error DeserializeErr.SyntaxError;
+            }
+            if builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) > 9u8 {
+                return error DeserializeErr.SyntaxError;
+            }
+            p = p.wrapping_add(1usize);
+            while p < end {
+                if builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) > 9u8 {
+                    break;
+                }
+                p = p.wrapping_add(1usize);
+            }
+        }
+    }
+    p
+}
+
+fn push_byte_de(
+    buf: *Vec<u8, .A = A, .allocator = alloc>,
+    b: u8,
+) -> !DeserializeErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    buf.push(b) match {
+        _! => {},
+        error _ => {
+            inline if Id<alloc> == Id<DefaultAllocator.default> {
+                builtin.control.runtime_abort()
+            } else {
+                return error DeserializeErr.AllocFailed;
+            }
+        },
+    }
+}
+
+fn read_string_escaped_slow(
+    reader: *JsonRawReader,
+    start: usize,
+    first_clean: usize,
+    hit: usize,
+    e: usize,
+) -> !DeserializeErr String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var cap = first_clean.wrapping_add(64usize);
+    var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap) match {
+        v! => v,
+        error _ => {
+            inline if Id<alloc> == Id<DefaultAllocator.default> {
+                builtin.control.runtime_abort()
+            } else {
+                return error DeserializeErr.AllocFailed;
+            }
+        },
+    };
+    var base = buf.ref.as_addr();
+    var out_len = first_clean;
+    if first_clean > 0usize {
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(base, start, first_clean);
+            buf.ref.set_len(first_clean);
+        }
+    }
+    var p = hit;
+    while p < e {
+        let cur_b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if cur_b == 34u8 {
+            unsafe { buf.ref.set_len(out_len); }
+            reader.pos.* = p.wrapping_add(1usize);
+            return unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) };
+        }
+        if cur_b < 32u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        if cur_b != 92u8 {
+            -- Fast inline 8-byte SWAR scan for the next escape or closing quote
+            var scan = p;
+            var hit_esc = false;
+            while scan.wrapping_add(8usize) <= e {
+                let w = unsafe { builtin.mem.raw_read_unaligned<u64>(scan) };
+                let m = swar_escape_mask(w);
+                if m != 0u64 {
+                    scan = scan.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+                    hit_esc = true;
+                    break;
+                }
+                scan = scan.wrapping_add(8usize);
+            }
+            if not hit_esc {
+                while scan < e {
+                    let tb = unsafe { builtin.mem.raw_read<u8>(scan) };
+                    if tb < 32u8 or tb == 34u8 or tb == 92u8 {
+                        break;
+                    }
+                    scan = scan.wrapping_add(1usize);
+                }
+            }
+            let run = scan.wrapping_sub(p);
+            if run > 0usize {
+                if out_len.wrapping_add(run) > cap {
+                    unsafe { buf.ref.set_len(out_len); }
+                    buf.ref.reserve(run.wrapping_add(32usize)) match {
+                        _! => {},
+                        error _ => {
+                            inline if Id<alloc> == Id<DefaultAllocator.default> {
+                                builtin.control.runtime_abort()
+                            } else {
+                                return error DeserializeErr.AllocFailed;
+                            }
+                        },
+                    }
+                    base = buf.ref.as_addr();
+                    cap = buf.ref.capacity();
+                }
+                unsafe {
+                    builtin.mem.copy_bytes_nonoverlapping(base.wrapping_add(out_len), p, run);
+                }
+                out_len = out_len.wrapping_add(run);
+                p = scan;
+            }
+            continue;
+        }
+        -- Decode escape sequence starting at `\`
+        p = p.wrapping_add(1usize);
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if out_len.wrapping_add(4usize) > cap {
+            unsafe { buf.ref.set_len(out_len); }
+            buf.ref.reserve(64usize) match {
+                _! => {},
+                error _ => {
+                    inline if Id<alloc> == Id<DefaultAllocator.default> {
+                        builtin.control.runtime_abort()
+                    } else {
+                        return error DeserializeErr.AllocFailed;
+                    }
+                },
+            }
+            base = buf.ref.as_addr();
+            cap = buf.ref.capacity();
+        }
+        let esc = unsafe { builtin.mem.raw_read<u8>(p) };
+        if esc == 34u8 or esc == 92u8 or esc == 47u8 {
+            unsafe { builtin.mem.raw_write<u8>(base.wrapping_add(out_len), esc); }
+            out_len = out_len.wrapping_add(1usize);
+            p = p.wrapping_add(1usize);
+        } else if esc == 110u8 {
+            unsafe { builtin.mem.raw_write<u8>(base.wrapping_add(out_len), 10u8); }
+            out_len = out_len.wrapping_add(1usize);
+            p = p.wrapping_add(1usize);
+        } else if esc == 116u8 {
+            unsafe { builtin.mem.raw_write<u8>(base.wrapping_add(out_len), 9u8); }
+            out_len = out_len.wrapping_add(1usize);
+            p = p.wrapping_add(1usize);
+        } else if esc == 114u8 {
+            unsafe { builtin.mem.raw_write<u8>(base.wrapping_add(out_len), 13u8); }
+            out_len = out_len.wrapping_add(1usize);
+            p = p.wrapping_add(1usize);
+        } else if esc == 98u8 {
+            unsafe { builtin.mem.raw_write<u8>(base.wrapping_add(out_len), 8u8); }
+            out_len = out_len.wrapping_add(1usize);
+            p = p.wrapping_add(1usize);
+        } else if esc == 102u8 {
+            unsafe { builtin.mem.raw_write<u8>(base.wrapping_add(out_len), 12u8); }
+            out_len = out_len.wrapping_add(1usize);
+            p = p.wrapping_add(1usize);
+        } else if esc == 117u8 {
+            unsafe { buf.ref.set_len(out_len); }
+            let u1 = unsafe { parse_hex4_raw(p.wrapping_add(1usize), e) }!;
+            p = p.wrapping_add(5usize);
+            if u1 >= 55296u32 and u1 <= 56319u32 {
+                if e.wrapping_sub(p) < 6usize {
+                    return error DeserializeErr.InvalidUtf8;
+                }
+                let s0 = unsafe { builtin.mem.raw_read<u8>(p) };
+                let s1 = unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) };
+                if s0 != 92u8 or s1 != 117u8 {
+                    return error DeserializeErr.InvalidUtf8;
+                }
+                let u2 = unsafe { parse_hex4_raw(p.wrapping_add(2usize), e) }!;
+                if u2 < 56320u32 or u2 > 57343u32 {
+                    return error DeserializeErr.InvalidUtf8;
+                }
+                p = p.wrapping_add(6usize);
+                let cp = 65536u32
+                    .wrapping_add(u1.wrapping_sub(55296u32).wrapping_shl(10u32))
+                    .wrapping_add(u2.wrapping_sub(56320u32));
+                push_utf8_codepoint<A, alloc>(cp, buf.ref) match {
+                    _! => {},
+                    error _ => {
+                        inline if Id<alloc> == Id<DefaultAllocator.default> {
+                            builtin.control.runtime_abort()
+                        } else {
+                            return error DeserializeErr.AllocFailed;
+                        }
+                    },
+                }
+            } else if u1 >= 56320u32 and u1 <= 57343u32 {
+                return error DeserializeErr.InvalidUtf8;
+            } else {
+                push_utf8_codepoint<A, alloc>(u1, buf.ref) match {
+                    _! => {},
+                    error _ => {
+                        inline if Id<alloc> == Id<DefaultAllocator.default> {
+                            builtin.control.runtime_abort()
+                        } else {
+                            return error DeserializeErr.AllocFailed;
+                        }
+                    },
+                }
+            }
+            base = buf.ref.as_addr();
+            cap = buf.ref.capacity();
+            out_len = buf.ref.len();
+        } else {
+            return error DeserializeErr.SyntaxError;
+        }
+    }
+    error DeserializeErr.UnexpectedEof
+}
+
+impl JsonRawReader {
+    pub fn from_str(input: str) -> Self {
+        let len = input.len();
+        let base = str_raw_addr(input);
+        JsonRawReader {
+            base: base,
+            pos: base,
+            end: base.wrapping_add(len),
+        }
+    }
+
+    pub unsafe fn from_raw_parts(base: usize, len: usize) -> Self {
+        JsonRawReader {
+            base: base,
+            pos: base,
+            end: base.wrapping_add(len),
+        }
+    }
+
+    pub fn from_validated_slice(input: Slice<u8>) -> !DeserializeErr Self {
+        builtin.text.validate_utf8(input) match {
+            _! => {},
+            error _ => return error DeserializeErr.InvalidUtf8,
+        }
+        let base = input.as_addr();
+        let len = input.len();
+        JsonRawReader {
+            base: base,
+            pos: base,
+            end: base.wrapping_add(len),
+        }
+    }
+
+    pub fn position(*self) -> usize {
+        self.pos.*
+    }
+
+    pub fn set_position(*self, pos: usize) {
+        self.pos.* = pos;
+    }
+
+    pub fn end_addr(*self) -> usize {
+        self.end.*
+    }
+
+    pub fn base_addr(*self) -> usize {
+        self.base.*
+    }
+
+    pub fn remaining_len(*self) -> usize {
+        self.end.*.wrapping_sub(self.pos.*)
+    }
+
+    fn skip_ws_slow(*self, p: usize, e: usize) {
+        var cur = p.wrapping_add(1usize);
+        -- Fast inline scalar check for 1-16 spaces (avoids vzeroupper on short ws)
+        let lim = if e.wrapping_sub(cur) > 16usize { cur.wrapping_add(16usize) } else { e };
+        while cur < lim {
+            let b = unsafe { builtin.mem.raw_read<u8>(cur) };
+            if b > 32u8 or (b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8) {
+                self.pos.* = cur;
+                return;
+            }
+            cur = cur.wrapping_add(1usize);
+        }
+        if cur < e {
+            let adv = unsafe { simd.bytes.skip_json_ws(cur, 0usize, e.wrapping_sub(cur)) };
+            cur = cur.wrapping_add(adv);
+        }
+        self.pos.* = cur;
+    }
+
+    pub fn skip_ws(*self) {
+        let p = self.pos.*;
+        let e = self.end.*;
+        if p < e {
+            let b = unsafe { builtin.mem.raw_read<u8>(p) };
+            if b > 32u8 {
+                return;
+            }
+            if b == 32u8 or b == 10u8 or b == 13u8 or b == 9u8 {
+                self.skip_ws_slow(p, e);
+            }
+        }
+    }
+
+    pub fn peek_byte_ws(*self) -> ?u8 {
+        self.skip_ws();
+        let p = self.pos.*;
+        if p >= self.end.* {
+            return null;
+        }
+        unsafe { builtin.mem.raw_read<u8>(p) }
+    }
+
+    pub fn expect_lbrace(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 123u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return;
+        }
+        error DeserializeErr.TypeMismatch
+    }
+
+    pub fn expect_rbrace(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return;
+        }
+        error DeserializeErr.SyntaxError
+    }
+
+    pub fn expect_lbracket(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 91u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return;
+        }
+        error DeserializeErr.TypeMismatch
+    }
+
+    pub fn expect_rbracket(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return;
+        }
+        error DeserializeErr.SyntaxError
+    }
+
+    pub fn expect_colon(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 58u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return;
+        }
+        error DeserializeErr.SyntaxError
+    }
+
+    pub fn expect_comma(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 44u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return;
+        }
+        error DeserializeErr.SyntaxError
+    }
+
+    pub fn expect_eof(*self) -> !DeserializeErr void {
+        let p = self.pos.*;
+        let e = self.end.*;
+        if p == e {
+            return;
+        }
+        self.skip_ws();
+        if self.pos.* != e {
+            return error DeserializeErr.TrailingData;
+        }
+    }
+
+    pub fn try_consume_null(*self) -> bool {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if e.wrapping_sub(p) >= 4usize {
+            let word = unsafe { builtin.mem.raw_read_unaligned<u32>(p) };
+            if word == 0x6C6C756Eu32 {
+                self.pos.* = p.wrapping_add(4usize);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn read_null(*self) -> !DeserializeErr void {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if e.wrapping_sub(p) >= 4usize {
+            let word = unsafe { builtin.mem.raw_read_unaligned<u32>(p) };
+            if word == 0x6C6C756Eu32 {
+                self.pos.* = p.wrapping_add(4usize);
+                return;
+            }
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if b == 110u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        error DeserializeErr.TypeMismatch
+    }
+
+    pub fn read_bool(*self) -> !DeserializeErr bool {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let rem = e.wrapping_sub(p);
+        if rem == 0usize {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if b == 116u8 {
+            if rem >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x65757274u32 {
+                self.pos.* = p.wrapping_add(4usize);
+                return true;
+            }
+            return error DeserializeErr.SyntaxError;
+        }
+        if b == 102u8 {
+            if rem >= 5usize
+                and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x736C6166u32
+                and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(4usize)) } == 101u8
+            {
+                self.pos.* = p.wrapping_add(5usize);
+                return false;
+            }
+            return error DeserializeErr.SyntaxError;
+        }
+        error DeserializeErr.TypeMismatch
+    }
+
+    pub fn read_u64(*self) -> !DeserializeErr u64 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_u64_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_i64(*self) -> !DeserializeErr i64 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_i64_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_u32(*self) -> !DeserializeErr u32 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_u32_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_i32(*self) -> !DeserializeErr i32 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_i32_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_u16(*self) -> !DeserializeErr u16 {
+        self.skip_ws();
+        let (v, next_p) = unsafe { parse_u16_raw(self.pos.*, self.end.*) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_i16(*self) -> !DeserializeErr i16 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_i16_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_u8(*self) -> !DeserializeErr u8 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_u8_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_i8(*self) -> !DeserializeErr i8 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_i8_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_usize(*self) -> !DeserializeErr usize {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_usize_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_isize(*self) -> !DeserializeErr isize {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_isize_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_f64(*self) -> !DeserializeErr f64 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_f64_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    pub fn read_f32(*self) -> !DeserializeErr f32 {
+        var p = self.pos.*;
+        let e = self.end.*;
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            self.skip_ws();
+            p = self.pos.*;
+        }
+        let (v, next_p) = unsafe { parse_f32_raw(p, e) }!;
+        self.pos.* = next_p;
+        v
+    }
+
+    {-
+        Single-pass SWAR+SIMD string decoder into an owned `String<.A, .allocator>`.
+        - Short unescaped strings (<= 64B, 99% case): inline 8-byte SWAR scan (zero
+          subfunction call), 1× exact-size allocation, 1× `copy_bytes_nonoverlapping`,
+          zero UTF-8 re-scan (`from_utf8_unchecked`).
+        - Long/escaped strings: `find_json_escape_fast` (SWAR + AVX-512), strictly
+          validates RFC 8259 escapes & UTF-16 surrogate pairs.
+    -}
+    pub fn read_string_owned(*self) -> !DeserializeErr String<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var p0 = self.pos.*;
+        let e = self.end.*;
+        if p0 < e and unsafe { builtin.mem.raw_read<u8>(p0) } <= 32u8 {
+            self.skip_ws();
+            p0 = self.pos.*;
+        }
+        if p0 >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p0) } != 34u8 {
+            return error DeserializeErr.TypeMismatch;
+        }
+        let start = p0.wrapping_add(1usize);
+        var hit = start;
+        let rem0 = e.wrapping_sub(start);
+        let swar_end = if rem0 > 64usize { start.wrapping_add(64usize) } else { e };
+        var found = false;
+        while hit.wrapping_add(8usize) <= swar_end {
+            let w = unsafe { builtin.mem.raw_read_unaligned<u64>(hit) };
+            let m = swar_escape_mask(w);
+            if m != 0u64 {
+                hit = hit.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+                found = true;
+                break;
+            }
+            hit = hit.wrapping_add(8usize);
+        }
+        if not found {
+            if e.wrapping_sub(hit) >= 64usize {
+                hit = hit.wrapping_add(unsafe { find_json_escape_fast(hit, e.wrapping_sub(hit)) });
+            } else {
+                while hit < e {
+                    let tb = unsafe { builtin.mem.raw_read<u8>(hit) };
+                    if tb < 32u8 or tb == 34u8 or tb == 92u8 {
+                        break;
+                    }
+                    hit = hit.wrapping_add(1usize);
+                }
+            }
+        }
+        if hit >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let first_clean = hit.wrapping_sub(start);
+        let b = unsafe { builtin.mem.raw_read<u8>(hit) };
+        if b == 34u8 {
+            -- Unescaped fast path: 1 exact alloc + 1 memcpy + zero UTF-8 rescan!
+            self.pos.* = hit.wrapping_add(1usize);
+            if first_clean == 0usize {
+                return String<.A = A, .allocator = alloc>.new();
+            }
+            var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(first_clean) match {
+                v! => v,
+                error _ => {
+                    inline if Id<alloc> == Id<DefaultAllocator.default> {
+                        builtin.control.runtime_abort()
+                    } else {
+                        return error DeserializeErr.AllocFailed;
+                    }
+                },
+            };
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(buf.ref.as_addr(), start, first_clean);
+                buf.ref.set_len(first_clean);
+                return String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf);
+            }
+        }
+        if b < 32u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e)
+    }
+
+    {- Zero-copy object key / enum tag reader returning `(start, len, has_escape)`. -}
+    pub fn read_raw_key(*self) -> !DeserializeErr RawKeySpan {
+        var p0 = self.pos.*;
+        let e = self.end.*;
+        if p0 < e and unsafe { builtin.mem.raw_read<u8>(p0) } <= 32u8 {
+            self.skip_ws();
+            p0 = self.pos.*;
+        }
+        if p0 >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p0) } != 34u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        let start = p0.wrapping_add(1usize);
+        var hit = start;
+        let rem0 = e.wrapping_sub(start);
+        let swar_end = if rem0 > 32usize { start.wrapping_add(32usize) } else { e };
+        var found = false;
+        while hit.wrapping_add(8usize) <= swar_end {
+            let w = unsafe { builtin.mem.raw_read_unaligned<u64>(hit) };
+            let m = swar_escape_mask(w);
+            if m != 0u64 {
+                hit = hit.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+                found = true;
+                break;
+            }
+            hit = hit.wrapping_add(8usize);
+        }
+        if not found {
+            if e.wrapping_sub(hit) >= 64usize {
+                hit = hit.wrapping_add(unsafe { find_json_escape_fast(hit, e.wrapping_sub(hit)) });
+            } else {
+                while hit < e {
+                    let tb = unsafe { builtin.mem.raw_read<u8>(hit) };
+                    if tb < 32u8 or tb == 34u8 or tb == 92u8 {
+                        break;
+                    }
+                    hit = hit.wrapping_add(1usize);
+                }
+            }
+        }
+        if hit >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let offset = hit.wrapping_sub(start);
+        let b = unsafe { builtin.mem.raw_read<u8>(hit) };
+        if b == 34u8 {
+            self.pos.* = hit.wrapping_add(1usize);
+            return RawKeySpan.new(start, offset, false);
+        }
+        if b < 32u8 {
+            return error DeserializeErr.SyntaxError;
+        }
+        let after_quote = unsafe { skip_string_body_raw(hit, e) }!;
+        self.pos.* = after_quote;
+        RawKeySpan.new(start, after_quote.wrapping_sub(1usize).wrapping_sub(start), true)
+    }
+
+    pub fn key_equals(*self, key: RawKeySpan, expected: str) -> !DeserializeErr bool {
+        if not key.has_escape {
+            let exp_len = expected.len();
+            if key.len != exp_len {
+                return false;
+            }
+            if exp_len == 0usize {
+                return true;
+            }
+            return unsafe {
+                builtin.mem.compare_bytes(key.start, str_raw_addr(expected), exp_len) == 0i32
+            };
+        }
+        let raw_slice = unsafe { Slice<u8>.from_raw_parts(key.start, key.len) };
+        var s_copy = raw_slice;
+        let raw_str = unsafe { builtin.text.from_utf8_unchecked(s_copy.ref) };
+        json_raw_str_equals(raw_str, expected).use(json_err_to_deserialize_err)
+    }
+
+    pub fn begin_object(*self) -> !DeserializeErr ?RawKeySpan {
+        self.expect_lbrace()!;
+        self.skip_ws();
+        let p = self.pos.*;
+        if p >= self.end.* {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if b == 125u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return null;
+        }
+        let key = self.read_raw_key()!;
+        self.expect_colon()!;
+        key
+    }
+
+    pub fn next_object_key(*self) -> !DeserializeErr ?RawKeySpan {
+        self.skip_ws();
+        let p = self.pos.*;
+        if p >= self.end.* {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if b == 125u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            return null;
+        }
+        if b == 44u8 {
+            self.pos.* = p.wrapping_add(1usize);
+            let key = self.read_raw_key()!;
+            self.expect_colon()!;
+            return key;
+        }
+        error DeserializeErr.SyntaxError
+    }
+
+    pub fn skip_value(*self, depth: usize, max_depth: usize) -> !DeserializeErr void {
+        self.skip_ws();
+        let p = self.pos.*;
+        let e = self.end.*;
+        if p >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if b == 34u8 {
+            let after = unsafe { skip_string_body_raw(p.wrapping_add(1usize), e) }!;
+            self.pos.* = after;
+            return;
+        }
+        if b == 123u8 {
+            if depth >= max_depth {
+                return error DeserializeErr.DepthLimitExceeded;
+            }
+            let next_depth = depth.wrapping_add(1usize);
+            var maybe_key = self.begin_object()!;
+            while true {
+                maybe_key match {
+                    _? => {},
+                    null => return,
+                }
+                self.skip_value(next_depth, max_depth)!;
+                maybe_key = self.next_object_key()!;
+            }
+        }
+        if b == 91u8 {
+            if depth >= max_depth {
+                return error DeserializeErr.DepthLimitExceeded;
+            }
+            let next_depth = depth.wrapping_add(1usize);
+            self.pos.* = p.wrapping_add(1usize);
+            self.skip_ws();
+            let p1 = self.pos.*;
+            if p1 >= e {
+                return error DeserializeErr.UnexpectedEof;
+            }
+            if unsafe { builtin.mem.raw_read<u8>(p1) } == 93u8 {
+                self.pos.* = p1.wrapping_add(1usize);
+                return;
+            }
+            while true {
+                self.skip_value(next_depth, max_depth)!;
+                self.skip_ws();
+                let sp = self.pos.*;
+                if sp >= e {
+                    return error DeserializeErr.UnexpectedEof;
+                }
+                let sep = unsafe { builtin.mem.raw_read<u8>(sp) };
+                if sep == 93u8 {
+                    self.pos.* = sp.wrapping_add(1usize);
+                    return;
+                }
+                if sep == 44u8 {
+                    self.pos.* = sp.wrapping_add(1usize);
+                    self.skip_ws();
+                    let np = self.pos.*;
+                    if np >= e {
+                        return error DeserializeErr.UnexpectedEof;
+                    }
+                    if unsafe { builtin.mem.raw_read<u8>(np) } == 93u8 {
+                        return error DeserializeErr.SyntaxError;
+                    }
+                } else {
+                    return error DeserializeErr.SyntaxError;
+                }
+            }
+        }
+        if b == 116u8 {
+            let _ = self.read_bool()!;
+            return;
+        }
+        if b == 102u8 {
+            let _ = self.read_bool()!;
+            return;
+        }
+        if b == 110u8 {
+            self.read_null()!;
+            return;
+        }
+        if b == 45u8 or (b >= 48u8 and b <= 57u8) {
+            let after = unsafe { skip_number_raw(p, e) }!;
+            self.pos.* = after;
+            return;
+        }
+        error DeserializeErr.SyntaxError
+    }
+
+    pub fn scan_raw_value_range(
+        *self,
+        depth: usize,
+        max_depth: usize,
+    ) -> !DeserializeErr Tuple<usize, usize> {
+        self.skip_ws();
+        let start = self.pos.*;
+        self.skip_value(depth, max_depth)!;
+        let end = self.pos.*;
+        (start, end)
+    }
+}

@@ -1,11 +1,22 @@
 use builtin.fmt.{ByteWriter, Display}
 use builtin.text.FromStr;
 use errors.JsonErr;
+use fast_num.{parse_f64_raw, parse_i64_raw, str_raw_addr}
 use parser.{number_has_float_syntax, unescape_json_to_string}
 use scanner.{JsonScanner, JsonToken}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use simd;
 use std.prelude.*;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use writer.{
+    JsonRawSink,
+    find_byte_fast,
+    sink_write_byte,
+    sink_write_escaped_bytes,
+    sink_write_f64,
+    sink_write_i64,
+    sink_write_word_u64,
+}
 
 {-
     Arena-backed RFC 8259 JSON DOM (`JsonDoc<.A, .allocator>`), RFC 6901 JSON
@@ -101,35 +112,7 @@ pub fn write_escaped_json_str(text: str, out: *W) -> !W.as(ByteWriter).Err void
 where
     W :- ByteWriter,
 {
-    out.write_byte(34u8)!;
-    let len = text.byte_length();
-    var i: u64 = 0u64;
-    while i < len {
-        let b = text.byte(i) match { v? => v, null => break };
-        if b == 34u8 {
-            out.write_str("\\\"")!;
-        } else if b == 92u8 {
-            out.write_str("\\\\")!;
-        } else if b == 8u8 {
-            out.write_str("\\b")!;
-        } else if b == 12u8 {
-            out.write_str("\\f")!;
-        } else if b == 10u8 {
-            out.write_str("\\n")!;
-        } else if b == 13u8 {
-            out.write_str("\\r")!;
-        } else if b == 9u8 {
-            out.write_str("\\t")!;
-        } else if b < 32u8 {
-            out.write_str("\\u00")!;
-            out.write_byte(hex_nibble_lower(b'bitvec[4..8].as(u8)))!;
-            out.write_byte(hex_nibble_lower(b'bitvec[0..4].as(u8)))!;
-        } else {
-            out.write_byte(b)!;
-        }
-        i = i.wrapping_add(1u64);
-    }
-    out.write_byte(34u8)
+    unsafe { sink_write_escaped_bytes(out, str_raw_addr(text), text.len()) }
 }
 
 fn write_spaces(out: *W, count: usize) -> !W.as(ByteWriter).Err void
@@ -555,18 +538,18 @@ where
             null => return error SerializeErr.InvalidValue,
         };
         node match {
-            .null_val => out.write_str("null"),
+            .null_val => sink_write_word_u64(out, 0x6C6C756Eu64, 4usize),
             .bool_val(b) => {
                 if b {
-                    out.write_str("true")
+                    sink_write_word_u64(out, 0x65757274u64, 4usize)!;
                 } else {
-                    out.write_str("false")
+                    sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
                 }
             },
-            .int_val(v) => v.fmt(out),
+            .int_val(v) => sink_write_i64(out, v),
             .float_val(f) => {
                 return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
-                f.fmt(out)
+                sink_write_f64(out, f)!;
             },
             .string_val(sp) => {
                 let s = self.span_str(sp) match {
@@ -577,17 +560,18 @@ where
             },
             .array_val(start, count) => {
                 if count == 0usize {
-                    return out.write_str("[]");
+                    sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
+                    return;
                 }
-                out.write_byte(91u8)!;
+                sink_write_byte(out, 91u8)!;
                 let next_depth = depth.wrapping_add(1usize);
                 var i: usize = 0usize;
                 while i < count {
                     if i > 0usize {
-                        out.write_byte(44u8)!;
+                        sink_write_byte(out, 44u8)!;
                     }
                     if pretty {
-                        out.write_byte(10u8)!;
+                        sink_write_byte(out, 10u8)!;
                         write_spaces(out, next_depth.saturating_mul(indent))!;
                     }
                     let child = self.array_items.get(start.wrapping_add(i)) match {
@@ -598,24 +582,25 @@ where
                     i = i.wrapping_add(1usize);
                 }
                 if pretty {
-                    out.write_byte(10u8)!;
+                    sink_write_byte(out, 10u8)!;
                     write_spaces(out, depth.saturating_mul(indent))!;
                 }
-                out.write_byte(93u8)
+                sink_write_byte(out, 93u8)!;
             },
             .object_val(start, count) => {
                 if count == 0usize {
-                    return out.write_str("{}");
+                    sink_write_word_u64(out, 0x7D7Bu64, 2usize)!;
+                    return;
                 }
-                out.write_byte(123u8)!;
+                sink_write_byte(out, 123u8)!;
                 let next_depth = depth.wrapping_add(1usize);
                 var i: usize = 0usize;
                 while i < count {
                     if i > 0usize {
-                        out.write_byte(44u8)!;
+                        sink_write_byte(out, 44u8)!;
                     }
                     if pretty {
-                        out.write_byte(10u8)!;
+                        sink_write_byte(out, 10u8)!;
                         write_spaces(out, next_depth.saturating_mul(indent))!;
                     }
                     let entry = self.object_entries.get(start.wrapping_add(i)) match {
@@ -628,18 +613,18 @@ where
                     };
                     write_escaped_json_str(key_str, out)!;
                     if pretty {
-                        out.write_str(": ")!;
+                        sink_write_word_u64(out, 0x203Au64, 2usize)!;
                     } else {
-                        out.write_byte(58u8)!;
+                        sink_write_byte(out, 58u8)!;
                     }
                     self.emit_node_impl(entry.value(), out, pretty, indent, next_depth)!;
                     i = i.wrapping_add(1usize);
                 }
                 if pretty {
-                    out.write_byte(10u8)!;
+                    sink_write_byte(out, 10u8)!;
                     write_spaces(out, depth.saturating_mul(indent))!;
                 }
-                out.write_byte(125u8)
+                sink_write_byte(out, 125u8)!;
             },
         }
     }
@@ -661,12 +646,17 @@ where
         pretty: bool,
         indent: usize,
     ) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
-        var buf = Vec<u8, .A = A, .allocator = alloc>.new();
-        self.emit_into(buf.ref, .pretty = pretty, .indent = indent)!;
-        String<.A = A, .allocator = alloc>.from_utf8(buf) match {
-            s! => s,
-            error _ => error SerializeErr.InvalidValue,
+        let est = self.string_slab.len().wrapping_mul(2usize).wrapping_add(256usize);
+        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(est)!;
+        var sink = JsonRawSink.for_vec<A, alloc>(buf.ref);
+        if sink.ref.is_supported() {
+            let res = self.emit_into(sink.ref, .pretty = pretty, .indent = indent);
+            sink.ref.sync_len<A, alloc>(buf.ref);
+            res!;
+        } else {
+            self.emit_into(buf.ref, .pretty = pretty, .indent = indent)!;
         }
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
     }
 
     pub fn to_json_string(
@@ -708,18 +698,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let len = raw.byte_length();
-    var has_escape = false;
-    var i: u64 = 0u64;
-    while i < len {
-        let b = raw.byte(i) match { v? => v, null => break };
-        if b == 92u8 {
-            has_escape = true;
-            break;
-        }
-        i = i.wrapping_add(1u64);
-    }
-    if not has_escape {
+    let raw_len = raw.len();
+    let bs_pos = unsafe { find_byte_fast(str_raw_addr(raw), raw_len, 92u8) };
+    if bs_pos >= raw_len {
         return doc.push_string_slice(raw)!;
     }
     let decoded = unescape_json_to_string<A, alloc>(raw)!;
@@ -727,16 +708,24 @@ where
 }
 
 fn parse_number_node(raw: str) -> !JsonErr JsonNode {
-    if not number_has_float_syntax(raw) {
-        i64.from_str(raw) match {
-            v! => return JsonNode.int_val(v),
-            error _ => do {},
-        }
+    let base = str_raw_addr(raw);
+    let end = base.wrapping_add(raw.len());
+    unsafe { parse_i64_raw(base, end) } match {
+        pair! => {
+            let (v, p) = pair;
+            if p == end {
+                return JsonNode.int_val(v);
+            }
+        },
+        error _ => {},
     }
-    let f = builtin.text.parse_f64(raw)! {
-        _ => return error JsonErr.InvalidNumber,
+    let (f, p) = unsafe { parse_f64_raw(base, end) } match {
+        pair! => pair,
+        error _ => return error JsonErr.InvalidNumber,
     };
-    return error JsonErr.InvalidNumber while not builtin.math.isfinite(f);
+    if p != end or not builtin.math.isfinite(f) {
+        return error JsonErr.InvalidNumber;
+    }
     JsonNode.float_val(f)
 }
 

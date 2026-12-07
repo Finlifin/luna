@@ -9,10 +9,17 @@ pub use codec.{
     JsonEncode,
     from_json_slice,
     from_json_str,
+    to_json_into,
     to_json_string,
     to_json_vec,
     to_json_writer,
 }
+pub use reader.{
+    JsonCursorAlloc,
+    JsonRawReader,
+    RawKeySpan,
+}
+pub use writer.JsonRawSink;
 pub use deriving.{
     deserialize_json,
     from_json,
@@ -661,4 +668,45 @@ test json_derive_untagged_generic_and_comptime_block {
         a + b
     };
     expect(gp.left + gp.right == expected_sum);
+}
+
+struct FastGeo {
+    lat: f64,
+    lng: f64,
+}
+
+derive Serialize<.json>.use(without_allocation) for FastGeo;
+derive Deserialize<.json>.use(from_json) for FastGeo;
+
+test json_turbo_fast_num_and_buffer_reuse {
+    -- Fixed-scalar single-reserve serialize + optimistic SWAR in-order deserialize
+    let geo = FastGeo { lat: 37.7749, lng: -122.4194 };
+    let geo_s = to_json_string(geo.ref)! { _ => fail() };
+    expect(geo_s.ref.equals_str("{\"lat\":37.7749,\"lng\":-122.4194}"));
+    let geo_d = from_json_str<FastGeo>(geo_s.ref.as_str())! { _ => fail() };
+    expect(geo_d.lat == 37.7749 and geo_d.lng == -122.4194);
+
+    -- Out-of-order fallback still works seamlessly
+    let geo_rev = from_json_str<FastGeo>("{\"lng\": -122.4194, \"lat\": 37.7749}")! { _ => fail() };
+    expect(geo_rev.lat == 37.7749 and geo_rev.lng == -122.4194);
+
+    -- Buffer-reusing `to_json_into`
+    var reuse_buf = Vec<u8>.with_capacity(64usize)! { _ => fail() };
+    to_json_into(geo.ref, reuse_buf.ref)! { _ => fail() };
+    var sl1 = reuse_buf.ref.as_slice();
+    let s1 = builtin.text.from_utf8(sl1.ref)! { _ => fail() };
+    expect(s1 == "{\"lat\":37.7749,\"lng\":-122.4194}");
+    reuse_buf.ref.clear();
+    let geo2 = FastGeo { lat: 98.625, lng: 0.0 };
+    to_json_into(geo2.ref, reuse_buf.ref)! { _ => fail() };
+    var sl2 = reuse_buf.ref.as_slice();
+    let s2 = builtin.text.from_utf8(sl2.ref)! { _ => fail() };
+    expect(s2 == "{\"lat\":98.625,\"lng\":0.0}");
+
+    -- i64 extreme values + u64 max roundtrip
+    let extremes = from_json_str<Vec<i64>>("[-9223372036854775808,0,9223372036854775807,-4096,100500]")! {
+        _ => fail(),
+    };
+    let ext_s = to_json_string(extremes.ref)! { _ => fail() };
+    expect(ext_s.ref.equals_str("[-9223372036854775808,0,9223372036854775807,-4096,100500]"));
 }

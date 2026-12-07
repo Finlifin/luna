@@ -1,23 +1,48 @@
-use builtin.fmt.{ByteWriter, Display}
-use builtin.text.FromStr;
-use dom.write_escaped_json_str;
+use builtin.fmt.ByteWriter;
+use dom.{JsonDoc, parse_json}
 use errors.{JsonErr, json_err_to_deserialize_err}
-use parser.{number_has_float_syntax, unescape_json_to_string}
-use scanner.{JsonScanner, JsonTokenKind, JsonTokenSpan}
+use fast_num.{
+    parse_i32_raw,
+    parse_i64_raw,
+    parse_u32_raw,
+    parse_u64_raw,
+    str_raw_addr,
+    write_f64_raw,
+    write_i32_raw,
+    write_i64_raw,
+    write_u32_raw,
+    write_u64_raw,
+}
+use reader.{JsonCursorAlloc, JsonRawReader}
+use scanner.JsonScanner;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
-use std.prelude.*;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
+use std.prelude.*;
+use writer.{
+    JsonRawSink,
+    sink_advance,
+    sink_ensure_spare,
+    sink_write_byte,
+    sink_write_escaped_bytes,
+    sink_write_f64,
+    sink_write_i32,
+    sink_write_i64,
+    sink_write_u32,
+    sink_write_u64,
+    sink_write_word_u64,
+}
 
 {-
     Local RFC 8259 JSON codec traits (`JsonEncode` / `JsonDecode`) with
     structural-precision specialization:
 
     - Precision 0 blanket impls bridge ANY user type implementing Tier 2
-      `Serialize<.json>` or `Deserialize<.json>` (including `JsonDoc` and
-      all derived structs/enums).
-    - Precision 1+ impls provide direct zero-DOM encoding and streaming
-      decoding for Flurry primitives, `str`, `String`, `?T`, `Slice<T>`,
-      `Vec<T>`, and `Box<T>` across any runtime-dependent allocator.
+      `Serialize<.json>` or `Deserialize<.json>` (with single-pass
+      `JsonCursorAlloc` streaming for derived structs/enums — zero subtree
+      re-scanning and zero redundant UTF-8 validation!).
+    - Precision 1+ impls provide direct zero-DOM, SIMD-accelerated encoding
+      and single-pass raw-pointer decoding for Flurry primitives, `str`,
+      `String`, `?T`, `Slice<T>`, `Vec<T>`, `Box<T>`, and `JsonDoc`.
 -}
 
 pub trait JsonEncode {
@@ -31,7 +56,18 @@ pub trait JsonEncode {
 }
 
 pub trait JsonDecode {
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self;
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self;
+
+    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        let base = scanner.base_addr();
+        let total = scanner.total_len();
+        let start_off = scanner.position().as(usize);
+        var reader = unsafe { JsonRawReader.from_raw_parts(base, total) };
+        reader.ref.set_position(base.wrapping_add(start_off));
+        let val = Self.decode_json_raw(reader.ref, depth, max_depth)!;
+        scanner.set_position(reader.ref.position().wrapping_sub(base).as(u64));
+        val
+    }
 
     fn default_when_missing() -> !DeserializeErr Self {
         error DeserializeErr.MissingField
@@ -39,7 +75,7 @@ pub trait JsonDecode {
 }
 
 -- Precision 0 blanket bridge: any non-pointer type implementing Tier 2 `Serialize<.json>`
--- automatically participates in `JsonEncode` (nested fields, `Vec<T>`, `?T`).
+-- automatically participates in `JsonEncode`.
 impl JsonEncode for T
 where
     T: Type,
@@ -54,46 +90,49 @@ where
     }
 }
 
--- Precision 0 blanket bridge: any non-pointer type implementing Tier 2 `Deserialize<.json>`
--- automatically participates in `JsonDecode` via zero-copy sub-value slicing.
+-- Precision 0 blanket bridge: single-pass streaming via `JsonCursorAlloc` for derived
+-- `Deserialize<.json>` types, with transparent fallback for custom hand-written impls.
 impl JsonDecode for T
 where
     T: Type,
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,
 {
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let (start, end) = scanner.scan_raw_value_range(depth, .max_depth = max_depth) match {
-            r! => r,
-            error e => return error e.to_deserialize_err(),
-        };
-        scanner.slice_bytes(start, end) match {
-            bs? => T.as(Deserialize<.json>).deserialize(bs),
-            null => {
-                let raw = scanner.slice_str(start, end) match {
-                    s? => s,
-                    null => return error DeserializeErr.SyntaxError,
-                };
-                var buf = Vec<u8>.with_capacity(raw.len())! {
-                    _ => builtin.control.runtime_abort(),
-                };
-                let len = raw.byte_length();
-                var i: u64 = 0u64;
-                while i < len {
-                    let b = raw.byte(i) match { v? => v, null => break };
-                    buf.ref.push(b)! {
-                        _ => builtin.control.runtime_abort(),
-                    };
-                    i = i.wrapping_add(1u64);
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        reader.skip_ws();
+        let saved_pos = reader.position();
+        let rem_len = reader.end_addr().wrapping_sub(saved_pos);
+        let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos, rem_len) };
+        var cursor = JsonCursorAlloc.new(saved_pos, depth, max_depth);
+        let res_de: !DeserializeErr Self =
+            T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
+                AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+                AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+            };
+        res_de match {
+            val! => {
+                if cursor.consumed {
+                    reader.set_position(cursor.pos);
+                } else {
+                    reader.set_position(reader.end_addr());
                 }
-                T.as(Deserialize<.json>).deserialize(buf.ref.as_slice())
+                return val;
+            },
+            error err => {
+                if cursor.consumed {
+                    return error err;
+                }
             },
         }
+        reader.set_position(saved_pos);
+        let (start, end) = reader.scan_raw_value_range(depth, max_depth)!;
+        let exact = unsafe { Slice<u8>.from_raw_parts(start, end.wrapping_sub(start)) };
+        T.as(Deserialize<.json>).deserialize(exact)
     }
 }
 
 -- ============================================================================
--- Precision 1 `JsonEncode` implementations for primitives and std containers
+-- Precision 1 `JsonEncode` implementations using `JsonSink` + `fast_num` + SIMD
 -- ============================================================================
 
 impl JsonEncode for void {
@@ -101,7 +140,7 @@ impl JsonEncode for void {
     where
         W :- ByteWriter,
     {
-        out.write_str("null")
+        sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;
     }
 
     fn is_json_null(*self) -> bool {
@@ -115,9 +154,9 @@ impl JsonEncode for bool {
         W :- ByteWriter,
     {
         if self.* {
-            out.write_str("true")
+            sink_write_word_u64(out, 0x65757274u64, 4usize)!;
         } else {
-            out.write_str("false")
+            sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
         }
     }
 }
@@ -127,7 +166,7 @@ impl JsonEncode for i8 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_i32(out, self.*.as(i32))!;
     }
 }
 
@@ -136,7 +175,7 @@ impl JsonEncode for i16 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_i32(out, self.*.as(i32))!;
     }
 }
 
@@ -145,7 +184,7 @@ impl JsonEncode for i32 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_i32(out, self.*)!;
     }
 }
 
@@ -154,7 +193,7 @@ impl JsonEncode for i64 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_i64(out, self.*)!;
     }
 }
 
@@ -163,7 +202,7 @@ impl JsonEncode for isize {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_i64(out, self.*.as(i64))!;
     }
 }
 
@@ -172,7 +211,7 @@ impl JsonEncode for u8 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_u32(out, self.*.as(u32))!;
     }
 }
 
@@ -181,7 +220,7 @@ impl JsonEncode for u16 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_u32(out, self.*.as(u32))!;
     }
 }
 
@@ -190,7 +229,7 @@ impl JsonEncode for u32 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_u32(out, self.*)!;
     }
 }
 
@@ -199,7 +238,7 @@ impl JsonEncode for u64 {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_u64(out, self.*)!;
     }
 }
 
@@ -208,7 +247,7 @@ impl JsonEncode for usize {
     where
         W :- ByteWriter,
     {
-        self.*.fmt(out)
+        sink_write_u64(out, self.*.as(u64))!;
     }
 }
 
@@ -221,7 +260,7 @@ impl JsonEncode for f32 {
         if not builtin.math.isfinite(v) {
             return error SerializeErr.InvalidValue;
         }
-        v.fmt(out)
+        sink_write_f64(out, v)!;
     }
 }
 
@@ -233,7 +272,7 @@ impl JsonEncode for f64 {
         if not builtin.math.isfinite(self.*) {
             return error SerializeErr.InvalidValue;
         }
-        self.*.fmt(out)
+        sink_write_f64(out, self.*)!;
     }
 }
 
@@ -252,42 +291,42 @@ impl JsonEncode for char {
         W :- ByteWriter,
     {
         let cp = self.*.as(u32);
-        out.write_byte(34u8)!;
+        sink_write_byte(out, 34u8)!;
         if cp == 34u32 {
-            out.write_str("\\\"")!;
+            sink_write_word_u64(out, 0x225Cu64, 2usize)!;
         } else if cp == 92u32 {
-            out.write_str("\\\\")!;
+            sink_write_word_u64(out, 0x5C5Cu64, 2usize)!;
         } else if cp == 8u32 {
-            out.write_str("\\b")!;
+            sink_write_word_u64(out, 0x625Cu64, 2usize)!;
         } else if cp == 12u32 {
-            out.write_str("\\f")!;
+            sink_write_word_u64(out, 0x665Cu64, 2usize)!;
         } else if cp == 10u32 {
-            out.write_str("\\n")!;
+            sink_write_word_u64(out, 0x6E5Cu64, 2usize)!;
         } else if cp == 13u32 {
-            out.write_str("\\r")!;
+            sink_write_word_u64(out, 0x725Cu64, 2usize)!;
         } else if cp == 9u32 {
-            out.write_str("\\t")!;
+            sink_write_word_u64(out, 0x745Cu64, 2usize)!;
         } else if cp < 32u32 {
             let b = cp'bitvec[0..8].as(u8);
-            out.write_str("\\u00")!;
-            out.write_byte(hex_nibble_codec(b'bitvec[4..8].as(u8)))!;
-            out.write_byte(hex_nibble_codec(b'bitvec[0..4].as(u8)))!;
+            sink_write_word_u64(out, 0x3030755Cu64, 4usize)!;
+            sink_write_byte(out, hex_nibble_codec(b'bitvec[4..8].as(u8)))!;
+            sink_write_byte(out, hex_nibble_codec(b'bitvec[0..4].as(u8)))!;
         } else if cp <= 127u32 {
-            out.write_byte(cp'bitvec[0..7].as(u8))!;
+            sink_write_byte(out, cp'bitvec[0..7].as(u8))!;
         } else if cp <= 2047u32 {
-            out.write_byte(192u8.wrapping_add(cp'bitvec[6..11].as(u8)))!;
-            out.write_byte(128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
+            sink_write_byte(out, 192u8.wrapping_add(cp'bitvec[6..11].as(u8)))!;
+            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
         } else if cp <= 65535u32 {
-            out.write_byte(224u8.wrapping_add(cp'bitvec[12..16].as(u8)))!;
-            out.write_byte(128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
-            out.write_byte(128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
+            sink_write_byte(out, 224u8.wrapping_add(cp'bitvec[12..16].as(u8)))!;
+            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
+            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
         } else {
-            out.write_byte(240u8.wrapping_add(cp'bitvec[18..21].as(u8)))!;
-            out.write_byte(128u8.wrapping_add(cp'bitvec[12..18].as(u8)))!;
-            out.write_byte(128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
-            out.write_byte(128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
+            sink_write_byte(out, 240u8.wrapping_add(cp'bitvec[18..21].as(u8)))!;
+            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[12..18].as(u8)))!;
+            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
+            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
         }
-        out.write_byte(34u8)
+        sink_write_byte(out, 34u8)!;
     }
 }
 
@@ -296,7 +335,8 @@ impl JsonEncode for str {
     where
         W :- ByteWriter,
     {
-        write_escaped_json_str(self.*, out)
+        let s = self.*;
+        unsafe { sink_write_escaped_bytes(out, str_raw_addr(s), s.len()) }!;
     }
 }
 
@@ -310,7 +350,7 @@ where
     where
         W :- ByteWriter,
     {
-        write_escaped_json_str(self.as_str(), out)
+        unsafe { sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len()) }!;
     }
 }
 
@@ -332,7 +372,7 @@ where
                 let _ = self.replace(val);
                 res
             },
-            null => out.write_str("null"),
+            null => sink_write_word_u64(out, 0x6C6C756Eu64, 4usize),
         }
     }
 
@@ -357,19 +397,133 @@ where
     where
         W :- ByteWriter,
     {
-        out.write_byte(91u8)!;
         let len = self.len();
+        if len == 0usize {
+            sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
+            return;
+        }
+        sink_write_byte(out, 91u8)!;
         var i: usize = 0usize;
         while i < len {
             if i > 0usize {
-                out.write_byte(44u8)!;
+                sink_write_byte(out, 44u8)!;
             }
-            var elem = self.get(i) match { v? => v, null => break };
-            elem.ref.encode_json(out)!;
+            self.get(i) match {
+                elem? => elem.ref.encode_json(out)!,
+                null => break,
+            }
             i = i.wrapping_add(1usize);
         }
-        out.write_byte(93u8)
+        sink_write_byte(out, 93u8)!;
     }
+}
+
+fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] bool
+where
+    T: Type,
+    W :- ByteWriter,
+{
+    -- Specialized single-reserve raw-pointer loops for primitive numeric Vecs!
+    inline when {
+        Type.predicates.eq(T, i64) => {
+            let dst0 = sink_ensure_spare(out, len.wrapping_mul(22usize).wrapping_add(4usize))!;
+            if dst0 != 0usize {
+                unsafe {
+                    var p = dst0;
+                    builtin.mem.raw_write<u8>(p, 91u8);
+                    p = p.wrapping_add(1usize);
+                    var i: usize = 0usize;
+                    while i < len {
+                        if i > 0usize {
+                            builtin.mem.raw_write<u8>(p, 44u8);
+                            p = p.wrapping_add(1usize);
+                        }
+                        let v = builtin.mem.raw_read<i64>(base.wrapping_add(i.wrapping_shl(3u32)));
+                        p = p.wrapping_add(write_i64_raw(p, v));
+                        i = i.wrapping_add(1usize);
+                    }
+                    builtin.mem.raw_write<u8>(p, 93u8);
+                    p = p.wrapping_add(1usize);
+                    sink_advance(out, p.wrapping_sub(dst0));
+                }
+                return true;
+            }
+        },
+        Type.predicates.eq(T, u64) => {
+            let dst0 = sink_ensure_spare(out, len.wrapping_mul(21usize).wrapping_add(4usize))!;
+            if dst0 != 0usize {
+                unsafe {
+                    var p = dst0;
+                    builtin.mem.raw_write<u8>(p, 91u8);
+                    p = p.wrapping_add(1usize);
+                    var i: usize = 0usize;
+                    while i < len {
+                        if i > 0usize {
+                            builtin.mem.raw_write<u8>(p, 44u8);
+                            p = p.wrapping_add(1usize);
+                        }
+                        let v = builtin.mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3u32)));
+                        p = p.wrapping_add(write_u64_raw(p, v));
+                        i = i.wrapping_add(1usize);
+                    }
+                    builtin.mem.raw_write<u8>(p, 93u8);
+                    p = p.wrapping_add(1usize);
+                    sink_advance(out, p.wrapping_sub(dst0));
+                }
+                return true;
+            }
+        },
+        Type.predicates.eq(T, i32) => {
+            let dst0 = sink_ensure_spare(out, len.wrapping_mul(12usize).wrapping_add(4usize))!;
+            if dst0 != 0usize {
+                unsafe {
+                    var p = dst0;
+                    builtin.mem.raw_write<u8>(p, 91u8);
+                    p = p.wrapping_add(1usize);
+                    var i: usize = 0usize;
+                    while i < len {
+                        if i > 0usize {
+                            builtin.mem.raw_write<u8>(p, 44u8);
+                            p = p.wrapping_add(1usize);
+                        }
+                        let v = builtin.mem.raw_read<i32>(base.wrapping_add(i.wrapping_shl(2u32)));
+                        p = p.wrapping_add(write_i32_raw(p, v));
+                        i = i.wrapping_add(1usize);
+                    }
+                    builtin.mem.raw_write<u8>(p, 93u8);
+                    p = p.wrapping_add(1usize);
+                    sink_advance(out, p.wrapping_sub(dst0));
+                }
+                return true;
+            }
+        },
+        Type.predicates.eq(T, u32) => {
+            let dst0 = sink_ensure_spare(out, len.wrapping_mul(11usize).wrapping_add(4usize))!;
+            if dst0 != 0usize {
+                unsafe {
+                    var p = dst0;
+                    builtin.mem.raw_write<u8>(p, 91u8);
+                    p = p.wrapping_add(1usize);
+                    var i: usize = 0usize;
+                    while i < len {
+                        if i > 0usize {
+                            builtin.mem.raw_write<u8>(p, 44u8);
+                            p = p.wrapping_add(1usize);
+                        }
+                        let v = builtin.mem.raw_read<u32>(base.wrapping_add(i.wrapping_shl(2u32)));
+                        p = p.wrapping_add(write_u32_raw(p, v));
+                        i = i.wrapping_add(1usize);
+                    }
+                    builtin.mem.raw_write<u8>(p, 93u8);
+                    p = p.wrapping_add(1usize);
+                    sink_advance(out, p.wrapping_sub(dst0));
+                }
+                return true;
+            }
+        },
+        else => {},
+    }
+    false
 }
 
 impl JsonEncode for Vec<T, .A = A, .allocator = alloc>
@@ -384,12 +538,20 @@ where
     where
         W :- ByteWriter,
     {
-        out.write_byte(91u8)!;
         let len = self.len();
+        if len == 0usize {
+            sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
+            return;
+        }
+        let fast_done = encode_vec_numeric_fast<T, W>(self.as_addr(), len, out)!;
+        if fast_done {
+            return;
+        }
+        sink_write_byte(out, 91u8)!;
         var i: usize = 0usize;
         while i < len {
             if i > 0usize {
-                out.write_byte(44u8)!;
+                sink_write_byte(out, 44u8)!;
             }
             self.with_ref(i, |elem| elem.encode_json(out)) match {
                 r? => r!,
@@ -397,7 +559,7 @@ where
             }
             i = i.wrapping_add(1usize);
         }
-        out.write_byte(93u8)
+        sink_write_byte(out, 93u8)!;
     }
 }
 
@@ -418,176 +580,96 @@ where
 }
 
 -- ============================================================================
--- Precision 1 `JsonDecode` implementations for primitives and std containers
+-- Precision 1 `JsonDecode` implementations using single-pass `JsonRawReader`
 -- ============================================================================
 
-fn next_span_de(scanner: *JsonScanner) -> !DeserializeErr JsonTokenSpan {
-    scanner.next_token_span().use(json_err_to_deserialize_err)
-}
-
-fn peek_kind_de(scanner: *JsonScanner) -> !DeserializeErr JsonTokenKind {
-    let saved = scanner.position();
-    let res = scanner.next_token_span();
-    scanner.set_position(saved);
-    let tok = res.use(json_err_to_deserialize_err)!;
-    tok.kind()
-}
-
-fn parse_int_token(scanner: *JsonScanner, reject_negative: bool) -> !DeserializeErr T
-where
-    T: Type,
-    requires T :- FromStr,
-{
-    let tok = next_span_de(scanner)!;
-    tok.kind() match {
-        .number_raw => {},
-        .eof => return error DeserializeErr.UnexpectedEof,
-        _ => return error DeserializeErr.TypeMismatch,
-    }
-    let raw = scanner.slice_str(tok.start(), tok.start().wrapping_add(tok.len())) match {
-        s? => s,
-        null => return error DeserializeErr.SyntaxError,
-    };
-    return error DeserializeErr.TypeMismatch while number_has_float_syntax(raw);
-    return error DeserializeErr.NumericOverflow while reject_negative and (raw.byte(0u64) matches 45u8?);
-    T.from_str(raw) match {
-        v! => v,
-        error _ => error DeserializeErr.NumericOverflow,
-    }
-}
-
 impl JsonDecode for void {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        let tok = next_span_de(scanner)!;
-        tok.kind() match {
-            .null_lit => (),
-            .eof => error DeserializeErr.UnexpectedEof,
-            _ => error DeserializeErr.TypeMismatch,
-        }
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_null()
     }
 }
 
 impl JsonDecode for bool {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        let tok = next_span_de(scanner)!;
-        tok.kind() match {
-            .bool_true => true,
-            .bool_false => false,
-            .eof => error DeserializeErr.UnexpectedEof,
-            _ => error DeserializeErr.TypeMismatch,
-        }
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_bool()
     }
 }
 
 impl JsonDecode for i8 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<i8>(scanner, false)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_i8()
     }
 }
 
 impl JsonDecode for i16 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<i16>(scanner, false)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_i16()
     }
 }
 
 impl JsonDecode for i32 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<i32>(scanner, false)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_i32()
     }
 }
 
 impl JsonDecode for i64 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<i64>(scanner, false)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_i64()
     }
 }
 
 impl JsonDecode for isize {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<isize>(scanner, false)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_isize()
     }
 }
 
 impl JsonDecode for u8 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<u8>(scanner, true)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_u8()
     }
 }
 
 impl JsonDecode for u16 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<u16>(scanner, true)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_u16()
     }
 }
 
 impl JsonDecode for u32 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<u32>(scanner, true)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_u32()
     }
 }
 
 impl JsonDecode for u64 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<u64>(scanner, true)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_u64()
     }
 }
 
 impl JsonDecode for usize {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        parse_int_token<usize>(scanner, true)
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_usize()
     }
 }
 
 impl JsonDecode for f64 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        let tok = next_span_de(scanner)!;
-        tok.kind() match {
-            .number_raw => {},
-            .eof => return error DeserializeErr.UnexpectedEof,
-            _ => return error DeserializeErr.TypeMismatch,
-        }
-        let raw = scanner.slice_str(tok.start(), tok.start().wrapping_add(tok.len())) match {
-            s? => s,
-            null => return error DeserializeErr.SyntaxError,
-        };
-        let f = builtin.text.parse_f64(raw) match {
-            v! => v,
-            error _ => return error DeserializeErr.SyntaxError,
-        };
-        if not builtin.math.isfinite(f) {
-            return error DeserializeErr.NumericOverflow;
-        }
-        f
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_f64()
     }
 }
 
 impl JsonDecode for f32 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        let tok = next_span_de(scanner)!;
-        tok.kind() match {
-            .number_raw => {},
-            .eof => return error DeserializeErr.UnexpectedEof,
-            _ => return error DeserializeErr.TypeMismatch,
-        }
-        let raw = scanner.slice_str(tok.start(), tok.start().wrapping_add(tok.len())) match {
-            s? => s,
-            null => return error DeserializeErr.SyntaxError,
-        };
-        let f = builtin.text.parse_f32(raw) match {
-            v! => v,
-            error _ => return error DeserializeErr.SyntaxError,
-        };
-        if not builtin.math.isfinite(f) {
-            return error DeserializeErr.NumericOverflow;
-        }
-        f
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_f32()
     }
 }
 
 impl JsonDecode for char {
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let s = String.decode_json(scanner, depth, max_depth)!;
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        let s = reader.read_string_owned<DefaultAllocator, DefaultAllocator.default>()!;
         let text = s.ref.as_str();
         let (ch, next_pos) = builtin.text.decode_utf8_char(text, 0u64) match {
             pair? => pair,
@@ -600,69 +682,14 @@ impl JsonDecode for char {
     }
 }
 
-fn raw_has_backslash(raw: str) -> bool {
-    let len = raw.byte_length();
-    var i: u64 = 0u64;
-    while i < len {
-        let b = raw.byte(i) match { v? => v, null => break };
-        if b == 92u8 {
-            return true;
-        }
-        i = i.wrapping_add(1u64);
-    }
-    false
-}
-
 impl JsonDecode for String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json(scanner: *JsonScanner, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        let tok = next_span_de(scanner)!;
-        tok.kind() match {
-            .string_raw => {},
-            .eof => return error DeserializeErr.UnexpectedEof,
-            _ => return error DeserializeErr.TypeMismatch,
-        }
-        let raw = scanner.slice_str(tok.start(), tok.start().wrapping_add(tok.len())) match {
-            s? => s,
-            null => return error DeserializeErr.SyntaxError,
-        };
-        if not raw_has_backslash(raw) {
-            var out = String<.A = A, .allocator = alloc>.new();
-            out.ref.push_str(raw) match {
-                _! => return out,
-                error _ => {
-                    if Type.predicates.eq(Id<alloc>, Id<DefaultAllocator.default>) {
-                        builtin.control.runtime_abort()
-                    } else {
-                        return error DeserializeErr.AllocFailed;
-                    }
-                },
-            }
-        }
-        let unescaped = unescape_json_to_string<A, alloc>(raw)! {
-            AllocErr.OutOfMemory => {
-                if Type.predicates.eq(Id<alloc>, Id<DefaultAllocator.default>) {
-                    builtin.control.runtime_abort()
-                } else {
-                    return error DeserializeErr.AllocFailed;
-                }
-            },
-            AllocErr.InvalidLayout => {
-                if Type.predicates.eq(Id<alloc>, Id<DefaultAllocator.default>) {
-                    builtin.control.runtime_abort()
-                } else {
-                    return error DeserializeErr.AllocFailed;
-                }
-            },
-        };
-        unescaped match {
-            s! => s,
-            error e => error e.to_deserialize_err(),
-        }
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_string_owned<A, alloc>()
     }
 }
 
@@ -672,13 +699,11 @@ where
     requires not Type.predicates.is_error(T),
     requires T :- JsonDecode,
 {
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let peeked = peek_kind_de(scanner)!;
-        if peeked matches JsonTokenKind.null_lit {
-            let _ = next_span_de(scanner)!;
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        if reader.try_consume_null() {
             return null;
         }
-        let val = T.decode_json(scanner, depth, max_depth)!;
+        let val = T.decode_json_raw(reader, depth, max_depth)!;
         let opt: ?T = val;
         opt
     }
@@ -686,6 +711,112 @@ where
     fn default_when_missing() -> !DeserializeErr Self {
         null
     }
+}
+
+fn decode_vec_i64_fast(
+    reader: *JsonRawReader,
+) -> !DeserializeErr Vec<i64, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var items = Vec<i64, .A = A, .allocator = alloc>.with_capacity(8usize) match {
+        v! => v,
+        error _ => {
+            inline if Id<alloc> == Id<DefaultAllocator.default> {
+                builtin.control.runtime_abort()
+            } else {
+                return error DeserializeErr.AllocFailed;
+            }
+        },
+    };
+    var base_ptr = items.ref.as_addr();
+    var cap = items.ref.capacity();
+    var cur_len: usize = 0usize;
+    let e = reader.end_addr();
+    var p = reader.position();
+    while true {
+        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            reader.set_position(p);
+            reader.skip_ws();
+            p = reader.position();
+        }
+        let (v, next_p) = unsafe { parse_i64_raw(p, e) }!;
+        if cur_len >= cap {
+            unsafe { items.ref.set_len(cur_len); }
+            items.ref.reserve(cur_len) match {
+                _! => {},
+                error _ => {
+                    inline if Id<alloc> == Id<DefaultAllocator.default> {
+                        builtin.control.runtime_abort()
+                    } else {
+                        return error DeserializeErr.AllocFailed;
+                    }
+                },
+            }
+            base_ptr = items.ref.as_addr();
+            cap = items.ref.capacity();
+        }
+        unsafe {
+            builtin.mem.raw_write<i64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+        }
+        cur_len = cur_len.wrapping_add(1usize);
+        p = next_p;
+        if p < e {
+            let sb = unsafe { builtin.mem.raw_read<u8>(p) };
+            if sb == 44u8 {
+                p = p.wrapping_add(1usize);
+                if p < e {
+                    let nb = unsafe { builtin.mem.raw_read<u8>(p) };
+                    if nb > 32u8 and nb != 93u8 {
+                        continue;
+                    }
+                }
+                reader.set_position(p);
+                reader.skip_ws();
+                p = reader.position();
+                if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                    unsafe { items.ref.set_len(cur_len); }
+                    return error DeserializeErr.SyntaxError;
+                }
+                continue;
+            }
+            if sb == 93u8 {
+                unsafe { items.ref.set_len(cur_len); }
+                reader.set_position(p.wrapping_add(1usize));
+                return items;
+            }
+        }
+        reader.set_position(p);
+        reader.skip_ws();
+        p = reader.position();
+        if p >= e {
+            unsafe { items.ref.set_len(cur_len); }
+            return error DeserializeErr.UnexpectedEof;
+        }
+        let sep = unsafe { builtin.mem.raw_read<u8>(p) };
+        if sep == 93u8 {
+            unsafe { items.ref.set_len(cur_len); }
+            reader.set_position(p.wrapping_add(1usize));
+            return items;
+        }
+        if sep == 44u8 {
+            p = p.wrapping_add(1usize);
+            reader.set_position(p);
+            reader.skip_ws();
+            p = reader.position();
+            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                unsafe { items.ref.set_len(cur_len); }
+                return error DeserializeErr.SyntaxError;
+            }
+        } else {
+            unsafe { items.ref.set_len(cur_len); }
+            return error DeserializeErr.SyntaxError;
+        }
+    }
+    unsafe { items.ref.set_len(cur_len); }
+    items
 }
 
 impl JsonDecode for Vec<T, .A = A, .allocator = alloc>
@@ -696,30 +827,46 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
-        let open = next_span_de(scanner)!;
-        open.kind() match {
-            .lbracket => {},
-            .eof => return error DeserializeErr.UnexpectedEof,
-            _ => return error DeserializeErr.TypeMismatch,
-        }
+        reader.expect_lbracket()!;
 
         let next_depth = depth.wrapping_add(1usize);
-        var items = Vec<T, .A = A, .allocator = alloc>.new();
-
-        let first_peek = peek_kind_de(scanner)!;
-        if first_peek matches JsonTokenKind.rbracket {
-            let _ = next_span_de(scanner)!;
-            return items;
+        let e = reader.end_addr();
+        var p0 = reader.position();
+        if p0 < e and unsafe { builtin.mem.raw_read<u8>(p0) } <= 32u8 {
+            reader.skip_ws();
+            p0 = reader.position();
+        }
+        if p0 >= e {
+            return error DeserializeErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p0) } == 93u8 {
+            reader.set_position(p0.wrapping_add(1usize));
+            return Vec<T, .A = A, .allocator = alloc>.new();
         }
 
+        inline if Type.predicates.eq(T, i64) {
+            return decode_vec_i64_fast<A, alloc>(reader);
+        }
+
+        var items = Vec<T, .A = A, .allocator = alloc>.with_capacity(16usize) match {
+            v! => v,
+            error _ => {
+                inline if Id<alloc> == Id<DefaultAllocator.default> {
+                    builtin.control.runtime_abort()
+                } else {
+                    return error DeserializeErr.AllocFailed;
+                }
+            },
+        };
+
         while true {
-            let elem = T.decode_json(scanner, next_depth, max_depth)!;
+            let elem = T.decode_json_raw(reader, next_depth, max_depth)!;
             items.ref.push(elem) match {
                 _! => {},
                 error _ => {
-                    if Type.predicates.eq(Id<alloc>, Id<DefaultAllocator.default>) {
+                    inline if Id<alloc> == Id<DefaultAllocator.default> {
                         builtin.control.runtime_abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
@@ -727,17 +874,50 @@ where
                 },
             }
 
-            let sep = next_span_de(scanner)!;
-            sep.kind() match {
-                .rbracket => break,
-                .comma => {
-                    let after = peek_kind_de(scanner)!;
-                    if (after matches JsonTokenKind.rbracket) or (after matches JsonTokenKind.eof) {
+            -- Fast inline check for `,` or `]` (minified JSON avoids skip_ws call)
+            var sp = reader.position();
+            if sp < e {
+                let sb = unsafe { builtin.mem.raw_read<u8>(sp) };
+                if sb == 44u8 {
+                    let after_comma = sp.wrapping_add(1usize);
+                    reader.set_position(after_comma);
+                    if after_comma < e {
+                        let nb = unsafe { builtin.mem.raw_read<u8>(after_comma) };
+                        if nb > 32u8 and nb != 93u8 {
+                            continue;
+                        }
+                    }
+                    reader.skip_ws();
+                    let np = reader.position();
+                    if np >= e or unsafe { builtin.mem.raw_read<u8>(np) } == 93u8 {
                         return error DeserializeErr.SyntaxError;
                     }
-                },
-                .eof => return error DeserializeErr.UnexpectedEof,
-                _ => return error DeserializeErr.SyntaxError,
+                    continue;
+                }
+                if sb == 93u8 {
+                    reader.set_position(sp.wrapping_add(1usize));
+                    break;
+                }
+            }
+            reader.skip_ws();
+            sp = reader.position();
+            if sp >= e {
+                return error DeserializeErr.UnexpectedEof;
+            }
+            let sep = unsafe { builtin.mem.raw_read<u8>(sp) };
+            if sep == 93u8 {
+                reader.set_position(sp.wrapping_add(1usize));
+                break;
+            }
+            if sep == 44u8 {
+                reader.set_position(sp.wrapping_add(1usize));
+                reader.skip_ws();
+                let np = reader.position();
+                if np >= e or unsafe { builtin.mem.raw_read<u8>(np) } == 93u8 {
+                    return error DeserializeErr.SyntaxError;
+                }
+            } else {
+                return error DeserializeErr.SyntaxError;
             }
         }
         items
@@ -752,23 +932,51 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let inner = T.decode_json(scanner, depth, max_depth)!;
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        let inner = T.decode_json_raw(reader, depth, max_depth)!;
         Box<T, .A = A, .allocator = alloc>.new(inner) match {
             b! => b,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
                     builtin.control.runtime_abort()
                 } else {
-                    error DeserializeErr.AllocFailed
+                    return error DeserializeErr.AllocFailed;
                 }
             },
         }
     }
 }
 
+impl JsonDecode for JsonDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        let (start, end) = reader.scan_raw_value_range(depth, max_depth)!;
+        let raw_slice = unsafe { Slice<u8>.from_raw_parts(start, end.wrapping_sub(start)) };
+        var s_copy = raw_slice;
+        let text = unsafe { builtin.text.from_utf8_unchecked(s_copy.ref) };
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            parse_json<.A = A, .allocator = alloc>(text, .max_depth = max_depth) match {
+                doc! => doc,
+                error e => error e.to_deserialize_err(),
+            }
+        } else {
+            parse_json<.A = A, .allocator = alloc>(text, .max_depth = max_depth)! {
+                AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+                AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+            } match {
+                doc! => doc,
+                error e => error e.to_deserialize_err(),
+            }
+        }
+    }
+}
+
 -- ============================================================================
--- Top-level ergonomic encode/decode entry points for any `JsonEncode`/`JsonDecode`
+-- Top-level ergonomic encode/decode entry points
 -- ============================================================================
 
 pub fn to_json_writer(
@@ -784,8 +992,78 @@ where
     value.encode_json(out)
 }
 
+fn to_json_into_alloc(
+    value: *T,
+    buf: *Vec<u8, .A = A, .allocator = allocator>,
+) -> ![AllocErr, SerializeErr] void
+where
+    T: Type,
+    requires T :- JsonEncode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var sink = JsonRawSink.for_vec<A, allocator>(buf);
+    if sink.ref.is_supported() {
+        let res = value.encode_json(sink.ref);
+        sink.ref.sync_len<A, allocator>(buf);
+        res
+    } else {
+        value.encode_json(buf)
+    }
+}
+
+{-
+    Buffer-reusing zero-allocation-after-warmup JSON serialization into a
+    caller-provided `Vec<u8>` (matches Rust `serde_json::to_writer` into reused buf).
+-}
+pub fn to_json_into(
+    value: *T,
+    buf: *Vec<u8, .A = A, .allocator = allocator>,
+) -> !DecideAllocErr(allocator) !SerializeErr void
+where
+    T: Type,
+    requires T :- JsonEncode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        to_json_into_alloc<T, .A = A, .allocator = allocator>(value, buf)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        to_json_into_alloc<T, .A = A, .allocator = allocator>(value, buf)
+    }
+}
+
+fn to_json_vec_alloc(
+    value: *T,
+    initial_cap: usize,
+) -> ![AllocErr, SerializeErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    T: Type,
+    requires T :- JsonEncode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(initial_cap)!;
+    var sink = JsonRawSink.for_vec<A, allocator>(buf.ref);
+    if sink.ref.is_supported() {
+        let res = value.encode_json(sink.ref);
+        sink.ref.sync_len<A, allocator>(buf.ref);
+        res!;
+    } else {
+        value.encode_json(buf.ref)!;
+    }
+    buf
+}
+
 pub fn to_json_vec(
     value: *T,
+    .initial_capacity: usize = 1024usize,
 ) -> !DecideAllocErr(allocator) !SerializeErr Vec<u8, .A = A, .allocator = allocator>
 where
     T: Type,
@@ -794,20 +1072,19 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.new();
     inline if Id<allocator> == Id<DefaultAllocator.default> {
-        value.encode_json(buf.ref)! {
+        to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
             AllocErr.OutOfMemory => builtin.control.runtime_abort(),
             AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-        };
+        }
     } else {
-        value.encode_json(buf.ref)!;
+        to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)
     }
-    buf
 }
 
 fn to_json_string_alloc(
     value: *T,
+    initial_cap: usize,
 ) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = allocator>
 where
     T: Type,
@@ -816,16 +1093,23 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.new();
-    value.encode_json(buf.ref)!;
-    String<.A = A, .allocator = allocator>.from_utf8(buf) match {
-        s! => s,
-        error _ => error SerializeErr.InvalidValue,
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(initial_cap)!;
+    var sink = JsonRawSink.for_vec<A, allocator>(buf.ref);
+    if sink.ref.is_supported() {
+        let res = value.encode_json(sink.ref);
+        sink.ref.sync_len<A, allocator>(buf.ref);
+        res!;
+    } else {
+        value.encode_json(buf.ref)!;
     }
+    -- Sound: `JsonEncode` exclusively emits valid ASCII structural tokens, ASCII numbers,
+    -- and UTF-8 bytes copied from valid `str`/`String`/`char` inputs.
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
 pub fn to_json_string(
     value: *T,
+    .initial_capacity: usize = 1024usize,
 ) -> !DecideAllocErr(allocator) !SerializeErr String<.A = A, .allocator = allocator>
 where
     T: Type,
@@ -835,12 +1119,12 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
-        to_json_string_alloc<T, .A = A, .allocator = allocator>(value)! {
+        to_json_string_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
             AllocErr.OutOfMemory => builtin.control.runtime_abort(),
             AllocErr.InvalidLayout => builtin.control.runtime_abort(),
         }
     } else {
-        to_json_string_alloc<T, .A = A, .allocator = allocator>(value)
+        to_json_string_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)
     }
 }
 
@@ -852,13 +1136,10 @@ where
     T: Type,
     requires T :- JsonDecode,
 {
-    var scanner = JsonScanner.new(input);
-    let value = T.decode_json(scanner.ref, 0usize, max_depth)!;
-    let trailing = next_span_de(scanner.ref)!;
-    trailing.kind() match {
-        .eof => value,
-        _ => error DeserializeErr.TrailingData,
-    }
+    var reader = JsonRawReader.from_str(input);
+    let value = T.decode_json_raw(reader.ref, 0usize, max_depth)!;
+    reader.ref.expect_eof()!;
+    value
 }
 
 pub fn from_json_slice(
@@ -869,12 +1150,8 @@ where
     T: Type,
     requires T :- JsonDecode,
 {
-    var bytes = input;
-    var scanner = JsonScanner.from_bytes(bytes.ref).use(json_err_to_deserialize_err)!;
-    let value = T.decode_json(scanner.ref, 0usize, max_depth)!;
-    let trailing = next_span_de(scanner.ref)!;
-    trailing.kind() match {
-        .eof => value,
-        _ => error DeserializeErr.TrailingData,
-    }
+    var reader = JsonRawReader.from_validated_slice(input)!;
+    let value = T.decode_json_raw(reader.ref, 0usize, max_depth)!;
+    reader.ref.expect_eof()!;
+    value
 }

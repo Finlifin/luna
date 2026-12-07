@@ -1,7 +1,10 @@
 use errors.JsonErr;
+use fast_num.str_raw_addr;
 use scanner.decode_hex4_digit;
+use simd;
 use std.prelude.*;
 use std.mem.{AllocErr, Allocator}
+use writer.find_byte_fast;
 
 {-
     Low-level RFC 8259 lexical decoding helpers:
@@ -137,10 +140,7 @@ where
         }
     }
 
-    String<.A = A, .allocator = alloc>.from_utf8(buf) match {
-        s! => s,
-        error _ => error JsonErr.InvalidUtf8,
-    }
+    unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
 }
 
 pub fn number_has_float_syntax(raw: str) -> bool {
@@ -193,6 +193,19 @@ fn match_expected_codepoint(expected: str, ei: *u64, cp: u32) -> bool {
     UTF-8 key. Always validates escape & surrogate well-formedness.
 -}
 pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
+    let raw_len = raw.len();
+    let raw_addr = str_raw_addr(raw);
+    let bs_pos = unsafe { find_byte_fast(raw_addr, raw_len, 92u8) };
+    if bs_pos >= raw_len {
+        let exp_len = expected.len();
+        if raw_len != exp_len {
+            return false;
+        }
+        if exp_len == 0usize {
+            return true;
+        }
+        return unsafe { builtin.mem.compare_bytes(raw_addr, str_raw_addr(expected), exp_len) == 0i32 };
+    }
     let len = raw.byte_length();
     var ei: u64 = 0u64;
     var matched = true;
