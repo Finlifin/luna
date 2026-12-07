@@ -1,0 +1,20 @@
+{-
+    Package manifest for `lang.flurry.packages.soa_kit`.
+    True Struct-of-Arrays (SoA) containers with two clean, purpose-built type
+    constructors: `SoaVec<T>` for structs (comptime `meta.structs` reflection,
+    named typed column slices) and `SoaTupleVec` / `StructOfTuple` for tuples
+    (dedicated tuple columnar storage and index-based column access).
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "soa_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "True Struct-of-Arrays (SoA) containers: SoaVec<T> for structs via meta.structs reflection and dedicated StructOfTuple / SoaTupleVec for tuples.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

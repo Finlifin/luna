@@ -1,0 +1,787 @@
+use layout.{
+    align_up_checked,
+    align_up_unchecked,
+    col_slot_addr,
+    drop_column_range,
+    elem_stride_fast,
+    make_layout,
+    retire_value,
+};
+use meta;
+use std.collections.Slice;
+use std.mem.Layout;
+
+{-
+    Comptime tuple-to-struct type constructors (`StructOfTuple`,
+    `StructOfTupleSlices`) and dedicated tuple columnar protocols (`TupleCol`,
+    `SoaTupleCopy`, `SoaTupleRecord`) for `SoaTupleVec` / `SoaTuple`.
+
+    Kept strictly separate from `SoaRecord` / `SoaVec` so struct SoA (named
+    `Symbol` reflection) and tuple SoA (positional integer index access) each
+    have clean, purpose-built interfaces.
+-}
+
+pub pure comptime fn tuple_slot_symbol(idx: Integer) -> Symbol {
+    if idx == 0 {
+        ._0
+    } else if idx == 1 {
+        ._1
+    } else if idx == 2 {
+        ._2
+    } else if idx == 3 {
+        ._3
+    } else if idx == 4 {
+        ._4
+    } else if idx == 5 {
+        ._5
+    } else if idx == 6 {
+        ._6
+    } else if idx == 7 {
+        ._7
+    } else if idx == 8 {
+        ._8
+    } else if idx == 9 {
+        ._9
+    } else if idx == 10 {
+        ._10
+    } else if idx == 11 {
+        ._11
+    } else if idx == 12 {
+        ._12
+    } else if idx == 13 {
+        ._13
+    } else if idx == 14 {
+        ._14
+    } else {
+        ._15
+    }
+}
+
+{-
+    Comptime type constructor mapping a tuple element list `...Ts` into a
+    nominal struct with fields `_0: T0, _1: T1, ...`.
+-}
+pub comptime fn StructOfTuple() -> Type
+where
+    ...Ts: meta.List<Type>,
+{
+    var builder = meta.structs.StructBuilder.new(.name = .StructOfTuple);
+    var i: Integer = 0;
+    while i < Ts.length() {
+        builder.add_field(tuple_slot_symbol(i), Ts[i]);
+        i = i + 1;
+    }
+    builder.Build()
+}
+
+{-
+    Comptime type constructor mapping a tuple element list `...Ts` into a
+    nominal struct of typed column slices `_0: Slice<T0>, _1: Slice<T1>, ...`.
+-}
+pub comptime fn StructOfTupleSlices() -> Type
+where
+    ...Ts: meta.List<Type>,
+{
+    var builder = meta.structs.StructBuilder.new(.name = .StructOfTupleSlices);
+    var i: Integer = 0;
+    while i < Ts.length() {
+        builder.add_field(tuple_slot_symbol(i), Slice<Ts[i]>);
+        i = i + 1;
+    }
+    builder.Build()
+}
+
+pub trait TupleCol
+where
+    ARITY: usize,
+    IDX: usize,
+{
+    assoc Elem: Type;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize;
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<Elem>;
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *Elem;
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> Elem;
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: Elem);
+}
+
+pub trait SoaTupleCopy
+where
+    ARITY: usize,
+{}
+
+pub trait SoaTupleRecord
+where
+    ARITY: usize,
+{
+    fn tuple_arity() -> usize;
+    fn tuple_is_all_zst() -> bool;
+    fn tuple_block_layout(cap: usize) -> ?Layout;
+    fn tuple_copy_columns(
+        new_addr: usize,
+        new_cap: usize,
+        old_addr: usize,
+        old_cap: usize,
+        len: usize,
+    );
+    fn tuple_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize);
+    fn tuple_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self);
+    fn tuple_gather_row(base_addr: usize, cap: usize, index: usize) -> Self;
+    fn tuple_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize);
+    fn tuple_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize);
+}
+
+-- Helper layout accumulators & concrete column ops for tuple slots
+fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
+    let a = builtin.mem.align_of<T>();
+    if a > max_align.* {
+        max_align.* = a;
+    }
+    if builtin.mem.size_of<T>() == 0usize {
+        return off;
+    }
+    let aligned = align_up_checked(off, a) match {
+        v? => v,
+        null => return null,
+    };
+    let bytes = builtin.mem.checked_mul_usize(cap, elem_stride_fast<T>()) match {
+        v? => v,
+        null => return null,
+    };
+    builtin.mem.checked_add_usize(aligned, bytes)
+}
+
+fn step_offset(off: usize, cap: usize) -> usize where T {
+    if builtin.mem.size_of<T>() == 0usize {
+        return off;
+    }
+    let aligned = align_up_unchecked(off, builtin.mem.align_of<T>());
+    builtin.math.wrapping_add<usize>(
+        aligned,
+        builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<T>()),
+    )
+}
+
+fn col_base_at(base_addr: usize, off: usize) -> usize where T {
+    if builtin.mem.size_of<T>() == 0usize {
+        return builtin.mem.align_of<T>();
+    }
+    builtin.math.wrapping_add<usize>(base_addr, align_up_unchecked(off, builtin.mem.align_of<T>()))
+}
+
+fn col_slice_at(base_addr: usize, off: usize, len: usize) -> Slice<T> where T {
+    unsafe { Slice<T>.from_raw_parts(col_base_at<T>(base_addr, off), len) }
+}
+
+fn col_ptr_at(base_addr: usize, off: usize, index: usize) -> *T where T {
+    unsafe { builtin.mem.raw_ptr<T>(col_slot_addr<T>(col_base_at<T>(base_addr, off), index)) }
+}
+
+fn col_read_at(base_addr: usize, off: usize, index: usize) -> T where T {
+    unsafe { builtin.mem.raw_read<T>(col_slot_addr<T>(col_base_at<T>(base_addr, off), index)) }
+}
+
+fn col_replace_at(base_addr: usize, off: usize, index: usize, value: T) where T {
+    let slot = col_slot_addr<T>(col_base_at<T>(base_addr, off), index);
+    let old = unsafe { builtin.mem.raw_read<T>(slot) };
+    unsafe {
+        builtin.mem.raw_write<T>(slot, value);
+    }
+    retire_value(old);
+}
+
+fn copy_one_col(
+    new_addr: usize,
+    new_off: usize,
+    old_addr: usize,
+    old_off: usize,
+    len: usize,
+) where T {
+    if builtin.mem.size_of<T>() == 0usize or len == 0usize {
+        return;
+    }
+    let src = col_base_at<T>(old_addr, old_off);
+    let dst = col_base_at<T>(new_addr, new_off);
+    let bytes = builtin.math.wrapping_mul<usize>(len, elem_stride_fast<T>());
+    unsafe {
+        builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
+    }
+}
+
+fn write_one_col(base_addr: usize, off: usize, index: usize, val: T) where T {
+    let base = col_base_at<T>(base_addr, off);
+    unsafe {
+        builtin.mem.raw_write<T>(col_slot_addr<T>(base, index), val);
+    }
+}
+
+fn move_one_col(base_addr: usize, off: usize, dst_idx: usize, src_idx: usize) where T {
+    if builtin.mem.size_of<T>() == 0usize {
+        return;
+    }
+    let base = col_base_at<T>(base_addr, off);
+    let v = unsafe { builtin.mem.raw_read<T>(col_slot_addr<T>(base, src_idx)) };
+    unsafe {
+        builtin.mem.raw_write<T>(col_slot_addr<T>(base, dst_idx), v);
+    }
+}
+
+fn swap_one_col(base_addr: usize, off: usize, a: usize, b: usize) where T {
+    if builtin.mem.size_of<T>() == 0usize {
+        return;
+    }
+    let base = col_base_at<T>(base_addr, off);
+    let addr_a = col_slot_addr<T>(base, a);
+    let addr_b = col_slot_addr<T>(base, b);
+    let va = unsafe { builtin.mem.raw_read<T>(addr_a) };
+    let vb = unsafe { builtin.mem.raw_read<T>(addr_b) };
+    unsafe {
+        builtin.mem.raw_write<T>(addr_a, vb);
+        builtin.mem.raw_write<T>(addr_b, va);
+    }
+}
+
+-- ============================================================================
+-- Arity 1: Tuple<T0>
+-- ============================================================================
+
+impl TupleCol<1, 0> for Tuple<T0> where T0 {
+    assoc Elem: Type = T0;
+    fn tuple_col_addr(base_addr: usize, _cap: usize) -> usize { col_base_at<T0>(base_addr, 0usize) }
+    fn tuple_col_slice(base_addr: usize, _cap: usize, len: usize) -> Slice<T0> { col_slice_at<T0>(base_addr, 0usize, len) }
+    fn tuple_col_ptr(base_addr: usize, _cap: usize, index: usize) -> *T0 { col_ptr_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_read(base_addr: usize, _cap: usize, index: usize) -> T0 { col_read_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_set(base_addr: usize, _cap: usize, index: usize, value: T0) { col_replace_at<T0>(base_addr, 0usize, index, value); }
+}
+
+impl SoaTupleCopy<1> for Tuple<T0> where T0 :- Copy {}
+
+impl SoaTupleRecord<1> for Tuple<T0> where T0 {
+    fn tuple_arity() -> usize { 1usize }
+    fn tuple_is_all_zst() -> bool { builtin.mem.size_of<T0>() == 0usize }
+    fn tuple_block_layout(cap: usize) -> ?Layout {
+        var max_a: usize = 1usize;
+        let o0 = step_checked<T0>(0usize, max_a.ref, cap) match { v? => v, null => return null };
+        let total = align_up_checked(o0, max_a) match { v? => v, null => return null };
+        make_layout(total, max_a)
+    }
+    fn tuple_copy_columns(new_addr: usize, _new_cap: usize, old_addr: usize, _old_cap: usize, len: usize) {
+        if len == 0usize or old_addr == 0usize { return; }
+        copy_one_col<T0>(new_addr, 0usize, old_addr, 0usize, len);
+    }
+    fn tuple_drop_columns(base_addr: usize, _cap: usize, start: usize, end: usize) {
+        if start >= end { return; }
+        drop_column_range<T0>(col_base_at<T0>(base_addr, 0usize), start, end);
+    }
+    fn tuple_scatter_row(base_addr: usize, _cap: usize, index: usize, value: Self) {
+        let (v0,) = value;
+        write_one_col<T0>(base_addr, 0usize, index, v0);
+    }
+    fn tuple_gather_row(base_addr: usize, _cap: usize, index: usize) -> Self {
+        (col_read_at<T0>(base_addr, 0usize, index),)
+    }
+    fn tuple_move_row(base_addr: usize, _cap: usize, dst_idx: usize, src_idx: usize) {
+        move_one_col<T0>(base_addr, 0usize, dst_idx, src_idx);
+    }
+    fn tuple_swap_rows(base_addr: usize, _cap: usize, a: usize, b: usize) {
+        swap_one_col<T0>(base_addr, 0usize, a, b);
+    }
+}
+
+-- ============================================================================
+-- Arity 2: Tuple<T0, T1>
+-- ============================================================================
+
+impl TupleCol<2, 0> for Tuple<T0, T1> where T0, T1 {
+    assoc Elem: Type = T0;
+    fn tuple_col_addr(base_addr: usize, _cap: usize) -> usize { col_base_at<T0>(base_addr, 0usize) }
+    fn tuple_col_slice(base_addr: usize, _cap: usize, len: usize) -> Slice<T0> { col_slice_at<T0>(base_addr, 0usize, len) }
+    fn tuple_col_ptr(base_addr: usize, _cap: usize, index: usize) -> *T0 { col_ptr_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_read(base_addr: usize, _cap: usize, index: usize) -> T0 { col_read_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_set(base_addr: usize, _cap: usize, index: usize, value: T0) { col_replace_at<T0>(base_addr, 0usize, index, value); }
+}
+
+impl TupleCol<2, 1> for Tuple<T0, T1> where T0, T1 {
+    assoc Elem: Type = T1;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T1>(base_addr, step_offset<T0>(0usize, cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T1> { col_slice_at<T1>(base_addr, step_offset<T0>(0usize, cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T1 { col_ptr_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T1 { col_read_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T1) { col_replace_at<T1>(base_addr, step_offset<T0>(0usize, cap), index, value); }
+}
+
+impl SoaTupleCopy<2> for Tuple<T0, T1> where T0 :- Copy, T1 :- Copy {}
+
+impl SoaTupleRecord<2> for Tuple<T0, T1> where T0, T1 {
+    fn tuple_arity() -> usize { 2usize }
+    fn tuple_is_all_zst() -> bool {
+        builtin.mem.size_of<T0>() == 0usize and builtin.mem.size_of<T1>() == 0usize
+    }
+    fn tuple_block_layout(cap: usize) -> ?Layout {
+        var max_a: usize = 1usize;
+        let o0 = step_checked<T0>(0usize, max_a.ref, cap) match { v? => v, null => return null };
+        let o1 = step_checked<T1>(o0, max_a.ref, cap) match { v? => v, null => return null };
+        let total = align_up_checked(o1, max_a) match { v? => v, null => return null };
+        make_layout(total, max_a)
+    }
+    fn tuple_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize) {
+        if len == 0usize or old_addr == 0usize { return; }
+        copy_one_col<T0>(new_addr, 0usize, old_addr, 0usize, len);
+        copy_one_col<T1>(new_addr, step_offset<T0>(0usize, new_cap), old_addr, step_offset<T0>(0usize, old_cap), len);
+    }
+    fn tuple_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize) {
+        if start >= end { return; }
+        let o1 = step_offset<T0>(0usize, cap);
+        drop_column_range<T0>(col_base_at<T0>(base_addr, 0usize), start, end);
+        drop_column_range<T1>(col_base_at<T1>(base_addr, o1), start, end);
+    }
+    fn tuple_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
+        let (v0, v1) = value;
+        let o1 = step_offset<T0>(0usize, cap);
+        write_one_col<T0>(base_addr, 0usize, index, v0);
+        write_one_col<T1>(base_addr, o1, index, v1);
+    }
+    fn tuple_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
+        let o1 = step_offset<T0>(0usize, cap);
+        (
+            col_read_at<T0>(base_addr, 0usize, index),
+            col_read_at<T1>(base_addr, o1, index),
+        )
+    }
+    fn tuple_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        move_one_col<T0>(base_addr, 0usize, dst_idx, src_idx);
+        move_one_col<T1>(base_addr, o1, dst_idx, src_idx);
+    }
+    fn tuple_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        swap_one_col<T0>(base_addr, 0usize, a, b);
+        swap_one_col<T1>(base_addr, o1, a, b);
+    }
+}
+
+-- ============================================================================
+-- Arity 3: Tuple<T0, T1, T2>
+-- ============================================================================
+
+impl TupleCol<3, 0> for Tuple<T0, T1, T2> where T0, T1, T2 {
+    assoc Elem: Type = T0;
+    fn tuple_col_addr(base_addr: usize, _cap: usize) -> usize { col_base_at<T0>(base_addr, 0usize) }
+    fn tuple_col_slice(base_addr: usize, _cap: usize, len: usize) -> Slice<T0> { col_slice_at<T0>(base_addr, 0usize, len) }
+    fn tuple_col_ptr(base_addr: usize, _cap: usize, index: usize) -> *T0 { col_ptr_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_read(base_addr: usize, _cap: usize, index: usize) -> T0 { col_read_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_set(base_addr: usize, _cap: usize, index: usize, value: T0) { col_replace_at<T0>(base_addr, 0usize, index, value); }
+}
+
+impl TupleCol<3, 1> for Tuple<T0, T1, T2> where T0, T1, T2 {
+    assoc Elem: Type = T1;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T1>(base_addr, step_offset<T0>(0usize, cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T1> { col_slice_at<T1>(base_addr, step_offset<T0>(0usize, cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T1 { col_ptr_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T1 { col_read_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T1) { col_replace_at<T1>(base_addr, step_offset<T0>(0usize, cap), index, value); }
+}
+
+impl TupleCol<3, 2> for Tuple<T0, T1, T2> where T0, T1, T2 {
+    assoc Elem: Type = T2;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T2> { col_slice_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T2 { col_ptr_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T2 { col_read_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T2) { col_replace_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index, value); }
+}
+
+impl SoaTupleCopy<3> for Tuple<T0, T1, T2> where T0 :- Copy, T1 :- Copy, T2 :- Copy {}
+
+impl SoaTupleRecord<3> for Tuple<T0, T1, T2> where T0, T1, T2 {
+    fn tuple_arity() -> usize { 3usize }
+    fn tuple_is_all_zst() -> bool {
+        builtin.mem.size_of<T0>() == 0usize
+            and builtin.mem.size_of<T1>() == 0usize
+            and builtin.mem.size_of<T2>() == 0usize
+    }
+    fn tuple_block_layout(cap: usize) -> ?Layout {
+        var max_a: usize = 1usize;
+        let o0 = step_checked<T0>(0usize, max_a.ref, cap) match { v? => v, null => return null };
+        let o1 = step_checked<T1>(o0, max_a.ref, cap) match { v? => v, null => return null };
+        let o2 = step_checked<T2>(o1, max_a.ref, cap) match { v? => v, null => return null };
+        let total = align_up_checked(o2, max_a) match { v? => v, null => return null };
+        make_layout(total, max_a)
+    }
+    fn tuple_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize) {
+        if len == 0usize or old_addr == 0usize { return; }
+        let no1 = step_offset<T0>(0usize, new_cap);
+        let oo1 = step_offset<T0>(0usize, old_cap);
+        let no2 = step_offset<T1>(no1, new_cap);
+        let oo2 = step_offset<T1>(oo1, old_cap);
+        copy_one_col<T0>(new_addr, 0usize, old_addr, 0usize, len);
+        copy_one_col<T1>(new_addr, no1, old_addr, oo1, len);
+        copy_one_col<T2>(new_addr, no2, old_addr, oo2, len);
+    }
+    fn tuple_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize) {
+        if start >= end { return; }
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        drop_column_range<T0>(col_base_at<T0>(base_addr, 0usize), start, end);
+        drop_column_range<T1>(col_base_at<T1>(base_addr, o1), start, end);
+        drop_column_range<T2>(col_base_at<T2>(base_addr, o2), start, end);
+    }
+    fn tuple_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
+        let (v0, v1, v2) = value;
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        write_one_col<T0>(base_addr, 0usize, index, v0);
+        write_one_col<T1>(base_addr, o1, index, v1);
+        write_one_col<T2>(base_addr, o2, index, v2);
+    }
+    fn tuple_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        (
+            col_read_at<T0>(base_addr, 0usize, index),
+            col_read_at<T1>(base_addr, o1, index),
+            col_read_at<T2>(base_addr, o2, index),
+        )
+    }
+    fn tuple_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        move_one_col<T0>(base_addr, 0usize, dst_idx, src_idx);
+        move_one_col<T1>(base_addr, o1, dst_idx, src_idx);
+        move_one_col<T2>(base_addr, o2, dst_idx, src_idx);
+    }
+    fn tuple_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        swap_one_col<T0>(base_addr, 0usize, a, b);
+        swap_one_col<T1>(base_addr, o1, a, b);
+        swap_one_col<T2>(base_addr, o2, a, b);
+    }
+}
+
+-- ============================================================================
+-- Arity 4: Tuple<T0, T1, T2, T3>
+-- ============================================================================
+
+impl TupleCol<4, 0> for Tuple<T0, T1, T2, T3> where T0, T1, T2, T3 {
+    assoc Elem: Type = T0;
+    fn tuple_col_addr(base_addr: usize, _cap: usize) -> usize { col_base_at<T0>(base_addr, 0usize) }
+    fn tuple_col_slice(base_addr: usize, _cap: usize, len: usize) -> Slice<T0> { col_slice_at<T0>(base_addr, 0usize, len) }
+    fn tuple_col_ptr(base_addr: usize, _cap: usize, index: usize) -> *T0 { col_ptr_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_read(base_addr: usize, _cap: usize, index: usize) -> T0 { col_read_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_set(base_addr: usize, _cap: usize, index: usize, value: T0) { col_replace_at<T0>(base_addr, 0usize, index, value); }
+}
+
+impl TupleCol<4, 1> for Tuple<T0, T1, T2, T3> where T0, T1, T2, T3 {
+    assoc Elem: Type = T1;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T1>(base_addr, step_offset<T0>(0usize, cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T1> { col_slice_at<T1>(base_addr, step_offset<T0>(0usize, cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T1 { col_ptr_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T1 { col_read_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T1) { col_replace_at<T1>(base_addr, step_offset<T0>(0usize, cap), index, value); }
+}
+
+impl TupleCol<4, 2> for Tuple<T0, T1, T2, T3> where T0, T1, T2, T3 {
+    assoc Elem: Type = T2;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T2> { col_slice_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T2 { col_ptr_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T2 { col_read_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T2) { col_replace_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index, value); }
+}
+
+impl TupleCol<4, 3> for Tuple<T0, T1, T2, T3> where T0, T1, T2, T3 {
+    assoc Elem: Type = T3;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_base_at<T3>(base_addr, off)
+    }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T3> {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_slice_at<T3>(base_addr, off, len)
+    }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T3 {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_ptr_at<T3>(base_addr, off, index)
+    }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T3 {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_read_at<T3>(base_addr, off, index)
+    }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T3) {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_replace_at<T3>(base_addr, off, index, value);
+    }
+}
+
+impl SoaTupleCopy<4> for Tuple<T0, T1, T2, T3>
+where
+    T0 :- Copy,
+    T1 :- Copy,
+    T2 :- Copy,
+    T3 :- Copy,
+{}
+
+impl SoaTupleRecord<4> for Tuple<T0, T1, T2, T3> where T0, T1, T2, T3 {
+    fn tuple_arity() -> usize { 4usize }
+    fn tuple_is_all_zst() -> bool {
+        builtin.mem.size_of<T0>() == 0usize
+            and builtin.mem.size_of<T1>() == 0usize
+            and builtin.mem.size_of<T2>() == 0usize
+            and builtin.mem.size_of<T3>() == 0usize
+    }
+    fn tuple_block_layout(cap: usize) -> ?Layout {
+        var max_a: usize = 1usize;
+        let o0 = step_checked<T0>(0usize, max_a.ref, cap) match { v? => v, null => return null };
+        let o1 = step_checked<T1>(o0, max_a.ref, cap) match { v? => v, null => return null };
+        let o2 = step_checked<T2>(o1, max_a.ref, cap) match { v? => v, null => return null };
+        let o3 = step_checked<T3>(o2, max_a.ref, cap) match { v? => v, null => return null };
+        let total = align_up_checked(o3, max_a) match { v? => v, null => return null };
+        make_layout(total, max_a)
+    }
+    fn tuple_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize) {
+        if len == 0usize or old_addr == 0usize { return; }
+        let no1 = step_offset<T0>(0usize, new_cap);
+        let oo1 = step_offset<T0>(0usize, old_cap);
+        let no2 = step_offset<T1>(no1, new_cap);
+        let oo2 = step_offset<T1>(oo1, old_cap);
+        let no3 = step_offset<T2>(no2, new_cap);
+        let oo3 = step_offset<T2>(oo2, old_cap);
+        copy_one_col<T0>(new_addr, 0usize, old_addr, 0usize, len);
+        copy_one_col<T1>(new_addr, no1, old_addr, oo1, len);
+        copy_one_col<T2>(new_addr, no2, old_addr, oo2, len);
+        copy_one_col<T3>(new_addr, no3, old_addr, oo3, len);
+    }
+    fn tuple_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize) {
+        if start >= end { return; }
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        drop_column_range<T0>(col_base_at<T0>(base_addr, 0usize), start, end);
+        drop_column_range<T1>(col_base_at<T1>(base_addr, o1), start, end);
+        drop_column_range<T2>(col_base_at<T2>(base_addr, o2), start, end);
+        drop_column_range<T3>(col_base_at<T3>(base_addr, o3), start, end);
+    }
+    fn tuple_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
+        let (v0, v1, v2, v3) = value;
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        write_one_col<T0>(base_addr, 0usize, index, v0);
+        write_one_col<T1>(base_addr, o1, index, v1);
+        write_one_col<T2>(base_addr, o2, index, v2);
+        write_one_col<T3>(base_addr, o3, index, v3);
+    }
+    fn tuple_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        (
+            col_read_at<T0>(base_addr, 0usize, index),
+            col_read_at<T1>(base_addr, o1, index),
+            col_read_at<T2>(base_addr, o2, index),
+            col_read_at<T3>(base_addr, o3, index),
+        )
+    }
+    fn tuple_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        move_one_col<T0>(base_addr, 0usize, dst_idx, src_idx);
+        move_one_col<T1>(base_addr, o1, dst_idx, src_idx);
+        move_one_col<T2>(base_addr, o2, dst_idx, src_idx);
+        move_one_col<T3>(base_addr, o3, dst_idx, src_idx);
+    }
+    fn tuple_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        swap_one_col<T0>(base_addr, 0usize, a, b);
+        swap_one_col<T1>(base_addr, o1, a, b);
+        swap_one_col<T2>(base_addr, o2, a, b);
+        swap_one_col<T3>(base_addr, o3, a, b);
+    }
+}
+
+-- ============================================================================
+-- Arity 5: Tuple<T0, T1, T2, T3, T4>
+-- ============================================================================
+
+impl TupleCol<5, 0> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
+    assoc Elem: Type = T0;
+    fn tuple_col_addr(base_addr: usize, _cap: usize) -> usize { col_base_at<T0>(base_addr, 0usize) }
+    fn tuple_col_slice(base_addr: usize, _cap: usize, len: usize) -> Slice<T0> { col_slice_at<T0>(base_addr, 0usize, len) }
+    fn tuple_col_ptr(base_addr: usize, _cap: usize, index: usize) -> *T0 { col_ptr_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_read(base_addr: usize, _cap: usize, index: usize) -> T0 { col_read_at<T0>(base_addr, 0usize, index) }
+    fn tuple_col_set(base_addr: usize, _cap: usize, index: usize, value: T0) { col_replace_at<T0>(base_addr, 0usize, index, value); }
+}
+
+impl TupleCol<5, 1> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
+    assoc Elem: Type = T1;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T1>(base_addr, step_offset<T0>(0usize, cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T1> { col_slice_at<T1>(base_addr, step_offset<T0>(0usize, cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T1 { col_ptr_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T1 { col_read_at<T1>(base_addr, step_offset<T0>(0usize, cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T1) { col_replace_at<T1>(base_addr, step_offset<T0>(0usize, cap), index, value); }
+}
+
+impl TupleCol<5, 2> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
+    assoc Elem: Type = T2;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize { col_base_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap)) }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T2> { col_slice_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), len) }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T2 { col_ptr_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index) }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T2 { col_read_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index) }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T2) { col_replace_at<T2>(base_addr, step_offset<T1>(step_offset<T0>(0usize, cap), cap), index, value); }
+}
+
+impl TupleCol<5, 3> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
+    assoc Elem: Type = T3;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_base_at<T3>(base_addr, off)
+    }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T3> {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_slice_at<T3>(base_addr, off, len)
+    }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T3 {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_ptr_at<T3>(base_addr, off, index)
+    }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T3 {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_read_at<T3>(base_addr, off, index)
+    }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T3) {
+        let off = step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap);
+        col_replace_at<T3>(base_addr, off, index, value);
+    }
+}
+
+impl TupleCol<5, 4> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
+    assoc Elem: Type = T4;
+    fn tuple_col_addr(base_addr: usize, cap: usize) -> usize {
+        let off = step_offset<T3>(step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap), cap);
+        col_base_at<T4>(base_addr, off)
+    }
+    fn tuple_col_slice(base_addr: usize, cap: usize, len: usize) -> Slice<T4> {
+        let off = step_offset<T3>(step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap), cap);
+        col_slice_at<T4>(base_addr, off, len)
+    }
+    fn tuple_col_ptr(base_addr: usize, cap: usize, index: usize) -> *T4 {
+        let off = step_offset<T3>(step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap), cap);
+        col_ptr_at<T4>(base_addr, off, index)
+    }
+    fn tuple_col_read(base_addr: usize, cap: usize, index: usize) -> T4 {
+        let off = step_offset<T3>(step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap), cap);
+        col_read_at<T4>(base_addr, off, index)
+    }
+    fn tuple_col_set(base_addr: usize, cap: usize, index: usize, value: T4) {
+        let off = step_offset<T3>(step_offset<T2>(step_offset<T1>(step_offset<T0>(0usize, cap), cap), cap), cap);
+        col_replace_at<T4>(base_addr, off, index, value);
+    }
+}
+
+impl SoaTupleCopy<5> for Tuple<T0, T1, T2, T3, T4>
+where
+    T0 :- Copy,
+    T1 :- Copy,
+    T2 :- Copy,
+    T3 :- Copy,
+    T4 :- Copy,
+{}
+
+impl SoaTupleRecord<5> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
+    fn tuple_arity() -> usize { 5usize }
+    fn tuple_is_all_zst() -> bool {
+        builtin.mem.size_of<T0>() == 0usize
+            and builtin.mem.size_of<T1>() == 0usize
+            and builtin.mem.size_of<T2>() == 0usize
+            and builtin.mem.size_of<T3>() == 0usize
+            and builtin.mem.size_of<T4>() == 0usize
+    }
+    fn tuple_block_layout(cap: usize) -> ?Layout {
+        var max_a: usize = 1usize;
+        let o0 = step_checked<T0>(0usize, max_a.ref, cap) match { v? => v, null => return null };
+        let o1 = step_checked<T1>(o0, max_a.ref, cap) match { v? => v, null => return null };
+        let o2 = step_checked<T2>(o1, max_a.ref, cap) match { v? => v, null => return null };
+        let o3 = step_checked<T3>(o2, max_a.ref, cap) match { v? => v, null => return null };
+        let o4 = step_checked<T4>(o3, max_a.ref, cap) match { v? => v, null => return null };
+        let total = align_up_checked(o4, max_a) match { v? => v, null => return null };
+        make_layout(total, max_a)
+    }
+    fn tuple_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize) {
+        if len == 0usize or old_addr == 0usize { return; }
+        let no1 = step_offset<T0>(0usize, new_cap);
+        let oo1 = step_offset<T0>(0usize, old_cap);
+        let no2 = step_offset<T1>(no1, new_cap);
+        let oo2 = step_offset<T1>(oo1, old_cap);
+        let no3 = step_offset<T2>(no2, new_cap);
+        let oo3 = step_offset<T2>(oo2, old_cap);
+        let no4 = step_offset<T3>(no3, new_cap);
+        let oo4 = step_offset<T3>(oo3, old_cap);
+        copy_one_col<T0>(new_addr, 0usize, old_addr, 0usize, len);
+        copy_one_col<T1>(new_addr, no1, old_addr, oo1, len);
+        copy_one_col<T2>(new_addr, no2, old_addr, oo2, len);
+        copy_one_col<T3>(new_addr, no3, old_addr, oo3, len);
+        copy_one_col<T4>(new_addr, no4, old_addr, oo4, len);
+    }
+    fn tuple_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize) {
+        if start >= end { return; }
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        let o4 = step_offset<T3>(o3, cap);
+        drop_column_range<T0>(col_base_at<T0>(base_addr, 0usize), start, end);
+        drop_column_range<T1>(col_base_at<T1>(base_addr, o1), start, end);
+        drop_column_range<T2>(col_base_at<T2>(base_addr, o2), start, end);
+        drop_column_range<T3>(col_base_at<T3>(base_addr, o3), start, end);
+        drop_column_range<T4>(col_base_at<T4>(base_addr, o4), start, end);
+    }
+    fn tuple_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
+        let (v0, v1, v2, v3, v4) = value;
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        let o4 = step_offset<T3>(o3, cap);
+        write_one_col<T0>(base_addr, 0usize, index, v0);
+        write_one_col<T1>(base_addr, o1, index, v1);
+        write_one_col<T2>(base_addr, o2, index, v2);
+        write_one_col<T3>(base_addr, o3, index, v3);
+        write_one_col<T4>(base_addr, o4, index, v4);
+    }
+    fn tuple_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        let o4 = step_offset<T3>(o3, cap);
+        (
+            col_read_at<T0>(base_addr, 0usize, index),
+            col_read_at<T1>(base_addr, o1, index),
+            col_read_at<T2>(base_addr, o2, index),
+            col_read_at<T3>(base_addr, o3, index),
+            col_read_at<T4>(base_addr, o4, index),
+        )
+    }
+    fn tuple_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        let o4 = step_offset<T3>(o3, cap);
+        move_one_col<T0>(base_addr, 0usize, dst_idx, src_idx);
+        move_one_col<T1>(base_addr, o1, dst_idx, src_idx);
+        move_one_col<T2>(base_addr, o2, dst_idx, src_idx);
+        move_one_col<T3>(base_addr, o3, dst_idx, src_idx);
+        move_one_col<T4>(base_addr, o4, dst_idx, src_idx);
+    }
+    fn tuple_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize) {
+        let o1 = step_offset<T0>(0usize, cap);
+        let o2 = step_offset<T1>(o1, cap);
+        let o3 = step_offset<T2>(o2, cap);
+        let o4 = step_offset<T3>(o3, cap);
+        swap_one_col<T0>(base_addr, 0usize, a, b);
+        swap_one_col<T1>(base_addr, o1, a, b);
+        swap_one_col<T2>(base_addr, o2, a, b);
+        swap_one_col<T3>(base_addr, o3, a, b);
+        swap_one_col<T4>(base_addr, o4, a, b);
+    }
+}

@@ -1,0 +1,118 @@
+use meta;
+use std.mem.{AllocErr, Layout, ReallocErr};
+
+{-
+    Low-level single-block multi-column SoA layout math, stride/alignment
+    helpers, and comptime field lookup utilities shared by `SoaVec` and
+    `SoaTupleVec`.
+-}
+
+pub pure fn elem_stride_fast() -> usize where T {
+    let size = builtin.mem.size_of<T>();
+    if size == 0usize {
+        return 0usize;
+    }
+    if size == 1usize {
+        return 1usize;
+    }
+    let align = builtin.mem.align_of<T>();
+    let mask = align - 1usize;
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
+}
+
+pub pure fn col_slot_addr(col_base: usize, index: usize) -> usize where T {
+    let size = builtin.mem.size_of<T>();
+    if size == 0usize {
+        return builtin.mem.align_of<T>();
+    }
+    if size == 1usize {
+        return builtin.math.wrapping_add<usize>(col_base, index);
+    }
+    builtin.math.wrapping_add<usize>(
+        col_base,
+        builtin.math.wrapping_mul<usize>(index, elem_stride_fast<T>()),
+    )
+}
+
+pub pure fn align_up_checked(value: usize, align: usize) -> ?usize {
+    if align <= 1usize {
+        return value;
+    }
+    builtin.mem.align_up_usize(value, align)
+}
+
+pub pure fn align_up_unchecked(value: usize, align: usize) -> usize {
+    if align <= 1usize {
+        return value;
+    }
+    let mask = align - 1usize;
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(value, mask), inv_mask)
+}
+
+pub fn make_layout(total_bytes: usize, max_align: usize) -> ?Layout {
+    let bytes_u64 = builtin.compiler.try_usize_to_u64(total_bytes) match {
+        v? => v,
+        null => return null,
+    };
+    let align_u64 = builtin.compiler.try_usize_to_u64(max_align) match {
+        v? => v,
+        null => return null,
+    };
+    let layout = Layout.new(bytes_u64, align_u64) match {
+        v? => v,
+        null => return null,
+    };
+    let _ = layout.byte_size_usize() match {
+        v? => v,
+        null => return null,
+    };
+    layout
+}
+
+pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize {
+    let min_cap: usize = 8usize;
+    let doubled = if cur_cap == 0usize {
+        min_cap
+    } else {
+        builtin.mem.checked_mul_usize(cur_cap, 2usize) match {
+            v? => v,
+            null => required,
+        }
+    };
+    var target = if doubled > required { doubled } else { required };
+    if target < min_cap {
+        target = min_cap;
+    }
+    target
+}
+
+pub fn map_realloc_err(err: ReallocErr) -> AllocErr {
+    err match {
+        .OutOfMemory => AllocErr.OutOfMemory,
+        .InvalidLayout => AllocErr.InvalidLayout,
+    }
+}
+
+pub fn retire_value(value: T) where T {}
+
+pub fn drop_column_range(col_base: usize, start: usize, end: usize) where T {
+    var i = start;
+    while i < end {
+        let elem = unsafe { builtin.mem.raw_read<T>(col_slot_addr<T>(col_base, i)) };
+        retire_value(elem);
+        i = i + 1usize;
+    }
+}
+
+pub pure comptime fn find_field_index(names: meta.List<Symbol>, target: Symbol) -> Integer {
+    var i: Integer = 0;
+    while i < names.length() {
+        if names[i] == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
